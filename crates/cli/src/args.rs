@@ -186,6 +186,11 @@ pub(crate) enum Command {
     S3Open,
     #[command(flatten)]
     Mysql(Mysql),
+    #[command(
+        name = "mysql:import",
+        about = "Import a MySQL SQL dump into a linked Project"
+    )]
+    MysqlImport(MysqlImportArgs),
     #[command(flatten)]
     Postgres(Postgres),
     #[command(flatten)]
@@ -360,6 +365,41 @@ service_commands!(
     " (S3 alias)"
 );
 service_commands!(Mysql, "mysql", "MySQL", "Restart a running MySQL track");
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct MysqlImportArgs {
+    #[arg(value_name = "path", help = "Uncompressed MySQL SQL dump")]
+    pub(crate) path: std::path::PathBuf,
+
+    #[arg(
+        long,
+        help = "Linked Project slug or hostname (defaults to current Project)"
+    )]
+    pub(crate) project: Option<String>,
+
+    #[arg(
+        long = "map",
+        value_name = "source=allocation",
+        help = "Map a source database to a PV allocation name"
+    )]
+    pub(crate) mappings: Vec<String>,
+
+    #[arg(
+        long = "skip-routine",
+        value_name = "database.routine",
+        help = "Omit an explicitly named stored procedure or function"
+    )]
+    pub(crate) skip_routines: Vec<String>,
+
+    #[arg(long, help = "Accept the import plan without an interactive prompt")]
+    pub(crate) yes: bool,
+
+    #[arg(
+        long,
+        help = "Accept importing into targets that already contain objects"
+    )]
+    pub(crate) force: bool,
+}
 service_commands!(
     Postgres,
     "postgres",

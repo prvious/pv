@@ -30,6 +30,7 @@ mod init;
 mod jobs;
 mod linux_distribution;
 mod logs;
+mod mysql_import;
 mod php;
 mod project;
 mod project_hooks;
@@ -104,6 +105,7 @@ pub(crate) fn execute(cli: Cli, context: &mut CommandContext<'_>) -> ExecuteResu
         Command::Rustfs(args) => service::RUSTFS.run(args.into(), context),
         Command::S3(args) => service::RUSTFS.run(args.into(), context),
         Command::Mysql(args) => service::MYSQL.run(args.into(), context),
+        Command::MysqlImport(args) => mysql_import::run(args, context),
         Command::Postgres(args) => service::POSTGRES.run(args.into(), context),
         Command::Pg(args) => service::POSTGRES.run(args.into(), context),
         Command::MailpitOpen | Command::MailOpen => service::open_mailpit(context),
@@ -168,7 +170,8 @@ fn admit_command(
         | Command::PhpUse(_)
         | Command::ComposerInstall
         | Command::ComposerUpdate
-        | Command::ComposerUninstall(_) => true,
+        | Command::ComposerUninstall(_)
+        | Command::MysqlImport(_) => true,
     };
     let paths = pv_paths(environment)?;
     let guard = match command {
