@@ -23,7 +23,7 @@ To follow setup, look at `pv jobs --json` for entries with `kind: "hooks"`:
 
 - `scope` is `project:<id>` (the `id` from `pv list --json`), or `worktree:<source-id>:<worktree-id>` before the worktree is linked.
 - `status` shows whether the run is still `running`, `succeeded` or `failed`. A failed run's `error` names the command, its exit status and its log, `~/.pv/logs/hooks/project-<id>.log`.
-- A run skipped because the hooks aren't approved completes with a summary that names `pv hooks:trust`. Tell the developer that setup didn't run, and why.
+- A run skipped because the hooks aren't approved completes with a summary that names `pv hooks:trust`. Tell the developer that setup didn't run, and why. Approving with `pv hooks:trust` doesn't rerun it; `pv link` in the worktree asks for approval and runs the hooks.
 
 Until a worktree has its own Project, don't run `pv php:use`, `pv unlink`, `pv open` or `pv project:env` inside it. Some PV versions resolve those to the main checkout's Project when the worktree sits inside it, as `.claude/worktrees/<name>` does.
 

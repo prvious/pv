@@ -13,7 +13,7 @@ A project uses PV when it has a `pv.yml` (or `pv.yaml`) at its root, or when `pv
 
 - **The site is already served.** Don't run `php artisan serve`, `valet`, Docker or another web server. PV serves the Project at its `.test` URL.
 - **Use PV's PHP and Composer.** `command -v php` should print `~/.pv/bin/php`. If it doesn't, the shell didn't load PV's `PATH`. Call `~/.pv/bin/php`, `~/.pv/bin/composer` and `~/.pv/bin/pv` by full path instead of using another PHP.
-- **Don't approve hooks.** You may add `hooks` to `pv.yml`, but only the developer can approve them, by running `pv hooks:trust` in a terminal. Tell them which commands need approval.
+- **Don't approve hooks.** You may add `hooks` to `pv.yml`, but only the developer can approve them, in a terminal. Tell them which commands need approval, and that `pv link` in the Project's directory asks for approval and then runs them. `pv hooks:trust` only records approval and runs nothing.
 - **Don't delete data.** Never run `pv uninstall`, or any `:uninstall` with `--prune` or `--force`. Removing a Git worktree makes PV delete that worktree's databases, Redis keys and buckets; ask before you run `git worktree remove`.
 - **Keep secrets out of the conversation.** `pv project:env` prints passwords and keys. Read only the key you need (see below), and never paste the whole output.
 - **Leave the PV block in `.env` alone.** PV owns the lines between `# >>> PV MANAGED` and `# <<< PV MANAGED`, and comments out values it overrides with `# pv: `. Change `pv.yml` instead.
