@@ -24,7 +24,7 @@ A project uses PV when it has a `pv.yml` (or `pv.yaml`) at its root, or when `pv
 pv list --json
 ```
 
-Each entry in `projects` has `path`, `hostname`, `slug`, `mode`, `php`, `resources`, `env` and `status`.
+Each entry in `projects` has `id`, `path`, `hostname`, `slug`, `mode`, `php`, `resources`, `env` and `status`.
 
 1. Pick the entry whose `path` is your working directory or its nearest parent. Inside a Git worktree, use only an entry whose `path` is inside that worktree. If none exists yet, read [worktrees](references/worktrees.md) before running other `pv` commands there.
 2. The URL is `https://<hostname>`. A `resource-only` Project has `hostname: null` and serves nothing.
@@ -62,7 +62,7 @@ postgres:
 
 `pv php:use 8.4` writes the PHP version into `pv.yml` for you.
 
-To confirm PV applied a change, look in `pv jobs --json` for a `reconcile` job with `scope` `project:<id>`, using the `id` from `pv list --json`, that started after your edit. `succeeded` means PV applied the new config, and `failed` gives the reason in `error`. Then read the value you need, as above. Until such a job appears, readiness is unknown. `config-invalid` in `pv list --json` means PV rejected the file and keeps serving the previous config.
+To confirm PV applied a change, look in `pv jobs --json` for a `reconcile` job with `scope` `project:<id>`, using the `id` from `pv list --json`, that started after your edit. `succeeded` means PV applied the new config, and `failed` gives the reason in `error`. Then read the value you need, as above. Until such a job appears, readiness is unknown. PV can fold your edit into a `reconcile` job that was still waiting to run when you saved, and that job's start comes before your edit. So if the Project's newest `reconcile` job started before your edit, save `pv.yml` again once that job finishes (`touch pv.yml` is enough), then follow the job the new save starts. `config-invalid` in `pv list --json` means PV rejected the file and keeps serving the previous config.
 
 ## Git worktrees
 
