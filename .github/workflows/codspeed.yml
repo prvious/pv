@@ -5,21 +5,42 @@ on:
     branches: ["main"]
   pull_request:
   # `workflow_dispatch` allows CodSpeed to trigger backtest
-  # performance analysis in order to generate initial data.
+  # performance analysis without allocating a Macro Runner by default.
   workflow_dispatch:
+    inputs:
+      walltime:
+        description: Run SQLite and shim walltime using Hobby Macro Runner credits
+        type: boolean
+        default: false
+      kernel_cache_cold:
+        description: Also evict Linux caches on the dedicated disposable Macro Runner
+        type: boolean
+        default: false
+  schedule:
+    - cron: "17 10 * * 1"
 
 permissions:
   contents: read
-  id-token: write # for OpenID Connect authentication with CodSpeed
+
+env:
+  CARGO_TERM_COLOR: always
+  TZ: UTC
+  LC_ALL: C
 
 jobs:
   benchmarks:
-    name: Run benchmarks
+    name: Config CPU simulation
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write # OpenID Connect authentication with CodSpeed
 
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -27,7 +48,7 @@ jobs:
       - name: Install cargo-codspeed
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-codspeed
+          tool: cargo-codspeed@4.7.0
 
       - name: Build the benchmark target(s)
         run: cargo codspeed build --locked -p config
@@ -37,3 +58,209 @@ jobs:
         with:
           mode: simulation
           run: cargo codspeed run -p config
+
+  correctness:
+    name: SQLite and shim correctness
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PV_PERF_RUNNER_LABEL: ubuntu-24.04-correctness-only
+      PV_PERF_FULL: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Test process accounting and failure handling
+        run: python3 -m unittest discover -s tools/pv-perf -p 'test_*.py'
+
+      - name: Install the benchmark Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with:
+          key: pv-perf-correctness
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build the real PV binary and benchmark workers
+        run: cargo build --locked --release -p pv -p pv-perf --bins
+
+      - name: Test fixture and resolver correctness
+        run: cargo test --locked --release -p pv-perf
+
+      - name: Run each native benchmark once for correctness
+        # Divan's test mode exercises fixtures and parity checks without a timing baseline.
+        run: cargo bench --locked -p pv-perf --bench state -- --test
+
+      - name: Verify read-only WAL behavior in a separate fixture
+        shell: bash
+        run: |
+          mkdir -p artifacts/perf-smoke
+          "$GITHUB_WORKSPACE/target/release/pv-perf" seed \
+            "$RUNNER_TEMP/pv-perf-wal-smoke" 4 > artifacts/perf-smoke/wal-fixture.json
+          python3 tools/pv-perf/wal_probe.py \
+            --worker "$GITHUB_WORKSPACE/target/release/pv-perf" \
+            --fixture artifacts/perf-smoke/wal-fixture.json \
+            --output artifacts/perf-smoke/wal.json --expect-persistent-wal
+
+      - name: Check real shims, first use, and concurrent access
+        # These tiny runs validate behavior; their durations are not performance results.
+        shell: bash
+        run: |
+          python3 tools/pv-perf/make_plan.py \
+            --worker "$GITHUB_WORKSPACE/target/release/pv-perf" \
+            --pv "$GITHUB_WORKSPACE/target/release/pv" \
+            --fixture "$RUNNER_TEMP/pv-perf-smoke" \
+            --output artifacts/perf-smoke/plan.json --projects 4 --redis --smoke
+          python3 tools/pv-perf/bench_process.py \
+            --plan artifacts/perf-smoke/plan.json \
+            --samples 2 --warmups 1 --output artifacts/perf-smoke/process
+          python3 tools/pv-perf/bench_process.py \
+            --plan "$RUNNER_TEMP/pv-perf-smoke/overlay-first-use-plan.json" \
+            --samples 2 --warmups 1 --output artifacts/perf-smoke/overlay-first-use
+          python3 tools/pv-perf/bench_concurrent.py \
+            --worker "$GITHUB_WORKSPACE/target/release/pv-perf" \
+            --fixture "$RUNNER_TEMP/pv-perf-smoke/fixture.json" \
+            --readers 1,4 --requests 2 --output artifacts/perf-smoke/concurrency
+
+      - name: Preserve correctness diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pv-perf-correctness-${{ github.sha }}-${{ github.run_attempt }}
+          path: artifacts/perf-smoke/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  state-walltime:
+    name: SQLite and shim walltime (Linux arm64)
+    needs: correctness
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && inputs.walltime)
+    runs-on: codspeed-macro-arm64-graviton-ubuntu-22-04
+    # One allocation, with setup/build/upload included in the proposed budget cap.
+    timeout-minutes: 30
+    concurrency:
+      group: pv-codspeed-macro
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PV_PERF_RUNNER_LABEL: codspeed-macro-arm64-graviton-ubuntu-22-04
+      PV_PERF_FULL: "1"
+      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+      CARGO_PROFILE_RELEASE_STRIP: none
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install the benchmark Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.1"
+
+      - name: Install cargo-codspeed
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-codspeed@4.7.0
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with:
+          # Cache compilation only. Each run creates fresh database and filesystem fixtures.
+          key: pv-perf-walltime-arm64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Record source and runtime provenance
+        shell: bash
+        run: |
+          mkdir -p artifacts/perf
+          git rev-parse HEAD > artifacts/perf/commit.txt
+          rustc -Vv > artifacts/perf/rustc.txt
+          cargo codspeed --version > artifacts/perf/cargo-codspeed.txt
+          uname -a > artifacts/perf/kernel.txt
+          lscpu > artifacts/perf/cpu.txt
+          findmnt -T "$RUNNER_TEMP" > artifacts/perf/fixture-filesystem.txt
+          sha256sum Cargo.lock > artifacts/perf/lock.sha256
+
+      - name: Build the real PV binary and benchmark workers
+        run: cargo build --locked --release -p pv -p pv-perf --bins
+
+      - name: Build the native walltime benchmarks
+        run: cargo codspeed build --locked -m walltime -p pv-perf --bench state
+
+      - name: Verify read-only WAL behavior in a separate fixture
+        shell: bash
+        run: |
+          "$GITHUB_WORKSPACE/target/release/pv-perf" seed \
+            "$RUNNER_TEMP/pv-perf-wal" 4 > artifacts/perf/wal-fixture.json
+          python3 tools/pv-perf/wal_probe.py \
+            --worker "$GITHUB_WORKSPACE/target/release/pv-perf" \
+            --fixture artifacts/perf/wal-fixture.json \
+            --output artifacts/perf/wal.json --expect-persistent-wal
+
+      - name: Measure database and resolver walltime
+        uses: CodSpeedHQ/action@v4
+        with:
+          mode: walltime
+          run: cargo codspeed run -m walltime -p pv-perf --bench state
+
+      - name: Prepare an isolated real-shim fixture and process plan
+        shell: bash
+        run: |
+          python3 tools/pv-perf/make_plan.py \
+            --worker "$GITHUB_WORKSPACE/target/release/pv-perf" \
+            --pv "$GITHUB_WORKSPACE/target/release/pv" \
+            --fixture "$RUNNER_TEMP/pv-perf-process" \
+            --output artifacts/perf/plan.json --redis
+          cp "$RUNNER_TEMP/pv-perf-process/fixture.json" artifacts/perf/fixture.json
+
+      - name: Measure fresh-process startup with a warm filesystem cache
+        # Raw distributions are artifacts; arbitrary JSON is not a CodSpeed-native metric.
+        run: |
+          python3 tools/pv-perf/bench_process.py \
+            --plan artifacts/perf/plan.json \
+            --samples 300 --warmups 20 --output artifacts/perf/process
+
+      - name: Measure optional kernel-cache cold startup
+        if: github.event_name == 'workflow_dispatch' && inputs.kernel_cache_cold
+        # Cache eviction is confined to this dedicated, disposable Macro Runner.
+        # Run before writers change the frozen comparison fixture.
+        run: |
+          python3 tools/pv-perf/make_cold_plan.py \
+            --plan artifacts/perf/plan.json --output artifacts/perf/cold-plan.json \
+            --samples 30 --disposable-dedicated-runner
+          python3 tools/pv-perf/bench_process.py \
+            --plan artifacts/perf/cold-plan.json \
+            --samples 30 --warmups 0 --output artifacts/perf/kernel-cache-cold
+
+      - name: Measure first-use extension overlay separately
+        run: |
+          python3 tools/pv-perf/bench_process.py \
+            --plan "$RUNNER_TEMP/pv-perf-process/overlay-first-use-plan.json" \
+            --samples 30 --warmups 1 --output artifacts/perf/overlay-first-use
+
+      - name: Measure concurrent readers and a writer
+        # Writers change project runtime state, so all frozen and overlay cases run first.
+        run: |
+          python3 tools/pv-perf/bench_concurrent.py \
+            --worker "$GITHUB_WORKSPACE/target/release/pv-perf" \
+            --fixture artifacts/perf/fixture.json \
+            --readers 1,4,16 --requests 50 --output artifacts/perf/concurrency
+
+      - name: Preserve raw samples and reproducibility metadata
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: pv-perf-${{ github.sha }}-${{ github.run_attempt }}-linux-arm64
+          path: artifacts/perf/
+          retention-days: 90
+          if-no-files-found: warn
