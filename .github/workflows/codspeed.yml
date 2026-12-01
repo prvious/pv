@@ -76,7 +76,9 @@ jobs:
         run: python3 -m unittest discover -s tools/pv-perf -p 'test_*.py'
 
       - name: Install the benchmark Rust toolchain
-        uses: dtolnay/rust-toolchain@1.100.1
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.1"
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
@@ -161,7 +163,9 @@ jobs:
           persist-credentials: false
 
       - name: Install the benchmark Rust toolchain
-        uses: dtolnay/rust-toolchain@1.100.1
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.1"
 
       - name: Install cargo-codspeed
         uses: taiki-e/install-action@v2
