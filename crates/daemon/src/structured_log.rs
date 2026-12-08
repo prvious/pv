@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use platform::clock;
 use serde_json::{Map, Value};
-use state::PvPaths;
+use state::{PvPaths, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind};
 use tokio::sync::watch;
 
 use crate::DaemonError;
@@ -390,6 +390,37 @@ pub(crate) fn worktree_discovery_failed(paths: &PvPaths, subject: &str, error: &
         "worktree_discovery_failed",
         "worktree discovery failed",
         &[("subject", subject), ("error", error)],
+    );
+}
+
+pub(crate) fn worktree_discovery_issue(
+    paths: &PvPaths,
+    source_project_id: &str,
+    issue: &WorktreeDiscoveryIssue,
+) {
+    let (level, event, message) = match issue.kind {
+        WorktreeDiscoveryIssueKind::RegistrationDirectoryUnreadable => (
+            "error",
+            "worktree_discovery_blocked",
+            "worktree discovery could not read registrations",
+        ),
+        _ => (
+            "warn",
+            "worktree_discovery_skipped",
+            "worktree discovery skipped an entry",
+        ),
+    };
+    append_best_effort(
+        paths,
+        level,
+        "worktrees",
+        event,
+        message,
+        &[
+            ("source_project_id", source_project_id),
+            ("path", issue.entry_dir.as_str()),
+            ("reason", issue.kind.reason()),
+        ],
     );
 }
 

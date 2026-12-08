@@ -2,14 +2,19 @@
 //! `git`, and links each linked worktree as its own Project. DESIGN.md's Git Worktrees has the
 //! rules.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use config::{ProjectConfigFile, RenderedProjectEnv};
+use state::WorktreeDiscoveryIssueKind::{
+    CheckoutUnreadable, EntryUnreadable, GitdirMissing, GitdirUnreadable, InvalidPvId,
+    RegistrationDirectoryUnreadable, RepeatedPvId,
+};
 use state::{
     Database, DiscoveredProjectRecord, LinkDiscoveredProjectInput, ProjectMode, ProjectRecord,
-    PvPaths, StateError,
+    PvPaths, StateError, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind,
+    WorktreeDiscoveryObservation, WorktreeDiscoveryStatus,
 };
 
 use crate::hooks::DaemonHooks;
@@ -52,10 +57,14 @@ pub(crate) enum WorktreeChange {
 
 pub(crate) struct WorktreePlan {
     pub(crate) changes: Vec<WorktreeChange>,
-    /// Each source whose `.git/worktrees/` couldn't be read, and each entry discovery skipped,
-    /// by source Project ID. Discovery removes nothing for these sources, so nothing unreadable
-    /// ever counts as removed.
-    pub(crate) skipped: Vec<(String, DaemonError)>,
+    pub(crate) discovery_updates: Vec<DiscoveryUpdate>,
+    pub(crate) source_errors: Vec<(String, DaemonError)>,
+}
+
+pub(crate) struct DiscoveryUpdate {
+    source_project_id: String,
+    scan: SourceWorktrees,
+    previous: Option<WorktreeDiscoveryObservation>,
 }
 
 /// A worktree Git registers, and where the source Project's path falls inside it.
@@ -66,10 +75,37 @@ struct Worktree {
     path: Utf8PathBuf,
 }
 
-/// The worktrees of a source's readable entries, and why each other entry was skipped.
+/// The worktrees of a checked source, and the issues found scanning its registrations.
 struct SourceWorktrees {
+    checkout: Utf8PathBuf,
     worktrees: Vec<Worktree>,
-    skipped: Vec<DaemonError>,
+    issues: Vec<WorktreeDiscoveryIssue>,
+    blocked: bool,
+}
+
+impl SourceWorktrees {
+    fn status(&self) -> Option<WorktreeDiscoveryStatus> {
+        if self.blocked {
+            Some(WorktreeDiscoveryStatus::Blocked)
+        } else {
+            (!self.issues.is_empty()).then_some(WorktreeDiscoveryStatus::Partial)
+        }
+    }
+
+    fn matches(&self, observation: Option<&WorktreeDiscoveryObservation>) -> bool {
+        match (self.status(), observation) {
+            (None, None) => true,
+            (Some(status), Some(observation)) => {
+                status == observation.status
+                    && self.checkout == observation.checkout
+                    && self
+                        .issues
+                        .iter()
+                        .eq(observation.issues.iter().map(|row| &row.issue))
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Reads every source Project's worktrees and returns the changes discovery would make, without
@@ -77,24 +113,30 @@ struct SourceWorktrees {
 pub(crate) fn plan_worktree_changes(database: &Database) -> Result<WorktreePlan, DaemonError> {
     let discovered = database.discovered_projects()?;
     let opt_outs = database.worktree_opt_outs()?;
+    let mut observations = database
+        .worktree_discovery_observations()?
+        .into_iter()
+        .map(|record| (record.source_project_id.clone(), record))
+        .collect::<BTreeMap<_, _>>();
     let discovered_ids = discovered
         .iter()
         .map(|project| project.project_id.as_str())
         .collect::<BTreeSet<_>>();
     let mut plan = WorktreePlan {
         changes: Vec::new(),
-        skipped: Vec::new(),
+        discovery_updates: Vec::new(),
+        source_errors: Vec::new(),
     };
 
     for source in database.projects()? {
         if discovered_ids.contains(source.id.as_str()) {
             continue;
         }
-        let SourceWorktrees { worktrees, skipped } = match source_worktrees(&source.path) {
+        let mut scan = match source_worktrees(&source.path) {
             Ok(Some(source_worktrees)) => source_worktrees,
             Ok(None) => continue,
             Err(error) => {
-                plan.skipped.push((source.id, error));
+                plan.source_errors.push((source.id, error));
                 continue;
             }
         };
@@ -107,17 +149,33 @@ pub(crate) fn plan_worktree_changes(database: &Database) -> Result<WorktreePlan,
             .filter(|opt_out| opt_out.source_project_id == source.id)
             .map(|opt_out| opt_out.worktree_id.as_str())
             .collect::<BTreeSet<_>>();
-        plan_source_changes(
-            database,
-            &source,
-            &worktrees,
-            skipped.is_empty(),
-            &children,
-            &opted_out,
-            &mut plan.changes,
-        )?;
-        plan.skipped
-            .extend(skipped.into_iter().map(|error| (source.id.clone(), error)));
+        if !scan.blocked {
+            plan_source_changes(
+                database,
+                &source,
+                &scan.worktrees,
+                scan.issues.is_empty(),
+                &children,
+                &opted_out,
+                &mut plan.changes,
+            )?;
+        }
+        for issue in &mut scan.issues {
+            if issue.worktree_id.as_ref().is_some_and(|id| {
+                !opted_out.contains(id.as_str())
+                    && !children.iter().any(|child| child.worktree_id == *id)
+            }) {
+                issue.worktree_id = None;
+            }
+        }
+        let previous = observations.remove(&source.id);
+        if !scan.matches(previous.as_ref()) {
+            plan.discovery_updates.push(DiscoveryUpdate {
+                source_project_id: source.id,
+                scan,
+                previous,
+            });
+        }
     }
 
     Ok(plan)
@@ -152,8 +210,38 @@ pub(crate) fn discover_worktrees_with_hooks(
     hooks: Option<&DaemonHooks>,
 ) -> Result<(), DaemonError> {
     let mut database = Database::open(paths)?;
-    // The health scan reports skipped sources every 30 seconds.
     let plan = plan_worktree_changes_with_hooks(&database, hooks)?;
+    for update in plan.discovery_updates {
+        let DiscoveryUpdate {
+            source_project_id,
+            scan,
+            previous,
+        } = update;
+        let Some(status) = scan.status() else {
+            database.clear_worktree_discovery(&source_project_id)?;
+            continue;
+        };
+        let log_issues = scan
+            .issues
+            .iter()
+            .filter(|issue| {
+                !previous
+                    .as_ref()
+                    .is_some_and(|record| record.issues.iter().any(|old| &old.issue == *issue))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if database.record_worktree_discovery(
+            &source_project_id,
+            &scan.checkout,
+            status,
+            scan.issues,
+        )? {
+            for issue in log_issues {
+                structured_log::worktree_discovery_issue(paths, &source_project_id, &issue);
+            }
+        }
+    }
     let mut failed = Vec::new();
     for change in plan.changes {
         let subject = change_subject(&change).to_string();
@@ -188,7 +276,10 @@ pub(crate) fn registered_worktree_path(
     worktree_id: &str,
 ) -> Result<Option<Utf8PathBuf>, DaemonError> {
     // An unavailable source is not evidence of removal, and discovery leaves it alone too.
-    let Some(SourceWorktrees { worktrees, skipped }) = source_worktrees(source)? else {
+    let Some(SourceWorktrees {
+        worktrees, issues, ..
+    }) = source_worktrees(source)?
+    else {
         return Ok(Some(path.to_owned()));
     };
     let registered = worktrees
@@ -199,13 +290,7 @@ pub(crate) fn registered_worktree_path(
         })
         .map(|worktree| worktree.path);
     // A skipped entry may be this worktree's, and discovery doesn't remove it either.
-    if registered.is_none()
-        && let Some(error) = skipped.into_iter().next()
-    {
-        return Err(error);
-    }
-
-    Ok(registered)
+    Ok(registered.or_else(|| (!issues.is_empty()).then(|| path.to_owned())))
 }
 
 /// Plans the changes for one source. `all_entries_read` is false when discovery skipped an entry,
@@ -300,14 +385,34 @@ fn source_worktrees(source_path: &Utf8Path) -> Result<Option<SourceWorktrees>, D
         return Ok(None);
     };
     let mut worktrees = Vec::new();
-    let mut skipped = Vec::new();
+    let mut issues = Vec::new();
+    let registrations = main_checkout.join(".git/worktrees");
 
     // Git deletes `worktrees/` with its last worktree, so a missing directory means none.
-    for entry_dir in state::fs::read_dir_paths(&main_checkout.join(".git/worktrees"))? {
-        match read_entry(entry_dir, &relative_path) {
+    let Ok(entries) = state::fs::read_dir_paths(&registrations) else {
+        return Ok(Some(SourceWorktrees {
+            checkout: main_checkout,
+            worktrees,
+            issues: vec![discovery_issue(
+                registrations,
+                RegistrationDirectoryUnreadable,
+            )],
+            blocked: true,
+        }));
+    };
+    for entry_dir in entries {
+        match read_entry(&entry_dir, &relative_path) {
             Ok(Some(worktree)) => worktrees.push(worktree),
             Ok(None) => {}
-            Err(error) => skipped.push(error),
+            Err(mut issue) => {
+                if matches!(
+                    issue.kind,
+                    GitdirMissing | GitdirUnreadable | CheckoutUnreadable
+                ) {
+                    issue.worktree_id = read_worktree_id(&entry_dir).ok().flatten();
+                }
+                issues.push(issue);
+            }
         }
     }
 
@@ -325,53 +430,98 @@ fn source_worktrees(source_path: &Utf8Path) -> Result<Option<SourceWorktrees>, D
             .as_ref()
             .is_some_and(|worktree_id| repeated_ids.contains(worktree_id))
     });
-    skipped.extend(
-        repeated.iter().map(|worktree| {
-            invalid_entry(&worktree.entry_dir, "its pv-id repeats another entry's")
-        }),
-    );
+    // A skipped entry's ID is only a diagnostic association. It must not change which readable
+    // entries discovery can use, and it is ambiguous if any other entry claims it.
+    let ambiguous_ids = issues
+        .iter()
+        .filter_map(|issue| issue.worktree_id.clone())
+        .filter(|id| !worktree_ids.insert(id.clone()))
+        .collect::<BTreeSet<_>>();
+    for issue in &mut issues {
+        if issue
+            .worktree_id
+            .as_ref()
+            .is_some_and(|id| ambiguous_ids.contains(id))
+        {
+            issue.worktree_id = None;
+        }
+    }
+    issues.extend(repeated.into_iter().map(|worktree| WorktreeDiscoveryIssue {
+        worktree_path: Some(worktree.path),
+        ..discovery_issue(worktree.entry_dir, RepeatedPvId)
+    }));
+    issues.sort();
 
-    Ok(Some(SourceWorktrees { worktrees, skipped }))
+    Ok(Some(SourceWorktrees {
+        checkout: main_checkout,
+        worktrees,
+        issues,
+        blocked: false,
+    }))
 }
 
 /// Reads one entry of `.git/worktrees/`, or `None` when it isn't a directory.
 fn read_entry(
-    entry_dir: Utf8PathBuf,
+    entry_dir: &Utf8Path,
     relative_path: &Utf8Path,
-) -> Result<Option<Worktree>, DaemonError> {
-    if !state::fs::path_is_directory(&entry_dir)? {
+) -> Result<Option<Worktree>, WorktreeDiscoveryIssue> {
+    let issue = |kind| discovery_issue(entry_dir.to_owned(), kind);
+    if !state::fs::path_is_directory(entry_dir).map_err(|_| issue(EntryUnreadable))? {
         return Ok(None);
     }
-    let gitdir = state::fs::read_to_string(&entry_dir.join("gitdir"))?;
+    let gitdir =
+        state::fs::read_to_string(&entry_dir.join("gitdir")).map_err(|error| match error {
+            StateError::Filesystem { source, .. } if source.kind() == io::ErrorKind::NotFound => {
+                issue(GitdirMissing)
+            }
+            _ => issue(GitdirUnreadable),
+        })?;
     // `gitdir` names the checkout's `.git` file, relative to the entry directory when Git's
     // `worktree.useRelativePaths` is on. Git truncates the file before rewriting it, so an
     // empty or partly written path is uncertain rather than a move.
     let checkout_git_file = normalize(&entry_dir.join(gitdir.trim()));
     if checkout_git_file.file_name() != Some(".git") {
-        return Err(invalid_entry(
-            &entry_dir,
-            "its gitdir doesn't name a checkout's .git file",
-        ));
+        return Err(issue(GitdirUnreadable));
     }
     let Some(checkout) = checkout_git_file.parent() else {
-        return Err(invalid_entry(&entry_dir, "its gitdir names no checkout"));
+        return Err(issue(GitdirUnreadable));
     };
     let Some(worktree_name) = checkout.file_name() else {
-        return Err(invalid_entry(&entry_dir, "its checkout has no name"));
+        return Err(issue(GitdirUnreadable));
     };
     let path = checkout.join(relative_path);
-    let path = if state::fs::path_is_directory(&path)? {
-        state::fs::canonicalize(&path)?
+    let checkout_unreadable = |_| WorktreeDiscoveryIssue {
+        worktree_path: Some(path.clone()),
+        ..issue(CheckoutUnreadable)
+    };
+    let path = if state::fs::path_is_directory(&path).map_err(checkout_unreadable)? {
+        state::fs::canonicalize(&path).map_err(checkout_unreadable)?
     } else {
         path
     };
 
+    let worktree_id = read_worktree_id(entry_dir).map_err(|_| WorktreeDiscoveryIssue {
+        worktree_path: Some(path.clone()),
+        ..issue(InvalidPvId)
+    })?;
     Ok(Some(Worktree {
-        worktree_id: read_worktree_id(&entry_dir)?,
+        worktree_id,
         worktree_name: worktree_name.to_string(),
-        entry_dir,
+        entry_dir: entry_dir.to_owned(),
         path,
     }))
+}
+
+fn discovery_issue(
+    entry_dir: Utf8PathBuf,
+    kind: WorktreeDiscoveryIssueKind,
+) -> WorktreeDiscoveryIssue {
+    WorktreeDiscoveryIssue {
+        entry_dir,
+        kind,
+        worktree_path: None,
+        worktree_id: None,
+    }
 }
 
 /// The main checkout holding `path` and `path` relative to it. The nearest `.git` decides: a
@@ -443,7 +593,8 @@ fn read_worktree_id(entry_dir: &Utf8Path) -> Result<Option<String>, DaemonError>
         return Ok(None);
     }
     let worktree_id = state::fs::read_to_string(&path)?.trim().to_string();
-    state::validate_worktree_id(&worktree_id)?;
+    state::validate_worktree_id(&worktree_id)
+        .map_err(|_| invalid_entry(entry_dir, InvalidPvId.reason()))?;
 
     Ok(Some(worktree_id))
 }

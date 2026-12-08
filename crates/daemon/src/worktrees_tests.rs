@@ -1,7 +1,10 @@
 use anyhow::{Result, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
-use state::{Database, LinkProjectInput, ProjectRecord, PvPaths};
+use state::{
+    Database, LinkProjectInput, ProjectRecord, PvPaths, ResourceAllocationInput,
+    WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus,
+};
 
 #[cfg(target_os = "macos")]
 use crate::hooks::DaemonHooks;
@@ -231,45 +234,175 @@ fn discovery_maps_a_subfolder_source_and_skips_what_it_does_not_own() -> Result<
 fn discovery_removes_nothing_but_still_links_while_an_entry_is_unreadable() -> Result<()> {
     let fixture = Fixture::new()?;
     let repo = fixture.main_checkout("repo")?;
-    fixture.link("repo", "repo.test")?;
-    let feat = fixture.add_worktree(&repo, "feat", "worktrees/feat")?;
+    let source = fixture.link("repo", "repo.test")?;
+    let old = ["old-a", "old-b", "old-c", "old-d"];
+    let paths = old.map(|name| fixture.root.join("worktrees").join(name));
+    let entries = old
+        .iter()
+        .map(|name| fixture.add_worktree(&repo, name, &format!("worktrees/{name}")))
+        .collect::<Result<Vec<_>>>()?;
+    let removed = fixture.add_worktree(&repo, "removed", "worktrees/removed")?;
+    let opted_out = fixture.add_worktree(&repo, "opted-out", "worktrees/opted-out")?;
     discover_worktrees(&fixture.paths)?;
+    let mut database = Database::open(&fixture.paths)?;
+    let removed_project = database
+        .project_by_path(&fixture.root.join("worktrees/removed"))?
+        .ok_or_else(|| anyhow!("missing removed Project"))?;
+    database.replace_project_resource_allocations(
+        &removed_project.id,
+        "mysql",
+        "8.4",
+        &[ResourceAllocationInput {
+            allocation_name: "app".to_owned(),
+            generated_name: "repo_removed_app".to_owned(),
+        }],
+    )?;
+    let opted_out_project = database
+        .project_by_path(&fixture.root.join("worktrees/opted-out"))?
+        .ok_or_else(|| anyhow!("missing opted-out Project"))?;
+    database.unlink_project(&opted_out_project.id)?;
 
-    // Git removed `feat`, but a new entry has no `gitdir` yet, as while `git worktree add` runs
-    // or after a removal that stopped partway. Another worktree is added meanwhile.
-    fixture.remove(&fixture.root.join("worktrees/feat"))?;
-    fixture.remove(&feat)?;
-    let new = repo.join(".git/worktrees/new");
-    state::fs::ensure_user_dir(&new)?;
-    fixture.add_worktree(&repo, "other", "worktrees/other")?;
-    discover_worktrees(&fixture.paths)?;
-    let while_unreadable = fixture.discovered()?;
-
-    // Git writes a relative `gitdir` when `worktree.useRelativePaths` is on.
-    state::fs::write_sensitive_file(&new.join("gitdir"), "../../../../worktrees/new/.git\n")?;
+    // Some tools leave the entry directories and PV IDs when they discard checkouts.
+    for (entry, path) in entries.iter().zip(&paths) {
+        fixture.remove(path)?;
+        state::fs::remove_file(&entry.join("gitdir"))?;
+    }
+    fixture.remove(&removed)?;
+    fixture.remove(&opted_out)?;
+    let added = ["new-a", "new-b", "new-c", "new-d"];
+    for name in added {
+        fixture.add_worktree(&repo, name, &format!("worktrees/{name}"))?;
+    }
+    // Git writes a relative gitdir when worktree.useRelativePaths is on.
     state::fs::write_sensitive_file(
-        &fixture.root.join("worktrees/new/.git"),
-        &format!("gitdir: {new}\n"),
+        &repo.join(".git/worktrees/new-a/gitdir"),
+        "../../../../worktrees/new-a/.git\n",
     )?;
     discover_worktrees(&fixture.paths)?;
-    let readable = fixture.discovered()?;
-
-    let slugs_and_paths = |discovered: Vec<Discovered>| {
-        let mut slugs_and_paths = discovered
-            .into_iter()
-            .map(|(_worktree_id, slug, _hostname, path)| format!("{slug} {path}"))
-            .collect::<Vec<_>>();
-        slugs_and_paths.sort();
-        slugs_and_paths
+    let observations = database.worktree_discovery_observations()?;
+    let [observation] = observations.as_slice() else {
+        return Err(anyhow!("expected one observation, got {observations:?}"));
     };
+    assert_eq!(observation.source_project_id, source.id);
+    assert_eq!(observation.checkout, repo);
+    assert_eq!(observation.status, WorktreeDiscoveryStatus::Partial);
+    let expected = entries
+        .iter()
+        .map(|entry| {
+            Ok(WorktreeDiscoveryIssue {
+                entry_dir: entry.clone(),
+                kind: WorktreeDiscoveryIssueKind::GitdirMissing,
+                worktree_path: None,
+                worktree_id: Some(worktree_id(entry)?),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     assert_eq!(
-        slugs_and_paths(while_unreadable),
-        ["repo-feat worktrees/feat", "repo-other worktrees/other"]
+        observation
+            .issues
+            .iter()
+            .map(|record| &record.issue)
+            .collect::<Vec<_>>(),
+        expected.iter().collect::<Vec<_>>()
     );
+    assert_eq!(fixture.discovered()?.len(), 9);
+    assert_eq!(database.worktree_opt_outs()?.len(), 1);
+    assert!(database.pending_cleanups()?.is_empty());
+    for name in added {
+        assert!(
+            database
+                .project_by_path(&fixture.root.join("worktrees").join(name))?
+                .is_some()
+        );
+    }
+
+    // A relative gitdir is valid even when the checkout is absent. One recovered entry must
+    // not allow cleanup while the other registrations remain unreadable.
+    state::fs::write_sensitive_file(
+        &entries[0].join("gitdir"),
+        "../../../../worktrees/old-a/.git\n",
+    )?;
+    discover_worktrees(&fixture.paths)?;
+    let remaining = database.worktree_discovery_observations()?;
     assert_eq!(
-        slugs_and_paths(readable),
-        ["repo-new worktrees/new", "repo-other worktrees/other"]
+        remaining[0]
+            .issues
+            .iter()
+            .map(|record| &record.issue)
+            .collect::<Vec<_>>(),
+        expected[1..].iter().collect::<Vec<_>>()
     );
+    assert_eq!(fixture.discovered()?.len(), 9);
+    assert_eq!(database.worktree_opt_outs()?.len(), 1);
+    assert!(database.pending_cleanups()?.is_empty());
+
+    for entry in &entries[1..] {
+        fixture.remove(entry)?;
+    }
+    discover_worktrees(&fixture.paths)?;
+    assert_eq!(fixture.discovered()?.len(), 5);
+    assert!(database.project_by_path(&paths[0])?.is_some());
+    assert!(database.worktree_opt_outs()?.is_empty());
+    assert_eq!(
+        database.pending_cleanups()?[0].generated_name,
+        "repo_removed_app"
+    );
+    assert!(database.worktree_discovery_observations()?.is_empty());
+
+    Ok(())
+}
+
+#[test]
+fn blocked_discovery_is_kept_while_the_source_is_unavailable_and_cleared_on_unlink() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let repo = fixture.main_checkout("repo")?;
+    let source = fixture.link("repo", "repo.test")?;
+    fixture.add_worktree(&repo, "feat", "worktrees/feat")?;
+    discover_worktrees(&fixture.paths)?;
+    let before = fixture.discovered()?;
+    let registrations = repo.join(".git/worktrees");
+    state::fs::rename(&registrations, &repo.join(".git/saved-worktrees"))?;
+    // A file in place of the directory makes enumeration fail even for a privileged test runner.
+    state::fs::write_sensitive_file(&registrations, "")?;
+    discover_worktrees(&fixture.paths)?;
+    let mut database = Database::open(&fixture.paths)?;
+    let observations = database.worktree_discovery_observations()?;
+    let [blocked] = observations.as_slice() else {
+        return Err(anyhow!("expected one observation, got {observations:?}"));
+    };
+    assert_eq!(blocked.status, WorktreeDiscoveryStatus::Blocked);
+    assert_eq!(
+        blocked.issues[0].issue.kind,
+        WorktreeDiscoveryIssueKind::RegistrationDirectoryUnreadable
+    );
+    assert_eq!(blocked.issues[0].issue.entry_dir, registrations);
+    assert_eq!(fixture.discovered()?, before);
+
+    state::fs::rename(&repo, &fixture.root.join("unavailable"))?;
+    discover_worktrees(&fixture.paths)?;
+    assert_eq!(database.worktree_discovery_observations()?, observations);
+    assert_eq!(fixture.discovered()?, before);
+
+    database.unlink_project(&source.id)?;
+    let recorded = database.record_worktree_discovery(
+        &source.id,
+        &repo,
+        blocked.status,
+        blocked
+            .issues
+            .iter()
+            .map(|record| record.issue.clone())
+            .collect(),
+    )?;
+    assert!(!recorded);
+    assert_eq!(
+        state::testing::query_i64(
+            &database,
+            "SELECT count(*) FROM observed_states WHERE subject_kind = 'project_worktree_discovery'"
+        )?,
+        0
+    );
+    assert!(fixture.discovered()?.is_empty());
 
     Ok(())
 }
@@ -282,6 +415,7 @@ fn discovery_changes_nothing_while_an_entry_is_half_written_or_corrupt() -> Resu
     let entry = fixture.add_worktree(&repo, "feat", "worktrees/feat")?;
     discover_worktrees(&fixture.paths)?;
     let before = fixture.discovered()?;
+    let database = Database::open(&fixture.paths)?;
     let gitdir = state::fs::read_to_string(&entry.join("gitdir"))?;
     let worktree_id = worktree_id(&entry)?;
 
@@ -290,13 +424,27 @@ fn discovery_changes_nothing_while_an_entry_is_half_written_or_corrupt() -> Resu
         state::fs::write_sensitive_file(&entry.join("gitdir"), contents)?;
         discover_worktrees(&fixture.paths)?;
         assert_eq!(fixture.discovered()?, before, "gitdir {contents:?}");
+        let observation = database.worktree_discovery_observations()?;
+        assert_eq!(
+            observation[0].issues[0].issue.kind,
+            WorktreeDiscoveryIssueKind::GitdirUnreadable
+        );
     }
     state::fs::write_sensitive_file(&entry.join("gitdir"), &gitdir)?;
     // A `pv-id` PV would never write, such as one longer than a worktree ID can be.
     state::fs::write_sensitive_file(&entry.join("pv-id"), &"a".repeat(64))?;
     discover_worktrees(&fixture.paths)?;
     let after_corrupt_id = fixture.discovered()?;
-    let skipped = plan_worktree_changes(&Database::open(&fixture.paths)?)?.skipped;
+    let invalid = database.worktree_discovery_observations()?;
+    assert_eq!(
+        invalid[0].issues[0].issue,
+        WorktreeDiscoveryIssue {
+            entry_dir: entry.clone(),
+            kind: WorktreeDiscoveryIssueKind::InvalidPvId,
+            worktree_path: Some(fixture.root.join("worktrees/feat")),
+            worktree_id: None,
+        }
+    );
     state::fs::write_sensitive_file(&entry.join("pv-id"), &worktree_id)?;
     let after_repair = fixture.discovered()?;
     // Two entries holding one ID, as after copying a `pv-id` by hand.
@@ -307,7 +455,33 @@ fn discovery_changes_nothing_while_an_entry_is_half_written_or_corrupt() -> Resu
     discover_worktrees(&fixture.paths)?;
 
     assert_eq!(after_corrupt_id, before);
-    assert_eq!(skipped.len(), 1);
+    let repeated = database.worktree_discovery_observations()?;
+    let repeated = repeated[0]
+        .issues
+        .iter()
+        .map(|record| {
+            (
+                record.issue.kind,
+                record.issue.entry_dir.as_path(),
+                record.issue.worktree_id.as_deref(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        repeated,
+        [
+            (
+                WorktreeDiscoveryIssueKind::RepeatedPvId,
+                copy.as_path(),
+                None
+            ),
+            (
+                WorktreeDiscoveryIssueKind::RepeatedPvId,
+                entry.as_path(),
+                None
+            ),
+        ]
+    );
     assert_eq!(after_repair, before);
     assert_eq!(with_copy.len(), 2);
     assert_eq!(fixture.discovered()?, with_copy);
@@ -534,23 +708,36 @@ async fn the_health_scan_requests_system_reconciliation_for_worktree_changes() -
     let after_fix = scan().await?.maintenance_scopes;
     discover_worktrees_with_hooks(&fixture.paths, Some(&hooks))?;
     let after = scan().await?.maintenance_scopes;
-    // An entry without `gitdir` makes the source unreadable, which every scan reports.
-    state::fs::ensure_user_dir(&repo.join(".git/worktrees/new"))?;
-    let unreadable = scan().await?.errors;
+    // An entry without `gitdir` changes the observation without any pending link or removal.
+    let incomplete = repo.join(".git/worktrees/new");
+    state::fs::ensure_user_dir(&incomplete)?;
+    let database = Database::open(&fixture.paths)?;
+    let unreadable = scan().await?;
+    assert!(unreadable.maintenance_scopes.contains(&system));
+    assert!(
+        unreadable
+            .errors
+            .iter()
+            .all(|error| error.subject != "worktrees")
+    );
+    assert!(database.worktree_discovery_observations()?.is_empty());
+    discover_worktrees_with_hooks(&fixture.paths, Some(&hooks))?;
+    let observations = database.worktree_discovery_observations()?;
+    assert_eq!(observations[0].status, WorktreeDiscoveryStatus::Partial);
+    assert!(!scan().await?.maintenance_scopes.contains(&system));
+    fixture.remove(&incomplete)?;
+    assert!(fixture.pending_changes()?.is_empty());
+    assert!(scan().await?.maintenance_scopes.contains(&system));
+    assert_eq!(database.worktree_discovery_observations()?, observations);
+    discover_worktrees_with_hooks(&fixture.paths, Some(&hooks))?;
+    assert!(database.worktree_discovery_observations()?.is_empty());
+    assert!(!scan().await?.maintenance_scopes.contains(&system));
 
     assert!(before.contains(&system));
     assert!(!while_failing.contains(&system));
     assert!(after_fix.contains(&system));
     assert!(!after.contains(&system));
     assert_eq!(fixture.discovered()?.len(), 2);
-    assert!(
-        unreadable.iter().any(|error| error.subject == "worktrees"),
-        "unreadable source not reported: {:?}",
-        unreadable
-            .iter()
-            .map(|error| &error.error)
-            .collect::<Vec<_>>()
-    );
 
     Ok(())
 }
