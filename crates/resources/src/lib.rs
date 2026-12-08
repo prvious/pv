@@ -12,6 +12,7 @@ pub mod manifest;
 pub mod php_defaults;
 pub mod php_extensions;
 pub mod platform;
+mod postgres_config;
 pub mod registry;
 pub mod runtime;
 
@@ -55,6 +56,7 @@ pub use php_extensions::{
     resolve_persisted_php_extension_modules, resolve_php_extension_request,
 };
 pub use platform::{ArtifactPlatform, TargetPlatform};
+pub use postgres_config::{ensure_postgres_user_config, postgres_user_config};
 pub use registry::{ResourceCapability, ResourceDescriptor, ResourceKind};
 pub use runtime::{
     RuntimeArtifactAdapter, caddy_adapter, composer_adapter, frankenphp_adapter, mailpit_adapter,
