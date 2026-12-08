@@ -148,7 +148,7 @@ jobs:
           download_dir="$RUNNER_TEMP/pv-publication-download"
           rm -rf "$download_dir"
           mkdir -p "$download_dir"
-          gh run download "$SOURCE_RUN_ID" --dir "$download_dir"
+          gh run download "$SOURCE_RUN_ID" --dir "$download_dir" --pattern "pv-artifact-recipes-*-$SOURCE_RUN_ID"
           find "$download_dir" -type f -print | sed -n '1,200p'
 
       - name: Download existing published records
@@ -195,7 +195,7 @@ jobs:
           mkdir -p "$candidate_records"
           (
             cd "$download_dir"
-            find . -type f -name '*.json' ! -name manifest.json | while IFS= read -r relative; do
+            find . -type f -path '*/pv-records/*.json' | while IFS= read -r relative; do
               relative=${relative#./}
               mkdir -p "$candidate_records/$(dirname "$relative")"
               cp "$relative" "$candidate_records/$relative"
