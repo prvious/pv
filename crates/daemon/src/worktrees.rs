@@ -633,6 +633,8 @@ fn apply_change(
             // If either can't be read, the entry stays as it is, so the next scan plans the same
             // change and the health scan knows it already failed.
             let config_file = ProjectConfigFile::read_from_root(&path)?;
+            // PV makes the initial env copy to spare each Project a hook that locates the main
+            // checkout and copies the file.
             copy_source_env_file(database, &source_project_id, &path, &config_file)?;
             let worktree_id = match worktree_id {
                 Some(worktree_id) => worktree_id,

@@ -64,8 +64,8 @@ pub fn install_with(
     }
     // Artifact validation rejects symlinks. A copy is a regular file at the launch path, so it
     // also passes the supervisor's executable identity check. Hard-linked fakes died with SIGKILL
-    // at launch in about half of parallel macOS test runs, apparently during Gatekeeper scans of
-    // the shared inode. Each copy has its own inode.
+    // at launch on macOS in about half of parallel `pv-fake` suite runs, apparently during
+    // Gatekeeper scans of the shared inode. Each copy has its own inode.
     state::fs::copy_file_atomically(binary, executable)?;
     let scenario_file = ScenarioFile {
         build_id: BUILD_ID.to_owned(),

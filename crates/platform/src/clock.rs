@@ -9,6 +9,8 @@
 //! clock through every component. Tokio's paused clock covers one runtime and can jump past real
 //! I/O. Shorter limits still race fixture startup, and simulation would require replacing real
 //! child processes. The `tick` crate's Tokio clock requires a runtime and adds a timer task.
+//! Go-style automatic advancement would require PV to own the async runtime so it can distinguish
+//! waits inside the test from real I/O.
 #![expect(
     clippy::disallowed_methods,
     reason = "the clock is the one place that calls timers directly"

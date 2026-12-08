@@ -511,6 +511,7 @@ fn successful_load_response_error(response: &AdminResponse) -> Result<Option<Str
             .ok_or_else(|| {
                 "successful response body was neither adapter warnings nor an API error".to_owned()
             }),
+        // Keep this HTTP 200 case until Caddy and FrankenPHP both ship the Caddy 2.11.6 fix.
         [warnings, error] if is_adapter_warnings(warnings) => caddy_api_error(error)
             .map(str::to_owned)
             .map(Some)
