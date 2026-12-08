@@ -193,6 +193,16 @@ fn validate_candidate_against_current(
 ) -> crate::Result<()> {
     let current_app_manifest = request.current_app_manifest.as_deref();
     let current_app_installer = request.current_app_installer.as_deref();
+    if current_app_manifest.is_none()
+        && let Some(platform) = request.drop_platforms.first()
+    {
+        return Err(crate::ReleaseError::InvalidPublicationInput {
+            path: request.candidate_records.to_string(),
+            reason: format!(
+                "`--drop-platform {platform}` does not match a platform being dropped because there is no current app manifest"
+            ),
+        });
+    }
     if current_app_manifest.is_none() && current_app_installer.is_none() {
         return Ok(());
     }
@@ -253,14 +263,24 @@ fn validate_app_release_continuity(
             reason: format!("failed to parse current stable app manifest: {error}"),
         }
     })?;
-    let missing_platforms = current_manifest
+    let dropped_platforms = current_manifest
         .assets()
         .iter()
         .map(|asset| asset.platform())
-        .filter(|platform| {
-            !drop_platforms.contains(platform)
-                && !records.iter().any(|record| record.platform() == *platform)
-        })
+        .filter(|platform| !records.iter().any(|record| record.platform() == *platform))
+        .collect::<Vec<_>>();
+    if let Some(platform) = drop_platforms
+        .iter()
+        .find(|platform| !dropped_platforms.contains(platform))
+    {
+        return Err(crate::ReleaseError::InvalidPublicationInput {
+            path: current_app_manifest.to_string(),
+            reason: format!("`--drop-platform {platform}` does not match a platform being dropped"),
+        });
+    }
+    let missing_platforms = dropped_platforms
+        .into_iter()
+        .filter(|platform| !drop_platforms.contains(platform))
         .map(AppUpdatePlatform::as_str)
         .collect::<Vec<_>>();
     if !missing_platforms.is_empty() {

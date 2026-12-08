@@ -346,6 +346,14 @@ fn stage_app_publication_publishes_new_helper_for_current_app() -> Result<()> {
 
 #[test]
 fn stage_app_publication_validates_stable_manifest_continuity() -> Result<()> {
+    struct Case<'a> {
+        name: &'a str,
+        write_inputs: WriteInputs,
+        current_manifest: Option<&'a str>,
+        extra_args: &'a [&'a str],
+        retry_drop: Option<&'a str>,
+    }
+
     let current = app_manifest_json()?;
     let older_current = app_manifest_json_with_version("0.1.0")?;
     let minimum_pv_changed = current.replace(
@@ -361,34 +369,64 @@ fn stage_app_publication_validates_stable_manifest_continuity() -> Result<()> {
             "987654321",
         )
     };
-    let cases: [(&str, WriteInputs, &str, Option<&str>); 6] = [
-        (
-            "platform removed at the same version",
-            arm64_only,
-            &current,
-            Some("darwin-amd64"),
-        ),
-        (
-            "platform removed at a newer version",
-            arm64_only,
-            &older_current,
-            Some("darwin-amd64"),
-        ),
-        (
-            "minimum PV version changed",
-            AppPublicationFixture::write_valid_inputs,
-            &minimum_pv_changed,
-            None,
-        ),
-        (
-            "base URL changed",
-            AppPublicationFixture::write_valid_inputs,
-            &base_url_changed,
-            None,
-        ),
-        (
-            "app binary changed",
-            |fixture| {
+    let cases = [
+        Case {
+            name: "drop flag for a platform absent from both manifests",
+            write_inputs: arm64_only,
+            current_manifest: Some(&older_current),
+            extra_args: &[
+                "--drop-platform",
+                "darwin-amd64",
+                "--drop-platform",
+                "linux-amd64",
+            ],
+            retry_drop: None,
+        },
+        Case {
+            name: "drop flag for a platform still published",
+            write_inputs: AppPublicationFixture::write_valid_inputs,
+            current_manifest: Some(&older_current),
+            extra_args: &["--drop-platform", "darwin-arm64"],
+            retry_drop: None,
+        },
+        Case {
+            name: "drop flag for the first publication",
+            write_inputs: arm64_only,
+            current_manifest: None,
+            extra_args: &["--drop-platform", "darwin-arm64"],
+            retry_drop: None,
+        },
+        Case {
+            name: "platform removed at the same version",
+            write_inputs: arm64_only,
+            current_manifest: Some(&current),
+            extra_args: &[],
+            retry_drop: Some("darwin-amd64"),
+        },
+        Case {
+            name: "platform removed at a newer version",
+            write_inputs: arm64_only,
+            current_manifest: Some(&older_current),
+            extra_args: &[],
+            retry_drop: Some("darwin-amd64"),
+        },
+        Case {
+            name: "minimum PV version changed",
+            write_inputs: AppPublicationFixture::write_valid_inputs,
+            current_manifest: Some(&minimum_pv_changed),
+            extra_args: &[],
+            retry_drop: None,
+        },
+        Case {
+            name: "base URL changed",
+            write_inputs: AppPublicationFixture::write_valid_inputs,
+            current_manifest: Some(&base_url_changed),
+            extra_args: &[],
+            retry_drop: None,
+        },
+        Case {
+            name: "app binary changed",
+            write_inputs: |fixture| {
                 fixture.write_valid_inputs()?;
                 fixture.write_app_record(
                     "darwin-arm64",
@@ -397,12 +435,13 @@ fn stage_app_publication_validates_stable_manifest_continuity() -> Result<()> {
                     "987654321",
                 )
             },
-            &current,
-            None,
-        ),
-        (
-            "helper protocol changed",
-            |fixture| {
+            current_manifest: Some(&current),
+            extra_args: &[],
+            retry_drop: None,
+        },
+        Case {
+            name: "helper protocol changed",
+            write_inputs: |fixture| {
                 for architecture in ["arm64", "amd64"] {
                     fixture.write_app_record_with_helper(
                         &format!("darwin-{architecture}"),
@@ -416,32 +455,34 @@ fn stage_app_publication_validates_stable_manifest_continuity() -> Result<()> {
                 }
                 Ok(())
             },
-            &current,
-            None,
-        ),
+            current_manifest: Some(&current),
+            extra_args: &[],
+            retry_drop: None,
+        },
     ];
     let mut failures = Vec::new();
 
-    for (case, write_inputs, current_manifest_json, platform_to_drop) in cases {
+    for case in cases {
         let fixture = AppPublicationFixture::new()?;
-        write_inputs(&fixture)?;
+        (case.write_inputs)(&fixture)?;
         let current_manifest = fixture.root().join("current-pv-app-manifest.json");
-        write_file(&current_manifest, current_manifest_json)?;
-        let output = run_stage_app_publication_with_current_manifest(&fixture, &current_manifest)?;
-        failures.push((case, rejection_before_write(&fixture, &output)?));
-        if let Some(platform) = platform_to_drop {
-            let output = run_stage_app_publication_with_extra_args(
-                &fixture,
-                [
-                    "--current-app-manifest",
-                    current_manifest.as_str(),
-                    "--drop-platform",
-                    platform,
-                ],
-            )?;
+        let mut args = Vec::new();
+        if let Some(current_manifest_json) = case.current_manifest {
+            write_file(&current_manifest, current_manifest_json)?;
+            args.extend(["--current-app-manifest", current_manifest.as_str()]);
+        }
+        args.extend_from_slice(case.extra_args);
+        let output = run_stage_app_publication_with_extra_args(&fixture, args.iter().copied())?;
+        let failure = rejection_before_write(&fixture, &output)
+            .with_context(|| format!("case {}", case.name))?;
+        failures.push((case.name, failure));
+        if let Some(platform) = case.retry_drop {
+            args.extend(["--drop-platform", platform]);
+            let output = run_stage_app_publication_with_extra_args(&fixture, args)?;
             if !output.status.success() {
                 bail!(
-                    "stage-app-publication rejected {case} with explicit drop of {platform}: {}",
+                    "stage-app-publication rejected {} with explicit drop of {platform}: {}",
+                    case.name,
                     String::from_utf8_lossy(&output.stderr)
                 );
             }

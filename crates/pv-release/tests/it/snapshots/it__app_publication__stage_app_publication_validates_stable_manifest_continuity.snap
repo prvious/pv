@@ -4,6 +4,36 @@ expression: failures
 ---
 [
     (
+        "drop flag for a platform absent from both manifests",
+        CommandFailure {
+            status_code: Some(
+                1,
+            ),
+            stdout: "",
+            stderr: "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/current-pv-app-manifest.json`: `--drop-platform linux-amd64` does not match a platform being dropped\n",
+        },
+    ),
+    (
+        "drop flag for a platform still published",
+        CommandFailure {
+            status_code: Some(
+                1,
+            ),
+            stdout: "",
+            stderr: "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/current-pv-app-manifest.json`: `--drop-platform darwin-arm64` does not match a platform being dropped\n",
+        },
+    ),
+    (
+        "drop flag for the first publication",
+        CommandFailure {
+            status_code: Some(
+                1,
+            ),
+            stdout: "",
+            stderr: "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/candidate-records`: `--drop-platform darwin-arm64` does not match a platform being dropped because there is no current app manifest\n",
+        },
+    ),
+    (
         "platform removed at the same version",
         CommandFailure {
             status_code: Some(
