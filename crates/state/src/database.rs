@@ -2071,8 +2071,10 @@ impl Database {
 
         self.connection.execute(
             "INSERT INTO managed_resource_tracks (resource_name, track, desired_state, updated_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(resource_name, track) DO NOTHING",
+             SELECT ?1, ?2, ?3, ?4
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM managed_resource_tracks WHERE resource_name = ?1
+             )",
             params![
                 resource_name,
                 track,

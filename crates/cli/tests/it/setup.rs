@@ -530,8 +530,8 @@ fn setup_preserves_default_resource_uninstall_intent() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let fixture = Fixture::new(tempdir.path());
     seed_bundled_helper_metadata(&fixture)?;
-    let setup = || -> anyhow::Result<()> {
-        script_setup_manifest(&fixture)?;
+    let setup = |manifest| -> anyhow::Result<()> {
+        fixture.environment.script_manifest_text(manifest);
         let daemon = DaemonFixture::start(&fixture.paths)?;
         let output = run_pv(&["setup", "--no-path"], fixture.environment.as_ref())?;
         daemon.finish()?;
@@ -539,7 +539,7 @@ fn setup_preserves_default_resource_uninstall_intent() -> anyhow::Result<()> {
         Ok(())
     };
 
-    setup()?;
+    setup(setup_manifest_json()?)?;
     assert_eq!(
         observed_setup_tracks(&fixture.paths)?,
         expected_setup_tracks_except(&[])
@@ -559,12 +559,18 @@ fn setup_preserves_default_resource_uninstall_intent() -> anyhow::Result<()> {
     )?;
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
 
-    setup()?;
-    let database = Database::open(&fixture.paths)?;
-    let redis = database.managed_resource_track("redis", "8.8")?;
-    assert_eq!(redis.desired_state, ManagedResourceDesiredState::Removed);
-    assert!(redis.removal_force);
-    assert!(redis.removal_prune);
+    let previous_tracks = observed_setup_tracks(&fixture.paths)?;
+    for (postgres_default, redis_default) in [("18", "8.8"), ("17", "7.2")] {
+        setup(setup_manifest_with_postgres_and_redis_defaults(
+            postgres_default,
+            redis_default,
+        )?)?;
+        assert_eq!(observed_setup_tracks(&fixture.paths)?, previous_tracks);
+        let redis = Database::open(&fixture.paths)?.managed_resource_track("redis", "8.8")?;
+        assert_eq!(redis.desired_state, ManagedResourceDesiredState::Removed);
+        assert!(redis.removal_force);
+        assert!(redis.removal_prune);
+    }
     Ok(())
 }
 
@@ -1469,13 +1475,20 @@ fn script_setup_manifest(fixture: &Fixture) -> anyhow::Result<()> {
 }
 
 fn setup_manifest_json() -> anyhow::Result<String> {
+    setup_manifest_with_postgres_and_redis_defaults("18", "8.8")
+}
+
+fn setup_manifest_with_postgres_and_redis_defaults(
+    postgres_default: &str,
+    redis_default: &str,
+) -> anyhow::Result<String> {
     setup_manifest_json_with_resources([
         setup_manifest_resource("caddy", "2"),
         setup_manifest_resource_with_tracks("frankenphp", "8.5", &["8.3", "8.4", "8.5"]),
         setup_manifest_resource_with_tracks("php", "8.5", &["8.3", "8.4", "8.5"]),
         setup_manifest_resource("mysql", "8.4"),
-        setup_manifest_resource("postgres", "18"),
-        setup_manifest_resource("redis", "8.8"),
+        setup_manifest_resource("postgres", postgres_default),
+        setup_manifest_resource("redis", redis_default),
         setup_manifest_resource("mailpit", "1"),
         setup_manifest_resource("rustfs", "1"),
         setup_manifest_resource("composer", "2"),
