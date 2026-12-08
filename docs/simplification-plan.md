@@ -706,6 +706,12 @@ Updated as steps land. A step is done when its pull request merges and its "How 
 | 1.13 | #537 | open, reviewed, CI green |
 | 1.14 | #533 | open, reviewed, CI green |
 | 1.15 | #540 | open, reviewed, CI green; "green for a week" checkable only after merge |
+| 2.1 | #546 | open, reviewed, CI green (merge before #548) |
+| 2.2 | #548 | open, reviewed, CI green (stacked on #546; manifest floor capped at 0.3.2, the first PV with per-artifact minimums) |
+| 2.3 | #550 | open, reviewed, CI green (stacked on #548) |
+| 2.4–2.6 | — | designed; waiting for owner answers and for #534, #535, #546–#550 to merge |
+| 2.11 | #544, #547 | open, reviewed, CI green; pgvector passed `CREATE EXTENSION vector` on Linux x86-64 and Apple Silicon builds; preload table kept until no rollback target reads it |
+| 2.12 | #545, #549, #551 | open, reviewed, CI green |
 
 Corrections found while carrying out the plan:
 
@@ -718,5 +724,14 @@ Deferred findings, recorded so the later step picks them up:
 - Step 4.5: the shared file helpers should also sync the containing folder when a write creates a new folder.
 - Step 4.15: Gateway repair deletes the old fragment folder before writing the new one; stage the new fragments and swap them in.
 - Step 4.19: typed requests should reject a numeric `command` tag and an unregistered resource name in a reconcile scope.
-- Steps 2.1 to 2.3: a Project without a pinned PHP track resolves its default from the cached manifest on every reconcile; when the manifest cannot provide a default, it should keep using the installed pair.
+- Steps 2.1 to 2.3: a Project without a pinned PHP track resolves its default from the cached manifest on every reconcile; when the manifest cannot provide a default, it should keep using the installed pair. (#545 now records the machine's PHP default at setup, which covers the shims.)
+- After #538 and #548 both merge: `blocked_update_reason` must treat `ArtifactRequiresNewerPv` as a blocked track.
+- Channels: with bucket locks, a duplicate upload returns 409 `ObjectLockedByBucketPolicy` before `If-None-Match` is evaluated, so the retry logic from #535 must read back and compare on 409 as it does on 412.
+- Daemon: Mailpit, RustFS and Redis create or chmod data folders, and Redis rewrites its config, before the takeover check; move into deferred runtime preparation. If PV's `run/` records vanish while Redis runs, its port can be reassigned and a second Redis started.
 - Step 5.5: CONTRIBUTING.md should say that integration-test crate roots carry `#![cfg(test)]` so the test exceptions in `clippy.toml` apply (#539).
+
+Decisions made while carrying out the plan:
+
+- A machine's default PHP track is recorded at setup and changes only with `pv php:use --global`; a newer manifest default applies to fresh machines (#545).
+- `pv setup` adds a default service only if PV has never recorded that resource in any track (#545).
+- Release channels use one long-lived release-bucket token; the controls are approval on stable promotion and bucket locks, as section 3.12 accepted. Per-publish temporary credentials were considered and rejected as a manual step on every release.
