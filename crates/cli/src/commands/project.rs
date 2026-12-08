@@ -3,7 +3,8 @@ use std::process::ExitCode;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use config::{
-    AllocationEnvContext, ProjectConfigFile, ProjectEnvContext, ProjectHooks, ResourceEnvContext,
+    AllocationEnvContext, ProjectConfig, ProjectConfigFile, ProjectEnvContext, ProjectHooks,
+    ResourceEnvContext,
 };
 use resources::{ArtifactManifestCache, ConcreteTrackName, ResourceName, TrackSelector};
 use serde::Serialize;
@@ -31,6 +32,10 @@ pub(crate) fn link(
     let config_file = ProjectConfigFile::read_from_root(&original_project_path)?;
     config::validate_project_env_shape(&config_file.config)?;
     let project_path = project_root_from_config_path(&config_file.path)?;
+    // Applying a config without mappings can still clear an existing managed block.
+    if config_file.exists {
+        validate_project_env_block(&project_path, &config_file.config)?;
+    }
     let desired_php_track = resolved_project_php_track(
         &paths,
         config_file
@@ -473,10 +478,7 @@ pub(crate) fn env(
     );
     let rendered = config::render_project_env(&config_file.config, &context)?;
     if config_file.config.has_env_mappings() {
-        let env_file_path =
-            config::resolve_project_env_file_path(&project.path, &config_file.config)?;
-        let existing_env = read_project_env_file(&env_file_path)?;
-        config::validate_managed_env_block(existing_env.as_deref())?;
+        validate_project_env_block(&project.path, &config_file.config)?;
     }
 
     if args.json {
@@ -773,19 +775,21 @@ fn project_env_context(
     }
 }
 
-fn read_project_env_file(env_file_path: &Utf8Path) -> Result<Option<String>, ExecuteError> {
-    match state::fs::read_to_string(env_file_path) {
-        Ok(content) => Ok(Some(content)),
-        Err(error) => {
-            if let StateError::Filesystem { source, .. } = &error
-                && source.kind() == io::ErrorKind::NotFound
-            {
-                return Ok(None);
-            }
-
-            Err(error.into())
+fn validate_project_env_block(
+    project_path: &Utf8Path,
+    project_config: &ProjectConfig,
+) -> Result<(), ExecuteError> {
+    let env_file_path = config::resolve_project_env_file_path(project_path, project_config)?;
+    let existing_env = match state::fs::read_to_string(&env_file_path) {
+        Ok(content) => Some(content),
+        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            None
         }
-    }
+        Err(error) => return Err(error.into()),
+    };
+    config::validate_managed_env_block(existing_env.as_deref())?;
+
+    Ok(())
 }
 
 fn resolve_project(

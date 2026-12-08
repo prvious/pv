@@ -1417,6 +1417,8 @@ PV does not create sample Project config files during setup and does not create 
 
 `pv link [path]` registers a Project as desired state and immediately requests daemon reconciliation. PV reads and validates Project config before choosing whether the new Project is served or resource-only.
 
+When a Project has a config file, `pv link` checks the configured env file for malformed PV-managed block markers before running hooks or recording the Project. Malformed markers cause `pv link` to exit non-zero.
+
 If `path` is omitted, `pv link` uses the current directory.
 
 The target path must exist and be a directory. `pv link` fails for missing paths or non-directory paths.
