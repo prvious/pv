@@ -318,7 +318,7 @@ fn validate_public_portable_track(
     resource: &ResourceName,
     track: &TrackName,
 ) -> crate::Result<()> {
-    match manifest.select_latest_for_publication(resource, track, TargetPlatform::DarwinArm64) {
+    match manifest.select_latest(resource, track, TargetPlatform::DarwinArm64) {
         Ok(selection) if selection.artifact().platform() == ArtifactPlatform::Any => Ok(()),
         Ok(_) | Err(ResourcesError::NoInstallableArtifact { .. }) => {
             Err(crate::ReleaseError::GeneratedManifestInvalid {
@@ -338,7 +338,7 @@ fn selects_expected_platform(
     target: TargetPlatform,
     expected_platform: ArtifactPlatform,
 ) -> crate::Result<bool> {
-    match manifest.select_latest_for_publication(resource, track, target) {
+    match manifest.select_latest(resource, track, target) {
         Ok(selection) => Ok(selection.artifact().platform() == expected_platform),
         Err(ResourcesError::NoInstallableArtifact { .. }) => Ok(false),
         Err(error) => Err(generated_manifest_error(error)),

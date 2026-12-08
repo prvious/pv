@@ -975,6 +975,7 @@ fn managed_resource_commands_skip_artifacts_that_require_newer_pv() -> Result<()
     let mailpit = FakeAdapter::new("mailpit", &["bin/mailpit"])?;
     let redis_old = fixture_artifact("7.2.5-pv1", "compatible")?;
     let redis_new = fixture_artifact("7.2.6-pv1", "future")?;
+    let redis_latest = fixture_artifact("7.2.7-pv1", "latest")?;
     let mailpit_artifact = runtime_fixture_artifact("mailpit", "1.0.0-pv1", "bin/mailpit", "mail")?;
     let manifest = |redis_artifacts| {
         manifest_with_resources(&[
@@ -987,13 +988,27 @@ fn managed_resource_commands_skip_artifacts_that_require_newer_pv() -> Result<()
         ])
         .replacen(
             r#""artifact_version": "7.2.6-pv1","#,
-            r#""artifact_version": "7.2.6-pv1", "minimum_pv_version": "999.0.0","#,
+            r#""artifact_version": "7.2.6-pv1", "minimum_pv_version": "998.0.0","#,
+            1,
+        )
+        .replacen(
+            r#""artifact_version": "7.2.7-pv1","#,
+            r#""artifact_version": "7.2.7-pv1", "minimum_pv_version": "999.0.0","#,
+            1,
+        )
+        .replacen(
+            r#""url": "https://artifacts.example.test/redis-7.2.6-pv1-darwin-arm64.tar.gz","#,
+            r#""url": {"future_encoding": true},"#,
             1,
         )
     };
 
-    let blocked_manifest = manifest(vec![&redis_new]);
-    let fallback_manifest = manifest(vec![&redis_old, &redis_new]);
+    let blocked_manifest = manifest(vec![&redis_new, &redis_latest]);
+    let fallback_manifest = manifest(vec![&redis_old, &redis_new, &redis_latest]);
+    assert!(matches!(
+        ArtifactManifest::parse_strict(&blocked_manifest),
+        Err(ResourcesError::InvalidManifest { .. })
+    ));
     let client = ScriptedClient::new()
         .with_text(&blocked_manifest)
         .with_text(&blocked_manifest)
@@ -1010,7 +1025,7 @@ fn managed_resource_commands_skip_artifacts_that_require_newer_pv() -> Result<()
         error,
         ResourcesError::ArtifactRequiresNewerPv { .. }
     ));
-    assert_eq!(error.to_string(), "needs PV 999.0.0; run `pv update`");
+    assert_eq!(error.to_string(), "needs PV 998.0.0; run `pv update`");
 
     let mailpit_install = commands.install(&mailpit, TrackSelector::Latest, &client)?;
     assert_eq!(mailpit_install.artifact_version().as_str(), "1.0.0-pv1");

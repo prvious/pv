@@ -39,11 +39,11 @@ ArtifactManifest {
                             published_at: PublishedAt(
                                 2026-05-26 14:30:00.0 +00:00:00,
                             ),
-                            minimum_pv_version: None,
                             php_extensions: [],
                             revocation_state: Active,
                         },
                     ],
+                    blocked_artifacts: [],
                 },
             ],
         },
