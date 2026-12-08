@@ -55,7 +55,7 @@ fn php_trust_refreshes_the_bundle_only_when_its_certificates_change() -> Result<
     let bundle_path = directory.join("ca-bundle.pem");
     let active_path = directory.join("active");
 
-    refresh(&paths, &untrusted)?;
+    assert!(refresh(&paths, &untrusted)?.changed);
     let mozilla = fs::read_to_string(&bundle_path)?;
     let actual_roots = pem::parse_many(&mozilla)?;
     let mut expected_roots: Vec<&[u8]> = TLS_SERVER_ROOT_CERTS.iter().map(AsRef::as_ref).collect();
@@ -69,10 +69,10 @@ fn php_trust_refreshes_the_bundle_only_when_its_certificates_change() -> Result<
     );
 
     let mozilla_digest = fs::read_to_string(&active_path)?;
-    refresh(&paths, &trusted)?;
+    assert!(!refresh(&paths, &trusted)?.changed);
     assert_eq!(fs::read_to_string(&bundle_path)?, mozilla);
     fs::write_sensitive_file(&paths.ca_private_key(), &ca.private_key_pem)?;
-    refresh(&paths, &trusted)?;
+    assert!(refresh(&paths, &trusted)?.changed);
     let with_ca = format!("{mozilla}{}", ca.certificate_pem);
     assert_eq!(fs::read_to_string(&bundle_path)?, with_ca);
     let digest = format!("{:x}", Sha256::digest(with_ca.as_bytes()));
@@ -80,7 +80,7 @@ fn php_trust_refreshes_the_bundle_only_when_its_certificates_change() -> Result<
     let ini = directory.join(digest).join("conf.d/60-pv-trust.ini");
     let before = [&bundle_path, &ini, &active_path]
         .map(|path| fs::open_read_file(path)?.context("expected prepared PHP trust file"));
-    refresh(&paths, &trusted)?;
+    assert!(!refresh(&paths, &trusted)?.changed);
     for file in before {
         assert_eq!(file?.metadata()?.nlink(), 1);
     }
@@ -98,6 +98,7 @@ fn php_trust_refreshes_the_bundle_only_when_its_certificates_change() -> Result<
     ] {
         refresh(&paths, &trusted)?;
         let outcome = refresh(&paths, inspector)?;
+        assert!(outcome.changed);
         assert_eq!(outcome.inspection_error.as_deref(), expected_error);
         assert_eq!(fs::read_to_string(&bundle_path)?, mozilla);
         assert_eq!(fs::read_to_string(&active_path)?, mozilla_digest);
@@ -142,7 +143,7 @@ fn php_trust_publishes_the_bundle_before_the_ini() -> Result<()> {
 fn php_trust_leaves_system_bundle_configuration_alone_on_linux() -> Result<()> {
     let tempdir = tempdir()?;
     let paths = PvPaths::for_home(tempdir.path());
-    refresh(&paths, &TrustStore::default())?;
+    assert!(!refresh(&paths, &TrustStore::default())?.changed);
     let environment =
         resources::php_runtime_environment(&paths, "8.4", "8.4", tempdir.path(), &[])?;
     assert_eq!(

@@ -266,12 +266,12 @@ pub(super) fn refresh_php_trust(
     environment: &impl Environment,
     paths: &PvPaths,
     stderr: &mut Output<'_>,
-) -> Result<(), ExecuteError> {
+) -> Result<bool, StateError> {
     let outcome = resources::php_trust::refresh(paths, &EnvironmentTrustInspector { environment })?;
     if let Some(error) = outcome.inspection_error {
         let _ = stderr.warning(&format!("{error}. {INSPECTION_FAILURE_ADVICE}"));
     }
-    Ok(())
+    Ok(outcome.changed)
 }
 
 fn reconcile_php_trust(paths: &PvPaths, streams: &mut Streams<'_>) -> Result<(), ExecuteError> {

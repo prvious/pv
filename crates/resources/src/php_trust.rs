@@ -21,11 +21,12 @@ pub const INSPECTION_FAILURE_ADVICE: &str = "PHP will not trust .test certificat
 
 #[derive(Default)]
 pub struct RefreshOutcome {
+    pub changed: bool,
     pub inspection_error: Option<String>,
 }
 
 /// Refreshes the generated PHP trust configuration using the host's PV CA trust state.
-/// Reports any error inspecting trust. System bundle hosts do no work.
+/// Reports bundle changes and any error inspecting trust. System bundle hosts do no work.
 #[cfg(target_os = "macos")]
 pub fn refresh(
     paths: &PvPaths,
@@ -73,10 +74,13 @@ pub fn refresh(
     let ini =
         format!("openssl.cafile = ${{openssl.cafile:-${{curl.cainfo:-\"{ini_path_value}\"}}}}\n");
     // Keep the bundle path valid for every generated ini, including the previous generation.
-    write_if_changed(&bundle_path, &bundle)?;
+    let bundle_changed = write_if_changed(&bundle_path, &bundle)?;
     write_if_changed(&ini_path, &ini)?;
-    write_if_changed(&directory.join("active"), &digest)?;
-    Ok(RefreshOutcome { inspection_error })
+    let active_changed = write_if_changed(&directory.join("active"), &digest)?;
+    Ok(RefreshOutcome {
+        changed: bundle_changed || active_changed,
+        inspection_error,
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -108,11 +112,12 @@ pub(crate) fn scan_dir(paths: &PvPaths) -> Result<Option<Utf8PathBuf>, StateErro
 }
 
 #[cfg(target_os = "macos")]
-fn write_if_changed(path: &Utf8Path, content: &str) -> Result<(), StateError> {
-    if read_optional(path)?.as_deref() != Some(content) {
-        fs::write_sensitive_file(path, content)?;
+fn write_if_changed(path: &Utf8Path, content: &str) -> Result<bool, StateError> {
+    if read_optional(path)?.as_deref() == Some(content) {
+        return Ok(false);
     }
-    Ok(())
+    fs::write_sensitive_file(path, content)?;
+    Ok(true)
 }
 
 #[cfg(target_os = "macos")]

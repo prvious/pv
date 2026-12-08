@@ -26,6 +26,7 @@ use crate::progress::DownloadProgressRenderer;
 
 static APP_DOWNLOAD_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MANAGED_RESOURCE_UPDATE_CONTINUATION: &str = "internal:update-managed-resources";
+const RECONCILED_SUMMARY: &str = "; reconciled: ";
 const UPDATE_TITLE: &str = "PV update";
 
 #[expect(
@@ -118,10 +119,15 @@ fn run_managed_resource_update_phase(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
 ) -> Result<ExitCode, ExecuteError> {
-    super::ca::refresh_php_trust(environment, &paths, &mut streams.err)?;
+    let trust_changed = super::ca::refresh_php_trust(environment, &paths, &mut streams.err)?;
     let mut progress = DownloadProgressRenderer::with_output(&mut streams.err);
-    let job = daemon::run_job_with_events_blocking(paths, "update", "system", &mut progress)
-        .map_err(managed_resource_update_daemon_error)?;
+    let job =
+        daemon::run_job_with_events_blocking(paths.clone(), "update", "system", &mut progress)
+            .map_err(managed_resource_update_daemon_error)?;
+    // An update that installs no artifacts skips its own reconciliation.
+    if trust_changed && !job.summary.contains(RECONCILED_SUMMARY) {
+        daemon::run_job_with_events_blocking(paths, "reconcile", "system", &mut progress)?;
+    }
     drop(progress);
     write_managed_resource_update_summary(&mut streams.out, &job.summary)?;
 
@@ -149,7 +155,7 @@ fn write_managed_resource_update_summary(
     output: &mut Output<'_>,
     summary: &str,
 ) -> Result<(), ExecuteError> {
-    if let Some((updated, reconciled)) = summary.split_once("; reconciled: ") {
+    if let Some((updated, reconciled)) = summary.split_once(RECONCILED_SUMMARY) {
         output.flow_step(Mark::Done, format!("Managed Resources: {updated}"))?;
         output.flow_end(
             Mark::Done,

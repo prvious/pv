@@ -24,7 +24,7 @@ mod update_tests {
     use insta::{Settings, assert_debug_snapshot};
     use platform::{
         DAEMON_REGISTRATION_LABEL, DaemonRegistrationConfig, HELPER_PROTOCOL_VERSION,
-        PRIVILEGED_HELPER_VERSION, PrivilegedHelperStatus,
+        NativeSystemTrustInspector, PRIVILEGED_HELPER_VERSION, PrivilegedHelperStatus,
     };
     use resources::{ResourceHttpClient, ResourcesError};
     use serde_json::json;
@@ -656,13 +656,22 @@ mod update_tests {
             state::fs::ensure_layout(&paths)?;
             let layout = install_current_release(&paths)?;
             write_launch_agent(&paths, &paths.active_pv_binary())?;
-            let daemon = FakeDaemon::start_with_response_lines(
-                &paths,
-                vec![vec![
-                    job_accepted_response("job_1"),
-                    job_completed("job_1", job_summary),
-                ]],
-            )?;
+            let bundle = paths.config().join("php-trust/ca-bundle.pem");
+            let expected_bundle = state::fs::read_to_string(&bundle)?;
+            state::fs::write_sensitive_file(&bundle, "stale bundle\n")?;
+            let mut responses = vec![vec![
+                job_accepted_response("job_1"),
+                job_completed("job_1", job_summary),
+            ]];
+            let mut expected_jobs = vec!["update"];
+            if job_summary == "current" {
+                responses.push(vec![
+                    job_accepted_response("job_2"),
+                    job_completed("job_2", "Gateway runtime reconciled"),
+                ]);
+                expected_jobs.push("reconcile");
+            }
+            let daemon = FakeDaemon::start_with_response_lines(&paths, responses)?;
             let environment = TestEnvironment::new(
                 &home,
                 ScriptedClient::new().with_text(&app_manifest(
@@ -682,21 +691,22 @@ mod update_tests {
 
             assert_eq!(output.exit_code, ExitCode::SUCCESS, "{name}");
             assert!(!output.stderr.contains("error:"), "{name}");
-            assert!(state::fs::path_is_file(
-                &paths.config().join("php-trust/ca-bundle.pem")
-            )?);
+            assert_eq!(state::fs::read_to_string(&bundle)?, expected_bundle);
             assert_eq!(
                 layout.active_release()?,
                 Some(CURRENT_APP_VERSION.to_string())
             );
             assert_eq!(
                 daemon_requests,
-                vec![json!({
-                    "protocol_version": daemon::PROTOCOL_VERSION,
-                    "command": "run_job",
-                    "kind": "update",
-                    "scope": "system",
-                })]
+                expected_jobs
+                    .into_iter()
+                    .map(|kind| json!({
+                        "protocol_version": daemon::PROTOCOL_VERSION,
+                        "command": "run_job",
+                        "kind": kind,
+                        "scope": "system",
+                    }))
+                    .collect::<Vec<_>>()
             );
             assert!(environment.operations().is_empty(), "{name}");
             assert!(environment.execs().is_empty(), "{name}");
@@ -2601,6 +2611,8 @@ mod update_tests {
                 }))?
             ),
         )?;
+        // The current daemon has already refreshed its PHP trust files on startup.
+        resources::php_trust::refresh(paths, &NativeSystemTrustInspector)?;
 
         Ok(layout)
     }
