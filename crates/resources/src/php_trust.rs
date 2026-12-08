@@ -48,10 +48,15 @@ pub fn refresh(
         .collect::<String>();
     let mut inspection_error = None;
     if let Some(certificate) = read_optional(&paths.ca_certificate())?
-        && let Ok(metadata) = LocalCaMetadata::from_certificate_pem(&certificate)
+        && let Some(private_key) = read_optional(&paths.ca_private_key())?
+        && let Ok((metadata, certificate_der)) =
+            LocalCaMetadata::from_pem_pair_with_der(&certificate, &private_key)
     {
         match inspect_system_ca_trust(Some(&metadata), inspector) {
-            TrustDomainState::Current { .. } => bundle.push_str(&certificate),
+            TrustDomainState::Current { .. } => bundle.push_str(&encode_config(
+                &Pem::new("CERTIFICATE", certificate_der),
+                encoding,
+            )),
             TrustDomainState::Unreadable { message } => inspection_error = Some(message),
             _ => {}
         }

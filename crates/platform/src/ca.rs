@@ -188,6 +188,14 @@ impl LocalCaMetadata {
         certificate_pem: &str,
         private_key_pem: &str,
     ) -> Result<Self, PlatformError> {
+        Self::from_pem_pair_with_der(certificate_pem, private_key_pem).map(|(metadata, _)| metadata)
+    }
+
+    /// Validates the local CA pair and returns its metadata and the validated certificate DER.
+    pub fn from_pem_pair_with_der(
+        certificate_pem: &str,
+        private_key_pem: &str,
+    ) -> Result<(Self, Vec<u8>), PlatformError> {
         let certificate_der =
             certificate_der_from_pem(certificate_pem).map_err(|_| PlatformError::X509)?;
         let key_pair =
@@ -230,13 +238,14 @@ impl LocalCaMetadata {
             return Err(PlatformError::KeyMismatch);
         }
 
-        Ok(Self {
+        let metadata = Self {
             common_name,
             organization,
             fingerprint: certificate_fingerprint(&certificate_der),
             is_ca,
             can_sign_certificates,
-        })
+        };
+        Ok((metadata, certificate_der))
     }
 
     pub fn from_certificate_pem(certificate_pem: &str) -> Result<Self, PlatformError> {

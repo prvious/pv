@@ -36,7 +36,13 @@ fn php_trust_refreshes_the_bundle_only_when_its_certificates_change() -> Result<
     let tempdir = tempdir()?;
     let paths = PvPaths::for_home(tempdir.path());
     let ca = generate_local_ca()?;
-    fs::write_sensitive_file(&paths.ca_certificate(), &ca.certificate_pem)?;
+    let extra_certificate = generate_local_ca()?
+        .certificate_pem
+        .replace("CERTIFICATE-----", "TRUSTED CERTIFICATE-----");
+    fs::write_sensitive_file(
+        &paths.ca_certificate(),
+        &format!("{}{extra_certificate}", ca.certificate_pem),
+    )?;
     let trusted = TrustStore {
         certificates: vec![KeychainCertificate {
             metadata: ca.metadata,
@@ -63,6 +69,9 @@ fn php_trust_refreshes_the_bundle_only_when_its_certificates_change() -> Result<
     );
 
     let mozilla_digest = fs::read_to_string(&active_path)?;
+    refresh(&paths, &trusted)?;
+    assert_eq!(fs::read_to_string(&bundle_path)?, mozilla);
+    fs::write_sensitive_file(&paths.ca_private_key(), &ca.private_key_pem)?;
     refresh(&paths, &trusted)?;
     let with_ca = format!("{mozilla}{}", ca.certificate_pem);
     assert_eq!(fs::read_to_string(&bundle_path)?, with_ca);
