@@ -92,18 +92,15 @@ x509-parser = "0.18.1"
 yaml_serde = "0.10.4"
 
 [workspace.lints.clippy]
-dbg_macro = "deny"
-disallowed_macros = "deny"
-disallowed_methods = "deny"
-disallowed_types = "deny"
-expect_used = "deny"
-panic = "deny"
-print_stderr = "deny"
-print_stdout = "deny"
-todo = "deny"
-unimplemented = "deny"
-unreachable = "deny"
-unwrap_used = "deny"
+dbg_macro = "warn"
+disallowed_methods = "warn"
+disallowed_types = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"
 
 [lints]
 workspace = true

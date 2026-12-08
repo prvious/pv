@@ -7,10 +7,6 @@ use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::Path;
 
-#[expect(
-    clippy::disallowed_macros,
-    reason = "build scripts report to Cargo on stdout"
-)]
 fn main() -> io::Result<()> {
     let mut hasher = DefaultHasher::new();
     hash_directory(Path::new("src"), &mut hasher)?;

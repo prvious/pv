@@ -14,7 +14,7 @@
 - NEVER test the text of workflows, scripts, docs or help output; test behavior, or let the tool that owns the file (actionlint, shellcheck) check it. The one top-level `pv --help` snapshot is the exception
 - AVOID adding a test because of a review comment; add one only for a failure with a real trigger, and PREFER a new row in an existing table test
 - NEVER add `#[cfg(test)]` branches or `*_for_test` entry points that fork production logic; drive the production path with `pv-fake` and the test clock
-- AVOID using `panic!`, `unreachable!`, `.unwrap()`, unsafe code, and clippy rule ignores
+- AVOID unsafe code and Clippy rule ignores. Tests may freely use `panic!`, `unreachable!`, `.unwrap()`, `.expect()`, printing, and `dbg!`. In production, propagate or handle errors and use `.expect("why this cannot fail")` only for real invariants.
 - PREFER patterns like `if let` to handle fallibility
 - ALWAYS write `SAFETY` comments following our usual style when writing `unsafe` code
 - PREFER `#[expect()]` over `[allow()]` if clippy must be disabled
