@@ -197,7 +197,7 @@ php:
     - xdebug
 ```
 
-PV loads bundled optional extensions that are available in the installed PHP artifact. Unknown extension names are ignored and reported as warnings.
+For a Project served by a PHP worker, PV loads an optional extension only if both installed builds for the selected track provide it. With `serve: false`, PV checks the standalone PHP build alone. PV ignores unavailable extensions and reports them in `pv list` and `pv status`. When an artifact update makes an extension available in the required builds, PV loads it on the next reconciliation.
 
 Preview rendered environment values without editing `.env`:
 
