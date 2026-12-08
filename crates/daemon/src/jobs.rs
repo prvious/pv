@@ -7097,7 +7097,7 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("missing resource fixtures"))?;
         for (resource, track, version) in [
             ("caddy", CADDY_TEST_TRACK, CADDY_TEST_ARTIFACT_VERSION),
-            ("php", PHP_TEST_TRACK, PHP_TEST_ARTIFACT_VERSION),
+            ("php", PHP_TEST_TRACK, "8.5.1-pv1"),
             ("frankenphp", PHP_TEST_TRACK, PHP_TEST_ARTIFACT_VERSION),
         ] {
             let upstream_version = version.strip_suffix("-pv1").unwrap_or(version);

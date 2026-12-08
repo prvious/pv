@@ -335,9 +335,13 @@ fn managed_resource_commands_reject_update_when_current_pointer_is_missing() -> 
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
     let first_artifact = fixture_artifact("7.2.5-pv1", "first")?;
-    let second_artifact = fixture_artifact("7.2.6-pv1", "second")?;
+    let second_artifact = fixture_artifact("8.0.1-pv1", "8.0")?;
     let first_manifest = manifest_with_artifacts(&[&first_artifact]);
-    let second_manifest = manifest_with_artifacts(&[&first_artifact, &second_artifact]);
+    let second_manifest = manifest_with_resources(&[manifest_resource(
+        "redis",
+        "8.0",
+        vec![manifest_track("8.0", vec![&second_artifact])],
+    )]);
     let client = ScriptedClient::new()
         .with_text(&first_manifest)
         .with_bytes(first_artifact.bytes())
@@ -353,16 +357,31 @@ fn managed_resource_commands_reject_update_when_current_pointer_is_missing() -> 
     fs::delete_file(&current_path)?;
 
     let failed_update = commands.update(&adapter, &client);
+    let snapshot = commands.manifest_snapshot_with_progress(&client, &NoDownloadProgress)?;
+    let download_client = CountingBytesClient::new(second_artifact.bytes());
+    let failed_prefetched_update = commands
+        .update_all_installed_from_manifest_prefetched_with_progress(
+            &[&adapter],
+            &snapshot,
+            &download_client,
+            &NoDownloadProgress,
+        );
     let listed_after_failure = commands.list(Some(adapter.resource_name()))?;
 
-    assert!(matches!(
-        failed_update,
-        Err(ManagedResourceCommandError::Resources(
-            ResourcesError::InvalidArtifactLayout { .. }
-        ))
-    ));
+    for result in [failed_update, failed_prefetched_update] {
+        assert!(
+            matches!(
+                &result,
+                Err(ManagedResourceCommandError::Resources(
+                    ResourcesError::InvalidArtifactLayout { resource, .. }
+                )) if resource == "redis"
+            ),
+            "{result:?}"
+        );
+    }
     assert!(fs::path_entry_exists(installed.current_artifact_path())?);
     assert_eq!(client.byte_request_count(), 1);
+    assert_eq!(download_client.request_count(), 0);
     assert_eq!(listed_after_failure.len(), 1);
     assert_eq!(
         listed_after_failure[0].installed_version().as_str(),

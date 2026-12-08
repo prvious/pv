@@ -1158,6 +1158,9 @@ impl ManagedResourceCommands {
                     find_installed_track(&installed_tracks, php.resource_name(), &track);
                 let frankenphp_installed =
                     find_installed_track(&installed_tracks, frankenphp.resource_name(), &track);
+                for installed in [php_installed, frankenphp_installed].into_iter().flatten() {
+                    self.validate_installed_track(installed)?;
+                }
                 let php_needs_update =
                     self.track_needs_update(&php, &track, php_installed, manifest)?;
                 let frankenphp_needs_update =
@@ -1195,6 +1198,7 @@ impl ManagedResourceCommands {
                 let track = installed.track();
                 let label = format!("{} {track}", adapter.resource_name());
                 let result = (|| {
+                    self.validate_installed_track(installed)?;
                     if !self.track_needs_update(adapter, track, Some(installed), manifest)? {
                         return Ok(None);
                     }
@@ -1368,7 +1372,6 @@ impl ManagedResourceCommands {
         let Some(installed) = installed else {
             return Ok(true);
         };
-        self.validate_installed_track(installed)?;
 
         if latest_artifact.artifact_version() != installed.installed_version() {
             return Ok(true);
