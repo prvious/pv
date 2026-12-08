@@ -250,9 +250,10 @@ impl StateError {
     /// coding agent's sandbox.
     pub fn is_write_denied(&self) -> bool {
         match self {
-            Self::Filesystem { source, .. } => {
-                source.kind() == std::io::ErrorKind::PermissionDenied
-            }
+            Self::Filesystem { source, .. } => matches!(
+                source.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            ),
             Self::Sqlite(rusqlite::Error::SqliteFailure(failure, _))
             | Self::MigrationFailed {
                 source: rusqlite::Error::SqliteFailure(failure, _),
