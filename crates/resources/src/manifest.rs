@@ -7,6 +7,8 @@ use crate::platform::{ArtifactPlatform, TargetPlatform};
 use crate::registry;
 use camino::Utf8PathBuf;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::value::RawValue;
 use std::collections::{BTreeMap, BTreeSet};
 use url::Url;
 
@@ -15,6 +17,7 @@ pub struct ArtifactManifest {
     schema_version: ManifestSchemaVersion,
     minimum_pv_version: PvVersion,
     resources: Vec<ManifestResource>,
+    warnings: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -65,7 +68,12 @@ pub enum ManifestSelection<'a> {
 struct RawManifest {
     schema_version: u64,
     minimum_pv_version: String,
-    resources: Vec<RawResource>,
+    resources: Vec<Box<RawValue>>,
+}
+
+#[derive(Deserialize)]
+struct RawResourceName {
+    name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -78,15 +86,21 @@ struct RawResource {
 #[derive(Debug, Deserialize)]
 struct RawTrack {
     name: String,
-    artifacts: Vec<RawArtifact>,
+    artifacts: Vec<Box<RawValue>>,
+}
+
+#[derive(Deserialize)]
+struct RawArtifactPlatform {
+    platform: String,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawArtifact {
+    #[serde(rename = "platform")]
+    _platform: String,
     artifact_version: String,
     upstream_version: String,
     pv_build_revision: String,
-    platform: String,
     url: String,
     sha256: String,
     size: u64,
@@ -97,24 +111,80 @@ struct RawArtifact {
     revoked: bool,
     #[serde(default)]
     revocation_reason: Option<String>,
+    #[serde(default, rename = "revoked_at")]
+    _revoked_at: Option<String>,
+    #[serde(default, rename = "replacement_artifact_version")]
+    _replacement_artifact_version: Option<String>,
+    #[serde(default, rename = "provenance")]
+    _provenance: Option<RawProvenance>,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawManifestPhpExtension {
     name: String,
     load_kind: String,
     path: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct RawProvenance {
+    #[serde(default, rename = "source_url")]
+    _source_url: Option<String>,
+    #[serde(default, rename = "source_sha256")]
+    _source_sha256: Option<String>,
+    #[serde(default, rename = "source_inputs")]
+    _source_inputs: Vec<RawSourceInput>,
+    #[serde(default, rename = "recipe")]
+    _recipe: Option<String>,
+    #[serde(default, rename = "pv_commit")]
+    _pv_commit: Option<String>,
+    #[serde(default, rename = "build_run_id")]
+    _build_run_id: Option<String>,
+    #[serde(default, rename = "build_timestamp")]
+    _build_timestamp: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSourceInput {
+    #[serde(default, rename = "name")]
+    _name: Option<String>,
+    #[serde(default, rename = "source_url")]
+    _source_url: Option<String>,
+    #[serde(default, rename = "source_sha256")]
+    _source_sha256: Option<String>,
+}
+
+fn read_json<T: DeserializeOwned>(json: &str, path: &str, warnings: &mut Vec<String>) -> Result<T> {
+    let mut deserializer = serde_json::Deserializer::from_str(json);
+    serde_ignored::deserialize(&mut deserializer, |field| {
+        warnings.push(format!("ignoring unknown field `{path}.{field}`"));
+    })
+    .and_then(|value| deserializer.end().map(|()| value))
+    .map_err(|error| ResourcesError::InvalidManifest {
+        reason: error.to_string(),
+    })
+}
+
 impl ArtifactManifest {
     pub fn parse(json: &str) -> Result<Self> {
-        let raw: RawManifest =
-            serde_json::from_str(json).map_err(|error| ResourcesError::InvalidManifest {
-                reason: error.to_string(),
-            })?;
+        let mut warnings = Vec::new();
+        let raw = read_json(json, "manifest", &mut warnings)?;
+        Self::from_raw(raw, warnings)
+    }
 
-        Self::from_raw(raw)
+    /// Validates a manifest for publication, including unfamiliar entries and fields.
+    pub fn parse_strict(json: &str) -> Result<Self> {
+        let manifest = Self::parse(json)?;
+        if let Some(warning) = manifest.warnings.first() {
+            return Err(ResourcesError::InvalidManifest {
+                reason: warning.clone(),
+            });
+        }
+        Ok(manifest)
+    }
+
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     pub fn select_latest(
@@ -186,7 +256,7 @@ impl ArtifactManifest {
         })
     }
 
-    fn from_raw(raw: RawManifest) -> Result<Self> {
+    fn from_raw(raw: RawManifest, mut warnings: Vec<String>) -> Result<Self> {
         let schema_version = ManifestSchemaVersion::parse(raw.schema_version)?;
         let minimum_pv_version = PvVersion::parse(raw.minimum_pv_version)?;
         let current_pv_version = PvVersion::current()?;
@@ -199,32 +269,45 @@ impl ArtifactManifest {
         }
 
         let mut seen_resources = BTreeSet::new();
-        let resources = raw
-            .resources
-            .into_iter()
-            .map(|resource| {
-                let descriptor = registry::resolve(&resource.name)?;
-                if descriptor.is_alias(&resource.name) {
-                    return Err(ResourcesError::ManifestUsesAlias {
-                        alias: resource.name,
-                        canonical: descriptor.name(),
-                    });
+        let mut resources = Vec::new();
+        for (index, resource) in raw.resources.into_iter().enumerate() {
+            let path = format!("manifest.resources.{index}");
+            let RawResourceName { name } =
+                serde_json::from_str(resource.get()).map_err(|error| {
+                    ResourcesError::InvalidManifest {
+                        reason: error.to_string(),
+                    }
+                })?;
+            let descriptor = match registry::resolve(&name) {
+                Ok(descriptor) => descriptor,
+                Err(ResourcesError::UnknownResource { .. }) => {
+                    warnings.push(format!("skipping unknown resource `{name}` at `{path}`"));
+                    continue;
                 }
+                Err(error) => return Err(error),
+            };
+            if descriptor.is_alias(&name) {
+                return Err(ResourcesError::ManifestUsesAlias {
+                    alias: name,
+                    canonical: descriptor.name(),
+                });
+            }
 
-                if !seen_resources.insert(resource.name.clone()) {
-                    return Err(ResourcesError::InvalidManifest {
-                        reason: format!("duplicate resource `{}`", resource.name),
-                    });
-                }
+            if !seen_resources.insert(name.clone()) {
+                return Err(ResourcesError::InvalidManifest {
+                    reason: format!("duplicate resource `{name}`"),
+                });
+            }
 
-                ManifestResource::from_raw(resource)
-            })
-            .collect::<Result<Vec<_>>>()?;
+            let resource = read_json(resource.get(), &path, &mut warnings)?;
+            resources.push(ManifestResource::from_raw(resource, &path, &mut warnings)?);
+        }
 
         Ok(Self {
             schema_version,
             minimum_pv_version,
             resources,
+            warnings,
         })
     }
 
@@ -245,7 +328,7 @@ impl ArtifactManifest {
 }
 
 impl ManifestResource {
-    fn from_raw(raw: RawResource) -> Result<Self> {
+    fn from_raw(raw: RawResource, path: &str, warnings: &mut Vec<String>) -> Result<Self> {
         let name = ResourceName::new(raw.name.clone())?;
         reject_reserved_track_name(&raw.default_track)?;
         let default_track = TrackName::new(raw.default_track.clone())?;
@@ -253,7 +336,8 @@ impl ManifestResource {
         let tracks = raw
             .tracks
             .into_iter()
-            .map(|track| {
+            .enumerate()
+            .map(|(index, track)| {
                 if !seen_tracks.insert(track.name.clone()) {
                     return Err(ResourcesError::InvalidManifest {
                         reason: format!(
@@ -263,7 +347,7 @@ impl ManifestResource {
                     });
                 }
 
-                ManifestTrack::from_raw(track, &name)
+                ManifestTrack::from_raw(track, &name, &format!("{path}.tracks.{index}"), warnings)
             })
             .collect::<Result<Vec<_>>>()?;
 
@@ -294,36 +378,55 @@ impl ManifestResource {
 }
 
 impl ManifestTrack {
-    fn from_raw(raw: RawTrack, resource: &ResourceName) -> Result<Self> {
+    fn from_raw(
+        raw: RawTrack,
+        resource: &ResourceName,
+        path: &str,
+        warnings: &mut Vec<String>,
+    ) -> Result<Self> {
         reject_reserved_track_name(&raw.name)?;
         let name = TrackName::new(raw.name.clone())?;
-        let mut seen_artifacts = BTreeSet::new();
-        let artifacts = raw
-            .artifacts
-            .into_iter()
-            .map(|artifact| {
-                let identity = (artifact.artifact_version.clone(), artifact.platform.clone());
-                if !seen_artifacts.insert(identity) {
-                    return Err(ResourcesError::InvalidManifest {
-                        reason: format!(
-                            "duplicate artifact identity in resource `{}` track `{}`",
-                            resource.as_str(),
-                            raw.name
-                        ),
-                    });
-                }
-
-                ManifestArtifact::from_raw(artifact, resource, &name)
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        if artifacts.is_empty() {
+        if raw.artifacts.is_empty() {
             return Err(ResourcesError::InvalidManifest {
                 reason: format!(
                     "resource `{resource}` track `{}` has no artifacts",
                     raw.name
                 ),
             });
+        }
+
+        let mut seen_artifacts = BTreeSet::new();
+        let mut artifacts = Vec::new();
+        for (index, artifact) in raw.artifacts.into_iter().enumerate() {
+            let path = format!("{path}.artifacts.{index}");
+            let RawArtifactPlatform { platform } =
+                serde_json::from_str(artifact.get()).map_err(|error| {
+                    ResourcesError::InvalidManifest {
+                        reason: error.to_string(),
+                    }
+                })?;
+            let platform = match ArtifactPlatform::new(&platform) {
+                Ok(platform) => platform,
+                Err(ResourcesError::UnsupportedPlatform { platform }) => {
+                    warnings.push(format!(
+                        "skipping unknown platform `{platform}` at `{path}`"
+                    ));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let artifact: RawArtifact = read_json(artifact.get(), &path, warnings)?;
+            let identity = (artifact.artifact_version.clone(), platform);
+            if !seen_artifacts.insert(identity) {
+                return Err(ResourcesError::InvalidManifest {
+                    reason: format!(
+                        "duplicate artifact identity in resource `{resource}` track `{name}`"
+                    ),
+                });
+            }
+            artifacts.push(ManifestArtifact::from_raw(
+                artifact, resource, &name, platform,
+            )?);
         }
 
         let track = Self { name, artifacts };
@@ -471,7 +574,12 @@ impl ManifestTrack {
 }
 
 impl ManifestArtifact {
-    fn from_raw(raw: RawArtifact, resource_name: &ResourceName, track: &TrackName) -> Result<Self> {
+    fn from_raw(
+        raw: RawArtifact,
+        resource_name: &ResourceName,
+        track: &TrackName,
+        platform: ArtifactPlatform,
+    ) -> Result<Self> {
         let php_extensions = raw
             .php_extensions
             .into_iter()
@@ -491,7 +599,7 @@ impl ManifestArtifact {
             artifact_version: ArtifactVersion::new(raw.artifact_version)?,
             upstream_version: raw.upstream_version,
             pv_build_revision: raw.pv_build_revision,
-            platform: ArtifactPlatform::new(&raw.platform)?,
+            platform,
             url: validate_artifact_url(raw.url)?,
             sha256: Sha256Digest::new(raw.sha256)?,
             size: raw.size,

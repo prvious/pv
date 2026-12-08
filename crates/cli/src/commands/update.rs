@@ -45,7 +45,7 @@ pub(crate) fn run(
 
     let paths = pv_paths(environment)?;
     daemon::health_blocking(paths.clone()).map_err(update_check_daemon_error)?;
-    let app = app_update_status(environment)?;
+    let app = app_update_status(environment, &mut streams.err)?;
     let managed_resources = daemon::managed_resource_update_check_blocking(paths)
         .map_err(update_check_daemon_error)?
         .managed_resources;
@@ -228,11 +228,16 @@ fn daemon_registration_path(environment: &impl Environment) -> Result<Utf8PathBu
 
 fn fetch_app_update_manifest(
     environment: &impl Environment,
+    stderr: &mut Output<'_>,
 ) -> Result<AppUpdateManifest, ExecuteError> {
     let url = app_update_manifest_url(environment);
     let json = with_resource_http_client(environment, |client| client.get_text(&url))?;
 
-    Ok(AppUpdateManifest::parse(&json)?)
+    let manifest = AppUpdateManifest::parse(&json)?;
+    for warning in manifest.warnings() {
+        let _ = stderr.warning(warning);
+    }
+    Ok(manifest)
 }
 
 fn download_app_asset(
@@ -489,7 +494,7 @@ fn run_app_update_phase(
     let (daemon_registration_path, _rewritten) =
         normalize_daemon_registration(environment, &paths)?;
 
-    let manifest = fetch_app_update_manifest(environment)?;
+    let manifest = fetch_app_update_manifest(environment, stderr)?;
     let platform = environment
         .app_update_platform()
         .map(Ok)
@@ -1652,8 +1657,11 @@ impl PrivilegedHelperUpdateStatus {
     }
 }
 
-fn app_update_status(environment: &impl Environment) -> Result<AppUpdateStatus, ExecuteError> {
-    let manifest = fetch_app_update_manifest(environment)?;
+fn app_update_status(
+    environment: &impl Environment,
+    stderr: &mut Output<'_>,
+) -> Result<AppUpdateStatus, ExecuteError> {
+    let manifest = fetch_app_update_manifest(environment, stderr)?;
     let current_version = AppUpdateVersion::current()?;
     let platform = match environment.app_update_platform() {
         Some(platform) => Ok(platform),

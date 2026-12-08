@@ -23,12 +23,6 @@ expression: errors
         },
     ),
     (
-        "invalid_platform",
-        UnsupportedPlatform {
-            platform: "any",
-        },
-    ),
-    (
         "zero_size",
         InvalidAssetSize {
             platform: "darwin-arm64",

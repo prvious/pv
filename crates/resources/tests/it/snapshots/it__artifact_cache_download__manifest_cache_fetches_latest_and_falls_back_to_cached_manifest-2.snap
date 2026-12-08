@@ -1,6 +1,5 @@
 ---
 source: crates/resources/tests/it/artifact_cache_download.rs
-assertion_line: 35
 expression: cached.manifest()
 ---
 ArtifactManifest {
@@ -54,4 +53,5 @@ ArtifactManifest {
             ],
         },
     ],
+    warnings: [],
 }

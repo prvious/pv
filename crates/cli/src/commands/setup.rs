@@ -228,6 +228,10 @@ fn refresh_setup_artifact_manifest(
         ));
     }
 
+    for warning in refresh.manifest().warnings() {
+        let _ = streams.err.warning(warning);
+    }
+
     resolve_default_resource_plan(refresh.manifest(), target_platform(environment)?)
 }
 

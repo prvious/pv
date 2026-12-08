@@ -42,12 +42,6 @@ expression: errors
         },
     },
     InvalidManifestSnapshot {
-        name: "unknown_resource",
-        error: UnknownResource {
-            name: "unknown",
-        },
-    },
-    InvalidManifestSnapshot {
         name: "revoked_without_reason",
         error: InvalidRevocationState {
             reason: "revoked artifacts require a non-empty revocation_reason",
@@ -100,12 +94,6 @@ expression: errors
         name: "invalid_published_at",
         error: InvalidPublishedAt {
             value: "not-a-date",
-        },
-    },
-    InvalidManifestSnapshot {
-        name: "unsupported_platform",
-        error: UnsupportedPlatform {
-            platform: "windows-amd64",
         },
     },
     InvalidManifestSnapshot {

@@ -7,7 +7,7 @@ use config::{
     ResourceEnvContext,
 };
 use resources::{
-    ArtifactManifestCache, ConcreteTrackName, PhpExtensionResolution, ResourceName, TrackSelector,
+    ArtifactManifest, ArtifactManifestCache, ConcreteTrackName, PhpExtensionResolution, ResourceName, TrackSelector,
     ensure_php_runtime_overlay, generated_allocation_name, read_php_extension_metadata,
     resolve_persisted_php_extension_modules, resolve_php_extension_catalogs,
 };
@@ -1305,8 +1305,7 @@ fn resolved_project_resource_track(
     let track = match selector {
         TrackSelector::Latest => match existing_track {
             Some(track) => track.to_string(),
-            None => ArtifactManifestCache::new(paths.downloads())
-                .load_cached()?
+            None => load_cached_artifact_manifest(paths)?
                 .resolve_track(resource_name, TrackSelector::Latest)?
                 .as_str()
                 .to_string(),
@@ -1344,8 +1343,16 @@ pub(crate) fn resolve_project_php_track(
     Ok(track.as_str().to_owned())
 }
 
+fn load_cached_artifact_manifest(paths: &PvPaths) -> Result<ArtifactManifest, DaemonError> {
+    let manifest = ArtifactManifestCache::new(paths.downloads()).load_cached()?;
+    for warning in manifest.warnings() {
+        structured_log::artifact_manifest_warning(paths, warning);
+    }
+    Ok(manifest)
+}
+
 fn default_project_php_track(paths: &PvPaths) -> Result<String, DaemonError> {
-    let manifest = ArtifactManifestCache::new(paths.downloads().to_path_buf()).load_cached()?;
+    let manifest = load_cached_artifact_manifest(paths)?;
     let php = ResourceName::new("php")?;
     let track = manifest.resolve_track(&php, TrackSelector::Latest)?;
 

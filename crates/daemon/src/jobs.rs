@@ -304,6 +304,16 @@ impl resources::DownloadProgress for DaemonDownloadProgress {
         phase_log.report_progress(resource_operation_phase(operation));
     }
 
+    fn manifest_warning(&self, warning: &str) {
+        if let Some(phase_log) = &self.phase_log {
+            let phase_log = match phase_log.lock() {
+                Ok(phase_log) => phase_log,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            phase_log.artifact_manifest_warning(warning);
+        }
+    }
+
     fn operation_finished(&self, event: resources::ResourceOperationEvent<'_, '_>) {
         let Some(phase_log) = &self.phase_log else {
             return;

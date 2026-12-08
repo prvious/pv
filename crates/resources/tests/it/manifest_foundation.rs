@@ -313,10 +313,6 @@ fn manifest_rejects_invalid_manifests() -> Result<()> {
             VALID_MANIFEST.replacen("\"name\": \"redis\"", "\"name\": \"pg\"", 1),
         ),
         (
-            "unknown_resource",
-            VALID_MANIFEST.replacen("\"name\": \"redis\"", "\"name\": \"unknown\"", 1),
-        ),
-        (
             "revoked_without_reason",
             VALID_MANIFEST.replacen(
                 "\"published_at\": \"2026-05-26T14:30:00Z\"",
@@ -383,14 +379,6 @@ fn manifest_rejects_invalid_manifests() -> Result<()> {
             VALID_MANIFEST.replacen("2026-05-26T14:30:00Z", "not-a-date", 1),
         ),
         (
-            "unsupported_platform",
-            VALID_MANIFEST.replacen(
-                "\"platform\": \"darwin-arm64\"",
-                "\"platform\": \"windows-amd64\"",
-                1,
-            ),
-        ),
-        (
             "php_extension_empty_path",
             manifest_with_php_extension_metadata()
                 .replace("\"path\":\"lib/php/extensions/redis.so\"", "\"path\":\"\""),
@@ -422,6 +410,44 @@ fn manifest_rejects_invalid_manifests() -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
 
     assert_debug_snapshot!(errors);
+
+    Ok(())
+}
+
+#[test]
+fn manifest_reader_skips_metadata_that_publication_rejects() -> Result<()> {
+    let cases = [
+        VALID_MANIFEST.replacen(
+            r#""resources": ["#,
+            r#""resources": [{"name": "future-resource"},"#,
+            1,
+        ),
+        VALID_MANIFEST.replacen(
+            r#""artifacts": ["#,
+            r#""artifacts": [{"platform": "windows-amd64"},"#,
+            1,
+        ),
+        VALID_MANIFEST.replacen(
+            r#""size": 12345,"#,
+            r#""size": 12345, "extra_metadata": true,"#,
+            1,
+        ),
+    ];
+    let mut warnings = Vec::new();
+    for json in cases {
+        let manifest = ArtifactManifest::parse(&json)?;
+        manifest.select_latest(
+            &ResourceName::new("redis")?,
+            &TrackName::new("7")?,
+            TargetPlatform::DarwinArm64,
+        )?;
+        assert!(matches!(
+            ArtifactManifest::parse_strict(&json),
+            Err(ResourcesError::InvalidManifest { .. })
+        ));
+        warnings.extend_from_slice(manifest.warnings());
+    }
+    assert_debug_snapshot!(warnings);
 
     Ok(())
 }

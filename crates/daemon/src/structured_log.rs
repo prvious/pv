@@ -137,6 +137,10 @@ impl ReconciliationPhaseLog {
         );
     }
 
+    pub(crate) fn artifact_manifest_warning(&self, warning: &str) {
+        artifact_manifest_warning(&self.paths, warning);
+    }
+
     pub(crate) fn completed(
         &self,
         phase: ReconciliationPhase,

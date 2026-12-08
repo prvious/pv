@@ -803,7 +803,7 @@ fn update_check_with_catalog(
     catalog: &ManagedResourceRuntimeCatalog,
 ) -> Result<ProtocolUpdateCheck, DaemonError> {
     let commands = ManagedResourceCommands::new(
-        paths,
+        paths.clone(),
         catalog.install_options.manifest_url.clone(),
         catalog.install_options.target_platform,
     );
@@ -814,6 +814,9 @@ fn update_check_with_catalog(
 
         commands.check_updates(&client)?
     };
+    for warning in check.manifest_warnings() {
+        crate::structured_log::artifact_manifest_warning(&paths, warning);
+    }
     let managed_resources = check
         .tracks()
         .iter()

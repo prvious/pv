@@ -54,7 +54,7 @@ Windows is a committed subsequent platform. The installed application and runtim
 
 Native Windows compile support and explicit unsupported behavior do not make Windows supported or authorize publishing Windows binaries.
 
-Resource and application manifests recognize `linux-amd64` and `linux-arm64` alongside the two macOS platforms. Before any Linux entries are published, the macOS release that recognizes these platform names must be installed on both maintainer laptops; older clients reject manifests containing unknown platforms.
+Resource and application manifests recognize `linux-amd64` and `linux-arm64` alongside the two macOS platforms. Publishing entries for a new platform or Managed Resource must preserve access to entries that installed copies of PV understand. PV logs skipped entries and ignored fields, and publication rejects unknown resources, platforms, and fields.
 
 The design may use macOS-specific primitives where they materially improve the v1 experience, including launch agents for daemon startup and the macOS System keychain for local CA trust.
 

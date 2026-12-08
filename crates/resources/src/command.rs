@@ -185,6 +185,7 @@ type ArtifactDownloadKey = (String, String, String);
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManagedResourceUpdateCheck {
     tracks: Vec<ManagedResourceUpdateCheckTrack>,
+    manifest_warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -305,6 +306,11 @@ impl ManagedResourceCommands {
         } else {
             cache.refresh(&self.manifest_url, client)
         };
+        if let Ok(refresh) = &result {
+            for warning in refresh.manifest().warnings() {
+                progress.manifest_warning(warning);
+            }
+        }
         let outcome = match &result {
             Ok(refresh) => match refresh.source() {
                 ArtifactManifestSource::Latest => ResourceOperationOutcome::Succeeded,
@@ -1413,6 +1419,7 @@ impl ManagedResourceCommands {
                 current_pv_version,
             }) => {
                 return Ok(ManagedResourceUpdateCheck {
+                    manifest_warnings: Vec::new(),
                     tracks: installed_tracks
                         .into_iter()
                         .map(|track| {
@@ -1474,7 +1481,10 @@ impl ManagedResourceCommands {
             })
             .collect();
 
-        Ok(ManagedResourceUpdateCheck { tracks })
+        Ok(ManagedResourceUpdateCheck {
+            tracks,
+            manifest_warnings: refresh.manifest().warnings().to_vec(),
+        })
     }
 
     pub fn uninstall(
@@ -1738,6 +1748,10 @@ fn partial_update_error(
 }
 
 impl ManagedResourceUpdateCheck {
+    pub fn manifest_warnings(&self) -> &[String] {
+        &self.manifest_warnings
+    }
+
     pub fn tracks(&self) -> &[ManagedResourceUpdateCheckTrack] {
         &self.tracks
     }

@@ -112,7 +112,7 @@ fn generate_manifest_json_inner(
         }
     })?;
 
-    ArtifactManifest::parse(&json).map_err(|error| {
+    ArtifactManifest::parse_strict(&json).map_err(|error| {
         crate::ReleaseError::GeneratedManifestInvalid {
             reason: error.to_string(),
         }

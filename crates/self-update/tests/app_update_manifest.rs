@@ -77,8 +77,6 @@ fn app_update_manifest_rejects_invalid_asset_fields() -> Result<()> {
         "\"published_at\": \"not-a-date\"",
         1,
     );
-    let invalid_platform =
-        VALID_MANIFEST.replacen("\"platform\": \"darwin-arm64\"", "\"platform\": \"any\"", 1);
     let zero_size = VALID_MANIFEST.replacen("\"size\": 12345678", "\"size\": 0", 1);
     let duplicate_platform = VALID_MANIFEST.replacen(
         "\"platform\": \"darwin-amd64\"",
@@ -90,7 +88,6 @@ fn app_update_manifest_rejects_invalid_asset_fields() -> Result<()> {
         ("invalid_url", invalid_url),
         ("invalid_checksum", invalid_checksum),
         ("invalid_timestamp", invalid_timestamp),
-        ("invalid_platform", invalid_platform),
         ("zero_size", zero_size),
         ("duplicate_platform", duplicate_platform),
     ]
@@ -133,6 +130,35 @@ fn app_update_manifest_rejects_invalid_helper_fields() -> Result<()> {
     .collect::<Result<Vec<_>>>()?;
 
     assert_debug_snapshot!(errors);
+
+    Ok(())
+}
+
+#[test]
+fn app_manifest_reader_skips_metadata_that_publication_rejects() -> Result<()> {
+    let cases = [
+        VALID_MANIFEST.replacen(
+            r#""assets": ["#,
+            r#""assets": [{"platform": "windows-amd64"},"#,
+            1,
+        ),
+        VALID_MANIFEST.replacen(
+            r#""protocol_version": 1,"#,
+            r#""protocol_version": 1, "extra_metadata": true,"#,
+            1,
+        ),
+    ];
+    let mut warnings = Vec::new();
+    for json in cases {
+        let manifest = AppUpdateManifest::parse(&json)?;
+        manifest.select_platform(AppUpdatePlatform::DarwinArm64)?;
+        assert!(matches!(
+            AppUpdateManifest::parse_strict(&json),
+            Err(AppUpdateManifestError::InvalidManifest { .. })
+        ));
+        warnings.extend_from_slice(manifest.warnings());
+    }
+    assert_debug_snapshot!(warnings);
 
     Ok(())
 }
