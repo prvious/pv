@@ -508,7 +508,7 @@ If Project config asks for a PHP version that is not installed, daemon reconcili
 
 `pv php:use <track> --global` sets the global default PHP track. It resolves the requested track, installs the standalone PHP and matching FrankenPHP artifacts, then records the resolved concrete track in `pv.db`. The global default is used outside linked Projects and by linked Projects without `php` in Project config.
 
-Setup records the machine's global PHP track once, using the manifest default on a fresh machine, and only `pv php:use <track> --global` changes it afterward.
+Setup records the machine's global PHP track once a matching PHP and FrankenPHP pair is installed, using the manifest default on a fresh machine, and only `pv php:use <track> --global` changes it afterward.
 
 Both Project and global `php:use` install the missing standalone PHP and FrankenPHP artifacts before recording the selection. If installation fails, the selection is not changed. `pv php:install [track]` installs the standalone PHP and FrankenPHP pair without changing any Project or global selection.
 

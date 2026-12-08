@@ -151,7 +151,7 @@ pub(crate) fn setup(
     })? {
         return Ok(ExitCode::FAILURE);
     }
-    record_default_resource_desired_state(&paths, &default_resource_plan)?;
+    let has_php_default = record_setup_defaults(&paths, &default_resource_plan)?;
     if !run_required_step(
         "daemon registration",
         streams,
@@ -162,8 +162,17 @@ pub(crate) fn setup(
     }
     let mut progress = DownloadProgressRenderer::with_output(&mut streams.err);
     let completed =
-        ::daemon::run_job_with_events_blocking(paths, "reconcile", "system", &mut progress)?;
+        ::daemon::run_job_with_events_blocking(paths.clone(), "reconcile", "system", &mut progress);
     drop(progress);
+    let php_default_after_install = if has_php_default {
+        Ok(true)
+    } else {
+        Database::open(&paths).and_then(|mut database| {
+            initialize_installed_php_default(&mut database, &default_resource_plan)
+        })
+    };
+    let completed = completed?;
+    php_default_after_install?;
     let output = &mut streams.out;
 
     if output.surface().decorated() {
@@ -731,10 +740,10 @@ fn privileged_helper_candidate(
     Ok(PrivilegedHelperCandidate { path, metadata })
 }
 
-fn record_default_resource_desired_state(
+fn record_setup_defaults(
     paths: &PvPaths,
     default_resource_plan: &SetupResourcePlans,
-) -> Result<(), ExecuteError> {
+) -> Result<bool, StateError> {
     let mut database = Database::open(paths)?;
 
     for planned in &default_resource_plan.plans {
@@ -744,21 +753,33 @@ fn record_default_resource_desired_state(
         )?;
     }
 
+    initialize_installed_php_default(&mut database, default_resource_plan)
+}
+
+fn initialize_installed_php_default(
+    database: &mut Database,
+    default_resource_plan: &SetupResourcePlans,
+) -> Result<bool, StateError> {
     if database.global_php_default_track()?.is_some() {
-        return Ok(());
+        return Ok(true);
     }
     let tracks = database.managed_resource_tracks()?;
     let manifest_default = default_resource_plan
         .php_default_track
         .as_ref()
         .map(TrackName::as_str);
-    let installed = tracks
-        .iter()
-        .filter(|track| {
-            track.resource_name == "php"
-                && track.desired_state == ManagedResourceDesiredState::Installed
-                && track.installed_version.is_some()
-                && track.current_artifact_path.is_some()
+    let installed = tracks.iter().filter(|track| {
+        track.desired_state == ManagedResourceDesiredState::Installed
+            && track.installed_version.is_some()
+            && track.current_artifact_path.is_some()
+    });
+    let selected = installed
+        .clone()
+        .filter(|track| track.resource_name == "php")
+        .filter(|php| {
+            installed
+                .clone()
+                .any(|worker| worker.resource_name == "frankenphp" && worker.track == php.track)
         })
         .map(|track| track.track.as_str())
         .max_by_key(|track| {
@@ -767,24 +788,11 @@ fn record_default_resource_desired_state(
             });
             (Some(*track) == manifest_default, version, *track)
         });
-    let planned = || {
-        manifest_default.filter(|track| {
-            ["php", "frankenphp"].iter().all(|name| {
-                default_resource_plan.plans.iter().any(|planned| {
-                    planned.resource_name.as_str() == *name && planned.track.as_str() == *track
-                }) && tracks.iter().any(|record| {
-                    record.resource_name == *name
-                        && record.track == *track
-                        && record.desired_state == ManagedResourceDesiredState::Installed
-                })
-            })
-        })
-    };
-    if let Some(track) = installed.or_else(planned) {
+    if let Some(track) = selected {
         database.initialize_global_php_default_track(track)?;
     }
 
-    Ok(())
+    Ok(selected.is_some())
 }
 
 fn configure_shell_integration(
