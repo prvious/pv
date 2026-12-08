@@ -1,3 +1,7 @@
 This artifact includes OpenSSL 3.5.8, distributed under the Apache License 2.0.
 
 The complete OpenSSL license is included as OPENSSL-LICENSE.
+
+This artifact includes pgvector, distributed under the PostgreSQL License.
+
+The complete pgvector license is included as PGVECTOR-LICENSE.

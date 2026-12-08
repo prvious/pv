@@ -234,6 +234,9 @@ while IFS= read -r extension; do
     sslinfo)
       assert_query_true "$database" 'SELECT NOT ssl_is_used()' "sslinfo smoke"
       ;;
+    vector)
+      assert_query_true "$database" "SELECT '[1,2,3]'::vector <-> '[1,2,5]'::vector = 2" "pgvector L2 distance smoke"
+      ;;
   esac
 
   run_psql postgres "DROP DATABASE \"$database\"" >/dev/null

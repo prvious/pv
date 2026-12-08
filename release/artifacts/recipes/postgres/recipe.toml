@@ -3,8 +3,8 @@ resources = ["postgres"]
 default_track = "18"
 platforms = ["darwin-arm64", "darwin-amd64", "linux-amd64", "linux-arm64"]
 minimum_pv_version = "0.1.0"
-pv_build_revision = "pv2"
-license_files = ["LICENSE", "OPENSSL-LICENSE"]
+pv_build_revision = "pv3"
+license_files = ["LICENSE", "OPENSSL-LICENSE", "PGVECTOR-LICENSE"]
 notice_files = ["NOTICE", "THIRD-PARTY-NOTICES"]
 
 [artifact]
@@ -18,9 +18,11 @@ payload_paths = [
   "lib/postgresql/pg_trgm.dylib",
   "lib/postgresql/pgcrypto.dylib",
   "lib/postgresql/sslinfo.dylib",
+  "lib/postgresql/vector.dylib",
   "share/extension/pg_trgm.control",
   "share/extension/pgcrypto.control",
   "share/extension/sslinfo.control",
+  "share/extension/vector.control",
 ]
 
 [[tracks]]

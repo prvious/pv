@@ -2009,7 +2009,7 @@ fn postgres_linux_smoke_validates_elf_before_initializing_database() -> Result<(
 }
 
 #[test]
-fn postgres_build_recipe_packages_pv2_supplied_extensions() -> Result<()> {
+fn postgres_build_recipe_packages_supplied_extensions() -> Result<()> {
     let run = run_postgres_build_recipe_smoke(false)?;
 
     assert!(
@@ -2024,7 +2024,7 @@ fn postgres_build_recipe_packages_pv2_supplied_extensions() -> Result<()> {
     );
     assert_eq!(
         run.validate_log,
-        "archive=postgres-17.10-pv2-darwin-arm64.tar.gz record=postgres-17.10-pv2-darwin-arm64.json smoke=smoke.sh\n"
+        "archive=postgres-17.10-pv3-darwin-arm64.tar.gz record=postgres-17.10-pv3-darwin-arm64.json smoke=smoke.sh\n"
     );
     assert!(run.configure_log.contains("[--with-ssl=openssl]"));
     assert!(run.configure_log.contains("[--without-zlib]"));
@@ -2055,10 +2055,14 @@ fn postgres_build_recipe_packages_pv2_supplied_extensions() -> Result<()> {
         "lib/postgresql/pg_trgm.dylib",
         "lib/postgresql/pgcrypto.dylib",
         "lib/postgresql/sslinfo.dylib",
+        "lib/postgresql/vector.dylib",
         "share/extension/pg_trgm.control",
         "share/extension/pgcrypto.control",
         "share/extension/sslinfo.control",
+        "share/extension/vector.control",
+        "share/extension/vector--0.8.7.sql",
         "OPENSSL-LICENSE",
+        "PGVECTOR-LICENSE",
         "THIRD-PARTY-NOTICES",
     ] {
         assert!(
@@ -3342,7 +3346,8 @@ fn run_postgres_build_recipe_smoke_with_options(
     let record_dir = tempdir.path().join("records");
     let source_archive = tempdir.path().join("postgres-source.tar.gz");
     let openssl_source_archive = tempdir.path().join("openssl-source.tar.gz");
-    let artifact_basename = format!("postgres-17.10-pv2-{}", options.platform);
+    let pgvector_source_archive = tempdir.path().join("pgvector-source.tar.gz");
+    let artifact_basename = format!("postgres-17.10-pv3-{}", options.platform);
     let dependency_bundle = tempdir.path().join("postgres-openssl-bundle.tar.gz");
     let dependency_prefix = tempdir.path().join("openssl-dependency");
     let dependency_work_dir = tempdir.path().join("dependency-work");
@@ -3369,6 +3374,7 @@ fn run_postgres_build_recipe_smoke_with_options(
     create_dir_all(&fake_bin)?;
     write_postgres_source_archive(&source_archive)?;
     write_openssl_source_archive(&openssl_source_archive)?;
+    write_pgvector_source_archive(&pgvector_source_archive)?;
     write_fake_backing_cargo(&fake_bin.join("cargo"))?;
     write_fake_curl(&fake_bin.join("curl"))?;
     if !options.platform.starts_with("linux-") {
@@ -3459,7 +3465,7 @@ fn run_postgres_build_recipe_smoke_with_options(
                      install_mismatched_catalog: bool|
      -> Result<Output> {
         let build_artifact_basename =
-            format!("postgres-{upstream_version}-pv2-{}", options.platform);
+            format!("postgres-{upstream_version}-pv3-{}", options.platform);
         let openssl_prefix = out_dir
             .join("work")
             .join(format!("postgres-{track}-{build_artifact_basename}"))
@@ -3494,12 +3500,13 @@ fn run_postgres_build_recipe_smoke_with_options(
             .env("PV_TEST_OPENSSL_BUILD_PREFIX", &openssl_prefix)
             .env("PV_TEST_COMPILER_PATH", &compiler)
             .env("PV_TEST_OPENSSL_SOURCE_ARCHIVE", &openssl_source_archive)
+            .env("PV_TEST_PGVECTOR_SOURCE_ARCHIVE", &pgvector_source_archive)
             .env("PV_TEST_POSTGRES_EXTENSION_CATALOG", extension_catalog)
             .env(
                 "PV_TEST_POSTGRES_INSTALL_MISMATCHED_CATALOG",
                 if install_mismatched_catalog { "1" } else { "" },
             )
-            .env("PV_TEST_PV_BUILD_REVISION", "pv2")
+            .env("PV_TEST_PV_BUILD_REVISION", "pv3")
             .env("PV_TEST_RECORD_ARGUMENTS_LOG", &record_arguments_log)
             .env("PV_TEST_REMOVED_RPATHS_LOG", &removed_rpaths_log)
             .env(
@@ -3544,7 +3551,7 @@ fn run_postgres_build_recipe_smoke_with_options(
     let record = record_dir
         .join("postgres")
         .join("17")
-        .join("17.10-pv2")
+        .join("17.10-pv3")
         .join(options.platform)
         .join(format!("{artifact_basename}.json"));
     let archive_exists = path_exists(&archive);
@@ -5003,6 +5010,9 @@ case "$url" in
   https://github.com/openssl/openssl/releases/download/openssl-3.5.8/openssl-3.5.8.tar.gz)
     cp "$PV_TEST_OPENSSL_SOURCE_ARCHIVE" "$output"
     ;;
+  https://codeload.github.com/pgvector/pgvector/tar.gz/refs/tags/v0.8.7)
+    cp "$PV_TEST_PGVECTOR_SOURCE_ARCHIVE" "$output"
+    ;;
   https://sources.example.test/boost.tar.bz2)
     cp "$PV_TEST_BOOST_SOURCE_ARCHIVE" "$output"
     ;;
@@ -5521,6 +5531,29 @@ if [ -f .pv-openssl-prefix ]; then
   exit 0
 fi
 
+if [ -f .pv-pgvector ]; then
+  case "$1" in
+    -j) shift 2 ;;
+    install)
+      shift
+      install_prefix=${1#PG_CONFIG=}
+      install_prefix=${install_prefix%/bin/pg_config}
+      [ -x "$install_prefix/bin/pg_config" ] || exit 78
+      case "$PV_RECIPE_PLATFORM" in
+        linux-*)
+          printf '%s\n' 'int vector_fixture(void) { return 1; }' > vector.c
+          cc -shared -fPIC vector.c -o "$install_prefix/lib/postgresql/vector.so"
+          ;;
+        *) printf '%s\n' 'vector fixture' >"$install_prefix/lib/postgresql/vector.dylib" ;;
+      esac
+      printf '%s\n' 'vector control fixture' >"$install_prefix/share/extension/vector.control"
+      printf '%s\n' 'vector SQL fixture' >"$install_prefix/share/extension/vector--0.8.7.sql"
+      ;;
+    *) exit 78 ;;
+  esac
+  exit 0
+fi
+
 printf 'make=' >>"$PV_TEST_MAKE_LOG"
 for argument in "$@"; do
   printf '[%s]' "$argument" >>"$PV_TEST_MAKE_LOG"
@@ -5576,6 +5609,7 @@ case "${1:-}" in
         ;;
     esac
     while IFS= read -r extension; do
+      [ "$extension" != vector ] || continue
       if [ -n "${PV_TEST_POSTGRES_INSTALL_MISMATCHED_CATALOG:-}" ] && [ "$extension" = unaccent ]; then
         continue
       fi
@@ -5600,6 +5634,9 @@ file_path=${3:-}
 case "${file_path##*/}" in
   openssl-3.5.8.tar.gz | openssl-3.5.8.tar.gz.tmp.*)
     checksum=a8f84a39918ec6415ce765d9b429d313ba97b8143169c172e734b9514464f5b2
+    ;;
+  pgvector-0.8.7.tar.gz | pgvector-0.8.7.tar.gz.tmp.*)
+    checksum=cac0b10c360f05b2d521200105ba3697e773d4cd3731f5a915a7e37ebe0bea85
     ;;
   postgresql-17.10.tar.gz | postgresql-17.10.tar.gz.tmp.* | postgresql-18.4.tar.gz | postgresql-18.4.tar.gz.tmp.*)
     if [ -n "${PV_TEST_USE_REAL_POSTGRES_SOURCE_HASH:-}" ]; then
@@ -5784,7 +5821,7 @@ case "$sql" in
   'COPY (SELECT extname FROM pg_extension ORDER BY extname) TO STDOUT')
     printf '%s\n' plpgsql
     ;;
-  CREATE\ EXTENSION* | *gin_trgm_ops* | *'FROM trgm_smoke'* | *"digest('pv', 'sha256')"* | *'NOT ssl_is_used()'*)
+  CREATE\ EXTENSION* | *gin_trgm_ops* | *'FROM trgm_smoke'* | *"digest('pv', 'sha256')"* | *'NOT ssl_is_used()'* | *'::vector <->'*)
     printf '%s\n' "$sql" >>"$PV_TEST_POSTGRES_PSQL_LOG"
     case "$sql" in
       SELECT*) printf '%s\n' t ;;
@@ -6360,6 +6397,24 @@ fn write_rar_source_archive(path: &Utf8Path) -> Result<()> {
 
     let encoder = builder.into_inner()?;
     encoder.finish()?;
+    Ok(())
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "release tooling tests create source tarball fixtures directly"
+)]
+fn write_pgvector_source_archive(path: &Utf8Path) -> Result<()> {
+    let file = std::fs::File::create(path)?;
+    let encoder = GzEncoder::new(file, Compression::default());
+    let mut builder = Builder::new(encoder);
+    append_archive_file(&mut builder, "pgvector-source/.pv-pgvector", b"")?;
+    append_archive_file(
+        &mut builder,
+        "pgvector-source/LICENSE",
+        b"license fixture\n",
+    )?;
+    builder.into_inner()?.finish()?;
     Ok(())
 }
 

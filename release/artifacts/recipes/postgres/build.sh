@@ -17,6 +17,8 @@ OPENSSL_BUNDLE_ARCHIVE=${PV_POSTGRES_OPENSSL_BUNDLE_ARCHIVE:-}
 recipe_dir="$ROOT/release/artifacts/recipes/postgres"
 # shellcheck source=/dev/null
 . "$recipe_dir/openssl.env"
+# shellcheck source=/dev/null
+. "$recipe_dir/pgvector.env"
 DEPLOYMENT_TARGET=$PV_POSTGRES_DEPLOYMENT_TARGET
 
 need cargo
@@ -189,6 +191,7 @@ copy_install_tree() {
   cp "$recipe_dir/LICENSE" "$root_dir/LICENSE"
   cp "$recipe_dir/NOTICE" "$root_dir/NOTICE"
   cp "$openssl_prefix/LICENSE.txt" "$root_dir/OPENSSL-LICENSE"
+  cp "$pgvector_source_dir/LICENSE" "$root_dir/PGVECTOR-LICENSE"
   cp "$recipe_dir/THIRD-PARTY-NOTICES" "$root_dir/THIRD-PARTY-NOTICES"
 }
 
@@ -206,6 +209,7 @@ export PV_UPSTREAM_VERSION
 artifact_basename=$(artifact_basename postgres "$PV_ARTIFACT_VERSION" "$PV_PLATFORM")
 work_dir="$OUT_DIR/work/postgres-$PV_TRACK-$artifact_basename"
 source_archive="$SOURCE_CACHE_DIR/postgresql-$PV_UPSTREAM_VERSION.tar.gz"
+pgvector_archive="$SOURCE_CACHE_DIR/pgvector-$PV_POSTGRES_PGVECTOR_VERSION.tar.gz"
 source_extract_dir="$work_dir/postgresql-source"
 openssl_prefix=${PV_POSTGRES_OPENSSL_PREFIX:-"$work_dir/openssl-$PV_POSTGRES_OPENSSL_VERSION"}
 local_openssl_bundle="$work_dir/postgres-openssl.tar.gz"
@@ -233,6 +237,8 @@ PV_RECIPE_PLATFORM="$PLATFORM" \
   "$recipe_dir/dependencies.sh" "$dependency_command" "$dependency_bundle" "$openssl_prefix"
 download_source "$source_archive" "$PV_SOURCE_URL" "$PV_SOURCE_SHA256"
 source_dir=$(extract_source Postgres "$source_archive" "$source_extract_dir")
+download_source "$pgvector_archive" "$PV_POSTGRES_PGVECTOR_SOURCE_URL" "$PV_POSTGRES_PGVECTOR_SOURCE_SHA256"
+pgvector_source_dir=$(extract_source pgvector "$pgvector_archive" "$work_dir/pgvector-source")
 
 set --
 case "$PLATFORM" in
@@ -258,6 +264,12 @@ esac
   make -j "$BUILD_JOBS" world-bin pkglibdir="$install_dir/lib/postgresql"
   make install-world-bin pkglibdir="$install_dir/lib/postgresql"
 )
+(
+  cd "$pgvector_source_dir"
+  # Use PostgreSQL's installed build settings without tuning for the runner's CPU.
+  make -j "$BUILD_JOBS" PG_CONFIG="$install_dir/bin/pg_config" OPTFLAGS=
+  make install PG_CONFIG="$install_dir/bin/pg_config" OPTFLAGS=
+)
 
 copy_install_tree "$install_dir" "$root_dir" "$openssl_prefix" "$extension_catalog" "$actual_extension_catalog"
 COPYFILE_DISABLE=1 tar -czf "$archive" -C "$work_dir" "$artifact_basename"
@@ -278,9 +290,11 @@ write_record \
   "$PV_MINIMUM_PV_VERSION" \
   --license-file LICENSE \
   --license-file OPENSSL-LICENSE \
+  --license-file PGVECTOR-LICENSE \
   --notice-file NOTICE \
   --notice-file THIRD-PARTY-NOTICES \
-  --source-input openssl "$PV_POSTGRES_OPENSSL_SOURCE_URL" "$PV_POSTGRES_OPENSSL_SOURCE_SHA256"
+  --source-input openssl "$PV_POSTGRES_OPENSSL_SOURCE_URL" "$PV_POSTGRES_OPENSSL_SOURCE_SHA256" \
+  --source-input pgvector "$PV_POSTGRES_PGVECTOR_SOURCE_URL" "$PV_POSTGRES_PGVECTOR_SOURCE_SHA256"
 
 PV_POSTGRES_EXTENSION_CATALOG="$extension_catalog" \
   PV_POSTGRES_PLATFORM="$PV_PLATFORM" \
