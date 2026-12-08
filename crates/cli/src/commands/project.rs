@@ -420,7 +420,7 @@ pub(crate) fn open(
     streams: &mut Streams<'_>,
 ) -> Result<ExitCode, ExecuteError> {
     let paths = pv_paths(environment)?;
-    let database = Database::open(&paths)?;
+    let database = super::open_database_for_reading(&paths)?;
     let (project, hostname) = match args.hostname {
         Some(selector) => {
             let project = resolve_project_selector(&database, &selector)?;
@@ -453,7 +453,7 @@ pub(crate) fn env(
     streams: &mut Streams<'_>,
 ) -> Result<ExitCode, ExecuteError> {
     let paths = pv_paths(environment)?;
-    let database = Database::open(&paths)?;
+    let database = super::open_database_for_reading(&paths)?;
     let project = resolve_project(&database, args.hostname.as_deref(), environment)?;
     let config_file = ProjectConfigFile::read_from_root(&project.path)?;
     let serves_http = project.mode == ProjectMode::Served && config_file.config.serve;
@@ -501,7 +501,7 @@ pub(crate) fn list(
     streams: &mut Streams<'_>,
 ) -> Result<ExitCode, ExecuteError> {
     let paths = pv_paths(environment)?;
-    let database = Database::open(&paths)?;
+    let database = super::open_database_for_reading(&paths)?;
     let mut projects = database.projects()?;
     projects.sort_by(|left, right| {
         super::project_display_name(left)
@@ -680,7 +680,7 @@ fn resolve_open_project(
     }
 
     if !streams.interactive {
-        return Err(CliError::ProjectNotResolved.into());
+        return Err(super::unresolved_project_error(database, &current_dir)?);
     }
 
     let mut projects = database
@@ -798,9 +798,10 @@ fn resolve_project(
     }
 
     let current_dir = current_dir(environment)?;
-    database
-        .nearest_project_for_path(&current_dir)?
-        .ok_or_else(|| CliError::ProjectNotResolved.into())
+    match database.nearest_project_for_path(&current_dir)? {
+        Some(project) => Ok(project),
+        None => Err(super::unresolved_project_error(database, &current_dir)?),
+    }
 }
 
 fn resolve_project_selector(

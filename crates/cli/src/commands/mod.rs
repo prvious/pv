@@ -2,9 +2,10 @@ use std::io;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use camino::Utf8PathBuf;
+use ::daemon::DaemonError;
+use camino::{Utf8Path, Utf8PathBuf};
 use platform::PlatformCapability;
-use state::{PvPaths, RuntimeObservedStatus, StateError};
+use state::{Database, PvPaths, RuntimeObservedStatus, StateError};
 
 use crate::args::{Cli, Command};
 use crate::environment::Environment;
@@ -433,6 +434,36 @@ async fn request_project_reconciliation_async(
     Ok(job)
 }
 
+/// Whether the operating system refused to connect to the daemon socket, as an agent sandbox does,
+/// rather than finding no daemon behind it.
+fn daemon_connection_denied(error: &DaemonError) -> bool {
+    matches!(error, DaemonError::Io(source) if source.kind() == io::ErrorKind::PermissionDenied)
+}
+
+/// Opens `pv.db` for a command that only reads it. Current state opens read-only, so the command
+/// writes nothing and works where `~/.pv` is read-only, as inside a coding agent's sandbox. A
+/// missing or outdated database is created or migrated as for any other command.
+fn open_database_for_reading(paths: &PvPaths) -> Result<Database, ExecuteError> {
+    match Database::open_current_read_only(paths) {
+        Ok(Some(database)) => return Ok(database),
+        Ok(None) => {}
+        // `pv.db-wal` and `pv.db-shm` are missing and can't be created here.
+        Err(error) if error.is_write_denied() => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    Database::open(paths).map_err(|error| {
+        if error.is_write_denied() {
+            CliError::StateNotWritable {
+                path: paths.root().to_path_buf(),
+            }
+            .into()
+        } else {
+            error.into()
+        }
+    })
+}
+
 /// The name users know a Project by: its slug when resource-only, otherwise
 /// its primary hostname.
 fn project_display_name(project: &state::ProjectRecord) -> &str {
@@ -444,6 +475,25 @@ fn project_display_name(project: &state::ProjectRecord) -> &str {
         .primary_hostname
         .as_deref()
         .unwrap_or(project.slug.as_str())
+}
+
+/// The error for a current directory that resolves to no Project. Inside a Git checkout nested in
+/// a linked Project, such as a worktree PV hasn't linked yet, it names that checkout.
+fn unresolved_project_error(
+    database: &Database,
+    current_dir: &Utf8Path,
+) -> Result<ExecuteError, ExecuteError> {
+    if let Some(checkout) = state::fs::git_checkout_root(current_dir)?
+        && let Some(parent) = checkout.parent()
+        && database.nearest_project_for_path(parent)?.is_some()
+    {
+        return Ok(CliError::ProjectNotLinkedInCheckout {
+            checkout: checkout.to_path_buf(),
+        }
+        .into());
+    }
+
+    Ok(CliError::ProjectNotResolved.into())
 }
 
 /// Reports a system file PV must not touch because it is not PV-owned or

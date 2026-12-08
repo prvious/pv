@@ -317,7 +317,7 @@ pub(crate) fn shim_with_args_and_env(
     runtime_lifecycle_lock: Option<RuntimeLifecycleLock>,
 ) -> Result<ExitCode, ExecuteError> {
     let paths = pv_paths(environment)?;
-    let database = Database::open(&paths)?;
+    let database = super::open_database_for_reading(&paths)?;
     let runtime = resolve_php_runtime_for_shim(&paths, &database, environment)?;
     let installed = installed_php(&database, &runtime.track)?;
     resources::ensure_php_track_defaults(&paths, &runtime.track)?;
@@ -605,9 +605,10 @@ fn resolve_current_project(
 ) -> Result<ProjectRecord, ExecuteError> {
     let current_dir = current_dir(environment)?;
 
-    database
-        .nearest_project_for_path(&current_dir)?
-        .ok_or_else(|| CliError::ProjectNotResolved.into())
+    match database.nearest_project_for_path(&current_dir)? {
+        Some(project) => Ok(project),
+        None => Err(super::unresolved_project_error(database, &current_dir)?),
+    }
 }
 
 fn resource_commands(

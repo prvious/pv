@@ -1,5 +1,6 @@
 use std::io;
 
+use camino::Utf8PathBuf;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -91,12 +92,22 @@ pub enum CliError {
     ProjectNotResolved,
 
     #[error(
+        "this directory is in a Git checkout with no linked Project: {checkout}\nPV links each Git worktree of a linked Project on its own; `pv jobs` and `pv status` show its setup and any failure. To link this checkout yourself, run `pv link` in it."
+    )]
+    ProjectNotLinkedInCheckout { checkout: Utf8PathBuf },
+
+    #[error(
         "no linked Project matches `{selector}`\nRun `pv list` to see linked Projects and their hostnames."
     )]
     ProjectSelectorNotFound { selector: String },
 
     #[error("no linked Project serves HTTP, so there is nothing to open")]
     NoServedProjects,
+
+    #[error(
+        "PV must create or update its state in {path} before it can read it, and this process may not write there, as inside a coding agent's sandbox\nRun `pv list` once outside the sandbox, then try again."
+    )]
+    StateNotWritable { path: Utf8PathBuf },
 
     #[error(
         "Project selector `{selector}` matches slug `{selector}` and hostname `{hostname}` on different Projects; pass the full `{hostname}` hostname"
