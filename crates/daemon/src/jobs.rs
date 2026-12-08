@@ -383,10 +383,7 @@ pub(crate) async fn run_job(
                 )
                 .await;
             }
-            Err(error) => {
-                let detail = error.to_string();
-                format!("{detail:.256}")
-            }
+            Err(error) => error.to_string(),
         },
         ("update", "system") => {
             return run_update_job(paths, gateway_listeners, queue, transport, runtime_catalog)

@@ -1,6 +1,6 @@
 ---
 source: crates/daemon/tests/it/daemon_foundation.rs
-expression: "(invalid_json, invalid_encoding, unknown_command)"
+expression: "(invalid_json, invalid_encoding, unknown_command, duplicate_version)"
 ---
 (
     [
@@ -21,7 +21,15 @@ expression: "(invalid_json, invalid_encoding, unknown_command)"
     ],
     [
         Object {
-            "message": String("invalid daemon request: unknown variant `unknown`, expected one of `health`, `run_job`, `managed_resource_update_check` at line 1 column 42; if PV was updated, run `pv daemon:restart`"),
+            "message": String("unrecognized daemon command; if PV was updated, run `pv daemon:restart`"),
+            "protocol_version": Number(3),
+            "status": String("error"),
+            "type": String("response"),
+        },
+    ],
+    [
+        Object {
+            "message": String("invalid daemon request: duplicate field `protocol_version` at line 1 column 59"),
             "protocol_version": Number(3),
             "status": String("error"),
             "type": String("response"),

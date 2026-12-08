@@ -83,17 +83,17 @@ pub struct ReconciliationDebouncer {
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum ReconciliationScopeParseError {
-    #[error("unknown reconciliation scope `{scope}`")]
+    #[error("unknown reconciliation scope `{scope:.256}`")]
     UnknownScope { scope: String },
 
-    #[error("reconciliation scope `{scope}` has {actual} components; expected {expected}")]
+    #[error("reconciliation scope `{scope:.256}` has {actual} components; expected {expected}")]
     InvalidComponentCount {
         scope: String,
         expected: usize,
         actual: usize,
     },
 
-    #[error("reconciliation scope `{scope}` has an empty {component} component")]
+    #[error("reconciliation scope `{scope:.256}` has an empty {component} component")]
     EmptyComponent {
         scope: String,
         component: &'static str,

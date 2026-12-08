@@ -539,13 +539,8 @@ async fn handle_connection(
     let mut transport = protocol::transport(stream);
     let request = match read_request_line(&mut transport).await {
         Ok(Some(line)) => serde_json::from_str::<DaemonRequest>(&line).map_err(|error| {
-            let hint = if error.is_data() {
-                "; if PV was updated, run `pv daemon:restart`"
-            } else {
-                ""
-            };
             let detail = error.to_string();
-            format!("{detail:.256}{hint}")
+            format!("{detail:.256}")
         }),
         Ok(None) => return Ok(()),
         Err(error) => Err(error.to_string()),
@@ -612,6 +607,17 @@ async fn handle_connection(
                     write_line(&mut transport, &DaemonResponse::error(error.to_string())).await?;
                 }
             }
+
+            Ok(())
+        }
+        DaemonCommand::Unknown => {
+            write_line(
+                &mut transport,
+                &DaemonResponse::error(
+                    "unrecognized daemon command; if PV was updated, run `pv daemon:restart`",
+                ),
+            )
+            .await?;
 
             Ok(())
         }

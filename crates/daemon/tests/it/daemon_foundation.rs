@@ -255,9 +255,11 @@ async fn invalid_job_requests_return_errors_without_recording_jobs() -> Result<(
     let daemon = daemon::RunningDaemon::start(paths.clone(), crate::host::test_host()?).await?;
 
     let mut replies = Vec::new();
+    let long_scope = format!("project:{}:", "x".repeat(256));
     for (kind, scope) in [
         ("unsupported", "system"),
         ("reconcile", "project:"),
+        ("reconcile", long_scope.as_str()),
         ("update", "project:project_1"),
     ] {
         replies.push(
@@ -2642,6 +2644,12 @@ async fn undecodable_requests_return_errors_and_daemon_stays_healthy() -> Result
         }),
     )
     .await?;
+    let duplicate_version_request = format!(
+        r#"{{"command":"health","protocol_version":{version},"protocol_version":{version}}}"#,
+        version = daemon::PROTOCOL_VERSION,
+    );
+    let duplicate_version =
+        request_lines_from_bytes(&paths, duplicate_version_request.as_bytes()).await?;
     let client_paths = paths.clone();
     let health = tokio::task::spawn_blocking(move || daemon::health_blocking(client_paths)).await?;
 
@@ -2649,10 +2657,20 @@ async fn undecodable_requests_return_errors_and_daemon_stays_healthy() -> Result
 
     assert!(Database::open(&paths)?.recent_jobs()?.is_empty());
     health?;
-    for reply in [&invalid_json, &invalid_encoding, &unknown_command] {
+    for reply in [
+        &invalid_json,
+        &invalid_encoding,
+        &unknown_command,
+        &duplicate_version,
+    ] {
         assert_eq!(reply.len(), 1, "expected one error reply, got {reply:?}");
     }
-    assert_debug_snapshot!((invalid_json, invalid_encoding, unknown_command));
+    assert_debug_snapshot!((
+        invalid_json,
+        invalid_encoding,
+        unknown_command,
+        duplicate_version
+    ));
 
     Ok(())
 }

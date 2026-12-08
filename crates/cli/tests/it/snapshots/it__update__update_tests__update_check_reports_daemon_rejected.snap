@@ -9,5 +9,5 @@ RunOutput {
         ),
     ),
     stdout: "",
-    stderr: "error: pv update --check failed: invalid daemon request: unknown command; if PV was updated, run `pv daemon:restart`\n",
+    stderr: "error: pv update --check failed: unrecognized daemon command; if PV was updated, run `pv daemon:restart`\n",
 }

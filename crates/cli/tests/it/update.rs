@@ -593,7 +593,7 @@ mod update_tests {
     #[test]
     fn update_check_reports_daemon_and_app_manifest_failures() -> anyhow::Result<()> {
         let daemon_rejected = daemon_error_response(
-            "invalid daemon request: unknown command; if PV was updated, run `pv daemon:restart`",
+            "unrecognized daemon command; if PV was updated, run `pv daemon:restart`",
         );
         let cases = [
             (
