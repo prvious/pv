@@ -692,20 +692,20 @@ Updated as steps land. A step is done when its pull request merges and its "How 
 | Step | Pull request | State |
 |---|---|---|
 | 0.2 | #529 | open |
-| 1.1 | #530 | open; Linux x86-64 96.9 MB, macOS arm64 95.1 MB (from 526 MB); start-and-query passed on both |
+| 1.1 | #530 | open; CI green; Linux x86-64 96.9 MB, macOS arm64 95.1 MB (from 526 MB); start-and-query passed on both |
 | 1.2, 1.3 | — | trial builds running |
-| 1.4 | #534 | open, reviewed |
-| 1.5 | #532 | open, reviewed |
-| 1.6 | #535 | open, reviewed |
+| 1.4 | #534 | open, reviewed, CI green |
+| 1.5 | #532 | open, reviewed, CI green |
+| 1.6 | #535 | open, reviewed, CI green |
 | 1.7 | #531 | open, reviewed, CI green |
-| 1.8 | #536 | open, reviewed |
-| 1.9 | #539 | open, reviewed |
-| 1.10 | #541 | open, reviewed |
-| 1.11 | #538 | open, reviewed |
-| 1.12 | #542 | open, reviewed |
-| 1.13 | #537 | open, reviewed |
-| 1.14 | #533 | open, reviewed |
-| 1.15 | #540 | open, reviewed; "green for a week" checkable only after merge |
+| 1.8 | #536 | open, reviewed, CI green |
+| 1.9 | #539 | open, reviewed, CI green |
+| 1.10 | #541 | open, reviewed, CI green |
+| 1.11 | #538 | open, reviewed, CI green |
+| 1.12 | #542 | open, reviewed, CI green |
+| 1.13 | #537 | open, reviewed, CI green |
+| 1.14 | #533 | open, reviewed, CI green |
+| 1.15 | #540 | open, reviewed, CI green; "green for a week" checkable only after merge |
 
 Corrections found while carrying out the plan:
 
