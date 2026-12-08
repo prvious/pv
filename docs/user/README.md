@@ -208,6 +208,12 @@ pv project:env acme.test --json
 
 `pv project:env` prints generated secrets because it is the explicit Project environment command.
 
+### HTTPS from PHP to .test sites
+
+After `pv setup`, PHP streams, cURL, and Composer can verify PV-served `.test` sites out of the box. On macOS, PV's PHP trusts Mozilla's public roots and PV's local CA while it is trusted. PV's PHP does not read the macOS keychain, so it does not trust certificate authorities you or your organization added there, such as a corporate proxy or an internal CA. To trust one, set `openssl.cafile` or `curl.cainfo` in the track's `~/.pv/resources/php/<track>/etc/php.ini` to the path of a CA bundle that contains it.
+
+Node uses its bundled roots by default on macOS. For a Node process calling a `.test` site, set `NODE_EXTRA_CA_CERTS="$HOME/.pv/certificates/ca.pem"` before starting it.
+
 ## Managed Resources
 
 PV manages runtime artifacts as desired state. Install, update, list, and uninstall commands are available per resource:
