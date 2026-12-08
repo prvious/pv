@@ -4,39 +4,41 @@ PV watches the Git worktrees of every Project linked in a repository's main chec
 
 ## What a worktree gets
 
-- **Its own Project:** a slug and hostname of `<source-slug>-<worktree-directory>`, such as `acme-happy-otter.test`. The name comes from the worktree's directory name, not the branch. Some agent apps name every worktree directory after the repository, giving `acme-acme.test`, `acme-acme-1.test` and so on. Always look the hostname up.
-- **Its own data:** every allocation in its `pv.yml` gets a new database, Redis key prefix or bucket. Nothing falls back to the main checkout's database.
-- **A copied `.env`:** if the worktree has no env file, PV copies the main checkout's and clears its PV block, then renders the worktree's own values. It never overwrites an existing env file.
-- **Its own config:** the worktree reads only its own `pv.yml`, the one committed on its branch.
+- **Its own Project:** the slug is based on `<source-slug>-<worktree-directory>`. If served, the hostname is the slug plus `.test`, such as `acme-happy-otter.test`. Collisions can add a numeric suffix. Always look up the hostname.
+- **Its own data:** each declared allocation gets its own database, Redis key prefix or bucket. Check the application's connection before using it, especially if the worktree already had an env file.
+- **A copied env file:** if the configured env file is absent in the worktree and exists in the source Project, PV copies it before `prepare`, restores values marked `# pv: ` and clears the PV block. Restored values can still point at the source checkout's database. Keep database writes out of `prepare`. Reconciliation then renders the worktree's values.
+- **Its own config:** PV reads the Project config on disk in the worktree, with defaults when the file is absent.
 - **Monorepos:** each linked member gets its own Project. If `apps/web` and `apps/api` are linked in the main checkout, a worktree at `../feat` gets Projects at `../feat/apps/web` and `../feat/apps/api`.
 
 ## Wait until it is ready
 
 A new worktree passes through these stages:
 
-1. **Discovery.** Usually within a second of Git creating the worktree. If its `pv.yml` declares approved `prepare` hooks, PV runs them first, which can take minutes for `composer install`.
+1. **Discovery.** Usually within a second of Git creating the worktree. PV runs `prepare` before linking when [both hook lists are approved](#hooks). If `prepare` fails, discovery stays blocked until the daemon restarts. Ask the developer to fix the cause in the hook error and follow its `pv daemon:restart` hint. If discovery stalls before any hook job appears, check `pv logs` for the discovery error.
 2. **Linked.** `pv list --json` lists a Project whose `path` is inside the worktree.
-3. **Data ready and served.** PV adds the route only after the worktree's databases and env are in place. So the first HTTP response from `https://<hostname>`, whatever its status code, shows both; until then the TLS handshake fails. A resource-only Project has no route, so `env: "rendered"` is the only sign, and only when `pv.yml` maps env values. `env: "none"` says nothing about readiness. If you can't make the request, as inside a sandbox, say that readiness is unconfirmed.
-4. **Setup.** If `pv.yml` declares `setup` hooks, PV runs them once after the first successful reconciliation, for example migrations or `npm run build`. The page can load before setup finishes.
+3. **First reconciliation.** PV holds a discovered Project's route until its first successful allocation and env reconciliation. For a served Project, check its exact URL and distinguish Gateway errors from application responses. For a resource-only Project, check `pv status --json` for failures and probe the allocations you need with the application's connection or a client. `env` in `pv list --json` describes env state only. Report readiness as unconfirmed if the available evidence is inconclusive or the sandbox blocks your checks.
+4. **Setup.** After the first successful reconciliation, PV runs declared `setup` hooks once, subject to the [hook approval rules](#hooks). The page can load before setup finishes.
 
 To follow setup, look at `pv jobs --json` for entries with `kind: "hooks"`:
 
 - `scope` is `project:<id>` (the `id` from `pv list --json`), or `worktree:<source-id>:<worktree-id>` before the worktree is linked.
-- `status` shows whether the run is still `running`, `succeeded` or `failed`. A failed run's `error` names the command, its exit status and its log, `~/.pv/logs/hooks/project-<id>.log`.
-- A run skipped because the hooks aren't approved completes with a summary that names `pv hooks:trust`. Tell the developer that setup didn't run, and why. Approving with `pv hooks:trust` doesn't rerun it; `pv link` in the worktree asks for approval and runs the hooks.
+- `status` is `running`, `succeeded` or `failed`. Read `summary` or `error` for the phase and outcome. Daemon hook runs include their log path when a log was written. Job history is bounded.
+- A run skipped for lack of approval can show `succeeded` with a `summary` that says it was skipped and names `pv hooks:trust`. Tell the developer which phase was skipped. `pv hooks:trust` records approval only.
 
-Until a worktree has its own Project, don't run `pv php:use`, `pv unlink`, `pv open` or `pv project:env` inside it. Some PV versions resolve those to the main checkout's Project when the worktree sits inside it, as `.claude/worktrees/<name>` does.
+Wait for the worktree to be linked, its first reconciliation to succeed, and any active hooks to finish before asking the developer to rerun hooks with `pv link <path>`. Pass the exact Project `path` from `pv list --json`, or run bare `pv link` from that directory. Bare `pv link` uses the current directory, so the worktree root is correct only for a Project at that root. From the worktree root of a monorepo, run `pv link apps/web` for the `apps/web` Project. Linking the path before PV discovers it can register it as an ordinary Project.
+
+Until the worktree has a matching Project, report it as unlinked. Current-directory Project lookup stops at the Git checkout boundary, and the PHP and Composer shims use global PHP when no Project matches.
 
 Before handing over a worktree URL, say what you verified: the Project exists, its URL answers, and setup succeeded, was skipped, or isn't declared. Say which of these you couldn't check.
 
 ## Hooks
 
-`pv.yml` may declare shell commands under `hooks.prepare` and `hooks.setup`. PV runs them only after the developer approves each command's exact text with `pv hooks:trust` in a terminal. Worktrees share the main checkout's approvals for the same folder. A changed or new command needs approval again. Without approval, PV links and provisions the worktree and skips both lists.
+Project config may declare shell commands under `hooks.prepare` and `hooks.setup`. PV runs them only after the developer approves each command's exact text in a terminal via `pv hooks:trust` or `pv link`. Worktrees share the main checkout's approvals for the same folder. A changed or new command needs approval again. One unapproved command in either list makes PV skip both lists. PV still links and provisions the worktree.
 
 ## Cleanup
 
-- **`git worktree remove`** (or `git worktree prune` after deleting the folder) makes PV unlink the worktree's Projects and **delete their databases, Redis keys and buckets**. That includes data on older service versions.
-- **`pv unlink`** inside the worktree keeps the data and stops PV from linking that worktree again until Git removes it.
+- **`git worktree remove`** (or `git worktree prune` after deleting the folder) makes PV unlink the Projects it discovered there and **queue deletion of their databases, Redis keys and buckets across tracks**. Failed cleanup stays pending in `pv status` and is retried on the next system reconciliation.
+- **`pv unlink`** from the discovered Project's directory keeps its data and opts that Project out of discovery for the life of the Git worktree registration.
 - **A deleted folder** that Git still registers stays linked and shows `status: "missing"`.
 
 Ask the developer before removing a worktree whose data they may want.

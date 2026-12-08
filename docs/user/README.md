@@ -218,17 +218,17 @@ If a Project still declares a forced-uninstalled track, reconciliation fails unt
 
 ## Coding Agents
 
-Coding agents such as Claude Code, Codex, Cursor and OpenCode don't know about PV unless the project tells them. Two pieces help: a skill that explains how to work with PV, and a short note in the project's agent instructions.
+Give coding agents a skill that explains how to work with PV and a short note in the project's agent instructions.
 
 ### Install the `pv` skill
 
-The [`pv` skill](../../skills/pv/SKILL.md) covers finding a Project's URL and databases, waiting for a new Git worktree, changing PHP or services through `pv.yml`, verifying over HTTPS, and troubleshooting. Install it into a project with [`skills`](https://github.com/vercel-labs/skills):
+The [`pv` skill](../../skills/pv/SKILL.md) covers finding a Project's URL and databases, checking a new Git worktree, changing PHP or services, verifying over HTTPS, and troubleshooting. The skill's source lives in `prvious/pv`, and a copy is published to the [Prvious skill catalogue](https://github.com/prvious/skills) at each stable release. Install the published skill into your project with the `skills` CLI.
 
 ```shell
-npx skills add prvious/pv --skill pv
+npx skills add prvious/skills --skill pv
 ```
 
-Or copy `skills/pv/` from this repository yourself. Codex, Cursor, OpenCode, Gemini CLI and Zed read `.agents/skills/pv/`. Claude Code reads `.claude/skills/pv/`.
+For a manual install, copy the catalogue's `skills/pv/` directory to the location your agent reads.
 
 ### Point agents at PV
 
@@ -237,16 +237,16 @@ Add this to the project's `AGENTS.md`. It names no hostnames or credentials, so 
 ```markdown
 ## Local environment
 
-This project is served locally by PV (https://github.com/prvious/pv). PV serves it over HTTPS at a `.test` hostname and runs its PHP version, databases and other services. Run `pv list --json` to find the URL, databases and readiness for the directory you are in, and use the `pv` skill for details. If `php` on `PATH` is not `~/.pv/bin/php`, use `~/.pv/bin/php`.
+PV (https://github.com/prvious/pv) manages this project's local environment. Run `pv list --json` to find the serving mode, hostname and recorded service tracks. Use the HTTPS `.test` URL for a served Project. In proxy mode, start the app's upstream server on the configured loopback port. Resource-only Projects have no URL. Use the `pv` skill to find database names and check readiness. For PHP commands, use `~/.pv/bin/php` if `php` on `PATH` resolves elsewhere.
 ```
 
-Claude Code reads `AGENTS.md` only when the project has no `CLAUDE.md`, and new Laravel applications ship both. Add `@AGENTS.md` on its own line in `CLAUDE.md`, or put the same section there.
+By default, Claude Code 2.1.277 and later reads `AGENTS.md` directly when it finds no project `CLAUDE.md`, `.claude/CLAUDE.md` or `CLAUDE.local.md` in the working directory or above it. If you use `CLAUDE.md`, add `@AGENTS.md` on its own line there or put the same section there. [Claude Code project instructions](https://code.claude.com/docs/en/memory#agentsmd)
 
 ### Laravel Boost
 
-Laravel Boost includes every file under `.ai/guidelines/` in the instructions it generates. To include PV, save the section above as `.ai/guidelines/pv.md` and run `php artisan boost:update`.
+Laravel Boost loads `.md` and `.blade.php` guidelines from `.ai/guidelines/`. If Boost is configured to generate guidelines, save the section above as `.ai/guidelines/pv.md` and run `php artisan boost:update`.
 
-Boost adds its own Herd guideline when `APP_URL` contains `.test` and Laravel Herd is installed on the machine. That guideline tells agents the site is served by Herd. If you have Herd installed but use PV, add `'herd'` to `guidelines.exclude` in `config/boost.php` and run `php artisan boost:update` again.
+Boost can add its Herd guideline when the configured app URL contains `.test` and Herd is installed. It skips that guideline when Sail is selected. If Boost adds the Herd guideline to your PV project, add `'herd'` to `guidelines.exclude` in `config/boost.php` and run `php artisan boost:update` again.
 
 ## Update
 
