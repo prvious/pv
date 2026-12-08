@@ -902,7 +902,7 @@ spc-php-extra-ldflags=-Wl,-export_dynamic -framework CoreFoundation -framework C
 spc-frankenphp-ldflags=-Wl,-export_dynamic\n\
 spc-pkg-config=pkg-config\n\
 spc-pkg-config-libdir={pkg_config_libdir}\n\
-argv=[build:php][json,mbregex][--build-shared=redis,xdebug,imagick,rar][--with-libs=freetype,libjpeg,libavif,libwebp][--build-cli][--build-frankenphp][--enable-zts][--with-config-file-path=/var/empty/com.prvious.pv/php][--with-config-file-scan-dir=/var/empty/com.prvious.pv/php/conf.d][--dl-with-php=8.4.20][--dl-retry=3][--dl-custom-local][ext-rar:{rar_source_dir}][--dl-custom-local][php-src:{php_source_dir}][--dl-custom-local][frankenphp:{frankenphp_source_dir}]\n",
+argv=[build:php][json,mbregex][--build-shared=redis,xdebug,imagick,rar][--with-packages=freetype,libjpeg,libavif,libwebp][--build-cli][--build-frankenphp][--enable-zts][--with-config-file-path=/var/empty/com.prvious.pv/php][--with-config-file-scan-dir=/var/empty/com.prvious.pv/php/conf.d][--dl-with-php=8.4.20][--dl-retry=3][--dl-custom-local][ext-rar:{rar_source_dir}][--dl-custom-local][php-src:{php_source_dir}][--dl-custom-local][frankenphp:{frankenphp_source_dir}]\n",
         run.out_dir
     );
 
@@ -918,10 +918,11 @@ argv=[build:php][json,mbregex][--build-shared=redis,xdebug,imagick,rar][--with-l
         run.spc_log
     );
     let expected_curl_log = format!(
-        "argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://sources.example.test/php.tar.gz][-o][{}/sources/php-8.4.20-source.tar.gz]\n\
+        "argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://github.com/crazywhalecc/static-php-cli/releases/download/0.0.0/spc-macos-aarch64.tar.gz][-o][{}/work/php-pair-8.4-darwin-arm64/spc-macos-aarch64.tar.gz]\n\
+argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://sources.example.test/php.tar.gz][-o][{}/sources/php-8.4.20-source.tar.gz]\n\
 argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://sources.example.test/frankenphp.tar.gz][-o][{}/sources/frankenphp-8.4.20-frankenphp1.12.3-pv1-source.tar.gz]\n\
 argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://sources.example.test/php-rar.tar.gz][-o][{}/sources/php-rar-0123456789abcdef0123456789abcdef01234567-source.tar.gz]\n",
-        run.out_dir, run.out_dir, run.out_dir
+        run.out_dir, run.out_dir, run.out_dir, run.out_dir
     );
     assert_eq!(run.curl_log, expected_curl_log);
     assert!(run.php_record_json.is_some(), "PHP record was not written");
@@ -995,6 +996,19 @@ fn php_macos_pair_builds_sqlsrv_extensions_for_both_artifacts() -> Result<()> {
         );
     }
 
+    Ok(())
+}
+
+#[test]
+fn php_build_recipe_rejects_mismatched_staticphp_checksum() -> Result<()> {
+    let run = run_php_build_recipe_smoke_with_options(BuildRecipeOptions {
+        invalid_staticphp_checksum: true,
+        ..default_build_recipe_options()
+    })?;
+
+    assert_eq!(run.output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&run.output.stderr).contains("checksum mismatch"));
+    assert!(run.spc_log.is_empty());
     Ok(())
 }
 
@@ -2957,6 +2971,7 @@ struct BackingBuildRecipeRun {
 struct BuildRecipeOptions<'a> {
     platform: &'a str,
     invalid_elf: bool,
+    invalid_staticphp_checksum: bool,
     recipe_track: &'a str,
     php_version: &'a str,
     frankenphp_version: &'a str,
@@ -4078,6 +4093,7 @@ fn default_build_recipe_options() -> BuildRecipeOptions<'static> {
     BuildRecipeOptions {
         platform: "darwin-arm64",
         invalid_elf: false,
+        invalid_staticphp_checksum: false,
         recipe_track: "8.4",
         php_version: "8.4.20",
         frankenphp_version: "1.12.3",
@@ -4105,6 +4121,7 @@ fn run_php_build_recipe_smoke_with_options(
     let source_archive = tempdir.path().join("source.tar.gz");
     let php_source_archive = tempdir.path().join("php-source.tar.gz");
     let rar_source_archive = tempdir.path().join("php-rar-source.tar.gz");
+    let spc_archive = tempdir.path().join("staticphp.tar.gz");
     let curl_log = tempdir.path().join("curl.log");
     let spc_log = tempdir.path().join("spc.log");
     let validate_log = tempdir.path().join("validate.log");
@@ -4137,7 +4154,9 @@ fn run_php_build_recipe_smoke_with_options(
         write_fake_macho_file(&fake_bin.join("file"))?;
         write_fake_pkg_config(&fake_bin.join("pkg-config"))?;
     }
-    write_fake_spc(&fake_bin.join("spc"))?;
+    let spc = tempdir.path().join("spc");
+    write_fake_spc(&spc)?;
+    write_single_file_archive(&spc_archive, "spc", &read_bytes(&spc)?)?;
     write_file(&curl_log, "")?;
     write_file(&deleted_rpath_log, "")?;
     write_file(&install_name_log, "")?;
@@ -4145,8 +4164,33 @@ fn run_php_build_recipe_smoke_with_options(
     write_file(&spc_log, "")?;
     write_file(&validate_log, "")?;
 
-    let build_script = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../release/artifacts/recipes/php/build.sh");
+    let recipes = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../../release/artifacts/recipes");
+    let fixture_recipes = tempdir.path().join("release/artifacts/recipes");
+    create_dir_all(&fixture_recipes)?;
+    let copy = StdCommand::new("cp")
+        .arg("-R")
+        .arg(recipes.join("common.sh"))
+        .arg(recipes.join("php"))
+        .arg(&fixture_recipes)
+        .output()?;
+    assert!(copy.status.success(), "{}", command_output_debug(&copy));
+    let spc_checksum = if options.invalid_staticphp_checksum {
+        "0".repeat(64)
+    } else {
+        file_sha256(&spc_archive)?
+    };
+    let fixture_recipe = fixture_recipes.join("php");
+    write_file(
+        &fixture_recipe.join("staticphp.env"),
+        &format!(
+            "PV_STATICPHP_VERSION=0.0.0\n\
+             PV_STATICPHP_MACOS_AARCH64_SHA256={spc_checksum}\n\
+             PV_STATICPHP_MACOS_X86_64_SHA256={spc_checksum}\n\
+             PV_STATICPHP_LINUX_AARCH64_SHA256={spc_checksum}\n\
+             PV_STATICPHP_LINUX_X86_64_SHA256={spc_checksum}\n"
+        ),
+    )?;
+    let build_script = fixture_recipe.join("build.sh");
     let mut command = StdCommand::new(build_script);
     command
         .env("PATH", format!("{fake_bin}:/usr/bin:/bin:/usr/sbin:/sbin"))
@@ -4203,6 +4247,7 @@ fn run_php_build_recipe_smoke_with_options(
             file_sha256(&php_source_archive)?,
         )
         .env("PV_TEST_RAR_SOURCE_ARCHIVE", &rar_source_archive)
+        .env("PV_TEST_SPC_ARCHIVE", &spc_archive)
         .env(
             "PV_TEST_RAR_SOURCE_SHA256",
             file_sha256(&rar_source_archive)?,
@@ -5042,6 +5087,9 @@ done
 
 [ -n "$output" ] || exit 78
 case "$url" in
+  https://github.com/crazywhalecc/static-php-cli/releases/download/0.0.0/spc-*.tar.gz)
+    cp "$PV_TEST_SPC_ARCHIVE" "$output"
+    ;;
   https://sources.example.test/php.tar.gz)
     cp "$PV_TEST_PHP_SOURCE_ARCHIVE" "$output"
     ;;
