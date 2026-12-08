@@ -1147,6 +1147,8 @@ The curated third-party SQL extension set is `vector`, `pgmq`, `pg_partman`, `po
 
 Extensions are packaged as available for an explicit `CREATE EXTENSION`; PV does not automatically create them in user databases. `plpgsql`, which `initdb` installs, is the only extension initially installed in a new database cluster.
 
+The PostgreSQL 17 and 18 artifacts bundle pgvector.
+
 Stable PostgreSQL artifact publication requires both `darwin-arm64` and `darwin-amd64` artifacts built and validated on their native platforms. Each packaged artifact is tested after relocation from its build and staging paths.
 
 Installing an extension's files does not automatically preload it. PostgreSQL preload selection is PV-owned desired state scoped to a PostgreSQL track because one running track is shared by every Project that uses it. The selection accepts only PV-allowlisted modules and defaults to an empty list; it is not Project-local.

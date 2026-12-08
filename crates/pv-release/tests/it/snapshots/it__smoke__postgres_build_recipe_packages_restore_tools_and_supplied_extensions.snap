@@ -13,4 +13,9 @@ Array [
         "source_sha256": String("02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584"),
         "source_url": String("https://zlib.net/fossils/zlib-1.4.tar.gz"),
     },
+    Object {
+        "name": String("pgvector"),
+        "source_sha256": String("cac0b10c360f05b2d521200105ba3697e773d4cd3731f5a915a7e37ebe0bea85"),
+        "source_url": String("https://codeload.github.com/pgvector/pgvector/tar.gz/refs/tags/v0.8.7"),
+    },
 ]

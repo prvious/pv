@@ -5,3 +5,7 @@ The complete OpenSSL license is included as OPENSSL-LICENSE.
 This artifact statically links zlib 1.4, distributed under the zlib License.
 
 The complete zlib license is included as ZLIB-LICENSE.
+
+This artifact includes pgvector 0.8.7, distributed under the PostgreSQL License.
+
+The complete pgvector license is included as PGVECTOR-LICENSE.

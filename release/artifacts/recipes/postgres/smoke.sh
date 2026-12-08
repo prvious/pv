@@ -79,6 +79,16 @@ assert_query_true() {
   }
 }
 
+assert_vector_index() {
+  nearest_query="SELECT id FROM vector_smoke ORDER BY embedding <-> '[1,1,0]' LIMIT 1"
+  plan=$(run_psql smoke_vector "SET enable_seqscan = off; EXPLAIN (COSTS OFF) $nearest_query")
+  case "$plan" in
+    *"Index Scan using vector_smoke_hnsw on vector_smoke"*) ;;
+    *) die "pgvector HNSW smoke returned an unexpected query plan: $plan" ;;
+  esac
+  assert_query_true smoke_vector "SET enable_seqscan = off; SELECT ($nearest_query) = 2" "pgvector nearest neighbour smoke"
+}
+
 validate_packaged_macho() {
   macho=$1
   pv_recipe_validate_macho_binary "$macho" "$platform" "$deployment_target"
@@ -97,7 +107,8 @@ validate_packaged_macho_tree() {
     lib/libssl.3.dylib \
     lib/postgresql/pg_trgm.dylib \
     lib/postgresql/pgcrypto.dylib \
-    lib/postgresql/sslinfo.dylib; do
+    lib/postgresql/sslinfo.dylib \
+    lib/postgresql/vector.dylib; do
     [ -f "$artifact_root/$relative_path" ] || die "Postgres archive missing $relative_path"
     validate_packaged_macho "$artifact_root/$relative_path"
   done
@@ -186,7 +197,7 @@ case "$platform" in
     for library in $libraries; do
       [ -f "$artifact_root/lib/$library" ] || die "Postgres archive missing lib/$library"
     done
-    for module in pg_trgm pgcrypto sslinfo; do
+    for module in pg_trgm pgcrypto sslinfo vector; do
       [ -f "$artifact_root/lib/postgresql/$module.so" ] || die "Postgres archive missing lib/postgresql/$module.so"
     done
     pv_recipe_validate_elf_tree "$artifact_root" "$platform"
@@ -248,6 +259,13 @@ while IFS= read -r extension; do
     sslinfo)
       assert_query_true "$database" 'SELECT NOT ssl_is_used()' "sslinfo smoke"
       ;;
+    vector)
+      run_psql "$database" "CREATE TABLE vector_smoke(id integer, embedding vector(3));
+        INSERT INTO vector_smoke VALUES (1, '[7,7,7]'), (2, '[1,1,0]'), (3, '[2,1,0]');
+        CREATE INDEX vector_smoke_hnsw ON vector_smoke USING hnsw (embedding vector_l2_ops)" >/dev/null
+      assert_vector_index
+      continue
+      ;;
   esac
 
   run_psql postgres "DROP DATABASE \"$database\"" >/dev/null
@@ -260,6 +278,7 @@ started=true
 wait_until_ready
 run_psql postgres 'COPY (SELECT name FROM pg_available_extensions ORDER BY name) TO STDOUT' >"$actual_available"
 diff -u "$extension_catalog" "$actual_available"
+assert_vector_index
 
 "$pg_ctl" -D "$datadir" -m fast stop >/dev/null
 started=false
