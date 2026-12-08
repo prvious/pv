@@ -9655,6 +9655,11 @@ mod tests {
 
         state::fs::write_sensitive_file(&executable, "#!/bin/sh\nexit 0\n")?;
         set_executable(&executable)?;
+        state::fs::write_sensitive_file(
+            &root.join("share/pv/php-extensions.json"),
+            r#"[{"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"}]"#,
+        )?;
+        state::fs::write_sensitive_file(&root.join("lib/php/extensions/redis.so"), "")?;
         create_archive(&archive_parent, archive_path, &root_name)
     }
 

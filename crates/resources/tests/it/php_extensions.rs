@@ -9,7 +9,8 @@ use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use resources::{
     PhpExtensionLoadKind, ResourcesError, ensure_php_runtime_overlay, php_runtime_environment,
-    php_track_environment, resolve_persisted_php_extension_modules, resolve_php_extension_request,
+    php_track_environment, read_php_extension_metadata, resolve_persisted_php_extension_modules,
+    resolve_php_extension_catalogs,
 };
 use sha2::{Digest, Sha256};
 use state::{PvPaths, fs};
@@ -31,15 +32,16 @@ fn resolves_available_and_ignored_php_extensions_from_artifact_metadata() -> Res
     fs::write_sensitive_file(&artifact.join("lib/php/extensions/xdebug.so"), "")?;
 
     // `gd` is built in, so a Project that lists it already has it.
-    let resolution = resolve_php_extension_request(
-        &artifact,
+    let resolution = resolve_php_extension_catalogs(
         &[
             "xdebug".into(),
             "missing".into(),
             "gd".into(),
             "redis".into(),
         ],
-    )?;
+        read_php_extension_metadata(&artifact, "php")?,
+        None,
+    );
 
     assert_eq!(resolution.requested, ["xdebug", "missing", "gd", "redis"]);
     assert_eq!(
@@ -76,8 +78,11 @@ fn resolves_loaded_php_extensions_in_artifact_metadata_order() -> Result<()> {
     fs::write_sensitive_file(&artifact.join("lib/php/extensions/sqlsrv.so"), "")?;
     fs::write_sensitive_file(&artifact.join("lib/php/extensions/pdo_sqlsrv.so"), "")?;
 
-    let resolution =
-        resolve_php_extension_request(&artifact, &["pdo_sqlsrv".into(), "sqlsrv".into()])?;
+    let resolution = resolve_php_extension_catalogs(
+        &["pdo_sqlsrv".into(), "sqlsrv".into()],
+        read_php_extension_metadata(&artifact, "php")?,
+        None,
+    );
     let overlay = ensure_php_runtime_overlay(
         &paths,
         "8.4+pdo_sqlsrv+sqlsrv",
@@ -145,7 +150,11 @@ fn writes_runtime_overlay_for_loaded_php_extensions() -> Result<()> {
     )?;
     fs::write_sensitive_file(&artifact.join("lib/php/extensions/redis.so"), "")?;
     fs::write_sensitive_file(&artifact.join("lib/php/extensions/xdebug.so"), "")?;
-    let resolution = resolve_php_extension_request(&artifact, &["redis".into(), "xdebug".into()])?;
+    let resolution = resolve_php_extension_catalogs(
+        &["redis".into(), "xdebug".into()],
+        read_php_extension_metadata(&artifact, "php")?,
+        None,
+    );
 
     let runtime_key = "8.4+redis+xdebug";
     let overlay = ensure_php_runtime_overlay(&paths, runtime_key, &artifact, &resolution.loaded)?;
@@ -266,7 +275,7 @@ fn php_extension_metadata_rejects_invalid_paths_duplicates_and_missing_modules()
             fs::write_sensitive_file(&artifact.join("lib/php/extensions/redis-copy.so"), "")?;
         }
 
-        let result = resolve_php_extension_request(&artifact, &["redis".into()]);
+        let result = read_php_extension_metadata(&artifact, "php");
 
         assert!(
             matches!(result, Err(ResourcesError::InvalidArtifactLayout { ref resource, .. }) if resource == "php"),

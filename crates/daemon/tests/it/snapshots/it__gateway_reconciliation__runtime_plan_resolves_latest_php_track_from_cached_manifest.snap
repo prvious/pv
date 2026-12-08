@@ -14,7 +14,6 @@ RuntimePlan {
         PhpWorkerRuntimePlan {
             php_track: "8.4",
             runtime_key: "8.4",
-            loaded_modules: [],
             port: <port>,
             admin_socket_path: "<tempdir>/home/.pv/run/worker-admin-163c820d9576.sock",
             projects: [

@@ -13,7 +13,7 @@ use futures_util::StreamExt;
 use platform::GatewayListenerSource;
 use platform::clock::{self, Deadline, Limit};
 use platform::loopback_tcp_port_available;
-use resources::{ResourceAdapter, caddy_adapter, frankenphp_adapter};
+use resources::{ResourceAdapter, caddy_adapter, frankenphp_adapter, read_php_extension_metadata};
 #[cfg(target_os = "macos")]
 use rustix::process::test_kill_process_group;
 #[cfg(unix)]
@@ -172,7 +172,6 @@ pub struct GatewayRuntimePlan {
 pub struct PhpWorkerRuntimePlan {
     pub php_track: String,
     pub runtime_key: String,
-    pub loaded_modules: Vec<resources::PhpExtensionModule>,
     pub port: u16,
     pub admin_socket_path: Utf8PathBuf,
     pub projects: Vec<RuntimeProject>,
@@ -1893,7 +1892,7 @@ pub fn build_runtime_plan(paths: &PvPaths) -> Result<RuntimePlan, DaemonError> {
                 .ok_or_else(|| StateError::ProjectNotServed {
                     project_id: project.id.clone(),
                 })?;
-        let runtime = resolve_project_php_runtime(paths, &database, &project, config.php.as_ref())?;
+        let runtime = resolve_project_php_runtime(paths, &database, &project, &config)?;
         let root = resolve_project_root(&project.path, &config)?;
         let runtime_project = RuntimeProject {
             id: project.id,
@@ -1965,12 +1964,8 @@ fn build_target_runtime_plan(
                     .ok_or_else(|| StateError::ProjectNotServed {
                         project_id: project.id.clone(),
                     })?;
-            let runtime = resolve_project_php_runtime(
-                paths,
-                &database,
-                &project,
-                config_file.config.php.as_ref(),
-            )?;
+            let runtime =
+                resolve_project_php_runtime(paths, &database, &project, &config_file.config)?;
             let persisted_runtime_key = persisted_project_runtime_key(&project)?;
             if persisted_runtime_key.as_deref() != Some(runtime.runtime_key.as_str()) {
                 return Ok(None);
@@ -2208,12 +2203,9 @@ fn active_worker_plan(
     else {
         return Ok(None);
     };
-    let loaded_modules = loaded_php_extension_modules(&database, track, &loaded_extensions)?;
-
     Ok(Some(PhpWorkerRuntimePlan {
         php_track: track.to_owned(),
         runtime_key: runtime_key.to_owned(),
-        loaded_modules,
         port,
         admin_socket_path: paths.worker_admin_socket(runtime_key),
         projects: Vec::new(),
@@ -2225,10 +2217,20 @@ fn verified_active_worker_config(
     supervisor: &ProcessSupervisor,
     worker: &PhpWorkerRuntimePlan,
 ) -> Result<Option<ActiveRuntimeConfigSnapshot>, DaemonError> {
-    let Some(runtime) = installed_frankenphp_runtime_for_track(paths, &worker.php_track)? else {
-        return Ok(None);
+    let spec =
+        installed_frankenphp_runtime_for_track(paths, &worker.php_track).and_then(|runtime| {
+            runtime
+                .map(|runtime| {
+                    worker_process_spec(paths, worker, &runtime.command, &runtime.artifact_root)
+                })
+                .transpose()
+        });
+    let spec = match spec {
+        Ok(Some(spec)) => spec,
+        // System reconciliation can report this worker's failure and still repair its peers.
+        Ok(None) | Err(DaemonError::Resources(_)) => return Ok(None),
+        Err(error) => return Err(error),
     };
-    let spec = worker_process_spec(paths, worker, &runtime.command, &runtime.artifact_root)?;
 
     verified_active_runtime_config(
         supervisor,
@@ -2358,7 +2360,7 @@ fn append_targeted_persisted_runtime_project(
         proxy_routes.push(route);
         return Ok(true);
     }
-    let Some(runtime) = persisted_project_php_runtime(database, &project)? else {
+    let Some(runtime) = persisted_project_php_runtime(&project)? else {
         return Ok(false);
     };
     let file_name = project_config_file_name(&project.id);
@@ -2524,26 +2526,12 @@ fn append_persisted_runtime_project(
                 project.id
             ),
         })?,
-        None => match persisted_project_php_runtime(database, &project) {
-            Ok(Some(runtime)) => runtime,
-            Ok(None) => return Ok(()),
-            Err(
-                error @ DaemonError::Resources(resources::ResourcesError::InvalidArtifactLayout {
-                    ..
-                }),
-            ) => {
-                let message = error.to_string();
-                database.record_project_env_observed_snapshot(
-                    &project.id,
-                    ProjectEnvObservedStatus::Failed,
-                    Some(&message),
-                    &[],
-                )?;
-
-                return Err(error);
-            }
-            Err(error) => return Err(error),
-        },
+        None => {
+            let Some(runtime) = persisted_project_php_runtime(&project)? else {
+                return Ok(());
+            };
+            runtime
+        }
     };
     let runtime_project = RuntimeProject {
         id: project.id,
@@ -2595,7 +2583,7 @@ fn active_project_runtime_for_gateway_fragment(
             requested_extensions: loaded_extensions.clone(),
             loaded_extensions,
             ignored_extensions: Vec::new(),
-            loaded_modules: worker.loaded_modules,
+            missing_from_serving_build: BTreeSet::new(),
         }));
     }
 
@@ -2636,7 +2624,6 @@ fn append_runtime_project(
             entry.insert(PhpWorkerRuntimePlan {
                 php_track: runtime.track,
                 runtime_key: runtime.runtime_key,
-                loaded_modules: runtime.loaded_modules,
                 port: port_assignment.port,
                 admin_socket_path,
                 projects: vec![runtime_project],
@@ -2649,14 +2636,11 @@ fn append_runtime_project(
 }
 
 fn persisted_project_php_runtime(
-    database: &Database,
     project: &state::ProjectRecord,
 ) -> Result<Option<ResolvedPhpRuntime>, DaemonError> {
     let Some(track) = &project.php_runtime.track else {
         return Ok(None);
     };
-    let loaded_modules =
-        loaded_php_extension_modules(database, track, &project.php_runtime.loaded_extensions)?;
     let runtime_key = state::php_runtime_key(track, &project.php_runtime.loaded_extensions)?;
 
     Ok(Some(ResolvedPhpRuntime {
@@ -2665,57 +2649,8 @@ fn persisted_project_php_runtime(
         requested_extensions: project.php_runtime.requested_extensions.clone(),
         loaded_extensions: project.php_runtime.loaded_extensions.clone(),
         ignored_extensions: project.php_runtime.ignored_extensions.clone(),
-        loaded_modules,
+        missing_from_serving_build: BTreeSet::new(),
     }))
-}
-
-fn loaded_php_extension_modules(
-    database: &Database,
-    track: &str,
-    loaded_extensions: &[String],
-) -> Result<Vec<resources::PhpExtensionModule>, DaemonError> {
-    let Some(release) = installed_php_release(database, track)? else {
-        if !loaded_extensions.is_empty() {
-            return Err(DaemonError::Resources(
-                resources::ResourcesError::InvalidArtifactLayout {
-                    resource: "php".to_string(),
-                    reason: format!(
-                        "persisted PHP extension `{}` cannot be reconstructed because PHP track `{track}` is not installed",
-                        loaded_extensions.join(", ")
-                    ),
-                },
-            ));
-        }
-
-        return Ok(Vec::new());
-    };
-
-    Ok(resources::resolve_persisted_php_extension_modules(
-        &release,
-        loaded_extensions,
-    )?)
-}
-
-fn installed_php_release(
-    database: &Database,
-    track: &str,
-) -> Result<Option<Utf8PathBuf>, DaemonError> {
-    let release = database
-        .managed_resource_tracks()?
-        .into_iter()
-        .find_map(|record| {
-            if record.resource_name == "php"
-                && record.track == track
-                && record.desired_state == ManagedResourceDesiredState::Installed
-                && record.installed_version.is_some()
-            {
-                return record.current_artifact_path;
-            }
-
-            None
-        });
-
-    Ok(release)
 }
 
 struct DesiredRuntimeConfigTree {
@@ -4403,12 +4338,21 @@ fn frankenphp_worker_environment(
     artifact_root: &Utf8Path,
 ) -> Result<BTreeMap<String, String>, DaemonError> {
     let mut environment = caddy_xdg_environment(paths);
+    // Persisted runtime keys can name extensions that the installed serving artifact lacks.
+    let modules = if let Some((_, extensions)) = worker.runtime_key.split_once('+') {
+        read_php_extension_metadata(artifact_root, "frankenphp")?
+            .into_iter()
+            .filter(|module| extensions.split('+').any(|name| name == module.name))
+            .collect()
+    } else {
+        Vec::new()
+    };
     environment.extend(resources::php_runtime_environment(
         paths,
         &worker.php_track,
         &worker.runtime_key,
         artifact_root,
-        &worker.loaded_modules,
+        &modules,
     )?);
 
     Ok(environment)
@@ -4590,7 +4534,6 @@ mod tests {
         let worker = PhpWorkerRuntimePlan {
             php_track: "8.4".to_owned(),
             runtime_key: "8.4".to_owned(),
-            loaded_modules: Vec::new(),
             port: 8000,
             admin_socket_path: paths.worker_admin_socket("8.4"),
             projects: vec![RuntimeProject {
