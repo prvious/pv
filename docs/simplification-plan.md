@@ -691,4 +691,8 @@ Updated as steps land. A step is done when its pull request merges and its "How 
 
 | Step | Pull request | State |
 |---|---|---|
-| 0.2 | this change | open |
+| 0.2 | #529 | open |
+
+Corrections found while carrying out the plan:
+
+- Step 1.15: the "21 of 30 failed runs" figure is accurate, but in 19 of the 28 failures across the last 40 runs the real-program tests passed and only the optional privileged macOS release check failed. The remaining causes (two product bugs, two test bugs) were already fixed on main, and a manual run on 2026-12-08 passed all 12 tests. The step reduces to running it nightly on macOS ARM64 against the published manifest. Linux and Intel nightly runs wait until the manifest has a complete set for those platforms.
