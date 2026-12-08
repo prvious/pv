@@ -715,10 +715,10 @@ pub(crate) async fn restart_running_resource(
     let spec = adapter.build_process_spec(paths, &context)?;
     let readiness = adapter.readiness(&context)?;
     adapter.prepare_runtime(paths, &context).await?;
-    let mut warnings = postgres::check_restart_config(paths, &context, &spec, &progress)
-        .await?
-        .into_iter()
-        .collect::<Vec<_>>();
+    let mut warnings = Vec::new();
+    if resource_name == "postgres" {
+        warnings.extend(postgres::check_restart_config(paths, &context, &spec, &progress).await?);
+    }
     progress.log(format!(
         "warning: Restarting {resource_name} track {track} will disconnect every Project and worktree using this track."
     )).await;
@@ -746,7 +746,9 @@ pub(crate) async fn restart_running_resource(
     }
     .await;
     result.map_err(|error| record_resource_runtime_failure(&mut database, &resource, error))?;
-    warnings.extend(postgres::warn_on_unapplied_settings(&context, &progress).await);
+    if resource_name == "postgres" {
+        warnings.extend(postgres::warn_on_unapplied_settings(&context, &progress).await);
+    }
     database.record_runtime_observed_snapshot(
         runtime_subject,
         RuntimeObservedStatus::Running,

@@ -118,7 +118,7 @@ fn postgres_update_preserves_user_config_seeded_by_install() -> anyhow::Result<(
 }
 
 #[tokio::test]
-async fn postgres_restart_streams_progress_and_reports_success_or_failure() -> anyhow::Result<()> {
+async fn resource_restart_commands_stream_daemon_results() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let paths = pv_paths(&home);
@@ -126,11 +126,56 @@ async fn postgres_restart_streams_progress_and_reports_success_or_failure() -> a
     let listener = UnixListener::bind(paths.daemon_socket())?;
     let _clock = platform::clock::install_fake_for_test();
 
-    for (command, failure) in [("postgres:restart", false), ("pg:restart", true)] {
+    for (command, resource, track, failure, snapshot) in [
+        (
+            "postgres:restart",
+            "postgres",
+            "18",
+            false,
+            "postgres_restart_succeeded",
+        ),
+        (
+            "pg:restart",
+            "postgres",
+            "18",
+            true,
+            "postgres_restart_failed",
+        ),
+        (
+            "mysql:restart",
+            "mysql",
+            "8.4",
+            false,
+            "mysql_restart_succeeded",
+        ),
+        (
+            "redis:restart",
+            "redis",
+            "8.8",
+            false,
+            "redis_restart_succeeded",
+        ),
+        (
+            "mailpit:restart",
+            "mailpit",
+            "1",
+            false,
+            "mailpit_restart_succeeded",
+        ),
+        ("mail:restart", "mailpit", "1", true, "mail_restart_refused"),
+        (
+            "rustfs:restart",
+            "rustfs",
+            "1",
+            false,
+            "rustfs_restart_succeeded",
+        ),
+        ("s3:restart", "rustfs", "1", true, "s3_restart_refused"),
+    ] {
         let home = home.clone();
         let output = tokio::task::spawn_blocking(move || {
             let environment = TestEnvironment::new(&home, &home, ScriptedClient::new());
-            run_pv(&[command, "18"], &environment)
+            run_pv(&[command, track], &environment)
         });
         let (mut stream, _) =
             platform::clock::real::timeout(Duration::from_secs(5), listener.accept()).await??;
@@ -142,7 +187,22 @@ async fn postgres_restart_streams_progress_and_reports_success_or_failure() -> a
         let DaemonCommand::RunJob { kind, scope } = request.command else {
             anyhow::bail!("expected a daemon job request");
         };
-        assert_eq!((&*kind, &*scope), ("restart", "resource:postgres:18"));
+        assert_eq!(kind, "restart");
+        assert_eq!(scope, format!("resource:{resource}:{track}"));
+
+        if failure && resource != "postgres" {
+            write_line(
+                &mut transport,
+                &DaemonResponse::error(format!(
+                    "Managed Resource `{resource}` track `{track}` is not running"
+                )),
+            )
+            .await?;
+            let output = output.await??;
+            assert_ne!(output.exit_code, ExitCode::SUCCESS);
+            assert_debug_snapshot!(snapshot, output);
+            continue;
+        }
         let job_id = "postgres-restart";
         write_line(
             &mut transport,
@@ -158,14 +218,16 @@ async fn postgres_restart_streams_progress_and_reports_success_or_failure() -> a
             },
         )
         .await?;
-        write_line(
-            &mut transport,
-            &DaemonEvent::Log {
-                job_id,
-                message: "Checking PostgreSQL configuration",
-            },
-        )
-        .await?;
+        if resource == "postgres" {
+            write_line(
+                &mut transport,
+                &DaemonEvent::Log {
+                    job_id,
+                    message: "Checking PostgreSQL configuration",
+                },
+            )
+            .await?;
+        }
         if failure {
             write_line(
                 &mut transport,
@@ -176,27 +238,45 @@ async fn postgres_restart_streams_progress_and_reports_success_or_failure() -> a
             )
             .await?;
         } else {
-            write_line(&mut transport, &DaemonEvent::Log {
-                job_id,
-                    message: "warning: Restarting postgres track 18 will disconnect every Project and worktree using this track.",
-            }).await?;
+            let message = format!(
+                "warning: Restarting {resource} track {track} will disconnect every Project and worktree using this track."
+            );
+            write_line(
+                &mut transport,
+                &DaemonEvent::Log {
+                    job_id,
+                    message: &message,
+                },
+            )
+            .await?;
+            if resource != "postgres" {
+                for message in [
+                    format!("Stopping {resource} track {track}"),
+                    format!("Starting {resource} track {track} and waiting for readiness"),
+                ] {
+                    write_line(
+                        &mut transport,
+                        &DaemonEvent::Log {
+                            job_id,
+                            message: &message,
+                        },
+                    )
+                    .await?;
+                }
+            }
+            let summary = format!("Restarted {resource} track {track}");
             write_line(
                 &mut transport,
                 &DaemonEvent::JobCompleted {
                     job_id,
-                    summary: "Restarted postgres track 18",
+                    summary: &summary,
                 },
             )
             .await?;
         }
         let output = output.await??;
-        if failure {
-            assert_ne!(output.exit_code, ExitCode::SUCCESS);
-            assert_debug_snapshot!("postgres_restart_failed", output);
-        } else {
-            assert_eq!(output.exit_code, ExitCode::SUCCESS);
-            assert_debug_snapshot!("postgres_restart_succeeded", output);
-        }
+        assert_eq!(output.exit_code == ExitCode::SUCCESS, !failure);
+        assert_debug_snapshot!(snapshot, output);
     }
     Ok(())
 }

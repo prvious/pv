@@ -380,12 +380,28 @@ pub(crate) async fn run_job(
     if kind == "update" && scope == "system" {
         return run_update_job(paths, gateway_listeners, queue, transport, runtime_catalog).await;
     }
-    if kind == "restart"
-        && let Ok(resource_scope) = parsed_scope
-        && matches!(&resource_scope, ReconciliationScope::Resource { name, .. } if name.as_str() == "postgres")
-    {
-        return run_resource_restart_job(paths, queue, transport, resource_scope, runtime_catalog)
+    if kind == "restart" {
+        if let Ok(resource_scope) = parsed_scope
+            && matches!(&resource_scope, ReconciliationScope::Resource { name, .. } if matches!(name.as_str(), "postgres" | "mysql" | "redis" | "mailpit" | "rustfs"))
+        {
+            return run_resource_restart_job(
+                paths,
+                queue,
+                transport,
+                resource_scope,
+                runtime_catalog,
+            )
             .await;
+        }
+        let mut transport = transport;
+        write_line(
+            &mut transport,
+            &DaemonResponse::error(format!(
+                "unsupported daemon job `{kind}` with scope `{scope}`"
+            )),
+        )
+        .await?;
+        return Ok(());
     }
 
     run_started_job(paths, transport, kind, scope).await

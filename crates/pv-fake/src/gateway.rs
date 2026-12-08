@@ -39,7 +39,8 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
 use crate::events::{EventKind, EventLog};
-use crate::{FakeSettings, GatewayListeners, Pause};
+use crate::fake::hold;
+use crate::{FakeSettings, GatewayListeners};
 
 mod control;
 
@@ -820,23 +821,6 @@ fn bind(port: u16) -> Result<TcpListener, String> {
              127.0.0.1:{port}: listen tcp 127.0.0.1:{port}: bind: {reason}"
         )
     })
-}
-
-async fn hold(pause: &Pause, events: &EventLog) -> Result<()> {
-    events.record(EventKind::Held {
-        until: pause.until.clone(),
-    })?;
-    wait_for_path(&pause.until).await?;
-
-    Ok(())
-}
-
-async fn wait_for_path(path: &Utf8Path) -> Result<()> {
-    while !state::fs::path_entry_exists(path)? {
-        clock::poll(GATE_POLL_INTERVAL).await;
-    }
-
-    Ok(())
 }
 
 /// Caddy's admin API error body.
