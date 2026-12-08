@@ -35,6 +35,7 @@ mod rustfs;
 mod setup;
 mod status;
 mod update;
+mod worktree_discovery;
 
 pub(crate) fn execute(
     cli: Cli,

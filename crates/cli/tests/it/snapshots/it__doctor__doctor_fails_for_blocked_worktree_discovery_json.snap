@@ -1,0 +1,13 @@
+---
+source: crates/cli/tests/it/doctor.rs
+expression: worktrees
+---
+[
+    Object {
+        "detail": String("Restore access to the registration directory."),
+        "message": String("app.test could not read \"/fixture/teams/web/projects/a long main checkout/.git/worktrees\""),
+        "name": String("Worktree discovery"),
+        "repair": Null,
+        "status": String("fail"),
+    },
+]

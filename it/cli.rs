@@ -39,6 +39,8 @@ use state::{
 };
 #[cfg(unix)]
 use state::{JobRecord, JobStatus, LinkDiscoveredProjectInput, LinkProjectInput, ProjectMode};
+#[cfg(target_os = "macos")]
+use state::{WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus};
 use support::{create_dir, create_laravel_init_fixture, run_pv_in, write_file};
 
 mod support;
@@ -1934,6 +1936,18 @@ fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_the_work
             ignored_extensions: Vec::new(),
         }),
     )?;
+    let recorded = database.record_worktree_discovery(
+        &project.id,
+        &workspace,
+        WorktreeDiscoveryStatus::Partial,
+        vec![WorktreeDiscoveryIssue {
+            kind: WorktreeDiscoveryIssueKind::GitdirMissing,
+            entry_dir: workspace.join(".git/worktrees/old-a"),
+            worktree_path: None,
+            worktree_id: None,
+        }],
+    )?;
+    assert!(recorded);
     drop(database);
     // As on an installed machine, the track's ini defaults, the Project's extension overlay and
     // the lifecycle lock already exist.
@@ -1962,7 +1976,25 @@ fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_the_work
     let list = sandboxed(&["list", "--json"])?;
     let jobs = sandboxed(&["jobs", "--json"])?;
     let status = sandboxed(&["status", "--json"])?;
+    assert_eq!(status.code, Some(0));
     let status_json: Value = serde_json::from_str(&status.stdout)?;
+    let status_plain = sandboxed(&["status"])?;
+    assert_eq!(status_plain.code, Some(0));
+    let doctor = sandboxed(&["doctor", "--json"])?;
+    let doctor_json: Value = serde_json::from_str(&doctor.stdout)?;
+    let daemon_checks = doctor_json["sections"][2]["checks"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing daemon checks"))?;
+    let doctor_check = daemon_checks
+        .iter()
+        .find(|check| check["name"] == "Worktree discovery")
+        .ok_or_else(|| anyhow::anyhow!("missing worktree discovery check"))?;
+    let discovery = status_plain
+        .stdout
+        .split_once("Worktree discovery:")
+        .and_then(|(_, rest)| rest.split_once("Recent errors:"))
+        .ok_or_else(|| anyhow::anyhow!("missing worktree discovery section"))?
+        .0;
     // An outdated `pv.db` needs a migration, which the sandbox doesn't allow.
     let migration_removed = Command::new("/usr/bin/sqlite3")
         .arg(paths.db().as_str())
@@ -1976,8 +2008,17 @@ fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_the_work
     let mut settings = insta::Settings::clone_current();
     settings.add_filter(root.as_str(), "<root>");
     settings.add_filter(&project.id, "<project-id>");
+    settings.add_filter(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", "<timestamp>");
     settings.bind(|| {
-        assert_debug_snapshot!((shim, list, jobs, &status_json["daemon"], outdated));
+        assert_debug_snapshot!((
+            shim,
+            list,
+            jobs,
+            &status_json["daemon"],
+            discovery,
+            doctor_check,
+            outdated
+        ));
     });
 
     Ok(())

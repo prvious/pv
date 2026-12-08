@@ -6,6 +6,67 @@ pub(crate) mod runtime;
 use std::process::ExitCode;
 
 use cli::{Environment, run_with_environment};
+#[cfg(target_os = "macos")]
+use state::{
+    Database, ProjectRecord, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind,
+    WorktreeDiscoveryStatus,
+};
+
+#[cfg(target_os = "macos")]
+pub(crate) fn seed_worktree_discovery(
+    database: &mut Database,
+    project: &ProjectRecord,
+    status: WorktreeDiscoveryStatus,
+) -> anyhow::Result<()> {
+    let registrations = project.path.join(".git/worktrees");
+    let entries = match status {
+        WorktreeDiscoveryStatus::Partial => vec![
+            (
+                registrations.join("old-a"),
+                WorktreeDiscoveryIssueKind::GitdirMissing,
+                None,
+            ),
+            (
+                registrations.join("old-b"),
+                WorktreeDiscoveryIssueKind::InvalidPvId,
+                None,
+            ),
+            (
+                registrations.join("old-c"),
+                WorktreeDiscoveryIssueKind::CheckoutUnreadable,
+                Some(project.path.join("worktrees/unreadable-checkout")),
+            ),
+            (
+                registrations.join("old-d"),
+                WorktreeDiscoveryIssueKind::GitdirUnreadable,
+                None,
+            ),
+        ],
+        WorktreeDiscoveryStatus::Blocked => {
+            vec![(
+                registrations,
+                WorktreeDiscoveryIssueKind::RegistrationDirectoryUnreadable,
+                None,
+            )]
+        }
+    };
+    let recorded = database.record_worktree_discovery(
+        &project.id,
+        &project.path,
+        status,
+        entries
+            .into_iter()
+            .map(|(entry_dir, kind, worktree_path)| WorktreeDiscoveryIssue {
+                kind,
+                entry_dir,
+                worktree_path,
+                worktree_id: None,
+            })
+            .collect(),
+    )?;
+    anyhow::ensure!(recorded);
+    Ok(())
+}
 
 /// What `pv` printed and returned. The app version reads `<version>`, so
 /// snapshots don't change with every release.

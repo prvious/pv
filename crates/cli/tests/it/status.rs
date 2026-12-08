@@ -6,7 +6,7 @@ use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::support::run_pv;
+use crate::support::{run_pv, seed_worktree_discovery};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use cli::Environment;
@@ -16,7 +16,7 @@ use platform::{DaemonRegistrationConfig, KeychainTrustResult};
 use state::{
     Database, JobDiagnosticSubject, LinkProjectInput, ManagedResourceTrackInstallInput,
     PortRequest, ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, PvPaths,
-    RuntimeObservedStatus, RuntimeSubject,
+    RuntimeObservedStatus, RuntimeSubject, WorktreeDiscoveryStatus,
 };
 
 #[derive(Debug)]
@@ -221,23 +221,39 @@ fn status_reports_dns_repair_required_as_failure() -> anyhow::Result<()> {
 }
 
 #[test]
-fn status_exit_code_follows_project_env_status() -> anyhow::Result<()> {
+fn status_exit_code_follows_project_env_and_worktree_discovery() -> anyhow::Result<()> {
     let cases = [
         (
             "status_reports_project_env_failures_as_failure",
             ProjectEnvObservedStatus::Failed,
-            "missing required env placeholder",
+            Some("missing required env placeholder"),
+            None,
             ExitCode::FAILURE,
         ),
         (
             "status_reports_pending_project_env_as_success",
             ProjectEnvObservedStatus::Pending,
-            "waiting for reconciliation",
+            Some("waiting for reconciliation"),
+            None,
             ExitCode::SUCCESS,
+        ),
+        (
+            "status_warns_about_skipped_worktrees",
+            ProjectEnvObservedStatus::Rendered,
+            None,
+            Some(WorktreeDiscoveryStatus::Partial),
+            ExitCode::SUCCESS,
+        ),
+        (
+            "status_fails_for_blocked_worktree_discovery",
+            ProjectEnvObservedStatus::Rendered,
+            None,
+            Some(WorktreeDiscoveryStatus::Blocked),
+            ExitCode::FAILURE,
         ),
     ];
 
-    for (name, status, message, exit_code) in cases {
+    for (name, status, message, worktree_discovery, exit_code) in cases {
         let tempdir = tempdir()?;
         let home = tempdir.path().join("home");
         let project_path = tempdir.path().join("project");
@@ -253,13 +269,33 @@ fn status_exit_code_follows_project_env_status() -> anyhow::Result<()> {
                 desired_php_track: Some("8.4".to_string()),
             })?
             .project;
-        database.record_project_env_observed_snapshot(&project.id, status, Some(message), &[])?;
+        database.record_project_env_observed_snapshot(&project.id, status, message, &[])?;
+        if let Some(discovery) = worktree_discovery {
+            seed_worktree_discovery(&mut database, &project, discovery)?;
+        }
 
         let output = run_pv(&["status"], &environment)?;
 
         assert_eq!(output.exit_code, exit_code, "{name}");
         assert!(output.stderr.is_empty(), "{name}");
         assert_status_snapshot(name, tempdir.path(), output);
+        if worktree_discovery.is_some() {
+            let decorated = run_pv(&["status", "--no-color"], &environment.on_terminal(160))?;
+            // JSON stays plain even when stdout is a terminal.
+            let json = run_pv(
+                &["status", "--json"],
+                &TestEnvironment::new(&home).on_terminal(160),
+            )?;
+            assert_eq!(decorated.exit_code, exit_code, "{name}");
+            assert_eq!(json.exit_code, exit_code, "{name}");
+            let json: serde_json::Value = serde_json::from_str(&json.stdout)?;
+            let mut settings = status_settings(tempdir.path());
+            settings.add_filter(&project.id, "<project-id>");
+            settings.bind(|| {
+                assert_snapshot!(format!("{name}_decorated"), decorated.stdout);
+                assert_debug_snapshot!(format!("{name}_json"), &json["worktree_discovery"]);
+            });
+        }
     }
 
     Ok(())

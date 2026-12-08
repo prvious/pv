@@ -1,0 +1,13 @@
+---
+source: crates/cli/tests/it/status.rs
+expression: snapshot
+---
+RunOutput {
+    exit_code: ExitCode(
+        unix_exit_status(
+            0,
+        ),
+    ),
+    stdout: "PV status\nOverall: ok\nDaemon: disabled\n  LaunchAgent: missing\n  Socket: missing\nIntegrations:\n  DNS: missing\n  CA: missing\nLogs: <tempdir>/home/.pv/logs\nManaged Resources:\n  none\nProjects:\n  none\nWorktree discovery:\n  app.test warning\n  Last known (observed at <timestamp>).\n  .git/worktrees/old-a/gitdir is missing\n  .git/worktrees/old-b/pv-id is invalid or unreadable\n  <tempdir>/project/worktrees/unreadable-checkout: worktree checkout could not be read\n  .git/worktrees/old-d/gitdir is unreadable or incomplete\n  Cleanup is paused for this source. Readable worktrees can still link.\n  If the checkout still exists, even at its original path, run the repair command first with its current path.\n  repair: git -C '<tempdir>/project' worktree repair '/path/to/checkout'\n  preview: git -C '<tempdir>/project' worktree prune --dry-run --verbose\n  Prune only after confirming every listed checkout was deliberately deleted.\n  Pruning a registration makes PV delete the worktree's PV-owned databases, Redis keys, and buckets.\nRecent errors:\n  none\n",
+    stderr: "",
+}

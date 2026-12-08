@@ -9,13 +9,18 @@ use serde::Serialize;
 use state::{
     Database, JobRecord, ManagedResourceDesiredState, ManagedResourceTrackRecord,
     ProjectEnvObservedStatus, ProjectRecord, PvPaths, RuntimeObservedStateRecord,
-    RuntimeObservedStatus, RuntimeSubject, StateError,
+    RuntimeObservedStatus, RuntimeSubject, StateError, WorktreeDiscoveryIssueKind,
+    WorktreeDiscoveryStatus,
 };
 
 use crate::args::StatusArgs;
 use crate::environment::Environment;
 use crate::error::ExecuteError;
 use crate::output::{Line, Mark, Output, Streams, Table, Tone};
+
+use super::worktree_discovery::{
+    CLEANUP_PAUSED, PRUNE_DATA, PRUNE_ONLY_DELETED, REPAIR_FIRST, WorktreeDiscoveryDiagnostic,
+};
 
 pub(crate) fn run(
     args: StatusArgs,
@@ -51,6 +56,8 @@ struct StatusSnapshot {
     runtimes: Vec<RuntimeStatus>,
     projects: Vec<ProjectStatus>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    worktree_discovery: Vec<WorktreeDiscoveryDiagnostic>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     worktree_cleanups: Vec<WorktreeCleanupStatus>,
     recent_errors: Vec<JobStatusSummary>,
     log_directory: String,
@@ -84,6 +91,7 @@ impl StatusSnapshot {
             Some(database) => project_statuses(database)?,
             None => Vec::new(),
         };
+        let worktree_discovery = WorktreeDiscoveryDiagnostic::read(database.as_ref())?;
         let worktree_cleanups = match &database {
             Some(database) => database
                 .pending_cleanups()?
@@ -110,8 +118,11 @@ impl StatusSnapshot {
             || managed_resources.iter().any(|resource| resource.failure)
             || runtimes.iter().any(|runtime| runtime.failure)
             || !recent_errors.is_empty();
-        let has_failure =
-            system_failure || projects.iter().any(|project| project.mark == Mark::Failure);
+        let has_failure = system_failure
+            || projects.iter().any(|project| project.mark == Mark::Failure)
+            || worktree_discovery
+                .iter()
+                .any(|source| source.status == WorktreeDiscoveryStatus::Blocked);
         let overall = if has_failure { "failed" } else { "ok" };
         Ok(Self {
             overall,
@@ -121,6 +132,7 @@ impl StatusSnapshot {
             managed_resources,
             runtimes,
             projects,
+            worktree_discovery,
             worktree_cleanups,
             recent_errors,
             log_directory: paths.logs().to_string(),
@@ -196,6 +208,7 @@ impl StatusSnapshot {
                 ))?;
             }
         }
+        self.write_worktree_discovery(output)?;
         if !self.worktree_cleanups.is_empty() {
             output.line("Worktree cleanup:")?;
             for cleanup in &self.worktree_cleanups {
@@ -227,6 +240,75 @@ impl StatusSnapshot {
         Ok(())
     }
 
+    fn write_worktree_discovery(&self, output: &mut Output<'_>) -> Result<(), ExecuteError> {
+        if self.worktree_discovery.is_empty() {
+            return Ok(());
+        }
+        let decorated = output.surface().decorated();
+        if decorated {
+            output.section("Worktree discovery")?;
+        } else {
+            output.line("Worktree discovery:")?;
+        }
+        for source in &self.worktree_discovery {
+            let (mark, severity) = match source.status {
+                WorktreeDiscoveryStatus::Partial => (Mark::Warning, "warning"),
+                WorktreeDiscoveryStatus::Blocked => (Mark::Failure, "failed"),
+            };
+            let row = format!("{} {severity}", source.display_name());
+            if decorated {
+                output.status(mark, row)?;
+            } else {
+                output.line(&format!("  {row}"))?;
+            }
+            if self.daemon.socket != "healthy" {
+                output.detail(source.last_known())?;
+            }
+            for issue in &source.issues {
+                let reason = issue.reason.reason();
+                let path = &issue.display_path;
+                match issue.reason {
+                    WorktreeDiscoveryIssueKind::RegistrationDirectoryUnreadable => {
+                        output.detail(Line::field("Could not read ", &issue.path).text("."))?;
+                        output.detail("Restore access to the registration directory.")?;
+                    }
+                    WorktreeDiscoveryIssueKind::GitdirMissing
+                    | WorktreeDiscoveryIssueKind::GitdirUnreadable
+                    | WorktreeDiscoveryIssueKind::InvalidPvId
+                    | WorktreeDiscoveryIssueKind::RepeatedPvId => {
+                        output.detail(
+                            Line::default()
+                                .value(path.as_str())
+                                .text(format!("/{reason}")),
+                        )?;
+                    }
+                    _ => output.detail(
+                        Line::default()
+                            .value(path.as_str())
+                            .text(format!(": {reason}")),
+                    )?,
+                }
+            }
+            if source.status == WorktreeDiscoveryStatus::Partial {
+                output.detail(format!(
+                    "{CLEANUP_PAUSED} Readable worktrees can still link."
+                ))?;
+            }
+            if let Some(repair) = source
+                .issues
+                .iter()
+                .find_map(|issue| issue.repair.as_deref())
+            {
+                output.detail(REPAIR_FIRST)?;
+                output.hint("repair", repair)?;
+                output.hint("preview", &source.prune_preview_command())?;
+                output.detail(PRUNE_ONLY_DELETED)?;
+                output.detail(PRUNE_DATA)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The terminal report: the daemon, then one section per area, then the
     /// overall outcome. It carries the same facts as the plain report.
     fn write_decorated(&self, output: &mut Output<'_>) -> Result<(), ExecuteError> {
@@ -248,9 +330,12 @@ impl StatusSnapshot {
                 if project_attention == 1 { "s" } else { "" },
             ));
         }
+        if !self.worktree_discovery.is_empty() {
+            summary.push_str(" · worktree discovery needs attention");
+        }
         let mark = if self.has_failure() {
             Mark::Failure
-        } else if project_attention > 0 {
+        } else if project_attention > 0 || !self.worktree_discovery.is_empty() {
             Mark::Warning
         } else {
             self.daemon.mark
@@ -367,6 +452,7 @@ impl StatusSnapshot {
             }
         }
 
+        self.write_worktree_discovery(output)?;
         if !self.worktree_cleanups.is_empty() {
             output.section("Worktree cleanup")?;
             for cleanup in &self.worktree_cleanups {
@@ -890,6 +976,7 @@ mod tests {
                 observed_at: Some("2026-09-26T12:00:00Z".to_string()),
                 mark: Mark::Warning,
             }],
+            worktree_discovery: Vec::new(),
             worktree_cleanups: vec![
                 WorktreeCleanupStatus {
                     resource: "mysql".to_string(),

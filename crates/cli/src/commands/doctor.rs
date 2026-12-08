@@ -9,6 +9,7 @@ use self_update::AppUpdateVersion;
 use serde::Serialize;
 use state::{
     Database, JobDiagnosticSubject, PvPaths, RuntimeObservedStatus, RuntimeSubject, StateError,
+    WorktreeDiscoveryStatus,
 };
 
 use crate::args::DoctorArgs;
@@ -19,6 +20,12 @@ use crate::helper_release::HelperReleaseMetadata;
 use crate::output::{Line, Mark, Output, Streams, Tone};
 
 use super::linux_distribution::LinuxDistribution;
+use super::worktree_discovery::{
+    CLEANUP_PAUSED, PRUNE_DATA, PRUNE_ONLY_DELETED, REPAIR_FIRST, WorktreeDiscoveryDiagnostic,
+    path_in_prose,
+};
+
+const WORKTREE_DISCOVERY_CHECK: &str = "Worktree discovery";
 
 pub(crate) fn run(
     args: DoctorArgs,
@@ -62,6 +69,8 @@ impl DoctorReport {
         let daemon_registration_path = daemon_registration_path(environment)?;
         let registration =
             platform::inspect_daemon_registration_file(&daemon_registration_path, None);
+        let socket_check = daemon_socket_check(&paths, &registration);
+        let last_known_discovery = socket_check.status != CheckStatus::Pass;
         let mut sections = [
             DoctorSection {
                 title: "System",
@@ -83,13 +92,17 @@ impl DoctorReport {
                 title: "Daemon & jobs",
                 checks: vec![
                     daemon_registration_check(&registration),
-                    daemon_socket_check(&paths, &registration),
+                    socket_check,
                     recent_jobs_check(database.as_ref())?,
                     runtime_states_check(database.as_ref())?,
                     manifest_cache_check(&paths),
                 ],
             },
         ];
+        sections[2].checks.extend(worktree_discovery_checks(
+            database.as_ref(),
+            last_known_discovery,
+        )?);
 
         let local =
             platform::inspect_local_ca_files(&paths.ca_certificate(), &paths.ca_private_key());
@@ -165,11 +178,13 @@ impl DoctorReport {
                         CheckStatus::Pass => Tone::Dim,
                         CheckStatus::Warn | CheckStatus::Fail => Tone::Plain,
                     };
-                    output.status(
-                        check.status.mark(),
-                        Line::from(format!("{:name_width$}  ", check.name))
-                            .toned(message_tone, check.message.as_str()),
-                    )?;
+                    let label = Line::from(format!("{:name_width$}  ", check.name));
+                    let message = if check.name == WORKTREE_DISCOVERY_CHECK {
+                        label.prose_with_quoted_values(&check.message, message_tone)
+                    } else {
+                        label.toned(message_tone, check.message.as_str())
+                    };
+                    output.status(check.status.mark(), message)?;
                 } else {
                     output.line(&format!(
                         "[{}] {}: {}",
@@ -179,10 +194,18 @@ impl DoctorReport {
                     ))?;
                 }
                 if let Some(detail) = &check.detail {
-                    output.detail(detail)?;
+                    if check.name == WORKTREE_DISCOVERY_CHECK {
+                        output
+                            .detail(Line::default().prose_with_quoted_values(detail, Tone::Dim))?;
+                    } else {
+                        output.detail(detail)?;
+                    }
                 }
                 if let Some(repair) = &check.repair {
                     output.hint("repair", repair)?;
+                }
+                if let Some(preview) = &check.preview {
+                    output.hint("preview", preview)?;
                 }
             }
         }
@@ -309,6 +332,8 @@ struct DoctorCheck {
     message: String,
     detail: Option<String>,
     repair: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview: Option<String>,
 }
 
 impl DoctorCheck {
@@ -319,6 +344,7 @@ impl DoctorCheck {
             message: message.into(),
             detail: None,
             repair: None,
+            preview: None,
         }
     }
 
@@ -329,6 +355,7 @@ impl DoctorCheck {
             message: message.into(),
             detail: None,
             repair: repair.map(str::to_owned),
+            preview: None,
         }
     }
 
@@ -339,6 +366,7 @@ impl DoctorCheck {
             message: message.into(),
             detail: None,
             repair: Some(repair.into()),
+            preview: None,
         }
     }
 
@@ -824,6 +852,54 @@ fn manifest_cache_check(paths: &PvPaths) -> DoctorCheck {
         Some("pv setup"),
     )
     .with_detail(format!("path: {manifest_path}"))
+}
+
+fn worktree_discovery_checks(
+    database: Option<&Database>,
+    last_known: bool,
+) -> Result<Vec<DoctorCheck>, ExecuteError> {
+    let mut checks = Vec::new();
+    for source in WorktreeDiscoveryDiagnostic::read(database)? {
+        let status = match source.status {
+            WorktreeDiscoveryStatus::Partial => CheckStatus::Warn,
+            WorktreeDiscoveryStatus::Blocked => CheckStatus::Fail,
+        };
+        for issue in &source.issues {
+            let name = source.display_name();
+            let (message, detail) = if status == CheckStatus::Fail {
+                (
+                    format!("{name} could not read {}", path_in_prose(&issue.path)),
+                    "Restore access to the registration directory.".to_owned(),
+                )
+            } else {
+                let path = path_in_prose(&issue.display_path);
+                let mut detail = format!("{}. {CLEANUP_PAUSED}", issue.reason.reason());
+                if issue.repair.is_some() {
+                    detail.push_str(&format!(
+                        " {REPAIR_FIRST} Before pruning, run the preview command. {PRUNE_ONLY_DELETED} {PRUNE_DATA}"
+                    ));
+                }
+                (format!("{name} skipped {path}"), detail)
+            };
+            let detail = if last_known {
+                format!("{} {detail}", source.last_known())
+            } else {
+                detail
+            };
+            checks.push(DoctorCheck {
+                status,
+                name: WORKTREE_DISCOVERY_CHECK,
+                message,
+                detail: Some(detail),
+                repair: issue.repair.clone(),
+                preview: issue
+                    .repair
+                    .as_ref()
+                    .map(|_| source.prune_preview_command()),
+            });
+        }
+    }
+    Ok(checks)
 }
 
 fn runtime_subject_label(subject: &state::RuntimeSubject) -> String {

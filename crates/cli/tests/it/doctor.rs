@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::support::run_pv;
+use crate::support::{run_pv, seed_worktree_discovery};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use cli::Environment;
@@ -18,7 +18,10 @@ use platform::{
     PRIVILEGED_HELPER_VERSION, PrivilegedHelperStatus, ResolverConfig, ResolverFileState,
     SYSTEM_RESOLVER_TEST_PATH,
 };
-use state::{Database, PortRequest, PvPaths, RuntimeObservedStatus, RuntimeSubject};
+use state::{
+    Database, LinkProjectInput, PortRequest, ProjectEnvObservedStatus, PvPaths,
+    RuntimeObservedStatus, RuntimeSubject, WorktreeDiscoveryStatus,
+};
 
 #[derive(Debug)]
 struct TestEnvironment {
@@ -364,14 +367,79 @@ fn doctor_warnings_do_not_fail() -> anyhow::Result<()> {
     let paths = PvPaths::for_home(home.clone());
     let environment = TestEnvironment::new(&home);
     seed_required_checks(&paths, &environment, false)?;
-    let health_server = spawn_health_server(&paths.daemon_socket())?;
+    let mut database = Database::open(&paths)?;
+    // A fixed checkout with spaces makes the wrapped report independent of TMPDIR.
+    let checkout = Utf8Path::new("/fixture/teams/web/projects/a long main checkout").to_path_buf();
+    let project = database
+        .link_project(LinkProjectInput {
+            path: checkout.clone(),
+            original_path: checkout.clone(),
+            primary_hostname: "app.test".to_owned(),
+            config_path: checkout.join("pv.yml"),
+            desired_php_track: None,
+        })?
+        .project;
+    database.record_project_env_observed_snapshot(
+        &project.id,
+        ProjectEnvObservedStatus::Rendered,
+        None,
+        &[],
+    )?;
 
-    let output = run_pv(&["doctor"], &environment)?;
-    join_health_server(health_server)?;
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(output.stderr.is_empty());
-    assert_doctor_snapshot("doctor_warnings_do_not_fail", tempdir.path(), output);
+    for (name, status, exit_code) in [
+        (
+            "doctor_warnings_do_not_fail",
+            WorktreeDiscoveryStatus::Partial,
+            ExitCode::SUCCESS,
+        ),
+        (
+            "doctor_fails_for_blocked_worktree_discovery",
+            WorktreeDiscoveryStatus::Blocked,
+            ExitCode::FAILURE,
+        ),
+    ] {
+        seed_worktree_discovery(&mut database, &project, status)?;
+        let run = |args: &[&str]| {
+            let health_server = spawn_health_server(&paths.daemon_socket())?;
+            let output = run_pv(args, &environment);
+            join_health_server(health_server)?;
+            state::fs::delete_file(&paths.daemon_socket())?;
+            output
+        };
+        environment.terminal_width.set(None);
+        let plain = run(&["doctor"])?;
+        environment.terminal_width.set(Some(160));
+        let decorated = run(&["doctor", "--no-color"])?;
+        let json = run(&["doctor", "--json"])?;
+        for output in [&plain, &decorated, &json] {
+            assert_eq!(output.exit_code, exit_code, "{name}");
+            assert!(output.stderr.is_empty());
+        }
+        assert_doctor_snapshot(name, tempdir.path(), plain);
+        let json: serde_json::Value = serde_json::from_str(&json.stdout)?;
+        let checks = json["sections"][2]["checks"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("missing daemon checks"))?;
+        let worktrees = checks
+            .iter()
+            .filter(|check| check["name"] == "Worktree discovery")
+            .collect::<Vec<_>>();
+        doctor_settings(tempdir.path()).bind(|| {
+            assert_snapshot!(format!("{name}_decorated"), decorated.stdout);
+            assert_debug_snapshot!(format!("{name}_json"), worktrees);
+        });
+        if status == WorktreeDiscoveryStatus::Partial {
+            environment.terminal_width.set(Some(42));
+            let narrow = run(&["doctor", "--no-color"])?;
+            let worktrees = narrow
+                .stdout
+                .lines()
+                .skip_while(|line| !line.starts_with("⚠  Worktree discovery"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_snapshot!("doctor_worktree_discovery_narrow", worktrees);
+        }
+    }
 
     Ok(())
 }
