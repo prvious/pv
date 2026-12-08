@@ -692,7 +692,31 @@ Updated as steps land. A step is done when its pull request merges and its "How 
 | Step | Pull request | State |
 |---|---|---|
 | 0.2 | #529 | open |
+| 1.1 | — | trial build running |
+| 1.2, 1.3 | — | trial builds running |
+| 1.4 | #534 | open, reviewed |
+| 1.5 | #532 | open, reviewed |
+| 1.6 | #535 | open, reviewed |
+| 1.7 | #531 | open, reviewed, CI green |
+| 1.8 | #536 | open, reviewed |
+| 1.9 | #539 | open, reviewed |
+| 1.10 | #541 | open, reviewed |
+| 1.11 | #538 | open, reviewed |
+| 1.12 | #542 | open, reviewed |
+| 1.13 | #537 | open, reviewed |
+| 1.14 | #533 | open, reviewed |
+| 1.15 | #540 | open, reviewed; "green for a week" checkable only after merge |
 
 Corrections found while carrying out the plan:
 
 - Step 1.15: the "21 of 30 failed runs" figure is accurate, but in 19 of the 28 failures across the last 40 runs the real-program tests passed and only the optional privileged macOS release check failed. The remaining causes (two product bugs, two test bugs) were already fixed on main, and a manual run on 2026-12-08 passed all 12 tests. The step reduces to running it nightly on macOS ARM64 against the published manifest. Linux and Intel nightly runs wait until the manifest has a complete set for those platforms.
+
+Deferred findings, recorded so the later step picks them up:
+
+- Step 3.2: the app workflow's checked-in settings must include platforms to drop on purpose (`--drop-platform`, added in #534, has no workflow input yet).
+- Step 3.8: the release instructions should say that a new default track must be published before it becomes the default, and that re-running a past publication differs from a fresh dispatch.
+- Step 4.5: the shared file helpers should also sync the containing folder when a write creates a new folder.
+- Step 4.15: Gateway repair deletes the old fragment folder before writing the new one; stage the new fragments and swap them in.
+- Step 4.19: typed requests should reject a numeric `command` tag and an unregistered resource name in a reconcile scope.
+- Steps 2.1 to 2.3: a Project without a pinned PHP track resolves its default from the cached manifest on every reconcile; when the manifest cannot provide a default, it should keep using the installed pair.
+- Step 5.5: CONTRIBUTING.md should say that integration-test crate roots carry `#![cfg(test)]` so the test exceptions in `clippy.toml` apply (#539).
