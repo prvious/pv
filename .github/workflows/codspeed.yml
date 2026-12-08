@@ -22,7 +22,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        run: rustc --version
 
       - name: Install cargo-codspeed
         uses: taiki-e/install-action@v2
