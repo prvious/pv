@@ -894,6 +894,10 @@ fn php_build_recipe_smoke() -> Result<()> {
         "{}/work/php-pair-8.4-darwin-arm64/staticphp/buildroot/lib/pkgconfig",
         run.out_dir
     );
+    let libtiff_archive = format!(
+        "{}/work/php-pair-8.4-darwin-arm64/tiff-4.7.2.tar.xz",
+        run.out_dir
+    );
     let expected_log = format!(
         "pwd={}/work/php-pair-8.4-darwin-arm64/staticphp\n\
 spc-cflags=-I{imagick_include}\n\
@@ -902,7 +906,7 @@ spc-php-extra-ldflags=-Wl,-export_dynamic -framework CoreFoundation -framework C
 spc-frankenphp-ldflags=-Wl,-export_dynamic\n\
 spc-pkg-config=pkg-config\n\
 spc-pkg-config-libdir={pkg_config_libdir}\n\
-argv=[build:php][json,mbregex][--build-shared=redis,xdebug,imagick,rar][--with-packages=freetype,libjpeg,libavif,libwebp][--build-cli][--build-frankenphp][--enable-zts][--with-config-file-path=/var/empty/com.prvious.pv/php][--with-config-file-scan-dir=/var/empty/com.prvious.pv/php/conf.d][--dl-with-php=8.4.20][--dl-retry=3][--dl-custom-local][ext-rar:{rar_source_dir}][--dl-custom-local][php-src:{php_source_dir}][--dl-custom-local][frankenphp:{frankenphp_source_dir}]\n",
+argv=[build:php][json,mbregex][--build-shared=redis,xdebug,imagick,rar][--with-packages=freetype,libjpeg,libavif,libwebp][--build-cli][--build-frankenphp][--enable-zts][--with-config-file-path=/var/empty/com.prvious.pv/php][--with-config-file-scan-dir=/var/empty/com.prvious.pv/php/conf.d][--dl-with-php=8.4.20][--dl-retry=3][--dl-custom-url][libtiff:file://{libtiff_archive}][--dl-custom-local][ext-rar:{rar_source_dir}][--dl-custom-local][php-src:{php_source_dir}][--dl-custom-local][frankenphp:{frankenphp_source_dir}]\n",
         run.out_dir
     );
 
@@ -919,6 +923,7 @@ argv=[build:php][json,mbregex][--build-shared=redis,xdebug,imagick,rar][--with-p
     );
     let expected_curl_log = format!(
         "argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://github.com/crazywhalecc/static-php-cli/releases/download/0.0.0/spc-macos-aarch64.tar.gz][-o][{}/work/php-pair-8.4-darwin-arm64/spc-macos-aarch64.tar.gz]\n\
+argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][120][https://sources.example.test/tiff-4.7.2.tar.xz][-o][{libtiff_archive}]\n\
 argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://sources.example.test/php.tar.gz][-o][{}/sources/php-8.4.20-source.tar.gz]\n\
 argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://sources.example.test/frankenphp.tar.gz][-o][{}/sources/frankenphp-8.4.20-frankenphp1.12.3-pv1-source.tar.gz]\n\
 argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://sources.example.test/php-rar.tar.gz][-o][{}/sources/php-rar-0123456789abcdef0123456789abcdef01234567-source.tar.gz]\n",
@@ -4179,6 +4184,7 @@ fn run_php_build_recipe_smoke_with_options(
     } else {
         file_sha256(&spc_archive)?
     };
+    let libtiff_checksum = file_sha256(&source_archive)?;
     let fixture_recipe = fixture_recipes.join("php");
     write_file(
         &fixture_recipe.join("staticphp.env"),
@@ -4187,7 +4193,9 @@ fn run_php_build_recipe_smoke_with_options(
              PV_STATICPHP_MACOS_AARCH64_SHA256={spc_checksum}\n\
              PV_STATICPHP_MACOS_X86_64_SHA256={spc_checksum}\n\
              PV_STATICPHP_LINUX_AARCH64_SHA256={spc_checksum}\n\
-             PV_STATICPHP_LINUX_X86_64_SHA256={spc_checksum}\n"
+             PV_STATICPHP_LINUX_X86_64_SHA256={spc_checksum}\n\
+             PV_STATICPHP_LIBTIFF_SOURCE_URL=https://sources.example.test/tiff-4.7.2.tar.xz\n\
+             PV_STATICPHP_LIBTIFF_SOURCE_SHA256={libtiff_checksum}\n"
         ),
     )?;
     let build_script = fixture_recipe.join("build.sh");

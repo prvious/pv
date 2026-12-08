@@ -328,6 +328,13 @@ require_sha256 "$spc_archive" "$spc_sha256"
 tar -xzf "$spc_archive" -C "$work_dir" spc
 spc="$work_dir/spc"
 
+libtiff_archive="$work_dir/${PV_STATICPHP_LIBTIFF_SOURCE_URL##*/}"
+curl -L --fail --show-error --silent \
+  --retry 3 --retry-delay 2 --retry-all-errors \
+  --connect-timeout 20 --max-time 120 \
+  "$PV_STATICPHP_LIBTIFF_SOURCE_URL" -o "$libtiff_archive"
+require_sha256 "$libtiff_archive" "$PV_STATICPHP_LIBTIFF_SOURCE_SHA256"
+
 print_php_env php "$php_env_file"
 # shellcheck source=/dev/null
 . "$php_env_file"
@@ -426,6 +433,8 @@ fi
     CXXFLAGS="${CXXFLAGS:+$CXXFLAGS }$imagick_include"
     export CFLAGS CXXFLAGS
   fi
+  # Cgo must find FrankenPHP's types.h before libwebp's namesake header.
+  export frankenphp_CFLAGS="-I$frankenphp_source_dir"
   case "$PLATFORM" in
     darwin-arm64 | darwin-amd64)
       # StaticPHP's macOS dead-strip defaults remove PHP API symbols that shared
@@ -441,8 +450,6 @@ fi
       fi
       ;;
     linux-amd64 | linux-arm64)
-      # Cgo must find FrankenPHP's types.h before libwebp's namesake header.
-      export frankenphp_CFLAGS="-I$frankenphp_source_dir"
       SPC_CMD_VAR_PHP_MAKE_EXTRA_LDFLAGS="-Wl,--export-dynamic"
       frankenphp_LDFLAGS="-Wl,--export-dynamic"
       ;;
@@ -460,6 +467,7 @@ fi
     --with-config-file-scan-dir=/var/empty/com.prvious.pv/php/conf.d \
     --dl-with-php="$PHP_PHP_VERSION" \
     --dl-retry=3 \
+    --dl-custom-url "libtiff:file://$libtiff_archive" \
     "$@" \
     --dl-custom-local "php-src:$php_source_dir" \
     --dl-custom-local "frankenphp:$frankenphp_source_dir"
