@@ -178,31 +178,6 @@ jobs:
           brew update
           brew install php pkgconf
 
-      - name: Install StaticPHP CLI
-        run: |
-          set -eu
-          runner_architecture=$(uname -m)
-          case "$runner_architecture" in
-            arm64) static_php_architecture=aarch64 ;;
-            x86_64) static_php_architecture=x86_64 ;;
-            *)
-              printf '%s\n' "unsupported StaticPHP CLI architecture: $runner_architecture" >&2
-              exit 1
-              ;;
-          esac
-
-          mkdir -p "${RUNNER_TEMP:?}/pv-tools"
-          curl -L --fail --show-error --silent \
-            --retry 3 --retry-delay 2 --retry-all-errors \
-            --connect-timeout 20 --max-time 600 \
-            "https://dl.static-php.dev/v3/spc-bin/nightly/spc-macos-$static_php_architecture" \
-            -o "$RUNNER_TEMP/pv-tools/spc"
-          chmod +x "$RUNNER_TEMP/pv-tools/spc"
-          "$RUNNER_TEMP/pv-tools/spc" --version
-          "$RUNNER_TEMP/pv-tools/spc" build:php --help | grep -- '--build-frankenphp' >/dev/null
-          "$RUNNER_TEMP/pv-tools/spc" build:php --help | grep -- '--dl-custom-local' >/dev/null
-          printf '%s\n' "$RUNNER_TEMP/pv-tools" >>"${GITHUB_PATH:?}"
-
       - name: Build PHP and FrankenPHP artifacts
         env:
           PV_RECIPE_TRACK: ${{ matrix.track }}
