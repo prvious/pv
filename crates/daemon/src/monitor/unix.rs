@@ -1333,9 +1333,17 @@ fn read_record(paths: &PvPaths, subject: &str) -> Result<Option<MonitorRecord>, 
 fn read_record_at(path: Utf8PathBuf) -> Result<Option<MonitorRecord>, DaemonError> {
     match fs::read_to_string(&path) {
         Ok(content) => {
-            let record: MonitorRecord = serde_json::from_str(&content)?;
+            let record: MonitorRecord = serde_json::from_str(&content).map_err(|error| {
+                DaemonError::UnreadableMonitorRecord {
+                    path: path.clone(),
+                    reason: error.to_string(),
+                }
+            })?;
             if record.version != PROTOCOL_VERSION {
-                return Err(DaemonError::InvalidRuntimeRecord { path });
+                return Err(DaemonError::UnreadableMonitorRecord {
+                    path,
+                    reason: format!("unsupported monitor protocol {}", record.version),
+                });
             }
 
             Ok(Some(record))

@@ -294,7 +294,7 @@ Before reconciliation starts a runtime, PV stops and releases any monitor alread
 
 `pv daemon:disable` and `pv uninstall` stop and release every monitor, then remove records that no monitor backs. Only a successful Postgres exit status proves that its escaped backends are gone. Postgres exits 0 only after its backends exit, so a held exit 0 counts whoever stopped it. If Postgres ended by a signal, including a force-kill, or with another exit code, or its monitor is unavailable during the current boot, PV keeps its monitor and records; `--force` does not bypass this proof. A monitor record from an earlier boot is removed without signalling anything it names. A monitor record PV cannot read, such as one from another monitor protocol version, makes the command fail and keeps the records.
 
-After daemon restart, PV adopts running runtimes through their monitors when their spec and config match desired state, so their PIDs stay the same. Reconciliation restarts runtimes that are stale, mismatched, exited, or no longer desired.
+After daemon restart, PV adopts running runtimes through their monitors when their spec and config match desired state, so their PIDs stay the same. When PV cannot adopt a runtime, it starts a replacement and prepares its data only after proving the old runtime stopped, with the same clean-exit requirement for Postgres as disable and uninstall. If PV cannot prove the stop, it reports the runtime as failed and gives the owner a recovery command.
 
 PV starts each supervised runtime in its own process group so it can stop the PV-owned group safely. The monitor runs each stop and verifies that the process group has exited.
 

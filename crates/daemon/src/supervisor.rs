@@ -12,7 +12,7 @@ use rustix::process::{Pid, Signal, WaitOptions, kill_process, kill_process_group
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use state::{PvPaths, StateError, fs};
+use state::{MonitorReservation, PvPaths, StateError, fs};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -290,9 +290,14 @@ impl ProcessSupervisor {
             metadata_path: spec.metadata_path.clone(),
         };
         if let Err(error) = write_runtime_metadata(&spec, process.pid, &process.instance) {
-            let _stop_result =
-                stop_monitored_runtime(&self.paths, &process.subject, &process.instance, stop)
-                    .await;
+            let _stop_result = stop_monitored_runtime(
+                &self.paths,
+                &process.subject,
+                &process.instance,
+                stop,
+                structured_log::runtime_exited,
+            )
+            .await;
             return Err(error);
         }
 
@@ -320,43 +325,14 @@ impl ProcessSupervisor {
         let Some(instance) = monitor::recorded_monitor_instance(&self.paths, subject)? else {
             return Ok(());
         };
-        let postgres = subject_resource_name(subject) == "postgres";
-        let stop = stop_policy(subject_resource_name(subject));
-        match stop_monitor_instance(&self.paths, subject, &instance, stop).await? {
-            MonitorStopped::Stopped(state)
-                if postgres && state.exit != Some(MonitorExit::Code(0)) =>
-            {
-                Err(DaemonError::RuntimeCleanupUnproven {
-                    pid: state.runtime_pid,
-                    reason: format!(
-                        "Postgres ended with {}, so PV kept its records. {POSTGRES_RECOVERY}",
-                        exit_description(state.exit)
-                    ),
-                })
-            }
-            MonitorStopped::Stopped(state) => {
-                structured_log::shutdown_runtime_exited(
-                    &self.paths,
-                    subject,
-                    &exit_description(state.exit),
-                );
-                monitor::release_monitor(&self.paths, subject).await
-            }
-            // A record from an earlier boot names nothing that still runs; recovery removes it
-            // without signalling anything.
-            MonitorStopped::Unavailable
-                if postgres && !monitor::monitor_from_earlier_boot(&self.paths, subject)? =>
-            {
-                Err(DaemonError::MonitorUnavailable {
-                    subject: subject.to_owned(),
-                    reason: format!(
-                        "PV could not confirm that Postgres shut down cleanly, so it kept its records. {POSTGRES_RECOVERY}"
-                    ),
-                })
-            }
-            MonitorStopped::Unavailable => monitor::recover_monitor(&self.paths, subject).await,
-            MonitorStopped::Gone => Ok(()),
-        }
+        stop_monitored_runtime(
+            &self.paths,
+            subject,
+            &instance,
+            stop_policy(subject_resource_name(subject)),
+            structured_log::shutdown_runtime_exited,
+        )
+        .await
     }
 
     /// Stops and releases whatever monitor `metadata_path`'s subject has, including one with no
@@ -370,7 +346,20 @@ impl ProcessSupervisor {
     ) -> Result<bool, DaemonError> {
         require_process_containment()?;
         let subject = monitor_subject(&self.paths, metadata_path)?;
+        let blocked = |source| DaemonError::RuntimeReplacementBlocked {
+            subject: subject.clone(),
+            source: Box::new(source),
+        };
         let Some(instance) = monitor::recorded_monitor_instance(&self.paths, &subject)? else {
+            let _reservation = MonitorReservation::acquire(&self.paths, &subject)
+                .map_err(|error| blocked(error.into()))?;
+            if let Some(instance) = monitor::recorded_monitor_instance(&self.paths, &subject)? {
+                return Err(blocked(DaemonError::MonitorUnresolved {
+                    subject: subject.clone(),
+                    instance,
+                }));
+            }
+            self.require_no_unmonitored_runtime(metadata_path, &subject)?;
             return Ok(false);
         };
         stop_monitored_runtime(
@@ -378,10 +367,61 @@ impl ProcessSupervisor {
             &subject,
             &instance,
             monitor_stop(signal, grace_period),
+            structured_log::runtime_exited,
         )
-        .await?;
+        .await
+        .map_err(blocked)?;
+        // Failed adoption may leave unreadable metadata. The monitor has now proved the stop.
+        if subject_resource_name(&subject) == "postgres"
+            || matches!(
+                read_runtime_metadata(metadata_path),
+                Err(DaemonError::Json(_))
+            )
+        {
+            fs::remove_file_if_exists(metadata_path)?;
+        }
 
         Ok(true)
+    }
+
+    fn require_no_unmonitored_runtime(
+        &self,
+        metadata_path: &Utf8Path,
+        subject: &str,
+    ) -> Result<(), DaemonError> {
+        let pid_path = metadata_path.with_extension("pid");
+        if fs::path_entry_exists(&pid_path)? {
+            return Err(DaemonError::UnprovenUnmonitoredRuntime { path: pid_path });
+        }
+        let Some(content) = read_optional_file(metadata_path)? else {
+            return Ok(());
+        };
+        let unproven = || DaemonError::UnprovenUnmonitoredRuntime {
+            path: metadata_path.to_owned(),
+        };
+        let record: serde_json::Value = serde_json::from_str(&content).map_err(|_| unproven())?;
+        let pid = record["pid"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|pid| *pid != 0)
+            .ok_or_else(unproven)?;
+        if platform::inspect_process_start_identity(pid)?.is_some()
+            || !process_group_has_exited(pid)?
+        {
+            return Err(unproven());
+        }
+        if let Some(track) = subject.strip_prefix("resources/postgres/")
+            && fs::path_entry_exists(
+                &self
+                    .paths
+                    .resource_data_dir("postgres", track)
+                    .join("postmaster.pid"),
+            )?
+        {
+            return Err(unproven());
+        }
+
+        Ok(())
     }
 
     /// The runtime `spec` describes, if its monitor still runs it as recorded.
@@ -390,7 +430,7 @@ impl ProcessSupervisor {
         spec: &ProcessSpec,
     ) -> Result<Option<OwnedRuntime>, DaemonError> {
         require_process_containment()?;
-        let Some(metadata) = read_runtime_metadata(&spec.metadata_path)? else {
+        let Some(metadata) = runtime_metadata_for_adoption(&spec.metadata_path)? else {
             return Ok(None);
         };
         if !metadata.matches(spec) {
@@ -405,7 +445,7 @@ impl ProcessSupervisor {
         &self,
         spec: &ProcessSpec,
     ) -> Result<Option<RecordedConfigFingerprint>, DaemonError> {
-        let Some(metadata) = read_runtime_metadata(&spec.metadata_path)? else {
+        let Some(metadata) = runtime_metadata_for_adoption(&spec.metadata_path)? else {
             return Ok(None);
         };
         // A record that names no monitor is incomplete.
@@ -502,7 +542,7 @@ impl ProcessSupervisor {
         metadata_path: &Utf8Path,
     ) -> Result<Option<AdoptedProcess>, DaemonError> {
         require_process_containment()?;
-        let Some(metadata) = read_runtime_metadata(metadata_path)? else {
+        let Some(metadata) = runtime_metadata_for_adoption(metadata_path)? else {
             return Ok(None);
         };
 
@@ -591,6 +631,7 @@ impl ManagedProcess {
             &self.subject,
             &self.instance,
             monitor_stop(signal, grace_period),
+            structured_log::runtime_exited,
         )
         .await
     }
@@ -742,6 +783,7 @@ impl AdoptedProcess {
             &self.owned.subject,
             &self.owned.instance,
             monitor_stop(signal, grace_period),
+            structured_log::runtime_exited,
         )
         .await
     }
@@ -1193,11 +1235,32 @@ async fn stop_monitored_runtime(
     subject: &str,
     instance: &str,
     stop: MonitorStop,
+    log_exit: fn(&PvPaths, &str, &str),
 ) -> Result<(), DaemonError> {
+    let postgres = subject_resource_name(subject) == "postgres";
     match stop_monitor_instance(paths, subject, instance, stop).await? {
+        MonitorStopped::Stopped(state) if postgres && state.exit != Some(MonitorExit::Code(0)) => {
+            Err(DaemonError::RuntimeCleanupUnproven {
+                pid: state.runtime_pid,
+                reason: format!(
+                    "Postgres ended with {}, so PV kept its records. {POSTGRES_RECOVERY}",
+                    exit_description(state.exit)
+                ),
+            })
+        }
         MonitorStopped::Stopped(state) => {
-            structured_log::runtime_exited(paths, subject, &exit_description(state.exit));
+            log_exit(paths, subject, &exit_description(state.exit));
             monitor::release_monitor(paths, subject).await
+        }
+        MonitorStopped::Unavailable
+            if postgres && !monitor::monitor_from_earlier_boot(paths, subject)? =>
+        {
+            Err(DaemonError::MonitorUnavailable {
+                subject: subject.to_owned(),
+                reason: format!(
+                    "PV could not confirm that Postgres shut down cleanly, so it kept its records. {POSTGRES_RECOVERY}"
+                ),
+            })
         }
         MonitorStopped::Unavailable => monitor::recover_monitor(paths, subject).await,
         MonitorStopped::Gone => Ok(()),
@@ -1308,6 +1371,13 @@ fn read_runtime_metadata(path: &Utf8Path) -> Result<Option<RuntimeMetadata>, Dae
     };
 
     Ok(Some(serde_json::from_str(&content)?))
+}
+
+fn runtime_metadata_for_adoption(path: &Utf8Path) -> Result<Option<RuntimeMetadata>, DaemonError> {
+    match read_runtime_metadata(path) {
+        Err(DaemonError::Json(_)) => Ok(None),
+        result => result,
+    }
 }
 
 fn read_optional_file(path: &Utf8Path) -> Result<Option<String>, DaemonError> {

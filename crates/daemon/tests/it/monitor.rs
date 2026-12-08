@@ -574,7 +574,7 @@ async fn recovery_never_signals_a_changed_foreign_or_previous_boot_runtime() -> 
     assert!(!previous_boot_records);
     assert!(matches!(
         foreign_recovery,
-        Err(DaemonError::InvalidRuntimeRecord { .. })
+        Err(DaemonError::UnreadableMonitorRecord { .. })
     ));
     assert!(foreign_records);
     assert!(matches!(

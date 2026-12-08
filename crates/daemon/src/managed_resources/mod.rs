@@ -723,8 +723,12 @@ pub(crate) async fn restart_running_resource(
             ))
             .await;
         async {
+            // The restart prepared the config before stopping so Postgres could validate it.
             let runtime =
-                start_or_adopt_runtime(&supervisor, spec, stopped.signal, readiness).await?;
+                start_or_adopt_runtime(&supervisor, spec, stopped.signal, readiness, async {
+                    Ok(())
+                })
+                .await?;
             runtime.wait().await
         }
         .await
@@ -1947,7 +1951,10 @@ async fn prepare_resource_track(
             reconciliation.supervisor,
             resource,
             &ports,
-        )? && attempt < RESOURCE_START_ATTEMPTS
+            adapter.stop_signal(),
+        )
+        .await?
+            && attempt < RESOURCE_START_ATTEMPTS
         {
             cleanup_resource_runtime_files(paths, resource)?;
             release_resource_track_ports(database, &resource.resource_name, &resource.track)?;
@@ -1970,13 +1977,13 @@ async fn prepare_resource_track(
             &context.env,
         )?;
         let spec = adapter.build_process_spec(paths, &context)?;
-        adapter.prepare_runtime(paths, &context).await?;
         let readiness = adapter.readiness(&context)?;
         match start_or_adopt_runtime(
             reconciliation.supervisor,
             spec,
             adapter.stop_signal(),
             readiness,
+            adapter.prepare_runtime(paths, &context),
         )
         .await
         {
@@ -2221,11 +2228,12 @@ fn assign_named_ports_inner(
     Ok(assignments)
 }
 
-fn ports_occupied_without_recorded_runtime(
+async fn ports_occupied_without_recorded_runtime(
     paths: &PvPaths,
     supervisor: &ProcessSupervisor,
     resource: &state::ProjectManagedResourceInput,
     ports: &BTreeMap<String, u16>,
+    stop_signal: StopSignal,
 ) -> Result<bool, DaemonError> {
     if ports
         .values()
@@ -2233,11 +2241,19 @@ fn ports_occupied_without_recorded_runtime(
     {
         return Ok(false);
     }
-    let own_runtime = supervisor.subject_runtime_is_live(
-        &paths.resource_runtime_metadata(&resource.resource_name, &resource.track),
-    )?;
+    let metadata_path = paths.resource_runtime_metadata(&resource.resource_name, &resource.track);
+    if supervisor.subject_runtime_is_live(&metadata_path)? {
+        return Ok(false);
+    }
+    // The listener may belong to a runtime whose monitor died. Recover it before treating the
+    // port as foreign and discarding PV's records.
+    supervisor
+        .stop_subject(&metadata_path, stop_signal, RESOURCE_STOP_GRACE_PERIOD)
+        .await?;
 
-    Ok(!own_runtime)
+    Ok(ports
+        .values()
+        .any(|port| !loopback_tcp_port_available(*port)))
 }
 
 async fn start_or_adopt_runtime(
@@ -2245,6 +2261,7 @@ async fn start_or_adopt_runtime(
     spec: ProcessSpec,
     stop_signal: StopSignal,
     readiness: ManagedResourceReadiness,
+    prepare: impl Future<Output = Result<(), DaemonError>>,
 ) -> Result<PendingManagedResourceReadiness, DaemonError> {
     if supervisor.adopt(&spec)?.is_some() {
         return Ok(PendingManagedResourceReadiness {
@@ -2266,6 +2283,7 @@ async fn start_or_adopt_runtime(
         return Err(DaemonError::NonPvManagedResourceRuntimeListener { name: spec.name });
     }
 
+    prepare.await?;
     let process = supervisor.start(spec.clone()).await?;
 
     Ok(PendingManagedResourceReadiness {

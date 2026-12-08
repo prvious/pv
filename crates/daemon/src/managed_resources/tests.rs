@@ -32,7 +32,7 @@ use insta::{Settings, assert_debug_snapshot};
 use platform::clock::{self, real};
 use platform::loopback_tcp_port_available;
 use protocol::{DaemonResponse, ResponseStatus};
-use pv_fake::{EventKind, FakeSettings, Pause, Persona};
+use pv_fake::{EventKind, FakeSettings, InstalledFake, Pause, Persona};
 use rcgen::{
     CertificateParams, DnType, ExtendedKeyUsagePurpose, Issuer, KeyPair, KeyUsagePurpose,
     PKCS_ECDSA_P256_SHA256,
@@ -476,6 +476,93 @@ async fn postgres_reconciliation_creates_database_allocation_and_renders_env() -
         snapshot,
     )?;
     runtimes.cleanup().await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_takeover_restarts_only_after_a_proven_stop() -> Result<()> {
+    for hidden_file in [None, Some("sock"), Some("monitor.json")] {
+        let tempdir = tempdir()?;
+        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let project =
+            link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
+        let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
+        let fake = seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
+        reserve_postgres_port(&paths)?;
+
+        crate::project_env::reconcile_project_env(&paths, &project.id).await?;
+        let metadata = paths.resource_runtime_metadata("postgres", POSTGRES_TRACK);
+        let original_pid = u32::try_from(resource_runtime_metadata_pid(
+            &paths,
+            "postgres",
+            POSTGRES_TRACK,
+        )?)?;
+        let data_config = paths
+            .resource_data_dir("postgres", POSTGRES_TRACK)
+            .join("postgresql.conf");
+        let old_config = state::fs::read_to_string(&data_config)?;
+        let untouched_config = format!("{old_config}\n# PV must leave this alone until the stop\n");
+        state::fs::write_sensitive_file(&data_config, &untouched_config)?;
+        let incompatible_metadata = format!(r#"{{"pid":{original_pid},"name":[]}}"#);
+        state::fs::write_sensitive_file(&metadata, &incompatible_metadata)?;
+
+        let monitor_dir = paths.monitor_dir(&format!("resources/postgres/{POSTGRES_TRACK}"));
+        let held_path = monitor_dir.join("held");
+        if let Some(file) = hidden_file {
+            state::fs::rename(&monitor_dir.join(file), &held_path)?;
+        }
+        let result = crate::project_env::reconcile_project_env(&paths, &project.id).await;
+        if let Some(file) = hidden_file {
+            state::fs::rename(&held_path, &monitor_dir.join(file))?;
+        }
+
+        let configs_after_takeover = state::fs::read_to_string(&data_config)?;
+        let metadata_after_takeover = state::fs::read_to_string(&metadata)?;
+        let old_runtime_is_live = platform::process_group_has_live_members(original_pid)?;
+        let states = Database::open(&paths)?.runtime_observed_states()?;
+        let events = fake.events()?;
+        let starts = events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::Started { .. }))
+            .count();
+        let cleanup = runtimes.cleanup().await;
+
+        if hidden_file.is_none() {
+            result?;
+            assert_eq!(starts, 2);
+            let lifecycle: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event.kind {
+                    EventKind::Started { .. } => Some("started"),
+                    EventKind::Exit { code: 0 } => Some("clean exit"),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(lifecycle, ["started", "clean exit", "started"]);
+            assert!(!old_runtime_is_live);
+            assert_eq!(configs_after_takeover, old_config);
+            assert!(runtime_has_status_for_resource(
+                &states,
+                "postgres",
+                POSTGRES_TRACK,
+                RuntimeObservedStatus::Running,
+            ));
+        } else {
+            assert!(result.is_err());
+            assert_eq!(starts, 1);
+            assert!(old_runtime_is_live);
+            assert_eq!(configs_after_takeover, untouched_config);
+            assert_eq!(metadata_after_takeover, incompatible_metadata);
+            assert!(runtime_has_status_for_resource(
+                &states,
+                "postgres",
+                POSTGRES_TRACK,
+                RuntimeObservedStatus::Failed,
+            ));
+        }
+        cleanup?;
+    }
 
     Ok(())
 }
@@ -1301,11 +1388,12 @@ async fn postgres_reconciliation_records_generated_env_when_readiness_fails_afte
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
     let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
-    seed_unready_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
+    let fake = seed_postgres_fixture_artifact_with(&paths, POSTGRES_TRACK, Persona::LongRunning)?;
     reserve_postgres_port(&paths)?;
 
     let result =
-        reconcile_project_env_with_unready_postgres_runtime_catalog(&paths, &project.id).await;
+        reconcile_project_env_with_unready_postgres_runtime_catalog(&paths, &project.id, &fake)
+            .await;
     let initdb_password = state::fs::read_to_string(
         &paths
             .resource_data_dir("postgres", POSTGRES_TRACK)
@@ -4515,11 +4603,29 @@ async fn reconcile_project_env_with_fast_exit_fake_runtime_catalog(
 async fn reconcile_project_env_with_unready_postgres_runtime_catalog(
     paths: &PvPaths,
     project_id: &str,
+    fake: &InstalledFake,
 ) -> Result<()> {
     let catalog = super::postgres_runtime_catalog(resources::default_artifact_manifest_url())?;
-    clock::install_fake_for_test().advance_when_waiting_in_background(&RESOURCE_READINESS_TIMEOUT);
-
-    crate::project_env::reconcile_project_env_with_catalog(paths, project_id, &catalog).await?;
+    let fake_clock = clock::install_fake_for_test();
+    let (result, timeout) = tokio::join!(
+        crate::project_env::reconcile_project_env_with_catalog(paths, project_id, &catalog),
+        real::timeout(Duration::from_secs(5), async {
+            // The fake logs startup only after installing its graceful signal handlers.
+            while !fake
+                .events()?
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::Started { .. }))
+            {
+                clock::poll(Duration::from_millis(10)).await;
+            }
+            fake_clock
+                .advance_when_waiting(&RESOURCE_READINESS_TIMEOUT)
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        }),
+    );
+    timeout??;
+    result?;
 
     Ok(())
 }
@@ -5214,20 +5320,15 @@ fn seed_fake_sql_artifact(paths: &PvPaths, resource: &str, track: &str) -> Resul
     Ok(())
 }
 
-fn seed_postgres_fixture_artifact(paths: &PvPaths, track: &str) -> Result<()> {
+fn seed_postgres_fixture_artifact(paths: &PvPaths, track: &str) -> Result<InstalledFake> {
     seed_postgres_fixture_artifact_with(paths, track, Persona::Postgres)
-}
-
-/// A Postgres that stays alive without ever listening.
-fn seed_unready_postgres_fixture_artifact(paths: &PvPaths, track: &str) -> Result<()> {
-    seed_postgres_fixture_artifact_with(paths, track, Persona::LongRunning)
 }
 
 fn seed_postgres_fixture_artifact_with(
     paths: &PvPaths,
     track: &str,
     postgres: Persona,
-) -> Result<()> {
+) -> Result<InstalledFake> {
     let artifact_version = format!("{track}.0-pv1");
     let release_path = paths
         .resources()
@@ -5235,7 +5336,8 @@ fn seed_postgres_fixture_artifact_with(
         .join(track)
         .join(format!("releases/{artifact_version}"));
 
-    write_postgres_fixture_binaries_with(&release_path, postgres)?;
+    let fake = install_postgres_fakes(&release_path, postgres)?;
+    write_postgres_support_files(&release_path)?;
     let mut database = Database::open(paths)?;
     database.record_managed_resource_track_installed(
         "postgres",
@@ -5244,7 +5346,7 @@ fn seed_postgres_fixture_artifact_with(
         &release_path,
     )?;
 
-    Ok(())
+    Ok(fake)
 }
 
 fn postgres_runtime_arguments(paths: &PvPaths, track: &str) -> Result<Vec<String>> {
@@ -5352,17 +5454,10 @@ fn create_archive(
     Ok(())
 }
 
-fn write_postgres_fixture_binaries_with(release_path: &Utf8Path, postgres: Persona) -> Result<()> {
-    install_postgres_fakes(release_path, postgres)?;
-    write_postgres_support_files(release_path)
-}
-
 /// The fakes and their scenario files, which an archive carries and PV extracts together.
-fn install_postgres_fakes(release_path: &Utf8Path, postgres: Persona) -> Result<()> {
+fn install_postgres_fakes(release_path: &Utf8Path, postgres: Persona) -> Result<InstalledFake> {
     pv_fake::install(&release_path.join("bin/initdb"), Persona::Initdb)?;
-    pv_fake::install(&release_path.join("bin/postgres"), postgres)?;
-
-    Ok(())
+    pv_fake::install(&release_path.join("bin/postgres"), postgres)
 }
 
 fn write_postgres_support_files(release_path: &Utf8Path) -> Result<()> {

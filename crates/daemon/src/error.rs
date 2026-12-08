@@ -296,6 +296,28 @@ pub enum DaemonError {
     #[error("runtime record is incomplete or invalid: {path}")]
     InvalidRuntimeRecord { path: camino::Utf8PathBuf },
 
+    #[error(
+        "cannot read monitor record {path}: {reason}; run `pv daemon:disable` with the PV version that started the runtime, then run `pv setup` with this version"
+    )]
+    UnreadableMonitorRecord {
+        path: camino::Utf8PathBuf,
+        reason: String,
+    },
+
+    #[error(
+        "cannot prove the previous runtime stopped using {path}; restart your computer, move that runtime record aside, then run `pv daemon:restart`"
+    )]
+    UnprovenUnmonitoredRuntime { path: camino::Utf8PathBuf },
+
+    #[error(
+        "cannot confirm that `{subject}` stopped: {source}; restart your computer, then run `pv daemon:restart`"
+    )]
+    RuntimeReplacementBlocked {
+        subject: String,
+        #[source]
+        source: Box<DaemonError>,
+    },
+
     #[error("cannot read daemon identity record {path}: {source}")]
     InvalidDaemonProcessRecord {
         path: camino::Utf8PathBuf,
