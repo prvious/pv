@@ -528,6 +528,7 @@ async fn cleanup_starts_a_stopped_track_to_drop_listed_databases_then_stops_it()
     // Git dropped the worktree, and the run stopped the Postgres no Project uses anymore.
     Database::open(&paths)?.remove_discovered_project(&project.id)?;
     super::stop_undemanded_system_resource_runtimes(&paths, None).await?;
+    reserve_postgres_port(&paths)?;
     super::clean_up_removed_allocations(&paths, None).await?;
     let database = Database::open(&paths)?;
     let postgres_status = database
@@ -543,8 +544,8 @@ async fn cleanup_starts_a_stopped_track_to_drop_listed_databases_then_stops_it()
         .map(|state| state.status);
 
     assert!(created);
-    assert!(!state::fs::path_entry_exists(&database_file)?);
     assert_eq!(database.pending_cleanups()?, []);
+    assert!(!state::fs::path_entry_exists(&database_file)?);
     assert_eq!(postgres_status, Some(RuntimeObservedStatus::Stopped));
     runtimes.cleanup().await?;
 
