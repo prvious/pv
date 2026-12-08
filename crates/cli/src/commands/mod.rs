@@ -96,6 +96,9 @@ where
         Command::PhpUse(args) => php::use_track(args, environment, streams),
         Command::PhpInstall(args) => php::install(args, environment, streams),
         Command::PhpUpdate => php::update(environment, streams),
+        Command::PhpRestart(args) => {
+            artifact_resource::restart("php", "PHP worker", args.track, environment, streams)
+        }
         Command::PhpUninstall(args) => php::uninstall(args, environment, streams),
         Command::PhpList(args) => php::list(args, environment, streams),
         Command::ComposerInstall => composer::install(environment, streams),
@@ -244,6 +247,7 @@ fn required_capability(command: &Command) -> Option<PlatformCapability> {
         Command::PhpUse(_)
         | Command::PhpInstall(_)
         | Command::PhpUpdate
+        | Command::PhpRestart(_)
         | Command::PhpUninstall(_)
         | Command::PhpList(_)
         | Command::ComposerInstall
@@ -323,6 +327,7 @@ fn command_blocked_during_update(command: &Command) -> bool {
                 | Command::PhpUse(_)
                 | Command::PhpInstall(_)
                 | Command::PhpUpdate
+                | Command::PhpRestart(_)
                 | Command::PhpUninstall(_)
                 | Command::ComposerInstall
                 | Command::ComposerUpdate

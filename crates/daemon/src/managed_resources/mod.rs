@@ -701,12 +701,11 @@ pub(crate) async fn restart_running_resource(
         Err(error) => return Err(error),
     };
     if let Some(state) = skipped {
-        return Ok(CompletedReconciliationJob {
-            summary: format!(
-                "Restart of {resource_name} track {track} skipped because the track is no longer {state}"
-            ),
-            coverage: Vec::new(),
-        });
+        return Ok(CompletedReconciliationJob::skipped_resource_restart(
+            resource_name,
+            track,
+            state,
+        ));
     }
 
     let supervisor = ProcessSupervisor::new(paths.clone());

@@ -1,0 +1,13 @@
+---
+source: crates/cli/tests/it/postgres.rs
+expression: output
+---
+RunOutput {
+    exit_code: ExitCode(
+        unix_exit_status(
+            1,
+        ),
+    ),
+    stdout: "",
+    stderr: "error: PHP worker restart failed: no running PHP workers for track 8.3\n",
+}

@@ -7,6 +7,7 @@ use std::time::Duration;
 use crate::gateway::{
     CADDY_NOT_INSTALLED, ProjectGatewayReconciliationOutcome,
     reconcile_gateway_runtimes_with_phase_log, reconcile_project_gateway_runtimes_with_phase_log,
+    require_php_restart_eligible, restart_running_php_workers,
 };
 use crate::hooks::DaemonHooks;
 use crate::ipc::LocalStream;
@@ -91,6 +92,17 @@ struct CompletedUpdateJob {
 pub(crate) struct CompletedReconciliationJob {
     pub(crate) summary: String,
     pub(crate) coverage: Vec<JobDiagnosticSubject>,
+}
+
+impl CompletedReconciliationJob {
+    pub(crate) fn skipped_resource_restart(resource_name: &str, track: &str, state: &str) -> Self {
+        Self {
+            summary: format!(
+                "Restart of {resource_name} track {track} skipped because the track is no longer {state}"
+            ),
+            coverage: Vec::new(),
+        }
+    }
 }
 
 struct FailedUpdateJob {
@@ -382,7 +394,7 @@ pub(crate) async fn run_job(
     }
     if kind == "restart" {
         if let Ok(resource_scope) = parsed_scope
-            && matches!(&resource_scope, ReconciliationScope::Resource { name, .. } if matches!(name.as_str(), "postgres" | "mysql" | "redis" | "mailpit" | "rustfs"))
+            && matches!(&resource_scope, ReconciliationScope::Resource { name, .. } if matches!(name.as_str(), "postgres" | "mysql" | "redis" | "mailpit" | "rustfs" | "php"))
         {
             return run_resource_restart_job(
                 paths,
@@ -426,7 +438,16 @@ async fn run_resource_restart_job(
         &paths,
         resource_scope.clone(),
         || {
-            require_resource_restart_eligible(&paths, &database, name.as_str(), track.as_str())?;
+            if name.as_str() == "php" {
+                require_php_restart_eligible(&paths, &database, track.as_str())?;
+            } else {
+                require_resource_restart_eligible(
+                    &paths,
+                    &database,
+                    name.as_str(),
+                    track.as_str(),
+                )?;
+            }
             let job = database.start_job("restart", &scope)?;
             structured_log::job_started(&paths, &job.id, "restart", &scope);
             Ok::<_, DaemonError>(job.id)
@@ -455,7 +476,9 @@ async fn run_resource_restart_job(
                 DaemonError::ManagedResourceCommand(
                     error @ ManagedResourceCommandError::TrackNotInstalled { .. },
                 ) => error.to_string(),
-                DaemonError::ManagedResourceNotRunning { .. } => error.to_string(),
+                DaemonError::ManagedResourceNotRunning { .. }
+                | DaemonError::NoRunningPhpWorkers { .. }
+                | DaemonError::PhpWorkerConfigNotApplied { .. } => error.to_string(),
                 DaemonError::State(error @ StateError::CoordinationLockHeld { .. }) => {
                     error.to_string()
                 }
@@ -486,13 +509,21 @@ async fn run_resource_restart_job(
         .await
         .is_ok();
     let (sender, receiver) = channel(FOREGROUND_JOB_PROGRESS_BUFFER);
-    let restart = restart_running_resource(
-        &paths,
-        name.as_str(),
-        track.as_str(),
-        runtime_catalog,
-        ResourceRestartProgress(sender),
-    );
+    let progress = ResourceRestartProgress(sender);
+    let restart = async {
+        if name.as_str() == "php" {
+            restart_running_php_workers(&paths, track.as_str(), progress).await
+        } else {
+            restart_running_resource(
+                &paths,
+                name.as_str(),
+                track.as_str(),
+                runtime_catalog,
+                progress,
+            )
+            .await
+        }
+    };
     let (result, stream_is_open) = if started {
         let (_phase_sender, phase_receiver) = watch::channel(Vec::new());
         let completion = complete_streamed_output_with_heartbeat_and_events(
@@ -2368,7 +2399,8 @@ async fn complete_reconciliation_job_with_progress_outcome(
             ReconciliationScope::Resource { name, .. }
                 if gateway_runtime_resource(name.as_str()) =>
             {
-                complete_gateway_reconciliation(paths, gateway_listeners, &phase_log).await
+                reconcile_gateway_runtimes_with_phase_log(paths, gateway_listeners, &phase_log)
+                    .await
             }
             ReconciliationScope::Resource { name, track } => {
                 complete_managed_resource_reconciliation_with_options(
@@ -2495,20 +2527,6 @@ fn fail_reconciliation_job(
     Ok(())
 }
 
-async fn complete_gateway_reconciliation(
-    paths: &PvPaths,
-    gateway_listeners: &GatewayListenerHolder,
-    phase_log: &ReconciliationPhaseLog,
-) -> Result<CompletedReconciliationJob, DaemonError> {
-    let summary =
-        reconcile_gateway_runtimes_with_phase_log(paths, gateway_listeners, phase_log).await?;
-
-    Ok(CompletedReconciliationJob {
-        summary,
-        coverage: vec![JobDiagnosticSubject::GatewayRuntime],
-    })
-}
-
 async fn complete_system_reconciliation_with_progress(
     paths: &PvPaths,
     runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
@@ -2627,15 +2645,13 @@ async fn complete_system_reconciliation_with_progress(
             structured_log::worktree_cleanup_failed(paths, &error.to_string());
         }
     }
-    let (project_report, gateway_summary) = match (
+    let (project_report, gateway) = match (
         resources_result,
         project_result,
         cleanup_result,
         gateway_result,
     ) {
-        (Ok(()), Ok(project_report), Ok(()), Ok(gateway_summary)) => {
-            (project_report, gateway_summary)
-        }
+        (Ok(()), Ok(project_report), Ok(()), Ok(gateway)) => (project_report, gateway),
         (resources_result, project_result, cleanup_result, gateway_result) => {
             if has_system_failure && let Some(subject) = failure_subject.as_deref_mut() {
                 *subject = JobDiagnosticSubject::SystemReconciliation;
@@ -2655,11 +2671,12 @@ async fn complete_system_reconciliation_with_progress(
             ));
         }
     };
-    let summary = system_reconciliation_summary(&project_report, &gateway_summary);
+    let summary = system_reconciliation_summary(&project_report, &gateway.summary);
     if let Some(subject) = failure_subject {
         *subject = JobDiagnosticSubject::SystemReconciliation;
     }
-    let coverage = completed_system_reconciliation_coverage(paths, &project_report)?;
+    let coverage =
+        completed_system_reconciliation_coverage(paths, &project_report, gateway.coverage)?;
 
     Ok(CompletedReconciliationJob { summary, coverage })
 }
@@ -3183,6 +3200,7 @@ pub(crate) fn linked_projects(paths: &PvPaths) -> Result<Vec<ProjectRecord>, Dae
 fn completed_system_reconciliation_coverage(
     paths: &PvPaths,
     project_report: &SystemProjectReconciliationReport,
+    gateway_coverage: Vec<JobDiagnosticSubject>,
 ) -> Result<Vec<JobDiagnosticSubject>, DaemonError> {
     let database = Database::open(paths)?;
     let mut resource_subjects = BTreeSet::new();
@@ -3192,10 +3210,8 @@ fn completed_system_reconciliation_coverage(
         }
     }
 
-    let mut coverage = vec![
-        JobDiagnosticSubject::SystemReconciliation,
-        JobDiagnosticSubject::GatewayRuntime,
-    ];
+    let mut coverage = vec![JobDiagnosticSubject::SystemReconciliation];
+    coverage.extend(gateway_coverage);
     coverage.extend(project_report.successful_project_coverage());
     coverage.extend(
         resource_subjects
@@ -5282,7 +5298,11 @@ mod tests {
             }],
         };
 
-        let coverage = completed_system_reconciliation_coverage(&paths, &report)?;
+        let coverage = completed_system_reconciliation_coverage(
+            &paths,
+            &report,
+            vec![JobDiagnosticSubject::GatewayRuntime],
+        )?;
         let mut settings = Settings::clone_current();
         settings.add_filter(r#"id: "[a-z0-9]{10}""#, r#"id: "<project_id>""#);
         settings.bind(|| {

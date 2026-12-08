@@ -156,6 +156,12 @@ pub(crate) enum Command {
     #[command(name = "php:update", about = "Update installed PHP tracks")]
     PhpUpdate,
 
+    #[command(
+        name = "php:restart",
+        about = "Restart the Project-serving workers for a PHP track"
+    )]
+    PhpRestart(RestartTrackArgs),
+
     #[command(name = "php:uninstall", about = "Uninstall a PHP track")]
     PhpUninstall(PhpUninstallArgs),
 

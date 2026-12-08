@@ -171,6 +171,8 @@ async fn resource_restart_commands_stream_daemon_results() -> anyhow::Result<()>
             "rustfs_restart_succeeded",
         ),
         ("s3:restart", "rustfs", "1", true, "s3_restart_refused"),
+        ("php:restart", "php", "8.4", false, "php_restart_succeeded"),
+        ("php:restart", "php", "8.3", true, "php_restart_refused"),
     ] {
         let home = home.clone();
         let output = tokio::task::spawn_blocking(move || {
@@ -191,13 +193,12 @@ async fn resource_restart_commands_stream_daemon_results() -> anyhow::Result<()>
         assert_eq!(scope, format!("resource:{resource}:{track}"));
 
         if failure && resource != "postgres" {
-            write_line(
-                &mut transport,
-                &DaemonResponse::error(format!(
-                    "Managed Resource `{resource}` track `{track}` is not running"
-                )),
-            )
-            .await?;
+            let message = if resource == "php" {
+                format!("no running PHP workers for track {track}")
+            } else {
+                format!("Managed Resource `{resource}` track `{track}` is not running")
+            };
+            write_line(&mut transport, &DaemonResponse::error(message)).await?;
             let output = output.await??;
             assert_ne!(output.exit_code, ExitCode::SUCCESS);
             assert_debug_snapshot!(snapshot, output);
@@ -238,33 +239,39 @@ async fn resource_restart_commands_stream_daemon_results() -> anyhow::Result<()>
             )
             .await?;
         } else {
-            let message = format!(
-                "warning: Restarting {resource} track {track} will disconnect every Project and worktree using this track."
-            );
-            write_line(
-                &mut transport,
-                &DaemonEvent::Log {
-                    job_id,
-                    message: &message,
-                },
-            )
-            .await?;
-            if resource != "postgres" {
-                for message in [
-                    format!("Stopping {resource} track {track}"),
-                    format!("Starting {resource} track {track} and waiting for readiness"),
-                ] {
-                    write_line(
-                        &mut transport,
-                        &DaemonEvent::Log {
-                            job_id,
-                            message: &message,
-                        },
-                    )
-                    .await?;
+            let (messages, summary) = match resource {
+                "php" => (
+                    vec![
+                        format!(
+                            "warning: Requests to Projects on PHP track {track} may receive a 502 Bad Gateway while their workers restart."
+                        ),
+                        format!("Restarting PHP worker {track} and waiting for readiness"),
+                    ],
+                    format!("Restarted PHP workers for track {track}"),
+                ),
+                _ => {
+                    let mut messages = vec![format!(
+                        "warning: Restarting {resource} track {track} will disconnect every Project and worktree using this track."
+                    )];
+                    if resource != "postgres" {
+                        messages.extend([
+                            format!("Stopping {resource} track {track}"),
+                            format!("Starting {resource} track {track} and waiting for readiness"),
+                        ]);
+                    }
+                    (messages, format!("Restarted {resource} track {track}"))
                 }
+            };
+            for message in messages {
+                write_line(
+                    &mut transport,
+                    &DaemonEvent::Log {
+                        job_id,
+                        message: &message,
+                    },
+                )
+                .await?;
             }
-            let summary = format!("Restarted {resource} track {track}");
             write_line(
                 &mut transport,
                 &DaemonEvent::JobCompleted {

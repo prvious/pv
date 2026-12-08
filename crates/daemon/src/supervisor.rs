@@ -683,6 +683,10 @@ impl AdoptedProcess {
         self.owned.has_applied_desired_config()
     }
 
+    pub(crate) fn has_unapplied_config_change(&self) -> bool {
+        self.owned.desired_config_fingerprint != self.owned.applied_config_fingerprint
+    }
+
     /// Kills a still-matching test process group and synchronously verifies that no live member
     /// remains. Its monitor reaps the leader and keeps the exit until released.
     #[doc(hidden)]
