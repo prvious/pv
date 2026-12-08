@@ -11,6 +11,7 @@ pub mod install;
 pub mod manifest;
 pub mod php_defaults;
 pub mod php_extensions;
+pub mod php_trust;
 pub mod platform;
 pub mod registry;
 pub mod runtime;

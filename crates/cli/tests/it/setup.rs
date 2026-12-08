@@ -474,6 +474,11 @@ fn setup_no_path_configures_system_integrations_and_waits_for_reconciliation() -
     assert!(!output.stderr.contains("error:"));
     assert_eq!(parsed_resolver.map(|config| config.port), dns_port);
     assert_eq!(fixture.environment.certificates().len(), 1);
+    #[cfg(target_os = "macos")]
+    assert!(
+        read_required_file(&fixture.paths.config().join("php-trust/ca-bundle.pem"))?
+            .ends_with(&read_required_file(&fixture.paths.ca_certificate())?)
+    );
     assert!(output.stdout.contains("PV setup complete"));
     assert!(daemon_requests.iter().any(|request| {
         request.contains(r#""kind":"reconcile""#) && request.contains(r#""scope":"system""#)
@@ -844,6 +849,7 @@ fn uninstall_preserves_user_data_by_default() -> anyhow::Result<()> {
     assert!(read_optional_file(&fixture.paths.bin().join("pv"))?.is_none());
     assert!(read_optional_file(&fixture.paths.run().join("runtime.json"))?.is_none());
     assert!(read_optional_file(&fixture.paths.config().join("generated.txt"))?.is_none());
+    assert!(!path_exists(&fixture.paths.config().join("php-trust")));
     assert!(read_optional_file(&fixture.paths.downloads().join("artifact.tar"))?.is_none());
     assert_eq!(
         read_required_file(&project_env_path)?,

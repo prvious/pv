@@ -1956,8 +1956,11 @@ fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_the_work
         |_| true,
     )?;
     drop(database);
-    // As on an installed machine, the track's ini defaults, the Project's extension overlay and
-    // the lifecycle lock already exist.
+    resources::php_trust::refresh(&paths, &platform::NativeSystemTrustInspector)?;
+    let trust = paths.config().join("php-trust");
+    let digest = state::fs::read_to_string(&trust.join("active"))?;
+    let trust_scan_dir = trust.join(digest).join("conf.d");
+    // Prepare the track defaults, extension overlay and lifecycle lock before applying the sandbox.
     let unsandboxed = run_pv_in(&["shim:php", "-v"], &workspace, &home)?;
     assert!(unsandboxed.status.success(), "{unsandboxed:?}");
     let _daemon_socket = UnixListener::bind(paths.daemon_socket())?;
@@ -1989,8 +1992,18 @@ fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_the_work
     let Some((_, scan_directories)) = shim.stdout.rsplit_once(" with ") else {
         anyhow::bail!("expected the fake PHP to print its scan directories: {shim:?}");
     };
+    assert_eq!(
+        scan_directories.trim_end().split(':').next_back(),
+        Some(trust_scan_dir.as_str())
+    );
     for preparation in 1..=2 {
-        worker_process_spec(&paths, worker, &command, &frankenphp_release)?;
+        let spec = worker_process_spec(&paths, worker, &command, &frankenphp_release)?;
+        assert_eq!(
+            spec.private_environment["PHP_INI_SCAN_DIR"]
+                .split(':')
+                .next_back(),
+            Some(trust_scan_dir.as_str())
+        );
         for arguments in [["shim:php", "-v"], ["shim:composer", "--version"]] {
             let output = sandboxed(&arguments)?;
             assert_eq!(
@@ -2026,6 +2039,7 @@ fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_the_work
         r"(php-runtimes/8\.4\+redis/)[0-9a-f]{64}/conf\.d",
         "$1<digest>/conf.d",
     );
+    settings.add_filter(r"(php-trust/)[0-9a-f]{64}/conf\.d", "$1<digest>/conf.d");
     settings.bind(|| {
         assert_debug_snapshot!((shim, list, jobs, &status_json["daemon"], outdated));
     });

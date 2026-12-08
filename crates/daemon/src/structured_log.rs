@@ -2,6 +2,7 @@ use std::io::{self, Write as _};
 use std::time::{Duration, Instant};
 
 use platform::clock;
+use resources::php_trust::INSPECTION_FAILURE_ADVICE;
 use serde_json::{Map, Value};
 use state::PvPaths;
 use tokio::sync::watch;
@@ -223,6 +224,17 @@ pub(crate) fn daemon_started(paths: &PvPaths) {
         "daemon_started",
         "daemon started",
         &[],
+    );
+}
+
+pub(crate) fn php_trust_inspection_failed(paths: &PvPaths, error: &str) {
+    append_best_effort(
+        paths,
+        "error",
+        "daemon",
+        "php_trust_inspection_failed",
+        &format!("Could not inspect PV's local CA trust. {INSPECTION_FAILURE_ADVICE}"),
+        &[("error", error)],
     );
 }
 

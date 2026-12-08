@@ -224,16 +224,22 @@ pub fn php_runtime_environment(
         php_track_environment(paths, track).map_err(resources_error_from_state)?;
     if !modules.is_empty() {
         let overlay = ensure_php_runtime_overlay(paths, runtime_key, artifact_root, modules)?;
-        let scan_dir = environment
-            .entry("PHP_INI_SCAN_DIR".to_string())
-            .or_default();
-        if !scan_dir.is_empty() {
-            scan_dir.push(':');
-        }
-        scan_dir.push_str(overlay.as_str());
+        append_php_scan_dir(&mut environment, &overlay);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(trust) = crate::php_trust::scan_dir(paths).map_err(resources_error_from_state)? {
+        append_php_scan_dir(&mut environment, &trust);
     }
 
     Ok(environment)
+}
+
+fn append_php_scan_dir(environment: &mut BTreeMap<String, String>, directory: &Utf8Path) {
+    let scan_dir = environment
+        .entry("PHP_INI_SCAN_DIR".to_string())
+        .or_default();
+    scan_dir.push(':');
+    scan_dir.push_str(directory.as_str());
 }
 
 pub fn php_runtime_exec_environment(

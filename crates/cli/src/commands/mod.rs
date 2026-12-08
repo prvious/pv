@@ -76,7 +76,7 @@ where
         Command::ShimComposer(args) => composer::shim(args, environment, runtime_lifecycle_lock),
         Command::DnsStatus => dns::status(environment, streams),
         Command::CaStatus => ca::status(environment, streams),
-        Command::CaTrust => ca::trust(environment, streams),
+        Command::CaTrust => ca::trust(environment, streams, true),
         Command::CaUntrust => ca::untrust(environment, streams),
         Command::Link(args) => project::link(args, environment, streams, runtime_lifecycle_lock),
         Command::HooksTrust => project::trust_hooks(environment, streams),

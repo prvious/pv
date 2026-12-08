@@ -285,6 +285,16 @@ fn run_blocking_for_target(
     let mut admission = Some(state::RuntimeLifecycleLock::acquire_shared(&paths)?);
     let runtime = build_runtime()?;
 
+    let trust = resources::php_trust::refresh(&paths, &platform::NativeSystemTrustInspector)
+        .map_err(|error| {
+            let error = DaemonError::from(error);
+            write_startup_failure_marker(&paths, &error);
+            error
+        })?;
+    if let Some(error) = trust.inspection_error {
+        structured_log::php_trust_inspection_failed(&paths, &error);
+    }
+
     runtime.block_on(async {
         let daemon = RunningDaemon::start_with_runtime_catalog(paths.clone(), host, None).await?;
         let daemon = publish_started_daemon(&paths, daemon).await?;

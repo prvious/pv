@@ -463,17 +463,35 @@ fn composer_shim_inherits_project_php_extension_runtime_overlay() -> anyhow::Res
         )?;
     }
     let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::new());
+    let paths = pv_paths(&home);
+    resources::php_trust::refresh(&paths, &platform::NativeSystemTrustInspector)?;
 
     let output = run_pv(&["shim:composer", "about"], &environment)?;
     let exec_calls = environment.exec_calls();
 
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
     assert_eq!(exec_calls[0].args[0], composer_phar.to_string());
-    assert!(exec_calls[0].env.iter().any(|(key, value)| {
-        key == "PHP_INI_SCAN_DIR"
-            && value.contains("php-runtimes/8.4+redis/")
-            && value.ends_with("/conf.d")
-    }));
+    let track = resources::php_track_defaults(&paths, "8.4")?;
+    let overlays = fs::read_dir_paths(&paths.config().join("php-runtimes/8.4+redis"))?;
+    let [overlay] = overlays.as_slice() else {
+        anyhow::bail!("expected one redis overlay, got {overlays:?}");
+    };
+    let mut directories = vec![track.conf_dir().to_path_buf(), overlay.join("conf.d")];
+    if cfg!(target_os = "macos") {
+        let trust = paths.config().join("php-trust");
+        let digest = fs::read_to_string(&trust.join("active"))?;
+        directories.push(trust.join(digest).join("conf.d"));
+    }
+    assert!(
+        exec_calls[0].env.contains(&(
+            "PHP_INI_SCAN_DIR".to_owned(),
+            directories
+                .iter()
+                .map(|directory| directory.as_str())
+                .collect::<Vec<_>>()
+                .join(":"),
+        ))
+    );
 
     Ok(())
 }

@@ -332,23 +332,38 @@ fn php_shim_runtime_follows_project_config_extensions() -> anyhow::Result<()> {
             select_project_php_track(&home, &project_record, "8.4")?;
         }
         let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::new());
+        let paths = pv_paths(&home);
+        resources::php_trust::refresh(&paths, &platform::NativeSystemTrustInspector)?;
 
         let output = run_pv(&["shim:php", "-m"], &environment)?;
         let exec_calls = environment.exec_calls();
 
         assert_eq!(output.exit_code, ExitCode::SUCCESS, "{config}");
+        let scan_dirs = exec_calls[0]
+            .env
+            .iter()
+            .find_map(|(key, value)| (key == "PHP_INI_SCAN_DIR").then_some(value))
+            .ok_or_else(|| anyhow::anyhow!("missing PHP_INI_SCAN_DIR"))?;
+        let mut directories = scan_dirs.split(':');
+        let track = resources::php_track_defaults(&paths, "8.4")?;
+        assert_eq!(directories.next(), Some(track.conf_dir().as_str()));
         if uses_redis {
-            assert!(
-                exec_calls[0].env.iter().any(|(key, value)| {
-                    key == "PHP_INI_SCAN_DIR"
-                        && value.contains("php-runtimes/8.4+redis/")
-                        && value.ends_with("/conf.d")
-                }),
-                "{config}"
-            );
-        } else {
-            assert_eq!(exec_calls[0].env, php_exec_env(&home, "8.4")?, "{config}");
+            let overlays = fs::read_dir_paths(&paths.config().join("php-runtimes/8.4+redis"))?;
+            let [overlay] = overlays.as_slice() else {
+                anyhow::bail!("expected one redis overlay, got {overlays:?}");
+            };
+            assert_eq!(directories.next(), Some(overlay.join("conf.d").as_str()));
         }
+        #[cfg(target_os = "macos")]
+        {
+            let trust = paths.config().join("php-trust");
+            let digest = fs::read_to_string(&trust.join("active"))?;
+            assert_eq!(
+                directories.next(),
+                Some(trust.join(digest).join("conf.d").as_str())
+            );
+        }
+        assert_eq!(directories.next(), None, "{config}");
     }
 
     Ok(())

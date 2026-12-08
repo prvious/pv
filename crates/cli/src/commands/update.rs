@@ -87,7 +87,7 @@ pub(crate) fn run_managed_resource_continuation(
         )?;
     }
 
-    run_managed_resource_update_phase(paths, streams)
+    run_managed_resource_update_phase(paths, environment, streams)
 }
 
 fn run_update(
@@ -97,7 +97,9 @@ fn run_update(
     let outcome = run_app_update_phase(environment, streams)?;
 
     match outcome {
-        AppUpdateOutcome::Current { paths } => run_managed_resource_update_phase(paths, streams),
+        AppUpdateOutcome::Current { paths } => {
+            run_managed_resource_update_phase(paths, environment, streams)
+        }
         AppUpdateOutcome::Updated { paths } => {
             let active_pv_binary = paths.active_pv_binary();
             // `--no-color` reaches the continuation only as an argument;
@@ -113,8 +115,10 @@ fn run_update(
 
 fn run_managed_resource_update_phase(
     paths: PvPaths,
+    environment: &impl Environment,
     streams: &mut Streams<'_>,
 ) -> Result<ExitCode, ExecuteError> {
+    super::ca::refresh_php_trust(environment, &paths, &mut streams.err)?;
     let mut progress = DownloadProgressRenderer::with_output(&mut streams.err);
     let job = daemon::run_job_with_events_blocking(paths, "update", "system", &mut progress)
         .map_err(managed_resource_update_daemon_error)?;

@@ -206,6 +206,11 @@ fn ca_trust_generates_local_ca_and_trusts_system_keychain() -> anyhow::Result<()
     assert!(certificate.contains("BEGIN CERTIFICATE"));
     assert!(private_key.contains("BEGIN PRIVATE KEY"));
     assert_eq!(environment.certificates.borrow().len(), 1);
+    #[cfg(target_os = "macos")]
+    assert!(
+        read_required_file(&paths.config().join("php-trust/ca-bundle.pem"))?
+            .ends_with(&certificate)
+    );
 
     with_normalized_tempdir(tempdir.path(), || {
         assert_debug_snapshot!((
@@ -391,6 +396,14 @@ fn ca_untrust_removes_system_trust_and_keeps_local_ca_files() -> anyhow::Result<
     });
     let untrusted = TestEnvironment::new(&home, &current_dir);
 
+    #[cfg(target_os = "macos")]
+    let with_ca = {
+        assert_eq!(
+            run_pv(&["ca:trust"], &trusted)?.exit_code,
+            ExitCode::SUCCESS
+        );
+        read_required_file(&paths.config().join("php-trust/ca-bundle.pem"))?
+    };
     let removed = run_pv(&["ca:untrust"], &trusted)?;
     let absent = run_pv(&["ca:untrust"], &untrusted)?;
 
@@ -407,6 +420,11 @@ fn ca_untrust_removes_system_trust_and_keeps_local_ca_files() -> anyhow::Result<
         generated.private_key_pem
     );
     assert!(trusted.certificates.borrow().is_empty());
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        with_ca.strip_suffix(&generated.certificate_pem),
+        Some(read_required_file(&paths.config().join("php-trust/ca-bundle.pem"))?.as_str())
+    );
 
     with_normalized_tempdir(tempdir.path(), || {
         assert_debug_snapshot!((removed, trusted.operations.borrow().clone(), absent));

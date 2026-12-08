@@ -682,6 +682,9 @@ mod update_tests {
 
             assert_eq!(output.exit_code, ExitCode::SUCCESS, "{name}");
             assert!(!output.stderr.contains("error:"), "{name}");
+            assert!(state::fs::path_is_file(
+                &paths.config().join("php-trust/ca-bundle.pem")
+            )?);
             assert_eq!(
                 layout.active_release()?,
                 Some(CURRENT_APP_VERSION.to_string())

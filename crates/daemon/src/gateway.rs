@@ -922,13 +922,9 @@ async fn prepare_planned_worker(
         budget: RUNTIME_START_READINESS_TIMEOUT,
         admin_endpoint: CaddyAdminEndpoint::new(worker.admin_socket_path.clone()),
     };
-    let private_environment =
-        match worker_config_private_environment(paths, worker, &worker_runtime.artifact_root) {
-            Ok(private_environment) => private_environment,
-            Err(error) => {
-                return Err(record_primary_error(paths, subject.clone(), error));
-            }
-        };
+    if let Err(error) = resources::ensure_php_track_defaults(paths, &worker.php_track) {
+        return Err(record_primary_error(paths, subject.clone(), error.into()));
+    }
     match reconcile_unchanged_runtime(
         &supervisor,
         &process_spec,
@@ -957,7 +953,7 @@ async fn prepare_planned_worker(
         &worker_runtime.command,
         subject.clone(),
         paths.worker_root_config(&worker.runtime_key),
-        private_environment,
+        process_spec.private_environment.clone(),
         &desired_config,
     )
     .await?;
@@ -4412,16 +4408,6 @@ fn frankenphp_worker_environment(
     )?);
 
     Ok(environment)
-}
-
-fn worker_config_private_environment(
-    paths: &PvPaths,
-    worker: &PhpWorkerRuntimePlan,
-    artifact_root: &Utf8Path,
-) -> Result<BTreeMap<String, String>, DaemonError> {
-    resources::ensure_php_track_defaults(paths, &worker.php_track)?;
-
-    frankenphp_worker_environment(paths, worker, artifact_root)
 }
 
 #[cfg(test)]

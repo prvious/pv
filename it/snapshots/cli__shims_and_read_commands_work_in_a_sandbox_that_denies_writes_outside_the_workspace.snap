@@ -7,7 +7,7 @@ expression: "(shim, list, jobs, &status_json[\"daemon\"], outdated)"
         code: Some(
             0,
         ),
-        stdout: "fake php -v with <root>/home/.pv/resources/php/8.4/etc/conf.d:<root>/home/.pv/config/php-runtimes/8.4+redis/<digest>/conf.d\n",
+        stdout: "fake php -v with <root>/home/.pv/resources/php/8.4/etc/conf.d:<root>/home/.pv/config/php-runtimes/8.4+redis/<digest>/conf.d:<root>/home/.pv/config/php-trust/<digest>/conf.d\n",
         stderr: "",
     },
     CommandOutput {

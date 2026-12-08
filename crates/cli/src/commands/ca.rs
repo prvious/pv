@@ -3,6 +3,7 @@ use std::process::ExitCode;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use platform::{CaFileState, GeneratedLocalCa, LocalCaMetadata, TrustDomainState};
+use resources::php_trust::INSPECTION_FAILURE_ADVICE;
 use serde::Serialize;
 use state::{PvPaths, StateError};
 
@@ -39,6 +40,7 @@ pub(crate) fn status(
 pub(crate) fn trust(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
+    reconcile: bool,
 ) -> Result<ExitCode, ExecuteError> {
     let system_store = SYSTEM_STORE_LABEL;
     let paths = pv_paths(environment)?;
@@ -118,6 +120,10 @@ pub(crate) fn trust(
         environment.trust_browser_ca(&database, &paths.ca_certificate())?;
         output.success(Line::field("Trusted PV browser CA: ", &database))?;
     }
+    refresh_php_trust(environment, &paths, &mut streams.err)?;
+    if reconcile {
+        reconcile_php_trust(&paths, streams)?;
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -125,8 +131,21 @@ pub(crate) fn untrust(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
 ) -> Result<ExitCode, ExecuteError> {
-    let system_store = SYSTEM_STORE_LABEL;
     let paths = pv_paths(environment)?;
+    let exit_code = untrust_system_and_browsers(environment, &paths, streams)?;
+    if exit_code == ExitCode::SUCCESS {
+        refresh_php_trust(environment, &paths, &mut streams.err)?;
+        reconcile_php_trust(&paths, streams)?;
+    }
+    Ok(exit_code)
+}
+
+pub(super) fn untrust_system_and_browsers(
+    environment: &impl Environment,
+    paths: &PvPaths,
+    streams: &mut Streams<'_>,
+) -> Result<ExitCode, ExecuteError> {
+    let system_store = SYSTEM_STORE_LABEL;
     let local_state =
         platform::inspect_local_ca_files(&paths.ca_certificate(), &paths.ca_private_key());
     let local_metadata = metadata_from_local_state(&local_state);
@@ -224,24 +243,42 @@ fn metadata_from_local_state(state: &CaFileState) -> Option<LocalCaMetadata> {
     }
 }
 
+struct EnvironmentTrustInspector<'environment, E> {
+    environment: &'environment E,
+}
+
+impl<E: Environment> platform::SystemTrustInspector for EnvironmentTrustInspector<'_, E> {
+    fn trusted_certificates(
+        &self,
+    ) -> Result<Vec<platform::KeychainCertificate>, platform::PlatformError> {
+        self.environment.trusted_ca_certificates()
+    }
+}
+
 fn trust_state(
     environment: &impl Environment,
     metadata: Option<&LocalCaMetadata>,
 ) -> TrustDomainState {
-    struct EnvironmentTrustInspector<'environment, E> {
-        environment: &'environment E,
-    }
+    platform::inspect_system_ca_trust(metadata, &EnvironmentTrustInspector { environment })
+}
 
-    impl<E: Environment> platform::SystemTrustInspector for EnvironmentTrustInspector<'_, E> {
-        fn trusted_certificates(
-            &self,
-        ) -> Result<Vec<platform::KeychainCertificate>, platform::PlatformError> {
-            self.environment.trusted_ca_certificates()
-        }
+pub(super) fn refresh_php_trust(
+    environment: &impl Environment,
+    paths: &PvPaths,
+    stderr: &mut Output<'_>,
+) -> Result<(), ExecuteError> {
+    let outcome = resources::php_trust::refresh(paths, &EnvironmentTrustInspector { environment })?;
+    if let Some(error) = outcome.inspection_error {
+        let _ = stderr.warning(&format!("{error}. {INSPECTION_FAILURE_ADVICE}"));
     }
+    Ok(())
+}
 
-    let inspector = EnvironmentTrustInspector { environment };
-    platform::inspect_system_ca_trust(metadata, &inspector)
+fn reconcile_php_trust(paths: &PvPaths, streams: &mut Streams<'_>) -> Result<(), ExecuteError> {
+    if cfg!(target_os = "macos") && state::fs::path_entry_exists(&paths.daemon_socket())? {
+        super::request_system_reconciliation(paths, streams)?;
+    }
+    Ok(())
 }
 
 fn write_local_ca_state(output: &mut Output<'_>, state: &CaFileState) -> io::Result<()> {

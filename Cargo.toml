@@ -127,6 +127,9 @@ state = { path = "crates/state" }
 tokio = { workspace = true }
 vt100 = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+resources = { path = "crates/resources" }
+
 [[test]]
 name = "cli"
 path = "it/cli.rs"

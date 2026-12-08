@@ -10,6 +10,10 @@ use daemon::gateway::{
 use daemon::{CaddyAdminError, DaemonError, GatewayListenerHolder, ProcessSupervisor, StopSignal};
 use insta::{Settings, allow_duplicates, assert_debug_snapshot};
 use platform::clock::{self, Limit, real};
+#[cfg(target_os = "macos")]
+use platform::{
+    KeychainCertificate, KeychainTrustResult, LocalCaMetadata, PlatformError, SystemTrustInspector,
+};
 use pv_fake::{FakeSettings, GatewayListeners, Persona};
 use resources::{PHP_TRACK_DEFAULT_INI, php_track_defaults};
 use rustix::process::{Pid, test_kill_process};
@@ -3121,6 +3125,102 @@ fn worker_sites(
     sites.sort();
 
     Ok(sites)
+}
+
+#[cfg(target_os = "macos")]
+struct FakePhpCaTrust(Option<KeychainCertificate>);
+
+#[cfg(target_os = "macos")]
+impl SystemTrustInspector for FakePhpCaTrust {
+    fn trusted_certificates(&self) -> Result<Vec<KeychainCertificate>, PlatformError> {
+        Ok(self.0.iter().cloned().collect())
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn worker_reconciliation_replaces_worker_when_php_trust_changes() -> Result<()> {
+    let gateway_listeners = crate::host::test_gateway_listeners()?;
+    let tempdir = tempdir()?;
+    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let mut runtime_guard = GatewayRuntimeGuard::standard(paths.clone())?;
+    let project_root = tempdir.path().join("acme");
+    let frankenphp_release = tempdir.path().join("fake-frankenphp-release");
+    let executable = frankenphp_release.join("bin/frankenphp");
+    write_fake_frankenphp(&executable)?;
+    create_project(&project_root, "php: '8.4'\nroot: public\n")?;
+
+    let worker_port = pv_fake::port()?;
+    let mut database = Database::open(&paths)?;
+    database.link_project(LinkProjectInput {
+        path: project_root.clone(),
+        original_path: project_root.clone(),
+        primary_hostname: "acme.test".to_owned(),
+        config_path: project_root.join("pv.yml"),
+        desired_php_track: Some("8.4".to_owned()),
+    })?;
+    database.record_managed_resource_track_installed(
+        "frankenphp",
+        "8.4",
+        "fake-frankenphp-pv1",
+        &frankenphp_release,
+    )?;
+    seed_runtime_ports(&paths, &mut database, &[("8.4", worker_port)])?;
+    drop(database);
+
+    let certificate = fs::read_to_string(&paths.ca_certificate())?;
+    let trusted = KeychainCertificate {
+        metadata: LocalCaMetadata::from_certificate_pem(&certificate)?,
+        trust: KeychainTrustResult::TrustRoot,
+    };
+    let worker_metadata = paths.worker_runtime_metadata("8.4");
+    let command = CaddyCliCommand::frankenphp(executable);
+    let trust_directory = paths.config().join("php-trust");
+    let track_defaults = php_track_defaults(&paths, "8.4")?;
+    let mut previous = None;
+
+    for (certificate, changed) in [
+        (None, false),
+        (None, false),
+        (Some(trusted.clone()), true),
+        (Some(trusted), false),
+        (None, true),
+    ] {
+        resources::php_trust::refresh(&paths, &FakePhpCaTrust(certificate))?;
+        assert_eq!(
+            reconcile_gateway_runtimes(&paths, &gateway_listeners).await?,
+            GATEWAY_RECONCILIATION_SUMMARY
+        );
+        let pid = required_runtime_metadata_pid(&worker_metadata)?;
+        if let Some(previous_pid) = previous {
+            assert_eq!(pid != previous_pid, changed);
+            if changed {
+                wait_for_process_exit(previous_pid).await?;
+            }
+        }
+        previous = Some(pid);
+
+        let digest = fs::read_to_string(&trust_directory.join("active"))?;
+        let trust_scan_dir = trust_directory.join(digest).join("conf.d");
+        let spec = worker_process_spec(
+            &paths,
+            &php_worker_plan("8.4"),
+            &command,
+            &frankenphp_release,
+        )?;
+        assert_eq!(
+            spec.private_environment["PHP_INI_SCAN_DIR"],
+            format!("{}:{trust_scan_dir}", track_defaults.conf_dir())
+        );
+        assert!(
+            ProcessSupervisor::new(paths.clone())
+                .verify_ownership(&spec)?
+                .is_some()
+        );
+    }
+
+    runtime_guard.cleanup().await?;
+    Ok(())
 }
 
 #[tokio::test]

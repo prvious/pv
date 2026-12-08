@@ -147,7 +147,7 @@ pub(crate) fn setup(
         return Ok(ExitCode::FAILURE);
     }
     if !run_required_step("CA trust setup", streams, &mut replay_error, |streams| {
-        ca::trust(environment, streams)
+        ca::trust(environment, streams, false)
     })? {
         return Ok(ExitCode::FAILURE);
     }
@@ -978,7 +978,7 @@ fn untrust_ca_for_uninstall(
         return Ok(ExitCode::SUCCESS);
     }
 
-    ca::untrust(environment, streams)
+    ca::untrust_system_and_browsers(environment, &paths, streams)
 }
 
 fn remove_default_state(paths: &PvPaths, streams: &mut Streams<'_>) -> Result<(), ExecuteError> {

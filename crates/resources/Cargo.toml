@@ -22,6 +22,10 @@ time = { workspace = true, features = ["parsing"] }
 ureq = { workspace = true }
 url = "2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+pem = "3.0.6"
+webpki-root-certs = "=1.0.12"
+
 [dev-dependencies]
 anyhow = { workspace = true }
 insta = { workspace = true }
