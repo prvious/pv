@@ -5311,6 +5311,10 @@ fn setup_default_manifest(fixtures: &[CachedSetupDefaultFixture]) -> String {
 
 fn setup_default_manifest_resource(cached: &CachedSetupDefaultFixture) -> String {
     let fixture = cached.fixture;
+    let upstream_version = fixture
+        .artifact_version
+        .rsplit_once("-pv")
+        .map_or(fixture.artifact_version, |(version, _)| version);
 
     format!(
         r#"    {{
@@ -5322,7 +5326,7 @@ fn setup_default_manifest_resource(cached: &CachedSetupDefaultFixture) -> String
           "artifacts": [
             {{
               "artifact_version": "{artifact_version}",
-              "upstream_version": "{track}",
+              "upstream_version": "{upstream_version}",
               "pv_build_revision": "1",
               "platform": "any",
               "url": "https://artifacts.example.test/{archive_file_name}",
