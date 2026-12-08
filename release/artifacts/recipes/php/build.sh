@@ -4,6 +4,8 @@ set -eu
 ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/../../../.." && pwd)
 # shellcheck source=/dev/null
 . "$ROOT/release/artifacts/recipes/common.sh"
+# shellcheck source=/dev/null
+. "$ROOT/release/artifacts/recipes/php/staticphp.env"
 
 TRACK=${PV_RECIPE_TRACK:-8.5}
 PLATFORM=${PV_RECIPE_PLATFORM:-darwin-arm64}
@@ -18,7 +20,6 @@ need cargo
 need curl
 need git
 need patch
-need spc
 need tar
 
 case "$PLATFORM" in
@@ -337,6 +338,23 @@ frankenphp_env_file="$work_dir/frankenphp.env"
 rm -rf "$work_dir"
 mkdir -p "$spc_work_dir" "$OUT_DIR/sources"
 
+case "$PLATFORM" in
+  darwin-arm64) spc_platform=macos-aarch64; spc_sha256=$PV_STATICPHP_MACOS_AARCH64_SHA256 ;;
+  darwin-amd64) spc_platform=macos-x86_64; spc_sha256=$PV_STATICPHP_MACOS_X86_64_SHA256 ;;
+  linux-arm64) spc_platform=linux-aarch64; spc_sha256=$PV_STATICPHP_LINUX_AARCH64_SHA256 ;;
+  linux-amd64) spc_platform=linux-x86_64; spc_sha256=$PV_STATICPHP_LINUX_X86_64_SHA256 ;;
+esac
+spc_asset="spc-$spc_platform.tar.gz"
+spc_archive="$work_dir/$spc_asset"
+curl -L --fail --show-error --silent \
+  --retry 3 --retry-delay 2 --retry-all-errors \
+  --connect-timeout 20 --max-time 600 \
+  "https://github.com/crazywhalecc/static-php-cli/releases/download/$PV_STATICPHP_VERSION/$spc_asset" \
+  -o "$spc_archive"
+require_sha256 "$spc_archive" "$spc_sha256"
+tar -xzf "$spc_archive" -C "$work_dir" spc
+spc="$work_dir/spc"
+
 print_php_env php "$php_env_file"
 # shellcheck source=/dev/null
 . "$php_env_file"
@@ -459,9 +477,9 @@ fi
   export SPC_CMD_VAR_PHP_MAKE_EXTRA_LDFLAGS frankenphp_LDFLAGS
   # StaticPHP v3 selects mbregex separately from mbstring; Laravel uses mb_split().
   # shellcheck disable=SC2086
-  spc build:php "$PHP_BUILD_EXTENSIONS,mbregex" \
+  "$spc" build:php "$PHP_BUILD_EXTENSIONS,mbregex" \
     $optional_shared_args \
-    --with-libs=freetype,libjpeg,libavif,libwebp \
+    --with-packages=freetype,libjpeg,libavif,libwebp \
     --build-cli \
     --build-frankenphp \
     --enable-zts \

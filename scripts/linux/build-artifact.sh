@@ -16,20 +16,6 @@ case "$PV_RECIPE_PLATFORM:$(uname -m)" in
 esac
 
 mkdir -p "$HOME" "$PV_ARTIFACT_OUT_DIR" "$PV_ARTIFACT_RECORD_DIR"
-if [ "$PV_RECIPE_RESOURCE" = php ]; then
-  tools="$PV_ARTIFACT_OUT_DIR/tools"
-  mkdir -p "$tools"
-  curl -L --fail --show-error --silent --retry 3 --retry-delay 2 --retry-all-errors \
-    --connect-timeout 20 --max-time 600 \
-    "https://dl.static-php.dev/v3/spc-bin/nightly/spc-linux-$(uname -m)" -o "$tools/spc"
-  chmod +x "$tools/spc"
-  PATH="$tools:$PATH"
-  export PATH
-  spc --version
-  spc build:php --help | grep -- '--build-frankenphp' >/dev/null
-  spc build:php --help | grep -- '--dl-custom-local' >/dev/null
-fi
-
 "release/artifacts/recipes/$PV_RECIPE_RESOURCE/build.sh"
 
 defaults="$PV_ARTIFACT_OUT_DIR/defaults.toml"
@@ -44,4 +30,4 @@ cargo run --locked -p pv-release -- generate-manifest \
   --base-url https://artifacts.example.test
 
 if [ -d "$PV_ARTIFACT_OUT_DIR/work" ]; then chmod -R u+w "$PV_ARTIFACT_OUT_DIR/work"; fi
-rm -rf "$PV_ARTIFACT_OUT_DIR/sources" "$PV_ARTIFACT_OUT_DIR/work" "$PV_ARTIFACT_OUT_DIR/tools"
+rm -rf "$PV_ARTIFACT_OUT_DIR/sources" "$PV_ARTIFACT_OUT_DIR/work"
