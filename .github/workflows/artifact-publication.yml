@@ -173,7 +173,7 @@ jobs:
           download_dir="$RUNNER_TEMP/pv-publication-download"
           candidate_records="$RUNNER_TEMP/pv-publication-records"
           stage="$RUNNER_TEMP/pv-publication-stage"
-          versioned_manifest_key="$VERSIONED_MANIFEST_PREFIX/$SOURCE_RUN_ID/manifest.json"
+          versioned_manifest_key="$VERSIONED_MANIFEST_PREFIX/$SOURCE_RUN_ID/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/manifest.json"
           trim_required_platform() {
             printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
           }
@@ -225,28 +225,6 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/pv-publication-stage"
 
-          upload_immutable_object() {
-            local_path=$1
-            object_key=$2
-            error_file="$RUNNER_TEMP/pv-put-object.err"
-            if aws s3api put-object \
-              --bucket "$R2_BUCKET" \
-              --key "$object_key" \
-              --body "$local_path" \
-              --endpoint-url "$R2_ENDPOINT" \
-              --if-none-match '*' \
-              > /dev/null 2>"$error_file"; then
-              return 0
-            fi
-            if grep -Eiq 'PreconditionFailed|Precondition Failed|412' "$error_file"; then
-              printf '%s\n' "immutable object already exists: $object_key" >&2
-              exit 1
-            fi
-            printf '%s\n' "failed to upload immutable object: $object_key" >&2
-            cat "$error_file" >&2
-            exit 1
-          }
-
           upload_rows="$RUNNER_TEMP/pv-immutable-uploads.tsv"
           jq -r '.immutable_uploads[] | [.local_path, .object_key] | @tsv' publication-plan.json > "$upload_rows"
           if [ ! -s "$upload_rows" ]; then
@@ -255,40 +233,12 @@ jobs:
           fi
 
           while IFS=$'\t' read -r local_path object_key; do
-            upload_immutable_object "$local_path" "$object_key"
+            bash "$GITHUB_WORKSPACE/scripts/release/upload-immutable-object.sh" "$local_path" "$object_key"
           done < "$upload_rows"
-
-      - name: Upload versioned manifest
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/pv-publication-stage"
-
-          upload_immutable_object() {
-            local_path=$1
-            object_key=$2
-            error_file="$RUNNER_TEMP/pv-put-object.err"
-            if aws s3api put-object \
-              --bucket "$R2_BUCKET" \
-              --key "$object_key" \
-              --body "$local_path" \
-              --endpoint-url "$R2_ENDPOINT" \
-              --if-none-match '*' \
-              > /dev/null 2>"$error_file"; then
-              return 0
-            fi
-            if grep -Eiq 'PreconditionFailed|Precondition Failed|412' "$error_file"; then
-              printf '%s\n' "immutable object already exists: $object_key" >&2
-              exit 1
-            fi
-            printf '%s\n' "failed to upload immutable object: $object_key" >&2
-            cat "$error_file" >&2
-            exit 1
-          }
 
           local_path=$(jq -e -r '.versioned_manifest.local_path' publication-plan.json)
           object_key=$(jq -e -r '.versioned_manifest.object_key' publication-plan.json)
-          upload_immutable_object "$local_path" "$object_key"
+          bash "$GITHUB_WORKSPACE/scripts/release/upload-immutable-object.sh" "$local_path" "$object_key"
 
       - name: Publish stable manifest
         shell: bash

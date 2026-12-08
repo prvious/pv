@@ -27,6 +27,7 @@ pub struct PublicationRequest {
 struct ReleaseRecordFile {
     path: Utf8PathBuf,
     record: ReleaseRecord,
+    json: String,
 }
 
 #[derive(Serialize)]
@@ -49,6 +50,7 @@ struct CandidatePublication {
     archive_object_key: String,
     record_local_path: Utf8PathBuf,
     record_object_key: String,
+    record_already_published: bool,
 }
 
 pub fn prepare_publication(request: &PublicationRequest) -> crate::Result<()> {
@@ -60,20 +62,27 @@ pub fn prepare_publication(request: &PublicationRequest) -> crate::Result<()> {
 
     let candidate_records = load_release_record_files(&request.candidate_records)?;
     let published_records = load_release_record_files(&request.published_records)?;
-    let published_identities = published_records
+    let published_by_path = published_records
         .iter()
-        .map(|record_file| record_file.record.identity().manifest_key())
-        .collect::<BTreeSet<_>>();
-    for candidate in &candidate_records {
-        let identity = candidate.record.identity().manifest_key();
-        if published_identities.contains(&identity) {
-            return Err(crate::ReleaseError::DuplicateArtifactIdentity { identity });
-        }
-    }
+        .map(|record_file| (record_file.path.as_path(), record_file.json.as_str()))
+        .collect::<BTreeMap<_, _>>();
 
     let defaults = ManifestDefaults::load(&request.defaults)?;
     let mut candidates = Vec::new();
     for candidate in &candidate_records {
+        let record_relative_path = record_relative_path(candidate.record.object_key())?;
+        let record_local_path = Utf8Path::new("records").join(&record_relative_path);
+        let record_object_key = record_local_path.to_string();
+        let published_path = request.published_records.join(&record_relative_path);
+        let published_json = published_by_path.get(published_path.as_path()).copied();
+        if let Some(published_json) = published_json
+            && published_json != candidate.json
+        {
+            return Err(crate::ReleaseError::ImmutablePublicationObjectExists {
+                key: record_object_key,
+            });
+        }
+
         let archive_name = archive_name(candidate.record.object_key())?;
         let source_archive = find_source_archive(&request.source_archives, archive_name)?;
         let license_files = candidate
@@ -94,8 +103,6 @@ pub fn prepare_publication(request: &PublicationRequest) -> crate::Result<()> {
 
         let archive_local_path = Utf8PathBuf::from("archives").join(candidate.record.object_key());
         let archive_object_key = candidate.record.object_key().to_string();
-        let record_object_key = record_object_key(candidate.record.object_key())?;
-        let record_local_path = Utf8PathBuf::from(&record_object_key);
 
         candidates.push(CandidatePublication {
             source_archive,
@@ -104,6 +111,7 @@ pub fn prepare_publication(request: &PublicationRequest) -> crate::Result<()> {
             archive_object_key,
             record_local_path,
             record_object_key,
+            record_already_published: published_json.is_some(),
         });
     }
 
@@ -455,7 +463,10 @@ fn combine_manifest_records(
 ) -> crate::Result<()> {
     create_dir_all(combined_records)?;
     copy_json_tree(published_records, &combined_records.join("published"))?;
-    for candidate in candidates {
+    for candidate in candidates
+        .iter()
+        .filter(|candidate| !candidate.record_already_published)
+    {
         let staged_record = request.stage.join(&candidate.record_local_path);
         copy_file(
             &staged_record,
@@ -515,7 +526,7 @@ fn load_release_record_files(root: &Utf8Path) -> crate::Result<Vec<ReleaseRecord
         if !seen.insert(identity.clone()) {
             return Err(crate::ReleaseError::DuplicateArtifactIdentity { identity });
         }
-        records.push(ReleaseRecordFile { path, record });
+        records.push(ReleaseRecordFile { path, record, json });
     }
 
     Ok(records)
@@ -606,7 +617,7 @@ fn archive_name(object_key: &str) -> crate::Result<&str> {
     })
 }
 
-fn record_object_key(archive_object_key: &str) -> crate::Result<String> {
+fn record_relative_path(archive_object_key: &str) -> crate::Result<String> {
     let Some(prefix) = archive_object_key.strip_suffix(".tar.gz") else {
         return Err(crate::ReleaseError::InvalidPublicationInput {
             path: archive_object_key.to_string(),
@@ -614,7 +625,7 @@ fn record_object_key(archive_object_key: &str) -> crate::Result<String> {
         });
     };
 
-    Ok(format!("records/{prefix}.json"))
+    Ok(format!("{prefix}.json"))
 }
 
 fn validate_publication_key(value: &str) -> crate::Result<()> {

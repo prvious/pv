@@ -695,42 +695,6 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/pv-app-publication-stage"
 
-          upload_immutable_object() {
-            local_path=$1
-            object_key=$2
-            error_file="$RUNNER_TEMP/pv-app-put-object.err"
-            if aws s3api put-object \
-              --bucket "$R2_BUCKET" \
-              --key "$object_key" \
-              --body "$local_path" \
-              --endpoint-url "$R2_ENDPOINT" \
-              --if-none-match '*' \
-              > /dev/null 2>"$error_file"; then
-              return 0
-            fi
-            if grep -Eiq 'PreconditionFailed|Precondition Failed|412' "$error_file"; then
-              existing_file="$RUNNER_TEMP/pv-app-existing-object"
-              if aws s3api get-object \
-                --bucket "$R2_BUCKET" \
-                --key "$object_key" \
-                --endpoint-url "$R2_ENDPOINT" \
-                "$existing_file" \
-                > /dev/null 2>>"$error_file" \
-                && cmp -s "$local_path" "$existing_file"; then
-                rm -f "$existing_file"
-                printf '%s\n' "immutable app object already exists with matching content: $object_key"
-                return 0
-              fi
-              rm -f "$existing_file"
-              printf '%s\n' "immutable app object already exists with different content: $object_key" >&2
-              cat "$error_file" >&2
-              exit 1
-            fi
-            printf '%s\n' "failed to upload immutable app object: $object_key" >&2
-            cat "$error_file" >&2
-            exit 1
-          }
-
           upload_rows="$RUNNER_TEMP/pv-app-immutable-uploads.tsv"
           jq -r '.immutable_uploads[] | [.local_path, .object_key] | @tsv' publication-plan.json > "$upload_rows"
           if [ ! -s "$upload_rows" ]; then
@@ -739,7 +703,7 @@ jobs:
           fi
 
           while IFS=$'\t' read -r local_path object_key; do
-            upload_immutable_object "$local_path" "$object_key"
+            bash "$GITHUB_WORKSPACE/scripts/release/upload-immutable-object.sh" "$local_path" "$object_key"
           done < "$upload_rows"
 
       - name: Publish stable app manifest
