@@ -3,6 +3,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use data_encoding::HEXLOWER;
 use insta::{assert_debug_snapshot, assert_snapshot};
+use self_update::AppUpdateManifest;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::process::Output;
@@ -344,35 +345,46 @@ fn stage_app_publication_publishes_new_helper_for_current_app() -> Result<()> {
 }
 
 #[test]
-fn stage_app_publication_rejects_equal_version_changes() -> Result<()> {
+fn stage_app_publication_validates_stable_manifest_continuity() -> Result<()> {
     let current = app_manifest_json()?;
+    let older_current = app_manifest_json_with_version("0.1.0")?;
     let minimum_pv_changed = current.replace(
         "\"minimum_pv_version\": \"0.1.0\"",
         "\"minimum_pv_version\": \"0.1.1\"",
     );
     let base_url_changed = current.replace(APP_PUBLICATION_BASE_URL, "https://old.prvious.test");
-    let cases: [(&str, WriteInputs, &str); 5] = [
+    let arm64_only: WriteInputs = |fixture| {
+        fixture.write_app_record(
+            "darwin-arm64",
+            "pv/0.2.0/pv-darwin-arm64",
+            b"pv arm64",
+            "987654321",
+        )
+    };
+    let cases: [(&str, WriteInputs, &str, Option<&str>); 6] = [
         (
-            "platform removed",
-            |fixture| {
-                fixture.write_app_record(
-                    "darwin-arm64",
-                    "pv/0.2.0/pv-darwin-arm64",
-                    b"pv arm64",
-                    "987654321",
-                )
-            },
+            "platform removed at the same version",
+            arm64_only,
             &current,
+            Some("darwin-amd64"),
+        ),
+        (
+            "platform removed at a newer version",
+            arm64_only,
+            &older_current,
+            Some("darwin-amd64"),
         ),
         (
             "minimum PV version changed",
             AppPublicationFixture::write_valid_inputs,
             &minimum_pv_changed,
+            None,
         ),
         (
             "base URL changed",
             AppPublicationFixture::write_valid_inputs,
             &base_url_changed,
+            None,
         ),
         (
             "app binary changed",
@@ -386,6 +398,7 @@ fn stage_app_publication_rejects_equal_version_changes() -> Result<()> {
                 )
             },
             &current,
+            None,
         ),
         (
             "helper protocol changed",
@@ -404,17 +417,43 @@ fn stage_app_publication_rejects_equal_version_changes() -> Result<()> {
                 Ok(())
             },
             &current,
+            None,
         ),
     ];
     let mut failures = Vec::new();
 
-    for (case, write_inputs, current_manifest_json) in cases {
+    for (case, write_inputs, current_manifest_json, platform_to_drop) in cases {
         let fixture = AppPublicationFixture::new()?;
         write_inputs(&fixture)?;
         let current_manifest = fixture.root().join("current-pv-app-manifest.json");
         write_file(&current_manifest, current_manifest_json)?;
         let output = run_stage_app_publication_with_current_manifest(&fixture, &current_manifest)?;
         failures.push((case, rejection_before_write(&fixture, &output)?));
+        if let Some(platform) = platform_to_drop {
+            let output = run_stage_app_publication_with_extra_args(
+                &fixture,
+                [
+                    "--current-app-manifest",
+                    current_manifest.as_str(),
+                    "--drop-platform",
+                    platform,
+                ],
+            )?;
+            if !output.status.success() {
+                bail!(
+                    "stage-app-publication rejected {case} with explicit drop of {platform}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            let manifest =
+                AppUpdateManifest::parse(&read_file(&fixture.stage.join("pv-app-manifest.json"))?)?;
+            let platforms = manifest
+                .assets()
+                .iter()
+                .map(|asset| asset.platform().as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(platforms, ["darwin-arm64"]);
+        }
     }
 
     assert_debug_snapshot!(failures);

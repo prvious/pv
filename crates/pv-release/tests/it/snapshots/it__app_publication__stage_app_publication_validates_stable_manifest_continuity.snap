@@ -4,13 +4,23 @@ expression: failures
 ---
 [
     (
-        "platform removed",
+        "platform removed at the same version",
         CommandFailure {
             status_code: Some(
                 1,
             ),
             stdout: "",
-            stderr: "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/current-pv-app-manifest.json`: equal-version app publication must preserve the current platform set\n",
+            stderr: "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/current-pv-app-manifest.json`: candidate app release omits darwin-amd64 from the current app manifest. Pass `--drop-platform <platform>` for each intentional removal\n",
+        },
+    ),
+    (
+        "platform removed at a newer version",
+        CommandFailure {
+            status_code: Some(
+                1,
+            ),
+            stdout: "",
+            stderr: "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/current-pv-app-manifest.json`: candidate app release omits darwin-amd64 from the current app manifest. Pass `--drop-platform <platform>` for each intentional removal\n",
         },
     ),
     (

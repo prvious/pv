@@ -1,9 +1,9 @@
 use camino::{Utf8Path, Utf8PathBuf};
 use data_encoding::HEXLOWER;
-use self_update::{AppUpdateManifest, AppUpdateVersion};
+use self_update::{AppUpdateManifest, AppUpdatePlatform, AppUpdateVersion};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::Read;
 
 use crate::app::AppReleaseRecord;
@@ -22,6 +22,7 @@ pub struct AppPublicationRequest {
     pub base_url: String,
     pub current_app_manifest: Option<Utf8PathBuf>,
     pub current_app_installer: Option<Utf8PathBuf>,
+    pub drop_platforms: Vec<AppUpdatePlatform>,
 }
 
 #[derive(Debug)]
@@ -55,12 +56,7 @@ pub fn stage_app_publication(request: &AppPublicationRequest) -> crate::Result<(
     validate_source_run_id(&request.source_run_id)?;
     let records = crate::app::load_app_release_records(&request.candidate_records)?;
     validate_records_match_source_run(&records, &request.source_run_id)?;
-    validate_candidate_is_not_older_than_current(
-        &records,
-        request.current_app_manifest.as_deref(),
-        request.current_app_installer.as_deref(),
-        &request.base_url,
-    )?;
+    validate_candidate_against_current(&records, request)?;
     let manifest = crate::app::generate_app_manifest_json(&records, &request.base_url)?;
     let installer = crate::app::generate_app_installer_script(&records, &request.base_url)?;
 
@@ -191,12 +187,12 @@ fn validate_records_match_source_run(
     Ok(())
 }
 
-fn validate_candidate_is_not_older_than_current(
+fn validate_candidate_against_current(
     records: &[AppReleaseRecord],
-    current_app_manifest: Option<&Utf8Path>,
-    current_app_installer: Option<&Utf8Path>,
-    base_url: &str,
+    request: &AppPublicationRequest,
 ) -> crate::Result<()> {
+    let current_app_manifest = request.current_app_manifest.as_deref();
+    let current_app_installer = request.current_app_installer.as_deref();
     if current_app_manifest.is_none() && current_app_installer.is_none() {
         return Ok(());
     }
@@ -236,18 +232,19 @@ fn validate_candidate_is_not_older_than_current(
         });
     }
     if let Some(current_app_manifest) = current_app_manifest {
-        validate_helper_release_continuity(records, current_app_manifest)?;
+        validate_app_release_continuity(records, current_app_manifest, &request.drop_platforms)?;
         if candidate_version == current_version.version {
-            validate_equal_version_helper_update(records, current_app_manifest, base_url)?;
+            validate_equal_version_helper_update(records, current_app_manifest, &request.base_url)?;
         }
     }
 
     Ok(())
 }
 
-fn validate_helper_release_continuity(
+fn validate_app_release_continuity(
     records: &[AppReleaseRecord],
     current_app_manifest: &Utf8Path,
+    drop_platforms: &[AppUpdatePlatform],
 ) -> crate::Result<()> {
     let current_json = read_to_string(current_app_manifest)?;
     let current_manifest = AppUpdateManifest::parse(&current_json).map_err(|error| {
@@ -256,6 +253,26 @@ fn validate_helper_release_continuity(
             reason: format!("failed to parse current stable app manifest: {error}"),
         }
     })?;
+    let missing_platforms = current_manifest
+        .assets()
+        .iter()
+        .map(|asset| asset.platform())
+        .filter(|platform| {
+            !drop_platforms.contains(platform)
+                && !records.iter().any(|record| record.platform() == *platform)
+        })
+        .map(AppUpdatePlatform::as_str)
+        .collect::<Vec<_>>();
+    if !missing_platforms.is_empty() {
+        return Err(crate::ReleaseError::InvalidPublicationInput {
+            path: current_app_manifest.to_string(),
+            reason: format!(
+                "candidate app release omits {} from the current app manifest. Pass `--drop-platform <platform>` for each intentional removal",
+                missing_platforms.join(", ")
+            ),
+        });
+    }
+
     for record in records {
         let Some(current_asset) = current_manifest
             .assets()
@@ -309,28 +326,12 @@ fn validate_equal_version_helper_update(
             reason: format!("failed to parse current stable app manifest: {error}"),
         }
     })?;
-    let current_platforms = current_manifest
-        .assets()
-        .iter()
-        .map(|asset| asset.platform())
-        .collect::<BTreeSet<_>>();
-    let candidate_platforms = records
-        .iter()
-        .map(AppReleaseRecord::platform)
-        .collect::<BTreeSet<_>>();
     if records.first().is_some_and(|record| {
         record.minimum_pv_version() != current_manifest.minimum_pv_version().as_str()
     }) {
         return Err(crate::ReleaseError::InvalidPublicationInput {
             path: current_app_manifest.to_string(),
             reason: "equal-version app publication must preserve minimum_pv_version".to_string(),
-        });
-    }
-    if candidate_platforms != current_platforms {
-        return Err(crate::ReleaseError::InvalidPublicationInput {
-            path: current_app_manifest.to_string(),
-            reason: "equal-version app publication must preserve the current platform set"
-                .to_string(),
         });
     }
     for record in records {
