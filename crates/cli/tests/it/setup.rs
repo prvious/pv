@@ -548,7 +548,10 @@ fn setup_preserves_default_resource_uninstall_intent() -> anyhow::Result<()> {
         "redis",
         "8.8",
         "8.8.0-pv1",
-        &fixture.paths.resources().join("redis/8.8/releases/8.8.0-pv1"),
+        &fixture
+            .paths
+            .resources()
+            .join("redis/8.8/releases/8.8.0-pv1"),
     )?;
     let output = run_pv(
         &["redis:uninstall", "8.8", "--force", "--prune"],
