@@ -1,11 +1,13 @@
 name: Real Artifact E2E
 
 on:
+  schedule:
+    - cron: '17 4 * * *'
   workflow_dispatch:
     inputs:
       manifest_url:
-        description: Candidate artifact manifest URL
-        required: true
+        description: Override the published artifact manifest URL
+        required: false
         type: string
       platform:
         description: Native platform for resource tests
@@ -38,7 +40,9 @@ permissions:
 
 jobs:
   real-artifact-e2e:
-    runs-on: ${{ fromJSON('{"darwin-arm64":"macos-15","darwin-amd64":"macos-15-intel","linux-amd64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm"}')[inputs.platform] }}
+    runs-on: ${{ fromJSON('{"darwin-arm64":"macos-15","darwin-amd64":"macos-15-intel","linux-amd64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm"}')[inputs.platform || 'darwin-arm64'] }}
+    env:
+      PV_E2E_ARTIFACT_MANIFEST_URL: ${{ inputs.manifest_url || format('{0}/manifest.json', vars.R2_PUBLIC_BASE_URL) }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
@@ -51,30 +55,26 @@ jobs:
       - name: Run real artifact Gateway E2E
         env:
           PV_E2E_REAL_ARTIFACTS: "1"
-          PV_E2E_ARTIFACT_MANIFEST_URL: ${{ inputs.manifest_url }}
         run: cargo nextest run -p daemon --locked --run-ignored only -E 'test(/^real_artifact_gateway_e2e::/)'
       # Each later step runs even if an earlier one failed, so one failure doesn't hide the rest.
       - name: Run real artifact resource matrix
         if: ${{ !cancelled() }}
         env:
           PV_E2E_REAL_ARTIFACTS: "1"
-          PV_E2E_ARTIFACT_MANIFEST_URL: ${{ inputs.manifest_url }}
         run: cargo nextest run -p daemon --locked --run-ignored only -E 'test(/^real_artifact_resource_matrix::/)'
       - name: Run Gateway runtime contracts against real artifacts
         if: ${{ !cancelled() }}
         env:
           PV_E2E_REAL_ARTIFACTS: "1"
-          PV_E2E_ARTIFACT_MANIFEST_URL: ${{ inputs.manifest_url }}
         run: cargo nextest run -p daemon --locked --run-ignored only -E 'test(/^gateway_runtime_contracts::/)'
       - name: Run Managed Resource runtime contracts against real artifacts
         if: ${{ !cancelled() }}
         env:
           PV_E2E_REAL_ARTIFACTS: "1"
-          PV_E2E_ARTIFACT_MANIFEST_URL: ${{ inputs.manifest_url }}
         run: cargo nextest run -p daemon --locked --run-ignored only -E 'binary(=daemon) and test(/runtime_contracts::/)'
 
   privileged-rc:
-    if: ${{ inputs.privileged_rc }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.privileged_rc }}
     needs: real-artifact-e2e
     uses: ./.github/workflows/privileged-macos-rc.yml
     with:
