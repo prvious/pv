@@ -2195,6 +2195,18 @@ fn check_installed_track_update(
     };
     let selection = match selection {
         Ok(selection) => selection,
+        Err(ResourcesError::ArtifactRequiresNewerPv {
+            minimum_pv_version,
+            current_pv_version,
+        }) if current_revocation.is_none() => {
+            return ManagedResourceUpdateCheckTrack::blocked(
+                track,
+                ManagedResourceUpdateBlocker {
+                    minimum_pv_version,
+                    current_pv_version,
+                },
+            );
+        }
         Err(error) if metadata_blocks_update(&error) => {
             return ManagedResourceUpdateCheckTrack::blocked_with_reason(
                 track,

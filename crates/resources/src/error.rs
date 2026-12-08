@@ -42,6 +42,12 @@ pub enum ResourcesError {
         current_pv_version: String,
     },
 
+    #[error("needs PV {minimum_pv_version}; run `pv update`")]
+    ArtifactRequiresNewerPv {
+        minimum_pv_version: String,
+        current_pv_version: String,
+    },
+
     #[error(
         "artifact manifests must use canonical resource name `{canonical}`, not alias `{alias}`"
     )]

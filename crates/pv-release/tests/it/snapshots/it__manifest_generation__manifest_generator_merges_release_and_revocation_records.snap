@@ -4,7 +4,7 @@ expression: manifest_json
 ---
 {
   "schema_version": 1,
-  "minimum_pv_version": "0.1.0",
+  "minimum_pv_version": "0.2.3",
   "resources": [
     {
       "name": "redis",
@@ -15,6 +15,7 @@ expression: manifest_json
           "artifacts": [
             {
               "artifact_version": "7.2.5-pv1",
+              "minimum_pv_version": "0.1.0",
               "upstream_version": "7.2.5",
               "pv_build_revision": "pv1",
               "platform": "darwin-arm64",
@@ -36,6 +37,7 @@ expression: manifest_json
             },
             {
               "artifact_version": "7.2.6-pv1",
+              "minimum_pv_version": "999.0.0",
               "upstream_version": "7.2.6",
               "pv_build_revision": "pv1",
               "platform": "darwin-arm64",

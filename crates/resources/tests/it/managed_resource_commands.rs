@@ -966,6 +966,69 @@ fn managed_resource_commands_check_updates_reports_manifest_blockers() -> Result
 }
 
 #[test]
+fn managed_resource_commands_skip_artifacts_that_require_newer_pv() -> Result<()> {
+    let tempdir = tempdir()?;
+    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let commands =
+        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let redis = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
+    let mailpit = FakeAdapter::new("mailpit", &["bin/mailpit"])?;
+    let redis_old = fixture_artifact("7.2.5-pv1", "compatible")?;
+    let redis_new = fixture_artifact("7.2.6-pv1", "future")?;
+    let mailpit_artifact = runtime_fixture_artifact("mailpit", "1.0.0-pv1", "bin/mailpit", "mail")?;
+    let manifest = |redis_artifacts| {
+        manifest_with_resources(&[
+            manifest_resource("redis", "7.2", vec![manifest_track("7.2", redis_artifacts)]),
+            manifest_resource(
+                "mailpit",
+                "1",
+                vec![manifest_track("1", vec![&mailpit_artifact])],
+            ),
+        ])
+        .replacen(
+            r#""artifact_version": "7.2.6-pv1","#,
+            r#""artifact_version": "7.2.6-pv1", "minimum_pv_version": "999.0.0","#,
+            1,
+        )
+    };
+
+    let blocked_manifest = manifest(vec![&redis_new]);
+    let fallback_manifest = manifest(vec![&redis_old, &redis_new]);
+    let client = ScriptedClient::new()
+        .with_text(&blocked_manifest)
+        .with_text(&blocked_manifest)
+        .with_bytes(mailpit_artifact.bytes())
+        .with_text(&fallback_manifest)
+        .with_bytes(redis_old.bytes())
+        .with_text(&blocked_manifest);
+
+    let blocked = commands.install(&redis, TrackSelector::Latest, &client);
+    let Err(ManagedResourceCommandError::Resources(error)) = blocked else {
+        bail!("expected a resource version error, got {blocked:?}");
+    };
+    assert!(matches!(
+        error,
+        ResourcesError::ArtifactRequiresNewerPv { .. }
+    ));
+    assert_eq!(error.to_string(), "needs PV 999.0.0; run `pv update`");
+
+    let mailpit_install = commands.install(&mailpit, TrackSelector::Latest, &client)?;
+    assert_eq!(mailpit_install.artifact_version().as_str(), "1.0.0-pv1");
+
+    let redis_install = commands.install(&redis, TrackSelector::Latest, &client)?;
+    assert_eq!(redis_install.artifact_version().as_str(), "7.2.5-pv1");
+
+    let checked = commands.check_updates(&client)?;
+    assert_debug_snapshot!(managed_resource_update_check_summary(
+        &checked,
+        tempdir.path()
+    )?);
+    assert_eq!(client.byte_request_count(), 2);
+
+    Ok(())
+}
+
+#[test]
 fn managed_resource_commands_install_php_pair_resolves_latest_once_for_both_resources() -> Result<()>
 {
     let tempdir = tempdir()?;

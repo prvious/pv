@@ -9,6 +9,9 @@ use crate::record::{
     load_release_records, load_revocation_records,
 };
 
+// Retain the existing floor for PV copies that only read the manifest-wide minimum.
+const LEGACY_MANIFEST_MINIMUM_PV_VERSION: &str = "0.2.3";
+
 pub fn generate_manifest_file_with_defaults(
     records: &Utf8Path,
     revocations: &Utf8Path,
@@ -46,11 +49,11 @@ fn generate_manifest_json_inner(
     defaults: &ManifestDefaults,
     base_url: &str,
 ) -> crate::Result<String> {
-    let Some((first_record, remaining_records)) = records.split_first() else {
+    if records.is_empty() {
         return Err(crate::ReleaseError::GeneratedManifestInvalid {
             reason: "release records must not be empty".to_string(),
         });
-    };
+    }
 
     let release_keys = records.iter().map(release_key).collect::<BTreeSet<_>>();
     let revoked_keys = revocations
@@ -66,13 +69,6 @@ fn generate_manifest_json_inner(
             });
         }
         validate_replacement(&release_keys, &revoked_keys, revocation)?;
-    }
-
-    let mut minimum_pv_version = first_record.minimum_pv_version();
-    for record in remaining_records {
-        if record.minimum_pv_version() > minimum_pv_version {
-            minimum_pv_version = record.minimum_pv_version();
-        }
     }
 
     let revocations_by_target = revocations
@@ -103,7 +99,7 @@ fn generate_manifest_json_inner(
         .collect::<crate::Result<Vec<_>>>()?;
     let manifest = ManifestJson {
         schema_version: 1,
-        minimum_pv_version: minimum_pv_version.as_str().to_string(),
+        minimum_pv_version: LEGACY_MANIFEST_MINIMUM_PV_VERSION.to_string(),
         resources,
     };
     let json = serde_json::to_string_pretty(&manifest).map_err(|error| {
@@ -144,6 +140,7 @@ struct ManifestTrackJson {
 #[derive(Serialize)]
 struct ManifestArtifactJson {
     artifact_version: String,
+    minimum_pv_version: String,
     upstream_version: String,
     pv_build_revision: String,
     platform: String,
@@ -221,6 +218,7 @@ impl ManifestArtifactJson {
     ) -> Self {
         Self {
             artifact_version: record.artifact_version().as_str().to_string(),
+            minimum_pv_version: record.minimum_pv_version().as_str().to_string(),
             upstream_version: record.upstream_version().to_string(),
             pv_build_revision: record.pv_build_revision().to_string(),
             platform: record.platform().as_str().to_string(),

@@ -22,7 +22,11 @@ fn manifest_generator_merges_release_and_revocation_records() -> Result<()> {
     )?;
     write_file(
         &records_dir.join("redis-7.2.6-pv1-darwin-arm64.json"),
-        REDIS_7_2_6_ARM64,
+        &REDIS_7_2_6_ARM64.replacen(
+            r#""minimum_pv_version": "0.1.0""#,
+            r#""minimum_pv_version": "999.0.0""#,
+            1,
+        ),
     )?;
     write_file(
         &revocations_dir.join("redis-7.2.5-pv1-darwin-arm64.json"),
