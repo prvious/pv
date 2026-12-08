@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use std::collections::BTreeMap;
 use std::io;
 use std::os::fd::AsRawFd as _;

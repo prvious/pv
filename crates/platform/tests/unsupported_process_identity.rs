@@ -1,3 +1,4 @@
+#![cfg(test)]
 #![cfg(not(any(target_os = "macos", target_os = "linux")))]
 
 use platform::{

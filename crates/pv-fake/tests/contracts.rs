@@ -1,4 +1,5 @@
 //! Contract tests that run the `pv-fake` binary directly, without the daemon supervisor.
+#![cfg(test)]
 #![cfg(unix)]
 
 use std::io::{ErrorKind, Read, Write};

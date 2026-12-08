@@ -1,5 +1,7 @@
 //! The CLI's integration tests, in one binary so they compile and link once.
 
+#![cfg(test)]
+
 mod ca;
 mod composer;
 mod daemon;

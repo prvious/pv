@@ -1,5 +1,7 @@
 //! The pv-release crate's integration tests, in one binary so they compile and link once.
 
+#![cfg(test)]
+
 mod app_installer;
 mod app_publication;
 mod app_release_records;

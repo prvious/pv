@@ -1,3 +1,4 @@
+#![cfg(test)]
 #![cfg(not(unix))]
 
 use std::io::Write;

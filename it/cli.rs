@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 #[cfg(unix)]
 use std::collections::BTreeMap;
 #[cfg(unix)]
