@@ -7,7 +7,7 @@ use resources::{
     ArtifactManifest, ArtifactManifestCache, ArtifactManifestSource, ResourceHttpClient,
     ResourceName, TargetPlatform, TrackName, TrackSelector, UreqResourceHttpClient,
 };
-use state::{Database, PortOwner, PvPaths, StateError};
+use state::{Database, ManagedResourceDesiredState, PortOwner, PvPaths, StateError};
 
 use super::{ca, daemon as daemon_command, dns};
 use crate::args::{SetupArgs, UninstallArgs};
@@ -56,6 +56,7 @@ struct SetupResourcePlan {
 
 #[derive(Clone, Debug, Default)]
 struct SetupResourcePlans {
+    php_default_track: Option<TrackName>,
     plans: Vec<SetupResourcePlan>,
     failures: Vec<String>,
 }
@@ -150,7 +151,7 @@ pub(crate) fn setup(
     })? {
         return Ok(ExitCode::FAILURE);
     }
-    record_default_resource_desired_state(&paths, &default_resource_plan.plans)?;
+    record_default_resource_desired_state(&paths, &default_resource_plan)?;
     if !run_required_step(
         "daemon registration",
         streams,
@@ -229,7 +230,10 @@ fn resolve_default_resource_plan(
     let php_default_track = manifest
         .resolve_track(&php_resource, TrackSelector::Latest)
         .cloned();
-    let mut plans = SetupResourcePlans::default();
+    let mut plans = SetupResourcePlans {
+        php_default_track: php_default_track.as_ref().ok().cloned(),
+        ..SetupResourcePlans::default()
+    };
 
     for resource_default in DEFAULT_SETUP_RESOURCES {
         let resource_name = match ResourceName::new(resource_default.resource_name) {
@@ -729,15 +733,55 @@ fn privileged_helper_candidate(
 
 fn record_default_resource_desired_state(
     paths: &PvPaths,
-    default_resource_plan: &[SetupResourcePlan],
+    default_resource_plan: &SetupResourcePlans,
 ) -> Result<(), ExecuteError> {
     let mut database = Database::open(paths)?;
 
-    for planned in default_resource_plan {
+    for planned in &default_resource_plan.plans {
         database.record_default_managed_resource_track(
             planned.resource_name.as_str(),
             planned.track.as_str(),
         )?;
+    }
+
+    if database.global_php_default_track()?.is_some() {
+        return Ok(());
+    }
+    let tracks = database.managed_resource_tracks()?;
+    let manifest_default = default_resource_plan
+        .php_default_track
+        .as_ref()
+        .map(TrackName::as_str);
+    let installed = tracks
+        .iter()
+        .filter(|track| {
+            track.resource_name == "php"
+                && track.desired_state == ManagedResourceDesiredState::Installed
+                && track.installed_version.is_some()
+                && track.current_artifact_path.is_some()
+        })
+        .map(|track| track.track.as_str())
+        .max_by_key(|track| {
+            let version = track.split_once('.').and_then(|(major, minor)| {
+                Some((major.parse::<u64>().ok()?, minor.parse::<u64>().ok()?))
+            });
+            (Some(*track) == manifest_default, version, *track)
+        });
+    let planned = || {
+        manifest_default.filter(|track| {
+            ["php", "frankenphp"].iter().all(|name| {
+                default_resource_plan.plans.iter().any(|planned| {
+                    planned.resource_name.as_str() == *name && planned.track.as_str() == *track
+                }) && tracks.iter().any(|record| {
+                    record.resource_name == *name
+                        && record.track == *track
+                        && record.desired_state == ManagedResourceDesiredState::Installed
+                })
+            })
+        })
+    };
+    if let Some(track) = installed.or_else(planned) {
+        database.initialize_global_php_default_track(track)?;
     }
 
     Ok(())

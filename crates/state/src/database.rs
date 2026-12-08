@@ -1903,6 +1903,18 @@ impl Database {
         Ok(())
     }
 
+    pub fn initialize_global_php_default_track(&mut self, track: &str) -> Result<(), StateError> {
+        validate_concrete_track(track)?;
+        self.connection.execute(
+            "INSERT INTO global_php_default_track (id, track, updated_at)
+             VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO NOTHING",
+            params![track, timestamp()?],
+        )?;
+
+        Ok(())
+    }
+
     pub fn replace_project_managed_resources(
         &mut self,
         project_id: &str,

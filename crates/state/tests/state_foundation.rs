@@ -1322,10 +1322,11 @@ fn global_php_default_track_round_trips_and_rejects_invalid_tracks() -> Result<(
     ));
     assert_eq!(database.global_php_default_track()?, None);
 
-    database.record_global_php_default_track("8.3")?;
+    database.initialize_global_php_default_track("8.3")?;
     assert_eq!(database.global_php_default_track()?.as_deref(), Some("8.3"));
 
     database.record_global_php_default_track("8.4")?;
+    database.initialize_global_php_default_track("8.5")?;
     assert_eq!(database.global_php_default_track()?.as_deref(), Some("8.4"));
 
     Ok(())
