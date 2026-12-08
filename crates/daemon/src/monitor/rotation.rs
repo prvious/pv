@@ -1,34 +1,37 @@
-//! Rotates a runtime log the monitor captured.
+//! Rotates logs whose writers retain their open file handles.
 //!
-//! The runtime appends to the same open file the monitor retains, so rotation copies and
-//! truncates that file in place rather than renaming it. Output written between the copy and the
-//! truncation is lost; that window is accepted.
+//! Rotation copies and truncates the file in place. Daemon log writers hold a file lock across
+//! rotation. Runtime output written between the monitor's copy and truncation is lost; that
+//! window is accepted.
 
 use std::io::{self, Write as _};
 use std::os::unix::fs::FileExt as _;
 
 use camino::{Utf8Path, Utf8PathBuf};
+use platform::clock;
 use state::fs;
-use time::OffsetDateTime;
+use time::format_description::BorrowedFormatItem;
 use time::macros::format_description;
+use time::{OffsetDateTime, PlainDateTime, SignedDuration};
 
 use crate::DaemonError;
 
 /// How many archives a log keeps.
 const KEEP: usize = 5;
+pub(crate) const ROTATION_BYTES: u64 = 10 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
-/// `YYYYMMDD-HHMMSS-mmm`.
-const STAMP_LENGTH: usize = 19;
+const STAMP_FORMAT: &[BorrowedFormatItem<'_>] =
+    format_description!("[year][month][day]-[hour][minute][second]-[subsecond digits:3]");
 
 /// Once `log` reaches `threshold` bytes, archives exactly those bytes as
 /// `<stem>-YYYYMMDD-HHMMSS-mmm.log` in UTC, beside `path`, truncates `log`, and keeps the
-/// newest archives. A failure leaves the active log untouched. `before_copy` runs once the
-/// archive's temporary file exists.
+/// newest archives. The active log is truncated only after the archive is published.
+/// `before_copy` runs once the archive's temporary file exists.
 #[expect(
     clippy::disallowed_types,
-    reason = "rotation copies from the monitor's retained log descriptor"
+    reason = "rotation copies from the retained log descriptor"
 )]
-pub(super) fn rotate_if_needed(
+pub(crate) fn rotate_if_needed(
     log: &std::fs::File,
     path: &Utf8Path,
     threshold: u64,
@@ -44,6 +47,18 @@ pub(super) fn rotate_if_needed(
         );
     };
     let stem = name.strip_suffix(".log").unwrap_or(name);
+    let archives = archives(parent, stem)?;
+    let mut stamp = OffsetDateTime::from(clock::system_time());
+    if let Some((previous, _)) = archives.last() {
+        // A burst of rotations or a wall-clock adjustment must never overwrite an archive.
+        let next = previous
+            .checked_add(SignedDuration::milliseconds(1))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "log archive timestamp overflow")
+            })?;
+        stamp = stamp.max(next);
+    }
+    let stamp = stamp.format(STAMP_FORMAT)?;
     // A dot file, so `pv logs` never shows a partial archive.
     let temporary = parent.join(format!(".{name}.rotating"));
     fs::remove_file_if_exists(&temporary)?;
@@ -53,18 +68,20 @@ pub(super) fn rotate_if_needed(
         let _remove_result = fs::remove_file_if_exists(&temporary);
         return Err(error);
     }
-    let stamp = OffsetDateTime::now_utc().format(format_description!(
-        "[year][month][day]-[hour][minute][second]-[subsecond digits:3]"
-    ))?;
     fs::rename(&temporary, &parent.join(format!("{stem}-{stamp}.log")))?;
     log.set_len(0)?;
 
-    prune(parent, stem)
+    let excess = (archives.len() + 1).saturating_sub(KEEP);
+    for (_, archive) in archives.iter().take(excess) {
+        fs::remove_file_if_exists(archive)?;
+    }
+
+    Ok(())
 }
 
 #[expect(
     clippy::disallowed_types,
-    reason = "rotation copies from the monitor's retained log descriptor"
+    reason = "rotation copies from the retained log descriptor"
 )]
 fn copy_prefix(
     log: &std::fs::File,
@@ -92,47 +109,36 @@ fn copy_prefix(
     Ok(())
 }
 
-fn prune(parent: &Utf8Path, stem: &str) -> Result<(), DaemonError> {
+fn archives(
+    parent: &Utf8Path,
+    stem: &str,
+) -> Result<Vec<(OffsetDateTime, Utf8PathBuf)>, DaemonError> {
     let prefix = format!("{stem}-");
     let mut archives = fs::read_dir_paths(parent)?
         .into_iter()
-        .filter(|path| {
-            path.file_name()
-                .is_some_and(|name| is_archive(name, &prefix))
+        .filter_map(|path| {
+            let stamp = path
+                .file_name()?
+                .strip_prefix(&prefix)?
+                .strip_suffix(".log")?;
+            let timestamp = PlainDateTime::parse(stamp, STAMP_FORMAT).ok()?.assume_utc();
+            Some((timestamp, path))
         })
-        .collect::<Vec<Utf8PathBuf>>();
-    // Stamps sort in time order.
+        .collect::<Vec<_>>();
     archives.sort();
-    let excess = archives.len().saturating_sub(KEEP);
-    for archive in archives.iter().take(excess) {
-        fs::remove_file_if_exists(archive)?;
-    }
 
-    Ok(())
-}
-
-fn is_archive(name: &str, prefix: &str) -> bool {
-    name.strip_prefix(prefix)
-        .and_then(|rest| rest.strip_suffix(".log"))
-        .is_some_and(|stamp| {
-            stamp.len() == STAMP_LENGTH
-                && stamp
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || byte == b'-')
-        })
+    Ok(archives)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use camino_tempfile::tempdir;
-    use platform::clock;
 
     use super::*;
 
     #[test]
     fn rotation_keeps_the_newest_archives_and_appends_after_truncation() -> anyhow::Result<()> {
+        clock::install_fake_for_test();
         let tempdir = tempdir()?;
         let path = tempdir.path().join("php-8.3.log");
         let log = fs::open_private_log_file(&path)?;
@@ -142,8 +148,6 @@ mod tests {
         for round in 0..7 {
             writeln!(&log, "round {round}")?;
             rotate_if_needed(&log, &path, 1, || {})?;
-            // Archive names have millisecond stamps.
-            clock::poll_blocking(Duration::from_millis(2));
         }
         writeln!(&log, "after rotation")?;
         rotate_if_needed(&log, &path, 1024, || {})?;
@@ -153,7 +157,7 @@ mod tests {
             .filter(|archive| {
                 archive
                     .file_name()
-                    .is_some_and(|name| is_archive(name, "php-8.3-"))
+                    .is_some_and(|name| name.starts_with("php-8.3-"))
             })
             .collect::<Vec<_>>();
         archives.sort();

@@ -17,6 +17,7 @@ use crate::{
 };
 
 const DOWNLOAD_ATTEMPTS: usize = 2;
+const DOWNLOAD_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// How long a download waits after a transient failure before its second attempt.
 pub const DOWNLOAD_RETRY_BACKOFF: Limit =
     Limit::new("download retry backoff", Duration::from_millis(300));
@@ -124,6 +125,16 @@ impl ArtifactDownloader {
         client: &(impl ResourceHttpClient + ?Sized),
         progress: &(impl DownloadProgress + ?Sized),
     ) -> Result<ArtifactDownload> {
+        self.remove_stale_downloads();
+        self.download_artifact(artifact, client, progress)
+    }
+
+    fn download_artifact(
+        &self,
+        artifact: &ManifestArtifact,
+        client: &(impl ResourceHttpClient + ?Sized),
+        progress: &(impl DownloadProgress + ?Sized),
+    ) -> Result<ArtifactDownload> {
         progress.operation_started(ResourceOperation::Download(artifact));
         let started_at = clock::now();
         let result = (|| {
@@ -154,6 +165,10 @@ impl ArtifactDownloader {
         client: &(impl ResourceHttpClient + Sync + ?Sized),
         progress: &(impl DownloadProgress + Sync + ?Sized),
     ) -> Vec<Result<ArtifactDownload>> {
+        if artifacts.is_empty() {
+            return Vec::new();
+        }
+        self.remove_stale_downloads();
         let next_artifact = AtomicUsize::new(0);
         let (result_sender, result_receiver) = mpsc::channel();
         let worker_count = artifacts.len().min(MAX_PARALLEL_ARTIFACT_DOWNLOADS);
@@ -168,7 +183,7 @@ impl ArtifactDownloader {
                         let Some(artifact) = artifacts.get(index) else {
                             break;
                         };
-                        let result = self.download_with_progress(artifact, client, progress);
+                        let result = self.download_artifact(artifact, client, progress);
                         if result_sender.send((index, result)).is_err() {
                             break;
                         }
@@ -181,6 +196,26 @@ impl ArtifactDownloader {
             results.sort_by_key(|(index, _result)| *index);
             results.into_iter().map(|(_index, result)| result).collect()
         })
+    }
+
+    fn remove_stale_downloads(&self) {
+        let Ok(entries) = state::fs::read_dir_paths(&self.downloads_dir) else {
+            return;
+        };
+        let now = clock::system_time();
+        for path in entries {
+            // Only checksum-keyed resource downloads are disposable. The manifest and the
+            // application's update and rollback files share this directory.
+            if path.file_name().is_some_and(is_cached_download)
+                && matches!(state::fs::path_is_file(&path), Ok(true))
+                && let Ok(Some(modified)) = state::fs::modified_at(&path)
+                && now
+                    .duration_since(modified)
+                    .is_ok_and(|age| age > DOWNLOAD_RETENTION)
+            {
+                let _cleanup = fs::remove_file_if_exists(&path);
+            }
+        }
     }
 
     fn cached_download(
@@ -231,6 +266,14 @@ impl ArtifactDownloader {
 
         Ok(self.downloads_dir.join(cached_file_name))
     }
+}
+
+fn is_cached_download(name: &str) -> bool {
+    name.split_once('-').is_some_and(|(checksum, file_name)| {
+        checksum.len() == 64
+            && checksum.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && !file_name.is_empty()
+    })
 }
 
 impl ResourceOperationOutcome<'_> {

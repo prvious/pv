@@ -1,12 +1,31 @@
 use std::io::{self, Write as _};
+#[cfg(unix)]
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use camino::Utf8PathBuf;
 use platform::clock;
 use serde_json::{Map, Value};
 use state::{PvPaths, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind};
 use tokio::sync::watch;
 
 use crate::DaemonError;
+#[cfg(unix)]
+use crate::monitor::rotation;
+
+#[cfg(unix)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "the daemon log retains its open file for appends and rotation"
+)]
+struct DaemonLog {
+    path: Utf8PathBuf,
+    file: std::fs::File,
+}
+
+#[cfg(unix)]
+static DAEMON_LOG: Mutex<Option<DaemonLog>> = Mutex::new(None);
 
 #[derive(Clone, Debug)]
 pub(crate) struct ReconciliationPhaseLog {
@@ -723,10 +742,42 @@ fn append_phase(
 }
 
 fn append_record(paths: &PvPaths, record: Map<String, Value>) -> Result<(), DaemonError> {
-    // Serialize the full line before appending to avoid interleaving JSON fragments.
-    let line = format!("{}\n", Value::Object(record));
-    let mut file = state::fs::open_append_file(&paths.daemon_log())?;
-    file.write_all(line.as_bytes())?;
+    append_line(paths, &format!("{}\n", Value::Object(record)))
+}
+
+#[cfg(unix)]
+fn append_line(paths: &PvPaths, line: &str) -> Result<(), DaemonError> {
+    let path = paths.daemon_log();
+    let mut cached = DAEMON_LOG
+        .lock()
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    if cached.as_ref().is_some_and(|log| log.path != path) {
+        *cached = None;
+    }
+    let log = match cached.as_ref() {
+        Some(log) => log,
+        None => cached.insert(DaemonLog {
+            file: state::fs::open_private_log_file(&path)?,
+            path,
+        }),
+    };
+
+    // Foreground runtime shutdown also logs here. Lock the same inode that rotation truncates.
+    log.file.lock()?;
+    let append = (|| {
+        (&log.file).write_all(line.as_bytes())?;
+        rotation::rotate_if_needed(&log.file, &log.path, rotation::ROTATION_BYTES, || {})
+    })();
+    let unlock = log.file.unlock();
+    append?;
+    unlock?;
+
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn append_line(paths: &PvPaths, line: &str) -> Result<(), DaemonError> {
+    state::fs::open_append_file(&paths.daemon_log())?.write_all(line.as_bytes())?;
 
     Ok(())
 }

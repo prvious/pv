@@ -1055,7 +1055,7 @@ Parallel artifact downloads are limited to 4 concurrent downloads.
 
 PV v1 does not support resumable artifact downloads. Failed partial downloads are deleted and retried from scratch.
 
-Successfully downloaded artifacts are cached under `~/.pv/downloads/` after installation so reinstall and repair operations can avoid network when the cached artifact checksum still matches.
+PV removes Managed Resource downloads after a successful install and expires leftover archives older than seven days. A retry can reuse a leftover archive whose checksum still matches. Reinstalling a valid local release works without downloading it again.
 
 Managed Resource installation is atomic. PV unpacks/installs into a temporary directory, verifies expected files, then renames into the final resource track location. If installation fails, PV deletes the temporary directory and leaves any previous installed version intact.
 

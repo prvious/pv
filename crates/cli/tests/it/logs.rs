@@ -11,6 +11,10 @@ use cli::Environment;
 use insta::assert_debug_snapshot;
 use state::{Database, ManagedResourceTrackInstallInput, PvPaths};
 
+#[cfg(unix)]
+#[path = "../../../daemon/tests/it/file_events.rs"]
+mod file_events;
+
 #[derive(Debug)]
 struct TestEnvironment {
     home: PathBuf,
@@ -117,6 +121,62 @@ fn logs_all_prefixes_initial_tail_when_only_one_file_exists() -> anyhow::Result<
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
     assert!(output.stderr.is_empty());
     assert_debug_snapshot!(output);
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn logs_tails_across_daemon_log_rotation_in_order() -> anyhow::Result<()> {
+    platform::clock::install_fake_for_test();
+    let tempdir = tempdir()?;
+    let home = tempdir.path().join("home");
+    let paths = PvPaths::for_home(&home);
+    let environment = TestEnvironment::new(&home);
+    let older_archive = paths.logs().join("daemon-20000101-000000-000.log");
+    write_log(&older_archive, "{\"event\":\"older_archive\"}\n")?;
+    let marker = "{\"event\":\"before_rotation\"}";
+    let padding = " ".repeat(10 * 1024 * 1024 - marker.len() - 2);
+    write_log(&paths.daemon_log(), &format!("{marker}{padding}\n"))?;
+    pv_fake::seed_dns_port(&paths)?;
+    file_events::wait_for_file_events_before_now().await?;
+    let daemon = daemon::RunningDaemon::start_without_managed_resource_adapters(
+        paths.clone(),
+        crate::support::test_host()?,
+    )
+    .await?;
+    daemon.shutdown().await?;
+
+    assert_eq!(state::fs::read_dir_paths(paths.logs())?.len(), 3);
+    // Startup can queue a job before shutdown. Include every active line and three archived ones.
+    let active = state::fs::read_to_string(&paths.daemon_log())?;
+    let line_count = (active.lines().count() + 3).to_string();
+    let output = run_pv(&["logs", "-n", &line_count], &environment)?;
+    assert_eq!(output.exit_code, ExitCode::SUCCESS);
+    assert!(output.stderr.is_empty());
+    let events = output
+        .stdout
+        .lines()
+        .map(|line| -> anyhow::Result<_> {
+            let body = line
+                .strip_prefix("daemon | ")
+                .ok_or_else(|| anyhow::anyhow!("missing daemon log prefix"))?;
+            let record: serde_json::Value = serde_json::from_str(body)?;
+            Ok(record["event"].clone())
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let [older, before, started, .., stopped] = events.as_slice() else {
+        anyhow::bail!("missing daemon events in {events:?}");
+    };
+    assert_eq!(
+        [older, before, started, stopped],
+        [
+            "older_archive",
+            "before_rotation",
+            "daemon_started",
+            "daemon_stopped"
+        ]
+    );
 
     Ok(())
 }

@@ -53,7 +53,6 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// 150 s of [`POLL_INTERVAL`]s.
 const PAUSE_POLLS: u32 = 15_000;
 const ROTATION_INTERVAL: Duration = Duration::from_secs(60);
-const ROTATION_BYTES: u64 = 10 * 1024 * 1024;
 
 /// The startup request a controller writes to a new monitor's stdout socket.
 #[derive(Deserialize, Serialize)]
@@ -1084,7 +1083,7 @@ impl Monitor {
     ) -> Result<JoinHandle<Result<(), DaemonError>>, DaemonError> {
         let log = self.log.try_clone()?;
         let path = self.record.log_path.clone();
-        let threshold = hooks.rotation_bytes.unwrap_or(ROTATION_BYTES);
+        let threshold = hooks.rotation_bytes.unwrap_or(rotation::ROTATION_BYTES);
         let hooks = hooks.clone();
 
         Ok(tokio::task::spawn_blocking(move || {

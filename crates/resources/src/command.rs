@@ -8,6 +8,7 @@ use state::{
 };
 use thiserror::Error;
 
+use crate::fs;
 use crate::http::ResourceHttpClient;
 use crate::install::validate_artifact_matches_request;
 use crate::registry;
@@ -106,6 +107,7 @@ pub struct ManagedResourceInstall {
     manifest_source: ArtifactManifestSource,
     revoked_latest: Option<ManagedResourceRevokedLatest>,
     downloaded_from_cache: bool,
+    download_path: Option<Utf8PathBuf>,
     artifact_install: ArtifactInstall,
 }
 
@@ -365,7 +367,8 @@ impl ManagedResourceCommands {
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<ManagedResourceInstall> {
         validate_prefetched_install(self, adapter, &resolved, download)?;
-        let install = self.install_prefetched_artifact(adapter, resolved, download, progress)?;
+        let mut install =
+            self.install_prefetched_artifact(adapter, resolved, download, progress)?;
         let mut database = match Database::open(&self.paths) {
             Ok(database) => database,
             Err(error) => return Err(self.rollback_after_error(&[&install], error.into())),
@@ -378,6 +381,7 @@ impl ManagedResourceCommands {
         ) {
             return Err(self.rollback_after_error(&[&install], error.into()));
         }
+        install.remove_download();
 
         Ok(install)
     }
@@ -421,8 +425,8 @@ impl ManagedResourceCommands {
             Ok(install) => install,
             Err(error) => return Err(self.rollback_after_error(&[&php], error)),
         };
-        let install = PhpPairInstall { php, frankenphp };
-        if let Err(error) = self.record_php_pair_install(&install) {
+        let mut install = PhpPairInstall { php, frankenphp };
+        if let Err(error) = self.record_php_pair_install(&mut install) {
             return Err(self.rollback_php_pair_after_error(&install, error));
         }
 
@@ -488,14 +492,14 @@ impl ManagedResourceCommands {
             client,
             progress,
         };
-        let install = self.prepare_php_pair_install_with_progress(
+        let mut install = self.prepare_php_pair_install_with_progress(
             &php,
             &frankenphp,
             track,
             manifest,
             context,
         )?;
-        if let Err(error) = self.record_php_pair_install(&install) {
+        if let Err(error) = self.record_php_pair_install(&mut install) {
             return Err(self.rollback_php_pair_after_error(&install, error));
         }
 
@@ -540,7 +544,7 @@ impl ManagedResourceCommands {
             client,
             progress,
         };
-        let install =
+        let mut install =
             self.install_selected_artifact(adapter, track, artifact, revoked_latest, context)?;
         if let Err(error) = database.record_managed_resource_track_installed(
             adapter.resource_name().as_str(),
@@ -550,6 +554,7 @@ impl ManagedResourceCommands {
         ) {
             return Err(self.rollback_after_error(&[&install], error.into()));
         }
+        install.remove_download();
 
         Ok(install)
     }
@@ -597,7 +602,7 @@ impl ManagedResourceCommands {
         let existing_started_at =
             start_resource_operation(context.progress, ResourceOperation::Install(&artifact));
         let existing_install = installer.install_existing_release(adapter, &track, &artifact);
-        let (install, downloaded_from_cache) = match existing_install {
+        let (install, downloaded_from_cache, download_path) = match existing_install {
             Ok(Some(existing_install)) => {
                 report_resource_operation(
                     context.progress,
@@ -605,7 +610,7 @@ impl ManagedResourceCommands {
                     existing_started_at,
                     ResourceOperationOutcome::Succeeded,
                 );
-                (existing_install, false)
+                (existing_install, false, None)
             }
             Ok(None) => {
                 report_resource_operation(
@@ -629,7 +634,11 @@ impl ManagedResourceCommands {
                     ResourceOperationOutcome::from_succeeded(install.is_ok()),
                 );
 
-                (install?, download.is_from_cache())
+                (
+                    install?,
+                    download.is_from_cache(),
+                    Some(download.path().to_path_buf()),
+                )
             }
             Err(error) => {
                 report_resource_operation(
@@ -653,6 +662,7 @@ impl ManagedResourceCommands {
             manifest_source: context.manifest_source.clone(),
             revoked_latest,
             downloaded_from_cache,
+            download_path,
             artifact_install: install,
         })
     }
@@ -668,6 +678,7 @@ impl ManagedResourceCommands {
             artifact,
             revoked_latest,
             manifest_source,
+            download_required,
             ..
         } = resolved;
         let track = artifact.track().clone();
@@ -707,6 +718,9 @@ impl ManagedResourceCommands {
             manifest_source,
             revoked_latest,
             downloaded_from_cache,
+            download_path: download
+                .filter(|_| download_required)
+                .map(|download| download.path().to_path_buf()),
             artifact_install: install,
         })
     }
@@ -820,7 +834,7 @@ impl ManagedResourceCommands {
 
     fn record_php_pair_install(
         &self,
-        install: &PhpPairInstall,
+        install: &mut PhpPairInstall,
     ) -> ManagedResourceCommandResult<()> {
         self.ensure_php_pair_defaults(install)?;
 
@@ -839,14 +853,16 @@ impl ManagedResourceCommands {
                 current_artifact_path: &install.frankenphp.current_artifact_path,
             },
         ])?;
+        install.php.remove_download();
+        install.frankenphp.remove_download();
 
         Ok(())
     }
 
     fn record_composer_with_php_pair_install(
         &self,
-        php_pair: &PhpPairInstall,
-        composer: &ManagedResourceInstall,
+        php_pair: &mut PhpPairInstall,
+        composer: &mut ManagedResourceInstall,
     ) -> ManagedResourceCommandResult<()> {
         self.ensure_php_pair_defaults(php_pair)?;
 
@@ -871,6 +887,9 @@ impl ManagedResourceCommands {
                 current_artifact_path: &composer.current_artifact_path,
             },
         ])?;
+        php_pair.php.remove_download();
+        php_pair.frankenphp.remove_download();
+        composer.remove_download();
 
         Ok(())
     }
@@ -959,14 +978,14 @@ impl ManagedResourceCommands {
                 client,
                 progress,
             };
-            let install = self.prepare_php_pair_install_with_progress(
+            let mut install = self.prepare_php_pair_install_with_progress(
                 &php,
                 &frankenphp,
                 track,
                 refresh.manifest(),
                 context,
             )?;
-            if let Err(error) = self.record_php_pair_install(&install) {
+            if let Err(error) = self.record_php_pair_install(&mut install) {
                 return Err(self.rollback_php_pair_after_error(&install, error));
             }
             installs.push(install.php);
@@ -1037,14 +1056,14 @@ impl ManagedResourceCommands {
             client,
             progress,
         };
-        let php_pair = self.prepare_php_pair_install_with_progress(
+        let mut php_pair = self.prepare_php_pair_install_with_progress(
             &php,
             &frankenphp,
             php_track,
             manifest,
             context,
         )?;
-        let composer = match self.prepare_track_install_with_progress(
+        let mut composer = match self.prepare_track_install_with_progress(
             &composer,
             composer_track,
             manifest,
@@ -1055,7 +1074,8 @@ impl ManagedResourceCommands {
             Ok(install) => install,
             Err(error) => return Err(self.rollback_php_pair_after_error(&php_pair, error)),
         };
-        if let Err(error) = self.record_composer_with_php_pair_install(&php_pair, &composer) {
+        if let Err(error) = self.record_composer_with_php_pair_install(&mut php_pair, &mut composer)
+        {
             let error = self.rollback_after_error(&[&composer], error);
 
             return Err(self.rollback_php_pair_after_error(&php_pair, error));
@@ -1524,6 +1544,13 @@ fn report_resource_operation(
 }
 
 impl ManagedResourceInstall {
+    fn remove_download(&mut self) {
+        if let Some(path) = self.download_path.take() {
+            // Installation has committed. Any leftover can be removed by download expiry.
+            let _cleanup = fs::remove_file_if_exists(&path);
+        }
+    }
+
     pub fn resource_name(&self) -> &ResourceName {
         &self.resource_name
     }

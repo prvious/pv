@@ -178,6 +178,7 @@ fn managed_resource_commands_install_uses_prefetched_download_snapshot_without_r
         assert_eq!(installed_content, "fake resource original", "{home}");
         assert_eq!(install.downloaded_from_cache(), from_cache);
         assert_eq!(client.byte_request_count(), 1);
+        assert!(!fs::path_entry_exists(download.path())?);
     }
 
     Ok(())
@@ -214,6 +215,7 @@ fn failed_prefetched_install_does_not_record_desired_state() -> Result<()> {
         ))
     ));
     assert!(raw_track_records_summary(&paths, tempdir.path())?.is_empty());
+    assert!(fs::path_entry_exists(download.path())?);
 
     Ok(())
 }
@@ -234,7 +236,8 @@ fn managed_resource_commands_install_rolls_back_artifact_when_installed_state_wr
     )]);
     let client = ScriptedClient::new()
         .with_text(&manifest)
-        .with_bytes(artifact.bytes());
+        .with_bytes(artifact.bytes())
+        .with_text(&manifest);
     let mut database = Database::open(&paths)?;
     state::testing::transaction(&mut database, |transaction| {
         transaction.execute_batch(
@@ -267,6 +270,19 @@ fn managed_resource_commands_install_rolls_back_artifact_when_installed_state_wr
         artifact.version.as_str(),
     ))?);
     assert_eq!(symlink_target(&current_path(&paths, "caddy", "2"))?, None);
+
+    let mut database = Database::open(&paths)?;
+    state::testing::transaction(&mut database, |transaction| {
+        transaction.execute_batch("DROP TRIGGER fail_caddy_installed_state")?;
+        Ok(())
+    })?;
+    let retried = commands.install(&adapter, TrackSelector::Latest, &client)?;
+    assert!(retried.downloaded_from_cache());
+    assert_eq!(client.byte_request_count(), 1);
+    assert_eq!(
+        fs::read_dir_paths(paths.downloads())?,
+        [paths.downloads().join("manifest.json")]
+    );
 
     Ok(())
 }
@@ -1798,7 +1814,10 @@ fn managed_resource_commands_install_uses_existing_release_without_downloading_a
         .with_text(&manifest);
 
     let installed = commands.install(&adapter, TrackSelector::Latest, &client)?;
-    remove_download_cache(&paths)?;
+    assert_eq!(
+        fs::read_dir_paths(paths.downloads())?,
+        [paths.downloads().join("manifest.json")]
+    );
     let reinstalled = commands.install(&adapter, TrackSelector::Latest, &client)?;
     let artifact_download_count = client.byte_request_count();
 
@@ -2693,18 +2712,6 @@ fn write_fixture_bytes(path: &Utf8Path, bytes: &[u8]) -> Result<()> {
     std::fs::write(path, bytes)?;
 
     Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "test removes the artifact cache to prove existing releases avoid downloads"
-)]
-fn remove_download_cache(paths: &PvPaths) -> Result<()> {
-    match std::fs::remove_dir_all(paths.downloads()) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
 }
 
 fn release_path(

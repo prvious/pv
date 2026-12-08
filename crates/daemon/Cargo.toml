@@ -33,7 +33,7 @@ rustls-pemfile = { workspace = true }
 sqlx = { workspace = true }
 state = { path = "../state" }
 thiserror = { workspace = true }
-time = { workspace = true }
+time = { workspace = true, features = ["parsing"] }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 tokio-util = { workspace = true }
