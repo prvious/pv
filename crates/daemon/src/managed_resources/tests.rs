@@ -601,7 +601,7 @@ async fn postgres_takeover_restarts_only_after_a_proven_stop() -> Result<()> {
 
 #[tokio::test]
 async fn postgres_reconciliation_starts_with_a_stale_cluster_lock() -> Result<()> {
-    for earlier_boot in [true, false] {
+    for (seconds_before_boot, earlier_boot) in [(601, true), (0, false), (599, false)] {
         let tempdir = tempdir()?;
         let paths = PvPaths::for_home(tempdir.path().join("home"));
         let project =
@@ -618,13 +618,13 @@ async fn postgres_reconciliation_starts_with_a_stale_cluster_lock() -> Result<()
         runtimes.cleanup().await?;
 
         let boot_time = platform::current_boot_time_secs()?;
-        let (pid, started_at) = if earlier_boot {
-            (std::process::id(), boot_time.saturating_sub(1))
+        let pid = if earlier_boot {
+            std::process::id()
         } else {
             assert!(platform::inspect_process_start_identity(original_pid)?.is_none());
-            (original_pid, boot_time)
+            original_pid
         };
-        write_postgres_lock(&paths, pid, started_at)?;
+        write_postgres_lock(&paths, pid, boot_time.saturating_sub(seconds_before_boot))?;
         let data_dir = paths.resource_data_dir("postgres", POSTGRES_TRACK);
         let lock_path = data_dir.join("postmaster.pid");
         let old_lock = state::fs::read_to_string(&lock_path)?;
@@ -654,7 +654,10 @@ async fn postgres_reconciliation_starts_with_a_stale_cluster_lock() -> Result<()
             };
             assert_eq!(state::fs::read_to_string(archive)?, old_lock);
         } else {
-            assert!(archived.is_empty());
+            assert!(
+                archived.is_empty(),
+                "lock {seconds_before_boot}s before boot was archived: {archived:?}"
+            );
             // The fake leaves the lock in place through startup and disable.
             assert_eq!(state::fs::read_to_string(&lock_path)?, old_lock);
         }
