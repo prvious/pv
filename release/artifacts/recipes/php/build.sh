@@ -347,6 +347,14 @@ case "$PLATFORM" in
   linux-amd64 | linux-arm64)
     # SPC_TARGET takes precedence over SPC_LIBC; use the native glibc toolchain.
     export SPC_LIBC=glibc SPC_TARGET='' SPC_CONCURRENCY="${PV_BUILD_JOBS:-2}"
+    case "$TRACK" in
+      8.3 | 8.4)
+        # Deep binding puts the OpenSSL thread-exit callback in mongodb.so.
+        # Keep it mapped after PHP shutdown. Remove when PHP 8.4 is dropped
+        # or upstream packaging fixes the unload.
+        export MONGODB_SHARED_LIBADD="-Wl,-z,nodelete"
+        ;;
+    esac
     ;;
 esac
 
@@ -438,10 +446,14 @@ stage_optional_php_extensions() {
     [ -n "$module" ] || die "optional PHP extension $extension did not produce a shared module"
     staged_module="$root_dir/lib/php/extensions/$extension.so"
     cp "$module" "$staged_module"
-    case "$PLATFORM" in
-      darwin-arm64 | darwin-amd64)
+    case "$PLATFORM:$TRACK:$extension" in
+      darwin-arm64:* | darwin-amd64:*)
         delete_known_stale_macho_rpaths "$staged_module"
         validate_macho_binary "$staged_module"
+        ;;
+      linux-*:8.3:mongodb | linux-*:8.4:mongodb)
+        readelf -dW "$staged_module" | grep -E '\(FLAGS_1\).*\<NODELETE\>' ||
+          die "$staged_module is missing ELF FLAGS_1 NODELETE"
         ;;
     esac
     load_kind=extension
