@@ -1407,9 +1407,9 @@ If a Project has no Project config, PV does not touch the env file. If its Proje
 
 PV does not watch `.env` files. It only writes the PV-managed block and `# pv: ` lines during reconciliation when Project config or Managed Resource state requires an update.
 
-PV v1 includes `pv init [path]` as a guided Project config initializer for existing directories. By default, it inspects local Project files, suggests conservative PHP, document root, env, and Managed Resource config, allows structured edits (text prompts for tracks, document root, and allocations; a multi-select for Managed Resources), previews the generated YAML, and writes only after confirmation. `pv init --yes` writes the detected defaults without prompting, while `pv init --print` prints the generated YAML without writing. Existing Project config values are preserved unless changed through the guided flow.
+PV v1 includes `pv init [path]` as a guided Project config initializer for existing directories. By default, it inspects local Project files, suggests conservative PHP, document root, env, and Managed Resource config, allows structured edits (text prompts for tracks, document root, and allocations; a multi-select for Managed Resources), previews the generated YAML, and writes only after confirmation. `pv init --yes` writes the detected defaults without prompting, while `pv init --print` prints the generated YAML without writing. Existing Project config values are preserved unless changed through the guided flow. A declared `proxy` port skips PHP and document-root defaults and prompts, even with `serve: false`.
 
-`pv init` directly writes only Project config. It does not link the Project, request reconciliation, call the daemon, install or start Managed Resources, write `.env`, edit `vite.config.js`, or run framework or package commands. Writing config for an already-linked Project can still trigger the daemon's normal file-watcher reconciliation. Vite detection generates the exact `VITE_DEV_SERVER_CERT` and `VITE_DEV_SERVER_KEY` env mappings, but the Project's Vite config must read them. PV v1 does not migrate Herd config and does not generate `serve: false`.
+`pv init` directly writes only Project config. It does not link the Project, request reconciliation, call the daemon, install or start Managed Resources, write `.env`, edit `vite.config.js`, or run framework or package commands. Writing config for an already-linked Project can still trigger the daemon's normal file-watcher reconciliation. For Projects without a declared `proxy` port, Vite detection generates the exact `VITE_DEV_SERVER_CERT` and `VITE_DEV_SERVER_KEY` env mappings, but the Project's Vite config must read them. PV v1 does not migrate Herd config and does not generate `serve: false`.
 
 PV does not create sample Project config files during setup and does not create Project config during `pv link`.
 
@@ -1922,7 +1922,7 @@ Every terminal row in `design.pen` maps to one command state. "Stream" names whe
 | `yUEX0` | `pv init` invalid selection | — | Not reachable: the select only accepts listed choices | Whole row |
 | `AwYmd` | `pv init` without a terminal | stderr | Error naming `--yes` and `--print` | — |
 | `IJvHi` | `pv init --print` | stdout | Raw YAML | YAML coloring |
-| `z21m1m` | `pv init --yes` | stdout | Status rows plus Vite note | — |
+| `z21m1m` | `pv init --yes` | stdout | Status rows, with a note when init suggests Vite TLS mappings | — |
 | `T2ldI` | `pv init` finished session | stdout, stderr | Answered prompts collapse to their values | — |
 | `IueHq` | `pv link` | stdout, stderr warning | Full HTTPS URL for served Projects, path detail, status row plus job line | — |
 | `QZGEG` | `pv open`, `pv unlink` | stdout, stderr errors | Full opened HTTPS URL and exact opened hostname, status rows and relevant repair hints | — |
