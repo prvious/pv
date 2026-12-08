@@ -105,6 +105,11 @@ pub enum CliError {
     NoServedProjects,
 
     #[error(
+        "PV must create or update its state in {path} before it can read it, and this process may not write there, as inside a coding agent's sandbox\nRun `pv list` once outside the sandbox, then try again."
+    )]
+    StateNotWritable { path: Utf8PathBuf },
+
+    #[error(
         "Project selector `{selector}` matches slug `{selector}` and hostname `{hostname}` on different Projects; pass the full `{hostname}` hostname"
     )]
     AmbiguousProjectSelector { selector: String, hostname: String },
