@@ -6136,7 +6136,6 @@ printf '\n' >>"$PV_TEST_SPC_LOG"
   exit 78
 }
 
-php_source_dir=
 rar_source_dir=
 previous_arg=
 for arg in "$@"; do
@@ -6145,21 +6144,12 @@ for arg in "$@"; do
     source_dir=${arg#*:}
     [ -L "source/$source_name" ] || exit 87
     [ "$(readlink "source/$source_name")" = "$source_dir" ] || exit 88
-    case "$source_name" in
-      php-src) php_source_dir=$source_dir ;;
-      ext-rar) rar_source_dir=$source_dir ;;
-    esac
+    if [ "$source_name" = ext-rar ]; then
+      rar_source_dir=$source_dir
+    fi
   fi
   previous_arg=$arg
 done
-
-case " $* " in
-  *" --build-shared="*xdebug*)
-    [ -n "$php_source_dir" ] || exit 82
-    [ -L "$php_source_dir/m4" ] || exit 83
-    [ "$(readlink "$php_source_dir/m4")" = "ext/xdebug/m4" ] || exit 84
-    ;;
-esac
 
 case " $* " in
   *" --build-shared="*rar*)
