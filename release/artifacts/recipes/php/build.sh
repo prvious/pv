@@ -444,6 +444,8 @@ fi
     CXXFLAGS="${CXXFLAGS:+$CXXFLAGS }$imagick_include"
     export CFLAGS CXXFLAGS
   fi
+  # Trial only: resolve the known FrankenPHP/libwebp header collision on macOS.
+  export frankenphp_CFLAGS="-I$frankenphp_source_dir"
   case "$PLATFORM" in
     darwin-arm64 | darwin-amd64)
       # StaticPHP's macOS dead-strip defaults remove PHP API symbols that shared
