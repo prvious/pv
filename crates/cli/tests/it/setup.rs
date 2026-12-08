@@ -11,10 +11,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
+use crate::support::prompts::{ScriptedPrompts, Step};
 use crate::support::{run_pv, seed_rotated_openssl_ca};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
-use cli::{Environment, run_with_environment};
+use cli::{Answer, Environment, Prompt, run_with_environment};
 use insta::{assert_debug_snapshot, assert_snapshot};
 use platform::clock::{self, real};
 use platform::{
@@ -93,6 +94,7 @@ struct TestEnvironment {
     helper_cleanup_warning: Mutex<Option<String>>,
     terminal_width: Mutex<Option<usize>>,
     terminal_surfaces: Mutex<Option<(bool, bool)>>,
+    prompts: Mutex<Option<ScriptedPrompts>>,
 }
 
 impl TestEnvironment {
@@ -121,6 +123,7 @@ impl TestEnvironment {
             helper_cleanup_warning: Mutex::new(None),
             terminal_width: Mutex::new(None),
             terminal_surfaces: Mutex::new(None),
+            prompts: Mutex::new(None),
         }
     }
 
@@ -253,7 +256,14 @@ impl Environment for TestEnvironment {
     }
 
     fn stdin_is_terminal(&self) -> bool {
-        false
+        lock(&self.prompts).is_some()
+    }
+
+    fn prompt(&self, prompt: &Prompt<'_>) -> io::Result<Answer> {
+        lock(&self.prompts)
+            .as_ref()
+            .ok_or_else(|| io::Error::other("prompts are not scripted"))?
+            .ask(prompt)
     }
 
     fn open_url(&self, _url: &str) -> io::Result<()> {
@@ -1130,6 +1140,35 @@ fn setup_yes_creates_and_uninstall_removes_shell_profile_block() -> anyhow::Resu
             profile_after_uninstall,
             fixture.environment.operations(),
         ));
+    });
+
+    Ok(())
+}
+
+#[test]
+fn setup_continues_after_declining_shell_profile_edit() -> anyhow::Result<()> {
+    let tempdir = tempdir()?;
+    let fixture = Fixture::new_with_shell(tempdir.path(), "/bin/fish");
+    let profile_path = fixture.paths.home().join(".config/fish/config.fish");
+    let original_profile = "set -gx EXISTING 1\n";
+    write_file(&profile_path, original_profile)?;
+    seed_online_setup_manifest(&fixture)?;
+    fixture.environment.set_helper_missing();
+    fixture.environment.set_terminal_surfaces(true, true, 200);
+    *lock(&fixture.environment.prompts) = Some(ScriptedPrompts::new([
+        Step::Accept,
+        Step::Answer(Answer::Confirmed(false)),
+    ]));
+    let daemon = DaemonFixture::start(&fixture.paths)?;
+
+    let setup = run_pv(&["setup", "--no-color"], fixture.environment.as_ref())?;
+
+    assert_eq!(setup.exit_code, ExitCode::SUCCESS, "{setup:?}");
+    assert_eq!(reconciliation_request_count(&daemon.finish()?), 1);
+    assert_eq!(read_required_file(&profile_path)?, original_profile);
+    assert!(shell_profile_backups(&profile_path)?.is_empty());
+    with_normalized_tempdir(tempdir.path(), || {
+        assert_snapshot!(setup.stdout);
     });
 
     Ok(())

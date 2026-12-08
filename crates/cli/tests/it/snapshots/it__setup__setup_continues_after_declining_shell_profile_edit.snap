@@ -1,0 +1,49 @@
+---
+source: crates/cli/tests/it/setup.rs
+expression: setup.stdout
+---
+[pv] setup
+
+┌  PV setup  ·  system integration
+│
+◇  Ensured PV state layout: <tempdir>/home/.pv
+│
+✓  Administrator helper installed
+│  5.0.0 (protocol 5)
+│
+○  Shell profile edit declined.
+│  ↳ Add this block to <tempdir>/home/.config/fish/config.fish
+│  # >>> PV ENV
+│  if test -x "$HOME/.pv/bin/pv"
+│    eval ("$HOME/.pv/bin/pv" env --shell fish | string collect)
+│  end
+│  # <<< PV ENV
+│
+✓  .test domains configured
+│  ✓ .test domain routing configured
+│    <tempdir>/etc/resolver/test
+│    DNS resolver port: <dns-port>
+│
+✓  Ports 80 and 443 ready
+│  ✓ Ports 80 and 443 are available to PV
+│
+✓  Local HTTPS certificates trusted
+│  ✓ Prepared PV local CA
+│    certificate: <tempdir>/home/.pv/certificates/ca.pem
+│    private key: <tempdir>/home/.pv/certificates/ca-key.pem
+│    fingerprint: <fingerprint>
+│  ⚠ System keychain trust: not trusted
+│    fingerprint: <fingerprint>
+│  ✓ PV’s local HTTPS certificate is trusted
+│
+✓  PV starts at login
+│  ✓ LaunchAgent installed: <tempdir>/Library/LaunchAgents/com.prvious.pv.daemon.plist
+│  ✓ PV started · starts at login
+│  ✓ Daemon healthy
+│
+✓  Local HTTPS, .test domains and startup configured
+│  DNS resolver · ports 80 and 443 · CA trust · daemon registration
+│
+◇  System reconciliation completed: stub job completed
+│
+└  PV setup complete
