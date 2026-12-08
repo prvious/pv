@@ -137,6 +137,8 @@ pv open api.acme.test
 
 PV serves `https://api.acme.test` with its local CA and forwards to `http://127.0.0.1:3000`. The proxy Project gets the exact hostname and can still use PV-managed databases, other resources, and environment settings. Keep the dev server in its usual terminal or IDE. If PV cannot reach it, the Gateway returns a 502 with the expected address. Choose distinct ports for Projects you run side by side.
 
+Some development servers told to use `localhost` listen only on IPv6 `::1`, which PV doesn't reach; Vite and frameworks built on it can do this. If PV returns a 502 while your server is running, start the server on `127.0.0.1`, such as `vite --host 127.0.0.1`.
+
 `proxy` accepts integer ports from 1 through 65535. PV reserves its own port assignments and Gateway ports 80 and 443. Remove `php` and `root` from a served proxy Project. Set `serve: false` to use resources and environment settings without a Gateway route.
 
 ## Project Config: `pv.yml`
