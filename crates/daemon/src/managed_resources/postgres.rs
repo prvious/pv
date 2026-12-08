@@ -298,7 +298,7 @@ fn postgres_config(
         .collect::<Vec<_>>()
         .join(",");
     let mut config = format!(
-        "listen_addresses = '{RESOURCE_HOST}'\nport = {port}\nunix_socket_directories = ''\nshared_preload_libraries = '{preload_libraries}'\n"
+        "listen_addresses = '{RESOURCE_HOST}'\nport = {port}\nunix_socket_directories = ''\nmax_locks_per_transaction = 4096\nshared_preload_libraries = '{preload_libraries}'\n"
     );
 
     if context

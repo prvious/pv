@@ -467,6 +467,7 @@ struct RustfsRuntimeMetadataSnapshot {
 struct PostgresPreloadReconciliationSnapshot {
     track: String,
     default_config: String,
+    default_data_config_matches_runtime_config: bool,
     configured_libraries: Vec<PostgresPreloadLibrary>,
     enabled_config: String,
     restarted_after_change: bool,
@@ -730,8 +731,12 @@ async fn postgres_preload_configuration_reconciles_tracks_17_and_18() -> Result<
         )?;
         reserve_postgres_track_port(&paths, track, port)?;
 
+        let data_config_path = paths
+            .resource_data_dir("postgres", track)
+            .join("postgresql.conf");
         crate::project_env::reconcile_project_env(&paths, &project.id).await?;
         let default_config = postgres_runtime_config(&paths, track)?;
+        let default_data_config = state::fs::read_to_string(&data_config_path)?;
         let default_pid = resource_runtime_metadata_pid(&paths, "postgres", track)?;
         let requested = requested
             .into_iter()
@@ -744,11 +749,7 @@ async fn postgres_preload_configuration_reconciles_tracks_17_and_18() -> Result<
 
         crate::project_env::reconcile_project_env(&paths, &project.id).await?;
         let enabled_config = postgres_runtime_config(&paths, track)?;
-        let enabled_data_config = state::fs::read_to_string(
-            &paths
-                .resource_data_dir("postgres", track)
-                .join("postgresql.conf"),
-        )?;
+        let enabled_data_config = state::fs::read_to_string(&data_config_path)?;
         let enabled_pid = resource_runtime_metadata_pid(&paths, "postgres", track)?;
         let reversed = requested.into_iter().rev().collect::<Vec<_>>();
         {
@@ -774,14 +775,11 @@ async fn postgres_preload_configuration_reconciles_tracks_17_and_18() -> Result<
         crate::project_env::reconcile_project_env(&paths, &project.id).await?;
         let stable_cleared_config = postgres_runtime_config(&paths, track)?;
         let stable_cleared_pid = resource_runtime_metadata_pid(&paths, "postgres", track)?;
-        let data_config = state::fs::read_to_string(
-            &paths
-                .resource_data_dir("postgres", track)
-                .join("postgresql.conf"),
-        )?;
+        let data_config = state::fs::read_to_string(&data_config_path)?;
 
         snapshots.push(PostgresPreloadReconciliationSnapshot {
             track: track.to_string(),
+            default_data_config_matches_runtime_config: default_data_config == default_config,
             default_config,
             configured_libraries,
             enabled_config: enabled_config.clone(),

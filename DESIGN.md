@@ -1153,6 +1153,8 @@ Installing an extension's files does not automatically preload it. PostgreSQL pr
 
 PV generates PostgreSQL configuration deterministically and idempotently from that track-level desired state. The same desired state produces the same ordered `shared_preload_libraries` value and applicable extension settings without duplicate entries. Unsupported module names fail with a typed, actionable diagnostic. This contract does not define or imply a new CLI or Project configuration syntax.
 
+PV generates `max_locks_per_transaction = 4096` for each PostgreSQL track so concurrent schema resets in separate Project databases can share the lock table.
+
 `pg_duckdb` is opt-in and is never part of a universal preload list. If the selected TimescaleDB and `pg_duckdb` versions cannot be safely preloaded together, PV rejects that desired combination with a typed, actionable diagnostic or defers `pg_duckdb` publication; PV does not start a known-crashing configuration.
 
 Managed Resource updates do not execute `ALTER EXTENSION` in user databases. Before PV changes a bundled third-party extension version, a separate design decision must define the explicit upgrade experience, compatibility checks, and failure diagnostics.
