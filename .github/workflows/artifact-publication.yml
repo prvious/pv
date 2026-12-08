@@ -172,6 +172,7 @@ jobs:
           set -eu
           download_dir="$RUNNER_TEMP/pv-publication-download"
           candidate_records="$RUNNER_TEMP/pv-publication-records"
+          default_tracks="$RUNNER_TEMP/pv-default-tracks.toml"
           stage="$RUNNER_TEMP/pv-publication-stage"
           versioned_manifest_key="$VERSIONED_MANIFEST_PREFIX/$SOURCE_RUN_ID/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/manifest.json"
           trim_required_platform() {
@@ -207,12 +208,15 @@ jobs:
             exit 1
           fi
 
+          git fetch --no-tags --depth=1 origin refs/heads/main
+          git show FETCH_HEAD:release/artifacts/default-tracks.toml > "$default_tracks"
+
           cargo run -p pv-release -- stage-publication \
             --source-archives "$download_dir" \
             --candidate-records "$candidate_records" \
             --published-records "$RUNNER_TEMP/pv-published/records" \
             --published-revocations "$RUNNER_TEMP/pv-published/revocations" \
-            --defaults release/artifacts/default-tracks.toml \
+            --defaults "$default_tracks" \
             --stage "$stage" \
             --base-url "$R2_PUBLIC_BASE_URL" \
             --versioned-manifest-key "$versioned_manifest_key" \

@@ -224,7 +224,10 @@ fn resource_publication_can_retry_with_the_same_objects() -> Result<()> {
     let record_key =
         "records/resources/redis/8.2/8.2.1-pv1/darwin-arm64/redis-8.2.1-pv1-darwin-arm64.json";
     let record = bucket.join(record_key);
-    let different_bytes = read_file(&record)? + "\n";
+    let original_bytes = read_file(&record)?;
+    let different_bytes = original_bytes.replacen('\n', "\t", 1);
+    assert_eq!(different_bytes.len(), original_bytes.len());
+    assert_ne!(different_bytes, original_bytes);
     write_file(&record, &different_bytes)?;
 
     let mut request = fixture.request_with_keys(

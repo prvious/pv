@@ -93,4 +93,6 @@ Required configuration:
 
 Publication downloads the selected workflow run artifacts, downloads existing release records and revocations from R2 when present, validates archives and release records again, and stages immutable archive and record uploads. It writes a versioned manifest under `manifests/runs/$SOURCE_RUN_ID/$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT/manifest.json` and updates stable `manifest.json` last. Retrying with the same recipe run can reuse byte-identical objects. Failed validation or different content at an immutable object key stops before the stable manifest update.
 
+Publication reads the default tracks from `main` when it stages the manifest. The selected recipe run still supplies the archives and records.
+
 `required_native_platforms` controls which native platforms must be present in the public manifest before publication. It defaults to `darwin-arm64` for the current preview/default Apple Silicon/staging RC validation while Intel FrankenPHP builds remain deferred. Set it to `darwin-arm64,darwin-amd64` when the future/full public v1 native platform matrix is ready to publish.
