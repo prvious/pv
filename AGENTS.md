@@ -1,11 +1,14 @@
 ## General Rules
 
 - Read CONTRIBUTING.md for guidelines on how to run tools
-- Before making implementation or product decisions, consult DESIGN.md
+- DESIGN.md states what the user experiences, the safety promises PV must never break, and the few mechanisms that are themselves a decision. Read the section for the outcome you are changing
+- Where DESIGN.md is silent, or describes mechanics (timeouts, file names, lock order, exact wording), choose the simplest option that meets the stated outcome and note the choice in the pull request. Ask only about product decisions: what the user sees, or a safety promise
+- Until `docs/simplification-plan.md` is finished, its decisions (section 6) win where DESIGN.md disagrees, and the pull request that acts on one amends DESIGN.md
+- A bug fix adds a sentence to DESIGN.md only if it changes an outcome or a safety promise. Mechanics live next to the code as named constants, comments and tests
+- A performance change records a before-and-after measurement in the pull request
 - Do not preserve backward compatibility.
 - Choose the simplest implementation that fully meets the current requirements.
 - Prefer established, well-maintained libraries over custom implementations.
-- If the decision is not covered by DESIGN.md, ask instead of guessing
 - Add or update tests when they provide meaningful coverage for changed behavior.
 - Skip tests for changes that are purely cosmetic, mechanical, documentation-only, formatting-only, naming-only, or configuration-only, unless there is actual behavior worth protecting.
 - If skipping tests, state the reason briefly.
@@ -32,11 +35,11 @@
 
 Before implementing:
 
-- consult DESIGN.md
-- State your assumptions explicitly. If uncertain, ask.
+- Read the DESIGN.md section for the outcome you are changing.
+- State your assumptions explicitly in the pull request.
 - If multiple interpretations exist, present them - don't pick silently.
 - If a simpler approach exists, say so. Push back when warranted.
-- If something is unclear, stop. Name what's confusing. Ask.
+- If the intended outcome is unclear, stop, name what's confusing, and ask. How to reach a clear outcome is yours to choose.
 
 ## Simplicity First
 
