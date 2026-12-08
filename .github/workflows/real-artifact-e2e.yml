@@ -78,6 +78,6 @@ jobs:
     needs: real-artifact-e2e
     uses: ./.github/workflows/privileged-macos-rc.yml
     with:
-      artifact_manifest_url: ${{ inputs.manifest_url }}
+      artifact_manifest_url: ${{ inputs.manifest_url || format('{0}/manifest.json', vars.R2_PUBLIC_BASE_URL) }}
       app_update_manifest_url: ${{ inputs.app_update_manifest_url }}
       installer_url: ${{ inputs.installer_url }}
