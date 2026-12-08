@@ -692,7 +692,7 @@ Updated as steps land. A step is done when its pull request merges and its "How 
 | Step | Pull request | State |
 |---|---|---|
 | 0.2 | #529 | open |
-| 1.1 | — | trial build running |
+| 1.1 | #530 | open; Linux x86-64 96.9 MB, macOS arm64 95.1 MB (from 526 MB); start-and-query passed on both |
 | 1.2, 1.3 | — | trial builds running |
 | 1.4 | #534 | open, reviewed |
 | 1.5 | #532 | open, reviewed |
