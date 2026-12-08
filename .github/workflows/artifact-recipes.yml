@@ -173,10 +173,15 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install PHP runtime dependency
+        if: matrix.platform != 'darwin-amd64'
         run: |
           set -eu
           brew update
           brew install php pkgconf
+
+      - name: Verify Intel runner build tools
+        if: matrix.platform == 'darwin-amd64'
+        run: pkg-config --version
 
       - name: Build PHP and FrankenPHP artifacts
         env:
