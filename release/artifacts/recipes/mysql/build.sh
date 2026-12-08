@@ -278,6 +278,8 @@ set -- \
   -DCMAKE_INSTALL_PREFIX="$install_dir" \
   -DBISON_EXECUTABLE="$BISON_EXECUTABLE" \
   -DINSTALL_LAYOUT=STANDALONE \
+  -DINSTALL_MYSQLTESTDIR= \
+  -DINSTALL_STATIC_LIBRARIES=OFF \
   -DMYSQL_DATADIR="$install_dir/data" \
   -DWITH_EDITLINE=bundled \
   -DWITH_ICU=bundled \
@@ -308,7 +310,7 @@ if [ "$PV_TRACK" = "8.0" ]; then
 fi
 cmake -S "$source_dir" -B "$build_dir" "$@"
 cmake --build "$build_dir" --parallel "$BUILD_JOBS"
-cmake --install "$build_dir"
+cmake --install "$build_dir" --strip
 
 copy_install_tree "$install_dir" "$root_dir"
 COPYFILE_DISABLE=1 tar -czf "$archive" -C "$work_dir" "$artifact_basename"
