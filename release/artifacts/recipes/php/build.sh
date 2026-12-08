@@ -19,7 +19,6 @@ need awk
 need cargo
 need curl
 need git
-need patch
 need tar
 
 case "$PLATFORM" in
@@ -70,39 +69,6 @@ download_source() {
   [ "$source_entry_count" -eq 1 ] || die "$source_name source archive must contain exactly one top-level source directory"
   [ -d "$source_dir" ] || die "$source_name source archive top-level entry is not a directory"
   printf '%s\n' "$source_dir"
-}
-
-prepare_staticphp_php83_frankenphp_patch_context() {
-  php_source_dir=$1
-  frankenphp_source_dir=$2
-
-  case "$PHP_PHP_VERSION" in
-    8.3.*)
-      php_m4="$php_source_dir/build/php.m4"
-      staticphp_patch="$recipe_dir/patches/staticphp/spc_fix_avx512_cache_before_80400.patch"
-
-      [ -f "$php_m4" ] || die "PHP 8.3 StaticPHP patch context missing $php_m4"
-      [ -f "$staticphp_patch" ] || die "PHP 8.3 StaticPHP patch file missing $staticphp_patch"
-
-      mkdir -p "$frankenphp_source_dir/build"
-      cp "$php_m4" "$frankenphp_source_dir/build/php.m4"
-      patch -d "$frankenphp_source_dir" -p1 <"$staticphp_patch"
-      ;;
-  esac
-}
-
-prepare_staticphp_php83_postgresql_context() {
-  php_source_dir=$1
-
-  case "$PHP_PHP_VERSION" in
-    8.3.*)
-      # PHP 8.3's legacy probes link only libpq, while StaticPHP keeps required
-      # frontend symbols in separate libpgcommon and libpgport archives.
-      postgresql_patch="$recipe_dir/patches/staticphp/php83_link_postgresql_support_libraries.patch"
-      [ -f "$postgresql_patch" ] || die "PHP 8.3 PostgreSQL patch file missing $postgresql_patch"
-      patch -d "$php_source_dir" -p1 <"$postgresql_patch"
-      ;;
-  esac
 }
 
 prepare_staticphp_xdebug_m4_context() {
@@ -406,8 +372,6 @@ if csv_contains "$PHP_OPTIONAL_EXTENSIONS" rar; then
   prepare_staticphp_rar_source "$rar_source_dir"
 fi
 prepare_staticphp_xdebug_m4_context "$php_source_dir"
-prepare_staticphp_php83_frankenphp_patch_context "$php_source_dir" "$frankenphp_source_dir"
-prepare_staticphp_php83_postgresql_context "$php_source_dir"
 prepare_staticphp_local_source php-src "$php_source_dir"
 prepare_staticphp_local_source frankenphp "$frankenphp_source_dir"
 if [ -n "$rar_source_dir" ]; then
@@ -439,9 +403,7 @@ fi
     darwin-arm64 | darwin-amd64)
       # StaticPHP's macOS dead-strip defaults remove PHP API symbols that shared
       # extensions resolve at load time. Export them only from the shipped SAPIs.
-      # Current StaticPHP v3 also omits its static libcurl's required macOS
-      # frameworks from the LDFLAGS used by PHP's configure link checks.
-      SPC_CMD_VAR_PHP_MAKE_EXTRA_LDFLAGS="-Wl,-export_dynamic -framework CoreFoundation -framework CoreServices -framework SystemConfiguration"
+      SPC_CMD_VAR_PHP_MAKE_EXTRA_LDFLAGS="-Wl,-export_dynamic"
       frankenphp_LDFLAGS="-Wl,-export_dynamic"
       # The SQL Server modules need GNU iconv from StaticPHP's linked libiconv.
       # Add its symbols to the exports StaticPHP derives from libphp.a.
