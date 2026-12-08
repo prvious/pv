@@ -1139,7 +1139,7 @@ PV's PostgreSQL 17 and 18 Managed Resource artifacts supply every extension from
 
 PostgreSQL is built with OpenSSL so supplied extensions such as `pgcrypto` and `sslinfo` are available. The artifacts bundle their required OpenSSL runtime libraries and must not retain Homebrew, staging-prefix, or build-runner runtime dependencies.
 
-The `resources` target platform owns PostgreSQL shared-library naming. Artifact validation and preload checks use `.dylib` on macOS and `.so` on Linux; bundled OpenSSL names are `libcrypto.3.dylib`/`libssl.3.dylib` on macOS and `libcrypto.so.3`/`libssl.so.3` on Linux. Validation uses the selected artifact target, independently of the host running the validator.
+PostgreSQL artifact validation uses the selected artifact platform’s shared-library names, independently of the host running the validator.
 
 PV's tested `pgcrypto` contract covers digest, `gen_salt`, and AES operations. Blowfish and DES require the OpenSSL legacy provider and are not part of PV's tested contract.
 
@@ -1149,11 +1149,7 @@ Extensions are packaged as available for an explicit `CREATE EXTENSION`; PV does
 
 Stable PostgreSQL artifact publication requires both `darwin-arm64` and `darwin-amd64` artifacts built and validated on their native platforms. Each packaged artifact is tested after relocation from its build and staging paths.
 
-Installing an extension's files does not automatically preload it. PostgreSQL preload selection is PV-owned desired state scoped to a PostgreSQL track because one running track is shared by every Project that uses it. The selection accepts only PV-allowlisted modules and defaults to an empty list; it is not Project-local.
-
-PV generates PostgreSQL configuration deterministically and idempotently from that track-level desired state. The same desired state produces the same ordered `shared_preload_libraries` value and applicable extension settings without duplicate entries. Unsupported module names fail with a typed, actionable diagnostic. This contract does not define or imply a new CLI or Project configuration syntax.
-
-`pg_duckdb` is opt-in and is never part of a universal preload list. If the selected TimescaleDB and `pg_duckdb` versions cannot be safely preloaded together, PV rejects that desired combination with a typed, actionable diagnostic or defers `pg_duckdb` publication; PV does not start a known-crashing configuration.
+PV does not preload PostgreSQL extensions. `pg_stat_statements` is available through `CREATE EXTENSION`, but its statistics require preloading and are already unavailable in PV-managed instances.
 
 Managed Resource updates do not execute `ALTER EXTENSION` in user databases. Before PV changes a bundled third-party extension version, a separate design decision must define the explicit upgrade experience, compatibility checks, and failure diagnostics.
 
