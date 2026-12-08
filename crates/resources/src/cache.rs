@@ -68,27 +68,7 @@ impl ArtifactManifestCache {
         manifest_url: &str,
         client: &(impl ResourceHttpClient + ?Sized),
     ) -> Result<ArtifactManifestRefresh> {
-        validate_manifest_url(manifest_url)?;
-
-        let json = match client.get_text(manifest_url) {
-            Ok(json) => json,
-            Err(fetch_error @ ResourcesError::HttpRequestFailed { .. }) => {
-                let fallback_reason = fetch_error.to_string();
-                return self
-                    .load_cached()
-                    .map_err(|cache_error| ResourcesError::ManifestUnavailable {
-                        url: manifest_url.to_string(),
-                        cache_path: self.cache_path.to_string(),
-                        reason: format!("{fetch_error}; cache fallback failed: {cache_error}"),
-                    })
-                    .map(|manifest| ArtifactManifestRefresh::cached(manifest, fallback_reason));
-            }
-            Err(fetch_error) => return Err(fetch_error),
-        };
-        let manifest = ArtifactManifest::parse(&json)?;
-        fs::write_string_atomically(&self.cache_path, &json)?;
-
-        Ok(ArtifactManifestRefresh::latest(manifest))
+        self.refresh_manifest(manifest_url, client, true)
     }
 
     pub fn refresh_latest(
@@ -96,13 +76,57 @@ impl ArtifactManifestCache {
         manifest_url: &str,
         client: &(impl ResourceHttpClient + ?Sized),
     ) -> Result<ArtifactManifestRefresh> {
+        self.refresh_manifest(manifest_url, client, false)
+    }
+
+    fn refresh_manifest(
+        &self,
+        manifest_url: &str,
+        client: &(impl ResourceHttpClient + ?Sized),
+        allow_cached: bool,
+    ) -> Result<ArtifactManifestRefresh> {
         validate_manifest_url(manifest_url)?;
 
-        let json = client.get_text(manifest_url)?;
-        let manifest = ArtifactManifest::parse(&json)?;
+        let json = match client.get_text(manifest_url) {
+            Ok(json) => json,
+            Err(error @ ResourcesError::HttpRequestFailed { .. })
+            | Err(
+                error @ ResourcesError::HttpStatusFailed {
+                    status_code: 500..=599,
+                    ..
+                },
+            ) if allow_cached => {
+                return self.fallback(manifest_url, error);
+            }
+            Err(error) => return Err(error),
+        };
+        let manifest = match ArtifactManifest::parse(&json) {
+            Ok(manifest) => manifest,
+            Err(error @ ResourcesError::RequiresNewerPv { .. }) => return Err(error),
+            Err(error) if allow_cached => return self.fallback(manifest_url, error),
+            Err(error) => return Err(error),
+        };
         fs::write_string_atomically(&self.cache_path, &json)?;
 
         Ok(ArtifactManifestRefresh::latest(manifest))
+    }
+
+    fn fallback(
+        &self,
+        manifest_url: &str,
+        refresh_error: ResourcesError,
+    ) -> Result<ArtifactManifestRefresh> {
+        let manifest =
+            self.load_cached()
+                .map_err(|cache_error| ResourcesError::ManifestUnavailable {
+                    url: manifest_url.to_string(),
+                    cache_path: self.cache_path.to_string(),
+                    reason: format!("{refresh_error}; cache fallback failed: {cache_error}"),
+                })?;
+        Ok(ArtifactManifestRefresh::cached(
+            manifest,
+            refresh_error.to_string(),
+        ))
     }
 
     pub fn load_cached(&self) -> Result<ArtifactManifest> {

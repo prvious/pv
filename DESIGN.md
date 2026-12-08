@@ -1027,7 +1027,7 @@ PV resource adapters are compiled into the Rust binary. PV will not support plug
 
 Each Managed Resource artifact declares its own minimum PV version. If a track only has active artifacts for newer PV releases on the current platform, the command reports `needs PV <version>; run pv update` with the lowest PV version that can install one of them. Other compatible artifacts in the same manifest remain installable. The resource manifest protects older readers by setting its version floor to the highest artifact minimum, capped at the first PV release that supports per-artifact minimums. The app update manifest keeps its manifest-wide minimum so an update can require an intermediate release.
 
-If the artifact manifest schema is unsupported or its version floor cannot be met, commands that need that manifest fail clearly and tell the user to run `pv update`.
+A manifest version floor that the installed PV cannot meet is reported as an upgrade requirement. If a manifest format needs a breaking change, it gets a new address and the previous address remains available to installed clients.
 
 Manifest incompatibility does not stop already-installed local runtime from working. Existing linked Projects, Gateway, DNS, installed Managed Resources, and desired state continue using local `pv.db` and installed artifacts. Only commands that need artifact metadata fail.
 
@@ -1051,9 +1051,9 @@ Projects attach to Managed Resource tracks. When PV updates an installed track t
 
 When updating a running Managed Resource track, PV restarts it immediately as part of the explicit update command. If restart fails, PV preserves the previous artifact when possible and reports the failure.
 
-PV caches the last successfully fetched artifact manifest under `~/.pv/downloads/manifest.json`. When offline, PV can use cached metadata and already-downloaded or installed resources, but cannot install versions missing from the cache/downloads. Offline or stale-manifest failures should be reported clearly.
+PV saves the last valid artifact manifest. Setup, installs, and Project starts can use that copy after a network failure, server error, or unreadable response. PV reports the cause when it uses the saved copy.
 
-`pv update` refreshes the artifact manifest every time. The top-level Managed Resource phase refreshes it once per run and uses that same snapshot for every installed-track decision, including the no-installed-tracks case. Setup and install commands try to fetch the latest manifest and fall back to the cached manifest when offline. PV v1 does not need a manifest cache TTL.
+`pv update` refreshes the artifact manifest every time. The top-level Managed Resource phase refreshes it once per run and uses that same snapshot for every installed-track decision, including the no-installed-tracks case. Update checks report a failure when PV cannot read the current manifest. They need fresh metadata to report update availability.
 
 `pv setup` fails if it cannot fetch the artifact manifest and no cached manifest exists, because default Managed Resource installation cannot be planned without artifact metadata. Completed system integration steps remain in place and setup remains safe to rerun.
 

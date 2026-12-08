@@ -27,7 +27,7 @@ pub(crate) fn install(
     let jobs_lock = super::acquire_jobs_lock(&paths)?;
     let database = Database::open(&paths)?;
     let selector = php_selector(&database)?;
-    let progress = DownloadProgressRenderer::new(&streams.err);
+    let progress = DownloadProgressRenderer::with_output(&mut streams.err);
     let installed = with_resource_http_client(environment, |client| {
         commands.install_composer_with_php_pair_and_progress(selector, client, &progress)
     })?;
@@ -72,7 +72,7 @@ pub(crate) fn update(
     let paths = pv_paths(environment)?;
     let commands = resource_commands(&paths, environment)?;
     let jobs_lock = super::acquire_jobs_lock(&paths)?;
-    let progress = DownloadProgressRenderer::new(&streams.err);
+    let progress = DownloadProgressRenderer::with_output(&mut streams.err);
     let updated = with_resource_http_client(environment, |client| {
         commands.update_composer_with_progress(client, &progress)
     })?;

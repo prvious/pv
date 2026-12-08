@@ -1,14 +1,16 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::time::{Duration, Instant};
 
 use daemon::{JobDownloadProgress, JobEventHandler};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use platform::clock;
-use resources::{DownloadProgress, DownloadProgressEvent, ManifestArtifact};
+use resources::{
+    DownloadProgress, DownloadProgressEvent, ManifestArtifact, ResourceOperation,
+    ResourceOperationEvent, ResourceOperationOutcome,
+};
 
-use crate::output::{Output, Surface};
+use crate::output::Output;
 
 const WAITING_MESSAGE: &str = "Waiting for the reconciliation slot";
 
@@ -17,7 +19,7 @@ pub(crate) struct DownloadProgressRenderer<'output> {
     progress: MultiProgress,
     status: Option<ProgressBar>,
     bars: RefCell<BTreeMap<String, ProgressBar>>,
-    output: Option<(&'output mut dyn Write, Surface)>,
+    output: RefCell<Option<Output<'output>>>,
     waiting_since: Option<Instant>,
 }
 
@@ -35,16 +37,13 @@ impl<'output> DownloadProgressRenderer<'output> {
     pub(crate) fn with_output(stderr: &'output mut Output<'_>) -> Self {
         let surface = stderr.surface();
         let enabled = surface.decorated();
-        Self::with_progress(
-            enabled,
-            Some((stderr.writer(), surface)),
-            progress_target(enabled),
-        )
+        let output = Output::new(stderr.writer(), surface);
+        Self::with_progress(enabled, Some(output), progress_target(enabled))
     }
 
     fn with_progress(
         enabled: bool,
-        output: Option<(&'output mut dyn Write, Surface)>,
+        output: Option<Output<'output>>,
         progress: MultiProgress,
     ) -> Self {
         Self {
@@ -52,7 +51,7 @@ impl<'output> DownloadProgressRenderer<'output> {
             progress,
             status: None,
             bars: RefCell::new(BTreeMap::new()),
-            output,
+            output: RefCell::new(output),
             waiting_since: None,
         }
     }
@@ -152,13 +151,31 @@ impl<'output> DownloadProgressRenderer<'output> {
             return;
         }
 
-        if let Some((writer, _)) = &mut self.output {
-            let _write_result = writeln!(writer, "{message}");
+        if let Some(output) = self.output.get_mut() {
+            let _write_result = writeln!(output.writer(), "{message}");
         }
     }
 }
 
 impl DownloadProgress for DownloadProgressRenderer<'_> {
+    fn manifest_warning(&self, warning: &str) {
+        if let Some(output) = self.output.borrow_mut().as_mut() {
+            self.progress.suspend(|| {
+                let _warning_result = output.warning(warning);
+            });
+        }
+    }
+
+    fn operation_finished(&self, event: ResourceOperationEvent<'_, '_>) {
+        if let ResourceOperation::Manifest = event.operation
+            && let ResourceOperationOutcome::Fallback { reason } = event.outcome
+        {
+            self.manifest_warning(&format!(
+                "artifact manifest refresh failed ({reason}); using saved manifest"
+            ));
+        }
+    }
+
     fn report(&self, event: DownloadProgressEvent<'_>) {
         match event {
             DownloadProgressEvent::Started { artifact } => {
@@ -226,11 +243,9 @@ impl JobEventHandler for DownloadProgressRenderer<'_> {
             return;
         }
         if let Some(warning) = message.strip_prefix("warning: ")
-            && let Some((writer, surface)) = &mut self.output
+            && self.output.get_mut().is_some()
         {
-            self.progress.suspend(|| {
-                let _write_result = Output::new(*writer, *surface).warning(warning);
-            });
+            self.manifest_warning(warning);
             return;
         }
         self.transition(message, false);

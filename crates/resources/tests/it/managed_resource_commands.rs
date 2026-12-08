@@ -10,14 +10,15 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use insta::assert_debug_snapshot;
 use resources::{
-    ArtifactDownloader, ArtifactManifest, ArtifactManifestSource, ArtifactVersion,
-    DownloadProgress, DownloadProgressEvent, ManagedResourceCommandError, ManagedResourceCommands,
-    ManagedResourceInstall, ManagedResourceRemovalIntent, ManagedResourceTrack,
-    ManagedResourceUninstallOptions, ManagedResourceUpdate, ManagedResourceUpdateCheck,
-    ManagedResourceUpdateCheckTrack, ManagedResourceUpdateStatus, NoDownloadProgress,
-    PHP_TRACK_DEFAULT_INI, ResourceAdapter, ResourceHttpClient, ResourceName, ResourceOperation,
-    ResourceOperationEvent, ResourceOperationOutcome, ResourcesError, TargetPlatform, TrackName,
-    TrackSelector, composer_adapter, frankenphp_adapter, php_adapter, php_track_defaults,
+    ArtifactDownloader, ArtifactManifest, ArtifactManifestCache, ArtifactManifestSource,
+    ArtifactVersion, DownloadProgress, DownloadProgressEvent, ManagedResourceCommandError,
+    ManagedResourceCommands, ManagedResourceInstall, ManagedResourceRemovalIntent,
+    ManagedResourceTrack, ManagedResourceUninstallOptions, ManagedResourceUpdate,
+    ManagedResourceUpdateCheck, ManagedResourceUpdateCheckTrack, ManagedResourceUpdateStatus,
+    NoDownloadProgress, PHP_TRACK_DEFAULT_INI, ResourceAdapter, ResourceHttpClient, ResourceName,
+    ResourceOperation, ResourceOperationEvent, ResourceOperationOutcome, ResourcesError,
+    TargetPlatform, TrackName, TrackSelector, composer_adapter, frankenphp_adapter, php_adapter,
+    php_track_defaults,
 };
 use sha2::{Digest, Sha256};
 use state::{Database, ManagedResourceTrackRecord, PvPaths, fs};
@@ -2033,6 +2034,43 @@ fn managed_resource_commands_update_requires_fresh_manifest_after_cache_exists()
     let update = commands.update(&adapter, &client);
 
     assert_debug_snapshot!(update);
+
+    Ok(())
+}
+
+#[test]
+fn managed_resource_commands_install_from_saved_manifest_but_cannot_check_after_server_error()
+-> Result<()> {
+    let tempdir = tempdir()?;
+    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let commands =
+        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
+    let artifact = fixture_artifact("7.2.5-pv1", "first")?;
+    let manifest = manifest_with_artifacts(&[&artifact]);
+    let server_error = ResourcesError::HttpStatusFailed {
+        url: MANIFEST_URL.to_string(),
+        status_code: 503,
+    };
+    let client = ScriptedClient::new()
+        .with_text(&manifest)
+        .with_text_error(server_error.clone())
+        .with_bytes(artifact.bytes())
+        .with_text_error(server_error);
+    ArtifactManifestCache::new(paths.downloads()).refresh(MANIFEST_URL, &client)?;
+
+    let installed = commands.install(&adapter, TrackSelector::Latest, &client)?;
+    assert_debug_snapshot!(install_summary(&installed, tempdir.path())?);
+    assert!(matches!(
+        commands.check_updates(&client),
+        Err(ManagedResourceCommandError::Resources(
+            ResourcesError::HttpStatusFailed {
+                status_code: 503,
+                ..
+            }
+        ))
+    ));
+    assert_eq!(client.byte_request_count(), 1);
 
     Ok(())
 }
