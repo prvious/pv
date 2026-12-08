@@ -7,7 +7,7 @@ use resources::{
     ArtifactManifest, ArtifactManifestCache, ArtifactManifestSource, ResourceHttpClient,
     ResourceName, TargetPlatform, TrackName, TrackSelector, UreqResourceHttpClient,
 };
-use state::{Database, ManagedResourceDesiredState, PortOwner, PvPaths, StateError};
+use state::{Database, PortOwner, PvPaths, StateError};
 
 use super::{ca, daemon as daemon_command, dns};
 use crate::args::{SetupArgs, UninstallArgs};
@@ -734,10 +734,9 @@ fn record_default_resource_desired_state(
     let mut database = Database::open(paths)?;
 
     for planned in default_resource_plan {
-        database.record_managed_resource_track_desired(
+        database.record_default_managed_resource_track(
             planned.resource_name.as_str(),
             planned.track.as_str(),
-            ManagedResourceDesiredState::Installed,
         )?;
     }
 

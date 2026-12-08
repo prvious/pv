@@ -526,6 +526,46 @@ fn setup_no_path_configures_system_integrations_and_waits_for_reconciliation() -
 }
 
 #[test]
+fn setup_preserves_default_resource_uninstall_intent() -> anyhow::Result<()> {
+    let tempdir = tempdir()?;
+    let fixture = Fixture::new(tempdir.path());
+    seed_bundled_helper_metadata(&fixture)?;
+    let setup = || -> anyhow::Result<()> {
+        script_setup_manifest(&fixture)?;
+        let daemon = DaemonFixture::start(&fixture.paths)?;
+        let output = run_pv(&["setup", "--no-path"], fixture.environment.as_ref())?;
+        daemon.finish()?;
+        assert_eq!(output.exit_code, ExitCode::SUCCESS);
+        Ok(())
+    };
+
+    setup()?;
+    assert_eq!(
+        observed_setup_tracks(&fixture.paths)?,
+        expected_setup_tracks_except(&[])
+    );
+    Database::open(&fixture.paths)?.record_managed_resource_track_installed(
+        "redis",
+        "8.8",
+        "8.8.0-pv1",
+        &fixture.paths.resources().join("redis/8.8/releases/8.8.0-pv1"),
+    )?;
+    let output = run_pv(
+        &["redis:uninstall", "8.8", "--force", "--prune"],
+        fixture.environment.as_ref(),
+    )?;
+    assert_eq!(output.exit_code, ExitCode::SUCCESS);
+
+    setup()?;
+    let database = Database::open(&fixture.paths)?;
+    let redis = database.managed_resource_track("redis", "8.8")?;
+    assert_eq!(redis.desired_state, ManagedResourceDesiredState::Removed);
+    assert!(redis.removal_force);
+    assert!(redis.removal_prune);
+    Ok(())
+}
+
+#[test]
 fn setup_uses_cached_manifest_with_warning_when_refresh_fails() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let fixture = Fixture::new(tempdir.path());

@@ -217,6 +217,8 @@ Linux setup checks sudo, certutil, the user's systemd session and an active syst
 
 The default setup install set includes Caddy track `2` independently, the manifest default PHP/FrankenPHP pair, MySQL, PostgreSQL, Redis, Mailpit, and RustFS, plus Composer track `2`. Downloads should run in parallel where possible. `pv setup` does not install every track listed in the manifest.
 
+Setup records a default Managed Resource track as wanted only the first time PV sees that track, so reinstalling respects earlier uninstalls.
+
 For PHP tracks, setup/install installs both standalone PHP artifacts for CLI/PATH shims and FrankenPHP artifacts for Project-serving workers. Caddy is a separate core resource and is not part of a PHP track pair.
 
 `pv php:install <track>` installs both standalone PHP and FrankenPHP artifacts for that PHP track.

@@ -2061,6 +2061,29 @@ impl Database {
         self.managed_resource_track(resource_name, track)
     }
 
+    pub fn record_default_managed_resource_track(
+        &mut self,
+        resource_name: &str,
+        track: &str,
+    ) -> Result<(), StateError> {
+        validate_managed_resource_identity("name", resource_name)?;
+        validate_concrete_track(track)?;
+
+        self.connection.execute(
+            "INSERT INTO managed_resource_tracks (resource_name, track, desired_state, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(resource_name, track) DO NOTHING",
+            params![
+                resource_name,
+                track,
+                ManagedResourceDesiredState::Installed.as_str(),
+                timestamp()?,
+            ],
+        )?;
+
+        Ok(())
+    }
+
     pub fn record_managed_resource_tracks_desired(
         &mut self,
         inputs: &[ManagedResourceTrackDesiredInput<'_>],
