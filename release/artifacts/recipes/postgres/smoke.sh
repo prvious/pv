@@ -10,6 +10,8 @@ postgres="$artifact_root/bin/postgres"
 initdb="$artifact_root/bin/initdb"
 pg_ctl="$artifact_root/bin/pg_ctl"
 psql="$artifact_root/bin/psql"
+pg_dump="$artifact_root/bin/pg_dump"
+pg_restore="$artifact_root/bin/pg_restore"
 extension_catalog=${PV_POSTGRES_EXTENSION_CATALOG:-}
 admin_user=pv_root
 admin_password=pv_local_password
@@ -89,6 +91,8 @@ validate_packaged_macho_tree() {
     bin/initdb \
     bin/pg_ctl \
     bin/psql \
+    bin/pg_dump \
+    bin/pg_restore \
     lib/libcrypto.3.dylib \
     lib/libssl.3.dylib \
     lib/postgresql/pg_trgm.dylib \
@@ -206,6 +210,16 @@ printf '%s\n' \
 "$pg_ctl" -D "$datadir" -l "$log_file" start >/dev/null
 started=true
 wait_until_ready
+
+run_psql postgres "CREATE TABLE restore_smoke(value text); INSERT INTO restore_smoke VALUES ('compressed round trip')" >/dev/null
+(
+  set -- --host=127.0.0.1 --port="$port" --username="$admin_user" --dbname=postgres --no-password
+  export PGPASSWORD="$admin_password"
+  "$pg_dump" "$@" --format=custom --compress=gzip:6 --table=restore_smoke --file="$tmpdir/restore.dump"
+  run_psql postgres 'DROP TABLE restore_smoke' >/dev/null
+  "$pg_restore" "$@" --exit-on-error "$tmpdir/restore.dump"
+)
+assert_query_true postgres "SELECT value = 'compressed round trip' FROM restore_smoke" "pg_restore compressed data smoke"
 
 run_psql postgres 'COPY (SELECT name FROM pg_available_extensions ORDER BY name) TO STDOUT' >"$actual_available"
 diff -u "$extension_catalog" "$actual_available"
