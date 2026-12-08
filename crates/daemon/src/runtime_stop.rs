@@ -231,8 +231,7 @@ pub async fn stop_recorded_runtimes(paths: PvPaths) -> Result<(), DaemonError> {
 pub fn require_postgres_stopped(paths: &PvPaths) -> Result<(), DaemonError> {
     for track in fs::read_dir_paths(&paths.resources().join("postgres"))? {
         if fs::path_is_directory(&track)?
-            && let Some(PostgresLock::CurrentBoot { path, .. }) =
-                read_postgres_lock(&track.join("data"))?
+            && let Some(PostgresLock::Live(path)) = read_postgres_lock(&track.join("data"))?
         {
             return Err(DaemonError::PostgresDataMayBeInUse { path });
         }

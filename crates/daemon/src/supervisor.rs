@@ -265,10 +265,11 @@ impl ProcessSupervisor {
                     let timestamp = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
                     fs::rename(&path, &data.join(format!("postmaster.pid.{timestamp}")))?;
                 }
-                Some(PostgresLock::CurrentBoot { path, .. }) => {
+                Some(PostgresLock::Live(path)) => {
                     return Err(DaemonError::UnprovenPostgresLock { path });
                 }
-                None => {}
+                // Postgres handles stale locks and checks for surviving backends on startup.
+                Some(PostgresLock::Stale) | None => {}
             }
         }
 
@@ -386,10 +387,7 @@ impl ProcessSupervisor {
         )
         .await
         .map_err(blocked)?;
-        if let Some(PostgresLock::CurrentBoot { path, pid }) = self.postgres_lock(&subject)?
-            && (platform::inspect_process_start_identity(pid)?.is_some()
-                || !process_group_has_exited(pid)?)
-        {
+        if let Some(PostgresLock::Live(path)) = self.postgres_lock(&subject)? {
             return Err(DaemonError::UnprovenPostgresLock { path });
         }
         // Failed adoption may leave unreadable metadata. The monitor has now proved the stop.
@@ -410,9 +408,7 @@ impl ProcessSupervisor {
         metadata_path: &Utf8Path,
         subject: &str,
     ) -> Result<(), DaemonError> {
-        // A current-boot lock can still belong to backends that escaped the Postgres
-        // process group. With no monitor we have no exit status to prove they stopped.
-        if let Some(PostgresLock::CurrentBoot { path, .. }) = self.postgres_lock(subject)? {
+        if let Some(PostgresLock::Live(path)) = self.postgres_lock(subject)? {
             return Err(DaemonError::UnprovenPostgresLock { path });
         }
         let pid_path = metadata_path.with_extension("pid");
@@ -1404,7 +1400,8 @@ fn runtime_metadata_for_adoption(path: &Utf8Path) -> Result<Option<RuntimeMetada
 
 pub(crate) enum PostgresLock {
     EarlierBoot(Utf8PathBuf),
-    CurrentBoot { path: Utf8PathBuf, pid: u32 },
+    Live(Utf8PathBuf),
+    Stale,
 }
 
 pub(crate) fn read_postgres_lock(data: &Utf8Path) -> Result<Option<PostgresLock>, DaemonError> {
@@ -1428,7 +1425,10 @@ pub(crate) fn read_postgres_lock(data: &Utf8Path) -> Result<Option<PostgresLock>
     {
         return Ok(Some(PostgresLock::EarlierBoot(path)));
     }
-    Ok(Some(PostgresLock::CurrentBoot { path, pid }))
+    if platform::inspect_process_start_identity(pid)?.is_some() || !process_group_has_exited(pid)? {
+        return Ok(Some(PostgresLock::Live(path)));
+    }
+    Ok(Some(PostgresLock::Stale))
 }
 
 fn read_optional_file(path: &Utf8Path) -> Result<Option<String>, DaemonError> {
