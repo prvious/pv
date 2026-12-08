@@ -336,6 +336,12 @@ require_sha256 "$spc_archive" "$spc_sha256"
 tar -xzf "$spc_archive" -C "$work_dir" spc
 spc="$work_dir/spc"
 
+# Trial only: bypass the OSGeo index while keeping the same libtiff release.
+libtiff_archive="$work_dir/tiff-4.7.2.tar.xz"
+curl -fLsS --retry 3 --retry-all-errors --connect-timeout 20 --max-time 120 \
+  https://download-cache.osgeo.org/libtiff/tiff-4.7.2.tar.xz -o "$libtiff_archive"
+require_sha256 "$libtiff_archive" 4996f0c4f93094719b1ca5c6279b20e588773ba8a247533e486416fb662ddb88
+
 print_php_env php "$php_env_file"
 # shellcheck source=/dev/null
 . "$php_env_file"
@@ -467,6 +473,7 @@ fi
     --with-config-file-scan-dir=/var/empty/com.prvious.pv/php/conf.d \
     --dl-with-php="$PHP_PHP_VERSION" \
     --dl-retry=3 \
+    --dl-custom-url "libtiff:file://$libtiff_archive" \
     "$@" \
     --dl-custom-local "php-src:$php_source_dir" \
     --dl-custom-local "frankenphp:$frankenphp_source_dir"
