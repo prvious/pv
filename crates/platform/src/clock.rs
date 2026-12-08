@@ -4,6 +4,11 @@
 //! `test-support` feature, a test can install a fake clock whose time moves only when the test
 //! advances it past a limit PV is waiting on, so a test of a frozen process never waits out the real
 //! limit.
+//!
+//! The fake is process-wide to cover synchronous code and private Tokio runtimes without passing a
+//! clock through every component. Tokio's paused clock covers one runtime and can jump past real
+//! I/O. Shorter limits still race fixture startup, and simulation would require replacing real
+//! child processes. The `tick` crate's Tokio clock requires a runtime and adds a timer task.
 #![expect(
     clippy::disallowed_methods,
     reason = "the clock is the one place that calls timers directly"

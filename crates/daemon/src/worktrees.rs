@@ -644,6 +644,8 @@ fn apply_change(
                 &path,
                 &crate::hooks::all_hook_commands(&config_file.config.hooks),
             )?;
+            // Prepare can replace the copied env file. Defer linking until the hook finishes
+            // so it cannot erase the managed block written by reconciliation.
             if let Some(hooks) = hooks
                 && hooks_approved
                 && !config_file.config.hooks.prepare.is_empty()
