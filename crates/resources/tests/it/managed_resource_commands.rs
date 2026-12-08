@@ -10,8 +10,8 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use insta::assert_debug_snapshot;
 use resources::{
-    ArtifactDownloader, ArtifactManifest, ArtifactManifestSource, DownloadProgress,
-    DownloadProgressEvent, ManagedResourceCommandError, ManagedResourceCommands,
+    ArtifactDownloader, ArtifactManifest, ArtifactManifestSource, ArtifactVersion,
+    DownloadProgress, DownloadProgressEvent, ManagedResourceCommandError, ManagedResourceCommands,
     ManagedResourceInstall, ManagedResourceRemovalIntent, ManagedResourceTrack,
     ManagedResourceUninstallOptions, ManagedResourceUpdate, ManagedResourceUpdateCheck,
     ManagedResourceUpdateCheckTrack, ManagedResourceUpdateStatus, NoDownloadProgress,
@@ -818,15 +818,76 @@ fn managed_resource_commands_check_updates_is_read_only() -> Result<()> {
     let first_artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let second_artifact = fixture_artifact("7.2.6-pv1", "second")?;
     let first_manifest = manifest_with_artifacts(&[&first_artifact]);
-    let second_manifest = manifest_with_artifacts(&[&first_artifact, &second_artifact]);
+    let php_current = runtime_fixture_artifact("php", "8.4.8-pv1", "bin/php", "php 8.4.8")?;
+    let php_new = runtime_fixture_artifact("php", "8.4.9-pv1", "bin/php", "php 8.4.9")?;
+    let frankenphp_current = runtime_fixture_artifact(
+        "frankenphp",
+        "8.4.8-pv1",
+        "bin/frankenphp",
+        "frankenphp 8.4.8",
+    )?;
+    let frankenphp_new = runtime_fixture_artifact(
+        "frankenphp",
+        "8.4.9-pv1",
+        "bin/frankenphp",
+        "frankenphp 8.4.9",
+    )?;
+    let second_manifest = manifest_with_resources(&[
+        manifest_resource(
+            "redis",
+            "7.2",
+            vec![manifest_track("7.2", vec![&first_artifact, &second_artifact])],
+        ),
+        manifest_resource(
+            "php",
+            "8.4",
+            vec![manifest_track("8.4", vec![&php_current, &php_new])],
+        ),
+        manifest_resource(
+            "frankenphp",
+            "8.4",
+            vec![manifest_track("8.4", vec![&frankenphp_current, &frankenphp_new])],
+        ),
+    ])
+    .replacen(
+        r#""artifact_version": "8.4.9-pv1","#,
+        r#""artifact_version": "8.4.9-pv1",
+            "php_extensions": [{"name": "redis", "load_kind": "future_extension", "path": "lib/redis.so"}],"#,
+        1,
+    );
     let client = ScriptedClient::new()
         .with_text(&first_manifest)
         .with_bytes(first_artifact.bytes())
         .with_text(&second_manifest);
 
     commands.install(&adapter, TrackSelector::Latest, &client)?;
+    {
+        let mut database = Database::open(&paths)?;
+        for resource_name in ["php", "frankenphp"] {
+            database.record_managed_resource_track_installed(
+                resource_name,
+                "8.4",
+                "8.4.8-pv1",
+                &release_path(&paths, resource_name, "8.4", "8.4.8-pv1"),
+            )?;
+        }
+    }
+    let listed_before_check = commands.list(None)?;
     let checked = commands.check_updates(&client)?;
-    let listed_after_check = commands.list(Some(adapter.resource_name()))?;
+    let listed_after_check = commands.list(None)?;
+
+    assert_eq!(listed_after_check, listed_before_check);
+    for resource_name in ["php", "frankenphp"] {
+        let track = checked
+            .tracks()
+            .iter()
+            .find(|track| track.resource_name().as_str() == resource_name)
+            .ok_or_else(|| anyhow::anyhow!("expected update check for {resource_name}"))?;
+        assert_eq!(
+            track.latest_artifact_version(),
+            Some(&ArtifactVersion::new("8.4.8-pv1")?)
+        );
+    }
 
     assert_eq!(client.byte_request_count(), 1);
     assert_debug_snapshot!((

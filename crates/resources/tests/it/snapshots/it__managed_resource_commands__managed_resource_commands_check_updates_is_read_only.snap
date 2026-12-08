@@ -5,6 +5,34 @@ expression: "(managed_resource_update_check_summary(&checked, tempdir.path())?,\
 (
     [
         UpdateCheckTrackSnapshot {
+            status: "Current",
+            resource_name: "frankenphp",
+            track: "8.4",
+            current_artifact_version: "8.4.8-pv1",
+            current_artifact_path: "home/.pv/resources/frankenphp/8.4/releases/8.4.8-pv1",
+            latest_artifact_version: Some(
+                "8.4.8-pv1",
+            ),
+            current_revocation: None,
+            latest_revocation: None,
+            blocked_by: None,
+            reason: None,
+        },
+        UpdateCheckTrackSnapshot {
+            status: "Current",
+            resource_name: "php",
+            track: "8.4",
+            current_artifact_version: "8.4.8-pv1",
+            current_artifact_path: "home/.pv/resources/php/8.4/releases/8.4.8-pv1",
+            latest_artifact_version: Some(
+                "8.4.8-pv1",
+            ),
+            current_revocation: None,
+            latest_revocation: None,
+            blocked_by: None,
+            reason: None,
+        },
+        UpdateCheckTrackSnapshot {
             status: "UpdateAvailable",
             resource_name: "redis",
             track: "7.2",
@@ -20,6 +48,20 @@ expression: "(managed_resource_update_check_summary(&checked, tempdir.path())?,\
         },
     ],
     [
+        TrackRecordSnapshot {
+            resource_name: "frankenphp",
+            track: "8.4",
+            installed_version: "8.4.8-pv1",
+            current_artifact_path: "home/.pv/resources/frankenphp/8.4/releases/8.4.8-pv1",
+            usage_count: 0,
+        },
+        TrackRecordSnapshot {
+            resource_name: "php",
+            track: "8.4",
+            installed_version: "8.4.8-pv1",
+            current_artifact_path: "home/.pv/resources/php/8.4/releases/8.4.8-pv1",
+            usage_count: 0,
+        },
         TrackRecordSnapshot {
             resource_name: "redis",
             track: "7.2",
