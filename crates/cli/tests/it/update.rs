@@ -592,12 +592,9 @@ mod update_tests {
 
     #[test]
     fn update_check_reports_daemon_and_app_manifest_failures() -> anyhow::Result<()> {
-        let daemon_rejected = json!({
-            "type": "response",
-            "protocol_version": daemon::PROTOCOL_VERSION,
-            "status": "error",
-            "message": "update in progress"
-        });
+        let daemon_rejected = daemon_error_response(
+            "invalid daemon request: unknown command; if PV was updated, run `pv daemon:restart`",
+        );
         let cases = [
             (
                 "update_check_reports_daemon_rejected",

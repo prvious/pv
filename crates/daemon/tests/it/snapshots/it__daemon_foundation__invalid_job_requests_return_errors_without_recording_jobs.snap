@@ -1,0 +1,30 @@
+---
+source: crates/daemon/tests/it/daemon_foundation.rs
+expression: replies
+---
+[
+    [
+        Object {
+            "message": String("unsupported daemon job `unsupported`; if PV was updated, run `pv daemon:restart`"),
+            "protocol_version": Number(3),
+            "status": String("error"),
+            "type": String("response"),
+        },
+    ],
+    [
+        Object {
+            "message": String("reconciliation scope `project:` has an empty id component"),
+            "protocol_version": Number(3),
+            "status": String("error"),
+            "type": String("response"),
+        },
+    ],
+    [
+        Object {
+            "message": String("invalid update scope `project:project_1`; expected `system`"),
+            "protocol_version": Number(3),
+            "status": String("error"),
+            "type": String("response"),
+        },
+    ],
+]

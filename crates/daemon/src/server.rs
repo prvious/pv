@@ -537,10 +537,30 @@ async fn handle_connection(
     runtime_catalog: Option<Arc<ManagedResourceRuntimeCatalog>>,
 ) -> Result<(), DaemonError> {
     let mut transport = protocol::transport(stream);
-    let Some(line) = read_request_line(&mut transport).await? else {
-        return Ok(());
+    let request = match read_request_line(&mut transport).await {
+        Ok(Some(line)) => serde_json::from_str::<DaemonRequest>(&line).map_err(|error| {
+            let hint = if error.is_data() {
+                "; if PV was updated, run `pv daemon:restart`"
+            } else {
+                ""
+            };
+            let detail = error.to_string();
+            format!("{detail:.256}{hint}")
+        }),
+        Ok(None) => return Ok(()),
+        Err(error) => Err(error.to_string()),
     };
-    let request = serde_json::from_str::<DaemonRequest>(&line)?;
+    let request = match request {
+        Ok(request) => request,
+        Err(error) => {
+            write_line(
+                &mut transport,
+                &DaemonResponse::error(format!("invalid daemon request: {error}")),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
 
     if request.protocol_version != PROTOCOL_VERSION {
         write_line(

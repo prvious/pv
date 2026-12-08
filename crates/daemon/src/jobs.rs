@@ -365,16 +365,15 @@ pub(crate) async fn run_job(
     paths: PvPaths,
     gateway_listeners: &GatewayListenerHolder,
     queue: ReconciliationQueue,
-    transport: DaemonTransport<LocalStream>,
+    mut transport: DaemonTransport<LocalStream>,
     kind: &str,
     scope: &str,
     runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
 ) -> Result<(), DaemonError> {
-    let parsed_scope = scope.parse::<ReconciliationScope>();
-    if kind == "reconcile" {
-        return match parsed_scope {
+    let message = match (kind, scope) {
+        ("reconcile", _) => match scope.parse::<ReconciliationScope>() {
             Ok(parsed_scope) => {
-                run_reconciliation_job(
+                return run_reconciliation_job(
                     paths,
                     gateway_listeners,
                     queue,
@@ -382,41 +381,41 @@ pub(crate) async fn run_job(
                     parsed_scope,
                     runtime_catalog,
                 )
-                .await
+                .await;
             }
             Err(error) => {
-                run_invalid_reconciliation_scope_job(paths, transport, scope, error).await
+                let detail = error.to_string();
+                format!("{detail:.256}")
             }
-        };
-    }
-    if kind == "update" && scope == "system" {
-        return run_update_job(paths, gateway_listeners, queue, transport, runtime_catalog).await;
-    }
-    if kind == "restart" {
-        if let Ok(resource_scope) = parsed_scope
-            && matches!(&resource_scope, ReconciliationScope::Resource { name, .. } if matches!(name.as_str(), "postgres" | "mysql" | "redis" | "mailpit" | "rustfs" | "php"))
-        {
-            return run_resource_restart_job(
-                paths,
-                queue,
-                transport,
-                resource_scope,
-                runtime_catalog,
-            )
-            .await;
+        },
+        ("update", "system") => {
+            return run_update_job(paths, gateway_listeners, queue, transport, runtime_catalog)
+                .await;
         }
-        let mut transport = transport;
-        write_line(
-            &mut transport,
-            &DaemonResponse::error(format!(
-                "unsupported daemon job `{kind}` with scope `{scope}`"
-            )),
-        )
-        .await?;
-        return Ok(());
-    }
+        ("update", _) => format!("invalid update scope `{scope:.256}`; expected `system`"),
+        ("restart", _) => {
+            if let Ok(resource_scope) = scope.parse::<ReconciliationScope>()
+                && matches!(&resource_scope, ReconciliationScope::Resource { name, .. } if matches!(name.as_str(), "postgres" | "mysql" | "redis" | "mailpit" | "rustfs" | "php"))
+            {
+                return run_resource_restart_job(
+                    paths,
+                    queue,
+                    transport,
+                    resource_scope,
+                    runtime_catalog,
+                )
+                .await;
+            }
+            format!("unsupported daemon job `{kind}` with scope `{scope:.256}`")
+        }
+        _ => format!(
+            "unsupported daemon job `{kind:.256}`; if PV was updated, run `pv daemon:restart`"
+        ),
+    };
 
-    run_started_job(paths, transport, kind, scope).await
+    write_line(&mut transport, &DaemonResponse::error(message)).await?;
+
+    Ok(())
 }
 
 async fn run_resource_restart_job(
@@ -3318,148 +3317,6 @@ pub(crate) fn record_background_reconciliation_error(
     structured_log::job_started(paths, &job.id, "reconcile", scope);
     database.fail_job(&job.id, &error_message)?;
     structured_log::job_failed(paths, &job.id, "reconcile", scope, &error_message);
-
-    Ok(())
-}
-
-async fn run_invalid_reconciliation_scope_job(
-    paths: PvPaths,
-    mut transport: DaemonTransport<LocalStream>,
-    scope: &str,
-    parse_error: crate::reconciliation::ReconciliationScopeParseError,
-) -> Result<(), DaemonError> {
-    let mut database = Database::open(&paths)?;
-    let job = database.start_job("reconcile", scope)?;
-    let error = format!("invalid reconciliation scope `{scope}`: {parse_error}");
-    structured_log::job_started(&paths, &job.id, "reconcile", scope);
-
-    let stream_is_open = async {
-        write_line(
-            &mut transport,
-            &DaemonResponse::accepted("job accepted", &job.id),
-        )
-        .await?;
-        write_line(
-            &mut transport,
-            &DaemonEvent::JobStarted {
-                job_id: &job.id,
-                kind: "reconcile",
-                scope,
-            },
-        )
-        .await?;
-
-        Ok::<(), DaemonError>(())
-    }
-    .await
-    .is_ok();
-
-    database.fail_job(&job.id, &error)?;
-    structured_log::job_failed(&paths, &job.id, "reconcile", scope, &error);
-
-    if stream_is_open {
-        write_line(
-            &mut transport,
-            &DaemonEvent::JobFailed {
-                job_id: &job.id,
-                error: &error,
-            },
-        )
-        .await?;
-    }
-
-    Ok(())
-}
-
-async fn run_started_job(
-    paths: PvPaths,
-    mut transport: DaemonTransport<LocalStream>,
-    kind: &str,
-    scope: &str,
-) -> Result<(), DaemonError> {
-    let mut database = Database::open(&paths)?;
-    let job = database.start_job(kind, scope)?;
-    let summary = "stub job completed";
-    structured_log::job_started(&paths, &job.id, kind, scope);
-
-    let stream_is_open = async {
-        write_line(
-            &mut transport,
-            &DaemonResponse::accepted("job accepted", &job.id),
-        )
-        .await?;
-        write_line(
-            &mut transport,
-            &DaemonEvent::JobStarted {
-                job_id: &job.id,
-                kind,
-                scope,
-            },
-        )
-        .await?;
-        write_line(
-            &mut transport,
-            &DaemonEvent::Log {
-                job_id: &job.id,
-                message: "stub job started",
-            },
-        )
-        .await?;
-
-        Ok::<(), DaemonError>(())
-    }
-    .await
-    .is_ok();
-
-    if kind != "reconcile" || scope.parse::<ReconciliationScope>().is_err() {
-        let error = format!("unsupported daemon job `{kind}` with scope `{scope}`");
-        database.fail_job(&job.id, &error)?;
-        structured_log::job_failed(&paths, &job.id, kind, scope, &error);
-
-        if stream_is_open {
-            write_line(
-                &mut transport,
-                &DaemonEvent::JobFailed {
-                    job_id: &job.id,
-                    error: &error,
-                },
-            )
-            .await?;
-        }
-
-        return Ok(());
-    }
-
-    database.complete_job(&job.id, summary)?;
-    structured_log::job_completed(&paths, &job.id, kind, scope, summary);
-    if !stream_is_open {
-        return Ok(());
-    }
-
-    let write_result = async {
-        write_line(
-            &mut transport,
-            &DaemonEvent::Progress {
-                job_id: &job.id,
-                message: "stub job completed without reconciliation work",
-            },
-        )
-        .await?;
-
-        Ok::<(), DaemonError>(())
-    }
-    .await;
-
-    write_result?;
-
-    write_line(
-        &mut transport,
-        &DaemonEvent::JobCompleted {
-            job_id: &job.id,
-            summary,
-        },
-    )
-    .await?;
 
     Ok(())
 }

@@ -1,0 +1,30 @@
+---
+source: crates/daemon/tests/it/daemon_foundation.rs
+expression: "(invalid_json, invalid_encoding, unknown_command)"
+---
+(
+    [
+        Object {
+            "message": String("invalid daemon request: expected ident at line 1 column 2"),
+            "protocol_version": Number(3),
+            "status": String("error"),
+            "type": String("response"),
+        },
+    ],
+    [
+        Object {
+            "message": String("invalid daemon request: daemon protocol frame error: Unable to decode input as UTF8"),
+            "protocol_version": Number(3),
+            "status": String("error"),
+            "type": String("response"),
+        },
+    ],
+    [
+        Object {
+            "message": String("invalid daemon request: unknown variant `unknown`, expected one of `health`, `run_job`, `managed_resource_update_check` at line 1 column 42; if PV was updated, run `pv daemon:restart`"),
+            "protocol_version": Number(3),
+            "status": String("error"),
+            "type": String("response"),
+        },
+    ],
+)
