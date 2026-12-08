@@ -693,7 +693,8 @@ Updated as steps land. A step is done when its pull request merges and its "How 
 |---|---|---|
 | 0.2 | #529 | open |
 | 1.1 | #530 | open; CI green; Linux x86-64 96.9 MB, macOS arm64 95.1 MB (from 526 MB); start-and-query passed on both |
-| 1.2, 1.3 | — | trial builds running |
+| 1.2 | #543 | open, reviewed, CI green; Apple Silicon PHP 8.4 builds again (first since 1 September) |
+| 1.3 | #552, #553 | open, reviewed; four workarounds removed, local-source pre-linking kept; #553 fixes the Linux PHP 8.3/8.4 MongoDB exit crash and bumps PHP to `pv8`. Merge #543, #552, #553 together before the next PHP publish |
 | 1.4 | #534 | open, reviewed, CI green |
 | 1.5 | #532 | open, reviewed, CI green |
 | 1.6 | #535 | open, reviewed, CI green |
@@ -735,3 +736,9 @@ Decisions made while carrying out the plan:
 - A machine's default PHP track is recorded at setup and changes only with `pv php:use --global`; a newer manifest default applies to fresh machines (#545).
 - `pv setup` adds a default service only if PV has never recorded that resource in any track (#545).
 - Release channels use one long-lived release-bucket token; the controls are approval on stable promotion and bucket locks, as section 3.12 accepted. Per-publish temporary credentials were considered and rejected as a manual step on every release.
+
+Findings from the StaticPHP trials (step 1.3):
+
+- Intel macOS FrankenPHP still fails to link. Cause: StaticPHP 3.0.0 builds the export list from `nm` output with stderr mixed into stdout, splitting symbol names (upstream issue #1294; the open fix #1296 drops valid symbols). Step 2.14 waits on the owner's choice between a local `nm --quiet` wrapper and an upstream fix.
+- Linux PHP 8.3/8.4 crashed at exit in the MongoDB extension because its static OpenSSL leaves a pthread destructor in a module PHP unloads (fixed in #553 with `-z nodelete`; PHP 8.5 is unaffected).
+- 42 PHP build inputs still float (36 StaticPHP sources and a fallback, PECL extensions, two `main` branches, Go, xcaddy, Caddy and its plugins). Pinning them needs one PV-owned list of URLs and checksums plus a Go module for Caddy; owner decision pending.
