@@ -179,9 +179,15 @@ jobs:
           brew update
           brew install php pkgconf
 
-      - name: Verify Intel runner build tools
+      - name: Prepare Intel runner build tools
         if: matrix.platform == 'darwin-amd64'
-        run: pkg-config --version
+        run: |
+          set -eu
+          pkg-config --version
+          # Keep the runner image's OpenSSL headers from shadowing the recipe's headers.
+          if [ -e /usr/local/include/openssl ] || [ -L /usr/local/include/openssl ]; then
+            sudo -n mv /usr/local/include/openssl "$RUNNER_TEMP/pv-host-openssl-headers"
+          fi
 
       - name: Build PHP and FrankenPHP artifacts
         env:
