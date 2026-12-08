@@ -26,6 +26,8 @@ use support::resource_cli::{
 use support::resource_cli::{ScriptedClient, TestEnvironment, create_dir, pv_paths};
 
 use crate::support;
+#[cfg(target_os = "macos")]
+use crate::support::daemon_fixture::run_with_daemon_fixture;
 use crate::support::run_pv;
 
 #[cfg(target_os = "macos")]
@@ -99,10 +101,6 @@ fn direct_artifact_mutations_reject_active_daemon_jobs_lock() -> anyhow::Result<
 
 #[cfg(target_os = "macos")]
 #[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI test runs a bounded fake Unix socket daemon"
-)]
 fn artifact_mutation_releases_jobs_lock_before_daemon_submission() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
@@ -112,49 +110,33 @@ fn artifact_mutation_releases_jobs_lock_before_daemon_submission() -> anyhow::Re
     let artifact = fixture_artifact(NEW_VERSION);
     prepare_existing_release(&home, DEFAULT_TRACK, &artifact, RESOURCE)?;
     state::fs::ensure_layout(&paths)?;
-    let listener = UnixListener::bind(paths.daemon_socket().as_std_path())?;
-    listener.set_nonblocking(true)?;
-    let daemon_paths = paths.clone();
-    let daemon_thread = thread::spawn(move || -> anyhow::Result<serde_json::Value> {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let (mut stream, _address) = loop {
-            match listener.accept() {
-                Ok(accepted) => break accepted,
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::WouldBlock
-                        && Instant::now() < deadline =>
-                {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => return Err(error.into()),
-            }
-        };
-        stream.set_nonblocking(false)?;
-        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-        let mut request = String::new();
-        BufReader::new(stream.try_clone()?).read_line(&mut request)?;
-        let _jobs_lock = JobsLock::acquire(&daemon_paths)?;
-        let mut response = format!(
-            r#"{{"type":"response","protocol_version":{},"status":"accepted","message":"job accepted","job_id":"job_lock_1"}}"#,
-            daemon::PROTOCOL_VERSION
-        );
-        response.push('\n');
-        stream.write_all(response.as_bytes())?;
-        stream.shutdown(Shutdown::Write)?;
-        copy(&mut stream, &mut sink())?;
-
-        Ok(serde_json::from_str(request.trim_end())?)
-    });
+    let listener = UnixListener::bind(paths.daemon_socket())?;
     let environment = TestEnvironment::new(
         &home,
         &current_dir,
         ScriptedClient::new().with_text(&resource_manifest(DEFAULT_TRACK, &[&artifact], RESOURCE)),
     );
 
-    let output = run_pv(&["mysql:install"], &environment)?;
-    let request = daemon_thread
-        .join()
-        .map_err(|_error| anyhow::anyhow!("fake daemon thread panicked"))??;
+    let (output, requests) = run_with_daemon_fixture(
+        listener,
+        1,
+        || run_pv(&["mysql:install"], &environment),
+        |request| {
+            let _jobs_lock = JobsLock::acquire(&paths)?;
+            let response = format!(
+                r#"{{"type":"response","protocol_version":{},"status":"accepted","message":"job accepted","job_id":"job_lock_1"}}"#,
+                daemon::PROTOCOL_VERSION
+            );
+
+            Ok((
+                serde_json::from_str::<serde_json::Value>(request)?,
+                response,
+            ))
+        },
+    )?;
+    let [request] = requests.as_slice() else {
+        anyhow::bail!("expected one MySQL daemon request, got {requests:?}");
+    };
     let records = managed_resource_records(&Database::open(&paths)?, RESOURCE)?;
 
     assert_resource_snapshot(
