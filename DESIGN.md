@@ -1733,6 +1733,8 @@ The picker sorts Projects by primary Project hostname.
 
 Status values use words such as `ok`, `pending`, `failed`, `degraded`, or `unknown` by default. TTY output may add color or icons, but words remain present.
 
+For a Project with valid config, a recorded env failure shows `failed` in both Status and Env. The Project row includes the recorded error in its detail, which is `env_detail` in JSON. For a Project without env mappings, this applies when the configured env file still has the recorded malformed-block error.
+
 If the daemon has not reconciled a Project yet, the Project still appears with pending or unknown observed status.
 
 In the Project field, `pv list` normally shows the primary hostname for a served Project and the immutable slug for a resource-only Project.
