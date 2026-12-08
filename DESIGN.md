@@ -1099,6 +1099,8 @@ If the newest artifact in a requested track is revoked, install and update comma
 
 MySQL, PostgreSQL, Redis, Mailpit, and RustFS run as shared machine-level Managed Resource instances per resource/track. Multiple tracks of the same Managed Resource can run simultaneously. PV v1 does not create isolated per-Project service instances.
 
+PV runs MySQL with binary logging off because it provides neither replication nor binary-log backups. This lets ordinary database dumps with triggers and stored routines load without the extra privileges MySQL requires when binary logging is enabled.
+
 Backing Managed Resources bind only to IPv4 loopback (`127.0.0.1`) by default in v1.
 
 Backing Managed Resources use TCP connectivity only in v1. PV does not expose Unix socket connection paths for Managed Resources in v1.
