@@ -98,6 +98,9 @@ pub enum ResourcesError {
         platform: String,
     },
 
+    #[error("no matching PHP and FrankenPHP patch is installable for track {track} on {platform}")]
+    NoInstallablePhpPair { track: String, platform: String },
+
     #[error("failed to parse published_at `{value}`")]
     InvalidPublishedAt { value: String },
 

@@ -16,9 +16,9 @@ use crate::runtime::{composer_adapter, frankenphp_adapter, php_adapter};
 use crate::{
     ArtifactDownload, ArtifactDownloader, ArtifactInstall, ArtifactInstaller, ArtifactManifest,
     ArtifactManifestCache, ArtifactManifestRefresh, ArtifactManifestSource, ArtifactVersion,
-    DownloadProgress, ManifestArtifact, NoDownloadProgress, ResourceAdapter, ResourceName,
-    ResourceOperation, ResourceOperationEvent, ResourceOperationOutcome, ResourcesError,
-    TargetPlatform, TrackName, TrackSelector,
+    DownloadProgress, ManifestArtifact, ManifestSelection, NoDownloadProgress, ResourceAdapter,
+    ResourceName, ResourceOperation, ResourceOperationEvent, ResourceOperationOutcome,
+    ResourcesError, TargetPlatform, TrackName, TrackSelector,
 };
 
 pub type ManagedResourceCommandResult<T> = std::result::Result<T, ManagedResourceCommandError>;
@@ -353,8 +353,35 @@ impl ManagedResourceCommands {
             &track,
             self.target_platform,
         )?;
+        self.resolve_selected_artifact(adapter, selection, refresh.source())
+    }
+
+    pub fn resolve_install_php_pair(
+        &self,
+        track: &TrackName,
+        refresh: &ArtifactManifestRefresh,
+    ) -> ManagedResourceCommandResult<(
+        ManagedResourceInstallArtifact,
+        ManagedResourceInstallArtifact,
+    )> {
+        let (php, frankenphp) = refresh
+            .manifest()
+            .select_php_pair(track, self.target_platform)?;
+        Ok((
+            self.resolve_selected_artifact(&php_adapter()?, php, refresh.source())?,
+            self.resolve_selected_artifact(&frankenphp_adapter()?, frankenphp, refresh.source())?,
+        ))
+    }
+
+    fn resolve_selected_artifact(
+        &self,
+        adapter: &(impl ResourceAdapter + ?Sized),
+        selection: ManifestSelection<'_>,
+        manifest_source: &ArtifactManifestSource,
+    ) -> ManagedResourceCommandResult<ManagedResourceInstallArtifact> {
+        let artifact = selection.artifact();
         let download_required = !ArtifactInstaller::new(self.paths.resources())
-            .has_valid_existing_release(adapter, &track, selection.artifact())?;
+            .has_valid_existing_release(adapter, artifact.track(), artifact)?;
 
         Ok(ManagedResourceInstallArtifact {
             artifact: selection.artifact().clone(),
@@ -362,7 +389,7 @@ impl ManagedResourceCommands {
                 .revoked_latest()
                 .map(revoked_fallback_from_artifact),
             download_required,
-            manifest_source: refresh.source().clone(),
+            manifest_source: manifest_source.clone(),
             target_platform: self.target_platform,
         })
     }
@@ -419,6 +446,13 @@ impl ManagedResourceCommands {
                     php_resolved.artifact.track(),
                     frankenphp_resolved.artifact.track()
                 ),
+            }
+            .into());
+        }
+        if php_resolved.artifact.php_patch()? != frankenphp_resolved.artifact.php_patch()? {
+            return Err(ResourcesError::NoInstallablePhpPair {
+                track: php_resolved.artifact.track().to_string(),
+                platform: self.target_platform.to_string(),
             }
             .into());
         }
@@ -492,37 +526,20 @@ impl ManagedResourceCommands {
         let track = manifest
             .resolve_track(php.resource_name(), selector)?
             .clone();
-        self.validate_install_selection(&php, &track, manifest)?;
-        self.validate_install_selection(&frankenphp, &track, manifest)?;
+        let selections = manifest.select_php_pair(&track, self.target_platform)?;
 
         let context = ArtifactInstallContext {
             manifest_source: refresh.source(),
             client,
             progress,
         };
-        let mut install = self.prepare_php_pair_install_with_progress(
-            &php,
-            &frankenphp,
-            track,
-            manifest,
-            context,
-        )?;
+        let mut install =
+            self.prepare_php_pair_install_with_progress(&php, &frankenphp, selections, context)?;
         if let Err(error) = self.record_php_pair_install(&mut install) {
             return Err(self.rollback_php_pair_after_error(&install, error));
         }
 
         Ok(install)
-    }
-
-    fn validate_install_selection(
-        &self,
-        adapter: &(impl ResourceAdapter + ?Sized),
-        track: &TrackName,
-        manifest: &ArtifactManifest,
-    ) -> ManagedResourceCommandResult<()> {
-        manifest.select_latest(adapter.resource_name(), track, self.target_platform)?;
-
-        Ok(())
     }
 
     fn install_track(
@@ -567,28 +584,27 @@ impl ManagedResourceCommands {
         Ok(install)
     }
 
-    fn prepare_track_install_with_progress(
+    fn prepare_selected_install<Client, Progress>(
         &self,
-        adapter: &(impl ResourceAdapter + ?Sized),
-        track: TrackName,
-        manifest: &ArtifactManifest,
-        manifest_source: &ArtifactManifestSource,
-        client: &(impl ResourceHttpClient + ?Sized),
-        progress: &impl DownloadProgress,
-    ) -> ManagedResourceCommandResult<ManagedResourceInstall> {
-        let selection =
-            manifest.select_latest(adapter.resource_name(), &track, self.target_platform)?;
+        adapter: &impl ResourceAdapter,
+        selection: ManifestSelection<'_>,
+        context: ArtifactInstallContext<'_, Client, Progress>,
+    ) -> ManagedResourceCommandResult<ManagedResourceInstall>
+    where
+        Client: ResourceHttpClient + ?Sized,
+        Progress: DownloadProgress,
+    {
+        let artifact = selection.artifact();
         let revoked_latest = selection
             .revoked_latest()
             .map(revoked_fallback_from_artifact);
-        let artifact = selection.artifact().clone();
-        let context = ArtifactInstallContext {
-            manifest_source,
-            client,
-            progress,
-        };
-
-        self.install_selected_artifact(adapter, track, artifact, revoked_latest, context)
+        self.install_selected_artifact(
+            adapter,
+            artifact.track().clone(),
+            artifact.clone(),
+            revoked_latest,
+            context,
+        )
     }
 
     fn install_selected_artifact<Client, Progress>(
@@ -737,33 +753,19 @@ impl ManagedResourceCommands {
         &self,
         php: &impl ResourceAdapter,
         frankenphp: &impl ResourceAdapter,
-        track: TrackName,
-        manifest: &ArtifactManifest,
+        (php_selection, frankenphp_selection): (ManifestSelection<'_>, ManifestSelection<'_>),
         context: ArtifactInstallContext<'_, Client, Progress>,
     ) -> ManagedResourceCommandResult<PhpPairInstall>
     where
         Client: ResourceHttpClient + ?Sized,
         Progress: DownloadProgress,
     {
-        let php = self.prepare_track_install_with_progress(
-            php,
-            track.clone(),
-            manifest,
-            context.manifest_source,
-            context.client,
-            context.progress,
-        )?;
-        let frankenphp = match self.prepare_track_install_with_progress(
-            frankenphp,
-            track,
-            manifest,
-            context.manifest_source,
-            context.client,
-            context.progress,
-        ) {
-            Ok(install) => install,
-            Err(error) => return Err(self.rollback_after_error(&[&php], error)),
-        };
+        let php = self.prepare_selected_install(php, php_selection, context)?;
+        let frankenphp =
+            match self.prepare_selected_install(frankenphp, frankenphp_selection, context) {
+                Ok(install) => install,
+                Err(error) => return Err(self.rollback_after_error(&[&php], error)),
+            };
 
         Ok(PhpPairInstall { php, frankenphp })
     }
@@ -978,12 +980,16 @@ impl ManagedResourceCommands {
 
         let refresh = self.refresh_manifest(client, progress, true)?;
 
-        for track in &tracks {
-            self.validate_install_selection(&php, track, refresh.manifest())?;
-            self.validate_install_selection(&frankenphp, track, refresh.manifest())?;
-        }
+        let selections = tracks
+            .iter()
+            .map(|track| {
+                refresh
+                    .manifest()
+                    .select_php_pair(track, self.target_platform)
+            })
+            .collect::<crate::Result<Vec<_>>>()?;
 
-        for track in tracks {
+        for selections in selections {
             let context = ArtifactInstallContext {
                 manifest_source: refresh.source(),
                 client,
@@ -992,8 +998,7 @@ impl ManagedResourceCommands {
             let mut install = self.prepare_php_pair_install_with_progress(
                 &php,
                 &frankenphp,
-                track,
-                refresh.manifest(),
+                selections,
                 context,
             )?;
             if let Err(error) = self.record_php_pair_install(&mut install) {
@@ -1058,9 +1063,12 @@ impl ManagedResourceCommands {
             .resolve_track(php.resource_name(), php_selector)?
             .clone();
         let composer_track = composer_track()?;
-        self.validate_install_selection(&php, &php_track, manifest)?;
-        self.validate_install_selection(&frankenphp, &php_track, manifest)?;
-        self.validate_install_selection(&composer, &composer_track, manifest)?;
+        let php_selections = manifest.select_php_pair(&php_track, self.target_platform)?;
+        let composer_selection = manifest.select_latest(
+            composer.resource_name(),
+            &composer_track,
+            self.target_platform,
+        )?;
 
         let context = ArtifactInstallContext {
             manifest_source: refresh.source(),
@@ -1070,21 +1078,14 @@ impl ManagedResourceCommands {
         let mut php_pair = self.prepare_php_pair_install_with_progress(
             &php,
             &frankenphp,
-            php_track,
-            manifest,
+            php_selections,
             context,
         )?;
-        let mut composer = match self.prepare_track_install_with_progress(
-            &composer,
-            composer_track,
-            manifest,
-            refresh.source(),
-            client,
-            progress,
-        ) {
-            Ok(install) => install,
-            Err(error) => return Err(self.rollback_php_pair_after_error(&php_pair, error)),
-        };
+        let mut composer =
+            match self.prepare_selected_install(&composer, composer_selection, context) {
+                Ok(install) => install,
+                Err(error) => return Err(self.rollback_php_pair_after_error(&php_pair, error)),
+            };
         if let Err(error) = self.record_composer_with_php_pair_install(&mut php_pair, &mut composer)
         {
             let error = self.rollback_after_error(&[&composer], error);
@@ -1168,15 +1169,27 @@ impl ManagedResourceCommands {
                 for installed in [php_installed, frankenphp_installed].into_iter().flatten() {
                     self.validate_installed_track(installed)?;
                 }
-                let php_needs_update =
-                    self.track_needs_update(&php, &track, php_installed, manifest)?;
-                let frankenphp_needs_update =
-                    self.track_needs_update(&frankenphp, &track, frankenphp_installed, manifest)?;
+                let (php_selection, frankenphp_selection) =
+                    manifest.select_php_pair(&track, self.target_platform)?;
+                let php_needs_update = self.selected_artifact_needs_update(
+                    php_selection.artifact(),
+                    php_installed,
+                    manifest,
+                )?;
+                let frankenphp_needs_update = self.selected_artifact_needs_update(
+                    frankenphp_selection.artifact(),
+                    frankenphp_installed,
+                    manifest,
+                )?;
                 if !php_needs_update && !frankenphp_needs_update {
                     return Ok(None);
                 }
-                let php = self.resolve_install_artifact(&php, track.clone(), refresh)?;
-                let frankenphp = self.resolve_install_artifact(&frankenphp, track, refresh)?;
+                let php = self.resolve_selected_artifact(&php, php_selection, refresh.source())?;
+                let frankenphp = self.resolve_selected_artifact(
+                    &frankenphp,
+                    frankenphp_selection,
+                    refresh.source(),
+                )?;
 
                 Ok(Some(PrefetchedUpdate::PhpPair {
                     php,
@@ -1371,7 +1384,15 @@ impl ManagedResourceCommands {
     ) -> ManagedResourceCommandResult<bool> {
         let selection =
             manifest.select_latest(adapter.resource_name(), track, self.target_platform)?;
-        let latest_artifact = selection.artifact();
+        self.selected_artifact_needs_update(selection.artifact(), installed, manifest)
+    }
+
+    fn selected_artifact_needs_update(
+        &self,
+        latest_artifact: &ManifestArtifact,
+        installed: Option<&ManagedResourceTrack>,
+        manifest: &ArtifactManifest,
+    ) -> ManagedResourceCommandResult<bool> {
         let Some(installed) = installed else {
             return Ok(true);
         };
@@ -1381,8 +1402,8 @@ impl ManagedResourceCommands {
         }
 
         let current_artifact = manifest.select_artifact(
-            adapter.resource_name(),
-            track,
+            latest_artifact.resource_name(),
+            latest_artifact.track(),
             installed.installed_version(),
             self.target_platform,
         )?;
@@ -2099,6 +2120,7 @@ fn metadata_blocks_update(error: &ResourcesError) -> bool {
         ResourcesError::ResourceNotInManifest { .. }
             | ResourcesError::TrackNotFound { .. }
             | ResourcesError::NoInstallableArtifact { .. }
+            | ResourcesError::NoInstallablePhpPair { .. }
     )
 }
 

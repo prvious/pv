@@ -204,9 +204,28 @@ impl ArtifactManifest {
         track: &TrackName,
         target: TargetPlatform,
     ) -> Result<(ManifestSelection<'_>, ManifestSelection<'_>)> {
+        let php = self
+            .resource(&ResourceName::new("php")?)?
+            .track(track.as_str())?;
+        let frankenphp = self
+            .resource(&ResourceName::new("frankenphp")?)?
+            .track(track.as_str())?;
+        let php_patches = php.php_patches("php", target)?;
+        let frankenphp_patches = frankenphp.php_patches("frankenphp", target)?;
+        let Some((php_artifact, frankenphp_artifact)) = php_patches
+            .into_iter()
+            .rev()
+            .find_map(|(patch, artifact)| Some((artifact, *frankenphp_patches.get(&patch)?)))
+        else {
+            return Err(ResourcesError::NoInstallablePhpPair {
+                track: track.to_string(),
+                platform: target.to_string(),
+            });
+        };
+
         Ok((
-            self.select_latest(&ResourceName::new("php")?, track, target)?,
-            self.select_latest(&ResourceName::new("frankenphp")?, track, target)?,
+            php.selection_for(php_artifact, "php", target)?,
+            frankenphp.selection_for(frankenphp_artifact, "frankenphp", target)?,
         ))
     }
 
@@ -460,7 +479,43 @@ impl ManifestTrack {
                 track: self.name.as_str().to_string(),
                 platform: target.as_str().to_string(),
             })?;
-        let latest = self.best_candidate(resource, target, candidates.iter().copied())?;
+        self.selection_for(installable, resource, target)
+    }
+
+    fn php_patches(
+        &self,
+        resource: &str,
+        target: TargetPlatform,
+    ) -> Result<BTreeMap<PvVersion, &ManifestArtifact>> {
+        let mut patches = BTreeMap::new();
+        for artifact in self
+            .platform_selected_candidates(target)
+            .into_iter()
+            .filter(|artifact| !artifact.revocation_state.is_revoked())
+        {
+            patches
+                .entry(artifact.php_patch()?)
+                .and_modify(|current: &mut &ManifestArtifact| {
+                    if artifact.published_at > current.published_at {
+                        *current = artifact;
+                    }
+                })
+                .or_insert(artifact);
+        }
+        if patches.is_empty() {
+            self.select_latest(resource, target)?;
+        }
+        Ok(patches)
+    }
+
+    fn selection_for<'a>(
+        &'a self,
+        installable: &'a ManifestArtifact,
+        resource: &str,
+        target: TargetPlatform,
+    ) -> Result<ManifestSelection<'a>> {
+        let latest =
+            self.best_candidate(resource, target, self.platform_selected_candidates(target))?;
 
         if let Some(revoked_latest) = latest
             && revoked_latest.revocation_state.is_revoked()
@@ -627,6 +682,14 @@ impl ManifestArtifact {
 
     pub fn upstream_version(&self) -> &str {
         &self.upstream_version
+    }
+
+    pub(crate) fn php_patch(&self) -> Result<PvVersion> {
+        let upstream = self.upstream_version();
+        let php_version = upstream
+            .split_once("-frankenphp")
+            .map_or(upstream, |(patch, _)| patch);
+        PvVersion::parse(php_version)
     }
 
     pub fn pv_build_revision(&self) -> &str {

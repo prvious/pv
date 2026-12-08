@@ -883,9 +883,6 @@ fn managed_resource_commands_check_updates_reports_manifest_blockers() -> Result
 fn managed_resource_commands_install_php_pair_resolves_latest_once_for_both_resources() -> Result<()>
 {
     let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let php_84_artifact = runtime_fixture_artifact("php", "8.4.8-pv1", "bin/php", "php 8.4")?;
     let frankenphp_83_artifact = runtime_fixture_artifact(
         "frankenphp",
@@ -899,36 +896,87 @@ fn managed_resource_commands_install_php_pair_resolves_latest_once_for_both_reso
         "bin/frankenphp",
         "frankenphp 8.4",
     )?;
-    let manifest = manifest_with_resources(&[
-        manifest_resource(
-            "php",
-            "8.4",
-            vec![manifest_track("8.4", vec![&php_84_artifact])],
+    let php_new = runtime_fixture_artifact("php", "8.4.9-pv1", "bin/php", "php 8.4.9")?;
+    let frankenphp_new = runtime_fixture_artifact(
+        "frankenphp",
+        "8.4.9-pv1",
+        "bin/frankenphp",
+        "frankenphp 8.4.9",
+    )?;
+    let cases = [
+        (
+            "different_defaults",
+            vec![&php_84_artifact],
+            vec![&frankenphp_84_artifact],
         ),
-        manifest_resource(
-            "frankenphp",
-            "8.3",
-            vec![
-                manifest_track("8.3", vec![&frankenphp_83_artifact]),
-                manifest_track("8.4", vec![&frankenphp_84_artifact]),
-            ],
+        (
+            "unknown_php_load_kind",
+            vec![&php_84_artifact, &php_new],
+            vec![&frankenphp_84_artifact, &frankenphp_new],
         ),
-    ]);
-    let client = ScriptedClient::new()
-        .with_text(&manifest)
-        .with_bytes(php_84_artifact.bytes())
-        .with_bytes(frankenphp_84_artifact.bytes());
+    ];
+    for (name, php_artifacts, frankenphp_artifacts) in cases {
+        let root = tempdir.path().join(name);
+        let paths = PvPaths::for_home(root.join("home"));
+        let commands =
+            ManagedResourceCommands::new(paths, MANIFEST_URL, TargetPlatform::DarwinArm64);
+        let manifest = manifest_with_resources(&[
+            manifest_resource("php", "8.4", vec![manifest_track("8.4", php_artifacts)]),
+            manifest_resource(
+                "frankenphp",
+                "8.3",
+                vec![
+                    manifest_track("8.3", vec![&frankenphp_83_artifact]),
+                    manifest_track("8.4", frankenphp_artifacts),
+                ],
+            ),
+        ])
+        .replacen(
+            r#""artifact_version": "8.4.9-pv1","#,
+            r#""artifact_version": "8.4.9-pv1",
+                "php_extensions": [{"name": "redis", "load_kind": "future_extension", "path": "lib/redis.so"}],"#,
+            1,
+        );
+        let client = ScriptedClient::new()
+            .with_text(&manifest)
+            .with_bytes(php_84_artifact.bytes())
+            .with_bytes(frankenphp_84_artifact.bytes());
 
-    let installed = commands.install_php_pair(TrackSelector::Latest, &client)?;
-    let listed_after_install = commands.list(None)?;
-    let manifest_request_count = client.text_request_count();
+        let installed = commands.install_php_pair(TrackSelector::Latest, &client)?;
+        assert_eq!(client.text_request_count(), 1);
+        assert_eq!(
+            installed.php().artifact_version().as_str(),
+            "8.4.8-pv1",
+            "{name}"
+        );
+        assert_eq!(
+            installed.frankenphp().artifact_version().as_str(),
+            "8.4.8-pv1",
+            "{name}"
+        );
 
-    assert_debug_snapshot!((
-        install_summary(installed.php(), tempdir.path())?,
-        install_summary(installed.frankenphp(), tempdir.path())?,
-        track_records_summary(&listed_after_install, tempdir.path())?,
-        manifest_request_count,
-    ));
+        if name == "different_defaults" {
+            assert_debug_snapshot!((
+                install_summary(installed.php(), &root)?,
+                install_summary(installed.frankenphp(), &root)?,
+                track_records_summary(&commands.list(None)?, &root)?,
+                client.text_request_count(),
+            ));
+        }
+
+        let manifest_client = ScriptedClient::new().with_text(&manifest);
+        let refresh = commands
+            .latest_manifest_snapshot_with_progress(&manifest_client, &NoDownloadProgress)?;
+        let client = CountingBytesClient::new(&[]);
+        let update = commands.update_all_installed_from_manifest_prefetched_with_progress(
+            &[],
+            &refresh,
+            &client,
+            &NoDownloadProgress,
+        )?;
+        assert!(update.installs().is_empty(), "{name}");
+        assert_eq!(client.request_count(), 0);
+    }
 
     Ok(())
 }

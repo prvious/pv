@@ -1574,11 +1574,7 @@ fn resolve_desired_resource_install(
     match install {
         DesiredResourceInstall::PhpPair { track } => {
             let track = TrackName::new(track)?;
-            let php_adapter = resources::php_adapter()?;
-            let frankenphp_adapter = resources::frankenphp_adapter()?;
-            let php = commands.resolve_install_artifact(&php_adapter, track.clone(), manifest)?;
-            let frankenphp =
-                commands.resolve_install_artifact(&frankenphp_adapter, track, manifest)?;
+            let (php, frankenphp) = commands.resolve_install_php_pair(&track, manifest)?;
 
             Ok(ResolvedDesiredResourceInstallKind::PhpPair {
                 php,
