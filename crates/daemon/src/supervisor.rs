@@ -335,7 +335,11 @@ impl ProcessSupervisor {
                 })
             }
             MonitorStopped::Stopped(state) => {
-                structured_log::runtime_exited(&self.paths, subject, &exit_description(state.exit));
+                structured_log::shutdown_runtime_exited(
+                    &self.paths,
+                    subject,
+                    &exit_description(state.exit),
+                );
                 monitor::release_monitor(&self.paths, subject).await
             }
             // A record from an earlier boot names nothing that still runs; recovery removes it

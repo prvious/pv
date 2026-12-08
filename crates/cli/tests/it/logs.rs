@@ -138,6 +138,8 @@ async fn logs_tails_across_daemon_log_rotation_in_order() -> anyhow::Result<()> 
     let marker = "{\"event\":\"before_rotation\"}";
     let padding = " ".repeat(10 * 1024 * 1024 - marker.len() - 2);
     write_log(&paths.daemon_log(), &format!("{marker}{padding}\n"))?;
+    let original = state::fs::open_read_file(&paths.daemon_log())?
+        .ok_or_else(|| anyhow::anyhow!("missing log fixture"))?;
     pv_fake::seed_dns_port(&paths)?;
     file_events::wait_for_file_events_before_now().await?;
     let daemon = daemon::RunningDaemon::start_without_managed_resource_adapters(
@@ -147,6 +149,8 @@ async fn logs_tails_across_daemon_log_rotation_in_order() -> anyhow::Result<()> 
     .await?;
     daemon.shutdown().await?;
 
+    // A reader still holding the old file can finish reading it after the rename.
+    assert!(original.metadata()?.len() >= 10 * 1024 * 1024);
     assert_eq!(state::fs::read_dir_paths(paths.logs())?.len(), 3);
     // Startup can queue a job before shutdown. Include every active line and three archived ones.
     let active = state::fs::read_to_string(&paths.daemon_log())?;

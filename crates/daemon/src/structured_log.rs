@@ -22,6 +22,16 @@ use crate::monitor::rotation;
 struct DaemonLog {
     path: Utf8PathBuf,
     file: std::fs::File,
+    bytes: u64,
+}
+
+#[cfg(unix)]
+impl DaemonLog {
+    fn open(path: Utf8PathBuf) -> Result<Self, DaemonError> {
+        let file = state::fs::open_private_log_file(&path)?;
+        let bytes = file.metadata()?.len();
+        Ok(Self { path, file, bytes })
+    }
 }
 
 #[cfg(unix)]
@@ -471,14 +481,24 @@ pub(crate) fn worktree_cleanup_failed(paths: &PvPaths, error: &str) {
 
 /// Records how a monitored runtime exited before its monitor is released and forgets it.
 pub(crate) fn runtime_exited(paths: &PvPaths, subject: &str, exit: &str) {
-    append_best_effort(
-        paths,
+    let _append_result =
+        runtime_exit_line(subject, exit).and_then(|line| append_line(paths, &line));
+}
+
+/// Records a foreground stop after the daemon has exited.
+pub(crate) fn shutdown_runtime_exited(paths: &PvPaths, subject: &str, exit: &str) {
+    let _append_result =
+        runtime_exit_line(subject, exit).and_then(|line| append_unrotated_line(paths, &line));
+}
+
+fn runtime_exit_line(subject: &str, exit: &str) -> Result<String, DaemonError> {
+    event_line(
         "info",
         "runtime",
         "runtime_exited",
         "runtime exited",
         &[("subject", subject), ("exit", exit)],
-    );
+    )
 }
 
 /// Records a reconciliation that found the jobs lock held by another process. It retries until the
@@ -678,6 +698,16 @@ fn append(
     message: &str,
     fields: &[(&str, &str)],
 ) -> Result<(), DaemonError> {
+    append_line(paths, &event_line(level, target, event, message, fields)?)
+}
+
+fn event_line(
+    level: &str,
+    target: &str,
+    event: &str,
+    message: &str,
+    fields: &[(&str, &str)],
+) -> Result<String, DaemonError> {
     let mut record = Map::new();
     record.insert("timestamp".to_string(), Value::String(timestamp()?));
     record.insert("level".to_string(), Value::String(level.to_string()));
@@ -689,7 +719,7 @@ fn append(
         record.insert((*key).to_string(), Value::String((*value).to_string()));
     }
 
-    append_record(paths, record)
+    Ok(record_line(record))
 }
 
 fn append_phase(
@@ -738,11 +768,11 @@ fn append_phase(
         Value::from(elapsed_milliseconds(elapsed)),
     );
     record.insert("subject".to_string(), Value::String(subject.to_string()));
-    append_record(&log.paths, record)
+    append_line(&log.paths, &record_line(record))
 }
 
-fn append_record(paths: &PvPaths, record: Map<String, Value>) -> Result<(), DaemonError> {
-    append_line(paths, &format!("{}\n", Value::Object(record)))
+fn record_line(record: Map<String, Value>) -> String {
+    format!("{}\n", Value::Object(record))
 }
 
 #[cfg(unix)]
@@ -754,30 +784,39 @@ fn append_line(paths: &PvPaths, line: &str) -> Result<(), DaemonError> {
     if cached.as_ref().is_some_and(|log| log.path != path) {
         *cached = None;
     }
-    let log = match cached.as_ref() {
+    let log = match cached.as_mut() {
         Some(log) => log,
-        None => cached.insert(DaemonLog {
-            file: state::fs::open_private_log_file(&path)?,
-            path,
-        }),
+        None => cached.insert(DaemonLog::open(path.clone())?),
     };
 
-    // Foreground runtime shutdown also logs here. Lock the same inode that rotation truncates.
-    log.file.lock()?;
-    let append = (|| {
-        (&log.file).write_all(line.as_bytes())?;
-        rotation::rotate_if_needed(&log.file, &log.path, rotation::ROTATION_BYTES, || {})
-    })();
-    let unlock = log.file.unlock();
-    append?;
-    unlock?;
+    if let Err(error) = log.file.write_all(line.as_bytes()) {
+        // A partial write can change the size. Read it again on the next open.
+        *cached = None;
+        return Err(error.into());
+    }
+    log.bytes += line.len() as u64;
+    if log.bytes >= rotation::ROTATION_BYTES {
+        let archive = rotation::next_archive_path(paths.logs(), "daemon")?;
+        state::fs::rename(&path, &archive)?;
+        *cached = None;
+        *cached = Some(DaemonLog::open(path)?);
+        rotation::prune(paths.logs(), "daemon")?;
+    }
 
     Ok(())
 }
 
 #[cfg(not(unix))]
 fn append_line(paths: &PvPaths, line: &str) -> Result<(), DaemonError> {
-    state::fs::open_append_file(&paths.daemon_log())?.write_all(line.as_bytes())?;
+    append_unrotated_line(paths, line)
+}
+
+fn append_unrotated_line(paths: &PvPaths, line: &str) -> Result<(), DaemonError> {
+    #[cfg(unix)]
+    let mut file = state::fs::open_private_log_file(&paths.daemon_log())?;
+    #[cfg(not(unix))]
+    let mut file = state::fs::open_append_file(&paths.daemon_log())?;
+    file.write_all(line.as_bytes())?;
 
     Ok(())
 }

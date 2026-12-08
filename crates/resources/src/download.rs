@@ -199,6 +199,9 @@ impl ArtifactDownloader {
     }
 
     fn remove_stale_downloads(&self) {
+        if !matches!(state::fs::path_is_directory(&self.downloads_dir), Ok(true)) {
+            return;
+        }
         let Ok(entries) = state::fs::read_dir_paths(&self.downloads_dir) else {
             return;
         };
@@ -271,8 +274,10 @@ impl ArtifactDownloader {
 fn is_cached_download(name: &str) -> bool {
     name.split_once('-').is_some_and(|(checksum, file_name)| {
         checksum.len() == 64
-            && checksum.bytes().all(|byte| byte.is_ascii_hexdigit())
-            && !file_name.is_empty()
+            && checksum
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            && artifact_file_name(file_name).is_ok_and(|name| name == file_name)
     })
 }
 

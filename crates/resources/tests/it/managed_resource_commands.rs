@@ -148,7 +148,12 @@ fn managed_resource_commands_install_uses_prefetched_download_snapshot_without_r
     let replacement = fixture_artifact("7.2.5-pv1", "replacement")?;
     let manifest = manifest_with_artifacts(&[&artifact]);
 
-    for (home, from_cache) in [("fresh", false), ("cached", true)] {
+    for (home, from_cache, symlinked) in [
+        ("fresh", false, false),
+        ("cached", true, false),
+        #[cfg(unix)]
+        ("symlinked", false, true),
+    ] {
         let paths = PvPaths::for_home(tempdir.path().join(home));
         let commands =
             ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
@@ -165,6 +170,11 @@ fn managed_resource_commands_install_uses_prefetched_download_snapshot_without_r
         }
         assert_eq!(download.is_from_cache(), from_cache);
         write_fixture_bytes(download.path(), replacement.bytes())?;
+        if symlinked {
+            let target = tempdir.path().join("redirected");
+            fs::rename(paths.downloads(), &target)?;
+            fs::symlink_file(&target, paths.downloads())?;
+        }
 
         let install = commands.install_resolved_artifact_with_progress(
             &adapter,
@@ -178,7 +188,7 @@ fn managed_resource_commands_install_uses_prefetched_download_snapshot_without_r
         assert_eq!(installed_content, "fake resource original", "{home}");
         assert_eq!(install.downloaded_from_cache(), from_cache);
         assert_eq!(client.byte_request_count(), 1);
-        assert!(!fs::path_entry_exists(download.path())?);
+        assert_eq!(fs::path_entry_exists(download.path())?, symlinked);
     }
 
     Ok(())

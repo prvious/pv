@@ -1545,7 +1545,11 @@ fn report_resource_operation(
 
 impl ManagedResourceInstall {
     fn remove_download(&mut self) {
-        if let Some(path) = self.download_path.take() {
+        if let Some(path) = self.download_path.take()
+            && let Some(directory) = path.parent()
+            && matches!(state::fs::path_is_directory(directory), Ok(true))
+            && matches!(state::fs::path_is_file(&path), Ok(true))
+        {
             // Installation has committed. Any leftover can be removed by download expiry.
             let _cleanup = fs::remove_file_if_exists(&path);
         }
