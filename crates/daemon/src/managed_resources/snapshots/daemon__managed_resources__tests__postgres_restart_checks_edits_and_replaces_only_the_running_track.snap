@@ -1,0 +1,84 @@
+---
+source: crates/daemon/src/managed_resources/tests.rs
+expression: snapshot
+---
+(
+    "# PostgreSQL settings shared by every Project using track 16.\n# To apply changes, run pv postgres:restart 16.\n",
+    Some(
+        "Restarted postgres track 16 with warnings: PostgreSQL did not apply pg_stat_statements.track from <tempdir>/home/.pv/resources/postgres/16/etc/postgresql.conf:6: setting could not be applied",
+    ),
+    [
+        Object {
+            "kind": String("restart"),
+            "scope": String("resource:postgres:16"),
+            "type": String("job_started"),
+        },
+        Object {
+            "message": String("Checking PostgreSQL configuration"),
+            "type": String("log"),
+        },
+        Object {
+            "message": String("warning: ALTER SYSTEM overrides max_locks_per_transaction in postgresql.conf. Run ALTER SYSTEM RESET max_locks_per_transaction to clear the override."),
+            "type": String("log"),
+        },
+        Object {
+            "message": String("warning: Restarting postgres track 16 will disconnect every Project and worktree using this track."),
+            "type": String("log"),
+        },
+        Object {
+            "message": String("Stopping postgres track 16"),
+            "type": String("log"),
+        },
+        Object {
+            "message": String("Starting postgres track 16 and waiting for readiness"),
+            "type": String("log"),
+        },
+        Object {
+            "message": String("warning: PostgreSQL did not apply pg_stat_statements.track from <tempdir>/home/.pv/resources/postgres/16/etc/postgresql.conf:6: setting could not be applied"),
+            "type": String("log"),
+        },
+        Object {
+            "summary": String("Restarted postgres track 16 with warnings: PostgreSQL did not apply pg_stat_statements.track from <tempdir>/home/.pv/resources/postgres/16/etc/postgresql.conf:6: setting could not be applied"),
+            "type": String("job_completed"),
+        },
+    ],
+    [
+        Object {
+            "kind": String("restart"),
+            "scope": String("resource:postgres:16"),
+            "type": String("job_started"),
+        },
+        Object {
+            "message": String("Checking PostgreSQL configuration"),
+            "type": String("log"),
+        },
+        Object {
+            "error": String("PostgreSQL configuration check failed for <tempdir>/home/.pv/resources/postgres/16/etc/postgresql.conf: LOG:  3 is outside the valid range for parameter \"max_locks_per_transaction\" (10 .. 2147483647)\nFATAL:  configuration file \"<tempdir>/home/.pv/resources/postgres/16/etc/postgresql.conf\" contains errors"),
+            "type": String("job_failed"),
+        },
+    ],
+    [
+        Object {
+            "message": String("Managed Resource `postgres` track `17` is not running"),
+            "protocol_version": Number(3),
+            "status": String("error"),
+            "type": String("response"),
+        },
+    ],
+    [
+        Object {
+            "message": String("Managed Resource `postgres` track `18` is not installed"),
+            "protocol_version": Number(3),
+            "status": String("error"),
+            "type": String("response"),
+        },
+    ],
+    [
+        Object {
+            "message": String("Managed Resource `postgres` track `19` is not installed"),
+            "protocol_version": Number(3),
+            "status": String("error"),
+            "type": String("response"),
+        },
+    ],
+)

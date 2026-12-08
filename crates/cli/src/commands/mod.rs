@@ -135,6 +135,9 @@ where
             postgres::install(args, environment, streams)
         }
         Command::PostgresUpdate | Command::PgUpdate => postgres::update(environment, streams),
+        Command::PostgresRestart(args) | Command::PgRestart(args) => {
+            postgres::restart(args, environment, streams)
+        }
         Command::PostgresUninstall(args) | Command::PgUninstall(args) => {
             postgres::uninstall(args, environment, streams)
         }
@@ -262,6 +265,8 @@ fn required_capability(command: &Command) -> Option<PlatformCapability> {
         | Command::PgInstall(_)
         | Command::PostgresUpdate
         | Command::PgUpdate
+        | Command::PostgresRestart(_)
+        | Command::PgRestart(_)
         | Command::PostgresUninstall(_)
         | Command::PgUninstall(_)
         | Command::PostgresList(_)
@@ -326,6 +331,8 @@ fn command_blocked_during_update(command: &Command) -> bool {
                 | Command::PgInstall(_)
                 | Command::PostgresUpdate
                 | Command::PgUpdate
+                | Command::PostgresRestart(_)
+                | Command::PgRestart(_)
                 | Command::PostgresUninstall(_)
                 | Command::PgUninstall(_)
         ),

@@ -122,6 +122,8 @@ pub struct FakeSettings {
     /// Makes a `rustfs` persona expect a different secret key than the one it was started with,
     /// so every signed request fails with `SignatureDoesNotMatch`, as a real key mismatch does.
     pub rustfs_reject_credentials: bool,
+    /// Rejects queries against PostgreSQL's pg_file_settings view.
+    pub postgres_reject_file_settings_lookup: bool,
     /// Simulates PostgreSQL stalling during fast shutdown.
     pub postgres_ignore_sigint: bool,
     /// Simulates PostgreSQL stalling during immediate shutdown.

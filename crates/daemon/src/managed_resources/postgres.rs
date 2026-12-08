@@ -1,20 +1,37 @@
 use std::collections::BTreeMap;
 use std::io;
 
-use resources::TargetPlatform;
+use camino::Utf8Path;
+use platform::clock;
+use resources::{TargetPlatform, ensure_postgres_user_config, postgres_user_config};
 use sha2::{Digest, Sha256};
+use sqlx::{Connection, PgConnection};
 use state::{EnvContextValues, PostgresPreloadLibrary, PvPaths, ResourceAllocationRecord};
 
+use crate::jobs::ResourceRestartProgress;
 use crate::managed_resources::sql::{
     self, SqlAdminContext, SqlAllocationRequest, SqlEngine, sql_resource_env,
 };
 use crate::managed_resources::{
     ManagedResourcePortSpec, ManagedResourcePreparationFuture, ManagedResourceReadiness,
     ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_HOST,
+    RESOURCE_READINESS_TIMEOUT,
 };
 use crate::{DaemonError, ProcessSpec, StopSignal};
 
 const POSTGRES_ADMIN_USERNAME: &str = "pv_root";
+const SETTINGS_SHADOWED_BY_ALTER_SYSTEM: &str = concat!(
+    "WITH settings AS (SELECT lower(name COLLATE \"C\") AS name, sourcefile ",
+    "FROM pg_catalog.pg_file_settings) ",
+    "SELECT name FROM settings WHERE sourcefile = $1 ",
+    "INTERSECT SELECT name FROM settings WHERE sourcefile NOT IN ($1, $2) ORDER BY name"
+);
+// A setting superseded by a later assignment is unapplied without an error.
+const USER_SETTING_ERRORS: &str = concat!(
+    "SELECT name, sourcefile, sourceline, error FROM pg_catalog.pg_file_settings ",
+    "WHERE sourcefile NOT IN ($1, $2) AND error IS NOT NULL ",
+    "ORDER BY seqno"
+);
 const POSTGRES_PORTS: &[ManagedResourcePortSpec] = &[ManagedResourcePortSpec {
     name: "postgres",
     preferred_port: 5432,
@@ -23,6 +40,113 @@ const POSTGRES_PORTS: &[ManagedResourcePortSpec] = &[ManagedResourcePortSpec {
 #[derive(Clone, Debug)]
 pub(crate) struct PostgresRuntimeAdapter {
     target_platform: TargetPlatform,
+}
+
+pub(super) async fn check_restart_config(
+    paths: &PvPaths,
+    context: &ManagedResourceRuntimeContext,
+    spec: &ProcessSpec,
+    progress: &ResourceRestartProgress,
+) -> Result<Option<String>, DaemonError> {
+    progress.log("Checking PostgreSQL configuration").await;
+    let user_config = postgres_user_config(paths, &context.track);
+    let mut arguments = spec.arguments.clone();
+    arguments.extend(["-C".to_owned(), "max_locks_per_transaction".to_owned()]);
+    let command = spec.command.clone();
+    let output = tokio::task::spawn_blocking(move || run_postgres_command(&command, arguments))
+        .await?
+        .map_err(|error| DaemonError::PostgresConfigCheckFailed {
+            path: user_config.clone(),
+            message: error.to_string(),
+        })?;
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr);
+        return Err(DaemonError::PostgresConfigCheckFailed {
+            path: user_config,
+            message: if message.trim().is_empty() {
+                output.status.to_string()
+            } else {
+                message.trim().to_owned()
+            },
+        });
+    }
+
+    // Ask the running server to parse the files, including any nested includes. It does
+    // not reload them. Exclude the generated file and settings fixed on the command line.
+    let pinned = spec.arguments[2..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .filter_map(|[_, setting]| setting.split_once('=').map(|(name, _)| name))
+        .collect::<Vec<_>>();
+    let overrides = clock::timeout(&RESOURCE_READINESS_TIMEOUT, async {
+        let mut connection =
+            PgConnection::connect_with(&sql::postgres_options(&admin_context(context)?)).await?;
+        Ok::<_, DaemonError>(
+            sqlx::query_scalar::<_, String>(SETTINGS_SHADOWED_BY_ALTER_SYSTEM)
+                .bind(context.data_dir.join("postgresql.auto.conf").as_str())
+                .bind(context.data_dir.join("postgresql.conf").as_str())
+                .fetch_all(&mut connection)
+                .await?,
+        )
+    })
+    .await
+    .map_err(|_| "timed out".to_owned())
+    .and_then(|result| result.map_err(|error| error.to_string()));
+    let overrides = match overrides {
+        Ok(overrides) => overrides,
+        Err(reason) => {
+            let warning = format!("could not check for ALTER SYSTEM overrides: {reason}");
+            progress.log(format!("warning: {warning}")).await;
+            return Ok(Some(warning));
+        }
+    };
+    for name in overrides
+        .into_iter()
+        .filter(|name| !pinned.contains(&name.as_str()))
+    {
+        progress.log(format!(
+            "warning: ALTER SYSTEM overrides {name} in postgresql.conf. Run ALTER SYSTEM RESET {name} to clear the override."
+        )).await;
+    }
+    Ok(None)
+}
+
+pub(super) async fn warn_on_unapplied_settings(
+    context: &ManagedResourceRuntimeContext,
+    progress: &ResourceRestartProgress,
+) -> Vec<String> {
+    // The generated file only includes the user config. PostgreSQL reads ALTER SYSTEM separately.
+    let settings = clock::timeout(&RESOURCE_READINESS_TIMEOUT, async {
+        let mut connection =
+            PgConnection::connect_with(&sql::postgres_options(&admin_context(context)?)).await?;
+        Ok::<_, DaemonError>(
+            sqlx::query_as::<_, (Option<String>, String, i32, String)>(USER_SETTING_ERRORS)
+                .bind(context.data_dir.join("postgresql.auto.conf").as_str())
+                .bind(context.data_dir.join("postgresql.conf").as_str())
+                .fetch_all(&mut connection)
+                .await?,
+        )
+    })
+    .await
+    .map_err(|_| "timed out".to_owned())
+    .and_then(|result| result.map_err(|error| error.to_string()));
+    let warnings = match settings {
+        Ok(settings) => settings
+            .into_iter()
+            .map(|(name, file, line, error)| {
+                let name = name.as_deref().unwrap_or("configuration entry");
+                format!("PostgreSQL did not apply {name} from {file}:{line}: {error}")
+            })
+            .collect(),
+        Err(reason) => vec![format!(
+            "could not check for unapplied PostgreSQL settings: {reason}"
+        )],
+    };
+    for warning in &warnings {
+        progress.log(format!("warning: {warning}")).await;
+    }
+    warnings
 }
 
 impl PostgresRuntimeAdapter {
@@ -54,12 +178,11 @@ impl ManagedResourceRuntimeAdapter for PostgresRuntimeAdapter {
             let context = context.clone();
             let target_platform = self.target_platform;
             spawn_postgres_preparation(move || {
-                let port = required_port(&context)?;
-                let config = postgres_config(&context, port)?;
                 validate_preload_library_files(&context, target_platform)?;
+                ensure_postgres_user_config(&paths, &context.track)?;
                 let admin = admin_context(&context)?;
                 initialize_data_dir_if_missing(&paths, &context, &admin)?;
-                write_postgres_config(&paths, &context, &config)
+                write_postgres_config(&paths, &context, &postgres_config(&paths, &context))
             })
             .await
         })
@@ -70,22 +193,15 @@ impl ManagedResourceRuntimeAdapter for PostgresRuntimeAdapter {
         paths: &PvPaths,
         context: &ManagedResourceRuntimeContext,
     ) -> Result<ProcessSpec, DaemonError> {
-        let port = required_port(context)?;
-        let config = postgres_config(context, port)?;
+        let arguments = postgres_arguments(context)?;
+        let config = postgres_config(paths, context);
 
         Ok(ProcessSpec {
             name: format!("{}-{}", context.resource_name, context.track),
             command: self
                 .artifact_adapter()?
                 .executable_path(&context.artifact_path),
-            arguments: vec![
-                "-D".to_string(),
-                context.data_dir.to_string(),
-                "-h".to_string(),
-                RESOURCE_HOST.to_string(),
-                "-p".to_string(),
-                port.to_string(),
-            ],
+            arguments,
             private_environment: BTreeMap::new(),
             config_path: paths.resource_runtime_config(&context.resource_name, &context.track),
             config_fingerprint: Some(config_fingerprint(&config)),
@@ -224,28 +340,27 @@ fn data_dir_is_initialized(context: &ManagedResourceRuntimeContext) -> Result<bo
     }
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "Postgres adapter owns the one-shot initdb process required before supervised startup"
-)]
 fn run_initdb(
     context: &ManagedResourceRuntimeContext,
     admin: &SqlAdminContext,
     password_file: &camino::Utf8Path,
 ) -> Result<(), DaemonError> {
     let initdb = context.artifact_path.join("bin/initdb");
-    let output = std::process::Command::new(initdb.as_std_path())
-        .arg("-D")
-        .arg(context.data_dir.as_str())
-        .arg("--username")
-        .arg(&admin.username)
-        .arg("--pwfile")
-        .arg(password_file.as_str())
-        .arg("--auth-host")
-        .arg("scram-sha-256")
-        .arg("--auth-local")
-        .arg("trust")
-        .output()?;
+    let output = run_postgres_command(
+        &initdb,
+        [
+            "-D",
+            context.data_dir.as_str(),
+            "--username",
+            &admin.username,
+            "--pwfile",
+            password_file.as_str(),
+            "--auth-host",
+            "scram-sha-256",
+            "--auth-local",
+            "trust",
+        ],
+    )?;
 
     if output.status.success() {
         return Ok(());
@@ -258,6 +373,19 @@ fn run_initdb(
             String::from_utf8_lossy(&output.stderr)
         ),
     })
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "Postgres adapter runs one-shot initdb and postgres -C outside the runtime supervisor"
+)]
+fn run_postgres_command(
+    executable: &Utf8Path,
+    arguments: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+) -> io::Result<std::process::Output> {
+    std::process::Command::new(executable)
+        .args(arguments)
+        .output()
 }
 
 fn write_postgres_config(
@@ -274,10 +402,7 @@ fn write_postgres_config(
     Ok(())
 }
 
-fn postgres_config(
-    context: &ManagedResourceRuntimeContext,
-    port: u16,
-) -> Result<String, DaemonError> {
+fn postgres_arguments(context: &ManagedResourceRuntimeContext) -> Result<Vec<String>, DaemonError> {
     if context
         .postgres_preload_libraries
         .contains(&PostgresPreloadLibrary::TimescaleDb)
@@ -296,16 +421,42 @@ fn postgres_config(
         .map(|library| library.as_str())
         .collect::<Vec<_>>()
         .join(",");
-    let mut config = format!(
-        "listen_addresses = '{RESOURCE_HOST}'\nport = {port}\nunix_socket_directories = ''\nmax_locks_per_transaction = 4096\nshared_preload_libraries = '{preload_libraries}'\n"
-    );
+    let data_dir = &context.data_dir;
+    let port = required_port(context)?;
+    let mut settings = vec![
+        format!("data_directory={data_dir}"),
+        format!("hba_file={}", data_dir.join("pg_hba.conf")),
+        format!("ident_file={}", data_dir.join("pg_ident.conf")),
+        format!("listen_addresses={RESOURCE_HOST}"),
+        format!("port={port}"),
+        "unix_socket_directories=".to_owned(),
+        format!("shared_preload_libraries={preload_libraries}"),
+        "dynamic_library_path=$libdir".to_owned(),
+        "logging_collector=off".to_owned(),
+        "log_destination=stderr".to_owned(),
+    ];
 
     if context
         .postgres_preload_libraries
         .contains(&PostgresPreloadLibrary::PgCron)
     {
-        config.push_str("cron.database_name = 'postgres'\ncron.use_background_workers = on\n");
+        settings.extend([
+            "cron.database_name=postgres".to_owned(),
+            "cron.use_background_workers=on".to_owned(),
+        ]);
     }
+
+    let mut arguments = vec!["-D".to_owned(), data_dir.to_string()];
+    arguments.extend(
+        settings
+            .into_iter()
+            .flat_map(|setting| ["-c".to_owned(), setting]),
+    );
+    Ok(arguments)
+}
+
+fn postgres_config(paths: &PvPaths, context: &ManagedResourceRuntimeContext) -> String {
+    let mut config = "max_locks_per_transaction = 4096\n".to_owned();
     if context
         .postgres_preload_libraries
         .contains(&PostgresPreloadLibrary::TimescaleDb)
@@ -313,7 +464,12 @@ fn postgres_config(
         config.push_str("timescaledb.telemetry_level = 'off'\n");
     }
 
-    Ok(config)
+    let path = postgres_user_config(paths, &context.track)
+        .as_str()
+        .replace('\\', "\\\\")
+        .replace('\'', "''");
+    config.push_str(&format!("include = '{path}'\n"));
+    config
 }
 
 fn validate_preload_library_files(

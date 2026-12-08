@@ -14,6 +14,7 @@ use crate::managed_resources::{
     ManagedResourceRuntimeCatalog, ManagedResourceUpdateReport,
     reconcile_persisted_resource_track_for_projects_with_progress,
     reconcile_system_resources_with_catalog_and_progress, reconcile_system_resources_with_progress,
+    require_resource_restart_eligible, restart_running_resource,
     stop_undemanded_system_resource_runtimes, verify_system_resource_installations,
 };
 use crate::project_env::{
@@ -29,6 +30,7 @@ use crate::structured_log::{self, PhaseOutcome, ReconciliationPhase, Reconciliat
 use crate::{DaemonError, GatewayListenerHolder};
 use platform::clock::{self, Limit};
 use protocol::{DaemonEvent, DaemonResponse, DaemonTransport, write_line};
+use resources::ManagedResourceCommandError;
 use state::{
     Database, JobDiagnosticSubject, ManagedResourceDesiredState, ProjectEnvObservedStatus,
     ProjectRecord, PvPaths, ResourceAllocationStatus, RuntimeObservedStatus, RuntimeSubject,
@@ -49,6 +51,10 @@ const STARTUP_JOBS_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Debug)]
 enum ForegroundJobEvent {
+    RestartLog {
+        message: String,
+        delivered: oneshot::Sender<()>,
+    },
     DownloadProgress {
         resource: String,
         track: String,
@@ -58,14 +64,33 @@ enum ForegroundJobEvent {
     },
 }
 
+pub(crate) struct ResourceRestartProgress(Sender<ForegroundJobEvent>);
+
+impl ResourceRestartProgress {
+    pub(crate) async fn log(&self, message: impl Into<String>) {
+        let (delivered, acknowledgement) = oneshot::channel();
+        if self
+            .0
+            .send(ForegroundJobEvent::RestartLog {
+                message: message.into(),
+                delivered,
+            })
+            .await
+            .is_ok()
+        {
+            let _result = acknowledgement.await;
+        }
+    }
+}
+
 struct CompletedUpdateJob {
     summary: String,
     coverage: Vec<JobDiagnosticSubject>,
 }
 
-struct CompletedReconciliationJob {
-    summary: String,
-    coverage: Vec<JobDiagnosticSubject>,
+pub(crate) struct CompletedReconciliationJob {
+    pub(crate) summary: String,
+    pub(crate) coverage: Vec<JobDiagnosticSubject>,
 }
 
 struct FailedUpdateJob {
@@ -355,8 +380,160 @@ pub(crate) async fn run_job(
     if kind == "update" && scope == "system" {
         return run_update_job(paths, gateway_listeners, queue, transport, runtime_catalog).await;
     }
+    if kind == "restart"
+        && let Ok(resource_scope) = parsed_scope
+        && matches!(&resource_scope, ReconciliationScope::Resource { name, .. } if name.as_str() == "postgres")
+    {
+        return run_resource_restart_job(paths, queue, transport, resource_scope, runtime_catalog)
+            .await;
+    }
 
     run_started_job(paths, transport, kind, scope).await
+}
+
+async fn run_resource_restart_job(
+    paths: PvPaths,
+    queue: ReconciliationQueue,
+    mut transport: DaemonTransport<LocalStream>,
+    resource_scope: ReconciliationScope,
+    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+) -> Result<(), DaemonError> {
+    let scope = resource_scope.to_string();
+    let ReconciliationScope::Resource { name, track } = &resource_scope else {
+        return Err(DaemonError::UnexpectedProtocolResponse {
+            reason: format!("expected a resource restart scope, got {scope}"),
+        });
+    };
+    let mut database = Database::open(&paths)?;
+    let abandon_paths = paths.clone();
+    let queued = queue.enqueue_resource_restart_with_abandon(
+        &paths,
+        resource_scope.clone(),
+        || {
+            require_resource_restart_eligible(&paths, &database, name.as_str(), track.as_str())?;
+            let job = database.start_job("restart", &scope)?;
+            structured_log::job_started(&paths, &job.id, "restart", &scope);
+            Ok::<_, DaemonError>(job.id)
+        },
+        move |job_id| {
+            let _result = abandon_job(
+                &abandon_paths,
+                job_id,
+                "restart",
+                "Managed Resource restart was abandoned",
+            );
+        },
+    );
+    let queued = match queued {
+        Ok(EnqueueResult::Queued(queued)) => queued,
+        Ok(EnqueueResult::Coalesced(_)) => {
+            write_line(
+                &mut transport,
+                &DaemonResponse::error("restart already queued or running"),
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(error) => {
+            let message = match &error {
+                DaemonError::ManagedResourceCommand(
+                    error @ ManagedResourceCommandError::TrackNotInstalled { .. },
+                ) => error.to_string(),
+                DaemonError::ManagedResourceNotRunning { .. } => error.to_string(),
+                DaemonError::State(error @ StateError::CoordinationLockHeld { .. }) => {
+                    error.to_string()
+                }
+                _ => return Err(error),
+            };
+            write_line(&mut transport, &DaemonResponse::error(message)).await?;
+            return Ok(());
+        }
+    };
+
+    let accepted = write_foreground_terminal_event(
+        &mut transport,
+        &DaemonResponse::accepted("job accepted", queued.job_id()),
+    )
+    .await;
+    let (running, stream_is_open) =
+        wait_for_foreground_turn(queued, &mut transport, accepted.is_ok()).await;
+    let job_id = running.job_id();
+    let started = stream_is_open
+        && write_foreground_terminal_event(
+            &mut transport,
+            &DaemonEvent::JobStarted {
+                job_id,
+                kind: "restart",
+                scope: &scope,
+            },
+        )
+        .await
+        .is_ok();
+    let (sender, receiver) = channel(FOREGROUND_JOB_PROGRESS_BUFFER);
+    let restart = restart_running_resource(
+        &paths,
+        name.as_str(),
+        track.as_str(),
+        runtime_catalog,
+        ResourceRestartProgress(sender),
+    );
+    let (result, stream_is_open) = if started {
+        let (_phase_sender, phase_receiver) = watch::channel(Vec::new());
+        let completion = complete_streamed_output_with_heartbeat_and_events(
+            &mut transport,
+            job_id,
+            "Managed Resource restart still running",
+            restart,
+            receiver,
+            phase_receiver,
+        )
+        .await;
+        (completion.result, completion.transport_is_open)
+    } else {
+        drop(receiver);
+        (restart.await, false)
+    };
+    let streamed = match result {
+        Ok(CompletedReconciliationJob { summary, coverage }) => {
+            database.complete_job_with_coverage(job_id, &summary, &coverage)?;
+            structured_log::job_completed(&paths, job_id, "restart", &scope, &summary);
+            if stream_is_open {
+                write_foreground_terminal_event(
+                    &mut transport,
+                    &DaemonEvent::JobCompleted {
+                        job_id,
+                        summary: &summary,
+                    },
+                )
+                .await
+            } else {
+                Ok(())
+            }
+        }
+        Err(error) => {
+            let subject = JobDiagnosticSubject::Resource {
+                name: name.as_str().to_owned(),
+                track: track.as_str().to_owned(),
+            };
+            let error = error.to_string();
+            database.fail_job_with_subject(job_id, &error, &subject)?;
+            structured_log::job_failed(&paths, job_id, "restart", &scope, &error);
+            if stream_is_open {
+                write_foreground_terminal_event(
+                    &mut transport,
+                    &DaemonEvent::JobFailed {
+                        job_id,
+                        error: &error,
+                    },
+                )
+                .await
+            } else {
+                Ok(())
+            }
+        }
+    };
+    running.finish();
+    streamed
 }
 
 #[cfg(test)]
@@ -1176,7 +1353,21 @@ where
                 .await;
             }
             event = events.recv(), if events_open => {
-                if let Some(event) = event {
+                if let Some(ForegroundJobEvent::RestartLog { message, delivered }) = event {
+                    // Let the restart proceed only after the warning or phase was offered to
+                    // the caller. A disconnected or stalled caller never owns the restart.
+                    let result = write_foreground_terminal_event(
+                        transport, &DaemonEvent::Log { job_id, message: &message },
+                    ).await;
+                    let _result = delivered.send(());
+                    if result.is_err() {
+                        drop(events);
+                        return StreamedJobCompletion {
+                            result: completion.await,
+                            transport_is_open: false,
+                        };
+                    }
+                } else if let Some(event) = event {
                     let write_result = write_foreground_job_event(transport, job_id, event);
                     tokio::select! {
                         result = &mut completion => {
@@ -1191,6 +1382,7 @@ where
                         }
                         write_result = clock::timeout(&FOREGROUND_JOB_STREAM_WRITE_TIMEOUT, write_result) => {
                             if !matches!(write_result, Ok(Ok(()))) {
+                                drop(events);
                                 return StreamedJobCompletion {
                                     result: completion.await,
                                     transport_is_open: false,
@@ -1222,6 +1414,7 @@ where
                     }
                     heartbeat_result = clock::timeout(&FOREGROUND_JOB_STREAM_WRITE_TIMEOUT, heartbeat_result) => {
                         if !matches!(heartbeat_result, Ok(Ok(()))) {
+                            drop(events);
                             return StreamedJobCompletion {
                                 result: completion.await,
                                 transport_is_open: false,
@@ -1320,6 +1513,7 @@ where
     Stream: AsyncWrite + Unpin,
 {
     match event {
+        ForegroundJobEvent::RestartLog { .. } => {}
         ForegroundJobEvent::DownloadProgress {
             resource,
             track,

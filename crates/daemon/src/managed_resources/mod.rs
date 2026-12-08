@@ -28,19 +28,20 @@ use protocol::{
     ManagedResourceUpdateCheck as ProtocolUpdateCheck,
     ManagedResourceUpdateCheckTrack as ProtocolUpdateCheckTrack,
 };
-use resources::{ManagedResourceCommands, ResourceAdapter, TrackName};
+use resources::{ManagedResourceCommandError, ManagedResourceCommands, ResourceAdapter, TrackName};
 use state::{
-    Database, EnvContextValues, ManagedResourceDesiredState, ManagedResourceTrackRecord,
-    PendingCleanupRecord, PortOwner, PortRequest, PostgresPreloadLibrary, ProjectRecord, PvPaths,
-    RUNTIME_PORT_FALLBACK_END, RUNTIME_PORT_FALLBACK_START, ResourceAllocationRecord,
-    RuntimeObservedStatus, RuntimeSubject, StateError,
+    Database, EnvContextValues, JobDiagnosticSubject, ManagedResourceDesiredState,
+    ManagedResourceTrackRecord, PendingCleanupRecord, PortOwner, PortRequest,
+    PostgresPreloadLibrary, ProjectRecord, PvPaths, RUNTIME_PORT_FALLBACK_END,
+    RUNTIME_PORT_FALLBACK_START, ResourceAllocationRecord, RuntimeObservedStatus, RuntimeSubject,
+    StateError,
 };
 
-use crate::jobs::DaemonDownloadProgress;
+use crate::jobs::{CompletedReconciliationJob, DaemonDownloadProgress, ResourceRestartProgress};
 use crate::project_env::DemandedResourceTrack;
 use crate::supervisor::{
     ManagedProcess, RUNTIME_READINESS_CONCURRENCY_LIMIT, StopSignal,
-    runtime_exited_before_readiness_error, wait_for_started_runtime_readiness,
+    runtime_exited_before_readiness_error, stop_policy, wait_for_started_runtime_readiness,
 };
 use crate::{
     DaemonError, ManagedResourceProjectFailure, ProcessSpec, ProcessSupervisor, ReadinessCheck,
@@ -628,6 +629,139 @@ fn persisted_resource_runtime_context(
         } else {
             Vec::new()
         },
+    })
+}
+
+pub(crate) fn require_resource_restart_eligible(
+    paths: &PvPaths,
+    database: &Database,
+    resource_name: &str,
+    track: &str,
+) -> Result<(), DaemonError> {
+    match installed_track(database, resource_name, track) {
+        Ok(Some(record)) if record.installed_version.is_some() => {}
+        Ok(_) | Err(DaemonError::ManagedResourceTrackRemoved { .. }) => {
+            return Err(ManagedResourceCommandError::TrackNotInstalled {
+                resource: resource_name.to_owned(),
+                track: track.to_owned(),
+            }
+            .into());
+        }
+        Err(error) => return Err(error),
+    }
+    let supervisor = ProcessSupervisor::new(paths.clone());
+    let metadata_path = paths.resource_runtime_metadata(resource_name, track);
+    if supervisor.adopt_recorded(&metadata_path)?.is_none() {
+        return Err(DaemonError::ManagedResourceNotRunning {
+            resource: resource_name.to_owned(),
+            track: track.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) async fn restart_running_resource(
+    paths: &PvPaths,
+    resource_name: &str,
+    track: &str,
+    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    progress: ResourceRestartProgress,
+) -> Result<CompletedReconciliationJob, DaemonError> {
+    let production_catalog;
+    let catalog = match runtime_catalog {
+        Some(catalog) => catalog,
+        None => {
+            production_catalog = ManagedResourceRuntimeCatalog::production()?;
+            &production_catalog
+        }
+    };
+    let adapter = catalog.adapter(resource_name).ok_or_else(|| {
+        DaemonError::UnsupportedManagedResourceRuntime {
+            resource: resource_name.to_owned(),
+        }
+    })?;
+    let mut database = Database::open(paths)?;
+    let resource = state::ProjectManagedResourceInput {
+        resource_name: resource_name.to_owned(),
+        track: track.to_owned(),
+    };
+    let runtime_subject = runtime_subject(&resource);
+    let skipped = match require_resource_restart_eligible(paths, &database, resource_name, track) {
+        Ok(()) => None,
+        Err(DaemonError::ManagedResourceCommand(
+            ManagedResourceCommandError::TrackNotInstalled { .. },
+        )) => Some("installed"),
+        Err(DaemonError::ManagedResourceNotRunning { .. })
+            if database.runtime_observed_states()?.iter().any(|state| {
+                state.subject == runtime_subject && state.status == RuntimeObservedStatus::Stopped
+            }) =>
+        {
+            Some("running")
+        }
+        Err(error) => return Err(error),
+    };
+    if let Some(state) = skipped {
+        return Ok(CompletedReconciliationJob {
+            summary: format!(
+                "Restart of {resource_name} track {track} skipped because the track is no longer {state}"
+            ),
+            coverage: Vec::new(),
+        });
+    }
+
+    let supervisor = ProcessSupervisor::new(paths.clone());
+    let metadata_path = paths.resource_runtime_metadata(resource_name, track);
+    let context = persisted_resource_runtime_context(paths, &mut database, adapter, &resource)?;
+    let spec = adapter.build_process_spec(paths, &context)?;
+    let readiness = adapter.readiness(&context)?;
+    adapter.prepare_runtime(paths, &context).await?;
+    let mut warnings = postgres::check_restart_config(paths, &context, &spec, &progress)
+        .await?
+        .into_iter()
+        .collect::<Vec<_>>();
+    progress.log(format!(
+        "warning: Restarting {resource_name} track {track} will disconnect every Project and worktree using this track."
+    )).await;
+
+    progress
+        .log(format!("Stopping {resource_name} track {track}"))
+        .await;
+    let stopped = stop_policy(resource_name);
+    let result = async {
+        supervisor
+            .stop_subject(&metadata_path, stopped.signal, stopped.grace())
+            .await?;
+        progress
+            .log(format!(
+                "Starting {resource_name} track {track} and waiting for readiness"
+            ))
+            .await;
+        async {
+            let runtime =
+                start_or_adopt_runtime(&supervisor, spec, stopped.signal, readiness).await?;
+            runtime.wait().await
+        }
+        .await
+        .map_err(|error| runtime_start_error(paths, resource_name, track, error))
+    }
+    .await;
+    result.map_err(|error| record_resource_runtime_failure(&mut database, &resource, error))?;
+    warnings.extend(postgres::warn_on_unapplied_settings(&context, &progress).await);
+    database.record_runtime_observed_snapshot(
+        runtime_subject,
+        RuntimeObservedStatus::Running,
+        Some("Managed Resource runtime is ready"),
+    )?;
+    let mut summary = format!("Restarted {resource_name} track {track}");
+    if !warnings.is_empty() {
+        summary.push_str(&format!(" with warnings: {}", warnings.join("; ")));
+    }
+    Ok(CompletedReconciliationJob {
+        summary,
+        coverage: vec![JobDiagnosticSubject::Resource {
+            name: resource.resource_name,
+            track: resource.track,
+        }],
     })
 }
 
@@ -1876,7 +2010,14 @@ async fn prepare_resource_track(
                 cleanup_resource_runtime_files(paths, resource)?;
                 release_resource_track_ports(database, &resource.resource_name, &resource.track)?;
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                return Err(runtime_start_error(
+                    paths,
+                    &resource.resource_name,
+                    &resource.track,
+                    error,
+                ));
+            }
         }
     }
 }
@@ -1887,7 +2028,14 @@ async fn finish_resource_track(
     catalog: &ManagedResourceRuntimeCatalog,
     completed: CompletedResourceRuntime,
 ) -> Result<(), DaemonError> {
-    completed.readiness?;
+    completed.readiness.map_err(|error| {
+        runtime_start_error(
+            paths,
+            &completed.context.resource_name,
+            &completed.context.track,
+            error,
+        )
+    })?;
     let Some(adapter) = catalog.adapter(&completed.context.resource_name) else {
         return Err(DaemonError::UnsupportedManagedResourceRuntime {
             resource: completed.context.resource_name,
@@ -1919,6 +2067,23 @@ async fn finish_resource_track(
     )?;
 
     Ok(())
+}
+
+fn runtime_start_error(
+    paths: &PvPaths,
+    resource: &str,
+    track: &str,
+    error: DaemonError,
+) -> DaemonError {
+    if resource == "postgres" {
+        DaemonError::PostgresRuntimeStartFailed {
+            config: resources::postgres_user_config(paths, track),
+            log: paths.resource_log(resource, track),
+            source: Box::new(error),
+        }
+    } else {
+        error
+    }
 }
 
 fn record_resource_runtime_failure(
@@ -2256,16 +2421,32 @@ async fn stop_undemanded_catalog_runtimes(
         let Some(adapter) = catalog.adapter(&track.resource_name) else {
             continue;
         };
-        if track.usage_count > 0
+        let prune_postgres_config = track.resource_name == "postgres"
+            && track.desired_state == ManagedResourceDesiredState::Removed
+            && track.removal_prune;
+        if (track.usage_count > 0
             || demanded_tracks.contains(&DemandedResourceTrack::new(
                 track.resource_name.clone(),
                 track.track.clone(),
-            ))
+            )))
+            && !prune_postgres_config
         {
             continue;
         }
 
+        if track.resource_name == "postgres"
+            && track.desired_state == ManagedResourceDesiredState::Installed
+            && track.current_artifact_path.is_some()
+        {
+            resources::ensure_postgres_user_config(paths, &track.track)?;
+        }
         stop_resource_runtime(paths, database, supervisor, &track, adapter.stop_signal()).await?;
+        if prune_postgres_config {
+            state::fs::remove_file_if_exists(&resources::postgres_user_config(
+                paths,
+                &track.track,
+            ))?;
+        }
     }
 
     Ok(())

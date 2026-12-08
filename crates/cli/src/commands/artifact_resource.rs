@@ -407,7 +407,7 @@ fn runtime_status_label(status: Option<RuntimeObservedStatus>) -> &'static str {
     }
 }
 
-fn pv_paths(environment: &impl Environment) -> Result<PvPaths, ExecuteError> {
+pub(super) fn pv_paths(environment: &impl Environment) -> Result<PvPaths, ExecuteError> {
     let home = environment.home_dir().ok_or(StateError::MissingHome)?;
     let home = Utf8PathBuf::from_path_buf(home).map_err(|path| StateError::NonUtf8Home { path })?;
 

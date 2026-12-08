@@ -264,6 +264,12 @@ pub(crate) enum Command {
     #[command(name = "postgres:update", about = "Update installed Postgres tracks")]
     PostgresUpdate,
 
+    #[command(
+        name = "postgres:restart",
+        about = "Restart a Postgres track and apply its settings"
+    )]
+    PostgresRestart(PostgresRestartArgs),
+
     #[command(name = "postgres:uninstall", about = "Uninstall a Postgres track")]
     PostgresUninstall(PostgresUninstallArgs),
 
@@ -275,6 +281,12 @@ pub(crate) enum Command {
 
     #[command(name = "pg:update", about = "Update installed Postgres tracks")]
     PgUpdate,
+
+    #[command(
+        name = "pg:restart",
+        about = "Restart a Postgres track and apply its settings"
+    )]
+    PgRestart(PostgresRestartArgs),
 
     #[command(name = "pg:uninstall", about = "Uninstall a Postgres track")]
     PgUninstall(PostgresUninstallArgs),
@@ -447,6 +459,12 @@ pub(crate) struct MysqlUninstallArgs {
 pub(crate) struct PostgresInstallArgs {
     #[arg(value_name = "track", help = "Postgres track to install")]
     pub(crate) track: Option<String>,
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct PostgresRestartArgs {
+    #[arg(value_name = "track", help = "Postgres track to restart")]
+    pub(crate) track: String,
 }
 
 #[derive(Debug, clap::Args)]

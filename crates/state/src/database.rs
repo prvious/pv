@@ -120,6 +120,16 @@ impl JobDiagnosticSubject {
         if kind == "update" && scope == "system" {
             return Self::UpdateAssessment;
         }
+        if kind == "restart"
+            && let Some(track) = scope.strip_prefix("resource:postgres:")
+            && !track.is_empty()
+            && !track.contains(':')
+        {
+            return Self::Resource {
+                name: "postgres".to_owned(),
+                track: track.to_owned(),
+            };
+        }
         if kind != "reconcile" {
             return Self::Other {
                 kind: kind.to_owned(),
