@@ -595,6 +595,8 @@ write_staged_artifact() {
 
   write_record "$record" "$resource" "$TRACK" "$upstream_version" "$pv_build_revision" "$PLATFORM" "$object_key" "$archive" "$source_url" "$source_sha256" release/artifacts/recipes/php/build.sh "$PV_COMMIT" "$BUILD_RUN_ID" "$minimum_pv_version" "$@"
 
+  # Trial only: isolate the MongoDB unload crash from recipe build changes.
+  ZEND_DONT_UNLOAD_MODULES=1 \
   PV_EXPECTED_EXTENSIONS="$expected_extensions" \
     PV_PHP_VERSION="$PHP_PHP_VERSION" \
     PV_UPSTREAM_VERSION="$upstream_version" \
