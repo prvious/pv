@@ -92,6 +92,11 @@ pub enum CliError {
     ProjectNotResolved,
 
     #[error(
+        "this directory is in a Git checkout with no linked Project: {checkout}\nPV links each Git worktree of a linked Project on its own; `pv jobs` and `pv status` show its setup and any failure. To link this checkout yourself, run `pv link` in it."
+    )]
+    ProjectNotLinkedInCheckout { checkout: Utf8PathBuf },
+
+    #[error(
         "no linked Project matches `{selector}`\nRun `pv list` to see linked Projects and their hostnames."
     )]
     ProjectSelectorNotFound { selector: String },
