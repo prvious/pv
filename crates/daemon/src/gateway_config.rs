@@ -161,10 +161,9 @@ pub fn render_php_worker_config(input: &PhpWorkerConfigInput) -> Result<String, 
 pub fn render_gateway_project_config(route: &GatewayProjectRoute) -> Result<String, DaemonError> {
     let mut output = String::new();
 
-    let [primary, wildcard] = project_site_hostnames(&route.primary_hostname)?;
-    let (hostnames, port) = match route.upstream {
-        GatewayUpstream::Php(port) => (format!("{primary}, {wildcard}"), port),
-        GatewayUpstream::Proxy(port) => (primary, port),
+    let hostnames = comma_separated_gateway_sites(&route.primary_hostname, route.upstream)?;
+    let port = match route.upstream {
+        GatewayUpstream::Php(port) | GatewayUpstream::Proxy(port) => port,
     };
     output.push_str(&format!("{hostnames} {{\n"));
     output.push_str(&format!("    bind {GATEWAY_HTTPS_LISTENER}\n"));
@@ -427,6 +426,102 @@ pub(crate) fn promote_validated_config(
     Ok(())
 }
 
+pub(crate) fn gateway_project_sites_match(
+    fragment: &str,
+    primary_hostname: &str,
+    upstream: GatewayUpstream,
+) -> Result<bool, DaemonError> {
+    let sites = comma_separated_gateway_sites(primary_hostname, upstream)?;
+    Ok(project_sites_match(fragment, &sites))
+}
+
+pub(crate) fn worker_project_sites_match(
+    fragment: &str,
+    primary_hostname: &str,
+    port: u16,
+) -> Result<bool, DaemonError> {
+    let sites = comma_separated_worker_sites(primary_hostname, port)?;
+    Ok(project_sites_match(fragment, &sites))
+}
+
+fn project_sites_match(fragment: &str, sites: &str) -> bool {
+    // Recognise one PV-formatted site block, with four spaces per level of nesting.
+    // Comments and bind values do not affect its addresses.
+    let mut lines = fragment.lines().filter(|line| {
+        let line = line.trim_start();
+        !line.is_empty() && !line.starts_with('#')
+    });
+    if lines.next() != Some(format!("{sites} {{").as_str()) {
+        return false;
+    }
+    let mut indentation = 4;
+    for line in lines.by_ref() {
+        let directive = line.trim_start();
+        if directive == "}" {
+            indentation -= 4;
+        }
+        if line.len() - directive.len() != indentation {
+            return false;
+        }
+        if indentation == 0 {
+            return lines.next().is_none();
+        }
+        if directive == "}" {
+            continue;
+        }
+        let (directive, opens_block) = directive
+            .strip_suffix(" {")
+            .map_or((directive, false), |directive| (directive, true));
+        if !project_directive_has_rendered_shape(directive) {
+            return false;
+        }
+        if opens_block {
+            indentation += 4;
+        }
+    }
+    false
+}
+
+fn project_directive_has_rendered_shape(directive: &str) -> bool {
+    if directive.starts_with('}') {
+        return false;
+    }
+    // Rendered paths and response strings can contain literal comment and brace characters.
+    let mut quoted = false;
+    let mut characters = directive.char_indices().peekable();
+    while let Some((index, character)) = characters.next() {
+        match character {
+            '\\' if quoted => {
+                characters.next();
+            }
+            '"' => quoted = !quoted,
+            '#' if !quoted => return false,
+            '{' | '}'
+                if !quoted
+                    && (index == 0 || directive[..index].ends_with(char::is_whitespace))
+                    && characters
+                        .peek()
+                        .is_none_or(|(_, next)| next.is_whitespace()) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    !quoted
+}
+
+fn comma_separated_gateway_sites(
+    primary_hostname: &str,
+    upstream: GatewayUpstream,
+) -> Result<String, DaemonError> {
+    let [primary, wildcard] = project_site_hostnames(primary_hostname)?;
+    Ok(match upstream {
+        GatewayUpstream::Php(_) => format!("{primary}, {wildcard}"),
+        GatewayUpstream::Proxy(_) => primary,
+    })
+}
+
 fn comma_separated_worker_sites(primary_hostname: &str, port: u16) -> Result<String, DaemonError> {
     let sites = project_site_hostnames(primary_hostname)?
         .map(|hostname| format!("http://{hostname}:{port}"));
@@ -434,7 +529,6 @@ fn comma_separated_worker_sites(primary_hostname: &str, port: u16) -> Result<Str
     Ok(sites.join(", "))
 }
 
-/// The primary hostname stays first because preserved fragments are read back by their first site.
 fn project_site_hostnames(primary_hostname: &str) -> Result<[String; 2], DaemonError> {
     if primary_hostname.is_empty() {
         return Err(DaemonError::UnexpectedProtocolResponse {

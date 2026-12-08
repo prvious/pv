@@ -3436,6 +3436,8 @@ mod tests {
                 desired_php_track: Some("8.4".to_owned()),
             })?
             .project;
+        // A valid peer needs the missing FrankenPHP worker during Gateway recovery.
+        link_background_test_project(&paths, &tempdir.path().join("peer"), "peer.test")?;
         let result = run_background_reconciliation_job(
             paths.clone(),
             &gateway_listeners,
