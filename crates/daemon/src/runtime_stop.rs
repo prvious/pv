@@ -9,7 +9,7 @@ use platform::{BootSessionId, current_boot_session_id};
 use serde::{Deserialize, Serialize};
 use state::{PvPaths, fs};
 
-use crate::supervisor::monitor_subject;
+use crate::supervisor::{PostgresLock, monitor_subject, read_postgres_lock};
 use crate::{DaemonError, ProcessSupervisor, RuntimeReconciliationFailure, monitor};
 
 /// How long the previous daemon gets to exit after PV unloads its LaunchAgent.
@@ -186,7 +186,7 @@ pub fn stop_recorded_runtimes_blocking(paths: PvPaths) -> Result<(), DaemonError
 pub async fn stop_recorded_runtimes(paths: PvPaths) -> Result<(), DaemonError> {
     platform::require_capability(platform::PlatformCapability::ProcessContainment)?;
     if !fs::path_entry_exists(paths.run())? {
-        return Ok(());
+        return require_postgres_stopped(&paths);
     }
     require_directory(paths.run())?;
     let _jobs_lock = state::JobsLock::acquire(&paths)?;
@@ -221,10 +221,23 @@ pub async fn stop_recorded_runtimes(paths: PvPaths) -> Result<(), DaemonError> {
         }
     }
     if failures.is_empty() {
-        Ok(())
+        require_postgres_stopped(&paths)
     } else {
         Err(DaemonError::RuntimeStopFailures { failures })
     }
+}
+
+/// Verifies the database directories even when PV's runtime records are missing.
+pub fn require_postgres_stopped(paths: &PvPaths) -> Result<(), DaemonError> {
+    for track in fs::read_dir_paths(&paths.resources().join("postgres"))? {
+        if fs::path_is_directory(&track)?
+            && let Some(PostgresLock::CurrentBoot { path, .. }) =
+                read_postgres_lock(&track.join("data"))?
+        {
+            return Err(DaemonError::PostgresDataMayBeInUse { path });
+        }
+    }
+    Ok(())
 }
 
 /// Stops the recorded Gateway, so it no longer holds ports 80 and 443 when launchd opens them for

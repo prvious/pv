@@ -540,11 +540,14 @@ async fn postgres_takeover_restarts_only_after_a_proven_stop() -> Result<()> {
             .filter(|event| matches!(event.kind, EventKind::Started { .. }))
             .count();
         let ports_after_takeover = Database::open(&paths)?.assigned_ports()?;
+        let mut shutdown_without_records = None;
         if hide_run_directory {
             // Clean up any replacement before returning the old monitor to its control path.
-            crate::stop_recorded_runtimes(paths.clone()).await?;
+            shutdown_without_records = Some(crate::stop_recorded_runtimes(paths.clone()).await);
             state::fs::delete_dir_all(paths.run())?;
             state::fs::rename(&held_run, paths.run())?;
+            // This lock was written by the test. The fake does not know to remove it.
+            state::fs::remove_file(&data_config.with_file_name("postmaster.pid"))?;
         }
         let cleanup = runtimes.cleanup().await;
 
@@ -576,6 +579,10 @@ async fn postgres_takeover_restarts_only_after_a_proven_stop() -> Result<()> {
             if hide_run_directory {
                 assert_eq!(metadata_after_takeover, None);
                 assert_eq!(ports_after_takeover, assigned_ports);
+                assert!(matches!(
+                    shutdown_without_records,
+                    Some(Err(DaemonError::PostgresDataMayBeInUse { .. }))
+                ));
             } else {
                 assert_eq!(metadata_after_takeover, Some(incompatible_metadata));
             }
@@ -593,7 +600,7 @@ async fn postgres_takeover_restarts_only_after_a_proven_stop() -> Result<()> {
 }
 
 #[tokio::test]
-async fn postgres_reconciliation_ignores_an_earlier_boot_lock_with_a_reused_pid() -> Result<()> {
+async fn postgres_reconciliation_archives_an_earlier_boot_lock_with_a_reused_pid() -> Result<()> {
     let tempdir = tempdir()?;
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
@@ -605,11 +612,26 @@ async fn postgres_reconciliation_ignores_an_earlier_boot_lock_with_a_reused_pid(
 
     let previous_boot_time = platform::current_boot_time_secs()?.saturating_sub(1);
     write_postgres_lock(&paths, std::process::id(), previous_boot_time)?;
+    let data_dir = paths.resource_data_dir("postgres", POSTGRES_TRACK);
+    let lock_path = data_dir.join("postmaster.pid");
+    let old_lock = state::fs::read_to_string(&lock_path)?;
     let mut replacement = ManagedResourceFixtureGuard::new(&paths)?;
     let result = crate::project_env::reconcile_project_env(&paths, &project.id).await;
     let cleanup = replacement.cleanup().await;
     result?;
     cleanup?;
+    assert!(!state::fs::path_entry_exists(&lock_path)?);
+    let archived = state::fs::read_dir_paths(&data_dir)?
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.starts_with("postmaster.pid."))
+        })
+        .collect::<Vec<_>>();
+    let [archive] = archived.as_slice() else {
+        bail!("expected one archived Postgres lock, got {archived:?}");
+    };
+    assert_eq!(state::fs::read_to_string(archive)?, old_lock);
 
     Ok(())
 }

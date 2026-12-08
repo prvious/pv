@@ -319,6 +319,11 @@ pub enum DaemonError {
     UnprovenPostgresLock { path: camino::Utf8PathBuf },
 
     #[error(
+        "cannot confirm Postgres stopped using {path}. Stop the Postgres server or restart your computer, then retry this command"
+    )]
+    PostgresDataMayBeInUse { path: camino::Utf8PathBuf },
+
+    #[error(
         "cannot prove the previous runtime stopped using {path}; restart your computer, move that runtime record aside, then run `pv daemon:restart`"
     )]
     UnprovenUnmonitoredRuntime { path: camino::Utf8PathBuf },

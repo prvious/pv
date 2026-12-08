@@ -257,6 +257,20 @@ impl ProcessSupervisor {
         // A monitor left by a cancelled start or an earlier daemon must not outlive its subject.
         self.stop_subject(&spec.metadata_path, stop.signal, stop.grace())
             .await?;
+        if let Some(track) = subject.strip_prefix("resources/postgres/") {
+            let _reservation = MonitorReservation::acquire(&self.paths, &subject)?;
+            let data = self.paths.resource_data_dir("postgres", track);
+            match read_postgres_lock(&data)? {
+                Some(PostgresLock::EarlierBoot(path)) => {
+                    let timestamp = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
+                    fs::rename(&path, &data.join(format!("postmaster.pid.{timestamp}")))?;
+                }
+                Some(PostgresLock::CurrentBoot { path, .. }) => {
+                    return Err(DaemonError::UnprovenPostgresLock { path });
+                }
+                None => {}
+            }
+        }
 
         let state = monitor::start_monitor_with_listeners(
             &self.paths,
@@ -372,7 +386,7 @@ impl ProcessSupervisor {
         )
         .await
         .map_err(blocked)?;
-        if let Some((path, pid)) = self.current_postgres_lock(&subject)?
+        if let Some(PostgresLock::CurrentBoot { path, pid }) = self.postgres_lock(&subject)?
             && (platform::inspect_process_start_identity(pid)?.is_some()
                 || !process_group_has_exited(pid)?)
         {
@@ -398,7 +412,7 @@ impl ProcessSupervisor {
     ) -> Result<(), DaemonError> {
         // A current-boot lock can still belong to backends that escaped the Postgres
         // process group. With no monitor we have no exit status to prove they stopped.
-        if let Some((path, _pid)) = self.current_postgres_lock(subject)? {
+        if let Some(PostgresLock::CurrentBoot { path, .. }) = self.postgres_lock(subject)? {
             return Err(DaemonError::UnprovenPostgresLock { path });
         }
         let pid_path = metadata_path.with_extension("pid");
@@ -425,37 +439,11 @@ impl ProcessSupervisor {
         Ok(())
     }
 
-    fn current_postgres_lock(
-        &self,
-        subject: &str,
-    ) -> Result<Option<(Utf8PathBuf, u32)>, DaemonError> {
+    fn postgres_lock(&self, subject: &str) -> Result<Option<PostgresLock>, DaemonError> {
         let Some(track) = subject.strip_prefix("resources/postgres/") else {
             return Ok(None);
         };
-        let path = self
-            .paths
-            .resource_data_dir("postgres", track)
-            .join("postmaster.pid");
-        let Some(content) = read_optional_file(&path)? else {
-            return Ok(None);
-        };
-        let mut lines = content.lines();
-        let pid = lines
-            .next()
-            .and_then(|line| line.parse::<i32>().ok())
-            .and_then(i32::checked_abs)
-            .filter(|pid| *pid != 0)
-            .and_then(|pid| u32::try_from(pid).ok())
-            .ok_or_else(|| DaemonError::UnprovenPostgresLock { path: path.clone() })?;
-        // PostgreSQL stores the postmaster's Unix start time on line three. A PID can
-        // refer to an unrelated live process if the lock file survived a reboot.
-        if let Some(started_at) = lines.nth(1).and_then(|line| line.parse::<u64>().ok())
-            && started_at != 0
-            && started_at < platform::current_boot_time_secs()?
-        {
-            return Ok(None);
-        }
-        Ok(Some((path, pid)))
+        read_postgres_lock(&self.paths.resource_data_dir("postgres", track))
     }
 
     /// The runtime `spec` describes, if its monitor still runs it as recorded.
@@ -1412,6 +1400,35 @@ fn runtime_metadata_for_adoption(path: &Utf8Path) -> Result<Option<RuntimeMetada
         Err(DaemonError::Json(_)) => Ok(None),
         result => result,
     }
+}
+
+pub(crate) enum PostgresLock {
+    EarlierBoot(Utf8PathBuf),
+    CurrentBoot { path: Utf8PathBuf, pid: u32 },
+}
+
+pub(crate) fn read_postgres_lock(data: &Utf8Path) -> Result<Option<PostgresLock>, DaemonError> {
+    let path = data.join("postmaster.pid");
+    let Some(content) = read_optional_file(&path)? else {
+        return Ok(None);
+    };
+    let mut lines = content.lines();
+    let pid = lines
+        .next()
+        .and_then(|line| line.parse::<i32>().ok())
+        .and_then(i32::checked_abs)
+        .filter(|pid| *pid != 0)
+        .and_then(|pid| u32::try_from(pid).ok())
+        .ok_or_else(|| DaemonError::UnprovenPostgresLock { path: path.clone() })?;
+    // PostgreSQL stores the postmaster's Unix start time on line three. A PID can
+    // refer to an unrelated live process if the lock file survived a reboot.
+    if let Some(started_at) = lines.nth(1).and_then(|line| line.parse::<u64>().ok())
+        && started_at != 0
+        && started_at < platform::current_boot_time_secs()?
+    {
+        return Ok(Some(PostgresLock::EarlierBoot(path)));
+    }
+    Ok(Some(PostgresLock::CurrentBoot { path, pid }))
 }
 
 fn read_optional_file(path: &Utf8Path) -> Result<Option<String>, DaemonError> {

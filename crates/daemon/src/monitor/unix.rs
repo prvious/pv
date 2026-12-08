@@ -1331,13 +1331,13 @@ fn read_record(paths: &PvPaths, subject: &str) -> Result<Option<MonitorRecord>, 
 /// The monitor record at `path`, refusing one written under another protocol version: its
 /// identities and stop policy may not mean what this version reads them as.
 fn read_record_at(path: Utf8PathBuf) -> Result<Option<MonitorRecord>, DaemonError> {
-    match fs::read_to_string(&path) {
+    match fs::read_bytes(&path) {
         Ok(content) => {
             let corrupt = |source| DaemonError::CorruptMonitorRecord {
                 path: path.clone(),
                 source,
             };
-            let record: serde_json::Value = serde_json::from_str(&content).map_err(corrupt)?;
+            let record: serde_json::Value = serde_json::from_slice(&content).map_err(corrupt)?;
             if let Some(version) = record["version"].as_u64()
                 && version != u64::from(PROTOCOL_VERSION)
             {

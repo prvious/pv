@@ -6,6 +6,7 @@
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::process::CommandExt as _;
@@ -568,8 +569,18 @@ async fn recovery_never_signals_a_changed_foreign_or_previous_boot_runtime() -> 
     let foreign_recovery = daemon::recover_monitor(&harness.paths, SUBJECT).await;
     let foreign_records = state::fs::path_exists(&harness.monitor_dir().join("monitor.json"));
     let record_path = harness.monitor_dir().join("monitor.json");
-    state::fs::write_sensitive_file(&record_path, r#"{"version":1,"boot_session_id":"#)?;
-    let corrupt_recovery = daemon::recover_monitor(&harness.paths, SUBJECT).await;
+    for corrupt_record in [
+        br#"{"version":1,"boot_session_id":"#.as_slice(),
+        b"{\"version\":1,\"subject\":\"\xff\"}",
+    ] {
+        state::fs::remove_file_if_exists(&record_path)?;
+        state::fs::open_append_file(&record_path)?.write_all(corrupt_record)?;
+        let recovery = daemon::recover_monitor(&harness.paths, SUBJECT).await;
+        assert!(
+            matches!(recovery, Err(DaemonError::CorruptMonitorRecord { .. })),
+            "{recovery:?}"
+        );
+    }
     // The truncated record cannot prove which boot it came from. Moving it aside manually
     // after a restart leaves an empty reservation that can be recovered without signalling.
     state::fs::rename(
@@ -594,10 +605,6 @@ async fn recovery_never_signals_a_changed_foreign_or_previous_boot_runtime() -> 
         Err(DaemonError::IncompatibleMonitorRecord { .. })
     ));
     assert!(foreign_records);
-    assert!(matches!(
-        corrupt_recovery,
-        Err(DaemonError::CorruptMonitorRecord { .. })
-    ));
     assert!(matches!(
         changed_recovery,
         Err(DaemonError::RuntimeProcessIdentityChanged { pid: refused }) if refused == pid

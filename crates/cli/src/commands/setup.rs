@@ -968,6 +968,7 @@ fn remove_default_state(paths: &PvPaths, streams: &mut Streams<'_>) -> Result<()
 }
 
 fn prune_state(paths: &PvPaths, streams: &mut Streams<'_>) -> Result<(), ExecuteError> {
+    ::daemon::require_postgres_stopped(paths)?;
     state::fs::remove_daemon_socket(paths)?;
     let output = &mut streams.out;
 

@@ -242,6 +242,14 @@ pub fn read_to_string(path: &Utf8Path) -> Result<String, StateError> {
 
 #[expect(
     clippy::disallowed_methods,
+    reason = "PV filesystem helper owns direct filesystem access"
+)]
+pub fn read_bytes(path: &Utf8Path) -> Result<Vec<u8>, StateError> {
+    std::fs::read(path).map_err(|source| StateError::filesystem(path.to_path_buf(), source))
+}
+
+#[expect(
+    clippy::disallowed_methods,
     reason = "PV filesystem helper owns path canonicalization"
 )]
 pub fn canonicalize(path: &Utf8Path) -> Result<Utf8PathBuf, StateError> {

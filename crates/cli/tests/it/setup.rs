@@ -53,6 +53,34 @@ fn uninstall_stops_live_runtime_before_removing_files() -> anyhow::Result<()> {
 }
 
 #[test]
+fn disable_and_prune_preserve_postgres_data_when_its_lock_is_the_only_record() -> anyhow::Result<()>
+{
+    let tempdir = tempdir()?;
+    let fixture = Fixture::new(tempdir.path());
+    let data = fixture.paths.resource_data_dir("postgres", "18");
+    let lock = data.join("postmaster.pid");
+    let lock_contents = format!(
+        "{}\n{data}\n{}\n",
+        std::process::id(),
+        platform::current_boot_time_secs()?
+    );
+    write_file(&lock, &lock_contents)?;
+    let database_file = data.join("PG_VERSION");
+    write_file(&database_file, "18\n")?;
+
+    for arguments in [
+        &["daemon:disable"][..],
+        &["uninstall", "--prune", "--force"][..],
+    ] {
+        let output = run_pv(arguments, fixture.environment.as_ref())?;
+        assert_eq!(output.exit_code, ExitCode::FAILURE, "{output:?}");
+        assert_eq!(state::fs::read_to_string(&lock)?, lock_contents);
+        assert_eq!(state::fs::read_to_string(&database_file)?, "18\n");
+    }
+    Ok(())
+}
+
+#[test]
 fn uninstall_keeps_recovery_files_when_runtime_identity_is_unproven() -> anyhow::Result<()> {
     for arguments in [&["uninstall"][..], &["uninstall", "--prune", "--force"][..]] {
         let tempdir = tempdir()?;
