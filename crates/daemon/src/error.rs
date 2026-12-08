@@ -297,12 +297,26 @@ pub enum DaemonError {
     InvalidRuntimeRecord { path: camino::Utf8PathBuf },
 
     #[error(
-        "cannot read monitor record {path}: {reason}; run `pv daemon:disable` with the PV version that started the runtime, then run `pv setup` with this version"
+        "monitor record {path} uses unsupported protocol {version}; run `pv daemon:disable` with the PV version that started the runtime, then run `pv setup` with this version"
     )]
-    UnreadableMonitorRecord {
+    IncompatibleMonitorRecord {
         path: camino::Utf8PathBuf,
-        reason: String,
+        version: u64,
     },
+
+    #[error(
+        "monitor record {path} is corrupt: {source}; restart your computer, move the corrupt record and any runtime metadata for that service aside, then run `pv setup`"
+    )]
+    CorruptMonitorRecord {
+        path: camino::Utf8PathBuf,
+        #[source]
+        source: JsonError,
+    },
+
+    #[error(
+        "cannot prove Postgres stopped using {path}; stop the existing Postgres server or restart your computer, then run `pv setup`"
+    )]
+    UnprovenPostgresLock { path: camino::Utf8PathBuf },
 
     #[error(
         "cannot prove the previous runtime stopped using {path}; restart your computer, move that runtime record aside, then run `pv daemon:restart`"

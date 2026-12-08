@@ -527,8 +527,8 @@ fn seed_resource_state(paths: &PvPaths) -> anyhow::Result<()> {
             name: "postgres".to_string(),
             track: "16".to_string(),
         },
-        RuntimeObservedStatus::Running,
-        Some("Managed Resource runtime is ready"),
+        RuntimeObservedStatus::Failed,
+        Some("Cannot prove Postgres stopped. Restart your computer, then run `pv setup`."),
     )?;
     database.record_runtime_observed_snapshot(
         RuntimeSubject::Resource {

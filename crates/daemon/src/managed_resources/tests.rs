@@ -482,7 +482,12 @@ async fn postgres_reconciliation_creates_database_allocation_and_renders_env() -
 
 #[tokio::test]
 async fn postgres_takeover_restarts_only_after_a_proven_stop() -> Result<()> {
-    for hidden_file in [None, Some("sock"), Some("monitor.json")] {
+    for (hidden_file, hide_run_directory) in [
+        (None, false),
+        (Some("sock"), false),
+        (Some("monitor.json"), false),
+        (None, true),
+    ] {
         let tempdir = tempdir()?;
         let paths = PvPaths::for_home(tempdir.path().join("home"));
         let project =
@@ -506,9 +511,15 @@ async fn postgres_takeover_restarts_only_after_a_proven_stop() -> Result<()> {
         state::fs::write_sensitive_file(&data_config, &untouched_config)?;
         let incompatible_metadata = format!(r#"{{"pid":{original_pid},"name":[]}}"#);
         state::fs::write_sensitive_file(&metadata, &incompatible_metadata)?;
+        let assigned_ports = Database::open(&paths)?.assigned_ports()?;
 
         let monitor_dir = paths.monitor_dir(&format!("resources/postgres/{POSTGRES_TRACK}"));
         let held_path = monitor_dir.join("held");
+        let held_run = paths.root().join("held-run");
+        if hide_run_directory {
+            write_postgres_lock(&paths, original_pid, platform::current_boot_time_secs()?)?;
+            state::fs::rename(paths.run(), &held_run)?;
+        }
         if let Some(file) = hidden_file {
             state::fs::rename(&monitor_dir.join(file), &held_path)?;
         }
@@ -518,7 +529,9 @@ async fn postgres_takeover_restarts_only_after_a_proven_stop() -> Result<()> {
         }
 
         let configs_after_takeover = state::fs::read_to_string(&data_config)?;
-        let metadata_after_takeover = state::fs::read_to_string(&metadata)?;
+        let metadata_after_takeover = state::fs::path_entry_exists(&metadata)?
+            .then(|| state::fs::read_to_string(&metadata))
+            .transpose()?;
         let old_runtime_is_live = platform::process_group_has_live_members(original_pid)?;
         let states = Database::open(&paths)?.runtime_observed_states()?;
         let events = fake.events()?;
@@ -526,9 +539,16 @@ async fn postgres_takeover_restarts_only_after_a_proven_stop() -> Result<()> {
             .iter()
             .filter(|event| matches!(event.kind, EventKind::Started { .. }))
             .count();
+        let ports_after_takeover = Database::open(&paths)?.assigned_ports()?;
+        if hide_run_directory {
+            // Clean up any replacement before returning the old monitor to its control path.
+            crate::stop_recorded_runtimes(paths.clone()).await?;
+            state::fs::delete_dir_all(paths.run())?;
+            state::fs::rename(&held_run, paths.run())?;
+        }
         let cleanup = runtimes.cleanup().await;
 
-        if hidden_file.is_none() {
+        if hidden_file.is_none() && !hide_run_directory {
             result?;
             assert_eq!(starts, 2);
             let lifecycle: Vec<_> = events
@@ -553,7 +573,12 @@ async fn postgres_takeover_restarts_only_after_a_proven_stop() -> Result<()> {
             assert_eq!(starts, 1);
             assert!(old_runtime_is_live);
             assert_eq!(configs_after_takeover, untouched_config);
-            assert_eq!(metadata_after_takeover, incompatible_metadata);
+            if hide_run_directory {
+                assert_eq!(metadata_after_takeover, None);
+                assert_eq!(ports_after_takeover, assigned_ports);
+            } else {
+                assert_eq!(metadata_after_takeover, Some(incompatible_metadata));
+            }
             assert!(runtime_has_status_for_resource(
                 &states,
                 "postgres",
@@ -564,6 +589,37 @@ async fn postgres_takeover_restarts_only_after_a_proven_stop() -> Result<()> {
         cleanup?;
     }
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_reconciliation_ignores_an_earlier_boot_lock_with_a_reused_pid() -> Result<()> {
+    let tempdir = tempdir()?;
+    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
+    let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
+    seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
+    reserve_postgres_port(&paths)?;
+    crate::project_env::reconcile_project_env(&paths, &project.id).await?;
+    runtimes.cleanup().await?;
+
+    let previous_boot_time = platform::current_boot_time_secs()?.saturating_sub(1);
+    write_postgres_lock(&paths, std::process::id(), previous_boot_time)?;
+    let mut replacement = ManagedResourceFixtureGuard::new(&paths)?;
+    let result = crate::project_env::reconcile_project_env(&paths, &project.id).await;
+    let cleanup = replacement.cleanup().await;
+    result?;
+    cleanup?;
+
+    Ok(())
+}
+
+fn write_postgres_lock(paths: &PvPaths, pid: u32, started_at: u64) -> Result<()> {
+    let data_dir = paths.resource_data_dir("postgres", POSTGRES_TRACK);
+    state::fs::write_sensitive_file(
+        &data_dir.join("postmaster.pid"),
+        &format!("{pid}\n{data_dir}\n{started_at}\n"),
+    )?;
     Ok(())
 }
 

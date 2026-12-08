@@ -94,6 +94,11 @@ pub fn current_boot_session_id() -> Result<BootSessionId, crate::PlatformError> 
     implementation::current_boot_session_id()
 }
 
+/// Wall-clock boot time in Unix seconds, for checking records that lack a kernel boot ID.
+pub fn current_boot_time_secs() -> Result<u64, crate::PlatformError> {
+    implementation::current_boot_time_secs()
+}
+
 pub fn inspect_process_identity(pid: u32) -> Result<Option<ProcessIdentity>, crate::PlatformError> {
     implementation::inspect_process_identity(pid)
 }

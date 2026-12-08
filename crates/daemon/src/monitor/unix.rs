@@ -1333,20 +1333,18 @@ fn read_record(paths: &PvPaths, subject: &str) -> Result<Option<MonitorRecord>, 
 fn read_record_at(path: Utf8PathBuf) -> Result<Option<MonitorRecord>, DaemonError> {
     match fs::read_to_string(&path) {
         Ok(content) => {
-            let record: MonitorRecord = serde_json::from_str(&content).map_err(|error| {
-                DaemonError::UnreadableMonitorRecord {
-                    path: path.clone(),
-                    reason: error.to_string(),
-                }
-            })?;
-            if record.version != PROTOCOL_VERSION {
-                return Err(DaemonError::UnreadableMonitorRecord {
-                    path,
-                    reason: format!("unsupported monitor protocol {}", record.version),
-                });
+            let corrupt = |source| DaemonError::CorruptMonitorRecord {
+                path: path.clone(),
+                source,
+            };
+            let record: serde_json::Value = serde_json::from_str(&content).map_err(corrupt)?;
+            if let Some(version) = record["version"].as_u64()
+                && version != u64::from(PROTOCOL_VERSION)
+            {
+                return Err(DaemonError::IncompatibleMonitorRecord { path, version });
             }
 
-            Ok(Some(record))
+            Ok(Some(serde_json::from_value(record).map_err(corrupt)?))
         }
         Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
             Ok(None)

@@ -193,15 +193,27 @@ pub async fn stop_recorded_runtimes(paths: PvPaths) -> Result<(), DaemonError> {
     let records = runtime_records(&paths)?;
     let supervisor = ProcessSupervisor::new(paths.clone());
     let mut failures = Vec::new();
+    let mut stopped_subjects = BTreeSet::new();
     // Every runtime started since monitors, including one whose record never got written.
     for subject in monitor::recorded_monitor_subjects(&paths)? {
-        if let Err(error) = supervisor.stop_monitored_for_shutdown(&subject).await {
-            failures.push(RuntimeReconciliationFailure::new(subject, error));
+        match supervisor.stop_monitored_for_shutdown(&subject).await {
+            Ok(true) => {
+                stopped_subjects.insert(subject);
+            }
+            Ok(false) => {}
+            Err(error) => failures.push(RuntimeReconciliationFailure::new(subject, error)),
         }
     }
     // Only proofs remain once a monitored runtime is gone; one still running keeps them.
     for metadata_path in records {
-        if let Err(error) = remove_record_without_monitor(&paths, &metadata_path) {
+        let subject = monitor_subject(&paths, &metadata_path)?;
+        if let Err(error) = remove_record_without_monitor(
+            &paths,
+            &supervisor,
+            &metadata_path,
+            &subject,
+            stopped_subjects.contains(&subject),
+        ) {
             failures.push(RuntimeReconciliationFailure::new(
                 metadata_path.to_string(),
                 error,
@@ -232,8 +244,9 @@ async fn stop_recorded_gateway(paths: PvPaths) -> Result<(), DaemonError> {
     // A monitor that is still starting holds the listeners and its reservation before it publishes
     // the record a stop needs, so stop until no monitor holds the reservation.
     let deadline = Deadline::after(&GATEWAY_MONITOR_START);
+    let mut stop_proven = false;
     loop {
-        supervisor.stop_monitored_for_shutdown(&subject).await?;
+        stop_proven |= supervisor.stop_monitored_for_shutdown(&subject).await?;
         match state::MonitorReservation::acquire(&paths, &subject) {
             Ok(_reservation) => break,
             Err(state::StateError::CoordinationLockHeld { .. }) if !deadline.is_expired() => {
@@ -243,19 +256,27 @@ async fn stop_recorded_gateway(paths: PvPaths) -> Result<(), DaemonError> {
         }
     }
 
-    remove_record_without_monitor(&paths, &metadata_path)
+    remove_record_without_monitor(&paths, &supervisor, &metadata_path, &subject, stop_proven)
 }
 
 fn remove_record_without_monitor(
     paths: &PvPaths,
+    supervisor: &ProcessSupervisor,
     metadata_path: &Utf8Path,
+    subject: &str,
+    stop_proven: bool,
 ) -> Result<(), DaemonError> {
-    let subject = monitor_subject(paths, metadata_path)?;
-    if monitor::recorded_monitor_instance(paths, &subject)?.is_none() {
-        fs::remove_file_if_exists(metadata_path)?;
+    if monitor::recorded_monitor_instance(paths, subject)?.is_some() {
+        return Ok(());
     }
-
-    Ok(())
+    let _reservation = state::MonitorReservation::acquire(paths, subject)?;
+    if monitor::recorded_monitor_instance(paths, subject)?.is_some() {
+        return Ok(());
+    }
+    if !stop_proven {
+        supervisor.require_no_unmonitored_runtime(metadata_path, subject)?;
+    }
+    Ok(fs::remove_file_if_exists(metadata_path)?)
 }
 
 /// The path of every runtime's JSON record.

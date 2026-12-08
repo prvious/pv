@@ -18,9 +18,10 @@ RESOURCE  TRACK  STATE          PROJECTS  VERSION
 mailpit   1      ● running      0         1.20.0-pv1
 mysql     8.0    ● running      0         8.0.36-pv1
 php       8.4    ○ not-running  0         8.4.8-pv1
-postgres  16     ● running      0         16.4-pv1
+postgres  16     ✗ failed       0         16.4-pv1
 redis     7      ● running      0         7.2.5-pv1
 rustfs    1      ● running      0         1.0.0-pv1
+   postgres 16: Cannot prove Postgres stopped. Restart your computer, then run `pv setup`.
 
 RUNTIMES
 ●  worker:8.4  running
