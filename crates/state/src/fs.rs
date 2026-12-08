@@ -260,6 +260,20 @@ pub fn read_dir_paths(path: &Utf8Path) -> Result<Vec<Utf8PathBuf>, StateError> {
     read_dir_utf8_paths(path)
 }
 
+/// The device and inode of the file at `path`, following symlinks.
+#[cfg(unix)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "PV filesystem helper owns direct file metadata reads"
+)]
+pub fn file_identity(path: &Utf8Path) -> Result<Option<(u64, u64)>, StateError> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(Some((metadata.dev(), metadata.ino()))),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(StateError::filesystem(path.to_path_buf(), source)),
+    }
+}
+
 pub fn modified_at(path: &Utf8Path) -> Result<Option<SystemTime>, StateError> {
     match file_modified_at(path) {
         Ok(modified_at) => Ok(Some(modified_at)),

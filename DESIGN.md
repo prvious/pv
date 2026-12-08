@@ -1819,7 +1819,7 @@ When showing the last N lines, `pv logs` includes recent rotated log files if th
 
 `pv logs --follow` shows the last N lines first, then streams new lines. `pv logs --follow -n 0` streams only new lines.
 
-`pv logs --follow` uses rotated files only for the initial last-N output. After startup, it follows active log files only.
+`pv logs --follow` uses existing archives for its initial last-N output. If an active log is renamed while PV follows it, PV reads the remaining complete lines from that file before continuing from the start of its replacement.
 
 When `pv logs --follow` streams multiple files, PV prefixes each line with the source, such as `daemon`, `launchd:stdout`, or `launchd:stderr`.
 

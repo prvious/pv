@@ -1,5 +1,7 @@
 use std::io::{self, Write as _};
 #[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
+#[cfg(unix)]
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -22,6 +24,7 @@ use crate::monitor::rotation;
 struct DaemonLog {
     path: Utf8PathBuf,
     file: std::fs::File,
+    identity: (u64, u64),
     bytes: u64,
 }
 
@@ -29,8 +32,13 @@ struct DaemonLog {
 impl DaemonLog {
     fn open(path: Utf8PathBuf) -> Result<Self, DaemonError> {
         let file = state::fs::open_private_log_file(&path)?;
-        let bytes = file.metadata()?.len();
-        Ok(Self { path, file, bytes })
+        let metadata = file.metadata()?;
+        Ok(Self {
+            path,
+            file,
+            identity: (metadata.dev(), metadata.ino()),
+            bytes: metadata.len(),
+        })
     }
 }
 
@@ -781,7 +789,9 @@ fn append_line(paths: &PvPaths, line: &str) -> Result<(), DaemonError> {
     let mut cached = DAEMON_LOG
         .lock()
         .map_err(|error| io::Error::other(error.to_string()))?;
-    if cached.as_ref().is_some_and(|log| log.path != path) {
+    if let Some(log) = &*cached
+        && (log.path != path || state::fs::file_identity(&path)? != Some(log.identity))
+    {
         *cached = None;
     }
     let log = match cached.as_mut() {
@@ -797,8 +807,9 @@ fn append_line(paths: &PvPaths, line: &str) -> Result<(), DaemonError> {
     log.bytes += line.len() as u64;
     if log.bytes >= rotation::ROTATION_BYTES {
         let archive = rotation::next_archive_path(paths.logs(), "daemon")?;
-        state::fs::rename(&path, &archive)?;
+        let renamed = state::fs::rename(&path, &archive);
         *cached = None;
+        renamed?;
         *cached = Some(DaemonLog::open(path)?);
         rotation::prune(paths.logs(), "daemon")?;
     }
@@ -843,6 +854,31 @@ mod tests {
     use state::PvPaths;
 
     use super::{PhaseOutcome, ReconciliationPhase, ReconciliationPhaseLog, job_started};
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_log_reopens_after_deletion_and_replacement() -> anyhow::Result<()> {
+        let tempdir = tempdir()?;
+        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let path = paths.daemon_log();
+        super::append_line(&paths, "before deletion\n")?;
+        state::fs::remove_file(&path)?;
+
+        super::append_line(&paths, "after deletion\n")?;
+        assert_eq!(state::fs::read_to_string(&path)?, "after deletion\n");
+
+        let renamed = path.with_extension("previous");
+        state::fs::rename(&path, &renamed)?;
+        state::fs::write_sensitive_file(&path, "replacement\n")?;
+        super::append_line(&paths, "after replacement\n")?;
+        assert_eq!(
+            state::fs::read_to_string(&path)?,
+            "replacement\nafter replacement\n"
+        );
+        assert_eq!(state::fs::read_to_string(&renamed)?, "after deletion\n");
+
+        Ok(())
+    }
 
     #[test]
     fn concurrent_phase_and_job_events_remain_complete_json_lines() -> anyhow::Result<()> {
