@@ -911,6 +911,41 @@ jobs:
             --env PV_COMMIT --env PV_BUILD_RUN_ID --env GITHUB_TOKEN \
             --env PV_ARTIFACT_OUT_DIR=/work/pv-artifacts --env PV_ARTIFACT_RECORD_DIR=/work/pv-records \
             pv-linux-builder sh scripts/linux/build-artifact.sh
+      - name: Diagnose FrankenPHP extension startup
+        if: ${{ failure() && matrix.resource == 'php' }}
+        run: |
+          docker run --rm --init -i --user 0 --cap-add SYS_PTRACE \
+            --mount "type=bind,src=$RUNNER_TEMP,dst=/work" \
+            pv-linux-builder sh -s <<'DIAGNOSE'
+          set -eu
+          ulimit -c 0
+          binary=$(find /work/pv-artifacts/work -path '*/frankenphp-*/bin/frankenphp' -print -quit)
+          [ -n "$binary" ] || exit 0
+          root=${binary%/bin/frankenphp}
+          scan=$(mktemp -d)
+          all=$(mktemp -d)
+          failing=
+          for module in "$root"/lib/php/extensions/*.so; do
+            [ -f "$module" ] || continue
+            directive=extension
+            if [ "${module##*/}" = xdebug.so ]; then directive=zend_extension; fi
+            printf '%s=%s\n' "$directive" "$module" >"$all/${module##*/}.ini"
+            cp "$all/${module##*/}.ini" "$scan/module.ini"
+            status=0
+            PHP_INI_SCAN_DIR="$scan" "$binary" php-cli -r 'echo "PHP executed\n";' || status=$?
+            printf '%s status %s\n' "${module##*/}" "$status"
+            if [ "$status" -eq 139 ]; then failing=$module; fi
+          done
+          if [ -n "$failing" ]; then
+            cp "$all/${failing##*/}.ini" "$scan/module.ini"
+          else
+            scan=$all
+          fi
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends gdb
+          PHP_INI_SCAN_DIR="$scan" gdb -q -batch -ex 'set debuginfod enabled off' \
+            -ex run -ex bt --args "$binary" php-cli -r 'echo "PHP executed\n";'
+          DIAGNOSE
       - name: Upload Linux build failure logs
         if: ${{ failure() }}
         uses: actions/upload-artifact@v7
