@@ -13,6 +13,26 @@ mode=$1
 directory=$2
 [[ $directory = /* ]] || directory=./$directory
 baseline=$directory/snapshot.json
+if [[ $mode == compare && ! -f $baseline ]]; then
+  printf 'Missing baseline %s. Run snapshot before reinstalling.\n' "$baseline" >&2
+  exit 2
+fi
+
+# Status returns 1 for a valid report with failures, even when its daemon is healthy.
+status_exit=0
+status_report=$(pv status --json) || status_exit=$?
+if ! jq -e '.daemon.socket == "healthy"' <<< "$status_report" > /dev/null; then
+  printf "PV's daemon is not running or its socket is unhealthy. Start it with 'pv daemon:restart'.\n" >&2
+  exit 2
+fi
+if [[ $status_exit != 0 ]]; then
+  jq -e '.overall == "failed"' <<< "$status_report" > /dev/null
+fi
+if [[ $mode == compare ]] && ! jq -e '.status.daemon.socket == "healthy"' "$baseline" > /dev/null; then
+  printf 'The baseline lacks a healthy daemon report. Run snapshot with PV running before reinstalling.\n' >&2
+  exit 2
+fi
+
 if [[ $mode == snapshot ]]; then
   if [[ -d $baseline ]]; then
     printf 'Expected a snapshot file at %s.\n' "$baseline" >&2
@@ -21,21 +41,14 @@ if [[ $mode == snapshot ]]; then
   mkdir -p -- "$directory"
   scratch=$(mktemp -d "$directory/.pv-reinstall.XXXXXX")
 else
-  if [[ ! -f $baseline ]]; then
-    printf 'Missing baseline %s. Run snapshot before reinstalling.\n' "$baseline" >&2
-    exit 2
-  fi
   scratch=$(mktemp -d "${TMPDIR:-/tmp}/pv-reinstall.XXXXXX")
 fi
 trap 'rm -rf -- "$scratch"' EXIT
 
+printf '%s\n' "$status_report" > "$scratch/status.json"
 pv list --json > "$scratch/projects.json"
 pv mysql:list --json > "$scratch/mysql.json"
 pv postgres:list --json > "$scratch/postgres.json"
-# Status returns 1 for a valid report with failures.
-if ! pv status --json > "$scratch/status.json"; then
-  jq -e '.overall == "failed"' "$scratch/status.json" > /dev/null
-fi
 
 sql_contexts='[]'
 if jq -es 'any(.[].tracks[]; .status == "running")' \
@@ -82,6 +95,7 @@ list_databases() {
 list_databases mysql > "$scratch/mysql-catalogs.json"
 list_databases postgres > "$scratch/postgres-catalogs.json"
 
+count_running='def count_running: [.runtimes[], .managed_resources[] | select(.status == "running")] | length;'
 jq -nS \
   --slurpfile projects "$scratch/projects.json" \
   --slurpfile status "$scratch/status.json" \
@@ -89,25 +103,47 @@ jq -nS \
   --slurpfile mysql_catalogs "$scratch/mysql-catalogs.json" \
   --slurpfile postgres "$scratch/postgres.json" \
   --slurpfile postgres_catalogs "$scratch/postgres-catalogs.json" \
-  '{
+  "$count_running"'{
     projects: $projects[0].projects,
     status: $status[0],
-    running_services: ([$status[0].runtimes[] | select(.status == "running")] | length),
+    running_services: ($status[0] | count_running),
     mysql: {tracks: $mysql[0].tracks, catalogs: $mysql_catalogs[0]},
     postgres: {tracks: $postgres[0].tracks, catalogs: $postgres_catalogs[0]}
   }' > "$scratch/snapshot.json"
 
+report_unchecked_databases() {
+  jq -r --arg label "$1" '
+    (.mysql.tracks[], .postgres.tracks[])
+    | select(.status != "running")
+    | "\($label)\(.resource) \(.track): not checked (\(if .status == "not-running" then "stopped" else .status end))"
+  ' "$2"
+}
+
 if [[ $mode == snapshot ]]; then
   mv -f -- "$scratch/snapshot.json" "$baseline"
   printf 'Saved snapshot to %s\n' "$baseline"
+  report_unchecked_databases '' "$baseline"
 else
-  # A fresh observation of the same state should compare equal.
-  normalize='del(
-    .status.runtimes[].observed_at, .status.projects[].observed_at,
-    .status.recent_errors[].started_at, .status.recent_errors[].finished_at
-  )'
+  normalize="$count_running"'
+    def database_summary: {tracks: (.tracks | map({resource, track, status}) | sort_by(.resource, .track)), catalogs};
+    {
+      projects: (.projects | map({slug, hostname, mode, php, status, env, resources: (.resources | sort_by(.resource, .track))}) | sort_by(.slug)),
+      status: (.status | {
+        overall,
+        daemon: (.daemon | {state, registration, socket}),
+        integrations: (.integrations | {dns, ca}),
+        managed_resources: (.managed_resources | map({name, track, desired, status}) | sort_by(.name, .track)),
+        runtimes: (.runtimes | map({subject, status}) | sort_by(.subject)),
+        projects: (.projects | map({slug, hostname, mode, env_status}) | sort_by(.slug))
+      }),
+      running_services: (.status | count_running),
+      mysql: (.mysql | database_summary),
+      postgres: (.postgres | database_summary)
+    }'
   jq -S "$normalize" "$baseline" > "$scratch/before.json"
   jq -S "$normalize" "$scratch/snapshot.json" > "$scratch/after.json"
+  report_unchecked_databases 'Before: ' "$baseline"
+  report_unchecked_databases 'After: ' "$scratch/snapshot.json"
   diff -u -L before -L after "$scratch/before.json" "$scratch/after.json"
   printf 'PV snapshots match.\n'
 fi
