@@ -54,7 +54,7 @@ Windows is a committed subsequent platform. The installed application and runtim
 
 Native Windows compile support and explicit unsupported behavior do not make Windows supported or authorize publishing Windows binaries.
 
-Resource and application manifests recognize `linux-amd64` and `linux-arm64` alongside the two macOS platforms. Publishing entries for a new platform or Managed Resource must preserve access to entries that installed copies of PV understand. PV logs skipped entries and ignored fields, and publication rejects unknown resources, platforms, and fields.
+Tolerant PV releases log and skip entries with unfamiliar Managed Resources, platforms, or values so other entries remain usable. Before publishing any of these additions, update every machine to a tolerant PV release because earlier readers can reject the entire manifest.
 
 The design may use macOS-specific primitives where they materially improve the v1 experience, including launch agents for daemon startup and the macOS System keychain for local CA trust.
 
@@ -1075,7 +1075,7 @@ Managed Resource updates are atomic. PV installs the new artifact side-by-side, 
 
 After a successful Managed Resource update, PV keeps the current artifact revision plus one previous artifact revision per track for rollback. Older non-current artifact revisions are pruned. Mutable data/config outside `releases/` is never pruned by update cleanup.
 
-PV v1 relies on HTTPS trust for the artifact manifest itself plus SHA-256 verification for each downloaded artifact archive. PV v1 does not require cryptographic manifest signatures. The manifest format should allow signatures to be added later without breaking compatibility.
+PV v1 relies on HTTPS trust for the artifact manifest itself plus SHA-256 verification for each downloaded artifact archive. PV v1 does not require cryptographic manifest signatures. The manifest format should allow signatures to be added later without breaking compatibility. A manifest can add another digest alongside SHA-256. Replacing SHA-256 or changing the archive encoding requires a new manifest format at a new address.
 
 Public v1 should support separate Managed Resource artifacts for both Apple Silicon and Intel macOS: `darwin-arm64` and `darwin-amd64`. PV v1 does not use universal macOS Managed Resource artifacts. If build complexity blocks progress, Apple Silicon-only is acceptable for an initial preview, but not as the intended public v1 scope.
 

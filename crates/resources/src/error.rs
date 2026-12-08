@@ -81,6 +81,9 @@ pub enum ResourcesError {
     #[error("unsupported artifact platform `{platform}`")]
     UnsupportedPlatform { platform: String },
 
+    #[error("unknown value `{value}` for artifact field `{field}`")]
+    UnknownArtifactValue { field: &'static str, value: String },
+
     #[error("artifact selection is ambiguous for {resource} track {track} on {platform}")]
     AmbiguousArtifactSelection {
         resource: String,

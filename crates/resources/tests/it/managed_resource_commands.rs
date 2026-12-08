@@ -10,14 +10,14 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use insta::assert_debug_snapshot;
 use resources::{
-    ArtifactDownloader, ArtifactManifestSource, DownloadProgress, DownloadProgressEvent,
-    ManagedResourceCommandError, ManagedResourceCommands, ManagedResourceInstall,
-    ManagedResourceRemovalIntent, ManagedResourceTrack, ManagedResourceUninstallOptions,
-    ManagedResourceUpdate, ManagedResourceUpdateCheck, ManagedResourceUpdateCheckTrack,
-    ManagedResourceUpdateStatus, NoDownloadProgress, PHP_TRACK_DEFAULT_INI, ResourceAdapter,
-    ResourceHttpClient, ResourceName, ResourceOperation, ResourceOperationEvent,
-    ResourceOperationOutcome, ResourcesError, TargetPlatform, TrackName, TrackSelector,
-    composer_adapter, frankenphp_adapter, php_adapter, php_track_defaults,
+    ArtifactDownloader, ArtifactManifest, ArtifactManifestSource, DownloadProgress,
+    DownloadProgressEvent, ManagedResourceCommandError, ManagedResourceCommands,
+    ManagedResourceInstall, ManagedResourceRemovalIntent, ManagedResourceTrack,
+    ManagedResourceUninstallOptions, ManagedResourceUpdate, ManagedResourceUpdateCheck,
+    ManagedResourceUpdateCheckTrack, ManagedResourceUpdateStatus, NoDownloadProgress,
+    PHP_TRACK_DEFAULT_INI, ResourceAdapter, ResourceHttpClient, ResourceName, ResourceOperation,
+    ResourceOperationEvent, ResourceOperationOutcome, ResourcesError, TargetPlatform, TrackName,
+    TrackSelector, composer_adapter, frankenphp_adapter, php_adapter, php_track_defaults,
 };
 use sha2::{Digest, Sha256};
 use state::{Database, ManagedResourceTrackRecord, PvPaths, fs};
@@ -58,6 +58,46 @@ fn managed_resource_commands_install_update_list_and_uninstall_fake_adapter() ->
         removal_intent_summary(&removal_intent),
         track_records_summary(&listed_after_uninstall, tempdir.path())?,
         state_after_uninstall,
+    ));
+
+    Ok(())
+}
+
+#[test]
+fn managed_resource_commands_install_redis_when_php_has_an_unknown_load_kind() -> Result<()> {
+    let tempdir = tempdir()?;
+    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let target = TargetPlatform::DarwinArm64;
+    let commands = ManagedResourceCommands::new(paths, MANIFEST_URL, target);
+    let redis = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
+    let redis_artifact = fixture_artifact("7.2.5-pv1", "redis")?;
+    let php_artifact = runtime_fixture_artifact("php", "8.4.8-pv1", "bin/php", "php 8.4")?;
+    let manifest = manifest_with_resources(&[
+        manifest_resource("php", "8.4", vec![manifest_track("8.4", vec![&php_artifact])]),
+        manifest_resource("redis", "7.2", vec![manifest_track("7.2", vec![&redis_artifact])]),
+    ])
+    .replacen(
+        r#""artifact_version": "8.4.8-pv1","#,
+        r#""artifact_version": "8.4.8-pv1",
+            "php_extensions": [{"name": "redis", "load_kind": "future_extension", "path": "lib/redis.so"}],"#,
+        1,
+    );
+    let client = ScriptedClient::new()
+        .with_text(&manifest)
+        .with_bytes(redis_artifact.bytes());
+
+    let installed = commands.install(&redis, TrackSelector::Latest, &client)?;
+    assert_eq!(installed.artifact_version().as_str(), "7.2.5-pv1");
+
+    let parsed = ArtifactManifest::parse(&manifest)?;
+    assert!(matches!(
+        parsed.select_latest(&ResourceName::new("php")?, &TrackName::new("8.4")?, target),
+        Err(ResourcesError::NoInstallableArtifact { .. })
+    ));
+    assert_debug_snapshot!(parsed.warnings());
+    assert!(matches!(
+        ArtifactManifest::parse_strict(&manifest),
+        Err(ResourcesError::InvalidManifest { .. })
     ));
 
     Ok(())

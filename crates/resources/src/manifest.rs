@@ -424,9 +424,13 @@ impl ManifestTrack {
                     ),
                 });
             }
-            artifacts.push(ManifestArtifact::from_raw(
-                artifact, resource, &name, platform,
-            )?);
+            match ManifestArtifact::from_raw(artifact, resource, &name, platform) {
+                Ok(artifact) => artifacts.push(artifact),
+                Err(error @ ResourcesError::UnknownArtifactValue { .. }) => {
+                    warnings.push(format!("skipping artifact at `{path}`: {error}"));
+                }
+                Err(error) => return Err(error),
+            }
         }
 
         let track = Self { name, artifacts };
@@ -693,18 +697,19 @@ fn validate_artifact_url(url: String) -> Result<String> {
 }
 
 fn php_extension_from_raw(raw: RawManifestPhpExtension) -> Result<PhpExtensionModule> {
-    validate_manifest_php_extension_name(&raw.name)?;
-    let relative_path = validate_manifest_php_extension_path(raw.path)?;
     let load_kind = match raw.load_kind.as_str() {
         "extension" => PhpExtensionLoadKind::Extension,
         "zend_extension" => PhpExtensionLoadKind::ZendExtension,
         _ => {
-            return Err(ResourcesError::InvalidManifest {
-                reason: format!("invalid PHP extension load kind `{}`", raw.load_kind),
+            return Err(ResourcesError::UnknownArtifactValue {
+                field: "php_extensions[].load_kind",
+                value: raw.load_kind,
             });
         }
     };
 
+    validate_manifest_php_extension_name(&raw.name)?;
+    let relative_path = validate_manifest_php_extension_path(raw.path)?;
     Ok(PhpExtensionModule {
         name: raw.name,
         load_kind,

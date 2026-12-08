@@ -1,0 +1,7 @@
+---
+source: crates/resources/tests/it/managed_resource_commands.rs
+expression: parsed.warnings()
+---
+[
+    "skipping artifact at `manifest.resources.0.tracks.0.artifacts.0`: unknown value `future_extension` for artifact field `php_extensions[].load_kind`",
+]
