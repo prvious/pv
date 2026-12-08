@@ -12,12 +12,12 @@ expression: setup.stdout
 │  5.0.0 (protocol 5)
 │
 ○  Shell profile edit declined.
-│  ↳ Add this block to <tempdir>/home/.config/fish/config.fish
-│  # >>> PV ENV
-│  if test -x "$HOME/.pv/bin/pv"
-│    eval ("$HOME/.pv/bin/pv" env --shell fish | string collect)
-│  end
-│  # <<< PV ENV
+│  ↳ Add this block at the end of <tempdir>/home/.config/fish/config.fish after a blank line if there is other content.
+# >>> PV ENV
+if test -x "$HOME/.pv/bin/pv"
+  eval ("$HOME/.pv/bin/pv" env --shell fish | string collect)
+end
+# <<< PV ENV
 │
 ✓  .test domains configured
 │  ✓ .test domain routing configured
