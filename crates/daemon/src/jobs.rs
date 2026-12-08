@@ -7784,7 +7784,12 @@ mod tests {
             .find(|event| event["type"] == "job_failed")
             .ok_or_else(|| anyhow::anyhow!("expected streamed failure"))?;
         assert_eq!(failed_event["error"].as_str(), job.error.as_deref());
-        assert_snapshot!(job.error.as_deref().ok_or_else(|| anyhow::anyhow!("expected persisted failure"))?, @r"Managed Resource default installs failed: caddy 2: Managed Resource command failed: invalid artifact manifest: expected ident at line 1 column 2; composer 2: Managed Resource command failed: invalid artifact manifest: expected ident at line 1 column 2");
+        let persisted_error = job
+            .error
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("expected persisted failure"))?;
+        let normalized_error = persisted_error.replace(tempdir.path().as_str(), "<tempdir>");
+        assert_snapshot!(normalized_error, @r#"Managed Resource default installs failed: caddy 2: Managed Resource command failed: artifact manifest is unavailable from `https://127.0.0.1:9/manifest.json` and cache `<tempdir>/home/.pv/downloads/manifest.json`: invalid artifact manifest: expected ident at line 1 column 2; cache fallback failed: filesystem error at "<tempdir>/home/.pv/downloads/manifest.json": No such file or directory (os error 2); composer 2: Managed Resource command failed: artifact manifest is unavailable from `https://127.0.0.1:9/manifest.json` and cache `<tempdir>/home/.pv/downloads/manifest.json`: invalid artifact manifest: expected ident at line 1 column 2; cache fallback failed: filesystem error at "<tempdir>/home/.pv/downloads/manifest.json": No such file or directory (os error 2)"#);
         let phases = reconciliation_phase_events(&paths, &job_id)?;
         // The manifest failure is reported by the Resources phase that owns it; timing it
         // separately inside that phase would nest one timer inside another. A persistent failure
