@@ -4,7 +4,7 @@ expression: stable_manifest
 ---
 {
   "schema_version": 1,
-  "minimum_pv_version": "0.2.3",
+  "minimum_pv_version": "0.1.0",
   "resources": [
     {
       "name": "redis",

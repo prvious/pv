@@ -190,18 +190,18 @@ fn read_json<T: DeserializeOwned>(json: &str, path: &str, warnings: &mut Vec<Str
 
 impl ArtifactManifest {
     pub fn parse(json: &str) -> Result<Self> {
-        Self::parse_metadata(json, true)
+        Self::parse_metadata(json, Some(&PvVersion::current()?))
     }
 
-    fn parse_metadata(json: &str, skip_newer_artifacts: bool) -> Result<Self> {
+    fn parse_metadata(json: &str, current_pv_version: Option<&PvVersion>) -> Result<Self> {
         let mut warnings = Vec::new();
         let raw = read_json(json, "manifest", &mut warnings)?;
-        Self::from_raw(raw, skip_newer_artifacts, warnings)
+        Self::from_raw(raw, current_pv_version, warnings)
     }
 
-    /// Validates a manifest for publication, including unfamiliar entries and fields.
+    /// Validates a manifest for publication independently of the publishing tool's version.
     pub fn parse_strict(json: &str) -> Result<Self> {
-        let manifest = Self::parse_metadata(json, false)?;
+        let manifest = Self::parse_metadata(json, None)?;
         if let Some(warning) = manifest.warnings.first() {
             return Err(ResourcesError::InvalidManifest {
                 reason: warning.clone(),
@@ -300,19 +300,19 @@ impl ArtifactManifest {
 
     fn from_raw(
         raw: RawManifest,
-        skip_newer_artifacts: bool,
+        current_pv_version: Option<&PvVersion>,
         mut warnings: Vec<String>,
     ) -> Result<Self> {
         let schema_version = ManifestSchemaVersion::parse(raw.schema_version)?;
         let minimum_pv_version = PvVersion::parse(raw.minimum_pv_version)?;
-        let current_pv_version = PvVersion::current()?;
-        if minimum_pv_version > current_pv_version {
+        if let Some(current_pv_version) = current_pv_version
+            && &minimum_pv_version > current_pv_version
+        {
             return Err(ResourcesError::RequiresNewerPv {
                 minimum_pv_version: minimum_pv_version.as_str().to_string(),
                 current_pv_version: current_pv_version.as_str().to_string(),
             });
         }
-        let artifact_pv_version = skip_newer_artifacts.then_some(&current_pv_version);
 
         let mut seen_resources = BTreeSet::new();
         let mut resources = Vec::new();
@@ -344,7 +344,7 @@ impl ArtifactManifest {
             resources.push(ManifestResource::from_raw(
                 resource,
                 &path,
-                artifact_pv_version,
+                current_pv_version,
                 &mut warnings,
             )?);
         }

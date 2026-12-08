@@ -1025,7 +1025,7 @@ The artifact manifest does not define Managed Resource lifecycle behavior or res
 
 PV resource adapters are compiled into the Rust binary. PV will not support plugin resource adapters; all control-plane and adapter behavior lives in the single `pv` binary. Managed Resources remain external binaries/artifacts managed by PV.
 
-Each Managed Resource artifact declares its own minimum PV version. If a track only has active artifacts for newer PV releases on the current platform, the command reports `needs PV <version>; run pv update` with the lowest PV version that can install one of them. Other compatible artifacts in the same manifest remain installable. The resource manifest keeps its existing version floor for installed clients that expect it. The app update manifest keeps its manifest-wide minimum so an update can require an intermediate release.
+Each Managed Resource artifact declares its own minimum PV version. If a track only has active artifacts for newer PV releases on the current platform, the command reports `needs PV <version>; run pv update` with the lowest PV version that can install one of them. Other compatible artifacts in the same manifest remain installable. The resource manifest protects older readers by setting its version floor to the highest artifact minimum, capped at the first PV release that supports per-artifact minimums. The app update manifest keeps its manifest-wide minimum so an update can require an intermediate release.
 
 If the artifact manifest schema is unsupported or its version floor cannot be met, commands that need that manifest fail clearly and tell the user to run `pv update`.
 

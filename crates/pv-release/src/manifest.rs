@@ -1,5 +1,5 @@
 use camino::Utf8Path;
-use resources::{ArtifactManifest, ResourceName, TrackName};
+use resources::{ArtifactManifest, PvVersion, ResourceName, TrackName};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,8 +9,7 @@ use crate::record::{
     load_release_records, load_revocation_records,
 };
 
-// Retain the existing floor for PV copies that only read the manifest-wide minimum.
-const LEGACY_MANIFEST_MINIMUM_PV_VERSION: &str = "0.2.3";
+const FIRST_VERSION_WITH_PER_ARTIFACT_MINIMUMS: &str = "0.3.2";
 
 pub fn generate_manifest_file_with_defaults(
     records: &Utf8Path,
@@ -49,11 +48,16 @@ fn generate_manifest_json_inner(
     defaults: &ManifestDefaults,
     base_url: &str,
 ) -> crate::Result<String> {
-    if records.is_empty() {
+    let Some(highest_minimum) = records.iter().map(ReleaseRecord::minimum_pv_version).max() else {
         return Err(crate::ReleaseError::GeneratedManifestInvalid {
             reason: "release records must not be empty".to_string(),
         });
-    }
+    };
+    let first_per_artifact_version = PvVersion::parse(FIRST_VERSION_WITH_PER_ARTIFACT_MINIMUMS)
+        .map_err(|error| crate::ReleaseError::GeneratedManifestInvalid {
+            reason: error.to_string(),
+        })?;
+    let manifest_minimum = highest_minimum.min(&first_per_artifact_version);
 
     let release_keys = records.iter().map(release_key).collect::<BTreeSet<_>>();
     let revoked_keys = revocations
@@ -99,7 +103,7 @@ fn generate_manifest_json_inner(
         .collect::<crate::Result<Vec<_>>>()?;
     let manifest = ManifestJson {
         schema_version: 1,
-        minimum_pv_version: LEGACY_MANIFEST_MINIMUM_PV_VERSION.to_string(),
+        minimum_pv_version: manifest_minimum.to_string(),
         resources,
     };
     let json = serde_json::to_string_pretty(&manifest).map_err(|error| {
