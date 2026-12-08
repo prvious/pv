@@ -140,6 +140,13 @@ pub enum DaemonError {
         source: Box<DaemonError>,
     },
 
+    #[error("{source}; {blocked_tracks}")]
+    ManagedResourceUpdateWithBlockedTracks {
+        #[source]
+        source: Box<DaemonError>,
+        blocked_tracks: String,
+    },
+
     #[error("daemon socket is already in use at {path:?}")]
     SocketInUse { path: String },
 

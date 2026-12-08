@@ -117,6 +117,19 @@ impl FailedUpdateJob {
             subject,
         }
     }
+
+    fn with_blocked_tracks(self, blocked_tracks: String) -> Self {
+        if blocked_tracks.is_empty() {
+            return self;
+        }
+        Self::new(
+            DaemonError::ManagedResourceUpdateWithBlockedTracks {
+                source: self.error,
+                blocked_tracks,
+            },
+            self.subject,
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -1780,24 +1793,36 @@ async fn complete_update_job_inner(
     }
     .map_err(|error| FailedUpdateJob::new(error, JobDiagnosticSubject::UpdateAssessment))?;
 
+    let blocked_tracks = report.blocked_tracks().join("; ");
+    let updated_count = report.updated_count;
     let report = match report.into_result() {
         Ok(report) => report,
         Err(update_error) => {
-            return Err(reconcile_partial_update_failure(
-                paths,
-                runtime_catalog,
-                progress,
-                phase_log,
-                update_error,
-                options,
-            )
-            .await);
+            let failure = if updated_count == 0 {
+                FailedUpdateJob::new(update_error, JobDiagnosticSubject::UpdateAssessment)
+            } else {
+                reconcile_partial_update_failure(
+                    paths,
+                    runtime_catalog,
+                    progress,
+                    phase_log,
+                    update_error,
+                    options,
+                )
+                .await
+            };
+            return Err(failure.with_blocked_tracks(blocked_tracks));
         }
     };
 
-    if report.updated_count == 0 {
+    if updated_count == 0 {
+        let summary = if blocked_tracks.is_empty() {
+            unchanged_update_summary(&report)
+        } else {
+            blocked_tracks
+        };
         return Ok(CompletedUpdateJob {
-            summary: unchanged_update_summary(&report),
+            summary,
             coverage: Vec::new(),
         });
     }
@@ -1823,14 +1848,19 @@ async fn complete_update_job_inner(
                 failure_subject,
                 phase_log,
             )
-            .await);
+            .await
+            .with_blocked_tracks(blocked_tracks));
         }
     };
 
-    let summary = format!(
-        "updated {} artifact(s); reconciled: {}",
-        report.updated_count, completed.summary,
+    let mut summary = format!(
+        "updated {updated_count} artifact(s); reconciled: {}",
+        completed.summary,
     );
+    if !blocked_tracks.is_empty() {
+        summary.push_str("; ");
+        summary.push_str(&blocked_tracks);
+    }
 
     Ok(CompletedUpdateJob {
         summary,
@@ -7027,6 +7057,99 @@ mod tests {
         assert!(!state::fs::path_entry_exists(
             &paths.gateway_runtime_metadata()
         )?);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_job_reports_blocked_php_and_updates_composer() -> anyhow::Result<()> {
+        let tempdir = tempdir()?;
+        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        seed_installed_caddy(&paths)?;
+        let mut runtime_guard = SeededRuntimeGuard::new(paths.clone())?;
+        for (resource, executable) in [("php", "bin/php"), ("frankenphp", "bin/frankenphp")] {
+            seed_installed_artifact(
+                &paths,
+                resource,
+                PHP_TEST_TRACK,
+                PHP_TEST_ARTIFACT_VERSION,
+                executable,
+            )?;
+        }
+        seed_installed_artifact(
+            &paths,
+            "composer",
+            COMPOSER_TEST_TRACK,
+            COMPOSER_TEST_ARTIFACT_VERSION,
+            "composer.phar",
+        )?;
+        let (mut client, _) = scripted_artifact_client(
+            tempdir.path(),
+            "composer",
+            COMPOSER_TEST_TRACK,
+            "2.8.1-pv1",
+            "composer-2.8.1-pv1-any.tar.gz",
+            "composer.phar",
+        )?;
+        let mut manifest: serde_json::Value = serde_json::from_str(&client.manifest)?;
+        let resources = manifest["resources"]
+            .as_array_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing resource fixtures"))?;
+        for (resource, track, version) in [
+            ("caddy", CADDY_TEST_TRACK, CADDY_TEST_ARTIFACT_VERSION),
+            ("php", PHP_TEST_TRACK, PHP_TEST_ARTIFACT_VERSION),
+            ("frankenphp", PHP_TEST_TRACK, PHP_TEST_ARTIFACT_VERSION),
+        ] {
+            let upstream_version = version.strip_suffix("-pv1").unwrap_or(version);
+            let url = format!("https://artifacts.example.test/{resource}-{version}-any.tar.gz");
+            let mut artifact =
+                manifest_artifact(version, upstream_version, &url, &"0".repeat(64), 1);
+            if resource == "frankenphp" {
+                artifact["revoked"] = json!(true);
+                artifact["revocation_reason"] = json!("bad build");
+            }
+            resources.push(json!({
+                "name": resource,
+                "default_track": track,
+                "tracks": [{"name": track, "artifacts": [artifact]}],
+            }));
+        }
+        client.manifest = manifest.to_string();
+        let catalog = crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_client(
+            OFFLINE_TEST_MANIFEST_URL,
+            client,
+        )?;
+        let job_id = start_update_job(&paths)?;
+        let events = update_events(paths.clone(), &job_id, &catalog).await;
+        let cleanup = runtime_guard.cleanup().await;
+        let events = events?;
+        cleanup?;
+
+        let database = Database::open(&paths)?;
+        let job = database
+            .recent_jobs()?
+            .into_iter()
+            .find(|job| job.id == job_id)
+            .ok_or_else(|| anyhow::anyhow!("missing update job {job_id}"))?;
+        let completion = events
+            .last()
+            .ok_or_else(|| anyhow::anyhow!("missing update completion event"))?;
+        assert_eq!(completion["type"], "job_completed", "{completion}");
+        assert_eq!(job.status, state::JobStatus::Succeeded);
+        assert_eq!(completion["summary"].as_str(), job.summary.as_deref());
+        let composer = database.managed_resource_track("composer", COMPOSER_TEST_TRACK)?;
+        let php = database.managed_resource_track("php", PHP_TEST_TRACK)?;
+        let frankenphp = database.managed_resource_track("frankenphp", PHP_TEST_TRACK)?;
+        let mut settings = Settings::clone_current();
+        settings.add_filter(resources::TargetPlatform::current()?.as_str(), "<platform>");
+        settings.bind(|| {
+            assert_debug_snapshot!((
+                job.summary,
+                composer.installed_version,
+                php.installed_version,
+                frankenphp.installed_version,
+            ));
+        });
 
         Ok(())
     }

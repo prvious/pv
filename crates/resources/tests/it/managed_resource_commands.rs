@@ -510,7 +510,7 @@ fn managed_resource_commands_prefetched_update_deduplicates_shared_artifacts_acr
 }
 
 #[test]
-fn managed_resource_commands_prefetched_update_aggregates_download_and_planning_failures()
+fn managed_resource_commands_prefetched_update_reports_blocked_tracks_alongside_download_failures()
 -> Result<()> {
     let tempdir = tempdir()?;
     let paths = PvPaths::for_home(tempdir.path().join("home"));
@@ -602,7 +602,7 @@ fn managed_resource_commands_prefetched_update_aggregates_download_and_planning_
         commands.manifest_snapshot_with_progress(&manifest_client, &NoDownloadProgress)?;
     let download_client = CountingBytesClient::new(second_mailpit.bytes());
     let result = commands.update_all_installed_from_manifest_prefetched_with_progress(
-        &[&mailpit, &redis, &rustfs],
+        &[&mailpit, &rustfs, &redis],
         &snapshot,
         &download_client,
         &NoDownloadProgress,
@@ -620,9 +620,6 @@ fn managed_resource_commands_prefetched_update_aggregates_download_and_planning_
                 ManagedResourceCommandError::Resources(
                     ResourcesError::ArtifactChecksumMismatch { url, .. },
                 ) => ("checksum mismatch", url.to_owned()),
-                ManagedResourceCommandError::Resources(ResourcesError::ResourceNotInManifest {
-                    resource,
-                }) => ("missing resource", resource.to_owned()),
                 error => bail!("unexpected error for {}: {error}", failure.label()),
             };
 
@@ -652,7 +649,7 @@ fn managed_resource_commands_prefetched_update_aggregates_download_and_planning_
         })
         .collect::<Vec<_>>();
 
-    assert_debug_snapshot!((completed, failure_summary, download_client.request_count(), installed), @r###"
+    assert_debug_snapshot!((completed, update.blocked_tracks(), failure_summary, download_client.request_count(), installed), @r###"
     (
         [
             (
@@ -660,6 +657,9 @@ fn managed_resource_commands_prefetched_update_aggregates_download_and_planning_
                 "1.0",
                 "1.0.1-pv1",
             ),
+        ],
+        [
+            "rustfs 1.0: blocked (artifact manifest does not include Managed Resource `rustfs`)",
         ],
         [
             (
@@ -671,11 +671,6 @@ fn managed_resource_commands_prefetched_update_aggregates_download_and_planning_
                 "redis 8.0",
                 "checksum mismatch",
                 "https://artifacts.example.test/redis-7.2.6-pv1-darwin-arm64.tar.gz",
-            ),
-            (
-                "rustfs 1.0",
-                "missing resource",
-                "rustfs",
             ),
         ],
         2,

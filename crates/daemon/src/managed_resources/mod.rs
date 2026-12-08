@@ -202,6 +202,10 @@ pub(crate) struct ManagedResourceUpdateReport {
 }
 
 impl ManagedResourceUpdateReport {
+    pub(crate) fn blocked_tracks(&self) -> &[String] {
+        self.update.blocked_tracks()
+    }
+
     pub(crate) fn rollback_caddy(&self, paths: &PvPaths) -> Result<bool, DaemonError> {
         self.update.rollback_caddy(paths).map_err(DaemonError::from)
     }
@@ -210,6 +214,9 @@ impl ManagedResourceUpdateReport {
         let Some(source) = self.failure else {
             return Ok(self);
         };
+        if self.updated_count == 0 {
+            return Err(source);
+        }
 
         Err(DaemonError::ManagedResourcePartialUpdateFailed {
             update: self.update,
