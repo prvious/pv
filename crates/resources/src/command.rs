@@ -16,9 +16,9 @@ use crate::runtime::{composer_adapter, frankenphp_adapter, php_adapter};
 use crate::{
     ArtifactDownload, ArtifactDownloader, ArtifactInstall, ArtifactInstaller, ArtifactManifest,
     ArtifactManifestCache, ArtifactManifestRefresh, ArtifactManifestSource, ArtifactVersion,
-    DownloadProgress, ManifestArtifact, ManifestSelection, NoDownloadProgress, ResourceAdapter,
-    ResourceName, ResourceOperation, ResourceOperationEvent, ResourceOperationOutcome,
-    ResourcesError, TargetPlatform, TrackName, TrackSelector,
+    DownloadProgress, ManifestArtifact, ManifestArtifactMetadata, ManifestSelection,
+    NoDownloadProgress, ResourceAdapter, ResourceName, ResourceOperation, ResourceOperationEvent,
+    ResourceOperationOutcome, ResourcesError, TargetPlatform, TrackName, TrackSelector,
 };
 
 pub type ManagedResourceCommandResult<T> = std::result::Result<T, ManagedResourceCommandError>;
@@ -2264,7 +2264,7 @@ fn check_installed_track_update(
 }
 
 fn update_revocation_from_current_artifact(
-    artifact: &ManifestArtifact,
+    artifact: &ManifestArtifactMetadata,
 ) -> Option<ManagedResourceUpdateRevocation> {
     if !artifact.revocation_state().is_revoked() {
         return None;
@@ -2280,7 +2280,9 @@ fn update_revocation_from_current_artifact(
     })
 }
 
-fn update_revocation_from_artifact(artifact: &ManifestArtifact) -> ManagedResourceUpdateRevocation {
+fn update_revocation_from_artifact(
+    artifact: &ManifestArtifactMetadata,
+) -> ManagedResourceUpdateRevocation {
     ManagedResourceUpdateRevocation {
         artifact_version: artifact.artifact_version().clone(),
         reason: artifact
@@ -2291,7 +2293,9 @@ fn update_revocation_from_artifact(artifact: &ManifestArtifact) -> ManagedResour
     }
 }
 
-fn revoked_fallback_from_artifact(artifact: &ManifestArtifact) -> ManagedResourceRevokedLatest {
+fn revoked_fallback_from_artifact(
+    artifact: &ManifestArtifactMetadata,
+) -> ManagedResourceRevokedLatest {
     ManagedResourceRevokedLatest {
         artifact_version: artifact.artifact_version().clone(),
         reason: artifact

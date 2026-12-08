@@ -35,24 +35,39 @@ struct ManifestTrack {
 
 #[derive(Debug)]
 struct BlockedArtifact {
-    platform: ArtifactPlatform,
+    metadata: ManifestArtifactMetadata,
     minimum_pv_version: PvVersion,
+}
+
+#[derive(Debug, Clone)]
+pub struct ManifestArtifactMetadata {
+    artifact_version: ArtifactVersion,
+    platform: ArtifactPlatform,
+    published_at: PublishedAt,
+    revocation_state: RevocationState,
+}
+
+impl ManifestArtifactMetadata {
+    pub fn artifact_version(&self) -> &ArtifactVersion {
+        &self.artifact_version
+    }
+
+    pub fn revocation_state(&self) -> &RevocationState {
+        &self.revocation_state
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct ManifestArtifact {
     resource_name: ResourceName,
     track: TrackName,
-    artifact_version: ArtifactVersion,
+    metadata: ManifestArtifactMetadata,
     upstream_version: String,
     pv_build_revision: String,
-    platform: ArtifactPlatform,
     url: String,
     sha256: Sha256Digest,
     size: u64,
-    published_at: PublishedAt,
     php_extensions: Vec<PhpExtensionModule>,
-    revocation_state: RevocationState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,7 +81,7 @@ pub enum ManifestSelection<'a> {
     Latest(&'a ManifestArtifact),
     RevokedFallback {
         artifact: &'a ManifestArtifact,
-        revoked_latest: &'a ManifestArtifact,
+        revoked_latest: &'a ManifestArtifactMetadata,
     },
 }
 
@@ -104,8 +119,10 @@ struct RawArtifactPlatform {
 struct RawArtifactCompatibility {
     artifact_version: String,
     minimum_pv_version: Option<String>,
+    published_at: String,
     #[serde(default)]
     revoked: bool,
+    revocation_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -119,15 +136,16 @@ struct RawArtifact {
     url: String,
     sha256: String,
     size: u64,
-    published_at: String,
+    #[serde(rename = "published_at")]
+    _published_at: String,
     #[serde(rename = "minimum_pv_version")]
     _minimum_pv_version: Option<String>,
     #[serde(default)]
     php_extensions: Vec<RawManifestPhpExtension>,
-    #[serde(default)]
-    revoked: bool,
-    #[serde(default)]
-    revocation_reason: Option<String>,
+    #[serde(default, rename = "revoked")]
+    _revoked: bool,
+    #[serde(rename = "revocation_reason")]
+    _revocation_reason: Option<String>,
     #[serde(default, rename = "revoked_at")]
     _revoked_at: Option<String>,
     #[serde(default, rename = "replacement_artifact_version")]
@@ -251,8 +269,8 @@ impl ArtifactManifest {
         };
 
         Ok((
-            php.selection_for(php_artifact, "php", target)?,
-            frankenphp.selection_for(frankenphp_artifact, "frankenphp", target)?,
+            php.selection_for(php_artifact, target),
+            frankenphp.selection_for(frankenphp_artifact, target),
         ))
     }
 
@@ -262,14 +280,16 @@ impl ArtifactManifest {
         track: &TrackName,
         artifact_version: &ArtifactVersion,
         target: TargetPlatform,
-    ) -> Result<Option<&ManifestArtifact>> {
+    ) -> Result<Option<&ManifestArtifactMetadata>> {
         let resource = self.resource(resource)?;
         let track = resource.track(track.as_str())?;
 
         Ok(track
-            .platform_selected_candidates(target)
-            .into_iter()
-            .find(|artifact| artifact.artifact_version() == artifact_version))
+            .artifact_metadata()
+            .filter(|artifact| {
+                &artifact.artifact_version == artifact_version && artifact.platform.matches(target)
+            })
+            .max_by_key(|artifact| artifact.platform.is_exact()))
     }
 
     pub fn resolve_track(
@@ -482,26 +502,35 @@ impl ManifestTrack {
                     ),
                 });
             }
+            let metadata = ManifestArtifactMetadata {
+                artifact_version,
+                platform,
+                published_at: PublishedAt::parse(compatibility.published_at)?,
+                revocation_state: RevocationState::from_raw(
+                    compatibility.revoked,
+                    compatibility.revocation_reason,
+                )?,
+            };
             // A newer PV may understand an artifact body this reader cannot decode.
             if let Some(current) = artifact_pv_version
                 && let Some(minimum_pv_version) = minimum_pv_version
                 && &minimum_pv_version > current
             {
-                if !compatibility.revoked {
+                if !metadata.revocation_state.is_revoked() {
                     warnings.push(format!(
-                        "skipping {resource} {name} {artifact_version} ({platform}): needs PV {minimum_pv_version}; run `pv update`"
+                        "skipping {resource} {name} {} ({platform}): needs PV {minimum_pv_version}; run `pv update`",
+                        metadata.artifact_version
                     ));
-                    blocked_artifacts.push(BlockedArtifact {
-                        platform,
-                        minimum_pv_version,
-                    });
                 }
+                blocked_artifacts.push(BlockedArtifact {
+                    metadata,
+                    minimum_pv_version,
+                });
                 continue;
             }
 
             let artifact = read_json(artifact.get(), &path, warnings)?;
-            match ManifestArtifact::from_raw(artifact, resource, &name, artifact_version, platform)
-            {
+            match ManifestArtifact::from_raw(artifact, resource, &name, metadata) {
                 Ok(artifact) => artifacts.push(artifact),
                 Err(error @ ResourcesError::UnknownArtifactValue { .. }) => {
                     warnings.push(format!("skipping artifact at `{path}`: {error}"));
@@ -533,13 +562,16 @@ impl ManifestTrack {
             candidates
                 .iter()
                 .copied()
-                .filter(|artifact| !artifact.revocation_state.is_revoked()),
+                .filter(|artifact| !artifact.revocation_state().is_revoked()),
         )?;
         let Some(installable) = installable else {
             if let Some(minimum) = self
                 .blocked_artifacts
                 .iter()
-                .filter(|artifact| artifact.platform.matches(target))
+                .filter(|artifact| {
+                    artifact.metadata.platform.matches(target)
+                        && !artifact.metadata.revocation_state.is_revoked()
+                })
                 .map(|artifact| &artifact.minimum_pv_version)
                 .min()
             {
@@ -554,7 +586,7 @@ impl ManifestTrack {
                 platform: target.as_str().to_string(),
             });
         };
-        self.selection_for(installable, resource, target)
+        Ok(self.selection_for(installable, target))
     }
 
     fn php_patches(
@@ -566,12 +598,12 @@ impl ManifestTrack {
         for artifact in self
             .platform_selected_candidates(target)
             .into_iter()
-            .filter(|artifact| !artifact.revocation_state.is_revoked())
+            .filter(|artifact| !artifact.revocation_state().is_revoked())
         {
             patches
                 .entry(artifact.php_patch()?)
                 .and_modify(|current: &mut &ManifestArtifact| {
-                    if artifact.published_at > current.published_at {
+                    if artifact.published_at() > current.published_at() {
                         *current = artifact;
                     }
                 })
@@ -586,23 +618,34 @@ impl ManifestTrack {
     fn selection_for<'a>(
         &'a self,
         installable: &'a ManifestArtifact,
-        resource: &str,
         target: TargetPlatform,
-    ) -> Result<ManifestSelection<'a>> {
-        let latest =
-            self.best_candidate(resource, target, self.platform_selected_candidates(target))?;
-
+    ) -> ManifestSelection<'a> {
+        let latest = self
+            .artifact_metadata()
+            .filter(|artifact| artifact.platform.matches(target))
+            .max_by_key(|artifact| &artifact.published_at);
         if let Some(revoked_latest) = latest
             && revoked_latest.revocation_state.is_revoked()
-            && revoked_latest.published_at > installable.published_at
+            && &revoked_latest.published_at > installable.published_at()
         {
-            Ok(ManifestSelection::RevokedFallback {
+            ManifestSelection::RevokedFallback {
                 artifact: installable,
                 revoked_latest,
-            })
+            }
         } else {
-            Ok(ManifestSelection::Latest(installable))
+            ManifestSelection::Latest(installable)
         }
+    }
+
+    fn artifact_metadata(&self) -> impl Iterator<Item = &ManifestArtifactMetadata> {
+        self.artifacts
+            .iter()
+            .map(|artifact| &artifact.metadata)
+            .chain(
+                self.blocked_artifacts
+                    .iter()
+                    .map(|artifact| &artifact.metadata),
+            )
     }
 
     fn best_candidate<'a>(
@@ -615,14 +658,14 @@ impl ManifestTrack {
 
         for artifact in candidates {
             match best {
-                Some(current) if artifact.published_at == current.published_at => {
+                Some(current) if artifact.published_at() == current.published_at() => {
                     return Err(ResourcesError::AmbiguousArtifactSelection {
                         resource: resource.to_string(),
                         track: self.name.as_str().to_string(),
                         platform: target.as_str().to_string(),
                     });
                 }
-                Some(current) if artifact.published_at <= current.published_at => {}
+                Some(current) if artifact.published_at() <= current.published_at() => {}
                 _ => best = Some(artifact),
             }
         }
@@ -639,9 +682,9 @@ impl ManifestTrack {
             .filter(|artifact| artifact.matches(target))
         {
             candidates
-                .entry(artifact.artifact_version.clone())
+                .entry(artifact.artifact_version().clone())
                 .and_modify(|candidate: &mut &ManifestArtifact| {
-                    if artifact.platform.is_exact() && !candidate.platform.is_exact() {
+                    if artifact.platform().is_exact() && !candidate.platform().is_exact() {
                         *candidate = artifact;
                     }
                 })
@@ -653,7 +696,7 @@ impl ManifestTrack {
 
     fn validate_platform_specificity(&self, resource: &str) -> Result<()> {
         let mut seen = BTreeMap::new();
-        for artifact in &self.artifacts {
+        for artifact in self.artifact_metadata() {
             let has_any_and_exact = seen
                 .entry(artifact.artifact_version.clone())
                 .and_modify(|(has_any, has_exact)| {
@@ -691,7 +734,10 @@ impl ManifestTrack {
             TargetPlatform::LinuxArm64,
         ] {
             let mut seen = BTreeSet::new();
-            for artifact in self.platform_selected_candidates(target) {
+            for artifact in self
+                .artifact_metadata()
+                .filter(|artifact| artifact.platform.matches(target))
+            {
                 if !seen.insert(artifact.published_at.clone()) {
                     return Err(ResourcesError::InvalidManifest {
                         reason: format!(
@@ -712,8 +758,7 @@ impl ManifestArtifact {
         raw: RawArtifact,
         resource_name: &ResourceName,
         track: &TrackName,
-        artifact_version: ArtifactVersion,
-        platform: ArtifactPlatform,
+        metadata: ManifestArtifactMetadata,
     ) -> Result<Self> {
         let php_extensions = raw
             .php_extensions
@@ -731,16 +776,13 @@ impl ManifestArtifact {
         Ok(Self {
             resource_name: resource_name.clone(),
             track: track.clone(),
-            artifact_version,
+            metadata,
             upstream_version: raw.upstream_version,
             pv_build_revision: raw.pv_build_revision,
-            platform,
             url: validate_artifact_url(raw.url)?,
             sha256: Sha256Digest::new(raw.sha256)?,
             size: raw.size,
-            published_at: PublishedAt::parse(raw.published_at)?,
             php_extensions,
-            revocation_state: RevocationState::from_raw(raw.revoked, raw.revocation_reason)?,
         })
     }
 
@@ -753,7 +795,7 @@ impl ManifestArtifact {
     }
 
     pub fn artifact_version(&self) -> &ArtifactVersion {
-        &self.artifact_version
+        self.metadata.artifact_version()
     }
 
     pub fn upstream_version(&self) -> &str {
@@ -773,7 +815,7 @@ impl ManifestArtifact {
     }
 
     pub fn platform(&self) -> ArtifactPlatform {
-        self.platform
+        self.metadata.platform
     }
 
     pub fn url(&self) -> &str {
@@ -789,7 +831,7 @@ impl ManifestArtifact {
     }
 
     pub fn published_at(&self) -> &PublishedAt {
-        &self.published_at
+        &self.metadata.published_at
     }
 
     pub fn php_extensions(&self) -> &[PhpExtensionModule] {
@@ -797,11 +839,11 @@ impl ManifestArtifact {
     }
 
     pub fn revocation_state(&self) -> &RevocationState {
-        &self.revocation_state
+        self.metadata.revocation_state()
     }
 
     fn matches(&self, target: TargetPlatform) -> bool {
-        self.platform.matches(target)
+        self.platform().matches(target)
     }
 }
 
@@ -934,7 +976,7 @@ impl<'a> ManifestSelection<'a> {
         }
     }
 
-    pub fn revoked_latest(self) -> Option<&'a ManifestArtifact> {
+    pub fn revoked_latest(self) -> Option<&'a ManifestArtifactMetadata> {
         match self {
             Self::Latest(_) => None,
             Self::RevokedFallback { revoked_latest, .. } => Some(revoked_latest),

@@ -135,23 +135,42 @@ fn latest_selection_chooses_newer_any_artifact_when_version_has_no_exact_platfor
 
 #[test]
 fn latest_selection_reports_revoked_newest_fallback() -> Result<()> {
-    let manifest = ArtifactManifest::parse(REVOKED_SELECTION_MANIFEST)?;
+    let revoked_version = ArtifactVersion::new("7.2.6-pv1")?;
+    let too_new = REVOKED_SELECTION_MANIFEST
+        .replacen(
+            r#""artifact_version": "7.2.6-pv1","#,
+            r#""artifact_version": "7.2.6-pv1", "minimum_pv_version": "999.0.0","#,
+            1,
+        )
+        .replacen(
+            r#""url": "https://artifacts.example.test/redis-7.2.6-pv1-darwin-arm64.tar.gz","#,
+            r#""url": {"future_encoding": true},"#,
+            1,
+        );
     let resource = ResourceName::new("redis")?;
     let track = TrackName::new("7")?;
-    let selected =
-        manifest.select_latest(&resource, &track, TargetPlatform::new("darwin-arm64")?)?;
-
-    match selected {
-        ManifestSelection::RevokedFallback {
+    let target = TargetPlatform::DarwinArm64;
+    for json in [REVOKED_SELECTION_MANIFEST, &too_new] {
+        let manifest = ArtifactManifest::parse(json)?;
+        let selected = manifest.select_latest(&resource, &track, target)?;
+        let ManifestSelection::RevokedFallback {
             artifact,
             revoked_latest,
-        } => {
-            assert_eq!(artifact.artifact_version().as_str(), "7.2.5-pv1");
-            assert_eq!(revoked_latest.artifact_version().as_str(), "7.2.6-pv1");
-        }
-        ManifestSelection::Latest(_) => {
-            return Err(anyhow::anyhow!("expected revoked fallback selection"));
-        }
+        } = selected
+        else {
+            anyhow::bail!("expected revoked fallback selection");
+        };
+        assert_eq!(artifact.artifact_version().as_str(), "7.2.5-pv1");
+        assert_eq!(revoked_latest.artifact_version(), &revoked_version);
+
+        let revoked = manifest
+            .select_artifact(&resource, &track, &revoked_version, target)?
+            .ok_or_else(|| anyhow::anyhow!("expected to find the revoked artifact"))?;
+        assert_eq!(revoked.revocation_state().reason(), Some("bad package"));
+        assert_eq!(
+            revoked_latest.revocation_state(),
+            revoked.revocation_state()
+        );
     }
 
     Ok(())
