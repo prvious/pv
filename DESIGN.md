@@ -794,6 +794,8 @@ While `update.lock` is held, mutating commands that perform the update preflight
 
 After a successful PV application self-update, PV keeps the current app release plus one previous app release under `~/.pv/bin/releases/`. Older app releases are pruned. Pruning never removes the active release or the previous rollback release. If pruning fails after a successful app update and healthy daemon restart, `pv update` exits zero and reports the cleanup failure as a warning on stderr.
 
+To roll back a reinstall while the previous release is still present, run `ln -sfn "releases/$version/pv" "$HOME/.pv/bin/pv"` with `version` set to the previous release, then run `~/.pv/bin/pv setup --no-path` to restore that release's helper and restart the daemon.
+
 `pv restart` asks the daemon to restart all currently running PV-managed runtime processes, including the Gateway, Project-serving workers, and running Managed Resource processes, then reconcile desired state. Desired-but-stopped runtime processes are started during that reconciliation. It streams progress and exits when restart/reconciliation completes or fails. `pv daemon:restart` is the lower-level command for restarting the daemon/LaunchAgent itself.
 
 `pv restart` may restart daemon-owned runtime tasks such as the internal DNS resolver without restarting the daemon process itself. If DNS repair requires privileged system config changes, PV reports repair required instead of mutating privileged config in the background.
@@ -845,6 +847,8 @@ PV stores machine state and installed assets under `~/.pv`:
     mailpit/
     rustfs/
 ```
+
+Any change to the layout of PV's home folder must ship with a daemon startup migration that moves existing files to their new locations.
 
 PV enforces user-only filesystem permissions. `~/.pv` should be `0700`; sensitive files such as `pv.db`, CA private keys, and generated secret material should be `0600`.
 
