@@ -6,6 +6,7 @@
 //! `databases/`, so databases outlive a restart as real ones do.
 
 use std::io::{self, Write};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -131,6 +132,7 @@ pub(crate) async fn start(argv: &[String]) -> Result<Clients> {
     let listener = TcpListener::bind((host, port))
         .await
         .with_context(|| format!("binding PostgreSQL port {port}"))?;
+    let address = listener.local_addr()?;
     let (open, closed) = mpsc::channel(1);
     let accepting = tokio::spawn(async move {
         loop {
@@ -144,11 +146,16 @@ pub(crate) async fn start(argv: &[String]) -> Result<Clients> {
         }
     });
 
-    Ok(Clients { accepting, closed })
+    Ok(Clients {
+        address,
+        accepting,
+        closed,
+    })
 }
 
 /// The connections a `postgres` persona serves.
 pub(crate) struct Clients {
+    pub(crate) address: SocketAddr,
     accepting: JoinHandle<()>,
     closed: mpsc::Receiver<()>,
 }

@@ -112,8 +112,7 @@ impl ManagedResourceRuntimeAdapter for PostgresRuntimeAdapter {
         ))
     }
 
-    /// SIGTERM is PostgreSQL's smart shutdown, which waits until every client disconnects, so an
-    /// app holding a connection would make the stop end in SIGKILL and crash recovery (#391).
+    /// Use PostgreSQL's fast shutdown so open clients do not delay stopping the track (#391).
     fn stop_signal(&self) -> StopSignal {
         StopSignal::Interrupt
     }
