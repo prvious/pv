@@ -235,6 +235,25 @@ pv mysql:uninstall 8.4 --prune --force
 
 If a Project still declares a forced-uninstalled track, reconciliation fails until you remove that declaration or explicitly reinstall the track.
 
+### Restart a running track
+
+Use the command for the service and track you want to restart.
+
+```shell
+pv postgres:restart 18
+pv mysql:restart 8.4
+pv redis:restart 8.8
+pv mailpit:restart 1
+pv rustfs:restart 1
+pv php:restart 8.4
+```
+
+A backing service restart briefly disconnects every Project and worktree using its track. If PV stops or removes that track while the job is queued, it skips the restart.
+
+PHP restarts each running FrankenPHP worker on the selected track. Requests to Projects on that track may briefly receive a 502 Bad Gateway while their workers restart. PHP restart requires an installed PHP and FrankenPHP pair and running workers. If the pair is removed or marked for removal while the job is queued, PV skips the restart. If a worker has an unapplied configuration change, PV refuses the restart and directs you to `pv status`.
+
+Edit `~/.pv/resources/php/<track>/etc/php.ini` or add an `.ini` file in the track's `etc/conf.d/` directory. Run `pv php:restart <track>` to apply those edits to running workers. Standalone PHP and Composer pick them up on their next invocation.
+
 ### PostgreSQL settings
 
 Edit `~/.pv/resources/postgres/18/etc/postgresql.conf` to change settings shared by every Project using PostgreSQL 18. For example, increase the lock table capacity for parallel test runs by adding:
@@ -245,7 +264,7 @@ max_locks_per_transaction = 8192
 
 Save the file, then run `pv postgres:restart 18`. PV checks the settings while the server is still serving and reports PostgreSQL's diagnostic if the check fails. A successful check is followed by a restart that disconnects every Project and worktree using that version. If the track is stopped, PostgreSQL reads the saved settings the next time PV starts it.
 
-If PV stops or removes the track while the restart is queued, the restart is skipped. If PV cannot check for `ALTER SYSTEM` overrides, the restart continues and you can see the warning in `pv jobs` after a successful restart.
+If PV cannot check for `ALTER SYSTEM` overrides, the restart continues and you can see the warning in `pv jobs` after a successful restart.
 
 After PostgreSQL is ready, PV warns about any settings it did not apply from your configuration or its included files, and saves those warnings in `pv jobs`.
 
