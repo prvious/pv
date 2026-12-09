@@ -29,7 +29,7 @@ Run setup after installation or whenever system integration needs repair:
 pv setup
 ```
 
-`pv setup` creates the PV state layout, optionally repairs the PV-managed shell profile block, installs `.test` DNS resolver configuration, trusts the PV local CA in the macOS System keychain, registers and starts the per-user LaunchAgent daemon, and records desired default Managed Resources.
+`pv setup` creates the PV state layout, optionally repairs the PV-managed shell profile block, installs `.test` DNS resolver configuration, trusts the PV local CA for browsers and managed PHP, registers and starts the per-user LaunchAgent daemon, and records desired default Managed Resources.
 
 Fresh setup fetches the Managed Resource artifact manifest before planning default resources. If the fetch fails and a cached manifest exists, PV may use the cached manifest with a warning. If no cached manifest exists, setup fails before default-resource planning and remains safe to rerun.
 
@@ -121,6 +121,16 @@ Unlinking removes the Project from PV desired state without deleting the Project
 pv unlink
 pv unlink acme.test
 ```
+
+## HTTPS certificate trust
+
+On macOS, PV-managed PHP and Composer trust `.test` certificates after `pv ca:trust`. Setup runs this step for you. PHP uses Apple's `/etc/ssl/cert.pem` for public roots and does not use authorities added only to the keychain.
+
+For another authority, such as a corporate proxy or internal CA, set both `openssl.cafile` and `curl.cainfo` in `~/.pv/resources/php/<track>/etc/php.ini` to a PEM bundle that includes that authority and the roots you still need.
+
+Running PHP workers may keep trusting a removed CA until they restart. Run `pv php:restart` to restart them, or let the daemon restart them.
+
+For Node.js, start the process with `NODE_EXTRA_CA_CERTS="$HOME/.pv/certificates/ca.pem"`.
 
 ## Use your own development server
 
