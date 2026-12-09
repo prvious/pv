@@ -2,8 +2,8 @@ use std::process::ExitCode;
 
 use camino::Utf8PathBuf;
 use platform::{
-    CaFileState, DAEMON_REGISTRATION_NAME, DaemonRegistrationFileState, LocalCaMetadata,
-    ResolverConfig, ResolverFileState, TrustDomainState,
+    CaFileState, DAEMON_REGISTRATION_NAME, DaemonRegistrationFileState, ResolverConfig,
+    ResolverFileState, TrustDomainState,
 };
 use self_update::AppUpdateVersion;
 use serde::Serialize;
@@ -93,7 +93,7 @@ impl DoctorReport {
 
         let local =
             platform::inspect_local_ca_files(&paths.ca_certificate(), &paths.ca_private_key());
-        let metadata = metadata_from_local_ca(&local);
+        let metadata = super::ca::metadata_from_local_state(&local);
         match super::ca::browser_ca_reports(environment, &paths, metadata.as_ref()) {
             Ok(reports) => {
                 for report in reports {
@@ -334,11 +334,18 @@ impl DoctorCheck {
 
     fn fail(name: &'static str, message: impl Into<String>, repair: impl Into<String>) -> Self {
         Self {
+            repair: Some(repair.into()),
+            ..Self::failure(name, message)
+        }
+    }
+
+    fn failure(name: &'static str, message: impl Into<String>) -> Self {
+        Self {
             status: CheckStatus::Fail,
             name,
             message: message.into(),
             detail: None,
-            repair: Some(repair.into()),
+            repair: None,
         }
     }
 
@@ -532,8 +539,16 @@ fn ca_check(environment: &impl Environment, paths: &PvPaths) -> DoctorCheck {
     let store = super::ca::SYSTEM_STORE_LABEL;
     let local_ca =
         platform::inspect_local_ca_files(&paths.ca_certificate(), &paths.ca_private_key());
-    let local_metadata = metadata_from_local_ca(&local_ca);
-    let trust = ca_trust_state(environment, local_metadata.as_ref());
+    let local_metadata = super::ca::metadata_from_local_state(&local_ca);
+    let trust = super::ca::trust_state(environment, local_metadata.as_ref());
+
+    #[cfg(target_os = "macos")]
+    if let Some((issue, repair)) = super::ca::openssl_ca_drift(environment, paths, &trust) {
+        return DoctorCheck {
+            repair: repair.map(str::to_owned),
+            ..DoctorCheck::failure("Local CA trust", issue)
+        };
+    }
 
     match (&local_ca, &trust) {
         (CaFileState::Current { metadata, .. }, TrustDomainState::Current { .. }) => {
@@ -565,21 +580,25 @@ fn ca_check(environment: &impl Environment, paths: &PvPaths) -> DoctorCheck {
             DoctorCheck::fail(
                 "Local CA trust",
                 format!("{store} denies PV CA trust"),
-                "pv ca:trust",
+                if cfg!(target_os = "macos") {
+                    "pv ca:untrust"
+                } else {
+                    "pv ca:trust"
+                },
             )
             .with_detail(format!("fingerprint: {fingerprint}"))
         }
-        (CaFileState::Current { .. }, TrustDomainState::Unknown { reason }) => DoctorCheck::fail(
-            "Local CA trust",
-            format!("{store} trust could not be determined"),
-            "pv ca:trust",
-        )
-        .with_detail(reason.clone()),
+        (CaFileState::Current { .. }, TrustDomainState::Unknown { reason }) => {
+            DoctorCheck::failure(
+                "Local CA trust",
+                format!("{store} trust could not be determined"),
+            )
+            .with_detail(reason.clone())
+        }
         (CaFileState::Current { .. }, TrustDomainState::Unreadable { message }) => {
-            DoctorCheck::fail(
+            DoctorCheck::failure(
                 "Local CA trust",
                 format!("{store} trust could not be inspected"),
-                "pv ca:trust",
             )
             .with_detail(message.clone())
         }
@@ -845,35 +864,6 @@ fn runtime_status_label(status: RuntimeObservedStatus) -> &'static str {
         RuntimeObservedStatus::Failed => "failed",
         RuntimeObservedStatus::Stopped => "stopped",
     }
-}
-
-fn metadata_from_local_ca(state: &CaFileState) -> Option<LocalCaMetadata> {
-    match state {
-        CaFileState::Current { metadata, .. } => Some(metadata.clone()),
-        CaFileState::Missing { .. }
-        | CaFileState::RepairRequired { .. }
-        | CaFileState::Unreadable { .. } => None,
-    }
-}
-
-fn ca_trust_state(
-    environment: &impl Environment,
-    metadata: Option<&LocalCaMetadata>,
-) -> TrustDomainState {
-    struct EnvironmentTrustInspector<'environment, E> {
-        environment: &'environment E,
-    }
-
-    impl<E: Environment> platform::SystemTrustInspector for EnvironmentTrustInspector<'_, E> {
-        fn trusted_certificates(
-            &self,
-        ) -> Result<Vec<platform::KeychainCertificate>, platform::PlatformError> {
-            self.environment.trusted_ca_certificates()
-        }
-    }
-
-    let inspector = EnvironmentTrustInspector { environment };
-    platform::inspect_system_ca_trust(metadata, &inspector)
 }
 
 fn daemon_registration_path(environment: &impl Environment) -> Result<Utf8PathBuf, ExecuteError> {

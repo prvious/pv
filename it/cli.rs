@@ -2006,5 +2006,7 @@ fn test_host() -> Result<daemon::HostIntegration> {
             https_port,
         },
         dns_repair: daemon::DnsRepair::Off,
+        #[cfg(target_os = "macos")]
+        openssl_ca: None,
     })
 }

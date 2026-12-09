@@ -7,6 +7,8 @@ use hickory_proto::rr::{DNSClass, Name, RData, RecordType};
 use hickory_proto::serialize::binary::BinEncodable;
 use insta::{Settings, assert_debug_snapshot};
 use platform::clock::{self, real};
+#[cfg(target_os = "macos")]
+use platform::{KeychainCertificate, KeychainTrustResult, PlatformError, SystemTrustInspector};
 use pv_fake::{EventKind, FakeSettings, InstalledFake, Pause, Persona};
 use rusqlite::{Connection, params};
 #[cfg(unix)]
@@ -22,6 +24,8 @@ use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket};
 use std::str::FromStr;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -564,6 +568,139 @@ fn captured_validation_process_group(leader: Pid) -> Result<Pid> {
     Ok(leader)
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+struct FakeOpenSslCaHost {
+    directory: Utf8PathBuf,
+    certificate: KeychainCertificate,
+    hashes: AtomicUsize,
+    repairs: AtomicUsize,
+}
+
+#[cfg(target_os = "macos")]
+impl SystemTrustInspector for FakeOpenSslCaHost {
+    fn trusted_certificates(&self) -> Result<Vec<KeychainCertificate>, PlatformError> {
+        Ok(vec![self.certificate.clone()])
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl daemon::OpenSslCaHost for FakeOpenSslCaHost {
+    fn directory(&self) -> &Utf8Path {
+        &self.directory
+    }
+
+    fn subject_hash(&self, certificate: &Utf8Path) -> Result<String, PlatformError> {
+        self.hashes.fetch_add(1, Ordering::Relaxed);
+        platform::openssl_ca_subject_hash(certificate)
+    }
+
+    fn repair(&self, fingerprint: &str) -> Result<(), PlatformError> {
+        assert_eq!(fingerprint, self.certificate.metadata.fingerprint);
+        match self.repairs.fetch_add(1, Ordering::Relaxed) {
+            0 | 1 => Err(PlatformError::PrivilegedHelperUnavailable),
+            _ => Err(PlatformError::PrivilegedHelperProtocolMismatch {
+                expected: platform::HELPER_PROTOCOL_VERSION,
+                actual: 4,
+            }),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn openssl_ca_health_caches_hash_and_reports_repair_transitions() -> Result<()> {
+    let clock = clock::install_fake_for_test();
+    let scratch = tempdir()?;
+    let paths = PvPaths::for_home(scratch.path().join("home"));
+    seed_foundation_caddy(&paths)?;
+    let ca = platform::generate_local_ca()?;
+    state::fs::write_sensitive_file(&paths.ca_certificate(), &ca.certificate_pem)?;
+    state::fs::write_sensitive_file(&paths.ca_private_key(), &ca.private_key_pem)?;
+    let openssl = Arc::new(FakeOpenSslCaHost {
+        directory: scratch.path().join("certs"),
+        certificate: KeychainCertificate {
+            metadata: ca.metadata,
+            trust: KeychainTrustResult::TrustRoot,
+        },
+        hashes: AtomicUsize::new(0),
+        repairs: AtomicUsize::new(0),
+    });
+    let mut host = crate::host::test_host()?;
+    host.openssl_ca = Some(openssl.clone());
+    let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
+    pv_fake::seed_dns_port(&paths)?;
+    crate::file_events::wait_for_file_events_before_now().await?;
+    let daemon =
+        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?;
+    gateway_guard.attach_daemon(daemon);
+
+    let result = async {
+        for tick in 0..5 {
+            clock
+                .advance_when_waiting(&daemon::RUNTIME_HEALTH_SCAN)
+                .await?;
+            // The next scheduled wait proves this observation has finished.
+            real::timeout(JOB_STATUS_WAIT_TIMEOUT, async {
+                while !clock.is_waiting(&daemon::RUNTIME_HEALTH_SCAN) {
+                    clock::poll(JOB_STATUS_POLL_INTERVAL).await;
+                }
+            })
+            .await?;
+            if tick == 2 {
+                let hash = platform::openssl_ca_subject_hash(&paths.ca_certificate())?;
+                state::fs::write_sensitive_file(
+                    &openssl.directory.join(format!("{hash}.0")),
+                    &ca.certificate_pem,
+                )?;
+            }
+        }
+
+        let log = state::fs::read_to_string(&paths.daemon_log())?;
+        let events = log
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|event| {
+                matches!(
+                    event["event"].as_str(),
+                    Some("openssl_ca_not_repaired" | "openssl_ca_repair_failure_cleared")
+                )
+            })
+            .map(|event| (event["event"].clone(), event["error"].clone()))
+            .collect::<Vec<_>>();
+        Ok::<_, anyhow::Error>(events)
+    }
+    .await;
+    let cleanup = gateway_guard.shutdown_and_cleanup().await;
+    let events = propagate_after_cleanup(result, cleanup)?;
+
+    assert_eq!(openssl.repairs.load(Ordering::Relaxed), 3);
+    assert_eq!(
+        events,
+        [
+            (
+                json!("openssl_ca_not_repaired"),
+                json!(PlatformError::PrivilegedHelperUnavailable.to_string())
+            ),
+            (
+                json!("openssl_ca_not_repaired"),
+                json!(
+                    PlatformError::PrivilegedHelperProtocolMismatch {
+                        expected: platform::HELPER_PROTOCOL_VERSION,
+                        actual: 4,
+                    }
+                    .to_string()
+                )
+            ),
+            (json!("openssl_ca_repair_failure_cleared"), Value::Null),
+        ]
+    );
+    assert_eq!(openssl.hashes.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn runtime_health_scanning_waits_for_startup_completion() -> Result<()> {
     let host = crate::host::test_host()?;
@@ -576,7 +713,8 @@ async fn runtime_health_scanning_waits_for_startup_completion() -> Result<()> {
     pv_fake::seed_dns_port(&paths)?;
     crate::file_events::wait_for_file_events_before_now().await?;
     let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?;
+        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host.clone())
+            .await?;
     gateway_guard.attach_daemon(daemon);
     let health_lines = request_lines(
         &paths,
@@ -813,9 +951,11 @@ async fn startup_reconciliation_starts_then_adopts_gateway_across_daemon_restart
 
     let result = async {
         crate::file_events::wait_for_file_events_before_now().await?;
-        let daemon =
-            daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host)
-                .await?;
+        let daemon = daemon::RunningDaemon::start_without_managed_resource_adapters(
+            paths.clone(),
+            host.clone(),
+        )
+        .await?;
         gateway_guard.attach_daemon(daemon);
         wait_for_succeeded_job_id(&paths, "job_000001").await?;
         let initial_pid = recorded_runtime_pid(&paths.gateway_runtime_metadata())?
@@ -873,9 +1013,11 @@ async fn only_the_gateway_inherits_the_listeners_and_serves_them_through_reloads
 
     let result = async {
         crate::file_events::wait_for_file_events_before_now().await?;
-        let daemon =
-            daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host)
-                .await?;
+        let daemon = daemon::RunningDaemon::start_without_managed_resource_adapters(
+            paths.clone(),
+            host.clone(),
+        )
+        .await?;
         gateway_guard.attach_daemon(daemon);
         wait_for_succeeded_job_id(&paths, "job_000001").await?;
         let started_pid = recorded_runtime_pid(&paths.gateway_runtime_metadata())?;
@@ -892,9 +1034,11 @@ async fn only_the_gateway_inherits_the_listeners_and_serves_them_through_reloads
             })?
             .project;
         crate::file_events::wait_for_file_events_before_now().await?;
-        let daemon =
-            daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host)
-                .await?;
+        let daemon = daemon::RunningDaemon::start_without_managed_resource_adapters(
+            paths.clone(),
+            host.clone(),
+        )
+        .await?;
         gateway_guard.attach_daemon(daemon);
         wait_for_succeeded_job_id(&paths, "job_000002").await?;
         gateway_guard.shutdown_daemon().await?;
@@ -1109,9 +1253,11 @@ async fn startup_reconciliation_logs_and_replaces_a_gateway_killed_while_the_dae
 
     let result = async {
         crate::file_events::wait_for_file_events_before_now().await?;
-        let daemon =
-            daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host)
-                .await?;
+        let daemon = daemon::RunningDaemon::start_without_managed_resource_adapters(
+            paths.clone(),
+            host.clone(),
+        )
+        .await?;
         gateway_guard.attach_daemon(daemon);
         wait_for_succeeded_job_id(&paths, "job_000001").await?;
         let killed_pid = recorded_runtime_pid(&paths.gateway_runtime_metadata())?;
@@ -2217,7 +2363,8 @@ async fn daemon_health_automatically_recovers_killed_worker_with_invalid_project
 
     crate::file_events::wait_for_file_events_before_now().await?;
     let initial_daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?;
+        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host.clone())
+            .await?;
     wait_for_succeeded_job_scope(&paths, "system").await?;
     initial_daemon.shutdown().await?;
     let supervisor = daemon::ProcessSupervisor::new(paths.clone());
@@ -2229,7 +2376,8 @@ async fn daemon_health_automatically_recovers_killed_worker_with_invalid_project
 
     crate::file_events::wait_for_file_events_before_now().await?;
     let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?;
+        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host.clone())
+            .await?;
     gateway_guard.attach_daemon(daemon);
     let operation_result = async {
         wait_for_job_scope_status(&paths, "system", JobStatus::Failed).await?;
@@ -2537,7 +2685,7 @@ async fn daemon_process_identity_is_scoped_to_the_current_boot() -> Result<()> {
         crate::file_events::wait_for_file_events_before_now().await?;
         let admitted = match daemon::RunningDaemon::start_without_managed_resource_adapters(
             paths.clone(),
-            host,
+            host.clone(),
         )
         .await
         {

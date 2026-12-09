@@ -1,0 +1,24 @@
+---
+source: crates/cli/tests/it/status.rs
+expression: snapshot
+---
+(
+    RunOutput {
+        exit_code: ExitCode(
+            unix_exit_status(
+                1,
+            ),
+        ),
+        stdout: "PV status\nOverall: failed\nDaemon: disabled\n  LaunchAgent: missing\n  Socket: missing\nIntegrations:\n  DNS: missing\n  CA: repair-required\n  PV local CA is missing or differs in <tempdir>/home/etc/ssl/certs. Run `pv ca:trust`.\nLogs: <tempdir>/home/.pv/logs\nManaged Resources:\n  none\nProjects:\n  none\nRecent errors:\n  none\n",
+        stderr: "",
+    },
+    RunOutput {
+        exit_code: ExitCode(
+            unix_exit_status(
+                1,
+            ),
+        ),
+        stdout: "{\"overall\":\"failed\",\"daemon\":{\"state\":\"disabled\",\"registration\":\"missing\",\"socket\":\"missing\",\"failure\":false},\"integrations\":{\"dns\":\"missing\",\"ca\":\"repair-required\",\"ca_detail\":\"PV local CA is missing or differs in <tempdir>/home/etc/ssl/certs. Run `pv ca:trust`.\"},\"managed_resources\":[],\"runtimes\":[],\"projects\":[],\"recent_errors\":[],\"log_directory\":\"<tempdir>/home/.pv/logs\"}\n",
+        stderr: "",
+    },
+)
