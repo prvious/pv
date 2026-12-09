@@ -8,7 +8,7 @@ use config::{
 };
 use resources::{
     ArtifactManifestCache, ConcreteTrackName, ResourceName, TrackSelector,
-    generated_allocation_name,
+    ensure_php_runtime_overlay, generated_allocation_name,
 };
 use state::{
     Database, LinkProjectInput, ManagedResourceDesiredState, ManagedResourceTrackDesiredInput,
@@ -581,6 +581,17 @@ async fn reconcile_loaded_project(
                     source: Box::new(error),
                 }
             })?;
+            if let Some(runtime) = &resolved_php_runtime
+                && !runtime.loaded_modules.is_empty()
+                && let Some(release) = installed_php_release(database, &runtime.track)?
+            {
+                ensure_php_runtime_overlay(
+                    paths,
+                    &runtime.runtime_key,
+                    &release,
+                    &runtime.loaded_modules,
+                )?;
+            }
             apply_project_resource_plan(database, &candidate_project.id, &plan)?;
 
             if let Some(catalog) = catalog {

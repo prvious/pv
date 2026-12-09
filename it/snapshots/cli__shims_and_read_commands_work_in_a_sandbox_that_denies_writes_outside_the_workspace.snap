@@ -1,6 +1,6 @@
 ---
 source: it/cli.rs
-expression: "(shim, list, jobs, &status_json[\"daemon\"], outdated)"
+expression: "(shim, list, latest_job_scope, &status_json[\"daemon\"], outdated)"
 ---
 (
     CommandOutput {
@@ -17,13 +17,7 @@ expression: "(shim, list, jobs, &status_json[\"daemon\"], outdated)"
         stdout: "{\"projects\":[{\"id\":\"<project-id>\",\"mode\":\"served\",\"slug\":\"workspace\",\"hostname\":\"workspace.test\",\"env_file\":\".env\",\"php\":\"8.4\",\"status\":\"unknown\",\"env\":\"none\",\"resources\":[],\"path\":\"<root>/workspace\",\"config_path\":\"<root>/workspace/pv.yml\"}]}\n",
         stderr: "",
     },
-    CommandOutput {
-        code: Some(
-            0,
-        ),
-        stdout: "{\"jobs\":[]}\n",
-        stderr: "",
-    },
+    String("project:<project-id>"),
     Object {
         "failure": Bool(false),
         "registration": String("missing"),

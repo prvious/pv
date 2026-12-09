@@ -1199,7 +1199,7 @@ async fn project_link_skip_hooks_still_runs_discovered_first_setup_in_the_daemon
         daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), test_host()?)
             .await?;
     let outcome = async {
-        wait_for_finished_hook_fixture_job(&paths, "job_000001").await?;
+        wait_for_finished_job(&paths, "job_000001").await?;
         let linked = Database::open(&paths)?.link_discovered_project(input)?;
         let task_project = project.clone();
         let task_home = home.clone();
@@ -1226,9 +1226,7 @@ async fn project_link_skip_hooks_still_runs_discovered_first_setup_in_the_daemon
             .collect::<Vec<_>>();
         assert_eq!(jobs.len(), 1);
         assert_eq!(
-            wait_for_finished_hook_fixture_job(&paths, &jobs[0].id)
-                .await?
-                .status,
+            wait_for_finished_job(&paths, &jobs[0].id).await?.status,
             JobStatus::Succeeded
         );
         assert!(!project.join("unexpected-prepare").exists());
@@ -1246,7 +1244,7 @@ async fn project_link_skip_hooks_still_runs_discovered_first_setup_in_the_daemon
             &format!("project:{}", linked.id),
         )
         .await?;
-        wait_for_finished_hook_fixture_job(&paths, &repeated.id).await?;
+        wait_for_finished_job(&paths, &repeated.id).await?;
         let setup_count = state::fs::read_to_string(&project.join("setup-count"))?;
         assert_eq!(setup_count, "setup\n");
         assert_eq!(
@@ -1277,7 +1275,7 @@ async fn project_link_skip_hooks_still_runs_discovered_first_setup_in_the_daemon
 }
 
 #[cfg(unix)]
-async fn wait_for_finished_hook_fixture_job(paths: &PvPaths, id: &str) -> Result<JobRecord> {
+async fn wait_for_finished_job(paths: &PvPaths, id: &str) -> Result<JobRecord> {
     real::timeout(Duration::from_secs(20), async {
         loop {
             if let Some(job) = Database::open(paths)?.job(id)?
@@ -1890,9 +1888,9 @@ fn path_exists(path: &Utf8Path) -> Result<bool> {
 /// sockets. PV's shims and read commands must still work there, and a refused daemon socket must
 /// not read as a stopped daemon.
 #[cfg(target_os = "macos")]
-#[test]
-fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_the_workspace() -> Result<()>
-{
+#[tokio::test]
+async fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_the_workspace()
+-> Result<()> {
     let tempdir = tempdir()?;
     let root = state::fs::canonicalize(tempdir.path())?;
     let home = root.join("home");
@@ -1926,40 +1924,69 @@ fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_the_work
     let mut database = Database::open(&paths)?;
     database.record_managed_resource_track_installed("php", "8.4", "8.4.0-pv1", &release)?;
     database.record_managed_resource_track_installed(
+        "frankenphp",
+        "8.4",
+        "8.4.0-frankenphp-pv1",
+        &frankenphp_release,
+    )?;
+    database.record_managed_resource_track_installed(
         "composer",
         "2",
         "2.9.0-pv1",
         &composer_release,
     )?;
     database.record_global_php_default_track("8.4")?;
-    let project = database
-        .link_project(LinkProjectInput {
-            path: workspace.clone(),
-            original_path: workspace.clone(),
-            primary_hostname: "workspace.test".to_string(),
-            config_path: workspace.join("pv.yml"),
-            desired_php_track: Some("8.4".to_string()),
-        })?
-        .project;
-    database.replace_project_php_runtime(
-        &project.id,
-        Some(&state::ProjectPhpRuntimeInput {
-            track: "8.4".to_string(),
-            requested_extensions: vec!["redis".to_string()],
-            loaded_extensions: vec!["redis".to_string()],
-            ignored_extensions: Vec::new(),
-        }),
-    )?;
     let worker_port = pv_fake::port()?;
     database.assign_port(
         PortRequest::php_worker("8.4+redis", worker_port, worker_port, worker_port),
         |_| true,
     )?;
     drop(database);
-    // As on an installed machine, the track's ini defaults, the Project's extension overlay and
-    // the lifecycle lock already exist.
-    let unsandboxed = run_pv_in(&["shim:php", "-v"], &workspace, &home)?;
-    assert!(unsandboxed.status.success(), "{unsandboxed:?}");
+    // The track's ini defaults already exist on an installed machine.
+    let etc_dir = paths.resources().join("php/8.4/etc");
+    state::fs::ensure_user_dir(&etc_dir.join("conf.d"))?;
+    state::fs::write_sensitive_file(&etc_dir.join("php.ini"), "")?;
+    pv_fake::seed_dns_port(&paths)?;
+    let daemon =
+        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), test_host()?)
+            .await?;
+    let outcome = async {
+        wait_for_finished_job(&paths, "job_000001").await?;
+        let project = Database::open(&paths)?
+            .link_project(LinkProjectInput {
+                path: workspace.clone(),
+                original_path: workspace.clone(),
+                primary_hostname: "workspace.test".to_string(),
+                config_path: workspace.join("pv.yml"),
+                desired_php_track: Some("8.4".to_string()),
+            })?
+            .project;
+        let accepted = daemon::submit_job(
+            paths.clone(),
+            "reconcile",
+            &format!("project:{}", project.id),
+        )
+        .await?;
+        let completed = wait_for_finished_job(&paths, &accepted.id).await?;
+        let applied = Database::open(&paths)?
+            .project_by_id(&project.id)?
+            .ok_or_else(|| anyhow::anyhow!("missing reconciled Project"))?;
+        // The offline daemon has no Gateway artifact. Check the Project Apply result.
+        assert_eq!(
+            applied.php_runtime.loaded_extensions,
+            ["redis"],
+            "{completed:?}"
+        );
+        Ok::<_, anyhow::Error>(project)
+    }
+    .await;
+    let project = match (outcome, daemon.shutdown().await) {
+        (outcome, Ok(())) => outcome,
+        (Ok(_), Err(error)) => Err(error.into()),
+        (Err(original), Err(cleanup)) => {
+            Err(original.context(format!("daemon shutdown also failed: {cleanup:#}")))
+        }
+    }?;
     let _daemon_socket = UnixListener::bind(paths.daemon_socket())?;
     let profile = format!(
         "(version 1)(allow default)(deny file-write* (subpath \"{root}\"))(allow file-write* (subpath \"{workspace}\"))(deny network-outbound (remote unix-socket))"
@@ -1980,6 +2007,9 @@ fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_the_work
     };
 
     let shim = sandboxed(&["shim:php", "-v"])?;
+    assert_eq!(shim.code, Some(0), "{shim:?}");
+    let composer = sandboxed(&["shim:composer", "--version"])?;
+    assert_eq!(composer.code, Some(0), "{composer:?}");
     let plan = build_runtime_plan(&paths)?;
     let [worker] = plan.workers.as_slice() else {
         anyhow::bail!("expected one planned FrankenPHP worker");
@@ -1989,6 +2019,7 @@ fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_the_work
     let Some((_, scan_directories)) = shim.stdout.rsplit_once(" with ") else {
         anyhow::bail!("expected the fake PHP to print its scan directories: {shim:?}");
     };
+    assert!(composer.stdout.ends_with(scan_directories), "{composer:?}");
     for preparation in 1..=2 {
         worker_process_spec(&paths, worker, &command, &frankenphp_release)?;
         for arguments in [["shim:php", "-v"], ["shim:composer", "--version"]] {
@@ -2007,6 +2038,10 @@ fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_the_work
 
     let list = sandboxed(&["list", "--json"])?;
     let jobs = sandboxed(&["jobs", "--json"])?;
+    assert_eq!(jobs.code, Some(0), "{jobs:?}");
+    assert!(jobs.stderr.is_empty(), "{jobs:?}");
+    let jobs_json: Value = serde_json::from_str(&jobs.stdout)?;
+    let latest_job_scope = &jobs_json["jobs"][0]["scope"];
     let status = sandboxed(&["status", "--json"])?;
     let status_json: Value = serde_json::from_str(&status.stdout)?;
     // An outdated `pv.db` needs a migration, which the sandbox doesn't allow.
@@ -2027,7 +2062,13 @@ fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_the_work
         "$1<digest>/conf.d",
     );
     settings.bind(|| {
-        assert_debug_snapshot!((shim, list, jobs, &status_json["daemon"], outdated));
+        assert_debug_snapshot!((
+            shim,
+            list,
+            latest_job_scope,
+            &status_json["daemon"],
+            outdated
+        ));
     });
 
     Ok(())

@@ -60,9 +60,21 @@ pub(crate) fn use_track(
     if config.active_proxy_port().is_some() {
         return Err(config::ConfigError::ConflictingProxySetting { field: "php" }.into());
     }
+    let previous_tracks = database.managed_resource_tracks()?;
     let installed = with_resource_http_client(environment, |client| {
         commands.install_php_pair_with_progress(selector, client, &progress)
     })?;
+    let artifacts_changed = [installed.php(), installed.frankenphp()]
+        .into_iter()
+        .any(|artifact| {
+            !previous_tracks.iter().any(|record| {
+                record.resource_name == artifact.resource_name().as_str()
+                    && record.track == artifact.track().as_str()
+                    && record.desired_state == ManagedResourceDesiredState::Installed
+                    && record.current_artifact_path.as_deref()
+                        == Some(artifact.current_artifact_path())
+            })
+        });
     drop(progress);
     let output = &mut streams.out;
     let track = installed.php().track().as_str().to_string();
@@ -86,7 +98,11 @@ pub(crate) fn use_track(
     }
     output.detail(Line::field("Updated Project config: ", config_file.path))?;
     super::write_php_pair_install_lines(&installed, streams)?;
-    super::request_project_reconciliation(&paths, &project, streams)?;
+    if artifacts_changed {
+        super::request_system_reconciliation(&paths, streams)?;
+    } else {
+        super::request_project_reconciliation(&paths, &project, streams)?;
+    }
 
     Ok(ExitCode::SUCCESS)
 }
