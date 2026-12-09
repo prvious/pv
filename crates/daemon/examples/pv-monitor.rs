@@ -74,8 +74,12 @@ async fn advance_clock(clock: FakeClock, directory: Utf8PathBuf) -> anyhow::Resu
             clock::poll(Duration::from_millis(10)).await;
         }
         let before = clock::now();
+        // Polling clients keep connecting while the clock jumps past their request limit.
         clock
-            .advance_when_waiting(&Limit::new(name, Duration::ZERO))
+            .advance_when_waiting_unless(
+                &Limit::new(name, Duration::ZERO),
+                &Limit::new("monitor request", Duration::ZERO),
+            )
             .await?;
         state::fs::write_sensitive_file(
             &request.with_extension("elapsed"),
