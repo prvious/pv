@@ -711,7 +711,7 @@ Updated as steps land. A step is done when its pull request merges and its "How 
 | 2.2 | #548 | open, reviewed, CI green (stacked on #546; manifest floor capped at 0.3.2, the first PV with per-artifact minimums) |
 | 2.3 | #550 | open, reviewed, CI green (stacked on #548) |
 | 2.4–2.6 | — | designed; waiting for owner answers and for #534, #535, #546–#550 to merge |
-| 2.11 | #544, #547 | open, reviewed, CI green; pgvector passed `CREATE EXTENSION vector` on Linux x86-64 and Apple Silicon builds; preload table kept until no rollback target reads it |
+| 2.11 | #547, #569 | merged; pgvector shipped through #569 (#544 closed as its duplicate); preload table kept until no rollback target reads it |
 | 2.12 | #545, #549, #551 | open, reviewed, CI green |
 
 Corrections found while carrying out the plan:
@@ -742,3 +742,13 @@ Findings from the StaticPHP trials (step 1.3):
 - Intel macOS FrankenPHP still fails to link. Cause: StaticPHP 3.0.0 builds the export list from `nm` output with stderr mixed into stdout, splitting symbol names (upstream issue #1294; the open fix #1296 drops valid symbols). Step 2.14 waits on the owner's choice between a local `nm --quiet` wrapper and an upstream fix.
 - Linux PHP 8.3/8.4 crashed at exit in the MongoDB extension because its static OpenSSL leaves a pthread destructor in a module PHP unloads (fixed in #553 with `-z nodelete`; PHP 8.5 is unaffected).
 - 42 PHP build inputs still float (36 StaticPHP sources and a fallback, PECL extensions, two `main` branches, Go, xcaddy, Caddy and its plugins). Pinning them needs one PV-owned list of URLs and checksums plus a Go module for Caddy; owner decision pending.
+
+Merge order, as GitHub stacks (2026-12-11, after about twenty PRs merged into main):
+
+| Stack | Order | Why stacked |
+|---|---|---|
+| #576 | #543 → #552 → #553 | Each PHP build change builds on the one before; merge all three before the next PHP publish |
+| #577 | #542 → #549 | Both change the runtime stop path; #549 also reconciles with #555's Postgres shutdown sequence |
+| #578 | #538 → #546 → #548 → #550 | All change the `pv update` planner; #538 moves the daemon protocol to v4 and answers Health across versions so 0.3.1 can self-update |
+
+Every other open PR in this plan merges independently. Three pairs touch the same lines, and whichever merges second needs a small rebase: #538 and #541 (daemon request handling), #542 and stack #578 (one line in the resource installer), #537 and #545 (new tests at the end of the setup test file).
