@@ -1,13 +1,13 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::time::{Duration as StdDuration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
-use insta::{Settings, assert_debug_snapshot};
+use insta::{Settings, assert_debug_snapshot, assert_snapshot};
 use platform::GeneratedLocalCa;
 use platform::clock::{self, real};
 use pv_fake::Persona;
@@ -16,7 +16,7 @@ use rcgen::{
     PKCS_ECDSA_P256_SHA256,
 };
 use serde_json::{Value, json};
-use state::fs::write_sensitive_file;
+use state::fs::{open_read_file, read_dir_paths, read_to_string, write_sensitive_file};
 use state::{
     Database, EnvContextValues, JobRecord, LinkProjectInput, PortRequest, ProjectEnvObservedStatus,
     ProjectManagedResourceInput, ProjectMode, ProjectRecord, PvPaths, ResourceAllocationInput,
@@ -734,7 +734,7 @@ async fn project_env_reconciliation_persists_php_extension_runtime() -> Result<(
             }
             let mut metadata = Vec::new();
             for extension in extensions {
-                let path = format!("lib/php/extensions/{extension}.so");
+                let path = format!("lib/{resource}/{extension}.so");
                 write_sensitive_file(&release.join(&path), "")?;
                 metadata.push(json!({"name": extension, "load_kind": "extension", "path": path}));
             }
@@ -808,6 +808,76 @@ async fn project_env_reconciliation_persists_php_extension_runtime() -> Result<(
         };
         assert_eq!(worker.runtime_key, expected);
     }
+    let mut overlays = read_dir_paths(&paths.config().join("php-runtimes/8.4+redis"))?
+        .iter()
+        .map(|overlay| read_to_string(&overlay.join("conf.d/50-pv-extensions.ini")))
+        .collect::<Result<Vec<_>, _>>()?;
+    overlays.sort();
+    let mut settings = Settings::clone_current();
+    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
+    settings.bind(|| {
+        assert_debug_snapshot!(overlays, @r#"
+        [
+            "extension=<tempdir>/php-8.4.8-pv1/lib/php/redis.so\n",
+        ]
+        "#);
+    });
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_env_reconciliation_prepares_cli_php_overlay() -> Result<()> {
+    let tempdir = tempdir()?;
+    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let project = link_resource_only_project(
+        &paths,
+        &tempdir.path().join("project"),
+        "serve: false\nphp:\n  version: \"8.4\"\n  extensions: [redis]\n",
+    )?;
+    let release = paths.resources().join("php/8.4/releases/8.4.8-pv1");
+    write_sensitive_file(&release.join("bin/php"), "")?;
+    write_sensitive_file(
+        &release.join("share/pv/php-extensions.json"),
+        r#"[{"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"}]"#,
+    )?;
+    write_sensitive_file(&release.join("lib/php/extensions/redis.so"), "")?;
+    let frankenphp_release = paths
+        .resources()
+        .join("frankenphp/8.4/releases/8.4.8-frankenphp-pv1");
+    write_sensitive_file(&frankenphp_release.join("bin/frankenphp"), "")?;
+    {
+        let mut database = Database::open(&paths)?;
+        database.record_managed_resource_track_installed("php", "8.4", "8.4.8-pv1", &release)?;
+        database.record_managed_resource_track_installed(
+            "frankenphp",
+            "8.4",
+            "8.4.8-frankenphp-pv1",
+            &frankenphp_release,
+        )?;
+    }
+
+    run_project_reconciliation(&paths, &project).await?;
+
+    let runtime_dir = paths.config().join("php-runtimes/8.4+redis");
+    let overlays = read_dir_paths(&runtime_dir)?;
+    let [overlay] = overlays.as_slice() else {
+        anyhow::bail!("expected one CLI overlay, found {overlays:?}");
+    };
+    let ini = overlay.join("conf.d/50-pv-extensions.ini");
+    let prepared = open_read_file(&ini)?.context("expected prepared CLI overlay")?;
+    let directives = read_to_string(&ini)?;
+    let mut settings = Settings::clone_current();
+    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
+    settings.bind(|| {
+        assert_snapshot!(directives, @"extension=<tempdir>/home/.pv/resources/php/8.4/releases/8.4.8-pv1/lib/php/extensions/redis.so");
+    });
+
+    run_project_reconciliation(&paths, &project).await?;
+
+    assert_eq!(read_dir_paths(&runtime_dir)?, overlays);
+    assert_eq!(read_to_string(&ini)?, directives);
+    assert_eq!(prepared.metadata()?.nlink(), 1);
 
     Ok(())
 }

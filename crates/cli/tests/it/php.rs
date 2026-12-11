@@ -5,19 +5,33 @@ use std::io;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+#[cfg(unix)]
+use std::time::Duration;
 
 use crate::support::run_pv;
+#[cfg(unix)]
+use crate::support::test_host;
+#[cfg(unix)]
+use anyhow::{Context, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use cli::{Answer, Environment, Prompt, PromptKind, run_with_environment};
 use config::ProjectConfigFile;
 use insta::{assert_debug_snapshot, assert_snapshot};
+#[cfg(unix)]
+use platform::clock::{self, real};
 use resources::{ResourceHttpClient, ResourcesError, TargetPlatform};
 use serde_json::json;
 use state::{
     Database, LinkProjectInput, ManagedResourceDesiredState, ManagedResourceTrackRecord,
     ProjectMode, ProjectRecord, PvPaths, RuntimeLifecycleLock, StateError, fs,
 };
+#[cfg(unix)]
+use state::{JobRecord, JobStatus, JobsLock};
+
+#[cfg(unix)]
+#[path = "../../../daemon/tests/it/file_events.rs"]
+mod file_events;
 
 const MANIFEST_URL: &str = "https://artifacts.example.test/manifest.json";
 
@@ -835,6 +849,137 @@ fn php_use_updates_project_config_state_and_reports_missing_daemon() -> anyhow::
     })?;
 
     Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn php_use_refreshes_other_project_cli_overlay_after_track_upgrade() -> anyhow::Result<()> {
+    let tempdir = tempdir()?;
+    let root = tempdir.path();
+    let home = root.to_path_buf();
+    let paths = pv_paths(&home);
+    let project = root.join("project");
+    let other = root.join("other");
+    create_dir(&project)?;
+    create_dir(&other)?;
+    write_file(&project.join("pv.yml"), "serve: false\nphp: '8.4'\n")?;
+    write_file(
+        &other.join("pv.yml"),
+        "serve: false\nphp:\n  version: '8.4'\n  extensions: [redis]\n",
+    )?;
+    let project_record =
+        register_project_with_mode(&home, &project, "project.test", ProjectMode::ResourceOnly)?;
+    register_project_with_mode(&home, &other, "other.test", ProjectMode::ResourceOnly)?;
+
+    let target = TargetPlatform::current()?;
+    let old = php_pair_artifacts_for_platform("8.4.7-pv1", target)?;
+    let new = php_pair_artifacts_for_platform("8.4.8-pv1", target)?;
+    record_installed_php_pair(&home, "8.4", &old)?;
+    prepare_existing_php_pair_releases(&home, "8.4", &new)?;
+    cache_manifest(&home, &php_pair_manifest("8.4", &old))?;
+    let module = "lib/php/extensions/redis.so";
+    for artifact in [&old.php, &new.php] {
+        let release = release_path(&home, "8.4", artifact);
+        fs::write_sensitive_file(&release.join(module), "")?;
+        fs::write_sensitive_file(
+            &release.join("share/pv/php-extensions.json"),
+            r#"[{"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"}]"#,
+        )?;
+    }
+    let caddy = paths.resources().join("caddy/2/releases/test-pv1");
+    pv_fake::install(&caddy.join("bin/caddy"), pv_fake::Persona::Caddy)?;
+    let ca = platform::generate_local_ca()?;
+    fs::write_sensitive_file(&paths.ca_certificate(), &ca.certificate_pem)?;
+    fs::write_sensitive_file(&paths.ca_private_key(), &ca.private_key_pem)?;
+    Database::open(&paths)?
+        .record_managed_resource_track_installed("caddy", "2", "test-pv1", &caddy)?;
+
+    let host = test_host()?;
+    pv_fake::seed_dns_port(&paths)?;
+    file_events::wait_for_file_events_before_now().await?;
+    let daemon =
+        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?;
+    let outcome = async {
+        let overlay_ini = || -> anyhow::Result<Vec<String>> {
+            fs::read_dir_paths(&paths.config().join("php-runtimes/8.4+redis"))?
+                .iter()
+                .map(|dir| Ok(fs::read_to_string(&dir.join("conf.d/50-pv-extensions.ini"))?))
+                .collect()
+        };
+        let old_module = release_path(&home, "8.4", &old.php).join(module);
+        let new_release = release_path(&home, "8.4", &new.php);
+        let new_ini = format!("extension={}\n", new_release.join(module));
+        let startup = wait_for_php_reconciliation(&paths, "job_000001").await?;
+        ensure!(
+            startup.status == JobStatus::Succeeded,
+            "{startup:?}\nGateway log: {:?}",
+            fs::read_to_string(&paths.gateway_supervisor_log())
+        );
+        ensure!(overlay_ini()?.contains(&format!("extension={old_module}\n")));
+
+        let manifest = php_pair_manifest("8.4", &new);
+        let output = tokio::task::spawn_blocking(move || {
+            let mut environment = TestEnvironment::new(
+                &home,
+                &project_record.path,
+                ScriptedClient::new().with_text(&manifest),
+            );
+            environment.target_platform = Some(target);
+            run_pv(&["php:use", "8.4"], &environment)
+        })
+        .await??;
+        ensure!(output.exit_code == ExitCode::SUCCESS, "{output:?}");
+        let id = output
+            .stdout
+            .split_whitespace()
+            .find(|word| word.starts_with("job_"))
+            .with_context(|| format!("php:use did not report a job: {output:?}"))?;
+        let upgraded = wait_for_php_reconciliation(&paths, id).await?;
+        ensure!(upgraded.status == JobStatus::Succeeded, "{upgraded:?}");
+        ensure!(
+            overlay_ini()?.contains(&new_ini),
+            "the other Project is missing its standalone PHP overlay for {new_release} after {upgraded:?}"
+        );
+        ensure!(upgraded.scope == "system", "{upgraded:?}");
+
+        Ok(())
+    }
+    .await;
+    let shutdown = daemon.shutdown().await;
+    let stop_runtimes = async {
+        let _lifecycle_lock = RuntimeLifecycleLock::acquire_exclusive(&paths)?;
+        daemon::stop_recorded_runtimes(paths).await
+    }
+    .await;
+    let cleanup = shutdown.and(stop_runtimes);
+    match (outcome, cleanup) {
+        (outcome, Ok(())) => outcome,
+        (Ok(()), Err(error)) => Err(error.into()),
+        (Err(error), Err(cleanup)) => {
+            Err(error.context(format!("daemon cleanup also failed: {cleanup:#}")))
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn wait_for_php_reconciliation(paths: &PvPaths, id: &str) -> anyhow::Result<JobRecord> {
+    real::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(job) = Database::open(paths)?.job(id)?
+                && job.status != JobStatus::Running
+            {
+                // A terminal job record can be visible before the daemon releases its lock.
+                match JobsLock::acquire(paths) {
+                    Ok(_jobs_lock) => return Ok(job),
+                    Err(StateError::CoordinationLockHeld { .. }) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            clock::poll(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("reconciliation {id} did not finish"))?
 }
 
 #[test]

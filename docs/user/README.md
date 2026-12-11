@@ -303,7 +303,9 @@ The real artifact workflow/resource matrix is opt-in for development and release
 
 ## Coding Agent Sandboxes
 
-Some coding agents run commands in a sandbox that allows writes only inside the workspace: Codex by default, and Claude Code and Cursor when their sandbox is on. Once PV is set up, PV's `php` and `composer` shims, `pv list`, `pv project:env`, `pv status`, `pv doctor` and `pv jobs` work there without extra settings, because they only read PV state. If PV must first create or update that state, as right after an update installs a new version, they say so; run `pv list` once outside the sandbox. The first `php` or `composer` run with a new PHP extension configuration may need to write it under `~/.pv`. If that run fails with a write error, run either shim once outside the sandbox. Both shims then reuse that configuration when PV prepares FrankenPHP workers.
+Some coding agents run commands in a sandbox that allows writes only inside the workspace: Codex by default, and Claude Code and Cursor when their sandbox is on. Once PV is set up, PV's `php` and `composer` shims, `pv list`, `pv project:env`, `pv status`, `pv doctor` and `pv jobs` work there without extra settings, because they only read PV state. If PV must first create or update that state, as right after an update installs a new version, they say so; run `pv list` once outside the sandbox.
+
+After changing a Project's PHP extensions, `php` and `composer` work in the sandbox once PV has applied the change. `pv jobs` shows when that Project's reconciliation has finished; `pv status` reports it only if it failed. Running `php` once outside the sandbox also prepares the extension configuration for both shims.
 
 Commands that change PV state, such as `pv link` or `pv php:use`, write under `~/.pv` and reach the daemon through `~/.pv/run/pv.sock`. Run them outside the sandbox, or allow both in the agent's settings:
 

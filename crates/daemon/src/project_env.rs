@@ -8,7 +8,8 @@ use config::{
 };
 use resources::{
     ArtifactManifestCache, ConcreteTrackName, PhpExtensionResolution, ResourceName, TrackSelector,
-    generated_allocation_name, read_php_extension_metadata, resolve_php_extension_catalogs,
+    ensure_php_runtime_overlay, generated_allocation_name, read_php_extension_metadata,
+    resolve_persisted_php_extension_modules, resolve_php_extension_catalogs,
 };
 use state::{
     Database, LinkProjectInput, ManagedResourceDesiredState, ManagedResourceTrackDesiredInput,
@@ -582,6 +583,19 @@ async fn reconcile_loaded_project(
                     source: Box::new(error),
                 }
             })?;
+            // The shims run standalone PHP, so their overlay names the standalone build's modules.
+            if let Some(runtime) = &resolved_php_runtime
+                && !runtime.loaded_extensions.is_empty()
+                && let Some(release) = installed_php_release(
+                    &database.managed_resource_tracks()?,
+                    "php",
+                    &runtime.track,
+                )
+            {
+                let modules =
+                    resolve_persisted_php_extension_modules(release, &runtime.loaded_extensions)?;
+                ensure_php_runtime_overlay(paths, &runtime.runtime_key, release, &modules)?;
+            }
             apply_project_resource_plan(database, &candidate_project.id, &plan)?;
 
             if let Some(catalog) = catalog {
