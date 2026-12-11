@@ -2009,7 +2009,7 @@ fn postgres_linux_smoke_validates_elf_before_initializing_database() -> Result<(
 }
 
 #[test]
-fn postgres_build_recipe_packages_pv2_supplied_extensions() -> Result<()> {
+fn postgres_build_recipe_packages_restore_tools_and_supplied_extensions() -> Result<()> {
     let run = run_postgres_build_recipe_smoke(false)?;
 
     assert!(
@@ -2024,10 +2024,9 @@ fn postgres_build_recipe_packages_pv2_supplied_extensions() -> Result<()> {
     );
     assert_eq!(
         run.validate_log,
-        "archive=postgres-17.10-pv2-darwin-arm64.tar.gz record=postgres-17.10-pv2-darwin-arm64.json smoke=smoke.sh\n"
+        "archive=postgres-17.12-pv1-darwin-arm64.tar.gz record=postgres-17.12-pv1-darwin-arm64.json smoke=smoke.sh\n"
     );
     assert!(run.configure_log.contains("[--with-ssl=openssl]"));
-    assert!(run.configure_log.contains("[--without-zlib]"));
     assert!(run.make_log.contains("make=[-j][1][world-bin][pkglibdir="));
     assert!(run.make_log.contains("/install/lib/postgresql]"));
     assert!(run.make_log.contains("make=[install-world-bin][pkglibdir="));
@@ -2050,6 +2049,8 @@ fn postgres_build_recipe_packages_pv2_supplied_extensions() -> Result<()> {
 
     let archive_entries = run.archive_entries.join("\n");
     for relative_path in [
+        "bin/pg_dump",
+        "bin/pg_restore",
         "lib/libcrypto.3.dylib",
         "lib/libssl.3.dylib",
         "lib/postgresql/pg_trgm.dylib",
@@ -2059,6 +2060,7 @@ fn postgres_build_recipe_packages_pv2_supplied_extensions() -> Result<()> {
         "share/extension/pgcrypto.control",
         "share/extension/sslinfo.control",
         "OPENSSL-LICENSE",
+        "ZLIB-LICENSE",
         "THIRD-PARTY-NOTICES",
     ] {
         assert!(
@@ -3230,6 +3232,25 @@ fn run_postgres_smoke_fixture(
     write_fake_postgres_initdb(&artifact_bin.join("initdb"))?;
     write_fake_postgres_pg_ctl(&artifact_bin.join("pg_ctl"))?;
     write_fake_postgres_psql(&artifact_bin.join("psql"))?;
+    write_executable(
+        &artifact_bin.join("pg_dump"),
+        r#"#!/bin/sh
+set -eu
+for argument do
+  case "$argument" in
+    --file=*) printf '%s\n' 'dump fixture' >"${argument#--file=}" ;;
+  esac
+done
+"#,
+    )?;
+    write_executable(
+        &artifact_bin.join("pg_restore"),
+        r#"#!/bin/sh
+set -eu
+for archive do :; done
+[ -s "$archive" ]
+"#,
+    )?;
     let target = TargetPlatform::new(platform)?;
     for library in target.openssl_library_names() {
         write_file(
@@ -3342,7 +3363,8 @@ fn run_postgres_build_recipe_smoke_with_options(
     let record_dir = tempdir.path().join("records");
     let source_archive = tempdir.path().join("postgres-source.tar.gz");
     let openssl_source_archive = tempdir.path().join("openssl-source.tar.gz");
-    let artifact_basename = format!("postgres-17.10-pv2-{}", options.platform);
+    let zlib_source_archive = tempdir.path().join("zlib-source.tar.gz");
+    let artifact_basename = format!("postgres-17.12-pv1-{}", options.platform);
     let dependency_bundle = tempdir.path().join("postgres-openssl-bundle.tar.gz");
     let dependency_prefix = tempdir.path().join("openssl-dependency");
     let dependency_work_dir = tempdir.path().join("dependency-work");
@@ -3369,6 +3391,7 @@ fn run_postgres_build_recipe_smoke_with_options(
     create_dir_all(&fake_bin)?;
     write_postgres_source_archive(&source_archive)?;
     write_openssl_source_archive(&openssl_source_archive)?;
+    write_zlib_source_archive(&zlib_source_archive)?;
     write_fake_backing_cargo(&fake_bin.join("cargo"))?;
     write_fake_curl(&fake_bin.join("curl"))?;
     if !options.platform.starts_with("linux-") {
@@ -3447,7 +3470,7 @@ fn run_postgres_build_recipe_smoke_with_options(
     if options.corrupt_postgres_source_cache {
         create_dir_all(&source_cache_dir)?;
         write_file(
-            &source_cache_dir.join("postgresql-17.10.tar.gz"),
+            &source_cache_dir.join("postgresql-17.12.tar.gz"),
             "corrupted source cache fixture",
         )?;
     }
@@ -3459,7 +3482,7 @@ fn run_postgres_build_recipe_smoke_with_options(
                      install_mismatched_catalog: bool|
      -> Result<Output> {
         let build_artifact_basename =
-            format!("postgres-{upstream_version}-pv2-{}", options.platform);
+            format!("postgres-{upstream_version}-pv1-{}", options.platform);
         let openssl_prefix = out_dir
             .join("work")
             .join(format!("postgres-{track}-{build_artifact_basename}"))
@@ -3499,7 +3522,7 @@ fn run_postgres_build_recipe_smoke_with_options(
                 "PV_TEST_POSTGRES_INSTALL_MISMATCHED_CATALOG",
                 if install_mismatched_catalog { "1" } else { "" },
             )
-            .env("PV_TEST_PV_BUILD_REVISION", "pv2")
+            .env("PV_TEST_PV_BUILD_REVISION", "pv1")
             .env("PV_TEST_RECORD_ARGUMENTS_LOG", &record_arguments_log)
             .env("PV_TEST_REMOVED_RPATHS_LOG", &removed_rpaths_log)
             .env(
@@ -3508,6 +3531,7 @@ fn run_postgres_build_recipe_smoke_with_options(
             )
             .env("PV_TEST_RESOURCE", "postgres")
             .env("PV_TEST_SOURCE_ARCHIVE", &source_archive)
+            .env("PV_TEST_ZLIB_SOURCE_ARCHIVE", &zlib_source_archive)
             .env("PV_TEST_SOURCE_SHA256", file_sha256(&source_archive)?)
             .env(
                 "PV_TEST_USE_REAL_POSTGRES_SOURCE_HASH",
@@ -3535,7 +3559,7 @@ fn run_postgres_build_recipe_smoke_with_options(
     };
     let output = run_build(
         "17",
-        "17.10",
+        "17.12",
         &extension_catalog_17,
         options.install_mismatched_catalog,
     )?;
@@ -3544,7 +3568,7 @@ fn run_postgres_build_recipe_smoke_with_options(
     let record = record_dir
         .join("postgres")
         .join("17")
-        .join("17.10-pv2")
+        .join("17.12-pv1")
         .join(options.platform)
         .join(format!("{artifact_basename}.json"));
     let archive_exists = path_exists(&archive);
@@ -3579,6 +3603,7 @@ fn run_postgres_build_recipe_smoke_with_options(
         );
         for relative in [
             "bin/postgres",
+            "bin/pg_restore",
             "lib/postgresql/pgxs/src/test/regress/pg_regress",
         ] {
             let output = StdCommand::new(relocated.join(&artifact_basename).join(relative))
@@ -5003,6 +5028,9 @@ case "$url" in
   https://github.com/openssl/openssl/releases/download/openssl-3.5.8/openssl-3.5.8.tar.gz)
     cp "$PV_TEST_OPENSSL_SOURCE_ARCHIVE" "$output"
     ;;
+  https://zlib.net/fossils/zlib-1.4.tar.gz)
+    cp "$PV_TEST_ZLIB_SOURCE_ARCHIVE" "$output"
+    ;;
   https://sources.example.test/boost.tar.bz2)
     cp "$PV_TEST_BOOST_SOURCE_ARCHIVE" "$output"
     ;;
@@ -5521,6 +5549,12 @@ if [ -f .pv-openssl-prefix ]; then
   exit 0
 fi
 
+if [ -f .pv-zlib-configured ]; then
+  [ "$3" = libz.a ] || exit 78
+  : >libz.a
+  exit 0
+fi
+
 printf 'make=' >>"$PV_TEST_MAKE_LOG"
 for argument in "$@"; do
   printf '[%s]' "$argument" >>"$PV_TEST_MAKE_LOG"
@@ -5542,7 +5576,7 @@ case "${1:-}" in
       "$install_prefix/bin" \
       "$install_prefix/lib/postgresql/pgxs/src/test/regress" \
       "$install_prefix/share/extension"
-    for binary in postgres initdb pg_ctl psql pg_config; do
+    for binary in postgres initdb pg_ctl psql pg_dump pg_restore pg_config; do
       printf '%s fixture\n' "$binary" >"$install_prefix/bin/$binary"
       chmod 755 "$install_prefix/bin/$binary"
     done
@@ -5561,7 +5595,7 @@ case "${1:-}" in
         ln -s libpq.so.5.17 "$install_prefix/lib/libpq.so.5"
         ln -s libpq.so.5 "$install_prefix/lib/libpq.so"
         printf '%s\n' 'int pq_fixture(void); int main(void) { return pq_fixture() != 3; }' > main.c
-        for relative in bin/postgres bin/initdb bin/pg_ctl bin/psql bin/pg_config lib/postgresql/pgxs/src/test/regress/pg_regress; do
+        for relative in bin/postgres bin/initdb bin/pg_ctl bin/psql bin/pg_dump bin/pg_restore bin/pg_config lib/postgresql/pgxs/src/test/regress/pg_regress; do
           cc main.c -L"$install_prefix/lib" -l:libpq.so.5 -L"$openssl_prefix/lib" -l:libssl.so.3 -l:libcrypto.so.3 -Wl,-rpath,/tmp/pv/build/lib -o "$install_prefix/$relative"
         done
         rm "$install_prefix/lib/postgresql/"*.dylib
@@ -5601,7 +5635,10 @@ case "${file_path##*/}" in
   openssl-3.5.8.tar.gz | openssl-3.5.8.tar.gz.tmp.*)
     checksum=a8f84a39918ec6415ce765d9b429d313ba97b8143169c172e734b9514464f5b2
     ;;
-  postgresql-17.10.tar.gz | postgresql-17.10.tar.gz.tmp.* | postgresql-18.4.tar.gz | postgresql-18.4.tar.gz.tmp.*)
+  zlib-1.4.tar.gz | zlib-1.4.tar.gz.tmp.*)
+    checksum=02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584
+    ;;
+  postgresql-17.12.tar.gz | postgresql-17.12.tar.gz.tmp.* | postgresql-18.7.tar.gz | postgresql-18.7.tar.gz.tmp.*)
     if [ -n "${PV_TEST_USE_REAL_POSTGRES_SOURCE_HASH:-}" ]; then
       exec /usr/bin/shasum "$@"
     fi
@@ -5777,6 +5814,9 @@ case "$sql" in
     ;;
   'SELECT 1')
     printf '%s\n' 1
+    ;;
+  "SELECT value = 'compressed round trip' FROM restore_smoke")
+    printf '%s\n' t
     ;;
   'COPY (SELECT name FROM pg_available_extensions ORDER BY name) TO STDOUT')
     cat "$PV_POSTGRES_EXTENSION_CATALOG"
@@ -6360,6 +6400,29 @@ fn write_rar_source_archive(path: &Utf8Path) -> Result<()> {
 
     let encoder = builder.into_inner()?;
     encoder.finish()?;
+    Ok(())
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "release tooling tests create source tarball fixtures directly"
+)]
+fn write_zlib_source_archive(path: &Utf8Path) -> Result<()> {
+    let file = std::fs::File::create(path)?;
+    let encoder = GzEncoder::new(file, Compression::default());
+    let mut builder = Builder::new(encoder);
+    append_archive_file(&mut builder, "zlib-source/LICENSE", b"zlib fixture\n")?;
+    append_archive_executable(
+        &mut builder,
+        "zlib-source/configure",
+        br#"#!/bin/sh
+set -eu
+[ "$1" = --static ] || exit 78
+case " $CFLAGS " in *' -fPIC '*) ;; *) exit 78 ;; esac
+: >.pv-zlib-configured
+"#,
+    )?;
+    builder.into_inner()?.finish()?;
     Ok(())
 }
 
