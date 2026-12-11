@@ -7074,10 +7074,30 @@ mod tests {
     #[tokio::test]
     async fn update_job_reports_blocked_php_and_updates_composer() -> anyhow::Result<()> {
         for (case, revoked, all_blocked, missing_frankenphp_pointer) in [
-            ("update_job_reports_blocked_php_and_updates_composer", true, false, false),
-            ("update_job_reports_unmatched_php_and_updates_composer", false, false, false),
-            ("update_job_succeeds_when_every_track_is_blocked", false, true, false),
-            ("update_job_rejects_pair_with_missing_frankenphp_pointer", false, false, true),
+            (
+                "update_job_reports_blocked_php_and_updates_composer",
+                true,
+                false,
+                false,
+            ),
+            (
+                "update_job_reports_unmatched_php_and_updates_composer",
+                false,
+                false,
+                false,
+            ),
+            (
+                "update_job_succeeds_when_every_track_is_blocked",
+                false,
+                true,
+                false,
+            ),
+            (
+                "update_job_rejects_pair_with_missing_frankenphp_pointer",
+                false,
+                false,
+                true,
+            ),
         ] {
             let tempdir = tempdir()?;
             let paths = PvPaths::for_home(tempdir.path().join("home"));
@@ -7169,14 +7189,22 @@ mod tests {
                 } else if name == "caddy" && !all_blocked {
                     assert_eq!(row.status, protocol::ManagedResourceUpdateStatus::Current);
                 } else {
-                    let expected = if name == "frankenphp" && missing_frankenphp_pointer {
-                        protocol::ManagedResourceUpdateStatus::Failed
-                    } else {
-                        protocol::ManagedResourceUpdateStatus::Blocked
+                    let status = match (name, missing_frankenphp_pointer, revoked) {
+                        ("frankenphp", true, _) => protocol::ManagedResourceUpdateStatus::Failed,
+                        ("frankenphp", false, true) => {
+                            protocol::ManagedResourceUpdateStatus::Revoked
+                        }
+                        _ => protocol::ManagedResourceUpdateStatus::Blocked,
                     };
-                    assert_eq!(row.status, expected, "{row:?}");
+                    assert_eq!(row.status, status, "{row:?}");
                     assert!(row.latest_artifact_version.is_none());
-                    assert!(row.reason.is_some());
+                    assert!(
+                        row.reason
+                            .as_deref()
+                            .is_some_and(|reason| (!revoked && !missing_frankenphp_pointer)
+                                || reason.contains("frankenphp")),
+                        "{row:?}"
+                    );
                 }
             }
             let job_id = start_update_job(&paths)?;

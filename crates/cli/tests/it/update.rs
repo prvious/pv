@@ -488,6 +488,24 @@ mod update_tests {
                 false,
             ),
             (
+                "update_check_reports_revoked_without_replacement",
+                APP_MANIFEST,
+                (
+                    "revoked",
+                    json!({
+                        "resource": "frankenphp",
+                        "track": "8.4",
+                        "current_artifact_version": "8.4.8-pv1",
+                        "current_revocation": {
+                            "artifact_version": "8.4.8-pv1",
+                            "reason": "bad build"
+                        },
+                        "reason": "no replacement PHP pair"
+                    }),
+                ),
+                false,
+            ),
+            (
                 "update_check_reports_blocked_managed_resource",
                 APP_MANIFEST,
                 (

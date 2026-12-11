@@ -855,40 +855,72 @@ fn managed_resource_commands_check_updates_is_read_only() -> Result<()> {
             "php_extensions": [{"name": "redis", "load_kind": "future_extension", "path": "lib/redis.so"}],"#,
         1,
     );
+    let mut revoked_manifest: serde_json::Value = serde_json::from_str(&second_manifest)?;
+    let frankenphp = revoked_manifest["resources"]
+        .as_array_mut()
+        .and_then(|resources| {
+            resources
+                .iter_mut()
+                .find(|resource| resource["name"] == "frankenphp")
+        })
+        .ok_or_else(|| anyhow::anyhow!("missing FrankenPHP manifest entry"))?;
+    let revoked_artifact = &mut frankenphp["tracks"][0]["artifacts"][0];
+    revoked_artifact["revoked"] = true.into();
+    revoked_artifact["revocation_reason"] = "bad build".into();
     let client = ScriptedClient::new()
         .with_text(&first_manifest)
         .with_bytes(first_artifact.bytes())
         .with_text(&second_manifest)
         .with_bytes(php_current.bytes())
         .with_bytes(frankenphp_current.bytes())
-        .with_text(&second_manifest);
+        .with_text(&second_manifest)
+        .with_text(&revoked_manifest.to_string());
 
     commands.install(&adapter, TrackSelector::Latest, &client)?;
     commands.install_php_pair(TrackSelector::Latest, &client)?;
     let listed_before_check = commands.list(None)?;
-    let checked = commands.check_updates(&client)?;
-    let listed_after_check = commands.list(None)?;
+    let installed_patch = ArtifactVersion::new("8.4.8-pv1")?;
+    for (case, statuses) in [
+        (
+            "managed_resource_commands_check_updates_is_read_only",
+            [ManagedResourceUpdateStatus::Current; 2],
+        ),
+        (
+            "managed_resource_commands_check_revoked_php_pair_without_replacement",
+            [
+                ManagedResourceUpdateStatus::Blocked,
+                ManagedResourceUpdateStatus::Revoked,
+            ],
+        ),
+    ] {
+        let checked = commands.check_updates(&client)?;
+        let listed_after_check = commands.list(None)?;
 
-    assert_eq!(listed_after_check, listed_before_check);
-    for resource_name in ["php", "frankenphp"] {
-        let track = checked
-            .tracks()
-            .iter()
-            .find(|track| track.resource_name().as_str() == resource_name)
-            .ok_or_else(|| anyhow::anyhow!("expected update check for {resource_name}"))?;
-        assert_eq!(
-            track.latest_artifact_version(),
-            Some(&ArtifactVersion::new("8.4.8-pv1")?)
+        assert_eq!(listed_after_check, listed_before_check);
+        for (resource_name, status) in ["php", "frankenphp"].into_iter().zip(statuses) {
+            let track = checked
+                .tracks()
+                .iter()
+                .find(|track| track.resource_name().as_str() == resource_name)
+                .ok_or_else(|| anyhow::anyhow!("expected update check for {resource_name}"))?;
+            assert_eq!(track.status(), status, "{resource_name}");
+            assert_eq!(
+                track.latest_artifact_version(),
+                (status == ManagedResourceUpdateStatus::Current).then_some(&installed_patch),
+            );
+        }
+
+        assert_eq!(client.byte_request_count(), 3);
+        assert_debug_snapshot!(
+            case,
+            (
+                managed_resource_update_check_summary(&checked, tempdir.path())?,
+                track_records_summary(&listed_after_check, tempdir.path())?,
+                client.text_request_count(),
+                client.byte_request_count(),
+            )
         );
     }
-
-    assert_eq!(client.byte_request_count(), 3);
-    assert_debug_snapshot!((
-        managed_resource_update_check_summary(&checked, tempdir.path())?,
-        track_records_summary(&listed_after_check, tempdir.path())?,
-        client.text_request_count(),
-        client.byte_request_count(),
-    ));
 
     Ok(())
 }
