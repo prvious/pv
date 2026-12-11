@@ -895,8 +895,6 @@ fn postgres_arguments(data_dir: &Utf8Path, port: u16) -> Vec<String> {
         "-c".to_owned(),
         "unix_socket_directories=".to_owned(),
         "-c".to_owned(),
-        "shared_preload_libraries=".to_owned(),
-        "-c".to_owned(),
         "dynamic_library_path=$libdir".to_owned(),
         "-c".to_owned(),
         "logging_collector=off".to_owned(),

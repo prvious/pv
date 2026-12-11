@@ -6,7 +6,7 @@ use platform::clock;
 use resources::{TargetPlatform, ensure_postgres_user_config, postgres_user_config};
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection};
-use state::{EnvContextValues, PostgresPreloadLibrary, PvPaths, ResourceAllocationRecord};
+use state::{EnvContextValues, PvPaths, ResourceAllocationRecord};
 
 use crate::jobs::ResourceRestartProgress;
 use crate::managed_resources::sql::{
@@ -193,9 +193,7 @@ impl ManagedResourceRuntimeAdapter for PostgresRuntimeAdapter {
         Box::pin(async move {
             let paths = paths.clone();
             let context = context.clone();
-            let target_platform = self.target_platform;
             spawn_postgres_preparation(move || {
-                validate_preload_library_files(&context, target_platform)?;
                 ensure_postgres_user_config(&paths, &context.track)?;
                 let admin = admin_context(&context)?;
                 initialize_data_dir_if_missing(&paths, &context, &admin)?;
@@ -420,48 +418,19 @@ fn write_postgres_config(
 }
 
 fn postgres_arguments(context: &ManagedResourceRuntimeContext) -> Result<Vec<String>, DaemonError> {
-    if context
-        .postgres_preload_libraries
-        .contains(&PostgresPreloadLibrary::TimescaleDb)
-        && context
-            .postgres_preload_libraries
-            .contains(&PostgresPreloadLibrary::PgDuckDb)
-    {
-        return Err(DaemonError::UnsafePostgresPreloadCombination {
-            track: context.track.clone(),
-        });
-    }
-
-    let preload_libraries = context
-        .postgres_preload_libraries
-        .iter()
-        .map(|library| library.as_str())
-        .collect::<Vec<_>>()
-        .join(",");
     let data_dir = &context.data_dir;
     let port = required_port(context)?;
-    let mut settings = vec![
+    let settings = [
         format!("data_directory={data_dir}"),
         format!("hba_file={}", data_dir.join("pg_hba.conf")),
         format!("ident_file={}", data_dir.join("pg_ident.conf")),
         format!("listen_addresses={RESOURCE_HOST}"),
         format!("port={port}"),
         "unix_socket_directories=".to_owned(),
-        format!("shared_preload_libraries={preload_libraries}"),
         "dynamic_library_path=$libdir".to_owned(),
         "logging_collector=off".to_owned(),
         "log_destination=stderr".to_owned(),
     ];
-
-    if context
-        .postgres_preload_libraries
-        .contains(&PostgresPreloadLibrary::PgCron)
-    {
-        settings.extend([
-            "cron.database_name=postgres".to_owned(),
-            "cron.use_background_workers=on".to_owned(),
-        ]);
-    }
 
     let mut arguments = vec!["-D".to_owned(), data_dir.to_string()];
     arguments.extend(
@@ -474,41 +443,12 @@ fn postgres_arguments(context: &ManagedResourceRuntimeContext) -> Result<Vec<Str
 
 fn postgres_config(paths: &PvPaths, context: &ManagedResourceRuntimeContext) -> String {
     let mut config = "max_locks_per_transaction = 4096\n".to_owned();
-    if context
-        .postgres_preload_libraries
-        .contains(&PostgresPreloadLibrary::TimescaleDb)
-    {
-        config.push_str("timescaledb.telemetry_level = 'off'\n");
-    }
-
     let path = postgres_user_config(paths, &context.track)
         .as_str()
         .replace('\\', "\\\\")
         .replace('\'', "''");
     config.push_str(&format!("include = '{path}'\n"));
     config
-}
-
-fn validate_preload_library_files(
-    context: &ManagedResourceRuntimeContext,
-    target_platform: TargetPlatform,
-) -> Result<(), DaemonError> {
-    for library in &context.postgres_preload_libraries {
-        let module_path = context.artifact_path.join(format!(
-            "lib/postgresql/{}{}",
-            library.as_str(),
-            target_platform.shared_library_suffix()
-        ));
-        if !state::fs::path_is_file(&module_path)? {
-            return Err(DaemonError::PostgresPreloadLibraryMissing {
-                track: context.track.clone(),
-                library: library.as_str().to_string(),
-                path: module_path,
-            });
-        }
-    }
-
-    Ok(())
 }
 
 fn config_fingerprint(config: &str) -> String {
