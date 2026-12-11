@@ -63,11 +63,12 @@ pub struct PhpExtensionModule {
     pub relative_path: Utf8PathBuf,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PhpExtensionResolution {
     pub requested: Vec<String>,
     pub loaded: Vec<PhpExtensionModule>,
     pub ignored: Vec<String>,
+    pub missing_from_serving_build: BTreeSet<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -78,17 +79,21 @@ struct RawPhpExtensionModule {
     path: String,
 }
 
-pub fn read_php_extension_metadata(artifact_root: &Utf8Path) -> Result<Vec<PhpExtensionModule>> {
+pub fn read_php_extension_metadata(
+    artifact_root: &Utf8Path,
+    resource: &str,
+) -> Result<Vec<PhpExtensionModule>> {
     let path = artifact_root.join(PHP_EXTENSION_METADATA_PATH);
-    if !fs::path_entry_exists(&path).map_err(resources_error_from_state)? {
+    if !fs::path_entry_exists(&path).map_err(|error| resources_error_from_state(error, resource))? {
         return Ok(Vec::new());
     }
 
-    let source = fs::read_to_string(&path).map_err(resources_error_from_state)?;
+    let source =
+        fs::read_to_string(&path).map_err(|error| resources_error_from_state(error, resource))?;
     let raw_modules =
         serde_json::from_str::<Vec<RawPhpExtensionModule>>(&source).map_err(|error| {
             ResourcesError::InvalidArtifactLayout {
-                resource: "php".to_string(),
+                resource: resource.to_string(),
                 reason: format!("invalid PHP extension metadata: {error}"),
             }
         })?;
@@ -96,17 +101,19 @@ pub fn read_php_extension_metadata(artifact_root: &Utf8Path) -> Result<Vec<PhpEx
     let mut modules = Vec::new();
     let mut names = BTreeSet::new();
     for raw in raw_modules {
-        let module = PhpExtensionModule::from_raw(raw)?;
+        let module = PhpExtensionModule::from_raw(raw, resource)?;
         if !names.insert(module.name.clone()) {
             return Err(ResourcesError::InvalidArtifactLayout {
-                resource: "php".to_string(),
+                resource: resource.to_string(),
                 reason: format!("duplicate PHP extension `{}`", module.name),
             });
         }
         let module_path = artifact_root.join(&module.relative_path);
-        if !fs::path_is_file(&module_path).map_err(resources_error_from_state)? {
+        if !fs::path_is_file(&module_path)
+            .map_err(|error| resources_error_from_state(error, resource))?
+        {
             return Err(ResourcesError::InvalidArtifactLayout {
-                resource: "php".to_string(),
+                resource: resource.to_string(),
                 reason: format!("PHP extension module `{module_path}` is missing"),
             });
         }
@@ -116,35 +123,45 @@ pub fn read_php_extension_metadata(artifact_root: &Utf8Path) -> Result<Vec<PhpEx
     Ok(modules)
 }
 
-pub fn resolve_php_extension_request(
-    artifact_root: &Utf8Path,
+/// When a serving catalogue is required, use its module paths for extensions in both catalogues.
+pub fn resolve_php_extension_catalogs(
     requested: &[String],
-) -> Result<PhpExtensionResolution> {
-    let catalog = read_php_extension_metadata(artifact_root)?;
-    let requested = requested.to_vec();
-    let mut requested_unique = BTreeSet::new();
+    standalone: Vec<PhpExtensionModule>,
+    serving: Option<Vec<PhpExtensionModule>>,
+) -> PhpExtensionResolution {
+    let mut seen = BTreeSet::new();
+    let mut available = BTreeSet::new();
     let mut ignored = Vec::new();
+    let mut missing_from_serving_build = BTreeSet::new();
 
-    for name in &requested {
-        if !requested_unique.insert(name.clone()) {
+    for name in requested {
+        if BUILT_IN_PHP_EXTENSIONS.contains(&name.as_str()) || !seen.insert(name.as_str()) {
             continue;
         }
-        if !BUILT_IN_PHP_EXTENSIONS.contains(&name.as_str())
-            && !catalog.iter().any(|module| module.name == *name)
+        if !standalone.iter().any(|module| module.name == *name) {
+            ignored.push(name.clone());
+        } else if serving
+            .as_ref()
+            .is_some_and(|catalog| !catalog.iter().any(|module| module.name == *name))
         {
             ignored.push(name.clone());
+            missing_from_serving_build.insert(name.clone());
+        } else {
+            available.insert(name.as_str());
         }
     }
-    let loaded = catalog
+    let loaded = serving
+        .unwrap_or(standalone)
         .into_iter()
-        .filter(|module| requested_unique.contains(&module.name))
+        .filter(|module| available.contains(module.name.as_str()))
         .collect();
 
-    Ok(PhpExtensionResolution {
-        requested,
+    PhpExtensionResolution {
+        requested: requested.to_vec(),
         loaded,
         ignored,
-    })
+        missing_from_serving_build,
+    }
 }
 
 pub fn resolve_persisted_php_extension_modules(
@@ -155,7 +172,7 @@ pub fn resolve_persisted_php_extension_modules(
         return Ok(Vec::new());
     }
 
-    let catalog = read_php_extension_metadata(artifact_root)?;
+    let catalog = read_php_extension_metadata(artifact_root, "php")?;
     let mut loaded_unique = BTreeSet::new();
 
     for name in loaded_extensions {
@@ -207,7 +224,8 @@ pub fn ensure_php_runtime_overlay(
 
     // A shim can reuse a prepared overlay even when its sandbox denies writes to PV's home.
     if fs::read_to_string(&ini_path).ok().as_deref() != Some(ini.as_str()) {
-        fs::write_sensitive_file(&ini_path, &ini).map_err(resources_error_from_state)?;
+        fs::write_sensitive_file(&ini_path, &ini)
+            .map_err(|error| resources_error_from_state(error, "php"))?;
     }
 
     Ok(conf_dir)
@@ -220,8 +238,8 @@ pub fn php_runtime_environment(
     artifact_root: &Utf8Path,
     modules: &[PhpExtensionModule],
 ) -> Result<BTreeMap<String, String>> {
-    let mut environment =
-        php_track_environment(paths, track).map_err(resources_error_from_state)?;
+    let mut environment = php_track_environment(paths, track)
+        .map_err(|error| resources_error_from_state(error, "php"))?;
     if !modules.is_empty() {
         let overlay = ensure_php_runtime_overlay(paths, runtime_key, artifact_root, modules)?;
         let scan_dir = environment
@@ -252,15 +270,15 @@ pub fn php_runtime_exec_environment(
 }
 
 impl PhpExtensionModule {
-    fn from_raw(raw: RawPhpExtensionModule) -> Result<Self> {
-        validate_extension_name(&raw.name)?;
-        let relative_path = validate_relative_path(raw.path)?;
+    fn from_raw(raw: RawPhpExtensionModule, resource: &str) -> Result<Self> {
+        validate_extension_name(&raw.name, resource)?;
+        let relative_path = validate_relative_path(raw.path, resource)?;
         let load_kind = match raw.load_kind.as_str() {
             "extension" => PhpExtensionLoadKind::Extension,
             "zend_extension" => PhpExtensionLoadKind::ZendExtension,
             _ => {
                 return Err(ResourcesError::InvalidArtifactLayout {
-                    resource: "php".to_string(),
+                    resource: resource.to_string(),
                     reason: format!("invalid PHP extension load kind `{}`", raw.load_kind),
                 });
             }
@@ -274,7 +292,7 @@ impl PhpExtensionModule {
     }
 }
 
-fn validate_extension_name(name: &str) -> Result<()> {
+fn validate_extension_name(name: &str, resource: &str) -> Result<()> {
     let valid = !name.is_empty()
         && name
             .bytes()
@@ -284,12 +302,12 @@ fn validate_extension_name(name: &str) -> Result<()> {
     }
 
     Err(ResourcesError::InvalidArtifactLayout {
-        resource: "php".to_string(),
+        resource: resource.to_string(),
         reason: format!("invalid PHP extension name `{name}`"),
     })
 }
 
-fn validate_relative_path(path: String) -> Result<Utf8PathBuf> {
+fn validate_relative_path(path: String, resource: &str) -> Result<Utf8PathBuf> {
     let path = Utf8PathBuf::from(path);
     if path.as_str().is_empty()
         || path.as_str().contains('\\')
@@ -300,7 +318,7 @@ fn validate_relative_path(path: String) -> Result<Utf8PathBuf> {
             .any(|component| matches!(component.as_str(), "." | ".."))
     {
         return Err(ResourcesError::InvalidArtifactLayout {
-            resource: "php".to_string(),
+            resource: resource.to_string(),
             reason: format!("invalid PHP extension path `{path}`"),
         });
     }
@@ -308,14 +326,14 @@ fn validate_relative_path(path: String) -> Result<Utf8PathBuf> {
     Ok(path)
 }
 
-fn resources_error_from_state(error: StateError) -> ResourcesError {
+fn resources_error_from_state(error: StateError, resource: &str) -> ResourcesError {
     match error {
         StateError::Filesystem { path, source } => ResourcesError::Filesystem {
             path: path.to_string(),
             reason: source.to_string(),
         },
         error => ResourcesError::InvalidArtifactLayout {
-            resource: "php".to_string(),
+            resource: resource.to_string(),
             reason: error.to_string(),
         },
     }

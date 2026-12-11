@@ -216,7 +216,6 @@ async fn worker_contract(paths: &PvPaths, artifact_root: &Utf8Path, php_track: &
     let worker = PhpWorkerRuntimePlan {
         php_track: php_track.to_owned(),
         runtime_key: runtime_key.clone(),
-        loaded_modules: Vec::new(),
         port,
         admin_socket_path: paths.worker_admin_socket(&runtime_key),
         projects: vec![RuntimeProject {
