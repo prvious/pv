@@ -752,3 +752,11 @@ Merge order, as GitHub stacks (2026-12-11, after about twenty PRs merged into ma
 | #578 | #538 → #546 → #548 → #550 | All change the `pv update` planner; #538 moves the daemon protocol to v4 and answers Health across versions so 0.3.1 can self-update |
 
 Every other open PR in this plan merges independently. Three pairs touch the same lines, and whichever merges second needs a small rebase: #538 and #541 (daemon request handling), #542 and stack #578 (one line in the resource installer), #537 and #545 (new tests at the end of the setup test file).
+
+Decisions on 2026-12-11:
+
+- Intel macOS: add a local workaround for StaticPHP's export-list bug now. Upstream reports are not posted; each StaticPHP problem is recorded as an issue in this repository, to decide later whether it is worth reporting upstream.
+- PHP build inputs: pin only what is not a release or what PV's own fixes depend on (inputs built from a moving branch, such as libaom, libjxl, ext-yaml and xcaddy; and ext-mongodb, whose build variable the Linux crash fix uses). Everything else, including Go, Caddy and its plugins, PECL extensions and system libraries, follows upstream's latest release. Each build records the versions it resolved so a breakage can be traced and pinned in one line.
+- Release address: `blob.pv.prvious.dev` replaces `artifacts.pv.prvious.dev` as the permanent download address. It is a custom domain attached to the release bucket, not a rename.
+- Stable promotion: the owner approves their own promotion runs.
+- Moving installs to the new address: the owner reinstalls both laptops with the install script once channels land. There is no bridge from the staging feed, so the staging-compatibility work in the channel design (step 6 of the channel PR sequence) is dropped.
