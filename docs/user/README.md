@@ -237,6 +237,10 @@ pv mysql:uninstall 8.4 --prune --force
 
 If a Project still declares a forced-uninstalled track, reconciliation fails until you remove that declaration or explicitly reinstall the track.
 
+### PostgreSQL Extensions
+
+Both PostgreSQL tracks, 17 and 18, bundle pgvector. Run `CREATE EXTENSION vector;` in each database that uses it. After updating to an artifact with a newer pgvector version, run `ALTER EXTENSION vector UPDATE;` in each database where it is enabled.
+
 ## Update
 
 Preview app, privileged-helper, and installed Managed Resource updates:

@@ -15,6 +15,7 @@ expression: results
             "postgres-17.12-pv1-<native-platform>/lib/postgresql/pgcrypto.so",
             "postgres-17.12-pv1-<native-platform>/lib/postgresql/pgxs/src/test/regress/pg_regress",
             "postgres-17.12-pv1-<native-platform>/lib/postgresql/sslinfo.so",
+            "postgres-17.12-pv1-<native-platform>/lib/postgresql/vector.so",
         ],
         "",
     ),

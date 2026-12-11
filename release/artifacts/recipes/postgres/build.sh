@@ -21,6 +21,9 @@ DEPLOYMENT_TARGET=$PV_POSTGRES_DEPLOYMENT_TARGET
 zlib_version=1.4
 zlib_source_url="https://zlib.net/fossils/zlib-$zlib_version.tar.gz"
 zlib_source_sha256=02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584
+pgvector_version=0.8.7
+pgvector_source_url="https://codeload.github.com/pgvector/pgvector/tar.gz/refs/tags/v$pgvector_version"
+pgvector_source_sha256=cac0b10c360f05b2d521200105ba3697e773d4cd3731f5a915a7e37ebe0bea85
 
 need cargo
 need curl
@@ -164,7 +167,8 @@ copy_install_tree() {
         lib/libssl.3.dylib \
         lib/postgresql/pg_trgm.dylib \
         lib/postgresql/pgcrypto.dylib \
-        lib/postgresql/sslinfo.dylib; do
+        lib/postgresql/sslinfo.dylib \
+        lib/postgresql/vector.dylib; do
         [ -f "$root_dir/$library" ] || die "Postgres artifact missing $library"
       done
       # The tree scan below validates every Mach-O file, these included.
@@ -176,7 +180,7 @@ copy_install_tree() {
       done
       ;;
     linux-amd64 | linux-arm64)
-      for library in pg_trgm pgcrypto sslinfo; do
+      for library in pg_trgm pgcrypto sslinfo vector; do
         [ -f "$root_dir/lib/postgresql/$library.so" ] || die "Postgres artifact missing lib/postgresql/$library.so"
       done
       pv_recipe_normalize_elf_tree "$root_dir"
@@ -187,6 +191,7 @@ copy_install_tree() {
   cp "$recipe_dir/NOTICE" "$root_dir/NOTICE"
   cp "$openssl_prefix/LICENSE.txt" "$root_dir/OPENSSL-LICENSE"
   cp "$zlib_dir/LICENSE" "$root_dir/ZLIB-LICENSE"
+  cp "$pgvector_dir/LICENSE" "$root_dir/PGVECTOR-LICENSE"
   cp "$recipe_dir/THIRD-PARTY-NOTICES" "$root_dir/THIRD-PARTY-NOTICES"
 }
 
@@ -266,6 +271,16 @@ source_dir=$(extract_source Postgres "$source_archive" "$source_extract_dir")
   make install-world-bin pkglibdir="$install_dir/lib/postgresql"
 )
 
+pgvector_archive="$SOURCE_CACHE_DIR/pgvector-$pgvector_version.tar.gz"
+download_source "$pgvector_archive" "$pgvector_source_url" "$pgvector_source_sha256"
+pgvector_dir=$(extract_source pgvector "$pgvector_archive" "$work_dir/pgvector-source")
+(
+  cd "$pgvector_dir"
+  # pgvector defaults to targeting the build machine's CPU.
+  make -j "$BUILD_JOBS" PG_CONFIG="$install_dir/bin/pg_config" OPTFLAGS=""
+  make PG_CONFIG="$install_dir/bin/pg_config" OPTFLAGS="" install
+)
+
 copy_install_tree "$install_dir" "$root_dir" "$openssl_prefix" "$extension_catalog" "$actual_extension_catalog"
 COPYFILE_DISABLE=1 tar -czf "$archive" -C "$work_dir" "$artifact_basename"
 write_record \
@@ -286,10 +301,12 @@ write_record \
   --license-file LICENSE \
   --license-file OPENSSL-LICENSE \
   --license-file ZLIB-LICENSE \
+  --license-file PGVECTOR-LICENSE \
   --notice-file NOTICE \
   --notice-file THIRD-PARTY-NOTICES \
   --source-input openssl "$PV_POSTGRES_OPENSSL_SOURCE_URL" "$PV_POSTGRES_OPENSSL_SOURCE_SHA256" \
-  --source-input zlib "$zlib_source_url" "$zlib_source_sha256"
+  --source-input zlib "$zlib_source_url" "$zlib_source_sha256" \
+  --source-input pgvector "$pgvector_source_url" "$pgvector_source_sha256"
 
 PV_POSTGRES_EXTENSION_CATALOG="$extension_catalog" \
   PV_POSTGRES_PLATFORM="$PV_PLATFORM" \

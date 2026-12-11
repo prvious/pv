@@ -1149,9 +1149,9 @@ PostgreSQL artifact validation uses the selected artifact platform’s shared-li
 
 PV's tested `pgcrypto` contract covers digest, `gen_salt`, and AES operations. Blowfish and DES require the OpenSSL legacy provider and are not part of PV's tested contract.
 
-The curated third-party SQL extension set is `vector`, `pgmq`, `pg_partman`, `postgis`, `pg_cron`, `timescaledb`, and `pg_duckdb`. PV ships only core PostGIS, excluding raster, topology, SFCGAL, address-standardizer, and tiger-geocoder components. PV ships TimescaleDB Community edition and disables TimescaleDB telemetry by default.
-
 Extensions are packaged as available for an explicit `CREATE EXTENSION`; PV does not automatically create them in user databases. `plpgsql`, which `initdb` installs, is the only extension initially installed in a new database cluster.
+
+The PostgreSQL 17 and 18 artifacts bundle pgvector.
 
 Stable PostgreSQL artifact publication requires both `darwin-arm64` and `darwin-amd64` artifacts built and validated on their native platforms. Each packaged artifact is tested after relocation from its build and staging paths.
 
