@@ -8,6 +8,8 @@ use std::process::ExitCode;
 #[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
+use crate::file_events;
 use crate::support::run_pv;
 #[cfg(unix)]
 use crate::support::test_host;
@@ -28,10 +30,6 @@ use state::{
 };
 #[cfg(unix)]
 use state::{JobRecord, JobStatus, JobsLock};
-
-#[cfg(unix)]
-#[path = "../../../daemon/tests/it/file_events.rs"]
-mod file_events;
 
 const MANIFEST_URL: &str = "https://artifacts.example.test/manifest.json";
 

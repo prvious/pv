@@ -4,16 +4,14 @@ use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+#[cfg(unix)]
+use crate::file_events;
 use crate::support::run_pv;
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use cli::Environment;
 use insta::assert_debug_snapshot;
 use state::{Database, ManagedResourceTrackInstallInput, PvPaths};
-
-#[cfg(unix)]
-#[path = "../../../daemon/tests/it/file_events.rs"]
-mod file_events;
 
 #[derive(Debug)]
 struct TestEnvironment {
