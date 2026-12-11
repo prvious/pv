@@ -824,7 +824,6 @@ fn runtime_context<const PORTS: usize>(
             .map(|(name, port)| (name.to_owned(), port))
             .collect::<BTreeMap<_, _>>(),
         env: BTreeMap::new(),
-        postgres_preload_libraries: Vec::new(),
     }
 }
 
