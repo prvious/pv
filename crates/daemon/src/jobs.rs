@@ -7120,7 +7120,7 @@ mod tests {
             client,
         )?;
         let job_id = start_update_job(&paths)?;
-        let events = update_events(paths.clone(), &job_id, &catalog).await;
+        let events = update_events(paths.clone(), &job_id, &catalog, None).await;
         let cleanup = runtime_guard.cleanup().await;
         let events = events?;
         cleanup?;
