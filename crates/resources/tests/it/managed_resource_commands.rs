@@ -858,20 +858,13 @@ fn managed_resource_commands_check_updates_is_read_only() -> Result<()> {
     let client = ScriptedClient::new()
         .with_text(&first_manifest)
         .with_bytes(first_artifact.bytes())
+        .with_text(&second_manifest)
+        .with_bytes(php_current.bytes())
+        .with_bytes(frankenphp_current.bytes())
         .with_text(&second_manifest);
 
     commands.install(&adapter, TrackSelector::Latest, &client)?;
-    {
-        let mut database = Database::open(&paths)?;
-        for resource_name in ["php", "frankenphp"] {
-            database.record_managed_resource_track_installed(
-                resource_name,
-                "8.4",
-                "8.4.8-pv1",
-                &release_path(&paths, resource_name, "8.4", "8.4.8-pv1"),
-            )?;
-        }
-    }
+    commands.install_php_pair(TrackSelector::Latest, &client)?;
     let listed_before_check = commands.list(None)?;
     let checked = commands.check_updates(&client)?;
     let listed_after_check = commands.list(None)?;
@@ -889,7 +882,7 @@ fn managed_resource_commands_check_updates_is_read_only() -> Result<()> {
         );
     }
 
-    assert_eq!(client.byte_request_count(), 1);
+    assert_eq!(client.byte_request_count(), 3);
     assert_debug_snapshot!((
         managed_resource_update_check_summary(&checked, tempdir.path())?,
         track_records_summary(&listed_after_check, tempdir.path())?,
