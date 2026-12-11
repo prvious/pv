@@ -340,7 +340,9 @@ fn php_shim_runtime_follows_project_config_extensions() -> anyhow::Result<()> {
         if uses_redis {
             assert!(
                 exec_calls[0].env.iter().any(|(key, value)| {
-                    key == "PHP_INI_SCAN_DIR" && value.contains("php-runtimes/8.4+redis/conf.d")
+                    key == "PHP_INI_SCAN_DIR"
+                        && value.contains("php-runtimes/8.4+redis/")
+                        && value.ends_with("/conf.d")
                 }),
                 "{config}"
             );
@@ -393,7 +395,9 @@ fn php_shim_uses_persisted_runtime_when_project_config_is_invalid() -> anyhow::R
         release.join("bin/php").as_std_path().to_path_buf(),
     );
     assert!(exec_calls[0].env.iter().any(|(key, value)| {
-        key == "PHP_INI_SCAN_DIR" && value.contains("php-runtimes/8.4+redis/conf.d")
+        key == "PHP_INI_SCAN_DIR"
+            && value.contains("php-runtimes/8.4+redis/")
+            && value.ends_with("/conf.d")
     }));
 
     Ok(())
@@ -445,7 +449,9 @@ fn php_shim_resolves_config_track_when_recomputing_extensions() -> anyhow::Resul
         new_release.join("bin/php").as_std_path().to_path_buf(),
     );
     assert!(exec_calls[0].env.iter().any(|(key, value)| {
-        key == "PHP_INI_SCAN_DIR" && value.contains("php-runtimes/8.4+xdebug/conf.d")
+        key == "PHP_INI_SCAN_DIR"
+            && value.contains("php-runtimes/8.4+xdebug/")
+            && value.ends_with("/conf.d")
     }));
 
     Ok(())
@@ -512,7 +518,9 @@ fn php_shim_recomputes_latest_extensions_against_persisted_track() -> anyhow::Re
         old_release.join("bin/php").as_std_path().to_path_buf(),
     );
     assert!(exec_calls[0].env.iter().any(|(key, value)| {
-        key == "PHP_INI_SCAN_DIR" && value.contains("php-runtimes/8.4+redis/conf.d")
+        key == "PHP_INI_SCAN_DIR"
+            && value.contains("php-runtimes/8.4+redis/")
+            && value.ends_with("/conf.d")
     }));
 
     Ok(())
@@ -562,7 +570,9 @@ fn php_shim_resolves_global_default_track_for_extension_only_config() -> anyhow:
         new_release.join("bin/php").as_std_path().to_path_buf(),
     );
     assert!(exec_calls[0].env.iter().any(|(key, value)| {
-        key == "PHP_INI_SCAN_DIR" && value.contains("php-runtimes/8.4+redis/conf.d")
+        key == "PHP_INI_SCAN_DIR"
+            && value.contains("php-runtimes/8.4+redis/")
+            && value.ends_with("/conf.d")
     }));
 
     Ok(())

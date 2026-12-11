@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::io;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use state::{PvPaths, StateError, fs};
 
 use crate::{ResourcesError, Result, php_track_environment};
@@ -185,63 +185,32 @@ pub fn ensure_php_runtime_overlay(
     artifact_root: &Utf8Path,
     modules: &[PhpExtensionModule],
 ) -> Result<Utf8PathBuf> {
-    let conf_dir = paths
-        .config()
-        .join("php-runtimes")
-        .join(runtime_key)
-        .join("conf.d");
-    let files = modules
+    let ini = modules
         .iter()
-        .enumerate()
-        .map(|(index, module)| {
-            let prefix = 10 + (index * 10);
+        .map(|module| {
             let directive = match module.load_kind {
                 PhpExtensionLoadKind::Extension => "extension",
                 PhpExtensionLoadKind::ZendExtension => "zend_extension",
             };
             let module_path = artifact_root.join(&module.relative_path);
-            (
-                conf_dir.join(format!("{prefix}-{}.ini", module.name)),
-                format!("{directive}={module_path}\n"),
-            )
+            format!("{directive}={module_path}\n")
         })
-        .collect::<BTreeMap<_, _>>();
-    // An overlay that already holds exactly these files stays as it is, so a shim writes nothing
-    // where `~/.pv` is read-only, as inside an agent sandbox.
-    if overlay_matches(&conf_dir, &files)? {
-        fs::ensure_user_dir(&conf_dir).map_err(resources_error_from_state)?;
-        return Ok(conf_dir);
-    }
-    match fs::delete_dir_all(&conf_dir) {
-        Ok(()) => {}
-        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(resources_error_from_state(error)),
-    }
-    fs::ensure_user_dir(&conf_dir).map_err(resources_error_from_state)?;
+        .collect::<String>();
+    let digest = format!("{:x}", Sha256::digest(ini.as_bytes()));
+    let conf_dir = paths
+        .config()
+        .join("php-runtimes")
+        .join(runtime_key)
+        .join(digest)
+        .join("conf.d");
+    let ini_path = conf_dir.join("50-pv-extensions.ini");
 
-    for (path, ini) in &files {
-        fs::write_sensitive_file(path, ini).map_err(resources_error_from_state)?;
+    // A shim can reuse a prepared overlay even when its sandbox denies writes to PV's home.
+    if fs::read_to_string(&ini_path).ok().as_deref() != Some(ini.as_str()) {
+        fs::write_sensitive_file(&ini_path, &ini).map_err(resources_error_from_state)?;
     }
 
     Ok(conf_dir)
-}
-
-/// Whether `conf_dir` holds exactly `files`, each with its content.
-fn overlay_matches(conf_dir: &Utf8Path, files: &BTreeMap<Utf8PathBuf, String>) -> Result<bool> {
-    if !fs::path_is_directory(conf_dir).map_err(resources_error_from_state)? {
-        return Ok(false);
-    }
-    let existing = fs::read_dir_paths(conf_dir)
-        .map_err(resources_error_from_state)?
-        .into_iter()
-        .collect::<BTreeSet<_>>();
-    if !existing.iter().eq(files.keys()) {
-        return Ok(false);
-    }
-
-    Ok(files
-        .iter()
-        .all(|(path, ini)| fs::read_to_string(path).ok().as_deref() == Some(ini.as_str())))
 }
 
 pub fn php_runtime_environment(

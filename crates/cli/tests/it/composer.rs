@@ -470,7 +470,9 @@ fn composer_shim_inherits_project_php_extension_runtime_overlay() -> anyhow::Res
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
     assert_eq!(exec_calls[0].args[0], composer_phar.to_string());
     assert!(exec_calls[0].env.iter().any(|(key, value)| {
-        key == "PHP_INI_SCAN_DIR" && value.contains("php-runtimes/8.4+redis/conf.d")
+        key == "PHP_INI_SCAN_DIR"
+            && value.contains("php-runtimes/8.4+redis/")
+            && value.ends_with("/conf.d")
     }));
 
     Ok(())
