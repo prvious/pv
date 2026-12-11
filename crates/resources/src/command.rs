@@ -590,6 +590,9 @@ impl ManagedResourceCommands {
         Client: ResourceHttpClient + ?Sized,
         Progress: DownloadProgress,
     {
+        if adapter.resource_name().as_str() == "postgres" {
+            crate::ensure_postgres_user_config(&self.paths, track.as_str())?;
+        }
         let installer = ArtifactInstaller::new(self.paths.resources());
         let existing_started_at =
             start_resource_operation(context.progress, ResourceOperation::Install(&artifact));
@@ -668,6 +671,9 @@ impl ManagedResourceCommands {
             ..
         } = resolved;
         let track = artifact.track().clone();
+        if adapter.resource_name().as_str() == "postgres" {
+            crate::ensure_postgres_user_config(&self.paths, track.as_str())?;
+        }
         let started_at = start_resource_operation(progress, ResourceOperation::Install(&artifact));
         let installer = ArtifactInstaller::new(self.paths.resources());
         let install = match installer.install_existing_release(adapter, &track, &artifact) {

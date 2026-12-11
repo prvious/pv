@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::{
     DaemonError, ProcessSpec, ProcessSupervisor,
-    jobs::DaemonDownloadProgress,
+    jobs::{DaemonDownloadProgress, enqueue_reconciliation_job},
     managed_resources::{
         ManagedResourceAllocationFuture, ManagedResourceInstallOptions, ManagedResourcePortSpec,
         ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeCatalog,
@@ -17,17 +17,19 @@ use crate::{
         rustfs::RustfsRuntimeAdapter,
     },
     project_env::{DemandedResourceTrack, reconcile_project_env_with_runtime_catalog},
-    reconciliation::{ReconciliationQueue, ReconciliationScope},
+    reconciliation::{EnqueueResult, ReconciliationQueue, ReconciliationScope},
 };
 use anyhow::{Context, Result, anyhow, bail};
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
+use futures_util::StreamExt;
 use insta::{Settings, assert_debug_snapshot};
 use platform::clock::{self, real};
 use platform::loopback_tcp_port_available;
-use pv_fake::{FakeSettings, Persona};
+use protocol::{DaemonResponse, ResponseStatus};
+use pv_fake::{EventKind, FakeSettings, Persona};
 use rcgen::{
     CertificateParams, DnType, ExtendedKeyUsagePurpose, Issuer, KeyPair, KeyUsagePurpose,
     PKCS_ECDSA_P256_SHA256,
@@ -36,17 +38,19 @@ use resources::{
     ManagedResourceCommandError, ResourceAdapter, ResourceName, ResourcesError,
     RuntimeArtifactAdapter, TargetPlatform,
 };
-use rusqlite::TransactionBehavior;
+use rusqlite::{Connection, TransactionBehavior};
 use serde::Deserialize;
 
 use sqlx::postgres::PgPool;
 use state::{
-    Database, EnvContextValues, JobDiagnosticSubject, JobStatus, LinkProjectInput, PortOwner,
-    PortRequest, ProjectEnvObservedStatus, ProjectManagedResourceInput, ProjectRecord, PvPaths,
-    ResourceAllocationInput, ResourceAllocationRecord, ResourceAllocationStatus,
-    RuntimeObservedStatus, RuntimeSubject, StateError,
+    Database, EnvContextValues, JobDiagnosticSubject, JobStatus, LinkProjectInput,
+    ManagedResourceDesiredState, PortOwner, PortRequest, ProjectEnvObservedStatus,
+    ProjectManagedResourceInput, ProjectRecord, PvPaths, ResourceAllocationInput,
+    ResourceAllocationRecord, ResourceAllocationStatus, RuntimeObservedStatus, RuntimeSubject,
+    StateError,
 };
 use time::{Duration as CertificateDuration, OffsetDateTime};
+use tokio::net::UnixStream;
 use tokio::sync::Semaphore;
 
 const FAKE_MAILPIT_TRACK: &str = "1.0";
@@ -569,6 +573,7 @@ async fn postgres_reconciliation_writes_tcp_only_runtime_config() -> Result<()> 
     )?;
     let runtime_config =
         state::fs::read_to_string(&paths.resource_runtime_config("postgres", POSTGRES_TRACK))?;
+    let arguments = postgres_runtime_arguments(&paths, POSTGRES_TRACK)?;
 
     runtimes.cleanup().await?;
 
@@ -576,9 +581,354 @@ async fn postgres_reconciliation_writes_tcp_only_runtime_config() -> Result<()> 
     assert_with_normalized_postgres_runtime(
         tempdir.path(),
         "postgres_reconciliation_writes_tcp_only_runtime_config",
-        runtime_config,
+        (runtime_config, arguments),
     )?;
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_restart_checks_edits_and_replaces_only_the_running_track() -> Result<()> {
+    let tempdir = tempdir()?;
+    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
+    let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
+    seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
+    let mut database = Database::open(&paths)?;
+    seed_postgres_fixture_artifact(&paths, "17")?;
+    let port = reserve_postgres_port(&paths)?;
+    let config = resources::postgres_user_config(&paths, POSTGRES_TRACK);
+    let auto_config = paths
+        .resource_data_dir("postgres", POSTGRES_TRACK)
+        .join("postgresql.auto.conf");
+    crate::project_env::reconcile_project_env(&paths, &project.id).await?;
+    let original_pid = resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?;
+    let seeded = state::fs::read_to_string(&config)?;
+    database.record_managed_resource_track_desired(
+        "postgres",
+        "18",
+        ManagedResourceDesiredState::Installed,
+    )?;
+    let queue = ReconciliationQueue::new();
+    let not_running = postgres_job_events(&paths, &queue, "restart", "17").await?;
+    let not_installed = postgres_job_events(&paths, &queue, "restart", "18").await?;
+    let unknown = postgres_job_events(&paths, &queue, "restart", "19").await?;
+    assert!(
+        !database
+            .recent_jobs()?
+            .iter()
+            .any(|job| job.kind == "restart")
+    );
+    assert!(database.unresolved_job_failures()?.is_empty());
+
+    let edits = concat!(
+        "max_locks_per_transaction = 8192\n",
+        "logging_collector = on\n",
+        "log_destination = 'csvlog'\n",
+        "log_min_duration_statement = 1000\n",
+        "log_min_duration_statement = 2000\n",
+        "pg_stat_statements.track = 'invalid'\n",
+        "shared_preload_libraries = 'pg_stat_statements'\n",
+    );
+    state::fs::write_sensitive_file(&config, edits)?;
+    crate::project_env::reconcile_project_env(&paths, &project.id).await?;
+    assert_eq!(state::fs::read_to_string(&config)?, edits);
+    assert_eq!(
+        resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?,
+        original_pid
+    );
+    state::fs::write_sensitive_file(&auto_config, "max_locks_per_transaction = '9000'\n")?;
+    let interrupted =
+        database.start_job("restart", &format!("resource:postgres:{POSTGRES_TRACK}"))?;
+    database.fail_running_jobs("daemon was interrupted before job completed")?;
+    let unresolved = database.unresolved_job_failures()?;
+    assert_eq!(unresolved.len(), 1);
+    assert_eq!(unresolved[0].job.id, interrupted.id);
+
+    let completed = postgres_job_events(&paths, &queue, "restart", POSTGRES_TRACK).await?;
+    assert!(database.unresolved_job_failures()?.is_empty());
+    let replacement_pid = resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?;
+    assert_ne!(original_pid, replacement_pid);
+    connect_postgres_admin(&paths, port).await?.close().await;
+    assert_eq!(state::fs::read_to_string(&config)?, edits);
+
+    state::fs::write_sensitive_file(&auto_config, "")?;
+    let invalid_config = "max_locks_per_transaction = 3\n";
+    state::fs::write_sensitive_file(&config, invalid_config)?;
+    let failed = postgres_job_events(&paths, &queue, "restart", POSTGRES_TRACK).await?;
+    assert_eq!(database.unresolved_job_failures()?.len(), 1);
+    let reconciled = postgres_job_events(&paths, &queue, "reconcile", POSTGRES_TRACK).await?;
+    assert_eq!(
+        reconciled.last().and_then(|event| event["type"].as_str()),
+        Some("job_completed"),
+        "{reconciled:?}",
+    );
+    assert!(database.unresolved_job_failures()?.is_empty());
+    assert_eq!(state::fs::read_to_string(&config)?, invalid_config);
+    assert_eq!(
+        resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?,
+        replacement_pid
+    );
+    connect_postgres_admin(&paths, port).await?.close().await;
+    runtimes.cleanup().await?;
+
+    let jobs = database.recent_jobs()?;
+    let succeeded = jobs
+        .iter()
+        .filter(|job| job.kind == "restart" && job.status == JobStatus::Succeeded)
+        .collect::<Vec<_>>();
+    assert_eq!(succeeded.len(), 1);
+    assert_eq!(
+        jobs.iter()
+            .filter(|job| job.kind == "restart" && job.status == JobStatus::Failed)
+            .count(),
+        2
+    );
+    assert_with_normalized_postgres_runtime(
+        tempdir.path(),
+        "postgres_restart_checks_edits_and_replaces_only_the_running_track",
+        (
+            seeded,
+            succeeded[0].summary.as_deref(),
+            completed,
+            failed,
+            not_running,
+            not_installed,
+            unknown,
+        ),
+    )?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_restart_skips_a_track_stopped_while_queued() -> Result<()> {
+    let tempdir = tempdir()?;
+    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
+    let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
+    seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
+    reserve_postgres_port(&paths)?;
+    crate::project_env::reconcile_project_env(&paths, &project.id).await?;
+
+    let queue = ReconciliationQueue::new();
+    let EnqueueResult::Queued(blocker) =
+        enqueue_reconciliation_job(&paths, &queue, ReconciliationScope::System)?
+    else {
+        bail!("system reconciliation did not take the first queue slot");
+    };
+    let blocker = blocker.wait_for_turn().await;
+    let mut database = Database::open(&paths)?;
+    let (events, ()) = tokio::try_join!(
+        postgres_job_events(&paths, &queue, "restart", POSTGRES_TRACK),
+        async {
+            real::timeout(Duration::from_secs(5), async {
+                while !database
+                    .recent_jobs()?
+                    .iter()
+                    .any(|job| job.kind == "restart")
+                {
+                    clock::poll(Duration::from_millis(10)).await;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+            database.unlink_project(&project.id)?;
+            super::stop_undemanded_system_resource_runtimes(&paths, None).await?;
+            database.complete_job(blocker.job_id(), "Stopped undemanded runtimes")?;
+            blocker.finish();
+            Ok(())
+        },
+    )?;
+    runtimes.cleanup().await?;
+
+    let job = database
+        .recent_jobs()?
+        .into_iter()
+        .find(|job| job.kind == "restart")
+        .context("missing queued PostgreSQL restart")?;
+    assert_eq!(job.status, JobStatus::Succeeded);
+    assert!(database.unresolved_job_failures()?.is_empty());
+    let coverage_count = Connection::open(paths.db().as_std_path())?.query_row(
+        "SELECT COUNT(*) FROM job_diagnostic_outcomes WHERE job_id = ?1",
+        [&job.id],
+        |row| row.get::<_, i64>(0),
+    )?;
+    assert_eq!(coverage_count, 0);
+    assert_debug_snapshot!((job.summary, events));
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_restart_warns_on_lookup_failure_and_refuses_a_duplicate() -> Result<()> {
+    let tempdir = tempdir()?;
+    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
+    let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
+    seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
+    let database = Database::open(&paths)?;
+    let artifact = database
+        .managed_resource_track("postgres", POSTGRES_TRACK)?
+        .current_artifact_path
+        .context("missing PostgreSQL fixture artifact")?;
+    let fake = pv_fake::install_with_settings(
+        &artifact.join("bin/postgres"),
+        Persona::Postgres,
+        FakeSettings {
+            postgres_reject_file_settings_lookup: true,
+            postgres_ignore_sigint: true,
+            ..FakeSettings::default()
+        },
+    )?;
+    let monitor_clock = paths.home().join("pv-monitor-clock");
+    state::fs::ensure_user_dir(&monitor_clock)?;
+    let port = reserve_postgres_port(&paths)?;
+    crate::project_env::reconcile_project_env(&paths, &project.id).await?;
+    let original_pid = resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?;
+    let queue = ReconciliationQueue::new();
+
+    let (completed, duplicate) = tokio::join!(
+        postgres_job_events(&paths, &queue, "restart", POSTGRES_TRACK),
+        async {
+            let duplicate = real::timeout(Duration::from_secs(5), async {
+                while !fake.events()?.iter().any(|event| {
+                    matches!(&event.kind, EventKind::Signal { signal } if signal == "SIGINT")
+                }) {
+                    clock::poll(Duration::from_millis(10)).await;
+                }
+                postgres_job_events(&paths, &queue, "restart", POSTGRES_TRACK).await
+            })
+            .await;
+            state::fs::write_sensitive_file(&monitor_clock.join("stop-grace"), "")?;
+            duplicate?
+        },
+    );
+    let (completed, duplicate) = (completed?, duplicate?);
+    assert_ne!(
+        resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?,
+        original_pid
+    );
+    connect_postgres_admin(&paths, port).await?.close().await;
+    runtimes.cleanup().await?;
+
+    let jobs = database.recent_jobs()?;
+    let restarts = jobs
+        .iter()
+        .filter(|job| job.kind == "restart")
+        .collect::<Vec<_>>();
+    assert_eq!(restarts.len(), 1);
+    assert_eq!(restarts[0].status, JobStatus::Succeeded);
+    assert_debug_snapshot!((restarts[0].summary.as_deref(), completed, duplicate));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_restart_refuses_a_config_check_that_does_not_finish() -> Result<()> {
+    let tempdir = tempdir()?;
+    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
+    let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
+    seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
+    let port = reserve_postgres_port(&paths)?;
+    crate::project_env::reconcile_project_env(&paths, &project.id).await?;
+    let original_pid = resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?;
+    // Reading a named pipe nobody writes to never finishes.
+    let config = resources::postgres_user_config(&paths, POSTGRES_TRACK);
+    state::fs::delete_file(&config)?;
+    run_fixture_command("/usr/bin/mkfifo", &[config.as_str()])?;
+    let clock = clock::install_fake_for_test();
+    let queue = ReconciliationQueue::new();
+
+    let (failed, advanced) = tokio::join!(
+        postgres_job_events(&paths, &queue, "restart", POSTGRES_TRACK),
+        clock.advance_when_waiting(&RESOURCE_READINESS_TIMEOUT),
+    );
+    let (failed, ()) = (failed?, advanced?);
+    assert_eq!(
+        resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?,
+        original_pid
+    );
+    connect_postgres_admin(&paths, port).await?.close().await;
+    runtimes.cleanup().await?;
+
+    assert_with_normalized_postgres_runtime(
+        tempdir.path(),
+        "postgres_restart_refuses_a_config_check_that_does_not_finish",
+        failed,
+    )?;
+
+    Ok(())
+}
+
+async fn postgres_job_events(
+    paths: &PvPaths,
+    queue: &ReconciliationQueue,
+    kind: &str,
+    track: &str,
+) -> Result<Vec<serde_json::Value>> {
+    let (client, server) = UnixStream::pair()?;
+    let gateway_listeners = test_gateway_listeners()?;
+    let scope = format!("resource:postgres:{track}");
+    let mut transport = protocol::transport(client);
+    let request = crate::jobs::run_job(
+        paths.clone(),
+        &gateway_listeners,
+        queue.clone(),
+        protocol::transport(server),
+        kind,
+        &scope,
+        None,
+    );
+    let read = async {
+        let response = transport
+            .next()
+            .await
+            .context("missing response to PostgreSQL job")??;
+        let response: DaemonResponse = serde_json::from_str(&response)?;
+        if response.status() == ResponseStatus::Error {
+            assert_eq!(response.job_id(), None);
+            return Ok(vec![serde_json::to_value(response)?]);
+        }
+        assert_eq!(response.status(), ResponseStatus::Accepted);
+        let mut events = Vec::new();
+        while let Some(line) = transport.next().await {
+            let mut event: serde_json::Value = serde_json::from_str(&line?)?;
+            assert_eq!(event["job_id"].as_str(), response.job_id());
+            event
+                .as_object_mut()
+                .context("expected job event object")?
+                .remove("job_id");
+            events.push(event);
+        }
+        Ok::<_, anyhow::Error>(events)
+    };
+    let (result, events) = tokio::join!(request, read);
+    result?;
+    events
+}
+
+#[tokio::test]
+async fn postgres_track_removal_preserves_user_config_except_when_pruning() -> Result<()> {
+    let tempdir = tempdir()?;
+    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
+    let config = resources::postgres_user_config(&paths, POSTGRES_TRACK);
+    let mut database = Database::open(&paths)?;
+    let catalog = super::postgres_runtime_catalog(OFFLINE_TEST_MANIFEST_URL)?;
+    super::stop_undemanded_system_resource_runtimes(&paths, Some(&catalog)).await?;
+    assert!(state::fs::path_is_file(&config)?);
+
+    for prune in [false, true] {
+        database.record_managed_resource_track_removal_intent(
+            "postgres",
+            POSTGRES_TRACK,
+            prune,
+            true,
+        )?;
+        super::stop_undemanded_system_resource_runtimes(&paths, Some(&catalog)).await?;
+        assert_eq!(state::fs::path_is_file(&config)?, !prune);
+    }
     Ok(())
 }
 
@@ -4736,6 +5086,12 @@ fn seed_postgres_fixture_artifact_with(
     Ok(())
 }
 
+fn postgres_runtime_arguments(paths: &PvPaths, track: &str) -> Result<Vec<String>> {
+    let metadata = state::fs::read_to_string(&paths.resource_runtime_metadata("postgres", track))?;
+    let metadata: serde_json::Value = serde_json::from_str(&metadata)?;
+    Ok(serde_json::from_value(metadata["arguments"].clone())?)
+}
+
 fn resource_runtime_metadata_pid(paths: &PvPaths, resource_name: &str, track: &str) -> Result<u64> {
     let metadata =
         state::fs::read_to_string(&paths.resource_runtime_metadata(resource_name, track))?;
@@ -5248,6 +5604,7 @@ fn assert_with_normalized_postgres_runtime(
     );
     settings.add_filter(r"DB_PORT=\d+", "DB_PORT=<postgres_port>");
     settings.add_filter(r"port = \d+", "port = <postgres_port>");
+    settings.add_filter(r"port=\d+", "port=<postgres_port>");
     settings.add_filter(r"PGPORT=\d+", "PGPORT=<postgres_port>");
     settings.add_filter(r#""port": "\d+""#, r#""port": "<postgres_port>""#);
     settings.add_filter(r"port: \d+", "port: <postgres_port>");

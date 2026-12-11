@@ -341,6 +341,22 @@ pub enum DaemonError {
     )]
     ManagedResourceArtifactMissing { resource: String, track: String },
 
+    #[error("Managed Resource `{resource}` track `{track}` is not running")]
+    ManagedResourceNotRunning { resource: String, track: String },
+
+    #[error("PostgreSQL configuration check failed for {path}: {message}")]
+    PostgresConfigCheckFailed {
+        path: camino::Utf8PathBuf,
+        message: String,
+    },
+
+    #[error("PostgreSQL failed to start: {source}. Check {config} and see the track log at {log}")]
+    PostgresRuntimeStartFailed {
+        config: camino::Utf8PathBuf,
+        log: camino::Utf8PathBuf,
+        source: Box<DaemonError>,
+    },
+
     #[error("Managed Resource runtime `{resource}` track `{track}` is marked removed")]
     ManagedResourceTrackRemoved { resource: String, track: String },
 

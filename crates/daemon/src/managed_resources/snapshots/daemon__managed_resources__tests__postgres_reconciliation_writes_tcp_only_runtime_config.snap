@@ -2,4 +2,28 @@
 source: crates/daemon/src/managed_resources/tests.rs
 expression: snapshot
 ---
-"listen_addresses = '127.0.0.1'\nport = <postgres_port>\nunix_socket_directories = ''\nmax_locks_per_transaction = 4096\n"
+(
+    "max_locks_per_transaction = 4096\ninclude = '<tempdir>/home/.pv/resources/postgres/16/etc/postgresql.conf'\n",
+    [
+        "-D",
+        "<tempdir>/home/.pv/resources/postgres/16/data",
+        "-c",
+        "data_directory=<tempdir>/home/.pv/resources/postgres/16/data",
+        "-c",
+        "hba_file=<tempdir>/home/.pv/resources/postgres/16/data/pg_hba.conf",
+        "-c",
+        "ident_file=<tempdir>/home/.pv/resources/postgres/16/data/pg_ident.conf",
+        "-c",
+        "listen_addresses=127.0.0.1",
+        "-c",
+        "port=<postgres_port>",
+        "-c",
+        "unix_socket_directories=",
+        "-c",
+        "dynamic_library_path=$libdir",
+        "-c",
+        "logging_collector=off",
+        "-c",
+        "log_destination=stderr",
+    ],
+)

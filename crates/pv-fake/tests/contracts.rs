@@ -617,6 +617,66 @@ fn initdb_fake_initializes_a_data_directory_once_as_initdb_does() -> Result<()> 
     Ok(())
 }
 
+#[test]
+fn postgres_config_check_uses_effective_settings() -> Result<()> {
+    let tempdir = tempdir()?;
+    let data_dir = tempdir.path().join("data");
+    run_initdb(tempdir.path(), &data_dir)?;
+    let fake = pv_fake::install_with(
+        Utf8Path::new(env!("CARGO_BIN_EXE_pv-fake")),
+        &tempdir.path().join("bin/postgres"),
+        &Scenario {
+            persona: Persona::Postgres,
+            lifeline_fd: None,
+            settings: FakeSettings::default(),
+        },
+    )?;
+    let user_config = tempdir.path().join("user.conf");
+    state::fs::write_sensitive_file(
+        &data_dir.join("postgresql.conf"),
+        &format!("max_locks_per_transaction = 4096\ninclude = '{user_config}'\n"),
+    )?;
+    let auto_config = data_dir.join("postgresql.auto.conf");
+    let arguments = postgres_arguments(&data_dir, pv_fake::port()?);
+
+    for (user, auto, expected) in [
+        (
+            "max_locks_per_transaction = 3\nmax_locks_per_transaction = 8192\n",
+            "",
+            Some("8192"),
+        ),
+        (
+            "max_locks_per_transaction = 3\n",
+            "max_locks_per_transaction = 4\nmax_locks_per_transaction = '9000'\n",
+            Some("9000"),
+        ),
+        (
+            "max_locks_per_transaction = 8192\n",
+            "max_locks_per_transaction = 3\n",
+            None,
+        ),
+    ] {
+        state::fs::write_sensitive_file(&user_config, user)?;
+        state::fs::write_sensitive_file(&auto_config, auto)?;
+        let output = FakeCommand::new(fake.executable())
+            .args(&arguments)
+            .args(["-C", "max_locks_per_transaction"])
+            .output()?;
+        if let Some(value) = expected {
+            assert!(
+                output.status.success(),
+                "{user}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(String::from_utf8(output.stdout)?.trim(), value, "{user}");
+        } else {
+            assert_eq!(output.status.code(), Some(1), "{user}");
+        }
+    }
+
+    Ok(())
+}
+
 /// PostgreSQL's shutdowns, recorded from 18.4: after SIGTERM it keeps its open clients connected
 /// and exits once they disconnect, and SIGINT closes them. The clients stop at the SCRAM
 /// challenge, so this doesn't check that one can still query during the wait; PV never relies on
@@ -819,6 +879,31 @@ fn run_initdb(root: &Utf8Path, data_dir: &Utf8Path) -> Result<Option<i32>> {
     Ok(wait_for_exit(&mut process)?.code())
 }
 
+fn postgres_arguments(data_dir: &Utf8Path, port: u16) -> Vec<String> {
+    vec![
+        "-D".to_owned(),
+        data_dir.to_string(),
+        "-c".to_owned(),
+        format!("data_directory={data_dir}"),
+        "-c".to_owned(),
+        format!("hba_file={data_dir}/pg_hba.conf"),
+        "-c".to_owned(),
+        format!("ident_file={data_dir}/pg_ident.conf"),
+        "-c".to_owned(),
+        "listen_addresses=127.0.0.1".to_owned(),
+        "-c".to_owned(),
+        format!("port={port}"),
+        "-c".to_owned(),
+        "unix_socket_directories=".to_owned(),
+        "-c".to_owned(),
+        "dynamic_library_path=$libdir".to_owned(),
+        "-c".to_owned(),
+        "logging_collector=off".to_owned(),
+        "-c".to_owned(),
+        "log_destination=stderr".to_owned(),
+    ]
+}
+
 /// Starts `postgres` with PV's arguments and connects a client that sends PostgreSQL's startup
 /// message. Returns the server's first reply.
 fn start_postgres_with_client(
@@ -826,21 +911,18 @@ fn start_postgres_with_client(
     data_dir: &Utf8Path,
 ) -> Result<(InstalledFake, FakeProcess, TcpStream, Vec<u8>)> {
     let [port] = pv_fake::ports()?;
-    let port_argument = port.to_string();
+    let user_config = root.join("user.conf");
+    state::fs::write_sensitive_file(&user_config, "")?;
+    state::fs::write_sensitive_file(
+        &data_dir.join("postgresql.conf"),
+        &format!("include = '{user_config}'\n"),
+    )?;
     let (fake, process) = spawn_service(
         root,
         "postgres",
         Persona::Postgres,
         FakeSettings::default(),
-        &[
-            "-D",
-            data_dir.as_str(),
-            "-h",
-            "127.0.0.1",
-            "-p",
-            port_argument.as_str(),
-        ]
-        .map(str::to_owned),
+        &postgres_arguments(data_dir, port),
         &[],
     )?;
     let mut client = connect_with_retry(port)?;

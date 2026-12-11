@@ -256,6 +256,22 @@ pv mysql:uninstall 8.4 --prune --force
 
 If a Project still declares a forced-uninstalled track, reconciliation fails until you remove that declaration or explicitly reinstall the track.
 
+### PostgreSQL settings
+
+Edit `~/.pv/resources/postgres/18/etc/postgresql.conf` to change settings shared by every Project using PostgreSQL 18. For example, increase the lock table capacity for parallel test runs by adding:
+
+```conf
+max_locks_per_transaction = 8192
+```
+
+Save the file, then run `pv postgres:restart 18`. PV checks the settings while the server is still serving and reports PostgreSQL's diagnostic if the check fails. A successful check is followed by a restart that disconnects every Project and worktree using that version. The check reads the settings without starting PostgreSQL, so a setting that fails only at startup, such as a `shared_preload_libraries` entry for a library that isn't installed, stops the new server from starting. The error then names the file and the track log, and PV keeps retrying until you fix or remove the setting. If the track is stopped, PostgreSQL reads the saved settings the next time PV starts it.
+
+If PV stops or removes the track while the restart is queued, the restart is skipped. If PV cannot check for `ALTER SYSTEM` overrides, the restart continues and you can see the warning in `pv jobs` after a successful restart.
+
+After PostgreSQL is ready, PV warns about any settings it did not apply from your configuration or its included files, and saves those warnings in `pv jobs`.
+
+PV pins `data_directory`, `hba_file`, `ident_file`, `listen_addresses`, `port`, `unix_socket_directories`, and `dynamic_library_path` for each track. PV also pins `logging_collector = off` and `log_destination = stderr` so PostgreSQL diagnostics reach the track log.
+
 ### PostgreSQL Extensions
 
 Both PostgreSQL tracks, 17 and 18, bundle pgvector. Run `CREATE EXTENSION vector;` in each database that uses it. After updating to an artifact with a newer pgvector version, run `ALTER EXTENSION vector UPDATE;` in each database where it is enabled.

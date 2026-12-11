@@ -950,14 +950,29 @@ pub(super) fn postgres_stop_fixture(
     ] {
         state::fs::write_sensitive_file(&data.join(file), value)?;
     }
-    let arguments = vec![
-        "-D".to_owned(),
-        data.into_string(),
-        "-h".to_owned(),
-        "127.0.0.1".to_owned(),
-        "-p".to_owned(),
-        pv_fake::port()?.to_string(),
+    resources::ensure_postgres_user_config(paths, "18")?;
+    let user_config = resources::postgres_user_config(paths, "18");
+    state::fs::write_sensitive_file(
+        &data.join("postgresql.conf"),
+        &format!("include = '{user_config}'\n"),
+    )?;
+    let mut arguments = vec!["-D".to_owned(), data.to_string()];
+    let settings = [
+        format!("data_directory={data}"),
+        format!("hba_file={data}/pg_hba.conf"),
+        format!("ident_file={data}/pg_ident.conf"),
+        "listen_addresses=127.0.0.1".to_owned(),
+        format!("port={}", pv_fake::port()?),
+        "unix_socket_directories=".to_owned(),
+        "dynamic_library_path=$libdir".to_owned(),
+        "logging_collector=off".to_owned(),
+        "log_destination=stderr".to_owned(),
     ];
+    arguments.extend(
+        settings
+            .into_iter()
+            .flat_map(|setting| ["-c".to_owned(), setting]),
+    );
 
     Ok((fake, arguments))
 }

@@ -1161,6 +1161,16 @@ PV does not preload PostgreSQL extensions. `pg_stat_statements` is available thr
 
 PV generates `max_locks_per_transaction = 4096` for each PostgreSQL track so concurrent schema resets in separate Project databases can share the lock table.
 
+PV seeds `~/.pv/resources/postgres/<track>/etc/postgresql.conf` with a comment header. The file is user-owned track data. PV preserves it during reconciliation, artifact updates, old-release pruning, and ordinary uninstall. Uninstall with `--prune` removes it. PV includes the file after its generated defaults and requires PostgreSQL to read it at startup.
+
+PV pins `data_directory`, `hba_file`, and `ident_file` to the track's cluster and authentication files. It pins `listen_addresses` to IPv4 loopback, `port` to the assigned port, and `unix_socket_directories` to an empty value for TCP-only access. It pins `dynamic_library_path` to PostgreSQL's artifact library directory (`$libdir`). It pins `logging_collector` to `off` and `log_destination` to `stderr` so PostgreSQL diagnostics reach the track log. The generated lock table size is a default that the user may override.
+
+Saving the settings file does not reload or replace a running server. `pv postgres:restart <track>` submits a serialized daemon job for an installed, running track. If the track is intentionally stopped or removed while the job waits, the job completes as skipped with no diagnostic coverage. The job runs `postgres -C` with the configuration and options the replacement will use. A failed check reports PostgreSQL's diagnostic and the settings path while the current server keeps serving. If `postgresql.auto.conf` overrides a setting in the user configuration, PV names the setting and shows how to clear it with `ALTER SYSTEM RESET`. If PV cannot check for overrides, it streams a warning and continues with the restart. A successful restart includes that warning in its saved job summary.
+
+After the check, PV warns that every Project and worktree on the track will be disconnected, stops PostgreSQL using fast shutdown with a 60-second grace period before immediate shutdown and last-resort kill, then starts it and waits for readiness. If startup fails during a restart or a natural start, PV reports the settings file and track log paths. A stopped track applies the saved file when it next starts.
+
+Once the replacement is ready, PV checks for settings PostgreSQL could not apply from the user configuration and its includes, then streams and saves a warning for each setting or for a failed lookup.
+
 Managed Resource updates do not execute `ALTER EXTENSION` in user databases. Before PV changes a bundled third-party extension version, a separate design decision must define the explicit upgrade experience, compatibility checks, and failure diagnostics.
 
 ## Project Configuration and Environment
@@ -2043,6 +2053,7 @@ Run pv as a background LaunchAgent that starts on login. This daemon is responsi
 | pv {postgres or pg}:install [version]   | Install a Postgres track. Uses the manifest default track if omitted. |
 | pv {postgres or pg}:uninstall <version> [--prune] [--force] | Uninstalls a Postgres track. `--force` bypasses active-use guards and prune confirmation. |
 | pv {postgres or pg}:update              | Update all installed Postgres tracks                                              |
+| pv {postgres or pg}:restart <version>   | Check and apply settings by restarting a running Postgres track                    |
 | pv {postgres or pg}:list [--json]       | List installed Postgres tracks                                                    |
 
 ## Mysql

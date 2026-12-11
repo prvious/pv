@@ -193,7 +193,12 @@ async fn start_persona(
         Persona::PvFakeMailpit => mailpit::start_pv_fake(argv, &scenario.settings, events).await?,
         Persona::Rustfs => rustfs::start(argv, &scenario.settings).await?,
         Persona::Initdb => Some(postgres::initdb(argv)?),
-        Persona::Postgres => return Ok(Started::ServingPostgres(postgres::start(argv).await?)),
+        Persona::Postgres => {
+            return Ok(match postgres::start(argv, &scenario.settings).await? {
+                postgres::Postgres::Exited(code) => Started::Exited(code),
+                postgres::Postgres::Serving(clients) => Started::ServingPostgres(clients),
+            });
+        }
         Persona::Mysqld => {
             return Ok(match mysql::start(argv).await? {
                 mysql::Mysqld::Initialized(code) => Started::Exited(code),
