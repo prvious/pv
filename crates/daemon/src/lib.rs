@@ -47,6 +47,8 @@ pub use client::{
 pub use dns::{dns_port_available, response_bytes};
 pub use error::{DaemonError, ManagedResourceProjectFailure, RuntimeReconciliationFailure};
 pub use health::RUNTIME_HEALTH_SCAN;
+#[cfg(target_os = "macos")]
+pub use host::OpenSslCaHost;
 pub use host::{
     DnsRepair, GatewayListenerHolder, HostIntegration, gateway_failure_is_port_conflict,
 };
@@ -56,6 +58,7 @@ pub use monitor::{
     monitor_state, recorded_monitor_instance, recorded_monitor_subjects, recover_monitor,
     release_monitor, run_monitor_blocking, run_monitor_gate, start_monitor, stop_monitor,
 };
+pub use project_env::resolve_project_php_extensions;
 pub use protocol::PROTOCOL_VERSION;
 pub use reconciliation::{
     EnqueueResult, QueuedReconciliation, ReconciliationDebouncer, ReconciliationJob,
@@ -189,7 +192,7 @@ impl RunningDaemon {
                 shutdown_receiver,
                 runtime_catalog,
                 gateway_listeners,
-                host.dns_repair,
+                host,
                 project_config_watcher,
             )
             .await
@@ -407,6 +410,8 @@ mod tests {
                 https_port,
             },
             dns_repair: super::DnsRepair::Off,
+            #[cfg(target_os = "macos")]
+            openssl_ca: None,
         })
     }
 

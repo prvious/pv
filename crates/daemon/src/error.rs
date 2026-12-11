@@ -341,6 +341,37 @@ pub enum DaemonError {
     )]
     ManagedResourceArtifactMissing { resource: String, track: String },
 
+    #[error("Managed Resource `{resource}` track `{track}` is not running")]
+    ManagedResourceNotRunning { resource: String, track: String },
+
+    #[error("no running PHP workers for track {track}")]
+    NoRunningPhpWorkers { track: String },
+
+    #[error(
+        "A configuration change for PHP track {track} workers has not been applied yet. See `pv status`."
+    )]
+    PhpWorkerConfigNotApplied { track: String },
+
+    #[error("PHP worker {runtime_key} failed to restart: {source}. See the worker log at {log}")]
+    PhpWorkerRestartFailed {
+        runtime_key: String,
+        log: camino::Utf8PathBuf,
+        source: Box<DaemonError>,
+    },
+
+    #[error("PostgreSQL configuration check failed for {path}: {message}")]
+    PostgresConfigCheckFailed {
+        path: camino::Utf8PathBuf,
+        message: String,
+    },
+
+    #[error("PostgreSQL failed to start: {source}. Check {config} and see the track log at {log}")]
+    PostgresRuntimeStartFailed {
+        config: camino::Utf8PathBuf,
+        log: camino::Utf8PathBuf,
+        source: Box<DaemonError>,
+    },
+
     #[error("Managed Resource runtime `{resource}` track `{track}` is marked removed")]
     ManagedResourceTrackRemoved { resource: String, track: String },
 

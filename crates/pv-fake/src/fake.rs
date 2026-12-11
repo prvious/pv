@@ -1,8 +1,10 @@
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::process::{Child, ExitCode, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use camino::{Utf8Path, Utf8PathBuf};
+use platform::clock;
 use rustix::fs::FileType;
 #[cfg(not(target_os = "linux"))]
 use rustix::fs::{Mode, OFlags};
@@ -11,8 +13,8 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use crate::events::{EventKind, EventLog};
 use crate::{
-    BUILD_ID, DESCENDANT_FLAG, Persona, Scenario, ScenarioFile, events_path, gateway, lifeline,
-    mailpit, mysql, postgres, redis, rustfs, scenario_path, tcp_holder,
+    BUILD_ID, DESCENDANT_FLAG, Pause, Persona, Scenario, ScenarioFile, events_path, gateway,
+    lifeline, mailpit, mysql, postgres, redis, rustfs, scenario_path, tcp_holder,
 };
 
 #[expect(
@@ -119,20 +121,30 @@ async fn run_persona(
         Ok(Started::Exited(code)) => code,
         Ok(Started::Serving) => record_signal(signals.next().await, &events)?,
         Ok(Started::ServingPostgres(clients)) => {
-            let received = signals.next().await;
-            let code = record_signal(received, &events)?;
-            // PostgreSQL's smart shutdown: after SIGTERM it keeps serving its open clients until
-            // they disconnect. ponytail: any second signal ends the wait; PostgreSQL ends it on
-            // SIGINT and waits on through another SIGTERM, which PV never sends.
-            if received == "SIGTERM" {
-                tokio::select! {
-                    () = clients.closed() => {}
-                    received = signals.next() => {
-                        record_signal(received, &events)?;
+            events.record(EventKind::TcpReady {
+                address: clients.address,
+            })?;
+            loop {
+                let received = signals.next().await;
+                let code = record_signal(received, &events)?;
+                if (received == "SIGINT" && scenario.settings.postgres_ignore_sigint)
+                    || (received == "SIGQUIT" && scenario.settings.postgres_ignore_sigquit)
+                {
+                    continue;
+                }
+                // PostgreSQL's smart shutdown: after SIGTERM it keeps serving its open clients until
+                // they disconnect. ponytail: any second signal ends the wait; PostgreSQL ends it on
+                // SIGINT and waits on through another SIGTERM, which PV never sends.
+                if received == "SIGTERM" {
+                    tokio::select! {
+                        () = clients.closed() => {}
+                        received = signals.next() => {
+                            record_signal(received, &events)?;
+                        }
                     }
                 }
+                break code;
             }
-            code
         }
         Ok(Started::ServingUntilSigterm) => loop {
             let received = signals.next().await;
@@ -157,10 +169,20 @@ enum Started {
     Exited(u8),
     /// Serve until SIGTERM or SIGINT.
     Serving,
-    /// Serve until SIGINT, or after SIGTERM until its clients have disconnected.
+    /// Serve until SIGINT or SIGQUIT, or after SIGTERM until its clients have disconnected.
     ServingPostgres(postgres::Clients),
     /// Serve until SIGTERM, ignoring SIGINT as MySQL does.
     ServingUntilSigterm,
+}
+
+pub(crate) async fn hold(pause: &Pause, events: &EventLog) -> Result<()> {
+    events.record(EventKind::Held {
+        until: pause.until.clone(),
+    })?;
+    while !state::fs::path_entry_exists(&pause.until)? {
+        clock::poll(Duration::from_millis(10)).await;
+    }
+    Ok(())
 }
 
 async fn start_persona(
@@ -169,6 +191,9 @@ async fn start_persona(
     events: &EventLog,
     inherited: gateway::InheritedListeners,
 ) -> Result<Started> {
+    if let Some(pause) = &scenario.settings.start_pause {
+        hold(pause, events).await?;
+    }
     let exit_code = match scenario.persona {
         Persona::LongRunning => None,
         Persona::TcpHolder => {
@@ -183,7 +208,12 @@ async fn start_persona(
         Persona::PvFakeMailpit => mailpit::start_pv_fake(argv, &scenario.settings, events).await?,
         Persona::Rustfs => rustfs::start(argv, &scenario.settings).await?,
         Persona::Initdb => Some(postgres::initdb(argv)?),
-        Persona::Postgres => return Ok(Started::ServingPostgres(postgres::start(argv).await?)),
+        Persona::Postgres => {
+            return Ok(match postgres::start(argv, &scenario.settings).await? {
+                postgres::Postgres::Exited(code) => Started::Exited(code),
+                postgres::Postgres::Serving(clients) => Started::ServingPostgres(clients),
+            });
+        }
         Persona::Mysqld => {
             return Ok(match mysql::start(argv).await? {
                 mysql::Mysqld::Initialized(code) => Started::Exited(code),
@@ -271,6 +301,7 @@ async fn run_descendant(scenario: Scenario, parent_fd: i32, events: EventLog) ->
 struct Signals {
     terminate: Signal,
     interrupt: Signal,
+    quit: Signal,
 }
 
 impl Signals {
@@ -278,6 +309,7 @@ impl Signals {
         Ok(Self {
             terminate: signal(SignalKind::terminate())?,
             interrupt: signal(SignalKind::interrupt())?,
+            quit: signal(SignalKind::quit())?,
         })
     }
 
@@ -285,6 +317,7 @@ impl Signals {
         tokio::select! {
             _ = self.terminate.recv() => "SIGTERM",
             _ = self.interrupt.recv() => "SIGINT",
+            _ = self.quit.recv() => "SIGQUIT",
         }
     }
 }

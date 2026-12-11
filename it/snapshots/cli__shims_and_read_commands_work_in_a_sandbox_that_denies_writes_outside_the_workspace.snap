@@ -1,13 +1,13 @@
 ---
 source: it/cli.rs
-expression: "(shim, list, jobs, &status_json[\"daemon\"], discovery, doctor_check, outdated)"
+expression: "(shim, list, latest_job_scope, &status_json[\"daemon\"], discovery,\ndoctor_check, outdated)"
 ---
 (
     CommandOutput {
         code: Some(
             0,
         ),
-        stdout: "fake php -v with <root>/home/.pv/resources/php/8.4/etc/conf.d:<root>/home/.pv/config/php-runtimes/8.4+redis/conf.d\n",
+        stdout: "fake php -v with <root>/home/.pv/resources/php/8.4/etc/conf.d:<root>/home/.pv/config/php-runtimes/8.4+redis/<digest>/conf.d\n",
         stderr: "",
     },
     CommandOutput {
@@ -17,13 +17,7 @@ expression: "(shim, list, jobs, &status_json[\"daemon\"], discovery, doctor_chec
         stdout: "{\"projects\":[{\"id\":\"<project-id>\",\"mode\":\"served\",\"slug\":\"workspace\",\"hostname\":\"workspace.test\",\"env_file\":\".env\",\"php\":\"8.4\",\"status\":\"unknown\",\"env\":\"none\",\"resources\":[],\"path\":\"<root>/workspace\",\"config_path\":\"<root>/workspace/pv.yml\"}]}\n",
         stderr: "",
     },
-    CommandOutput {
-        code: Some(
-            0,
-        ),
-        stdout: "{\"jobs\":[]}\n",
-        stderr: "",
-    },
+    String("project:<project-id>"),
     Object {
         "failure": Bool(false),
         "registration": String("missing"),

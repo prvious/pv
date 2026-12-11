@@ -6,6 +6,7 @@
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::process::CommandExt as _;
 use std::time::Duration;
@@ -22,6 +23,7 @@ use platform::clock;
 use pv_fake::{EventKind, FakeSettings, InstalledFake, Persona, Scenario};
 use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::process::{Pid, Signal, kill_process, kill_process_group, test_kill_process};
+use sqlx::{Connection, PgConnection};
 use state::{MonitorReservation, PvPaths, StateError};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
@@ -42,6 +44,11 @@ const FALLBACK: MonitorStop = MonitorStop {
 const STOP: MonitorStop = MonitorStop {
     signal: StopSignal::Terminate,
     grace_ms: 5_000,
+};
+const POSTGRES_SUBJECT: &str = "resources/postgres/18";
+const POSTGRES_STOP: MonitorStop = MonitorStop {
+    signal: StopSignal::Interrupt,
+    grace_ms: 60_000,
 };
 
 #[tokio::test]
@@ -256,46 +263,102 @@ async fn monitor_retains_an_exit_nobody_was_connected_for() -> Result<()> {
 #[tokio::test]
 async fn monitor_stop_outlives_its_client_and_keeps_its_first_deadline() -> Result<()> {
     let harness = Harness::new()?;
-    let shell = Utf8Path::new("/bin/sh");
-    harness
-        .start(harness.start_for(
-            shell,
-            &[
-                "-c",
-                "trap '' TERM; echo ready; while :; do sleep 0.1; done",
-            ],
-        )?)
-        .await?;
-    harness.wait_for_log("ready").await?;
+    let clock = monitor_clock(&harness.paths)?;
+    let (fake, arguments) = postgres_stop_fixture(&harness.paths, false, false)?;
+    let mut start = harness.start_for(fake.executable(), &[])?;
+    start.arguments = arguments;
+    harness.start(start).await?;
+    // This fixture waits on an open client after SIGTERM. Its subject uses the ordinary policy.
+    let address = wait_for_postgres_to_serve(&fake).await?;
+    let _client = PgConnection::connect(&format!(
+        "postgres://pv_root:test-password@{address}/postgres"
+    ))
+    .await?;
     let instance = harness.instance()?;
 
     // The raw request disconnects as soon as it is accepted.
     harness
         .raw_request(&format!(
-            r#"{{"version":1,"instance":"{instance}","op":"stop","signal":"terminate","grace_ms":200}}"#
+            r#"{{"version":1,"instance":"{instance}","op":"stop","signal":"terminate","grace_ms":10000}}"#
         ))
         .await?;
     // A repeated stop waits for the stop the monitor runs, under the first request's deadline.
-    let stopped = daemon::stop_monitor(
-        &harness.paths,
-        SUBJECT,
-        MonitorStop {
-            signal: StopSignal::Interrupt,
-            grace_ms: 60_000,
+    let (stopped, ()) = tokio::try_join!(
+        async {
+            Ok::<_, anyhow::Error>(
+                daemon::stop_monitor(&harness.paths, SUBJECT, POSTGRES_STOP).await?,
+            )
         },
-    )
-    .await?;
+        async {
+            wait_for_fake_signal(&fake, "SIGTERM").await?;
+            advance_monitor_clock(&clock, "stop-grace", 10_000).await
+        },
+    )?;
     daemon::release_monitor(&harness.paths, SUBJECT).await?;
 
     assert_eq!(
         stopped.stop,
         Some(MonitorStop {
             signal: StopSignal::Terminate,
-            grace_ms: 200,
+            grace_ms: 10_000,
         })
     );
     assert_eq!(stopped.exit, Some(MonitorExit::Signal(9)));
     assert_eq!(stopped.cleanup, MonitorCleanup::Complete);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn monitor_escalates_postgres_shutdown_only_after_each_grace_period() -> Result<()> {
+    for (ignore_sigint, ignore_sigquit, expected_signals, expected_exit) in [
+        (false, false, &["SIGINT"][..], MonitorExit::Code(0)),
+        (true, false, &["SIGINT", "SIGQUIT"], MonitorExit::Code(0)),
+        (true, true, &["SIGINT", "SIGQUIT"], MonitorExit::Signal(9)),
+    ] {
+        let harness = Harness::new()?;
+        let clock = monitor_clock(&harness.paths)?;
+        let (fake, arguments) =
+            postgres_stop_fixture(&harness.paths, ignore_sigint, ignore_sigquit)?;
+        let mut start = harness.start_for(fake.executable(), &[])?;
+        start.subject = POSTGRES_SUBJECT.to_owned();
+        start.arguments = arguments;
+        start.fallback_stop = POSTGRES_STOP;
+        harness.start(start).await?;
+        wait_for_postgres_to_serve(&fake).await?;
+
+        let (stopped, ()) = tokio::try_join!(
+            async {
+                Ok::<_, anyhow::Error>(
+                    daemon::stop_monitor(&harness.paths, POSTGRES_SUBJECT, POSTGRES_STOP).await?,
+                )
+            },
+            async {
+                if ignore_sigint {
+                    wait_for_fake_signal(&fake, "SIGINT").await?;
+                    advance_monitor_clock(&clock, "stop-grace", 60_000).await?;
+                }
+                if ignore_sigquit {
+                    wait_for_fake_signal(&fake, "SIGQUIT").await?;
+                    advance_monitor_clock(&clock, "immediate-shutdown", 10_000).await?;
+                }
+                Ok(())
+            },
+        )?;
+        daemon::release_monitor(&harness.paths, POSTGRES_SUBJECT).await?;
+
+        assert_eq!(stopped.exit, Some(expected_exit));
+        assert_eq!(stopped.cleanup, MonitorCleanup::Complete);
+        let signals: Vec<_> = fake
+            .events()?
+            .into_iter()
+            .filter_map(|event| match event.kind {
+                EventKind::Signal { signal } => Some(signal),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(signals, expected_signals);
+    }
 
     Ok(())
 }
@@ -799,15 +862,6 @@ impl Harness {
         Err(anyhow!("monitor never reached the expected state"))
     }
 
-    async fn wait_for_log(&self, line: &str) -> Result<()> {
-        let log = self.paths.logs().join("runtime.log");
-        wait_until(|| {
-            Ok(state::fs::read_to_string(&log)
-                .is_ok_and(|content| content.lines().any(|logged| logged == line)))
-        })
-        .await
-    }
-
     /// Waits for the monitor or gate to pause at `point`, and returns the paused pid.
     async fn reached(&self, point: MonitorPause) -> Result<u32> {
         let reached = self.pause_file(point, "reached")?;
@@ -870,6 +924,108 @@ async fn wait_for_fake_start(fake: &InstalledFake) -> Result<u32> {
     }
 
     Err(anyhow!("fake {} never started", fake.executable()))
+}
+
+pub(super) fn postgres_stop_fixture(
+    paths: &PvPaths,
+    ignore_sigint: bool,
+    ignore_sigquit: bool,
+) -> Result<(InstalledFake, Vec<String>)> {
+    let fake = pv_fake::install_with_settings(
+        &paths.root().join("runtime/bin/postgres"),
+        Persona::Postgres,
+        FakeSettings {
+            postgres_ignore_sigint: ignore_sigint,
+            postgres_ignore_sigquit: ignore_sigquit,
+            ..FakeSettings::default()
+        },
+    )?;
+    let data = paths.resource_data_dir("postgres", "18");
+    state::fs::ensure_user_dir(&data)?;
+    for (file, value) in [
+        ("PG_VERSION", "18\n"),
+        ("initdb.username", "pv_root"),
+        ("initdb.password", "test-password"),
+        ("databases/postgres", ""),
+    ] {
+        state::fs::write_sensitive_file(&data.join(file), value)?;
+    }
+    resources::ensure_postgres_user_config(paths, "18")?;
+    let user_config = resources::postgres_user_config(paths, "18");
+    state::fs::write_sensitive_file(
+        &data.join("postgresql.conf"),
+        &format!("include = '{user_config}'\n"),
+    )?;
+    let mut arguments = vec!["-D".to_owned(), data.to_string()];
+    let settings = [
+        format!("data_directory={data}"),
+        format!("hba_file={data}/pg_hba.conf"),
+        format!("ident_file={data}/pg_ident.conf"),
+        "listen_addresses=127.0.0.1".to_owned(),
+        format!("port={}", pv_fake::port()?),
+        "unix_socket_directories=".to_owned(),
+        "dynamic_library_path=$libdir".to_owned(),
+        "logging_collector=off".to_owned(),
+        "log_destination=stderr".to_owned(),
+    ];
+    arguments.extend(
+        settings
+            .into_iter()
+            .flat_map(|setting| ["-c".to_owned(), setting]),
+    );
+
+    Ok((fake, arguments))
+}
+
+pub(super) fn monitor_clock(paths: &PvPaths) -> Result<Utf8PathBuf> {
+    let directory = paths.home().join("pv-monitor-clock");
+    state::fs::ensure_user_dir(&directory)?;
+
+    Ok(directory)
+}
+
+pub(super) async fn wait_for_postgres_to_serve(fake: &InstalledFake) -> Result<SocketAddr> {
+    for _attempt in 0..WAIT_ATTEMPTS {
+        if let Some(address) = fake
+            .events()?
+            .into_iter()
+            .find_map(|event| match event.kind {
+                EventKind::TcpReady { address } => Some(address),
+                _ => None,
+            })
+        {
+            return Ok(address);
+        }
+        clock::poll(POLL_INTERVAL).await;
+    }
+
+    Err(anyhow!(
+        "fake {} never opened its listener",
+        fake.executable()
+    ))
+}
+
+pub(super) async fn wait_for_fake_signal(fake: &InstalledFake, expected: &str) -> Result<()> {
+    wait_until(|| {
+        Ok(fake
+            .events()?
+            .iter()
+            .any(|event| matches!(&event.kind, EventKind::Signal { signal } if signal == expected)))
+    })
+    .await
+}
+
+async fn advance_monitor_clock(directory: &Utf8Path, stage: &str, expected_ms: u64) -> Result<()> {
+    let request = directory.join(stage);
+    state::fs::write_sensitive_file(&request, "")?;
+    let elapsed = request.with_extension("elapsed");
+    wait_until(|| Ok(state::fs::path_exists(&elapsed))).await?;
+    assert_eq!(
+        state::fs::read_to_string(&elapsed)?.parse::<u64>()?,
+        expected_ms
+    );
+
+    Ok(())
 }
 
 async fn wait_until(done: impl Fn() -> Result<bool>) -> Result<()> {

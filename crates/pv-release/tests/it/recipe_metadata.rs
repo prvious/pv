@@ -265,6 +265,8 @@ fn print_recipe_env_php() -> Result<()> {
 
     assert!(!env.lines().any(|line| line.starts_with("PV_PHP_SOURCE_")));
     assert_snapshot!(env);
+    let env = php_recipe_env(&php, "php", "8.4", "linux-arm64")?;
+    assert_snapshot!("print_recipe_env_php_linux", env);
     Ok(())
 }
 

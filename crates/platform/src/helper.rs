@@ -22,11 +22,17 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 #[cfg(target_os = "macos")]
+use crate::ca::{certificate_der_from_pem, is_pv_ca_metadata, pem_from_der};
+#[cfg(target_os = "macos")]
 use crate::clock::{self, Deadline, Limit};
+#[cfg(target_os = "macos")]
+use crate::trust::openssl;
+#[cfg(target_os = "macos")]
+use crate::{LocalCaMetadata, NativeSystemTrustInspector, OPENSSL_CA_DIRECTORY};
 use crate::{LowPortInspection, PlatformError, ResolverConfig};
 
-pub const HELPER_PROTOCOL_VERSION: u32 = 4;
-pub const PRIVILEGED_HELPER_VERSION: &str = "4.0.0";
+pub const HELPER_PROTOCOL_VERSION: u32 = 5;
+pub const PRIVILEGED_HELPER_VERSION: &str = "5.0.0";
 #[cfg(not(target_os = "linux"))]
 pub const HELPER_EXECUTABLE_PATH: &str = "/Library/PrivilegedHelperTools/com.prvious.pv.helper";
 #[cfg(target_os = "linux")]
@@ -165,11 +171,23 @@ struct HelperRequest {
 )]
 enum HelperOperation {
     Status,
-    DnsApply { port: u16 },
+    DnsApply {
+        port: u16,
+    },
     DnsRemove,
     LowPortInspect,
-    CaApply { fingerprint: String },
-    CaRemove { fingerprint: String },
+    CaApply {
+        fingerprint: String,
+    },
+    CaRemove {
+        fingerprint: String,
+    },
+    #[cfg(target_os = "macos")]
+    CaRemoveOpenSsl,
+    #[cfg(target_os = "macos")]
+    CaRepairOpenSsl {
+        fingerprint: String,
+    },
     UnprivilegedPortsApply,
     UnprivilegedPortsRemove,
 }
@@ -253,11 +271,24 @@ impl PrivilegedHelperClient {
         })?)
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn repair_openssl_ca(&self, fingerprint: &str) -> Result<(), PlatformError> {
+        validate_fingerprint(fingerprint)?;
+        expect_empty(self.call(HelperOperation::CaRepairOpenSsl {
+            fingerprint: fingerprint.to_string(),
+        })?)
+    }
+
     pub fn remove_ca(&self, fingerprint: &str) -> Result<(), PlatformError> {
         validate_fingerprint(fingerprint)?;
         expect_empty(self.call(HelperOperation::CaRemove {
             fingerprint: fingerprint.to_string(),
         })?)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn remove_openssl_ca(&self) -> Result<(), PlatformError> {
+        expect_empty(self.call(HelperOperation::CaRemoveOpenSsl)?)
     }
 
     /// Linux: lets PV open ports 80 and 443, now and after every boot.
@@ -1616,47 +1647,43 @@ fn dispatch_request(
         )),
         #[cfg(target_os = "macos")]
         HelperOperation::CaApply { fingerprint } => {
-            validate_fingerprint(&fingerprint)?;
-            let certificate_path = owner_ca_certificate_path(metadata.owner_uid)?;
-            let certificate_pem = state::fs::read_to_string(&certificate_path)
-                .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?;
-            let local = crate::LocalCaMetadata::from_certificate_pem(&certificate_pem)?;
-            if local.fingerprint != fingerprint || !crate::ca::is_pv_ca_metadata(&local) {
-                return Err(PlatformError::PrivilegedHelperRejected {
-                    message: "local CA does not match the requested PV fingerprint".to_string(),
-                });
-            }
-            let root_candidate = Utf8Path::new(HELPER_CA_CANDIDATE_PATH);
-            write_root_work_file(root_candidate, &certificate_pem, "0755")?;
-            let trust_result = (|| {
-                let staged_pem = state::fs::read_to_string(root_candidate)
-                    .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?;
-                let staged = crate::LocalCaMetadata::from_certificate_pem(&staged_pem)?;
-                if staged.fingerprint != fingerprint || !crate::ca::is_pv_ca_metadata(&staged) {
-                    return Err(PlatformError::SystemIntegration(
-                        "root-staged local CA changed before trust installation".to_string(),
-                    ));
-                }
-                crate::trust::trust_system_ca_privileged(root_candidate)
-            })();
-            let cleanup_result =
-                crate::command::run_system_command("/bin/rm", &["-f", root_candidate.as_str()]);
-            match (trust_result, cleanup_result) {
-                (Ok(()), Ok(())) => {}
-                (Ok(()), Err(error)) => return Err(error),
-                (Err(error), Ok(())) => return Err(error),
-                (Err(error), Err(cleanup_error)) => {
-                    return Err(PlatformError::SystemIntegration(format!(
-                        "{error}; additionally failed to remove root CA candidate: {cleanup_error}"
-                    )));
-                }
-            }
+            with_staged_ca(metadata.owner_uid, &fingerprint, |candidate| {
+                openssl::publish(
+                    Utf8Path::new(OPENSSL_CA_DIRECTORY),
+                    candidate,
+                    &fingerprint,
+                    openssl::Publication::Apply,
+                    &NativeSystemTrustInspector,
+                )
+            })?;
+            Ok(HelperPayload::Empty)
+        }
+        #[cfg(target_os = "macos")]
+        HelperOperation::CaRepairOpenSsl { fingerprint } => {
+            with_staged_ca(metadata.owner_uid, &fingerprint, |candidate| {
+                openssl::publish(
+                    Utf8Path::new(OPENSSL_CA_DIRECTORY),
+                    candidate,
+                    &fingerprint,
+                    openssl::Publication::Repair,
+                    &NativeSystemTrustInspector,
+                )
+            })?;
             Ok(HelperPayload::Empty)
         }
         #[cfg(target_os = "macos")]
         HelperOperation::CaRemove { fingerprint } => {
             validate_fingerprint(&fingerprint)?;
-            crate::trust::untrust_system_ca_privileged(&fingerprint)?;
+            openssl::unpublish(
+                Utf8Path::new(OPENSSL_CA_DIRECTORY),
+                &fingerprint,
+                &NativeSystemTrustInspector,
+            )?;
+            Ok(HelperPayload::Empty)
+        }
+        #[cfg(target_os = "macos")]
+        HelperOperation::CaRemoveOpenSsl => {
+            openssl::remove_openssl_ca_files(Utf8Path::new(OPENSSL_CA_DIRECTORY))?;
             Ok(HelperPayload::Empty)
         }
         #[cfg(target_os = "linux")]
@@ -1686,6 +1713,49 @@ fn dispatch_request(
                 target: crate::PlatformTarget::Macos,
             })
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn with_staged_ca(
+    owner_uid: u32,
+    fingerprint: &str,
+    operation: impl FnOnce(&Utf8Path) -> Result<(), PlatformError>,
+) -> Result<(), PlatformError> {
+    validate_fingerprint(fingerprint)?;
+    let certificate_path = owner_ca_certificate_path(owner_uid)?;
+    let certificate_pem = state::fs::read_to_string(&certificate_path)
+        .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?;
+    let local = LocalCaMetadata::from_certificate_pem(&certificate_pem)?;
+    if local.fingerprint != fingerprint || !is_pv_ca_metadata(&local) {
+        return Err(PlatformError::PrivilegedHelperRejected {
+            message: "local CA does not match the requested PV fingerprint".to_string(),
+        });
+    }
+
+    let root_candidate = Utf8Path::new(HELPER_CA_CANDIDATE_PATH);
+    let certificate_der =
+        certificate_der_from_pem(&certificate_pem).map_err(|_| PlatformError::X509)?;
+    let public_pem = pem_from_der("CERTIFICATE", &certificate_der);
+    write_root_work_file(root_candidate, &public_pem, "0755")?;
+    let result = (|| {
+        let staged_pem = state::fs::read_to_string(root_candidate)
+            .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?;
+        let staged = LocalCaMetadata::from_certificate_pem(&staged_pem)?;
+        if staged != local {
+            return Err(PlatformError::SystemIntegration(
+                "root-staged local CA changed before trust installation".to_string(),
+            ));
+        }
+        operation(root_candidate)
+    })();
+    let cleanup_result =
+        crate::command::run_system_command("/bin/rm", &["-f", root_candidate.as_str()]);
+    match (result, cleanup_result) {
+        (Ok(()), result) | (result, Ok(())) => result,
+        (Err(error), Err(cleanup_error)) => Err(PlatformError::SystemIntegration(format!(
+            "{error}; additionally failed to remove root CA candidate: {cleanup_error}"
+        ))),
     }
 }
 

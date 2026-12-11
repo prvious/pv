@@ -8,7 +8,7 @@ use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use platform::clock;
 use resources::{DownloadProgress, DownloadProgressEvent, ManifestArtifact};
 
-use crate::output::Output;
+use crate::output::{Output, Surface};
 
 const WAITING_MESSAGE: &str = "Waiting for the reconciliation slot";
 
@@ -17,7 +17,7 @@ pub(crate) struct DownloadProgressRenderer<'output> {
     progress: MultiProgress,
     status: Option<ProgressBar>,
     bars: RefCell<BTreeMap<String, ProgressBar>>,
-    output: Option<&'output mut dyn Write>,
+    output: Option<(&'output mut dyn Write, Surface)>,
     waiting_since: Option<Instant>,
 }
 
@@ -33,13 +33,18 @@ impl<'output> DownloadProgressRenderer<'output> {
     /// Live progress when `stderr` is a terminal, or sparse phase lines
     /// written to a non-terminal `stderr`.
     pub(crate) fn with_output(stderr: &'output mut Output<'_>) -> Self {
-        let enabled = stderr.surface().decorated();
-        Self::with_progress(enabled, Some(stderr.writer()), progress_target(enabled))
+        let surface = stderr.surface();
+        let enabled = surface.decorated();
+        Self::with_progress(
+            enabled,
+            Some((stderr.writer(), surface)),
+            progress_target(enabled),
+        )
     }
 
     fn with_progress(
         enabled: bool,
-        output: Option<&'output mut dyn Write>,
+        output: Option<(&'output mut dyn Write, Surface)>,
         progress: MultiProgress,
     ) -> Self {
         Self {
@@ -147,8 +152,8 @@ impl<'output> DownloadProgressRenderer<'output> {
             return;
         }
 
-        if let Some(output) = self.output.as_deref_mut() {
-            let _write_result = writeln!(output, "{message}");
+        if let Some((writer, _)) = &mut self.output {
+            let _write_result = writeln!(writer, "{message}");
         }
     }
 }
@@ -188,10 +193,10 @@ impl JobEventHandler for DownloadProgressRenderer<'_> {
             .waiting_since
             .take()
             .map_or(Duration::ZERO, clock::elapsed);
-        let work = if kind == "update" {
-            "Managed Resource update"
-        } else {
-            "Reconciliation"
+        let work = match kind {
+            "update" => "Managed Resource update",
+            "restart" => "Managed Resource restart",
+            _ => "Reconciliation",
         };
         self.transition(
             &format!("{work} slot acquired after {}", elapsed_label(wait)),
@@ -214,8 +219,18 @@ impl JobEventHandler for DownloadProgressRenderer<'_> {
         }
         if matches!(
             message,
-            "Reconciliation still running" | "Managed Resource update still running"
+            "Reconciliation still running"
+                | "Managed Resource update still running"
+                | "Managed Resource restart still running"
         ) {
+            return;
+        }
+        if let Some(warning) = message.strip_prefix("warning: ")
+            && let Some((writer, surface)) = &mut self.output
+        {
+            self.progress.suspend(|| {
+                let _write_result = Output::new(*writer, *surface).warning(warning);
+            });
             return;
         }
         self.transition(message, false);

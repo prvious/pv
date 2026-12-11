@@ -3,8 +3,10 @@ use std::process::ExitCode;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use config::{
-    AllocationEnvContext, ProjectConfigFile, ProjectEnvContext, ProjectHooks, ResourceEnvContext,
+    AllocationEnvContext, ConfigError, ProjectConfig, ProjectConfigFile, ProjectEnvContext,
+    ProjectHooks, ResourceEnvContext,
 };
+use daemon::DaemonError;
 use resources::{ArtifactManifestCache, ConcreteTrackName, ResourceName, TrackSelector};
 use serde::Serialize;
 use state::{
@@ -31,6 +33,10 @@ pub(crate) fn link(
     let config_file = ProjectConfigFile::read_from_root(&original_project_path)?;
     config::validate_project_env_shape(&config_file.config)?;
     let project_path = project_root_from_config_path(&config_file.path)?;
+    // Applying a config without mappings can still clear an existing managed block.
+    if config_file.exists {
+        validate_project_env_block(&project_path, &config_file.config)?;
+    }
     let desired_php_track = resolved_project_php_track(
         &paths,
         config_file
@@ -473,10 +479,7 @@ pub(crate) fn env(
     );
     let rendered = config::render_project_env(&config_file.config, &context)?;
     if config_file.config.has_env_mappings() {
-        let env_file_path =
-            config::resolve_project_env_file_path(&project.path, &config_file.config)?;
-        let existing_env = read_project_env_file(&env_file_path)?;
-        config::validate_managed_env_block(existing_env.as_deref())?;
+        validate_project_env_block(&project.path, &config_file.config)?;
     }
 
     if args.json {
@@ -552,17 +555,11 @@ pub(crate) fn list(
             } else {
                 "resources"
             };
-            let failed = matches!(status.project, ProjectStatus::ConfigInvalid)
-                || matches!(
-                    status.env,
-                    ProjectEnvStatus::Failed | ProjectEnvStatus::Invalid
-                );
+            let failed = matches!(
+                status.project,
+                ProjectStatus::ConfigInvalid | ProjectStatus::Failed
+            ) || matches!(status.env, ProjectEnvStatus::Invalid);
             let warning = matches!(status.env, ProjectEnvStatus::Warning);
-            let displayed_status = if matches!(status.env, ProjectEnvStatus::Failed) {
-                "failed"
-            } else {
-                status.project.as_str()
-            };
             failures += usize::from(failed);
             warnings += usize::from(warning);
             streams.out.line("")?;
@@ -577,7 +574,7 @@ pub(crate) fn list(
                 format!(
                     "{} · {}",
                     super::project_display_name(project),
-                    displayed_status
+                    status.project.as_str()
                 ),
             )?;
             streams.out.detail(format!(
@@ -773,19 +770,21 @@ fn project_env_context(
     }
 }
 
-fn read_project_env_file(env_file_path: &Utf8Path) -> Result<Option<String>, ExecuteError> {
-    match state::fs::read_to_string(env_file_path) {
-        Ok(content) => Ok(Some(content)),
-        Err(error) => {
-            if let StateError::Filesystem { source, .. } = &error
-                && source.kind() == io::ErrorKind::NotFound
-            {
-                return Ok(None);
-            }
-
-            Err(error.into())
+fn validate_project_env_block(
+    project_path: &Utf8Path,
+    project_config: &ProjectConfig,
+) -> Result<(), ExecuteError> {
+    let env_file_path = config::resolve_project_env_file_path(project_path, project_config)?;
+    let existing_env = match state::fs::read_to_string(&env_file_path) {
+        Ok(content) => Some(content),
+        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            None
         }
-    }
+        Err(error) => return Err(error.into()),
+    };
+    config::validate_managed_env_block(existing_env.as_deref())?;
+
+    Ok(())
 }
 
 fn resolve_project(
@@ -940,6 +939,7 @@ struct ProjectListResource {
 
 enum ProjectStatus {
     ConfigInvalid,
+    Failed,
     Missing,
     Unknown,
 }
@@ -948,6 +948,7 @@ impl ProjectStatus {
     const fn as_str(&self) -> &'static str {
         match self {
             Self::ConfigInvalid => "config-invalid",
+            Self::Failed => "failed",
             Self::Missing => "missing",
             Self::Unknown => "unknown",
         }
@@ -955,7 +956,7 @@ impl ProjectStatus {
 
     fn cell(&self) -> Line {
         let mark = match self {
-            Self::ConfigInvalid | Self::Missing => Mark::Failure,
+            Self::ConfigInvalid | Self::Failed | Self::Missing => Mark::Failure,
             Self::Unknown => Mark::Idle,
         };
 
@@ -1059,12 +1060,17 @@ fn project_list_status(
     }
 
     let (env, env_detail) = project_list_env_status(
-        config_file.config.has_env_mappings(),
+        &project.path,
+        &config_file,
         database.project_env_observed_state(&project.id)?,
     );
 
     Ok(ProjectListStatus {
-        project: ProjectStatus::Unknown,
+        project: if matches!(env, ProjectEnvStatus::Failed) {
+            ProjectStatus::Failed
+        } else {
+            ProjectStatus::Unknown
+        },
         env,
         declared_resources,
         config_error: None,
@@ -1117,9 +1123,11 @@ fn project_php_label(project: &ProjectRecord) -> &str {
 }
 
 fn project_list_env_status(
-    has_env_mappings: bool,
+    project_path: &Utf8Path,
+    config_file: &ProjectConfigFile,
     observed: Option<ProjectEnvObservedStateRecord>,
 ) -> (ProjectEnvStatus, Option<String>) {
+    let has_env_mappings = config_file.config.has_env_mappings();
     let Some(observed) = observed else {
         if !has_env_mappings {
             return (ProjectEnvStatus::None, None);
@@ -1128,10 +1136,25 @@ fn project_list_env_status(
         return (ProjectEnvStatus::Pending, None);
     };
 
-    if !has_env_mappings
-        && (observed.status != ProjectEnvObservedStatus::Warning
-            || !has_ignored_php_extension_warning(&observed))
-    {
+    let observation_applies = has_env_mappings
+        || match observed.status {
+            ProjectEnvObservedStatus::Failed if config_file.exists => {
+                // Clearing a block needs no mappings. Confirm the recorded error
+                // still describes the configured env file.
+                if let Err(ExecuteError::Config(
+                    error @ ConfigError::MalformedManagedEnvBlock { .. },
+                )) = validate_project_env_block(project_path, &config_file.config)
+                {
+                    observed.message.as_deref()
+                        == Some(DaemonError::from(error).to_string().as_str())
+                } else {
+                    false
+                }
+            }
+            ProjectEnvObservedStatus::Warning => has_ignored_php_extension_warning(&observed),
+            _ => false,
+        };
+    if !observation_applies {
         return (ProjectEnvStatus::None, None);
     }
 

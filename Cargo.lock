@@ -3214,6 +3214,7 @@ dependencies = [
  "anyhow",
  "camino",
  "camino-tempfile",
+ "core-foundation",
  "data-encoding",
  "futures-util",
  "insta",
@@ -3231,6 +3232,7 @@ dependencies = [
  "rustix",
  "rustls-pemfile",
  "security-framework",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "sha1",
@@ -3507,7 +3509,7 @@ dependencies = [
 
 [[package]]
 name = "pv-privileged-helper"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "anyhow",
  "clap",

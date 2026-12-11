@@ -69,6 +69,13 @@ pub use resolver::{
 #[cfg(target_os = "linux")]
 pub use resolver::{start_resolver_link, stop_resolver_link};
 pub use target::PlatformTarget;
+#[cfg(target_os = "macos")]
+pub use trust::has_custom_macos_ca_trust;
+#[cfg(target_os = "macos")]
+pub use trust::openssl::{
+    OPENSSL_CA_DIRECTORY, openssl_ca_fingerprints, openssl_ca_is_installed,
+    openssl_ca_is_installed_with_hash, openssl_ca_subject_hash, remove_openssl_ca_files,
+};
 pub use trust::{
     KeychainCertificate, KeychainTrustResult, NativeSystemTrustInspector, SystemTrustInspector,
     TrustDomainState, browser_ca_databases, inspect_browser_ca_trust, inspect_system_ca_trust,

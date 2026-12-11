@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crate::support::{run_pv, seed_worktree_discovery};
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use cli::Environment;
 use insta::{Settings, assert_debug_snapshot, assert_snapshot};
@@ -26,6 +26,7 @@ struct TestEnvironment {
     daemon_registration_path: PathBuf,
     trusted_certificates: Vec<KeychainCertificate>,
     terminal_width: Option<usize>,
+    openssl_ca_directory: Option<Utf8PathBuf>,
 }
 
 impl TestEnvironment {
@@ -39,6 +40,7 @@ impl TestEnvironment {
                 .to_path_buf(),
             trusted_certificates: Vec::new(),
             terminal_width: None,
+            openssl_ca_directory: None,
         }
     }
 
@@ -94,6 +96,10 @@ impl Environment for TestEnvironment {
         self.daemon_registration_path.clone()
     }
 
+    fn openssl_ca_directory(&self) -> Option<&Utf8Path> {
+        self.openssl_ca_directory.as_deref()
+    }
+
     fn trusted_ca_certificates(&self) -> Result<Vec<KeychainCertificate>, platform::PlatformError> {
         Ok(self.trusted_certificates.clone())
     }
@@ -128,6 +134,28 @@ fn status_reports_disabled_daemon_without_setup() -> anyhow::Result<()> {
         );
     });
 
+    Ok(())
+}
+
+#[test]
+fn status_fails_when_openssl_ca_is_missing() -> anyhow::Result<()> {
+    let tempdir = tempdir()?;
+    let home = tempdir.path().join("home");
+    let paths = PvPaths::for_home(home.clone());
+    let mut environment =
+        TestEnvironment::new(&home).with_trusted_certificate(seed_current_local_ca(&paths)?);
+    environment.openssl_ca_directory = Some(home.join("etc/ssl/certs"));
+
+    let output = run_pv(&["status"], &environment)?;
+    let json = run_pv(&["status", "--json"], &environment)?;
+
+    assert_eq!(output.exit_code, ExitCode::FAILURE);
+    assert_eq!(json.exit_code, ExitCode::FAILURE);
+    assert_status_snapshot(
+        "status_fails_when_openssl_ca_is_missing",
+        tempdir.path(),
+        (output, json),
+    );
     Ok(())
 }
 

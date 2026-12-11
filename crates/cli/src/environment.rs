@@ -152,6 +152,19 @@ pub trait Environment {
         Err(platform::PlatformError::PrivilegedHelperUnavailable)
     }
 
+    #[cfg(target_os = "macos")]
+    fn openssl_ca_directory(&self) -> Option<&Utf8Path> {
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    fn has_custom_macos_ca_trust(
+        &self,
+        _certificate: &Utf8Path,
+    ) -> Result<bool, platform::PlatformError> {
+        Ok(false)
+    }
+
     fn trusted_ca_certificates(
         &self,
     ) -> Result<Vec<platform::KeychainCertificate>, platform::PlatformError> {
@@ -216,6 +229,16 @@ pub trait Environment {
         platform::trust_system_ca(certificate_path)
     }
 
+    #[cfg(target_os = "macos")]
+    fn repair_openssl_ca(&self, fingerprint: &str) -> Result<(), platform::PlatformError> {
+        platform::PrivilegedHelperClient.repair_openssl_ca(fingerprint)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn remove_openssl_ca(&self) -> Result<(), platform::PlatformError> {
+        Err(platform::PlatformError::PrivilegedHelperUnavailable)
+    }
+
     fn untrust_system_ca(&self, fingerprint: &str) -> Result<(), platform::PlatformError> {
         platform::untrust_system_ca(fingerprint)
     }
@@ -262,6 +285,24 @@ pub(crate) fn app_update_manifest_url(environment: &impl Environment) -> String 
 pub struct ProcessEnvironment;
 
 impl Environment for ProcessEnvironment {
+    #[cfg(target_os = "macos")]
+    fn remove_openssl_ca(&self) -> Result<(), platform::PlatformError> {
+        platform::PrivilegedHelperClient.remove_openssl_ca()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn openssl_ca_directory(&self) -> Option<&Utf8Path> {
+        Some(Utf8Path::new(platform::OPENSSL_CA_DIRECTORY))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn has_custom_macos_ca_trust(
+        &self,
+        certificate: &Utf8Path,
+    ) -> Result<bool, platform::PlatformError> {
+        platform::has_custom_macos_ca_trust(certificate)
+    }
+
     #[cfg(target_os = "linux")]
     fn check_linux_resolved_stub(&self) -> Result<(), platform::PlatformError> {
         platform::check_linux_resolved_stub()

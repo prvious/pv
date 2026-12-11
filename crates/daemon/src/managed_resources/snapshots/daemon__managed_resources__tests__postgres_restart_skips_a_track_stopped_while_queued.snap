@@ -1,0 +1,20 @@
+---
+source: crates/daemon/src/managed_resources/tests.rs
+expression: "(job.summary, events)"
+---
+(
+    Some(
+        "Restart of postgres track 16 skipped because the track is no longer running",
+    ),
+    [
+        Object {
+            "kind": String("restart"),
+            "scope": String("resource:postgres:16"),
+            "type": String("job_started"),
+        },
+        Object {
+            "summary": String("Restart of postgres track 16 skipped because the track is no longer running"),
+            "type": String("job_completed"),
+        },
+    ],
+)

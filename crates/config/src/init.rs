@@ -115,6 +115,7 @@ pub fn detect_project_init(project_root: &Utf8Path) -> Result<ProjectInitDetecti
         None
     };
     let include_app_url = env.contains_key("APP_URL") || laravel_detected;
+    let include_vite_tls = vite_detected && config_file.config.proxy_port.is_none();
     let resources = detect_resources(&env);
 
     Ok(ProjectInitDetection {
@@ -123,7 +124,7 @@ pub fn detect_project_init(project_root: &Utf8Path) -> Result<ProjectInitDetecti
         suggested_php,
         suggested_root,
         include_app_url,
-        include_vite_tls: vite_detected,
+        include_vite_tls,
         resources,
     })
 }
@@ -182,9 +183,19 @@ pub fn render_project_init_config(
     selection: &ProjectInitSelection,
 ) -> Result<ProjectConfig, ConfigError> {
     let mut config = detection.config_file.config.clone();
-    if config.active_proxy_port().is_none() {
+    if config.proxy_port.is_none() {
         config.php.get_or_insert_with(PhpConfig::default).version = Some(selection.php.clone());
         config.root = selection.root.clone();
+        if selection.include_vite_tls {
+            config
+                .env
+                .entry("VITE_DEV_SERVER_CERT".to_string())
+                .or_insert_with(|| "${tls.cert}".to_string());
+            config
+                .env
+                .entry("VITE_DEV_SERVER_KEY".to_string())
+                .or_insert_with(|| "${tls.key}".to_string());
+        }
     }
     if selection.include_app_url {
         config
@@ -192,17 +203,6 @@ pub fn render_project_init_config(
             .entry("APP_URL".to_string())
             .or_insert_with(|| "${url}".to_string());
     }
-    if selection.include_vite_tls {
-        config
-            .env
-            .entry("VITE_DEV_SERVER_CERT".to_string())
-            .or_insert_with(|| "${tls.cert}".to_string());
-        config
-            .env
-            .entry("VITE_DEV_SERVER_KEY".to_string())
-            .or_insert_with(|| "${tls.key}".to_string());
-    }
-
     for (name, resource) in &selection.resources {
         if resource.selected {
             merge_resource_structure(&mut config, *name, resource);

@@ -9,7 +9,7 @@ expression: output.stdout
 ◇  Ensured PV state layout: <tempdir>/home/.pv
 │
 ✓  Administrator helper installed
-│  4.0.0 (protocol 4)
+│  5.0.0 (protocol 5)
 │
 ○  Shell profile integration skipped by --no-path.
 │  ↳ Activate PV manually in this terminal:

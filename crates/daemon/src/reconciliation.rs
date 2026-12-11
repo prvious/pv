@@ -49,6 +49,7 @@ enum ReconciliationQueueKey {
     Reconcile(ReconciliationScope),
     StartupSystem,
     UpdateSystem,
+    RestartResource(ReconciliationScope),
 }
 
 pub struct QueuedReconciliation {
@@ -239,6 +240,25 @@ impl ReconciliationQueue {
         )
     }
 
+    pub(crate) fn enqueue_resource_restart_with_abandon<E>(
+        &self,
+        paths: &PvPaths,
+        scope: ReconciliationScope,
+        create_job_id: impl FnOnce() -> Result<String, E>,
+        abandon_job: impl FnOnce(&str) + Send + 'static,
+    ) -> Result<EnqueueResult, E>
+    where
+        E: From<StateError>,
+    {
+        self.enqueue_mutating_with_key(
+            paths,
+            scope.clone(),
+            ReconciliationQueueKey::RestartResource(scope),
+            create_job_id,
+            abandon_job,
+        )
+    }
+
     pub(crate) fn enqueue_startup_with_abandon<E>(
         &self,
         paths: &PvPaths,
@@ -289,6 +309,11 @@ impl ReconciliationQueue {
     {
         let mut state = lock_queue_state(&self.inner);
 
+        if let Some(job) = state.active.as_ref().filter(|job| {
+            matches!(key, ReconciliationQueueKey::RestartResource(_)) && job.key == key
+        }) {
+            return Ok(EnqueueResult::Coalesced(job.clone()));
+        }
         if let Some(job) = matching_queued_job(&state, &key) {
             return Ok(EnqueueResult::Coalesced(job));
         }

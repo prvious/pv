@@ -4,9 +4,14 @@
 
 use std::io::{self, Write as _};
 use std::process::ExitCode;
+use std::thread;
+use std::time::Duration;
 
+use camino::Utf8PathBuf;
 use daemon::{DaemonError, MONITOR_GATE_COMMAND, MONITOR_RUN_COMMAND, MonitorHooks};
+use platform::clock::{self, FakeClock, Limit};
 use state::PvPaths;
+use tokio::runtime::Builder;
 
 const HOOKS_FILE: &str = "pv-monitor-hooks.json";
 
@@ -17,7 +22,10 @@ fn main() -> ExitCode {
         .and_then(|paths| {
             let hooks = hooks(&paths);
             match command.as_deref() {
-                Some(MONITOR_RUN_COMMAND) => daemon::run_monitor_blocking(paths, hooks),
+                Some(MONITOR_RUN_COMMAND) => {
+                    start_clock_driver(&paths)?;
+                    daemon::run_monitor_blocking(paths, hooks)
+                }
                 Some(MONITOR_GATE_COMMAND) => daemon::run_monitor_gate(&hooks),
                 _ => Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -34,6 +42,52 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The clock is process-local. Let the test advance the monitor's clock after observing a signal.
+fn start_clock_driver(paths: &PvPaths) -> Result<(), DaemonError> {
+    let directory = paths.home().join("pv-monitor-clock");
+    if !state::fs::path_is_directory(&directory)? {
+        return Ok(());
+    }
+
+    let clock = clock::install_fake_for_test();
+    let runtime = Builder::new_current_thread().enable_all().build()?;
+    thread::Builder::new()
+        .name("pv-monitor-clock".to_owned())
+        .spawn(move || {
+            if let Err(error) = runtime.block_on(advance_clock(clock, directory)) {
+                let _write_result = writeln!(io::stderr(), "pv-monitor clock: {error}");
+            }
+        })?;
+
+    Ok(())
+}
+
+async fn advance_clock(clock: FakeClock, directory: Utf8PathBuf) -> anyhow::Result<()> {
+    for (file, name) in [
+        ("stop-grace", "stop grace"),
+        ("immediate-shutdown", "PostgreSQL immediate shutdown"),
+    ] {
+        let request = directory.join(file);
+        while !state::fs::path_exists(&request) {
+            clock::poll(Duration::from_millis(10)).await;
+        }
+        let before = clock::now();
+        // Polling clients keep connecting while the clock jumps past their request limit.
+        clock
+            .advance_when_waiting_unless(
+                &Limit::new(name, Duration::ZERO),
+                &Limit::new("monitor request", Duration::ZERO),
+            )
+            .await?;
+        state::fs::write_sensitive_file(
+            &request.with_extension("elapsed"),
+            &clock::elapsed(before).as_millis().to_string(),
+        )?;
+    }
+
+    Ok(())
 }
 
 fn hooks(paths: &PvPaths) -> MonitorHooks {

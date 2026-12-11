@@ -1,5 +1,11 @@
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::has_custom_macos_ca_trust;
+#[cfg(target_os = "macos")]
+pub(crate) mod openssl;
 
 use std::collections::BTreeSet;
 
@@ -18,17 +24,7 @@ use crate::capability::unsupported;
 #[cfg(target_os = "macos")]
 use crate::ca::pem_from_der;
 #[cfg(target_os = "macos")]
-use crate::command::run_system_command;
-
-#[cfg(target_os = "macos")]
-use data_encoding::HEXUPPER;
-#[cfg(target_os = "macos")]
 use security_framework::trust_settings::{Domain, TrustSettings, TrustSettingsForCertificate};
-#[cfg(target_os = "macos")]
-use sha1::{Digest, Sha1};
-
-#[cfg(target_os = "macos")]
-const SYSTEM_KEYCHAIN_PATH: &str = "/Library/Keychains/System.keychain";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct KeychainCertificate {
@@ -76,7 +72,7 @@ pub struct NativeSystemTrustInspector;
 
 pub fn inspect_system_ca_trust(
     local: Option<&LocalCaMetadata>,
-    inspector: &impl SystemTrustInspector,
+    inspector: &(impl SystemTrustInspector + ?Sized),
 ) -> TrustDomainState {
     let Some(local) = local else {
         return TrustDomainState::Unknown {
@@ -182,61 +178,6 @@ pub fn untrust_system_ca(fingerprint: &str) -> Result<(), PlatformError> {
         let _ = fingerprint;
         Err(unsupported(PlatformCapability::TrustStore)?)
     }
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn trust_system_ca_privileged(certificate_path: &Utf8Path) -> Result<(), PlatformError> {
-    run_system_command(
-        "/usr/bin/security",
-        &[
-            "add-trusted-cert",
-            "-d",
-            "-r",
-            "trustRoot",
-            "-p",
-            "ssl",
-            "-k",
-            SYSTEM_KEYCHAIN_PATH,
-            certificate_path.as_str(),
-        ],
-    )
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn untrust_system_ca_privileged(fingerprint: &str) -> Result<(), PlatformError> {
-    let trust_settings = TrustSettings::new(Domain::Admin);
-    let certificates = trust_settings
-        .iter()
-        .map_err(|error| PlatformError::Keychain(error.to_string()))?;
-
-    for certificate in certificates {
-        let certificate_pem = pem_from_der("CERTIFICATE", &certificate.to_der());
-        let Ok(metadata) = LocalCaMetadata::from_certificate_pem(&certificate_pem) else {
-            continue;
-        };
-        if metadata.fingerprint != fingerprint || !is_pv_ca_metadata(&metadata) {
-            continue;
-        }
-
-        let sha1_fingerprint = certificate_sha1_fingerprint(&certificate.to_der());
-        run_system_command(
-            "/usr/bin/security",
-            &[
-                "delete-certificate",
-                "-Z",
-                &sha1_fingerprint,
-                SYSTEM_KEYCHAIN_PATH,
-            ],
-        )?;
-    }
-
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn certificate_sha1_fingerprint(certificate_der: &[u8]) -> String {
-    let digest = Sha1::digest(certificate_der);
-    HEXUPPER.encode(&digest)
 }
 
 impl SystemTrustInspector for NativeSystemTrustInspector {

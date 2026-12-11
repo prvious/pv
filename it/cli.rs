@@ -25,6 +25,8 @@ use camino::Utf8Path;
 use camino_tempfile::tempdir;
 #[cfg(unix)]
 use config::ProjectConfigFile;
+#[cfg(target_os = "macos")]
+use daemon::gateway::{CaddyCliCommand, build_runtime_plan, worker_process_spec};
 #[cfg(unix)]
 use daemon::{MonitorCleanup, MonitorExit, MonitorStart, MonitorStop, StopSignal};
 use insta::assert_debug_snapshot;
@@ -34,6 +36,8 @@ use platform::clock::{self, real};
 use serde_json::{Value, json};
 #[cfg(unix)]
 use state::MonitorReservation;
+#[cfg(target_os = "macos")]
+use state::PortRequest;
 use state::{
     Database, ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, PvPaths, UpdateLock,
 };
@@ -1197,7 +1201,7 @@ async fn project_link_skip_hooks_still_runs_discovered_first_setup_in_the_daemon
         daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), test_host()?)
             .await?;
     let outcome = async {
-        wait_for_finished_hook_fixture_job(&paths, "job_000001").await?;
+        wait_for_finished_job(&paths, "job_000001").await?;
         let linked = Database::open(&paths)?.link_discovered_project(input)?;
         let task_project = project.clone();
         let task_home = home.clone();
@@ -1224,9 +1228,7 @@ async fn project_link_skip_hooks_still_runs_discovered_first_setup_in_the_daemon
             .collect::<Vec<_>>();
         assert_eq!(jobs.len(), 1);
         assert_eq!(
-            wait_for_finished_hook_fixture_job(&paths, &jobs[0].id)
-                .await?
-                .status,
+            wait_for_finished_job(&paths, &jobs[0].id).await?.status,
             JobStatus::Succeeded
         );
         assert!(!project.join("unexpected-prepare").exists());
@@ -1244,7 +1246,7 @@ async fn project_link_skip_hooks_still_runs_discovered_first_setup_in_the_daemon
             &format!("project:{}", linked.id),
         )
         .await?;
-        wait_for_finished_hook_fixture_job(&paths, &repeated.id).await?;
+        wait_for_finished_job(&paths, &repeated.id).await?;
         let setup_count = state::fs::read_to_string(&project.join("setup-count"))?;
         assert_eq!(setup_count, "setup\n");
         assert_eq!(
@@ -1275,7 +1277,7 @@ async fn project_link_skip_hooks_still_runs_discovered_first_setup_in_the_daemon
 }
 
 #[cfg(unix)]
-async fn wait_for_finished_hook_fixture_job(paths: &PvPaths, id: &str) -> Result<JobRecord> {
+async fn wait_for_finished_job(paths: &PvPaths, id: &str) -> Result<JobRecord> {
     real::timeout(Duration::from_secs(20), async {
         loop {
             if let Some(job) = Database::open(paths)?.job(id)?
@@ -1888,9 +1890,9 @@ fn path_exists(path: &Utf8Path) -> Result<bool> {
 /// sockets. PV's shims and read commands must still work there, and a refused daemon socket must
 /// not read as a stopped daemon.
 #[cfg(target_os = "macos")]
-#[test]
-fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_the_workspace() -> Result<()>
-{
+#[tokio::test]
+async fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_the_workspace()
+-> Result<()> {
     let tempdir = tempdir()?;
     let root = state::fs::canonicalize(tempdir.path())?;
     let home = root.join("home");
@@ -1910,6 +1912,16 @@ fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_the_work
         &release.join("share/pv/php-extensions.json"),
         r#"[{"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"}]"#,
     )?;
+    let composer_release = paths.resources().join("composer/2/releases/2.9.0-pv1");
+    state::fs::write_sensitive_file(&composer_release.join("composer.phar"), "")?;
+    let frankenphp_release = paths
+        .resources()
+        .join("frankenphp/8.4/releases/8.4.0-frankenphp-pv1");
+    state::fs::write_sensitive_file(&frankenphp_release.join("lib/php/extensions/redis.so"), "")?;
+    state::fs::write_sensitive_file(
+        &frankenphp_release.join("share/pv/php-extensions.json"),
+        r#"[{"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"}]"#,
+    )?;
     // The workspace is a Project that loads an optional extension, so the shim uses an overlay.
     write_file(
         &workspace.join("pv.yml"),
@@ -1917,26 +1929,71 @@ fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_the_work
     )?;
     let mut database = Database::open(&paths)?;
     database.record_managed_resource_track_installed("php", "8.4", "8.4.0-pv1", &release)?;
-    database.record_global_php_default_track("8.4")?;
-    let project = database
-        .link_project(LinkProjectInput {
-            path: workspace.clone(),
-            original_path: workspace.clone(),
-            primary_hostname: "workspace.test".to_string(),
-            config_path: workspace.join("pv.yml"),
-            desired_php_track: Some("8.4".to_string()),
-        })?
-        .project;
-    database.replace_project_php_runtime(
-        &project.id,
-        Some(&state::ProjectPhpRuntimeInput {
-            track: "8.4".to_string(),
-            requested_extensions: vec!["redis".to_string()],
-            loaded_extensions: vec!["redis".to_string()],
-            ignored_extensions: Vec::new(),
-        }),
+    database.record_managed_resource_track_installed(
+        "frankenphp",
+        "8.4",
+        "8.4.0-frankenphp-pv1",
+        &frankenphp_release,
     )?;
-    let recorded = database.record_worktree_discovery(
+    database.record_managed_resource_track_installed(
+        "composer",
+        "2",
+        "2.9.0-pv1",
+        &composer_release,
+    )?;
+    database.record_global_php_default_track("8.4")?;
+    let worker_port = pv_fake::port()?;
+    database.assign_port(
+        PortRequest::php_worker("8.4+redis", worker_port, worker_port, worker_port),
+        |_| true,
+    )?;
+    drop(database);
+    // The track's ini defaults already exist on an installed machine.
+    let etc_dir = paths.resources().join("php/8.4/etc");
+    state::fs::ensure_user_dir(&etc_dir.join("conf.d"))?;
+    state::fs::write_sensitive_file(&etc_dir.join("php.ini"), "")?;
+    pv_fake::seed_dns_port(&paths)?;
+    let daemon =
+        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), test_host()?)
+            .await?;
+    let outcome = async {
+        wait_for_finished_job(&paths, "job_000001").await?;
+        let project = Database::open(&paths)?
+            .link_project(LinkProjectInput {
+                path: workspace.clone(),
+                original_path: workspace.clone(),
+                primary_hostname: "workspace.test".to_string(),
+                config_path: workspace.join("pv.yml"),
+                desired_php_track: Some("8.4".to_string()),
+            })?
+            .project;
+        let accepted = daemon::submit_job(
+            paths.clone(),
+            "reconcile",
+            &format!("project:{}", project.id),
+        )
+        .await?;
+        let completed = wait_for_finished_job(&paths, &accepted.id).await?;
+        let applied = Database::open(&paths)?
+            .project_by_id(&project.id)?
+            .ok_or_else(|| anyhow::anyhow!("missing reconciled Project"))?;
+        // The offline daemon has no Gateway artifact. Check the Project Apply result.
+        assert_eq!(
+            applied.php_runtime.loaded_extensions,
+            ["redis"],
+            "{completed:?}"
+        );
+        Ok::<_, anyhow::Error>(project)
+    }
+    .await;
+    let project = match (outcome, daemon.shutdown().await) {
+        (outcome, Ok(())) => outcome,
+        (Ok(_), Err(error)) => Err(error.into()),
+        (Err(original), Err(cleanup)) => {
+            Err(original.context(format!("daemon shutdown also failed: {cleanup:#}")))
+        }
+    }?;
+    let recorded = Database::open(&paths)?.record_worktree_discovery(
         &project.id,
         &workspace,
         WorktreeDiscoveryStatus::Partial,
@@ -1948,11 +2005,6 @@ fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_the_work
         }],
     )?;
     assert!(recorded);
-    drop(database);
-    // As on an installed machine, the track's ini defaults, the Project's extension overlay and
-    // the lifecycle lock already exist.
-    let unsandboxed = run_pv_in(&["shim:php", "-v"], &workspace, &home)?;
-    assert!(unsandboxed.status.success(), "{unsandboxed:?}");
     let _daemon_socket = UnixListener::bind(paths.daemon_socket())?;
     let profile = format!(
         "(version 1)(allow default)(deny file-write* (subpath \"{root}\"))(allow file-write* (subpath \"{workspace}\"))(deny network-outbound (remote unix-socket))"
@@ -1973,13 +2025,46 @@ fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_the_work
     };
 
     let shim = sandboxed(&["shim:php", "-v"])?;
+    assert_eq!(shim.code, Some(0), "{shim:?}");
+    let composer = sandboxed(&["shim:composer", "--version"])?;
+    assert_eq!(composer.code, Some(0), "{composer:?}");
+    let plan = build_runtime_plan(&paths)?;
+    let [worker] = plan.workers.as_slice() else {
+        anyhow::bail!("expected one planned FrankenPHP worker");
+    };
+    assert_eq!(worker.runtime_key, "8.4+redis");
+    let command = CaddyCliCommand::frankenphp(frankenphp_release.join("bin/frankenphp"));
+    let Some((_, scan_directories)) = shim.stdout.rsplit_once(" with ") else {
+        anyhow::bail!("expected the fake PHP to print its scan directories: {shim:?}");
+    };
+    assert!(composer.stdout.ends_with(scan_directories), "{composer:?}");
+    for preparation in 1..=2 {
+        worker_process_spec(&paths, worker, &command, &frankenphp_release)?;
+        for arguments in [["shim:php", "-v"], ["shim:composer", "--version"]] {
+            let output = sandboxed(&arguments)?;
+            assert_eq!(
+                output.code,
+                Some(0),
+                "{arguments:?} after worker preparation {preparation}: {output:?}"
+            );
+            assert!(
+                output.stdout.ends_with(scan_directories),
+                "{arguments:?} after worker preparation {preparation}: {output:?}"
+            );
+        }
+    }
+
     let list = sandboxed(&["list", "--json"])?;
     let jobs = sandboxed(&["jobs", "--json"])?;
+    assert_eq!(jobs.code, Some(0), "{jobs:?}");
+    assert!(jobs.stderr.is_empty(), "{jobs:?}");
+    let jobs_json: Value = serde_json::from_str(&jobs.stdout)?;
+    let latest_job_scope = &jobs_json["jobs"][0]["scope"];
     let status = sandboxed(&["status", "--json"])?;
-    assert_eq!(status.code, Some(0));
+    assert!(status.stderr.is_empty(), "{status:?}");
     let status_json: Value = serde_json::from_str(&status.stdout)?;
     let status_plain = sandboxed(&["status"])?;
-    assert_eq!(status_plain.code, Some(0));
+    assert!(status_plain.stderr.is_empty(), "{status_plain:?}");
     let doctor = sandboxed(&["doctor", "--json"])?;
     let doctor_json: Value = serde_json::from_str(&doctor.stdout)?;
     let daemon_checks = doctor_json["sections"][2]["checks"]
@@ -2009,11 +2094,15 @@ fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_the_work
     settings.add_filter(root.as_str(), "<root>");
     settings.add_filter(&project.id, "<project-id>");
     settings.add_filter(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", "<timestamp>");
+    settings.add_filter(
+        r"(php-runtimes/8\.4\+redis/)[0-9a-f]{64}/conf\.d",
+        "$1<digest>/conf.d",
+    );
     settings.bind(|| {
         assert_debug_snapshot!((
             shim,
             list,
-            jobs,
+            latest_job_scope,
             &status_json["daemon"],
             discovery,
             doctor_check,
@@ -2047,5 +2136,7 @@ fn test_host() -> Result<daemon::HostIntegration> {
             https_port,
         },
         dns_repair: daemon::DnsRepair::Off,
+        #[cfg(target_os = "macos")]
+        openssl_ca: None,
     })
 }

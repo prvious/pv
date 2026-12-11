@@ -196,6 +196,17 @@ impl JobDiagnosticSubject {
         if kind == "update" && scope == "system" {
             return Self::UpdateAssessment;
         }
+        let components = scope.split(':').collect::<Vec<_>>();
+        if kind == "restart"
+            && let ["resource", name, track] = components.as_slice()
+            && !name.is_empty()
+            && !track.is_empty()
+        {
+            return Self::Resource {
+                name: (*name).to_owned(),
+                track: (*track).to_owned(),
+            };
+        }
         if kind != "reconcile" {
             return Self::Other {
                 kind: kind.to_owned(),
@@ -203,7 +214,6 @@ impl JobDiagnosticSubject {
             };
         }
 
-        let components = scope.split(':').collect::<Vec<_>>();
         match components.as_slice() {
             ["system"] => Self::SystemReconciliation,
             ["project", id] if !id.is_empty() => Self::Project {

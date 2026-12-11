@@ -2,8 +2,8 @@ use std::process::ExitCode;
 
 use camino::Utf8PathBuf;
 use platform::{
-    CaFileState, DAEMON_REGISTRATION_NAME, DaemonRegistrationFileState, LocalCaMetadata,
-    ResolverConfig, ResolverFileState, TrustDomainState,
+    CaFileState, DAEMON_REGISTRATION_NAME, DaemonRegistrationFileState, ResolverConfig,
+    ResolverFileState, TrustDomainState,
 };
 use serde::Serialize;
 use state::{
@@ -158,6 +158,9 @@ impl StatusSnapshot {
         output.line("Integrations:")?;
         output.line(&format!("  DNS: {}", self.integrations.dns))?;
         output.line(&format!("  CA: {}", self.integrations.ca))?;
+        if let Some(detail) = &self.integrations.ca_detail {
+            output.detail(detail)?;
+        }
         for report in &self.integrations.browser_ca {
             output.line(&format!(
                 "  Browser CA: {} · {}",
@@ -385,6 +388,9 @@ impl StatusSnapshot {
             self.integrations.ca_mark,
             integration("CA", self.integrations.ca),
         )?;
+        if let Some(detail) = &self.integrations.ca_detail {
+            output.detail(detail)?;
+        }
 
         for report in &self.integrations.browser_ca {
             output.status(
@@ -563,6 +569,8 @@ impl DaemonStatus {
 struct IntegrationStatuses {
     dns: &'static str,
     ca: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ca_detail: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     browser_ca: Vec<super::ca::BrowserCaReport>,
     #[serde(skip)]
@@ -589,9 +597,23 @@ impl IntegrationStatuses {
 
         let local_ca =
             platform::inspect_local_ca_files(&paths.ca_certificate(), &paths.ca_private_key());
-        let local_metadata = metadata_from_local_ca(&local_ca);
-        let trust = ca_trust_state(environment, local_metadata.as_ref());
-        let (ca, mut ca_mark) = ca_status(&local_ca, &trust);
+        let local_metadata = super::ca::metadata_from_local_state(&local_ca);
+        let trust = super::ca::trust_state(environment, local_metadata.as_ref());
+        let (mut ca, mut ca_mark) = ca_status(&local_ca, &trust);
+        #[cfg(target_os = "macos")]
+        let ca_detail =
+            super::ca::openssl_ca_drift(environment, paths, &trust).map(|(issue, repair)| {
+                match repair {
+                    Some(repair) => format!("{issue}. Run `{repair}`."),
+                    None => issue,
+                }
+            });
+        #[cfg(not(target_os = "macos"))]
+        let ca_detail = None;
+        if ca_detail.is_some() {
+            ca = "repair-required";
+            ca_mark = Mark::Failure;
+        }
         let browser_ca =
             super::ca::browser_ca_reports(environment, paths, local_metadata.as_ref())?;
         if browser_ca.iter().any(|report| !report.current()) {
@@ -601,6 +623,7 @@ impl IntegrationStatuses {
         Ok(Self {
             dns,
             ca,
+            ca_detail,
             browser_ca,
             failure: [dns_mark, ca_mark].contains(&Mark::Failure),
             dns_mark,
@@ -892,35 +915,6 @@ fn project_env_status_label(status: ProjectEnvObservedStatus) -> &'static str {
     }
 }
 
-fn metadata_from_local_ca(state: &CaFileState) -> Option<LocalCaMetadata> {
-    match state {
-        CaFileState::Current { metadata, .. } => Some(metadata.clone()),
-        CaFileState::Missing { .. }
-        | CaFileState::RepairRequired { .. }
-        | CaFileState::Unreadable { .. } => None,
-    }
-}
-
-fn ca_trust_state(
-    environment: &impl Environment,
-    metadata: Option<&LocalCaMetadata>,
-) -> TrustDomainState {
-    struct EnvironmentTrustInspector<'environment, E> {
-        environment: &'environment E,
-    }
-
-    impl<E: Environment> platform::SystemTrustInspector for EnvironmentTrustInspector<'_, E> {
-        fn trusted_certificates(
-            &self,
-        ) -> Result<Vec<platform::KeychainCertificate>, platform::PlatformError> {
-            self.environment.trusted_ca_certificates()
-        }
-    }
-
-    let inspector = EnvironmentTrustInspector { environment };
-    platform::inspect_system_ca_trust(metadata, &inspector)
-}
-
 fn pv_paths(environment: &impl Environment) -> Result<PvPaths, ExecuteError> {
     let home = environment.home_dir().ok_or(StateError::MissingHome)?;
     let home = Utf8PathBuf::from_path_buf(home).map_err(|path| StateError::NonUtf8Home { path })?;
@@ -953,6 +947,7 @@ mod tests {
             integrations: IntegrationStatuses {
                 dns: "active",
                 ca: "trusted",
+                ca_detail: None,
                 browser_ca: Vec::new(),
                 failure: false,
                 dns_mark: Mark::Success,

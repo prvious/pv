@@ -8,8 +8,8 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::support::{run_pv, seed_worktree_discovery};
-use camino::Utf8Path;
+use crate::support::{run_pv, seed_openssl_ca, seed_worktree_discovery};
+use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use cli::Environment;
 use insta::{Settings, assert_debug_snapshot, assert_snapshot};
@@ -32,6 +32,9 @@ struct TestEnvironment {
     trusted_certificates: std::cell::RefCell<Vec<KeychainCertificate>>,
     helper_status: std::cell::RefCell<Option<PrivilegedHelperStatus>>,
     helper_authentication_error: std::cell::Cell<bool>,
+    openssl_ca_directory: Utf8PathBuf,
+    inspect_openssl_ca: std::cell::Cell<bool>,
+    custom_macos_ca_trust: std::cell::Cell<bool>,
     terminal_width: std::cell::Cell<Option<usize>>,
 }
 
@@ -54,6 +57,9 @@ impl TestEnvironment {
                 owner_uid: 501,
             })),
             helper_authentication_error: std::cell::Cell::new(false),
+            openssl_ca_directory: home.join("etc/ssl/certs"),
+            inspect_openssl_ca: std::cell::Cell::new(false),
+            custom_macos_ca_trust: std::cell::Cell::new(false),
             terminal_width: std::cell::Cell::new(None),
         }
     }
@@ -142,6 +148,19 @@ impl Environment for TestEnvironment {
         self.resolver.borrow().clone()
     }
 
+    fn openssl_ca_directory(&self) -> Option<&Utf8Path> {
+        self.inspect_openssl_ca
+            .get()
+            .then_some(&self.openssl_ca_directory)
+    }
+
+    fn has_custom_macos_ca_trust(
+        &self,
+        _certificate: &Utf8Path,
+    ) -> Result<bool, platform::PlatformError> {
+        Ok(self.custom_macos_ca_trust.get())
+    }
+
     fn trusted_ca_certificates(&self) -> Result<Vec<KeychainCertificate>, platform::PlatformError> {
         Ok(self.trusted_certificates.borrow().clone())
     }
@@ -195,12 +214,12 @@ fn doctor_accepts_helper_only_version_from_active_release_metadata() -> anyhow::
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     let environment = TestEnvironment::new(paths.home());
     seed_required_checks(&paths, &environment, true)?;
-    environment.set_helper_status("4.1.0", 4);
+    environment.set_helper_status("5.1.0", HELPER_PROTOCOL_VERSION);
     write_file(
         &paths
             .app_release_helper(env!("CARGO_PKG_VERSION"))
             .with_file_name("pv-helper.json"),
-        "{\n  \"version\": \"4.1.0\",\n  \"protocol_version\": 4,\n  \"sha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n}\n",
+        "{\n  \"version\": \"5.1.0\",\n  \"protocol_version\": 5,\n  \"sha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n}\n",
     )?;
     let health_server = spawn_health_server(&paths.daemon_socket())?;
 
@@ -211,7 +230,7 @@ fn doctor_accepts_helper_only_version_from_active_release_metadata() -> anyhow::
     assert!(
         output
             .stdout
-            .contains("available at version 4.1.0 with protocol 4")
+            .contains("available at version 5.1.0 with protocol 5")
     );
 
     Ok(())
@@ -303,11 +322,11 @@ fn doctor_fails_when_daemon_socket_is_stale() -> anyhow::Result<()> {
 
 #[test]
 fn doctor_fails_one_check_and_continues_the_others() -> anyhow::Result<()> {
-    type BreakCheck = fn(&TestEnvironment) -> anyhow::Result<()>;
-    let cases: [(&'static str, BreakCheck); 4] = [
+    type BreakCheck = fn(&TestEnvironment, &PvPaths) -> anyhow::Result<()>;
+    let cases: [(&'static str, BreakCheck); 9] = [
         (
             "doctor_fails_when_system_resolver_is_missing",
-            |environment| {
+            |environment, _paths| {
                 environment.resolver.replace(ResolverFileState::Missing {
                     path: SYSTEM_RESOLVER_TEST_PATH.into(),
                 });
@@ -316,22 +335,70 @@ fn doctor_fails_one_check_and_continues_the_others() -> anyhow::Result<()> {
         ),
         (
             "doctor_fails_when_system_ca_trust_is_missing",
-            |environment| {
+            |environment, _paths| {
                 environment.trusted_certificates.borrow_mut().clear();
                 Ok(())
             },
         ),
         (
+            "doctor_fails_when_openssl_ca_is_missing",
+            |environment, _paths| {
+                environment.inspect_openssl_ca.set(true);
+                Ok(())
+            },
+        ),
+        (
+            "doctor_reports_openssl_ca_still_present_after_keychain_untrust",
+            |environment, paths| {
+                environment.inspect_openssl_ca.set(true);
+                environment.trusted_certificates.borrow_mut().clear();
+                seed_openssl_ca(&environment.openssl_ca_directory, &paths.ca_certificate())?;
+                Ok(())
+            },
+        ),
+        (
+            "doctor_reports_openssl_ca_still_present_after_keychain_trust_is_narrowed",
+            |environment, paths| {
+                environment.inspect_openssl_ca.set(true);
+                environment.custom_macos_ca_trust.set(true);
+                seed_openssl_ca(&environment.openssl_ca_directory, &paths.ca_certificate())?;
+                Ok(())
+            },
+        ),
+        (
+            "doctor_recommends_untrust_when_keychain_trust_is_denied",
+            |environment, _paths| {
+                for certificate in environment.trusted_certificates.borrow_mut().iter_mut() {
+                    certificate.trust = KeychainTrustResult::Deny;
+                }
+                Ok(())
+            },
+        ),
+        (
             "doctor_reports_missing_helper_and_continues_other_checks",
-            |environment| {
+            |environment, _paths| {
                 environment.set_helper_missing();
                 Ok(())
             },
         ),
         (
             "doctor_reports_cross_account_helper_recovery",
-            |environment| {
+            |environment, _paths| {
                 environment.set_helper_authentication_error();
+                Ok(())
+            },
+        ),
+        (
+            "doctor_reports_stale_openssl_ca_alongside_current_trust",
+            |environment, paths| {
+                environment.inspect_openssl_ca.set(true);
+                let current =
+                    seed_openssl_ca(&environment.openssl_ca_directory, &paths.ca_certificate())?;
+                let stale = platform::generate_local_ca()?;
+                state::fs::write_sensitive_file(
+                    &current.with_extension("1"),
+                    &stale.certificate_pem,
+                )?;
                 Ok(())
             },
         ),
@@ -343,7 +410,7 @@ fn doctor_fails_one_check_and_continues_the_others() -> anyhow::Result<()> {
         let paths = PvPaths::for_home(home.clone());
         let environment = TestEnvironment::new(&home);
         seed_required_checks(&paths, &environment, true)?;
-        break_check(&environment)?;
+        break_check(&environment, &paths)?;
         let health_server = spawn_health_server(&paths.daemon_socket())?;
 
         let output = run_pv(&["doctor"], &environment)?;
@@ -495,7 +562,7 @@ fn seed_required_checks(
     state::fs::write_sensitive_file(&release_helper, "pv helper\n")?;
     state::fs::write_sensitive_file(
         &release_helper.with_file_name("pv-helper.json"),
-        "{\n  \"version\": \"4.0.0\",\n  \"protocol_version\": 4,\n  \"sha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n}\n",
+        "{\n  \"version\": \"5.0.0\",\n  \"protocol_version\": 5,\n  \"sha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n}\n",
     )?;
 
     if include_manifest_cache {

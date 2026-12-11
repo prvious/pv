@@ -3,7 +3,6 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use platform::CaFileState;
 use resources::{
     ArtifactManifest, ArtifactManifestCache, ArtifactManifestSource, ResourceHttpClient,
     ResourceName, TargetPlatform, TrackName, TrackSelector, UreqResourceHttpClient,
@@ -417,8 +416,9 @@ pub(crate) fn uninstall(
     )? {
         return Ok(ExitCode::FAILURE);
     }
+    // CA removal also cleans up macOS OpenSSL trust, so keep the helper available for it.
     if !run_required_step("CA trust removal", streams, &mut replay_error, |streams| {
-        untrust_ca_for_uninstall(environment, streams)
+        ca::untrust_for_uninstall(environment, streams)
     })? {
         return Ok(ExitCode::FAILURE);
     }
@@ -946,41 +946,6 @@ fn remove_shell_integration(
     Ok(ExitCode::SUCCESS)
 }
 
-fn untrust_ca_for_uninstall(
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
-    let paths = pv_paths(environment)?;
-    let local_state =
-        platform::inspect_local_ca_files(&paths.ca_certificate(), &paths.ca_private_key());
-
-    if matches!(local_state, CaFileState::Missing { .. }) {
-        let system_store = ca::SYSTEM_STORE_LABEL;
-        let fingerprints = trusted_pv_ca_fingerprints(environment)?;
-        let output = &mut streams.out;
-        if fingerprints.is_empty() {
-            output.note(format!(
-                "PV local CA files are absent; {system_store} trust is already absent."
-            ))?;
-        }
-        for fingerprint in fingerprints {
-            environment.untrust_system_ca(&fingerprint)?;
-            output.success(Line::field(
-                &format!("Removed stale PV local CA trust from the {system_store}: "),
-                &fingerprint,
-            ))?;
-        }
-        for database in environment.browser_ca_databases(paths.home())? {
-            environment.untrust_browser_ca(&database)?;
-            output.success(Line::field("Removed PV browser CA trust: ", &database))?;
-        }
-
-        return Ok(ExitCode::SUCCESS);
-    }
-
-    ca::untrust(environment, streams)
-}
-
 fn remove_default_state(paths: &PvPaths, streams: &mut Streams<'_>) -> Result<(), ExecuteError> {
     state::fs::remove_daemon_socket(paths)?;
 
@@ -1000,24 +965,6 @@ fn remove_default_state(paths: &PvPaths, streams: &mut Streams<'_>) -> Result<()
     output.note("Preserved logs, pv.db, certificates, Composer home/cache, and resources data.")?;
 
     Ok(())
-}
-
-fn trusted_pv_ca_fingerprints(environment: &impl Environment) -> Result<Vec<String>, ExecuteError> {
-    struct EnvironmentTrustInspector<'environment, E> {
-        environment: &'environment E,
-    }
-
-    impl<E: Environment> platform::SystemTrustInspector for EnvironmentTrustInspector<'_, E> {
-        fn trusted_certificates(
-            &self,
-        ) -> Result<Vec<platform::KeychainCertificate>, platform::PlatformError> {
-            self.environment.trusted_ca_certificates()
-        }
-    }
-
-    Ok(platform::trusted_pv_ca_fingerprints(
-        &EnvironmentTrustInspector { environment },
-    )?)
 }
 
 fn prune_state(paths: &PvPaths, streams: &mut Streams<'_>) -> Result<(), ExecuteError> {
