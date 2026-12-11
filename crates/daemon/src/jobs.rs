@@ -7073,30 +7073,41 @@ mod tests {
 
     #[tokio::test]
     async fn update_job_reports_blocked_php_and_updates_composer() -> anyhow::Result<()> {
-        for (case, revoked, all_blocked, missing_frankenphp_pointer) in [
+        for (case, revoked, minimum, all_blocked, missing_frankenphp_pointer) in [
             (
                 "update_job_reports_blocked_php_and_updates_composer",
                 true,
+                None,
                 false,
                 false,
             ),
             (
                 "update_job_reports_unmatched_php_and_updates_composer",
                 false,
+                None,
                 false,
                 false,
             ),
             (
                 "update_job_succeeds_when_every_track_is_blocked",
                 false,
+                None,
                 true,
                 false,
             ),
             (
                 "update_job_rejects_pair_with_missing_frankenphp_pointer",
                 false,
+                None,
                 false,
                 true,
+            ),
+            (
+                "update_job_skips_version_blocked_php_and_caddy",
+                false,
+                Some("999.0.0"),
+                false,
+                false,
             ),
         ] {
             let tempdir = tempdir()?;
@@ -7158,6 +7169,11 @@ mod tests {
                     artifact["revoked"] = json!(true);
                     artifact["revocation_reason"] = json!("bad build");
                 }
+                if let Some(minimum) = minimum
+                    && matches!(resource, "php" | "caddy")
+                {
+                    artifact["minimum_pv_version"] = json!(minimum);
+                }
                 resources.push(json!({
                     "name": resource,
                     "default_track": track,
@@ -7186,7 +7202,7 @@ mod tests {
                         protocol::ManagedResourceUpdateStatus::UpdateAvailable
                     );
                     assert_eq!(row.latest_artifact_version.as_deref(), Some("2.8.1-pv1"));
-                } else if name == "caddy" && !all_blocked {
+                } else if name == "caddy" && minimum.is_none() && !all_blocked {
                     assert_eq!(row.status, protocol::ManagedResourceUpdateStatus::Current);
                 } else {
                     let status = match (name, missing_frankenphp_pointer, revoked) {
@@ -7198,13 +7214,22 @@ mod tests {
                     };
                     assert_eq!(row.status, status, "{row:?}");
                     assert!(row.latest_artifact_version.is_none());
-                    assert!(
-                        row.reason
-                            .as_deref()
-                            .is_some_and(|reason| (!revoked && !missing_frankenphp_pointer)
-                                || reason.contains("frankenphp")),
-                        "{row:?}"
-                    );
+                    if let Some(minimum) = minimum {
+                        assert_eq!(
+                            row.blocked_by
+                                .as_ref()
+                                .map(|blocker| blocker.minimum_pv_version.as_str()),
+                            Some(minimum),
+                        );
+                    } else {
+                        assert!(
+                            row.reason
+                                .as_deref()
+                                .is_some_and(|reason| (!revoked && !missing_frankenphp_pointer)
+                                    || reason.contains("frankenphp")),
+                            "{row:?}"
+                        );
+                    }
                 }
             }
             let job_id = start_update_job(&paths)?;

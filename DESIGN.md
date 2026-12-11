@@ -1037,7 +1037,7 @@ Examples: MySQL `8.0` tracks update within `8.0.x`, MySQL `8.4` tracks update wi
 
 The initial v1 Managed Resource artifact track set is Caddy `2`; PHP/FrankenPHP `8.3`, `8.4`, and `8.5`; MySQL `8.0`, `8.4`, and `9.7`; Postgres `17` and `18`; Redis `8.8`; Composer `2`; Mailpit `1`; and RustFS `1`. Manifest defaults are Caddy `2`, PHP/FrankenPHP `8.5`, MySQL `8.4`, Postgres `18`, Redis `8.8`, Composer `2`, Mailpit `1`, and RustFS `1`. MySQL `8.0` is compatibility-only, not a default.
 
-Install commands and Project config versions resolve to the latest artifact in the requested track. "Latest" means the non-revoked artifact with the newest `published_at` timestamp after platform selection. If two candidate artifacts for the same resource, track, and platform have the same `published_at`, the manifest is ambiguous and invalid. For example, `pv mysql:install 8.0` installs the latest available MySQL artifact in the `8.0` track.
+Install commands and Project config versions resolve to the latest artifact in the requested track. "Latest" means the compatible, non-revoked artifact with the newest `published_at` timestamp after platform selection. If two candidate artifacts for the same resource, track, and platform have the same `published_at`, the manifest is ambiguous and invalid. For example, `pv mysql:install 8.0` installs the latest available MySQL artifact in the `8.0` track.
 
 `latest` is accepted as a version alias that resolves to the manifest's default track for that Managed Resource. PV stores the resolved track, not `latest`, so existing Projects do not float when manifest defaults change later.
 

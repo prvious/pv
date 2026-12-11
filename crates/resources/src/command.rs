@@ -2121,6 +2121,7 @@ fn metadata_blocks_update(error: &ResourcesError) -> bool {
             | ResourcesError::TrackNotFound { .. }
             | ResourcesError::NoInstallableArtifact { .. }
             | ResourcesError::NoInstallablePhpPair { .. }
+            | ResourcesError::ArtifactRequiresNewerPv { .. }
     )
 }
 
