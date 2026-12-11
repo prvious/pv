@@ -7,7 +7,7 @@ use platform::clock::{self, Deadline, Limit};
 #[cfg(target_os = "linux")]
 use platform::{BootSessionId, current_boot_session_id};
 use serde::{Deserialize, Serialize};
-use state::{PvPaths, fs};
+use state::{MonitorReservation, PvPaths, StateError, fs};
 
 use crate::supervisor::{PostgresLock, monitor_subject, read_postgres_lock};
 use crate::{DaemonError, ProcessSupervisor, RuntimeReconciliationFailure, monitor};
@@ -186,7 +186,7 @@ pub fn stop_recorded_runtimes_blocking(paths: PvPaths) -> Result<(), DaemonError
 pub async fn stop_recorded_runtimes(paths: PvPaths) -> Result<(), DaemonError> {
     platform::require_capability(platform::PlatformCapability::ProcessContainment)?;
     if !fs::path_entry_exists(paths.run())? {
-        return require_postgres_stopped(&paths);
+        return require_runtimes_stopped(&paths);
     }
     require_directory(paths.run())?;
     let _jobs_lock = state::JobsLock::acquire(&paths)?;
@@ -194,7 +194,7 @@ pub async fn stop_recorded_runtimes(paths: PvPaths) -> Result<(), DaemonError> {
     let supervisor = ProcessSupervisor::new(paths.clone());
     let mut failures = Vec::new();
     let mut stopped_subjects = BTreeSet::new();
-    // Every runtime started since monitors, including one whose record never got written.
+    // A published monitor record is enough even when the runtime metadata was never written.
     for subject in monitor::recorded_monitor_subjects(&paths)? {
         match supervisor.stop_monitored_for_shutdown(&subject).await {
             Ok(true) => {
@@ -221,14 +221,21 @@ pub async fn stop_recorded_runtimes(paths: PvPaths) -> Result<(), DaemonError> {
         }
     }
     if failures.is_empty() {
-        require_postgres_stopped(&paths)
+        require_runtimes_stopped(&paths)
     } else {
         Err(DaemonError::RuntimeStopFailures { failures })
     }
 }
 
-/// Verifies the database directories even when PV's runtime records are missing.
-pub fn require_postgres_stopped(paths: &PvPaths) -> Result<(), DaemonError> {
+/// Checks for pending monitor starts and live Postgres clusters after the daemon has stopped.
+/// The caller must hold exclusive lifecycle admission.
+pub fn require_runtimes_stopped(paths: &PvPaths) -> Result<(), DaemonError> {
+    MonitorReservation::require_none_held(paths).map_err(shutdown_reservation_error)?;
+    // A monitor may have published and exited since the initial shutdown scan. Read records
+    // after checking reservations, as publication precedes permission for a runtime to start.
+    if !monitor::recorded_monitor_subjects(paths)?.is_empty() {
+        return Err(DaemonError::RuntimeStillStarting);
+    }
     for track in fs::read_dir_paths(&paths.resources().join("postgres"))? {
         if fs::path_is_directory(&track)?
             && let Some(PostgresLock::Live(path)) = read_postgres_lock(&track.join("data"))?
@@ -237,6 +244,13 @@ pub fn require_postgres_stopped(paths: &PvPaths) -> Result<(), DaemonError> {
         }
     }
     Ok(())
+}
+
+fn shutdown_reservation_error(error: StateError) -> DaemonError {
+    match error {
+        StateError::CoordinationLockHeld { .. } => DaemonError::RuntimeStillStarting,
+        error => error.into(),
+    }
 }
 
 /// Stops the recorded Gateway, so it no longer holds ports 80 and 443 when launchd opens them for
@@ -259,9 +273,9 @@ async fn stop_recorded_gateway(paths: PvPaths) -> Result<(), DaemonError> {
     let mut stop_proven = false;
     loop {
         stop_proven |= supervisor.stop_monitored_for_shutdown(&subject).await?;
-        match state::MonitorReservation::acquire(&paths, &subject) {
+        match MonitorReservation::acquire(&paths, &subject) {
             Ok(_reservation) => break,
-            Err(state::StateError::CoordinationLockHeld { .. }) if !deadline.is_expired() => {
+            Err(StateError::CoordinationLockHeld { .. }) if !deadline.is_expired() => {
                 clock::poll(MONITOR_POLL_INTERVAL).await;
             }
             Err(error) => return Err(error.into()),
@@ -281,7 +295,8 @@ fn remove_record_without_monitor(
     if monitor::recorded_monitor_instance(paths, subject)?.is_some() {
         return Ok(());
     }
-    let _reservation = state::MonitorReservation::acquire(paths, subject)?;
+    let _reservation =
+        MonitorReservation::acquire(paths, subject).map_err(shutdown_reservation_error)?;
     if monitor::recorded_monitor_instance(paths, subject)?.is_some() {
         return Ok(());
     }

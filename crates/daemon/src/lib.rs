@@ -65,7 +65,7 @@ pub use reconciliation::{
     ReconciliationQueue, ReconciliationScope, ReconciliationScopeParseError, RunningReconciliation,
 };
 pub use runtime_stop::{
-    DAEMON_EXIT_GRACE, DaemonProcess, daemon_process_for_stop, require_postgres_stopped,
+    DAEMON_EXIT_GRACE, DaemonProcess, daemon_process_for_stop, require_runtimes_stopped,
     stop_recorded_gateway_blocking, stop_recorded_runtimes, stop_recorded_runtimes_blocking,
 };
 pub use supervisor::{

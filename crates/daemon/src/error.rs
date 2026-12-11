@@ -283,6 +283,9 @@ pub enum DaemonError {
     #[error("the monitor of `{subject}` failed to start: {message}")]
     MonitorStartupFailed { subject: String, message: String },
 
+    #[error("a service is still starting. Retry this command in a few seconds")]
+    RuntimeStillStarting,
+
     #[error("the monitor of `{subject}` is unavailable: {reason}")]
     MonitorUnavailable { subject: String, reason: String },
 
