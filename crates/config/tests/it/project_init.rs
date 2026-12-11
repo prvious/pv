@@ -173,6 +173,38 @@ redis:
 }
 
 #[test]
+fn project_init_preserves_proxy_configs_without_adding_serving_defaults() -> Result<()> {
+    let tempdir = tempdir()?;
+    for (case, original) in [
+        ("dormant", "serve: false\nproxy: 3000\n"),
+        (
+            "dormant with PHP settings",
+            "serve: false\nproxy: 3000\nphp:\n  extensions: [intl]\nroot: web\n",
+        ),
+        (
+            "active with explicit TLS",
+            "proxy: 3000\nenv:\n  VITE_DEV_SERVER_CERT: ${tls.cert}\n",
+        ),
+    ] {
+        let project = tempdir.path().join(case);
+        create_dir(&project.join("public"))?;
+        write_file(&project.join("pv.yml"), original)?;
+        write_file(
+            &project.join("package.json"),
+            r#"{"devDependencies":{"vite":"^7.0.0"}}"#,
+        )?;
+
+        let detection = detect_project_init(&project)?;
+        let selection = default_project_init_selection(&detection);
+        let config = render_project_init_config(&detection, &selection)?;
+
+        assert_eq!(config, detection.config_file.config, "{case}");
+    }
+
+    Ok(())
+}
+
+#[test]
 fn project_init_generated_defaults_preserve_effective_ancestor_env_values() -> Result<()> {
     let tempdir = tempdir()?;
     let project = tempdir.path().join("acme");

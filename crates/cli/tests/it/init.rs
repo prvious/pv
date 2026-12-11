@@ -4,9 +4,10 @@ use std::iter::repeat_n;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use cli::{Answer, Environment, Prompt, run_with_environment};
+use config::ProjectConfig;
 use insta::{assert_debug_snapshot, assert_snapshot};
 
 use crate::support::prompts;
@@ -88,6 +89,30 @@ struct Session {
     stdout: String,
     stderr: String,
     prompts: Vec<String>,
+}
+
+#[test]
+fn init_yes_preserves_proxy_config_without_suggesting_vite_https() -> anyhow::Result<()> {
+    let tempdir = tempdir()?;
+    let project = vite_project(tempdir.path())?;
+    let config_path = project.join("pv.yml");
+    let original = "serve: false\nproxy: 3000\n";
+    write_file(&config_path, original)?;
+    let environment = TestEnvironment::interactive(&project, []);
+
+    let session = run_init(&["--yes"], &environment)?;
+
+    assert_eq!(session.exit_code, ExitCode::SUCCESS);
+    let content = read_file(&config_path)?;
+    assert_eq!(
+        ProjectConfig::parse(&content)?,
+        ProjectConfig::parse(original)?
+    );
+    let activated = ProjectConfig::parse(&content.replace("serve: false\n", ""))?;
+    assert_eq!(activated.active_proxy_port(), Some(3000));
+    assert_session_snapshot("init_yes_dormant_proxy", tempdir.path(), &session);
+
+    Ok(())
 }
 
 #[test]
@@ -188,6 +213,31 @@ fn init_interactive_edits_php_resources_and_allocations() -> anyhow::Result<()> 
     assert_snapshot!(
         "init_interactive_edits_php_resources_and_allocations_config",
         read_file(&project.join("pv.yml"))?
+    );
+
+    Ok(())
+}
+
+#[test]
+fn init_interactive_edits_proxy_without_php_prompts_and_preserves_tls() -> anyhow::Result<()> {
+    let tempdir = tempdir()?;
+    let project = vite_project(tempdir.path())?;
+    let config_path = project.join("pv.yml");
+    let original = "proxy: 3000\nenv:\n  VITE_DEV_SERVER_CERT: custom.crt\n  VITE_DEV_SERVER_KEY: ${tls.key}\n";
+    write_file(&config_path, original)?;
+    let environment = TestEnvironment::interactive(&project, [EDIT, Step::Accept, Step::Accept]);
+
+    let session = run_init(&[], &environment)?;
+
+    assert_eq!(session.exit_code, ExitCode::SUCCESS);
+    assert_session_snapshot(
+        "init_interactive_edits_proxy_without_php_prompts_and_preserves_tls",
+        tempdir.path(),
+        &session,
+    );
+    assert_eq!(
+        ProjectConfig::parse(&read_file(&config_path)?)?,
+        ProjectConfig::parse(original)?
     );
 
     Ok(())
@@ -339,7 +389,18 @@ fn assert_session_snapshot(name: &str, tempdir: &Utf8Path, session: &Session) {
     settings.bind(|| assert_debug_snapshot!(name, session));
 }
 
-fn laravel_project(tempdir: &Utf8Path) -> anyhow::Result<camino::Utf8PathBuf> {
+fn vite_project(tempdir: &Utf8Path) -> anyhow::Result<Utf8PathBuf> {
+    let project = tempdir.join("acme");
+    create_dir(&project.join("public"))?;
+    write_file(
+        &project.join("package.json"),
+        r#"{"devDependencies":{"vite":"^7.0.0"}}"#,
+    )?;
+
+    Ok(project)
+}
+
+fn laravel_project(tempdir: &Utf8Path) -> anyhow::Result<Utf8PathBuf> {
     let project = tempdir.join("acme");
     create_dir(&project.join("bootstrap"))?;
     create_dir(&project.join("config"))?;
