@@ -14,10 +14,10 @@ use resources::{
     ManagedResourceCommandError, ManagedResourceCommands, ManagedResourceInstall,
     ManagedResourceRemovalIntent, ManagedResourceTrack, ManagedResourceUninstallOptions,
     ManagedResourceUpdate, ManagedResourceUpdateCheck, ManagedResourceUpdateCheckTrack,
-    NoDownloadProgress, PHP_TRACK_DEFAULT_INI, ResourceAdapter, ResourceHttpClient, ResourceName,
-    ResourceOperation, ResourceOperationEvent, ResourceOperationOutcome, ResourcesError,
-    TargetPlatform, TrackName, TrackSelector, composer_adapter, frankenphp_adapter, php_adapter,
-    php_track_defaults,
+    ManagedResourceUpdateStatus, NoDownloadProgress, PHP_TRACK_DEFAULT_INI, ResourceAdapter,
+    ResourceHttpClient, ResourceName, ResourceOperation, ResourceOperationEvent,
+    ResourceOperationOutcome, ResourcesError, TargetPlatform, TrackName, TrackSelector,
+    composer_adapter, frankenphp_adapter, php_adapter, php_track_defaults,
 };
 use sha2::{Digest, Sha256};
 use state::{Database, ManagedResourceTrackRecord, PvPaths, fs};
@@ -346,6 +346,7 @@ fn managed_resource_commands_reject_update_when_current_pointer_is_missing() -> 
         .with_text(&first_manifest)
         .with_bytes(first_artifact.bytes())
         .with_text(&second_manifest)
+        .with_text(&second_manifest)
         .with_bytes(second_artifact.bytes());
     let installed = commands.install(&adapter, TrackSelector::Latest, &client)?;
     let current_path = installed
@@ -356,6 +357,11 @@ fn managed_resource_commands_reject_update_when_current_pointer_is_missing() -> 
         .join("current");
     fs::delete_file(&current_path)?;
 
+    let checked = commands.check_updates(&client)?;
+    assert_debug_snapshot!(managed_resource_update_check_summary(
+        &checked,
+        tempdir.path()
+    )?);
     let failed_update = commands.update(&adapter, &client);
     let snapshot = commands.manifest_snapshot_with_progress(&client, &NoDownloadProgress)?;
     let download_client = CountingBytesClient::new(second_artifact.bytes());
@@ -616,7 +622,22 @@ fn managed_resource_commands_prefetched_update_reports_blocked_tracks_alongside_
             ],
         ),
     ]);
-    let manifest_client = ScriptedClient::new().with_text(&updated_manifest);
+    let manifest_client = ScriptedClient::new()
+        .with_text(&updated_manifest)
+        .with_text(&updated_manifest);
+    let checked = commands.check_updates(&manifest_client)?;
+    let checked_rustfs = checked
+        .tracks()
+        .iter()
+        .find(|track| track.resource_name() == rustfs.resource_name())
+        .ok_or_else(|| anyhow::anyhow!("expected a RustFS update check"))?;
+    assert_eq!(
+        checked_rustfs.status(),
+        ManagedResourceUpdateStatus::Blocked
+    );
+    let check_reason = checked_rustfs
+        .reason()
+        .ok_or_else(|| anyhow::anyhow!("expected a RustFS blocker reason"))?;
     let snapshot =
         commands.manifest_snapshot_with_progress(&manifest_client, &NoDownloadProgress)?;
     let download_client = CountingBytesClient::new(second_mailpit.bytes());
@@ -629,6 +650,10 @@ fn managed_resource_commands_prefetched_update_reports_blocked_tracks_alongside_
     let Err(ManagedResourceCommandError::PartialUpdate { source, update }) = result else {
         bail!("expected a partial update with failed shared Redis download");
     };
+    assert_eq!(
+        update.blocked_tracks(),
+        [format!("rustfs 1.0: blocked ({check_reason})")]
+    );
     let ManagedResourceCommandError::UpdateFailures { failures } = *source else {
         bail!("expected aggregated update failures");
     };

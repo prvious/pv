@@ -206,6 +206,7 @@ pub enum ManagedResourceUpdateStatus {
     Current,
     UpdateAvailable,
     Blocked,
+    Failed,
     Revoked,
     Unavailable,
 }
@@ -1321,42 +1322,38 @@ impl ManagedResourceCommands {
         manifest: &ArtifactManifest,
         installed_tracks: &[ManagedResourceTrack],
     ) -> Option<String> {
-        match error {
-            ManagedResourceCommandError::Resources(
-                ResourcesError::ResourceNotInManifest { .. } | ResourcesError::TrackNotFound { .. },
-            ) => Some(error.to_string()),
-            ManagedResourceCommandError::Resources(ResourcesError::NoInstallableArtifact {
-                resource,
-                track,
-                ..
-            }) => {
-                let installed = installed_tracks.iter().find(|installed| {
+        let ManagedResourceCommandError::Resources(error) = error else {
+            return None;
+        };
+        if !metadata_blocks_update(error) {
+            return None;
+        }
+        let revocation = if let ResourcesError::NoInstallableArtifact {
+            resource, track, ..
+        } = error
+        {
+            installed_tracks
+                .iter()
+                .find(|installed| {
                     installed.resource_name().as_str() == resource
                         && installed.track().as_str() == track
-                });
-                let revocation = installed
-                    .and_then(|installed| {
-                        manifest
-                            .select_artifact(
-                                installed.resource_name(),
-                                installed.track(),
-                                installed.installed_version(),
-                                self.target_platform,
-                            )
-                            .ok()
-                            .flatten()
-                    })
-                    .and_then(update_revocation_from_current_artifact);
-                Some(match revocation {
-                    Some(revocation) => format!(
-                        "{error}; installed {} revoked: {}",
-                        revocation.artifact_version, revocation.reason
-                    ),
-                    None => error.to_string(),
                 })
-            }
-            _ => None,
-        }
+                .and_then(|installed| {
+                    manifest
+                        .select_artifact(
+                            installed.resource_name(),
+                            installed.track(),
+                            installed.installed_version(),
+                            self.target_platform,
+                        )
+                        .ok()
+                        .flatten()
+                })
+                .and_then(update_revocation_from_current_artifact)
+        } else {
+            None
+        };
+        Some(blocked_metadata_reason(error, revocation.as_ref()))
     }
 
     fn track_needs_update(
@@ -1434,8 +1431,16 @@ impl ManagedResourceCommands {
         };
         let tracks = installed_tracks
             .into_iter()
-            .map(|track| {
-                check_installed_track_update(track, refresh.manifest(), self.target_platform)
+            .map(|track| match self.validate_installed_track(&track) {
+                Err(error) => ManagedResourceUpdateCheckTrack::without_candidate(
+                    track,
+                    ManagedResourceUpdateStatus::Failed,
+                    error.to_string(),
+                    None,
+                ),
+                Ok(()) => {
+                    check_installed_track_update(track, refresh.manifest(), self.target_platform)
+                }
             })
             .collect();
 
@@ -1724,15 +1729,20 @@ impl ManagedResourceUpdateCheckTrack {
         }
     }
 
-    fn unavailable(track: ManagedResourceTrack, reason: String) -> Self {
+    fn without_candidate(
+        track: ManagedResourceTrack,
+        status: ManagedResourceUpdateStatus,
+        reason: String,
+        current_revocation: Option<ManagedResourceUpdateRevocation>,
+    ) -> Self {
         Self {
-            status: ManagedResourceUpdateStatus::Unavailable,
+            status,
             resource_name: track.resource_name,
             track: track.track,
             current_artifact_version: track.installed_version,
             current_artifact_path: track.current_artifact_path,
             latest_artifact_version: None,
-            current_revocation: None,
+            current_revocation,
             latest_revocation: None,
             blocked_by: None,
             reason: Some(reason),
@@ -2026,6 +2036,28 @@ fn record_removal_intent(
     })
 }
 
+fn metadata_blocks_update(error: &ResourcesError) -> bool {
+    matches!(
+        error,
+        ResourcesError::ResourceNotInManifest { .. }
+            | ResourcesError::TrackNotFound { .. }
+            | ResourcesError::NoInstallableArtifact { .. }
+    )
+}
+
+fn blocked_metadata_reason(
+    error: &ResourcesError,
+    revocation: Option<&ManagedResourceUpdateRevocation>,
+) -> String {
+    match revocation {
+        Some(revocation) => format!(
+            "{error}; installed {} revoked: {}",
+            revocation.artifact_version, revocation.reason
+        ),
+        None => error.to_string(),
+    }
+}
+
 fn check_installed_track_update(
     track: ManagedResourceTrack,
     manifest: &ArtifactManifest,
@@ -2040,10 +2072,20 @@ fn check_installed_track_update(
     let current_revocation = match current_artifact {
         Ok(Some(artifact)) => update_revocation_from_current_artifact(artifact),
         Ok(None) => None,
-        Err(error) => {
-            return ManagedResourceUpdateCheckTrack::unavailable(
+        Err(error) if metadata_blocks_update(&error) => {
+            return ManagedResourceUpdateCheckTrack::without_candidate(
                 track,
+                ManagedResourceUpdateStatus::Blocked,
+                error.to_string(),
+                None,
+            );
+        }
+        Err(error) => {
+            return ManagedResourceUpdateCheckTrack::without_candidate(
+                track,
+                ManagedResourceUpdateStatus::Unavailable,
                 format!("artifact lookup failed: {error}"),
+                None,
             );
         }
     };
@@ -2051,6 +2093,15 @@ fn check_installed_track_update(
     let selection =
         match manifest.select_latest(track.resource_name(), track.track(), target_platform) {
             Ok(selection) => selection,
+            Err(error) if metadata_blocks_update(&error) => {
+                let reason = blocked_metadata_reason(&error, current_revocation.as_ref());
+                return ManagedResourceUpdateCheckTrack::without_candidate(
+                    track,
+                    ManagedResourceUpdateStatus::Blocked,
+                    reason,
+                    current_revocation,
+                );
+            }
             Err(error) => {
                 if current_revocation.is_some() {
                     return ManagedResourceUpdateCheckTrack {
@@ -2066,7 +2117,12 @@ fn check_installed_track_update(
                         reason: None,
                     };
                 }
-                return ManagedResourceUpdateCheckTrack::unavailable(track, error.to_string());
+                return ManagedResourceUpdateCheckTrack::without_candidate(
+                    track,
+                    ManagedResourceUpdateStatus::Unavailable,
+                    error.to_string(),
+                    None,
+                );
             }
         };
     let latest_artifact = selection.artifact();

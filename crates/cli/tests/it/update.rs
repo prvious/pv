@@ -502,9 +502,24 @@ mod update_tests {
                 false,
             ),
             (
+                "update_check_reports_metadata_blocked_managed_resource",
+                APP_MANIFEST,
+                ("blocked", json!({"reason": "no installable artifact"})),
+                false,
+            ),
+            (
+                "update_check_reports_failed_managed_resource",
+                APP_MANIFEST,
+                ("failed", json!({"reason": "current pointer is missing"})),
+                false,
+            ),
+            (
                 "update_check_reports_unavailable_managed_resource",
                 APP_MANIFEST,
-                ("unavailable", json!({"reason": "no installable artifact"})),
+                (
+                    "unavailable",
+                    json!({"reason": "ambiguous artifact selection"}),
+                ),
                 false,
             ),
         ];

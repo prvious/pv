@@ -6,13 +6,13 @@ expression: wire_format
   {
     "job_id": "job-1",
     "message": "job accepted",
-    "protocol_version": 3,
+    "protocol_version": 4,
     "status": "accepted",
     "type": "response"
   },
   {
     "message": "Managed Resource update check completed",
-    "protocol_version": 3,
+    "protocol_version": 4,
     "status": "ok",
     "type": "response",
     "update_check": {

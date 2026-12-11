@@ -44,7 +44,7 @@ expression: "(restarts[0].summary.as_deref(), completed, duplicate)"
     [
         Object {
             "message": String("restart already queued or running"),
-            "protocol_version": Number(3),
+            "protocol_version": Number(4),
             "status": String("error"),
             "type": String("response"),
         },

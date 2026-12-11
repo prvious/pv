@@ -47,6 +47,7 @@ pub enum ManagedResourceUpdateStatus {
     Current,
     UpdateAvailable,
     Blocked,
+    Failed,
     Revoked,
     Unavailable,
 }
@@ -57,6 +58,7 @@ impl From<resources::ManagedResourceUpdateStatus> for ManagedResourceUpdateStatu
             resources::ManagedResourceUpdateStatus::Current => Self::Current,
             resources::ManagedResourceUpdateStatus::UpdateAvailable => Self::UpdateAvailable,
             resources::ManagedResourceUpdateStatus::Blocked => Self::Blocked,
+            resources::ManagedResourceUpdateStatus::Failed => Self::Failed,
             resources::ManagedResourceUpdateStatus::Revoked => Self::Revoked,
             resources::ManagedResourceUpdateStatus::Unavailable => Self::Unavailable,
         }

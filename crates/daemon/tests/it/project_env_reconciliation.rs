@@ -929,12 +929,24 @@ async fn project_env_reconciliation_persists_default_php_track_when_config_omits
     write_project_config(&project, "")?;
     run_project_reconciliation(&paths, &project).await?;
 
-    let database = Database::open(&paths)?;
-    let project = database
-        .project_by_id(&project.id)?
-        .ok_or_else(|| anyhow!("expected linked project"))?;
+    let mut missing_php: serde_json::Value = serde_json::from_str(&test_manifest("8.4"))?;
+    missing_php["resources"]
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("missing manifest resources"))?
+        .retain(|resource| resource["name"] != "php");
+    for manifest in [missing_php.to_string(), "{".to_owned()] {
+        write_sensitive_file(&paths.downloads().join("manifest.json"), &manifest)?;
+        run_project_reconciliation(&paths, &project).await?;
 
-    assert_eq!(project.desired_php_track.as_deref(), Some("8.0"));
+        let database = Database::open(&paths)?;
+        let resolved = database
+            .project_by_id(&project.id)?
+            .ok_or_else(|| anyhow!("expected linked project"))?;
+        assert_eq!(resolved.desired_php_track.as_deref(), Some("8.0"));
+        assert_eq!(resolved.php_runtime.track.as_deref(), Some("8.0"));
+        let job = latest_job(&database, &format!("project:{}", project.id))?;
+        assert_eq!(job.status, state::JobStatus::Succeeded);
+    }
 
     Ok(())
 }

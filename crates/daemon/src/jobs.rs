@@ -7063,93 +7063,111 @@ mod tests {
 
     #[tokio::test]
     async fn update_job_reports_blocked_php_and_updates_composer() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
-        seed_installed_caddy(&paths)?;
-        let mut runtime_guard = SeededRuntimeGuard::new(paths.clone())?;
-        for (resource, executable) in [("php", "bin/php"), ("frankenphp", "bin/frankenphp")] {
+        for (case, all_blocked) in [
+            ("update_job_reports_blocked_php_and_updates_composer", false),
+            ("update_job_succeeds_when_every_track_is_blocked", true),
+        ] {
+            let tempdir = tempdir()?;
+            let paths = PvPaths::for_home(tempdir.path().join("home"));
+            seed_installed_caddy(&paths)?;
+            let mut runtime_guard = SeededRuntimeGuard::new(paths.clone())?;
+            for (resource, executable) in [("php", "bin/php"), ("frankenphp", "bin/frankenphp")] {
+                seed_installed_artifact(
+                    &paths,
+                    resource,
+                    PHP_TEST_TRACK,
+                    PHP_TEST_ARTIFACT_VERSION,
+                    executable,
+                )?;
+            }
             seed_installed_artifact(
                 &paths,
-                resource,
-                PHP_TEST_TRACK,
-                PHP_TEST_ARTIFACT_VERSION,
-                executable,
+                "composer",
+                COMPOSER_TEST_TRACK,
+                COMPOSER_TEST_ARTIFACT_VERSION,
+                "composer.phar",
             )?;
-        }
-        seed_installed_artifact(
-            &paths,
-            "composer",
-            COMPOSER_TEST_TRACK,
-            COMPOSER_TEST_ARTIFACT_VERSION,
-            "composer.phar",
-        )?;
-        let (mut client, _) = scripted_artifact_client(
-            tempdir.path(),
-            "composer",
-            COMPOSER_TEST_TRACK,
-            "2.8.1-pv1",
-            "composer-2.8.1-pv1-any.tar.gz",
-            "composer.phar",
-        )?;
-        let mut manifest: serde_json::Value = serde_json::from_str(&client.manifest)?;
-        let resources = manifest["resources"]
-            .as_array_mut()
-            .ok_or_else(|| anyhow::anyhow!("missing resource fixtures"))?;
-        for (resource, track, version) in [
-            ("caddy", CADDY_TEST_TRACK, CADDY_TEST_ARTIFACT_VERSION),
-            ("php", PHP_TEST_TRACK, "8.5.1-pv1"),
-            ("frankenphp", PHP_TEST_TRACK, PHP_TEST_ARTIFACT_VERSION),
-        ] {
-            let upstream_version = version.strip_suffix("-pv1").unwrap_or(version);
-            let url = format!("https://artifacts.example.test/{resource}-{version}-any.tar.gz");
-            let mut artifact =
-                manifest_artifact(version, upstream_version, &url, &"0".repeat(64), 1);
-            if resource == "frankenphp" {
-                artifact["revoked"] = json!(true);
-                artifact["revocation_reason"] = json!("bad build");
+            let (mut client, _) = scripted_artifact_client(
+                tempdir.path(),
+                "composer",
+                COMPOSER_TEST_TRACK,
+                "2.8.1-pv1",
+                "composer-2.8.1-pv1-any.tar.gz",
+                "composer.phar",
+            )?;
+            let mut manifest: serde_json::Value = serde_json::from_str(&client.manifest)?;
+            let resources = manifest["resources"]
+                .as_array_mut()
+                .ok_or_else(|| anyhow::anyhow!("missing resource fixtures"))?;
+            for (resource, track, version) in [
+                ("caddy", CADDY_TEST_TRACK, CADDY_TEST_ARTIFACT_VERSION),
+                ("php", PHP_TEST_TRACK, "8.5.1-pv1"),
+                ("frankenphp", PHP_TEST_TRACK, PHP_TEST_ARTIFACT_VERSION),
+            ] {
+                let upstream_version = version.strip_suffix("-pv1").unwrap_or(version);
+                let url = format!("https://artifacts.example.test/{resource}-{version}-any.tar.gz");
+                let mut artifact =
+                    manifest_artifact(version, upstream_version, &url, &"0".repeat(64), 1);
+                if resource == "frankenphp" {
+                    artifact["revoked"] = json!(true);
+                    artifact["revocation_reason"] = json!("bad build");
+                }
+                resources.push(json!({
+                    "name": resource,
+                    "default_track": track,
+                    "tracks": [{"name": track, "artifacts": [artifact]}],
+                }));
             }
-            resources.push(json!({
-                "name": resource,
-                "default_track": track,
-                "tracks": [{"name": track, "artifacts": [artifact]}],
-            }));
-        }
-        client.manifest = manifest.to_string();
-        let catalog = crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_client(
-            OFFLINE_TEST_MANIFEST_URL,
-            client,
-        )?;
-        let job_id = start_update_job(&paths)?;
-        let events = update_events(paths.clone(), &job_id, &catalog, None).await;
-        let cleanup = runtime_guard.cleanup().await;
-        let events = events?;
-        cleanup?;
+            if all_blocked {
+                resources.clear();
+            }
+            client.manifest = manifest.to_string();
+            let catalog = crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_client(
+                OFFLINE_TEST_MANIFEST_URL,
+                client,
+            )?;
+            if all_blocked {
+                let check = crate::managed_resources::update_check(paths.clone(), Some(&catalog))?;
+                assert_eq!(check.managed_resources.len(), 4);
+                assert!(check.managed_resources.iter().all(|track| {
+                    track.status == protocol::ManagedResourceUpdateStatus::Blocked
+                }));
+            }
+            let job_id = start_update_job(&paths)?;
+            let events = update_events(paths.clone(), &job_id, &catalog, None).await;
+            let cleanup = runtime_guard.cleanup().await;
+            let events = events?;
+            cleanup?;
 
-        let database = Database::open(&paths)?;
-        let job = database
-            .recent_jobs()?
-            .into_iter()
-            .find(|job| job.id == job_id)
-            .ok_or_else(|| anyhow::anyhow!("missing update job {job_id}"))?;
-        let completion = events
-            .last()
-            .ok_or_else(|| anyhow::anyhow!("missing update completion event"))?;
-        assert_eq!(completion["type"], "job_completed", "{completion}");
-        assert_eq!(job.status, state::JobStatus::Succeeded);
-        assert_eq!(completion["summary"].as_str(), job.summary.as_deref());
-        let composer = database.managed_resource_track("composer", COMPOSER_TEST_TRACK)?;
-        let php = database.managed_resource_track("php", PHP_TEST_TRACK)?;
-        let frankenphp = database.managed_resource_track("frankenphp", PHP_TEST_TRACK)?;
-        let mut settings = Settings::clone_current();
-        settings.add_filter(resources::TargetPlatform::current()?.as_str(), "<platform>");
-        settings.bind(|| {
-            assert_debug_snapshot!((
-                job.summary,
-                composer.installed_version,
-                php.installed_version,
-                frankenphp.installed_version,
-            ));
-        });
+            let database = Database::open(&paths)?;
+            let job = database
+                .recent_jobs()?
+                .into_iter()
+                .find(|job| job.id == job_id)
+                .ok_or_else(|| anyhow::anyhow!("missing update job {job_id}"))?;
+            let completion = events
+                .last()
+                .ok_or_else(|| anyhow::anyhow!("missing update completion event"))?;
+            assert_eq!(completion["type"], "job_completed", "{completion}");
+            assert_eq!(job.status, state::JobStatus::Succeeded);
+            assert_eq!(completion["summary"].as_str(), job.summary.as_deref());
+            let composer = database.managed_resource_track("composer", COMPOSER_TEST_TRACK)?;
+            let php = database.managed_resource_track("php", PHP_TEST_TRACK)?;
+            let frankenphp = database.managed_resource_track("frankenphp", PHP_TEST_TRACK)?;
+            let mut settings = Settings::clone_current();
+            settings.add_filter(resources::TargetPlatform::current()?.as_str(), "<platform>");
+            settings.bind(|| {
+                assert_debug_snapshot!(
+                    case,
+                    (
+                        job.summary,
+                        composer.installed_version,
+                        php.installed_version,
+                        frankenphp.installed_version,
+                    )
+                );
+            });
+        }
 
         Ok(())
     }

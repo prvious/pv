@@ -1483,12 +1483,11 @@ impl UpdateCheckOutput {
     }
 }
 
-/// Every non-current state needs attention but none fails the check, so
-/// only current is a success; failures are left to `pv update` itself.
 fn resource_update_mark(status: ResourceUpdateStatus) -> Mark {
     match status {
         ResourceUpdateStatus::Current => Mark::Success,
         ResourceUpdateStatus::UpdateAvailable => Mark::UpdateAvailable,
+        ResourceUpdateStatus::Failed => Mark::Failure,
         ResourceUpdateStatus::Blocked
         | ResourceUpdateStatus::Revoked
         | ResourceUpdateStatus::Unavailable => Mark::Warning,
@@ -1815,6 +1814,7 @@ fn managed_resource_line(resource: &ManagedResourceUpdateCheckTrack) -> String {
                 .blocked_by
                 .as_ref()
                 .map(ToString::to_string)
+                .or_else(|| resource.reason.clone())
                 .unwrap_or_else(|| "requires newer PV".to_string());
             format!(
                 "{} {}: blocked {} ({})",
@@ -1841,6 +1841,13 @@ fn managed_resource_line(resource: &ManagedResourceUpdateCheckTrack) -> String {
                 replacement,
             )
         }
+        ResourceUpdateStatus::Failed => format!(
+            "{} {}: failed {} ({})",
+            resource.resource,
+            resource.track,
+            resource.current_artifact_version,
+            resource.reason.as_deref().unwrap_or("unknown reason"),
+        ),
         ResourceUpdateStatus::Unavailable => format!(
             "{} {}: unavailable {} ({})",
             resource.resource,

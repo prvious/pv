@@ -13,13 +13,13 @@ expression: snapshot
         Object {
             "command": String("run_job"),
             "kind": String("reconcile"),
-            "protocol_version": Number(3),
+            "protocol_version": Number(4),
             "scope": String("system"),
         },
         Object {
             "command": String("run_job"),
             "kind": String("reconcile"),
-            "protocol_version": Number(3),
+            "protocol_version": Number(4),
             "scope": String("system"),
         },
     ],

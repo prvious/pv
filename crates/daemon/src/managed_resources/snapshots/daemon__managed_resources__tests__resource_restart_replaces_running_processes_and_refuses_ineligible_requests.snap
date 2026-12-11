@@ -8,7 +8,7 @@ expression: outputs
         [
             Object {
                 "message": String("Managed Resource `mysql` track `8.0` is not installed"),
-                "protocol_version": Number(3),
+                "protocol_version": Number(4),
                 "status": String("error"),
                 "type": String("response"),
             },
@@ -16,7 +16,7 @@ expression: outputs
         [
             Object {
                 "message": String("Managed Resource `mysql` track `8.0` is not running"),
-                "protocol_version": Number(3),
+                "protocol_version": Number(4),
                 "status": String("error"),
                 "type": String("response"),
             },
@@ -47,7 +47,7 @@ expression: outputs
         [
             Object {
                 "message": String("restart already queued or running"),
-                "protocol_version": Number(3),
+                "protocol_version": Number(4),
                 "status": String("error"),
                 "type": String("response"),
             },
@@ -58,7 +58,7 @@ expression: outputs
         [
             Object {
                 "message": String("Managed Resource `redis` track `7.2` is not installed"),
-                "protocol_version": Number(3),
+                "protocol_version": Number(4),
                 "status": String("error"),
                 "type": String("response"),
             },
@@ -66,7 +66,7 @@ expression: outputs
         [
             Object {
                 "message": String("Managed Resource `redis` track `7.2` is not running"),
-                "protocol_version": Number(3),
+                "protocol_version": Number(4),
                 "status": String("error"),
                 "type": String("response"),
             },
@@ -97,7 +97,7 @@ expression: outputs
         [
             Object {
                 "message": String("restart already queued or running"),
-                "protocol_version": Number(3),
+                "protocol_version": Number(4),
                 "status": String("error"),
                 "type": String("response"),
             },
@@ -108,7 +108,7 @@ expression: outputs
         [
             Object {
                 "message": String("Managed Resource `mailpit` track `1.0` is not installed"),
-                "protocol_version": Number(3),
+                "protocol_version": Number(4),
                 "status": String("error"),
                 "type": String("response"),
             },
@@ -116,7 +116,7 @@ expression: outputs
         [
             Object {
                 "message": String("Managed Resource `mailpit` track `1.0` is not running"),
-                "protocol_version": Number(3),
+                "protocol_version": Number(4),
                 "status": String("error"),
                 "type": String("response"),
             },
@@ -147,7 +147,7 @@ expression: outputs
         [
             Object {
                 "message": String("restart already queued or running"),
-                "protocol_version": Number(3),
+                "protocol_version": Number(4),
                 "status": String("error"),
                 "type": String("response"),
             },
@@ -158,7 +158,7 @@ expression: outputs
         [
             Object {
                 "message": String("Managed Resource `rustfs` track `1.0` is not installed"),
-                "protocol_version": Number(3),
+                "protocol_version": Number(4),
                 "status": String("error"),
                 "type": String("response"),
             },
@@ -166,7 +166,7 @@ expression: outputs
         [
             Object {
                 "message": String("Managed Resource `rustfs` track `1.0` is not running"),
-                "protocol_version": Number(3),
+                "protocol_version": Number(4),
                 "status": String("error"),
                 "type": String("response"),
             },
@@ -197,7 +197,7 @@ expression: outputs
         [
             Object {
                 "message": String("restart already queued or running"),
-                "protocol_version": Number(3),
+                "protocol_version": Number(4),
                 "status": String("error"),
                 "type": String("response"),
             },

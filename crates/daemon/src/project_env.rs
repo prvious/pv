@@ -943,7 +943,27 @@ fn selected_project_php_track(
     } else {
         None
     };
-    resolve_project_php_track(paths, selector, stored_selector, global_version_selector)
+    let resolved =
+        resolve_project_php_track(paths, selector, stored_selector, global_version_selector);
+    if let Err(error) = &resolved
+        && selector.is_none()
+        && global_version_selector.is_none()
+        && let Some(previous_track) = project
+            .php_runtime
+            .track
+            .as_deref()
+            .or(project.desired_php_track.as_deref())
+    {
+        structured_log::artifact_manifest_warning(
+            paths,
+            &format!(
+                "could not resolve the default PHP track for {} ({error}); keeping PHP {previous_track}",
+                project.slug
+            ),
+        );
+        return Ok(ConcreteTrackName::new(previous_track)?.as_str().to_owned());
+    }
+    resolved
 }
 
 fn resolve_project_php_runtime_for_track(
