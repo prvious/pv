@@ -2,7 +2,7 @@
 //! press keys, and snapshot the screen a user would see.
 
 use std::io::{Read, Write};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use insta::assert_snapshot;
 use platform::clock::{self, real};
-use portable_pty::{Child, CommandBuilder, PtySize, native_pty_system};
+use portable_pty::{Child, CommandBuilder, PtySize, SlavePty, native_pty_system};
 use state::{Database, LinkProjectInput, ProjectMode, PvPaths};
 use support::{create_dir, create_laravel_init_fixture, run_pv_in, write_file};
 
@@ -488,6 +488,7 @@ fn human_output_on_a_real_terminal_is_decorated_and_honors_no_color() -> Result<
 /// A `pv` process attached to a pseudo-terminal, with its screen emulated.
 struct Session {
     child: Box<dyn Child + Send + Sync>,
+    slave: Option<Box<dyn SlavePty + Send>>,
     writer: Box<dyn Write + Send>,
     output: Receiver<Vec<u8>>,
     parser: vt100::Parser,
@@ -518,13 +519,14 @@ impl Session {
         command.env("TERM", "xterm-256color");
         command.env("LANG", "C.UTF-8");
         command.env_remove("NO_COLOR");
-        let child = pair.slave.spawn_command(command)?;
-        drop(pair.slave);
         let reader = pair.master.try_clone_reader()?;
         let writer = pair.master.take_writer()?;
+        let child = pair.slave.spawn_command(command)?;
 
         Ok(Self {
             child,
+            // macOS can discard unread output when a fast child closes the last slave.
+            slave: cfg!(target_os = "macos").then_some(pair.slave),
             writer,
             output: spawn_reader(reader),
             parser: vt100::Parser::new(ROWS, COLUMNS, 0),
@@ -567,9 +569,7 @@ impl Session {
         Ok(())
     }
 
-    /// Waits for the exit status. Callers first wait for the final screen
-    /// text, because a pseudo-terminal may drop output still buffered when
-    /// the process exits.
+    /// Waits for the exit status while consuming terminal output.
     fn wait_for_exit(&mut self) -> Result<u32> {
         let deadline = real::now() + TIMEOUT;
         let status = loop {
@@ -590,11 +590,18 @@ impl Session {
                 self.receive(bytes);
             }
         };
-        while let Ok(bytes) = self.output.recv_timeout(Duration::from_millis(50)) {
-            self.receive(bytes);
+        drop(self.slave.take());
+        while let Some(remaining) = deadline.checked_duration_since(real::now()) {
+            match self.output.recv_timeout(remaining) {
+                Ok(bytes) => self.receive(bytes),
+                Err(RecvTimeoutError::Disconnected) => return Ok(status.exit_code()),
+                Err(RecvTimeoutError::Timeout) => break,
+            }
         }
-
-        Ok(status.exit_code())
+        bail!(
+            "timed out draining the terminal after pv exited; screen:\n{}",
+            self.contents()
+        );
     }
 
     fn receive(&mut self, bytes: Vec<u8>) {

@@ -799,6 +799,7 @@ fn mysqld_fake_accepts_connections_and_exits_on_sigterm_but_not_sigint() -> Resu
             "--port",
             port_argument.as_str(),
             "--mysqlx=0",
+            "--skip-log-bin",
             "--socket",
             tempdir.path().join("mysql.sock").as_str(),
             "--init-file",

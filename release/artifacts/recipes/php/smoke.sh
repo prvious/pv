@@ -90,10 +90,12 @@ exit($valid ? 0 : 1);
 }
 
 check_optional_extensions() {
+  optional_extensions=
   metadata="$artifact_root/share/pv/php-extensions.json"
   [ -f "$metadata" ] || return 0
   need python3
-  scan_dir=$(mktemp -d)
+  scan_dir="$smoke_dir/conf.d"
+  mkdir "$scan_dir"
   optional_extensions=$(python3 - "$metadata" "$artifact_root" "$scan_dir" <<'PY'
 import json
 import pathlib
@@ -112,25 +114,16 @@ for index, module in enumerate(json.loads(metadata.read_text())):
 print(",".join(extension_names))
 PY
 )
-  if (
-    PHP_INI_SCAN_DIR=$scan_dir
-    export PHP_INI_SCAN_DIR
-    check_extensions "$optional_extensions" "$@" -r "foreach (get_loaded_extensions() as \$extension) { echo \$extension, PHP_EOL; }"
-    case ",$optional_extensions," in
-      *,rar,*)
-        "$@" -r 'exit(class_exists("RarArchive") ? 0 : 1);' || {
-          printf '%s\n' "missing optional PHP runtime capability: RarArchive" >&2
-          exit 49
-        }
-        ;;
-    esac
-  ); then
-    rm -rf "$scan_dir"
-  else
-    status=$?
-    rm -rf "$scan_dir"
-    return "$status"
-  fi
+  export PHP_INI_SCAN_DIR="$scan_dir"
+  check_extensions "$optional_extensions" "$@" -r "foreach (get_loaded_extensions() as \$extension) { echo \$extension, PHP_EOL; }"
+  case ",$optional_extensions," in
+    *,rar,*)
+      "$@" -r 'exit(class_exists("RarArchive") ? 0 : 1);' || {
+        printf '%s\n' "missing optional PHP runtime capability: RarArchive" >&2
+        exit 49
+      }
+      ;;
+  esac
 }
 
 available_port() {
@@ -160,6 +153,9 @@ need sort
 need tr
 
 expected_version=${upstream_version%%-frankenphp*}
+smoke_dir=$(mktemp -d)
+pid=
+trap 'if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi; rm -rf "$smoke_dir"' 0
 
 if [ -x "$artifact_root/bin/frankenphp" ]; then
   frankenphp_binary="$artifact_root/bin/frankenphp"
@@ -170,23 +166,29 @@ if [ -x "$artifact_root/bin/frankenphp" ]; then
   check_optional_extensions "$frankenphp_binary" php-cli
 
   need python3
-  site_dir=$(mktemp -d)
+  site_dir="$smoke_dir/site"
+  mkdir "$site_dir"
   cat >"$site_dir/index.php" <<'PHP'
 <?php
+header("Content-Type: text/plain");
 echo "pv-frankenphp-ok\n";
-phpinfo(INFO_CONFIGURATION);
+echo implode(PHP_EOL, get_loaded_extensions()), PHP_EOL;
+echo "PHP_CONFIG_FILE_PATH=", PHP_CONFIG_FILE_PATH, PHP_EOL;
+echo "PHP_CONFIG_FILE_SCAN_DIR=", PHP_CONFIG_FILE_SCAN_DIR, PHP_EOL;
+echo "php_ini_loaded_file=", php_ini_loaded_file(), PHP_EOL;
 PHP
   port=$(available_port)
-  "$frankenphp_binary" php-server --listen "127.0.0.1:$port" --root "$site_dir" &
+  XDG_CONFIG_HOME="$smoke_dir/config" XDG_DATA_HOME="$smoke_dir/data" \
+    "$frankenphp_binary" php-server --listen "127.0.0.1:$port" --root "$site_dir" &
   pid=$!
-  trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -rf "$site_dir"' 0
   for _ in 1 2 3 4 5 6 7 8 9 10; do
-    response=$(curl --fail --silent "http://127.0.0.1:$port/" || true)
+    response=$(curl --fail --silent --max-time 5 "http://127.0.0.1:$port/" || true)
     if printf '%s' "$response" | grep -F pv-frankenphp-ok >/dev/null; then
       if printf '%s' "$response" | grep -F '/usr/local/etc/php' >/dev/null; then
         printf '%s\n' "FrankenPHP artifact reports unsafe /usr/local/etc/php ini fallback" >&2
         exit 46
       fi
+      check_extensions "$expected_extensions,$optional_extensions" printf '%s\n' "$response"
       exit 0
     fi
     sleep 1
@@ -201,11 +203,11 @@ if [ -x "$artifact_root/bin/php" ]; then
   check_extensions "$expected_extensions" "$php_binary" -m
   check_mbregex "$php_binary"
   check_default_capabilities "$php_binary"
-  check_optional_extensions "$php_binary"
   if "$php_binary" --ini 2>&1 | grep -F '/usr/local/etc/php' >/dev/null; then
     printf '%s\n' "PHP artifact reports unsafe /usr/local/etc/php ini fallback" >&2
     exit 46
   fi
+  check_optional_extensions "$php_binary"
   exit 0
 fi
 

@@ -13,6 +13,7 @@ use cli::{Answer, Environment, Prompt, PromptKind, run_with_environment};
 use config::ProjectConfigFile;
 use insta::{assert_debug_snapshot, assert_snapshot};
 use resources::{ResourceHttpClient, ResourcesError, TargetPlatform};
+use serde_json::json;
 use state::{
     Database, LinkProjectInput, ManagedResourceDesiredState, ManagedResourceTrackRecord,
     ProjectMode, ProjectRecord, PvPaths, RuntimeLifecycleLock, StateError, fs,
@@ -297,35 +298,70 @@ fn php_shim_execs_resolved_project_track() -> anyhow::Result<()> {
 
 #[test]
 fn php_shim_runtime_follows_project_config_extensions() -> anyhow::Result<()> {
-    // (pv.yml, whether pv.db has a redis runtime, whether the shim uses it)
     let cases = [
-        ("php:\n  version: 8.4\n  extensions: [redis]\n", true, true),
-        ("php:\n  version: 8.4\n  extensions: [redis]\n", false, true),
-        ("php:\n  version: 8.4\n", true, false),
+        (
+            "php:\n  version: 8.4\n  extensions: [redis]\n",
+            ["redis"].as_slice(),
+            ["redis"].as_slice(),
+            "8.4+redis",
+        ),
+        (
+            "php:\n  version: 8.4\n  extensions: [redis]\n",
+            [].as_slice(),
+            [].as_slice(),
+            "8.4+redis",
+        ),
+        (
+            "php:\n  version: 8.4\n",
+            ["redis"].as_slice(),
+            ["redis"].as_slice(),
+            "8.4",
+        ),
+        (
+            "php:\n  version: 8.4\n  extensions: [redis, pdo_sqlsrv]\n",
+            ["redis"].as_slice(),
+            ["redis"].as_slice(),
+            "8.4+redis",
+        ),
+        (
+            "php:\n  version: 8.4\n  extensions: [redis, pdo_sqlsrv]\n",
+            ["redis", "pdo_sqlsrv"].as_slice(),
+            ["redis", "pdo_sqlsrv"].as_slice(),
+            "8.4+redis",
+        ),
+        (
+            "serve: false\nphp:\n  version: 8.4\n  extensions: [redis, pdo_sqlsrv]\n",
+            ["redis", "pdo_sqlsrv"].as_slice(),
+            ["redis"].as_slice(),
+            "8.4+pdo_sqlsrv+redis",
+        ),
     ];
 
-    for (config, persisted_redis, uses_redis) in cases {
+    for (config, applied_request, applied_loaded, runtime_key) in cases {
         let tempdir = tempdir()?;
         let home = tempdir.path().join("home");
         let project = tempdir.path().join("acme");
         create_dir(&project)?;
         write_file(&project.join("pv.yml"), config)?;
         let project_record = register_project(&home, &project, "acme.test")?;
-        let release = record_installed_php(&home, "8.4", "8.4.8-pv1")?;
-        fs::write_sensitive_file(
-            &release.join("share/pv/php-extensions.json"),
-            r#"[{"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"}]"#,
-        )?;
-        fs::write_sensitive_file(&release.join("lib/php/extensions/redis.so"), "")?;
-        if persisted_redis {
+        let release = record_installed_php_with_extensions(&home, "8.4", "8.4.8-pv1", &["redis"])?;
+        write_extension_catalog(&release, &["redis", "pdo_sqlsrv"])?;
+        if !applied_request.is_empty() {
             let mut database = Database::open(&pv_paths(&home))?;
             database.replace_project_php_runtime(
                 &project_record.id,
                 Some(&state::ProjectPhpRuntimeInput {
                     track: "8.4".to_string(),
-                    requested_extensions: vec!["redis".to_string()],
-                    loaded_extensions: vec!["redis".to_string()],
-                    ignored_extensions: Vec::new(),
+                    requested_extensions: applied_request
+                        .iter()
+                        .map(|name| name.to_string())
+                        .collect(),
+                    loaded_extensions: applied_loaded.iter().map(|name| name.to_string()).collect(),
+                    ignored_extensions: applied_request
+                        .iter()
+                        .filter(|name| !applied_loaded.contains(name))
+                        .map(|name| name.to_string())
+                        .collect(),
                 }),
             )?;
         } else {
@@ -336,17 +372,42 @@ fn php_shim_runtime_follows_project_config_extensions() -> anyhow::Result<()> {
         let output = run_pv(&["shim:php", "-m"], &environment)?;
         let exec_calls = environment.exec_calls();
 
-        assert_eq!(output.exit_code, ExitCode::SUCCESS, "{config}");
-        if uses_redis {
-            assert!(
-                exec_calls[0].env.iter().any(|(key, value)| {
-                    key == "PHP_INI_SCAN_DIR" && value.contains("php-runtimes/8.4+redis/conf.d")
-                }),
-                "{config}"
-            );
-        } else {
-            assert_eq!(exec_calls[0].env, php_exec_env(&home, "8.4")?, "{config}");
+        let paths = pv_paths(&home);
+        if ProjectConfigFile::read_from_root(&project)?
+            .config
+            .serves_php()
+        {
+            let plan = daemon::gateway::build_runtime_plan(&paths)?;
+            let [worker] = plan.workers.as_slice() else {
+                anyhow::bail!("expected a single worker for {config}");
+            };
+            assert_eq!(worker.runtime_key, runtime_key, "{config}");
         }
+        let mut expected_env = php_exec_env(&home, "8.4")?;
+        assert_eq!(output.exit_code, ExitCode::SUCCESS, "{config}");
+        if runtime_key != "8.4" {
+            let (_, scan_dir) = &exec_calls[0].env[1];
+            let Some((_, overlay)) = scan_dir.rsplit_once(':') else {
+                anyhow::bail!("expected an extension overlay for {config}");
+            };
+            let runtime_dir = paths.config().join("php-runtimes").join(runtime_key);
+            let Ok(relative_overlay) = Utf8Path::new(overlay).strip_prefix(&runtime_dir) else {
+                anyhow::bail!(
+                    "expected an overlay under {runtime_dir} for {config}, got {overlay}"
+                );
+            };
+            let components = relative_overlay.iter().collect::<Vec<_>>();
+            let [digest, "conf.d"] = components.as_slice() else {
+                anyhow::bail!("expected a digest directory for {config}: {overlay}");
+            };
+            assert_eq!(digest.len(), 64, "{overlay}");
+            assert!(
+                digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "{overlay}"
+            );
+            expected_env[1].1.push_str(&format!(":{overlay}"));
+        }
+        assert_eq!(exec_calls[0].env, expected_env, "{config}");
     }
 
     Ok(())
@@ -393,7 +454,9 @@ fn php_shim_uses_persisted_runtime_when_project_config_is_invalid() -> anyhow::R
         release.join("bin/php").as_std_path().to_path_buf(),
     );
     assert!(exec_calls[0].env.iter().any(|(key, value)| {
-        key == "PHP_INI_SCAN_DIR" && value.contains("php-runtimes/8.4+redis/conf.d")
+        key == "PHP_INI_SCAN_DIR"
+            && value.contains("php-runtimes/8.4+redis/")
+            && value.ends_with("/conf.d")
     }));
 
     Ok(())
@@ -416,12 +479,7 @@ fn php_shim_resolves_config_track_when_recomputing_extensions() -> anyhow::Resul
         r#"[{"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"}]"#,
     )?;
     fs::write_sensitive_file(&old_release.join("lib/php/extensions/redis.so"), "")?;
-    let new_release = record_installed_php(&home, "8.4", "8.4.8-pv1")?;
-    fs::write_sensitive_file(
-        &new_release.join("share/pv/php-extensions.json"),
-        r#"[{"name":"xdebug","load_kind":"zend_extension","path":"lib/php/extensions/xdebug.so"}]"#,
-    )?;
-    fs::write_sensitive_file(&new_release.join("lib/php/extensions/xdebug.so"), "")?;
+    let new_release = record_installed_php_with_extensions(&home, "8.4", "8.4.8-pv1", &["xdebug"])?;
     {
         let mut database = Database::open(&pv_paths(&home))?;
         database.replace_project_php_runtime(
@@ -445,7 +503,9 @@ fn php_shim_resolves_config_track_when_recomputing_extensions() -> anyhow::Resul
         new_release.join("bin/php").as_std_path().to_path_buf(),
     );
     assert!(exec_calls[0].env.iter().any(|(key, value)| {
-        key == "PHP_INI_SCAN_DIR" && value.contains("php-runtimes/8.4+xdebug/conf.d")
+        key == "PHP_INI_SCAN_DIR"
+            && value.contains("php-runtimes/8.4+xdebug/")
+            && value.ends_with("/conf.d")
     }));
 
     Ok(())
@@ -462,12 +522,7 @@ fn php_shim_recomputes_latest_extensions_against_persisted_track() -> anyhow::Re
         "php:\n  version: latest\n  extensions: [redis]\n",
     )?;
     let project_record = register_project(&home, &project, "acme.test")?;
-    let old_release = record_installed_php(&home, "8.4", "8.4.8-pv1")?;
-    fs::write_sensitive_file(
-        &old_release.join("share/pv/php-extensions.json"),
-        r#"[{"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"}]"#,
-    )?;
-    fs::write_sensitive_file(&old_release.join("lib/php/extensions/redis.so"), "")?;
+    let old_release = record_installed_php_with_extensions(&home, "8.4", "8.4.8-pv1", &["redis"])?;
     let new_release = record_installed_php(&home, "8.5", "8.5.0-pv1")?;
     fs::write_sensitive_file(
         &new_release.join("share/pv/php-extensions.json"),
@@ -512,7 +567,9 @@ fn php_shim_recomputes_latest_extensions_against_persisted_track() -> anyhow::Re
         old_release.join("bin/php").as_std_path().to_path_buf(),
     );
     assert!(exec_calls[0].env.iter().any(|(key, value)| {
-        key == "PHP_INI_SCAN_DIR" && value.contains("php-runtimes/8.4+redis/conf.d")
+        key == "PHP_INI_SCAN_DIR"
+            && value.contains("php-runtimes/8.4+redis/")
+            && value.ends_with("/conf.d")
     }));
 
     Ok(())
@@ -532,12 +589,7 @@ fn php_shim_resolves_global_default_track_for_extension_only_config() -> anyhow:
         r#"[{"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"}]"#,
     )?;
     fs::write_sensitive_file(&old_release.join("lib/php/extensions/redis.so"), "")?;
-    let new_release = record_installed_php(&home, "8.4", "8.4.8-pv1")?;
-    fs::write_sensitive_file(
-        &new_release.join("share/pv/php-extensions.json"),
-        r#"[{"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"}]"#,
-    )?;
-    fs::write_sensitive_file(&new_release.join("lib/php/extensions/redis.so"), "")?;
+    let new_release = record_installed_php_with_extensions(&home, "8.4", "8.4.8-pv1", &["redis"])?;
     {
         let mut database = Database::open(&pv_paths(&home))?;
         database.record_global_php_default_track("8.4")?;
@@ -562,7 +614,9 @@ fn php_shim_resolves_global_default_track_for_extension_only_config() -> anyhow:
         new_release.join("bin/php").as_std_path().to_path_buf(),
     );
     assert!(exec_calls[0].env.iter().any(|(key, value)| {
-        key == "PHP_INI_SCAN_DIR" && value.contains("php-runtimes/8.4+redis/conf.d")
+        key == "PHP_INI_SCAN_DIR"
+            && value.contains("php-runtimes/8.4+redis/")
+            && value.ends_with("/conf.d")
     }));
 
     Ok(())
@@ -1663,6 +1717,41 @@ fn record_installed_php(
     database.record_managed_resource_track_installed("php", track, version, &release)?;
 
     Ok(release)
+}
+
+pub(crate) fn record_installed_php_with_extensions(
+    home: &Utf8Path,
+    track: &str,
+    version: &str,
+    extensions: &[&str],
+) -> anyhow::Result<Utf8PathBuf> {
+    let artifacts = php_pair_artifacts(version)?;
+    record_installed_php_pair(home, track, &artifacts)?;
+    let standalone = release_path(home, track, &artifacts.php);
+    let serving = release_path(home, track, &artifacts.frankenphp);
+    write_extension_catalog(&standalone, extensions)?;
+    write_extension_catalog(&serving, extensions)?;
+
+    Ok(standalone)
+}
+
+fn write_extension_catalog(release: &Utf8Path, extensions: &[&str]) -> anyhow::Result<()> {
+    let mut metadata = Vec::new();
+    for extension in extensions {
+        let path = format!("lib/php/extensions/{extension}.so");
+        let load_kind = if *extension == "xdebug" {
+            "zend_extension"
+        } else {
+            "extension"
+        };
+        fs::write_sensitive_file(&release.join(&path), "")?;
+        metadata.push(json!({"name": extension, "load_kind": load_kind, "path": path}));
+    }
+    fs::write_sensitive_file(
+        &release.join("share/pv/php-extensions.json"),
+        &serde_json::to_string(&metadata)?,
+    )?;
+    Ok(())
 }
 
 fn record_installed_php_pair(

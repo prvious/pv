@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 #[cfg(unix)]
@@ -661,7 +661,7 @@ async fn supervisor_start_strips_parent_php_ini_env_inner() -> Result<()> {
 set -eu
 printf '%s' "${{PHPRC-}}" > {}
 printf '%s' "${{PHP_INI_SCAN_DIR-}}" > {}
-touch {}
+: > {}
 {IDLE_SHELL_LOOP}
 "#,
             shell_single_quoted(observed_phprc.as_str()),
@@ -671,12 +671,31 @@ touch {}
     )?;
     set_executable(&runtime)?;
     let spec = process_spec(&paths, "env-runtime", runtime.clone(), Vec::new());
-    let process = ProcessSupervisor::new(paths).start(spec).await?;
+    let mut process = ProcessSupervisor::new(paths).start(spec).await?;
 
-    wait_for_path(&ready).await?;
+    let readiness = real::timeout(Duration::from_secs(30), async {
+        while !ready.exists() {
+            ensure!(!process.has_exited()?, "fixture process exited");
+            clock::poll(Duration::from_millis(20)).await;
+        }
+
+        Ok(())
+    })
+    .await
+    .context("timed out waiting for fixture readiness")
+    .and_then(|result| result)
+    .with_context(|| {
+        let log_path = process.log_path();
+        let log = state::testing::read_to_string(log_path)
+            .unwrap_or_else(|error| format!("could not read fixture log: {error}"));
+        format!("PHP environment fixture did not write {ready}\n{log_path}:\n{log}")
+    });
+    let cleanup = process.stop(Duration::from_secs(1)).await;
+    readiness?;
+    cleanup?;
+
     let phprc = state::testing::read_to_string(&observed_phprc)?;
     let scan_dir = state::testing::read_to_string(&observed_scan_dir)?;
-    process.stop(Duration::from_secs(1)).await?;
 
     assert_eq!(phprc, "");
     assert_eq!(scan_dir, "");

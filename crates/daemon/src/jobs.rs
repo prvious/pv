@@ -7255,7 +7255,7 @@ mod tests {
             ManagedResourceDesiredState::Installed,
         )?;
         let job_id = start_update_job(&paths)?;
-        let events = update_events(paths.clone(), &job_id, &catalog).await?;
+        let events = update_events(paths.clone(), &job_id, &catalog, None).await?;
         let streamed_error = events
             .iter()
             .find(|event| {
@@ -7420,34 +7420,42 @@ mod tests {
         )?;
         drop(database);
         let job_id = start_reconciliation_job(&paths, "system")?;
+        let (release_sender, release_receiver) = mpsc::channel();
         let catalog = crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_client(
             OFFLINE_TEST_MANIFEST_URL,
-            resource_client,
+            HeldDownloadArtifactClient {
+                inner: resource_client,
+                held_url: None,
+                release_receiver: Mutex::new(release_receiver),
+            },
         )?;
+        let expected = json!({
+            "type": "download_progress",
+            "job_id": job_id,
+            "resource": "composer",
+            "track": COMPOSER_TEST_TRACK,
+            "artifact_version": COMPOSER_TEST_ARTIFACT_VERSION,
+            "downloaded_bytes": 0,
+            "total_bytes": total_bytes,
+        });
+        let download = HeldDownloadProgress {
+            release_sender,
+            expected: expected.clone(),
+        };
         let events = reconciliation_events(
             paths.clone(),
             &job_id,
             ReconciliationScope::System,
             &catalog,
+            Some(download),
         )
         .await?;
-        let download_progress = events
-            .iter()
-            .filter(|event| event["type"] == "download_progress")
-            .cloned()
-            .collect::<Vec<_>>();
 
         assert_eq!(
-            download_progress.first(),
-            Some(&json!({
-                "type": "download_progress",
-                "job_id": job_id,
-                "resource": "composer",
-                "track": COMPOSER_TEST_TRACK,
-                "artifact_version": COMPOSER_TEST_ARTIFACT_VERSION,
-                "downloaded_bytes": 0,
-                "total_bytes": total_bytes,
-            }))
+            events
+                .iter()
+                .find(|event| event["type"] == "download_progress"),
+            Some(&expected)
         );
         // Downloading still streams progress to the foreground command, but the artifact work
         // is timed once by the Resources phase that owns it rather than by records nested
@@ -7710,28 +7718,34 @@ mod tests {
         drop(database);
         let scope = format!("project:{}", linked.project.id).parse::<ReconciliationScope>()?;
         let job_id = start_reconciliation_job(&paths, &scope.to_string())?;
+        let (release_sender, release_receiver) = mpsc::channel();
         let catalog = crate::managed_resources::fake_runtime_catalog_with_manifest_client(
             OFFLINE_TEST_MANIFEST_URL,
-            resource_client,
+            HeldDownloadArtifactClient {
+                inner: resource_client,
+                held_url: None,
+                release_receiver: Mutex::new(release_receiver),
+            },
         )?;
-        let events = reconciliation_events(paths, &job_id, scope, &catalog).await?;
-        let download_progress = events
-            .iter()
-            .filter(|event| event["type"] == "download_progress")
-            .cloned()
-            .collect::<Vec<_>>();
-
+        let expected = json!({
+            "type": "download_progress",
+            "job_id": job_id,
+            "resource": "mailpit",
+            "track": MAILPIT_TEST_TRACK,
+            "artifact_version": MAILPIT_TEST_ARTIFACT_VERSION,
+            "downloaded_bytes": 0,
+            "total_bytes": total_bytes,
+        });
+        let download = HeldDownloadProgress {
+            release_sender,
+            expected: expected.clone(),
+        };
+        let events = reconciliation_events(paths, &job_id, scope, &catalog, Some(download)).await?;
         assert_eq!(
-            download_progress.first(),
-            Some(&json!({
-                "type": "download_progress",
-                "job_id": job_id,
-                "resource": "mailpit",
-                "track": MAILPIT_TEST_TRACK,
-                "artifact_version": MAILPIT_TEST_ARTIFACT_VERSION,
-                "downloaded_bytes": 0,
-                "total_bytes": total_bytes,
-            }))
+            events
+                .iter()
+                .find(|event| event["type"] == "download_progress"),
+            Some(&expected)
         );
         let live_phases = live_phase_names(&events);
         assert_eq!(
@@ -7853,23 +7867,28 @@ mod tests {
         )?;
         drop(database);
         let job_id = start_update_job(&paths)?;
+        let (release_sender, release_receiver) = mpsc::channel();
         let catalog = crate::managed_resources::fake_runtime_catalog_with_manifest_client(
             OFFLINE_TEST_MANIFEST_URL,
-            client,
+            HeldDownloadArtifactClient {
+                inner: client,
+                held_url: Some(composer_url),
+                release_receiver: Mutex::new(release_receiver),
+            },
         )?;
-        let events = update_events(paths, &job_id, &catalog).await?;
-        assert!(events.iter().any(|event| {
-            event
-                == &json!({
-                    "type": "download_progress",
-                    "job_id": job_id,
-                    "resource": "composer",
-                    "track": COMPOSER_TEST_TRACK,
-                    "artifact_version": "2.8.1-pv1",
-                    "downloaded_bytes": 0,
-                    "total_bytes": composer_size,
-                })
-        }));
+        let download = HeldDownloadProgress {
+            release_sender,
+            expected: json!({
+                "type": "download_progress",
+                "job_id": job_id,
+                "resource": "composer",
+                "track": COMPOSER_TEST_TRACK,
+                "artifact_version": "2.8.1-pv1",
+                "downloaded_bytes": 0,
+                "total_bytes": composer_size,
+            }),
+        };
+        let events = update_events(paths, &job_id, &catalog, Some(download)).await?;
         assert_eq!(
             events.first(),
             Some(&json!({
@@ -9416,11 +9435,12 @@ mod tests {
         job_id: &str,
         scope: ReconciliationScope,
         catalog: &crate::managed_resources::ManagedResourceRuntimeCatalog,
+        download: Option<HeldDownloadProgress>,
     ) -> anyhow::Result<Vec<serde_json::Value>> {
         let gateway_listeners = test_gateway_listeners()?;
         let (client, daemon) = duplex(64 * 1024);
 
-        stream_started_reconciliation_job_with_options(
+        let stream = stream_started_reconciliation_job_with_options(
             paths,
             protocol::transport(daemon),
             true,
@@ -9432,14 +9452,46 @@ mod tests {
                 timing: ReconciliationJobTiming::immediate(),
                 hooks: None,
             },
-        )
-        .await?;
+        );
 
+        let (written, read) = tokio::join!(stream, collect_foreground_events(client, download));
+        let events = read?;
+        written?;
+
+        Ok(events)
+    }
+
+    struct HeldDownloadProgress {
+        release_sender: mpsc::Sender<()>,
+        expected: serde_json::Value,
+    }
+
+    async fn collect_foreground_events(
+        client: DuplexStream,
+        mut download: Option<HeldDownloadProgress>,
+    ) -> anyhow::Result<Vec<serde_json::Value>> {
         let mut reader = protocol::transport(client);
         let mut events = Vec::new();
         while let Some(line) = reader.next().await {
-            events.push(serde_json::from_str::<serde_json::Value>(&line?)?);
+            let event = serde_json::from_str::<serde_json::Value>(&line?)?;
+            if event["type"] == "download_progress"
+                && let Some(held) = &download
+                && event["resource"] == held.expected["resource"]
+            {
+                anyhow::ensure!(
+                    event == held.expected,
+                    "unexpected initial download progress\nexpected: {}\nobserved: {event}",
+                    held.expected,
+                );
+                held.release_sender.send(())?;
+                download = None;
+            }
+            events.push(event);
         }
+        anyhow::ensure!(
+            download.is_none(),
+            "job stream ended before initial download progress: {events:#?}"
+        );
 
         Ok(events)
     }
@@ -9599,11 +9651,12 @@ mod tests {
         paths: PvPaths,
         job_id: &str,
         catalog: &crate::managed_resources::ManagedResourceRuntimeCatalog,
+        download: Option<HeldDownloadProgress>,
     ) -> anyhow::Result<Vec<serde_json::Value>> {
         let gateway_listeners = test_gateway_listeners()?;
         let (client, daemon) = duplex(64 * 1024);
 
-        stream_started_update_job(
+        let stream = stream_started_update_job(
             paths,
             protocol::transport(daemon),
             true,
@@ -9611,14 +9664,11 @@ mod tests {
             Some(catalog),
             ReconciliationJobTiming::immediate(),
             ReconciliationJobOptions::new(&gateway_listeners),
-        )
-        .await?;
+        );
 
-        let mut reader = protocol::transport(client);
-        let mut events = Vec::new();
-        while let Some(line) = reader.next().await {
-            events.push(serde_json::from_str::<serde_json::Value>(&line?)?);
-        }
+        let (written, read) = tokio::join!(stream, collect_foreground_events(client, download));
+        let events = read?;
+        written?;
 
         Ok(events)
     }
@@ -9885,6 +9935,11 @@ mod tests {
 
         state::fs::write_sensitive_file(&executable, "#!/bin/sh\nexit 0\n")?;
         set_executable(&executable)?;
+        state::fs::write_sensitive_file(
+            &root.join("share/pv/php-extensions.json"),
+            r#"[{"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"}]"#,
+        )?;
+        state::fs::write_sensitive_file(&root.join("lib/php/extensions/redis.so"), "")?;
         create_archive(&archive_parent, archive_path, &root_name)
     }
 
@@ -10035,6 +10090,34 @@ mod tests {
         }
 
         fn download(&self, url: &str, writer: &mut dyn Write) -> resources::Result<()> {
+            self.inner.download(url, writer)
+        }
+    }
+
+    struct HeldDownloadArtifactClient<Client> {
+        inner: Client,
+        held_url: Option<&'static str>,
+        release_receiver: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl<Client: ResourceHttpClient> ResourceHttpClient for HeldDownloadArtifactClient<Client> {
+        fn get_text(&self, url: &str) -> resources::Result<String> {
+            self.inner.get_text(url)
+        }
+
+        fn download(&self, url: &str, writer: &mut dyn Write) -> resources::Result<()> {
+            if self.held_url.is_none_or(|held_url| url == held_url) {
+                let release_receiver = match self.release_receiver.lock() {
+                    Ok(release_receiver) => release_receiver,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                release_receiver
+                    .recv_timeout(Duration::from_secs(10))
+                    .map_err(|error| ResourcesError::HttpRequestFailed {
+                        url: url.to_owned(),
+                        reason: format!("held download was not released: {error}"),
+                    })?;
+            }
             self.inner.download(url, writer)
         }
     }

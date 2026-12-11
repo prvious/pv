@@ -216,7 +216,6 @@ async fn worker_contract(paths: &PvPaths, artifact_root: &Utf8Path, php_track: &
     let worker = PhpWorkerRuntimePlan {
         php_track: php_track.to_owned(),
         runtime_key: runtime_key.clone(),
-        loaded_modules: Vec::new(),
         port,
         admin_socket_path: paths.worker_admin_socket(&runtime_key),
         projects: vec![RuntimeProject {
@@ -324,7 +323,6 @@ fn gateway_config(
             import_project_configs: true,
         })?,
         &[
-            "skip_install_trust".to_owned(),
             format!("http_port {default_http_port}"),
             format!("https_port {default_https_port}"),
         ],
@@ -369,9 +367,7 @@ fn seed_local_ca(paths: &PvPaths) -> Result<()> {
     Ok(())
 }
 
-/// Adds `options` to the rendered global options block. Real Caddy tries to add a new local CA to
-/// the system trust store, which prompts on a developer machine, so the Gateway's config skips it;
-/// the fakes ignore that option.
+/// Adds `options` to the rendered global options block.
 fn with_test_global_options(config: &str, options: &[String]) -> Result<String> {
     let Some(global_options) = config.strip_prefix("{\n") else {
         bail!("rendered Caddyfile does not start with a global options block");
