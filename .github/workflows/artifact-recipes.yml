@@ -28,7 +28,7 @@ on:
         default: "all"
         type: string
       platform:
-        description: "Artifact platform: all uses darwin-arm64 for native recipes, adds darwin-amd64 for Postgres and Caddy, and uses any for Composer; choose a platform explicitly, or all-linux for both Linux CPUs"
+        description: "Artifact platform: all uses darwin-arm64 for native recipes, adds darwin-amd64 for PHP, Postgres and Caddy, and uses any for Composer; choose a platform explicitly, or all-linux for both Linux CPUs"
         required: true
         default: "all"
         type: choice
@@ -159,11 +159,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # StaticPHP v3 currently fails the FrankenPHP macOS Intel link step, and
-        # explicit darwin-amd64 dispatch remains available only for diagnostics
-        # until upstream v3 is fixed.
         track: ${{ fromJSON(inputs.track == 'all' && '["8.3","8.4","8.5"]' || format('["{0}"]', inputs.track)) }}
-        platform: ${{ fromJSON(inputs.platform == 'all' && '["darwin-arm64"]' || format('["{0}"]', inputs.platform)) }}
+        platform: ${{ fromJSON(inputs.platform == 'all' && '["darwin-arm64","darwin-amd64"]' || format('["{0}"]', inputs.platform)) }}
 
     steps:
       - name: Checkout

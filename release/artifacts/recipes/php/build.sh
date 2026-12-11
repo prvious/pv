@@ -394,6 +394,7 @@ fi
   export frankenphp_CFLAGS="-I$frankenphp_source_dir"
   case "$PLATFORM" in
     darwin-arm64 | darwin-amd64)
+      export PATH="$recipe_dir/darwin:$PATH"
       # StaticPHP's macOS dead-strip defaults remove PHP API symbols that shared
       # extensions resolve at load time. Export them only from the shipped SAPIs.
       SPC_CMD_VAR_PHP_MAKE_EXTRA_LDFLAGS="-Wl,-export_dynamic"
