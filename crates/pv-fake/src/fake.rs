@@ -1,8 +1,10 @@
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::process::{Child, ExitCode, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use camino::{Utf8Path, Utf8PathBuf};
+use platform::clock;
 use rustix::fs::FileType;
 #[cfg(not(target_os = "linux"))]
 use rustix::fs::{Mode, OFlags};
@@ -11,8 +13,8 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use crate::events::{EventKind, EventLog};
 use crate::{
-    BUILD_ID, DESCENDANT_FLAG, Persona, Scenario, ScenarioFile, events_path, gateway, lifeline,
-    mailpit, mysql, postgres, redis, rustfs, scenario_path, tcp_holder,
+    BUILD_ID, DESCENDANT_FLAG, Pause, Persona, Scenario, ScenarioFile, events_path, gateway,
+    lifeline, mailpit, mysql, postgres, redis, rustfs, scenario_path, tcp_holder,
 };
 
 #[expect(
@@ -173,12 +175,25 @@ enum Started {
     ServingUntilSigterm,
 }
 
+pub(crate) async fn hold(pause: &Pause, events: &EventLog) -> Result<()> {
+    events.record(EventKind::Held {
+        until: pause.until.clone(),
+    })?;
+    while !state::fs::path_entry_exists(&pause.until)? {
+        clock::poll(Duration::from_millis(10)).await;
+    }
+    Ok(())
+}
+
 async fn start_persona(
     scenario: &Scenario,
     argv: &[String],
     events: &EventLog,
     inherited: gateway::InheritedListeners,
 ) -> Result<Started> {
+    if let Some(pause) = &scenario.settings.start_pause {
+        hold(pause, events).await?;
+    }
     let exit_code = match scenario.persona {
         Persona::LongRunning => None,
         Persona::TcpHolder => {

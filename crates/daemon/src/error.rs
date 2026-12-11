@@ -344,6 +344,21 @@ pub enum DaemonError {
     #[error("Managed Resource `{resource}` track `{track}` is not running")]
     ManagedResourceNotRunning { resource: String, track: String },
 
+    #[error("no running PHP workers for track {track}")]
+    NoRunningPhpWorkers { track: String },
+
+    #[error(
+        "A configuration change for PHP track {track} workers has not been applied yet. See `pv status`."
+    )]
+    PhpWorkerConfigNotApplied { track: String },
+
+    #[error("PHP worker {runtime_key} failed to restart: {source}. See the worker log at {log}")]
+    PhpWorkerRestartFailed {
+        runtime_key: String,
+        log: camino::Utf8PathBuf,
+        source: Box<DaemonError>,
+    },
+
     #[error("PostgreSQL configuration check failed for {path}: {message}")]
     PostgresConfigCheckFailed {
         path: camino::Utf8PathBuf,

@@ -3,6 +3,7 @@ use std::io;
 use std::process::ExitCode;
 
 use camino::Utf8PathBuf;
+use daemon::DaemonError;
 use resources::{
     ManagedResourceCommands, ManagedResourceTrack, ManagedResourceUninstallOptions,
     ResourceHttpClient, ResourceKind, ResourceName, TrackName, TrackSelector,
@@ -12,6 +13,7 @@ use serde::Serialize;
 use state::{PortAssignment, PortOwner, PvPaths, RuntimeObservedStatus, StateError};
 
 use crate::args::ListArgs;
+use crate::commands::daemon_is_unavailable;
 use crate::environment::{Environment, artifact_manifest_url};
 use crate::error::{CliError, ExecuteError};
 use crate::output::{Line, Output, Streams, Table};
@@ -109,6 +111,38 @@ pub(crate) fn update(
     }
     super::request_system_reconciliation(&paths, streams)?;
 
+    Ok(ExitCode::SUCCESS)
+}
+
+pub(crate) fn restart(
+    resource: &'static str,
+    display_name: &'static str,
+    track: String,
+    environment: &impl Environment,
+    streams: &mut Streams<'_>,
+) -> Result<ExitCode, ExecuteError> {
+    let paths = pv_paths(environment)?;
+    let track = TrackName::new(track)?;
+    let mut progress = DownloadProgressRenderer::with_output(&mut streams.err);
+    let job = daemon::run_job_with_events_blocking(
+        paths,
+        "restart",
+        &format!("resource:{resource}:{track}"),
+        &mut progress,
+    )
+    .map_err(|error| match error {
+        DaemonError::DaemonRejected { message } => CliError::ResourceRestartFailed {
+            display_name,
+            message,
+        }
+        .into(),
+        DaemonError::Io(source) if daemon_is_unavailable(&source) => {
+            CliError::ResourceRestartDaemonUnavailable { resource }.into()
+        }
+        error => ExecuteError::from(error),
+    })?;
+    drop(progress);
+    streams.out.success(job.summary)?;
     Ok(ExitCode::SUCCESS)
 }
 

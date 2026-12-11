@@ -229,11 +229,14 @@ pub enum CliError {
     #[error("pv update Managed Resource phase failed: {message}")]
     ManagedResourceUpdateFailed { message: String },
 
-    #[error("pv postgres:restart requires the PV daemon; run `pv daemon:restart` or `pv setup`")]
-    PostgresRestartDaemonUnavailable,
+    #[error("pv {resource}:restart requires the PV daemon; run `pv daemon:restart` or `pv setup`")]
+    ResourceRestartDaemonUnavailable { resource: &'static str },
 
-    #[error("Postgres restart failed: {message}")]
-    PostgresRestartFailed { message: String },
+    #[error("{display_name} restart failed: {message}")]
+    ResourceRestartFailed {
+        display_name: &'static str,
+        message: String,
+    },
 }
 
 #[derive(Debug, Error)]

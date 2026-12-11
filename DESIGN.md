@@ -482,7 +482,9 @@ PV builds its own FrankenPHP artifacts for the PHP tracks it supports because up
 
 PV does not support custom PHP ini settings in Project config.
 
-For each installed PHP track, PV seeds track-level PHP defaults under `~/.pv/resources/php/<track>/etc/php.ini` and `~/.pv/resources/php/<track>/etc/conf.d/`. The defaults are mutable track data, not artifact release payload data, so artifact updates and old-release pruning do not remove user edits. PV runs standalone PHP, Composer-through-PHP, and Project-serving FrankenPHP workers with process-level `PHPRC` and `PHP_INI_SCAN_DIR` pointing at the track defaults. PV does not pass these ini discovery paths through Caddyfile `env` and does not expand the default profile into Caddyfile `php_ini` directives.
+For each installed PHP track, PV seeds track-level PHP defaults under `~/.pv/resources/php/<track>/etc/php.ini` and `~/.pv/resources/php/<track>/etc/conf.d/`. The defaults are mutable track data, not artifact release payload data, so artifact updates and old-release pruning do not remove user edits. PV runs standalone PHP, Composer-through-PHP, and Project-serving FrankenPHP workers with process-level `PHPRC` and `PHP_INI_SCAN_DIR` pointing at the track defaults. PV does not pass these ini discovery paths through Caddyfile `env` and does not expand the default profile into Caddyfile `php_ini` directives. Standalone PHP and Composer read these files on each invocation. Running FrankenPHP workers read them at process start, so run `pv php:restart <track>` to apply edits to `php.ini` or `conf.d`.
+
+`pv php:restart <track>` replaces each running worker for that track, including workers with different optional extension sets. It uses the existing runtime keys, ports, and worker configuration, and leaves the Gateway routes in place. PV warns before the restart that requests to the affected Projects may receive a 502 Bad Gateway. It waits for each replacement to become ready and fails the job with the worker log path if a replacement fails. At admission, PV refuses a track whose PHP and FrankenPHP pair is missing or pending removal, a track without running workers, or a track with an unapplied worker configuration change. PV checks eligibility again before replacing workers. An unapplied configuration change directs the user to `pv status`. If the pair becomes unavailable while the job waits, PV records a skipped restart with no diagnostic coverage. A successful System or Gateway reconciliation records coverage for each PHP track whose workers it verified.
 
 For Project-level extension opt-ins, PV writes a single PV-owned ini file at `~/.pv/config/php-runtimes/<runtime-key>/<digest>/conf.d/50-pv-extensions.ini`. The digest covers the exact rendered directives in artifact metadata order, including the load kind and absolute path of each module. During reconciliation, the daemon prepares the standalone PHP overlay for both served and resource-only Projects, and prepares the FrankenPHP overlay for each worker using its own artifact. Standalone PHP and Composer-through-PHP share the standalone overlay. The shims can also prepare it on demand in a writable PV home. PV publishes the file atomically and leaves matching content untouched so shims can reuse it in a read-only PV home. PV appends the corresponding `conf.d` to `PHP_INI_SCAN_DIR` for each affected process. A Project served by a PHP worker can use an optional extension only when both installed artifacts in its PHP and FrankenPHP pair provide it. Projects using only standalone PHP resolve extensions against that artifact alone. PV ignores unavailable extensions at runtime and reports a non-blocking warning. A default extension listed in Project config is already loaded, so PV accepts it without a diagnostic and without an overlay.
 
@@ -517,6 +519,8 @@ Desired-state commands wait for reconciliation only when their contract implies 
 Non-waiting commands such as `pv link --skip-hooks` exit zero once desired state is recorded and the daemon has accepted reconciliation, even if that reconciliation later fails. Waiting commands such as setup, install, update, and restart exit non-zero when their daemon job fails.
 
 Install and update commands submit daemon jobs, stream progress over the socket, and exit when the job completes or fails.
+
+`pv mysql:restart <track>`, `pv redis:restart <track>`, `pv mailpit:restart <track>`, and `pv rustfs:restart <track>` each submit a serialized daemon job for one installed, running track. PV warns that every Project and worktree using that track will be disconnected, stops it using its usual stop policy, and waits for the replacement to become ready. A stopped or uninstalled track or a duplicate request for a queued or running restart is refused before another job is recorded. If PV intentionally stops or removes the track while the job waits, the restart completes as skipped with no diagnostic coverage. The backing resource and PHP worker restart commands require a running daemon and suggest `pv daemon:restart` or `pv setup` when it is unavailable.
 
 `pv update` updates the PV application, its independently versioned privileged helper, and all installed Managed Resource tracks. Resource-specific update commands, such as `pv mysql:update`, update only installed tracks of that Managed Resource.
 
@@ -2035,6 +2039,7 @@ Run pv as a background LaunchAgent that starts on login. This daemon is responsi
 | pv php:use <version> [--global]                   | Set the Project PHP track, or the global default with `--global`/`-g`. Installs matching PHP and FrankenPHP artifacts before recording the selection. |
 | pv php:install [version]                          | Install a PHP track (e.g., pv php:install 8.4). Uses the manifest default track if omitted. |
 | pv php:update                                     | Update all installed PHP tracks and matching FrankenPHP artifacts              |
+| pv php:restart <track>                            | Restart the running Project-serving FrankenPHP workers for a PHP track        |
 | pv php:uninstall <version> [--prune] [--force]    | Uninstall a PHP/FrankenPHP track pair. `--force` bypasses active selection guards. |
 | pv php:list [--json]                              | List installed PHP tracks                                                     |
 
@@ -2063,6 +2068,7 @@ Run pv as a background LaunchAgent that starts on login. This daemon is responsi
 | pv mysql:install [version]   | Install a MySQL track. Uses the manifest default track if omitted. |
 | pv mysql:uninstall <version> [--prune] [--force] | Uninstalls a MySQL track. `--force` bypasses active-use guards and prune confirmation. |
 | pv mysql:update              | Update all installed MySQL tracks                                               |
+| pv mysql:restart <track>    | Restart a running MySQL track and wait for readiness                           |
 | pv mysql:list [--json]       | List installed MySQL tracks                                                     |
 
 ## Mailpit (Alias: mail)
@@ -2072,6 +2078,7 @@ Run pv as a background LaunchAgent that starts on login. This daemon is responsi
 | pv {mailpit or mail}:install [version]   | Install a Mailpit track. Uses the manifest default track if omitted. |
 | pv {mailpit or mail}:uninstall <version> [--prune] [--force] | Uninstalls a Mailpit track. `--force` bypasses active-use guards and prune confirmation. |
 | pv {mailpit or mail}:update              | Update all installed Mailpit tracks                                              |
+| pv {mailpit or mail}:restart <track>     | Restart a running Mailpit track and wait for readiness                            |
 | pv {mailpit or mail}:list [--json]       | List installed Mailpit tracks                                                    |
 | pv {mailpit or mail}:open                | Open the running Mailpit dashboard                                               |
 
@@ -2082,6 +2089,7 @@ Run pv as a background LaunchAgent that starts on login. This daemon is responsi
 | pv {rustfs or s3}:install [version]   | Install a RustFS track. Uses the manifest default track if omitted. |
 | pv {rustfs or s3}:uninstall <version> [--prune] [--force] | Uninstalls a RustFS track. `--force` bypasses active-use guards and prune confirmation. |
 | pv {rustfs or s3}:update              | Update all installed RustFS tracks                                               |
+| pv {rustfs or s3}:restart <track>     | Restart a running RustFS track and wait for readiness                             |
 | pv {rustfs or s3}:list [--json]       | List installed RustFS tracks                                                     |
 | pv {rustfs or s3}:open                | Open the running RustFS console                                                 |
 
@@ -2092,4 +2100,5 @@ Run pv as a background LaunchAgent that starts on login. This daemon is responsi
 | pv redis:install [version]   | Install a Redis track. Uses the manifest default track if omitted. |
 | pv redis:uninstall <version> [--prune] [--force] | Uninstalls a Redis track. `--force` bypasses active-use guards and prune confirmation. |
 | pv redis:update              | Update all installed Redis tracks                                               |
+| pv redis:restart <track>    | Restart a running Redis track and wait for readiness                           |
 | pv redis:list [--json]       | List installed Redis tracks                                                     |

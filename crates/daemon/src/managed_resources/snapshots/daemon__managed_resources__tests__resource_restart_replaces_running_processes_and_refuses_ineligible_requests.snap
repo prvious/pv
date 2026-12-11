@@ -1,0 +1,206 @@
+---
+source: crates/daemon/src/managed_resources/tests.rs
+expression: outputs
+---
+[
+    (
+        "mysql",
+        [
+            Object {
+                "message": String("Managed Resource `mysql` track `8.0` is not installed"),
+                "protocol_version": Number(3),
+                "status": String("error"),
+                "type": String("response"),
+            },
+        ],
+        [
+            Object {
+                "message": String("Managed Resource `mysql` track `8.0` is not running"),
+                "protocol_version": Number(3),
+                "status": String("error"),
+                "type": String("response"),
+            },
+        ],
+        [
+            Object {
+                "kind": String("restart"),
+                "scope": String("resource:mysql:8.0"),
+                "type": String("job_started"),
+            },
+            Object {
+                "message": String("warning: Restarting mysql track 8.0 will disconnect every Project and worktree using this track."),
+                "type": String("log"),
+            },
+            Object {
+                "message": String("Stopping mysql track 8.0"),
+                "type": String("log"),
+            },
+            Object {
+                "message": String("Starting mysql track 8.0 and waiting for readiness"),
+                "type": String("log"),
+            },
+            Object {
+                "summary": String("Restarted mysql track 8.0"),
+                "type": String("job_completed"),
+            },
+        ],
+        [
+            Object {
+                "message": String("restart already queued or running"),
+                "protocol_version": Number(3),
+                "status": String("error"),
+                "type": String("response"),
+            },
+        ],
+    ),
+    (
+        "redis",
+        [
+            Object {
+                "message": String("Managed Resource `redis` track `7.2` is not installed"),
+                "protocol_version": Number(3),
+                "status": String("error"),
+                "type": String("response"),
+            },
+        ],
+        [
+            Object {
+                "message": String("Managed Resource `redis` track `7.2` is not running"),
+                "protocol_version": Number(3),
+                "status": String("error"),
+                "type": String("response"),
+            },
+        ],
+        [
+            Object {
+                "kind": String("restart"),
+                "scope": String("resource:redis:7.2"),
+                "type": String("job_started"),
+            },
+            Object {
+                "message": String("warning: Restarting redis track 7.2 will disconnect every Project and worktree using this track."),
+                "type": String("log"),
+            },
+            Object {
+                "message": String("Stopping redis track 7.2"),
+                "type": String("log"),
+            },
+            Object {
+                "message": String("Starting redis track 7.2 and waiting for readiness"),
+                "type": String("log"),
+            },
+            Object {
+                "summary": String("Restarted redis track 7.2"),
+                "type": String("job_completed"),
+            },
+        ],
+        [
+            Object {
+                "message": String("restart already queued or running"),
+                "protocol_version": Number(3),
+                "status": String("error"),
+                "type": String("response"),
+            },
+        ],
+    ),
+    (
+        "mailpit",
+        [
+            Object {
+                "message": String("Managed Resource `mailpit` track `1.0` is not installed"),
+                "protocol_version": Number(3),
+                "status": String("error"),
+                "type": String("response"),
+            },
+        ],
+        [
+            Object {
+                "message": String("Managed Resource `mailpit` track `1.0` is not running"),
+                "protocol_version": Number(3),
+                "status": String("error"),
+                "type": String("response"),
+            },
+        ],
+        [
+            Object {
+                "kind": String("restart"),
+                "scope": String("resource:mailpit:1.0"),
+                "type": String("job_started"),
+            },
+            Object {
+                "message": String("warning: Restarting mailpit track 1.0 will disconnect every Project and worktree using this track."),
+                "type": String("log"),
+            },
+            Object {
+                "message": String("Stopping mailpit track 1.0"),
+                "type": String("log"),
+            },
+            Object {
+                "message": String("Starting mailpit track 1.0 and waiting for readiness"),
+                "type": String("log"),
+            },
+            Object {
+                "summary": String("Restarted mailpit track 1.0"),
+                "type": String("job_completed"),
+            },
+        ],
+        [
+            Object {
+                "message": String("restart already queued or running"),
+                "protocol_version": Number(3),
+                "status": String("error"),
+                "type": String("response"),
+            },
+        ],
+    ),
+    (
+        "rustfs",
+        [
+            Object {
+                "message": String("Managed Resource `rustfs` track `1.0` is not installed"),
+                "protocol_version": Number(3),
+                "status": String("error"),
+                "type": String("response"),
+            },
+        ],
+        [
+            Object {
+                "message": String("Managed Resource `rustfs` track `1.0` is not running"),
+                "protocol_version": Number(3),
+                "status": String("error"),
+                "type": String("response"),
+            },
+        ],
+        [
+            Object {
+                "kind": String("restart"),
+                "scope": String("resource:rustfs:1.0"),
+                "type": String("job_started"),
+            },
+            Object {
+                "message": String("warning: Restarting rustfs track 1.0 will disconnect every Project and worktree using this track."),
+                "type": String("log"),
+            },
+            Object {
+                "message": String("Stopping rustfs track 1.0"),
+                "type": String("log"),
+            },
+            Object {
+                "message": String("Starting rustfs track 1.0 and waiting for readiness"),
+                "type": String("log"),
+            },
+            Object {
+                "summary": String("Restarted rustfs track 1.0"),
+                "type": String("job_completed"),
+            },
+        ],
+        [
+            Object {
+                "message": String("restart already queued or running"),
+                "protocol_version": Number(3),
+                "status": String("error"),
+                "type": String("response"),
+            },
+        ],
+    ),
+]

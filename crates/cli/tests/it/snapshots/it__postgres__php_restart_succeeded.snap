@@ -1,0 +1,13 @@
+---
+source: crates/cli/tests/it/postgres.rs
+expression: output
+---
+RunOutput {
+    exit_code: ExitCode(
+        unix_exit_status(
+            0,
+        ),
+    ),
+    stdout: "Restarted PHP workers for track 8.4\n",
+    stderr: "Waiting for the reconciliation slot (elapsed: 0s)\nManaged Resource restart slot acquired after <1s\nwarning: Requests to Projects on PHP track 8.4 may receive a 502 Bad Gateway while their workers restart.\nRestarting PHP worker 8.4 and waiting for readiness\n",
+}

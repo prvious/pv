@@ -101,6 +101,8 @@ pub struct Scenario {
 /// Behavior a test chooses on top of its persona. The default is the recorded behavior.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct FakeSettings {
+    /// Pauses the fake before starting its persona, including before it binds any ports.
+    pub start_pause: Option<Pause>,
     /// Which listeners a Gateway persona's `run` opens.
     pub gateway_listeners: GatewayListeners,
     /// Pauses a Gateway persona's `validate` before it checks the config.

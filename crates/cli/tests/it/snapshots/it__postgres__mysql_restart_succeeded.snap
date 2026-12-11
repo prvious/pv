@@ -1,0 +1,13 @@
+---
+source: crates/cli/tests/it/postgres.rs
+expression: output
+---
+RunOutput {
+    exit_code: ExitCode(
+        unix_exit_status(
+            0,
+        ),
+    ),
+    stdout: "Restarted mysql track 8.4\n",
+    stderr: "Waiting for the reconciliation slot (elapsed: 0s)\nManaged Resource restart slot acquired after <1s\nwarning: Restarting mysql track 8.4 will disconnect every Project and worktree using this track.\nStopping mysql track 8.4\nStarting mysql track 8.4 and waiting for readiness\n",
+}

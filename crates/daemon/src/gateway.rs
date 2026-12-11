@@ -13,16 +13,19 @@ use futures_util::StreamExt;
 use platform::GatewayListenerSource;
 use platform::clock::{self, Deadline, Limit};
 use platform::loopback_tcp_port_available;
-use resources::{ResourceAdapter, caddy_adapter, frankenphp_adapter, read_php_extension_metadata};
+use resources::{
+    ManagedResourceCommandError, ResourceAdapter, caddy_adapter, frankenphp_adapter,
+    read_php_extension_metadata,
+};
 #[cfg(target_os = "macos")]
 use rustix::process::test_kill_process_group;
 #[cfg(unix)]
 use rustix::process::{Pid, Signal, kill_process_group};
 use sha2::{Digest, Sha256};
 use state::{
-    Database, ManagedResourceDesiredState, ManagedResourceTrackRecord, PortOwner,
-    ProjectEnvObservedStatus, ProjectMode, PvPaths, RuntimeObservedStatus, RuntimeSubject,
-    StateError, fs,
+    Database, JobDiagnosticSubject, ManagedResourceDesiredState, ManagedResourceTrackRecord,
+    PortOwner, ProjectEnvObservedStatus, ProjectMode, PvPaths, RuntimeObservedStatus,
+    RuntimeSubject, StateError, fs,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::task::JoinHandle;
@@ -34,6 +37,7 @@ use crate::gateway_config::{
     promote_validated_config_tree_async, render_gateway_config, render_gateway_project_config,
     render_php_worker_config, render_php_worker_project_config, worker_health_response,
 };
+use crate::jobs::{CompletedReconciliationJob, ResourceRestartProgress};
 use crate::project_env::{
     ResolvedPhpRuntime, resolve_project_php_runtime, validate_project_config_for_gateway,
 };
@@ -229,14 +233,16 @@ pub async fn reconcile_gateway_runtimes(
     paths: &PvPaths,
     listeners: &GatewayListenerHolder,
 ) -> Result<String, DaemonError> {
-    reconcile_all_gateway_runtimes(paths, listeners, None).await
+    reconcile_all_gateway_runtimes(paths, listeners, None)
+        .await
+        .map(|completed| completed.summary)
 }
 
 pub(crate) async fn reconcile_gateway_runtimes_with_phase_log(
     paths: &PvPaths,
     listeners: &GatewayListenerHolder,
     phase_log: &structured_log::ReconciliationPhaseLog,
-) -> Result<String, DaemonError> {
+) -> Result<CompletedReconciliationJob, DaemonError> {
     reconcile_all_gateway_runtimes(paths, listeners, Some(phase_log)).await
 }
 
@@ -259,7 +265,9 @@ pub async fn reconcile_project_gateway_runtimes_for_test(
     {
         ProjectGatewayReconciliationOutcome::Reconciled { summary, .. } => Ok(summary),
         ProjectGatewayReconciliationOutcome::PromoteSystem => {
-            reconcile_all_gateway_runtimes(paths, listeners, Some(&phase_log)).await
+            reconcile_all_gateway_runtimes(paths, listeners, Some(&phase_log))
+                .await
+                .map(|completed| completed.summary)
         }
     }
 }
@@ -271,7 +279,8 @@ pub(crate) async fn reconcile_project_gateway_runtimes_with_phase_log(
     phase_log: &structured_log::ReconciliationPhaseLog,
 ) -> Result<ProjectGatewayReconciliationOutcome, DaemonError> {
     let Some(gateway_command) = first_installed_caddy_command(paths)? else {
-        let summary = reconcile_all_gateway_runtimes(paths, listeners, Some(phase_log)).await?;
+        let CompletedReconciliationJob { summary, .. } =
+            reconcile_all_gateway_runtimes(paths, listeners, Some(phase_log)).await?;
 
         return Ok(ProjectGatewayReconciliationOutcome::Reconciled {
             summary,
@@ -468,7 +477,7 @@ async fn reconcile_all_gateway_runtimes(
     paths: &PvPaths,
     listeners: &GatewayListenerHolder,
     phase_log: Option<&structured_log::ReconciliationPhaseLog>,
-) -> Result<String, DaemonError> {
+) -> Result<CompletedReconciliationJob, DaemonError> {
     let lookup_started_at = clock::now();
     let gateway_command = first_installed_caddy_command(paths).inspect_err(|_| {
         if let Some(phase_log) = phase_log {
@@ -523,7 +532,10 @@ async fn reconcile_all_gateway_runtimes(
             );
         }
 
-        return Ok(CADDY_NOT_INSTALLED.to_owned());
+        return Ok(CompletedReconciliationJob {
+            summary: CADDY_NOT_INSTALLED.to_owned(),
+            coverage: vec![JobDiagnosticSubject::GatewayRuntime],
+        });
     };
 
     let worker_timer = phase_log.map(|phase_log| {
@@ -722,7 +734,24 @@ async fn reconcile_all_gateway_runtimes(
         return Err(combined_runtime_reconciliation_error(cleanup_failures));
     }
 
-    Ok(GATEWAY_RUNTIME_RECONCILED.to_owned())
+    let verified_php_tracks = plan
+        .workers
+        .iter()
+        .map(|worker| worker.php_track.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut coverage = vec![JobDiagnosticSubject::GatewayRuntime];
+    coverage.extend(
+        verified_php_tracks
+            .into_iter()
+            .map(|track| JobDiagnosticSubject::Resource {
+                name: "php".to_owned(),
+                track: track.to_owned(),
+            }),
+    );
+    Ok(CompletedReconciliationJob {
+        summary: GATEWAY_RUNTIME_RECONCILED.to_owned(),
+        coverage,
+    })
 }
 
 async fn recover_previous_gateway(
@@ -859,6 +888,168 @@ async fn reconcile_gateway_config(
     record_gateway_runtime_observed(paths)?;
 
     Ok(())
+}
+
+pub(crate) fn require_php_restart_eligible(
+    paths: &PvPaths,
+    database: &Database,
+    track: &str,
+) -> Result<(), DaemonError> {
+    php_restart_pair(database, track)?;
+    php_restart_worker_keys(paths, track)?;
+    Ok(())
+}
+
+fn php_restart_pair(
+    database: &Database,
+    track: &str,
+) -> Result<ManagedResourceTrackRecord, DaemonError> {
+    let tracks = database.managed_resource_tracks()?;
+    let installed = |name| {
+        tracks.iter().find(|record| {
+            record.resource_name == name
+                && record.track == track
+                && record.desired_state == ManagedResourceDesiredState::Installed
+                && record.installed_version.is_some()
+                && record.current_artifact_path.is_some()
+        })
+    };
+    let not_installed = || ManagedResourceCommandError::TrackNotInstalled {
+        resource: "php".to_owned(),
+        track: track.to_owned(),
+    };
+    installed("php").ok_or_else(not_installed)?;
+    Ok(installed("frankenphp").cloned().ok_or_else(not_installed)?)
+}
+
+/// Select the track's live, PV-owned workers even when current Project config is invalid.
+fn php_restart_worker_keys(paths: &PvPaths, track: &str) -> Result<Vec<String>, DaemonError> {
+    let supervisor = ProcessSupervisor::new(paths.clone());
+    let mut running = Vec::new();
+    for runtime_key in runtime_worker_tracks(paths)? {
+        let worker_track = runtime_key
+            .split_once('+')
+            .map_or(runtime_key.as_str(), |(track, _)| track);
+        if worker_track == track
+            && let Some(worker) =
+                supervisor.adopt_recorded(&paths.worker_runtime_metadata(&runtime_key))?
+        {
+            if worker.has_unapplied_config_change() {
+                return Err(DaemonError::PhpWorkerConfigNotApplied {
+                    track: track.to_owned(),
+                });
+            }
+            running.push(runtime_key);
+        }
+    }
+    if running.is_empty() {
+        return Err(DaemonError::NoRunningPhpWorkers {
+            track: track.to_owned(),
+        });
+    }
+    Ok(running)
+}
+
+pub(crate) async fn restart_running_php_workers(
+    paths: &PvPaths,
+    track: &str,
+    progress: ResourceRestartProgress,
+) -> Result<CompletedReconciliationJob, DaemonError> {
+    let database = Database::open(paths)?;
+    let frankenphp = match php_restart_pair(&database, track) {
+        Ok(frankenphp) => frankenphp,
+        Err(DaemonError::ManagedResourceCommand(
+            ManagedResourceCommandError::TrackNotInstalled { .. },
+        )) => {
+            return Ok(CompletedReconciliationJob::skipped_resource_restart(
+                "php",
+                track,
+                "installed",
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    let keys = php_restart_worker_keys(paths, track)?;
+    let runtime = frankenphp_runtime_from_record(frankenphp)?;
+    progress.log(format!(
+        "warning: Requests to Projects on PHP track {track} may receive a 502 Bad Gateway while their workers restart."
+    )).await;
+
+    let supervisor = ProcessSupervisor::new(paths.clone());
+    let mut failures = Vec::new();
+    for runtime_key in keys {
+        progress
+            .log(format!(
+                "Restarting PHP worker {runtime_key} and waiting for readiness"
+            ))
+            .await;
+        if let Err(source) = restart_php_worker(paths, &supervisor, &runtime_key, &runtime).await {
+            let error = DaemonError::PhpWorkerRestartFailed {
+                log: paths.worker_log(&runtime_key),
+                runtime_key: runtime_key.clone(),
+                source: Box::new(source),
+            };
+            let error = record_primary_error(paths, php_runtime_subject(&runtime_key), error);
+            failures.push((runtime_key, error));
+        }
+    }
+    if !failures.is_empty() {
+        return Err(combined_runtime_reconciliation_error(failures));
+    }
+    Ok(CompletedReconciliationJob {
+        summary: format!("Restarted PHP workers for track {track}"),
+        coverage: vec![JobDiagnosticSubject::Resource {
+            name: "php".to_owned(),
+            track: track.to_owned(),
+        }],
+    })
+}
+
+async fn restart_php_worker(
+    paths: &PvPaths,
+    supervisor: &ProcessSupervisor,
+    runtime_key: &str,
+    runtime: &InstalledFrankenphpRuntime,
+) -> Result<(), DaemonError> {
+    let worker = active_worker_plan(paths, runtime_key)?.ok_or_else(|| {
+        DaemonError::UnexpectedProtocolResponse {
+            reason: format!("PHP worker {runtime_key} is missing its assigned port"),
+        }
+    })?;
+    let spec = worker_process_spec(paths, &worker, &runtime.command, &runtime.artifact_root)?;
+    let config = active_runtime_config_snapshot(
+        &spec.config_path,
+        &paths.worker_projects_config_dir(runtime_key),
+    )?
+    .ok_or_else(|| DaemonError::UnexpectedProtocolResponse {
+        reason: format!("could not read the active config for PHP worker {runtime_key}"),
+    })?;
+    // Restart from the existing worker config, keeping the routes already pointed at it.
+    let fingerprint = runtime_config_fingerprint(
+        &config.root,
+        config
+            .fragments
+            .iter()
+            .map(|(name, content)| (name.as_str(), content.as_str())),
+    );
+    let readiness = RuntimeReadinessPlan {
+        check: worker_readiness_check(worker.port),
+        budget: RUNTIME_START_READINESS_TIMEOUT,
+        admin_endpoint: CaddyAdminEndpoint::new(worker.admin_socket_path.clone()),
+    };
+    let started =
+        begin_runtime_transaction(supervisor, &spec, &readiness, &fingerprint, false, None)
+            .await
+            .map_err(|transaction| *transaction.error)?;
+    finish_runtime_transaction(paths, supervisor, &spec, &readiness, &fingerprint, started)
+        .await
+        .map_err(|transaction| *transaction.error)?;
+    record_runtime_observed(
+        paths,
+        php_runtime_subject(runtime_key),
+        RuntimeObservedStatus::Running,
+        Some("PHP worker is ready"),
+    )
 }
 
 async fn reconcile_planned_worker(

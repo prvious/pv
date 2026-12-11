@@ -156,6 +156,12 @@ pub(crate) enum Command {
     #[command(name = "php:update", about = "Update installed PHP tracks")]
     PhpUpdate,
 
+    #[command(
+        name = "php:restart",
+        about = "Restart the Project-serving workers for a PHP track"
+    )]
+    PhpRestart(RestartTrackArgs),
+
     #[command(name = "php:uninstall", about = "Uninstall a PHP track")]
     PhpUninstall(PhpUninstallArgs),
 
@@ -177,6 +183,9 @@ pub(crate) enum Command {
     #[command(name = "mailpit:update", about = "Update installed Mailpit tracks")]
     MailpitUpdate,
 
+    #[command(name = "mailpit:restart", about = "Restart a running Mailpit track")]
+    MailpitRestart(RestartTrackArgs),
+
     #[command(name = "mailpit:uninstall", about = "Uninstall a Mailpit track")]
     MailpitUninstall(MailpitUninstallArgs),
 
@@ -191,6 +200,9 @@ pub(crate) enum Command {
 
     #[command(name = "mail:update", about = "Update installed Mailpit tracks")]
     MailUpdate,
+
+    #[command(name = "mail:restart", about = "Restart a running Mailpit track")]
+    MailRestart(RestartTrackArgs),
 
     #[command(name = "mail:uninstall", about = "Uninstall a Mailpit track")]
     MailUninstall(MailpitUninstallArgs),
@@ -207,6 +219,9 @@ pub(crate) enum Command {
     #[command(name = "redis:update", about = "Update installed Redis tracks")]
     RedisUpdate,
 
+    #[command(name = "redis:restart", about = "Restart a running Redis track")]
+    RedisRestart(RestartTrackArgs),
+
     #[command(name = "redis:uninstall", about = "Uninstall a Redis track")]
     RedisUninstall(RedisUninstallArgs),
 
@@ -218,6 +233,9 @@ pub(crate) enum Command {
 
     #[command(name = "rustfs:update", about = "Update installed RustFS tracks")]
     RustfsUpdate,
+
+    #[command(name = "rustfs:restart", about = "Restart a running RustFS track")]
+    RustfsRestart(RestartTrackArgs),
 
     #[command(name = "rustfs:uninstall", about = "Uninstall a RustFS track")]
     RustfsUninstall(RustfsUninstallArgs),
@@ -237,6 +255,12 @@ pub(crate) enum Command {
     )]
     S3Update,
 
+    #[command(
+        name = "s3:restart",
+        about = "Restart a running RustFS track (S3 alias)"
+    )]
+    S3Restart(RestartTrackArgs),
+
     #[command(name = "s3:uninstall", about = "Uninstall a RustFS track (S3 alias)")]
     S3Uninstall(RustfsUninstallArgs),
 
@@ -251,6 +275,9 @@ pub(crate) enum Command {
 
     #[command(name = "mysql:update", about = "Update installed MySQL tracks")]
     MysqlUpdate,
+
+    #[command(name = "mysql:restart", about = "Restart a running MySQL track")]
+    MysqlRestart(RestartTrackArgs),
 
     #[command(name = "mysql:uninstall", about = "Uninstall a MySQL track")]
     MysqlUninstall(MysqlUninstallArgs),
@@ -268,7 +295,7 @@ pub(crate) enum Command {
         name = "postgres:restart",
         about = "Restart a Postgres track and apply its settings"
     )]
-    PostgresRestart(PostgresRestartArgs),
+    PostgresRestart(RestartTrackArgs),
 
     #[command(name = "postgres:uninstall", about = "Uninstall a Postgres track")]
     PostgresUninstall(PostgresUninstallArgs),
@@ -286,7 +313,7 @@ pub(crate) enum Command {
         name = "pg:restart",
         about = "Restart a Postgres track and apply its settings"
     )]
-    PgRestart(PostgresRestartArgs),
+    PgRestart(RestartTrackArgs),
 
     #[command(name = "pg:uninstall", about = "Uninstall a Postgres track")]
     PgUninstall(PostgresUninstallArgs),
@@ -462,8 +489,8 @@ pub(crate) struct PostgresInstallArgs {
 }
 
 #[derive(Debug, clap::Args)]
-pub(crate) struct PostgresRestartArgs {
-    #[arg(value_name = "track", help = "Postgres track to restart")]
+pub(crate) struct RestartTrackArgs {
+    #[arg(value_name = "track", help = "Track to restart")]
     pub(crate) track: String,
 }
 

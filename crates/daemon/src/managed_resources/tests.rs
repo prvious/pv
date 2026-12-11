@@ -13,7 +13,10 @@ use crate::{
     managed_resources::{
         ManagedResourceAllocationFuture, ManagedResourceInstallOptions, ManagedResourcePortSpec,
         ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeCatalog,
-        ManagedResourceRuntimeContext, RESOURCE_READINESS_TIMEOUT, redis::RedisRuntimeAdapter,
+        ManagedResourceRuntimeContext, RESOURCE_READINESS_TIMEOUT,
+        mysql::{RecordingMysqlAdmin, mysql_runtime_catalog_with_recording_admin},
+        reconcile_persisted_resource_track_for_projects_with_progress,
+        redis::RedisRuntimeAdapter,
         rustfs::RustfsRuntimeAdapter,
     },
     project_env::{DemandedResourceTrack, reconcile_project_env_with_runtime_catalog},
@@ -29,7 +32,7 @@ use insta::{Settings, assert_debug_snapshot};
 use platform::clock::{self, real};
 use platform::loopback_tcp_port_available;
 use protocol::{DaemonResponse, ResponseStatus};
-use pv_fake::{EventKind, FakeSettings, Persona};
+use pv_fake::{EventKind, FakeSettings, Pause, Persona};
 use rcgen::{
     CertificateParams, DnType, ExtendedKeyUsagePurpose, Issuer, KeyPair, KeyUsagePurpose,
     PKCS_ECDSA_P256_SHA256,
@@ -861,15 +864,173 @@ async fn postgres_restart_refuses_a_config_check_that_does_not_finish() -> Resul
     Ok(())
 }
 
+#[tokio::test]
+async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requests() -> Result<()>
+{
+    let _clock = clock::install_fake_for_test();
+    let mut outputs = Vec::new();
+    for (name, track, executable, persona) in [
+        ("mysql", FAKE_SQL_TRACK, "bin/mysqld", Persona::Mysqld),
+        (
+            "redis",
+            REDIS_TRACK,
+            "bin/redis-server",
+            Persona::RedisServer,
+        ),
+        (
+            "mailpit",
+            FAKE_MAILPIT_TRACK,
+            "bin/mailpit",
+            Persona::Mailpit,
+        ),
+        ("rustfs", RUSTFS_TRACK, "bin/rustfs", Persona::Rustfs),
+    ] {
+        let tempdir = tempdir()?;
+        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
+        let catalog = if name == "mysql" {
+            mysql_runtime_catalog_with_recording_admin(
+                OFFLINE_TEST_MANIFEST_URL,
+                RecordingMysqlAdmin::default(),
+            )?
+        } else {
+            ManagedResourceRuntimeCatalog::production()?
+        };
+        let scope = format!("resource:{name}:{track}");
+        let queue = ReconciliationQueue::new();
+        let mut database = Database::open(&paths)?;
+        let uninstalled = job_events(&paths, &queue, "restart", &scope, Some(&catalog)).await?;
+
+        let release = paths
+            .resources()
+            .join(name)
+            .join(track)
+            .join("releases/1.0.0-pv1");
+        let gate = tempdir.path().join("start");
+        state::fs::write_sensitive_file(&gate, "")?;
+        let fake = pv_fake::install_with_settings(
+            &release.join(executable),
+            persona,
+            FakeSettings {
+                start_pause: Some(Pause {
+                    until: gate.clone(),
+                }),
+                ..FakeSettings::default()
+            },
+        )?;
+        database.record_managed_resource_track_installed(name, track, "1.0.0-pv1", &release)?;
+        let stopped = job_events(&paths, &queue, "restart", &scope, Some(&catalog)).await?;
+        assert!(database.recent_jobs()?.is_empty());
+
+        let project = link_project(&paths, &tempdir.path().join("project"), "acme.test", "")?;
+        for port_spec in catalog
+            .adapter(name)
+            .context("missing fixture adapter")?
+            .port_specs()
+        {
+            let port = pv_fake::port()?;
+            database.assign_port(
+                PortRequest::resource_port(name, track, port_spec.name, port, port, port),
+                |candidate| candidate == port,
+            )?;
+        }
+        let (_, failures) = reconcile_persisted_resource_track_for_projects_with_progress(
+            &paths,
+            name,
+            track,
+            Some(&catalog),
+            &[project],
+            DaemonDownloadProgress::disabled(),
+        )
+        .await?;
+        assert!(failures.is_empty());
+        let original_pid = resource_runtime_metadata_pid(&paths, name, track)?;
+        let held_events = fake
+            .events()?
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::Held { .. }))
+            .count();
+        state::fs::remove_file(&gate)?;
+
+        let (completed, duplicate) = tokio::join!(
+            job_events(&paths, &queue, "restart", &scope, Some(&catalog)),
+            async {
+                let duplicate = real::timeout(Duration::from_secs(10), async {
+                    while fake
+                        .events()?
+                        .iter()
+                        .filter(|event| matches!(event.kind, EventKind::Held { .. }))
+                        .count()
+                        == held_events
+                    {
+                        clock::poll(Duration::from_millis(10)).await;
+                    }
+                    job_events(&paths, &queue, "restart", &scope, Some(&catalog)).await
+                })
+                .await;
+                state::fs::write_sensitive_file(&gate, "")?;
+                duplicate?
+            },
+        );
+        let replacement_pid = resource_runtime_metadata_pid(&paths, name, track)?;
+        assert_ne!(replacement_pid, original_pid, "{name}");
+        let jobs = database.recent_jobs()?;
+        assert_eq!(jobs.len(), 1, "{name}");
+        assert_eq!(jobs[0].status, JobStatus::Succeeded, "{name}");
+        assert!(database.unresolved_job_failures()?.is_empty());
+        runtimes.cleanup().await?;
+
+        outputs.push((name, uninstalled, stopped, completed?, duplicate?));
+    }
+    assert_debug_snapshot!(outputs);
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_rejects_unsupported_scopes_without_recording_jobs() -> Result<()> {
+    let tempdir = tempdir()?;
+    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let queue = ReconciliationQueue::new();
+    let mut responses = Vec::new();
+    for scope in [
+        "system",
+        "project:acme",
+        "resource:unknown:1",
+        "resource:caddy:2",
+        "resource:frankenphp:8.4",
+    ] {
+        responses.push(job_events(&paths, &queue, "restart", scope, None).await?);
+    }
+    assert!(Database::open(&paths)?.recent_jobs()?.is_empty());
+    assert_debug_snapshot!(responses);
+    Ok(())
+}
+
 async fn postgres_job_events(
     paths: &PvPaths,
     queue: &ReconciliationQueue,
     kind: &str,
     track: &str,
 ) -> Result<Vec<serde_json::Value>> {
+    job_events(
+        paths,
+        queue,
+        kind,
+        &format!("resource:postgres:{track}"),
+        None,
+    )
+    .await
+}
+
+async fn job_events(
+    paths: &PvPaths,
+    queue: &ReconciliationQueue,
+    kind: &str,
+    scope: &str,
+    catalog: Option<&ManagedResourceRuntimeCatalog>,
+) -> Result<Vec<serde_json::Value>> {
     let (client, server) = UnixStream::pair()?;
     let gateway_listeners = test_gateway_listeners()?;
-    let scope = format!("resource:postgres:{track}");
     let mut transport = protocol::transport(client);
     let request = crate::jobs::run_job(
         paths.clone(),
@@ -877,14 +1038,14 @@ async fn postgres_job_events(
         queue.clone(),
         protocol::transport(server),
         kind,
-        &scope,
-        None,
+        scope,
+        catalog,
     );
     let read = async {
         let response = transport
             .next()
             .await
-            .context("missing response to PostgreSQL job")??;
+            .context("missing daemon job response")??;
         let response: DaemonResponse = serde_json::from_str(&response)?;
         if response.status() == ResponseStatus::Error {
             assert_eq!(response.job_id(), None);
