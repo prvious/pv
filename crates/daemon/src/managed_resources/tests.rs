@@ -624,6 +624,7 @@ async fn postgres_restart_checks_edits_and_replaces_only_the_running_track() -> 
         "log_min_duration_statement = 1000\n",
         "log_min_duration_statement = 2000\n",
         "pg_stat_statements.track = 'invalid'\n",
+        "shared_preload_libraries = 'pg_stat_statements'\n",
     );
     state::fs::write_sensitive_file(&config, edits)?;
     crate::project_env::reconcile_project_env(&paths, &project.id).await?;

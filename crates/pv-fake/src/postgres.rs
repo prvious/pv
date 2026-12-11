@@ -116,7 +116,6 @@ pub(crate) fn initdb(argv: &[String]) -> Result<u8> {
 /// Handles PV's pinned configuration and one-shot `-C` checks.
 pub(crate) async fn start(argv: &[String], scenario: &FakeSettings) -> Result<Postgres> {
     let (mut data_dir, mut host, mut port) = (None, None, None);
-    let mut pg_stat_statements_preloaded = false;
     let mut check = false;
     let mut arguments = argv.iter().skip(1);
     while let Some(flag) = arguments.next() {
@@ -133,18 +132,7 @@ pub(crate) async fn start(argv: &[String], scenario: &FakeSettings) -> Result<Po
                 Some(("unix_socket_directories", "")) => {}
                 Some(("dynamic_library_path", "$libdir")) => {}
                 Some(("logging_collector", "off") | ("log_destination", "stderr")) => {}
-                Some(("shared_preload_libraries", libraries)) => {
-                    pg_stat_statements_preloaded = libraries
-                        .split(',')
-                        .any(|name| name == "pg_stat_statements");
-                }
-                Some((
-                    "hba_file"
-                    | "ident_file"
-                    | "cron.database_name"
-                    | "cron.use_background_workers",
-                    _,
-                )) => {}
+                Some(("hba_file" | "ident_file", _)) => {}
                 _ => bail!("unexpected postgres setting {value}"),
             },
             _ => bail!("unexpected postgres argument {flag}"),
@@ -178,6 +166,12 @@ pub(crate) async fn start(argv: &[String], scenario: &FakeSettings) -> Result<Po
         writeln!(io::stdout(), "{locks}")?;
         return Ok(Postgres::Exited(0));
     }
+    let pg_stat_statements_preloaded =
+        file_setting("shared_preload_libraries").is_some_and(|libraries| {
+            libraries
+                .split(',')
+                .any(|name| name.trim() == "pg_stat_statements")
+        });
     let password = state::fs::read_to_string(&data_dir.join("initdb.password"))?;
     let cluster = Arc::new(Cluster {
         username: state::fs::read_to_string(&data_dir.join("initdb.username"))?,

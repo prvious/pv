@@ -20,8 +20,6 @@ expression: snapshot
         "-c",
         "unix_socket_directories=",
         "-c",
-        "shared_preload_libraries=",
-        "-c",
         "dynamic_library_path=$libdir",
         "-c",
         "logging_collector=off",

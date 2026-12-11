@@ -427,7 +427,6 @@ fn postgres_arguments(context: &ManagedResourceRuntimeContext) -> Result<Vec<Str
         format!("listen_addresses={RESOURCE_HOST}"),
         format!("port={port}"),
         "unix_socket_directories=".to_owned(),
-        "shared_preload_libraries=".to_owned(),
         "dynamic_library_path=$libdir".to_owned(),
         "logging_collector=off".to_owned(),
         "log_destination=stderr".to_owned(),

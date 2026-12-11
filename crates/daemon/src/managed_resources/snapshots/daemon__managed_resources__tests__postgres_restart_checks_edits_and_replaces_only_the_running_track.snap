@@ -5,7 +5,7 @@ expression: snapshot
 (
     "# PostgreSQL settings shared by every Project using track 16.\n# To apply changes, run pv postgres:restart 16.\n",
     Some(
-        "Restarted postgres track 16",
+        "Restarted postgres track 16 with warnings: PostgreSQL did not apply pg_stat_statements.track from <tempdir>/home/.pv/resources/postgres/16/etc/postgresql.conf:6: setting could not be applied",
     ),
     [
         Object {
@@ -34,7 +34,11 @@ expression: snapshot
             "type": String("log"),
         },
         Object {
-            "summary": String("Restarted postgres track 16"),
+            "message": String("warning: PostgreSQL did not apply pg_stat_statements.track from <tempdir>/home/.pv/resources/postgres/16/etc/postgresql.conf:6: setting could not be applied"),
+            "type": String("log"),
+        },
+        Object {
+            "summary": String("Restarted postgres track 16 with warnings: PostgreSQL did not apply pg_stat_statements.track from <tempdir>/home/.pv/resources/postgres/16/etc/postgresql.conf:6: setting could not be applied"),
             "type": String("job_completed"),
         },
     ],

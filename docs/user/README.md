@@ -249,7 +249,7 @@ If PV stops or removes the track while the restart is queued, the restart is ski
 
 After PostgreSQL is ready, PV warns about any settings it did not apply from your configuration or its included files, and saves those warnings in `pv jobs`.
 
-PV pins `data_directory`, `hba_file`, `ident_file`, `listen_addresses`, `port`, `unix_socket_directories`, `shared_preload_libraries`, and `dynamic_library_path` for each track. PV also pins `logging_collector = off` and `log_destination = stderr` so PostgreSQL diagnostics reach the track log. If pg_cron is preloaded, PV pins `cron.database_name = postgres` and `cron.use_background_workers = on`.
+PV pins `data_directory`, `hba_file`, `ident_file`, `listen_addresses`, `port`, `unix_socket_directories`, and `dynamic_library_path` for each track. PV also pins `logging_collector = off` and `log_destination = stderr` so PostgreSQL diagnostics reach the track log.
 
 ## Update
 

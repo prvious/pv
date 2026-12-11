@@ -964,7 +964,6 @@ pub(super) fn postgres_stop_fixture(
         "listen_addresses=127.0.0.1".to_owned(),
         format!("port={}", pv_fake::port()?),
         "unix_socket_directories=".to_owned(),
-        "shared_preload_libraries=".to_owned(),
         "dynamic_library_path=$libdir".to_owned(),
         "logging_collector=off".to_owned(),
         "log_destination=stderr".to_owned(),
