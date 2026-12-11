@@ -170,10 +170,19 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install PHP runtime dependency
+        if: matrix.platform == 'darwin-arm64'
         run: |
           set -eu
           brew update
           brew install php pkgconf
+
+      - name: Isolate Intel runner OpenSSL headers
+        if: matrix.platform == 'darwin-amd64'
+        run: |
+          # curl otherwise compiles against the runner's headers and links StaticPHP's OpenSSL.
+          if [ -e /usr/local/include/openssl ] || [ -L /usr/local/include/openssl ]; then
+            sudo -n mv /usr/local/include/openssl "$RUNNER_TEMP/pv-host-openssl-headers"
+          fi
 
       - name: Build PHP and FrankenPHP artifacts
         env:
