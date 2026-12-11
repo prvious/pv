@@ -7063,9 +7063,22 @@ mod tests {
 
     #[tokio::test]
     async fn update_job_reports_blocked_php_and_updates_composer() -> anyhow::Result<()> {
-        for (case, all_blocked) in [
-            ("update_job_reports_blocked_php_and_updates_composer", false),
-            ("update_job_succeeds_when_every_track_is_blocked", true),
+        for (case, all_blocked, missing_frankenphp_pointer) in [
+            (
+                "update_job_reports_blocked_php_and_updates_composer",
+                false,
+                false,
+            ),
+            (
+                "update_job_succeeds_when_every_track_is_blocked",
+                true,
+                false,
+            ),
+            (
+                "update_job_rejects_pair_with_missing_frankenphp_pointer",
+                false,
+                true,
+            ),
         ] {
             let tempdir = tempdir()?;
             let paths = PvPaths::for_home(tempdir.path().join("home"));
@@ -7078,6 +7091,15 @@ mod tests {
                     PHP_TEST_TRACK,
                     PHP_TEST_ARTIFACT_VERSION,
                     executable,
+                )?;
+            }
+            if missing_frankenphp_pointer {
+                state::fs::delete_file(
+                    &paths
+                        .resources()
+                        .join("frankenphp")
+                        .join(PHP_TEST_TRACK)
+                        .join("current"),
                 )?;
             }
             seed_installed_artifact(
@@ -7099,16 +7121,21 @@ mod tests {
             let resources = manifest["resources"]
                 .as_array_mut()
                 .ok_or_else(|| anyhow::anyhow!("missing resource fixtures"))?;
+            let frankenphp_version = if missing_frankenphp_pointer {
+                "8.5.1-pv1"
+            } else {
+                PHP_TEST_ARTIFACT_VERSION
+            };
             for (resource, track, version) in [
                 ("caddy", CADDY_TEST_TRACK, CADDY_TEST_ARTIFACT_VERSION),
                 ("php", PHP_TEST_TRACK, "8.5.1-pv1"),
-                ("frankenphp", PHP_TEST_TRACK, PHP_TEST_ARTIFACT_VERSION),
+                ("frankenphp", PHP_TEST_TRACK, frankenphp_version),
             ] {
                 let upstream_version = version.strip_suffix("-pv1").unwrap_or(version);
                 let url = format!("https://artifacts.example.test/{resource}-{version}-any.tar.gz");
                 let mut artifact =
                     manifest_artifact(version, upstream_version, &url, &"0".repeat(64), 1);
-                if resource == "frankenphp" {
+                if resource == "frankenphp" && !missing_frankenphp_pointer {
                     artifact["revoked"] = json!(true);
                     artifact["revocation_reason"] = json!("bad build");
                 }
@@ -7142,7 +7169,9 @@ mod tests {
                     .iter()
                     .find(|row| row.resource == resource)
                     .ok_or_else(|| anyhow::anyhow!("missing update check for {resource}"))?;
-                let expected = if all_blocked {
+                let expected = if missing_frankenphp_pointer && resource == "frankenphp" {
+                    protocol::ManagedResourceUpdateStatus::Failed
+                } else if all_blocked {
                     protocol::ManagedResourceUpdateStatus::Blocked
                 } else {
                     status
@@ -7174,6 +7203,22 @@ mod tests {
             let completion = events
                 .last()
                 .ok_or_else(|| anyhow::anyhow!("missing update completion event"))?;
+            if missing_frankenphp_pointer {
+                assert_eq!(completion["type"], "job_failed", "{completion}");
+                assert_eq!(job.status, state::JobStatus::Failed);
+                assert!(
+                    job.error.as_deref().is_some_and(
+                        |error| error.contains("invalid artifact layout for `frankenphp`")
+                    ),
+                    "{job:?}"
+                );
+                assert!(
+                    events
+                        .iter()
+                        .all(|event| event["type"] != "download_progress")
+                );
+                continue;
+            }
             assert_eq!(completion["type"], "job_completed", "{completion}");
             assert_eq!(job.status, state::JobStatus::Succeeded);
             assert_eq!(completion["summary"].as_str(), job.summary.as_deref());

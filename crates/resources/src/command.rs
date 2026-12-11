@@ -1429,9 +1429,29 @@ impl ManagedResourceCommands {
             }
             Err(error) => return Err(error.into()),
         };
-        let tracks = installed_tracks
+        let mut php_pair_failures = BTreeMap::new();
+        let validated_tracks = installed_tracks
             .into_iter()
-            .map(|track| match self.validate_installed_track(&track) {
+            .map(|track| {
+                let validation = self.validate_installed_track(&track);
+                if let Err(error) = &validation
+                    && is_php_pair_member(track.resource_name())
+                {
+                    php_pair_failures.insert(
+                        track.track().clone(),
+                        format!(
+                            "paired {} {} failed validation: {error}",
+                            track.resource_name(),
+                            track.track()
+                        ),
+                    );
+                }
+                (track, validation)
+            })
+            .collect::<Vec<_>>();
+        let tracks = validated_tracks
+            .into_iter()
+            .map(|(track, validation)| match validation {
                 Err(error) => ManagedResourceUpdateCheckTrack::without_candidate(
                     track,
                     ManagedResourceUpdateStatus::Failed,
@@ -1439,7 +1459,17 @@ impl ManagedResourceCommands {
                     None,
                 ),
                 Ok(()) => {
-                    check_installed_track_update(track, refresh.manifest(), self.target_platform)
+                    let pair_failure = if is_php_pair_member(track.resource_name()) {
+                        php_pair_failures.remove(track.track())
+                    } else {
+                        None
+                    };
+                    check_installed_track_update(
+                        track,
+                        refresh.manifest(),
+                        self.target_platform,
+                        pair_failure,
+                    )
                 }
             })
             .collect();
@@ -1747,6 +1777,19 @@ impl ManagedResourceUpdateCheckTrack {
             blocked_by: None,
             reason: Some(reason),
         }
+    }
+
+    fn blocked_with_reason(
+        track: ManagedResourceTrack,
+        reason: String,
+        current_revocation: Option<ManagedResourceUpdateRevocation>,
+    ) -> Self {
+        let status = if current_revocation.is_some() {
+            ManagedResourceUpdateStatus::Revoked
+        } else {
+            ManagedResourceUpdateStatus::Blocked
+        };
+        Self::without_candidate(track, status, reason, current_revocation)
     }
 
     pub fn status(&self) -> ManagedResourceUpdateStatus {
@@ -2058,12 +2101,17 @@ fn blocked_metadata_reason(
     }
 }
 
+fn is_php_pair_member(resource: &ResourceName) -> bool {
+    matches!(resource.as_str(), "php" | "frankenphp")
+}
+
 fn check_installed_track_update(
     track: ManagedResourceTrack,
     manifest: &ArtifactManifest,
     target_platform: TargetPlatform,
+    pair_failure: Option<String>,
 ) -> ManagedResourceUpdateCheckTrack {
-    let is_php_pair = matches!(track.resource_name().as_str(), "php" | "frankenphp");
+    let is_php_pair = is_php_pair_member(track.resource_name());
     let current_artifact = manifest.select_artifact(
         track.resource_name(),
         track.track(),
@@ -2092,6 +2140,14 @@ fn check_installed_track_update(
         }
     };
 
+    if let Some(reason) = pair_failure {
+        return ManagedResourceUpdateCheckTrack::blocked_with_reason(
+            track,
+            reason,
+            current_revocation,
+        );
+    }
+
     let selection = match track.resource_name().as_str() {
         "php" => manifest
             .select_php_pair(track.track(), target_platform)
@@ -2104,14 +2160,8 @@ fn check_installed_track_update(
     let selection = match selection {
         Ok(selection) => selection,
         Err(error) if metadata_blocks_update(&error) => {
-            let status = if current_revocation.is_some() {
-                ManagedResourceUpdateStatus::Revoked
-            } else {
-                ManagedResourceUpdateStatus::Blocked
-            };
-            return ManagedResourceUpdateCheckTrack::without_candidate(
+            return ManagedResourceUpdateCheckTrack::blocked_with_reason(
                 track,
-                status,
                 error.to_string(),
                 current_revocation,
             );
