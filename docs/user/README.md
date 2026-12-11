@@ -235,6 +235,38 @@ pv mysql:uninstall 8.4 --prune --force
 
 If a Project still declares a forced-uninstalled track, reconciliation fails until you remove that declaration or explicitly reinstall the track.
 
+## Coding Agents
+
+Give coding agents a skill that explains how to work with PV and a short note in the project's agent instructions.
+
+### Install the `pv` skill
+
+The [`pv` skill](../../skills/pv/SKILL.md) covers finding a Project's URL and databases, checking a new Git worktree, changing PHP or services, verifying over HTTPS, and troubleshooting. The skill's source lives in `prvious/pv`, and a copy is published to the [Prvious skill catalogue](https://github.com/prvious/skills) at each stable release. Install the published skill into your project with the `skills` CLI.
+
+```shell
+npx skills add prvious/skills --skill pv
+```
+
+For a manual install, copy the catalogue's `skills/pv/` directory to the location your agent reads.
+
+### Point agents at PV
+
+Add this to the project's `AGENTS.md`. It names no hostnames or credentials, so it is safe to commit:
+
+```markdown
+## Local environment
+
+PV (https://github.com/prvious/pv) manages this project's local environment. Run `pv list --json` to find the serving mode, hostname and recorded service tracks. Use the HTTPS `.test` URL for a served Project. In proxy mode, start the app's upstream server on the configured loopback port. Resource-only Projects have no URL. Use the `pv` skill to find database names and check readiness. For PHP commands, use `~/.pv/bin/php` if `php` on `PATH` resolves elsewhere.
+```
+
+By default, Claude Code 2.1.277 and later reads `AGENTS.md` directly when it finds no project `CLAUDE.md`, `.claude/CLAUDE.md` or `CLAUDE.local.md` in the working directory or above it. If you use `CLAUDE.md`, add `@AGENTS.md` on its own line there or put the same section there. [Claude Code project instructions](https://code.claude.com/docs/en/memory#agentsmd)
+
+### Laravel Boost
+
+Laravel Boost loads `.md` and `.blade.php` guidelines from `.ai/guidelines/`. If Boost is configured to generate guidelines, save the section above as `.ai/guidelines/pv.md` and run `php artisan boost:update`.
+
+Boost can add its Herd guideline when the configured app URL contains `.test` and Herd is installed. It skips that guideline when Sail is selected. If Boost adds the Herd guideline to your PV project, add `'herd'` to `guidelines.exclude` in `config/boost.php` and run `php artisan boost:update` again.
+
 ## Update
 
 Preview app, privileged-helper, and installed Managed Resource updates:
