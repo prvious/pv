@@ -210,6 +210,25 @@ pv project:env acme.test --json
 
 `pv project:env` prints generated secrets because it is the explicit Project environment command.
 
+#### SQL Server on macOS
+
+For SQL Server connections, install the `msodbcsql18` formula using Homebrew's standard prefix for your Mac's architecture. PV's PHP looks for the driver's unixODBC registration in Homebrew's default configuration directory, `/opt/homebrew/etc` on Apple Silicon. You manage the driver installation separately from PV. [Microsoft's ODBC Driver 18 installation instructions](https://learn.microsoft.com/en-us/sql/connect/odbc/linux-mac/install-microsoft-odbc-driver-sql-server-macos)
+
+Request the bundled PHP extensions in `pv.yml`:
+
+```yaml
+php:
+  extensions:
+    - sqlsrv
+    - pdo_sqlsrv
+```
+
+If you already have a PHP track installed, run `pv php:update` once the PHP artifacts with this fix are published so your served pages use the updated FrankenPHP build.
+
+In Laravel's `config/database.php`, use the `sqlsrv` driver and set `host` and `port` separately, for example `127.0.0.1` and `1433`. The connector uses SQL Server's `host,port` format in the PDO connection string. Set `encrypt` to `'yes'`. For a local server with a self-signed certificate, set `trust_server_certificate` to `'yes'`. Use `'no'` or omit it for a server with a trusted certificate. [Laravel's SQL Server connector](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Database/Connectors/SqlServerConnector.php)
+
+On Linux, PV warns that these extensions are unavailable when a Project requests them.
+
 ## Managed Resources
 
 PV manages runtime artifacts as desired state. Install, update, list, and uninstall commands are available per resource:

@@ -152,33 +152,6 @@ csv_contains() {
   esac
 }
 
-csv_without() {
-  list=$1
-  shift
-
-  result=
-  old_ifs=$IFS
-  IFS=,
-  for item in $list; do
-    [ -n "$item" ] || continue
-    skip=
-    for excluded in "$@"; do
-      if [ "$item" = "$excluded" ]; then
-        skip=1
-        break
-      fi
-    done
-    [ -z "$skip" ] || continue
-    if [ -z "$result" ]; then
-      result=$item
-    else
-      result=$result,$item
-    fi
-  done
-  IFS=$old_ifs
-  printf '%s\n' "$result"
-}
-
 ensure_pkg_config() {
   if [ -z "${PKG_CONFIG:-}" ]; then
     if command -v pkg-config >/dev/null 2>&1; then
@@ -390,11 +363,6 @@ print_php_env frankenphp "$frankenphp_env_file"
   [ "$PV_DEPLOYMENT_TARGET" = "$PHP_DEPLOYMENT_TARGET" ] || die "PHP pair metadata mismatch: deployment targets differ"
 }
 
-PHP_ARTIFACT_OPTIONAL_EXTENSIONS=$PHP_OPTIONAL_EXTENSIONS
-# StaticPHP builds SQL Server modules for php-cli, but FrankenPHP's embedded
-# php-cli does not report them as loaded. Do not advertise broken optional modules.
-FRANKENPHP_ARTIFACT_OPTIONAL_EXTENSIONS=$(csv_without "$PHP_OPTIONAL_EXTENSIONS" sqlsrv pdo_sqlsrv)
-
 case "$PLATFORM" in
   darwin-arm64 | darwin-amd64)
     export MACOSX_DEPLOYMENT_TARGET="$PHP_DEPLOYMENT_TARGET"
@@ -448,6 +416,11 @@ fi
       # frameworks from the LDFLAGS used by PHP's configure link checks.
       SPC_CMD_VAR_PHP_MAKE_EXTRA_LDFLAGS="-Wl,-export_dynamic -framework CoreFoundation -framework CoreServices -framework SystemConfiguration"
       frankenphp_LDFLAGS="-Wl,-export_dynamic"
+      # The SQL Server modules need GNU iconv from StaticPHP's linked libiconv.
+      # Add its symbols to the exports StaticPHP derives from libphp.a.
+      if csv_contains "$PHP_OPTIONAL_EXTENSIONS" sqlsrv || csv_contains "$PHP_OPTIONAL_EXTENSIONS" pdo_sqlsrv; then
+        frankenphp_LDFLAGS="$frankenphp_LDFLAGS -Wl,-exported_symbol,_libiconv,-exported_symbol,_libiconv_open,-exported_symbol,_libiconv_close"
+      fi
       ;;
     linux-amd64 | linux-arm64)
       # Cgo must find FrankenPHP's types.h before libwebp's namesake header.
@@ -616,7 +589,7 @@ stage_artifact php \
   "$PHP_SOURCE_URL" \
   "$PHP_SOURCE_SHA256" \
   php \
-  "$PHP_ARTIFACT_OPTIONAL_EXTENSIONS"
+  "$PHP_OPTIONAL_EXTENSIONS"
 
 stage_artifact frankenphp \
   "$FRANKENPHP_UPSTREAM_VERSION" \
@@ -624,7 +597,7 @@ stage_artifact frankenphp \
   "$FRANKENPHP_SOURCE_URL" \
   "$FRANKENPHP_SOURCE_SHA256" \
   frankenphp \
-  "$FRANKENPHP_ARTIFACT_OPTIONAL_EXTENSIONS"
+  "$PHP_OPTIONAL_EXTENSIONS"
 
 write_staged_artifact php \
   "$PHP_UPSTREAM_VERSION" \
@@ -634,7 +607,7 @@ write_staged_artifact php \
   "$PHP_MINIMUM_PV_VERSION" \
   "$PHP_PV_BUILD_REVISION" \
   "$PHP_EXPECTED_EXTENSIONS" \
-  "$PHP_ARTIFACT_OPTIONAL_EXTENSIONS"
+  "$PHP_OPTIONAL_EXTENSIONS"
 
 write_staged_artifact frankenphp \
   "$FRANKENPHP_UPSTREAM_VERSION" \
@@ -644,7 +617,7 @@ write_staged_artifact frankenphp \
   "$FRANKENPHP_MINIMUM_PV_VERSION" \
   "$FRANKENPHP_PV_BUILD_REVISION" \
   "$PHP_EXPECTED_EXTENSIONS" \
-  "$FRANKENPHP_ARTIFACT_OPTIONAL_EXTENSIONS" \
+  "$PHP_OPTIONAL_EXTENSIONS" \
   --source-input frankenphp "$FRANKENPHP_SOURCE_URL" "$FRANKENPHP_SOURCE_SHA256" \
   --source-input php "$PHP_SOURCE_URL" "$PHP_SOURCE_SHA256"
 

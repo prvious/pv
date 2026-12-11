@@ -159,26 +159,17 @@ case "${1:-}" in
   php-server)
     shift
     listen=
-    root=
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --listen)
           shift
           listen=${1:-}
           ;;
-        --root)
-          shift
-          root=${1:-}
-          ;;
       esac
       shift
     done
     [ "$listen" != "127.0.0.1:48123" ] || exit 70
-    phpinfo_state=missing-phpinfo
-    if [ -n "$root" ] && grep -F 'phpinfo(INFO_CONFIGURATION);' "$root/index.php" >/dev/null; then
-      phpinfo_state=phpinfo
-    fi
-    printf 'php-server %s %s\n' "$listen" "$phpinfo_state" >>"$PV_FRANKENPHP_LOG"
+    printf 'php-server %s\n' "$listen" >>"$PV_FRANKENPHP_LOG"
     exec sleep 60
     ;;
   *) exit 99 ;;
@@ -192,8 +183,10 @@ set -eu
 i=0
 while [ "$i" -lt 5 ]; do
   if grep -F 'php-server 127.0.0.1:' "$PV_FRANKENPHP_LOG" >/dev/null; then
-    printf '%s\n' 'pv-frankenphp-ok'
-    printf '%s\n' 'Configuration File (php.ini) Path => /var/empty/com.prvious.pv/php'
+    printf '%s\n' 'pv-frankenphp-ok' 'json' \
+      'PHP_CONFIG_FILE_PATH=/var/empty/com.prvious.pv/php' \
+      'PHP_CONFIG_FILE_SCAN_DIR=/var/empty/com.prvious.pv/php/conf.d' \
+      'php_ini_loaded_file='
     exit 0
   fi
   i=$((i + 1))
@@ -222,11 +215,7 @@ exit 28
         "php-cli -r version\nphp-cli -r extensions\nphp-cli -r mbregex\nphp-cli -r capabilities\nphp-server 127.0.0.1:"
     ));
     assert!(
-        frankenphp_log.contains(" phpinfo\n"),
-        "smoke hook should serve phpinfo(INFO_CONFIGURATION): {frankenphp_log}"
-    );
-    assert!(
-        !frankenphp_log.contains("php-server 127.0.0.1:48123 "),
+        !frankenphp_log.contains("php-server 127.0.0.1:48123\n"),
         "smoke hook should not use the old fixed loopback port: {frankenphp_log}"
     );
 
@@ -293,8 +282,10 @@ esac
         r#"#!/bin/sh
 set -eu
 if grep -F 'php-server' "$PV_FRANKENPHP_LOG" >/dev/null; then
-  printf '%s\n' 'pv-frankenphp-ok'
-  printf '%s\n' 'Configuration File (php.ini) Path => /var/empty/com.prvious.pv/php'
+  printf '%s\n' 'pv-frankenphp-ok' 'json' \
+    'PHP_CONFIG_FILE_PATH=/var/empty/com.prvious.pv/php' \
+    'PHP_CONFIG_FILE_SCAN_DIR=/var/empty/com.prvious.pv/php/conf.d' \
+    'php_ini_loaded_file='
   exit 0
 fi
 exit 28
@@ -760,7 +751,7 @@ esac
 }
 
 #[test]
-fn php_smoke_rejects_usr_local_ini_path_from_frankenphp_response() -> Result<()> {
+fn php_frankenphp_smoke_checks_extensions_and_ini_path_over_http() -> Result<()> {
     let tempdir = tempdir()?;
     let artifact_root = tempdir.path().join("artifact");
     let artifact_bin = artifact_root.join("bin");
@@ -768,6 +759,15 @@ fn php_smoke_rejects_usr_local_ini_path_from_frankenphp_response() -> Result<()>
 
     create_dir_all(&artifact_bin)?;
     create_dir_all(&command_bin)?;
+    let metadata_dir = artifact_root.join("share/pv");
+    create_dir_all(&metadata_dir)?;
+    write_file(
+        &metadata_dir.join("php-extensions.json"),
+        r#"[
+  {"name":"sqlsrv","load_kind":"extension","path":"lib/php/extensions/sqlsrv.so"},
+  {"name":"pdo_sqlsrv","load_kind":"extension","path":"lib/php/extensions/pdo_sqlsrv.so"}
+]"#,
+    )?;
     write_executable(
         &artifact_bin.join("frankenphp"),
         r#"#!/bin/sh
@@ -782,6 +782,9 @@ case "${1:-}" in
       exit 0
     elif [ "$code" = 'foreach (get_loaded_extensions() as $extension) { echo $extension, PHP_EOL; }' ]; then
       printf '%s\n' 'json'
+      if [ -n "${PHP_INI_SCAN_DIR:-}" ]; then
+        printf '%s\n' 'sqlsrv' 'pdo_sqlsrv'
+      fi
     elif printf '%s' "$code" | grep -F 'gd_info()' >/dev/null; then
       exit 0
     else
@@ -800,27 +803,46 @@ esac
         r#"#!/bin/sh
 set -eu
 printf '%s\n' 'pv-frankenphp-ok'
-printf '%s\n' 'Loaded Configuration File => /usr/local/etc/php/php.ini'
+[ -f "$PHP_INI_SCAN_DIR/10-sqlsrv.ini" ]
+[ -f "$PHP_INI_SCAN_DIR/20-pdo_sqlsrv.ini" ]
+printf '%s\n' 'json' 'sqlsrv'
+if [ "$PV_TEST_FRANKENPHP_RESPONSE" != missing-module ]; then
+  printf '%s\n' 'pdo_sqlsrv'
+fi
+config_path=/var/empty/com.prvious.pv/php
+if [ "$PV_TEST_FRANKENPHP_RESPONSE" = unsafe-config-path ]; then
+  config_path=/usr/local/etc/php
+fi
+printf '%s\n' "PHP_CONFIG_FILE_PATH=$config_path" \
+  'PHP_CONFIG_FILE_SCAN_DIR=/var/empty/com.prvious.pv/php/conf.d' 'php_ini_loaded_file='
 "#,
     )?;
 
     let smoke_hook = php_smoke_hook();
-    let output = StdCommand::new(smoke_hook)
-        .arg(&artifact_root)
-        .env(
-            "PATH",
-            format!("{command_bin}:/usr/bin:/bin:/usr/sbin:/sbin"),
-        )
-        .env("PV_EXPECTED_EXTENSIONS", "json")
-        .env("PV_UPSTREAM_VERSION", "8.4.20-frankenphp1.12.3")
-        .output()?;
+    for (response, status) in [
+        ("complete", 0),
+        ("missing-module", 43),
+        ("unsafe-config-path", 46),
+    ] {
+        let output = StdCommand::new(&smoke_hook)
+            .arg(&artifact_root)
+            .env(
+                "PATH",
+                format!("{command_bin}:/usr/bin:/bin:/usr/sbin:/sbin"),
+            )
+            .env_remove("PHP_INI_SCAN_DIR")
+            .env("PV_TEST_FRANKENPHP_RESPONSE", response)
+            .env("PV_EXPECTED_EXTENSIONS", "json")
+            .env("PV_UPSTREAM_VERSION", "8.4.20-frankenphp1.12.3")
+            .output()?;
 
-    assert!(
-        !output.status.success(),
-        "smoke hook should reject unsafe FrankenPHP ini fallback: {}",
-        command_output_debug(&output)
-    );
-    assert_eq!(output.status.code(), Some(46));
+        assert_eq!(
+            output.status.code(),
+            Some(status),
+            "{response}: {}",
+            command_output_debug(&output)
+        );
+    }
 
     Ok(())
 }
@@ -955,7 +977,7 @@ argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-
 }
 
 #[test]
-fn php_pair_build_smoke_skips_frankenphp_sqlsrv_extension_metadata() -> Result<()> {
+fn php_macos_pair_builds_sqlsrv_extensions_for_both_artifacts() -> Result<()> {
     let run = run_php_build_recipe_smoke_with_options(BuildRecipeOptions {
         php_optional_extensions: "redis,sqlsrv,pdo_sqlsrv,xdebug",
         ..default_build_recipe_options()
@@ -966,14 +988,12 @@ fn php_pair_build_smoke_skips_frankenphp_sqlsrv_extension_metadata() -> Result<(
         "build recipe failed: {}",
         command_output_debug(&run.output)
     );
-    assert_eq!(
-        build_recipe_record_php_extension_names(run.php_record_json.as_deref())?,
-        vec!["pdo_sqlsrv", "redis", "sqlsrv", "xdebug"]
-    );
-    assert_eq!(
-        build_recipe_record_php_extension_names(run.frankenphp_record_json.as_deref())?,
-        vec!["redis", "xdebug"]
-    );
+    for record in [&run.php_record_json, &run.frankenphp_record_json] {
+        assert_eq!(
+            build_recipe_record_php_extension_names(record.as_deref())?,
+            ["pdo_sqlsrv", "redis", "sqlsrv", "xdebug"]
+        );
+    }
 
     Ok(())
 }
