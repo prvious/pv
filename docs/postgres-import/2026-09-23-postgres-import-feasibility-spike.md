@@ -1,5 +1,7 @@
 # PostgreSQL import feasibility spike
 
+Historical: this is #399's feasibility report as of [`e56b830`](https://github.com/prvious/pv/tree/e56b830edea4cc873f5a92961f50cd8735a66844), kept for reference. The `postgres-import` crate, the `it/fixtures/postgres-import` scripts and the `DESIGN.md` text it mentions exist on that branch, not in this repository. This repository's PostgreSQL artifacts are 17.12 and 18.7. To run the scripts, see the [fixtures document](2026-09-23-postgres-import-feasibility-fixtures.md).
+
 Status: partial spike for #351. Multi-database `pg_dumpall` support is required in this PR. No dump from this corpus is safe to execute against a PV-managed cluster yet.
 
 ## Reproduce the corpus
