@@ -210,7 +210,7 @@ Linux setup checks sudo, certutil, the user's systemd session and an active syst
 `pv setup` performs PV's required macOS bootstrap steps:
 
 - Create `/etc/resolver/test` so macOS sends `.test` lookups to PV's internal DNS resolver.
-- Trust PV's local CA in the macOS System keychain.
+- Trust PV's local CA for browsers and managed PHP.
 - Register the PV daemon as a per-user `launchd` LaunchAgent with `KeepAlive` so macOS starts it after login and can restart it after crashes.
 - Start the PV daemon immediately after registration.
 - Record desired state for the default Managed Resource versions, then request daemon reconciliation.
@@ -326,27 +326,27 @@ When a Project's PHP track or optional extension set changes, PV reconfigures on
 
 `pv ca:*` commands remain available as lower-level trust inspection and repair commands even though `pv setup` handles first-time CA trust.
 
-`pv ca:trust` generates PV's local CA if it is missing, then trusts it in the macOS System keychain.
+`pv ca:trust` generates PV's local CA if it is missing. The public certificate is `~/.pv/certificates/ca.pem`.
 
-`pv ca:untrust` removes trust from the macOS System keychain but does not delete local CA files. Full CA file deletion belongs to `pv uninstall --prune`.
+On macOS, the helper trusts the CA in the System keychain for browsers and installs the public certificate in OpenSSL's default directory, `/etc/ssl/certs`, for PV's PHP and Composer. The helper uses `/usr/bin/openssl x509 -subject_hash` to determine the name and takes the first free numeric suffix when another entry occupies an earlier slot. It atomically installs a root-owned, mode `0644` file. PHP uses Apple's `/etc/ssl/cert.pem` for public roots and does not read authorities added to the keychain.
+
+`pv ca:untrust` and `pv uninstall` remove System keychain trust by fingerprint. The macOS helper also removes every regular file in the OpenSSL directory whose certificate has PV’s local CA subject and signing properties, including older CAs and copies left after the local files were removed. Only `pv uninstall --prune` deletes the local CA files. New PHP handshakes can read a newly installed certificate without a worker restart. A running worker may cache a removed certificate until it restarts.
 
 PV manages CA trust exclusively through its commands and disables Caddy's automatic trust installation in the Gateway.
-
-PV's local CA files are user-specific and live under `~/.pv/certificates/`. Trust is installed into the macOS System keychain so browsers trust Project certificates.
 
 On Linux, the helper installs PV's public CA as a fingerprint-named anchor in the distribution's system trust store and runs `update-ca-certificates` or `update-ca-trust`. Inspection verifies that the generated CA bundle contains the certificate. The CLI runs `certutil` as the user to add, inspect, repair trust flags, and remove PV's nickname in each browser NSS database: `~/.pki/nssdb`, existing Chromium databases under `~/.local/share/pki/nssdb` and Snap, and existing Firefox profiles under `$XDG_CONFIG_HOME/mozilla/firefox` (default `~/.config/mozilla/firefox`), `~/.mozilla/firefox` and Snap. Trust creates the primary NSS database when absent; inspection does not create files. Every external trust command uses the existing bounded platform command runner. `pv ca:*`, `pv doctor`, and `pv status` report browser trust per database. Rerunning trust repairs browser entries even when system trust is already current. Untrust removes PV entries from both stores while retaining local CA files and unrelated certificates.
 
 DNS is always on while PV is installed. `pv setup` assigns the DNS port when `pv.db` has none and applies the system resolver configuration through the helper; `pv uninstall` removes it after stopping the daemon and then releases the port. The DNS port in `pv.db` is the only expected value; PV keeps no prepared copy of the resolver configuration. `pv dns:status` reports that port and the system resolver configuration.
 
-The daemon keeps `.test` DNS configured through the helper; it never changes CA trust or the Linux port setting. Every other privileged repair happens only from foreground commands such as `pv setup`. Port reservations and their failure handling follow the DNS rules above.
+The daemon keeps `.test` DNS configured through the helper. On the same health tick on macOS, it checks the OpenSSL certificate directory as the user and asks the helper to restore PV's certificate if it is missing and the CA remains trusted in the System keychain. Before installing or restoring the file, the helper requires the exact certificate's admin-domain trust settings to match the unconstrained SSL server root trust that PV sets. The health tick caches each certificate's subject hash by fingerprint and reports changes in repair failures. Keychain and Linux port changes are foreground operations. `pv status` and `pv doctor` suggest `pv ca:trust` for missing OpenSSL trust when the System keychain trust matches. They suggest `pv ca:untrust` for custom System keychain trust settings or when the OpenSSL directory holds a PV CA other than the current CA with unrestricted System keychain trust. Port reservations and their failure handling follow the DNS rules above.
 
 PV uses a separate minimal `pv-helper` executable registered as the system launchd job `com.prvious.pv.helper`. Launchd creates the restricted `/var/run/com.prvious.pv.helper.sock` and activates the helper on demand. Once activated, the helper serves sequential connections until launchd stops it, avoiding launchd restart throttling between related operations. Its LaunchDaemon writes startup and uncaptured child-process diagnostics to `/var/log/com.prvious.pv.helper.err.log`. The daemon, Gateway, DNS resolver, and all Managed Resources remain unprivileged. The helper supports one installing macOS account per machine. Helper removal is restricted to the original installing UID, so that account must remove it before setup by a replacement account; an unavailable owner requires manual administrator recovery.
 
-On Linux, the same protocol 4 helper is socket-activated by `pv-helper.socket` and `pv-helper.service` under `/etc/systemd/system/`. The executable is `/usr/local/libexec/pv/pv-helper` (root:root 0755); `/run/pv-helper.sock` belongs to the installing UID with mode 0600. The helper receives the listening socket through `listenfd`, authenticates every connection with `SO_PEERCRED` before decoding, and serves sequential connections until stopped. Its root-owned metadata is `/var/lib/pv/helper.json` (0600), with a root-only work directory and diagnostics at `/var/log/pv-helper.err.log`.
+On Linux, the same protocol 5 helper is socket-activated by `pv-helper.socket` and `pv-helper.service` under `/etc/systemd/system/`. The executable is `/usr/local/libexec/pv/pv-helper` (root:root 0755); `/run/pv-helper.sock` belongs to the installing UID with mode 0600. The helper receives the listening socket through `listenfd`, authenticates every connection with `SO_PEERCRED` before decoding, and serves sequential connections until stopped. Its root-owned metadata is `/var/lib/pv/helper.json` (0600), with a root-only work directory and diagnostics at `/var/log/pv-helper.err.log`.
 
 Linux install stages a root-owned candidate with sudo, checks its owner, mode and checksum, as macOS checks its staged helper, and runs that candidate's hidden root lifecycle command. The helper holds `/usr/local/libexec/.pv-helper-lifecycle.lock`, installs over system-bus systemd calls, and restores the previous installation on failure, like macOS. The lock stays outside the removable executable directory. After a failed fresh installation restores the prior absence, cleanup removes only empty helper directories; unexpected contents remain for recovery. Once installation has verified the new helper is ready, transaction-file cleanup failures are reported through the successful installation outcome as warnings. Removal works like macOS removal: it checks the socket unit belongs to the account, stops and disables the units with sudo `systemctl`, and deletes every helper file, leftover candidate and rollback files included. Read-only helper operations never invoke sudo.
 
-The helper accepts only versioned typed requests for status, DNS apply/removal, loopback port 80/443 inspection, CA trust apply/removal, and, on Linux, applying and removing PV's unprivileged-port setting. Requests cannot provide commands, executable paths, destination paths, raw configuration, environment behavior, or network operations. DNS content is generated internally for fixed system destinations. `CaApply` reads only the installing account's fixed PV CA path, validates PV CA metadata and the requested fingerprint, stages that exact certificate in the fixed root work path, revalidates it, and trusts it. The helper revalidates ownership, conflicts, arguments, and expected state before each mutation. `pv.db` remains the only desired-state source of truth; root-owned helper metadata contains only the installing UID, helper version, and protocol version.
+The helper accepts only versioned typed requests for status, DNS apply/removal, loopback port 80/443 inspection, CA trust apply/removal, restoring the OpenSSL CA on macOS, and, on Linux, applying and removing PV's unprivileged-port setting. Requests cannot provide commands, executable paths, destination paths, raw configuration, environment behavior, or network operations. DNS content is generated internally for fixed system destinations. `CaApply` reads only the installing account's fixed PV CA path, validates PV CA metadata and the requested fingerprint, stages that exact certificate in the fixed root work path, revalidates it, and trusts it. The helper revalidates ownership, conflicts, arguments, and expected state before each mutation. `pv.db` remains the only desired-state source of truth; root-owned helper metadata contains only the installing UID, helper version, and protocol version.
 
 The socket is restricted to the installing account, and the helper verifies the Unix peer UID before decoding and dispatching a bounded request. Protocol version is validated independently from app and helper versions. Install and replacement readiness uses a small protocol-neutral lifecycle probe, separate from the versioned operational request schema, so an app may verify a newly installed helper before activating a matching protocol update. Missing or incompatible helpers produce repair guidance to run `pv setup`; `pv doctor` reports cross-account authentication failures with guidance to use the original installing account or perform manual administrator recovery. Normal DNS and CA commands never fall back to `sudo`.
 
@@ -2020,11 +2020,11 @@ Run pv as a background LaunchAgent that starts on login. This daemon is responsi
 
 ## CA
 
-| command       | what it does                                        |
-| ------------- | --------------------------------------------------- |
-| pv ca:status  | Show pv local CA trust status                       |
-| pv ca:trust   | Trust pv's local CA in the macOS System keychain    |
-| pv ca:untrust | Remove pv's local CA from the macOS System keychain |
+| command       | what it does                  |
+| ------------- | ----------------------------- |
+| pv ca:status  | Show PV local CA trust status |
+| pv ca:trust   | Trust PV's local CA           |
+| pv ca:untrust | Remove trust for PV's local CA |
 
 ## DNS
 

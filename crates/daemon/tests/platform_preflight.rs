@@ -20,11 +20,13 @@ async fn public_daemon_starts_reject_unsupported_platform_without_side_effects()
     let results = [
         (
             "start",
-            RunningDaemon::start(paths.clone(), host).await.map(drop),
+            RunningDaemon::start(paths.clone(), host.clone())
+                .await
+                .map(drop),
         ),
         (
             "start_without_managed_resource_adapters",
-            RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host)
+            RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host.clone())
                 .await
                 .map(drop),
         ),
@@ -32,7 +34,7 @@ async fn public_daemon_starts_reject_unsupported_platform_without_side_effects()
             "start_without_managed_resource_adapters_with_manifest_client",
             RunningDaemon::start_without_managed_resource_adapters_with_manifest_client(
                 paths.clone(),
-                host,
+                host.clone(),
                 "https://artifacts.example.test/manifest.json",
                 client.clone(),
             )

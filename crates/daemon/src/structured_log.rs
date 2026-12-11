@@ -503,6 +503,42 @@ pub(crate) fn dns_resolver_not_repaired(paths: &PvPaths, port: u16, reason: &str
     );
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn openssl_ca_repaired(paths: &PvPaths) {
+    append_best_effort(
+        paths,
+        "info",
+        "runtime",
+        "openssl_ca_repaired",
+        "restored PV local CA in the OpenSSL certificate directory",
+        &[],
+    );
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn openssl_ca_repair_failure_cleared(paths: &PvPaths) {
+    append_best_effort(
+        paths,
+        "info",
+        "runtime",
+        "openssl_ca_repair_failure_cleared",
+        "OpenSSL CA directory repair is no longer needed",
+        &[],
+    );
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn openssl_ca_not_repaired(paths: &PvPaths, error: &str) {
+    append_best_effort(
+        paths,
+        "warn",
+        "runtime",
+        "openssl_ca_not_repaired",
+        "could not repair the OpenSSL CA directory",
+        &[("error", error)],
+    );
+}
+
 pub(crate) fn runtime_health_scan_failed(paths: &PvPaths, error: &str) {
     append_with_stderr_fallback(
         paths,

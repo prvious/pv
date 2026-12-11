@@ -1,13 +1,24 @@
+#[cfg(target_os = "macos")]
+use std::collections::{HashMap, hash_map::Entry};
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use platform::clock::{self, Limit};
+#[cfg(target_os = "macos")]
+use platform::{
+    CaFileState, PlatformError, TrustDomainState, inspect_local_ca_files, inspect_system_ca_trust,
+    openssl_ca_is_installed_with_hash,
+};
 use state::PvPaths;
 use tokio::io::AsyncRead;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
+#[cfg(target_os = "macos")]
+use crate::OpenSslCaHost;
 use crate::health::{
     RUNTIME_HEALTH_SCAN, RuntimeHealthScan, RuntimeRecoveryBackoff, scan_runtime_health,
 };
@@ -22,7 +33,7 @@ use crate::managed_resources::ManagedResourceRuntimeCatalog;
 use crate::reconciliation::{EnqueueResult, ReconciliationQueue, ReconciliationScope};
 use crate::structured_log;
 use crate::watcher::{ProjectConfigWatcher, WatchMessage};
-use crate::{DaemonError, DnsRepair, GatewayListenerHolder};
+use crate::{DaemonError, DnsRepair, GatewayListenerHolder, HostIntegration};
 use protocol::{
     DaemonCommand, DaemonRequest, DaemonResponse, DaemonTransport, PROTOCOL_VERSION, write_line,
 };
@@ -38,7 +49,7 @@ pub(crate) async fn serve(
     mut shutdown: oneshot::Receiver<()>,
     runtime_catalog: Option<Arc<ManagedResourceRuntimeCatalog>>,
     gateway_listeners: Arc<GatewayListenerHolder>,
-    dns_repair: DnsRepair,
+    host: HostIntegration,
     (project_config_watcher, watch_messages): (
         ProjectConfigWatcher,
         mpsc::UnboundedReceiver<WatchMessage>,
@@ -88,6 +99,15 @@ pub(crate) async fn serve(
     let mut runtime_health_task: Option<JoinHandle<Result<RuntimeHealthScan, DaemonError>>> = None;
     let mut recovery_backoff = RuntimeRecoveryBackoff::default();
     let mut next_health_scan: Option<Instant> = None;
+    let dns_repair = host.dns_repair;
+    #[cfg(target_os = "macos")]
+    let openssl_ca = host.openssl_ca.map(|host| {
+        Arc::new(Mutex::new(OpenSslCaHealth {
+            host,
+            hashes: HashMap::new(),
+            last_error: None,
+        }))
+    });
 
     let result = loop {
         tokio::select! {
@@ -224,9 +244,15 @@ pub(crate) async fn serve(
                 let health_runtime_catalog = runtime_catalog.clone();
                 let health_hooks = hooks.clone();
                 let gateway_ports = gateway_listeners.source().ports();
+                #[cfg(target_os = "macos")]
+                let openssl_ca = openssl_ca.clone();
                 runtime_health_task = Some(tokio::spawn(async move {
                     if dns_repair == DnsRepair::Helper {
                         crate::dns::keep_system_resolver(&health_paths).await;
+                    }
+                    #[cfg(target_os = "macos")]
+                    if let Some(openssl_ca) = openssl_ca {
+                        keep_openssl_ca(&health_paths, openssl_ca).await;
                     }
                     scan_runtime_health(
                         health_paths,
@@ -581,6 +607,76 @@ where
     match clock::timeout(&REQUEST_LINE_TIMEOUT, transport.next()).await {
         Ok(Some(line)) => Ok(Some(line?)),
         Ok(None) | Err(_) => Ok(None),
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn keep_openssl_ca(paths: &PvPaths, health: Arc<Mutex<OpenSslCaHealth>>) {
+    let health_paths = paths.clone();
+    let scan = Arc::clone(&health);
+    if let Err(error) = tokio::task::spawn_blocking(move || {
+        let mut scan = scan.lock().unwrap_or_else(PoisonError::into_inner);
+        let result = scan.repair_if_needed(&health_paths);
+        scan.report(&health_paths, result.map_err(|error| error.to_string()));
+    })
+    .await
+    {
+        health
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .report(paths, Err(error.to_string()));
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct OpenSslCaHealth {
+    host: Arc<dyn OpenSslCaHost>,
+    hashes: HashMap<String, String>,
+    last_error: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+impl OpenSslCaHealth {
+    fn repair_if_needed(&mut self, paths: &PvPaths) -> Result<bool, PlatformError> {
+        let certificate = paths.ca_certificate();
+        let CaFileState::Current { metadata, .. } =
+            inspect_local_ca_files(&certificate, &paths.ca_private_key())
+        else {
+            return Ok(false);
+        };
+        let hash = match self.hashes.entry(metadata.fingerprint.clone()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(self.host.subject_hash(&certificate)?),
+        };
+        if openssl_ca_is_installed_with_hash(self.host.directory(), hash, &metadata.fingerprint)? {
+            return Ok(false);
+        }
+        match inspect_system_ca_trust(Some(&metadata), self.host.as_ref()) {
+            TrustDomainState::Current { fingerprint } => {
+                self.host.repair(&fingerprint)?;
+                Ok(true)
+            }
+            TrustDomainState::Unreadable { message } => Err(PlatformError::Keychain(message)),
+            _ => Ok(false),
+        }
+    }
+
+    fn report(&mut self, paths: &PvPaths, result: Result<bool, String>) {
+        match result {
+            Ok(repaired) => {
+                let failure_cleared = self.last_error.take().is_some();
+                if repaired {
+                    structured_log::openssl_ca_repaired(paths);
+                } else if failure_cleared {
+                    structured_log::openssl_ca_repair_failure_cleared(paths);
+                }
+            }
+            Err(error) if self.last_error.as_ref() != Some(&error) => {
+                structured_log::openssl_ca_not_repaired(paths, &error);
+                self.last_error = Some(error);
+            }
+            Err(_) => {}
+        }
     }
 }
 

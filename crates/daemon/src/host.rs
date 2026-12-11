@@ -1,26 +1,60 @@
 //! How the daemon reaches the host: where the Gateway's ports 80 and 443 come from, and whether it
 //! keeps `.test` DNS configured.
 
+#[cfg(target_os = "macos")]
+use std::sync::Arc;
 use std::sync::{Mutex, PoisonError};
 
+#[cfg(target_os = "macos")]
+use camino::Utf8Path;
 use platform::{GatewayListenerError, GatewayListenerSource, GatewayListeners};
+#[cfg(target_os = "macos")]
+use platform::{
+    NativeSystemTrustInspector, OPENSSL_CA_DIRECTORY, PlatformError, PrivilegedHelperClient,
+    SystemTrustInspector, openssl_ca_subject_hash,
+};
 
 use crate::DaemonError;
 
 /// What the daemon takes from the host. `pv daemon:run` uses [`HostIntegration::production`];
 /// tests bind two test ports instead and never repair DNS.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct HostIntegration {
     pub gateway_listeners: GatewayListenerSource,
     pub dns_repair: DnsRepair,
+    #[cfg(target_os = "macos")]
+    pub openssl_ca: Option<Arc<dyn OpenSslCaHost>>,
 }
 
 impl HostIntegration {
-    pub const fn production() -> Self {
+    pub fn production() -> Self {
         Self {
             gateway_listeners: GatewayListenerSource::production(),
             dns_repair: DnsRepair::Helper,
+            #[cfg(target_os = "macos")]
+            openssl_ca: Some(Arc::new(NativeSystemTrustInspector)),
         }
+    }
+}
+
+/// The macOS trust sources used by the OpenSSL health check.
+#[cfg(target_os = "macos")]
+pub trait OpenSslCaHost: SystemTrustInspector + std::fmt::Debug + Send + Sync {
+    fn directory(&self) -> &Utf8Path;
+    fn subject_hash(&self, certificate: &Utf8Path) -> Result<String, PlatformError> {
+        openssl_ca_subject_hash(certificate)
+    }
+    fn repair(&self, fingerprint: &str) -> Result<(), PlatformError>;
+}
+
+#[cfg(target_os = "macos")]
+impl OpenSslCaHost for NativeSystemTrustInspector {
+    fn directory(&self) -> &Utf8Path {
+        Utf8Path::new(OPENSSL_CA_DIRECTORY)
+    }
+
+    fn repair(&self, fingerprint: &str) -> Result<(), PlatformError> {
+        PrivilegedHelperClient.repair_openssl_ca(fingerprint)
     }
 }
 
