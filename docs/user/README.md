@@ -264,7 +264,7 @@ Edit `~/.pv/resources/postgres/18/etc/postgresql.conf` to change settings shared
 max_locks_per_transaction = 8192
 ```
 
-Save the file, then run `pv postgres:restart 18`. PV checks the settings while the server is still serving and reports PostgreSQL's diagnostic if the check fails. A successful check is followed by a restart that disconnects every Project and worktree using that version. If the track is stopped, PostgreSQL reads the saved settings the next time PV starts it.
+Save the file, then run `pv postgres:restart 18`. PV checks the settings while the server is still serving and reports PostgreSQL's diagnostic if the check fails. A successful check is followed by a restart that disconnects every Project and worktree using that version. The check reads the settings without starting PostgreSQL, so a setting that fails only at startup, such as a `shared_preload_libraries` entry for a library that isn't installed, stops the new server from starting. The error then names the file and the track log, and PV keeps retrying until you fix or remove the setting. If the track is stopped, PostgreSQL reads the saved settings the next time PV starts it.
 
 If PV stops or removes the track while the restart is queued, the restart is skipped. If PV cannot check for `ALTER SYSTEM` overrides, the restart continues and you can see the warning in `pv jobs` after a successful restart.
 
