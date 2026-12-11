@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
+use daemon::DaemonError;
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{DNSClass, Name, RData, RecordType};
@@ -16,11 +17,12 @@ use serde_json::{Value, json};
 use state::{
     DNS_PREFERRED_PORT, Database, JobRecord, JobStatus, JobsLock, LinkProjectInput, PortOwner,
     PortRequest, PvPaths, RUNTIME_PORT_FALLBACK_END, RUNTIME_PORT_FALLBACK_START,
-    RuntimeObservedStatus, RuntimeSubject, UpdateLock,
+    RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock,
 };
 use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket};
+use std::process::Stdio;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -286,16 +288,20 @@ async fn update_locks_delay_startup_reconciliation_but_keep_health_available() -
     let host = crate::host::test_host()?;
     let tempdir = tempdir()?;
     let paths = PvPaths::for_home(tempdir.path().join("home"));
-    let _admission = state::RuntimeLifecycleLock::acquire_shared(&paths)?;
-    let _helper = state::HelperLifecycleLock::acquire(&paths)?;
+    let _admission = state::RuntimeLifecycleLock::acquire_shared(&paths)
+        .context("acquiring the fixture runtime lifecycle lock")?;
+    let _helper = state::HelperLifecycleLock::acquire(&paths)
+        .context("acquiring the fixture helper lifecycle lock")?;
     seed_foundation_caddy(&paths)?;
     let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
-    let update_lock = UpdateLock::acquire(&paths)?;
-    let jobs_lock = JobsLock::acquire(&paths)?;
+    let update_lock = UpdateLock::acquire(&paths).context("acquiring the initial update lock")?;
+    let jobs_lock = JobsLock::acquire(&paths).context("acquiring the initial jobs lock")?;
     pv_fake::seed_dns_port(&paths)?;
     crate::file_events::wait_for_file_events_before_now().await?;
     let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?;
+        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host)
+            .await
+            .context("starting the fixture daemon")?;
     gateway_guard.attach_daemon(daemon);
 
     let result = async {
@@ -1909,11 +1915,77 @@ async fn shutdown_seeded_gateway(
         Some(daemon) => daemon.shutdown().await.map_err(|error| anyhow!(error)),
         None => Ok(()),
     };
-    let cleanup_result = daemon::stop_recorded_runtimes(paths.clone())
-        .await
-        .map_err(anyhow::Error::from);
+    let cleanup_result = match daemon::stop_recorded_runtimes(paths.clone()).await {
+        Err(error) => {
+            if let DaemonError::State(StateError::CoordinationLockHeld { path }) = &error {
+                let diagnostics = cleanup_lock_diagnostics(paths, path).await;
+                Err(anyhow!(error).context(diagnostics))
+            } else {
+                Err(error.into())
+            }
+        }
+        Ok(()) => Ok(()),
+    };
 
     combine_cleanup_results(shutdown_result, cleanup_result)
+}
+
+async fn cleanup_lock_diagnostics(paths: &PvPaths, lock_path: &Utf8Path) -> String {
+    let jobs = Database::open(paths).and_then(|database| database.recent_jobs());
+    let events = state::fs::read_to_string(&paths.daemon_log()).map_or_else(
+        |error| format!("daemon log unavailable ({error})"),
+        |log| {
+            log.lines()
+                .filter(|line| {
+                    serde_json::from_str::<Value>(line).is_ok_and(|event| {
+                        matches!(
+                            event["event"].as_str(),
+                            Some(
+                                "daemon_started"
+                                    | "daemon_stopped"
+                                    | "job_started"
+                                    | "job_completed"
+                                    | "job_failed"
+                            )
+                        )
+                    })
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        },
+    );
+    let open_files = inspect_open_lock_files(lock_path)
+        .await
+        .unwrap_or_else(|error| format!("lsof unavailable ({error:#})"));
+
+    format!(
+        "coordination lock diagnostics for {lock_path}\n\
+         Recent fixture jobs\n{jobs:#?}\nDaemon lifecycle events\n{events}\n\
+         Open descriptors do not prove lock ownership.\n{open_files}"
+    )
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "fixture diagnostics run lsof with an explicit deadline and kill it on timeout"
+)]
+async fn inspect_open_lock_files(lock_path: &Utf8Path) -> Result<String> {
+    let child = tokio::process::Command::new("lsof")
+        .args(["-nP", "--", lock_path.as_str()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let timeout = Duration::from_secs(2);
+    let output = real::timeout(timeout, child.wait_with_output())
+        .await
+        .map_err(|_| anyhow!("timed out after {timeout:?}"))??;
+    Ok(format!(
+        "lsof {}\n{}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    ))
 }
 
 fn combine_cleanup_results(
@@ -1922,8 +1994,8 @@ fn combine_cleanup_results(
 ) -> Result<()> {
     match (shutdown_result, runtime_cleanup_result) {
         (Ok(()), Ok(())) => Ok(()),
-        (Err(shutdown_error), Ok(())) => Err(anyhow!("daemon shutdown failed: {shutdown_error:#}")),
-        (Ok(()), Err(cleanup_error)) => Err(cleanup_error),
+        (Err(shutdown_error), Ok(())) => Err(shutdown_error.context("daemon shutdown failed")),
+        (Ok(()), Err(cleanup_error)) => Err(cleanup_error.context("runtime cleanup failed")),
         (Err(shutdown_error), Err(cleanup_error)) => Err(anyhow!(
             "daemon shutdown failed: {shutdown_error:#}; runtime cleanup failed: {cleanup_error:#}"
         )),
@@ -3160,25 +3232,23 @@ async fn wait_for_job_scope_status(
     let deadline = real::now() + JOB_STATUS_WAIT_TIMEOUT;
 
     loop {
-        let database = Database::open(paths)?;
-        if let Some(job) = database
-            .recent_jobs()?
-            .into_iter()
+        let jobs = Database::open(paths)?.recent_jobs()?;
+        if let Some(job) = jobs
+            .iter()
             .find(|job| job.scope == scope && job.status == status)
         {
-            return Ok(job);
+            return Ok(job.clone());
         }
 
         if real::now() >= deadline {
-            break;
+            let last_job = jobs.iter().find(|job| job.scope == scope);
+            bail!(
+                "{status:?} job with scope {scope:?} was not recorded after {JOB_STATUS_WAIT_TIMEOUT:?}\nLast job seen: {last_job:#?}"
+            );
         }
 
         clock::poll(JOB_STATUS_POLL_INTERVAL).await;
     }
-
-    Err(anyhow::anyhow!(
-        "{status:?} job with scope {scope:?} was not recorded"
-    ))
 }
 
 async fn wait_for_succeeded_job_count(

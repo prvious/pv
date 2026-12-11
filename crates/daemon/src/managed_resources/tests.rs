@@ -8,10 +8,13 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 use crate::{
-    DaemonError, ProcessSupervisor,
+    DaemonError, ProcessSpec, ProcessSupervisor,
     jobs::{DaemonDownloadProgress, enqueue_reconciliation_job},
     managed_resources::{
-        ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_READINESS_TIMEOUT,
+        ManagedResourceAllocationFuture, ManagedResourceInstallOptions, ManagedResourcePortSpec,
+        ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeCatalog,
+        ManagedResourceRuntimeContext, RESOURCE_READINESS_TIMEOUT, redis::RedisRuntimeAdapter,
+        rustfs::RustfsRuntimeAdapter,
     },
     project_env::{DemandedResourceTrack, reconcile_project_env_with_runtime_catalog},
     reconciliation::{EnqueueResult, ReconciliationQueue, ReconciliationScope},
@@ -492,6 +495,7 @@ async fn cleanup_starts_a_stopped_track_to_drop_listed_databases_then_stops_it()
     // Git dropped the worktree, and the run stopped the Postgres no Project uses anymore.
     Database::open(&paths)?.remove_discovered_project(&project.id)?;
     super::stop_undemanded_system_resource_runtimes(&paths, None).await?;
+    reserve_postgres_port(&paths)?;
     super::clean_up_removed_allocations(&paths, None).await?;
     let database = Database::open(&paths)?;
     let postgres_status = database
@@ -507,8 +511,8 @@ async fn cleanup_starts_a_stopped_track_to_drop_listed_databases_then_stops_it()
         .map(|state| state.status);
 
     assert!(created);
-    assert!(!state::fs::path_entry_exists(&database_file)?);
     assert_eq!(database.pending_cleanups()?, []);
+    assert!(!state::fs::path_entry_exists(&database_file)?);
     assert_eq!(postgres_status, Some(RuntimeObservedStatus::Stopped));
     runtimes.cleanup().await?;
 
@@ -2629,9 +2633,14 @@ async fn rustfs_port_reassignment_renders_current_endpoint_for_ready_allocation(
     let project = link_project_with_rustfs_bucket_env(&paths, &tempdir.path().join("project"))?;
     let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
     seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
-    let rustfs_ports = reserve_available_rustfs_ports(&paths)?;
+    let [initial_api_port, initial_console_port] = reserve_available_rustfs_ports(&paths)?;
+    let [api_port, console_port] = pv_fake::ports()?;
+    let catalog = reassignment_catalog(
+        RustfsRuntimeAdapter,
+        &[("api", api_port), ("console", console_port)],
+    )?;
 
-    reconcile_project_env_with_rustfs_runtime_catalog(&paths, &project.id).await?;
+    crate::project_env::reconcile_project_env_with_catalog(&paths, &project.id, &catalog).await?;
     let (bucket, initial_endpoint) = {
         let database = Database::open(&paths)?;
         let track = database.managed_resource_track("rustfs", RUSTFS_TRACK)?;
@@ -2640,15 +2649,25 @@ async fn rustfs_port_reassignment_renders_current_endpoint_for_ready_allocation(
             bail!("RustFS reconciliation did not record an allocation");
         };
 
-        (
-            allocation.generated_name.clone(),
-            required_env_value(&track.env, "endpoint")?,
-        )
+        let endpoint = required_env_value(&track.env, "endpoint")?;
+        assert_eq!(endpoint, format!("http://127.0.0.1:{initial_api_port}"));
+        assert_eq!(
+            database
+                .assigned_ports()?
+                .into_iter()
+                .map(|assignment| assignment.port)
+                .collect::<Vec<_>>(),
+            [initial_api_port, initial_console_port],
+            "RustFS should keep its saved API and console ports while they are available"
+        );
+
+        (allocation.generated_name.clone(), endpoint)
     };
     stop_recorded_rustfs_runtime(&paths).await?;
-    let _port_guards = bind_loopback_ports_when_available(rustfs_ports).await?;
+    let _port_guards =
+        bind_loopback_ports_when_available([initial_api_port, initial_console_port]).await?;
 
-    reconcile_project_env_with_rustfs_runtime_catalog(&paths, &project.id).await?;
+    crate::project_env::reconcile_project_env_with_catalog(&paths, &project.id, &catalog).await?;
     let snapshot = {
         let database = Database::open(&paths)?;
         let track = database.managed_resource_track("rustfs", RUSTFS_TRACK)?;
@@ -2658,11 +2677,21 @@ async fn rustfs_port_reassignment_renders_current_endpoint_for_ready_allocation(
             bail!("RustFS reconciliation did not preserve an allocation");
         };
         let dotenv = read_dotenv(&project)?;
+        let assigned_ports = database.assigned_ports()?;
 
         assert_eq!(allocation.generated_name, bucket);
         assert_ne!(
             initial_endpoint, current_endpoint,
             "test setup should force RustFS onto a new API endpoint"
+        );
+        assert_eq!(current_endpoint, format!("http://127.0.0.1:{api_port}"));
+        assert_eq!(
+            assigned_ports
+                .iter()
+                .map(|assignment| assignment.port)
+                .collect::<Vec<_>>(),
+            [api_port, console_port],
+            "RustFS should move both assignments off the occupied ports"
         );
         assert!(
             !allocation.env.contains_key("endpoint"),
@@ -2685,7 +2714,7 @@ async fn rustfs_port_reassignment_renders_current_endpoint_for_ready_allocation(
             dotenv,
             track,
             allocations,
-            database.assigned_ports()?,
+            assigned_ports,
             database.runtime_observed_states()?,
         )
     };
@@ -4079,10 +4108,12 @@ async fn redis_port_reassignment_refreshes_ready_allocation_env() -> Result<()> 
     )?;
     let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
     seed_redis_fixture_artifact(&paths, REDIS_TRACK)?;
-    seed_redis_runtime_port(&paths)?;
+    let initial_port = seed_redis_runtime_port(&paths)?;
+    let replacement_port = pv_fake::port()?;
+    let catalog = reassignment_catalog(RedisRuntimeAdapter::new(), &[("redis", replacement_port)])?;
 
-    crate::project_env::reconcile_project_env(&paths, &project.id).await?;
-    let (prefix, initial_port) = {
+    crate::project_env::reconcile_project_env_with_catalog(&paths, &project.id, &catalog).await?;
+    let prefix = {
         let database = Database::open(&paths)?;
         let track = database.managed_resource_track("redis", REDIS_TRACK)?;
         let allocations = database.resource_allocations(&project.id, "redis")?;
@@ -4090,15 +4121,21 @@ async fn redis_port_reassignment_refreshes_ready_allocation_env() -> Result<()> 
             bail!("Redis reconciliation did not record an allocation");
         };
 
-        (
-            allocation.generated_name.clone(),
+        let assigned_ports = database.assigned_ports()?;
+        assert!(
+            matches!(assigned_ports.as_slice(), [assignment] if assignment.port == initial_port),
+            "Redis should keep its saved port while it is available: {assigned_ports:?}"
+        );
+        assert_eq!(
             required_env_value(&track.env, "port")?,
-        )
+            initial_port.to_string()
+        );
+        allocation.generated_name.clone()
     };
     stop_recorded_redis_runtime(&paths).await?;
-    let redis_port_guard = bind_loopback_port_when_available(initial_port.parse()?).await?;
+    let redis_port_guard = bind_loopback_port_when_available(initial_port).await?;
 
-    crate::project_env::reconcile_project_env(&paths, &project.id).await?;
+    crate::project_env::reconcile_project_env_with_catalog(&paths, &project.id, &catalog).await?;
     let snapshot = {
         let database = Database::open(&paths)?;
         let track = database.managed_resource_track("redis", REDIS_TRACK)?;
@@ -4110,9 +4147,11 @@ async fn redis_port_reassignment_refreshes_ready_allocation_env() -> Result<()> 
         let dotenv = read_dotenv(&project)?;
 
         assert_ne!(
-            initial_port, current_port,
+            initial_port.to_string(),
+            current_port,
             "test setup should force Redis onto a new port"
         );
+        assert_eq!(current_port, replacement_port.to_string());
         assert_eq!(allocation.status, ResourceAllocationStatus::Ready);
         assert_eq!(allocation.generated_name, prefix);
         assert_eq!(required_env_value(&allocation.env, "prefix")?, prefix);
@@ -4153,6 +4192,86 @@ async fn redis_port_reassignment_refreshes_ready_allocation_env() -> Result<()> 
     )?;
 
     Ok(())
+}
+
+/// Reassignment checks use test-owned preferred ports with the real runtime and allocation logic.
+fn reassignment_catalog(
+    adapter: impl ManagedResourceRuntimeAdapter + 'static,
+    ports: &[(&'static str, u16)],
+) -> Result<ManagedResourceRuntimeCatalog> {
+    let ports = ports
+        .iter()
+        .map(|&(name, preferred_port)| ManagedResourcePortSpec {
+            name,
+            preferred_port,
+        })
+        .collect::<Box<[_]>>();
+
+    Ok(ManagedResourceRuntimeCatalog::with_adapter(
+        ManagedResourceInstallOptions {
+            manifest_url: resources::default_artifact_manifest_url().to_string(),
+            target_platform: TargetPlatform::current()?,
+        },
+        ReassignmentAdapter {
+            adapter,
+            ports: Box::leak(ports),
+        },
+    ))
+}
+
+struct ReassignmentAdapter<Adapter> {
+    adapter: Adapter,
+    ports: &'static [ManagedResourcePortSpec],
+}
+
+impl<Adapter: ManagedResourceRuntimeAdapter> ManagedResourceRuntimeAdapter
+    for ReassignmentAdapter<Adapter>
+{
+    fn resource_name(&self) -> &'static str {
+        self.adapter.resource_name()
+    }
+
+    fn artifact_adapter(&self) -> Result<RuntimeArtifactAdapter, DaemonError> {
+        self.adapter.artifact_adapter()
+    }
+
+    fn port_specs(&self) -> &'static [ManagedResourcePortSpec] {
+        self.ports
+    }
+
+    fn build_process_spec(
+        &self,
+        paths: &PvPaths,
+        context: &ManagedResourceRuntimeContext,
+    ) -> Result<ProcessSpec, DaemonError> {
+        self.adapter.build_process_spec(paths, context)
+    }
+
+    fn readiness(
+        &self,
+        context: &ManagedResourceRuntimeContext,
+    ) -> Result<ManagedResourceReadiness, DaemonError> {
+        self.adapter.readiness(context)
+    }
+
+    fn resource_env(
+        &self,
+        context: &ManagedResourceRuntimeContext,
+    ) -> Result<EnvContextValues, DaemonError> {
+        self.adapter.resource_env(context)
+    }
+
+    fn reconcile_allocations<'a>(
+        &'a self,
+        paths: &'a PvPaths,
+        database: &'a mut Database,
+        context: &'a ManagedResourceRuntimeContext,
+        resource_env: &'a EnvContextValues,
+        allocations: &'a [ResourceAllocationRecord],
+    ) -> ManagedResourceAllocationFuture<'a> {
+        self.adapter
+            .reconcile_allocations(paths, database, context, resource_env, allocations)
+    }
 }
 
 async fn reconcile_project_env_with_fake_runtime_catalog(

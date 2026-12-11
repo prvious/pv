@@ -2,12 +2,12 @@
 
 use std::cell::RefCell;
 use std::ffi::OsString;
-use std::io::{self, BufRead, BufReader, Write as _};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::io;
+use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
@@ -21,8 +21,9 @@ use platform::{DAEMON_REGISTRATION_LABEL, DaemonRegistrationConfig};
 use serde_json::json;
 use state::{PvPaths, StateError};
 
-use crate::support::run_pv;
+use crate::support::daemon_fixture::run_with_daemon_fixture;
 use crate::support::runtime::{ForeignMonitorRecord, RuntimeFixture, gateway_spec};
+use crate::support::{RunOutput, run_pv};
 
 #[expect(
     clippy::disallowed_types,
@@ -198,10 +199,7 @@ fn daemon_enable_installs_pv_launch_agent_and_starts_it() -> anyhow::Result<()> 
     let environment =
         TestEnvironment::new(&home, &current_dir, &current_exe, &daemon_registration_path);
     let paths = PvPaths::for_home(&home);
-    let daemon = DaemonFixture::start(&paths, 2)?;
-
-    let output = run_pv(&["daemon:enable"], &environment)?;
-    let daemon_requests = daemon.finish()?;
+    let (output, daemon_requests) = run_with_daemon(&paths, "daemon:enable", &environment, 2)?;
     let plist = read_required_file(&daemon_registration_path)?;
     let parsed = DaemonRegistrationConfig::parse(&plist);
 
@@ -255,10 +253,7 @@ fn daemon_restart_replaces_stale_pv_owned_launch_agent() -> anyhow::Result<()> {
         paths.logs().join("launchd.err.log"),
     );
     write_file(&daemon_registration_path, &stale.render()?)?;
-    let daemon = DaemonFixture::start(&paths, 2)?;
-
-    let output = run_pv(&["daemon:restart"], &environment)?;
-    let _daemon_requests = daemon.finish()?;
+    let (output, _daemon_requests) = run_with_daemon(&paths, "daemon:restart", &environment, 2)?;
     let plist_after_restart = read_required_file(&daemon_registration_path)?;
     let parsed = DaemonRegistrationConfig::parse(&plist_after_restart);
 
@@ -321,10 +316,7 @@ fn daemon_restart_stops_the_gateway_before_loading_the_launch_agent_again() -> a
     let mut gateway = RuntimeFixture::start(&paths, gateway)?;
     let mut worker = RuntimeFixture::start(&paths, worker)?;
     // Health after the restart, health again, then the reconciliation request.
-    let daemon = DaemonFixture::start(&paths, 3)?;
-
-    let output = run_pv(&["daemon:restart"], &environment)?;
-    daemon.finish()?;
+    let (output, _requests) = run_with_daemon(&paths, "daemon:restart", &environment, 3)?;
     let gateway_stopped = gateway.records_absent()?;
     let worker_running = worker.records_exist()?;
     worker.cleanup()?;
@@ -676,18 +668,16 @@ fn daemon_replacement_waits_for_delayed_exit_before_bootstrap() -> anyhow::Resul
             })?;
         environment.bootout_signal = Some(signal);
         environment.bootstrap_requires_daemon_exit = Some(pid);
-        let healthy = DaemonFixture::start(&paths, 2)?;
-
-        let output = run_pv(&["daemon:restart"], &environment)?;
+        let result = run_with_daemon(&paths, "daemon:restart", &environment, 2);
         cleanup
             .join()
             .map_err(|_panic| anyhow::anyhow!("daemon fixture cleanup thread failed"))??;
+        let (output, _requests) = result?;
         assert_eq!(
             output.exit_code,
             ExitCode::SUCCESS,
             "publish during bootout: {publish_during_bootout}"
         );
-        let _requests = healthy.finish()?;
         assert_eq!(
             environment.operations(),
             [
@@ -844,120 +834,39 @@ fn write_file(path: &Utf8Path, content: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[derive(Debug)]
-struct DaemonFixture {
-    _fixture_lock: MutexGuard<'static, ()>,
-    requests: Arc<Mutex<Vec<String>>>,
-    thread: thread::JoinHandle<anyhow::Result<()>>,
-}
-
-impl DaemonFixture {
-    fn start(paths: &PvPaths, expected_requests: usize) -> anyhow::Result<Self> {
-        let fixture_lock = daemon_fixture_lock();
-        state::fs::ensure_layout(paths)?;
-        delete_optional_file(&paths.daemon_socket())?;
-        let listener = UnixListener::bind(paths.daemon_socket().as_std_path())?;
-
-        listener.set_nonblocking(true)?;
-
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let thread_requests = Arc::clone(&requests);
-        let thread = spawn_daemon_fixture_thread(move || {
-            for _request_index in 0..expected_requests {
-                let (mut stream, _address) = accept_with_timeout(&listener)?;
-                let mut request = String::new();
-                let mut reader = BufReader::new(stream.try_clone()?);
-
-                reader.read_line(&mut request)?;
-                lock(&thread_requests).push(request.trim().to_string());
-                if request.contains(r#""command":"health""#) {
-                    write_daemon_line(
-                        &mut stream,
-                        json!({
-                            "type": "response",
-                            "protocol_version": daemon::PROTOCOL_VERSION,
-                            "status": "ok",
-                            "message": "daemon healthy",
-                        }),
-                    )?;
-                } else {
-                    write_daemon_line(
-                        &mut stream,
-                        json!({
-                            "type": "response",
-                            "protocol_version": daemon::PROTOCOL_VERSION,
-                            "status": "accepted",
-                            "message": "job accepted",
-                            "job_id": "job_enable_1",
-                        }),
-                    )?;
-                }
-            }
-
-            Ok(())
-        });
-
-        Ok(Self {
-            _fixture_lock: fixture_lock,
-            requests,
-            thread,
-        })
-    }
-
-    fn finish(self) -> anyhow::Result<Vec<String>> {
-        self.thread
-            .join()
-            .map_err(|_error| anyhow::anyhow!("daemon fixture thread panicked"))??;
-
-        Ok(lock(&self.requests).clone())
-    }
-}
-
-fn daemon_fixture_lock() -> MutexGuard<'static, ()> {
-    static DAEMON_FIXTURE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
-    lock(DAEMON_FIXTURE_LOCK.get_or_init(|| Mutex::new(())))
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI daemon tests run a synchronous fixture daemon on a short-lived thread"
-)]
-fn spawn_daemon_fixture_thread(
-    operation: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
-) -> thread::JoinHandle<anyhow::Result<()>> {
-    thread::spawn(operation)
-}
-
-fn accept_with_timeout(
-    listener: &UnixListener,
-) -> anyhow::Result<(UnixStream, std::os::unix::net::SocketAddr)> {
-    let started_at = real::now();
-
-    loop {
-        match listener.accept() {
-            Ok((stream, address)) => {
-                stream.set_nonblocking(false)?;
-
-                return Ok((stream, address));
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if real::elapsed(started_at) > Duration::from_secs(3) {
-                    return Err(anyhow::anyhow!(
-                        "timed out waiting for daemon client request"
-                    ));
-                }
-                clock::poll_blocking(Duration::from_millis(10));
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-}
-
-fn write_daemon_line(stream: &mut UnixStream, value: serde_json::Value) -> anyhow::Result<()> {
-    writeln!(stream, "{value}")?;
-
-    Ok(())
+fn run_with_daemon(
+    paths: &PvPaths,
+    command: &str,
+    environment: &TestEnvironment,
+    expected_requests: usize,
+) -> anyhow::Result<(RunOutput, Vec<String>)> {
+    state::fs::ensure_layout(paths)?;
+    delete_optional_file(&paths.daemon_socket())?;
+    let listener = UnixListener::bind(paths.daemon_socket())?;
+    run_with_daemon_fixture(
+        listener,
+        expected_requests,
+        || run_pv(&[command], environment),
+        |request| {
+            let response = if request.contains(r#""command":"health""#) {
+                json!({
+                    "type": "response",
+                    "protocol_version": daemon::PROTOCOL_VERSION,
+                    "status": "ok",
+                    "message": "daemon healthy",
+                })
+            } else {
+                json!({
+                    "type": "response",
+                    "protocol_version": daemon::PROTOCOL_VERSION,
+                    "status": "accepted",
+                    "message": "job accepted",
+                    "job_id": "job_enable_1",
+                })
+            };
+            Ok((request.to_owned(), response.to_string()))
+        },
+    )
 }
 
 fn delete_optional_file(path: &Utf8Path) -> anyhow::Result<()> {
@@ -968,12 +877,6 @@ fn delete_optional_file(path: &Utf8Path) -> anyhow::Result<()> {
         }
         Err(error) => Err(error.into()),
     }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn with_normalized_tempdir(tempdir: &Utf8Path, assertion: impl FnOnce()) {

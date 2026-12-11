@@ -1,0 +1,16 @@
+---
+source: crates/cli/tests/it/list.rs
+expression: terminal
+---
+[pv] list v<version>
+────────────────────────────────────────────────────────────
+
+PROJECT  MODE  PHP  STATUS  RESOURCES  ENV  PATH
+
+✗  acme.test · failed
+   served · PHP default · 0 resources · env failed
+   <tempdir>/acme
+   ✗ failed: Project config error: malformed PV-managed .env
+   block: start marker without end marker
+
+✗  1 linked · 0 warnings · 1 failed

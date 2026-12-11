@@ -6,6 +6,7 @@ Gateway:
 {
     admin "unix//Users/Alice Smith/.pv/run/gateway-admin.sock|0600"
     persist_config off
+    skip_install_trust
     log {
         output file "/Users/Alice Smith/.pv/logs/gateway/error.log" {
             roll_size 10MiB

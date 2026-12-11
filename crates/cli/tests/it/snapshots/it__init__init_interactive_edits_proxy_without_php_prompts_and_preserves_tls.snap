@@ -1,0 +1,18 @@
+---
+source: crates/cli/tests/it/init.rs
+expression: session
+---
+Session {
+    exit_code: ExitCode(
+        unix_exit_status(
+            0,
+        ),
+    ),
+    stdout: "PV init\nDetected Project signals:\n  Vite: Detected Vite in package.json\nResource checklist:\n  [ ] MySQL\n  [ ] Postgres\n  [ ] Redis\n  [ ] Mailpit\n  [ ] RustFS/S3\nProject config preview:\nproxy: 3000\nenv:\n  VITE_DEV_SERVER_CERT: custom.crt\n  VITE_DEV_SERVER_KEY: ${tls.key}\nWrote Project config: <tempdir>/acme/pv.yml\n",
+    stderr: "",
+    prompts: [
+        "Use these selections? -> Selected(2)",
+        "Select Project resources -> SelectedMany([])",
+        "Write Project config? -> Confirmed(true)",
+    ],
+}

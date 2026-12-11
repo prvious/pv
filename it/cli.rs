@@ -25,6 +25,8 @@ use camino::Utf8Path;
 use camino_tempfile::tempdir;
 #[cfg(unix)]
 use config::ProjectConfigFile;
+#[cfg(target_os = "macos")]
+use daemon::gateway::{CaddyCliCommand, build_runtime_plan, worker_process_spec};
 #[cfg(unix)]
 use daemon::{MonitorCleanup, MonitorExit, MonitorStart, MonitorStop, StopSignal};
 use insta::assert_debug_snapshot;
@@ -34,6 +36,8 @@ use platform::clock::{self, real};
 use serde_json::{Value, json};
 #[cfg(unix)]
 use state::MonitorReservation;
+#[cfg(target_os = "macos")]
+use state::PortRequest;
 use state::{
     Database, ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, PvPaths, UpdateLock,
 };
@@ -1908,6 +1912,16 @@ fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_the_work
         &release.join("share/pv/php-extensions.json"),
         r#"[{"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"}]"#,
     )?;
+    let composer_release = paths.resources().join("composer/2/releases/2.9.0-pv1");
+    state::fs::write_sensitive_file(&composer_release.join("composer.phar"), "")?;
+    let frankenphp_release = paths
+        .resources()
+        .join("frankenphp/8.4/releases/8.4.0-frankenphp-pv1");
+    state::fs::write_sensitive_file(&frankenphp_release.join("lib/php/extensions/redis.so"), "")?;
+    state::fs::write_sensitive_file(
+        &frankenphp_release.join("share/pv/php-extensions.json"),
+        r#"[{"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"}]"#,
+    )?;
     // The workspace is a Project that loads an optional extension, so the shim uses an overlay.
     write_file(
         &workspace.join("pv.yml"),
@@ -1915,6 +1929,18 @@ fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_the_work
     )?;
     let mut database = Database::open(&paths)?;
     database.record_managed_resource_track_installed("php", "8.4", "8.4.0-pv1", &release)?;
+    database.record_managed_resource_track_installed(
+        "frankenphp",
+        "8.4",
+        "8.4.0-frankenphp-pv1",
+        &frankenphp_release,
+    )?;
+    database.record_managed_resource_track_installed(
+        "composer",
+        "2",
+        "2.9.0-pv1",
+        &composer_release,
+    )?;
     database.record_global_php_default_track("8.4")?;
     let project = database
         .link_project(LinkProjectInput {
@@ -1933,6 +1959,11 @@ fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_the_work
             loaded_extensions: vec!["redis".to_string()],
             ignored_extensions: Vec::new(),
         }),
+    )?;
+    let worker_port = pv_fake::port()?;
+    database.assign_port(
+        PortRequest::php_worker("8.4+redis", worker_port, worker_port, worker_port),
+        |_| true,
     )?;
     drop(database);
     // As on an installed machine, the track's ini defaults, the Project's extension overlay and
@@ -1959,6 +1990,31 @@ fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_the_work
     };
 
     let shim = sandboxed(&["shim:php", "-v"])?;
+    let plan = build_runtime_plan(&paths)?;
+    let [worker] = plan.workers.as_slice() else {
+        anyhow::bail!("expected one planned FrankenPHP worker");
+    };
+    assert_eq!(worker.runtime_key, "8.4+redis");
+    let command = CaddyCliCommand::frankenphp(frankenphp_release.join("bin/frankenphp"));
+    let Some((_, scan_directories)) = shim.stdout.rsplit_once(" with ") else {
+        anyhow::bail!("expected the fake PHP to print its scan directories: {shim:?}");
+    };
+    for preparation in 1..=2 {
+        worker_process_spec(&paths, worker, &command, &frankenphp_release)?;
+        for arguments in [["shim:php", "-v"], ["shim:composer", "--version"]] {
+            let output = sandboxed(&arguments)?;
+            assert_eq!(
+                output.code,
+                Some(0),
+                "{arguments:?} after worker preparation {preparation}: {output:?}"
+            );
+            assert!(
+                output.stdout.ends_with(scan_directories),
+                "{arguments:?} after worker preparation {preparation}: {output:?}"
+            );
+        }
+    }
+
     let list = sandboxed(&["list", "--json"])?;
     let jobs = sandboxed(&["jobs", "--json"])?;
     let status = sandboxed(&["status", "--json"])?;
@@ -1976,6 +2032,10 @@ fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_the_work
     let mut settings = insta::Settings::clone_current();
     settings.add_filter(root.as_str(), "<root>");
     settings.add_filter(&project.id, "<project-id>");
+    settings.add_filter(
+        r"(php-runtimes/8\.4\+redis/)[0-9a-f]{64}/conf\.d",
+        "$1<digest>/conf.d",
+    );
     settings.bind(|| {
         assert_debug_snapshot!((shim, list, jobs, &status_json["daemon"], outdated));
     });

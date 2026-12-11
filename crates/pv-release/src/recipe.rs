@@ -938,7 +938,18 @@ pub fn php_recipe_env(
     let pv_build_revision = recipe.pv_build_revision();
     let artifact_version = format!("{upstream_version}-{pv_build_revision}");
     let default_extensions = recipe.default_extensions().join(",");
-    let optional_extensions = recipe.optional_extensions().join(",");
+    // Microsoft's ODBC driver hangs with the OpenSSL statically linked into PHP on Linux.
+    let linux = matches!(
+        platform,
+        ArtifactPlatform::LinuxAmd64 | ArtifactPlatform::LinuxArm64
+    );
+    let optional_extensions = recipe
+        .optional_extensions()
+        .iter()
+        .map(String::as_str)
+        .filter(|extension| !(linux && matches!(*extension, "sqlsrv" | "pdo_sqlsrv")))
+        .collect::<Vec<_>>()
+        .join(",");
     let build_extensions = default_extensions.clone();
     let expected_extensions = recipe.expected_extensions().join(",");
     let minimum_pv_version = recipe.minimum_pv_version().as_str();
