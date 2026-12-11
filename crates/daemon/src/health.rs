@@ -429,8 +429,7 @@ fn collect_runtime_health_probes(
         {
             continue;
         }
-        let health_probe =
-            runtime_catalog.persisted_health_probe(paths, &database, &track, &assignments);
+        let health_probe = runtime_catalog.persisted_health_probe(paths, &track, &assignments);
         let (readiness, readiness_error) = match health_probe {
             Ok(Some(health_probe)) => (
                 Some(RuntimeReadinessProbe::Resource(Box::new(health_probe))),

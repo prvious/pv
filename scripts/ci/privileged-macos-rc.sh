@@ -61,6 +61,38 @@ pv_ca_trust_removed() {
   "$PV_RC_BIN" ca:status | grep -F "System keychain trust: not trusted"
 }
 
+PV_OPENSSL_CA=
+
+find_pv_openssl_ca() {
+  local certificate="$HOME/.pv/certificates/ca.pem"
+  local hash path
+  hash=$(/usr/bin/openssl x509 -in "$certificate" -noout -subject_hash) || return 1
+  for path in /etc/ssl/certs/"$hash".*; do
+    if [[ ${path##*.} =~ ^[0-9]+$ ]] && [ -f "$path" ] && [ ! -L "$path" ] &&
+      cmp -s "$path" <(/usr/bin/openssl x509 -in "$certificate"); then
+      PV_OPENSSL_CA=$path
+      return 0
+    fi
+  done
+  return 1
+}
+
+assert_pv_openssl_ca() {
+  find_pv_openssl_ca || return 1
+  printf '%s\n' "$PV_OPENSSL_CA"
+  [ "$(stat -f '%u:%Lp' "$PV_OPENSSL_CA")" = "0:644" ]
+}
+
+# The daemon also restores the OpenSSL certificate on the existing health tick.
+wait_for_pv_openssl_ca() {
+  local deadline=$((SECONDS + 40))
+  until find_pv_openssl_ca; do
+    [ "$SECONDS" -le "$deadline" ] || return 1
+    sleep 1
+  done
+  assert_pv_openssl_ca
+}
+
 wait_for_pv_jobs_idle() {
   local deadline=$((SECONDS + 90))
   local jobs_file="$PV_RC_EVIDENCE_DIR/jobs-idle.json"
@@ -338,6 +370,8 @@ Privileged macOS RC evidence checklist:
 - candidate install.sh downloaded and used to install PV
 - /etc/resolver/test installed and removed
 - System keychain CA trust installed and removed
+- PV's OpenSSL CA is root-owned and mode 0644, restored by the daemon after deletion, and removed by ca:untrust and uninstall
+- PHP streams and PHP cURL verify Project HTTPS with the default OpenSSL paths
 - root helper executable, launchd registration, metadata, and socket installed and removed
 - root helper replacement transaction completed and cleaned its temporary files
 - LaunchAgent installed, printed with its GatewayHttp and GatewayHttps sockets, restarted, and uninstalled
@@ -369,6 +403,7 @@ collect_file gateway-runtime-metadata "$HOME/.pv/run/gateway.json"
 collect_file resolver-system /etc/resolver/test
 record_status resolver-status required pv dns:status
 record_status ca-status required pv ca:status
+record_status openssl-ca-installed required assert_pv_openssl_ca
 record_status ca-verify evidence security verify-cert -c "$HOME/.pv/certificates/ca.pem" -p ssl -L
 collect_file launch-agent-plist "$HOME/Library/LaunchAgents/com.prvious.pv.daemon.plist"
 record_status launch-agent-print required launch_agent_lists_gateway_sockets
@@ -384,6 +419,28 @@ record_status project-tls-lifetime required assert_project_tls_lifetime "$PROJEC
 record_status status-json required pv status --json
 record_status serve-http required curl --fail --show-error --silent --location --retry 6 --retry-delay 2 --cacert "$HOME/.pv/certificates/ca.pem" http://pv-rc-project.test/ && require_output_contains serve-http pv-privileged-rc-ok
 record_status serve-https required curl --fail --show-error --silent --retry 6 --retry-delay 2 https://pv-rc-project.test/ && require_output_contains serve-https pv-privileged-rc-ok
+record_status php-stream-https required env -u SSL_CERT_FILE -u SSL_CERT_DIR php -n <<'PHP' && require_output_contains php-stream-https pv-privileged-rc-ok
+<?php
+    $body = file_get_contents("https://pv-rc-project.test/");
+    if ($body === false) { exit(1); }
+    echo $body;
+PHP
+record_status php-curl-https required env -u SSL_CERT_FILE -u SSL_CERT_DIR php -n <<'PHP' && require_output_contains php-curl-https pv-privileged-rc-ok
+<?php
+    $handle = curl_init("https://pv-rc-project.test/");
+    curl_setopt($handle, CURLOPT_RETURNTRANSFER, true);
+    $body = curl_exec($handle);
+    if ($body === false) { fwrite(STDERR, curl_error($handle)); exit(1); }
+    echo $body;
+PHP
+if [ -n "$PV_OPENSSL_CA" ]; then
+  record_status openssl-ca-deleted required sudo rm -- "$PV_OPENSSL_CA"
+  record_status openssl-ca-repaired required wait_for_pv_openssl_ca
+  record_status ca-untrust required pv ca:untrust
+  record_status openssl-ca-untrusted required test ! -e "$PV_OPENSSL_CA"
+  record_status ca-retrust required pv ca:trust
+  record_status openssl-ca-retrusted required assert_pv_openssl_ca
+fi
 record_status daemon-restart required pv daemon:restart
 record_status restart-reconciliation-idle required wait_for_pv_jobs_idle
 record_status post-restart-status-json required pv status --json
@@ -421,6 +478,9 @@ collect_file resolver-after-uninstall /etc/resolver/test
 record_status resolver-removed required test ! -e /etc/resolver/test
 record_status ca-status-after-uninstall evidence "$PV_RC_BIN" ca:status
 record_status ca-trust-removed required pv_ca_trust_removed
+if [ -n "$PV_OPENSSL_CA" ]; then
+  record_status openssl-ca-removed required test ! -e "$PV_OPENSSL_CA"
+fi
 record_status launch-agent-removed required test ! -e "$HOME/Library/LaunchAgents/com.prvious.pv.daemon.plist"
 record_status helper-executable-removed required sudo test ! -e /Library/PrivilegedHelperTools/com.prvious.pv.helper
 record_status helper-launch-daemon-removed required sudo test ! -e /Library/LaunchDaemons/com.prvious.pv.helper.plist

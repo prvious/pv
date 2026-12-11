@@ -101,6 +101,8 @@ pub struct Scenario {
 /// Behavior a test chooses on top of its persona. The default is the recorded behavior.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct FakeSettings {
+    /// Pauses the fake before starting its persona, including before it binds any ports.
+    pub start_pause: Option<Pause>,
     /// Which listeners a Gateway persona's `run` opens.
     pub gateway_listeners: GatewayListeners,
     /// Pauses a Gateway persona's `validate` before it checks the config.
@@ -122,6 +124,12 @@ pub struct FakeSettings {
     /// Makes a `rustfs` persona expect a different secret key than the one it was started with,
     /// so every signed request fails with `SignatureDoesNotMatch`, as a real key mismatch does.
     pub rustfs_reject_credentials: bool,
+    /// Rejects queries against PostgreSQL's pg_file_settings view.
+    pub postgres_reject_file_settings_lookup: bool,
+    /// Simulates PostgreSQL stalling during fast shutdown.
+    pub postgres_ignore_sigint: bool,
+    /// Simulates PostgreSQL stalling during immediate shutdown.
+    pub postgres_ignore_sigquit: bool,
     /// Socket options and address for the TCP holder persona.
     pub tcp_holder: Option<TcpHolderConfig>,
 }
@@ -182,7 +190,7 @@ pub enum Persona {
     /// the `postgres` persona read.
     Initdb,
     /// `postgres -D <dir> -h <host> -p <port>`: SCRAM-SHA-256 sign-in as the role `initdb`
-    /// created, the queries PV's SQL client sends, and PostgreSQL's smart and fast shutdowns.
+    /// created, the queries PV's SQL client sends, and PostgreSQL's shutdown signals.
     Postgres,
     /// `mysqld --initialize-insecure ...` and `mysqld ... --init-file <path>`: the system
     /// databases, a TCP port that accepts connections, and SIGINT ignored as MySQL does. It

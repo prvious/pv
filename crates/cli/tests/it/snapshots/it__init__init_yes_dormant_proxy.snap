@@ -1,0 +1,14 @@
+---
+source: crates/cli/tests/it/init.rs
+expression: session
+---
+Session {
+    exit_code: ExitCode(
+        unix_exit_status(
+            0,
+        ),
+    ),
+    stdout: "PV init\nDetected Project signals:\n  Vite: Detected Vite in package.json\nWrote Project config: <tempdir>/acme/pv.yml\n",
+    stderr: "",
+    prompts: [],
+}

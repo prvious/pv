@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
-use crate::support::run_pv;
-use camino::Utf8Path;
+use crate::support::{run_pv, seed_rotated_openssl_ca};
+use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use cli::{Environment, run_with_environment};
 use insta::{assert_debug_snapshot, assert_snapshot};
@@ -83,6 +83,7 @@ struct TestEnvironment {
     current_exe: PathBuf,
     daemon_registration_path: PathBuf,
     resolver_path: PathBuf,
+    openssl_ca_directory: Utf8PathBuf,
     shell: Option<OsString>,
     certificates: Mutex<Vec<KeychainCertificate>>,
     operations: Mutex<Vec<String>>,
@@ -106,6 +107,7 @@ impl TestEnvironment {
             current_exe: paths.current_exe.as_std_path().to_path_buf(),
             daemon_registration_path: paths.daemon_registration_path.as_std_path().to_path_buf(),
             resolver_path: paths.resolver_path.as_std_path().to_path_buf(),
+            openssl_ca_directory: paths.home.join("etc/ssl/certs"),
             shell,
             certificates: Mutex::new(Vec::new()),
             operations: Mutex::new(Vec::new()),
@@ -378,7 +380,23 @@ impl Environment for TestEnvironment {
         Ok(())
     }
 
+    fn openssl_ca_directory(&self) -> Option<&Utf8Path> {
+        state::fs::path_exists(&self.openssl_ca_directory).then_some(&self.openssl_ca_directory)
+    }
+
+    fn remove_openssl_ca(&self) -> Result<(), platform::PlatformError> {
+        let actual = self.privileged_helper_status()?.protocol_version;
+        if actual != HELPER_PROTOCOL_VERSION {
+            return Err(platform::PlatformError::PrivilegedHelperProtocolMismatch {
+                expected: HELPER_PROTOCOL_VERSION,
+                actual,
+            });
+        }
+        platform::remove_openssl_ca_files(&self.openssl_ca_directory)
+    }
+
     fn untrust_system_ca(&self, fingerprint: &str) -> Result<(), platform::PlatformError> {
+        self.remove_openssl_ca()?;
         lock(&self.certificates)
             .retain(|certificate| certificate.metadata.fingerprint != fingerprint);
         lock(&self.operations).push(format!("untrust {fingerprint}"));
@@ -675,10 +693,10 @@ fn setup_installs_missing_helper_before_system_integrations() -> anyhow::Result<
     let operations = fixture.environment.operations();
 
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(output.stdout.contains("Installed privileged helper 4.0.0"));
+    assert!(output.stdout.contains("Installed privileged helper 5.0.0"));
     assert!(operations.first().is_some_and(|operation| {
         operation == &format!(
-            "install helper {}/bin/pv-helper prepared {}/home/.pv/config/helper version 4.0.0 protocol 4 sha256 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "install helper {}/bin/pv-helper prepared {}/home/.pv/config/helper version 5.0.0 protocol 5 sha256 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             tempdir.path(),
             tempdir.path()
         )
@@ -718,7 +736,7 @@ fn setup_repairs_from_active_release_helper_metadata() -> anyhow::Result<()> {
     let fixture = Fixture::new(tempdir.path());
     seed_online_setup_manifest(&fixture)?;
     fixture.environment.set_helper_missing();
-    let helper_bytes = b"pv helper 4.1.0\n";
+    let helper_bytes = b"pv helper 5.1.0\n";
     let helper_sha256 = format!("{:x}", Sha256::digest(helper_bytes));
     let release_version = env!("CARGO_PKG_VERSION");
     let app_source = tempdir.path().join("release-pv");
@@ -730,7 +748,7 @@ fn setup_repairs_from_active_release_helper_metadata() -> anyhow::Result<()> {
     state::fs::write_sensitive_file(
         &release_helper.with_file_name("pv-helper.json"),
         &format!(
-            "{{\n  \"version\": \"4.1.0\",\n  \"protocol_version\": 4,\n  \"sha256\": \"{helper_sha256}\"\n}}\n"
+            "{{\n  \"version\": \"5.1.0\",\n  \"protocol_version\": 5,\n  \"sha256\": \"{helper_sha256}\"\n}}\n"
         ),
     )?;
     layout.activate_release(release_version)?;
@@ -747,7 +765,7 @@ fn setup_repairs_from_active_release_helper_metadata() -> anyhow::Result<()> {
     assert_eq!(
         operations.first(),
         Some(&format!(
-            "install helper {release_helper} prepared {}/config/helper version 4.1.0 protocol 4 sha256 {helper_sha256}",
+            "install helper {release_helper} prepared {}/config/helper version 5.1.0 protocol 5 sha256 {helper_sha256}",
             fixture.paths.root()
         ))
     );
@@ -854,6 +872,53 @@ fn uninstall_preserves_user_data_by_default() -> anyhow::Result<()> {
         assert_debug_snapshot!((uninstall, fixture.environment.operations()));
     });
 
+    Ok(())
+}
+
+#[test]
+fn uninstall_removes_rotated_openssl_cas_without_local_ca_files() -> anyhow::Result<()> {
+    let tempdir = tempdir()?;
+    let fixture = Fixture::new(tempdir.path());
+    let [current, stale, foreign, symlink] =
+        seed_rotated_openssl_ca(&fixture.environment.openssl_ca_directory, &fixture.paths)?;
+    let foreign_pem = state::fs::read_to_string(&foreign)?;
+    state::fs::remove_file(&fixture.paths.ca_certificate())?;
+    state::fs::remove_file(&fixture.paths.ca_private_key())?;
+
+    let output = run_pv(&["uninstall"], fixture.environment.as_ref())?;
+
+    assert_eq!(output.exit_code, ExitCode::SUCCESS);
+    assert!(!state::fs::path_entry_exists(&current)?);
+    assert!(!state::fs::path_entry_exists(&stale)?);
+    assert_eq!(state::fs::read_to_string(&foreign)?, foreign_pem);
+    assert_eq!(
+        state::fs::read_link(&symlink)?,
+        fixture.paths.ca_certificate()
+    );
+    assert_eq!(
+        fixture.environment.operations().last().map(String::as_str),
+        Some("remove helper")
+    );
+    Ok(())
+}
+
+#[test]
+fn uninstall_removes_old_helper_when_ca_trust_is_absent() -> anyhow::Result<()> {
+    let tempdir = tempdir()?;
+    let fixture = Fixture::new(tempdir.path());
+    *lock(&fixture.environment.helper_status) = Some(PrivilegedHelperStatus {
+        version: PRIVILEGED_HELPER_VERSION.to_string(),
+        protocol_version: HELPER_PROTOCOL_VERSION - 1,
+        owner_uid: 501,
+    });
+
+    let output = run_pv(&["uninstall"], fixture.environment.as_ref())?;
+
+    assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
+    assert_eq!(
+        fixture.environment.operations().last().map(String::as_str),
+        Some("remove helper")
+    );
     Ok(())
 }
 
@@ -1348,7 +1413,7 @@ fn seed_bundled_helper_metadata(fixture: &Fixture) -> anyhow::Result<()> {
         .with_file_name("pv-helper.json");
     write_file(
         &path,
-        "{\n  \"version\": \"4.0.0\",\n  \"protocol_version\": 4,\n  \"sha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n}\n",
+        "{\n  \"version\": \"5.0.0\",\n  \"protocol_version\": 5,\n  \"sha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n}\n",
     )
 }
 

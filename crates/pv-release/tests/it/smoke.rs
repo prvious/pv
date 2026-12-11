@@ -159,26 +159,17 @@ case "${1:-}" in
   php-server)
     shift
     listen=
-    root=
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --listen)
           shift
           listen=${1:-}
           ;;
-        --root)
-          shift
-          root=${1:-}
-          ;;
       esac
       shift
     done
     [ "$listen" != "127.0.0.1:48123" ] || exit 70
-    phpinfo_state=missing-phpinfo
-    if [ -n "$root" ] && grep -F 'phpinfo(INFO_CONFIGURATION);' "$root/index.php" >/dev/null; then
-      phpinfo_state=phpinfo
-    fi
-    printf 'php-server %s %s\n' "$listen" "$phpinfo_state" >>"$PV_FRANKENPHP_LOG"
+    printf 'php-server %s\n' "$listen" >>"$PV_FRANKENPHP_LOG"
     exec sleep 60
     ;;
   *) exit 99 ;;
@@ -192,8 +183,10 @@ set -eu
 i=0
 while [ "$i" -lt 5 ]; do
   if grep -F 'php-server 127.0.0.1:' "$PV_FRANKENPHP_LOG" >/dev/null; then
-    printf '%s\n' 'pv-frankenphp-ok'
-    printf '%s\n' 'Configuration File (php.ini) Path => /var/empty/com.prvious.pv/php'
+    printf '%s\n' 'pv-frankenphp-ok' 'json' \
+      'PHP_CONFIG_FILE_PATH=/var/empty/com.prvious.pv/php' \
+      'PHP_CONFIG_FILE_SCAN_DIR=/var/empty/com.prvious.pv/php/conf.d' \
+      'php_ini_loaded_file='
     exit 0
   fi
   i=$((i + 1))
@@ -222,11 +215,7 @@ exit 28
         "php-cli -r version\nphp-cli -r extensions\nphp-cli -r mbregex\nphp-cli -r capabilities\nphp-server 127.0.0.1:"
     ));
     assert!(
-        frankenphp_log.contains(" phpinfo\n"),
-        "smoke hook should serve phpinfo(INFO_CONFIGURATION): {frankenphp_log}"
-    );
-    assert!(
-        !frankenphp_log.contains("php-server 127.0.0.1:48123 "),
+        !frankenphp_log.contains("php-server 127.0.0.1:48123\n"),
         "smoke hook should not use the old fixed loopback port: {frankenphp_log}"
     );
 
@@ -293,8 +282,10 @@ esac
         r#"#!/bin/sh
 set -eu
 if grep -F 'php-server' "$PV_FRANKENPHP_LOG" >/dev/null; then
-  printf '%s\n' 'pv-frankenphp-ok'
-  printf '%s\n' 'Configuration File (php.ini) Path => /var/empty/com.prvious.pv/php'
+  printf '%s\n' 'pv-frankenphp-ok' 'json' \
+    'PHP_CONFIG_FILE_PATH=/var/empty/com.prvious.pv/php' \
+    'PHP_CONFIG_FILE_SCAN_DIR=/var/empty/com.prvious.pv/php/conf.d' \
+    'php_ini_loaded_file='
   exit 0
 fi
 exit 28
@@ -760,7 +751,7 @@ esac
 }
 
 #[test]
-fn php_smoke_rejects_usr_local_ini_path_from_frankenphp_response() -> Result<()> {
+fn php_frankenphp_smoke_checks_extensions_and_ini_path_over_http() -> Result<()> {
     let tempdir = tempdir()?;
     let artifact_root = tempdir.path().join("artifact");
     let artifact_bin = artifact_root.join("bin");
@@ -768,6 +759,15 @@ fn php_smoke_rejects_usr_local_ini_path_from_frankenphp_response() -> Result<()>
 
     create_dir_all(&artifact_bin)?;
     create_dir_all(&command_bin)?;
+    let metadata_dir = artifact_root.join("share/pv");
+    create_dir_all(&metadata_dir)?;
+    write_file(
+        &metadata_dir.join("php-extensions.json"),
+        r#"[
+  {"name":"sqlsrv","load_kind":"extension","path":"lib/php/extensions/sqlsrv.so"},
+  {"name":"pdo_sqlsrv","load_kind":"extension","path":"lib/php/extensions/pdo_sqlsrv.so"}
+]"#,
+    )?;
     write_executable(
         &artifact_bin.join("frankenphp"),
         r#"#!/bin/sh
@@ -782,6 +782,9 @@ case "${1:-}" in
       exit 0
     elif [ "$code" = 'foreach (get_loaded_extensions() as $extension) { echo $extension, PHP_EOL; }' ]; then
       printf '%s\n' 'json'
+      if [ -n "${PHP_INI_SCAN_DIR:-}" ]; then
+        printf '%s\n' 'sqlsrv' 'pdo_sqlsrv'
+      fi
     elif printf '%s' "$code" | grep -F 'gd_info()' >/dev/null; then
       exit 0
     else
@@ -800,27 +803,46 @@ esac
         r#"#!/bin/sh
 set -eu
 printf '%s\n' 'pv-frankenphp-ok'
-printf '%s\n' 'Loaded Configuration File => /usr/local/etc/php/php.ini'
+[ -f "$PHP_INI_SCAN_DIR/10-sqlsrv.ini" ]
+[ -f "$PHP_INI_SCAN_DIR/20-pdo_sqlsrv.ini" ]
+printf '%s\n' 'json' 'sqlsrv'
+if [ "$PV_TEST_FRANKENPHP_RESPONSE" != missing-module ]; then
+  printf '%s\n' 'pdo_sqlsrv'
+fi
+config_path=/var/empty/com.prvious.pv/php
+if [ "$PV_TEST_FRANKENPHP_RESPONSE" = unsafe-config-path ]; then
+  config_path=/usr/local/etc/php
+fi
+printf '%s\n' "PHP_CONFIG_FILE_PATH=$config_path" \
+  'PHP_CONFIG_FILE_SCAN_DIR=/var/empty/com.prvious.pv/php/conf.d' 'php_ini_loaded_file='
 "#,
     )?;
 
     let smoke_hook = php_smoke_hook();
-    let output = StdCommand::new(smoke_hook)
-        .arg(&artifact_root)
-        .env(
-            "PATH",
-            format!("{command_bin}:/usr/bin:/bin:/usr/sbin:/sbin"),
-        )
-        .env("PV_EXPECTED_EXTENSIONS", "json")
-        .env("PV_UPSTREAM_VERSION", "8.4.20-frankenphp1.12.3")
-        .output()?;
+    for (response, status) in [
+        ("complete", 0),
+        ("missing-module", 43),
+        ("unsafe-config-path", 46),
+    ] {
+        let output = StdCommand::new(&smoke_hook)
+            .arg(&artifact_root)
+            .env(
+                "PATH",
+                format!("{command_bin}:/usr/bin:/bin:/usr/sbin:/sbin"),
+            )
+            .env_remove("PHP_INI_SCAN_DIR")
+            .env("PV_TEST_FRANKENPHP_RESPONSE", response)
+            .env("PV_EXPECTED_EXTENSIONS", "json")
+            .env("PV_UPSTREAM_VERSION", "8.4.20-frankenphp1.12.3")
+            .output()?;
 
-    assert!(
-        !output.status.success(),
-        "smoke hook should reject unsafe FrankenPHP ini fallback: {}",
-        command_output_debug(&output)
-    );
-    assert_eq!(output.status.code(), Some(46));
+        assert_eq!(
+            output.status.code(),
+            Some(status),
+            "{response}: {}",
+            command_output_debug(&output)
+        );
+    }
 
     Ok(())
 }
@@ -955,7 +977,7 @@ argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-
 }
 
 #[test]
-fn php_pair_build_smoke_skips_frankenphp_sqlsrv_extension_metadata() -> Result<()> {
+fn php_macos_pair_builds_sqlsrv_extensions_for_both_artifacts() -> Result<()> {
     let run = run_php_build_recipe_smoke_with_options(BuildRecipeOptions {
         php_optional_extensions: "redis,sqlsrv,pdo_sqlsrv,xdebug",
         ..default_build_recipe_options()
@@ -966,14 +988,12 @@ fn php_pair_build_smoke_skips_frankenphp_sqlsrv_extension_metadata() -> Result<(
         "build recipe failed: {}",
         command_output_debug(&run.output)
     );
-    assert_eq!(
-        build_recipe_record_php_extension_names(run.php_record_json.as_deref())?,
-        vec!["pdo_sqlsrv", "redis", "sqlsrv", "xdebug"]
-    );
-    assert_eq!(
-        build_recipe_record_php_extension_names(run.frankenphp_record_json.as_deref())?,
-        vec!["redis", "xdebug"]
-    );
+    for record in [&run.php_record_json, &run.frankenphp_record_json] {
+        assert_eq!(
+            build_recipe_record_php_extension_names(record.as_deref())?,
+            ["pdo_sqlsrv", "redis", "sqlsrv", "xdebug"]
+        );
+    }
 
     Ok(())
 }
@@ -2009,7 +2029,7 @@ fn postgres_linux_smoke_validates_elf_before_initializing_database() -> Result<(
 }
 
 #[test]
-fn postgres_build_recipe_packages_pv2_supplied_extensions() -> Result<()> {
+fn postgres_build_recipe_packages_restore_tools_and_supplied_extensions() -> Result<()> {
     let run = run_postgres_build_recipe_smoke(false)?;
 
     assert!(
@@ -2024,10 +2044,9 @@ fn postgres_build_recipe_packages_pv2_supplied_extensions() -> Result<()> {
     );
     assert_eq!(
         run.validate_log,
-        "archive=postgres-17.10-pv2-darwin-arm64.tar.gz record=postgres-17.10-pv2-darwin-arm64.json smoke=smoke.sh\n"
+        "archive=postgres-17.12-pv1-darwin-arm64.tar.gz record=postgres-17.12-pv1-darwin-arm64.json smoke=smoke.sh\n"
     );
     assert!(run.configure_log.contains("[--with-ssl=openssl]"));
-    assert!(run.configure_log.contains("[--without-zlib]"));
     assert!(run.make_log.contains("make=[-j][1][world-bin][pkglibdir="));
     assert!(run.make_log.contains("/install/lib/postgresql]"));
     assert!(run.make_log.contains("make=[install-world-bin][pkglibdir="));
@@ -2050,15 +2069,21 @@ fn postgres_build_recipe_packages_pv2_supplied_extensions() -> Result<()> {
 
     let archive_entries = run.archive_entries.join("\n");
     for relative_path in [
+        "bin/pg_dump",
+        "bin/pg_restore",
         "lib/libcrypto.3.dylib",
         "lib/libssl.3.dylib",
         "lib/postgresql/pg_trgm.dylib",
         "lib/postgresql/pgcrypto.dylib",
         "lib/postgresql/sslinfo.dylib",
+        "lib/postgresql/vector.dylib",
         "share/extension/pg_trgm.control",
         "share/extension/pgcrypto.control",
         "share/extension/sslinfo.control",
+        "share/extension/vector.control",
         "OPENSSL-LICENSE",
+        "ZLIB-LICENSE",
+        "PGVECTOR-LICENSE",
         "THIRD-PARTY-NOTICES",
     ] {
         assert!(
@@ -3230,6 +3255,25 @@ fn run_postgres_smoke_fixture(
     write_fake_postgres_initdb(&artifact_bin.join("initdb"))?;
     write_fake_postgres_pg_ctl(&artifact_bin.join("pg_ctl"))?;
     write_fake_postgres_psql(&artifact_bin.join("psql"))?;
+    write_executable(
+        &artifact_bin.join("pg_dump"),
+        r#"#!/bin/sh
+set -eu
+for argument do
+  case "$argument" in
+    --file=*) printf '%s\n' 'dump fixture' >"${argument#--file=}" ;;
+  esac
+done
+"#,
+    )?;
+    write_executable(
+        &artifact_bin.join("pg_restore"),
+        r#"#!/bin/sh
+set -eu
+for archive do :; done
+[ -s "$archive" ]
+"#,
+    )?;
     let target = TargetPlatform::new(platform)?;
     for library in target.openssl_library_names() {
         write_file(
@@ -3237,7 +3281,7 @@ fn run_postgres_smoke_fixture(
             "library fixture\n",
         )?;
     }
-    for module in ["pg_trgm", "pgcrypto", "sslinfo"] {
+    for module in ["pg_trgm", "pgcrypto", "sslinfo", "vector"] {
         write_file(
             &artifact_postgresql.join(format!("{module}{}", target.shared_library_suffix())),
             "module fixture\n",
@@ -3342,7 +3386,9 @@ fn run_postgres_build_recipe_smoke_with_options(
     let record_dir = tempdir.path().join("records");
     let source_archive = tempdir.path().join("postgres-source.tar.gz");
     let openssl_source_archive = tempdir.path().join("openssl-source.tar.gz");
-    let artifact_basename = format!("postgres-17.10-pv2-{}", options.platform);
+    let zlib_source_archive = tempdir.path().join("zlib-source.tar.gz");
+    let pgvector_source_archive = tempdir.path().join("pgvector-source.tar.gz");
+    let artifact_basename = format!("postgres-17.12-pv1-{}", options.platform);
     let dependency_bundle = tempdir.path().join("postgres-openssl-bundle.tar.gz");
     let dependency_prefix = tempdir.path().join("openssl-dependency");
     let dependency_work_dir = tempdir.path().join("dependency-work");
@@ -3369,6 +3415,8 @@ fn run_postgres_build_recipe_smoke_with_options(
     create_dir_all(&fake_bin)?;
     write_postgres_source_archive(&source_archive)?;
     write_openssl_source_archive(&openssl_source_archive)?;
+    write_zlib_source_archive(&zlib_source_archive)?;
+    write_pgvector_source_archive(&pgvector_source_archive)?;
     write_fake_backing_cargo(&fake_bin.join("cargo"))?;
     write_fake_curl(&fake_bin.join("curl"))?;
     if !options.platform.starts_with("linux-") {
@@ -3447,7 +3495,7 @@ fn run_postgres_build_recipe_smoke_with_options(
     if options.corrupt_postgres_source_cache {
         create_dir_all(&source_cache_dir)?;
         write_file(
-            &source_cache_dir.join("postgresql-17.10.tar.gz"),
+            &source_cache_dir.join("postgresql-17.12.tar.gz"),
             "corrupted source cache fixture",
         )?;
     }
@@ -3459,7 +3507,7 @@ fn run_postgres_build_recipe_smoke_with_options(
                      install_mismatched_catalog: bool|
      -> Result<Output> {
         let build_artifact_basename =
-            format!("postgres-{upstream_version}-pv2-{}", options.platform);
+            format!("postgres-{upstream_version}-pv1-{}", options.platform);
         let openssl_prefix = out_dir
             .join("work")
             .join(format!("postgres-{track}-{build_artifact_basename}"))
@@ -3499,7 +3547,8 @@ fn run_postgres_build_recipe_smoke_with_options(
                 "PV_TEST_POSTGRES_INSTALL_MISMATCHED_CATALOG",
                 if install_mismatched_catalog { "1" } else { "" },
             )
-            .env("PV_TEST_PV_BUILD_REVISION", "pv2")
+            .env("PV_TEST_PV_BUILD_REVISION", "pv1")
+            .env("PV_TEST_PGVECTOR_SOURCE_ARCHIVE", &pgvector_source_archive)
             .env("PV_TEST_RECORD_ARGUMENTS_LOG", &record_arguments_log)
             .env("PV_TEST_REMOVED_RPATHS_LOG", &removed_rpaths_log)
             .env(
@@ -3508,6 +3557,7 @@ fn run_postgres_build_recipe_smoke_with_options(
             )
             .env("PV_TEST_RESOURCE", "postgres")
             .env("PV_TEST_SOURCE_ARCHIVE", &source_archive)
+            .env("PV_TEST_ZLIB_SOURCE_ARCHIVE", &zlib_source_archive)
             .env("PV_TEST_SOURCE_SHA256", file_sha256(&source_archive)?)
             .env(
                 "PV_TEST_USE_REAL_POSTGRES_SOURCE_HASH",
@@ -3535,7 +3585,7 @@ fn run_postgres_build_recipe_smoke_with_options(
     };
     let output = run_build(
         "17",
-        "17.10",
+        "17.12",
         &extension_catalog_17,
         options.install_mismatched_catalog,
     )?;
@@ -3544,7 +3594,7 @@ fn run_postgres_build_recipe_smoke_with_options(
     let record = record_dir
         .join("postgres")
         .join("17")
-        .join("17.10-pv2")
+        .join("17.12-pv1")
         .join(options.platform)
         .join(format!("{artifact_basename}.json"));
     let archive_exists = path_exists(&archive);
@@ -3579,6 +3629,7 @@ fn run_postgres_build_recipe_smoke_with_options(
         );
         for relative in [
             "bin/postgres",
+            "bin/pg_restore",
             "lib/postgresql/pgxs/src/test/regress/pg_regress",
         ] {
             let output = StdCommand::new(relocated.join(&artifact_basename).join(relative))
@@ -5003,6 +5054,12 @@ case "$url" in
   https://github.com/openssl/openssl/releases/download/openssl-3.5.8/openssl-3.5.8.tar.gz)
     cp "$PV_TEST_OPENSSL_SOURCE_ARCHIVE" "$output"
     ;;
+  https://zlib.net/fossils/zlib-1.4.tar.gz)
+    cp "$PV_TEST_ZLIB_SOURCE_ARCHIVE" "$output"
+    ;;
+  https://codeload.github.com/pgvector/pgvector/tar.gz/refs/tags/v0.8.7)
+    cp "$PV_TEST_PGVECTOR_SOURCE_ARCHIVE" "$output"
+    ;;
   https://sources.example.test/boost.tar.bz2)
     cp "$PV_TEST_BOOST_SOURCE_ARCHIVE" "$output"
     ;;
@@ -5521,6 +5578,27 @@ if [ -f .pv-openssl-prefix ]; then
   exit 0
 fi
 
+if [ -f .pv-zlib-configured ]; then
+  [ "$3" = libz.a ] || exit 78
+  : >libz.a
+  exit 0
+fi
+
+if [ -f vector.control ]; then
+  case "$1" in -j) shift 2 ;; esac
+  pg_config=${1#PG_CONFIG=}
+  [ -x "$pg_config" ] && [ "$2" = OPTFLAGS= ] || exit 78
+  if [ "${3:-}" = install ]; then
+    install_prefix=${pg_config%/bin/pg_config}
+    cp vector.control "$install_prefix/share/extension/"
+    case "$PV_RECIPE_PLATFORM" in
+      linux-*) cp "$install_prefix/lib/postgresql/pgcrypto.so" "$install_prefix/lib/postgresql/vector.so" ;;
+      *) cp "$install_prefix/lib/postgresql/pgcrypto.dylib" "$install_prefix/lib/postgresql/vector.dylib" ;;
+    esac
+  fi
+  exit 0
+fi
+
 printf 'make=' >>"$PV_TEST_MAKE_LOG"
 for argument in "$@"; do
   printf '[%s]' "$argument" >>"$PV_TEST_MAKE_LOG"
@@ -5542,7 +5620,7 @@ case "${1:-}" in
       "$install_prefix/bin" \
       "$install_prefix/lib/postgresql/pgxs/src/test/regress" \
       "$install_prefix/share/extension"
-    for binary in postgres initdb pg_ctl psql pg_config; do
+    for binary in postgres initdb pg_ctl psql pg_dump pg_restore pg_config; do
       printf '%s fixture\n' "$binary" >"$install_prefix/bin/$binary"
       chmod 755 "$install_prefix/bin/$binary"
     done
@@ -5561,7 +5639,7 @@ case "${1:-}" in
         ln -s libpq.so.5.17 "$install_prefix/lib/libpq.so.5"
         ln -s libpq.so.5 "$install_prefix/lib/libpq.so"
         printf '%s\n' 'int pq_fixture(void); int main(void) { return pq_fixture() != 3; }' > main.c
-        for relative in bin/postgres bin/initdb bin/pg_ctl bin/psql bin/pg_config lib/postgresql/pgxs/src/test/regress/pg_regress; do
+        for relative in bin/postgres bin/initdb bin/pg_ctl bin/psql bin/pg_dump bin/pg_restore bin/pg_config lib/postgresql/pgxs/src/test/regress/pg_regress; do
           cc main.c -L"$install_prefix/lib" -l:libpq.so.5 -L"$openssl_prefix/lib" -l:libssl.so.3 -l:libcrypto.so.3 -Wl,-rpath,/tmp/pv/build/lib -o "$install_prefix/$relative"
         done
         rm "$install_prefix/lib/postgresql/"*.dylib
@@ -5576,6 +5654,7 @@ case "${1:-}" in
         ;;
     esac
     while IFS= read -r extension; do
+      [ "$extension" != vector ] || continue
       if [ -n "${PV_TEST_POSTGRES_INSTALL_MISMATCHED_CATALOG:-}" ] && [ "$extension" = unaccent ]; then
         continue
       fi
@@ -5601,7 +5680,13 @@ case "${file_path##*/}" in
   openssl-3.5.8.tar.gz | openssl-3.5.8.tar.gz.tmp.*)
     checksum=a8f84a39918ec6415ce765d9b429d313ba97b8143169c172e734b9514464f5b2
     ;;
-  postgresql-17.10.tar.gz | postgresql-17.10.tar.gz.tmp.* | postgresql-18.4.tar.gz | postgresql-18.4.tar.gz.tmp.*)
+  zlib-1.4.tar.gz | zlib-1.4.tar.gz.tmp.*)
+    checksum=02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584
+    ;;
+  pgvector-0.8.7.tar.gz | pgvector-0.8.7.tar.gz.tmp.*)
+    checksum=cac0b10c360f05b2d521200105ba3697e773d4cd3731f5a915a7e37ebe0bea85
+    ;;
+  postgresql-17.12.tar.gz | postgresql-17.12.tar.gz.tmp.* | postgresql-18.7.tar.gz | postgresql-18.7.tar.gz.tmp.*)
     if [ -n "${PV_TEST_USE_REAL_POSTGRES_SOURCE_HASH:-}" ]; then
       exec /usr/bin/shasum "$@"
     fi
@@ -5777,6 +5862,15 @@ case "$sql" in
     ;;
   'SELECT 1')
     printf '%s\n' 1
+    ;;
+  "SELECT value = 'compressed round trip' FROM restore_smoke")
+    printf '%s\n' t
+    ;;
+  *'EXPLAIN (COSTS OFF) SELECT id FROM vector_smoke'*)
+    printf '%s\n' '  ->  Index Scan using vector_smoke_hnsw on vector_smoke'
+    ;;
+  *'SELECT (SELECT id FROM vector_smoke'*)
+    printf '%s\n' t
     ;;
   'COPY (SELECT name FROM pg_available_extensions ORDER BY name) TO STDOUT')
     cat "$PV_POSTGRES_EXTENSION_CATALOG"
@@ -6360,6 +6454,51 @@ fn write_rar_source_archive(path: &Utf8Path) -> Result<()> {
 
     let encoder = builder.into_inner()?;
     encoder.finish()?;
+    Ok(())
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "release tooling tests create source tarball fixtures directly"
+)]
+fn write_zlib_source_archive(path: &Utf8Path) -> Result<()> {
+    let file = std::fs::File::create(path)?;
+    let encoder = GzEncoder::new(file, Compression::default());
+    let mut builder = Builder::new(encoder);
+    append_archive_file(&mut builder, "zlib-source/LICENSE", b"zlib fixture\n")?;
+    append_archive_executable(
+        &mut builder,
+        "zlib-source/configure",
+        br#"#!/bin/sh
+set -eu
+[ "$1" = --static ] || exit 78
+case " $CFLAGS " in *' -fPIC '*) ;; *) exit 78 ;; esac
+: >.pv-zlib-configured
+"#,
+    )?;
+    builder.into_inner()?.finish()?;
+    Ok(())
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "release tooling tests create source tarball fixtures directly"
+)]
+fn write_pgvector_source_archive(path: &Utf8Path) -> Result<()> {
+    let file = std::fs::File::create(path)?;
+    let encoder = GzEncoder::new(file, Compression::default());
+    let mut builder = Builder::new(encoder);
+    append_archive_file(
+        &mut builder,
+        "pgvector-source/LICENSE",
+        b"pgvector fixture\n",
+    )?;
+    append_archive_file(
+        &mut builder,
+        "pgvector-source/vector.control",
+        b"vector control fixture\n",
+    )?;
+    builder.into_inner()?.finish()?;
     Ok(())
 }
 

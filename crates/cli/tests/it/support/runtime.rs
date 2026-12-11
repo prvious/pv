@@ -1,10 +1,10 @@
 use std::io::Write;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use camino::Utf8PathBuf;
 use daemon::{AdoptedProcess, ManagedProcess, ProcessSpec, ProcessSupervisor};
-use platform::clock;
+use platform::clock::{self, real};
 use pv_fake::{EventKind, FakeSettings, Persona};
 use state::{PvPaths, fs};
 
@@ -37,13 +37,11 @@ impl RuntimeFixture {
             .enable_all()
             .build()?;
         let supervisor = ProcessSupervisor::new(paths.clone());
-        fixture.process = Some(runtime.block_on(supervisor.start(fixture.spec.clone()))?);
-        fixture.ownership = Some(
-            supervisor
-                .adopt_recorded(&fixture.spec.metadata_path)?
-                .ok_or_else(|| anyhow!("fixture did not publish ownership"))?,
-        );
-        for _attempt in 0..200 {
+        let process = fixture
+            .process
+            .insert(runtime.block_on(supervisor.start(fixture.spec.clone()))?);
+        let started_at = real::now();
+        loop {
             if let Some(pid) = fake
                 .events()?
                 .into_iter()
@@ -55,11 +53,29 @@ impl RuntimeFixture {
                 })
             {
                 fixture.descendant_pid = Some(pid);
-                return Ok(fixture);
+                break;
+            }
+            let exited = process.has_exited()?;
+            if exited || real::elapsed(started_at) >= Duration::from_secs(30) {
+                let reason = if exited {
+                    "fixture runtime exited"
+                } else {
+                    "timed out"
+                };
+                let log_path = process.log_path();
+                let log = fs::read_to_string(log_path)
+                    .unwrap_or_else(|error| format!("could not read fixture log: {error}"));
+                bail!("{reason} waiting for DescendantSpawned\n{log_path}:\n{log}");
             }
             clock::poll_blocking(Duration::from_millis(10));
         }
-        Err(anyhow!("fixture descendant did not start"))
+        fixture.ownership = Some(
+            supervisor
+                .adopt_recorded(&fixture.spec.metadata_path)?
+                .ok_or_else(|| anyhow!("fixture did not publish ownership"))?,
+        );
+
+        Ok(fixture)
     }
 
     pub fn pid(&self) -> Result<u32> {

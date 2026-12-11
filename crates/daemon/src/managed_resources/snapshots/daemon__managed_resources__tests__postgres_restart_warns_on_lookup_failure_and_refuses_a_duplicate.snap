@@ -1,0 +1,52 @@
+---
+source: crates/daemon/src/managed_resources/tests.rs
+expression: "(restarts[0].summary.as_deref(), completed, duplicate)"
+---
+(
+    Some(
+        "Restarted postgres track 16 with warnings: could not check for ALTER SYSTEM overrides: SQL admin error: error returned from database: permission denied for view pg_file_settings; could not check for unapplied PostgreSQL settings: SQL admin error: error returned from database: permission denied for view pg_file_settings",
+    ),
+    [
+        Object {
+            "kind": String("restart"),
+            "scope": String("resource:postgres:16"),
+            "type": String("job_started"),
+        },
+        Object {
+            "message": String("Checking PostgreSQL configuration"),
+            "type": String("log"),
+        },
+        Object {
+            "message": String("warning: could not check for ALTER SYSTEM overrides: SQL admin error: error returned from database: permission denied for view pg_file_settings"),
+            "type": String("log"),
+        },
+        Object {
+            "message": String("warning: Restarting postgres track 16 will disconnect every Project and worktree using this track."),
+            "type": String("log"),
+        },
+        Object {
+            "message": String("Stopping postgres track 16"),
+            "type": String("log"),
+        },
+        Object {
+            "message": String("Starting postgres track 16 and waiting for readiness"),
+            "type": String("log"),
+        },
+        Object {
+            "message": String("warning: could not check for unapplied PostgreSQL settings: SQL admin error: error returned from database: permission denied for view pg_file_settings"),
+            "type": String("log"),
+        },
+        Object {
+            "summary": String("Restarted postgres track 16 with warnings: could not check for ALTER SYSTEM overrides: SQL admin error: error returned from database: permission denied for view pg_file_settings; could not check for unapplied PostgreSQL settings: SQL admin error: error returned from database: permission denied for view pg_file_settings"),
+            "type": String("job_completed"),
+        },
+    ],
+    [
+        Object {
+            "message": String("restart already queued or running"),
+            "protocol_version": Number(3),
+            "status": String("error"),
+            "type": String("response"),
+        },
+    ],
+)

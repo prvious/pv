@@ -29,7 +29,7 @@ Run setup after installation or whenever system integration needs repair:
 pv setup
 ```
 
-`pv setup` creates the PV state layout, optionally repairs the PV-managed shell profile block, installs `.test` DNS resolver configuration, trusts the PV local CA in the macOS System keychain, registers and starts the per-user LaunchAgent daemon, and records desired default Managed Resources.
+`pv setup` creates the PV state layout, optionally repairs the PV-managed shell profile block, installs `.test` DNS resolver configuration, trusts the PV local CA for browsers and managed PHP, registers and starts the per-user LaunchAgent daemon, and records desired default Managed Resources.
 
 Fresh setup fetches the Managed Resource artifact manifest before planning default resources. If the fetch fails and a cached manifest exists, PV may use the cached manifest with a warning. If no cached manifest exists, setup fails before default-resource planning and remains safe to rerun.
 
@@ -71,7 +71,9 @@ pv init --yes
 
 New config is written to `pv.yml`. If only `pv.yaml` already exists, PV updates it instead. Existing config values are preserved unless changed in the interactive editor. Explicit allocation edits replace that resource's allocation names, while detected resources are added without removing existing resources or env mappings.
 
-When Vite is detected, the generated env mappings are named exactly `VITE_DEV_SERVER_CERT` and `VITE_DEV_SERVER_KEY`. The Project's `vite.config.js` must read those values; `pv init` does not edit it.
+If the Project declares a `proxy` port, `pv init` skips PHP and document-root defaults and prompts, even with `serve: false`.
+
+For Projects without a declared `proxy` port, Vite detection generates env mappings named exactly `VITE_DEV_SERVER_CERT` and `VITE_DEV_SERVER_KEY`. The Project's `vite.config.js` must read those values; `pv init` does not edit it.
 
 `pv init` directly writes only Project config. It does not link the Project, request reconciliation, call the daemon, install or start resources, write `.env`, or run framework or package commands. An already-linked Project may still reconcile automatically when the daemon observes the config change. `pv init` does not migrate Herd config and does not generate `serve: false`. Run `pv link` afterward when initializing an unlinked Project.
 
@@ -123,6 +125,16 @@ Unlinking removes the Project from PV desired state without deleting the Project
 pv unlink
 pv unlink acme.test
 ```
+
+## HTTPS certificate trust
+
+On macOS, PV-managed PHP and Composer trust `.test` certificates after `pv ca:trust`. Setup runs this step for you. PHP uses Apple's `/etc/ssl/cert.pem` for public roots and does not use authorities added only to the keychain.
+
+For another authority, such as a corporate proxy or internal CA, set both `openssl.cafile` and `curl.cainfo` in `~/.pv/resources/php/<track>/etc/php.ini` to a PEM bundle that includes that authority and the roots you still need.
+
+Running PHP workers may keep trusting a removed CA until they restart. Run `pv php:restart` to restart them, or let the daemon restart them.
+
+For Node.js, start the process with `NODE_EXTRA_CA_CERTS="$HOME/.pv/certificates/ca.pem"`.
 
 ## Use your own development server
 
@@ -199,7 +211,7 @@ php:
     - xdebug
 ```
 
-PV loads bundled optional extensions that are available in the installed PHP artifact. Unknown extension names are ignored and reported as warnings.
+For a Project served by a PHP worker, PV loads an optional extension only if both installed builds for the selected track provide it. With `serve: false`, PV checks the standalone PHP build alone. PV ignores unavailable extensions and reports them in `pv list` and `pv status`. When an artifact update makes an extension available in the required builds, PV loads it on the next reconciliation.
 
 Preview rendered environment values without editing `.env`:
 
@@ -209,6 +221,25 @@ pv project:env acme.test --json
 ```
 
 `pv project:env` prints generated secrets because it is the explicit Project environment command.
+
+#### SQL Server on macOS
+
+For SQL Server connections, install the `msodbcsql18` formula using Homebrew's standard prefix for your Mac's architecture. PV's PHP looks for the driver's unixODBC registration in Homebrew's default configuration directory, `/opt/homebrew/etc` on Apple Silicon. You manage the driver installation separately from PV. [Microsoft's ODBC Driver 18 installation instructions](https://learn.microsoft.com/en-us/sql/connect/odbc/linux-mac/install-microsoft-odbc-driver-sql-server-macos)
+
+Request the bundled PHP extensions in `pv.yml`:
+
+```yaml
+php:
+  extensions:
+    - sqlsrv
+    - pdo_sqlsrv
+```
+
+If you already have a PHP track installed, run `pv php:update` once the PHP artifacts with this fix are published so your served pages use the updated FrankenPHP build.
+
+In Laravel's `config/database.php`, use the `sqlsrv` driver and set `host` and `port` separately, for example `127.0.0.1` and `1433`. The connector uses SQL Server's `host,port` format in the PDO connection string. Set `encrypt` to `'yes'`. For a local server with a self-signed certificate, set `trust_server_certificate` to `'yes'`. Use `'no'` or omit it for a server with a trusted certificate. [Laravel's SQL Server connector](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Database/Connectors/SqlServerConnector.php)
+
+On Linux, PV warns that these extensions are unavailable when a Project requests them.
 
 ## Managed Resources
 
@@ -236,6 +267,45 @@ pv mysql:uninstall 8.4 --prune --force
 ```
 
 If a Project still declares a forced-uninstalled track, reconciliation fails until you remove that declaration or explicitly reinstall the track.
+
+### Restart a running track
+
+Use the command for the service and track you want to restart.
+
+```shell
+pv postgres:restart 18
+pv mysql:restart 8.4
+pv redis:restart 8.8
+pv mailpit:restart 1
+pv rustfs:restart 1
+pv php:restart 8.4
+```
+
+A backing service restart briefly disconnects every Project and worktree using its track. If PV stops or removes that track while the job is queued, it skips the restart.
+
+PHP restarts each running FrankenPHP worker on the selected track. Requests to Projects on that track may briefly receive a 502 Bad Gateway while their workers restart. PHP restart requires an installed PHP and FrankenPHP pair and running workers. If the pair is removed or marked for removal while the job is queued, PV skips the restart. If a worker has an unapplied configuration change, PV refuses the restart and directs you to `pv status`.
+
+Edit `~/.pv/resources/php/<track>/etc/php.ini` or add an `.ini` file in the track's `etc/conf.d/` directory. Run `pv php:restart <track>` to apply those edits to running workers. Standalone PHP and Composer pick them up on their next invocation.
+
+### PostgreSQL settings
+
+Edit `~/.pv/resources/postgres/18/etc/postgresql.conf` to change settings shared by every Project using PostgreSQL 18. For example, increase the lock table capacity for parallel test runs by adding:
+
+```conf
+max_locks_per_transaction = 8192
+```
+
+Save the file, then run `pv postgres:restart 18`. PV checks the settings while the server is still serving and reports PostgreSQL's diagnostic if the check fails. A successful check is followed by a restart that disconnects every Project and worktree using that version. The check reads the settings without starting PostgreSQL, so a setting that fails only at startup, such as a `shared_preload_libraries` entry for a library that isn't installed, stops the new server from starting. The error then names the file and the track log, and PV keeps retrying until you fix or remove the setting. If the track is stopped, PostgreSQL reads the saved settings the next time PV starts it.
+
+If PV cannot check for `ALTER SYSTEM` overrides, the restart continues and you can see the warning in `pv jobs` after a successful restart.
+
+After PostgreSQL is ready, PV warns about any settings it did not apply from your configuration or its included files, and saves those warnings in `pv jobs`.
+
+PV pins `data_directory`, `hba_file`, `ident_file`, `listen_addresses`, `port`, `unix_socket_directories`, and `dynamic_library_path` for each track. PV also pins `logging_collector = off` and `log_destination = stderr` so PostgreSQL diagnostics reach the track log.
+
+### PostgreSQL Extensions
+
+Both PostgreSQL tracks, 17 and 18, bundle pgvector. Run `CREATE EXTENSION vector;` in each database that uses it. After updating to an artifact with a newer pgvector version, run `ALTER EXTENSION vector UPDATE;` in each database where it is enabled.
 
 ## Update
 
@@ -280,7 +350,9 @@ The real artifact workflow/resource matrix is opt-in for development and release
 
 ## Coding Agent Sandboxes
 
-Some coding agents run commands in a sandbox that allows writes only inside the workspace: Codex by default, and Claude Code and Cursor when their sandbox is on. Once PV is set up, PV's `php` and `composer` shims, `pv list`, `pv project:env`, `pv status`, `pv doctor` and `pv jobs` work there without extra settings, because they only read PV state. If PV must first create or update that state, as right after an update installs a new version, they say so; run `pv list` once outside the sandbox. After a Project adds a PHP extension, the shims must first write its PHP configuration under `~/.pv`; if `php` or `composer` then fails with a write error, run it once outside the sandbox.
+Some coding agents run commands in a sandbox that allows writes only inside the workspace: Codex by default, and Claude Code and Cursor when their sandbox is on. Once PV is set up, PV's `php` and `composer` shims, `pv list`, `pv project:env`, `pv status`, `pv doctor` and `pv jobs` work there without extra settings, because they only read PV state. If PV must first create or update that state, as right after an update installs a new version, they say so; run `pv list` once outside the sandbox.
+
+After changing a Project's PHP extensions, `php` and `composer` work in the sandbox once PV has applied the change. `pv jobs` shows when that Project's reconciliation has finished; `pv status` reports it only if it failed. Running `php` once outside the sandbox also prepares the extension configuration for both shims.
 
 Commands that change PV state, such as `pv link` or `pv php:use`, write under `~/.pv` and reach the daemon through `~/.pv/run/pv.sock`. Run them outside the sandbox, or allow both in the agent's settings:
 

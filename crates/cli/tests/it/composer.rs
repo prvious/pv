@@ -7,6 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use crate::php::record_installed_php_with_extensions;
 use crate::support::run_pv;
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
@@ -441,15 +442,10 @@ fn composer_shim_inherits_project_php_extension_runtime_overlay() -> anyhow::Res
         "php:\n  version: 8.4\n  extensions: [redis]\n",
     )?;
     let project_record = register_project(&home, &project, "acme.test")?;
-    let php_release = record_installed_php(&home, "8.4", "8.4.8-pv1")?;
+    record_installed_php_with_extensions(&home, "8.4", "8.4.8-pv1", &["redis"])?;
     let composer_artifact = composer_fixture_artifact("2.8.1-pv1");
     let composer_release = record_installed_composer(&home, "2", &composer_artifact)?;
     let composer_phar = composer_release.join("composer.phar");
-    fs::write_sensitive_file(
-        &php_release.join("share/pv/php-extensions.json"),
-        r#"[{"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"}]"#,
-    )?;
-    fs::write_sensitive_file(&php_release.join("lib/php/extensions/redis.so"), "")?;
     {
         let mut database = Database::open(&pv_paths(&home))?;
         database.replace_project_php_runtime(
@@ -470,7 +466,9 @@ fn composer_shim_inherits_project_php_extension_runtime_overlay() -> anyhow::Res
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
     assert_eq!(exec_calls[0].args[0], composer_phar.to_string());
     assert!(exec_calls[0].env.iter().any(|(key, value)| {
-        key == "PHP_INI_SCAN_DIR" && value.contains("php-runtimes/8.4+redis/conf.d")
+        key == "PHP_INI_SCAN_DIR"
+            && value.contains("php-runtimes/8.4+redis/")
+            && value.ends_with("/conf.d")
     }));
 
     Ok(())

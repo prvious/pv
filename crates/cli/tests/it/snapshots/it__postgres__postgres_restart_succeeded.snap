@@ -1,0 +1,13 @@
+---
+source: crates/cli/tests/it/postgres.rs
+expression: output
+---
+RunOutput {
+    exit_code: ExitCode(
+        unix_exit_status(
+            0,
+        ),
+    ),
+    stdout: "Restarted postgres track 18\n",
+    stderr: "Waiting for the reconciliation slot (elapsed: 0s)\nManaged Resource restart slot acquired after <1s\nChecking PostgreSQL configuration\nwarning: Restarting postgres track 18 will disconnect every Project and worktree using this track.\n",
+}

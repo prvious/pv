@@ -1,21 +1,22 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::time::{Duration as StdDuration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
-use insta::{Settings, assert_debug_snapshot};
+use insta::{Settings, assert_debug_snapshot, assert_snapshot};
 use platform::GeneratedLocalCa;
 use platform::clock::{self, real};
+use pv_fake::Persona;
 use rcgen::{
     CertificateParams, DnType, ExtendedKeyUsagePurpose, Issuer, KeyPair, KeyUsagePurpose,
     PKCS_ECDSA_P256_SHA256,
 };
 use serde_json::{Value, json};
-use state::fs::write_sensitive_file;
+use state::fs::{open_read_file, read_dir_paths, read_to_string, write_sensitive_file};
 use state::{
     Database, EnvContextValues, JobRecord, LinkProjectInput, PortRequest, ProjectEnvObservedStatus,
     ProjectManagedResourceInput, ProjectMode, ProjectRecord, PvPaths, ResourceAllocationInput,
@@ -707,62 +708,176 @@ async fn project_env_reconciliation_updates_persisted_php_track() -> Result<()> 
 async fn project_env_reconciliation_persists_php_extension_runtime() -> Result<()> {
     let tempdir = tempdir()?;
     let paths = PvPaths::for_home(tempdir.path().join("home"));
-    let project = link_project(
+    let config =
+        "php:\n  version: \"8.4\"\n  extensions: [redis, pdo_sqlsrv, missing, not-supported-yet]\n";
+    let served = link_project(&paths, &tempdir.path().join("served"), "acme.test", config)?;
+    let resource_only = link_resource_only_project(
+        &paths,
+        &tempdir.path().join("resource-only"),
+        &format!("serve: false\n{config}"),
+    )?;
+
+    for (version, serving_extensions) in [
+        ("8.4.8-pv1", ["redis"].as_slice()),
+        ("8.4.8-pv2", ["redis", "pdo_sqlsrv"].as_slice()),
+    ] {
+        let mut database = Database::open(&paths)?;
+        for (resource, extensions) in [
+            ("php", ["redis", "pdo_sqlsrv"].as_slice()),
+            ("frankenphp", serving_extensions),
+        ] {
+            let release = tempdir.path().join(format!("{resource}-{version}"));
+            if resource == "frankenphp" {
+                pv_fake::install(&release.join("bin/frankenphp"), Persona::FrankenPhp)?;
+            } else {
+                write_sensitive_file(&release.join("bin/php"), "fixture executable")?;
+            }
+            let mut metadata = Vec::new();
+            for extension in extensions {
+                let path = format!("lib/{resource}/{extension}.so");
+                write_sensitive_file(&release.join(&path), "")?;
+                metadata.push(json!({"name": extension, "load_kind": "extension", "path": path}));
+            }
+            write_sensitive_file(
+                &release.join("share/pv/php-extensions.json"),
+                &serde_json::to_string(&metadata)?,
+            )?;
+            database.record_managed_resource_track_installed(resource, "8.4", version, &release)?;
+        }
+        drop(database);
+
+        run_project_reconciliation(&paths, &served).await?;
+
+        let database = Database::open(&paths)?;
+        for (project, missing_from_serving_build) in
+            [(&served, version == "8.4.8-pv1"), (&resource_only, false)]
+        {
+            let runtime = database
+                .project_by_id(&project.id)?
+                .context("expected linked project")?
+                .php_runtime;
+            let observed = database
+                .project_env_observed_state(&project.id)?
+                .context("expected observed project env state")?;
+            assert_eq!(runtime.track.as_deref(), Some("8.4"));
+            assert_eq!(
+                runtime.requested_extensions,
+                ["redis", "pdo_sqlsrv", "missing", "not-supported-yet"]
+            );
+            let mut ignored = Vec::new();
+            let mut warnings = vec![
+                (
+                    "ignored_php_extension",
+                    "ignored unsupported PHP extension `missing`",
+                ),
+                (
+                    "ignored_php_extension",
+                    "ignored unsupported PHP extension `not-supported-yet`",
+                ),
+            ];
+            if missing_from_serving_build {
+                assert_eq!(runtime.loaded_extensions, ["redis"]);
+                ignored.push("pdo_sqlsrv");
+                warnings.push((
+                    "ignored_php_extension",
+                    "ignored unsupported PHP extension `pdo_sqlsrv` because the serving PHP build does not provide it",
+                ));
+            } else {
+                assert_eq!(runtime.loaded_extensions, ["redis", "pdo_sqlsrv"]);
+            }
+            ignored.extend(["missing", "not-supported-yet"]);
+            assert_eq!(runtime.ignored_extensions, ignored);
+            assert_eq!(observed.status, ProjectEnvObservedStatus::Warning);
+            assert_eq!(
+                observed
+                    .warnings
+                    .iter()
+                    .map(|warning| (warning.kind.as_str(), warning.message.as_str()))
+                    .collect::<Vec<_>>(),
+                warnings
+            );
+        }
+        let plan = daemon::gateway::build_runtime_plan(&paths)?;
+        let [worker] = plan.workers.as_slice() else {
+            anyhow::bail!("expected one worker for the served Project");
+        };
+        let expected = if version == "8.4.8-pv1" {
+            "8.4+redis"
+        } else {
+            "8.4+pdo_sqlsrv+redis"
+        };
+        assert_eq!(worker.runtime_key, expected);
+    }
+    let mut overlays = read_dir_paths(&paths.config().join("php-runtimes/8.4+redis"))?
+        .iter()
+        .map(|overlay| read_to_string(&overlay.join("conf.d/50-pv-extensions.ini")))
+        .collect::<Result<Vec<_>, _>>()?;
+    overlays.sort();
+    let mut settings = Settings::clone_current();
+    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
+    settings.bind(|| {
+        assert_debug_snapshot!(overlays, @r#"
+        [
+            "extension=<tempdir>/php-8.4.8-pv1/lib/php/redis.so\n",
+        ]
+        "#);
+    });
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_env_reconciliation_prepares_cli_php_overlay() -> Result<()> {
+    let tempdir = tempdir()?;
+    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let project = link_resource_only_project(
         &paths,
         &tempdir.path().join("project"),
-        "acme.test",
-        "php:\n  version: \"8.4\"\n  extensions: [redis, missing, \"not-supported-yet\"]\n",
+        "serve: false\nphp:\n  version: \"8.4\"\n  extensions: [redis]\n",
     )?;
-    let release = tempdir.path().join("php-release");
-    write_sensitive_file(&release.join("bin/php"), "#!/bin/sh\n")?;
+    let release = paths.resources().join("php/8.4/releases/8.4.8-pv1");
+    write_sensitive_file(&release.join("bin/php"), "")?;
     write_sensitive_file(
         &release.join("share/pv/php-extensions.json"),
         r#"[{"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"}]"#,
     )?;
     write_sensitive_file(&release.join("lib/php/extensions/redis.so"), "")?;
+    let frankenphp_release = paths
+        .resources()
+        .join("frankenphp/8.4/releases/8.4.8-frankenphp-pv1");
+    write_sensitive_file(&frankenphp_release.join("bin/frankenphp"), "")?;
     {
         let mut database = Database::open(&paths)?;
         database.record_managed_resource_track_installed("php", "8.4", "8.4.8-pv1", &release)?;
+        database.record_managed_resource_track_installed(
+            "frankenphp",
+            "8.4",
+            "8.4.8-frankenphp-pv1",
+            &frankenphp_release,
+        )?;
     }
 
     run_project_reconciliation(&paths, &project).await?;
 
-    let database = Database::open(&paths)?;
-    let project = database
-        .project_by_id(&project.id)?
-        .ok_or_else(|| anyhow!("expected linked project"))?;
-    let observed = database
-        .project_env_observed_state(&project.id)?
-        .ok_or_else(|| anyhow!("expected observed project env state"))?;
+    let runtime_dir = paths.config().join("php-runtimes/8.4+redis");
+    let overlays = read_dir_paths(&runtime_dir)?;
+    let [overlay] = overlays.as_slice() else {
+        anyhow::bail!("expected one CLI overlay, found {overlays:?}");
+    };
+    let ini = overlay.join("conf.d/50-pv-extensions.ini");
+    let prepared = open_read_file(&ini)?.context("expected prepared CLI overlay")?;
+    let directives = read_to_string(&ini)?;
+    let mut settings = Settings::clone_current();
+    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
+    settings.bind(|| {
+        assert_snapshot!(directives, @"extension=<tempdir>/home/.pv/resources/php/8.4/releases/8.4.8-pv1/lib/php/extensions/redis.so");
+    });
 
-    assert_eq!(project.php_runtime.track.as_deref(), Some("8.4"));
-    assert_eq!(
-        project.php_runtime.requested_extensions,
-        ["redis", "missing", "not-supported-yet"]
-    );
-    assert_eq!(project.php_runtime.loaded_extensions, ["redis"]);
-    assert_eq!(
-        project.php_runtime.ignored_extensions,
-        ["missing", "not-supported-yet"]
-    );
-    assert_eq!(observed.status, ProjectEnvObservedStatus::Warning);
-    assert_eq!(
-        observed
-            .warnings
-            .iter()
-            .map(|warning| (warning.kind.as_str(), warning.message.as_str()))
-            .collect::<Vec<_>>(),
-        [
-            (
-                "ignored_php_extension",
-                "ignored unsupported PHP extension `missing`"
-            ),
-            (
-                "ignored_php_extension",
-                "ignored unsupported PHP extension `not-supported-yet`"
-            ),
-        ]
-    );
+    run_project_reconciliation(&paths, &project).await?;
+
+    assert_eq!(read_dir_paths(&runtime_dir)?, overlays);
+    assert_eq!(read_to_string(&ini)?, directives);
+    assert_eq!(prepared.metadata()?.nlink(), 1);
 
     Ok(())
 }

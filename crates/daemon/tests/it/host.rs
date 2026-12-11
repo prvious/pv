@@ -15,6 +15,8 @@ pub(crate) fn test_host() -> Result<HostIntegration> {
             https_port,
         },
         dns_repair: DnsRepair::Off,
+        #[cfg(target_os = "macos")]
+        openssl_ca: None,
     })
 }
 

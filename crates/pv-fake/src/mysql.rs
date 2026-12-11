@@ -27,7 +27,7 @@ pub(crate) enum Mysqld {
 
 /// Handles `mysqld --no-defaults --initialize-insecure --datadir <dir> --basedir <dir>`, and
 /// `mysqld --no-defaults --datadir <dir> --bind-address=<address> --port <port> --mysqlx=0
-/// --socket <path> --init-file <path>`, which listens on TCP only.
+/// --skip-log-bin --socket <path> --init-file <path>`, which listens on TCP only.
 pub(crate) async fn start(argv: &[String]) -> Result<Mysqld> {
     let options = Options::parse(argv)?;
     let Some(data_dir) = options.data_dir else {
@@ -80,7 +80,7 @@ impl Options {
                 None => (argument.as_str(), None),
             };
             match flag {
-                "--no-defaults" => continue,
+                "--no-defaults" | "--skip-log-bin" => continue,
                 "--initialize-insecure" => {
                     options.initialize = true;
                     continue;

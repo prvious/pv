@@ -18,6 +18,12 @@ recipe_dir="$ROOT/release/artifacts/recipes/postgres"
 # shellcheck source=/dev/null
 . "$recipe_dir/openssl.env"
 DEPLOYMENT_TARGET=$PV_POSTGRES_DEPLOYMENT_TARGET
+zlib_version=1.4
+zlib_source_url="https://zlib.net/fossils/zlib-$zlib_version.tar.gz"
+zlib_source_sha256=02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584
+pgvector_version=0.8.7
+pgvector_source_url="https://codeload.github.com/pgvector/pgvector/tar.gz/refs/tags/v$pgvector_version"
+pgvector_source_sha256=cac0b10c360f05b2d521200105ba3697e773d4cd3731f5a915a7e37ebe0bea85
 
 need cargo
 need curl
@@ -52,7 +58,7 @@ case "$BUILD_JOBS" in
 esac
 [ "$BUILD_JOBS" -ge 1 ] && [ "$BUILD_JOBS" -le 4 ] || die "Postgres build jobs must be an integer from 1 through 4"
 
-download_source() {
+download_source() (
   source_archive=$1
   source_url=$2
   source_sha256=$3
@@ -65,17 +71,14 @@ download_source() {
   mkdir -p "$(dirname "$source_archive")"
   download_tmp="$source_archive.tmp.$$"
   rm -f "$download_tmp"
-  (
-    trap 'rm -f "$download_tmp"' 0
-    curl -L --fail --show-error --silent \
-      --retry 3 --retry-delay 2 --retry-all-errors \
-      --connect-timeout 20 --max-time 1200 \
-      "$source_url" -o "$download_tmp"
-    require_sha256 "$download_tmp" "$source_sha256"
-    mv "$download_tmp" "$source_archive"
-    trap - 0
-  )
-}
+  trap 'rm -f "$download_tmp"' 0
+  curl -L --fail --show-error --silent \
+    --retry 3 --retry-delay 2 --retry-all-errors \
+    --connect-timeout 20 --max-time 1200 \
+    "$source_url" -o "$download_tmp"
+  require_sha256 "$download_tmp" "$source_sha256"
+  mv "$download_tmp" "$source_archive"
+)
 
 extract_source() {
   source_name=$1
@@ -151,20 +154,21 @@ copy_install_tree() {
     die "Postgres supplied extension catalog does not match track $PV_TRACK"
   fi
 
+  for binary in postgres initdb pg_ctl psql pg_dump pg_restore; do
+    [ -x "$root_dir/bin/$binary" ] || die "Postgres artifact missing bin/$binary"
+  done
   case "$PLATFORM" in
     darwin-arm64 | darwin-amd64)
       pv_recipe_cleanup_macho_rpaths_tree "$root_dir"
       rewrite_macho_install_names "$root_dir" "$install_dir" "$openssl_prefix"
       pv_recipe_ad_hoc_sign_macho_tree "$root_dir"
-      for binary in postgres initdb pg_ctl psql; do
-        [ -x "$root_dir/bin/$binary" ] || die "Postgres artifact missing bin/$binary"
-      done
       for library in \
         lib/libcrypto.3.dylib \
         lib/libssl.3.dylib \
         lib/postgresql/pg_trgm.dylib \
         lib/postgresql/pgcrypto.dylib \
-        lib/postgresql/sslinfo.dylib; do
+        lib/postgresql/sslinfo.dylib \
+        lib/postgresql/vector.dylib; do
         [ -f "$root_dir/$library" ] || die "Postgres artifact missing $library"
       done
       # The tree scan below validates every Mach-O file, these included.
@@ -176,10 +180,7 @@ copy_install_tree() {
       done
       ;;
     linux-amd64 | linux-arm64)
-      for binary in postgres initdb pg_ctl psql; do
-        [ -x "$root_dir/bin/$binary" ] || die "Postgres artifact missing bin/$binary"
-      done
-      for library in pg_trgm pgcrypto sslinfo; do
+      for library in pg_trgm pgcrypto sslinfo vector; do
         [ -f "$root_dir/lib/postgresql/$library.so" ] || die "Postgres artifact missing lib/postgresql/$library.so"
       done
       pv_recipe_normalize_elf_tree "$root_dir"
@@ -189,6 +190,8 @@ copy_install_tree() {
   cp "$recipe_dir/LICENSE" "$root_dir/LICENSE"
   cp "$recipe_dir/NOTICE" "$root_dir/NOTICE"
   cp "$openssl_prefix/LICENSE.txt" "$root_dir/OPENSSL-LICENSE"
+  cp "$zlib_dir/LICENSE" "$root_dir/ZLIB-LICENSE"
+  cp "$pgvector_dir/LICENSE" "$root_dir/PGVECTOR-LICENSE"
   cp "$recipe_dir/THIRD-PARTY-NOTICES" "$root_dir/THIRD-PARTY-NOTICES"
 }
 
@@ -231,9 +234,6 @@ PV_RECIPE_PLATFORM="$PLATFORM" \
   PV_POSTGRES_DEPENDENCY_WORK_DIR="$work_dir/dependency-work" \
   PV_POSTGRES_SOURCE_CACHE_DIR="$SOURCE_CACHE_DIR" \
   "$recipe_dir/dependencies.sh" "$dependency_command" "$dependency_bundle" "$openssl_prefix"
-download_source "$source_archive" "$PV_SOURCE_URL" "$PV_SOURCE_SHA256"
-source_dir=$(extract_source Postgres "$source_archive" "$source_extract_dir")
-
 set --
 case "$PLATFORM" in
   darwin-arm64 | darwin-amd64)
@@ -242,21 +242,43 @@ case "$PLATFORM" in
     ;;
   linux-amd64 | linux-arm64) set -- --disable-rpath ;;
 esac
+
+zlib_archive="$SOURCE_CACHE_DIR/zlib-$zlib_version.tar.gz"
+download_source "$zlib_archive" "$zlib_source_url" "$zlib_source_sha256"
+zlib_dir=$(extract_source zlib "$zlib_archive" "$work_dir/zlib-source")
+(
+  cd "$zlib_dir"
+  # PostgreSQL also links zlib into shared modules such as pgcrypto.
+  CFLAGS="-O2 ${CFLAGS:-} -fPIC" ./configure --static
+  make -j "$BUILD_JOBS" libz.a
+)
+
+download_source "$source_archive" "$PV_SOURCE_URL" "$PV_SOURCE_SHA256"
+source_dir=$(extract_source Postgres "$source_archive" "$source_extract_dir")
 (
   cd "$source_dir"
   ./configure \
     --prefix="$install_dir" \
     --with-ssl=openssl \
-    --with-includes="$openssl_prefix/include" \
-    --with-libraries="$openssl_prefix/lib" \
+    --with-includes="$openssl_prefix/include:$zlib_dir" \
+    --with-libraries="$openssl_prefix/lib:$zlib_dir" \
     --without-icu \
     --without-llvm \
     --without-lz4 \
     --without-readline \
-    --without-zlib \
     --without-zstd "$@"
   make -j "$BUILD_JOBS" world-bin pkglibdir="$install_dir/lib/postgresql"
   make install-world-bin pkglibdir="$install_dir/lib/postgresql"
+)
+
+pgvector_archive="$SOURCE_CACHE_DIR/pgvector-$pgvector_version.tar.gz"
+download_source "$pgvector_archive" "$pgvector_source_url" "$pgvector_source_sha256"
+pgvector_dir=$(extract_source pgvector "$pgvector_archive" "$work_dir/pgvector-source")
+(
+  cd "$pgvector_dir"
+  # pgvector defaults to targeting the build machine's CPU.
+  make -j "$BUILD_JOBS" PG_CONFIG="$install_dir/bin/pg_config" OPTFLAGS=""
+  make PG_CONFIG="$install_dir/bin/pg_config" OPTFLAGS="" install
 )
 
 copy_install_tree "$install_dir" "$root_dir" "$openssl_prefix" "$extension_catalog" "$actual_extension_catalog"
@@ -278,9 +300,13 @@ write_record \
   "$PV_MINIMUM_PV_VERSION" \
   --license-file LICENSE \
   --license-file OPENSSL-LICENSE \
+  --license-file ZLIB-LICENSE \
+  --license-file PGVECTOR-LICENSE \
   --notice-file NOTICE \
   --notice-file THIRD-PARTY-NOTICES \
-  --source-input openssl "$PV_POSTGRES_OPENSSL_SOURCE_URL" "$PV_POSTGRES_OPENSSL_SOURCE_SHA256"
+  --source-input openssl "$PV_POSTGRES_OPENSSL_SOURCE_URL" "$PV_POSTGRES_OPENSSL_SOURCE_SHA256" \
+  --source-input zlib "$zlib_source_url" "$zlib_source_sha256" \
+  --source-input pgvector "$pgvector_source_url" "$pgvector_source_sha256"
 
 PV_POSTGRES_EXTENSION_CATALOG="$extension_catalog" \
   PV_POSTGRES_PLATFORM="$PV_PLATFORM" \

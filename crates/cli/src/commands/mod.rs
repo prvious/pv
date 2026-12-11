@@ -96,6 +96,9 @@ where
         Command::PhpUse(args) => php::use_track(args, environment, streams),
         Command::PhpInstall(args) => php::install(args, environment, streams),
         Command::PhpUpdate => php::update(environment, streams),
+        Command::PhpRestart(args) => {
+            artifact_resource::restart("php", "PHP worker", args.track, environment, streams)
+        }
         Command::PhpUninstall(args) => php::uninstall(args, environment, streams),
         Command::PhpList(args) => php::list(args, environment, streams),
         Command::ComposerInstall => composer::install(environment, streams),
@@ -105,6 +108,9 @@ where
             mailpit::install(args, environment, streams)
         }
         Command::MailpitUpdate | Command::MailUpdate => mailpit::update(environment, streams),
+        Command::MailpitRestart(args) | Command::MailRestart(args) => {
+            artifact_resource::restart("mailpit", "Mailpit", args.track, environment, streams)
+        }
         Command::MailpitUninstall(args) | Command::MailUninstall(args) => {
             mailpit::uninstall(args, environment, streams)
         }
@@ -114,12 +120,18 @@ where
         Command::MailpitOpen | Command::MailOpen => mailpit::open(environment, streams),
         Command::RedisInstall(args) => redis::install(args, environment, streams),
         Command::RedisUpdate => redis::update(environment, streams),
+        Command::RedisRestart(args) => {
+            artifact_resource::restart("redis", "Redis", args.track, environment, streams)
+        }
         Command::RedisUninstall(args) => redis::uninstall(args, environment, streams),
         Command::RedisList(args) => redis::list(args, environment, streams),
         Command::RustfsInstall(args) | Command::S3Install(args) => {
             rustfs::install(args, environment, streams)
         }
         Command::RustfsUpdate | Command::S3Update => rustfs::update(environment, streams),
+        Command::RustfsRestart(args) | Command::S3Restart(args) => {
+            artifact_resource::restart("rustfs", "RustFS", args.track, environment, streams)
+        }
         Command::RustfsUninstall(args) | Command::S3Uninstall(args) => {
             rustfs::uninstall(args, environment, streams)
         }
@@ -129,12 +141,18 @@ where
         Command::RustfsOpen | Command::S3Open => rustfs::open(environment, streams),
         Command::MysqlInstall(args) => mysql::install(args, environment, streams),
         Command::MysqlUpdate => mysql::update(environment, streams),
+        Command::MysqlRestart(args) => {
+            artifact_resource::restart("mysql", "MySQL", args.track, environment, streams)
+        }
         Command::MysqlUninstall(args) => mysql::uninstall(args, environment, streams),
         Command::MysqlList(args) => mysql::list(args, environment, streams),
         Command::PostgresInstall(args) | Command::PgInstall(args) => {
             postgres::install(args, environment, streams)
         }
         Command::PostgresUpdate | Command::PgUpdate => postgres::update(environment, streams),
+        Command::PostgresRestart(args) | Command::PgRestart(args) => {
+            artifact_resource::restart("postgres", "Postgres", args.track, environment, streams)
+        }
         Command::PostgresUninstall(args) | Command::PgUninstall(args) => {
             postgres::uninstall(args, environment, streams)
         }
@@ -229,6 +247,7 @@ fn required_capability(command: &Command) -> Option<PlatformCapability> {
         Command::PhpUse(_)
         | Command::PhpInstall(_)
         | Command::PhpUpdate
+        | Command::PhpRestart(_)
         | Command::PhpUninstall(_)
         | Command::PhpList(_)
         | Command::ComposerInstall
@@ -237,31 +256,39 @@ fn required_capability(command: &Command) -> Option<PlatformCapability> {
         | Command::MailpitInstall(_)
         | Command::MailInstall(_)
         | Command::MailpitUpdate
+        | Command::MailpitRestart(_)
         | Command::MailUpdate
+        | Command::MailRestart(_)
         | Command::MailpitUninstall(_)
         | Command::MailUninstall(_)
         | Command::MailpitList(_)
         | Command::MailList(_)
         | Command::RedisInstall(_)
         | Command::RedisUpdate
+        | Command::RedisRestart(_)
         | Command::RedisUninstall(_)
         | Command::RedisList(_)
         | Command::RustfsInstall(_)
         | Command::S3Install(_)
         | Command::RustfsUpdate
+        | Command::RustfsRestart(_)
         | Command::S3Update
+        | Command::S3Restart(_)
         | Command::RustfsUninstall(_)
         | Command::S3Uninstall(_)
         | Command::RustfsList(_)
         | Command::S3List(_)
         | Command::MysqlInstall(_)
         | Command::MysqlUpdate
+        | Command::MysqlRestart(_)
         | Command::MysqlUninstall(_)
         | Command::MysqlList(_)
         | Command::PostgresInstall(_)
         | Command::PgInstall(_)
         | Command::PostgresUpdate
         | Command::PgUpdate
+        | Command::PostgresRestart(_)
+        | Command::PgRestart(_)
         | Command::PostgresUninstall(_)
         | Command::PgUninstall(_)
         | Command::PostgresList(_)
@@ -300,6 +327,7 @@ fn command_blocked_during_update(command: &Command) -> bool {
                 | Command::PhpUse(_)
                 | Command::PhpInstall(_)
                 | Command::PhpUpdate
+                | Command::PhpRestart(_)
                 | Command::PhpUninstall(_)
                 | Command::ComposerInstall
                 | Command::ComposerUpdate
@@ -307,25 +335,33 @@ fn command_blocked_during_update(command: &Command) -> bool {
                 | Command::MailpitInstall(_)
                 | Command::MailInstall(_)
                 | Command::MailpitUpdate
+                | Command::MailpitRestart(_)
                 | Command::MailUpdate
+                | Command::MailRestart(_)
                 | Command::MailpitUninstall(_)
                 | Command::MailUninstall(_)
                 | Command::RedisInstall(_)
                 | Command::RedisUpdate
+                | Command::RedisRestart(_)
                 | Command::RedisUninstall(_)
                 | Command::RustfsInstall(_)
                 | Command::S3Install(_)
                 | Command::RustfsUpdate
+                | Command::RustfsRestart(_)
                 | Command::S3Update
+                | Command::S3Restart(_)
                 | Command::RustfsUninstall(_)
                 | Command::S3Uninstall(_)
                 | Command::MysqlInstall(_)
                 | Command::MysqlUpdate
+                | Command::MysqlRestart(_)
                 | Command::MysqlUninstall(_)
                 | Command::PostgresInstall(_)
                 | Command::PgInstall(_)
                 | Command::PostgresUpdate
                 | Command::PgUpdate
+                | Command::PostgresRestart(_)
+                | Command::PgRestart(_)
                 | Command::PostgresUninstall(_)
                 | Command::PgUninstall(_)
         ),

@@ -6,10 +6,14 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crate::support::run_pv;
+#[cfg(target_os = "macos")]
+use crate::support::{seed_openssl_ca, seed_rotated_openssl_ca};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use cli::Environment;
 use insta::assert_debug_snapshot;
+#[cfg(target_os = "macos")]
+use platform::HELPER_PROTOCOL_VERSION;
 use platform::{
     KeychainCertificate, KeychainTrustResult, LocalCaMetadata, PlatformError, PlatformTarget,
     TrustDomainState, generate_local_ca,
@@ -27,6 +31,10 @@ struct TestEnvironment {
     keychain_error: Option<String>,
     operations: RefCell<Vec<String>>,
     terminal_width: Option<usize>,
+    #[cfg(target_os = "macos")]
+    openssl_ca_directory: Option<Utf8PathBuf>,
+    #[cfg(target_os = "macos")]
+    helper_protocol_version: u32,
 }
 
 impl TestEnvironment {
@@ -41,6 +49,10 @@ impl TestEnvironment {
             keychain_error: None,
             operations: RefCell::new(Vec::new()),
             terminal_width: None,
+            #[cfg(target_os = "macos")]
+            openssl_ca_directory: None,
+            #[cfg(target_os = "macos")]
+            helper_protocol_version: HELPER_PROTOCOL_VERSION,
         }
     }
 
@@ -150,6 +162,11 @@ impl Environment for TestEnvironment {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    fn openssl_ca_directory(&self) -> Option<&Utf8Path> {
+        self.openssl_ca_directory.as_deref()
+    }
+
     fn trusted_ca_certificates(&self) -> Result<Vec<KeychainCertificate>, PlatformError> {
         if let Some(message) = &self.keychain_error {
             return Err(PlatformError::Keychain(message.clone()));
@@ -176,7 +193,31 @@ impl Environment for TestEnvironment {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    fn repair_openssl_ca(&self, fingerprint: &str) -> Result<(), PlatformError> {
+        self.operations
+            .borrow_mut()
+            .push(format!("repair {fingerprint}"));
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn remove_openssl_ca(&self) -> Result<(), PlatformError> {
+        if self.helper_protocol_version != HELPER_PROTOCOL_VERSION {
+            return Err(PlatformError::PrivilegedHelperProtocolMismatch {
+                expected: HELPER_PROTOCOL_VERSION,
+                actual: self.helper_protocol_version,
+            });
+        }
+        if let Some(directory) = self.openssl_ca_directory() {
+            platform::remove_openssl_ca_files(directory)?;
+        }
+        Ok(())
+    }
+
     fn untrust_system_ca(&self, fingerprint: &str) -> Result<(), PlatformError> {
+        #[cfg(target_os = "macos")]
+        self.remove_openssl_ca()?;
         self.certificates
             .borrow_mut()
             .retain(|certificate| certificate.metadata.fingerprint != fingerprint);
@@ -241,6 +282,33 @@ fn ca_trust_reuses_existing_current_local_ca() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn ca_trust_repairs_missing_openssl_ca_by_fingerprint() -> anyhow::Result<()> {
+    let tempdir = tempdir()?;
+    let home = tempdir.path().join("home");
+    let paths = pv_paths(&home);
+    let ca = generate_local_ca()?;
+    write_file(&paths.ca_certificate(), &ca.certificate_pem)?;
+    write_file(&paths.ca_private_key(), &ca.private_key_pem)?;
+    let fingerprint = ca.metadata.fingerprint.clone();
+    let mut environment =
+        TestEnvironment::new(&home, tempdir.path()).with_certificate(KeychainCertificate {
+            metadata: ca.metadata,
+            trust: KeychainTrustResult::TrustRoot,
+        });
+    environment.openssl_ca_directory = Some(home.join("etc/ssl/certs"));
+
+    let output = run_pv(&["ca:trust"], &environment)?;
+
+    assert_eq!(output.exit_code, ExitCode::SUCCESS);
+    assert_eq!(
+        *environment.operations.borrow(),
+        [format!("repair {fingerprint}")]
+    );
+    Ok(())
+}
+
 #[test]
 fn ca_trust_and_untrust_on_a_terminal_report_trust_state() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
@@ -294,7 +362,7 @@ fn ca_trust_repairs_malformed_local_ca_files() -> anyhow::Result<()> {
 }
 
 #[test]
-fn ca_trust_removes_denied_system_ca_before_retrusting() -> anyhow::Result<()> {
+fn ca_trust_handles_denied_system_ca() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let current_dir = tempdir.path().join("work");
@@ -310,19 +378,28 @@ fn ca_trust_removes_denied_system_ca_before_retrusting() -> anyhow::Result<()> {
 
     let output = run_pv(&["ca:trust"], &environment)?;
 
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert_no_privileged_guidance(&output.stdout);
-    assert_eq!(
-        environment.operations.borrow().as_slice(),
-        [
-            format!("untrust {}", generated.metadata.fingerprint),
-            format!("trust {}", generated.metadata.fingerprint)
-        ]
-    );
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(output.exit_code, ExitCode::FAILURE);
+        assert!(environment.operations.borrow().is_empty());
+        assert_eq!(
+            environment.certificates.borrow()[0].trust,
+            KeychainTrustResult::Deny
+        );
+    }
 
-    with_normalized_tempdir(tempdir.path(), || {
-        assert_debug_snapshot!((output, environment.operations.borrow().clone()));
-    });
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert_eq!(output.exit_code, ExitCode::SUCCESS);
+        assert_no_privileged_guidance(&output.stdout);
+        assert_eq!(
+            environment.operations.borrow().as_slice(),
+            [
+                format!("untrust {}", generated.metadata.fingerprint),
+                format!("trust {}", generated.metadata.fingerprint)
+            ]
+        );
+    }
 
     Ok(())
 }
@@ -412,6 +489,62 @@ fn ca_untrust_removes_system_trust_and_keeps_local_ca_files() -> anyhow::Result<
         assert_debug_snapshot!((removed, trusted.operations.borrow().clone(), absent));
     });
 
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ca_untrust_removes_rotated_openssl_cas_already_absent_from_keychain() -> anyhow::Result<()> {
+    let tempdir = tempdir()?;
+    let home = tempdir.path().join("home");
+    let paths = pv_paths(&home);
+    let mut environment = TestEnvironment::new(&home, tempdir.path());
+    let directory = home.join("etc/ssl/certs");
+    let [current, stale, foreign, symlink] = seed_rotated_openssl_ca(&directory, &paths)?;
+    let foreign_pem = state::fs::read_to_string(&foreign)?;
+    environment.openssl_ca_directory = Some(directory);
+
+    let output = run_pv(&["ca:untrust"], &environment)?;
+
+    assert_eq!(output.exit_code, ExitCode::SUCCESS);
+    assert!(!state::fs::path_entry_exists(&current)?);
+    assert!(!state::fs::path_entry_exists(&stale)?);
+    assert_eq!(state::fs::read_to_string(&foreign)?, foreign_pem);
+    assert_eq!(state::fs::read_link(&symlink)?, paths.ca_certificate());
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ca_untrust_skips_old_helper_when_ca_trust_is_absent() -> anyhow::Result<()> {
+    let tempdir = tempdir()?;
+    let home = tempdir.path().join("home");
+    let paths = pv_paths(&home);
+    let mut environment = TestEnvironment::new(&home, tempdir.path());
+    let directory = home.join("etc/ssl/certs");
+    environment.openssl_ca_directory = Some(directory.clone());
+    environment.helper_protocol_version = HELPER_PROTOCOL_VERSION - 1;
+    let generated = generate_local_ca()?;
+    write_file(&paths.ca_certificate(), &generated.certificate_pem)?;
+    write_file(&paths.ca_private_key(), &generated.private_key_pem)?;
+
+    let entry = seed_openssl_ca(&directory, &paths.ca_certificate())?;
+    let present = run_pv(&["ca:untrust"], &environment)?;
+    assert_eq!(present.exit_code, ExitCode::FAILURE);
+    let mismatch = PlatformError::PrivilegedHelperProtocolMismatch {
+        expected: HELPER_PROTOCOL_VERSION,
+        actual: environment.helper_protocol_version,
+    };
+    assert_eq!(present.stderr.trim(), format!("error: {mismatch}"));
+    assert_eq!(
+        state::fs::read_to_string(&entry)?,
+        generated.certificate_pem
+    );
+
+    state::fs::remove_file(&entry)?;
+    let absent = run_pv(&["ca:untrust"], &environment)?;
+    assert_eq!(absent.exit_code, ExitCode::SUCCESS, "{absent:?}");
+    assert!(environment.operations.borrow().is_empty());
     Ok(())
 }
 

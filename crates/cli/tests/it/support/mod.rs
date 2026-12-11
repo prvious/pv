@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+pub(crate) mod daemon_fixture;
 pub(crate) mod prompts;
 pub(crate) mod resource_cli;
 #[cfg(target_os = "macos")]
@@ -27,6 +29,8 @@ pub(crate) fn test_host() -> anyhow::Result<daemon::HostIntegration> {
             https_port,
         },
         dns_repair: daemon::DnsRepair::Off,
+        #[cfg(target_os = "macos")]
+        openssl_ca: None,
     })
 }
 
@@ -58,4 +62,40 @@ fn without_app_version(output: &str) -> String {
     normalized.push_str(rest);
 
     normalized.replace(version, "<version>")
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn seed_openssl_ca(
+    directory: &camino::Utf8Path,
+    certificate: &camino::Utf8Path,
+) -> anyhow::Result<camino::Utf8PathBuf> {
+    let hash = platform::openssl_ca_subject_hash(certificate)?;
+    let entry = directory.join(format!("{hash}.0"));
+    state::fs::write_sensitive_file(&entry, &state::fs::read_to_string(certificate)?)?;
+    Ok(entry)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn seed_rotated_openssl_ca(
+    directory: &camino::Utf8Path,
+    paths: &state::PvPaths,
+) -> anyhow::Result<[camino::Utf8PathBuf; 4]> {
+    let current = platform::generate_local_ca()?;
+    let old = platform::generate_local_ca()?;
+    let foreign = platform::generate_project_certificate(
+        "foreign.test",
+        &current.certificate_pem,
+        &current.private_key_pem,
+    )?;
+    state::fs::write_sensitive_file(&paths.ca_certificate(), &current.certificate_pem)?;
+    state::fs::write_sensitive_file(&paths.ca_private_key(), &current.private_key_pem)?;
+    let collision = seed_openssl_ca(directory, &paths.ca_certificate())?;
+    let current_entry = collision.with_extension("1");
+    let old_entry = collision.with_extension("3");
+    let symlink = collision.with_extension("4");
+    state::fs::rename(&collision, &current_entry)?;
+    state::fs::write_sensitive_file(&collision, &foreign.certificate_pem)?;
+    state::fs::write_sensitive_file(&old_entry, &old.certificate_pem)?;
+    state::fs::symlink_file(&paths.ca_certificate(), &symlink)?;
+    Ok([current_entry, old_entry, collision, symlink])
 }

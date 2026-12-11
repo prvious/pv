@@ -7,6 +7,7 @@ use std::time::Duration;
 use crate::gateway::{
     CADDY_NOT_INSTALLED, ProjectGatewayReconciliationOutcome,
     reconcile_gateway_runtimes_with_phase_log, reconcile_project_gateway_runtimes_with_phase_log,
+    require_php_restart_eligible, restart_running_php_workers,
 };
 use crate::hooks::DaemonHooks;
 use crate::ipc::LocalStream;
@@ -14,6 +15,7 @@ use crate::managed_resources::{
     ManagedResourceRuntimeCatalog, ManagedResourceUpdateReport,
     reconcile_persisted_resource_track_for_projects_with_progress,
     reconcile_system_resources_with_catalog_and_progress, reconcile_system_resources_with_progress,
+    require_resource_restart_eligible, restart_running_resource,
     stop_undemanded_system_resource_runtimes, verify_system_resource_installations,
 };
 use crate::project_env::{
@@ -29,6 +31,7 @@ use crate::structured_log::{self, PhaseOutcome, ReconciliationPhase, Reconciliat
 use crate::{DaemonError, GatewayListenerHolder};
 use platform::clock::{self, Limit};
 use protocol::{DaemonEvent, DaemonResponse, DaemonTransport, write_line};
+use resources::ManagedResourceCommandError;
 use state::{
     Database, JobDiagnosticSubject, ManagedResourceDesiredState, ProjectEnvObservedStatus,
     ProjectRecord, PvPaths, ResourceAllocationStatus, RuntimeObservedStatus, RuntimeSubject,
@@ -49,6 +52,10 @@ const STARTUP_JOBS_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Debug)]
 enum ForegroundJobEvent {
+    RestartLog {
+        message: String,
+        delivered: oneshot::Sender<()>,
+    },
     DownloadProgress {
         resource: String,
         track: String,
@@ -58,14 +65,44 @@ enum ForegroundJobEvent {
     },
 }
 
+pub(crate) struct ResourceRestartProgress(Sender<ForegroundJobEvent>);
+
+impl ResourceRestartProgress {
+    pub(crate) async fn log(&self, message: impl Into<String>) {
+        let (delivered, acknowledgement) = oneshot::channel();
+        if self
+            .0
+            .send(ForegroundJobEvent::RestartLog {
+                message: message.into(),
+                delivered,
+            })
+            .await
+            .is_ok()
+        {
+            let _result = acknowledgement.await;
+        }
+    }
+}
+
 struct CompletedUpdateJob {
     summary: String,
     coverage: Vec<JobDiagnosticSubject>,
 }
 
-struct CompletedReconciliationJob {
-    summary: String,
-    coverage: Vec<JobDiagnosticSubject>,
+pub(crate) struct CompletedReconciliationJob {
+    pub(crate) summary: String,
+    pub(crate) coverage: Vec<JobDiagnosticSubject>,
+}
+
+impl CompletedReconciliationJob {
+    pub(crate) fn skipped_resource_restart(resource_name: &str, track: &str, state: &str) -> Self {
+        Self {
+            summary: format!(
+                "Restart of {resource_name} track {track} skipped because the track is no longer {state}"
+            ),
+            coverage: Vec::new(),
+        }
+    }
 }
 
 struct FailedUpdateJob {
@@ -355,8 +392,195 @@ pub(crate) async fn run_job(
     if kind == "update" && scope == "system" {
         return run_update_job(paths, gateway_listeners, queue, transport, runtime_catalog).await;
     }
+    if kind == "restart" {
+        if let Ok(resource_scope) = parsed_scope
+            && matches!(&resource_scope, ReconciliationScope::Resource { name, .. } if matches!(name.as_str(), "postgres" | "mysql" | "redis" | "mailpit" | "rustfs" | "php"))
+        {
+            return run_resource_restart_job(
+                paths,
+                queue,
+                transport,
+                resource_scope,
+                runtime_catalog,
+            )
+            .await;
+        }
+        let mut transport = transport;
+        write_line(
+            &mut transport,
+            &DaemonResponse::error(format!(
+                "unsupported daemon job `{kind}` with scope `{scope}`"
+            )),
+        )
+        .await?;
+        return Ok(());
+    }
 
     run_started_job(paths, transport, kind, scope).await
+}
+
+async fn run_resource_restart_job(
+    paths: PvPaths,
+    queue: ReconciliationQueue,
+    mut transport: DaemonTransport<LocalStream>,
+    resource_scope: ReconciliationScope,
+    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+) -> Result<(), DaemonError> {
+    let scope = resource_scope.to_string();
+    let ReconciliationScope::Resource { name, track } = &resource_scope else {
+        return Err(DaemonError::UnexpectedProtocolResponse {
+            reason: format!("expected a resource restart scope, got {scope}"),
+        });
+    };
+    let mut database = Database::open(&paths)?;
+    let abandon_paths = paths.clone();
+    let queued = queue.enqueue_resource_restart_with_abandon(
+        &paths,
+        resource_scope.clone(),
+        || {
+            if name.as_str() == "php" {
+                require_php_restart_eligible(&paths, &database, track.as_str())?;
+            } else {
+                require_resource_restart_eligible(
+                    &paths,
+                    &database,
+                    name.as_str(),
+                    track.as_str(),
+                )?;
+            }
+            let job = database.start_job("restart", &scope)?;
+            structured_log::job_started(&paths, &job.id, "restart", &scope);
+            Ok::<_, DaemonError>(job.id)
+        },
+        move |job_id| {
+            let _result = abandon_job(
+                &abandon_paths,
+                job_id,
+                "restart",
+                "Managed Resource restart was abandoned",
+            );
+        },
+    );
+    let queued = match queued {
+        Ok(EnqueueResult::Queued(queued)) => queued,
+        Ok(EnqueueResult::Coalesced(_)) => {
+            write_line(
+                &mut transport,
+                &DaemonResponse::error("restart already queued or running"),
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(error) => {
+            let message = match &error {
+                DaemonError::ManagedResourceCommand(
+                    error @ ManagedResourceCommandError::TrackNotInstalled { .. },
+                ) => error.to_string(),
+                DaemonError::ManagedResourceNotRunning { .. }
+                | DaemonError::NoRunningPhpWorkers { .. }
+                | DaemonError::PhpWorkerConfigNotApplied { .. } => error.to_string(),
+                DaemonError::State(error @ StateError::CoordinationLockHeld { .. }) => {
+                    error.to_string()
+                }
+                _ => return Err(error),
+            };
+            write_line(&mut transport, &DaemonResponse::error(message)).await?;
+            return Ok(());
+        }
+    };
+
+    let accepted = write_foreground_terminal_event(
+        &mut transport,
+        &DaemonResponse::accepted("job accepted", queued.job_id()),
+    )
+    .await;
+    let (running, stream_is_open) =
+        wait_for_foreground_turn(queued, &mut transport, accepted.is_ok()).await;
+    let job_id = running.job_id();
+    let started = stream_is_open
+        && write_foreground_terminal_event(
+            &mut transport,
+            &DaemonEvent::JobStarted {
+                job_id,
+                kind: "restart",
+                scope: &scope,
+            },
+        )
+        .await
+        .is_ok();
+    let (sender, receiver) = channel(FOREGROUND_JOB_PROGRESS_BUFFER);
+    let progress = ResourceRestartProgress(sender);
+    let restart = async {
+        if name.as_str() == "php" {
+            restart_running_php_workers(&paths, track.as_str(), progress).await
+        } else {
+            restart_running_resource(
+                &paths,
+                name.as_str(),
+                track.as_str(),
+                runtime_catalog,
+                progress,
+            )
+            .await
+        }
+    };
+    let (result, stream_is_open) = if started {
+        let (_phase_sender, phase_receiver) = watch::channel(Vec::new());
+        let completion = complete_streamed_output_with_heartbeat_and_events(
+            &mut transport,
+            job_id,
+            "Managed Resource restart still running",
+            restart,
+            receiver,
+            phase_receiver,
+        )
+        .await;
+        (completion.result, completion.transport_is_open)
+    } else {
+        drop(receiver);
+        (restart.await, false)
+    };
+    let streamed = match result {
+        Ok(CompletedReconciliationJob { summary, coverage }) => {
+            database.complete_job_with_coverage(job_id, &summary, &coverage)?;
+            structured_log::job_completed(&paths, job_id, "restart", &scope, &summary);
+            if stream_is_open {
+                write_foreground_terminal_event(
+                    &mut transport,
+                    &DaemonEvent::JobCompleted {
+                        job_id,
+                        summary: &summary,
+                    },
+                )
+                .await
+            } else {
+                Ok(())
+            }
+        }
+        Err(error) => {
+            let subject = JobDiagnosticSubject::Resource {
+                name: name.as_str().to_owned(),
+                track: track.as_str().to_owned(),
+            };
+            let error = error.to_string();
+            database.fail_job_with_subject(job_id, &error, &subject)?;
+            structured_log::job_failed(&paths, job_id, "restart", &scope, &error);
+            if stream_is_open {
+                write_foreground_terminal_event(
+                    &mut transport,
+                    &DaemonEvent::JobFailed {
+                        job_id,
+                        error: &error,
+                    },
+                )
+                .await
+            } else {
+                Ok(())
+            }
+        }
+    };
+    running.finish();
+    streamed
 }
 
 #[cfg(test)]
@@ -1176,7 +1400,21 @@ where
                 .await;
             }
             event = events.recv(), if events_open => {
-                if let Some(event) = event {
+                if let Some(ForegroundJobEvent::RestartLog { message, delivered }) = event {
+                    // Let the restart proceed only after the warning or phase was offered to
+                    // the caller. A disconnected or stalled caller never owns the restart.
+                    let result = write_foreground_terminal_event(
+                        transport, &DaemonEvent::Log { job_id, message: &message },
+                    ).await;
+                    let _result = delivered.send(());
+                    if result.is_err() {
+                        drop(events);
+                        return StreamedJobCompletion {
+                            result: completion.await,
+                            transport_is_open: false,
+                        };
+                    }
+                } else if let Some(event) = event {
                     let write_result = write_foreground_job_event(transport, job_id, event);
                     tokio::select! {
                         result = &mut completion => {
@@ -1191,6 +1429,7 @@ where
                         }
                         write_result = clock::timeout(&FOREGROUND_JOB_STREAM_WRITE_TIMEOUT, write_result) => {
                             if !matches!(write_result, Ok(Ok(()))) {
+                                drop(events);
                                 return StreamedJobCompletion {
                                     result: completion.await,
                                     transport_is_open: false,
@@ -1222,6 +1461,7 @@ where
                     }
                     heartbeat_result = clock::timeout(&FOREGROUND_JOB_STREAM_WRITE_TIMEOUT, heartbeat_result) => {
                         if !matches!(heartbeat_result, Ok(Ok(()))) {
+                            drop(events);
                             return StreamedJobCompletion {
                                 result: completion.await,
                                 transport_is_open: false,
@@ -1320,6 +1560,7 @@ where
     Stream: AsyncWrite + Unpin,
 {
     match event {
+        ForegroundJobEvent::RestartLog { .. } => {}
         ForegroundJobEvent::DownloadProgress {
             resource,
             track,
@@ -2158,7 +2399,8 @@ async fn complete_reconciliation_job_with_progress_outcome(
             ReconciliationScope::Resource { name, .. }
                 if gateway_runtime_resource(name.as_str()) =>
             {
-                complete_gateway_reconciliation(paths, gateway_listeners, &phase_log).await
+                reconcile_gateway_runtimes_with_phase_log(paths, gateway_listeners, &phase_log)
+                    .await
             }
             ReconciliationScope::Resource { name, track } => {
                 complete_managed_resource_reconciliation_with_options(
@@ -2285,20 +2527,6 @@ fn fail_reconciliation_job(
     Ok(())
 }
 
-async fn complete_gateway_reconciliation(
-    paths: &PvPaths,
-    gateway_listeners: &GatewayListenerHolder,
-    phase_log: &ReconciliationPhaseLog,
-) -> Result<CompletedReconciliationJob, DaemonError> {
-    let summary =
-        reconcile_gateway_runtimes_with_phase_log(paths, gateway_listeners, phase_log).await?;
-
-    Ok(CompletedReconciliationJob {
-        summary,
-        coverage: vec![JobDiagnosticSubject::GatewayRuntime],
-    })
-}
-
 async fn complete_system_reconciliation_with_progress(
     paths: &PvPaths,
     runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
@@ -2417,15 +2645,13 @@ async fn complete_system_reconciliation_with_progress(
             structured_log::worktree_cleanup_failed(paths, &error.to_string());
         }
     }
-    let (project_report, gateway_summary) = match (
+    let (project_report, gateway) = match (
         resources_result,
         project_result,
         cleanup_result,
         gateway_result,
     ) {
-        (Ok(()), Ok(project_report), Ok(()), Ok(gateway_summary)) => {
-            (project_report, gateway_summary)
-        }
+        (Ok(()), Ok(project_report), Ok(()), Ok(gateway)) => (project_report, gateway),
         (resources_result, project_result, cleanup_result, gateway_result) => {
             if has_system_failure && let Some(subject) = failure_subject.as_deref_mut() {
                 *subject = JobDiagnosticSubject::SystemReconciliation;
@@ -2445,11 +2671,12 @@ async fn complete_system_reconciliation_with_progress(
             ));
         }
     };
-    let summary = system_reconciliation_summary(&project_report, &gateway_summary);
+    let summary = system_reconciliation_summary(&project_report, &gateway.summary);
     if let Some(subject) = failure_subject {
         *subject = JobDiagnosticSubject::SystemReconciliation;
     }
-    let coverage = completed_system_reconciliation_coverage(paths, &project_report)?;
+    let coverage =
+        completed_system_reconciliation_coverage(paths, &project_report, gateway.coverage)?;
 
     Ok(CompletedReconciliationJob { summary, coverage })
 }
@@ -2973,6 +3200,7 @@ pub(crate) fn linked_projects(paths: &PvPaths) -> Result<Vec<ProjectRecord>, Dae
 fn completed_system_reconciliation_coverage(
     paths: &PvPaths,
     project_report: &SystemProjectReconciliationReport,
+    gateway_coverage: Vec<JobDiagnosticSubject>,
 ) -> Result<Vec<JobDiagnosticSubject>, DaemonError> {
     let database = Database::open(paths)?;
     let mut resource_subjects = BTreeSet::new();
@@ -2982,10 +3210,8 @@ fn completed_system_reconciliation_coverage(
         }
     }
 
-    let mut coverage = vec![
-        JobDiagnosticSubject::SystemReconciliation,
-        JobDiagnosticSubject::GatewayRuntime,
-    ];
+    let mut coverage = vec![JobDiagnosticSubject::SystemReconciliation];
+    coverage.extend(gateway_coverage);
     coverage.extend(project_report.successful_project_coverage());
     coverage.extend(
         resource_subjects
@@ -5074,7 +5300,11 @@ mod tests {
             }],
         };
 
-        let coverage = completed_system_reconciliation_coverage(&paths, &report)?;
+        let coverage = completed_system_reconciliation_coverage(
+            &paths,
+            &report,
+            vec![JobDiagnosticSubject::GatewayRuntime],
+        )?;
         let mut settings = Settings::clone_current();
         settings.add_filter(r#"id: "[a-z0-9]{10}""#, r#"id: "<project_id>""#);
         settings.bind(|| {
@@ -7027,7 +7257,7 @@ mod tests {
             ManagedResourceDesiredState::Installed,
         )?;
         let job_id = start_update_job(&paths)?;
-        let events = update_events(paths.clone(), &job_id, &catalog).await?;
+        let events = update_events(paths.clone(), &job_id, &catalog, None).await?;
         let streamed_error = events
             .iter()
             .find(|event| {
@@ -7192,34 +7422,42 @@ mod tests {
         )?;
         drop(database);
         let job_id = start_reconciliation_job(&paths, "system")?;
+        let (release_sender, release_receiver) = mpsc::channel();
         let catalog = crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_client(
             OFFLINE_TEST_MANIFEST_URL,
-            resource_client,
+            HeldDownloadArtifactClient {
+                inner: resource_client,
+                held_url: None,
+                release_receiver: Mutex::new(release_receiver),
+            },
         )?;
+        let expected = json!({
+            "type": "download_progress",
+            "job_id": job_id,
+            "resource": "composer",
+            "track": COMPOSER_TEST_TRACK,
+            "artifact_version": COMPOSER_TEST_ARTIFACT_VERSION,
+            "downloaded_bytes": 0,
+            "total_bytes": total_bytes,
+        });
+        let download = HeldDownloadProgress {
+            release_sender,
+            expected: expected.clone(),
+        };
         let events = reconciliation_events(
             paths.clone(),
             &job_id,
             ReconciliationScope::System,
             &catalog,
+            Some(download),
         )
         .await?;
-        let download_progress = events
-            .iter()
-            .filter(|event| event["type"] == "download_progress")
-            .cloned()
-            .collect::<Vec<_>>();
 
         assert_eq!(
-            download_progress.first(),
-            Some(&json!({
-                "type": "download_progress",
-                "job_id": job_id,
-                "resource": "composer",
-                "track": COMPOSER_TEST_TRACK,
-                "artifact_version": COMPOSER_TEST_ARTIFACT_VERSION,
-                "downloaded_bytes": 0,
-                "total_bytes": total_bytes,
-            }))
+            events
+                .iter()
+                .find(|event| event["type"] == "download_progress"),
+            Some(&expected)
         );
         // Downloading still streams progress to the foreground command, but the artifact work
         // is timed once by the Resources phase that owns it rather than by records nested
@@ -7482,28 +7720,34 @@ mod tests {
         drop(database);
         let scope = format!("project:{}", linked.project.id).parse::<ReconciliationScope>()?;
         let job_id = start_reconciliation_job(&paths, &scope.to_string())?;
+        let (release_sender, release_receiver) = mpsc::channel();
         let catalog = crate::managed_resources::fake_runtime_catalog_with_manifest_client(
             OFFLINE_TEST_MANIFEST_URL,
-            resource_client,
+            HeldDownloadArtifactClient {
+                inner: resource_client,
+                held_url: None,
+                release_receiver: Mutex::new(release_receiver),
+            },
         )?;
-        let events = reconciliation_events(paths, &job_id, scope, &catalog).await?;
-        let download_progress = events
-            .iter()
-            .filter(|event| event["type"] == "download_progress")
-            .cloned()
-            .collect::<Vec<_>>();
-
+        let expected = json!({
+            "type": "download_progress",
+            "job_id": job_id,
+            "resource": "mailpit",
+            "track": MAILPIT_TEST_TRACK,
+            "artifact_version": MAILPIT_TEST_ARTIFACT_VERSION,
+            "downloaded_bytes": 0,
+            "total_bytes": total_bytes,
+        });
+        let download = HeldDownloadProgress {
+            release_sender,
+            expected: expected.clone(),
+        };
+        let events = reconciliation_events(paths, &job_id, scope, &catalog, Some(download)).await?;
         assert_eq!(
-            download_progress.first(),
-            Some(&json!({
-                "type": "download_progress",
-                "job_id": job_id,
-                "resource": "mailpit",
-                "track": MAILPIT_TEST_TRACK,
-                "artifact_version": MAILPIT_TEST_ARTIFACT_VERSION,
-                "downloaded_bytes": 0,
-                "total_bytes": total_bytes,
-            }))
+            events
+                .iter()
+                .find(|event| event["type"] == "download_progress"),
+            Some(&expected)
         );
         let live_phases = live_phase_names(&events);
         assert_eq!(
@@ -7625,23 +7869,28 @@ mod tests {
         )?;
         drop(database);
         let job_id = start_update_job(&paths)?;
+        let (release_sender, release_receiver) = mpsc::channel();
         let catalog = crate::managed_resources::fake_runtime_catalog_with_manifest_client(
             OFFLINE_TEST_MANIFEST_URL,
-            client,
+            HeldDownloadArtifactClient {
+                inner: client,
+                held_url: Some(composer_url),
+                release_receiver: Mutex::new(release_receiver),
+            },
         )?;
-        let events = update_events(paths, &job_id, &catalog).await?;
-        assert!(events.iter().any(|event| {
-            event
-                == &json!({
-                    "type": "download_progress",
-                    "job_id": job_id,
-                    "resource": "composer",
-                    "track": COMPOSER_TEST_TRACK,
-                    "artifact_version": "2.8.1-pv1",
-                    "downloaded_bytes": 0,
-                    "total_bytes": composer_size,
-                })
-        }));
+        let download = HeldDownloadProgress {
+            release_sender,
+            expected: json!({
+                "type": "download_progress",
+                "job_id": job_id,
+                "resource": "composer",
+                "track": COMPOSER_TEST_TRACK,
+                "artifact_version": "2.8.1-pv1",
+                "downloaded_bytes": 0,
+                "total_bytes": composer_size,
+            }),
+        };
+        let events = update_events(paths, &job_id, &catalog, Some(download)).await?;
         assert_eq!(
             events.first(),
             Some(&json!({
@@ -9188,11 +9437,12 @@ mod tests {
         job_id: &str,
         scope: ReconciliationScope,
         catalog: &crate::managed_resources::ManagedResourceRuntimeCatalog,
+        download: Option<HeldDownloadProgress>,
     ) -> anyhow::Result<Vec<serde_json::Value>> {
         let gateway_listeners = test_gateway_listeners()?;
         let (client, daemon) = duplex(64 * 1024);
 
-        stream_started_reconciliation_job_with_options(
+        let stream = stream_started_reconciliation_job_with_options(
             paths,
             protocol::transport(daemon),
             true,
@@ -9204,14 +9454,46 @@ mod tests {
                 timing: ReconciliationJobTiming::immediate(),
                 hooks: None,
             },
-        )
-        .await?;
+        );
 
+        let (written, read) = tokio::join!(stream, collect_foreground_events(client, download));
+        let events = read?;
+        written?;
+
+        Ok(events)
+    }
+
+    struct HeldDownloadProgress {
+        release_sender: mpsc::Sender<()>,
+        expected: serde_json::Value,
+    }
+
+    async fn collect_foreground_events(
+        client: DuplexStream,
+        mut download: Option<HeldDownloadProgress>,
+    ) -> anyhow::Result<Vec<serde_json::Value>> {
         let mut reader = protocol::transport(client);
         let mut events = Vec::new();
         while let Some(line) = reader.next().await {
-            events.push(serde_json::from_str::<serde_json::Value>(&line?)?);
+            let event = serde_json::from_str::<serde_json::Value>(&line?)?;
+            if event["type"] == "download_progress"
+                && let Some(held) = &download
+                && event["resource"] == held.expected["resource"]
+            {
+                anyhow::ensure!(
+                    event == held.expected,
+                    "unexpected initial download progress\nexpected: {}\nobserved: {event}",
+                    held.expected,
+                );
+                held.release_sender.send(())?;
+                download = None;
+            }
+            events.push(event);
         }
+        anyhow::ensure!(
+            download.is_none(),
+            "job stream ended before initial download progress: {events:#?}"
+        );
 
         Ok(events)
     }
@@ -9371,11 +9653,12 @@ mod tests {
         paths: PvPaths,
         job_id: &str,
         catalog: &crate::managed_resources::ManagedResourceRuntimeCatalog,
+        download: Option<HeldDownloadProgress>,
     ) -> anyhow::Result<Vec<serde_json::Value>> {
         let gateway_listeners = test_gateway_listeners()?;
         let (client, daemon) = duplex(64 * 1024);
 
-        stream_started_update_job(
+        let stream = stream_started_update_job(
             paths,
             protocol::transport(daemon),
             true,
@@ -9383,14 +9666,11 @@ mod tests {
             Some(catalog),
             ReconciliationJobTiming::immediate(),
             ReconciliationJobOptions::new(&gateway_listeners),
-        )
-        .await?;
+        );
 
-        let mut reader = protocol::transport(client);
-        let mut events = Vec::new();
-        while let Some(line) = reader.next().await {
-            events.push(serde_json::from_str::<serde_json::Value>(&line?)?);
-        }
+        let (written, read) = tokio::join!(stream, collect_foreground_events(client, download));
+        let events = read?;
+        written?;
 
         Ok(events)
     }
@@ -9657,6 +9937,11 @@ mod tests {
 
         state::fs::write_sensitive_file(&executable, "#!/bin/sh\nexit 0\n")?;
         set_executable(&executable)?;
+        state::fs::write_sensitive_file(
+            &root.join("share/pv/php-extensions.json"),
+            r#"[{"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"}]"#,
+        )?;
+        state::fs::write_sensitive_file(&root.join("lib/php/extensions/redis.so"), "")?;
         create_archive(&archive_parent, archive_path, &root_name)
     }
 
@@ -9807,6 +10092,34 @@ mod tests {
         }
 
         fn download(&self, url: &str, writer: &mut dyn Write) -> resources::Result<()> {
+            self.inner.download(url, writer)
+        }
+    }
+
+    struct HeldDownloadArtifactClient<Client> {
+        inner: Client,
+        held_url: Option<&'static str>,
+        release_receiver: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl<Client: ResourceHttpClient> ResourceHttpClient for HeldDownloadArtifactClient<Client> {
+        fn get_text(&self, url: &str) -> resources::Result<String> {
+            self.inner.get_text(url)
+        }
+
+        fn download(&self, url: &str, writer: &mut dyn Write) -> resources::Result<()> {
+            if self.held_url.is_none_or(|held_url| url == held_url) {
+                let release_receiver = match self.release_receiver.lock() {
+                    Ok(release_receiver) => release_receiver,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                release_receiver
+                    .recv_timeout(Duration::from_secs(10))
+                    .map_err(|error| ResourcesError::HttpRequestFailed {
+                        url: url.to_owned(),
+                        reason: format!("held download was not released: {error}"),
+                    })?;
+            }
             self.inner.download(url, writer)
         }
     }

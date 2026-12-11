@@ -28,7 +28,9 @@ use super::{
     MonitorExit, MonitorHooks, MonitorPause, MonitorStart, MonitorState, MonitorStop, rotation,
 };
 use crate::DaemonError;
-use crate::supervisor::{reap_process_if_child, stop_process_group, wait_for_process_group_exit};
+use crate::supervisor::{
+    reap_process_if_child, stop_process_group, subject_resource_name, wait_for_process_group_exit,
+};
 use crate::{StopSignal, build_runtime};
 
 const PROTOCOL_VERSION: u32 = 1;
@@ -217,8 +219,7 @@ pub async fn monitor_state(paths: &PvPaths, subject: &str) -> Result<MonitorStat
 
 /// Asks the monitor of `subject` to stop its runtime, then waits until cleanup is decided.
 ///
-/// The monitor bounds the wait: its stop, whichever request started it, ends within that stop's
-/// grace period plus the SIGKILL wait, and each state request times out on its own.
+/// The monitor bounds each shutdown stage, and each state request times out on its own.
 pub async fn stop_monitor(
     paths: &PvPaths,
     subject: &str,
@@ -268,12 +269,10 @@ async fn recover_reserved(paths: &PvPaths, subject: &str) -> Result<(), DaemonEr
         let runtime = record.runtime;
         match platform::inspect_process_start_identity(runtime.pid)? {
             Some(identity) if identity == runtime.start_identity => {
-                stop_process_group(
-                    runtime.pid,
-                    record.fallback_stop.signal,
-                    record.fallback_stop.grace(),
-                    || process_matches(runtime),
-                )
+                let postgres = subject_resource_name(subject) == "postgres";
+                stop_process_group(runtime.pid, record.fallback_stop, postgres, || {
+                    process_matches(runtime)
+                })
                 .await?;
             }
             // A leader that is exiting has no identity yet still counts as live: it may finish.
@@ -793,7 +792,11 @@ async fn next_events(watch: &mut AsyncFd<ProcessExitWatch>) -> Result<ProcessEve
 
 /// Kills a gate whose startup failed, reaps it, and removes the records once its group is gone.
 async fn abandon_gate(paths: &PvPaths, subject: &str, pid: u32) {
-    let stopped = stop_process_group(pid, StopSignal::Terminate, Duration::ZERO, || Ok(true)).await;
+    let stop = MonitorStop {
+        signal: StopSignal::Terminate,
+        grace_ms: 0,
+    };
+    let stopped = stop_process_group(pid, stop, false, || Ok(true)).await;
     if stopped.is_ok() && reap_process_if_child(pid).is_ok() {
         let _remove_result = remove_monitor_dir(paths, subject);
     }
@@ -1016,6 +1019,7 @@ impl Monitor {
             return;
         }
         let pid = self.record.runtime.pid;
+        let postgres = subject_resource_name(&self.record.subject) == "postgres";
         // ponytail: Linux contains runtimes with process groups only, the same as macOS.
         // The original plan (2026-09-29, step 8) was a child subreaper plus cgroups:
         // - prctl(PR_SET_CHILD_SUBREAPER) in `pv monitor:run`, so descendants that
@@ -1038,7 +1042,7 @@ impl Monitor {
         // - a logout leaves Postgres monitor records that only a reboot clears (spec O1)
         // The unreaped leader pins the group's id, so the group is still the runtime's.
         self.executor = Some(tokio::spawn(async move {
-            stop_process_group(pid, stop.signal, stop.grace(), || Ok(true)).await
+            stop_process_group(pid, stop, postgres, || Ok(true)).await
         }));
     }
 

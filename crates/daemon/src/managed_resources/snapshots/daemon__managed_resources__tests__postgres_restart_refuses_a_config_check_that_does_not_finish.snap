@@ -1,0 +1,19 @@
+---
+source: crates/daemon/src/managed_resources/tests.rs
+expression: snapshot
+---
+[
+    Object {
+        "kind": String("restart"),
+        "scope": String("resource:postgres:16"),
+        "type": String("job_started"),
+    },
+    Object {
+        "message": String("Checking PostgreSQL configuration"),
+        "type": String("log"),
+    },
+    Object {
+        "error": String("PostgreSQL configuration check failed for <tempdir>/home/.pv/resources/postgres/16/etc/postgresql.conf: timed out after 15 seconds"),
+        "type": String("job_failed"),
+    },
+]

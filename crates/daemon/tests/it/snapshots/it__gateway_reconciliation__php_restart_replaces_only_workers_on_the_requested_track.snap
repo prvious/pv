@@ -1,0 +1,9 @@
+---
+source: crates/daemon/tests/it/gateway_reconciliation.rs
+expression: "(no_workers.to_string(), completed.summary, failure.to_string())"
+---
+(
+    "daemon protocol error: no running PHP workers for track 8.3",
+    "Restarted PHP workers for track 8.4",
+    "daemon protocol error: PHP worker 8.4 failed to restart: daemon protocol error: runtime `php-worker-8.4` exited before readiness was verified. See the worker log at <tempdir>/home/.pv/logs/workers/php-8.4.log",
+)

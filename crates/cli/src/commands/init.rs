@@ -201,37 +201,39 @@ fn run_structured_edit(
     environment: &impl Environment,
     output: &mut Output<'_>,
 ) -> Result<ExitCode, ExecuteError> {
-    selection.php = prompt::text(
-        environment,
-        output,
-        "PHP track",
-        &selection.php,
-        Some(Arc::new(validate_track)),
-    )?;
+    if detection.config_file.config.proxy_port.is_none() {
+        selection.php = prompt::text(
+            environment,
+            output,
+            "PHP track",
+            &selection.php,
+            Some(Arc::new(validate_track)),
+        )?;
 
-    let root = selection
-        .root
-        .as_ref()
-        .map_or(".", |path| path.as_str())
-        .to_string();
-    let root_detection = detection.clone();
-    let root_selection = selection.clone();
-    let validate_root = move |value: &str| {
-        let mut candidate = root_selection.clone();
-        candidate.root = Some(Utf8PathBuf::from(value));
-        render_project_init_config(&root_detection, &candidate)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    };
-    let answer = prompt::text(
-        environment,
-        output,
-        "Document root",
-        &root,
-        Some(Arc::new(validate_root)),
-    )?;
-    if answer != root {
-        selection.root = Some(Utf8PathBuf::from(answer));
+        let root = selection
+            .root
+            .as_ref()
+            .map_or(".", |path| path.as_str())
+            .to_string();
+        let root_detection = detection.clone();
+        let root_selection = selection.clone();
+        let validate_root = move |value: &str| {
+            let mut candidate = root_selection.clone();
+            candidate.root = Some(Utf8PathBuf::from(value));
+            render_project_init_config(&root_detection, &candidate)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        };
+        let answer = prompt::text(
+            environment,
+            output,
+            "Document root",
+            &root,
+            Some(Arc::new(validate_root)),
+        )?;
+        if answer != root {
+            selection.root = Some(Utf8PathBuf::from(answer));
+        }
     }
 
     select_resources(&mut selection, environment, output)?;
