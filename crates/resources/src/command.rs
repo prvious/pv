@@ -2094,11 +2094,15 @@ fn check_installed_track_update(
         match manifest.select_latest(track.resource_name(), track.track(), target_platform) {
             Ok(selection) => selection,
             Err(error) if metadata_blocks_update(&error) => {
-                let reason = blocked_metadata_reason(&error, current_revocation.as_ref());
+                let status = if current_revocation.is_some() {
+                    ManagedResourceUpdateStatus::Revoked
+                } else {
+                    ManagedResourceUpdateStatus::Blocked
+                };
                 return ManagedResourceUpdateCheckTrack::without_candidate(
                     track,
-                    ManagedResourceUpdateStatus::Blocked,
-                    reason,
+                    status,
+                    error.to_string(),
                     current_revocation,
                 );
             }

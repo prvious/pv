@@ -800,36 +800,41 @@ fn managed_resource_commands_check_updates_is_read_only() -> Result<()> {
 }
 
 #[test]
-fn managed_resource_commands_check_updates_marks_installed_tracks_blocked_by_newer_pv() -> Result<()>
-{
+fn managed_resource_commands_check_updates_reports_manifest_blockers() -> Result<()> {
     let tempdir = tempdir()?;
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
-    let release_path = release_path(&paths, "redis", "7.2", "7.2.5-pv1");
-    {
-        let mut database = Database::open(&paths)?;
-        database.record_managed_resource_track_installed(
-            "redis",
-            "7.2",
-            "7.2.5-pv1",
-            &release_path,
-        )?;
-    }
+    let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
+    let installed = fixture_artifact("7.2.5-pv1", "installed")?;
+    let install_client = ScriptedClient::new()
+        .with_text(&manifest_with_artifacts(&[&installed]))
+        .with_bytes(installed.bytes());
+    commands.install(&adapter, TrackSelector::Latest, &install_client)?;
     let incompatible_manifest = manifest_with_artifacts(&[&fixture_artifact("7.2.6-pv1", "new")?])
         .replacen(
             "\"minimum_pv_version\": \"0.1.0\"",
             "\"minimum_pv_version\": \"999.0.0\"",
             1,
         );
-    let client = ScriptedClient::new().with_text(&incompatible_manifest);
-
-    let checked = commands.check_updates(&client)?;
-
-    assert_debug_snapshot!(managed_resource_update_check_summary(
-        &checked,
-        tempdir.path()
-    )?);
+    let revoked = revoked_fixture_artifact("7.2.5-pv1", "installed", "bad package")?;
+    for (case, manifest) in [
+        (
+            "managed_resource_commands_check_updates_marks_installed_tracks_blocked_by_newer_pv",
+            incompatible_manifest,
+        ),
+        (
+            "managed_resource_commands_check_updates_reports_revoked_redis_without_replacement",
+            manifest_with_artifacts(&[&revoked]),
+        ),
+    ] {
+        let client = ScriptedClient::new().with_text(&manifest);
+        let checked = commands.check_updates(&client)?;
+        assert_debug_snapshot!(
+            case,
+            managed_resource_update_check_summary(&checked, tempdir.path())?
+        );
+    }
 
     Ok(())
 }

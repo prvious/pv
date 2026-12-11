@@ -1827,10 +1827,11 @@ fn managed_resource_line(resource: &ManagedResourceUpdateCheckTrack) -> String {
                 .as_ref()
                 .map(|revocation| revocation.reason.as_str())
                 .unwrap_or("revoked");
-            let replacement = resource
+            let replacement_detail = resource
                 .latest_artifact_version
                 .as_ref()
                 .map(|version| format!("; replacement {version}"))
+                .or_else(|| resource.reason.as_ref().map(|reason| format!("; {reason}")))
                 .unwrap_or_default();
             format!(
                 "{} {}: revoked {} ({}){}",
@@ -1838,7 +1839,7 @@ fn managed_resource_line(resource: &ManagedResourceUpdateCheckTrack) -> String {
                 resource.track,
                 resource.current_artifact_version,
                 current_revocation,
-                replacement,
+                replacement_detail,
             )
         }
         ResourceUpdateStatus::Failed => format!(
