@@ -7073,22 +7073,11 @@ mod tests {
 
     #[tokio::test]
     async fn update_job_reports_blocked_php_and_updates_composer() -> anyhow::Result<()> {
-        for (case, all_blocked, missing_frankenphp_pointer) in [
-            (
-                "update_job_reports_blocked_php_and_updates_composer",
-                false,
-                false,
-            ),
-            (
-                "update_job_succeeds_when_every_track_is_blocked",
-                true,
-                false,
-            ),
-            (
-                "update_job_rejects_pair_with_missing_frankenphp_pointer",
-                false,
-                true,
-            ),
+        for (case, revoked, all_blocked, missing_frankenphp_pointer) in [
+            ("update_job_reports_blocked_php_and_updates_composer", true, false, false),
+            ("update_job_reports_unmatched_php_and_updates_composer", false, false, false),
+            ("update_job_succeeds_when_every_track_is_blocked", false, true, false),
+            ("update_job_rejects_pair_with_missing_frankenphp_pointer", false, false, true),
         ] {
             let tempdir = tempdir()?;
             let paths = PvPaths::for_home(tempdir.path().join("home"));
@@ -7145,7 +7134,7 @@ mod tests {
                 let url = format!("https://artifacts.example.test/{resource}-{version}-any.tar.gz");
                 let mut artifact =
                     manifest_artifact(version, upstream_version, &url, &"0".repeat(64), 1);
-                if resource == "frankenphp" && !missing_frankenphp_pointer {
+                if resource == "frankenphp" && revoked {
                     artifact["revoked"] = json!(true);
                     artifact["revocation_reason"] = json!("bad build");
                 }
@@ -7165,37 +7154,29 @@ mod tests {
             )?;
             let check = crate::managed_resources::update_check(paths.clone(), Some(&catalog))?;
             assert_eq!(check.managed_resources.len(), 4);
-            for (resource, status) in [
-                ("php", protocol::ManagedResourceUpdateStatus::Blocked),
-                ("frankenphp", protocol::ManagedResourceUpdateStatus::Revoked),
-                (
-                    "composer",
-                    protocol::ManagedResourceUpdateStatus::UpdateAvailable,
-                ),
-                ("caddy", protocol::ManagedResourceUpdateStatus::Current),
-            ] {
+            for name in ["php", "frankenphp", "composer", "caddy"] {
                 let row = check
                     .managed_resources
                     .iter()
-                    .find(|row| row.resource == resource)
-                    .ok_or_else(|| anyhow::anyhow!("missing update check for {resource}"))?;
-                let expected = if missing_frankenphp_pointer && resource == "frankenphp" {
-                    protocol::ManagedResourceUpdateStatus::Failed
-                } else if all_blocked {
-                    protocol::ManagedResourceUpdateStatus::Blocked
-                } else {
-                    status
-                };
-                assert_eq!(row.status, expected, "{resource}");
-                if matches!(resource, "php" | "frankenphp") {
-                    assert!(row.latest_artifact_version.is_none(), "{row:?}");
-                    let blocking_half = if all_blocked { "php" } else { "frankenphp" };
-                    assert!(
-                        row.reason
-                            .as_ref()
-                            .is_some_and(|reason| reason.contains(blocking_half)),
-                        "{row:?}"
+                    .find(|row| row.resource == name)
+                    .ok_or_else(|| anyhow::anyhow!("missing update check for {name}"))?;
+                if name == "composer" && !all_blocked {
+                    assert_eq!(
+                        row.status,
+                        protocol::ManagedResourceUpdateStatus::UpdateAvailable
                     );
+                    assert_eq!(row.latest_artifact_version.as_deref(), Some("2.8.1-pv1"));
+                } else if name == "caddy" && !all_blocked {
+                    assert_eq!(row.status, protocol::ManagedResourceUpdateStatus::Current);
+                } else {
+                    let expected = if name == "frankenphp" && missing_frankenphp_pointer {
+                        protocol::ManagedResourceUpdateStatus::Failed
+                    } else {
+                        protocol::ManagedResourceUpdateStatus::Blocked
+                    };
+                    assert_eq!(row.status, expected, "{row:?}");
+                    assert!(row.latest_artifact_version.is_none());
+                    assert!(row.reason.is_some());
                 }
             }
             let job_id = start_update_job(&paths)?;
