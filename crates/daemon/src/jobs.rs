@@ -7190,35 +7190,42 @@ mod tests {
         )?;
         drop(database);
         let job_id = start_reconciliation_job(&paths, "system")?;
+        let (release_sender, release_receiver) = mpsc::channel();
         let catalog = crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_client(
             OFFLINE_TEST_MANIFEST_URL,
-            resource_client,
+            HeldDownloadArtifactClient {
+                inner: resource_client,
+                held_url: None,
+                release_receiver: Mutex::new(release_receiver),
+            },
         )?;
+        let expected = json!({
+            "type": "download_progress",
+            "job_id": job_id,
+            "resource": "composer",
+            "track": COMPOSER_TEST_TRACK,
+            "artifact_version": COMPOSER_TEST_ARTIFACT_VERSION,
+            "downloaded_bytes": 0,
+            "total_bytes": total_bytes,
+        });
+        let download = HeldDownloadProgress {
+            release_sender,
+            expected: expected.clone(),
+        };
         let events = reconciliation_events(
             paths.clone(),
             &job_id,
             ReconciliationScope::System,
             &catalog,
-            None,
+            Some(download),
         )
         .await?;
-        let download_progress = events
-            .iter()
-            .filter(|event| event["type"] == "download_progress")
-            .cloned()
-            .collect::<Vec<_>>();
 
         assert_eq!(
-            download_progress.first(),
-            Some(&json!({
-                "type": "download_progress",
-                "job_id": job_id,
-                "resource": "composer",
-                "track": COMPOSER_TEST_TRACK,
-                "artifact_version": COMPOSER_TEST_ARTIFACT_VERSION,
-                "downloaded_bytes": 0,
-                "total_bytes": total_bytes,
-            }))
+            events
+                .iter()
+                .find(|event| event["type"] == "download_progress"),
+            Some(&expected)
         );
         // Downloading still streams progress to the foreground command, but the artifact work
         // is timed once by the Resources phase that owns it rather than by records nested
