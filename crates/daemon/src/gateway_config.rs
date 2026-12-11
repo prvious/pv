@@ -73,6 +73,7 @@ pub fn render_gateway_config(input: &GatewayConfigInput) -> Result<String, Daemo
     output.push_str("{\n");
     append_admin_socket(&mut output, &input.admin_socket_path)?;
     output.push_str("    persist_config off\n");
+    output.push_str("    skip_install_trust\n");
     append_file_log(&mut output, "    ", input.error_log_path.as_str())?;
     output.push_str("    storage file_system {\n");
     output.push_str(&format!(
