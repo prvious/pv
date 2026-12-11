@@ -11,14 +11,14 @@ mod update_tests {
     use std::fs::Permissions;
     use std::io::{self, BufRead, BufReader, Write};
     use std::os::unix::fs::PermissionsExt;
-    use std::os::unix::net::UnixListener;
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::process::ExitCode;
     use std::thread;
     use std::time::{Duration, Instant};
 
     use crate::support::daemon_fixture::run_with_daemon_fixture;
-    use crate::support::{RunOutput, run_pv};
+    use crate::support::{RunOutput, run_pv, test_host};
     use anyhow::Context;
     use camino::{Utf8Path, Utf8PathBuf};
     use camino_tempfile::tempdir;
@@ -30,7 +30,7 @@ mod update_tests {
     };
     use resources::{ResourceHttpClient, ResourcesError};
     use serde_json::json;
-    use state::{AppReleaseLayout, PvPaths};
+    use state::{AppReleaseLayout, JobsLock, PvPaths};
 
     const APP_MANIFEST_URL: &str = "https://updates.example.test/pv-app-manifest.json";
     const APP_BINARY_URL: &str = "https://downloads.example.test/pv/99.0.0/pv-darwin-arm64";
@@ -1659,40 +1659,63 @@ mod update_tests {
         Ok(())
     }
 
-    #[test]
-    fn update_accepts_protocol_mismatch_health_after_activation() -> anyhow::Result<()> {
+    #[tokio::test]
+    async fn update_accepts_protocol_mismatch_health_after_activation() -> anyhow::Result<()> {
         let tempdir = tempdir()?;
         let home = tempdir.path().join("home");
         let paths = PvPaths::for_home(home.clone());
         state::fs::ensure_layout(&paths)?;
         let layout = install_current_release(&paths)?;
         write_launch_agent(&paths, &paths.active_pv_binary())?;
-        let daemon = FakeDaemon::start_until_idle(
-            &paths,
-            vec![
-                health_response_with_protocol(daemon::PROTOCOL_VERSION + 1),
-                health_response(),
-            ],
-            Duration::from_millis(100),
-        )?;
-        let environment = TestEnvironment::new(
-            &home,
-            ScriptedClient::new()
-                .with_text(&app_manifest(
-                    "99.0.0",
-                    APP_BINARY_SHA256,
-                    u64::try_from(APP_BINARY.len())?,
-                ))
-                .with_download(APP_BINARY),
-        );
+        let daemon_paths = PvPaths::for_home(tempdir.path().join("updated-daemon"));
+        let _jobs_lock = JobsLock::acquire(&daemon_paths)?;
+        pv_fake::seed_dns_port(&daemon_paths)?;
+        let daemon = daemon::RunningDaemon::start_without_managed_resource_adapters(
+            daemon_paths.clone(),
+            test_host()?,
+        )
+        .await?;
+        let listener = UnixListener::bind(paths.daemon_socket())?;
+        let update = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let environment = TestEnvironment::new(
+                &home,
+                ScriptedClient::new()
+                    .with_text(&app_manifest(
+                        "99.0.0",
+                        APP_BINARY_SHA256,
+                        u64::try_from(APP_BINARY.len())?,
+                    ))
+                    .with_download(APP_BINARY),
+            );
 
-        let output = run_pv(&["update"], &environment)?;
-        let daemon_requests = daemon.join()?;
+            let (output, daemon_requests) = run_with_daemon_fixture(
+                listener,
+                1,
+                || run_pv(&["update"], &environment),
+                |line| {
+                    let mut request: serde_json::Value = serde_json::from_str(line)?;
+                    // The running test CLI uses the current protocol. Forward its probe as 0.3.1.
+                    request["protocol_version"] = json!(3);
+                    let mut upstream = UnixStream::connect(daemon_paths.daemon_socket())?;
+                    upstream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                    writeln!(upstream, "{request}")?;
+                    let mut response = String::new();
+                    BufReader::new(upstream).read_line(&mut response)?;
+                    let response: serde_json::Value = serde_json::from_str(&response)?;
+                    assert_eq!(response["protocol_version"], daemon::PROTOCOL_VERSION);
+                    Ok((request, response.to_string()))
+                },
+            )?;
+            Ok((output, daemon_requests, environment.operations()))
+        })
+        .await;
+        daemon.shutdown().await?;
+        let (output, daemon_requests, operations) = update??;
 
-        assert_eq!(output.exit_code, ExitCode::SUCCESS);
+        assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
         assert_eq!(layout.active_release()?, Some("99.0.0".to_string()));
         assert_eq!(
-            environment.operations(),
+            operations,
             vec![
                 format!("bootout {DAEMON_REGISTRATION_LABEL}"),
                 format!("bootstrap {}", daemon_registration_path(&paths)),
@@ -1702,7 +1725,7 @@ mod update_tests {
         assert_eq!(
             daemon_requests,
             vec![json!({
-                "protocol_version": daemon::PROTOCOL_VERSION,
+                "protocol_version": 3,
                 "command": "health"
             })]
         );

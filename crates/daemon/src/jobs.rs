@@ -7126,12 +7126,38 @@ mod tests {
                 OFFLINE_TEST_MANIFEST_URL,
                 client,
             )?;
-            if all_blocked {
-                let check = crate::managed_resources::update_check(paths.clone(), Some(&catalog))?;
-                assert_eq!(check.managed_resources.len(), 4);
-                assert!(check.managed_resources.iter().all(|track| {
-                    track.status == protocol::ManagedResourceUpdateStatus::Blocked
-                }));
+            let check = crate::managed_resources::update_check(paths.clone(), Some(&catalog))?;
+            assert_eq!(check.managed_resources.len(), 4);
+            for (resource, status) in [
+                ("php", protocol::ManagedResourceUpdateStatus::Blocked),
+                ("frankenphp", protocol::ManagedResourceUpdateStatus::Revoked),
+                (
+                    "composer",
+                    protocol::ManagedResourceUpdateStatus::UpdateAvailable,
+                ),
+                ("caddy", protocol::ManagedResourceUpdateStatus::Current),
+            ] {
+                let row = check
+                    .managed_resources
+                    .iter()
+                    .find(|row| row.resource == resource)
+                    .ok_or_else(|| anyhow::anyhow!("missing update check for {resource}"))?;
+                let expected = if all_blocked {
+                    protocol::ManagedResourceUpdateStatus::Blocked
+                } else {
+                    status
+                };
+                assert_eq!(row.status, expected, "{resource}");
+                if matches!(resource, "php" | "frankenphp") {
+                    assert!(row.latest_artifact_version.is_none(), "{row:?}");
+                    let blocking_half = if all_blocked { "php" } else { "frankenphp" };
+                    assert!(
+                        row.reason
+                            .as_ref()
+                            .is_some_and(|reason| reason.contains(blocking_half)),
+                        "{row:?}"
+                    );
+                }
             }
             let job_id = start_update_job(&paths)?;
             let events = update_events(paths.clone(), &job_id, &catalog, None).await;

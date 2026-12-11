@@ -2063,6 +2063,7 @@ fn check_installed_track_update(
     manifest: &ArtifactManifest,
     target_platform: TargetPlatform,
 ) -> ManagedResourceUpdateCheckTrack {
+    let is_php_pair = matches!(track.resource_name().as_str(), "php" | "frankenphp");
     let current_artifact = manifest.select_artifact(
         track.resource_name(),
         track.track(),
@@ -2072,6 +2073,7 @@ fn check_installed_track_update(
     let current_revocation = match current_artifact {
         Ok(Some(artifact)) => update_revocation_from_current_artifact(artifact),
         Ok(None) => None,
+        Err(error) if is_php_pair && metadata_blocks_update(&error) => None,
         Err(error) if metadata_blocks_update(&error) => {
             return ManagedResourceUpdateCheckTrack::without_candidate(
                 track,
@@ -2090,45 +2092,53 @@ fn check_installed_track_update(
         }
     };
 
-    let selection =
-        match manifest.select_latest(track.resource_name(), track.track(), target_platform) {
-            Ok(selection) => selection,
-            Err(error) if metadata_blocks_update(&error) => {
-                let status = if current_revocation.is_some() {
-                    ManagedResourceUpdateStatus::Revoked
-                } else {
-                    ManagedResourceUpdateStatus::Blocked
-                };
-                return ManagedResourceUpdateCheckTrack::without_candidate(
-                    track,
-                    status,
-                    error.to_string(),
+    let selection = match track.resource_name().as_str() {
+        "php" => manifest
+            .select_php_pair(track.track(), target_platform)
+            .map(|(php, _)| php),
+        "frankenphp" => manifest
+            .select_php_pair(track.track(), target_platform)
+            .map(|(_, frankenphp)| frankenphp),
+        _ => manifest.select_latest(track.resource_name(), track.track(), target_platform),
+    };
+    let selection = match selection {
+        Ok(selection) => selection,
+        Err(error) if metadata_blocks_update(&error) => {
+            let status = if current_revocation.is_some() {
+                ManagedResourceUpdateStatus::Revoked
+            } else {
+                ManagedResourceUpdateStatus::Blocked
+            };
+            return ManagedResourceUpdateCheckTrack::without_candidate(
+                track,
+                status,
+                error.to_string(),
+                current_revocation,
+            );
+        }
+        Err(error) => {
+            if current_revocation.is_some() {
+                return ManagedResourceUpdateCheckTrack {
+                    status: ManagedResourceUpdateStatus::Revoked,
+                    resource_name: track.resource_name,
+                    track: track.track,
+                    current_artifact_version: track.installed_version,
+                    current_artifact_path: track.current_artifact_path,
+                    latest_artifact_version: None,
                     current_revocation,
-                );
+                    latest_revocation: None,
+                    blocked_by: None,
+                    reason: None,
+                };
             }
-            Err(error) => {
-                if current_revocation.is_some() {
-                    return ManagedResourceUpdateCheckTrack {
-                        status: ManagedResourceUpdateStatus::Revoked,
-                        resource_name: track.resource_name,
-                        track: track.track,
-                        current_artifact_version: track.installed_version,
-                        current_artifact_path: track.current_artifact_path,
-                        latest_artifact_version: None,
-                        current_revocation,
-                        latest_revocation: None,
-                        blocked_by: None,
-                        reason: None,
-                    };
-                }
-                return ManagedResourceUpdateCheckTrack::without_candidate(
-                    track,
-                    ManagedResourceUpdateStatus::Unavailable,
-                    error.to_string(),
-                    None,
-                );
-            }
-        };
+            return ManagedResourceUpdateCheckTrack::without_candidate(
+                track,
+                ManagedResourceUpdateStatus::Unavailable,
+                error.to_string(),
+                None,
+            );
+        }
+    };
     let latest_artifact = selection.artifact();
     let latest_revocation = selection
         .revoked_latest()

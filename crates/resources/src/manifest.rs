@@ -129,6 +129,17 @@ impl ArtifactManifest {
         track.select_latest(resource.name.as_str(), target)
     }
 
+    pub(crate) fn select_php_pair(
+        &self,
+        track: &TrackName,
+        target: TargetPlatform,
+    ) -> Result<(ManifestSelection<'_>, ManifestSelection<'_>)> {
+        Ok((
+            self.select_latest(&ResourceName::new("php")?, track, target)?,
+            self.select_latest(&ResourceName::new("frankenphp")?, track, target)?,
+        ))
+    }
+
     pub fn select_artifact(
         &self,
         resource: &ResourceName,
