@@ -37,6 +37,12 @@ const POSTGRES_PORTS: &[ManagedResourcePortSpec] = &[ManagedResourcePortSpec {
     preferred_port: 5432,
 }];
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "Postgres adapter runs the one-shot postgres -C check outside the runtime supervisor"
+)]
+type PostgresCheckCommand = tokio::process::Command;
+
 #[derive(Clone, Debug)]
 pub(crate) struct PostgresRuntimeAdapter {
     target_platform: TargetPlatform,
@@ -50,15 +56,26 @@ pub(super) async fn check_restart_config(
 ) -> Result<Option<String>, DaemonError> {
     progress.log("Checking PostgreSQL configuration").await;
     let user_config = postgres_user_config(paths, &context.track);
-    let mut arguments = spec.arguments.clone();
-    arguments.extend(["-C".to_owned(), "max_locks_per_transaction".to_owned()]);
-    let command = spec.command.clone();
-    let output = tokio::task::spawn_blocking(move || run_postgres_command(&command, arguments))
-        .await?
-        .map_err(|error| DaemonError::PostgresConfigCheckFailed {
-            path: user_config.clone(),
-            message: error.to_string(),
-        })?;
+    let output = clock::timeout(
+        &RESOURCE_READINESS_TIMEOUT,
+        PostgresCheckCommand::new(&spec.command)
+            .args(&spec.arguments)
+            .args(["-C", "max_locks_per_transaction"])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "timed out after {} seconds",
+            RESOURCE_READINESS_TIMEOUT.duration().as_secs()
+        )
+    })
+    .and_then(|result| result.map_err(|error| error.to_string()))
+    .map_err(|message| DaemonError::PostgresConfigCheckFailed {
+        path: user_config.clone(),
+        message,
+    })?;
     if !output.status.success() {
         let message = String::from_utf8_lossy(&output.stderr);
         return Err(DaemonError::PostgresConfigCheckFailed {
@@ -377,7 +394,7 @@ fn run_initdb(
 
 #[expect(
     clippy::disallowed_types,
-    reason = "Postgres adapter runs one-shot initdb and postgres -C outside the runtime supervisor"
+    reason = "Postgres adapter runs one-shot initdb outside the runtime supervisor"
 )]
 fn run_postgres_command(
     executable: &Utf8Path,

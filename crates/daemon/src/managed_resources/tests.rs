@@ -870,6 +870,44 @@ async fn postgres_restart_warns_on_lookup_failure_and_refuses_a_duplicate() -> R
     Ok(())
 }
 
+#[tokio::test]
+async fn postgres_restart_refuses_a_config_check_that_does_not_finish() -> Result<()> {
+    let tempdir = tempdir()?;
+    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
+    let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
+    seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
+    let port = reserve_postgres_port(&paths)?;
+    crate::project_env::reconcile_project_env(&paths, &project.id).await?;
+    let original_pid = resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?;
+    // Reading a named pipe nobody writes to never finishes.
+    let config = resources::postgres_user_config(&paths, POSTGRES_TRACK);
+    state::fs::delete_file(&config)?;
+    run_fixture_command("/usr/bin/mkfifo", &[config.as_str()])?;
+    let clock = clock::install_fake_for_test();
+    let queue = ReconciliationQueue::new();
+
+    let (failed, advanced) = tokio::join!(
+        postgres_job_events(&paths, &queue, "restart", POSTGRES_TRACK),
+        clock.advance_when_waiting(&RESOURCE_READINESS_TIMEOUT),
+    );
+    let (failed, ()) = (failed?, advanced?);
+    assert_eq!(
+        resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?,
+        original_pid
+    );
+    connect_postgres_admin(&paths, port).await?.close().await;
+    runtimes.cleanup().await?;
+
+    assert_with_normalized_postgres_runtime(
+        tempdir.path(),
+        "postgres_restart_refuses_a_config_check_that_does_not_finish",
+        failed,
+    )?;
+
+    Ok(())
+}
+
 async fn postgres_job_events(
     paths: &PvPaths,
     queue: &ReconciliationQueue,
