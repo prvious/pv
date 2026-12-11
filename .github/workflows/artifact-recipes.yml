@@ -213,7 +213,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: pv-artifact-recipes-staticphp-logs-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
-          path: ${{ runner.temp }}/pv-artifacts/work/**/staticphp/log/*.log
+          path: |
+            ${{ runner.temp }}/pv-artifacts/work/**/staticphp/log/*.log
+            ${{ runner.temp }}/pv-artifacts/php-pair-*-inputs.txt
           if-no-files-found: ignore
 
       - name: Generate manifest from records
@@ -249,6 +251,7 @@ jobs:
           name: pv-artifact-recipes-php-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/pv-artifacts/*.tar.gz
+            ${{ runner.temp }}/pv-artifacts/php-pair-*-inputs.txt
             ${{ runner.temp }}/pv-artifacts/manifest.json
             ${{ runner.temp }}/pv-records/**/*.json
           if-no-files-found: error
@@ -922,7 +925,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: pv-artifact-recipes-linux-logs-${{ matrix.resource }}-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
-          path: ${{ runner.temp }}/pv-artifacts/work/**/*.log
+          path: |
+            ${{ runner.temp }}/pv-artifacts/work/**/*.log
+            ${{ runner.temp }}/pv-artifacts/php-pair-*-inputs.txt
           if-no-files-found: ignore
       - name: Upload artifact archives and records
         uses: actions/upload-artifact@v7
@@ -930,6 +935,7 @@ jobs:
           name: pv-artifact-recipes-${{ matrix.resource }}-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/pv-artifacts/*.tar.gz
+            ${{ runner.temp }}/pv-artifacts/php-pair-*-inputs.txt
             ${{ runner.temp }}/pv-artifacts/manifest.json
             ${{ runner.temp }}/pv-records/**/*.json
           if-no-files-found: error

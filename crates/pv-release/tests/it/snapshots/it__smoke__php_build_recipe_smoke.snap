@@ -1,0 +1,20 @@
+---
+source: crates/pv-release/tests/it/smoke.rs
+expression: run.inputs
+---
+SHA-256  Source URL
+<staticphp-sha256>  https://github.com/crazywhalecc/static-php-cli/releases/download/0.0.0/spc-macos-aarch64.tar.gz
+bdb89561cd7fc76f85811f972deb34bde88e335be6e19bcc6983fb364195b36d  https://sources.example.test/php.tar.gz
+9944cd74d8e9635698f4412a3d26600c34fe237ff01d4638d7d83a21ef576169  https://sources.example.test/frankenphp.tar.gz
+ce8797a6d9fa568b862b722ed84a66fce25763481b84924cccf0adf9f6ca9c75  https://sources.example.test/php-rar.tar.gz
+82ae20211b1433ef75ea9299edea6042d0bf5f68694f17e72090a7576d2c40f5  https://github.com/caddyserver/xcaddy/releases/download/v0.0.0/xcaddy_0.0.0_mac_arm64.tar.gz
+9944cd74d8e9635698f4412a3d26600c34fe237ff01d4638d7d83a21ef576169  https://sources.example.test/tiff-4.7.2.tar.xz
+9944cd74d8e9635698f4412a3d26600c34fe237ff01d4638d7d83a21ef576169  https://sources.example.test/libjxl-1.tar.gz
+9944cd74d8e9635698f4412a3d26600c34fe237ff01d4638d7d83a21ef576169  https://sources.example.test/highway-2.tar.gz
+
+StaticPHP artifact	Version or archive	SHA-1 or Git commit
+go-xcaddy	go1.26	go-hash
+zlib	1.4	zlib-hash
+
+FrankenPHP Go modules
+	dep	github.com/caddyserver/caddy/v2	v2.10.0	h1:fixture

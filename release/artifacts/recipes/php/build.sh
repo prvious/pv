@@ -19,6 +19,7 @@ need awk
 need cargo
 need curl
 need git
+need jq
 need tar
 
 case "$PLATFORM" in
@@ -42,17 +43,22 @@ if [ -z "$PV_COMMIT" ]; then
   PV_COMMIT=$(git -C "$ROOT" rev-parse HEAD)
 fi
 
+download_checked() {
+  curl -L --fail --show-error --silent \
+    --retry 3 --retry-delay 2 --retry-all-errors \
+    --connect-timeout 20 --max-time 600 \
+    "$1" -o "$3"
+  require_sha256 "$3" "$2"
+  printf '%s  %s\n' "$2" "$1" >>"$inputs"
+}
+
 download_source() {
   source_name=$1
   source_version=$2
   source_url=$3
   source_sha256=$4
   source_archive="$OUT_DIR/sources/$source_name-$source_version-source.tar.gz"
-  curl -L --fail --show-error --silent \
-    --retry 3 --retry-delay 2 --retry-all-errors \
-    --connect-timeout 20 --max-time 600 \
-    "$source_url" -o "$source_archive"
-  require_sha256 "$source_archive" "$source_sha256"
+  download_checked "$source_url" "$source_sha256" "$source_archive"
 
   source_extract_dir="$OUT_DIR/sources/$source_name-$source_version-source"
   rm -rf "$source_extract_dir"
@@ -262,6 +268,8 @@ frankenphp_env_file="$work_dir/frankenphp.env"
 
 rm -rf "$work_dir"
 mkdir -p "$spc_work_dir" "$OUT_DIR/sources"
+inputs="$OUT_DIR/$pair_name-inputs.txt"
+printf 'SHA-256  Source URL\n' >"$inputs"
 
 case "$PLATFORM" in
   darwin-arm64) spc_platform=macos-aarch64; spc_sha256=$PV_STATICPHP_MACOS_AARCH64_SHA256 ;;
@@ -271,21 +279,11 @@ case "$PLATFORM" in
 esac
 spc_asset="spc-$spc_platform.tar.gz"
 spc_archive="$work_dir/$spc_asset"
-curl -L --fail --show-error --silent \
-  --retry 3 --retry-delay 2 --retry-all-errors \
-  --connect-timeout 20 --max-time 600 \
+download_checked \
   "https://github.com/crazywhalecc/static-php-cli/releases/download/$PV_STATICPHP_VERSION/$spc_asset" \
-  -o "$spc_archive"
-require_sha256 "$spc_archive" "$spc_sha256"
+  "$spc_sha256" "$spc_archive"
 tar -xzf "$spc_archive" -C "$work_dir" spc
 spc="$work_dir/spc"
-
-libtiff_archive="$work_dir/${PV_STATICPHP_LIBTIFF_SOURCE_URL##*/}"
-curl -L --fail --show-error --silent \
-  --retry 3 --retry-delay 2 --retry-all-errors \
-  --connect-timeout 20 --max-time 120 \
-  "$PV_STATICPHP_LIBTIFF_SOURCE_URL" -o "$libtiff_archive"
-require_sha256 "$libtiff_archive" "$PV_STATICPHP_LIBTIFF_SOURCE_SHA256"
 
 print_php_env php "$php_env_file"
 # shellcheck source=/dev/null
@@ -373,9 +371,47 @@ fi
 
 (
   cd "$spc_work_dir"
+  case "$PLATFORM" in
+    darwin-arm64) xcaddy_platform=mac_arm64; xcaddy_sha256=$PV_XCADDY_MAC_ARM64_SHA256 ;;
+    darwin-amd64) xcaddy_platform=mac_amd64; xcaddy_sha256=$PV_XCADDY_MAC_AMD64_SHA256 ;;
+    linux-arm64) xcaddy_platform=linux_arm64; xcaddy_sha256=$PV_XCADDY_LINUX_ARM64_SHA256 ;;
+    linux-amd64) xcaddy_platform=linux_amd64; xcaddy_sha256=$PV_XCADDY_LINUX_AMD64_SHA256 ;;
+  esac
+  xcaddy_asset="xcaddy_${PV_XCADDY_VERSION}_$xcaddy_platform.tar.gz"
+  download_checked "https://github.com/caddyserver/xcaddy/releases/download/v$PV_XCADDY_VERSION/$xcaddy_asset" \
+    "$xcaddy_sha256" "$work_dir/$xcaddy_asset"
+
+  # StaticPHP installs xcaddy@master after extracting Go. Populate its extraction
+  # cache with the Go archive it verified and the xcaddy release instead.
+  export PKG_ROOT_PATH="$spc_work_dir/pkgroot"
+  go_root="$PKG_ROOT_PATH/go-xcaddy"
+  "$spc" download go-xcaddy --retry=3
+  mkdir -p "$go_root"
+  tar -xzf downloads/go*.tar.gz -C "$go_root" --strip-components 1
+  tar -xzf "$work_dir/$xcaddy_asset" -C "$go_root/bin" xcaddy
+  jq -jer '.["go-xcaddy"].binary[].hash' downloads/.cache.json >"$go_root/.spc-hash"
+
   set --
+  while read -r name url checksum; do
+    archive="$work_dir/${url##*/}"
+    download_checked "$url" "$checksum" "$archive"
+    set -- "$@" --dl-custom-url "$name:file://$archive"
+  done <<EOF
+$PV_STATICPHP_SOURCES
+EOF
+
+  while read -r directory url checksum; do
+    archive="$work_dir/${url##*/}"
+    download_checked "$url" "$checksum" "$archive"
+    mkdir -p "$work_dir/libjxl/$directory"
+    tar -xzf "$archive" -C "$work_dir/libjxl/$directory" --strip-components 1
+  done <<EOF
+$PV_LIBJXL_SOURCES
+EOF
+  tar -czf "$work_dir/libjxl.tar.gz" -C "$work_dir" libjxl
+  set -- "$@" --dl-custom-url "libjxl:file://$work_dir/libjxl.tar.gz"
   if [ -n "$rar_source_dir" ]; then
-    set -- --dl-custom-local "ext-rar:$rar_source_dir"
+    set -- "$@" --dl-custom-local "ext-rar:$rar_source_dir"
   fi
   # StaticPHP dependency downloads default to no retries; GNU mirrors can return transient 5xxs.
   optional_shared_args=
@@ -411,6 +447,7 @@ fi
       ;;
   esac
   export SPC_CMD_VAR_PHP_MAKE_EXTRA_LDFLAGS frankenphp_LDFLAGS
+  build_status=0
   # StaticPHP v3 selects mbregex separately from mbstring; Laravel uses mb_split().
   # shellcheck disable=SC2086
   "$spc" build:php "$PHP_BUILD_EXTENSIONS,mbregex" \
@@ -423,10 +460,23 @@ fi
     --with-config-file-scan-dir=/var/empty/com.prvious.pv/php/conf.d \
     --dl-with-php="$PHP_PHP_VERSION" \
     --dl-retry=3 \
-    --dl-custom-url "libtiff:file://$libtiff_archive" \
     "$@" \
     --dl-custom-local "php-src:$php_source_dir" \
-    --dl-custom-local "frankenphp:$frankenphp_source_dir"
+    --dl-custom-local "frankenphp:$frankenphp_source_dir" || build_status=$?
+
+  {
+    printf '\nStaticPHP artifact\tVersion or archive\tSHA-1 or Git commit\n'
+    jq -r 'to_entries[] | .key as $name | (.value.source, .value.binary[]) |
+      select(.hash) | [$name, (.version // .filename), .hash] | @tsv' downloads/.cache.json
+    if [ "$build_status" = 0 ]; then
+      printf '\nFrankenPHP Go modules\n'
+      "$go_root/bin/go" version -m buildroot/bin/frankenphp
+    fi
+  } >>"$inputs"
+  if [ "$build_status" != 0 ]; then
+    cat "$inputs" >&2
+    exit "$build_status"
+  fi
 )
 
 [ -f "$spc_work_dir/buildroot/bin/php" ] || die "StaticPHP pair build did not produce buildroot/bin/php"
@@ -610,5 +660,6 @@ write_staged_artifact frankenphp \
 publish_artifact php "$PHP_ARTIFACT_VERSION"
 publish_artifact frankenphp "$FRANKENPHP_ARTIFACT_VERSION"
 
+cat "$inputs"
 printf '%s\n' "$OUT_DIR/php-$PHP_ARTIFACT_VERSION-$PLATFORM.tar.gz"
 printf '%s\n' "$OUT_DIR/frankenphp-$FRANKENPHP_ARTIFACT_VERSION-$PLATFORM.tar.gz"

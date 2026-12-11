@@ -894,10 +894,7 @@ fn php_build_recipe_smoke() -> Result<()> {
         "{}/work/php-pair-8.4-darwin-arm64/staticphp/buildroot/lib/pkgconfig",
         run.out_dir
     );
-    let libtiff_archive = format!(
-        "{}/work/php-pair-8.4-darwin-arm64/tiff-4.7.2.tar.xz",
-        run.out_dir
-    );
+    let work_dir = format!("{}/work/php-pair-8.4-darwin-arm64", run.out_dir);
     let expected_log = format!(
         "pwd={}/work/php-pair-8.4-darwin-arm64/staticphp\n\
 spc-cflags=-I{imagick_include}\n\
@@ -906,7 +903,7 @@ spc-php-extra-ldflags=-Wl,-export_dynamic\n\
 spc-frankenphp-ldflags=-Wl,-export_dynamic\n\
 spc-pkg-config=pkg-config\n\
 spc-pkg-config-libdir={pkg_config_libdir}\n\
-argv=[build:php][json,mbregex][--build-shared=redis,xdebug,imagick,rar][--with-packages=freetype,libjpeg,libavif,libwebp][--build-cli][--build-frankenphp][--enable-zts][--with-config-file-path=/var/empty/com.prvious.pv/php][--with-config-file-scan-dir=/var/empty/com.prvious.pv/php/conf.d][--dl-with-php=8.4.20][--dl-retry=3][--dl-custom-url][libtiff:file://{libtiff_archive}][--dl-custom-local][ext-rar:{rar_source_dir}][--dl-custom-local][php-src:{php_source_dir}][--dl-custom-local][frankenphp:{frankenphp_source_dir}]\n",
+argv=[build:php][json,mbregex][--build-shared=redis,xdebug,imagick,rar][--with-packages=freetype,libjpeg,libavif,libwebp][--build-cli][--build-frankenphp][--enable-zts][--with-config-file-path=/var/empty/com.prvious.pv/php][--with-config-file-scan-dir=/var/empty/com.prvious.pv/php/conf.d][--dl-with-php=8.4.20][--dl-retry=3][--dl-custom-url][libtiff:file://{work_dir}/tiff-4.7.2.tar.xz][--dl-custom-url][libjxl:file://{work_dir}/libjxl.tar.gz][--dl-custom-local][ext-rar:{rar_source_dir}][--dl-custom-local][php-src:{php_source_dir}][--dl-custom-local][frankenphp:{frankenphp_source_dir}]\n",
         run.out_dir
     );
 
@@ -923,13 +920,17 @@ argv=[build:php][json,mbregex][--build-shared=redis,xdebug,imagick,rar][--with-p
     );
     let expected_curl_log = format!(
         "argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://github.com/crazywhalecc/static-php-cli/releases/download/0.0.0/spc-macos-aarch64.tar.gz][-o][{}/work/php-pair-8.4-darwin-arm64/spc-macos-aarch64.tar.gz]\n\
-argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][120][https://sources.example.test/tiff-4.7.2.tar.xz][-o][{libtiff_archive}]\n\
 argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://sources.example.test/php.tar.gz][-o][{}/sources/php-8.4.20-source.tar.gz]\n\
 argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://sources.example.test/frankenphp.tar.gz][-o][{}/sources/frankenphp-8.4.20-frankenphp1.12.3-pv1-source.tar.gz]\n\
-argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://sources.example.test/php-rar.tar.gz][-o][{}/sources/php-rar-0123456789abcdef0123456789abcdef01234567-source.tar.gz]\n",
+argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://sources.example.test/php-rar.tar.gz][-o][{}/sources/php-rar-0123456789abcdef0123456789abcdef01234567-source.tar.gz]\n\
+argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://github.com/caddyserver/xcaddy/releases/download/v0.0.0/xcaddy_0.0.0_mac_arm64.tar.gz][-o][{work_dir}/xcaddy_0.0.0_mac_arm64.tar.gz]\n\
+argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://sources.example.test/tiff-4.7.2.tar.xz][-o][{work_dir}/tiff-4.7.2.tar.xz]\n\
+argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://sources.example.test/libjxl-1.tar.gz][-o][{work_dir}/libjxl-1.tar.gz]\n\
+argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://sources.example.test/highway-2.tar.gz][-o][{work_dir}/highway-2.tar.gz]\n",
         run.out_dir, run.out_dir, run.out_dir, run.out_dir
     );
     assert_eq!(run.curl_log, expected_curl_log);
+    assert_snapshot!(run.inputs);
     assert!(run.php_record_json.is_some(), "PHP record was not written");
     assert_eq!(
         build_recipe_record_php_extension_names(run.php_record_json.as_deref())?,
@@ -2823,6 +2824,7 @@ struct BuildRecipeRun {
     php_notice: Option<String>,
     frankenphp_notice: Option<String>,
     spc_log: String,
+    inputs: String,
     curl_log: String,
     validate_log: String,
     deleted_rpath_log: String,
@@ -4027,6 +4029,7 @@ fn run_php_build_recipe_smoke_with_options(
         .join(format!("php-pair-{recipe_track}-{}", options.platform));
     let rar_source_archive = tempdir.path().join("php-rar-source.tar.gz");
     let spc_archive = tempdir.path().join("staticphp.tar.gz");
+    let xcaddy_archive = tempdir.path().join("xcaddy.tar.gz");
     let curl_log = tempdir.path().join("curl.log");
     let spc_log = tempdir.path().join("spc.log");
     let validate_log = tempdir.path().join("validate.log");
@@ -4058,6 +4061,7 @@ fn run_php_build_recipe_smoke_with_options(
     let spc = tempdir.path().join("spc");
     write_fake_spc(&spc)?;
     write_single_file_archive(&spc_archive, "spc", &read_bytes(&spc)?)?;
+    write_single_file_archive(&xcaddy_archive, "xcaddy", b"xcaddy fixture")?;
     write_file(&curl_log, "")?;
     write_file(&deleted_rpath_log, "")?;
     write_file(&install_name_log, "")?;
@@ -4080,7 +4084,8 @@ fn run_php_build_recipe_smoke_with_options(
     } else {
         file_sha256(&spc_archive)?
     };
-    let libtiff_checksum = file_sha256(&source_archive)?;
+    let source_checksum = file_sha256(&source_archive)?;
+    let xcaddy_checksum = file_sha256(&xcaddy_archive)?;
     let fixture_recipe = fixture_recipes.join("php");
     write_file(
         &fixture_recipe.join("staticphp.env"),
@@ -4090,8 +4095,14 @@ fn run_php_build_recipe_smoke_with_options(
              PV_STATICPHP_MACOS_X86_64_SHA256={spc_checksum}\n\
              PV_STATICPHP_LINUX_AARCH64_SHA256={spc_checksum}\n\
              PV_STATICPHP_LINUX_X86_64_SHA256={spc_checksum}\n\
-             PV_STATICPHP_LIBTIFF_SOURCE_URL=https://sources.example.test/tiff-4.7.2.tar.xz\n\
-             PV_STATICPHP_LIBTIFF_SOURCE_SHA256={libtiff_checksum}\n"
+             PV_XCADDY_VERSION=0.0.0\n\
+             PV_XCADDY_MAC_ARM64_SHA256={xcaddy_checksum}\n\
+             PV_XCADDY_MAC_AMD64_SHA256={xcaddy_checksum}\n\
+             PV_XCADDY_LINUX_ARM64_SHA256={xcaddy_checksum}\n\
+             PV_XCADDY_LINUX_AMD64_SHA256={xcaddy_checksum}\n\
+             PV_STATICPHP_SOURCES='libtiff https://sources.example.test/tiff-4.7.2.tar.xz {source_checksum}'\n\
+             PV_LIBJXL_SOURCES='. https://sources.example.test/libjxl-1.tar.gz {source_checksum}\n\
+             third_party/highway https://sources.example.test/highway-2.tar.gz {source_checksum}'\n"
         ),
     )?;
     let build_script = fixture_recipe.join("build.sh");
@@ -4144,6 +4155,7 @@ fn run_php_build_recipe_smoke_with_options(
         )
         .env("PV_TEST_RAR_SOURCE_ARCHIVE", &rar_source_archive)
         .env("PV_TEST_SPC_ARCHIVE", &spc_archive)
+        .env("PV_TEST_XCADDY_ARCHIVE", &xcaddy_archive)
         .env(
             "PV_TEST_RAR_SOURCE_SHA256",
             file_sha256(&rar_source_archive)?,
@@ -4243,6 +4255,16 @@ fn run_php_build_recipe_smoke_with_options(
         }
     }
 
+    let inputs = if output.status.success() {
+        let inputs = read_file(&out_dir.join(format!(
+            "php-pair-{recipe_track}-{}-inputs.txt",
+            options.platform
+        )))?;
+        assert!(String::from_utf8_lossy(&output.stdout).contains(&inputs));
+        inputs.replace(&spc_checksum, "<staticphp-sha256>")
+    } else {
+        String::new()
+    };
     Ok(BuildRecipeRun {
         out_dir: out_dir.to_string(),
         output,
@@ -4251,6 +4273,7 @@ fn run_php_build_recipe_smoke_with_options(
         php_notice,
         frankenphp_notice,
         spc_log: read_file(&spc_log)?,
+        inputs,
         curl_log: read_file(&curl_log)?,
         validate_log: read_file(&validate_log)?,
         deleted_rpath_log: read_file(&deleted_rpath_log)?,
@@ -4956,6 +4979,9 @@ done
 case "$url" in
   https://github.com/crazywhalecc/static-php-cli/releases/download/0.0.0/spc-*.tar.gz)
     cp "$PV_TEST_SPC_ARCHIVE" "$output"
+    ;;
+  https://github.com/caddyserver/xcaddy/releases/download/v0.0.0/xcaddy_*.tar.gz)
+    cp "$PV_TEST_XCADDY_ARCHIVE" "$output"
     ;;
   https://sources.example.test/php.tar.gz)
     cp "$PV_TEST_PHP_SOURCE_ARCHIVE" "$output"
@@ -6114,6 +6140,17 @@ fn write_fake_spc(path: &Utf8Path) -> Result<()> {
         r#"#!/bin/sh
 set -eu
 
+if [ "$1" = download ] && [ "$2" = go-xcaddy ]; then
+  mkdir -p downloads go/bin
+  printf '%s\n' '#!/bin/sh' 'printf "\tdep\tgithub.com/caddyserver/caddy/v2\tv2.10.0\th1:fixture\n"' >go/bin/go
+  chmod +x go/bin/go
+  tar -czf downloads/go1.26.tar.gz go
+  printf '%s\n' '{"go-xcaddy":{"binary":{"host":{"hash":"go-hash","version":"go1.26"}}},"zlib":{"source":{"hash":"zlib-hash","version":"1.4"},"binary":[]}}' >downloads/.cache.json
+  exit 0
+fi
+[ "$(cat "$PKG_ROOT_PATH/go-xcaddy/.spc-hash")" = go-hash ]
+[ "$(cat "$PKG_ROOT_PATH/go-xcaddy/bin/xcaddy")" = 'xcaddy fixture' ]
+
 printf 'pwd=%s\n' "$(pwd)" >>"$PV_TEST_SPC_LOG"
 printf 'spc-cflags=%s\n' "${CFLAGS:-}" >>"$PV_TEST_SPC_LOG"
 printf 'spc-cxxflags=%s\n' "${CXXFLAGS:-}" >>"$PV_TEST_SPC_LOG"
@@ -6139,6 +6176,9 @@ printf '\n' >>"$PV_TEST_SPC_LOG"
 rar_source_dir=
 previous_arg=
 for arg in "$@"; do
+  case "$arg" in
+    libjxl:file://*) tar -tzf "${arg#libjxl:file://}" libjxl/third_party/highway/ >/dev/null ;;
+  esac
   if [ "$previous_arg" = "--dl-custom-local" ]; then
     source_name=${arg%%:*}
     source_dir=${arg#*:}
