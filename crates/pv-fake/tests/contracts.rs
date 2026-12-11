@@ -657,13 +657,13 @@ fn postgres_fake_keeps_open_clients_connected_through_sigterm_and_closes_them_on
     assert_eq!(terminated_status.code(), Some(0));
     assert_eq!(
         event_names(&terminated_fake)?,
-        ["started", "signal SIGTERM", "exit 0"]
+        ["started", "tcp_ready", "signal SIGTERM", "exit 0"]
     );
     assert!(ended);
     assert_eq!(interrupted_status.code(), Some(0));
     assert_eq!(
         event_names(&interrupted_fake)?,
-        ["started", "signal SIGINT", "exit 0"]
+        ["started", "tcp_ready", "signal SIGINT", "exit 0"]
     );
 
     Ok(())
@@ -739,6 +739,7 @@ fn mysqld_fake_accepts_connections_and_exits_on_sigterm_but_not_sigint() -> Resu
             "--port",
             port_argument.as_str(),
             "--mysqlx=0",
+            "--skip-log-bin",
             "--socket",
             tempdir.path().join("mysql.sock").as_str(),
             "--init-file",

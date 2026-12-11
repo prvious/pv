@@ -8,7 +8,7 @@ use futures_util::{Stream, StreamExt, stream};
 use platform::PlatformCapability;
 use platform::clock::{self, Deadline, Limit};
 #[cfg(unix)]
-use rustix::process::{Pid, Signal, WaitOptions, kill_process_group, waitpid};
+use rustix::process::{Pid, Signal, WaitOptions, kill_process, kill_process_group, waitpid};
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -26,6 +26,9 @@ pub const READINESS_PROBE_TIMEOUT: Limit = Limit::new("readiness probe", Duratio
 /// How long past a stop's grace period to wait for its monitor: the SIGKILL wait and the final
 /// group check, with room to spare.
 const MONITOR_STOP_MARGIN: Duration = Duration::from_secs(5);
+/// Time for the PostgreSQL postmaster to terminate its own backends after SIGQUIT.
+const POSTGRES_IMMEDIATE_SHUTDOWN_GRACE: Limit =
+    Limit::new("PostgreSQL immediate shutdown", Duration::from_secs(10));
 /// How long a process group gets to exit after SIGKILL.
 #[cfg(unix)]
 const PROCESS_GROUP_KILL_TIMEOUT: Limit = Limit::new("process group kill", Duration::from_secs(1));
@@ -34,7 +37,7 @@ const PRIVATE_ENVIRONMENT_FINGERPRINT_PREFIX: &str = "sha256:v1:";
 const POSTGRES_RECOVERY: &str = "Restart your computer, then run this command again.";
 pub(crate) const RUNTIME_READINESS_CONCURRENCY_LIMIT: usize = 4;
 
-/// The signal that asks a runtime to shut down gracefully, before the grace period ends in SIGKILL.
+/// The signal that begins a runtime's graceful shutdown.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopSignal {
@@ -252,7 +255,7 @@ impl ProcessSupervisor {
         let subject = monitor_subject(&self.paths, &spec.metadata_path)?;
         let stop = stop_policy(&spec.resource_name);
         // A monitor left by a cancelled start or an earlier daemon must not outlive its subject.
-        self.stop_subject(&spec.metadata_path, stop.signal, stop_grace(stop))
+        self.stop_subject(&spec.metadata_path, stop.signal, stop.grace())
             .await?;
 
         let state = monitor::start_monitor_with_listeners(
@@ -1055,29 +1058,44 @@ fn signal_process_group(_pid: u32, _signal: ProcessSignal) -> Result<(), DaemonE
     require_process_containment()
 }
 
-/// Signals `pid`'s process group with `signal`, then SIGKILL once `grace_period` passes, and
-/// waits until no live member remains. Escalates only while `leader_still_owned` proves the
-/// group still belongs to the runtime.
+/// Signals `pid`'s process group, waits for graceful shutdown, then escalates if needed.
+/// Escalates only while `leader_still_owned` proves the group still belongs to the runtime.
 #[cfg(unix)]
 pub(crate) async fn stop_process_group(
     pid: u32,
-    signal: StopSignal,
-    grace_period: Duration,
+    stop: MonitorStop,
+    postgres: bool,
     leader_still_owned: impl Fn() -> Result<bool, DaemonError>,
 ) -> Result<(), DaemonError> {
-    signal_process_group(pid, ProcessSignal::Stop(signal))?;
+    signal_process_group(pid, ProcessSignal::Stop(stop.signal))?;
 
-    if wait_for_process_group_exit(pid, &Limit::new("stop grace", grace_period)).await? {
+    if wait_for_process_group_exit(pid, &Limit::new("stop grace", stop.grace())).await? {
         return Ok(());
     }
 
-    if !leader_still_owned()? {
-        return Err(DaemonError::RuntimeCleanupUnproven {
-            pid,
-            reason: "runtime leader changed before escalation; group ownership is unproven"
-                .to_owned(),
-        });
+    let prove_ownership = || {
+        if leader_still_owned()? {
+            Ok(())
+        } else {
+            Err(DaemonError::RuntimeCleanupUnproven {
+                pid,
+                reason: "runtime leader changed before escalation; group ownership is unproven"
+                    .to_owned(),
+            })
+        }
+    };
+    if postgres && platform::inspect_process_start_identity(pid)?.is_some() {
+        prove_ownership()?;
+        // Only the postmaster can stop backends that left its process group.
+        match kill_process(process_group_pid(pid)?, Signal::QUIT) {
+            Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+            Err(error) => return Err(io::Error::from(error).into()),
+        }
+        if wait_for_process_group_exit(pid, &POSTGRES_IMMEDIATE_SHUTDOWN_GRACE).await? {
+            return Ok(());
+        }
     }
+    prove_ownership()?;
     signal_process_group(pid, ProcessSignal::Kill)?;
 
     if wait_for_process_group_exit(pid, &PROCESS_GROUP_KILL_TIMEOUT).await? {
@@ -1128,7 +1146,7 @@ pub(crate) fn monitor_subject(
 
 /// The resource a monitor subject runs: the Gateway's Caddy, a worker's FrankenPHP, or the
 /// Managed Resource named in `resources/<name>/<track>`.
-fn subject_resource_name(subject: &str) -> &str {
+pub(crate) fn subject_resource_name(subject: &str) -> &str {
     if subject == "gateway" {
         "caddy"
     } else if subject.starts_with("workers/") {
@@ -1143,19 +1161,13 @@ fn subject_resource_name(subject: &str) -> &str {
 
 /// How a runtime is stopped when nobody chooses otherwise: Postgres by its fast shutdown, and
 /// the Gateway and workers with less grace than the data stores.
-fn stop_policy(resource_name: &str) -> MonitorStop {
-    MonitorStop {
-        signal: if resource_name == "postgres" {
-            StopSignal::Interrupt
-        } else {
-            StopSignal::Terminate
-        },
-        grace_ms: if matches!(resource_name, "caddy" | "frankenphp") {
-            1_000
-        } else {
-            10_000
-        },
-    }
+pub(crate) fn stop_policy(resource_name: &str) -> MonitorStop {
+    let (signal, grace_ms) = match resource_name {
+        "postgres" => (StopSignal::Interrupt, 60_000),
+        "caddy" | "frankenphp" => (StopSignal::Terminate, 1_000),
+        _ => (StopSignal::Terminate, 10_000),
+    };
+    MonitorStop { signal, grace_ms }
 }
 
 fn monitor_stop(signal: StopSignal, grace_period: Duration) -> MonitorStop {
@@ -1163,10 +1175,6 @@ fn monitor_stop(signal: StopSignal, grace_period: Duration) -> MonitorStop {
         signal,
         grace_ms: u64::try_from(grace_period.as_millis()).unwrap_or(u64::MAX),
     }
-}
-
-fn stop_grace(stop: MonitorStop) -> Duration {
-    Duration::from_millis(stop.grace_ms)
 }
 
 /// Stops the runtime of `subject`'s monitor `instance`, logs how it exited, and releases the
@@ -1197,8 +1205,8 @@ pub(crate) enum MonitorStopped {
     Gone,
 }
 
-/// Has `subject`'s monitor `instance` stop its runtime, waiting up to the grace period plus a
-/// margin. Cleanup that the monitor cannot prove keeps the monitor and its records, and fails.
+/// Has `subject`'s monitor `instance` stop its runtime, allowing time for each shutdown stage.
+/// Cleanup that the monitor cannot prove keeps the monitor and its records, and fails.
 pub(crate) async fn stop_monitor_instance(
     paths: &PvPaths,
     subject: &str,
@@ -1208,9 +1216,20 @@ pub(crate) async fn stop_monitor_instance(
     if monitor::recorded_monitor_instance(paths, subject)?.as_deref() != Some(instance) {
         return Ok(MonitorStopped::Gone);
     }
+    let resource_name = subject_resource_name(subject);
+    let (stop, escalation_grace) = if resource_name == "postgres" {
+        // Send the fast shutdown grace with the request, including to surviving monitors.
+        (
+            stop_policy(resource_name),
+            POSTGRES_IMMEDIATE_SHUTDOWN_GRACE.duration(),
+        )
+    } else {
+        (stop, Duration::ZERO)
+    };
     let monitor_stop = Limit::new(
         "monitor stop",
-        stop_grace(stop).saturating_add(MONITOR_STOP_MARGIN),
+        stop.grace()
+            .saturating_add(escalation_grace + MONITOR_STOP_MARGIN),
     );
     let state = match clock::timeout(&monitor_stop, monitor::stop_monitor(paths, subject, stop))
         .await

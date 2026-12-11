@@ -15,6 +15,7 @@ use resources::{
     mailpit_adapter, mysql_adapter, php_adapter, postgres_adapter, redis_adapter, rustfs_adapter,
 };
 use serde_json::Value;
+use sqlx::{Connection, PgConnection};
 use state::{
     Database, LinkProjectInput, ProjectRecord, PvPaths, ResourceAllocationStatus,
     RuntimeObservedStatus, RuntimeSubject,
@@ -164,7 +165,7 @@ async fn real_artifact_resource_matrix_smokes_backing_services_and_composer() ->
     let daemon = daemon::RunningDaemon::start(paths.clone(), crate::host::test_host()?).await?;
     let result = real::timeout(TEST_TIMEOUT, async {
         run_reconciliation_job(&paths, &format!("project:{}", project.id)).await?;
-        assert_resource_matrix_evidence(&paths, &project)?;
+        assert_resource_matrix_evidence(&paths, &project).await?;
         if composer.is_some() {
             assert_composer_shim_reports_version(&paths).await?;
         }
@@ -368,7 +369,7 @@ fn write_project_config(project: &ProjectRecord, config: &str) -> Result<()> {
     Ok(())
 }
 
-fn assert_resource_matrix_evidence(paths: &PvPaths, project: &ProjectRecord) -> Result<()> {
+async fn assert_resource_matrix_evidence(paths: &PvPaths, project: &ProjectRecord) -> Result<()> {
     let database = Database::open(paths)?;
     let dotenv = state::fs::read_to_string(&project.path.join(".env"))?;
     for expected in [
@@ -409,6 +410,19 @@ fn assert_resource_matrix_evidence(paths: &PvPaths, project: &ProjectRecord) -> 
         if !state::fs::path_exists(&paths.resource_log(resource, track)) {
             bail!("expected runtime log for `{resource}`");
         }
+    }
+
+    let postgres_url = dotenv
+        .lines()
+        .find_map(|line| line.strip_prefix("POSTGRES_URL="))
+        .context("expected a PostgreSQL connection URL in .env")?;
+    let mut postgres = PgConnection::connect(postgres_url).await?;
+    let max_locks: i32 =
+        sqlx::query_scalar("SELECT current_setting('max_locks_per_transaction')::int")
+            .fetch_one(&mut postgres)
+            .await?;
+    if max_locks != 4096 {
+        bail!("expected PostgreSQL to report max_locks_per_transaction = 4096; got {max_locks}");
     }
 
     Ok(())

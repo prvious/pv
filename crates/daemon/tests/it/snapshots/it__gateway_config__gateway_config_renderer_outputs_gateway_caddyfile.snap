@@ -5,6 +5,7 @@ expression: rendered
 {
     admin "unix//Users/alice/.pv/run/gateway-admin.sock|0600"
     persist_config off
+    skip_install_trust
     log {
         output file "/Users/alice/.pv/logs/gateway/error.log" {
             roll_size 10MiB

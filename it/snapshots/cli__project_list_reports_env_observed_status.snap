@@ -35,7 +35,7 @@ expression: "(link, list_pending, list_rendered, list_warning, list_failed)"
         code: Some(
             0,
         ),
-        stdout: "Project  Mode  PHP  Status  Resources  Env  Path\nacme-store.test  served  default  unknown  0  failed  <tempdir>/Acme Store\n  env: failed: Project config error: duplicate rendered Project env key `DATABASE_URL`\n",
+        stdout: "Project  Mode  PHP  Status  Resources  Env  Path\nacme-store.test  served  default  failed  0  failed  <tempdir>/Acme Store\n  env: failed: Project config error: duplicate rendered Project env key `DATABASE_URL`\n",
         stderr: "",
     },
 )

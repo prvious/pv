@@ -71,7 +71,9 @@ pv init --yes
 
 New config is written to `pv.yml`. If only `pv.yaml` already exists, PV updates it instead. Existing config values are preserved unless changed in the interactive editor. Explicit allocation edits replace that resource's allocation names, while detected resources are added without removing existing resources or env mappings.
 
-When Vite is detected, the generated env mappings are named exactly `VITE_DEV_SERVER_CERT` and `VITE_DEV_SERVER_KEY`. The Project's `vite.config.js` must read those values; `pv init` does not edit it.
+If the Project declares a `proxy` port, `pv init` skips PHP and document-root defaults and prompts, even with `serve: false`.
+
+For Projects without a declared `proxy` port, Vite detection generates env mappings named exactly `VITE_DEV_SERVER_CERT` and `VITE_DEV_SERVER_KEY`. The Project's `vite.config.js` must read those values; `pv init` does not edit it.
 
 `pv init` directly writes only Project config. It does not link the Project, request reconciliation, call the daemon, install or start resources, write `.env`, or run framework or package commands. An already-linked Project may still reconcile automatically when the daemon observes the config change. `pv init` does not migrate Herd config and does not generate `serve: false`. Run `pv link` afterward when initializing an unlinked Project.
 
@@ -197,7 +199,7 @@ php:
     - xdebug
 ```
 
-PV loads bundled optional extensions that are available in the installed PHP artifact. Unknown extension names are ignored and reported as warnings.
+For a Project served by a PHP worker, PV loads an optional extension only if both installed builds for the selected track provide it. With `serve: false`, PV checks the standalone PHP build alone. PV ignores unavailable extensions and reports them in `pv list` and `pv status`. When an artifact update makes an extension available in the required builds, PV loads it on the next reconciliation.
 
 Preview rendered environment values without editing `.env`:
 
@@ -207,6 +209,25 @@ pv project:env acme.test --json
 ```
 
 `pv project:env` prints generated secrets because it is the explicit Project environment command.
+
+#### SQL Server on macOS
+
+For SQL Server connections, install the `msodbcsql18` formula using Homebrew's standard prefix for your Mac's architecture. PV's PHP looks for the driver's unixODBC registration in Homebrew's default configuration directory, `/opt/homebrew/etc` on Apple Silicon. You manage the driver installation separately from PV. [Microsoft's ODBC Driver 18 installation instructions](https://learn.microsoft.com/en-us/sql/connect/odbc/linux-mac/install-microsoft-odbc-driver-sql-server-macos)
+
+Request the bundled PHP extensions in `pv.yml`:
+
+```yaml
+php:
+  extensions:
+    - sqlsrv
+    - pdo_sqlsrv
+```
+
+If you already have a PHP track installed, run `pv php:update` once the PHP artifacts with this fix are published so your served pages use the updated FrankenPHP build.
+
+In Laravel's `config/database.php`, use the `sqlsrv` driver and set `host` and `port` separately, for example `127.0.0.1` and `1433`. The connector uses SQL Server's `host,port` format in the PDO connection string. Set `encrypt` to `'yes'`. For a local server with a self-signed certificate, set `trust_server_certificate` to `'yes'`. Use `'no'` or omit it for a server with a trusted certificate. [Laravel's SQL Server connector](https://github.com/laravel/framework/blob/13.x/src/Illuminate/Database/Connectors/SqlServerConnector.php)
+
+On Linux, PV warns that these extensions are unavailable when a Project requests them.
 
 ## Managed Resources
 
@@ -234,6 +255,10 @@ pv mysql:uninstall 8.4 --prune --force
 ```
 
 If a Project still declares a forced-uninstalled track, reconciliation fails until you remove that declaration or explicitly reinstall the track.
+
+### PostgreSQL Extensions
+
+Both PostgreSQL tracks, 17 and 18, bundle pgvector. Run `CREATE EXTENSION vector;` in each database that uses it. After updating to an artifact with a newer pgvector version, run `ALTER EXTENSION vector UPDATE;` in each database where it is enabled.
 
 ## Update
 

@@ -297,7 +297,19 @@ mod fake {
         /// pending can't satisfy the wait. Gives up after 30 seconds of real time and lists the
         /// pending limits.
         pub async fn advance_when_waiting(&self, limit: &Limit) -> Result<(), LimitNotPending> {
-            self.advance_when_waiting_within(limit, WAIT_FOR_LIMIT)
+            self.advance_when_waiting_within(limit, None, WAIT_FOR_LIMIT)
+                .await
+        }
+
+        /// Does what [`FakeClock::advance_when_waiting`] does, but only at a moment PV isn't
+        /// waiting on `unless`, so a process that keeps serving requests while its clock jumps
+        /// doesn't time out a request it is still reading.
+        pub async fn advance_when_waiting_unless(
+            &self,
+            limit: &Limit,
+            unless: &Limit,
+        ) -> Result<(), LimitNotPending> {
+            self.advance_when_waiting_within(limit, Some(unless), WAIT_FOR_LIMIT)
                 .await
         }
 
@@ -333,10 +345,11 @@ mod fake {
         pub(super) async fn advance_when_waiting_within(
             &self,
             limit: &Limit,
+            unless: Option<&Limit>,
             guard: Duration,
         ) -> Result<(), LimitNotPending> {
             let give_up_at = Instant::now() + guard;
-            while !self.try_advance(limit) {
+            while !self.try_advance(limit, unless) {
                 if Instant::now() >= give_up_at {
                     return Err(self.not_pending(limit));
                 }
@@ -348,7 +361,7 @@ mod fake {
 
         fn advance_when_waiting_blocking(&self, limit: &Limit) -> Result<(), LimitNotPending> {
             let give_up_at = Instant::now() + WAIT_FOR_LIMIT;
-            while !self.try_advance(limit) {
+            while !self.try_advance(limit, None) {
                 if Instant::now() >= give_up_at {
                     return Err(self.not_pending(limit));
                 }
@@ -358,13 +371,12 @@ mod fake {
             Ok(())
         }
 
-        fn try_advance(&self, limit: &Limit) -> bool {
+        fn try_advance(&self, limit: &Limit, unless: Option<&Limit>) -> bool {
             let Some(due) = self.pending_due(limit.name) else {
                 return false;
             };
-            self.advance_to(due);
 
-            true
+            self.advance_to(due, unless)
         }
 
         fn not_pending(&self, limit: &Limit) -> LimitNotPending {
@@ -454,9 +466,20 @@ mod fake {
                 .collect()
         }
 
-        fn advance_to(&self, due: Duration) {
+        /// Moves time to `due`, unless PV is waiting on `unless`. Both happen under one lock, so a
+        /// limit that starts after the check counts from the new time.
+        fn advance_to(&self, due: Duration, unless: Option<&Limit>) -> bool {
             let wakers = {
                 let mut state = self.lock();
+                let elapsed = state.elapsed;
+                if let Some(unless) = unless
+                    && state
+                        .pending
+                        .values()
+                        .any(|pending| pending.name == unless.name && pending.due > elapsed)
+                {
+                    return false;
+                }
                 state.elapsed = state.elapsed.max(due);
                 let elapsed = state.elapsed;
                 state
@@ -469,6 +492,8 @@ mod fake {
             for waker in wakers {
                 waker.wake();
             }
+
+            true
         }
 
         fn lock(&self) -> MutexGuard<'_, State> {
@@ -663,6 +688,28 @@ mod tests {
 
     #[cfg(feature = "test-support")]
     #[tokio::test]
+    async fn advance_unless_waits_until_the_other_limit_ends() -> Result<()> {
+        let clock = super::install_fake_for_test();
+        let response = tokio::spawn(timeout(&RESPONSE, pending::<()>()));
+        let write = Deadline::after(&WRITE);
+        let advance = tokio::spawn({
+            let clock = clock.clone();
+            async move { clock.advance_when_waiting_unless(&RESPONSE, &WRITE).await }
+        });
+
+        poll(SETTLE).await;
+        ensure!(!advance.is_finished());
+        ensure!(!response.is_finished());
+
+        drop(write);
+        advance.await??;
+
+        ensure!(response.await? == Err(Elapsed));
+        Ok(())
+    }
+
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
     async fn fake_deadline_expires_only_after_the_test_advances_it() -> Result<()> {
         let clock = super::install_fake_for_test();
         let deadline = Deadline::after(&RESPONSE);
@@ -691,7 +738,10 @@ mod tests {
         let clock = super::install_fake_for_test();
         let _health = Deadline::after(&HEALTH);
 
-        let Err(error) = clock.advance_when_waiting_within(&RESPONSE, SETTLE).await else {
+        let Err(error) = clock
+            .advance_when_waiting_within(&RESPONSE, None, SETTLE)
+            .await
+        else {
             anyhow::bail!("expected the response limit to be missing");
         };
 

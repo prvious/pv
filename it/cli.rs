@@ -1916,6 +1916,10 @@ async fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_th
         .resources()
         .join("frankenphp/8.4/releases/8.4.0-frankenphp-pv1");
     state::fs::write_sensitive_file(&frankenphp_release.join("lib/php/extensions/redis.so"), "")?;
+    state::fs::write_sensitive_file(
+        &frankenphp_release.join("share/pv/php-extensions.json"),
+        r#"[{"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"}]"#,
+    )?;
     // The workspace is a Project that loads an optional extension, so the shim uses an overlay.
     write_file(
         &workspace.join("pv.yml"),

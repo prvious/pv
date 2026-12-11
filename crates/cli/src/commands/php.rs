@@ -381,58 +381,34 @@ fn resolve_php_runtime_for_shim(
             }
         };
         if let Some(track) = project.php_runtime.track.clone() {
-            let php = config_file.config.php.as_ref();
-            let requested_extensions = php
-                .map(|php| php.requested_extensions().to_vec())
-                .unwrap_or_default();
-            let config_track = if let Some(php) = php {
+            let track = if let Some(php) = config_file.config.php.as_ref() {
                 match php.version_selector() {
-                    Some(selector) if selector != "latest" && selector != track => Some(
-                        resolve_project_config_php_track_for_shim(paths, database, php)?,
-                    ),
+                    Some(selector) if selector != "latest" && selector != track => {
+                        resolve_project_config_php_track_for_shim(paths, database, php)?
+                    }
                     None if database.global_php_default_track()?.is_some()
                         || paths.downloads().join("manifest.json").exists() =>
                     {
-                        let resolved_track =
-                            resolve_project_config_php_track_for_shim(paths, database, php)?;
-                        if resolved_track == track {
-                            None
-                        } else {
-                            Some(resolved_track)
-                        }
+                        resolve_project_config_php_track_for_shim(paths, database, php)?
                     }
-                    _ => None,
+                    _ => track,
                 }
             } else {
-                None
+                track
             };
-            let current_track = config_track.as_deref().unwrap_or(&track).to_string();
-            if requested_extensions.is_empty() {
-                return Ok(PhpShimRuntime {
-                    runtime_key: current_track.clone(),
-                    track: current_track,
-                    loaded_extensions: Vec::new(),
-                });
-            }
-            if config_track.is_none()
-                && project.php_runtime.requested_extensions == requested_extensions
-            {
-                let runtime_key =
-                    state::php_runtime_key(&track, &project.php_runtime.loaded_extensions)?;
-
-                return Ok(PhpShimRuntime {
-                    track,
-                    runtime_key,
-                    loaded_extensions: project.php_runtime.loaded_extensions,
-                });
-            }
-            if let Some(php) = php {
-                return resolve_project_config_php_runtime_for_shim(database, &current_track, php);
-            }
+            return resolve_project_config_php_runtime_for_shim(
+                database,
+                &track,
+                &config_file.config,
+            );
         } else if let Some(php) = config_file.config.php.as_ref() {
             let track = resolve_project_config_php_track_for_shim(paths, database, php)?;
 
-            return resolve_project_config_php_runtime_for_shim(database, &track, php);
+            return resolve_project_config_php_runtime_for_shim(
+                database,
+                &track,
+                &config_file.config,
+            );
         }
     }
 
@@ -513,20 +489,9 @@ fn resolve_project_config_php_track_for_shim(
 fn resolve_project_config_php_runtime_for_shim(
     database: &Database,
     track: &str,
-    php: &config::PhpConfig,
+    config: &config::ProjectConfig,
 ) -> Result<PhpShimRuntime, ExecuteError> {
-    let requested_extensions = php.requested_extensions().to_vec();
-    if requested_extensions.is_empty() {
-        return Ok(PhpShimRuntime {
-            runtime_key: track.to_string(),
-            track: track.to_string(),
-            loaded_extensions: Vec::new(),
-        });
-    }
-
-    let installed = installed_php(database, track)?;
-    let resolution =
-        resources::resolve_php_extension_request(installed.release_path(), &requested_extensions)?;
+    let resolution = daemon::resolve_project_php_extensions(database, config, track)?;
     let loaded_extensions = resolution
         .loaded
         .iter()

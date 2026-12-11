@@ -1,0 +1,32 @@
+---
+source: crates/cli/tests/it/project_open.rs
+expression: results
+---
+[
+    (
+        "default",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    1,
+                ),
+            ),
+            stdout: "",
+            stderr: "error: malformed PV-managed .env block: start marker without end marker\n",
+        },
+        false,
+    ),
+    (
+        "custom",
+        RunOutput {
+            exit_code: ExitCode(
+                unix_exit_status(
+                    1,
+                ),
+            ),
+            stdout: "",
+            stderr: "error: malformed PV-managed .env block: start marker without end marker\n",
+        },
+        false,
+    ),
+]

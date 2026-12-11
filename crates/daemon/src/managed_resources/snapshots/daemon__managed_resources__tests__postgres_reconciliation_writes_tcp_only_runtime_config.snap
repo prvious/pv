@@ -1,0 +1,5 @@
+---
+source: crates/daemon/src/managed_resources/tests.rs
+expression: snapshot
+---
+"listen_addresses = '127.0.0.1'\nport = <postgres_port>\nunix_socket_directories = ''\nmax_locks_per_transaction = 4096\n"

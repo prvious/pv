@@ -91,6 +91,67 @@ fn list_json_outputs_linked_projects() -> anyhow::Result<()> {
 }
 
 #[test]
+fn list_reports_a_recorded_env_failure_without_mappings() -> anyhow::Result<()> {
+    let tempdir = tempdir()?;
+    let home = tempdir.path().join("home");
+    let project = tempdir.path().join("acme");
+    create_dir(&project)?;
+    write_file(
+        &project.join("pv.yml"),
+        "env_file: development.env\nenv:\n  APP_URL: \"${url}\"\n",
+    )?;
+    let paths = PvPaths::for_home(&home);
+    let environment = TestEnvironment::new(&home, &project);
+    let mut database = Database::open(&paths)?;
+    let project = database
+        .link_project(LinkProjectInput {
+            path: project.clone(),
+            original_path: project.clone(),
+            primary_hostname: "acme.test".to_string(),
+            config_path: project.join("pv.yml"),
+            desired_php_track: None,
+        })?
+        .project;
+    database.record_project_env_observed_snapshot(
+        &project.id,
+        ProjectEnvObservedStatus::Failed,
+        Some("Project config error: missing Project env context"),
+        &[],
+    )?;
+    write_file(&project.path.join("pv.yml"), "env_file: development.env\n")?;
+    write_file(
+        &project.path.join("development.env"),
+        "# >>> PV MANAGED\nAPP_URL=https://old.test\n",
+    )?;
+    let before_reconciliation = parse_json_output(run_pv(&["list", "--json"], &environment)?)?;
+    assert_eq!(before_reconciliation["projects"][0]["status"], "unknown");
+    assert_eq!(before_reconciliation["projects"][0]["env"], "none");
+    assert!(before_reconciliation["projects"][0]["env_detail"].is_null());
+
+    database.record_project_env_observed_snapshot(
+        &project.id,
+        ProjectEnvObservedStatus::Failed,
+        Some("Project config error: malformed PV-managed .env block: start marker without end marker"),
+        &[],
+    )?;
+    drop(database);
+
+    let json = parse_json_output(run_pv(&["list", "--json"], &environment)?)?;
+    let terminal = render_list_on_terminal(&environment, 60)?;
+
+    assert_list_json_snapshot(
+        "list_reports_a_recorded_env_failure_without_mappings_json",
+        tempdir.path(),
+        &json,
+    );
+    tempdir_settings(tempdir.path()).bind(|| {
+        assert_snapshot!("list_reports_a_recorded_env_failure_terminal", terminal);
+    });
+
+    Ok(())
+}
+
+#[test]
 fn list_reports_a_project_whose_directory_is_gone_as_missing() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");

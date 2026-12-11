@@ -296,9 +296,11 @@ Before reconciliation starts a runtime, PV stops and releases any monitor alread
 
 After daemon restart, PV adopts running runtimes through their monitors when their spec and config match desired state, so their PIDs stay the same. Reconciliation restarts runtimes that are stale, mismatched, exited, or no longer desired.
 
-PV starts each supervised runtime in its own process group so it can stop the entire PV-owned process tree safely. The monitor runs each stop: the graceful signal, the grace period, then a force-kill of whatever remains in the group.
+PV starts each supervised runtime in its own process group so it can stop the PV-owned group safely. The monitor runs each stop and verifies that the process group has exited.
 
-PV stops child process groups with graceful termination first, then force-kills only PV-owned process groups that do not exit within the applicable timeout. The Gateway and PHP workers have up to 1 second to exit. PV is a local development tool: an explicit stop can interrupt active web requests. Other Managed Resources have up to 10 seconds to exit so they can complete shutdown work, including database writes. Graceful termination is SIGTERM, except for Postgres, which gets SIGINT: SIGTERM is Postgres's smart shutdown, which waits until every client disconnects, so an app holding a connection would turn every stop into a force-kill and the next start into crash recovery. SIGINT is Postgres's fast shutdown, which disconnects clients and still shuts down cleanly.
+The Gateway and PHP workers get up to 1 second after SIGTERM. An explicit stop can interrupt active web requests. Managed Resources other than PostgreSQL get up to 10 seconds after SIGTERM to complete shutdown work, including database writes. PV then sends SIGKILL to any remaining PV-owned process group.
+
+PostgreSQL gets up to 60 seconds after SIGINT for a fast shutdown, which disconnects clients and writes a shutdown checkpoint. If the postmaster is still running, PV sends it SIGQUIT and allows a further 10 seconds for it to stop its own backends, including those outside the process group. This immediate shutdown requires WAL replay on the next start. PV sends SIGKILL to the remaining PV-owned process group as a last resort.
 
 Every health tick, and once right after startup reconciliation, the daemon reads the system's `.test` resolver configuration against the DNS port in `pv.db`. When PV's configuration is missing or points at another port, it asks the helper to apply it once and logs the outcome; another tool's configuration, or one it can't read, is only logged. There is no retry loop, backoff, lock or stored state: the next tick tries again, and `pv status`, `pv doctor` and `pv dns:status` keep inspecting the resolver directly. The health tick never prompts, and it does not refresh the remote artifact manifest or make routine background network calls.
 
@@ -318,7 +320,7 @@ When a Project's PHP track or optional extension set changes, PV reconfigures on
 
 `pv daemon:enable` registers the daemon for the current user, starts it immediately, waits up to 15 seconds for the Unix socket and daemon health, enqueues reconciliation, and exits non-zero if the daemon does not become healthy. It does not wait for the triggered reconciliation to finish.
 
-`pv daemon:disable` stops the registered daemon and waits up to 10 seconds for the verified daemon process to exit before stopping recorded PV-managed child processes. Each Gateway or PHP worker gets up to 1 second for graceful termination; each other Managed Resource gets up to 10 seconds. PV then force-kills remaining verified PV-owned process groups when needed, reports what happened, and removes the registration file after successful cleanup so it does not start on next login. Uninstall uses the same stop policy before removing installed state.
+`pv daemon:disable` stops the registered daemon and waits up to 10 seconds for the verified daemon process to exit. It then stops recorded PV-managed child processes using their runtime stop policies. PV reports what happened and removes the registration file after successful cleanup so the daemon does not start on next login. Uninstall uses the same stop policies before removing installed state.
 
 `pv daemon:disable` does not remove DNS resolver config or CA trust. Those integrations are managed by `pv setup`, `pv ca:*`, and `pv uninstall`.
 
@@ -327,6 +329,8 @@ When a Project's PHP track or optional extension set changes, PV reconfigures on
 `pv ca:trust` generates PV's local CA if it is missing, then trusts it in the macOS System keychain.
 
 `pv ca:untrust` removes trust from the macOS System keychain but does not delete local CA files. Full CA file deletion belongs to `pv uninstall --prune`.
+
+PV manages CA trust exclusively through its commands and disables Caddy's automatic trust installation in the Gateway.
 
 PV's local CA files are user-specific and live under `~/.pv/certificates/`. Trust is installed into the macOS System keychain so browsers trust Project certificates.
 
@@ -460,11 +464,13 @@ PV supports Project-level PHP extension opt-ins without named profiles, local co
 
 PV builds standalone PHP and FrankenPHP as single-binary/static-style artifacts with fixed default compiled-in extensions and bundled optional shared modules. These artifacts must not depend on Homebrew or local package-manager libraries. PV does not support arbitrary dynamic PHP extension loading, `phpize`, or PECL-installed extensions.
 
+On macOS, the optional `sqlsrv` and `pdo_sqlsrv` modules are an exception for database connections. They require Microsoft's ODBC Driver 18 for SQL Server at runtime. Users install and maintain the driver through Homebrew's `msodbcsql18` formula, and the modules load it from its unixODBC registration when a Project connects. PV does not ship, download, or install it. On Linux, both modules are omitted while PV's PHP builds use static OpenSSL, which causes the driver to hang.
+
 Standalone PHP artifacts include the `php` executable and runtime files needed by that build. They do not include `phpize` or `php-config` in v1 because user-built extensions are not supported.
 
 The default loaded PHP extension set is Laravel-first and shared across supported PHP tracks: `bcmath`, `ctype`, `curl`, `dom`, `exif`, `fileinfo`, `filter`, `ftp`, `gd`, `hash`, `iconv`, `intl`, `json`, `libxml`, `mbstring`, `openssl`, `pcntl`, `pcre`, `pdo`, `pdo_mysql`, `pdo_pgsql`, `pdo_sqlite`, `phar`, `posix`, `session`, `simplexml`, `sockets`, `sodium`, `sqlite3`, `tokenizer`, `xml`, `xmlreader`, `xmlwriter`, `zip`, and `zlib`. GD includes FreeType, JPEG, AVIF, and WebP support.
 
-The initial bundled optional extension catalog is `redis`, `sqlsrv`, `pdo_sqlsrv`, `xdebug`, `apcu`, `pcov`, `imagick`, `mongodb`, `yaml`, and `rar`. Future optional extensions should be added only when users ask for them and PV can build, smoke-test, license, and support them across the intended PHP track and platform matrix.
+The initial bundled optional extension catalog is `redis`, `xdebug`, `apcu`, `pcov`, `imagick`, `mongodb`, `yaml`, and `rar`, plus `sqlsrv` and `pdo_sqlsrv` on macOS. Future optional extensions should be added only when users ask for them and PV can build, smoke-test, license, and support them across the intended PHP track and platform matrix.
 
 For a given PHP runtime identity, standalone PHP and FrankenPHP must expose the same loaded PHP extension set so CLI and browser execution do not drift.
 
@@ -478,7 +484,7 @@ PV does not support custom PHP ini settings in Project config.
 
 For each installed PHP track, PV seeds track-level PHP defaults under `~/.pv/resources/php/<track>/etc/php.ini` and `~/.pv/resources/php/<track>/etc/conf.d/`. The defaults are mutable track data, not artifact release payload data, so artifact updates and old-release pruning do not remove user edits. PV runs standalone PHP, Composer-through-PHP, and Project-serving FrankenPHP workers with process-level `PHPRC` and `PHP_INI_SCAN_DIR` pointing at the track defaults. PV does not pass these ini discovery paths through Caddyfile `env` and does not expand the default profile into Caddyfile `php_ini` directives.
 
-For Project-level extension opt-ins, PV writes a single PV-owned ini file at `~/.pv/config/php-runtimes/<runtime-key>/<digest>/conf.d/50-pv-extensions.ini`. The digest covers the exact rendered directives in artifact metadata order, including the load kind and absolute path of each module. During reconciliation, the daemon prepares the standalone PHP overlay for both served and resource-only Projects, and prepares the FrankenPHP overlay for each worker using its own artifact. Standalone PHP and Composer-through-PHP share the standalone overlay. The shims can also prepare it on demand in a writable PV home. PV publishes the file atomically and leaves matching content untouched so shims can reuse it in a read-only PV home. PV appends the corresponding `conf.d` to `PHP_INI_SCAN_DIR` for each affected process. Unsupported extension names in Project config are ignored at runtime and surfaced as non-blocking diagnostics rather than Project config errors. A default extension listed in Project config is already loaded, so PV accepts it without a diagnostic and without an overlay.
+For Project-level extension opt-ins, PV writes a single PV-owned ini file at `~/.pv/config/php-runtimes/<runtime-key>/<digest>/conf.d/50-pv-extensions.ini`. The digest covers the exact rendered directives in artifact metadata order, including the load kind and absolute path of each module. During reconciliation, the daemon prepares the standalone PHP overlay for both served and resource-only Projects, and prepares the FrankenPHP overlay for each worker using its own artifact. Standalone PHP and Composer-through-PHP share the standalone overlay. The shims can also prepare it on demand in a writable PV home. PV publishes the file atomically and leaves matching content untouched so shims can reuse it in a read-only PV home. PV appends the corresponding `conf.d` to `PHP_INI_SCAN_DIR` for each affected process. A Project served by a PHP worker can use an optional extension only when both installed artifacts in its PHP and FrankenPHP pair provide it. Projects using only standalone PHP resolve extensions against that artifact alone. PV ignores unavailable extensions at runtime and reports a non-blocking warning. A default extension listed in Project config is already loaded, so PV accepts it without a diagnostic and without an overlay.
 
 - If there are 5 Projects and all of them use the same PHP version, PV provisions 1 Project-serving FrankenPHP process.
 - If 2 Projects use PHP 8.3, 2 use PHP 8.4, and 1 uses PHP 8.5, PV provisions 3 Project-serving FrankenPHP processes. The Gateway proxies each Project hostname to the worker for that Project's PHP runtime.
@@ -1099,6 +1105,8 @@ If the newest artifact in a requested track is revoked, install and update comma
 
 MySQL, PostgreSQL, Redis, Mailpit, and RustFS run as shared machine-level Managed Resource instances per resource/track. Multiple tracks of the same Managed Resource can run simultaneously. PV v1 does not create isolated per-Project service instances.
 
+PV runs MySQL with binary logging off because it provides neither replication nor binary-log backups. This lets ordinary database dumps with triggers and stored routines load without the extra privileges MySQL requires when binary logging is enabled.
+
 Backing Managed Resources bind only to IPv4 loopback (`127.0.0.1`) by default in v1.
 
 Backing Managed Resources use TCP connectivity only in v1. PV does not expose Unix socket connection paths for Managed Resources in v1.
@@ -1139,21 +1147,19 @@ PV's PostgreSQL 17 and 18 Managed Resource artifacts supply every extension from
 
 PostgreSQL is built with OpenSSL so supplied extensions such as `pgcrypto` and `sslinfo` are available. The artifacts bundle their required OpenSSL runtime libraries and must not retain Homebrew, staging-prefix, or build-runner runtime dependencies.
 
-The `resources` target platform owns PostgreSQL shared-library naming. Artifact validation and preload checks use `.dylib` on macOS and `.so` on Linux; bundled OpenSSL names are `libcrypto.3.dylib`/`libssl.3.dylib` on macOS and `libcrypto.so.3`/`libssl.so.3` on Linux. Validation uses the selected artifact target, independently of the host running the validator.
+PostgreSQL artifact validation uses the selected artifact platform’s shared-library names, independently of the host running the validator.
 
 PV's tested `pgcrypto` contract covers digest, `gen_salt`, and AES operations. Blowfish and DES require the OpenSSL legacy provider and are not part of PV's tested contract.
 
-The curated third-party SQL extension set is `vector`, `pgmq`, `pg_partman`, `postgis`, `pg_cron`, `timescaledb`, and `pg_duckdb`. PV ships only core PostGIS, excluding raster, topology, SFCGAL, address-standardizer, and tiger-geocoder components. PV ships TimescaleDB Community edition and disables TimescaleDB telemetry by default.
-
 Extensions are packaged as available for an explicit `CREATE EXTENSION`; PV does not automatically create them in user databases. `plpgsql`, which `initdb` installs, is the only extension initially installed in a new database cluster.
+
+The PostgreSQL 17 and 18 artifacts bundle pgvector.
 
 Stable PostgreSQL artifact publication requires both `darwin-arm64` and `darwin-amd64` artifacts built and validated on their native platforms. Each packaged artifact is tested after relocation from its build and staging paths.
 
-Installing an extension's files does not automatically preload it. PostgreSQL preload selection is PV-owned desired state scoped to a PostgreSQL track because one running track is shared by every Project that uses it. The selection accepts only PV-allowlisted modules and defaults to an empty list; it is not Project-local.
+PV does not preload PostgreSQL extensions. `pg_stat_statements` is available through `CREATE EXTENSION`, but its statistics require preloading and are already unavailable with PV’s default configuration.
 
-PV generates PostgreSQL configuration deterministically and idempotently from that track-level desired state. The same desired state produces the same ordered `shared_preload_libraries` value and applicable extension settings without duplicate entries. Unsupported module names fail with a typed, actionable diagnostic. This contract does not define or imply a new CLI or Project configuration syntax.
-
-`pg_duckdb` is opt-in and is never part of a universal preload list. If the selected TimescaleDB and `pg_duckdb` versions cannot be safely preloaded together, PV rejects that desired combination with a typed, actionable diagnostic or defers `pg_duckdb` publication; PV does not start a known-crashing configuration.
+PV generates `max_locks_per_transaction = 4096` for each PostgreSQL track so concurrent schema resets in separate Project databases can share the lock table.
 
 Managed Resource updates do not execute `ALTER EXTENSION` in user databases. Before PV changes a bundled third-party extension version, a separate design decision must define the explicit upgrade experience, compatibility checks, and failure diagnostics.
 
@@ -1407,15 +1413,17 @@ If a Project has no Project config, PV does not touch the env file. If its Proje
 
 PV does not watch `.env` files. It only writes the PV-managed block and `# pv: ` lines during reconciliation when Project config or Managed Resource state requires an update.
 
-PV v1 includes `pv init [path]` as a guided Project config initializer for existing directories. By default, it inspects local Project files, suggests conservative PHP, document root, env, and Managed Resource config, allows structured edits (text prompts for tracks, document root, and allocations; a multi-select for Managed Resources), previews the generated YAML, and writes only after confirmation. `pv init --yes` writes the detected defaults without prompting, while `pv init --print` prints the generated YAML without writing. Existing Project config values are preserved unless changed through the guided flow.
+PV v1 includes `pv init [path]` as a guided Project config initializer for existing directories. By default, it inspects local Project files, suggests conservative PHP, document root, env, and Managed Resource config, allows structured edits (text prompts for tracks, document root, and allocations; a multi-select for Managed Resources), previews the generated YAML, and writes only after confirmation. `pv init --yes` writes the detected defaults without prompting, while `pv init --print` prints the generated YAML without writing. Existing Project config values are preserved unless changed through the guided flow. A declared `proxy` port skips PHP and document-root defaults and prompts, even with `serve: false`.
 
-`pv init` directly writes only Project config. It does not link the Project, request reconciliation, call the daemon, install or start Managed Resources, write `.env`, edit `vite.config.js`, or run framework or package commands. Writing config for an already-linked Project can still trigger the daemon's normal file-watcher reconciliation. Vite detection generates the exact `VITE_DEV_SERVER_CERT` and `VITE_DEV_SERVER_KEY` env mappings, but the Project's Vite config must read them. PV v1 does not migrate Herd config and does not generate `serve: false`.
+`pv init` directly writes only Project config. It does not link the Project, request reconciliation, call the daemon, install or start Managed Resources, write `.env`, edit `vite.config.js`, or run framework or package commands. Writing config for an already-linked Project can still trigger the daemon's normal file-watcher reconciliation. For Projects without a declared `proxy` port, Vite detection generates the exact `VITE_DEV_SERVER_CERT` and `VITE_DEV_SERVER_KEY` env mappings, but the Project's Vite config must read them. PV v1 does not migrate Herd config and does not generate `serve: false`.
 
 PV does not create sample Project config files during setup and does not create Project config during `pv link`.
 
 ## Project Linking
 
 `pv link [path]` registers a Project as desired state and immediately requests daemon reconciliation. PV reads and validates Project config before choosing whether the new Project is served or resource-only.
+
+When a Project has a config file, `pv link` checks the configured env file for malformed PV-managed block markers before running hooks or recording the Project. Malformed markers cause `pv link` to exit non-zero.
 
 If `path` is omitted, `pv link` uses the current directory.
 
@@ -1731,6 +1739,8 @@ The picker sorts Projects by primary Project hostname.
 
 Status values use words such as `ok`, `pending`, `failed`, `degraded`, or `unknown` by default. TTY output may add color or icons, but words remain present.
 
+For a Project with valid config, a recorded env failure shows `failed` in both Status and Env. The Project row includes the recorded error in its detail, which is `env_detail` in JSON. For a Project without env mappings, this applies when the configured env file still has the recorded malformed-block error.
+
 If the daemon has not reconciled a Project yet, the Project still appears with pending or unknown observed status.
 
 In the Project field, `pv list` normally shows the primary hostname for a served Project and the immutable slug for a resource-only Project.
@@ -1922,7 +1932,7 @@ Every terminal row in `design.pen` maps to one command state. "Stream" names whe
 | `yUEX0` | `pv init` invalid selection | — | Not reachable: the select only accepts listed choices | Whole row |
 | `AwYmd` | `pv init` without a terminal | stderr | Error naming `--yes` and `--print` | — |
 | `IJvHi` | `pv init --print` | stdout | Raw YAML | YAML coloring |
-| `z21m1m` | `pv init --yes` | stdout | Status rows plus Vite note | — |
+| `z21m1m` | `pv init --yes` | stdout | Status rows, with a note when init suggests Vite TLS mappings | — |
 | `T2ldI` | `pv init` finished session | stdout, stderr | Answered prompts collapse to their values | — |
 | `IueHq` | `pv link` | stdout, stderr warning | Full HTTPS URL for served Projects, path detail, status row plus job line | — |
 | `QZGEG` | `pv open`, `pv unlink` | stdout, stderr errors | Full opened HTTPS URL and exact opened hostname, status rows and relevant repair hints | — |
