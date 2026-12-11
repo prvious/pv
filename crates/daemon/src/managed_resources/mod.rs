@@ -31,10 +31,9 @@ use protocol::{
 use resources::{ManagedResourceCommandError, ManagedResourceCommands, ResourceAdapter, TrackName};
 use state::{
     Database, EnvContextValues, JobDiagnosticSubject, ManagedResourceDesiredState,
-    ManagedResourceTrackRecord, PendingCleanupRecord, PortOwner, PortRequest,
-    PostgresPreloadLibrary, ProjectRecord, PvPaths, RUNTIME_PORT_FALLBACK_END,
-    RUNTIME_PORT_FALLBACK_START, ResourceAllocationRecord, RuntimeObservedStatus, RuntimeSubject,
-    StateError,
+    ManagedResourceTrackRecord, PendingCleanupRecord, PortOwner, PortRequest, ProjectRecord,
+    PvPaths, RUNTIME_PORT_FALLBACK_END, RUNTIME_PORT_FALLBACK_START, ResourceAllocationRecord,
+    RuntimeObservedStatus, RuntimeSubject, StateError,
 };
 
 use crate::jobs::{CompletedReconciliationJob, DaemonDownloadProgress, ResourceRestartProgress};
@@ -82,7 +81,6 @@ pub(crate) struct ManagedResourceRuntimeContext {
     pub data_dir: camino::Utf8PathBuf,
     pub ports: BTreeMap<String, u16>,
     pub env: EnvContextValues,
-    pub postgres_preload_libraries: Vec<PostgresPreloadLibrary>,
 }
 
 pub(crate) enum ManagedResourceReadiness {
@@ -308,7 +306,6 @@ impl ManagedResourceRuntimeCatalog {
     pub(crate) fn persisted_health_probe(
         &self,
         paths: &PvPaths,
-        database: &Database,
         track: &ManagedResourceTrackRecord,
         assignments: &[state::PortAssignment],
     ) -> Result<Option<ManagedResourceReadiness>, DaemonError> {
@@ -345,11 +342,6 @@ impl ManagedResourceRuntimeCatalog {
             data_dir: paths.resource_data_dir(&track.resource_name, &track.track),
             ports,
             env: track.env.clone(),
-            postgres_preload_libraries: if track.resource_name == "postgres" {
-                database.postgres_track_preload_libraries(&track.track)?
-            } else {
-                Vec::new()
-            },
         };
 
         adapter.readiness(&context).map(Some)
@@ -624,11 +616,6 @@ fn persisted_resource_runtime_context(
         data_dir: paths.resource_data_dir(&resource.resource_name, &resource.track),
         ports,
         env: track.env,
-        postgres_preload_libraries: if resource.resource_name == "postgres" {
-            database.postgres_track_preload_libraries(&resource.track)?
-        } else {
-            Vec::new()
-        },
     })
 }
 
@@ -1973,11 +1960,6 @@ async fn prepare_resource_track(
             data_dir: paths.resource_data_dir(&resource.resource_name, &resource.track),
             ports,
             env: track_record.env.clone(),
-            postgres_preload_libraries: if resource.resource_name == "postgres" {
-                database.postgres_track_preload_libraries(&resource.track)?
-            } else {
-                Vec::new()
-            },
         };
         let env = adapter.resource_env(&context)?;
         let context = ManagedResourceRuntimeContext { env, ..context };
