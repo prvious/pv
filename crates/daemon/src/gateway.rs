@@ -24,8 +24,8 @@ use rustix::process::{Pid, Signal, kill_process_group};
 use sha2::{Digest, Sha256};
 use state::{
     Database, JobDiagnosticSubject, ManagedResourceDesiredState, ManagedResourceTrackRecord,
-    PortOwner, ProjectEnvObservedStatus, ProjectMode, PvPaths, RuntimeObservedStatus,
-    RuntimeSubject, StateError, fs,
+    PortOwner, ProjectEnvObservedStatus, ProjectMode, ProjectRecord, PvPaths,
+    RuntimeObservedStatus, RuntimeSubject, StateError, fs,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::task::JoinHandle;
@@ -33,9 +33,10 @@ use tokio::task::JoinHandle;
 use crate::gateway_config::{
     GATEWAY_HEALTH_HOSTNAME, GATEWAY_HEALTH_RESPONSE, GATEWAY_HTTPS_LISTENER, GatewayConfigInput,
     GatewayProjectRoute, GatewayUpstream, HEALTH_PATH, PhpWorkerConfigInput, PhpWorkerProject,
-    PromotedConfigTree, WORKER_HEALTH_HOSTNAME, promote_config_dir,
+    PromotedConfigTree, WORKER_HEALTH_HOSTNAME, gateway_project_sites_match, promote_config_dir,
     promote_validated_config_tree_async, render_gateway_config, render_gateway_project_config,
     render_php_worker_config, render_php_worker_project_config, worker_health_response,
+    worker_project_sites_match,
 };
 use crate::jobs::{CompletedReconciliationJob, ResourceRestartProgress};
 use crate::project_env::{
@@ -603,19 +604,22 @@ async fn reconcile_all_gateway_runtimes(
                         &paths.worker_projects_config_dir(&worker.runtime_key),
                     )
                 });
-                match snapshot {
-                    Ok(Some(snapshot)) => {
-                        let moved = moved_project_fragments(
-                            &plan,
-                            worker,
-                            previous_gateway.as_ref(),
-                            snapshot.fragments,
-                        );
-                        if !moved.is_empty() {
-                            moved_worker_fragments.insert(worker.runtime_key.clone(), moved);
-                        }
+                match snapshot.and_then(|snapshot| {
+                    snapshot
+                        .map(|snapshot| {
+                            moved_project_fragments(
+                                &plan,
+                                worker,
+                                previous_gateway.as_ref(),
+                                snapshot.fragments,
+                            )
+                        })
+                        .transpose()
+                }) {
+                    Ok(Some(moved)) if !moved.is_empty() => {
+                        moved_worker_fragments.insert(worker.runtime_key.clone(), moved);
                     }
-                    Ok(None) => {}
+                    Ok(_) => {}
                     Err(error) => {
                         if let Err(recording) =
                             record_runtime_error(paths, worker_runtime_subject(worker), &error)
@@ -762,6 +766,7 @@ async fn recover_previous_gateway(
     snapshot: Option<&ActiveRuntimeConfigSnapshot>,
 ) -> Result<(), DaemonError> {
     let supervisor = ProcessSupervisor::new(paths.clone());
+    let gateway_spec = gateway_process_spec(paths, gateway_command);
     let Some(snapshot) = snapshot else {
         // Prior bytes are unprovable: only a previously recorded Gateway that is now
         // definitively absent may be started from the desired plan, exactly once. A live,
@@ -770,7 +775,6 @@ async fn recover_previous_gateway(
         let Some(plan) = plan else {
             return Ok(());
         };
-        let gateway_spec = gateway_process_spec(paths, gateway_command);
         if supervisor
             .recorded_config_fingerprint(&gateway_spec)?
             .is_none()
@@ -785,13 +789,29 @@ async fn recover_previous_gateway(
             Ok(Some(_)) | Err(_) => return Ok(()),
         }
     };
-    let active_dir = paths.gateway_projects_config_dir();
-    let candidate_dir = candidate_config_dir_for(&active_dir);
-    let fragments = snapshot
+    let mut fragments = snapshot
         .fragments
         .iter()
         .map(|(file_name, content)| preserved_project_config_fragment(file_name, content))
         .collect::<Vec<_>>();
+    // Leave a live Gateway on its previous config. A fresh start must not serve
+    // a retired site simply because it was part of the last applied snapshot.
+    if !fragments.is_empty() && supervisor.verify_ownership(&gateway_spec)?.is_none() {
+        let mut database = Database::open(paths)?;
+        for project in database.projects()? {
+            let file_name = project_config_file_name(&project.id);
+            if let Some(fragment) = snapshot.fragments.get(&file_name)
+                && let Err(error) = project_config_for_gateway(paths, &database, &project)
+            {
+                record_project_gateway_config_error(&mut database, &project.id, &error)?;
+                if saved_project_upstream(paths, &database, &project, &file_name, fragment)?
+                    .is_none()
+                {
+                    fragments.retain(|fragment| fragment.file_name != file_name);
+                }
+            }
+        }
+    }
     let plan = RuntimePlan {
         gateway: GatewayRuntimePlan {
             admin_socket_path: paths.gateway_admin_socket(),
@@ -802,6 +822,11 @@ async fn recover_previous_gateway(
         },
         workers: Vec::new(),
     };
+    if fragments.is_empty() && !snapshot.fragments.is_empty() {
+        return reconcile_planned_gateway(paths, listeners, &plan, gateway_command, None).await;
+    }
+    let active_dir = paths.gateway_projects_config_dir();
+    let candidate_dir = candidate_config_dir_for(&active_dir);
     let desired = DesiredGatewayConfig {
         tree: DesiredRuntimeConfigTree {
             candidate_content: snapshot
@@ -2040,15 +2065,7 @@ pub fn build_runtime_plan(paths: &PvPaths) -> Result<RuntimePlan, DaemonError> {
             continue;
         }
 
-        let config_file = ProjectConfigFile::read_from_root(&project.path)
-            .map_err(DaemonError::from)
-            .and_then(|file| {
-                if file.config.serve {
-                    validate_project_config_for_gateway(paths, &database, &project, &file)?;
-                }
-                Ok(file)
-            });
-        let config = match config_file {
+        let config = match project_config_for_gateway(paths, &database, &project) {
             Ok(file) if file.config.serves_php() && project.proxy_port.is_none() => file.config,
             Ok(file)
                 if project.proxy_port.is_some()
@@ -2058,13 +2075,9 @@ pub fn build_runtime_plan(paths: &PvPaths) -> Result<RuntimePlan, DaemonError> {
                 continue;
             }
             result => {
+                let config_valid = result.is_ok();
                 if let Err(error) = result {
-                    database.record_project_env_observed_snapshot(
-                        &project.id,
-                        ProjectEnvObservedStatus::Failed,
-                        Some(&error.to_string()),
-                        &[],
-                    )?;
+                    record_project_gateway_config_error(&mut database, &project.id, &error)?;
                 }
                 append_persisted_runtime_project(
                     paths,
@@ -2072,6 +2085,7 @@ pub fn build_runtime_plan(paths: &PvPaths) -> Result<RuntimePlan, DaemonError> {
                     &mut projects_by_runtime_key,
                     &mut proxy_routes,
                     project,
+                    config_valid,
                 )?;
                 continue;
             }
@@ -2114,6 +2128,30 @@ pub fn build_runtime_plan(paths: &PvPaths) -> Result<RuntimePlan, DaemonError> {
         },
         workers,
     })
+}
+
+fn project_config_for_gateway(
+    paths: &PvPaths,
+    database: &Database,
+    project: &ProjectRecord,
+) -> Result<ProjectConfigFile, DaemonError> {
+    let file = ProjectConfigFile::read_from_root(&project.path)?;
+    validate_project_config_for_gateway(paths, database, project, &file)?;
+    Ok(file)
+}
+
+fn record_project_gateway_config_error(
+    database: &mut Database,
+    project_id: &str,
+    error: &DaemonError,
+) -> Result<(), DaemonError> {
+    database.record_project_env_observed_snapshot(
+        project_id,
+        ProjectEnvObservedStatus::Failed,
+        Some(&error.to_string()),
+        &[],
+    )?;
+    Ok(())
 }
 
 fn build_target_runtime_plan(
@@ -2300,9 +2338,12 @@ fn verified_active_project_gateway_impact(
     }
 
     if runtime_keys.is_empty()
-        && gateway_fragments
-            .get(&file_name)
-            .is_some_and(|fragment| generated_proxy_port(fragment).is_none())
+        && gateway_fragments.get(&file_name).is_some_and(|fragment| {
+            !matches!(
+                generated_gateway_upstream(fragment),
+                Some(GatewayUpstream::Proxy(_))
+            )
+        })
     {
         return Ok(None);
     }
@@ -2381,17 +2422,7 @@ fn active_worker_plan(
     }
 
     let database = Database::open(paths)?;
-    let Some(port) = database
-        .assigned_ports()?
-        .into_iter()
-        .find_map(|assignment| {
-            matches!(
-                assignment.owner,
-                PortOwner::PhpWorker { ref php_runtime_key } if php_runtime_key == runtime_key
-            )
-            .then_some(assignment.port)
-        })
-    else {
+    let Some(port) = assigned_worker_port(&database, runtime_key)? else {
         return Ok(None);
     };
     Ok(Some(PhpWorkerRuntimePlan {
@@ -2401,6 +2432,22 @@ fn active_worker_plan(
         admin_socket_path: paths.worker_admin_socket(runtime_key),
         projects: Vec::new(),
     }))
+}
+
+fn assigned_worker_port(
+    database: &Database,
+    runtime_key: &str,
+) -> Result<Option<u16>, DaemonError> {
+    Ok(database
+        .assigned_ports()?
+        .into_iter()
+        .find_map(|assignment| {
+            matches!(
+                assignment.owner,
+                PortOwner::PhpWorker { ref php_runtime_key } if php_runtime_key == runtime_key
+            )
+            .then_some(assignment.port)
+        }))
 }
 
 fn verified_active_worker_config(
@@ -2551,17 +2598,15 @@ fn append_targeted_persisted_runtime_project(
         proxy_routes.push(route);
         return Ok(true);
     }
-    let Some(runtime) = persisted_project_php_runtime(&project)? else {
+    let Some(runtime_key) = persisted_project_runtime_key(&project)? else {
+        return Ok(false);
+    };
+    let Some(worker_port) = assigned_worker_port(database, &runtime_key)? else {
         return Ok(false);
     };
     let file_name = project_config_file_name(&project.id);
-    let gateway_fragment =
-        read_preserved_project_config_fragment(&paths.gateway_projects_config_dir(), &file_name)?;
-    let worker_fragment = read_preserved_project_config_fragment(
-        &paths.worker_projects_config_dir(&runtime.runtime_key),
-        &file_name,
-    )?;
-    let (Some(gateway_fragment), Some(_worker_fragment)) = (gateway_fragment, worker_fragment)
+    let Some(gateway_fragment) =
+        read_preserved_project_config_fragment(&paths.gateway_projects_config_dir(), &file_name)?
     else {
         return Ok(false);
     };
@@ -2572,29 +2617,44 @@ fn append_targeted_persisted_runtime_project(
             .ok_or_else(|| StateError::ProjectNotServed {
                 project_id: project.id.clone(),
             })?;
-    let runtime_project = RuntimeProject {
-        id: project.id,
+    let route = GatewayProjectRoute {
+        id: project.id.clone(),
         render_config: false,
         primary_hostname,
-        project_root: project.path.clone(),
-        root: project.path,
+        upstream: GatewayUpstream::Php(worker_port),
+        access_log_path: paths.gateway_access_log(),
     };
-    let worker_port = append_runtime_project(
+
+    if gateway_fragment != render_gateway_project_config(&route)? {
+        return Ok(false);
+    }
+    let Some(worker_fragment) = read_preserved_project_config_fragment(
+        &paths.worker_projects_config_dir(&runtime_key),
+        &file_name,
+    )?
+    else {
+        return Ok(false);
+    };
+    if !worker_project_sites_match(&worker_fragment, &route.primary_hostname, worker_port)? {
+        return Ok(false);
+    }
+    let Some(runtime) = persisted_project_php_runtime(&project)? else {
+        return Ok(false);
+    };
+    append_runtime_project(
         paths,
         database,
         projects_by_runtime_key,
         runtime,
-        runtime_project.clone(),
+        RuntimeProject {
+            id: project.id,
+            render_config: false,
+            primary_hostname: route.primary_hostname,
+            project_root: project.path.clone(),
+            root: project.path,
+        },
     )?;
-    let expected_gateway_fragment = render_gateway_project_config(&GatewayProjectRoute {
-        id: runtime_project.id,
-        render_config: false,
-        primary_hostname: runtime_project.primary_hostname,
-        upstream: GatewayUpstream::Php(worker_port),
-        access_log_path: paths.gateway_access_log(),
-    })?;
-
-    Ok(gateway_fragment == expected_gateway_fragment)
+    Ok(true)
 }
 
 fn persisted_project_runtime_key(
@@ -2666,6 +2726,7 @@ fn append_persisted_runtime_project(
     projects_by_runtime_key: &mut BTreeMap<String, PhpWorkerRuntimePlan>,
     proxy_routes: &mut Vec<GatewayProjectRoute>,
     project: state::ProjectRecord,
+    config_valid: bool,
 ) -> Result<(), DaemonError> {
     if project.mode == ProjectMode::ResourceOnly {
         return Ok(());
@@ -2680,49 +2741,63 @@ fn append_persisted_runtime_project(
             .ok_or_else(|| StateError::ProjectNotServed {
                 project_id: project.id.clone(),
             })?;
-    let gateway_fragment = read_preserved_project_config_fragment(
-        &paths.gateway_projects_config_dir(),
-        &project_config_file_name(&project.id),
-    )?;
+    let file_name = project_config_file_name(&project.id);
+    let gateway_fragment =
+        read_preserved_project_config_fragment(&paths.gateway_projects_config_dir(), &file_name)?;
     // Project Apply records the new PHP runtime before the Gateway switches upstreams.
     // A failed switch can leave the previous proxy route active.
-    if let Some(port) = gateway_fragment.as_deref().and_then(generated_proxy_port) {
-        if fs::path_is_directory(&project.path)? {
-            match database.validate_project_proxy_port(&project.id, port) {
-                Ok(()) => proxy_routes.push(proxy_route(paths, project.id, primary_hostname, port)),
-                Err(
-                    StateError::ProjectProxyPortCollision { .. }
-                    | StateError::ProjectProxyPortReserved { .. },
-                ) => {}
-                Err(error) => return Err(error.into()),
+    let runtime = if let Some(fragment) = gateway_fragment {
+        match saved_project_upstream(paths, database, &project, &file_name, &fragment)? {
+            Some(SavedProjectUpstream::Proxy(port)) => {
+                let mut route = proxy_route(paths, project.id, primary_hostname, port);
+                route.render_config = false;
+                proxy_routes.push(route);
+                return Ok(());
             }
+            Some(SavedProjectUpstream::Php(runtime_key)) => {
+                let Some(worker) = active_worker_plan(paths, &runtime_key)? else {
+                    return Ok(());
+                };
+                let loaded_extensions = runtime_key
+                    .split('+')
+                    .skip(1)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                ResolvedPhpRuntime {
+                    track: worker.php_track,
+                    runtime_key,
+                    requested_extensions: loaded_extensions.clone(),
+                    loaded_extensions,
+                    ignored_extensions: Vec::new(),
+                    missing_from_serving_build: BTreeSet::new(),
+                }
+            }
+            None => return Ok(()),
         }
-        return Ok(());
-    }
-    if gateway_fragment.is_none()
-        && let Some(route) = persisted_proxy_route(paths, &project)?
-    {
-        proxy_routes.push(route);
-        return Ok(());
-    }
-    let runtime = match gateway_fragment {
-        Some(ref fragment) => active_project_runtime_for_gateway_fragment(
-            paths,
-            &project.id,
-            fragment,
-        )?
-        .ok_or_else(|| DaemonError::UnexpectedProtocolResponse {
-            reason: format!(
-                "active Gateway route for Project `{}` does not match a preserved PHP worker",
-                project.id
-            ),
-        })?,
-        None => {
-            let Some(runtime) = persisted_project_php_runtime(&project)? else {
+    } else {
+        // A valid config can still be waiting for its mode or upstream to be applied.
+        if !config_valid {
+            return Ok(());
+        }
+        if let Some(route) = persisted_proxy_route(paths, &project)? {
+            proxy_routes.push(route);
+            return Ok(());
+        }
+        let Some(runtime) = persisted_project_php_runtime(&project)? else {
+            return Ok(());
+        };
+        if let Some(fragment) = read_preserved_project_config_fragment(
+            &paths.worker_projects_config_dir(&runtime.runtime_key),
+            &file_name,
+        )? {
+            let Some(port) = assigned_worker_port(database, &runtime.runtime_key)? else {
                 return Ok(());
             };
-            runtime
+            if !worker_project_sites_match(&fragment, &primary_hostname, port)? {
+                return Ok(());
+            }
         }
+        runtime
     };
     let runtime_project = RuntimeProject {
         id: project.id,
@@ -2742,55 +2817,83 @@ fn append_persisted_runtime_project(
     Ok(())
 }
 
-fn active_project_runtime_for_gateway_fragment(
+enum SavedProjectUpstream {
+    Proxy(u16),
+    Php(String),
+}
+
+fn saved_project_upstream(
     paths: &PvPaths,
-    project_id: &str,
+    database: &Database,
+    project: &ProjectRecord,
+    file_name: &str,
     gateway_fragment: &str,
-) -> Result<Option<ResolvedPhpRuntime>, DaemonError> {
-    let file_name = project_config_file_name(project_id);
-    for runtime_key in runtime_worker_tracks(paths)? {
-        if !fs::path_entry_exists(
-            &paths
-                .worker_projects_config_dir(&runtime_key)
-                .join(&file_name),
-        )? {
-            continue;
-        }
-        let Some(worker) = active_worker_plan(paths, &runtime_key)? else {
-            continue;
-        };
-        if !gateway_fragment_targets_worker(gateway_fragment, worker.port) {
-            continue;
-        }
-        let loaded_extensions = runtime_key
-            .split('+')
-            .skip(1)
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-
-        return Ok(Some(ResolvedPhpRuntime {
-            track: worker.php_track,
-            runtime_key: worker.runtime_key,
-            requested_extensions: loaded_extensions.clone(),
-            loaded_extensions,
-            ignored_extensions: Vec::new(),
-            missing_from_serving_build: BTreeSet::new(),
-        }));
+) -> Result<Option<SavedProjectUpstream>, DaemonError> {
+    let Some(upstream) = generated_gateway_upstream(gateway_fragment) else {
+        return Ok(None);
+    };
+    let Some(primary_hostname) = project.primary_hostname.as_deref() else {
+        return Ok(None);
+    };
+    if !gateway_project_sites_match(gateway_fragment, primary_hostname, upstream)? {
+        return Ok(None);
     }
-
-    Ok(None)
+    match upstream {
+        GatewayUpstream::Proxy(port) => {
+            if !fs::path_is_directory(&project.path)? {
+                return Ok(None);
+            }
+            match database.validate_project_proxy_port(&project.id, port) {
+                Ok(()) => Ok(Some(SavedProjectUpstream::Proxy(port))),
+                Err(
+                    StateError::ProjectProxyPortCollision { .. }
+                    | StateError::ProjectProxyPortReserved { .. },
+                ) => Ok(None),
+                Err(error) => Err(error.into()),
+            }
+        }
+        GatewayUpstream::Php(port) => {
+            let Some(runtime_key) = database
+                .assigned_ports()?
+                .into_iter()
+                .find_map(|assignment| match assignment.owner {
+                    PortOwner::PhpWorker { php_runtime_key } if assignment.port == port => {
+                        Some(php_runtime_key)
+                    }
+                    _ => None,
+                })
+            else {
+                return Ok(None);
+            };
+            let Some(worker_fragment) = read_preserved_project_config_fragment(
+                &paths.worker_projects_config_dir(&runtime_key),
+                file_name,
+            )?
+            else {
+                return Ok(None);
+            };
+            Ok(
+                worker_project_sites_match(&worker_fragment, primary_hostname, port)?
+                    .then_some(SavedProjectUpstream::Php(runtime_key)),
+            )
+        }
+    }
 }
 
-fn gateway_fragment_targets_worker(gateway_fragment: &str, port: u16) -> bool {
-    gateway_fragment.contains(&format!("    reverse_proxy 127.0.0.1:{port} {{\n"))
-}
-
-fn generated_proxy_port(gateway_fragment: &str) -> Option<u16> {
+fn generated_gateway_upstream(gateway_fragment: &str) -> Option<GatewayUpstream> {
     gateway_fragment.lines().find_map(|line| {
-        line.strip_prefix("    reverse_proxy 127.0.0.1:")?
+        let target = line.strip_prefix("    reverse_proxy 127.0.0.1:")?;
+        let worker_target = target.strip_suffix(" {");
+        let port = worker_target
+            .unwrap_or(target)
             .parse()
             .ok()
-            .filter(|port| *port != 0)
+            .filter(|port| *port != 0)?;
+        Some(if worker_target.is_some() {
+            GatewayUpstream::Php(port)
+        } else {
+            GatewayUpstream::Proxy(port)
+        })
     })
 }
 
@@ -2800,12 +2903,10 @@ fn append_runtime_project(
     projects_by_runtime_key: &mut BTreeMap<String, PhpWorkerRuntimePlan>,
     runtime: ResolvedPhpRuntime,
     runtime_project: RuntimeProject,
-) -> Result<u16, DaemonError> {
-    let port = match projects_by_runtime_key.entry(runtime.runtime_key.clone()) {
+) -> Result<(), DaemonError> {
+    match projects_by_runtime_key.entry(runtime.runtime_key.clone()) {
         btree_map::Entry::Occupied(mut entry) => {
-            let port = entry.get().port;
             entry.get_mut().projects.push(runtime_project);
-            port
         }
         btree_map::Entry::Vacant(entry) => {
             let port_assignment = database
@@ -2819,11 +2920,10 @@ fn append_runtime_project(
                 admin_socket_path,
                 projects: vec![runtime_project],
             });
-            port_assignment.port
         }
-    };
+    }
 
-    Ok(port)
+    Ok(())
 }
 
 fn persisted_project_php_runtime(
@@ -2956,34 +3056,38 @@ fn moved_project_fragments(
     worker: &PhpWorkerRuntimePlan,
     previous_gateway: Option<&ActiveRuntimeConfigSnapshot>,
     previous_fragments: BTreeMap<String, String>,
-) -> BTreeMap<String, String> {
-    previous_fragments
-        .into_iter()
-        .filter(|(file_name, content)| {
-            let moved_with_same_hostname = plan
-                .workers
-                .iter()
-                .filter(|other| other.runtime_key != worker.runtime_key)
-                .flat_map(|other| &other.projects)
-                .map(|project| (&project.id, &project.primary_hostname))
-                .chain(
-                    plan.gateway
-                        .proxy_routes
-                        .iter()
-                        .map(|route| (&route.id, &route.primary_hostname)),
-                )
-                .any(|(id, hostname)| {
-                    project_config_file_name(id) == *file_name
-                        && content.starts_with(&format!("http://{hostname}:{}, ", worker.port))
-                });
-            moved_with_same_hostname
-                && previous_gateway.is_none_or(|gateway| {
-                    gateway.fragments.get(file_name).is_some_and(|fragment| {
-                        gateway_fragment_targets_worker(fragment, worker.port)
-                    })
-                })
-        })
-        .collect()
+) -> Result<BTreeMap<String, String>, DaemonError> {
+    let mut moved_fragments = BTreeMap::new();
+    for (file_name, content) in previous_fragments {
+        let hostname = plan
+            .workers
+            .iter()
+            .filter(|other| other.runtime_key != worker.runtime_key)
+            .flat_map(|other| &other.projects)
+            .map(|project| (&project.id, &project.primary_hostname))
+            .chain(
+                plan.gateway
+                    .proxy_routes
+                    .iter()
+                    .map(|route| (&route.id, &route.primary_hostname)),
+            )
+            .find_map(|(id, hostname)| {
+                (project_config_file_name(id) == file_name).then_some(hostname)
+            });
+        if let Some(hostname) = hostname
+            && worker_project_sites_match(&content, hostname, worker.port)?
+            && previous_gateway.is_none_or(|gateway| {
+                gateway
+                    .fragments
+                    .get(&file_name)
+                    .and_then(|fragment| generated_gateway_upstream(fragment))
+                    == Some(GatewayUpstream::Php(worker.port))
+            })
+        {
+            moved_fragments.insert(file_name, content);
+        }
+    }
+    Ok(moved_fragments)
 }
 
 fn enforce_project_bind_policy(fragments: &mut [ProjectConfigFragment], bind: &str) {

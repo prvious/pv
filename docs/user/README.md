@@ -93,6 +93,8 @@ pv link ~/Code/acme --hostname acme.test
 
 `pv link` records desired Project state and requests daemon reconciliation. It can run before setup, but the Project is not reachable until setup completes.
 
+If you change a Project's hostname and its configuration cannot be applied, PV releases its old route the next time the Gateway applies an update. Fix the error shown by `pv status` to serve the Project at its new hostname.
+
 When you add or edit `hooks.prepare` or `hooks.setup` commands in `pv.yml`, review them without re-linking:
 
 ```shell
