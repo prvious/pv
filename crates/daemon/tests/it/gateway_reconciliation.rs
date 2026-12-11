@@ -11,7 +11,7 @@ use daemon::{CaddyAdminError, DaemonError, GatewayListenerHolder, ProcessSupervi
 use insta::{Settings, allow_duplicates, assert_debug_snapshot};
 use platform::clock::{self, Limit, real};
 use pv_fake::{FakeSettings, GatewayListeners, Persona};
-use resources::{PHP_TRACK_DEFAULT_INI, php_track_defaults};
+use resources::{PHP_TRACK_DEFAULT_INI, ResourcesError, php_track_defaults};
 use rustix::process::{Pid, test_kill_process};
 use serde_json::{Value, json};
 use state::{
@@ -2687,8 +2687,113 @@ root: public
 }
 
 #[tokio::test]
-async fn gateway_runtime_plan_fails_when_persisted_extension_runtime_cannot_be_reconstructed()
--> Result<()> {
+async fn gateway_reconciliation_recovers_peer_with_a_stale_persisted_extension() -> Result<()> {
+    let gateway_listeners = crate::host::test_gateway_listeners()?;
+    let tempdir = tempdir()?;
+    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let mut runtime_guard = GatewayRuntimeGuard::standard(paths.clone())?;
+    let sql = create_project_with_config(
+        tempdir.path(),
+        "sql",
+        "php:\n  version: 8.4\n  extensions: [redis, pdo_sqlsrv]\n",
+    )?;
+    let peer = create_project_with_config(tempdir.path(), "peer", "php: 8.3\n")?;
+    link_project_record(&paths, &sql, "sql.test", Some("8.4"))?;
+    link_project_record(&paths, &peer, "peer.test", Some("8.3"))?;
+    seed_installed_php_with_extensions(&paths, "8.4", &["redis", "pdo_sqlsrv"])?;
+    let sql_release = tempdir.path().join("old-frankenphp-84-release");
+    seed_installed_frankenphp_with_extensions(
+        &paths,
+        "8.4",
+        &sql_release,
+        &["redis", "pdo_sqlsrv"],
+    )?;
+    write_fake_frankenphp(&sql_release.join("bin/frankenphp"))?;
+    let peer_release = tempdir.path().join("frankenphp-83-release");
+    seed_installed_frankenphp_with_extensions(&paths, "8.3", &peer_release, &[])?;
+    write_fake_frankenphp(&peer_release.join("bin/frankenphp"))?;
+
+    let sql_runtime_key = "8.4+pdo_sqlsrv+redis";
+    let mut database = Database::open(&paths)?;
+    let sql_project = database
+        .project_by_path(&sql)?
+        .context("expected the SQL Project")?;
+    let peer_project = database
+        .project_by_path(&peer)?
+        .context("expected the peer Project")?;
+    database.replace_project_php_runtime(
+        &sql_project.id,
+        Some(&ProjectPhpRuntimeInput {
+            track: "8.4".to_owned(),
+            requested_extensions: vec!["redis".to_owned(), "pdo_sqlsrv".to_owned()],
+            loaded_extensions: vec!["redis".to_owned(), "pdo_sqlsrv".to_owned()],
+            ignored_extensions: Vec::new(),
+        }),
+    )?;
+    let [sql_port, peer_port] = pv_fake::ports()?;
+    seed_runtime_ports(
+        &paths,
+        &mut database,
+        &[(sql_runtime_key, sql_port), ("8.3", peer_port)],
+    )?;
+    drop(database);
+
+    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+    let sql_metadata = paths.worker_runtime_metadata(sql_runtime_key);
+    let peer_metadata = paths.worker_runtime_metadata("8.3");
+    assert!(process_is_alive(required_runtime_metadata_pid(
+        &sql_metadata
+    )?)?);
+    let peer_pid = required_runtime_metadata_pid(&peer_metadata)?;
+    let sql_route = paths
+        .gateway_projects_config_dir()
+        .join(format!("{}.Caddyfile", sql_project.id));
+    let saved_route = fs::read_to_string(&sql_route)?;
+
+    fs::write_sensitive_file(&sql.join("pv.yml"), "php: [\n")?;
+    let new_release = tempdir.path().join("new-frankenphp-84-release");
+    seed_installed_frankenphp_with_extensions(&paths, "8.4", &new_release, &["redis"])?;
+    write_fake_frankenphp(&new_release.join("bin/frankenphp"))?;
+    stop_recorded_runtime_preserving_files(&paths, &peer_metadata).await?;
+
+    reconcile_project_gateway_runtimes_for_test(&paths, &gateway_listeners, &peer_project.id)
+        .await?;
+
+    let restarted_peer = required_runtime_metadata_pid(&peer_metadata)?;
+    assert_ne!(restarted_peer, peer_pid);
+    assert!(process_is_alive(restarted_peer)?);
+    assert!(process_is_alive(required_runtime_metadata_pid(
+        &sql_metadata
+    )?)?);
+    assert_eq!(fs::read_to_string(&sql_route)?, saved_route);
+
+    Database::open(&paths)?.record_managed_resource_track_removal_intent(
+        "frankenphp",
+        "8.4",
+        false,
+        true,
+    )?;
+    stop_recorded_runtime_preserving_files(&paths, &peer_metadata).await?;
+    let result =
+        reconcile_project_gateway_runtimes_for_test(&paths, &gateway_listeners, &peer_project.id)
+            .await;
+    assert!(matches!(
+        result,
+        Err(DaemonError::UnexpectedProtocolResponse { reason })
+            if reason == "FrankenPHP is not installed for PHP track `8.4`"
+    ));
+    let peer_after_removal = required_runtime_metadata_pid(&peer_metadata)?;
+    assert_ne!(peer_after_removal, restarted_peer);
+    assert!(process_is_alive(peer_after_removal)?);
+    assert_eq!(fs::read_to_string(&sql_route)?, saved_route);
+    runtime_guard.cleanup().await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn gateway_runtime_plan_preserves_a_stale_extension_key_without_saved_fragments() -> Result<()>
+{
     let tempdir = tempdir()?;
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     let mut runtime_guard = GatewayRuntimeGuard::standard(paths.clone())?;
@@ -2705,7 +2810,7 @@ async fn gateway_runtime_plan_fails_when_persisted_extension_runtime_cannot_be_r
     })?;
     database.replace_project_php_runtime(
         &project.project.id,
-        Some(&state::ProjectPhpRuntimeInput {
+        Some(&ProjectPhpRuntimeInput {
             track: "8.4".to_owned(),
             requested_extensions: vec!["redis".to_owned()],
             loaded_extensions: vec!["redis".to_owned()],
@@ -2713,30 +2818,34 @@ async fn gateway_runtime_plan_fails_when_persisted_extension_runtime_cannot_be_r
         }),
     )?;
     drop(database);
-    seed_installed_php_with_extensions(&paths, "8.4", &[])?;
+    seed_installed_php_with_extensions(&paths, "8.4", &["redis"])?;
+    let release = tempdir.path().join("frankenphp-release");
+    seed_installed_frankenphp_with_extensions(&paths, "8.4", &release, &[])?;
 
-    let result = build_runtime_plan(&paths);
-    let database = Database::open(&paths)?;
-    let observed = database
-        .project_env_observed_state(&project.project.id)?
-        .ok_or_else(|| anyhow::anyhow!("expected Project env observed failure"))?;
+    let plan = build_runtime_plan(&paths)?;
+    let [worker] = plan.workers.as_slice() else {
+        bail!("expected a single worker for the persisted PHP runtime");
+    };
+    assert_eq!(worker.runtime_key, "8.4+redis");
+    let command = CaddyCliCommand::frankenphp(release.join("bin/frankenphp"));
+    let spec = worker_process_spec(&paths, worker, &command, &release)?;
+    assert_eq!(
+        spec.private_environment
+            .get("PHP_INI_SCAN_DIR")
+            .map(String::as_str),
+        Some(php_track_defaults(&paths, "8.4")?.conf_dir().as_str()),
+    );
 
+    fs::write_sensitive_file(
+        &release.join("share/pv/php-extensions.json"),
+        "invalid JSON",
+    )?;
+    let result = worker_process_spec(&paths, worker, &command, &release);
     assert!(matches!(
         result,
-        Err(DaemonError::Resources(
-            resources::ResourcesError::InvalidArtifactLayout { resource, .. }
-        )) if resource == "php"
+        Err(DaemonError::Resources(ResourcesError::InvalidArtifactLayout { resource, .. }))
+            if resource == "frankenphp"
     ));
-    assert!(matches!(
-        observed.status,
-        state::ProjectEnvObservedStatus::Failed
-    ));
-    assert!(
-        observed
-            .message
-            .as_deref()
-            .is_some_and(|message| { message.contains("persisted PHP extension `redis`") })
-    );
 
     runtime_guard.cleanup().await?;
 
@@ -3503,32 +3612,91 @@ async fn runtime_plan_preserves_served_project_while_resource_only_transition_is
 
 #[tokio::test]
 async fn gateway_runtime_plan_groups_projects_by_php_track_and_extensions() -> Result<()> {
+    let gateway_listeners = crate::host::test_gateway_listeners()?;
     let tempdir = tempdir()?;
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     let mut runtime_guard = GatewayRuntimeGuard::standard(paths.clone())?;
-    let acme = create_project_with_config(
-        tempdir.path(),
-        "acme",
-        "php:\n  version: 8.4\n  extensions: [redis]\n",
+    for (name, extensions) in [
+        ("acme", "redis"),
+        ("api", "xdebug, redis, imagick"),
+        ("sql", "redis, pdo_sqlsrv"),
+    ] {
+        let project = create_project_with_config(
+            tempdir.path(),
+            name,
+            &format!("php:\n  version: 8.4\n  extensions: [{extensions}]\n"),
+        )?;
+        link_project_record(&paths, &project, &format!("{name}.test"), Some("8.4"))?;
+    }
+    seed_installed_php_with_extensions(&paths, "8.4", &["redis", "xdebug", "pdo_sqlsrv"])?;
+    let release = tempdir.path().join("frankenphp-release");
+    seed_installed_frankenphp_with_extensions(
+        &paths,
+        "8.4",
+        &release,
+        &["redis", "xdebug", "imagick"],
     )?;
-    let api = create_project_with_config(
-        tempdir.path(),
-        "api",
-        "php:\n  version: 8.4\n  extensions: [xdebug, redis]\n",
-    )?;
-    let release = seed_installed_php_with_extensions(&paths, "8.4", &["redis", "xdebug"])?;
-    seed_installed_frankenphp_with_extensions(&paths, "8.4", &release, &["redis", "xdebug"])?;
-    link_project_record(&paths, &acme, "acme.test", Some("8.4"))?;
-    link_project_record(&paths, &api, "api.test", Some("8.4"))?;
+    write_fake_frankenphp(&release.join("bin/frankenphp"))?;
 
-    let plan = daemon::gateway::build_runtime_plan(&paths)?;
-    let runtime_keys = plan
+    let ports = available_loopback_ports(4)?;
+    seed_runtime_ports(
+        &paths,
+        &mut Database::open(&paths)?,
+        &[("8.4+redis", ports[2]), ("8.4+redis+xdebug", ports[3])],
+    )?;
+    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+
+    let plan = build_runtime_plan(&paths)?;
+    let workers = plan
         .workers
         .iter()
-        .map(|worker| worker.runtime_key.as_str())
+        .map(|worker| {
+            (
+                worker.runtime_key.as_str(),
+                worker
+                    .projects
+                    .iter()
+                    .map(|project| project.primary_hostname.as_str())
+                    .collect::<Vec<_>>(),
+            )
+        })
         .collect::<Vec<_>>();
-
-    assert_eq!(runtime_keys, ["8.4+redis", "8.4+redis+xdebug"]);
+    assert_eq!(
+        workers,
+        [
+            ("8.4+redis", vec!["acme.test", "sql.test"]),
+            ("8.4+redis+xdebug", vec!["api.test"]),
+        ]
+    );
+    assert!(
+        !paths
+            .worker_runtime_metadata("8.4+pdo_sqlsrv+redis")
+            .exists()
+    );
+    let command = CaddyCliCommand::frankenphp(release.join("bin/frankenphp"));
+    let spec = worker_process_spec(&paths, &plan.workers[0], &command, &release)?;
+    let (_, overlay) = spec
+        .private_environment
+        .get("PHP_INI_SCAN_DIR")
+        .and_then(|scan_dir| scan_dir.rsplit_once(':'))
+        .context("expected a worker extension overlay")?;
+    let overlay = Utf8Path::new(overlay);
+    let runtime_dir = paths.config().join("php-runtimes/8.4+redis");
+    let components = overlay
+        .strip_prefix(&runtime_dir)?
+        .iter()
+        .collect::<Vec<_>>();
+    let [digest, "conf.d"] = components.as_slice() else {
+        bail!("expected a worker overlay under a digest directory: {overlay}");
+    };
+    assert_eq!(digest.len(), 64);
+    assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let ini = overlay.join("50-pv-extensions.ini");
+    assert_eq!(fs::read_dir_paths(overlay)?, slice::from_ref(&ini));
+    assert_eq!(
+        fs::read_to_string(&ini)?,
+        format!("extension={release}/lib/frankenphp/extensions/redis.so\n"),
+    );
 
     runtime_guard.cleanup().await?;
 
@@ -4036,7 +4204,6 @@ fn php_worker_plan(runtime_key: &str) -> daemon::gateway::PhpWorkerRuntimePlan {
     daemon::gateway::PhpWorkerRuntimePlan {
         php_track: "8.4".to_owned(),
         runtime_key: runtime_key.to_owned(),
-        loaded_modules: Vec::new(),
         port: RUNTIME_PORT_FALLBACK_START,
         admin_socket_path: Utf8PathBuf::from("/tmp/pv-worker-admin.sock"),
         projects: Vec::new(),
@@ -4320,16 +4487,14 @@ fn seed_installed_php_with_extensions(
         .home()
         .join(format!("{track}-php-release"))
         .to_path_buf();
-    let metadata = extension_metadata(extensions)?;
+    let directory = "lib/php/extensions";
+    let metadata = extension_metadata(extensions, directory)?;
     let mut database = Database::open(paths)?;
 
     fs::write_sensitive_file(&release.join("bin/php"), "#!/bin/sh\n")?;
     fs::write_sensitive_file(&release.join("share/pv/php-extensions.json"), &metadata)?;
     for extension in extensions {
-        fs::write_sensitive_file(
-            &release.join(format!("lib/php/extensions/{extension}.so")),
-            "",
-        )?;
+        fs::write_sensitive_file(&release.join(format!("{directory}/{extension}.so")), "")?;
     }
     database.record_managed_resource_track_installed("php", track, "8.4.8-pv1", &release)?;
 
@@ -4342,30 +4507,28 @@ fn seed_installed_frankenphp_with_extensions(
     release: &Utf8Path,
     extensions: &[&str],
 ) -> Result<()> {
-    let metadata = extension_metadata(extensions)?;
+    let directory = "lib/frankenphp/extensions";
+    let metadata = extension_metadata(extensions, directory)?;
     let mut database = Database::open(paths)?;
 
     fs::write_sensitive_file(&release.join("bin/frankenphp"), "#!/bin/sh\n")?;
     fs::write_sensitive_file(&release.join("share/pv/php-extensions.json"), &metadata)?;
     for extension in extensions {
-        fs::write_sensitive_file(
-            &release.join(format!("lib/php/extensions/{extension}.so")),
-            "",
-        )?;
+        fs::write_sensitive_file(&release.join(format!("{directory}/{extension}.so")), "")?;
     }
     database.record_managed_resource_track_installed("frankenphp", track, "8.4.8-pv1", release)?;
 
     Ok(())
 }
 
-fn extension_metadata(extensions: &[&str]) -> Result<String> {
+fn extension_metadata(extensions: &[&str], directory: &str) -> Result<String> {
     let modules = extensions
         .iter()
         .map(|extension| {
             json!({
                 "name": extension,
                 "load_kind": if *extension == "xdebug" { "zend_extension" } else { "extension" },
-                "path": format!("lib/php/extensions/{extension}.so"),
+                "path": format!("{directory}/{extension}.so"),
             })
         })
         .collect::<Vec<_>>();

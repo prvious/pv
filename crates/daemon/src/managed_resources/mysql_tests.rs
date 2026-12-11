@@ -25,7 +25,6 @@ fn mysql_runtime_arguments_disable_x_protocol() -> Result<()> {
         data_dir: paths.resource_data_dir("mysql", MYSQL_TRACK),
         ports: BTreeMap::from([("mysql".to_string(), 3307)]),
         env: BTreeMap::new(),
-        postgres_preload_libraries: Vec::new(),
     };
 
     let spec =
@@ -67,7 +66,6 @@ async fn mysql_allocation_cleanup_drops_only_the_named_database() -> Result<()> 
             ("password".to_string(), "secret".to_string()),
             ("username".to_string(), "pv_root".to_string()),
         ]),
-        postgres_preload_libraries: Vec::new(),
     };
 
     adapter

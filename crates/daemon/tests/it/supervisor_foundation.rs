@@ -5,9 +5,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
+#[cfg(unix)]
+use daemon::{MonitorStop, StopSignal};
 use daemon::{
     ProcessSpec, ProcessSupervisor, READINESS_PROBE_TIMEOUT, ReadinessCheck,
     wait_for_custom_readiness, wait_for_readiness,
@@ -22,6 +24,11 @@ use state::PvPaths;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
+
+#[cfg(unix)]
+use crate::monitor::{
+    monitor_clock, postgres_stop_fixture, wait_for_fake_signal, wait_for_postgres_to_serve,
+};
 
 #[expect(
     clippy::disallowed_types,
@@ -654,7 +661,7 @@ async fn supervisor_start_strips_parent_php_ini_env_inner() -> Result<()> {
 set -eu
 printf '%s' "${{PHPRC-}}" > {}
 printf '%s' "${{PHP_INI_SCAN_DIR-}}" > {}
-touch {}
+: > {}
 {IDLE_SHELL_LOOP}
 "#,
             shell_single_quoted(observed_phprc.as_str()),
@@ -664,12 +671,31 @@ touch {}
     )?;
     set_executable(&runtime)?;
     let spec = process_spec(&paths, "env-runtime", runtime.clone(), Vec::new());
-    let process = ProcessSupervisor::new(paths).start(spec).await?;
+    let mut process = ProcessSupervisor::new(paths).start(spec).await?;
 
-    wait_for_path(&ready).await?;
+    let readiness = real::timeout(Duration::from_secs(30), async {
+        while !ready.exists() {
+            ensure!(!process.has_exited()?, "fixture process exited");
+            clock::poll(Duration::from_millis(20)).await;
+        }
+
+        Ok(())
+    })
+    .await
+    .context("timed out waiting for fixture readiness")
+    .and_then(|result| result)
+    .with_context(|| {
+        let log_path = process.log_path();
+        let log = state::testing::read_to_string(log_path)
+            .unwrap_or_else(|error| format!("could not read fixture log: {error}"));
+        format!("PHP environment fixture did not write {ready}\n{log_path}:\n{log}")
+    });
+    let cleanup = process.stop(Duration::from_secs(1)).await;
+    readiness?;
+    cleanup?;
+
     let phprc = state::testing::read_to_string(&observed_phprc)?;
     let scan_dir = state::testing::read_to_string(&observed_scan_dir)?;
-    process.stop(Duration::from_secs(1)).await?;
 
     assert_eq!(phprc, "");
     assert_eq!(scan_dir, "");
@@ -735,6 +761,63 @@ async fn adopted_stop_accepts_runtime_already_stopped_by_its_owner() -> Result<(
 
     process.stop(Duration::from_secs(1)).await?;
     adopted.stop(Duration::from_secs(1)).await?;
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn supervisor_requests_postgres_fast_shutdown_for_replacement_and_disable() -> Result<()> {
+    for shutdown in [false, true] {
+        let tempdir = tempdir()?;
+        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        state::fs::ensure_layout(&paths)?;
+        pv_fake::install_monitor(&paths)?;
+        let clock = monitor_clock(&paths)?;
+        let (fake, arguments) = postgres_stop_fixture(&paths, true, false)?;
+        let supervisor = ProcessSupervisor::new(paths.clone());
+        let mut spec = process_spec(&paths, "postgres", fake.executable(), arguments);
+        spec.metadata_path = paths.resource_runtime_metadata("postgres", "18");
+        spec.track = "18".to_owned();
+        let process = supervisor.start(spec.clone()).await?;
+        wait_for_postgres_to_serve(&fake).await?;
+
+        tokio::try_join!(
+            async {
+                if shutdown {
+                    daemon::stop_recorded_runtimes(paths.clone()).await?;
+                } else {
+                    // Reconciliation passes the ordinary resource grace to the supervisor.
+                    assert!(
+                        supervisor
+                            .stop_subject(
+                                &spec.metadata_path,
+                                StopSignal::Interrupt,
+                                Duration::from_secs(10),
+                            )
+                            .await?
+                    );
+                }
+                Ok::<_, anyhow::Error>(())
+            },
+            async {
+                wait_for_fake_signal(&fake, "SIGINT").await?;
+                let state = daemon::monitor_state(&paths, "resources/postgres/18").await?;
+                assert_eq!(
+                    state.stop,
+                    Some(MonitorStop {
+                        signal: StopSignal::Interrupt,
+                        grace_ms: 60_000
+                    })
+                );
+                assert_eq!(state.exit, None);
+                state::fs::write_sensitive_file(&clock.join("stop-grace"), "")?;
+                wait_for_fake_signal(&fake, "SIGQUIT").await
+            },
+        )?;
+        assert!(daemon::recorded_monitor_subjects(&paths)?.is_empty());
+        wait_for_process_exit(process.pid()).await?;
+    }
 
     Ok(())
 }

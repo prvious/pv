@@ -1,0 +1,22 @@
+---
+source: crates/cli/tests/it/list.rs
+expression: snapshot
+---
+Object {
+    "projects": Array [
+        Object {
+            "config_path": String("<tempdir>/acme/pv.yml"),
+            "env": String("failed"),
+            "env_detail": String("failed: Project config error: malformed PV-managed .env block: start marker without end marker"),
+            "env_file": String("development.env"),
+            "hostname": String("acme.test"),
+            "id": String("<project-id>"),
+            "mode": String("served"),
+            "path": String("<tempdir>/acme"),
+            "php": String("default"),
+            "resources": Array [],
+            "slug": String("acme"),
+            "status": String("failed"),
+        },
+    ],
+}

@@ -58,6 +58,7 @@ pub use monitor::{
     monitor_state, recorded_monitor_instance, recorded_monitor_subjects, recover_monitor,
     release_monitor, run_monitor_blocking, run_monitor_gate, start_monitor, stop_monitor,
 };
+pub use project_env::resolve_project_php_extensions;
 pub use protocol::PROTOCOL_VERSION;
 pub use reconciliation::{
     EnqueueResult, QueuedReconciliation, ReconciliationDebouncer, ReconciliationJob,

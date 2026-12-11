@@ -8,10 +8,13 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 use crate::{
-    DaemonError, ProcessSupervisor,
+    DaemonError, ProcessSpec, ProcessSupervisor,
     jobs::DaemonDownloadProgress,
     managed_resources::{
-        ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_READINESS_TIMEOUT,
+        ManagedResourceAllocationFuture, ManagedResourceInstallOptions, ManagedResourcePortSpec,
+        ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeCatalog,
+        ManagedResourceRuntimeContext, RESOURCE_READINESS_TIMEOUT, redis::RedisRuntimeAdapter,
+        rustfs::RustfsRuntimeAdapter,
     },
     project_env::{DemandedResourceTrack, reconcile_project_env_with_runtime_catalog},
     reconciliation::{ReconciliationQueue, ReconciliationScope},
@@ -34,15 +37,14 @@ use resources::{
     RuntimeArtifactAdapter, TargetPlatform,
 };
 use rusqlite::TransactionBehavior;
-use rustix::process::{Pid, test_kill_process, test_kill_process_group};
 use serde::Deserialize;
 
 use sqlx::postgres::PgPool;
 use state::{
     Database, EnvContextValues, JobDiagnosticSubject, JobStatus, LinkProjectInput, PortOwner,
-    PortRequest, PostgresPreloadLibrary, ProjectEnvObservedStatus, ProjectManagedResourceInput,
-    ProjectRecord, PvPaths, ResourceAllocationInput, ResourceAllocationRecord,
-    ResourceAllocationStatus, RuntimeObservedStatus, RuntimeSubject, StateError,
+    PortRequest, ProjectEnvObservedStatus, ProjectManagedResourceInput, ProjectRecord, PvPaths,
+    ResourceAllocationInput, ResourceAllocationRecord, ResourceAllocationStatus,
+    RuntimeObservedStatus, RuntimeSubject, StateError,
 };
 use time::{Duration as CertificateDuration, OffsetDateTime};
 use tokio::sync::Semaphore;
@@ -145,30 +147,6 @@ impl Drop for ManagedResourceFixtureGuard {
             );
         }
     }
-}
-
-fn fixture_identity_is_absent(pid: u64) -> Result<bool> {
-    let raw_pid =
-        i32::try_from(pid).with_context(|| format!("fixture pid `{pid}` is too large"))?;
-    let process_pid =
-        Pid::from_raw(raw_pid).ok_or_else(|| anyhow!("invalid fixture pid `{pid}`"))?;
-
-    let leader_absent = match test_kill_process(process_pid) {
-        // A zombie has exited; its parent, the test process, reaps it.
-        Ok(()) => platform::process_is_zombie(u32::try_from(pid)?)?,
-        Err(rustix::io::Errno::SRCH) => true,
-        Err(rustix::io::Errno::PERM) => false,
-        Err(error) => bail!("failed to inspect fixture pid {pid}: {error}"),
-    };
-    let group_absent = match test_kill_process_group(process_pid) {
-        Ok(()) => false,
-        // Fixture runtimes run as this user. A group we cannot signal is not
-        // the owned group, even if its numeric PGID has been reused.
-        Err(rustix::io::Errno::SRCH | rustix::io::Errno::PERM) => true,
-        Err(error) => bail!("failed to inspect fixture process group {pid}: {error}"),
-    };
-
-    Ok(leader_absent && group_absent)
 }
 
 const SETUP_DEFAULT_POSTGRES_SUPPORT_FILES: &[(&str, &str)] =
@@ -463,21 +441,6 @@ struct RustfsRuntimeMetadataSnapshot {
     log_path: String,
 }
 
-#[derive(Debug, PartialEq)]
-struct PostgresPreloadReconciliationSnapshot {
-    track: String,
-    default_config: String,
-    configured_libraries: Vec<PostgresPreloadLibrary>,
-    enabled_config: String,
-    restarted_after_change: bool,
-    stable_after_reconciliation: bool,
-    enabled_data_config_matches_runtime_config: bool,
-    cleared_config: String,
-    restarted_after_clear: bool,
-    stable_after_clear_reconciliation: bool,
-    cleared_data_config_matches_runtime_config: bool,
-}
-
 #[tokio::test]
 async fn postgres_reconciliation_creates_database_allocation_and_renders_env() -> Result<()> {
     let tempdir = tempdir()?;
@@ -528,6 +491,7 @@ async fn cleanup_starts_a_stopped_track_to_drop_listed_databases_then_stops_it()
     // Git dropped the worktree, and the run stopped the Postgres no Project uses anymore.
     Database::open(&paths)?.remove_discovered_project(&project.id)?;
     super::stop_undemanded_system_resource_runtimes(&paths, None).await?;
+    reserve_postgres_port(&paths)?;
     super::clean_up_removed_allocations(&paths, None).await?;
     let database = Database::open(&paths)?;
     let postgres_status = database
@@ -543,8 +507,8 @@ async fn cleanup_starts_a_stopped_track_to_drop_listed_databases_then_stops_it()
         .map(|state| state.status);
 
     assert!(created);
-    assert!(!state::fs::path_entry_exists(&database_file)?);
     assert_eq!(database.pending_cleanups()?, []);
+    assert!(!state::fs::path_entry_exists(&database_file)?);
     assert_eq!(postgres_status, Some(RuntimeObservedStatus::Stopped));
     runtimes.cleanup().await?;
 
@@ -608,14 +572,12 @@ async fn postgres_reconciliation_writes_tcp_only_runtime_config() -> Result<()> 
 
     runtimes.cleanup().await?;
 
-    assert!(
-        data_config.contains("unix_socket_directories = ''"),
-        "expected Postgres data config to disable Unix socket listeners"
-    );
-    assert!(
-        runtime_config.contains("unix_socket_directories = ''"),
-        "expected recorded Postgres runtime config to disable Unix socket listeners"
-    );
+    assert_eq!(data_config, runtime_config);
+    assert_with_normalized_postgres_runtime(
+        tempdir.path(),
+        "postgres_reconciliation_writes_tcp_only_runtime_config",
+        runtime_config,
+    )?;
 
     Ok(())
 }
@@ -630,26 +592,19 @@ async fn postgres_replacement_and_stop_do_not_wait_for_an_open_client() -> Resul
     let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
     let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
     seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
-    seed_postgres_preload_modules(
-        &paths,
-        POSTGRES_TRACK,
-        &[PostgresPreloadLibrary::PgStatStatements],
-    )?;
     let postgres_port = reserve_postgres_port(&paths)?;
     crate::project_env::reconcile_project_env(&paths, &project.id).await?;
     let original_pid = resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?;
 
     let first_client = connect_postgres_admin(&paths, postgres_port).await?;
-    Database::open(&paths)?.replace_postgres_track_preload_libraries(
-        POSTGRES_TRACK,
-        &["pg_stat_statements".to_owned()],
-    )?;
+    super::release_resource_track_ports(&mut Database::open(&paths)?, "postgres", POSTGRES_TRACK)?;
+    let replacement_port = reserve_postgres_port(&paths)?;
     let replacement_started = real::now();
     crate::project_env::reconcile_project_env(&paths, &project.id).await?;
     let replaced_within = real::elapsed(replacement_started);
     let replacement_pid = resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?;
 
-    let second_client = connect_postgres_admin(&paths, postgres_port).await?;
+    let second_client = connect_postgres_admin(&paths, replacement_port).await?;
     Database::open(&paths)?.replace_project_managed_resources(&project.id, &[])?;
     let stop_started = real::now();
     super::reconcile_persisted_resource_track_with_progress(
@@ -685,269 +640,6 @@ async fn postgres_replacement_and_stop_do_not_wait_for_an_open_client() -> Resul
         stopped_within < super::RESOURCE_STOP_GRACE_PERIOD,
         "stopping Postgres waited {stopped_within:?} for an open client"
     );
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn postgres_preload_configuration_reconciles_tracks_17_and_18() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
-    let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
-    let mut snapshots = Vec::new();
-    let mut runtime_pids = Vec::new();
-
-    let [track_17_port, track_18_port] = pv_fake::ports()?;
-    for (track, port, requested) in [
-        (
-            "17",
-            track_17_port,
-            vec!["timescaledb", "pg_cron", "pg_stat_statements", "pg_cron"],
-        ),
-        (
-            "18",
-            track_18_port,
-            vec!["pg_duckdb", "pg_stat_statements", "pg_duckdb"],
-        ),
-    ] {
-        let primary_hostname = format!("postgres-{track}.test");
-        let project = link_project_with_postgres_track(
-            &paths,
-            &tempdir.path().join(format!("project-{track}")),
-            &primary_hostname,
-            track,
-        )?;
-        seed_postgres_fixture_artifact_for_track(&paths, track)?;
-        seed_postgres_preload_modules(
-            &paths,
-            track,
-            &[
-                PostgresPreloadLibrary::PgStatStatements,
-                PostgresPreloadLibrary::PgCron,
-                PostgresPreloadLibrary::TimescaleDb,
-                PostgresPreloadLibrary::PgDuckDb,
-            ],
-        )?;
-        reserve_postgres_track_port(&paths, track, port)?;
-
-        crate::project_env::reconcile_project_env(&paths, &project.id).await?;
-        let default_config = postgres_runtime_config(&paths, track)?;
-        let default_pid = resource_runtime_metadata_pid(&paths, "postgres", track)?;
-        let requested = requested
-            .into_iter()
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        let configured_libraries = {
-            let mut database = Database::open(&paths)?;
-            database.replace_postgres_track_preload_libraries(track, &requested)?
-        };
-
-        crate::project_env::reconcile_project_env(&paths, &project.id).await?;
-        let enabled_config = postgres_runtime_config(&paths, track)?;
-        let enabled_data_config = state::fs::read_to_string(
-            &paths
-                .resource_data_dir("postgres", track)
-                .join("postgresql.conf"),
-        )?;
-        let enabled_pid = resource_runtime_metadata_pid(&paths, "postgres", track)?;
-        let reversed = requested.into_iter().rev().collect::<Vec<_>>();
-        {
-            let mut database = Database::open(&paths)?;
-            database.replace_postgres_track_preload_libraries(track, &reversed)?;
-        }
-        crate::project_env::reconcile_project_env(&paths, &project.id).await?;
-        let reconciled_config = postgres_runtime_config(&paths, track)?;
-        let reconciled_pid = resource_runtime_metadata_pid(&paths, "postgres", track)?;
-        {
-            let mut database = Database::open(&paths)?;
-            database.replace_postgres_track_preload_libraries(track, &[])?;
-        }
-        crate::project_env::reconcile_project_env(&paths, &project.id).await?;
-        let cleared_config = postgres_runtime_config(&paths, track)?;
-        let cleared_pid = resource_runtime_metadata_pid(&paths, "postgres", track)?;
-        for config in [&default_config, &enabled_config, &cleared_config] {
-            assert!(
-                config.contains(&format!("\nport = {port}\n")),
-                "expected PostgreSQL {track} config to use port {port}: {config}"
-            );
-        }
-        crate::project_env::reconcile_project_env(&paths, &project.id).await?;
-        let stable_cleared_config = postgres_runtime_config(&paths, track)?;
-        let stable_cleared_pid = resource_runtime_metadata_pid(&paths, "postgres", track)?;
-        let data_config = state::fs::read_to_string(
-            &paths
-                .resource_data_dir("postgres", track)
-                .join("postgresql.conf"),
-        )?;
-
-        snapshots.push(PostgresPreloadReconciliationSnapshot {
-            track: track.to_string(),
-            default_config,
-            configured_libraries,
-            enabled_config: enabled_config.clone(),
-            restarted_after_change: default_pid != enabled_pid,
-            stable_after_reconciliation: enabled_pid == reconciled_pid
-                && enabled_config == reconciled_config,
-            enabled_data_config_matches_runtime_config: enabled_data_config == enabled_config,
-            cleared_config: cleared_config.clone(),
-            restarted_after_clear: reconciled_pid != cleared_pid,
-            stable_after_clear_reconciliation: cleared_pid == stable_cleared_pid
-                && cleared_config == stable_cleared_config,
-            cleared_data_config_matches_runtime_config: data_config == stable_cleared_config,
-        });
-        runtime_pids.push((track, port, stable_cleared_pid));
-    }
-
-    for (track, port, pid) in &runtime_pids {
-        assert!(
-            !fixture_identity_is_absent(*pid)?,
-            "expected PostgreSQL {track} process group to remain live before shared cleanup"
-        );
-        assert!(
-            TcpListener::bind(("127.0.0.1", *port)).is_err(),
-            "expected PostgreSQL {track} listener to remain live before shared cleanup"
-        );
-    }
-
-    runtimes.cleanup().await?;
-
-    for (track, port, _pid) in runtime_pids {
-        // The cleanup stops runtimes as `pv daemon:disable` does, which keeps their configs.
-        assert_eq!(
-            runtime_files_exist_for_resource(&paths, "postgres", track)?,
-            RuntimeFilePresence {
-                metadata: false,
-                config: true,
-            },
-            "expected PostgreSQL {track} runtime records to be removed",
-        );
-        let _listener = TcpListener::bind(("127.0.0.1", port)).with_context(|| {
-            format!("expected PostgreSQL {track} listener port {port} to be released")
-        })?;
-    }
-
-    assert_with_normalized_postgres_runtime(
-        tempdir.path(),
-        "postgres_preload_configuration_reconciles_tracks_17_and_18",
-        snapshots,
-    )?;
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn postgres_preload_configuration_rejects_missing_library() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
-    let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
-    let project = link_project_with_postgres_track(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        "17",
-    )?;
-    seed_postgres_fixture_artifact_for_track(&paths, "17")?;
-    reserve_postgres_track_port(&paths, "17", pv_fake::port()?)?;
-    {
-        let mut database = Database::open(&paths)?;
-        database.replace_postgres_track_preload_libraries("17", &["pg_cron".to_string()])?;
-    }
-
-    let result = crate::project_env::reconcile_project_env(&paths, &project.id).await;
-    let diagnostic = match &result {
-        Ok(_summary) => bail!("expected missing PostgreSQL preload library diagnostic"),
-        Err(error) => error.to_string(),
-    };
-    let Err(DaemonError::PostgresPreloadLibraryMissing {
-        track,
-        library,
-        path,
-    }) = result
-    else {
-        bail!("expected missing PostgreSQL preload library diagnostic");
-    };
-
-    assert_eq!(track, "17");
-    assert_eq!(library, "pg_cron");
-    assert_with_normalized_postgres_runtime(
-        tempdir.path(),
-        if cfg!(target_os = "linux") {
-            "postgres_preload_configuration_rejects_missing_library_linux"
-        } else {
-            "postgres_preload_configuration_rejects_missing_library"
-        },
-        (
-            track,
-            library,
-            path,
-            diagnostic,
-            runtime_files_exist_for_resource(&paths, "postgres", "17")?,
-            state::fs::path_exists(
-                &paths
-                    .resource_data_dir("postgres", "17")
-                    .join("postgresql.conf"),
-            ),
-        ),
-    )?;
-    runtimes.cleanup().await?;
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn postgres_preload_configuration_rejects_unsafe_combination() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
-    let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
-    let project = link_project_with_postgres_track(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        "18",
-    )?;
-    seed_postgres_fixture_artifact_for_track(&paths, "18")?;
-    seed_postgres_preload_modules(
-        &paths,
-        "18",
-        &[
-            PostgresPreloadLibrary::TimescaleDb,
-            PostgresPreloadLibrary::PgDuckDb,
-        ],
-    )?;
-    reserve_postgres_track_port(&paths, "18", pv_fake::port()?)?;
-    {
-        let mut database = Database::open(&paths)?;
-        database.replace_postgres_track_preload_libraries(
-            "18",
-            &["pg_duckdb".to_string(), "timescaledb".to_string()],
-        )?;
-    }
-
-    let result = crate::project_env::reconcile_project_env(&paths, &project.id).await;
-    let diagnostic = match &result {
-        Ok(_summary) => bail!("expected unsafe PostgreSQL preload combination diagnostic"),
-        Err(error) => error.to_string(),
-    };
-    let Err(DaemonError::UnsafePostgresPreloadCombination { track }) = result else {
-        bail!("expected unsafe PostgreSQL preload combination diagnostic");
-    };
-
-    assert_eq!(track, "18");
-    assert_with_normalized_postgres_runtime(
-        tempdir.path(),
-        "postgres_preload_configuration_rejects_unsafe_combination",
-        (
-            track,
-            diagnostic,
-            runtime_files_exist_for_resource(&paths, "postgres", "18")?,
-            state::fs::path_exists(
-                &paths
-                    .resource_data_dir("postgres", "18")
-                    .join("postgresql.conf"),
-            ),
-        ),
-    )?;
-    runtimes.cleanup().await?;
 
     Ok(())
 }
@@ -1235,7 +927,6 @@ fn mailpit_process_spec_uses_persistent_database_and_disables_version_check() ->
         data_dir,
         ports: BTreeMap::from([("smtp".to_string(), 1025), ("dashboard".to_string(), 8025)]),
         env: BTreeMap::new(),
-        postgres_preload_libraries: Vec::new(),
     };
     let adapter = super::mailpit::MailpitRuntimeAdapter::new();
 
@@ -2592,9 +2283,14 @@ async fn rustfs_port_reassignment_renders_current_endpoint_for_ready_allocation(
     let project = link_project_with_rustfs_bucket_env(&paths, &tempdir.path().join("project"))?;
     let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
     seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
-    let rustfs_ports = reserve_available_rustfs_ports(&paths)?;
+    let [initial_api_port, initial_console_port] = reserve_available_rustfs_ports(&paths)?;
+    let [api_port, console_port] = pv_fake::ports()?;
+    let catalog = reassignment_catalog(
+        RustfsRuntimeAdapter,
+        &[("api", api_port), ("console", console_port)],
+    )?;
 
-    reconcile_project_env_with_rustfs_runtime_catalog(&paths, &project.id).await?;
+    crate::project_env::reconcile_project_env_with_catalog(&paths, &project.id, &catalog).await?;
     let (bucket, initial_endpoint) = {
         let database = Database::open(&paths)?;
         let track = database.managed_resource_track("rustfs", RUSTFS_TRACK)?;
@@ -2603,15 +2299,25 @@ async fn rustfs_port_reassignment_renders_current_endpoint_for_ready_allocation(
             bail!("RustFS reconciliation did not record an allocation");
         };
 
-        (
-            allocation.generated_name.clone(),
-            required_env_value(&track.env, "endpoint")?,
-        )
+        let endpoint = required_env_value(&track.env, "endpoint")?;
+        assert_eq!(endpoint, format!("http://127.0.0.1:{initial_api_port}"));
+        assert_eq!(
+            database
+                .assigned_ports()?
+                .into_iter()
+                .map(|assignment| assignment.port)
+                .collect::<Vec<_>>(),
+            [initial_api_port, initial_console_port],
+            "RustFS should keep its saved API and console ports while they are available"
+        );
+
+        (allocation.generated_name.clone(), endpoint)
     };
     stop_recorded_rustfs_runtime(&paths).await?;
-    let _port_guards = bind_loopback_ports_when_available(rustfs_ports).await?;
+    let _port_guards =
+        bind_loopback_ports_when_available([initial_api_port, initial_console_port]).await?;
 
-    reconcile_project_env_with_rustfs_runtime_catalog(&paths, &project.id).await?;
+    crate::project_env::reconcile_project_env_with_catalog(&paths, &project.id, &catalog).await?;
     let snapshot = {
         let database = Database::open(&paths)?;
         let track = database.managed_resource_track("rustfs", RUSTFS_TRACK)?;
@@ -2621,11 +2327,21 @@ async fn rustfs_port_reassignment_renders_current_endpoint_for_ready_allocation(
             bail!("RustFS reconciliation did not preserve an allocation");
         };
         let dotenv = read_dotenv(&project)?;
+        let assigned_ports = database.assigned_ports()?;
 
         assert_eq!(allocation.generated_name, bucket);
         assert_ne!(
             initial_endpoint, current_endpoint,
             "test setup should force RustFS onto a new API endpoint"
+        );
+        assert_eq!(current_endpoint, format!("http://127.0.0.1:{api_port}"));
+        assert_eq!(
+            assigned_ports
+                .iter()
+                .map(|assignment| assignment.port)
+                .collect::<Vec<_>>(),
+            [api_port, console_port],
+            "RustFS should move both assignments off the occupied ports"
         );
         assert!(
             !allocation.env.contains_key("endpoint"),
@@ -2648,7 +2364,7 @@ async fn rustfs_port_reassignment_renders_current_endpoint_for_ready_allocation(
             dotenv,
             track,
             allocations,
-            database.assigned_ports()?,
+            assigned_ports,
             database.runtime_observed_states()?,
         )
     };
@@ -3917,7 +3633,6 @@ async fn redis_reconciliation_reuses_ready_prefix_allocation() -> Result<()> {
         data_dir: paths.resource_data_dir("redis", REDIS_TRACK),
         ports: BTreeMap::from([("redis".to_string(), 6379)]),
         env: BTreeMap::new(),
-        postgres_preload_libraries: Vec::new(),
     };
     let resource_env = BTreeMap::new();
 
@@ -3995,7 +3710,6 @@ fn redis_process_spec_disables_rdb_enables_aof_and_preserves_process_title() -> 
         data_dir: paths.resource_data_dir("redis", REDIS_TRACK),
         ports: BTreeMap::from([("redis".to_string(), 6380)]),
         env: BTreeMap::new(),
-        postgres_preload_libraries: Vec::new(),
     };
 
     let spec =
@@ -4044,10 +3758,12 @@ async fn redis_port_reassignment_refreshes_ready_allocation_env() -> Result<()> 
     )?;
     let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
     seed_redis_fixture_artifact(&paths, REDIS_TRACK)?;
-    seed_redis_runtime_port(&paths)?;
+    let initial_port = seed_redis_runtime_port(&paths)?;
+    let replacement_port = pv_fake::port()?;
+    let catalog = reassignment_catalog(RedisRuntimeAdapter::new(), &[("redis", replacement_port)])?;
 
-    crate::project_env::reconcile_project_env(&paths, &project.id).await?;
-    let (prefix, initial_port) = {
+    crate::project_env::reconcile_project_env_with_catalog(&paths, &project.id, &catalog).await?;
+    let prefix = {
         let database = Database::open(&paths)?;
         let track = database.managed_resource_track("redis", REDIS_TRACK)?;
         let allocations = database.resource_allocations(&project.id, "redis")?;
@@ -4055,15 +3771,21 @@ async fn redis_port_reassignment_refreshes_ready_allocation_env() -> Result<()> 
             bail!("Redis reconciliation did not record an allocation");
         };
 
-        (
-            allocation.generated_name.clone(),
+        let assigned_ports = database.assigned_ports()?;
+        assert!(
+            matches!(assigned_ports.as_slice(), [assignment] if assignment.port == initial_port),
+            "Redis should keep its saved port while it is available: {assigned_ports:?}"
+        );
+        assert_eq!(
             required_env_value(&track.env, "port")?,
-        )
+            initial_port.to_string()
+        );
+        allocation.generated_name.clone()
     };
     stop_recorded_redis_runtime(&paths).await?;
-    let redis_port_guard = bind_loopback_port_when_available(initial_port.parse()?).await?;
+    let redis_port_guard = bind_loopback_port_when_available(initial_port).await?;
 
-    crate::project_env::reconcile_project_env(&paths, &project.id).await?;
+    crate::project_env::reconcile_project_env_with_catalog(&paths, &project.id, &catalog).await?;
     let snapshot = {
         let database = Database::open(&paths)?;
         let track = database.managed_resource_track("redis", REDIS_TRACK)?;
@@ -4075,9 +3797,11 @@ async fn redis_port_reassignment_refreshes_ready_allocation_env() -> Result<()> 
         let dotenv = read_dotenv(&project)?;
 
         assert_ne!(
-            initial_port, current_port,
+            initial_port.to_string(),
+            current_port,
             "test setup should force Redis onto a new port"
         );
+        assert_eq!(current_port, replacement_port.to_string());
         assert_eq!(allocation.status, ResourceAllocationStatus::Ready);
         assert_eq!(allocation.generated_name, prefix);
         assert_eq!(required_env_value(&allocation.env, "prefix")?, prefix);
@@ -4118,6 +3842,86 @@ async fn redis_port_reassignment_refreshes_ready_allocation_env() -> Result<()> 
     )?;
 
     Ok(())
+}
+
+/// Reassignment checks use test-owned preferred ports with the real runtime and allocation logic.
+fn reassignment_catalog(
+    adapter: impl ManagedResourceRuntimeAdapter + 'static,
+    ports: &[(&'static str, u16)],
+) -> Result<ManagedResourceRuntimeCatalog> {
+    let ports = ports
+        .iter()
+        .map(|&(name, preferred_port)| ManagedResourcePortSpec {
+            name,
+            preferred_port,
+        })
+        .collect::<Box<[_]>>();
+
+    Ok(ManagedResourceRuntimeCatalog::with_adapter(
+        ManagedResourceInstallOptions {
+            manifest_url: resources::default_artifact_manifest_url().to_string(),
+            target_platform: TargetPlatform::current()?,
+        },
+        ReassignmentAdapter {
+            adapter,
+            ports: Box::leak(ports),
+        },
+    ))
+}
+
+struct ReassignmentAdapter<Adapter> {
+    adapter: Adapter,
+    ports: &'static [ManagedResourcePortSpec],
+}
+
+impl<Adapter: ManagedResourceRuntimeAdapter> ManagedResourceRuntimeAdapter
+    for ReassignmentAdapter<Adapter>
+{
+    fn resource_name(&self) -> &'static str {
+        self.adapter.resource_name()
+    }
+
+    fn artifact_adapter(&self) -> Result<RuntimeArtifactAdapter, DaemonError> {
+        self.adapter.artifact_adapter()
+    }
+
+    fn port_specs(&self) -> &'static [ManagedResourcePortSpec] {
+        self.ports
+    }
+
+    fn build_process_spec(
+        &self,
+        paths: &PvPaths,
+        context: &ManagedResourceRuntimeContext,
+    ) -> Result<ProcessSpec, DaemonError> {
+        self.adapter.build_process_spec(paths, context)
+    }
+
+    fn readiness(
+        &self,
+        context: &ManagedResourceRuntimeContext,
+    ) -> Result<ManagedResourceReadiness, DaemonError> {
+        self.adapter.readiness(context)
+    }
+
+    fn resource_env(
+        &self,
+        context: &ManagedResourceRuntimeContext,
+    ) -> Result<EnvContextValues, DaemonError> {
+        self.adapter.resource_env(context)
+    }
+
+    fn reconcile_allocations<'a>(
+        &'a self,
+        paths: &'a PvPaths,
+        database: &'a mut Database,
+        context: &'a ManagedResourceRuntimeContext,
+        resource_env: &'a EnvContextValues,
+        allocations: &'a [ResourceAllocationRecord],
+    ) -> ManagedResourceAllocationFuture<'a> {
+        self.adapter
+            .reconcile_allocations(paths, database, context, resource_env, allocations)
+    }
 }
 
 async fn reconcile_project_env_with_fake_runtime_catalog(
@@ -4378,19 +4182,12 @@ fn reserve_rustfs_port(database: &mut Database, port_name: &str, port: u16) -> R
 
 fn reserve_postgres_port(paths: &PvPaths) -> Result<u16> {
     let port = pv_fake::port()?;
-    reserve_postgres_track_port(paths, POSTGRES_TRACK, port)?;
-
-    Ok(port)
-}
-
-fn reserve_postgres_track_port(paths: &PvPaths, track: &str, port: u16) -> Result<()> {
-    let mut database = Database::open(paths)?;
-    database.assign_port(
-        PortRequest::resource_port("postgres", track, "postgres", port, port, port),
+    Database::open(paths)?.assign_port(
+        PortRequest::resource_port("postgres", POSTGRES_TRACK, "postgres", port, port, port),
         loopback_tcp_port_available,
     )?;
 
-    Ok(())
+    Ok(port)
 }
 
 /// A client signed in as the admin PV generated for the Postgres track.
@@ -4937,38 +4734,6 @@ fn seed_postgres_fixture_artifact_with(
     )?;
 
     Ok(())
-}
-
-fn seed_postgres_fixture_artifact_for_track(paths: &PvPaths, track: &str) -> Result<()> {
-    seed_postgres_fixture_artifact_with(paths, track, Persona::Postgres)
-}
-
-fn seed_postgres_preload_modules(
-    paths: &PvPaths,
-    track: &str,
-    libraries: &[PostgresPreloadLibrary],
-) -> Result<()> {
-    let suffix = TargetPlatform::current()?.shared_library_suffix();
-    let release_path = paths
-        .resources()
-        .join("postgres")
-        .join(track)
-        .join(format!("releases/{track}.0-pv1"));
-
-    for library in libraries {
-        state::fs::write_sensitive_file(
-            &release_path.join(format!("lib/postgresql/{}{suffix}", library.as_str())),
-            "fixture shared library",
-        )?;
-    }
-
-    Ok(())
-}
-
-fn postgres_runtime_config(paths: &PvPaths, track: &str) -> Result<String> {
-    Ok(state::fs::read_to_string(
-        &paths.resource_runtime_config("postgres", track),
-    )?)
 }
 
 fn resource_runtime_metadata_pid(paths: &PvPaths, resource_name: &str, track: &str) -> Result<u64> {

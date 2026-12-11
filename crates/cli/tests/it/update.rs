@@ -17,7 +17,9 @@ mod update_tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use crate::support::daemon_fixture::run_with_daemon_fixture;
     use crate::support::{RunOutput, run_pv};
+    use anyhow::Context;
     use camino::{Utf8Path, Utf8PathBuf};
     use camino_tempfile::tempdir;
     use cli::Environment;
@@ -1708,17 +1710,12 @@ mod update_tests {
         state::fs::ensure_layout(&paths)?;
         let layout = install_current_release(&paths)?;
         write_launch_agent(&paths, &paths.active_pv_binary())?;
-        let daemon = FakeDaemon::start_until_idle(
-            &paths,
-            vec![
-                daemon_error_response_with_protocol(
-                    daemon::PROTOCOL_VERSION + 1,
-                    "daemon boot failed",
-                ),
-                health_response(),
-            ],
-            Duration::from_millis(100),
-        )?;
+        let listener = UnixListener::bind(paths.daemon_socket())?;
+        let mut responses = [
+            daemon_error_response_with_protocol(daemon::PROTOCOL_VERSION + 1, "daemon boot failed"),
+            health_response(),
+        ]
+        .into_iter();
         let environment = TestEnvironment::new(
             &home,
             ScriptedClient::new()
@@ -1730,8 +1727,20 @@ mod update_tests {
                 .with_download(APP_BINARY),
         );
 
-        let output = run_pv(&["update"], &environment)?;
-        let daemon_requests = daemon.join()?;
+        let (output, daemon_requests) = run_with_daemon_fixture(
+            listener,
+            responses.len(),
+            || run_pv(&["update"], &environment),
+            |request| {
+                let response = responses
+                    .next()
+                    .context("unexpected request to update daemon fixture")?;
+                Ok((
+                    serde_json::from_str::<serde_json::Value>(request)?,
+                    response.to_string(),
+                ))
+            },
+        )?;
 
         assert_eq!(output.exit_code, ExitCode::FAILURE);
         assert_eq!(

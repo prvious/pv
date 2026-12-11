@@ -119,20 +119,30 @@ async fn run_persona(
         Ok(Started::Exited(code)) => code,
         Ok(Started::Serving) => record_signal(signals.next().await, &events)?,
         Ok(Started::ServingPostgres(clients)) => {
-            let received = signals.next().await;
-            let code = record_signal(received, &events)?;
-            // PostgreSQL's smart shutdown: after SIGTERM it keeps serving its open clients until
-            // they disconnect. ponytail: any second signal ends the wait; PostgreSQL ends it on
-            // SIGINT and waits on through another SIGTERM, which PV never sends.
-            if received == "SIGTERM" {
-                tokio::select! {
-                    () = clients.closed() => {}
-                    received = signals.next() => {
-                        record_signal(received, &events)?;
+            events.record(EventKind::TcpReady {
+                address: clients.address,
+            })?;
+            loop {
+                let received = signals.next().await;
+                let code = record_signal(received, &events)?;
+                if (received == "SIGINT" && scenario.settings.postgres_ignore_sigint)
+                    || (received == "SIGQUIT" && scenario.settings.postgres_ignore_sigquit)
+                {
+                    continue;
+                }
+                // PostgreSQL's smart shutdown: after SIGTERM it keeps serving its open clients until
+                // they disconnect. ponytail: any second signal ends the wait; PostgreSQL ends it on
+                // SIGINT and waits on through another SIGTERM, which PV never sends.
+                if received == "SIGTERM" {
+                    tokio::select! {
+                        () = clients.closed() => {}
+                        received = signals.next() => {
+                            record_signal(received, &events)?;
+                        }
                     }
                 }
+                break code;
             }
-            code
         }
         Ok(Started::ServingUntilSigterm) => loop {
             let received = signals.next().await;
@@ -157,7 +167,7 @@ enum Started {
     Exited(u8),
     /// Serve until SIGTERM or SIGINT.
     Serving,
-    /// Serve until SIGINT, or after SIGTERM until its clients have disconnected.
+    /// Serve until SIGINT or SIGQUIT, or after SIGTERM until its clients have disconnected.
     ServingPostgres(postgres::Clients),
     /// Serve until SIGTERM, ignoring SIGINT as MySQL does.
     ServingUntilSigterm,
@@ -271,6 +281,7 @@ async fn run_descendant(scenario: Scenario, parent_fd: i32, events: EventLog) ->
 struct Signals {
     terminate: Signal,
     interrupt: Signal,
+    quit: Signal,
 }
 
 impl Signals {
@@ -278,6 +289,7 @@ impl Signals {
         Ok(Self {
             terminate: signal(SignalKind::terminate())?,
             interrupt: signal(SignalKind::interrupt())?,
+            quit: signal(SignalKind::quit())?,
         })
     }
 
@@ -285,6 +297,7 @@ impl Signals {
         tokio::select! {
             _ = self.terminate.recv() => "SIGTERM",
             _ = self.interrupt.recv() => "SIGINT",
+            _ = self.quit.recv() => "SIGQUIT",
         }
     }
 }

@@ -59,6 +59,9 @@ pub(crate) const DEFAULT_MIGRATIONS: &[Migration] = &[
     Migration::new(9, "project_mode_and_slug", PROJECT_MODE_AND_SLUG_SQL),
     Migration::new(10, "job_diagnostic_outcomes", JOB_DIAGNOSTIC_OUTCOMES_SQL),
     Migration::new(11, "remove_admin_ports", REMOVE_ADMIN_PORTS_SQL),
+    // PV no longer uses postgres_track_preload_libraries. Drop it in a new migration
+    // once no release PV can roll back to reads it. PV 0.3.1 reads it during
+    // PostgreSQL startup and health checks.
     Migration::new(
         12,
         "postgres_track_preload_libraries",
