@@ -222,6 +222,37 @@ postgres:
 }
 
 #[test]
+fn link_rejects_malformed_managed_env_blocks() -> anyhow::Result<()> {
+    let tempdir = tempdir()?;
+    let mut results = Vec::new();
+    for (name, config, env_file) in [
+        ("default", "env:\n  APP_NAME: acme\n", ".env"),
+        ("custom", "env_file: development.env\n", "development.env"),
+    ] {
+        let home = tempdir.path().join(name).join("home");
+        let project = tempdir.path().join(name).join("acme");
+        create_dir(&project)?;
+        write_file(&project.join("pv.yml"), config)?;
+        write_file(&project.join(env_file), "# >>> PV MANAGED\nAPP_NAME=old\n")?;
+        let environment = TestEnvironment::new(&home, &project);
+
+        let link = run_pv(&["link"], &environment)?;
+        let database = Database::open(&PvPaths::for_home(&home))?;
+        let linked = database
+            .project_by_path(&canonical_path(&project)?)?
+            .is_some();
+        results.push((name, link, linked));
+    }
+
+    let mut settings = insta::Settings::clone_current();
+    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
+    settings.add_filter("/private<tempdir>", "<tempdir>");
+    settings.bind(|| assert_debug_snapshot!(results));
+
+    Ok(())
+}
+
+#[test]
 fn open_subdomain_argument_does_not_resolve_parent_project() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");

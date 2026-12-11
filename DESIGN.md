@@ -1417,6 +1417,8 @@ PV does not create sample Project config files during setup and does not create 
 
 `pv link [path]` registers a Project as desired state and immediately requests daemon reconciliation. PV reads and validates Project config before choosing whether the new Project is served or resource-only.
 
+When a Project has a config file, `pv link` checks the configured env file for malformed PV-managed block markers before running hooks or recording the Project. Malformed markers cause `pv link` to exit non-zero.
+
 If `path` is omitted, `pv link` uses the current directory.
 
 The target path must exist and be a directory. `pv link` fails for missing paths or non-directory paths.
@@ -1730,6 +1732,8 @@ The picker sorts Projects by primary Project hostname.
 `pv list` lists desired Projects and enriches them with the Project config and env rendering status currently stored in `pv.db`. At minimum, each row includes separate Project and Mode fields, canonical absolute path, resolved PHP version, declared Managed Resource demand, env rendering status, and currently known serving status. Mode is `served` or `resource-only`; serving observation may remain `unknown` until reconciliation.
 
 Status values use words such as `ok`, `pending`, `failed`, `degraded`, or `unknown` by default. TTY output may add color or icons, but words remain present.
+
+For a Project with valid config, a recorded env failure shows `failed` in both Status and Env. The Project row includes the recorded error in its detail, which is `env_detail` in JSON. For a Project without env mappings, this applies when the configured env file still has the recorded malformed-block error.
 
 If the daemon has not reconciled a Project yet, the Project still appears with pending or unknown observed status.
 
