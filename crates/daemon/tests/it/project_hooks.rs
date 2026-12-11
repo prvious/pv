@@ -671,11 +671,7 @@ async fn allocation_cleanup_observes_a_stopped_hook_before_dropping_its_database
     }
     let mut database = Database::open(&fixture.paths)?;
     database.record_managed_resource_track_installed("postgres", "18", "18.0-pv1", &release)?;
-    let port = pv_fake::port()?;
-    database.assign_port(
-        PortRequest::resource_port("postgres", "18", "postgres", port, port, port),
-        platform::loopback_tcp_port_available,
-    )?;
+    reserve_cleanup_postgres_port(&mut database)?;
     let setup = format!(
         "printf '%s\\n' \"$$\" > pid.tmp; mv pid.tmp pid; touch started; {}",
         hold_until("release-hook")
@@ -713,10 +709,22 @@ async fn allocation_cleanup_observes_a_stopped_hook_before_dropping_its_database
         assert!(database_file.exists());
         assert_eq!(test_kill_process(process), Err(Errno::SRCH));
         assert_eq!(Database::open(&fixture.paths)?.pending_cleanups()?.len(), 1);
+        // Stopping the undemanded track released its assignment. Give cleanup its own port.
+        reserve_cleanup_postgres_port(&mut Database::open(&fixture.paths)?)?;
         state::fs::write_sensitive_file(&release_validation, "")?;
         eventually(|| Ok((!database_file.exists() && Database::open(&fixture.paths)?.pending_cleanups()?.is_empty()).then_some(()))).await?;
         Ok(())
     }).await
+}
+
+fn reserve_cleanup_postgres_port(database: &mut Database) -> Result<()> {
+    let port = pv_fake::port()?;
+    database.assign_port(
+        PortRequest::resource_port("postgres", "18", "postgres", port, port, port),
+        platform::loopback_tcp_port_available,
+    )?;
+
+    Ok(())
 }
 
 #[tokio::test]
