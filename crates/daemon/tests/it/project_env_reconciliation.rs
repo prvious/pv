@@ -734,7 +734,7 @@ async fn project_env_reconciliation_persists_php_extension_runtime() -> Result<(
             }
             let mut metadata = Vec::new();
             for extension in extensions {
-                let path = format!("lib/php/extensions/{extension}.so");
+                let path = format!("lib/{resource}/{extension}.so");
                 write_sensitive_file(&release.join(&path), "")?;
                 metadata.push(json!({"name": extension, "load_kind": "extension", "path": path}));
             }
@@ -808,6 +808,20 @@ async fn project_env_reconciliation_persists_php_extension_runtime() -> Result<(
         };
         assert_eq!(worker.runtime_key, expected);
     }
+    let mut overlays = read_dir_paths(&paths.config().join("php-runtimes/8.4+redis"))?
+        .iter()
+        .map(|overlay| read_to_string(&overlay.join("conf.d/50-pv-extensions.ini")))
+        .collect::<Result<Vec<_>, _>>()?;
+    overlays.sort();
+    let mut settings = Settings::clone_current();
+    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
+    settings.bind(|| {
+        assert_debug_snapshot!(overlays, @r#"
+        [
+            "extension=<tempdir>/php-8.4.8-pv1/lib/php/redis.so\n",
+        ]
+        "#);
+    });
 
     Ok(())
 }
