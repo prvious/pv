@@ -15,7 +15,6 @@ mod unix;
 
 use std::collections::BTreeMap;
 use std::fmt;
-#[cfg(unix)]
 use std::time::Duration;
 
 use camino::Utf8PathBuf;
@@ -86,16 +85,15 @@ impl fmt::Debug for MonitorStart {
     }
 }
 
-/// A graceful signal for the runtime's process group, then SIGKILL once `grace_ms` passes.
+/// The graceful signal and wait. The monitor decides how to escalate for its runtime.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct MonitorStop {
     pub signal: StopSignal,
     pub grace_ms: u64,
 }
 
-#[cfg(unix)]
 impl MonitorStop {
-    fn grace(self) -> Duration {
+    pub(crate) fn grace(self) -> Duration {
         Duration::from_millis(self.grace_ms)
     }
 }

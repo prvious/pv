@@ -572,14 +572,12 @@ async fn postgres_reconciliation_writes_tcp_only_runtime_config() -> Result<()> 
 
     runtimes.cleanup().await?;
 
-    assert!(
-        data_config.contains("unix_socket_directories = ''"),
-        "expected Postgres data config to disable Unix socket listeners"
-    );
-    assert!(
-        runtime_config.contains("unix_socket_directories = ''"),
-        "expected recorded Postgres runtime config to disable Unix socket listeners"
-    );
+    assert_eq!(data_config, runtime_config);
+    assert_with_normalized_postgres_runtime(
+        tempdir.path(),
+        "postgres_reconciliation_writes_tcp_only_runtime_config",
+        runtime_config,
+    )?;
 
     Ok(())
 }

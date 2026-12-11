@@ -109,8 +109,7 @@ impl ManagedResourceRuntimeAdapter for PostgresRuntimeAdapter {
         ))
     }
 
-    /// SIGTERM is PostgreSQL's smart shutdown, which waits until every client disconnects, so an
-    /// app holding a connection would make the stop end in SIGKILL and crash recovery (#391).
+    /// Use PostgreSQL's fast shutdown so open clients do not delay stopping the track (#391).
     fn stop_signal(&self) -> StopSignal {
         StopSignal::Interrupt
     }
@@ -273,9 +272,8 @@ fn write_postgres_config(
 }
 
 fn postgres_config(port: u16) -> String {
-    // Keep the default config byte-for-byte stable so an upgrade alone does not restart Postgres.
     format!(
-        "listen_addresses = '{RESOURCE_HOST}'\nport = {port}\nunix_socket_directories = ''\nshared_preload_libraries = ''\n"
+        "listen_addresses = '{RESOURCE_HOST}'\nport = {port}\nunix_socket_directories = ''\nmax_locks_per_transaction = 4096\n"
     )
 }
 

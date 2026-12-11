@@ -296,9 +296,11 @@ Before reconciliation starts a runtime, PV stops and releases any monitor alread
 
 After daemon restart, PV adopts running runtimes through their monitors when their spec and config match desired state, so their PIDs stay the same. Reconciliation restarts runtimes that are stale, mismatched, exited, or no longer desired.
 
-PV starts each supervised runtime in its own process group so it can stop the entire PV-owned process tree safely. The monitor runs each stop: the graceful signal, the grace period, then a force-kill of whatever remains in the group.
+PV starts each supervised runtime in its own process group so it can stop the PV-owned group safely. The monitor runs each stop and verifies that the process group has exited.
 
-PV stops child process groups with graceful termination first, then force-kills only PV-owned process groups that do not exit within the applicable timeout. The Gateway and PHP workers have up to 1 second to exit. PV is a local development tool: an explicit stop can interrupt active web requests. Other Managed Resources have up to 10 seconds to exit so they can complete shutdown work, including database writes. Graceful termination is SIGTERM, except for Postgres, which gets SIGINT: SIGTERM is Postgres's smart shutdown, which waits until every client disconnects, so an app holding a connection would turn every stop into a force-kill and the next start into crash recovery. SIGINT is Postgres's fast shutdown, which disconnects clients and still shuts down cleanly.
+The Gateway and PHP workers get up to 1 second after SIGTERM. An explicit stop can interrupt active web requests. Managed Resources other than PostgreSQL get up to 10 seconds after SIGTERM to complete shutdown work, including database writes. PV then sends SIGKILL to any remaining PV-owned process group.
+
+PostgreSQL gets up to 60 seconds after SIGINT for a fast shutdown, which disconnects clients and writes a shutdown checkpoint. If the postmaster is still running, PV sends it SIGQUIT and allows a further 10 seconds for it to stop its own backends, including those outside the process group. This immediate shutdown requires WAL replay on the next start. PV sends SIGKILL to the remaining PV-owned process group as a last resort.
 
 Every health tick, and once right after startup reconciliation, the daemon reads the system's `.test` resolver configuration against the DNS port in `pv.db`. When PV's configuration is missing or points at another port, it asks the helper to apply it once and logs the outcome; another tool's configuration, or one it can't read, is only logged. There is no retry loop, backoff, lock or stored state: the next tick tries again, and `pv status`, `pv doctor` and `pv dns:status` keep inspecting the resolver directly. The health tick never prompts, and it does not refresh the remote artifact manifest or make routine background network calls.
 
@@ -318,7 +320,7 @@ When a Project's PHP track or optional extension set changes, PV reconfigures on
 
 `pv daemon:enable` registers the daemon for the current user, starts it immediately, waits up to 15 seconds for the Unix socket and daemon health, enqueues reconciliation, and exits non-zero if the daemon does not become healthy. It does not wait for the triggered reconciliation to finish.
 
-`pv daemon:disable` stops the registered daemon and waits up to 10 seconds for the verified daemon process to exit before stopping recorded PV-managed child processes. Each Gateway or PHP worker gets up to 1 second for graceful termination; each other Managed Resource gets up to 10 seconds. PV then force-kills remaining verified PV-owned process groups when needed, reports what happened, and removes the registration file after successful cleanup so it does not start on next login. Uninstall uses the same stop policy before removing installed state.
+`pv daemon:disable` stops the registered daemon and waits up to 10 seconds for the verified daemon process to exit. It then stops recorded PV-managed child processes using their runtime stop policies. PV reports what happened and removes the registration file after successful cleanup so the daemon does not start on next login. Uninstall uses the same stop policies before removing installed state.
 
 `pv daemon:disable` does not remove DNS resolver config or CA trust. Those integrations are managed by `pv setup`, `pv ca:*`, and `pv uninstall`.
 
@@ -1150,6 +1152,8 @@ Extensions are packaged as available for an explicit `CREATE EXTENSION`; PV does
 Stable PostgreSQL artifact publication requires both `darwin-arm64` and `darwin-amd64` artifacts built and validated on their native platforms. Each packaged artifact is tested after relocation from its build and staging paths.
 
 PV does not preload PostgreSQL extensions. `pg_stat_statements` is available through `CREATE EXTENSION`, but its statistics require preloading and are already unavailable with PV’s default configuration.
+
+PV generates `max_locks_per_transaction = 4096` for each PostgreSQL track so concurrent schema resets in separate Project databases can share the lock table.
 
 Managed Resource updates do not execute `ALTER EXTENSION` in user databases. Before PV changes a bundled third-party extension version, a separate design decision must define the explicit upgrade experience, compatibility checks, and failure diagnostics.
 

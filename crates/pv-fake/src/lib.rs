@@ -122,6 +122,10 @@ pub struct FakeSettings {
     /// Makes a `rustfs` persona expect a different secret key than the one it was started with,
     /// so every signed request fails with `SignatureDoesNotMatch`, as a real key mismatch does.
     pub rustfs_reject_credentials: bool,
+    /// Simulates PostgreSQL stalling during fast shutdown.
+    pub postgres_ignore_sigint: bool,
+    /// Simulates PostgreSQL stalling during immediate shutdown.
+    pub postgres_ignore_sigquit: bool,
     /// Socket options and address for the TCP holder persona.
     pub tcp_holder: Option<TcpHolderConfig>,
 }
@@ -182,7 +186,7 @@ pub enum Persona {
     /// the `postgres` persona read.
     Initdb,
     /// `postgres -D <dir> -h <host> -p <port>`: SCRAM-SHA-256 sign-in as the role `initdb`
-    /// created, the queries PV's SQL client sends, and PostgreSQL's smart and fast shutdowns.
+    /// created, the queries PV's SQL client sends, and PostgreSQL's shutdown signals.
     Postgres,
     /// `mysqld --initialize-insecure ...` and `mysqld ... --init-file <path>`: the system
     /// databases, a TCP port that accepts connections, and SIGINT ignored as MySQL does. It
