@@ -17,7 +17,7 @@ use crate::helper_release::{HelperReleaseMetadata, metadata_path as helper_metad
 use crate::output::{Line, Mark, Output, Streams, Tone};
 use crate::progress::{DownloadProgressRenderer, step_spinner};
 use crate::prompt;
-use crate::shell::Shell;
+use crate::shell::{Shell, shell_quote};
 
 const PV_ENV_START: &str = "# >>> PV ENV";
 const PV_ENV_END: &str = "# <<< PV ENV";
@@ -1220,8 +1220,4 @@ fn copy_user_file(source: &Utf8Path, destination: &Utf8Path) -> Result<(), Execu
 
 fn path_io_error(path: &Utf8Path, source: io::Error) -> io::Error {
     io::Error::new(source.kind(), format!("{path}: {source}"))
-}
-
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', r#"'\''"#))
 }

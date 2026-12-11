@@ -1,0 +1,19 @@
+---
+source: crates/cli/tests/it/status.rs
+expression: "&json[\"worktree_discovery\"]"
+---
+Array [
+    Object {
+        "checkout": String("<tempdir>/project"),
+        "issues": Array [
+            Object {
+                "path": String("<tempdir>/project/.git/worktrees"),
+                "reason": String("registration_directory_unreadable"),
+            },
+        ],
+        "observed_at": String("<timestamp>"),
+        "slug": String("project"),
+        "source_project_id": String("<project-id>"),
+        "status": String("blocked"),
+    },
+]

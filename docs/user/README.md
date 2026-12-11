@@ -336,6 +336,31 @@ pv logs --all
 pv jobs --json
 ```
 
+The **Worktree discovery** diagnostics identify skipped Git registrations and
+sources whose registration directory cannot be read. Skipped registrations
+warn and pause cleanup for their source. An unreadable registration directory
+makes both `pv status` and `pv doctor` exit 1.
+
+If a worktree's checkout still exists, even at its original path, repair its
+registration first. Run this from the source repository's main checkout with
+the worktree checkout's current path.
+
+```shell
+git worktree repair '/path/to/checkout'
+```
+
+For deliberately deleted checkouts, preview the registrations Git would prune.
+
+```shell
+git -C '/path/to/source' worktree prune --dry-run --verbose
+```
+
+Git can list a surviving checkout if its registration's `gitdir` is missing or
+incomplete. Prune only after confirming that every listed checkout was
+deliberately deleted. Once PV confirms a discovered Project's registration is
+gone, cleanup deletes its PV-owned databases, Redis keys, and RustFS buckets
+and their contents.
+
 Targeted commands are also available for specific system integrations:
 
 ```shell

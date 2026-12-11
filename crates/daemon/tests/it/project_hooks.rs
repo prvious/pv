@@ -14,7 +14,8 @@ use pv_fake::{EventKind, FakeSettings, InstalledFake, Pause, Persona};
 use rustix::io::Errno;
 use rustix::process::{Pid, test_kill_process};
 use state::{
-    Database, JobRecord, JobStatus, LinkProjectInput, PortRequest, ProjectRecord, PvPaths,
+    Database, JobRecord, JobStatus, LinkProjectInput, PortRequest, ProjectEnvObservedStatus,
+    ProjectRecord, PvPaths, WorktreeDiscoveryIssueKind,
 };
 
 struct Fixture {
@@ -77,7 +78,10 @@ impl Fixture {
         state::fs::write_sensitive_file(&entry.join("gitdir"), &format!("{path}/.git\n"))?;
         state::fs::write_sensitive_file(&entry.join("commondir"), "../..\n")?;
         state::fs::write_sensitive_file(&path.join(".git"), &format!("gitdir: {entry}\n"))?;
-        let mut config = "serve: false\nenv:\n  READY: ready\nhooks:\n".to_owned();
+        let mut config = "serve: false\nenv:\n  READY: ready\n".to_owned();
+        if prepare.is_some() || setup.is_some() {
+            config.push_str("hooks:\n");
+        }
         for (phase, command) in [("prepare", prepare), ("setup", setup)] {
             if let Some(command) = command {
                 config.push_str(&format!(
@@ -184,6 +188,130 @@ async fn shutdown_after<T>(
             "{original:#}; daemon shutdown also failed: {cleanup}"
         )),
     }
+}
+
+#[tokio::test]
+async fn health_scan_reconciles_only_when_worktree_discovery_findings_change() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let secret = "pv-token_sk_live_fixture_DO_NOT_EXPOSE";
+    let names = ["old-a", "old-b"];
+    let entries = names.map(|name| fixture.source.path.join(".git/worktrees").join(name));
+    for (name, entry) in names.into_iter().zip(&entries) {
+        fixture.worktree(name, None, None)?;
+        state::fs::delete_dir_all(&fixture.root.join(name))?;
+        state::fs::write_sensitive_file(&entry.join("pv-id"), secret)?;
+    }
+    let fresh = fixture.worktree("fresh", None, None)?;
+    let clock = clock::install_fake_for_test();
+    let daemon = fixture.start().await?;
+    shutdown_after(daemon, &fixture.paths, async {
+        let database = Database::open_read_only(&fixture.paths)?.context("missing database")?;
+        let wait_for_scan = || async {
+            eventually(|| Ok(clock.is_waiting(&daemon::RUNTIME_HEALTH_SCAN).then_some(()))).await
+        };
+        wait_for_scan().await?;
+        let startup = database.recent_jobs()?;
+        assert_eq!(startup.len(), 1);
+        assert_eq!(
+            startup[0].status,
+            JobStatus::Succeeded,
+            "{:?}",
+            startup[0].error
+        );
+        let child = database
+            .project_by_path(&fresh)?
+            .context("missing fresh worktree")?;
+        let source_env = database
+            .project_env_observed_state(&fixture.source.id)?
+            .context("missing source env observation")?;
+        assert_eq!(source_env.status, ProjectEnvObservedStatus::Rendered);
+        let initial = database.worktree_discovery_observations()?;
+        assert_eq!(
+            state::testing::query_i64(
+                &database,
+                &format!(
+                    "SELECT count(*) FROM observed_states WHERE instr(message, '{secret}') > 0"
+                )
+            )?,
+            0
+        );
+        assert_eq!(
+            initial[0]
+                .issues
+                .iter()
+                .map(|record| (
+                    record.issue.kind,
+                    record.issue.entry_dir.as_path(),
+                    record.issue.worktree_id.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            entries
+                .iter()
+                .map(|entry| (
+                    WorktreeDiscoveryIssueKind::InvalidPvId,
+                    entry.as_path(),
+                    None
+                ))
+                .collect::<Vec<_>>(),
+        );
+        let data_version = state::testing::query_i64(&database, "PRAGMA data_version")?;
+
+        for _ in 0..3 {
+            clock
+                .advance_when_waiting(&daemon::RUNTIME_HEALTH_SCAN)
+                .await?;
+        }
+        wait_for_scan().await?;
+        assert_eq!(
+            state::testing::query_i64(&database, "PRAGMA data_version")?,
+            data_version
+        );
+        assert_eq!(database.recent_jobs()?.len(), startup.len());
+        assert_eq!(database.worktree_discovery_observations()?, initial);
+
+        for (index, entry) in entries.iter().enumerate() {
+            // The file watcher tracks gitdir and locked, but not pv-id. These checkouts are gone,
+            // so the health scan needs to request reconciliation solely to update diagnostics.
+            state::fs::write_sensitive_file(&entry.join("pv-id"), &format!("valid{index}"))?;
+            clock
+                .advance_when_waiting(&daemon::RUNTIME_HEALTH_SCAN)
+                .await?;
+            let observations = eventually(|| {
+                let jobs = database.recent_jobs()?;
+                Ok((jobs.len() == startup.len() + index + 1
+                    && jobs[0].status == JobStatus::Succeeded)
+                    .then(|| database.worktree_discovery_observations())
+                    .transpose()?)
+            })
+            .await?;
+            let remaining = entries.len() - index - 1;
+            assert_eq!(observations.len(), usize::from(remaining != 0));
+            if let [observation] = observations.as_slice() {
+                assert_eq!(observation.issues.len(), remaining);
+                assert_eq!(observation.issues[0].issue.entry_dir, entries[index + 1]);
+            }
+            assert_eq!(database.discovered_projects()?.len(), 1);
+            assert_eq!(
+                database.project_by_path(&fresh)?.map(|project| project.id),
+                Some(child.id.clone())
+            );
+        }
+
+        let log = state::fs::read_to_string(&fixture.paths.daemon_log())?;
+        assert!(!log.contains(secret));
+        let warnings = log
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|line| line["event"] == "worktree_discovery_skipped")
+            .collect::<Vec<_>>();
+        assert_eq!(warnings.len(), entries.len());
+        for (warning, entry) in warnings.iter().zip(entries) {
+            assert_eq!(warning["level"], "warn");
+            assert_eq!(warning["path"], entry.as_str());
+        }
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]

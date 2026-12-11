@@ -1,0 +1,49 @@
+---
+source: crates/cli/tests/it/doctor.rs
+expression: worktrees
+---
+⚠  Worktree discovery       app.test
+   skipped .git/worktrees/old-a
+   gitdir is missing. Cleanup is paused
+   for this source. If the checkout still
+   exists, even at its original path,
+   run the repair command first with
+   its current path. Before pruning,
+   run the preview command. Prune only
+   after confirming every listed checkout
+   was deliberately deleted. Pruning
+   a registration makes PV delete the
+   worktree's PV-owned databases, Redis
+   keys, and buckets.
+   ↳ repair
+     git -C '/fixture/teams/web/projects/a long main checkout' worktree repair '/path/to/checkout'
+   ↳ preview
+     git -C '/fixture/teams/web/projects/a long main checkout' worktree prune --dry-run --verbose
+⚠  Worktree discovery       app.test
+   skipped .git/worktrees/old-b
+   pv-id is invalid or unreadable. Cleanup
+   is paused for this source.
+⚠  Worktree discovery
+   app.test skipped
+   "/fixture/teams/web/projects/a long main checkout/worktrees/unreadable-checkout"
+   worktree checkout could not be read.
+   Cleanup is paused for this source.
+⚠  Worktree discovery       app.test
+   skipped .git/worktrees/old-d
+   gitdir is unreadable or incomplete.
+   Cleanup is paused for this source. If
+   the checkout still exists, even at its
+   original path, run the repair command
+   first with its current path. Before
+   pruning, run the preview command. Prune
+   only after confirming every listed
+   checkout was deliberately deleted.
+   Pruning a registration makes PV delete
+   the worktree's PV-owned databases,
+   Redis keys, and buckets.
+   ↳ repair
+     git -C '/fixture/teams/web/projects/a long main checkout' worktree repair '/path/to/checkout'
+   ↳ preview
+     git -C '/fixture/teams/web/projects/a long main checkout' worktree prune --dry-run --verbose
+
+⚠  0 failed · 5 warnings · 10 passed

@@ -3,6 +3,10 @@ use std::path::Path;
 
 use clap::ValueEnum;
 
+pub(crate) fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r#"'\''"#))
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
 pub(crate) enum Shell {
     Bash,

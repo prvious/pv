@@ -190,6 +190,9 @@ pub enum StateError {
     #[error("invalid env JSON for {context}: {reason}")]
     InvalidEnvJson { context: String, reason: String },
 
+    #[error("invalid worktree discovery observation for Project {project_id}")]
+    InvalidWorktreeDiscovery { project_id: String },
+
     #[error("invalid env context for {context}: {reason}")]
     InvalidEnvContext { context: String, reason: String },
 

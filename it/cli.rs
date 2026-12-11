@@ -43,6 +43,8 @@ use state::{
 };
 #[cfg(unix)]
 use state::{JobRecord, JobStatus, LinkDiscoveredProjectInput, LinkProjectInput, ProjectMode};
+#[cfg(target_os = "macos")]
+use state::{WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus};
 use support::{create_dir, create_laravel_init_fixture, run_pv_in, write_file};
 
 mod support;
@@ -1991,6 +1993,18 @@ async fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_th
             Err(original.context(format!("daemon shutdown also failed: {cleanup:#}")))
         }
     }?;
+    let recorded = Database::open(&paths)?.record_worktree_discovery(
+        &project.id,
+        &workspace,
+        WorktreeDiscoveryStatus::Partial,
+        vec![WorktreeDiscoveryIssue {
+            kind: WorktreeDiscoveryIssueKind::GitdirMissing,
+            entry_dir: workspace.join(".git/worktrees/old-a"),
+            worktree_path: None,
+            worktree_id: None,
+        }],
+    )?;
+    assert!(recorded);
     let _daemon_socket = UnixListener::bind(paths.daemon_socket())?;
     let profile = format!(
         "(version 1)(allow default)(deny file-write* (subpath \"{root}\"))(allow file-write* (subpath \"{workspace}\"))(deny network-outbound (remote unix-socket))"
@@ -2047,7 +2061,25 @@ async fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_th
     let jobs_json: Value = serde_json::from_str(&jobs.stdout)?;
     let latest_job_scope = &jobs_json["jobs"][0]["scope"];
     let status = sandboxed(&["status", "--json"])?;
+    assert!(status.stderr.is_empty(), "{status:?}");
     let status_json: Value = serde_json::from_str(&status.stdout)?;
+    let status_plain = sandboxed(&["status"])?;
+    assert!(status_plain.stderr.is_empty(), "{status_plain:?}");
+    let doctor = sandboxed(&["doctor", "--json"])?;
+    let doctor_json: Value = serde_json::from_str(&doctor.stdout)?;
+    let daemon_checks = doctor_json["sections"][2]["checks"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing daemon checks"))?;
+    let doctor_check = daemon_checks
+        .iter()
+        .find(|check| check["name"] == "Worktree discovery")
+        .ok_or_else(|| anyhow::anyhow!("missing worktree discovery check"))?;
+    let discovery = status_plain
+        .stdout
+        .split_once("Worktree discovery:")
+        .and_then(|(_, rest)| rest.split_once("Recent errors:"))
+        .ok_or_else(|| anyhow::anyhow!("missing worktree discovery section"))?
+        .0;
     // An outdated `pv.db` needs a migration, which the sandbox doesn't allow.
     let migration_removed = Command::new("/usr/bin/sqlite3")
         .arg(paths.db().as_str())
@@ -2061,6 +2093,7 @@ async fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_th
     let mut settings = insta::Settings::clone_current();
     settings.add_filter(root.as_str(), "<root>");
     settings.add_filter(&project.id, "<project-id>");
+    settings.add_filter(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", "<timestamp>");
     settings.add_filter(
         r"(php-runtimes/8\.4\+redis/)[0-9a-f]{64}/conf\.d",
         "$1<digest>/conf.d",
@@ -2071,6 +2104,8 @@ async fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_th
             list,
             latest_job_scope,
             &status_json["daemon"],
+            discovery,
+            doctor_check,
             outdated
         ));
     });

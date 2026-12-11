@@ -1,0 +1,32 @@
+---
+source: crates/cli/tests/it/status.rs
+expression: decorated.stdout
+---
+[pv] status v<version>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+✗  PV is disabled · worktree discovery needs attention
+○  Daemon disabled
+   LaunchAgent missing  ·  Socket missing
+
+INTEGRATIONS
+○  DNS    missing
+○  CA     missing
+
+MANAGED RESOURCES
+○  none
+
+PROJECTS
+○  none
+
+WORKTREE DISCOVERY
+✗  app.test failed
+   Last known (observed at <timestamp>).
+   Could not read <tempdir>/project/.git/worktrees.
+   Restore access to the registration directory.
+
+RECENT ERRORS
+○  none
+
+✗  PV is disabled · worktree discovery needs attention
+   Logs: <tempdir>/home/.pv/logs

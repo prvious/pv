@@ -21,8 +21,9 @@ pub use database::{
     ProjectReconciliationStateInput, ProjectRecord, RUNTIME_PORT_FALLBACK_END,
     RUNTIME_PORT_FALLBACK_START, ResourceAllocationInput, ResourceAllocationRecord,
     ResourceAllocationStatus, RetiredResourceAllocationRecord, RuntimeObservedStateRecord,
-    RuntimeObservedStatus, RuntimeSubject, UnresolvedJobFailure, WorktreeOptOutRecord,
-    php_runtime_key, validate_worktree_id,
+    RuntimeObservedStatus, RuntimeSubject, UnresolvedJobFailure, WorktreeDiscoveryIssue,
+    WorktreeDiscoveryIssueKind, WorktreeDiscoveryIssueRecord, WorktreeDiscoveryObservation,
+    WorktreeDiscoveryStatus, WorktreeOptOutRecord, php_runtime_key, validate_worktree_id,
 };
 pub use error::{StateCapability, StateError};
 pub use paths::{PathSummaryEntry, PvPaths};

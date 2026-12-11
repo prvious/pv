@@ -1549,7 +1549,9 @@ PV removes an object from the cleanup list only after its deletion succeeds. It 
 
 Slugs and generated names in the cleanup list stay reserved, so no new Project receives a name that is about to be deleted. A previous PV version ignores the list, so after a rollback it can give a listed name to a new Project. While a linked Project owns that name, as a current or retired allocation, PV drops it from the list without deleting the object. PV never deletes Project directories, env files, shared Managed Resource data directories, or Mailpit data, which has no per-Project allocation.
 
-Only a missing entry directory counts as removal. A missing source directory or an unreadable `.git/worktrees/` directory changes nothing for that source. PV skips an entry it can't read or trust: one without a `gitdir` file, as while `git worktree add` runs or after a removal that stopped partway, one whose `gitdir` is half-written, one with an invalid `pv-id`, and every entry sharing a `pv-id`. PV still links, moves, and restores the IDs of the source's other worktrees, but while it skips an entry it removes no discovered Project and forgets no `pv unlink` for that source, because the skipped entry may be theirs. The 30-second health scan logs each skipped entry, and PV retries on the next scan. `git worktree prune` deletes an entry without a `gitdir` file.
+Only a missing entry directory counts as removal. A missing source directory or an unreadable `.git/worktrees/` directory changes nothing for that source. PV skips an entry it can't read or trust: one without a `gitdir` file, as while `git worktree add` runs or after a removal that stopped partway, one whose `gitdir` is half-written, one with an invalid `pv-id`, and every entry sharing a `pv-id`. PV still links, moves, and restores the IDs of the source's other worktrees, but while it skips an entry it removes no discovered Project and forgets no `pv unlink` for that source, because the skipped entry may be theirs.
+
+System reconciliation records the source and its skipped entries or blocked registration directory. It logs new skipped entries as warnings and a newly blocked directory as an error. The read-only health scan requests reconciliation when the findings change or clear. A scan that cannot reach the source keeps its last observation. Git can list a registration with a missing or incomplete `gitdir` for pruning even when the checkout still exists. From the source repository's main checkout, run `git worktree repair '/path/to/checkout'` first with the surviving checkout's current path, even if it never moved. For deliberately deleted checkouts, preview with `git -C '/path/to/source' worktree prune --dry-run --verbose`. Prune only after confirming that every listed checkout was deliberately deleted. Pruning a discovered worktree's registration triggers deletion of its PV-owned databases, Redis keys, and buckets.
 
 `pv unlink` on a discovered Project keeps its data and stops PV from discovering that worktree again until Git removes it. After that, running `pv link` on its path links it as an ordinary Project. Running `pv link` on a discovered Project that is still linked updates it like any relink, and it stays discovered. Unlinking a source also unlinks its discovered Projects, keeps their data, and lists them in its output. When Git later removes a worktree whose Project was unlinked, PV deletes nothing.
 
@@ -1772,6 +1774,8 @@ A Project whose directory no longer exists shows the `missing` status.
 `pv status` reports whole-system PV status. It is not scoped to the current Project.
 
 The status output should include daemon state, Gateway state, DNS resolver state, CA trust, installed Managed Resources, and any failed or pending Projects. It should not duplicate the full `pv list` Project table.
+
+`pv status` shows each source's latest recorded worktree discovery problem until a later scan resolves it. Skipped entries are warnings and leave the exit code unchanged. A blocked registration directory is a failure and exits 1. When the daemon is unreachable, status labels the finding as last known and shows its observation time.
 
 `pv status` derives aggregate health from existing current state in v1: PV-owned files, LaunchAgent registration, socket health, SQLite state, runtime observed state, Project env observed state, recent jobs, installed Managed Resource tracks, port assignments, DNS, CA, and read-only platform inspectors. PV does not need separate persisted aggregate system-health or Project-health subjects for the first status implementation.
 
@@ -2017,6 +2021,8 @@ Run pv as a background LaunchAgent that starts on login. This daemon is responsi
 | --------- | --------------------------------------------------------------------------------------------- |
 | pv doctor [--json] | Run read-only diagnostics for setup, DNS, ports, CA, daemon, Gateway, manifest cache, conflicts |
 | pv jobs [--json] | List recent daemon jobs and their final status                                           |
+
+`pv doctor` reports the same worktree discovery observations as `pv status` under Daemon & jobs, with the same severities, last-known label, and advice from Git Worktrees. For a missing or unreadable `gitdir` file, both commands show `git worktree repair` with a checkout path placeholder as the repair command, in text and JSON.
 
 ## CA
 

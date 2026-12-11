@@ -1,6 +1,6 @@
 ---
 source: it/cli.rs
-expression: "(shim, list, latest_job_scope, &status_json[\"daemon\"], outdated)"
+expression: "(shim, list, latest_job_scope, &status_json[\"daemon\"], discovery,\ndoctor_check, outdated)"
 ---
 (
     CommandOutput {
@@ -23,6 +23,15 @@ expression: "(shim, list, latest_job_scope, &status_json[\"daemon\"], outdated)"
         "registration": String("missing"),
         "socket": String("denied"),
         "state": String("unknown"),
+    },
+    "\n  workspace.test warning\n  Last known (observed at <timestamp>).\n  .git/worktrees/old-a/gitdir is missing\n  Cleanup is paused for this source. Readable worktrees can still link.\n  If the checkout still exists, even at its original path, run the repair command first with its current path.\n  repair: git -C '<root>/workspace' worktree repair '/path/to/checkout'\n  preview: git -C '<root>/workspace' worktree prune --dry-run --verbose\n  Prune only after confirming every listed checkout was deliberately deleted.\n  Pruning a registration makes PV delete the worktree's PV-owned databases, Redis keys, and buckets.\n",
+    Object {
+        "detail": String("Last known (observed at <timestamp>). gitdir is missing. Cleanup is paused for this source. If the checkout still exists, even at its original path, run the repair command first with its current path. Before pruning, run the preview command. Prune only after confirming every listed checkout was deliberately deleted. Pruning a registration makes PV delete the worktree's PV-owned databases, Redis keys, and buckets."),
+        "message": String("workspace.test skipped .git/worktrees/old-a"),
+        "name": String("Worktree discovery"),
+        "preview": String("git -C '<root>/workspace' worktree prune --dry-run --verbose"),
+        "repair": String("git -C '<root>/workspace' worktree repair '/path/to/checkout'"),
+        "status": String("warn"),
     },
     CommandOutput {
         code: Some(

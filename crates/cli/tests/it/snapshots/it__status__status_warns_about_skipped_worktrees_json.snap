@@ -1,0 +1,33 @@
+---
+source: crates/cli/tests/it/status.rs
+expression: "&json[\"worktree_discovery\"]"
+---
+Array [
+    Object {
+        "checkout": String("<tempdir>/project"),
+        "issues": Array [
+            Object {
+                "path": String("<tempdir>/project/.git/worktrees/old-a/gitdir"),
+                "reason": String("gitdir_missing"),
+                "repair": String("git -C '<tempdir>/project' worktree repair '/path/to/checkout'"),
+            },
+            Object {
+                "path": String("<tempdir>/project/.git/worktrees/old-b/pv-id"),
+                "reason": String("invalid_pv_id"),
+            },
+            Object {
+                "path": String("<tempdir>/project/worktrees/unreadable-checkout"),
+                "reason": String("checkout_unreadable"),
+            },
+            Object {
+                "path": String("<tempdir>/project/.git/worktrees/old-d/gitdir"),
+                "reason": String("gitdir_unreadable"),
+                "repair": String("git -C '<tempdir>/project' worktree repair '/path/to/checkout'"),
+            },
+        ],
+        "observed_at": String("<timestamp>"),
+        "slug": String("project"),
+        "source_project_id": String("<project-id>"),
+        "status": String("partial"),
+    },
+]

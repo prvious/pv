@@ -1,0 +1,36 @@
+---
+source: crates/cli/tests/it/doctor.rs
+expression: worktrees
+---
+[
+    Object {
+        "detail": String("gitdir is missing. Cleanup is paused for this source. If the checkout still exists, even at its original path, run the repair command first with its current path. Before pruning, run the preview command. Prune only after confirming every listed checkout was deliberately deleted. Pruning a registration makes PV delete the worktree's PV-owned databases, Redis keys, and buckets."),
+        "message": String("app.test skipped .git/worktrees/old-a"),
+        "name": String("Worktree discovery"),
+        "preview": String("git -C '/fixture/teams/web/projects/a long main checkout' worktree prune --dry-run --verbose"),
+        "repair": String("git -C '/fixture/teams/web/projects/a long main checkout' worktree repair '/path/to/checkout'"),
+        "status": String("warn"),
+    },
+    Object {
+        "detail": String("pv-id is invalid or unreadable. Cleanup is paused for this source."),
+        "message": String("app.test skipped .git/worktrees/old-b"),
+        "name": String("Worktree discovery"),
+        "repair": Null,
+        "status": String("warn"),
+    },
+    Object {
+        "detail": String("worktree checkout could not be read. Cleanup is paused for this source."),
+        "message": String("app.test skipped \"/fixture/teams/web/projects/a long main checkout/worktrees/unreadable-checkout\""),
+        "name": String("Worktree discovery"),
+        "repair": Null,
+        "status": String("warn"),
+    },
+    Object {
+        "detail": String("gitdir is unreadable or incomplete. Cleanup is paused for this source. If the checkout still exists, even at its original path, run the repair command first with its current path. Before pruning, run the preview command. Prune only after confirming every listed checkout was deliberately deleted. Pruning a registration makes PV delete the worktree's PV-owned databases, Redis keys, and buckets."),
+        "message": String("app.test skipped .git/worktrees/old-d"),
+        "name": String("Worktree discovery"),
+        "preview": String("git -C '/fixture/teams/web/projects/a long main checkout' worktree prune --dry-run --verbose"),
+        "repair": String("git -C '/fixture/teams/web/projects/a long main checkout' worktree repair '/path/to/checkout'"),
+        "status": String("warn"),
+    },
+]

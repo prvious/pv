@@ -8,6 +8,7 @@ use rusqlite::{
     Connection, MAIN_DB, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, ffi,
     params,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{PvPaths, StateError, fs, migrations};
 
@@ -25,6 +26,7 @@ const MAX_HOSTNAME_LENGTH: usize = 253;
 const RESERVED_HOSTNAME: &str = "pv.test";
 const RESERVED_TRACK_NAME: &str = "latest";
 const PROJECT_ENV_OBSERVED_SUBJECT_KIND: &str = "project_env";
+const WORKTREE_DISCOVERY_SUBJECT_KIND: &str = "project_worktree_discovery";
 const RUNTIME_OBSERVED_SUBJECT_KIND: &str = "runtime";
 const PHP_RUNTIME_WORKER_OBSERVED_SUBJECT_KIND: &str = "php_runtime_worker";
 
@@ -59,6 +61,80 @@ pub struct DatabaseInspection {
     pub journal_mode: String,
     pub migrations: Vec<String>,
     pub tables: Vec<String>,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeDiscoveryStatus {
+    Partial,
+    Blocked,
+}
+
+impl WorktreeDiscoveryStatus {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Partial => "partial",
+            Self::Blocked => "blocked",
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeDiscoveryIssueKind {
+    GitdirMissing,
+    GitdirUnreadable,
+    InvalidPvId,
+    RepeatedPvId,
+    EntryUnreadable,
+    CheckoutUnreadable,
+    RegistrationDirectoryUnreadable,
+}
+
+impl WorktreeDiscoveryIssueKind {
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::GitdirMissing => "gitdir is missing",
+            Self::GitdirUnreadable => "gitdir is unreadable or incomplete",
+            Self::InvalidPvId => "pv-id is invalid or unreadable",
+            Self::RepeatedPvId => "pv-id repeats another entry's",
+            Self::EntryUnreadable => "entry directory could not be read",
+            Self::CheckoutUnreadable => "worktree checkout could not be read",
+            Self::RegistrationDirectoryUnreadable => "registration directory could not be read",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Deserialize, Serialize)]
+pub struct WorktreeDiscoveryIssue {
+    pub entry_dir: Utf8PathBuf,
+    pub kind: WorktreeDiscoveryIssueKind,
+    pub worktree_path: Option<Utf8PathBuf>,
+    pub worktree_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct WorktreeDiscoveryIssueRecord {
+    #[serde(flatten)]
+    pub issue: WorktreeDiscoveryIssue,
+    pub observed_at: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct WorktreeDiscoveryMessage {
+    checkout: Utf8PathBuf,
+    issues: Vec<WorktreeDiscoveryIssueRecord>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorktreeDiscoveryObservation {
+    pub source_project_id: String,
+    pub slug: String,
+    pub hostname: Option<String>,
+    pub checkout: Utf8PathBuf,
+    pub status: WorktreeDiscoveryStatus,
+    pub issues: Vec<WorktreeDiscoveryIssueRecord>,
+    pub observed_at: String,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1271,6 +1347,10 @@ impl Database {
                 OR subject_id IN (SELECT id FROM projects WHERE source_project_id = ?2)
             )",
             params![PROJECT_ENV_OBSERVED_SUBJECT_KIND, project_id],
+        )?;
+        transaction.execute(
+            "DELETE FROM observed_states WHERE subject_kind = ?1 AND subject_id = ?2",
+            params![WORKTREE_DISCOVERY_SUBJECT_KIND, project_id],
         )?;
         let deleted =
             transaction.execute("DELETE FROM projects WHERE id = ?1", params![project_id])?;
@@ -2634,6 +2714,93 @@ impl Database {
         project_id: &str,
     ) -> Result<Vec<ProjectEnvObservedWarningRecord>, StateError> {
         project_env_observed_warnings_in_connection(&self.connection, project_id)
+    }
+
+    pub fn worktree_discovery_observations(
+        &self,
+    ) -> Result<Vec<WorktreeDiscoveryObservation>, StateError> {
+        let mut statement = self.connection.prepare(
+            "SELECT projects.id, projects.project_slug, projects.primary_hostname, observations.status,
+                observations.message, observations.observed_at
+            FROM observed_states AS observations
+            JOIN projects ON projects.id = observations.subject_id
+            WHERE observations.subject_kind = ?1
+            ORDER BY projects.project_slug, projects.id",
+        )?;
+        let mut rows = statement.query(params![WORKTREE_DISCOVERY_SUBJECT_KIND])?;
+        let mut observations = Vec::new();
+        while let Some(row) = rows.next()? {
+            let source_project_id: String = row.get(0)?;
+            let invalid = || StateError::InvalidWorktreeDiscovery {
+                project_id: source_project_id.clone(),
+            };
+            let status = match row.get::<_, String>(3)?.as_str() {
+                "partial" => WorktreeDiscoveryStatus::Partial,
+                "blocked" => WorktreeDiscoveryStatus::Blocked,
+                _ => return Err(invalid()),
+            };
+            let message: WorktreeDiscoveryMessage =
+                serde_json::from_str(&row.get::<_, String>(4)?).map_err(|_| invalid())?;
+            let hostname: String = row.get(2)?;
+            observations.push(WorktreeDiscoveryObservation {
+                source_project_id,
+                slug: row.get(1)?,
+                hostname: (!is_internal_project_hostname(&hostname)).then_some(hostname),
+                checkout: message.checkout,
+                status,
+                issues: message.issues,
+                observed_at: row.get(5)?,
+            });
+        }
+        Ok(observations)
+    }
+
+    /// Records a changed discovery result while its source is still linked.
+    pub fn record_worktree_discovery(
+        &mut self,
+        source_project_id: &str,
+        checkout: &Utf8Path,
+        status: WorktreeDiscoveryStatus,
+        issues: Vec<WorktreeDiscoveryIssue>,
+    ) -> Result<bool, StateError> {
+        let observed_at = timestamp()?;
+        let message = serde_json::to_string(&WorktreeDiscoveryMessage {
+            checkout: checkout.to_owned(),
+            issues: issues
+                .into_iter()
+                .map(|issue| WorktreeDiscoveryIssueRecord {
+                    issue,
+                    observed_at: observed_at.clone(),
+                })
+                .collect(),
+        })
+        .map_err(|_| StateError::InvalidWorktreeDiscovery {
+            project_id: source_project_id.to_owned(),
+        })?;
+        let recorded = self.connection.execute(
+            "INSERT INTO observed_states (subject_kind, subject_id, status, message, observed_at)
+            SELECT ?1, id, ?3, ?4, ?5 FROM projects WHERE id = ?2 AND source_project_id IS NULL
+            ON CONFLICT(subject_kind, subject_id) DO UPDATE SET
+                status = excluded.status,
+                message = excluded.message,
+                observed_at = excluded.observed_at",
+            params![
+                WORKTREE_DISCOVERY_SUBJECT_KIND,
+                source_project_id,
+                status.as_str(),
+                message,
+                observed_at,
+            ],
+        )?;
+        Ok(recorded != 0)
+    }
+
+    pub fn clear_worktree_discovery(&mut self, source_project_id: &str) -> Result<(), StateError> {
+        self.connection.execute(
+            "DELETE FROM observed_states WHERE subject_kind = ?1 AND subject_id = ?2",
+            params![WORKTREE_DISCOVERY_SUBJECT_KIND, source_project_id],
+        )?;
+        Ok(())
     }
 
     pub fn record_runtime_observed_snapshot(
