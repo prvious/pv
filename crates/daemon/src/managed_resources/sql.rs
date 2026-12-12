@@ -1,5 +1,6 @@
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgSslMode};
+use sqlx::{Connection, MySqlConnection};
 use state::{
     Database, EnvContextValues, ResourceAllocationRecord, ResourceAllocationStatus, StateError,
 };
@@ -63,6 +64,17 @@ pub(crate) async fn ping_admin(engine: SqlEngine, port: u16) -> Result<(), Daemo
     Ok(())
 }
 
+pub(super) async fn mysql_ddl_connection(port: u16) -> Result<MySqlConnection, DaemonError> {
+    let mut connection =
+        MySqlConnection::connect_with(&mysql_options(port).database("mysql")).await?;
+    // An open transaction can block even CREATE DATABASE IF NOT EXISTS. MySQL's default
+    // metadata lock wait is a year, which would hold up every daemon job.
+    sqlx::query("SET SESSION lock_wait_timeout = 10")
+        .execute(&mut connection)
+        .await?;
+    Ok(connection)
+}
+
 pub(crate) async fn create_database_if_missing(
     engine: SqlEngine,
     port: u16,
@@ -72,10 +84,8 @@ pub(crate) async fn create_database_if_missing(
 
     match engine {
         SqlEngine::Mysql => {
-            let pool = MySqlPool::connect_with(mysql_options(port)).await?;
-
             sqlx::query(sqlx::AssertSqlSafe(statement))
-                .execute(&pool)
+                .execute(&mut mysql_ddl_connection(port).await?)
                 .await?;
         }
         SqlEngine::Postgres => {
@@ -105,15 +115,8 @@ pub(crate) async fn drop_database_if_exists(
 
     match engine {
         SqlEngine::Mysql => {
-            let pool = MySqlPool::connect_with(mysql_options(port)).await?;
-            let mut connection = pool.acquire().await?;
-            // A client's open transaction on the database blocks the drop, and MySQL waits a year
-            // by default, which would hold up every daemon job. Fail instead; cleanup retries.
-            sqlx::query("SET SESSION lock_wait_timeout = 10")
-                .execute(&mut *connection)
-                .await?;
             sqlx::query(sqlx::AssertSqlSafe(statement))
-                .execute(&mut *connection)
+                .execute(&mut mysql_ddl_connection(port).await?)
                 .await?;
         }
         SqlEngine::Postgres => {

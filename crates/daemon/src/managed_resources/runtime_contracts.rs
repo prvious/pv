@@ -17,7 +17,7 @@ use resources::{
 };
 use sqlx::mysql::MySqlPool;
 use sqlx::postgres::PgPool;
-use state::PvPaths;
+use state::{Database, PvPaths};
 
 use super::sql::{self, SqlEngine};
 use super::tests::ManagedResourceFixtureGuard;
@@ -432,21 +432,33 @@ async fn real_mysql_deletes_allocations(
             sql::create_database_if_missing(SqlEngine::Mysql, port, database).await?;
         }
         let pool = MySqlPool::connect(&adapter.resource_env(&context)?["url"]).await?;
-        // A client's open transaction holds the database, so cleanup gives up rather than wait.
+        let mut database = Database::open(paths)?;
+        adapter
+            .reconcile_allocations(paths, &mut database, &context, &context.env, &[])
+            .await?;
+        sqlx::query("SELECT 1 FROM mysql.time_zone_name LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .context("reconciliation left the MySQL time zone tables empty")?;
+
+        // A text query in an open transaction holds a schema lock that blocks both statements.
         sqlx::query("CREATE TABLE pv_contract.items (id INT)")
             .execute(&pool)
             .await?;
         let mut transaction = pool.begin().await?;
-        sqlx::query("SELECT * FROM pv_contract.items")
-            .fetch_all(&mut *transaction)
+        sqlx::raw_sql("SELECT * FROM pv_contract.items")
+            .execute(&mut *transaction)
             .await?;
-        let held = adapter
-            .delete_allocation(&context, &context.env, deleted)
-            .await;
-        ensure!(
-            matches!(&held, Err(DaemonError::SqlAdmin(sqlx::Error::Database(_)))),
-            "cleanup didn't give up on a held database: {held:?}"
+        let (create, drop) = tokio::join!(
+            sql::create_database_if_missing(SqlEngine::Mysql, port, deleted),
+            adapter.delete_allocation(&context, &context.env, deleted),
         );
+        for (operation, held) in [("create", create), ("drop", drop)] {
+            ensure!(
+                matches!(&held, Err(DaemonError::SqlAdmin(sqlx::Error::Database(_)))),
+                "{operation} didn't give up on a held database: {held:?}"
+            );
+        }
         transaction.rollback().await?;
         // Checked after each call: the first must finish the job, and a retried cleanup that
         // runs again after the database is gone must succeed.
