@@ -347,6 +347,8 @@ fn assert_php_staticphp_build_extensions(php: &PhpRecipe) {
         "intl",
         "libxml",
         "mbstring",
+        "mysqli",
+        "opcache",
         "openssl",
         "pcntl",
         "pdo",
@@ -401,9 +403,9 @@ deployment_target = "13.0"
 rar_source_revision = "9c8fcd9ebc9feaf36f945d6d7407fdcd57b7136f"
 rar_source_url = "https://github.com/static-php/php-rar/archive/9c8fcd9ebc9feaf36f945d6d7407fdcd57b7136f.tar.gz"
 rar_source_sha256 = "5198de458e029950fb3462d83262345f0a3862c4e39125b3abca5d5c9b0b166b"
-default_extensions = ["bcmath", "curl", "exif", "ftp", "gd", "intl", "mbstring", "openssl", "pcntl", "pdo_mysql", "pdo_pgsql", "pdo_sqlite", "sockets", "sodium", "zip"]
+default_extensions = ["bcmath", "curl", "exif", "ftp", "gd", "intl", "mbstring", "mysqli", "opcache", "openssl", "pcntl", "pdo_mysql", "pdo_pgsql", "pdo_sqlite", "sockets", "sodium", "zip"]
 optional_extensions = ["redis", "sqlsrv", "pdo_sqlsrv", "xdebug", "apcu", "pcov", "imagick", "mongodb", "yaml", "rar"]
-expected_extensions = ["bcmath", "ctype", "curl", "dom", "exif", "fileinfo", "filter", "ftp", "gd", "hash", "iconv", "intl", "json", "libxml", "mbstring", "openssl", "pcntl", "pcre", "pdo", "pdo_mysql", "pdo_pgsql", "pdo_sqlite", "phar", "posix", "session", "simplexml", "sockets", "sodium", "sqlite3", "tokenizer", "xml", "xmlreader", "xmlwriter", "zip", "zlib"]
+expected_extensions = ["bcmath", "ctype", "curl", "dom", "exif", "fileinfo", "filter", "ftp", "gd", "hash", "iconv", "intl", "json", "libxml", "mbstring", "mysqli", "opcache", "openssl", "pcntl", "pcre", "pdo", "pdo_mysql", "pdo_pgsql", "pdo_sqlite", "phar", "posix", "session", "simplexml", "sockets", "sodium", "sqlite3", "tokenizer", "xml", "xmlreader", "xmlwriter", "zip", "zlib"]
 
 [frankenphp]
 version = "1.12.3"

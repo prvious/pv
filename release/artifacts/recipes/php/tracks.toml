@@ -3,7 +3,7 @@ resources = ["php", "frankenphp"]
 default_track = "8.5"
 platforms = ["darwin-arm64", "darwin-amd64", "linux-amd64", "linux-arm64"]
 minimum_pv_version = "0.1.0"
-pv_build_revision = "pv8"
+pv_build_revision = "pv9"
 license_files = ["LICENSE"]
 notice_files = ["NOTICE"]
 
@@ -26,6 +26,8 @@ default_extensions = [
   "intl",
   "libxml",
   "mbstring",
+  "mysqli",
+  "opcache",
   "openssl",
   "pcntl",
   "pdo",
@@ -74,6 +76,8 @@ expected_extensions = [
   "json",
   "libxml",
   "mbstring",
+  "mysqli",
+  "opcache",
   "openssl",
   "pcntl",
   "pcre",
@@ -97,9 +101,9 @@ expected_extensions = [
 ]
 
 [frankenphp]
-version = "1.12.4"
-source_url = "https://github.com/php/frankenphp/archive/refs/tags/v1.12.4.tar.gz"
-source_sha256 = "c8af6ff0608f322d564e80c0c37fb7b766adf067c5f0e9bc7b1ed9e0315d8ba1"
+version = "1.14.1"
+source_url = "https://github.com/php/frankenphp/archive/refs/tags/v1.14.1.tar.gz"
+source_sha256 = "3d4db2de73c2e81522cbf1123a8ad3fa9dff3b591de0b1345572944cd5e61c6b"
 
 [[tracks]]
 name = "8.3"
