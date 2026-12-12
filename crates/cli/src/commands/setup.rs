@@ -894,7 +894,22 @@ fn configure_shell_integration(
             true,
         )?
     {
-        return Ok(ExitCode::FAILURE);
+        let output = &mut streams.out;
+        output.flow_step(Mark::Idle, "Shell profile edit declined.")?;
+        let instruction = if action == "repair" {
+            "Remove the old PV ENV block, then add this one at the end of "
+        } else {
+            "Add this block at the end of "
+        };
+        output.follow_up(
+            Line::field(instruction, &profile_path)
+                .text(" after a blank line if there is other content."),
+        )?;
+        for line in shell_profile_block(shell).lines() {
+            output.line(line)?;
+        }
+
+        return Ok(ExitCode::SUCCESS);
     }
 
     if existing.is_some() {
