@@ -320,6 +320,11 @@ impl RecordingMysqlAdmin {
         std::mem::take(&mut self.inner.lock().await.operations)
     }
 
+    /// Makes the time zone import fail, as it does on a host without zone data.
+    pub(crate) async fn fail_time_zone_import(&self, fail: bool) {
+        self.inner.lock().await.mysql_time_zone_import_fails = fail;
+    }
+
     async fn ping_admin(&self, port: u16) -> Result<(), DaemonError> {
         let _stream = TcpStream::connect((RESOURCE_HOST, port)).await?;
 
@@ -446,6 +451,9 @@ impl TimeZoneTables for sql::RecordingSqlAdmin {
             database: "mysql".to_owned(),
             statement: format!("{converter} {ZONEINFO}"),
         });
+        if self.mysql_time_zone_import_fails {
+            return Err(io::Error::other("no zone data").into());
+        }
         self.mysql_time_zones_loaded = true;
         Ok(())
     }

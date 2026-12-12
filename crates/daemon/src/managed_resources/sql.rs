@@ -155,6 +155,7 @@ pub(crate) async fn ensure_database_allocation(
 pub(crate) struct RecordingSqlAdmin {
     pub(super) operations: Vec<RecordedSqlAdminOperation>,
     pub(super) mysql_time_zones_loaded: bool,
+    pub(super) mysql_time_zone_import_fails: bool,
 }
 
 #[cfg(test)]
