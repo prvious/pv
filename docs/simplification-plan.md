@@ -654,6 +654,7 @@ All eighteen were settled in discussion on 2026-12-07 and 2026-12-08. Two went a
 | 23 | Release address | `blob.pv.prvious.dev`, on the `pv-main` bucket |
 | 24 | Stable promotion | The owner approves their own runs |
 | 25 | Moving installs to the new address | The owner reinstalls both laptops; no bridge from the staging feed |
+| 26 | Beta's storage key can write stable's channel files | Accepted: Cloudflare cannot scope a key to a folder, and once signing exists an overwrite can only stop stable updating, never install anything |
 
 Signing (section 3.13) is not on this list because it is not a decision to make now: it is added once, right before anyone other than you installs PV.
 
@@ -706,28 +707,29 @@ Updated as steps land. A step is done when its pull request merges and its "How 
 
 | Step | Pull request | State |
 |---|---|---|
-| 0.2 | #529 | open |
-| 1.1 | #530 | open; CI green; Linux x86-64 96.9 MB, macOS arm64 95.1 MB (from 526 MB); start-and-query passed on both |
-| 1.2 | #543 | open, reviewed, CI green; Apple Silicon PHP 8.4 builds again (first since 1 September) |
-| 1.3 | #552, #553 | open, reviewed; four workarounds removed, local-source pre-linking kept; #553 fixes the Linux PHP 8.3/8.4 MongoDB exit crash and bumps PHP to `pv8`. Merge #543, #552, #553 together before the next PHP publish |
-| 1.4 | #534 | open, reviewed, CI green |
-| 1.5 | #532 | open, reviewed, CI green |
-| 1.6 | #535 | open, reviewed, CI green |
-| 1.7 | #531 | open, reviewed, CI green |
-| 1.8 | #536 | open, reviewed, CI green |
-| 1.9 | #539 | open, reviewed, CI green |
-| 1.10 | #541 | open, reviewed, CI green |
-| 1.11 | #538 | open, reviewed, CI green |
-| 1.12 | #542 | open, reviewed, CI green |
-| 1.13 | #537 | open, reviewed, CI green |
-| 1.14 | #533 | open, reviewed, CI green |
-| 1.15 | #540 | open, reviewed, CI green; "green for a week" checkable only after merge |
-| 2.1 | #546 | open, reviewed, CI green (merge before #548) |
-| 2.2 | #548 | open, reviewed, CI green (stacked on #546; manifest floor capped at 0.3.2, the first PV with per-artifact minimums) |
-| 2.3 | #550 | open, reviewed, CI green (stacked on #548) |
-| 2.4–2.6 | — | designed; waiting for owner answers and for #534, #535, #546–#550 to merge |
+| 0.2 | #529 | merged 2026-12-12 |
+| 1.1 | #530 | merged 2026-12-12; CI green; Linux x86-64 96.9 MB, macOS arm64 95.1 MB (from 526 MB); start-and-query passed on both |
+| 1.2 | #543 | merged 2026-12-12; Apple Silicon PHP 8.4 builds again (first since 1 September) |
+| 1.3 | #552, #553 | merged 2026-12-12; four workarounds removed, local-source pre-linking kept; #553 fixes the Linux PHP 8.3/8.4 MongoDB exit crash and bumps PHP to `pv8` |
+| 1.4 | #534 | merged 2026-12-12 |
+| 1.5 | #532 | merged 2026-12-12 |
+| 1.6 | #535 | merged 2026-12-12 |
+| 1.7 | #531 | merged 2026-12-12 |
+| 1.8 | #536 | merged 2026-12-12 |
+| 1.9 | #539 | merged 2026-12-12 |
+| 1.10 | #541 | merged 2026-12-12 |
+| 1.11 | #538 | merged 2026-12-12 |
+| 1.12 | #542 | merged 2026-12-12 |
+| 1.13 | #537 | merged 2026-12-12 |
+| 1.14 | #533 | merged 2026-12-12 |
+| 1.15 | #540 | merged 2026-12-12; "green for a week" checkable only after merge |
+| 2.1 | #546 | merged 2026-12-12 |
+| 2.2 | #548 | merged 2026-12-12; manifest floor capped at 0.3.2, the first PV with per-artifact minimums |
+| 2.3 | #550 | merged 2026-12-12 |
+| 2.4–2.6 | — | designed; owner answers in (decisions 23 to 26); prerequisites merged; not started |
 | 2.11 | #547, #569 | merged; pgvector shipped through #569 (#544 closed as its duplicate); preload table kept until no rollback target reads it |
-| 2.12 | #545, #549, #551 | open, reviewed, CI green |
+| 2.14 (PHP part) | #581, #582 | merged 2026-12-12 with the PHP stack; Intel PHP 8.3, 8.4 and 8.5 build and pass their smoke tests; non-release build inputs pinned. A full Intel build of every resource is still to do |
+| 2.12 | #545, #549, #551 | merged 2026-12-12 |
 
 Corrections found while carrying out the plan:
 
