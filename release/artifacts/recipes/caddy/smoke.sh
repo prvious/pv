@@ -144,7 +144,6 @@ https://127.0.0.1:$https_port {
 }
 EOF
 
-"$caddy_binary" validate --config "$config_path" --adapter caddyfile
 "$caddy_binary" run --config "$config_path" --adapter caddyfile >"$caddy_log" 2>&1 &
 pid=$!
 

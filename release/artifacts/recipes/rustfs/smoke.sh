@@ -108,107 +108,56 @@ trap cleanup 0
   "$data_dir" >"$log_file" 2>&1 &
 pid=$!
 
-endpoint="http://127.0.0.1:$api_port"
-export PV_RUSTFS_SMOKE_ENDPOINT="$endpoint"
-export PV_RUSTFS_SMOKE_ACCESS_KEY="$access_key"
-export PV_RUSTFS_SMOKE_SECRET_KEY="$secret_key"
-export PV_RUSTFS_SMOKE_BUCKET="$bucket"
-
-python3 <<'PY'
-import datetime
+# A signed bucket creation also checks S3 readiness. The Ubuntu 22.04 builder's
+# curl cannot sign this request with the required x-amz-content-sha256 header.
+python3 - "127.0.0.1:$api_port" "$bucket" "$access_key" "$secret_key" <<'PY'
 import hashlib
 import hmac
-import os
 import sys
 import time
-import urllib.error
-import urllib.parse
 import urllib.request
 
-endpoint = os.environ["PV_RUSTFS_SMOKE_ENDPOINT"].rstrip("/")
-access_key = os.environ["PV_RUSTFS_SMOKE_ACCESS_KEY"]
-secret_key = os.environ["PV_RUSTFS_SMOKE_SECRET_KEY"]
-bucket = os.environ["PV_RUSTFS_SMOKE_BUCKET"]
-region = "us-east-1"
-service = "s3"
-
-def sign(key, message):
-    return hmac.new(key, message.encode("utf-8"), hashlib.sha256).digest()
-
-def signing_key(date_stamp):
-    key = ("AWS4" + secret_key).encode("utf-8")
-    key = sign(key, date_stamp)
-    key = sign(key, region)
-    key = sign(key, service)
-    return sign(key, "aws4_request")
-
-def request(method, path):
-    parsed = urllib.parse.urlparse(endpoint)
-    host = parsed.netloc
-    now = datetime.datetime.utcnow()
-    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
-    date_stamp = now.strftime("%Y%m%d")
-    payload_hash = hashlib.sha256(b"").hexdigest()
-    canonical_headers = (
-        f"host:{host}\n"
-        f"x-amz-content-sha256:{payload_hash}\n"
-        f"x-amz-date:{amz_date}\n"
-    )
-    signed_headers = "host;x-amz-content-sha256;x-amz-date"
-    canonical_request = "\n".join([
-        method,
-        path,
-        "",
-        canonical_headers,
-        signed_headers,
-        payload_hash,
-    ])
-    credential_scope = f"{date_stamp}/{region}/{service}/aws4_request"
-    string_to_sign = "\n".join([
-        "AWS4-HMAC-SHA256",
-        amz_date,
-        credential_scope,
-        hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
-    ])
-    signature = hmac.new(
-        signing_key(date_stamp),
-        string_to_sign.encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
-    authorization = (
-        "AWS4-HMAC-SHA256 "
-        f"Credential={access_key}/{credential_scope}, "
+host, bucket, access_key, secret_key = sys.argv[1:]
+path = f"/{bucket}"
+amz_date = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+date = amz_date[:8]
+scope = f"{date}/us-east-1/s3/aws4_request"
+payload_hash = hashlib.sha256(b"").hexdigest()
+signed_headers = "host;x-amz-content-sha256;x-amz-date"
+canonical_request = "\n".join([
+    "PUT", path, "",
+    f"host:{host}",
+    f"x-amz-content-sha256:{payload_hash}",
+    f"x-amz-date:{amz_date}", "",
+    signed_headers, payload_hash,
+])
+request_hash = hashlib.sha256(canonical_request.encode()).hexdigest()
+string_to_sign = f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{request_hash}"
+key = ("AWS4" + secret_key).encode()
+for part in scope.split("/"):
+    key = hmac.digest(key, part.encode(), "sha256")
+signature = hmac.digest(key, string_to_sign.encode(), "sha256").hex()
+request = urllib.request.Request(f"http://{host}{path}", method="PUT", headers={
+    "Authorization": (
+        f"AWS4-HMAC-SHA256 Credential={access_key}/{scope}, "
         f"SignedHeaders={signed_headers}, Signature={signature}"
-    )
-    req = urllib.request.Request(
-        endpoint + path,
-        method=method,
-        headers={
-            "Authorization": authorization,
-            "x-amz-content-sha256": payload_hash,
-            "x-amz-date": amz_date,
-        },
-    )
-    with urllib.request.urlopen(req, timeout=3) as response:
-        return response.status
+    ),
+    "x-amz-content-sha256": payload_hash,
+    "x-amz-date": amz_date,
+})
 
-last_error = None
 for _ in range(20):
     try:
-        status = request("GET", "/")
-        if 200 <= status < 300:
-            break
-    except (OSError, urllib.error.URLError, urllib.error.HTTPError) as error:
+        with urllib.request.urlopen(request, timeout=3) as response:
+            if 200 <= response.status < 300:
+                break
+            last_error = f"HTTP {response.status}"
+    except OSError as error:
         last_error = error
-        time.sleep(1)
+    time.sleep(1)
 else:
-    print(f"RustFS S3 API readiness failed: {last_error}", file=sys.stderr)
+    print(f"RustFS bucket creation failed: {last_error}", file=sys.stderr)
     sys.exit(43)
-
-status = request("PUT", f"/{bucket}")
-if not 200 <= status < 300:
-    print(f"RustFS create bucket returned HTTP {status}", file=sys.stderr)
-    sys.exit(44)
 PY
 
 stop_rustfs

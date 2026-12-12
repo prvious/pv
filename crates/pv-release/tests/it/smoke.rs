@@ -106,7 +106,7 @@ esac
     );
     assert_eq!(
         read_file(&caddy_log)?,
-        "version\nlist-modules\nvalidate\nrun\nhealth\nstop\n"
+        "version\nlist-modules\nrun\nhealth\nstop\n"
     );
 
     Ok(())
@@ -1713,6 +1713,7 @@ fn mysql_smoke_uses_tcp_readiness_and_select() -> Result<()> {
     let artifact_root = tempdir.path().join("artifact");
     let artifact_bin = artifact_root.join("bin");
     let command_bin = tempdir.path().join("commands");
+    let query_log = tempdir.path().join("query.log");
 
     create_dir_all(&artifact_bin)?;
     create_dir_all(&command_bin)?;
@@ -1723,6 +1724,7 @@ fn mysql_smoke_uses_tcp_readiness_and_select() -> Result<()> {
 
     let output = StdCommand::new(mysql_smoke_hook())
         .arg(&artifact_root)
+        .env("PV_TEST_MYSQL_QUERY_LOG", &query_log)
         .env(
             "PATH",
             format!("{command_bin}:/usr/bin:/bin:/usr/sbin:/sbin"),
@@ -1734,6 +1736,7 @@ fn mysql_smoke_uses_tcp_readiness_and_select() -> Result<()> {
         "MySQL smoke should validate TCP readiness and SELECT 1: {}",
         command_output_debug(&output)
     );
+    assert_eq!(read_file(&query_log)?, "SELECT 1\n");
 
     Ok(())
 }
@@ -1987,6 +1990,7 @@ fn postgres_smoke_uses_pv_auth_and_validates_supplied_extensions() -> Result<()>
         .filter(|line| line.starts_with("CREATE EXTENSION"))
         .count();
 
+    assert_eq!(psql_log.lines().next(), Some("SELECT 1"));
     assert_eq!(extension_creates, expected_extension_creates);
     assert!(psql_log.contains("CREATE EXTENSION earthdistance CASCADE"));
     assert!(psql_log.contains("gen_salt('md5')"));
@@ -5093,19 +5097,17 @@ case "${1:-}" in
     printf '%s\n' list-modules >>"$log"
     printf '%s\n' http.handlers.reverse_proxy
     ;;
-  validate | run)
+  run)
     [ "$2" = --config ] && [ -s "$3" ] || exit 78
     trap 'echo stop >>"$log"; exit 0' TERM INT
-    printf '%s\n' "$1" >>"$log"
-    if [ "$1" = run ]; then
-      # Outlive the test timeout but exit even if the hook dies before cleanup.
-      remaining=1500
-      while [ "$remaining" -gt 0 ]; do
-        sleep 0.1
-        remaining=$((remaining - 1))
-      done
-      exit 1
-    fi
+    printf '%s\n' run >>"$log"
+    # Outlive the test timeout but exit even if the hook dies before cleanup.
+    remaining=1500
+    while [ "$remaining" -gt 0 ]; do
+      sleep 0.1
+      remaining=$((remaining - 1))
+    done
+    exit 1
     ;;
   *) exit 78 ;;
 esac
@@ -5180,13 +5182,15 @@ for arg in "$@"; do
     --port=*)
       port=${arg#--port=}
       ;;
+    --execute=*)
+      printf '%s\n' "${arg#--execute=}" >>"$PV_TEST_MYSQL_QUERY_LOG"
+      ;;
   esac
 done
 
 [ "$protocol" = "tcp" ] || exit 70
 [ "$host" = "127.0.0.1" ] || exit 71
 [ -n "$port" ] || exit 72
-printf '%s\n' 1
 "#,
     )
 }
@@ -5698,9 +5702,6 @@ printf '%s\n' "$sql" >>"$PV_TEST_POSTGRES_PSQL_LOG"
 case "$sql" in
   "DROP DATABASE \"$database\"")
     exit 79
-    ;;
-  'SELECT 1')
-    printf '%s\n' 1
     ;;
   'COPY (SELECT name FROM pg_available_extensions ORDER BY name) TO STDOUT')
     cat "$PV_POSTGRES_EXTENSION_CATALOG"

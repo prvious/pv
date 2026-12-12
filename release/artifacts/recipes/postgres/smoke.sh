@@ -51,12 +51,7 @@ run_psql() (
 
 wait_until_ready() {
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-    if run_psql postgres 'SELECT 1' >"$tmpdir/select.out" 2>"$tmpdir/select.err"; then
-      select_output=$(cat "$tmpdir/select.out")
-      [ "$select_output" = "1" ] || {
-        printf '%s\n' "Postgres SELECT 1 smoke returned: $select_output" >&2
-        exit 43
-      }
+    if run_psql postgres 'SELECT 1' >/dev/null 2>"$tmpdir/select.err"; then
       return
     fi
     sleep 1

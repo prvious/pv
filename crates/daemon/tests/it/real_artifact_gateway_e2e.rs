@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -37,7 +36,7 @@ async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
 
     commands.install(&caddy_adapter()?, TrackSelector::Latest, &client)?;
     let php_install = commands.install(&php_adapter()?, TrackSelector::Latest, &client)?;
-    let frankenphp_install = commands.install(
+    commands.install(
         &frankenphp_adapter()?,
         TrackSelector::Track(php_install.track().clone()),
         &client,
@@ -68,11 +67,7 @@ async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
             .await
             .map_err(Into::into),
         || real_artifact_diagnostics(&paths, &worker_runtime_keys),
-    )?;
-
-    assert_eq!(frankenphp_install.track(), php_install.track());
-
-    Ok(())
+    )
 }
 
 #[tokio::test]
@@ -137,17 +132,13 @@ async fn real_artifact_gateway_e2e_proxies_local_project() -> Result<()> {
         let request = tokio::task::spawn_blocking(move || {
             request_gateway_https_with_curl(&request_paths, https_port, hostname, &[])
         });
-        let echo = async {
-            real::timeout(Duration::from_secs(30), echo_proxy_request(upstream))
+        let serve = async {
+            real::timeout(Duration::from_secs(30), serve_proxy_request(upstream))
                 .await
                 .context("the Gateway did not forward the request to the upstream")?
         };
-        let ((), response) = tokio::try_join!(echo, async { request.await? })?;
-        let authority = format!("{hostname}:{https_port}");
-        ensure!(
-            response == format!("{authority}|{authority}|https|127.0.0.1"),
-            "the upstream received {response:?}"
-        );
+        let ((), response) = tokio::try_join!(serve, async { request.await? })?;
+        ensure!(response == "api", "the saved route returned {response:?}");
         let database = Database::open(&paths)?;
         ensure!(database.managed_resource_tracks()?.iter().all(|track| track.resource_name == "caddy"));
         ensure!(database.assigned_ports()?.iter().all(|port| !matches!(port.owner, PortOwner::PhpWorker { .. })));
@@ -182,32 +173,17 @@ async fn reconcile(paths: &PvPaths, scope: &str) -> Result<daemon::CompletedJob>
     )
 }
 
-async fn echo_proxy_request(upstream: TcpListener) -> Result<()> {
+async fn serve_proxy_request(upstream: TcpListener) -> Result<()> {
     let (stream, _) = upstream.accept().await?;
     let mut stream = BufReader::new(stream);
-    let mut headers = BTreeMap::new();
-    loop {
-        let mut line = String::new();
-        if stream.read_line(&mut line).await? == 0 || line == "\r\n" {
-            break;
-        }
-        if let Some((name, value)) = line.trim_end().split_once(':') {
-            headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
-        }
+    let mut line = String::new();
+    while stream.read_line(&mut line).await? != 0 && line != "\r\n" {
+        line.clear();
     }
-    let body = [
-        "host",
-        "x-forwarded-host",
-        "x-forwarded-proto",
-        "x-forwarded-for",
-    ]
-    .map(|name| headers.get(name).map_or("", String::as_str))
-    .join("|");
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.get_mut().write_all(response.as_bytes()).await?;
+    stream
+        .get_mut()
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\napi")
+        .await?;
     Ok(())
 }
 

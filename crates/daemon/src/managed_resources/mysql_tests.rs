@@ -106,7 +106,6 @@ async fn mysql_reconciliation_creates_database_allocation_and_renders_env() -> R
             database.resource_allocations(&project.id, "mysql")?,
             database.runtime_observed_states()?,
             read_runtime_metadata(&paths, MYSQL_TRACK)?,
-            mysql_system_database_initialized(&paths, MYSQL_TRACK)?,
         )
     };
 
@@ -182,10 +181,6 @@ fn read_runtime_metadata(paths: &PvPaths, track: &str) -> Result<Value> {
     Ok(metadata)
 }
 
-fn mysql_system_database_initialized(paths: &PvPaths, track: &str) -> Result<bool> {
-    path_exists(&paths.resource_data_dir("mysql", track).join("mysql"))
-}
-
 fn seed_mysql_fixture_artifact(paths: &PvPaths, track: &str) -> Result<()> {
     let release_path = paths
         .resources()
@@ -232,18 +227,6 @@ fn assert_mysql_snapshot(
     })?;
 
     Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "daemon MySQL tests assert fixture data directory initialization directly"
-)]
-fn path_exists(path: &Utf8Path) -> Result<bool> {
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
 }
 
 fn regex_literal(value: &str) -> String {

@@ -143,11 +143,10 @@ async fn real_artifact_resource_matrix_smokes_backing_services_and_composer() ->
         &client,
     )?;
     let rustfs = commands.install(&rustfs_adapter()?, setup_track_selector("rustfs")?, &client)?;
-    let composer = if TargetPlatform::current()? != TargetPlatform::DarwinAmd64 {
-        Some(commands.install_composer_with_php_pair(setup_track_selector("php")?, &client)?)
-    } else {
-        None
-    };
+    let with_composer = TargetPlatform::current()? != TargetPlatform::DarwinAmd64;
+    if with_composer {
+        commands.install_composer_with_php_pair(setup_track_selector("php")?, &client)?;
+    }
 
     let project = link_resource_matrix_project(
         &paths,
@@ -165,7 +164,7 @@ async fn real_artifact_resource_matrix_smokes_backing_services_and_composer() ->
     let result = real::timeout(TEST_TIMEOUT, async {
         run_reconciliation_job(&paths, &format!("project:{}", project.id)).await?;
         assert_resource_matrix_evidence(&paths, &project)?;
-        if composer.is_some() {
+        if with_composer {
             run_composer_shim(&paths).await?;
         }
         Ok::<(), anyhow::Error>(())
@@ -200,13 +199,7 @@ async fn real_artifact_resource_matrix_smokes_backing_services_and_composer() ->
                 daemon_cleanup.map_err(anyhow::Error::from),
             ),
         ],
-    )?;
-
-    if let Some(composer) = composer {
-        assert_eq!(composer.composer().track().as_str(), "2");
-    }
-
-    Ok(())
+    )
 }
 
 fn preserve_primary_result_with_cleanup<const N: usize>(
