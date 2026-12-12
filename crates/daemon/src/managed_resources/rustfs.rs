@@ -6,10 +6,6 @@ use aws_sdk_s3::operation::create_bucket::CreateBucketError;
 use aws_sdk_s3::types::{Delete, ObjectIdentifier};
 use aws_sdk_s3::{Client, Config};
 use aws_smithy_http_client::Builder as HttpClientBuilder;
-use object_store::ObjectStoreExt;
-use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
-use object_store::client::ClientConfigKey;
-use object_store::path::Path;
 use state::{
     Database, EnvContextValues, PvPaths, ResourceAllocationRecord, ResourceAllocationStatus,
     fs::{ensure_user_dir, write_sensitive_file},
@@ -24,8 +20,6 @@ use crate::{DaemonError, ProcessSpec, ReadinessCheck};
 const RESOURCE_NAME: &str = "rustfs";
 const ACCESS_KEY: &str = "pv-rustfs";
 const REGION: &str = "us-east-1";
-pub(super) const PROBE_OBJECT: &str = "__pv_rustfs_probe";
-pub(super) const PROBE_CONTENT: &str = "pv rustfs probe";
 const PORTS: &[ManagedResourcePortSpec] = &[
     ManagedResourcePortSpec {
         name: "api",
@@ -126,8 +120,7 @@ impl ManagedResourceRuntimeAdapter for RustfsRuntimeAdapter {
 
             for allocation in allocations {
                 let bucket = allocation.generated_name.as_str();
-                create_bucket(&client, bucket).await?;
-                verify_object_operations(resource_env, bucket).await?;
+                ensure_bucket(&client, bucket).await?;
                 if allocation.status == ResourceAllocationStatus::Ready {
                     continue;
                 }
@@ -265,60 +258,24 @@ fn process_environment(
     ]))
 }
 
-pub(super) async fn create_bucket(client: &Client, bucket: &str) -> Result<(), DaemonError> {
-    match client.create_bucket().bucket(bucket).send().await {
-        Ok(_output) => Ok(()),
-        Err(error) if bucket_already_exists(&error) => Ok(()),
-        Err(error) => Err(rustfs_admin_error(
+async fn ensure_bucket(client: &Client, bucket: &str) -> Result<(), DaemonError> {
+    if let Err(error) = client.create_bucket().bucket(bucket).send().await
+        && !bucket_already_exists(&error)
+    {
+        return Err(rustfs_admin_error(
             format!("failed to create bucket `{bucket}`"),
             error,
-        )),
+        ));
     }
-}
 
-pub(super) async fn verify_object_operations(
-    resource_env: &EnvContextValues,
-    bucket: &str,
-) -> Result<(), DaemonError> {
-    let store = AmazonS3Builder::new()
-        .with_config(AmazonS3ConfigKey::Region, REGION)
-        .with_config(AmazonS3ConfigKey::Bucket, bucket)
-        .with_config(
-            AmazonS3ConfigKey::AccessKeyId,
-            required_env_value(resource_env, "access_key")?,
-        )
-        .with_config(
-            AmazonS3ConfigKey::SecretAccessKey,
-            required_env_value(resource_env, "secret_key")?,
-        )
-        .with_config(
-            AmazonS3ConfigKey::Endpoint,
-            required_env_value(resource_env, "endpoint")?,
-        )
-        .with_config(AmazonS3ConfigKey::VirtualHostedStyleRequest, "false")
-        .with_config(
-            AmazonS3ConfigKey::Client(ClientConfigKey::AllowHttp),
-            "true",
-        )
-        .build()
-        .map_err(|source| rustfs_admin_error("failed to configure object store", source))?;
-    let path = Path::from(PROBE_OBJECT);
-
-    store
-        .put(&path, PROBE_CONTENT.to_string().into())
+    client
+        .head_bucket()
+        .bucket(bucket)
+        .send()
         .await
         .map_err(|source| {
-            rustfs_admin_error(
-                format!("failed to write probe object in `{bucket}`"),
-                source,
-            )
+            rustfs_admin_error(format!("failed to access bucket `{bucket}`"), source)
         })?;
-    store.head(&path).await.map_err(|source| {
-        rustfs_admin_error(
-            format!("failed to read probe object metadata in `{bucket}`"),
-            source,
-        )
-    })?;
 
     Ok(())
 }

@@ -13,7 +13,7 @@ use crate::{
     managed_resources::{
         ManagedResourceAllocationFuture, ManagedResourceInstallOptions, ManagedResourcePortSpec,
         ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeCatalog,
-        ManagedResourceRuntimeContext, RESOURCE_READINESS_TIMEOUT,
+        ManagedResourceRuntimeContext, RESOURCE_READINESS_TIMEOUT, RESOURCE_STARTUP_TIMEOUT,
         mysql::{RecordingMysqlAdmin, mysql_runtime_catalog_with_recording_admin},
         reconcile_persisted_resource_track_for_projects_with_progress,
         redis::RedisRuntimeAdapter,
@@ -23,7 +23,6 @@ use crate::{
     reconciliation::{EnqueueResult, ReconciliationQueue, ReconciliationScope},
 };
 use anyhow::{Context, Result, anyhow, bail};
-use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
@@ -2715,7 +2714,7 @@ async fn rustfs_reconciliation_creates_bucket_and_renders_env() -> Result<()> {
         (
             read_dotenv(&project)?,
             database.managed_resource_track("rustfs", RUSTFS_TRACK)?,
-            read_optional_rustfs_probe(&paths, &allocation.generated_name).await?,
+            rustfs_bucket_exists(&paths, &allocation.generated_name).await?,
             allocations,
             database.assigned_ports()?,
             database.runtime_observed_states()?,
@@ -2759,10 +2758,14 @@ async fn rustfs_ready_allocation_reconciliation_repairs_missing_bucket_and_prese
 
         (allocation.generated_name.clone(), allocation.env.clone())
     };
-    delete_rustfs_bucket(&paths, &bucket).await?;
+    // Deleting the bucket directly also verifies that reconciliation left it empty.
+    rustfs_client(&paths)?
+        .delete_bucket()
+        .bucket(&bucket)
+        .send()
+        .await?;
 
     reconcile_project_env_with_rustfs_runtime_catalog(&paths, &project.id).await?;
-    let repaired_probe = read_optional_rustfs_probe(&paths, &bucket).await?;
     let snapshot = {
         let database = Database::open(&paths)?;
         let allocations = database.resource_allocations(&project.id, "rustfs")?;
@@ -2774,17 +2777,11 @@ async fn rustfs_ready_allocation_reconciliation_repairs_missing_bucket_and_prese
             allocation.env, allocation_env_before,
             "Ready RustFS allocation env should not change during drift repair"
         );
-        assert_eq!(
-            repaired_probe,
-            Some("pv rustfs probe".to_string()),
-            "Ready RustFS allocation reconciliation should verify object access"
-        );
 
         (
             read_dotenv(&project)?,
             allocations,
             rustfs_bucket_exists(&paths, &bucket).await?,
-            repaired_probe,
         )
     };
 
@@ -3210,7 +3207,7 @@ async fn failed_ready_allocation_rechecks_block_unrelated_resource_env_refresh()
                 expected.updated_at.clone_from(&actual.updated_at);
             }
             phase_checks.extend([
-                ("real repair preserves allocation identity and env", repaired.0 == repaired_allocations && read_optional_rustfs_probe(&paths, &bucket).await? == Some("pv rustfs probe".to_owned())),
+                ("real repair preserves allocation identity and env", repaired.0 == repaired_allocations && rustfs_bucket_exists(&paths, &bucket).await?),
                 ("real repair renders pending env change", repaired.1 == initial.1.replace("REVISION=initial", "REVISION=changed") && repaired.2.as_ref().is_some_and(|state| state.status == ProjectEnvObservedStatus::Rendered)),
                 ("real repair covers both verified Projects", repaired_job.0 == JobStatus::Succeeded && repaired_job.2 == BTreeSet::from([
                     ("resource".to_owned(), "rustfs:1.0".to_owned()), ("project".to_owned(), healthy.id.clone()), ("project".to_owned(), broken.id.clone()),
@@ -3308,6 +3305,41 @@ async fn rustfs_runtime_receives_private_credentials_without_persisting_them() -
         "rustfs_runtime_receives_private_credentials_without_persisting_them",
         (first_snapshot, restarted_snapshot),
     )?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn adopted_resource_keeps_the_short_readiness_timeout() -> Result<()> {
+    let tempdir = tempdir()?;
+    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let project = link_project(
+        &paths,
+        &tempdir.path().join("project"),
+        "acme.test",
+        "mailpit:\n  version: '1.0'\n",
+    )?;
+    let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
+    seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
+    seed_mailpit_runtime_ports(&paths, FAKE_MAILPIT_TRACK)?;
+    reconcile_project_env_with_fake_runtime_catalog(&paths, &project.id).await?;
+
+    // Keep the process spec identical but request a route the running fake does not serve.
+    let catalog = super::fake_unready_runtime_catalog(OFFLINE_TEST_MANIFEST_URL)?;
+    let clock = clock::install_fake_for_test();
+    let (result, advanced) = tokio::join!(
+        crate::project_env::reconcile_project_env_with_catalog(&paths, &project.id, &catalog),
+        clock.advance_when_waiting(&RESOURCE_READINESS_TIMEOUT),
+    );
+    advanced?;
+    runtimes.cleanup().await?;
+    assert!(matches!(
+        result,
+        Err(DaemonError::ReadinessTimedOut {
+            timeout_ms: 15_000,
+            ..
+        })
+    ));
 
     Ok(())
 }
@@ -4506,7 +4538,7 @@ async fn reconcile_project_env_with_unready_fake_runtime_catalog(
     project_id: &str,
 ) -> Result<(), DaemonError> {
     let catalog = super::fake_unready_runtime_catalog(resources::default_artifact_manifest_url())?;
-    clock::install_fake_for_test().advance_when_waiting_in_background(&RESOURCE_READINESS_TIMEOUT);
+    clock::install_fake_for_test().advance_when_waiting_in_background(&RESOURCE_STARTUP_TIMEOUT);
 
     crate::project_env::reconcile_project_env_with_catalog(paths, project_id, &catalog).await?;
 
@@ -4549,7 +4581,7 @@ async fn reconcile_project_env_with_unready_postgres_runtime_catalog(
                 clock::poll(Duration::from_millis(10)).await;
             }
             fake_clock
-                .advance_when_waiting(&RESOURCE_READINESS_TIMEOUT)
+                .advance_when_waiting(&RESOURCE_STARTUP_TIMEOUT)
                 .await?;
             Ok::<_, anyhow::Error>(())
         }),
@@ -4787,20 +4819,6 @@ fn rustfs_client(paths: &PvPaths) -> Result<aws_sdk_s3::Client> {
     Ok(super::rustfs::s3_client(&track.env)?)
 }
 
-/// Removes a bucket and its probe behind PV's back.
-async fn delete_rustfs_bucket(paths: &PvPaths, bucket: &str) -> Result<()> {
-    let client = rustfs_client(paths)?;
-    client
-        .delete_object()
-        .bucket(bucket)
-        .key(super::rustfs::PROBE_OBJECT)
-        .send()
-        .await?;
-    client.delete_bucket().bucket(bucket).send().await?;
-
-    Ok(())
-}
-
 async fn stop_recorded_rustfs_runtime(paths: &PvPaths) -> Result<()> {
     if let Some(process) = ProcessSupervisor::new(paths.clone())
         .adopt_recorded(&paths.resource_runtime_metadata("rustfs", RUSTFS_TRACK))?
@@ -4836,22 +4854,6 @@ async fn rustfs_bucket_exists(paths: &PvPaths, bucket: &str) -> Result<bool> {
         {
             Ok(false)
         }
-        Err(error) => Err(error.into()),
-    }
-}
-
-async fn read_optional_rustfs_probe(paths: &PvPaths, bucket: &str) -> Result<Option<String>> {
-    let probe = rustfs_client(paths)?
-        .get_object()
-        .bucket(bucket)
-        .key(super::rustfs::PROBE_OBJECT)
-        .send()
-        .await;
-    match probe {
-        Ok(output) => Ok(Some(String::from_utf8(
-            output.body.collect().await?.to_vec(),
-        )?)),
-        Err(error) if matches!(error.code(), Some("NoSuchKey" | "NoSuchBucket")) => Ok(None),
         Err(error) => Err(error.into()),
     }
 }

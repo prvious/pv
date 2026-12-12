@@ -292,7 +292,7 @@ PV writes runtime records atomically by writing temporary files and renaming the
 
 PV uses resource-specific readiness checks after starting child processes instead of treating a running PID as ready. The Gateway is ready once it answers its health route over HTTP and HTTPS, with a certificate from PV's CA. Each PHP worker's root config includes a PV-owned site, `http://pv-worker.localhost:<port>`, whose `/__pv/health` route Caddy answers with `pv-worker-health-v1:<port>`. Worker readiness, the no-op fast path, and the health tick all request that route, so readiness proves the worker serves its current config on its port. Caddy answers it without running PHP, so it doesn't detect PHP that stopped behind a running worker. Other examples include the internal DNS resolver answering a `.test` query, MySQL/Postgres accepting connections, Redis responding to ping, and Mailpit/RustFS responding on their HTTP ports.
 
-PV uses a default 15-second readiness timeout per child process, with resource-specific overrides only if a Managed Resource consistently needs longer. The Gateway and PHP workers get 60 seconds to become ready after they start, because a first launch of a newly installed binary can be slow while macOS scans it, and 5 seconds after a config reload, since `POST /load` returns only once Caddy runs the new config. `POST /load` keeps the admin client's own timeouts and is never shortened to fit a readiness budget; readiness polling, including `GET /config/`, stays within its budget. If readiness fails, PV marks that runtime failed or degraded and includes the readiness failure in observed state and logs.
+PV gives newly started Managed Resource tracks extra time for crash recovery. Checks of already running tracks use a shorter timeout. The Gateway and PHP workers get 60 seconds to become ready after they start, because a first launch of a newly installed binary can be slow while macOS scans it, and 5 seconds after a config reload, since `POST /load` returns only once Caddy runs the new config. `POST /load` keeps the admin client's own timeouts and is never shortened to fit a readiness budget; readiness polling, including `GET /config/`, stays within its budget. If readiness fails, PV marks that runtime failed or degraded and includes the readiness failure in observed state and logs.
 
 Before reconciliation starts a runtime, PV stops and releases any monitor already running for it, including one left without a record by a cancelled start or daemon death, and only then checks whether something else holds the runtime's ports. PV logs a held exit status to the daemon log before it releases the monitor. When a monitor itself died, PV stops its runtime only if the recorded runtime identity and boot session still match.
 
@@ -1279,11 +1279,11 @@ For resources that normalize allocation names when generating underlying Resourc
 
 RustFS bucket names are generated when the Resource allocation is first created and then stored in `pv.db`. If the Project's primary hostname changes later, PV keeps using the existing stored bucket name instead of renaming the bucket or creating a new bucket.
 
-PV manages RustFS buckets through S3-compatible APIs from PV's Rust code. PV should try the `object_store` crate first if it supports the bucket create/check operations PV needs against RustFS. If `object_store` cannot perform the required RustFS operations cleanly, PV may fall back to the AWS SDK for Rust. PV v1 does not include `mc` as a Managed Resource just to manage RustFS.
+PV manages RustFS buckets through S3-compatible APIs from PV's Rust code. PV v1 does not include `mc` as a Managed Resource just to manage RustFS.
 
 PV uses path-style S3 addressing for local RustFS endpoints, such as `http://127.0.0.1:<port>/<bucket>`, instead of virtual-hosted bucket subdomains. This avoids extra local hostname, certificate, and Gateway routing requirements for buckets.
 
-After creating or confirming a RustFS Resource allocation bucket, PV checks that the bucket exists and is accessible with the credentials PV will render for the Project.
+After creating or confirming a RustFS Resource allocation bucket, PV checks that the bucket exists and is accessible with the credentials PV will render for the Project. This check leaves the bucket contents unchanged.
 
 Each Managed Resource uses a generic `allocations:` map for Project-specific Resource allocations. Allocation names are scoped to the Project and Managed Resource. PV does not require an allocation `type` field in v1.
 
@@ -1299,7 +1299,7 @@ PV v1 does not automatically garbage-collect orphaned Resource allocations. The 
 
 PV uses readable Project-slug-based generated names for user-visible Resource allocation objects. SQL database names use `<project_slug>_<allocation_name>`, RustFS bucket names use `<project-slug>-<allocation_name>`, and Redis prefixes use `<project-slug>.<allocation>.`. These names are generated at first allocation creation and stored in `pv.db`; reconciliation always reuses the persisted `generated_name` and never renames an existing database, bucket, or prefix.
 
-PV applies a hard 63-character maximum to generated Resource allocation object names in v1. If the generated SQL database name, Redis prefix, or RustFS bucket name would exceed 63 characters, PV fails Project config/reconciliation with a clear error. PV does not truncate, hash, or silently rewrite generated Resource allocation names in v1.
+PV limits generated SQL database names to 55 bytes to leave room for Laravel’s parallel test suffix through `_test_99`. Redis prefixes and RustFS bucket names have a 63-byte limit. If a generated name exceeds its limit, PV fails Project config/reconciliation with a clear error. PV does not truncate, hash, or silently rewrite generated Resource allocation names in v1.
 
 If a Resource allocation is removed from Project config and later re-added with the same name for the same Project and Managed Resource, PV reuses the same stored generated Resource allocation object name and reconnects to the existing underlying object when it still exists.
 
@@ -1387,6 +1387,8 @@ rustfs:
   version: "latest"
   env:
     AWS_ENDPOINT: "${endpoint}"
+    AWS_DEFAULT_REGION: "us-east-1"
+    AWS_USE_PATH_STYLE_ENDPOINT: "true"
   allocations:
     uploads:
       env:

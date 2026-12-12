@@ -21,7 +21,4 @@ expression: snapshot
         },
     ],
     true,
-    Some(
-        "pv rustfs probe",
-    ),
 )

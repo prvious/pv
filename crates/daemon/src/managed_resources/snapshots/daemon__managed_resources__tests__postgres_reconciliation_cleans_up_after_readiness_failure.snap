@@ -3,7 +3,7 @@ source: crates/daemon/src/managed_resources/tests.rs
 expression: snapshot
 ---
 (
-    "Err(\n    PostgresRuntimeStartFailed {\n        config: \"<tempdir>/home/.pv/resources/postgres/16/etc/postgresql.conf\",\n        log: \"<tempdir>/home/.pv/logs/resources/postgres/16.log\",\n        source: ReadinessTimedOut {\n            check: \"async:sql:postgres:admin\",\n            timeout_ms: 15000,\n            last_error: Some(\n                \"deadline has elapsed\",\n            ),\n        },\n    },\n)",
+    "Err(\n    PostgresRuntimeStartFailed {\n        config: \"<tempdir>/home/.pv/resources/postgres/16/etc/postgresql.conf\",\n        log: \"<tempdir>/home/.pv/logs/resources/postgres/16.log\",\n        source: ReadinessTimedOut {\n            check: \"async:sql:postgres:admin\",\n            timeout_ms: 120000,\n            last_error: Some(\n                \"deadline has elapsed\",\n            ),\n        },\n    },\n)",
     None,
     [
         RuntimeObservedStateRecord {
@@ -13,7 +13,7 @@ expression: snapshot
             },
             status: Failed,
             message: Some(
-                "PostgreSQL failed to start: readiness check `async:sql:postgres:admin` timed out after 15000ms; last error: Some(\"deadline has elapsed\"). Check <tempdir>/home/.pv/resources/postgres/16/etc/postgresql.conf and see the track log at <tempdir>/home/.pv/logs/resources/postgres/16.log",
+                "PostgreSQL failed to start: readiness check `async:sql:postgres:admin` timed out after 120000ms; last error: Some(\"deadline has elapsed\"). Check <tempdir>/home/.pv/resources/postgres/16/etc/postgresql.conf and see the track log at <tempdir>/home/.pv/logs/resources/postgres/16.log",
             ),
             observed_at: "<timestamp>",
         },

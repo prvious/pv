@@ -81,7 +81,7 @@ fn project_init_maps_only_clear_composer_php_constraints() -> Result<()> {
 #[test]
 fn project_init_generates_resource_defaults_with_prefixed_secondary_allocations() -> Result<()> {
     type Selections<'a> = &'a [(ProjectInitResourceName, &'a [&'a str])];
-    let cases: [(&str, Option<&str>, Selections<'_>); 2] = [
+    let cases: [(&str, Option<&str>, Selections<'_>); 3] = [
         (
             "project_init_generates_resource_defaults_with_prefixed_secondary_allocations",
             None,
@@ -100,6 +100,11 @@ fn project_init_generates_resource_defaults_with_prefixed_secondary_allocations(
                 (ProjectInitResourceName::Mysql, &["reporting", "analytics"]),
                 (ProjectInitResourceName::Postgres, &["app", "warehouse"]),
             ],
+        ),
+        (
+            "project_init_keeps_rustfs_connection_keys_unprefixed_beside_an_inherited_region",
+            Some("env:\n  AWS_DEFAULT_REGION: eu-west-1\n"),
+            &[(ProjectInitResourceName::Rustfs, &["uploads"])],
         ),
     ];
 

@@ -4259,7 +4259,7 @@ mod tests {
             let catalog =
                 crate::managed_resources::fake_unready_runtime_catalog(OFFLINE_TEST_MANIFEST_URL)?;
             platform::clock::install_fake_for_test().advance_when_waiting_in_background(
-                &crate::managed_resources::RESOURCE_READINESS_TIMEOUT,
+                &crate::managed_resources::RESOURCE_STARTUP_TIMEOUT,
             );
             let scope = ReconciliationScope::resource("mailpit", MAILPIT_TEST_TRACK)?;
             let ReconciliationScope::Resource { name, track } = &scope else {

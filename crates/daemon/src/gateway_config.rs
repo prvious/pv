@@ -179,8 +179,10 @@ pub fn render_gateway_project_config(route: &GatewayProjectRoute) -> Result<Stri
             output.push_str(&format!("    reverse_proxy 127.0.0.1:{port} {{\n"));
             output.push_str("        header_up Host {host}\n");
             output.push_str("        header_up X-Forwarded-Host {host}\n");
-            output.push_str("        header_up X-Forwarded-Proto {scheme}\n");
-            output.push_str("        header_up X-Forwarded-For {remote_host}\n");
+            // An explicit transport lets Caddy close idle worker connections on reload.
+            output.push_str("        transport http {\n");
+            output.push_str("            keepalive 2m\n");
+            output.push_str("        }\n");
             output.push_str("    }\n");
         }
         GatewayUpstream::Proxy(_) => {

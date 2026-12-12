@@ -3,6 +3,9 @@ use crate::identity::ResourceName;
 use crate::registry;
 
 const MAX_GENERATED_ALLOCATION_NAME_LEN: usize = 63;
+// Leave room for Laravel's `_test_99` suffix. Postgres truncates identifiers at 63 bytes,
+// which can send parallel workers to the same database.
+const MAX_SQL_DATABASE_NAME_LEN: usize = 55;
 
 /// Resource-specific allocation object created for a linked Project.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,28 +79,31 @@ pub fn generated_allocation_name(
             resource: descriptor.name().to_string(),
         });
     };
-    let generated_name = match allocation_kind {
-        ResourceAllocationKind::SqlDatabase => {
+    let (generated_name, max) = match allocation_kind {
+        ResourceAllocationKind::SqlDatabase => (
             format!(
                 "{}_{}",
                 project_slug.replace('-', "_"),
                 allocation_name.replace('-', "_")
-            )
-        }
-        ResourceAllocationKind::RedisPrefix => {
-            format!("{}.{}.", project_slug, allocation_name.replace('_', "-"))
-        }
-        ResourceAllocationKind::RustfsBucket => {
-            format!("{}-{}", project_slug, allocation_name.replace('_', "-"))
-        }
+            ),
+            MAX_SQL_DATABASE_NAME_LEN,
+        ),
+        ResourceAllocationKind::RedisPrefix => (
+            format!("{}.{}.", project_slug, allocation_name.replace('_', "-")),
+            MAX_GENERATED_ALLOCATION_NAME_LEN,
+        ),
+        ResourceAllocationKind::RustfsBucket => (
+            format!("{}-{}", project_slug, allocation_name.replace('_', "-")),
+            MAX_GENERATED_ALLOCATION_NAME_LEN,
+        ),
     };
 
-    if generated_name.len() > MAX_GENERATED_ALLOCATION_NAME_LEN {
+    if generated_name.len() > max {
         return Err(ResourcesError::GeneratedAllocationNameTooLong {
             resource: descriptor.name().to_string(),
             allocation: allocation_name.to_string(),
             generated: generated_name,
-            max: MAX_GENERATED_ALLOCATION_NAME_LEN,
+            max,
         });
     }
 
