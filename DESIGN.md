@@ -217,6 +217,8 @@ Linux setup checks sudo, certutil, the user's systemd session and an active syst
 
 The default setup install set includes Caddy track `2` independently, the manifest default PHP/FrankenPHP pair, MySQL, PostgreSQL, Redis, Mailpit, and RustFS, plus Composer track `2`. Downloads should run in parallel where possible. `pv setup` does not install every track listed in the manifest.
 
+Setup records a default Managed Resource only if PV has never recorded any track for that resource, so reinstalling respects earlier uninstalls and existing track choices.
+
 For PHP tracks, setup/install installs both standalone PHP artifacts for CLI/PATH shims and FrankenPHP artifacts for Project-serving workers. Caddy is a separate core resource and is not part of a PHP track pair.
 
 `pv php:install <track>` installs both standalone PHP and FrankenPHP artifacts for that PHP track.
@@ -507,6 +509,8 @@ If Project config asks for a PHP version that is not installed, daemon reconcili
 `pv php:use <track>` sets the current linked Project's PHP track. It resolves and validates the current Project config, installs the standalone PHP and matching FrankenPHP artifacts for the resolved track, updates the preferred Project config file (`pv.yml` when present, otherwise `pv.yaml`, otherwise a new `pv.yml`), and records the resolved concrete track in `pv.db`. It requests system reconciliation when either installed artifact path changes, so all Projects using the track get their updated PHP overlays and workers. If both artifact paths stay the same, it requests Project reconciliation.
 
 `pv php:use <track> --global` sets the global default PHP track. It resolves the requested track, installs the standalone PHP and matching FrankenPHP artifacts, then records the resolved concrete track in `pv.db`. The global default is used outside linked Projects and by linked Projects without `php` in Project config.
+
+Setup records the machine's global PHP track once a matching PHP and FrankenPHP pair is installed, using the manifest default on a fresh machine, and only `pv php:use <track> --global` changes it afterward.
 
 Both Project and global `php:use` install the missing standalone PHP and FrankenPHP artifacts before recording the selection. If installation fails, the selection is not changed. `pv php:install [track]` installs the standalone PHP and FrankenPHP pair without changing any Project or global selection.
 

@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -23,7 +23,9 @@ use platform::{
     PRIVILEGED_HELPER_VERSION, PrivilegedHelperStatus, ResolverConfig, ResolverFileState,
     generate_local_ca,
 };
-use resources::{ResourceHttpClient, ResourcesError, TargetPlatform};
+use resources::{
+    ManagedResourceCommands, ResourceHttpClient, ResourcesError, TargetPlatform, TrackSelector,
+};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use state::{Database, ManagedResourceDesiredState, PortOwner, PvPaths, StateError};
@@ -258,6 +260,11 @@ impl Environment for TestEnvironment {
 
     fn open_url(&self, _url: &str) -> io::Result<()> {
         Ok(())
+    }
+
+    fn exec(&self, program: &Path, _args: &[String]) -> io::Result<ExitCode> {
+        lock(&self.operations).push(format!("exec {}", program.display()));
+        Ok(ExitCode::SUCCESS)
     }
 
     fn daemon_registration_path(&self) -> PathBuf {
@@ -523,6 +530,207 @@ fn setup_no_path_configures_system_integrations_and_waits_for_reconciliation() -
     });
 
     Ok(())
+}
+
+#[test]
+fn setup_preserves_default_resource_uninstall_intent() -> anyhow::Result<()> {
+    for (installed_php_tracks, selected_php, expected_php) in [
+        (&[][..], None, "8.5"),
+        (&["8.3", "8.4"][..], None, "8.4"),
+        (&["8.3", "8.4"][..], Some("8.3"), "8.3"),
+    ] {
+        assert_setup_preserves_resource_intent(installed_php_tracks, selected_php, expected_php)?;
+    }
+    Ok(())
+}
+
+fn assert_setup_preserves_resource_intent(
+    installed_php_tracks: &[&str],
+    selected_php: Option<&str>,
+    expected_php: &str,
+) -> anyhow::Result<()> {
+    let tempdir = tempdir()?;
+    let fixture = Fixture::new(tempdir.path());
+    seed_bundled_helper_metadata(&fixture)?;
+    let setup = |manifest| -> anyhow::Result<()> {
+        fixture.environment.script_manifest_text(manifest);
+        let daemon = DaemonFixture::start(&fixture.paths)?;
+        let output = run_pv(&["setup", "--no-path"], fixture.environment.as_ref())?;
+        daemon.finish()?;
+        assert_eq!(output.exit_code, ExitCode::SUCCESS);
+        Ok(())
+    };
+
+    let mut expected_tracks = expected_setup_tracks_except(&[]);
+    if !installed_php_tracks.is_empty() {
+        expected_tracks = expected_setup_tracks_except(&["frankenphp", "php"]);
+        for resource in ["frankenphp", "php"] {
+            for &track in installed_php_tracks {
+                expected_tracks.push((
+                    resource.to_owned(),
+                    track.to_owned(),
+                    ManagedResourceDesiredState::Installed,
+                ));
+            }
+        }
+        expected_tracks.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
+        let mut database = Database::open(&fixture.paths)?;
+        for (resource, track, _) in &expected_tracks {
+            let version = format!("{track}.0-pv1");
+            let release = fixture
+                .paths
+                .resources()
+                .join(format!("{resource}/{track}/releases/{version}"));
+            database
+                .record_managed_resource_track_installed(resource, track, &version, &release)?;
+            match resource.as_str() {
+                "php" => write_file(&release.join("bin/php"), "fixture executable\n")?,
+                "composer" => write_file(&release.join("composer.phar"), "fixture executable\n")?,
+                _ => {}
+            }
+        }
+        if let Some(track) = selected_php {
+            database.record_global_php_default_track(track)?;
+        }
+    }
+
+    if installed_php_tracks.is_empty() {
+        script_setup_manifest(&fixture)?;
+        let daemon = setup_daemon_installing_php(&fixture, expected_php)?;
+        let output = run_pv(&["setup", "--no-path"], fixture.environment.as_ref())?;
+        daemon.finish()?;
+        assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
+    } else {
+        setup(setup_manifest_json()?)?;
+    }
+    assert_eq!(observed_setup_tracks(&fixture.paths)?, expected_tracks);
+    assert_eq!(
+        Database::open(&fixture.paths)?
+            .global_php_default_track()?
+            .as_deref(),
+        Some(expected_php)
+    );
+    if !installed_php_tracks.is_empty() {
+        let executable = fixture.paths.resources().join(format!(
+            "php/{expected_php}/releases/{expected_php}.0-pv1/bin/php"
+        ));
+        for shim in ["shim:php", "shim:composer"] {
+            let output = run_pv(&[shim, "--version"], fixture.environment.as_ref())?;
+            assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
+            assert_eq!(
+                fixture.environment.operations().last(),
+                Some(&format!("exec {executable}"))
+            );
+        }
+    }
+    Database::open(&fixture.paths)?.record_managed_resource_track_installed(
+        "redis",
+        "8.8",
+        "8.8.0-pv1",
+        &fixture
+            .paths
+            .resources()
+            .join("redis/8.8/releases/8.8.0-pv1"),
+    )?;
+    let output = run_pv(
+        &["redis:uninstall", "8.8", "--force", "--prune"],
+        fixture.environment.as_ref(),
+    )?;
+    assert_eq!(output.exit_code, ExitCode::SUCCESS);
+
+    let previous_tracks = observed_setup_tracks(&fixture.paths)?;
+    for (php_default, postgres_default, redis_default) in
+        [("8.5", "18", "8.8"), ("8.4", "17", "7.2")]
+    {
+        setup(setup_manifest_with_defaults(
+            php_default,
+            postgres_default,
+            redis_default,
+        )?)?;
+        assert_eq!(observed_setup_tracks(&fixture.paths)?, previous_tracks);
+        let redis = Database::open(&fixture.paths)?.managed_resource_track("redis", "8.8")?;
+        assert_eq!(redis.desired_state, ManagedResourceDesiredState::Removed);
+        assert!(redis.removal_force);
+        assert!(redis.removal_prune);
+        assert_eq!(
+            Database::open(&fixture.paths)?
+                .global_php_default_track()?
+                .as_deref(),
+            Some(expected_php)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn setup_saves_the_older_php_track_only_after_its_pair_is_installed() -> anyhow::Result<()> {
+    let tempdir = tempdir()?;
+    let fixture = Fixture::new(tempdir.path());
+    seed_bundled_helper_metadata(&fixture)?;
+    let mut database = Database::open(&fixture.paths)?;
+    for resource in ["php", "frankenphp"] {
+        database.record_managed_resource_track_desired(
+            resource,
+            "8.4",
+            ManagedResourceDesiredState::Installed,
+        )?;
+    }
+    database.record_managed_resource_track_installed(
+        "php",
+        "8.4",
+        "8.4.0-pv1",
+        &fixture.paths.resources().join("php/8.4/releases/8.4.0-pv1"),
+    )?;
+    drop(database);
+    script_setup_manifest(&fixture)?;
+    let daemon = DaemonFixture::start_with_job(&fixture.paths, "php install", || {
+        anyhow::bail!("fixture could not install the FrankenPHP artifact");
+    })?;
+    let failed = run_pv(&["setup", "--no-path"], fixture.environment.as_ref())?;
+    daemon.finish()?;
+    assert_eq!(failed.exit_code, ExitCode::FAILURE, "{failed:?}");
+    assert_eq!(
+        Database::open(&fixture.paths)?.global_php_default_track()?,
+        None
+    );
+
+    script_setup_manifest(&fixture)?;
+    let daemon = setup_daemon_installing_php(&fixture, "8.4")?;
+    let setup = run_pv(&["setup", "--no-path"], fixture.environment.as_ref())?;
+    daemon.finish()?;
+    assert_eq!(setup.exit_code, ExitCode::SUCCESS, "{setup:?}");
+    let database = Database::open(&fixture.paths)?;
+    assert_eq!(database.global_php_default_track()?.as_deref(), Some("8.4"));
+    assert!(
+        database
+            .managed_resource_track("frankenphp", "8.4")?
+            .current_artifact_path
+            .is_some()
+    );
+    Ok(())
+}
+
+fn setup_daemon_installing_php(fixture: &Fixture, track: &str) -> anyhow::Result<DaemonFixture> {
+    let paths = fixture.paths.clone();
+    for (resource, executable) in [("php", "php"), ("frankenphp", "frankenphp")] {
+        let executable = paths.resources().join(format!(
+            "{resource}/{track}/releases/{track}.0-pv1/bin/{executable}"
+        ));
+        write_file(&executable, "fixture executable\n")?;
+    }
+    let selector = TrackSelector::parse(track)?;
+    let environment = Arc::clone(&fixture.environment);
+    DaemonFixture::start_with_job(&fixture.paths, "php installed", move || {
+        anyhow::ensure!(
+            Database::open(&paths)?
+                .global_php_default_track()?
+                .is_none(),
+            "setup saved PHP before the pair was installed"
+        );
+        ManagedResourceCommands::new(paths, MANIFEST_URL, environment.target_platform)
+            .install_php_pair(selector, &environment.client)?;
+        Ok(())
+    })
 }
 
 #[test]
@@ -1262,6 +1470,14 @@ impl DaemonFixture {
     }
 
     fn start_with_summary(paths: &PvPaths, summary: &str) -> anyhow::Result<Self> {
+        Self::start_with_job(paths, summary, || Ok(()))
+    }
+
+    fn start_with_job(
+        paths: &PvPaths,
+        summary: &str,
+        job: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+    ) -> anyhow::Result<Self> {
         state::fs::ensure_layout(paths)?;
         delete_optional_file(&paths.daemon_socket())?;
         let listener = UnixListener::bind(paths.daemon_socket().as_std_path())?;
@@ -1331,14 +1547,19 @@ impl DaemonFixture {
                         "message": "stub job completed without reconciliation work",
                     }),
                 )?;
-                write_daemon_line(
-                    &mut stream,
-                    json!({
+                let completed = match job() {
+                    Ok(()) => json!({
                         "type": "job_completed",
                         "job_id": "job_setup_1",
                         "summary": summary,
                     }),
-                )?;
+                    Err(error) => json!({
+                        "type": "job_failed",
+                        "job_id": "job_setup_1",
+                        "error": error.to_string(),
+                    }),
+                };
+                write_daemon_line(&mut stream, completed)?;
 
                 break;
             }
@@ -1426,13 +1647,21 @@ fn script_setup_manifest(fixture: &Fixture) -> anyhow::Result<()> {
 }
 
 fn setup_manifest_json() -> anyhow::Result<String> {
+    setup_manifest_with_defaults("8.5", "18", "8.8")
+}
+
+fn setup_manifest_with_defaults(
+    php_default: &str,
+    postgres_default: &str,
+    redis_default: &str,
+) -> anyhow::Result<String> {
     setup_manifest_json_with_resources([
         setup_manifest_resource("caddy", "2"),
-        setup_manifest_resource_with_tracks("frankenphp", "8.5", &["8.3", "8.4", "8.5"]),
-        setup_manifest_resource_with_tracks("php", "8.5", &["8.3", "8.4", "8.5"]),
+        setup_manifest_resource_with_tracks("frankenphp", php_default, &["8.3", "8.4", "8.5"]),
+        setup_manifest_resource_with_tracks("php", php_default, &["8.3", "8.4", "8.5"]),
         setup_manifest_resource("mysql", "8.4"),
-        setup_manifest_resource("postgres", "18"),
-        setup_manifest_resource("redis", "8.8"),
+        setup_manifest_resource("postgres", postgres_default),
+        setup_manifest_resource("redis", redis_default),
         setup_manifest_resource("mailpit", "1"),
         setup_manifest_resource("rustfs", "1"),
         setup_manifest_resource("composer", "2"),

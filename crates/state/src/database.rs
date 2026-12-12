@@ -1903,6 +1903,18 @@ impl Database {
         Ok(())
     }
 
+    pub fn initialize_global_php_default_track(&mut self, track: &str) -> Result<(), StateError> {
+        validate_concrete_track(track)?;
+        self.connection.execute(
+            "INSERT INTO global_php_default_track (id, track, updated_at)
+             VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO NOTHING",
+            params![track, timestamp()?],
+        )?;
+
+        Ok(())
+    }
+
     pub fn replace_project_managed_resources(
         &mut self,
         project_id: &str,
@@ -2059,6 +2071,31 @@ impl Database {
         )?;
 
         self.managed_resource_track(resource_name, track)
+    }
+
+    pub fn record_default_managed_resource_track(
+        &mut self,
+        resource_name: &str,
+        track: &str,
+    ) -> Result<(), StateError> {
+        validate_managed_resource_identity("name", resource_name)?;
+        validate_concrete_track(track)?;
+
+        self.connection.execute(
+            "INSERT INTO managed_resource_tracks (resource_name, track, desired_state, updated_at)
+             SELECT ?1, ?2, ?3, ?4
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM managed_resource_tracks WHERE resource_name = ?1
+             )",
+            params![
+                resource_name,
+                track,
+                ManagedResourceDesiredState::Installed.as_str(),
+                timestamp()?,
+            ],
+        )?;
+
+        Ok(())
     }
 
     pub fn record_managed_resource_tracks_desired(
