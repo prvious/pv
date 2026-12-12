@@ -523,6 +523,8 @@ fn merge_generated_allocation_env(config: &mut ProjectConfig, selection: &Projec
             ProjectInitResourceName::Rustfs => vec![
                 ("AWS_ENDPOINT", "${endpoint}"),
                 ("AWS_BUCKET", "${bucket}"),
+                ("AWS_DEFAULT_REGION", "us-east-1"),
+                ("AWS_USE_PATH_STYLE_ENDPOINT", "true"),
                 ("AWS_ACCESS_KEY_ID", "${access_key}"),
                 ("AWS_SECRET_ACCESS_KEY", "${secret_key}"),
             ],

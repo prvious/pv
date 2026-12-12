@@ -1385,6 +1385,8 @@ rustfs:
   version: "latest"
   env:
     AWS_ENDPOINT: "${endpoint}"
+    AWS_DEFAULT_REGION: "us-east-1"
+    AWS_USE_PATH_STYLE_ENDPOINT: "true"
   allocations:
     uploads:
       env:
