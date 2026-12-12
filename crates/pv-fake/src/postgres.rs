@@ -62,10 +62,11 @@ pub(crate) enum Postgres {
     Serving(Clients),
 }
 
-/// Handles `initdb -D <dir> --username <name> --pwfile <file> --auth-host scram-sha-256
-/// --auth-local <method>`. Returns its exit code.
+/// Handles PV's `initdb` arguments and returns its exit code.
 pub(crate) fn initdb(argv: &[String]) -> Result<u8> {
     let (mut data_dir, mut username, mut password_file) = (None, None, None);
+    // Without these, initdb on a host with no locale environment creates a SQL_ASCII cluster.
+    let (mut utf8, mut locale) = (false, false);
     let mut arguments = argv.iter().skip(1);
     while let Some(flag) = arguments.next() {
         let Some(value) = arguments.next() else {
@@ -73,6 +74,8 @@ pub(crate) fn initdb(argv: &[String]) -> Result<u8> {
         };
         match flag.as_str() {
             "-D" => data_dir = Some(Utf8PathBuf::from(value)),
+            "--encoding" if value == "UTF8" => utf8 = true,
+            "--locale" if matches!(value.as_str(), "en_US.UTF-8" | "C.UTF-8") => locale = true,
             "--username" => username = Some(value),
             "--pwfile" => password_file = Some(Utf8PathBuf::from(value)),
             // The `postgres` persona only signs clients in with SCRAM, and serves no Unix socket.
@@ -81,9 +84,13 @@ pub(crate) fn initdb(argv: &[String]) -> Result<u8> {
             _ => bail!("unexpected initdb argument {flag} {value}"),
         }
     }
-    let (Some(data_dir), Some(username), Some(password_file)) = (data_dir, username, password_file)
+    let (Some(data_dir), Some(username), Some(password_file), true, true) =
+        (data_dir, username, password_file, utf8, locale)
     else {
-        bail!("expected `initdb -D <dir> --username <name> --pwfile <file>`");
+        bail!(
+            "expected `initdb -D <dir> --encoding UTF8 --locale <UTF-8 locale> --username <name> \
+             --pwfile <file>`"
+        );
     };
     if state::fs::path_is_directory(&data_dir)? && !state::fs::read_dir_paths(&data_dir)?.is_empty()
     {

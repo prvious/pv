@@ -19,7 +19,15 @@ use crate::{DaemonError, ProcessSpec, StopSignal};
 
 /// Written before the user include, so the user's settings file overrides them. Eight worktrees
 /// running Pest with 14 parallel processes each peaked at 224 connections (#574).
-const POSTGRES_DEFAULTS: &str = "max_connections = 300\nmax_locks_per_transaction = 4096\n";
+const POSTGRES_DEFAULTS: &str = concat!(
+    "max_connections = 300\n",
+    "max_locks_per_transaction = 4096\n",
+    "timezone = 'UTC'\n",
+    "log_timezone = 'UTC'\n",
+    "default_text_search_config = 'pg_catalog.english'\n",
+    "wal_buffers = 16MB\n",
+    "synchronous_commit = off\n",
+);
 const SETTINGS_SHADOWED_BY_ALTER_SYSTEM: &str = concat!(
     "WITH settings AS (SELECT lower(name COLLATE \"C\") AS name, sourcefile ",
     "FROM pg_catalog.pg_file_settings) ",
@@ -346,6 +354,14 @@ fn run_initdb(
         [
             "-D",
             context.data_dir.as_str(),
+            "--encoding",
+            "UTF8",
+            "--locale",
+            if cfg!(target_os = "macos") {
+                "en_US.UTF-8"
+            } else {
+                "C.UTF-8"
+            },
             "--username",
             sql::POSTGRES_USER,
             "--pwfile",
