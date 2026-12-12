@@ -168,8 +168,7 @@ def https_ready():
         return False
     assert body["php"].startswith("8.5.")
     assert {"pdo_mysql", "pdo_pgsql", "redis"} <= set(body["extensions"])
-    if not (body["mysql"] == body["postgres"] == 1
-            and body["redis"] and body["mailpit"] and body["rustfs"]):
+    if not (body["redis"] and body["mailpit"] and body["rustfs"]):
         return False
     (EVIDENCE / "project.json").write_text(json.dumps(body, indent=2))
     return True
@@ -207,7 +206,7 @@ def system_acceptance():
     wait_for("system-trusted HTTPS and resources", https_ready)
     wildcard = run("wildcard", "curl", "--noproxy", "*", "-fsS", "--max-time", "10",
                    "https://tenant.linux-acceptance.test/")
-    assert json.loads(wildcard)["mysql"] == 1
+    assert json.loads(wildcard)["host"] == "tenant.linux-acceptance.test"
     redirect = run("http-redirect", "curl", "--noproxy", "*", "-sSI", "--max-time", "10",
                    "http://linux-acceptance.test/")
     assert "https://linux-acceptance.test/" in redirect

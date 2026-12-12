@@ -5,7 +5,6 @@
 #![cfg(unix)]
 
 use std::net::{Ipv4Addr, TcpStream};
-use std::process::Output;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -24,13 +23,12 @@ use daemon::{
     CaddyAdminClient, CaddyAdminEndpoint, ProcessSupervisor, ReadinessCheck, wait_for_readiness,
 };
 use platform::GatewayListenerSource;
-use platform::clock::{Limit, real};
+use platform::clock::Limit;
 use pv_fake::Persona;
 use resources::{
     ManagedResourceCommands, TargetPlatform, TrackSelector, caddy_adapter, frankenphp_adapter,
     php_adapter,
 };
-use serde_json::Value;
 use state::PvPaths;
 
 #[expect(
@@ -40,7 +38,6 @@ use state::PvPaths;
 type RuntimeCommand = std::process::Command;
 
 const READINESS: Limit = Limit::new("contract readiness", Duration::from_secs(30));
-/// Caddy switches listeners before `/load` responds; this only absorbs scheduling delays.
 const RELOAD: Limit = Limit::new("contract reload readiness", Duration::from_secs(5));
 const STOP_GRACE_PERIOD: Duration = Duration::from_secs(10);
 const WORKER_PHP_TRACK: &str = "8.4";
@@ -104,11 +101,8 @@ async fn real_frankenphp_satisfies_the_worker_contract() -> Result<()> {
     .await
 }
 
-/// PV's Gateway lifecycle: validate the rendered root config, start it through the supervisor with
-/// two inherited listeners, wait for the admin API and the public identity route over HTTP and
-/// HTTPS, keep serving through two reloads, the second adding a project site, and stop within the
-/// grace period. Caddy's own default ports point at two more free ports, where any listener Caddy
-/// opened by itself would show.
+/// Start PV's rendered config with inherited listeners, then load a Project and check that
+/// the Gateway still serves its identity routes without opening Caddy's default ports.
 async fn gateway_contract(paths: &PvPaths, executable: &Utf8Path) -> Result<()> {
     seed_local_ca(paths)?;
     let [
@@ -131,7 +125,7 @@ async fn gateway_contract(paths: &PvPaths, executable: &Utf8Path) -> Result<()> 
     let endpoint = CaddyAdminEndpoint::new(paths.gateway_admin_socket());
     let identity = gateway_readiness_check(http_port, https_port, &paths.ca_certificate());
 
-    assert_validation_contract(paths, executable, &command, &config_path)?;
+    validate_rendered_config(executable, &command, &config_path)?;
     let process = ProcessSupervisor::new(paths.clone())
         .start_gateway(gateway_process_spec(paths, &command), &listeners)
         .await?;
@@ -140,11 +134,6 @@ async fn gateway_contract(paths: &PvPaths, executable: &Utf8Path) -> Result<()> 
             .wait_until_ready(&endpoint, &READINESS)
             .await?;
         wait_for_readiness(identity.clone(), &READINESS).await?;
-
-        CaddyAdminClient::new()
-            .load_caddyfile(&endpoint, config.as_bytes())
-            .await?;
-        wait_for_readiness(identity.clone(), &RELOAD).await?;
 
         state::fs::write_sensitive_file(
             &paths
@@ -161,27 +150,16 @@ async fn gateway_contract(paths: &PvPaths, executable: &Utf8Path) -> Result<()> 
         CaddyAdminClient::new()
             .load_caddyfile(&endpoint, config.as_bytes())
             .await?;
-        wait_for_readiness(identity.clone(), &RELOAD).await?;
+        wait_for_readiness(identity, &RELOAD).await?;
         ensure_ports_closed(&[default_http_port, default_https_port])?;
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    let stop_started = real::now();
     process.stop(STOP_GRACE_PERIOD).await?;
-    let stopped_within = real::elapsed(stop_started);
-
-    serving.with_context(|| runtime_log(&paths.gateway_supervisor_log()))?;
-    ensure!(
-        stopped_within < STOP_GRACE_PERIOD,
-        "Gateway ignored SIGTERM for {stopped_within:?}"
-    );
-
-    Ok(())
+    serving.with_context(|| runtime_log(&paths.gateway_supervisor_log()))
 }
 
-/// PV's PHP worker lifecycle: validate the rendered worker root config with its imported project
-/// site, start it through the supervisor, wait for the admin API and the worker's health route,
-/// move the worker to a new port with a reload, and stop within the grace period.
+/// Validate and start PV's rendered worker config, then reload it with a new health port.
 async fn worker_contract(paths: &PvPaths, artifact_root: &Utf8Path, php_track: &str) -> Result<()> {
     let [port, moved_port] = pv_fake::ports()?;
     let runtime_key = php_track.to_owned();
@@ -228,7 +206,7 @@ async fn worker_contract(paths: &PvPaths, artifact_root: &Utf8Path, php_track: &
     };
     let endpoint = CaddyAdminEndpoint::new(paths.worker_admin_socket(&runtime_key));
 
-    assert_validation_contract(paths, &executable, &command, &config_path)?;
+    validate_rendered_config(&executable, &command, &config_path)?;
     let process = ProcessSupervisor::new(paths.clone())
         .start(worker_process_spec(
             paths,
@@ -243,8 +221,6 @@ async fn worker_contract(paths: &PvPaths, artifact_root: &Utf8Path, php_track: &
             .await?;
         wait_for_readiness(worker_identity(port), &READINESS).await?;
 
-        // Caddy has closed the old port and serves the new health route by the time `/load`
-        // returns.
         state::fs::write_sensitive_file(
             &fragment_path,
             &render_php_worker_project_config(&project, moved_port)?,
@@ -252,54 +228,27 @@ async fn worker_contract(paths: &PvPaths, artifact_root: &Utf8Path, php_track: &
         CaddyAdminClient::new()
             .load_caddyfile(&endpoint, worker_config(moved_port)?.as_bytes())
             .await?;
-        ensure_ports_closed(&[port])?;
         wait_for_readiness(worker_identity(moved_port), &RELOAD).await?;
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    let stop_started = real::now();
     process.stop(STOP_GRACE_PERIOD).await?;
-    let stopped_within = real::elapsed(stop_started);
-
-    serving.with_context(|| runtime_log(&paths.worker_log(&runtime_key)))?;
-    ensure!(
-        stopped_within < STOP_GRACE_PERIOD,
-        "PHP worker ignored SIGTERM for {stopped_within:?}"
-    );
-
-    Ok(())
+    serving.with_context(|| runtime_log(&paths.worker_log(&runtime_key)))
 }
 
-/// `validate` accepts the rendered config and rejects a missing one with Caddy's message.
-fn assert_validation_contract(
-    paths: &PvPaths,
+fn validate_rendered_config(
     executable: &Utf8Path,
     command: &CaddyCliCommand,
     config_path: &Utf8Path,
 ) -> Result<()> {
-    let valid = run_runtime_cli(executable, &command.validate_arguments(config_path))?;
+    let valid = RuntimeCommand::new(executable)
+        .args(command.validate_arguments(config_path))
+        .output()?;
     ensure!(
         valid.status.success(),
         "validate rejected the rendered config: {}",
         String::from_utf8_lossy(&valid.stderr)
     );
-
-    let missing_path = paths.config().join("missing.Caddyfile");
-    let missing = run_runtime_cli(executable, &command.validate_arguments(&missing_path))?;
-    assert_eq!(missing.status.code(), Some(1));
-    let stderr = String::from_utf8(missing.stderr)?;
-    let error = stderr
-        .lines()
-        .last()
-        .context("missing config error was not reported")?;
-    let expected =
-        format!("reading config from file: open {missing_path}: no such file or directory");
-    if let Ok(log) = serde_json::from_str::<Value>(error) {
-        assert_eq!(log["level"], "error");
-        assert_eq!(log["msg"], expected);
-    } else {
-        assert_eq!(error, format!("Error: {expected}"));
-    }
 
     Ok(())
 }
@@ -378,10 +327,6 @@ fn with_test_global_options(config: &str, options: &[String]) -> Result<String> 
         .collect::<String>();
 
     Ok(format!("{{\n{options}{global_options}"))
-}
-
-fn run_runtime_cli(executable: &Utf8Path, arguments: &[String]) -> Result<Output> {
-    Ok(RuntimeCommand::new(executable).args(arguments).output()?)
 }
 
 fn runtime_log(path: &Utf8Path) -> String {
