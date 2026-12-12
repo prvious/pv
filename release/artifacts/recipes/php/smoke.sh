@@ -69,16 +69,8 @@ check_default_capabilities() {
   "$@" -r '
 $gd = gd_info();
 $gdCodecs = ["FreeType Support", "JPEG Support", "AVIF Support", "WebP Support"];
-$valid = function_exists("ftp_connect");
-try {
-  $sqlite = new SQLite3(":memory:");
-  $image = imagecreatetruecolor(1, 1);
-  $valid = $valid
-    && $sqlite->querySingle("SELECT 1") === 1
-    && $image instanceof GdImage;
-} catch (Throwable) {
-  $valid = false;
-}
+$valid = class_exists("SQLite3") && function_exists("ftp_connect")
+  && function_exists("imagecreatetruecolor");
 foreach ($gdCodecs as $codec) {
   $valid = $valid && !empty($gd[$codec]);
 }

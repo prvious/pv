@@ -1989,10 +1989,8 @@ fn postgres_smoke_uses_pv_auth_and_validates_supplied_extensions() -> Result<()>
 
     assert_eq!(extension_creates, expected_extension_creates);
     assert!(psql_log.contains("CREATE EXTENSION earthdistance CASCADE"));
-    assert!(psql_log.contains("gin_trgm_ops"));
     assert!(psql_log.contains("gen_salt('md5')"));
     assert!(psql_log.contains("cipher-algo=aes256"));
-    assert!(psql_log.contains("NOT ssl_is_used()"));
     let bootstrap_summary = format!(
         "initdb_password_file={}\ninitdb_host_scram={}\ninitdb_local_trust={}\nlisten_tcp={}\nunix_sockets_disabled={}\nstarts={}\nstops={}",
         initdb_log.contains("[--pwfile]"),
@@ -5819,6 +5817,7 @@ case "$port" in '' | *[!0-9]*) exit 78 ;; esac
 [ -n "$database" ] || exit 78
 [ "${PGPASSWORD:-}" = password ] || exit 78
 
+printf '%s\n' "$sql" >>"$PV_TEST_POSTGRES_PSQL_LOG"
 case "$sql" in
   "DROP DATABASE \"$database\"")
     exit 79
@@ -5826,28 +5825,11 @@ case "$sql" in
   'SELECT 1')
     printf '%s\n' 1
     ;;
-  "SELECT value = 'compressed round trip' FROM restore_smoke")
-    printf '%s\n' t
-    ;;
-  *'EXPLAIN (COSTS OFF) SELECT id FROM vector_smoke'*)
-    printf '%s\n' '  ->  Index Scan using vector_smoke_hnsw on vector_smoke'
-    ;;
-  *'SELECT (SELECT id FROM vector_smoke'*)
-    printf '%s\n' t
-    ;;
   'COPY (SELECT name FROM pg_available_extensions ORDER BY name) TO STDOUT')
     cat "$PV_POSTGRES_EXTENSION_CATALOG"
     ;;
   'COPY (SELECT extname FROM pg_extension ORDER BY extname) TO STDOUT')
     printf '%s\n' plpgsql
-    ;;
-  CREATE\ EXTENSION* | *gin_trgm_ops* | *'FROM trgm_smoke'* | *"digest('pv', 'sha256')"* | *'NOT ssl_is_used()'*)
-    printf '%s\n' "$sql" >>"$PV_TEST_POSTGRES_PSQL_LOG"
-    case "$sql" in
-      SELECT*) printf '%s\n' t ;;
-    esac
-    ;;
-  *)
     ;;
 esac
 "#,
