@@ -747,7 +747,7 @@ Merge order, as GitHub stacks (2026-12-11, after about twenty PRs merged into ma
 
 | Stack | Order | Why stacked |
 |---|---|---|
-| #576 | #543 → #552 → #553 | Each PHP build change builds on the one before; merge all three before the next PHP publish |
+| #576 | #543 → #552 → #553 → #581 → #582 | Each PHP build change builds on the one before; #581 adds Intel macOS PHP (StaticPHP export-list workaround, issue #579), #582 pins the inputs that are not releases and ships a build-inputs list in each archive. Merge all five before the next PHP publish |
 | #577 | #542 → #549 | Both change the runtime stop path; #549 also reconciles with #555's Postgres shutdown sequence |
 | #578 | #538 → #546 → #548 → #550 | All change the `pv update` planner; #538 moves the daemon protocol to v4 and answers Health across versions so 0.3.1 can self-update |
 
