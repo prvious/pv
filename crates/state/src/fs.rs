@@ -409,18 +409,23 @@ fn ensure_parent_dir(path: &Utf8Path) -> Result<(), StateError> {
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV filesystem helper owns atomic file writes"
-)]
 fn write_atomically(path: &Utf8Path, content: &str) -> Result<(), StateError> {
     let temporary_path = temporary_path_for(path);
+    let mut temporary_file = create_new_private_file_handle(&temporary_path)?;
+    let result = secure_sensitive_file(&temporary_path)
+        .and_then(|()| {
+            io::Write::write_all(&mut temporary_file, content.as_bytes())
+                .and_then(|()| temporary_file.sync_all())
+                .map_err(|source| StateError::filesystem(&temporary_path, source))
+        })
+        .and_then(|()| rename(&temporary_path, path));
 
-    std::fs::write(&temporary_path, content)
-        .map_err(|source| StateError::filesystem(temporary_path.clone(), source))?;
-    secure_sensitive_file(&temporary_path)?;
-    std::fs::rename(&temporary_path, path)
-        .map_err(|source| StateError::filesystem(path.to_path_buf(), source))
+    if let Err(error) = result {
+        if let Err(_cleanup_error) = remove_file_if_exists(&temporary_path) {}
+        return Err(error);
+    }
+
+    sync_parent_directory(path)
 }
 
 #[expect(
