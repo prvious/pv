@@ -20,6 +20,9 @@ use crate::managed_resources::{
 use crate::{DaemonError, ProcessSpec, StopSignal};
 
 const POSTGRES_ADMIN_USERNAME: &str = "pv_root";
+/// Written before the user include, so the user's settings file overrides them. Eight worktrees
+/// running Pest with 14 parallel processes each peaked at 224 connections (#574).
+const POSTGRES_DEFAULTS: &str = "max_connections = 300\nmax_locks_per_transaction = 4096\n";
 const SETTINGS_SHADOWED_BY_ALTER_SYSTEM: &str = concat!(
     "WITH settings AS (SELECT lower(name COLLATE \"C\") AS name, sourcefile ",
     "FROM pg_catalog.pg_file_settings) ",
@@ -442,7 +445,7 @@ fn postgres_arguments(context: &ManagedResourceRuntimeContext) -> Result<Vec<Str
 }
 
 fn postgres_config(paths: &PvPaths, context: &ManagedResourceRuntimeContext) -> String {
-    let mut config = "max_locks_per_transaction = 4096\n".to_owned();
+    let mut config = POSTGRES_DEFAULTS.to_owned();
     let path = postgres_user_config(paths, &context.track)
         .as_str()
         .replace('\\', "\\\\")

@@ -289,6 +289,8 @@ Edit `~/.pv/resources/php/<track>/etc/php.ini` or add an `.ini` file in the trac
 
 ### PostgreSQL settings
 
+PV starts each PostgreSQL track with `max_connections = 300` and `max_locks_per_transaction = 4096`. Settings you add override these defaults.
+
 Edit `~/.pv/resources/postgres/18/etc/postgresql.conf` to change settings shared by every Project using PostgreSQL 18. For example, increase the lock table capacity for parallel test runs by adding:
 
 ```conf
