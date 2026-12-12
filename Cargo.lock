@@ -3508,6 +3508,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "pv-perf"
+version = "0.3.1"
+dependencies = [
+ "anyhow",
+ "camino",
+ "camino-tempfile",
+ "codspeed-divan-compat",
+ "resources",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "state",
+]
+
+[[package]]
 name = "pv-privileged-helper"
 version = "5.0.0"
 dependencies = [
