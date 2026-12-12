@@ -859,7 +859,7 @@ fn composer_smoke_requires_php_binary() -> Result<()> {
     let output = StdCommand::new(composer_smoke_hook())
         .arg(&artifact_root)
         .env_remove("PV_COMPOSER_SMOKE_PHP")
-        .env("PV_UPSTREAM_VERSION", "2.10.1")
+        .env("PV_UPSTREAM_VERSION", "2.11.4")
         .output()?;
 
     assert!(
@@ -1052,10 +1052,10 @@ fn composer_build_smoke_uses_platform_suffixed_archive_name() -> Result<()> {
     );
     assert_eq!(
         run.validate_log,
-        "archive=composer-2.10.1-pv1-any.tar.gz record=composer-2.10.1-pv1-any.json smoke=smoke.sh\n"
+        "archive=composer-2.11.4-pv1-any.tar.gz record=composer-2.11.4-pv1-any.json smoke=smoke.sh\n"
     );
     let expected_curl_log = format!(
-        "argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][300][https://sources.example.test/composer.phar][-o][{}/work/composer-2.10.1-pv1-any/composer-2.10.1-pv1-any/composer.phar]\n",
+        "argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][300][https://sources.example.test/composer.phar][-o][{}/work/composer-2.11.4-pv1-any/composer-2.11.4-pv1-any/composer.phar]\n",
         run.out_dir
     );
     assert_eq!(run.curl_log, expected_curl_log);
@@ -1067,7 +1067,7 @@ fn composer_build_smoke_uses_platform_suffixed_archive_name() -> Result<()> {
     let record: Value = serde_json::from_str(record_json)?;
     assert_eq!(
         record["object_key"],
-        "resources/composer/2/2.10.1-pv1/any/composer-2.10.1-pv1-any.tar.gz"
+        "resources/composer/2/2.11.4-pv1/any/composer-2.11.4-pv1-any.tar.gz"
     );
 
     Ok(())
@@ -3911,8 +3911,8 @@ fn run_composer_build_recipe_smoke() -> Result<ComposerBuildRecipeRun> {
         .env("PV_TEST_VALIDATE_LOG", &validate_log)
         .output()?;
 
-    let artifact_version = "2.10.1-pv1";
-    let platform_artifact_basename = "composer-2.10.1-pv1-any";
+    let artifact_version = "2.11.4-pv1";
+    let platform_artifact_basename = "composer-2.11.4-pv1-any";
     let record = record_dir
         .join("composer")
         .join("2")
@@ -3929,7 +3929,7 @@ fn run_composer_build_recipe_smoke() -> Result<ComposerBuildRecipeRun> {
         platform_archive_exists: path_exists(
             &out_dir.join(format!("{platform_artifact_basename}.tar.gz")),
         ),
-        legacy_archive_exists: path_exists(&out_dir.join("composer-2.10.1-pv1.tar.gz")),
+        legacy_archive_exists: path_exists(&out_dir.join("composer-2.11.4-pv1.tar.gz")),
     })
 }
 
@@ -4871,8 +4871,8 @@ if [ "$#" -ge 5 ] && [ "$1" = "run" ] && [ "$2" = "-p" ] && [ "$3" = "pv-release
 PV_RESOURCE=composer
 PV_TRACK=2
 PV_PLATFORM=any
-PV_UPSTREAM_VERSION=2.10.1
-PV_ARTIFACT_VERSION=2.10.1-pv1
+PV_UPSTREAM_VERSION=2.11.4
+PV_ARTIFACT_VERSION=2.11.4-pv1
 PV_SOURCE_URL=https://sources.example.test/composer.phar
 PV_SOURCE_SHA256=$PV_TEST_SOURCE_SHA256
 PV_MINIMUM_PV_VERSION=0.1.0

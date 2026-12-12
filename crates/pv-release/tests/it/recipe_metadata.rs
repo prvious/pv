@@ -156,7 +156,7 @@ fn recipe_metadata_rejects_invalid_shapes() -> Result<()> {
     let duplicate_track = VALID_PHP_TOML.replace("name = \"8.3\"", "name = \"8.4\"");
     let missing_extension = VALID_PHP_TOML.replace("\"phar\", \"posix\"", "\"posix\"");
     let bad_checksum = VALID_COMPOSER_TOML.replace(
-        "345b9c6a98da5c30dcbd4b0d99fc8710bf0ae98a3898eea18f7b2ad9dec93f06",
+        "564e8ef1c09f08d3e3244b652e61379ee5153a8ea014debce0490ac9f81ec8de",
         "bad",
     );
     let extra_license_file = VALID_PHP_TOML.replace(
@@ -316,8 +316,8 @@ fn print_composer_recipe_env_quotes_shell_values() -> Result<()> {
     let tempdir = tempdir()?;
     let composer = tempdir.path().join("composer.toml");
     let source_url_with_query = VALID_COMPOSER_TOML.replace(
-        "https://getcomposer.org/download/2.10.1/composer.phar",
-        "https://getcomposer.org/download/2.10.1/composer.phar?mirror=primary&fallback=1",
+        "https://getcomposer.org/download/2.11.4/composer.phar",
+        "https://getcomposer.org/download/2.11.4/composer.phar?mirror=primary&fallback=1",
     );
     write_file(&composer, &source_url_with_query)?;
 
@@ -435,9 +435,9 @@ notice_files = ["NOTICE"]
 
 [[tracks]]
 name = "2"
-upstream_version = "2.10.1"
-source_url = "https://getcomposer.org/download/2.10.1/composer.phar"
-source_sha256 = "345b9c6a98da5c30dcbd4b0d99fc8710bf0ae98a3898eea18f7b2ad9dec93f06"
+upstream_version = "2.11.4"
+source_url = "https://getcomposer.org/download/2.11.4/composer.phar"
+source_sha256 = "564e8ef1c09f08d3e3244b652e61379ee5153a8ea014debce0490ac9f81ec8de"
 "#;
 
 const VALID_REDIS_TOML: &str = r#"
