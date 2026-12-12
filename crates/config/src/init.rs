@@ -12,6 +12,9 @@ use crate::{
 };
 
 const SUPPORTED_PHP_TRACKS: &[&str] = &["8.3", "8.4", "8.5"];
+/// Client settings rather than connection keys. An inherited value, such as a project-wide AWS
+/// region, is kept and must not move an allocation's connection keys to a prefix.
+const PREFIX_NEUTRAL_ENV_KEYS: &[&str] = &["AWS_DEFAULT_REGION", "AWS_USE_PATH_STYLE_ENDPOINT"];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectInitDetection {
@@ -585,7 +588,7 @@ fn merge_allocation_env_defaults(
         );
         let prefix_available = |prefix: Option<&str>| {
             defaults.iter().all(|(key, _)| {
-                allocation.env.contains_key(*key) || {
+                PREFIX_NEUTRAL_ENV_KEYS.contains(key) || allocation.env.contains_key(*key) || {
                     let key = generated_env_key(prefix, key);
                     allocation.env.contains_key(&key)
                         || (!ancestor_keys.contains(&key) && !allocation_keys.contains(&key))
