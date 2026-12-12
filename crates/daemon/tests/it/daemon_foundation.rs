@@ -246,7 +246,7 @@ async fn gateway_lookup_failure_streams_and_records_failed_gateway_phase() -> Re
 }
 
 #[tokio::test]
-async fn unsupported_job_streams_failure_event_and_persists_failed_status() -> Result<()> {
+async fn invalid_job_requests_return_errors_without_recording_jobs() -> Result<()> {
     let tempdir = tempdir()?;
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     let jobs_lock = JobsLock::acquire(&paths)?;
@@ -254,34 +254,46 @@ async fn unsupported_job_streams_failure_event_and_persists_failed_status() -> R
     crate::file_events::wait_for_file_events_before_now().await?;
     let daemon = daemon::RunningDaemon::start(paths.clone(), crate::host::test_host()?).await?;
 
-    let lines = request_lines(
-        &paths,
-        json!({
-            "protocol_version": daemon::PROTOCOL_VERSION,
-            "command": "run_job",
-            "kind": "unsupported",
-            "scope": "system",
-        }),
-    )
-    .await?;
-    let jobs = Database::open(&paths)?.recent_jobs()?;
+    let mut replies = Vec::new();
+    let long_scope = format!("project:{}:", "x".repeat(256));
+    for (kind, scope) in [
+        ("unsupported", "system"),
+        ("reconcile", "project:"),
+        ("reconcile", long_scope.as_str()),
+        ("update", "project:project_1"),
+    ] {
+        replies.push(
+            request_lines(
+                &paths,
+                json!({
+                    "protocol_version": daemon::PROTOCOL_VERSION,
+                    "command": "run_job",
+                    "kind": kind,
+                    "scope": scope,
+                }),
+            )
+            .await?,
+        );
+    }
     let client_paths = paths.clone();
-    let client_result = tokio::task::spawn_blocking(move || {
-        daemon::run_job_blocking(client_paths, "unsupported", "system")
+    let (client_result, health) = tokio::task::spawn_blocking(move || {
+        (
+            daemon::submit_job_blocking(client_paths.clone(), "unsupported", "system"),
+            daemon::health_blocking(client_paths),
+        )
     })
     .await?;
 
     daemon.shutdown().await?;
     drop(jobs_lock);
 
-    assert_with_normalized_timestamps(
-        "unsupported_job_streams_failure_event_and_persists_failed_status",
-        (lines, jobs),
-    )?;
+    assert!(Database::open(&paths)?.recent_jobs()?.is_empty());
+    health?;
+    assert_debug_snapshot!(replies);
     assert!(matches!(
         client_result,
         Err(daemon::DaemonError::DaemonRejected { message })
-            if message == "unsupported daemon job `unsupported` with scope `system`"
+            if message == "unsupported daemon job `unsupported`; if PV was updated, run `pv daemon:restart`"
     ));
 
     Ok(())
@@ -2584,39 +2596,6 @@ async fn blocking_client_times_out_when_daemon_withholds_response() -> Result<()
 }
 
 #[tokio::test]
-async fn invalid_reconciliation_scope_reports_scope_parse_failure() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
-    let jobs_lock = JobsLock::acquire(&paths)?;
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon = daemon::RunningDaemon::start(paths.clone(), crate::host::test_host()?).await?;
-
-    let lines = request_lines(
-        &paths,
-        json!({
-            "protocol_version": daemon::PROTOCOL_VERSION,
-            "command": "run_job",
-            "kind": "reconcile",
-            "scope": "project:",
-        }),
-    )
-    .await?;
-
-    daemon.shutdown().await?;
-    drop(jobs_lock);
-
-    let database = Database::open(&paths)?;
-
-    assert_with_normalized_timestamps(
-        "invalid_reconciliation_scope_reports_scope_parse_failure",
-        (lines, database.recent_jobs()?),
-    )?;
-
-    Ok(())
-}
-
-#[tokio::test]
 async fn protocol_mismatch_returns_restart_guidance_without_creating_a_job() -> Result<()> {
     let tempdir = tempdir()?;
     let paths = PvPaths::for_home(tempdir.path().join("home"));
@@ -2647,26 +2626,51 @@ async fn protocol_mismatch_returns_restart_guidance_without_creating_a_job() -> 
 }
 
 #[tokio::test]
-async fn malformed_request_does_not_stop_accepting_connections() -> Result<()> {
+async fn undecodable_requests_return_errors_and_daemon_stays_healthy() -> Result<()> {
     let tempdir = tempdir()?;
     let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let _jobs_lock = JobsLock::acquire(&paths)?;
     pv_fake::seed_dns_port(&paths)?;
     crate::file_events::wait_for_file_events_before_now().await?;
     let daemon = daemon::RunningDaemon::start(paths.clone(), crate::host::test_host()?).await?;
 
-    send_raw_request(&paths, "not-json\n").await?;
-    let lines = request_lines(
+    let invalid_json = request_lines_from_bytes(&paths, b"not-json").await?;
+    let invalid_encoding = request_lines_from_bytes(&paths, b"\xff").await?;
+    let unknown_command = request_lines(
         &paths,
         json!({
             "protocol_version": daemon::PROTOCOL_VERSION,
-            "command": "health",
+            "command": "unknown",
         }),
     )
     .await?;
+    let duplicate_version_request = format!(
+        r#"{{"command":"health","protocol_version":{version},"protocol_version":{version}}}"#,
+        version = daemon::PROTOCOL_VERSION,
+    );
+    let duplicate_version =
+        request_lines_from_bytes(&paths, duplicate_version_request.as_bytes()).await?;
+    let client_paths = paths.clone();
+    let health = tokio::task::spawn_blocking(move || daemon::health_blocking(client_paths)).await?;
 
     daemon.shutdown().await?;
 
-    assert_debug_snapshot!(lines);
+    assert!(Database::open(&paths)?.recent_jobs()?.is_empty());
+    health?;
+    for reply in [
+        &invalid_json,
+        &invalid_encoding,
+        &unknown_command,
+        &duplicate_version,
+    ] {
+        assert_eq!(reply.len(), 1, "expected one error reply, got {reply:?}");
+    }
+    assert_debug_snapshot!((
+        invalid_json,
+        invalid_encoding,
+        unknown_command,
+        duplicate_version
+    ));
 
     Ok(())
 }
@@ -3234,16 +3238,14 @@ async fn send_raw_request(paths: &PvPaths, request: &str) -> Result<()> {
 }
 
 async fn request_lines(paths: &PvPaths, request: Value) -> Result<Vec<Value>> {
-    request_lines_with_timeout(paths, request, REQUEST_LINES_TIMEOUT).await
+    let request = serde_json::to_string(&request)?;
+    request_lines_from_bytes(paths, request.as_bytes()).await
 }
 
-async fn request_lines_with_timeout(
-    paths: &PvPaths,
-    request: Value,
-    limit: Duration,
-) -> Result<Vec<Value>> {
+async fn request_lines_from_bytes(paths: &PvPaths, request: &[u8]) -> Result<Vec<Value>> {
+    let limit = REQUEST_LINES_TIMEOUT;
     let deadline = real::now() + limit;
-    let request_payload = serde_json::to_string(&request)?;
+    let request_payload = String::from_utf8_lossy(request);
     let mut lines = Vec::new();
     let mut stream = request_step(
         deadline,
@@ -3257,7 +3259,7 @@ async fn request_lines_with_timeout(
     .await?;
     request_step(
         deadline,
-        stream.write_all(request_payload.as_bytes()),
+        stream.write_all(request),
         &paths.daemon_socket(),
         &request_payload,
         "request write",

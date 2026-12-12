@@ -12,6 +12,11 @@ pub struct DaemonRequest {
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum DaemonCommand {
     Health,
-    RunJob { kind: String, scope: String },
+    RunJob {
+        kind: String,
+        scope: String,
+    },
     ManagedResourceUpdateCheck,
+    #[serde(other, skip_serializing)]
+    Unknown,
 }

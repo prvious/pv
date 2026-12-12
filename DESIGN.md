@@ -229,6 +229,8 @@ One-off CLI commands communicate with the daemon through a Unix domain socket at
 
 If the CLI and daemon protocol versions are incompatible, commands print a clear repair command such as `pv daemon:restart` rather than automatically restarting the daemon. `pv update` may handle daemon restart explicitly as part of the update flow.
 
+The daemon rejects unrecognized or malformed requests with an immediate error response and leaves no job record.
+
 After completing system setup, `pv setup` reconciles already-linked Projects so Projects linked before setup can become reachable.
 
 Default tool/resource installation allows partial success. The daemon installs what it can, records and reports failures, causes `pv setup` to exit non-zero if any default install failed, and keeps setup safe to rerun to repair missing pieces.
