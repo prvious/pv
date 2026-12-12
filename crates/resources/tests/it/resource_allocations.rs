@@ -58,38 +58,23 @@ fn resource_allocations_generate_resource_specific_names() -> Result<()> {
 }
 
 #[test]
-fn generated_allocation_names_enforce_sixty_three_character_limit() -> Result<()> {
-    let sql_exact_allocation = "a".repeat(61);
-    let redis_exact_allocation = "a".repeat(60);
-    let rustfs_exact_allocation = "a".repeat(61);
-
-    assert_eq!(
-        generated_allocation_name("mysql", "a", &sql_exact_allocation)?
-            .generated_name()
-            .len(),
-        63
-    );
-    assert_eq!(
-        generated_allocation_name("redis", "a", &redis_exact_allocation)?
-            .generated_name()
-            .len(),
-        63
-    );
-    assert_eq!(
-        generated_allocation_name("rustfs", "a", &rustfs_exact_allocation)?
-            .generated_name()
-            .len(),
-        63
-    );
-
-    let sql_too_long_allocation = "a".repeat(62);
-    let redis_too_long_allocation = "a".repeat(61);
-    let rustfs_too_long_allocation = "a".repeat(62);
-    let errors = vec![
-        allocation_error("mysql", "a", &sql_too_long_allocation)?,
-        allocation_error("redis", "a", &redis_too_long_allocation)?,
-        allocation_error("rustfs", "a", &rustfs_too_long_allocation)?,
-    ];
+fn generated_allocation_names_enforce_resource_limits() -> Result<()> {
+    let mut errors = Vec::new();
+    for (resource, allocation_len, limit) in [
+        ("mysql", 53, 55),
+        ("postgres", 53, 55),
+        ("redis", 60, 63),
+        ("rustfs", 61, 63),
+    ] {
+        let allocation = "a".repeat(allocation_len);
+        assert_eq!(
+            generated_allocation_name(resource, "a", &allocation)?
+                .generated_name()
+                .len(),
+            limit
+        );
+        errors.push(allocation_error(resource, "a", &format!("{allocation}a"))?);
+    }
 
     assert_debug_snapshot!(errors);
 
