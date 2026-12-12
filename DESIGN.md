@@ -1277,7 +1277,7 @@ For resources that normalize allocation names when generating underlying Resourc
 
 RustFS bucket names are generated when the Resource allocation is first created and then stored in `pv.db`. If the Project's primary hostname changes later, PV keeps using the existing stored bucket name instead of renaming the bucket or creating a new bucket.
 
-PV manages RustFS buckets through S3-compatible APIs from PV's Rust code. PV should try the `object_store` crate first if it supports the bucket create/check operations PV needs against RustFS. If `object_store` cannot perform the required RustFS operations cleanly, PV may fall back to the AWS SDK for Rust. PV v1 does not include `mc` as a Managed Resource just to manage RustFS.
+PV manages RustFS buckets through S3-compatible APIs from PV's Rust code. PV v1 does not include `mc` as a Managed Resource just to manage RustFS.
 
 PV uses path-style S3 addressing for local RustFS endpoints, such as `http://127.0.0.1:<port>/<bucket>`, instead of virtual-hosted bucket subdomains. This avoids extra local hostname, certificate, and Gateway routing requirements for buckets.
 
