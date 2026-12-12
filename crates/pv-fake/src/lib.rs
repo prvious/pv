@@ -3,8 +3,6 @@
 //! Tests put `pv-fake` at a runtime's executable path with [`install`]. The fake reads its
 //! [`Scenario`] from `<executable>.pv-fake.json`, appends [`Event`]s to
 //! `<executable>.pv-fake.events.jsonl`, and exits when the test process that installed it dies.
-//!
-//! Design: `docs/superpowers/specs/2026-09-29-pv-fake-design.md`.
 
 use std::io::{self, Write};
 use std::net::SocketAddr;

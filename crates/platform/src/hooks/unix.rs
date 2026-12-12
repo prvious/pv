@@ -45,6 +45,9 @@ pub fn login_shell() -> Result<PathBuf, HookError> {
 }
 
 /// Captures once per run, independently of the shell used to execute commands.
+///
+/// On the owner's Mac, login-shell capture took 0.16 s and found `pnpm`, `node`, `composer`,
+/// and `php`, all missing from the daemon's bare `PATH`.
 pub async fn capture_environment(
     shell: &Path,
     home: &Utf8Path,

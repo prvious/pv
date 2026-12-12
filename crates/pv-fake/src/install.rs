@@ -62,12 +62,10 @@ pub fn install_with(
     {
         install_monitor(&PvPaths::for_home(home))?;
     }
-    // A copy, replacing any earlier fixture atomically, and on APFS a clone that costs no disk
-    // space. It is a regular file, so PV's artifact validation, which rejects symlinked
-    // executables, accepts it, and the process executable is the path the fake was started from,
-    // so the supervisor's direct identity check applies as it does to real runtime binaries. Not a
-    // hard link: installs sharing one inode died with SIGKILL at launch under parallel load while
-    // Gatekeeper scanned each new path.
+    // Artifact validation rejects symlinks. A copy is a regular file at the launch path, so it
+    // also passes the supervisor's executable identity check. Hard-linked fakes died with SIGKILL
+    // at launch on macOS in about half of parallel `pv-fake` suite runs, apparently during
+    // Gatekeeper scans of the shared inode. Each copy has its own inode.
     state::fs::copy_file_atomically(binary, executable)?;
     let scenario_file = ScenarioFile {
         build_id: BUILD_ID.to_owned(),

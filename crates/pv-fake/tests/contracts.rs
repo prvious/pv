@@ -1255,6 +1255,8 @@ fn lifeline_pipe() -> Result<(OwnedFd, OwnedFd)> {
 
 /// Waits for the fake's `started` event and returns whether its lifeline is armed.
 fn wait_for_start(fake: &InstalledFake, child: &mut FakeProcess) -> Result<bool> {
+    // In local runs without Developer Tools permission, Gatekeeper can delay freshly copied
+    // fakes past the five-second startup deadline.
     let deadline = real::now() + WAIT_TIMEOUT;
     loop {
         let started = fake

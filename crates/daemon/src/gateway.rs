@@ -1286,7 +1286,8 @@ pub fn gateway_readiness_check(
 }
 
 /// Asks the worker on `port` for its health route, which Caddy answers from the worker's root
-/// config.
+/// config. A route that ran PHP would need a PV-owned PHP file and could break when a user edits
+/// their `php.ini`.
 pub(crate) fn worker_readiness_check(port: u16) -> ReadinessCheck {
     ReadinessCheck::WorkerIdentity {
         host: "127.0.0.1".to_owned(),
@@ -3653,8 +3654,9 @@ async fn finish_runtime_transaction(
         })
         .await;
         if let Err(error) = readiness_result {
-            // Caddy accepted the config, so keep it. The marker stays set, and the next
-            // reconciliation replaces this runtime instead of loading it again.
+            // Keep the accepted config pending. Marking it applied could route Projects to an
+            // unready worker. Caddy ignores an identical /load, so leave the marker set to
+            // replace the unready runtime on the next reconciliation.
             return Err(RuntimeTransactionError::pending_preserve(error));
         }
         verify_runtime_ownership(supervisor, spec)
