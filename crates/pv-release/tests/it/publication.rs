@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use data_encoding::HEXLOWER;
@@ -8,8 +8,17 @@ use insta::{assert_debug_snapshot, assert_snapshot};
 use pv_release::ReleaseError;
 use pv_release::publication::{PublicationRequest, prepare_publication};
 use resources::{ArtifactManifest, ArtifactPlatform};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::iter;
+use std::process::Output;
 use tar::{Builder, Header};
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "publication tests execute the release upload script against local storage"
+)]
+type StdCommand = std::process::Command;
 
 type ErrorSummary = (String, String, String);
 
@@ -164,6 +173,133 @@ fn publication_stage_merges_published_records_revocations_and_candidates() -> Re
     assert_snapshot!(stable_manifest);
 
     Ok(())
+}
+
+#[test]
+fn resource_publication_can_retry_with_the_same_objects() -> Result<()> {
+    let fixture = PublicationFixture::new()?;
+    fixture.write_valid_candidate()?;
+    let bucket = fixture.root().join("bucket");
+    let records = bucket.join("records");
+    create_dir_all(&records)?;
+
+    let mut manifests = Vec::new();
+    for attempt in [1, 2] {
+        let mut request = fixture.request_with_keys(
+            &format!("manifests/runs/123456789/987654321/{attempt}/manifest.json"),
+            "manifest.json",
+        );
+        request.published_records = records.clone();
+        request.stage = fixture.root().join(format!("stage-{attempt}"));
+        prepare_publication(&request)?;
+
+        let plan: Value =
+            serde_json::from_str(&read_file(&request.stage.join("publication-plan.json"))?)?;
+        let immutable_uploads = plan["immutable_uploads"]
+            .as_array()
+            .context("missing immutable uploads")?;
+        assert_eq!(immutable_uploads.len(), 4);
+        for object in immutable_uploads
+            .iter()
+            .chain(iter::once(&plan["versioned_manifest"]))
+        {
+            let path = object["local_path"]
+                .as_str()
+                .context("missing local path")?;
+            let key = object["object_key"]
+                .as_str()
+                .context("missing object key")?;
+            let output = upload_to_test_bucket(&bucket, &request.stage.join(path), key)?;
+            assert!(
+                output.status.success(),
+                "{key}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        manifests.push(read_file(&bucket.join(&request.versioned_manifest_key))?);
+    }
+    assert_eq!(manifests[0], manifests[1]);
+
+    let record_key =
+        "records/resources/redis/8.2/8.2.1-pv1/darwin-arm64/redis-8.2.1-pv1-darwin-arm64.json";
+    let record = bucket.join(record_key);
+    let original_bytes = read_file(&record)?;
+    let different_bytes = original_bytes.replacen('\n', "\t", 1);
+    assert_eq!(different_bytes.len(), original_bytes.len());
+    assert_ne!(different_bytes, original_bytes);
+    write_file(&record, &different_bytes)?;
+
+    let mut request = fixture.request_with_keys(
+        "manifests/runs/123456789/987654321/3/manifest.json",
+        "manifest.json",
+    );
+    request.published_records = records;
+    let error = publication_error(prepare_publication(&request))?;
+    assert_eq!(
+        error,
+        ReleaseError::ImmutablePublicationObjectExists {
+            key: record_key.to_string()
+        }
+    );
+    assert!(!path_exists(fixture.stage()));
+
+    let staged_record = fixture.root().join("stage-1").join(record_key);
+    let output = upload_to_test_bucket(&bucket, &staged_record, record_key)?;
+    assert!(!output.status.success());
+    assert_snapshot!(String::from_utf8(output.stderr)?, @"immutable object already exists with different content: records/resources/redis/8.2/8.2.1-pv1/darwin-arm64/redis-8.2.1-pv1-darwin-arm64.json");
+    assert_eq!(read_file(&record)?, different_bytes);
+
+    Ok(())
+}
+
+fn upload_to_test_bucket(bucket: &Utf8Path, path: &Utf8Path, key: &str) -> Result<Output> {
+    let script = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/release/upload-immutable-object.sh");
+    let storage = r#"
+aws() {
+    [ "$1" = s3api ] || return 2
+    local operation=$2 key body condition
+    shift 2
+    while [ "$#" -gt 1 ]; do
+        case "$1" in
+            --key) key=$2 ;;
+            --body) body=$2 ;;
+            --if-none-match) condition=$2 ;;
+        esac
+        shift 2
+    done
+    local object="$R2_BUCKET/$key"
+    case "$operation" in
+        put-object)
+            if [ "${condition:-}" = '*' ] && [ -e "$object" ]; then
+                printf '%s\n' 'PreconditionFailed' >&2
+                return 1
+            fi
+            mkdir -p "$(dirname "$object")"
+            cp "$body" "$object" ;;
+        get-object) cp "$object" "$1" ;;
+        *) return 2 ;;
+    esac
+}
+source "$@"
+"#;
+    Ok(StdCommand::new("bash")
+        .args([
+            "-c",
+            storage,
+            "upload-test",
+            script.as_str(),
+            path.as_str(),
+            key,
+        ])
+        .env("R2_BUCKET", bucket)
+        .env("R2_ENDPOINT", "https://artifacts.example.test")
+        .env(
+            "RUNNER_TEMP",
+            bucket.parent().context("bucket has no parent")?,
+        )
+        .output()?)
 }
 
 #[test]
