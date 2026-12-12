@@ -3010,8 +3010,8 @@ impl BackingBuildRecipe {
             Self {
                 resource: "mailpit",
                 track: "1",
-                upstream_version: "1.30.1",
-                artifact_version: "1.30.1-pv1",
+                upstream_version: "1.35.0",
+                artifact_version: "1.35.0-pv1",
                 platform: "darwin-arm64",
                 source_kind: BackingSourceKind::TarGzBinary,
                 signed_files: &["mailpit"],
@@ -3790,7 +3790,7 @@ fn default_backing_build_recipe_options() -> BackingBuildRecipeOptions<'static> 
 fn run_mailpit_build_recipe_smoke(
     options: BackingBuildRecipeOptions<'_>,
 ) -> Result<BackingBuildRecipeRun> {
-    run_backing_build_recipe_smoke("mailpit", "1.30.1", "mailpit", "tar.gz", options)
+    run_backing_build_recipe_smoke("mailpit", "1.35.0", "mailpit", "tar.gz", options)
 }
 
 fn run_rustfs_build_recipe_smoke(
