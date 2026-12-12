@@ -1249,8 +1249,6 @@ PV uses runtime/dynamic `sqlx` queries for these admin operations. It does not r
 
 MySQL and Postgres use one PV-managed root/superuser credential per Managed Resource instance/track for local Project access. `${username}` and `${password}` come from the Managed Resource instance context, while `${database}` comes from the Resource allocation context.
 
-SQL root/superuser passwords are randomly generated once per Managed Resource instance/track and stored in `pv.db`.
-
 For SQL database names, allocation names are normalized to underscore-style identifiers: hyphens are converted to underscores. Project config allocation names may still use hyphens.
 
 SQL database names use the Project's immutable slug with underscores: `<project_slug>_<allocation_name>`. Hyphens in both the Project slug and allocation name are converted to underscores. For example, Project slug `acme` and allocation `app-db` creates database `acme_app_db`.

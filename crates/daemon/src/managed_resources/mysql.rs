@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::io;
 
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::Utf8Path;
 use state::{Database, EnvContextValues, PvPaths, ResourceAllocationRecord};
 
 #[cfg(test)]
@@ -13,8 +13,8 @@ use tokio::sync::Mutex;
 
 use super::{
     ManagedResourceAllocationFuture, ManagedResourcePortSpec, ManagedResourcePreparationFuture,
-    ManagedResourceReadiness, ManagedResourceReadinessFuture, ManagedResourceRuntimeAdapter,
-    ManagedResourceRuntimeContext, RESOURCE_HOST, sql,
+    ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext,
+    RESOURCE_HOST, sql,
 };
 #[cfg(test)]
 use super::{ManagedResourceInstallOptions, ManagedResourceRuntimeCatalog};
@@ -22,10 +22,6 @@ use crate::{DaemonError, ProcessSpec};
 
 pub(crate) const RESOURCE_NAME: &str = "mysql";
 const MYSQL_PORT_NAME: &str = "mysql";
-const MYSQL_USERNAME: &str = "pv_root";
-const PASSWORD_HEX_BYTES: usize = 16;
-const HEX: &[u8; 16] = b"0123456789abcdef";
-
 const PORTS: &[ManagedResourcePortSpec] = &[ManagedResourcePortSpec {
     name: MYSQL_PORT_NAME,
     preferred_port: 3306,
@@ -71,29 +67,6 @@ impl MysqlRuntimeAdapter {
             ports,
         })
     }
-
-    fn admin_context(
-        &self,
-        context: &ManagedResourceRuntimeContext,
-    ) -> Result<sql::SqlAdminContext, DaemonError> {
-        let port = required_mysql_port(context)?;
-        let username = context
-            .env
-            .get("username")
-            .cloned()
-            .unwrap_or_else(|| MYSQL_USERNAME.to_string());
-        let password = match context.env.get("password") {
-            Some(password) => password.clone(),
-            None => generated_password()?,
-        };
-
-        Ok(sql::SqlAdminContext {
-            host: RESOURCE_HOST.to_string(),
-            port,
-            username,
-            password,
-        })
-    }
 }
 
 impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
@@ -137,8 +110,9 @@ impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
     ) -> Result<ProcessSpec, DaemonError> {
         let adapter = self.artifact_adapter()?;
         let mysql_port = required_mysql_port(context)?;
-        let socket_path = mysql_socket_path(paths, &context.track);
-        let init_file_path = mysql_init_file_path(paths, &context.track);
+        let run_dir = paths.run().join("resources");
+        let socket_path = run_dir.join(format!("mysql-{}.sock", context.track));
+        let init_file_path = run_dir.join(format!("mysql-{}.init.sql", context.track));
         let config_path = paths.resource_runtime_config(&context.resource_name, &context.track);
         let config = serde_json::json!({
             "resource": context.resource_name,
@@ -149,8 +123,14 @@ impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
             "init_file": init_file_path.as_str(),
         });
 
-        ensure_parent_dir(&socket_path)?;
-        write_mysql_init_file(&init_file_path, &self.admin_context(context)?)?;
+        state::fs::write_sensitive_file(
+            &init_file_path,
+            &format!(
+                "ALTER USER '{}'@'localhost' IDENTIFIED BY '{}';\n",
+                sql::MYSQL_USER,
+                sql::PASSWORD
+            ),
+        )?;
         state::fs::write_sensitive_file(&config_path, &serde_json::to_string_pretty(&config)?)?;
 
         Ok(ProcessSpec {
@@ -160,7 +140,7 @@ impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
                 "--no-defaults".to_string(),
                 "--datadir".to_string(),
                 context.data_dir.to_string(),
-                "--bind-address=127.0.0.1".to_string(),
+                format!("--bind-address={RESOURCE_HOST}"),
                 "--port".to_string(),
                 mysql_port.to_string(),
                 "--mysqlx=0".to_string(),
@@ -185,16 +165,14 @@ impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
         context: &ManagedResourceRuntimeContext,
     ) -> Result<ManagedResourceReadiness, DaemonError> {
         let admin = self.admin.clone();
-        let admin_context = self.admin_context(context)?;
+        let port = required_mysql_port(context)?;
 
         Ok(ManagedResourceReadiness::async_check(
             "mysql-admin",
             move || {
                 let admin = admin.clone();
-                let admin_context = admin_context.clone();
 
-                Box::pin(async move { admin.ping_admin(&admin_context).await })
-                    as ManagedResourceReadinessFuture<'static>
+                Box::pin(async move { admin.ping_admin(port).await })
             },
         ))
     }
@@ -203,9 +181,11 @@ impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
         &self,
         context: &ManagedResourceRuntimeContext,
     ) -> Result<EnvContextValues, DaemonError> {
-        let admin_context = self.admin_context(context)?;
-
-        Ok(sql::sql_resource_env(&admin_context, sql::SqlEngine::Mysql))
+        Ok(sql::sql_env(
+            sql::SqlEngine::Mysql,
+            required_mysql_port(context)?,
+            None,
+        ))
     }
 
     fn reconcile_allocations<'a>(
@@ -217,11 +197,11 @@ impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
         allocations: &'a [ResourceAllocationRecord],
     ) -> ManagedResourceAllocationFuture<'a> {
         Box::pin(async move {
-            let admin_context = self.admin_context(context)?;
+            let port = required_mysql_port(context)?;
 
             for allocation in allocations {
                 self.admin
-                    .ensure_database_allocation(database, allocation, &admin_context)
+                    .ensure_database_allocation(database, allocation, port)
                     .await?;
             }
 
@@ -236,21 +216,21 @@ impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
         generated_name: &'a str,
     ) -> ManagedResourceAllocationFuture<'a> {
         Box::pin(async move {
-            let admin_context = self.admin_context(context)?;
+            let port = required_mysql_port(context)?;
 
             self.admin
-                .drop_database_if_exists(&admin_context, generated_name)
+                .drop_database_if_exists(port, generated_name)
                 .await
         })
     }
 }
 
 impl MysqlAdmin {
-    async fn ping_admin(&self, context: &sql::SqlAdminContext) -> Result<(), DaemonError> {
+    async fn ping_admin(&self, port: u16) -> Result<(), DaemonError> {
         match self {
-            Self::Production => sql::ping_admin(context, sql::SqlEngine::Mysql).await,
+            Self::Production => sql::ping_admin(sql::SqlEngine::Mysql, port).await,
             #[cfg(test)]
-            Self::Recording(admin) => admin.ping_admin(context).await,
+            Self::Recording(admin) => admin.ping_admin(port).await,
         }
     }
 
@@ -258,7 +238,7 @@ impl MysqlAdmin {
         &self,
         database: &mut Database,
         allocation: &ResourceAllocationRecord,
-        context: &sql::SqlAdminContext,
+        port: u16,
     ) -> Result<(), DaemonError> {
         let request = sql::SqlAllocationRequest {
             project_id: &allocation.project_id,
@@ -266,7 +246,7 @@ impl MysqlAdmin {
             track: &allocation.track,
             allocation_name: &allocation.allocation_name,
             engine: sql::SqlEngine::Mysql,
-            context,
+            port,
         };
 
         match self {
@@ -276,14 +256,10 @@ impl MysqlAdmin {
         }
     }
 
-    async fn drop_database_if_exists(
-        &self,
-        context: &sql::SqlAdminContext,
-        database: &str,
-    ) -> Result<(), DaemonError> {
+    async fn drop_database_if_exists(&self, port: u16, database: &str) -> Result<(), DaemonError> {
         match self {
             Self::Production => {
-                sql::drop_database_if_exists(context, sql::SqlEngine::Mysql, database).await
+                sql::drop_database_if_exists(sql::SqlEngine::Mysql, port, database).await
             }
             #[cfg(test)]
             Self::Recording(admin) => admin.drop_database_if_exists(database).await,
@@ -301,8 +277,8 @@ impl RecordingMysqlAdmin {
         Ok(admin.operations().to_vec())
     }
 
-    async fn ping_admin(&self, context: &sql::SqlAdminContext) -> Result<(), DaemonError> {
-        let _stream = TcpStream::connect((context.host.as_str(), context.port)).await?;
+    async fn ping_admin(&self, port: u16) -> Result<(), DaemonError> {
+        let _stream = TcpStream::connect((RESOURCE_HOST, port)).await?;
 
         Ok(())
     }
@@ -353,58 +329,6 @@ fn required_mysql_port(context: &ManagedResourceRuntimeContext) -> Result<u16, D
     })
 }
 
-fn mysql_socket_path(paths: &PvPaths, track: &str) -> Utf8PathBuf {
-    paths.run().join(format!("resources/mysql-{track}.sock"))
-}
-
-fn mysql_init_file_path(paths: &PvPaths, track: &str) -> Utf8PathBuf {
-    paths
-        .run()
-        .join(format!("resources/mysql-{track}.init.sql"))
-}
-
-fn write_mysql_init_file(
-    path: &Utf8Path,
-    context: &sql::SqlAdminContext,
-) -> Result<(), DaemonError> {
-    let username = mysql_string_literal(&context.username);
-    let password = mysql_string_literal(&context.password);
-    let host = mysql_string_literal(RESOURCE_HOST);
-    let user = format!("{username}@{host}");
-    let content = format!(
-        "CREATE USER IF NOT EXISTS {user} IDENTIFIED BY {password};\n\
-         ALTER USER {user} IDENTIFIED BY {password};\n\
-         GRANT ALL PRIVILEGES ON *.* TO {user} WITH GRANT OPTION;\n\
-         FLUSH PRIVILEGES;\n"
-    );
-
-    state::fs::write_sensitive_file(path, &content)?;
-
-    Ok(())
-}
-
-fn mysql_string_literal(value: &str) -> String {
-    let mut literal = String::with_capacity(value.len() + 2);
-
-    literal.push('\'');
-    for character in value.chars() {
-        match character {
-            '\'' | '\\' => {
-                literal.push('\\');
-                literal.push(character);
-            }
-            '\0' => literal.push_str("\\0"),
-            '\n' => literal.push_str("\\n"),
-            '\r' => literal.push_str("\\r"),
-            '\x1a' => literal.push_str("\\Z"),
-            _ => literal.push(character),
-        }
-    }
-    literal.push('\'');
-
-    literal
-}
-
 fn initialize_data_dir_if_missing(
     executable: &Utf8Path,
     data_dir: &Utf8Path,
@@ -453,14 +377,6 @@ fn create_dir_all(path: &Utf8Path) -> Result<(), DaemonError> {
     std::fs::create_dir_all(path).map_err(Into::into)
 }
 
-fn ensure_parent_dir(path: &Utf8Path) -> Result<(), DaemonError> {
-    if let Some(parent) = path.parent() {
-        create_dir_all(parent)?;
-    }
-
-    Ok(())
-}
-
 #[expect(
     clippy::disallowed_methods,
     reason = "MySQL adapter checks whether the MySQL system database directory exists"
@@ -471,23 +387,4 @@ fn path_exists(path: &Utf8Path) -> Result<bool, DaemonError> {
         Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(source) => Err(source.into()),
     }
-}
-
-fn generated_password() -> Result<String, DaemonError> {
-    let bytes = random_password_bytes()?;
-    let mut password = String::with_capacity(PASSWORD_HEX_BYTES * 2);
-
-    for byte in bytes {
-        password.push(HEX[usize::from(byte >> 4)] as char);
-        password.push(HEX[usize::from(byte & 0x0f)] as char);
-    }
-
-    Ok(password)
-}
-
-fn random_password_bytes() -> Result<[u8; PASSWORD_HEX_BYTES], DaemonError> {
-    let mut bytes = [0_u8; PASSWORD_HEX_BYTES];
-    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
-
-    Ok(bytes)
 }

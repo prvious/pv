@@ -21,9 +21,9 @@ expression: snapshot
             env: {
                 "database": "acme_test_app_db",
                 "host": "127.0.0.1",
-                "password": "secret",
+                "password": "password",
                 "port": "19002",
-                "url": "mysql://root:secret@127.0.0.1:19002/acme_test_app_db",
+                "url": "mysql://root:password@127.0.0.1:19002/acme_test_app_db",
                 "username": "root",
             },
             status: Ready,

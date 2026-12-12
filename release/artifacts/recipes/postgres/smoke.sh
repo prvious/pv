@@ -13,8 +13,8 @@ psql="$artifact_root/bin/psql"
 pg_dump="$artifact_root/bin/pg_dump"
 pg_restore="$artifact_root/bin/pg_restore"
 extension_catalog=${PV_POSTGRES_EXTENSION_CATALOG:-}
-admin_user=pv_root
-admin_password=pv_local_password
+admin_user=postgres
+admin_password=password
 platform=${PV_POSTGRES_PLATFORM:-}
 deployment_target=${PV_POSTGRES_DEPLOYMENT_TARGET:-}
 

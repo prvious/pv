@@ -9,17 +9,14 @@ use sqlx::{Connection, PgConnection};
 use state::{EnvContextValues, PvPaths, ResourceAllocationRecord};
 
 use crate::jobs::ResourceRestartProgress;
-use crate::managed_resources::sql::{
-    self, SqlAdminContext, SqlAllocationRequest, SqlEngine, sql_resource_env,
-};
+use crate::managed_resources::sql::{self, SqlAllocationRequest, SqlEngine};
 use crate::managed_resources::{
     ManagedResourcePortSpec, ManagedResourcePreparationFuture, ManagedResourceReadiness,
     ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_HOST,
-    RESOURCE_READINESS_TIMEOUT,
+    RESOURCE_READINESS_TIMEOUT, delete_optional_file,
 };
 use crate::{DaemonError, ProcessSpec, StopSignal};
 
-const POSTGRES_ADMIN_USERNAME: &str = "pv_root";
 /// Written before the user include, so the user's settings file overrides them. Eight worktrees
 /// running Pest with 14 parallel processes each peaked at 224 connections (#574).
 const POSTGRES_DEFAULTS: &str = "max_connections = 300\nmax_locks_per_transaction = 4096\n";
@@ -101,7 +98,7 @@ pub(super) async fn check_restart_config(
         .collect::<Vec<_>>();
     let overrides = clock::timeout(&RESOURCE_READINESS_TIMEOUT, async {
         let mut connection =
-            PgConnection::connect_with(&sql::postgres_options(&admin_context(context)?)).await?;
+            PgConnection::connect_with(&sql::postgres_options(required_port(context)?)).await?;
         Ok::<_, DaemonError>(
             sqlx::query_scalar::<_, String>(SETTINGS_SHADOWED_BY_ALTER_SYSTEM)
                 .bind(context.data_dir.join("postgresql.auto.conf").as_str())
@@ -139,7 +136,7 @@ pub(super) async fn warn_on_unapplied_settings(
     // The generated file only includes the user config. PostgreSQL reads ALTER SYSTEM separately.
     let settings = clock::timeout(&RESOURCE_READINESS_TIMEOUT, async {
         let mut connection =
-            PgConnection::connect_with(&sql::postgres_options(&admin_context(context)?)).await?;
+            PgConnection::connect_with(&sql::postgres_options(required_port(context)?)).await?;
         Ok::<_, DaemonError>(
             sqlx::query_as::<_, (Option<String>, String, i32, String)>(USER_SETTING_ERRORS)
                 .bind(context.data_dir.join("postgresql.auto.conf").as_str())
@@ -198,8 +195,7 @@ impl ManagedResourceRuntimeAdapter for PostgresRuntimeAdapter {
             let context = context.clone();
             spawn_postgres_preparation(move || {
                 ensure_postgres_user_config(&paths, &context.track)?;
-                let admin = admin_context(&context)?;
-                initialize_data_dir_if_missing(&paths, &context, &admin)?;
+                initialize_data_dir_if_missing(&paths, &context)?;
                 write_postgres_config(&paths, &context, &postgres_config(&paths, &context))
             })
             .await
@@ -234,15 +230,11 @@ impl ManagedResourceRuntimeAdapter for PostgresRuntimeAdapter {
         &self,
         context: &ManagedResourceRuntimeContext,
     ) -> Result<ManagedResourceReadiness, DaemonError> {
-        let admin = admin_context(context)?;
+        let port = required_port(context)?;
 
         Ok(ManagedResourceReadiness::async_check(
             "sql:postgres:admin",
-            move || {
-                let admin = admin.clone();
-
-                Box::pin(async move { sql::ping_admin(&admin, SqlEngine::Postgres).await })
-            },
+            move || Box::pin(sql::ping_admin(SqlEngine::Postgres, port)),
         ))
     }
 
@@ -255,9 +247,10 @@ impl ManagedResourceRuntimeAdapter for PostgresRuntimeAdapter {
         &self,
         context: &ManagedResourceRuntimeContext,
     ) -> Result<EnvContextValues, DaemonError> {
-        Ok(sql_resource_env(
-            &admin_context(context)?,
+        Ok(sql::sql_env(
             SqlEngine::Postgres,
+            required_port(context)?,
+            None,
         ))
     }
 
@@ -270,7 +263,7 @@ impl ManagedResourceRuntimeAdapter for PostgresRuntimeAdapter {
         allocations: &'a [ResourceAllocationRecord],
     ) -> crate::managed_resources::ManagedResourceAllocationFuture<'a> {
         Box::pin(async move {
-            let admin = admin_context(context)?;
+            let port = required_port(context)?;
 
             for allocation in allocations {
                 sql::ensure_database_allocation(
@@ -281,7 +274,7 @@ impl ManagedResourceRuntimeAdapter for PostgresRuntimeAdapter {
                         track: &allocation.track,
                         allocation_name: &allocation.allocation_name,
                         engine: SqlEngine::Postgres,
-                        context: &admin,
+                        port,
                     },
                 )
                 .await?;
@@ -299,8 +292,8 @@ impl ManagedResourceRuntimeAdapter for PostgresRuntimeAdapter {
     ) -> crate::managed_resources::ManagedResourceAllocationFuture<'a> {
         Box::pin(async move {
             sql::drop_database_if_exists(
-                &admin_context(context)?,
                 SqlEngine::Postgres,
+                required_port(context)?,
                 generated_name,
             )
             .await
@@ -318,32 +311,17 @@ where
 fn initialize_data_dir_if_missing(
     paths: &PvPaths,
     context: &ManagedResourceRuntimeContext,
-    admin: &SqlAdminContext,
 ) -> Result<(), DaemonError> {
     if data_dir_is_initialized(context)? {
         return Ok(());
     }
 
-    let password_file = postgres_initdb_password_file(paths, context);
-    state::fs::write_sensitive_file(&password_file, &admin.password)?;
-    let init_result = run_initdb(context, admin, &password_file);
-    let cleanup_result = delete_optional_file(&password_file);
-
-    match (init_result, cleanup_result) {
-        (Err(error), _) => Err(error),
-        (Ok(()), Err(error)) => Err(error),
-        (Ok(()), Ok(())) => Ok(()),
-    }
-}
-
-fn postgres_initdb_password_file(
-    paths: &PvPaths,
-    context: &ManagedResourceRuntimeContext,
-) -> camino::Utf8PathBuf {
-    paths.run().join(format!(
-        "resources/{}-{}.initdb-password",
-        context.resource_name, context.track
-    ))
+    let password_file = paths.run().join(format!(
+        "resources/postgres-{}.initdb-password",
+        context.track
+    ));
+    state::fs::write_sensitive_file(&password_file, sql::PASSWORD)?;
+    run_initdb(context, &password_file).and(delete_optional_file(&password_file))
 }
 
 fn data_dir_is_initialized(context: &ManagedResourceRuntimeContext) -> Result<bool, DaemonError> {
@@ -360,7 +338,6 @@ fn data_dir_is_initialized(context: &ManagedResourceRuntimeContext) -> Result<bo
 
 fn run_initdb(
     context: &ManagedResourceRuntimeContext,
-    admin: &SqlAdminContext,
     password_file: &camino::Utf8Path,
 ) -> Result<(), DaemonError> {
     let initdb = context.artifact_path.join("bin/initdb");
@@ -370,7 +347,7 @@ fn run_initdb(
             "-D",
             context.data_dir.as_str(),
             "--username",
-            &admin.username,
+            sql::POSTGRES_USER,
             "--pwfile",
             password_file.as_str(),
             "--auth-host",
@@ -461,20 +438,6 @@ fn config_fingerprint(config: &str) -> String {
     format!("sha256:v1:{:x}", hasher.finalize())
 }
 
-fn admin_context(context: &ManagedResourceRuntimeContext) -> Result<SqlAdminContext, DaemonError> {
-    Ok(SqlAdminContext {
-        host: RESOURCE_HOST.to_string(),
-        port: required_port(context)?,
-        username: POSTGRES_ADMIN_USERNAME.to_string(),
-        password: context
-            .env
-            .get("password")
-            .cloned()
-            .filter(|password| !password.is_empty())
-            .map_or_else(generate_hex_password, Ok)?,
-    })
-}
-
 fn required_port(context: &ManagedResourceRuntimeContext) -> Result<u16, DaemonError> {
     context
         .ports
@@ -485,43 +448,6 @@ fn required_port(context: &ManagedResourceRuntimeContext) -> Result<u16, DaemonE
             track: context.track.clone(),
             port: "postgres".to_string(),
         })
-}
-
-fn generate_hex_password() -> Result<String, DaemonError> {
-    let mut bytes = [0_u8; 16];
-    fill_random_bytes(&mut bytes)?;
-
-    Ok(hex_string(&bytes))
-}
-
-fn fill_random_bytes(bytes: &mut [u8]) -> Result<(), DaemonError> {
-    getrandom::fill(bytes).map_err(io::Error::other)?;
-
-    Ok(())
-}
-
-fn hex_string(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-
-    for byte in bytes {
-        output.push(HEX[(byte >> 4) as usize] as char);
-        output.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-
-    output
-}
-
-fn delete_optional_file(path: &camino::Utf8Path) -> Result<(), DaemonError> {
-    match state::fs::delete_file(path) {
-        Ok(()) => Ok(()),
-        Err(state::StateError::Filesystem { source, .. })
-            if source.kind() == io::ErrorKind::NotFound =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(error.into()),
-    }
 }
 
 #[cfg(test)]

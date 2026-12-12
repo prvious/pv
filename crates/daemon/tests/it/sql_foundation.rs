@@ -19,10 +19,11 @@ use state::{
 mod sql;
 
 use sql::{
-    RecordingSqlAdmin, SqlAdminContext, SqlAllocationContext, SqlAllocationRequest, SqlEngine,
-    ensure_database_allocation_for_test, postgres_options, sql_allocation_env, sql_resource_env,
+    RecordingSqlAdmin, SqlAllocationRequest, SqlEngine, ensure_database_allocation_for_test,
+    postgres_options, sql_env,
 };
 
+const RESOURCE_HOST: &str = "127.0.0.1";
 static PG_ENV_LOCK: Mutex<()> = Mutex::new(());
 
 #[tokio::test]
@@ -48,23 +49,12 @@ async fn sql_foundation_refreshes_ready_allocation_env_when_context_changes() ->
         "acme_test_app_db",
     )?;
     let mut database = Database::open(&paths)?;
-    let old_context = SqlAdminContext {
-        port: 19_001,
-        ..sql_admin_context()
-    };
-    let new_context = SqlAdminContext {
-        port: 19_002,
-        ..sql_admin_context()
-    };
     database.mark_resource_allocation_ready(
         &project.id,
         "mysql",
         "8.0",
         "app-db",
-        &sql_allocation_env(
-            &allocation_context(&old_context, "acme_test_app_db"),
-            SqlEngine::Mysql,
-        ),
+        &sql_env(SqlEngine::Mysql, 19_001, Some("acme_test_app_db")),
     )?;
     let mut admin = RecordingSqlAdmin::default();
 
@@ -77,16 +67,13 @@ async fn sql_foundation_refreshes_ready_allocation_env_when_context_changes() ->
             track: "8.0",
             allocation_name: "app-db",
             engine: SqlEngine::Mysql,
-            context: &new_context,
+            port: 19_002,
         },
     )
     .await?;
 
     let allocations = database.resource_allocations(&project.id, "mysql")?;
-    let expected_env = sql_allocation_env(
-        &allocation_context(&new_context, "acme_test_app_db"),
-        SqlEngine::Mysql,
-    );
+    let expected_env = sql_env(SqlEngine::Mysql, 19_002, Some("acme_test_app_db"));
     assert_eq!(
         allocations[0].env, expected_env,
         "expected Ready allocation env to refresh after SQL runtime context changed"
@@ -108,9 +95,7 @@ fn sql_foundation_postgres_admin_options_ignore_ambient_ssl_env() -> Result<()> 
         ("PGSSLKEY", "/tmp/hostile-client.key"),
         ("PGAPPNAME", "hostile-app"),
     ]);
-    let context = postgres_admin_context();
-
-    let options = postgres_options(&context);
+    let options = postgres_options(5432);
 
     assert_eq!(
         format!("{:?}", options.get_ssl_mode()),
@@ -128,35 +113,11 @@ fn sql_foundation_postgres_admin_options_ignore_ambient_ssl_env() -> Result<()> 
 
 #[tokio::test]
 async fn sql_foundation_rejects_unsafe_database_identifier_before_connecting() -> Result<()> {
-    let result =
-        sql::create_database_if_missing(&sql_admin_context(), SqlEngine::Mysql, "bad-name").await;
+    let result = sql::create_database_if_missing(SqlEngine::Mysql, 3306, "bad-name").await;
 
     assert_sql_snapshot(
         "sql_foundation_rejects_unsafe_database_identifier_before_connecting",
         format!("{result:#?}"),
-    )?;
-
-    Ok(())
-}
-
-#[test]
-fn sql_foundation_percent_encodes_url_userinfo() -> Result<()> {
-    let context = SqlAdminContext {
-        host: "127.0.0.1".to_string(),
-        port: 15432,
-        username: "admin@local:dev/%#".to_string(),
-        password: "pa:ss/wo@rd%#".to_string(),
-    };
-    let allocation = allocation_context(&context, "acme_test_app_db");
-
-    assert_sql_snapshot(
-        "sql_foundation_percent_encodes_url_userinfo",
-        (
-            sql_resource_env(&context, SqlEngine::Mysql),
-            sql_allocation_env(&allocation, SqlEngine::Mysql),
-            sql_resource_env(&context, SqlEngine::Postgres),
-            sql_allocation_env(&allocation, SqlEngine::Postgres),
-        ),
     )?;
 
     Ok(())
@@ -212,34 +173,6 @@ fn seed_desired_sql_allocation(
     )?;
 
     Ok(())
-}
-
-fn sql_admin_context() -> SqlAdminContext {
-    SqlAdminContext {
-        host: "127.0.0.1".to_string(),
-        port: 3306,
-        username: "root".to_string(),
-        password: "secret".to_string(),
-    }
-}
-
-fn postgres_admin_context() -> SqlAdminContext {
-    SqlAdminContext {
-        host: "127.0.0.1".to_string(),
-        port: 5432,
-        username: "postgres".to_string(),
-        password: "pg-secret".to_string(),
-    }
-}
-
-fn allocation_context(context: &SqlAdminContext, database: &str) -> SqlAllocationContext {
-    SqlAllocationContext {
-        database: database.to_string(),
-        host: context.host.clone(),
-        port: context.port,
-        username: context.username.clone(),
-        password: context.password.clone(),
-    }
 }
 
 struct ScopedPgEnv {

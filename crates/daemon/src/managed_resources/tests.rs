@@ -847,7 +847,7 @@ async fn postgres_restart_checks_edits_and_replaces_only_the_running_track() -> 
     assert!(database.unresolved_job_failures()?.is_empty());
     let replacement_pid = resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?;
     assert_ne!(original_pid, replacement_pid);
-    connect_postgres_admin(&paths, port).await?.close().await;
+    connect_postgres_admin(port).await?.close().await;
     assert_eq!(state::fs::read_to_string(&config)?, edits);
 
     state::fs::write_sensitive_file(&auto_config, "")?;
@@ -867,7 +867,7 @@ async fn postgres_restart_checks_edits_and_replaces_only_the_running_track() -> 
         resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?,
         replacement_pid
     );
-    connect_postgres_admin(&paths, port).await?.close().await;
+    connect_postgres_admin(port).await?.close().await;
     runtimes.cleanup().await?;
 
     let jobs = database.recent_jobs()?;
@@ -1006,7 +1006,7 @@ async fn postgres_restart_warns_on_lookup_failure_and_refuses_a_duplicate() -> R
         resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?,
         original_pid
     );
-    connect_postgres_admin(&paths, port).await?.close().await;
+    connect_postgres_admin(port).await?.close().await;
     runtimes.cleanup().await?;
 
     let jobs = database.recent_jobs()?;
@@ -1047,7 +1047,7 @@ async fn postgres_restart_refuses_a_config_check_that_does_not_finish() -> Resul
         resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?,
         original_pid
     );
-    connect_postgres_admin(&paths, port).await?.close().await;
+    connect_postgres_admin(port).await?.close().await;
     runtimes.cleanup().await?;
 
     assert_with_normalized_postgres_runtime(
@@ -1302,7 +1302,7 @@ async fn postgres_replacement_and_stop_do_not_wait_for_an_open_client() -> Resul
     crate::project_env::reconcile_project_env(&paths, &project.id).await?;
     let original_pid = resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?;
 
-    let first_client = connect_postgres_admin(&paths, postgres_port).await?;
+    let first_client = connect_postgres_admin(postgres_port).await?;
     super::release_resource_track_ports(&mut Database::open(&paths)?, "postgres", POSTGRES_TRACK)?;
     let replacement_port = reserve_postgres_port(&paths)?;
     let replacement_started = real::now();
@@ -1310,7 +1310,7 @@ async fn postgres_replacement_and_stop_do_not_wait_for_an_open_client() -> Resul
     let replaced_within = real::elapsed(replacement_started);
     let replacement_pid = resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?;
 
-    let second_client = connect_postgres_admin(&paths, replacement_port).await?;
+    let second_client = connect_postgres_admin(replacement_port).await?;
     Database::open(&paths)?.replace_project_managed_resources(&project.id, &[])?;
     let stop_started = real::now();
     super::reconcile_persisted_resource_track_with_progress(
@@ -1351,147 +1351,7 @@ async fn postgres_replacement_and_stop_do_not_wait_for_an_open_client() -> Resul
 }
 
 #[tokio::test]
-async fn postgres_reconciliation_replaces_stale_admin_username_from_track_env() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
-    let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
-    let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
-    seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
-    reserve_postgres_port(&paths)?;
-    {
-        let mut database = Database::open(&paths)?;
-        database.record_managed_resource_track_env_context(
-            "postgres",
-            POSTGRES_TRACK,
-            &BTreeMap::from([
-                ("host".to_string(), "127.0.0.1".to_string()),
-                (
-                    "password".to_string(),
-                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
-                ),
-                ("port".to_string(), "19032".to_string()),
-                (
-                    "url".to_string(),
-                    "postgres://pv_postgres:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@127.0.0.1:19032"
-                        .to_string(),
-                ),
-                ("username".to_string(), "pv_postgres".to_string()),
-            ]),
-        )?;
-    }
-
-    crate::project_env::reconcile_project_env(&paths, &project.id).await?;
-    let snapshot = {
-        let database = Database::open(&paths)?;
-
-        (
-            read_dotenv(&project)?,
-            database.managed_resource_track("postgres", POSTGRES_TRACK)?,
-            database.resource_allocations(&project.id, "postgres")?,
-            database.runtime_observed_states()?,
-        )
-    };
-    runtimes.cleanup().await?;
-
-    assert_eq!(
-        snapshot.1.env.get("username").map(String::as_str),
-        Some("pv_root"),
-        "expected reconciliation to replace stale Postgres admin username"
-    );
-    assert_with_normalized_postgres_runtime(
-        tempdir.path(),
-        "postgres_reconciliation_replaces_stale_admin_username_from_track_env",
-        snapshot,
-    )?;
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn postgres_reconciliation_retries_with_initialized_password_after_config_write_failure()
--> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
-    let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
-    let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
-    seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
-    reserve_postgres_port(&paths)?;
-    let config_parent_blocker = paths.config().join("resources");
-    state::fs::write_sensitive_file(&config_parent_blocker, "not a directory")?;
-
-    let failed_result = crate::project_env::reconcile_project_env(&paths, &project.id).await;
-    let initdb_password = state::fs::read_to_string(
-        &paths
-            .resource_data_dir("postgres", POSTGRES_TRACK)
-            .join("initdb.password"),
-    )?;
-    let failed_track_env = {
-        let database = Database::open(&paths)?;
-        database
-            .managed_resource_track("postgres", POSTGRES_TRACK)?
-            .env
-    };
-
-    assert!(
-        failed_result.is_err(),
-        "expected config write failure after initdb, got {failed_result:#?}"
-    );
-    assert_eq!(
-        read_optional_dotenv(&project)?,
-        None,
-        "expected failed retry setup to leave Project env withheld"
-    );
-    assert_eq!(
-        failed_track_env.get("password").map(String::as_str),
-        Some(initdb_password.as_str()),
-        "expected initdb password to be persisted before config writes can fail"
-    );
-
-    state::fs::delete_file(&config_parent_blocker)?;
-    crate::project_env::reconcile_project_env(&paths, &project.id).await?;
-    let recovered_dotenv = read_dotenv(&project)?;
-    let (recovered_track, recovered_allocations, runtime_states) = {
-        let database = Database::open(&paths)?;
-        (
-            database.managed_resource_track("postgres", POSTGRES_TRACK)?,
-            database.resource_allocations(&project.id, "postgres")?,
-            database.runtime_observed_states()?,
-        )
-    };
-    runtimes.cleanup().await?;
-
-    assert!(
-        recovered_dotenv.contains(&format!("DB_PASSWORD={initdb_password}\n")),
-        "expected retry to render Project env with the password from initialized PGDATA"
-    );
-    assert_eq!(
-        recovered_track.env.get("password").map(String::as_str),
-        Some(initdb_password.as_str()),
-        "expected retry to reuse the password from initialized PGDATA"
-    );
-    let recovered_database_password = recovered_allocations
-        .iter()
-        .find(|allocation| allocation.allocation_name == "app-db")
-        .and_then(|allocation| allocation.env.get("password"))
-        .map(String::as_str);
-    assert_eq!(
-        recovered_database_password,
-        Some(initdb_password.as_str()),
-        "expected retry to render database allocation env with the persisted password"
-    );
-    assert_runtime_status_for_resource(
-        &runtime_states,
-        "postgres",
-        POSTGRES_TRACK,
-        RuntimeObservedStatus::Running,
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn postgres_reconciliation_records_generated_env_when_readiness_fails_after_initdb()
--> Result<()> {
+async fn postgres_reconciliation_cleans_up_after_readiness_failure() -> Result<()> {
     let tempdir = tempdir()?;
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
@@ -1502,57 +1362,19 @@ async fn postgres_reconciliation_records_generated_env_when_readiness_fails_afte
     let result =
         reconcile_project_env_with_unready_postgres_runtime_catalog(&paths, &project.id, &fake)
             .await;
-    let initdb_password = state::fs::read_to_string(
-        &paths
-            .resource_data_dir("postgres", POSTGRES_TRACK)
-            .join("initdb.password"),
-    )?;
-    let snapshot = {
-        let database = Database::open(&paths)?;
+    let snapshot = (
+        format!("{result:#?}"),
+        read_optional_dotenv(&project)?,
+        Database::open(&paths)?.runtime_observed_states()?,
+        runtime_files_exist_for_resource(&paths, "postgres", POSTGRES_TRACK)?,
+    );
+    runtimes.cleanup().await?;
 
-        (
-            format!("{result:#?}"),
-            read_optional_dotenv(&project)?,
-            database.managed_resource_track("postgres", POSTGRES_TRACK)?,
-            database.runtime_observed_states()?,
-            runtime_files_exist_for_resource(&paths, "postgres", POSTGRES_TRACK)?,
-        )
-    };
-
-    assert!(
-        result.is_err(),
-        "expected readiness failure, got {result:#?}"
-    );
-    assert_eq!(
-        snapshot.2.env.get("username").map(String::as_str),
-        Some("pv_root"),
-        "expected readiness failure to preserve generated Postgres admin username"
-    );
-    assert_eq!(
-        snapshot.2.env.get("password").map(String::as_str),
-        Some(initdb_password.as_str()),
-        "expected readiness failure to persist the initdb password for retry"
-    );
-    assert_runtime_status_for_resource(
-        &snapshot.3,
-        "postgres",
-        POSTGRES_TRACK,
-        RuntimeObservedStatus::Failed,
-    );
-    assert_eq!(
-        snapshot.4,
-        RuntimeFilePresence {
-            metadata: false,
-            config: false,
-        },
-        "expected readiness failure cleanup to remove runtime files"
-    );
     assert_with_normalized_postgres_runtime(
         tempdir.path(),
-        "postgres_reconciliation_records_generated_env_when_readiness_fails_after_initdb",
+        "postgres_reconciliation_cleans_up_after_readiness_failure",
         snapshot,
     )?;
-    runtimes.cleanup().await?;
 
     Ok(())
 }
@@ -4915,19 +4737,8 @@ fn reserve_postgres_port(paths: &PvPaths) -> Result<u16> {
     Ok(port)
 }
 
-/// A client signed in as the admin PV generated for the Postgres track.
-async fn connect_postgres_admin(paths: &PvPaths, port: u16) -> Result<PgPool> {
-    let env = Database::open(paths)?
-        .managed_resource_track("postgres", POSTGRES_TRACK)?
-        .env;
-    let admin = super::sql::SqlAdminContext {
-        host: "127.0.0.1".to_owned(),
-        port,
-        username: env.get("username").cloned().unwrap_or_default(),
-        password: env.get("password").cloned().unwrap_or_default(),
-    };
-
-    Ok(PgPool::connect_with(super::sql::postgres_options(&admin)).await?)
+async fn connect_postgres_admin(port: u16) -> Result<PgPool> {
+    Ok(PgPool::connect_with(super::sql::postgres_options(port)).await?)
 }
 
 async fn bind_loopback_ports_when_available(ports: [u16; 2]) -> Result<[TcpListener; 2]> {
@@ -5965,11 +5776,7 @@ fn assert_with_normalized_postgres_runtime(
         r#"project_id: "[a-z0-9]{10}""#,
         r#"project_id: "<project_id>""#,
     );
-    settings.add_filter(r"[0-9a-f]{32}", "<postgres_password>");
-    settings.add_filter(
-        r"postgres://pv_root:<postgres_password>@127\.0\.0\.1:\d+",
-        "postgres://pv_root:<postgres_password>@127.0.0.1:<postgres_port>",
-    );
+    settings.add_filter(r"127\.0\.0\.1:\d+", "127.0.0.1:<postgres_port>");
     settings.add_filter(r"DB_PORT=\d+", "DB_PORT=<postgres_port>");
     settings.add_filter(r"port = \d+", "port = <postgres_port>");
     settings.add_filter(r"port=\d+", "port=<postgres_port>");

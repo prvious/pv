@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use insta::{Settings, assert_debug_snapshot};
@@ -62,10 +62,7 @@ async fn mysql_allocation_cleanup_drops_only_the_named_database() -> Result<()> 
         artifact_path: tempdir.path().join("mysql-artifact"),
         data_dir: paths.resource_data_dir("mysql", MYSQL_TRACK),
         ports: BTreeMap::from([("mysql".to_string(), 3307)]),
-        env: BTreeMap::from([
-            ("password".to_string(), "secret".to_string()),
-            ("username".to_string(), "pv_root".to_string()),
-        ]),
+        env: BTreeMap::new(),
     };
 
     adapter
@@ -90,7 +87,7 @@ async fn mysql_reconciliation_creates_database_allocation_and_renders_env() -> R
     let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
     seed_mysql_fixture_artifact(&paths, MYSQL_TRACK)?;
 
-    run_project_reconciliation(&paths, &project, &catalog).await?;
+    crate::project_env::reconcile_project_env_with_catalog(&paths, &project.id, &catalog).await?;
     let snapshot = {
         let database = Database::open(&paths)?;
 
@@ -114,61 +111,6 @@ async fn mysql_reconciliation_creates_database_allocation_and_renders_env() -> R
     runtimes.cleanup().await?;
 
     Ok(())
-}
-
-#[tokio::test]
-async fn mysql_reconciliation_reuses_admin_env_and_ready_allocation() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
-    let project = link_project_with_mysql_database_env(&paths, &tempdir.path().join("project"))?;
-    let admin = super::mysql::RecordingMysqlAdmin::default();
-    let catalog = super::mysql::mysql_runtime_catalog_with_recording_admin(
-        resources::default_artifact_manifest_url(),
-        admin,
-    )?;
-    let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
-    seed_mysql_fixture_artifact(&paths, MYSQL_TRACK)?;
-
-    run_project_reconciliation(&paths, &project, &catalog).await?;
-    let first = mysql_track_and_allocation(&paths, &project)?;
-
-    run_project_reconciliation(&paths, &project, &catalog).await?;
-    let second = mysql_track_and_allocation(&paths, &project)?;
-
-    assert_eq!(first.0.env, second.0.env);
-    assert_eq!(first.1.generated_name, second.1.generated_name);
-    assert_eq!(first.1.env, second.1.env);
-    assert_eq!(second.1.status, state::ResourceAllocationStatus::Ready);
-    runtimes.cleanup().await?;
-
-    Ok(())
-}
-
-async fn run_project_reconciliation(
-    paths: &PvPaths,
-    project: &ProjectRecord,
-    catalog: &super::ManagedResourceRuntimeCatalog,
-) -> Result<()> {
-    crate::project_env::reconcile_project_env_with_catalog(paths, &project.id, catalog).await?;
-
-    Ok(())
-}
-
-fn mysql_track_and_allocation(
-    paths: &PvPaths,
-    project: &ProjectRecord,
-) -> Result<(
-    state::ManagedResourceTrackRecord,
-    state::ResourceAllocationRecord,
-)> {
-    let database = Database::open(paths)?;
-    let track = database.managed_resource_track("mysql", MYSQL_TRACK)?;
-    let allocations = database.resource_allocations(&project.id, "mysql")?;
-    let [allocation] = allocations.as_slice() else {
-        bail!("expected one MySQL allocation, got {allocations:#?}");
-    };
-
-    Ok((track, allocation.clone()))
 }
 
 fn link_project_with_mysql_database_env(
@@ -277,7 +219,6 @@ fn assert_mysql_snapshot(
     settings.add_filter(r#"String\("\d+"\)"#, r#"String("<mysql_port>")"#);
     settings.add_filter(r#""--port","\d+""#, r#""--port","<mysql_port>""#);
     settings.add_filter(r"port: \d+", "port: <mysql_port>");
-    settings.add_filter(r"[0-9a-f]{32}", "<generated_mysql_password>");
     settings.bind(|| {
         assert_debug_snapshot!(name, snapshot);
         Ok::<(), anyhow::Error>(())

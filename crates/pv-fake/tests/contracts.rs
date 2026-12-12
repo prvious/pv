@@ -604,7 +604,7 @@ fn initdb_fake_initializes_a_data_directory_once_as_initdb_does() -> Result<()> 
     );
     assert_eq!(
         state::fs::read_to_string(&data_dir.join("initdb.password"))?,
-        "test-password"
+        "password"
     );
     assert_eq!(
         state::fs::read_to_string(&tempdir.path().join("stderr"))?,
@@ -852,10 +852,10 @@ fn run_mysqld_initialize(root: &Utf8Path, data_dir: &Utf8Path) -> Result<Option<
     Ok(wait_for_exit(&mut process)?.code())
 }
 
-/// Runs `initdb` with PV's arguments and the password `test-password`, and returns its exit code.
+/// Runs `initdb` with PV's arguments and returns its exit code.
 fn run_initdb(root: &Utf8Path, data_dir: &Utf8Path) -> Result<Option<i32>> {
     let password_file = root.join("password");
-    state::fs::write_sensitive_file(&password_file, "test-password")?;
+    state::fs::write_sensitive_file(&password_file, "password")?;
     let (_fake, mut process) = spawn_service(
         root,
         "initdb",
@@ -865,7 +865,7 @@ fn run_initdb(root: &Utf8Path, data_dir: &Utf8Path) -> Result<Option<i32>> {
             "-D",
             data_dir.as_str(),
             "--username",
-            "pv_root",
+            "postgres",
             "--pwfile",
             password_file.as_str(),
             "--auth-host",
@@ -927,7 +927,7 @@ fn start_postgres_with_client(
         &[],
     )?;
     let mut client = connect_with_retry(port)?;
-    let parameters = b"user\0pv_root\0database\0postgres\0\0";
+    let parameters = b"user\0postgres\0database\0postgres\0\0";
     let mut startup = u32::try_from(8 + parameters.len())?.to_be_bytes().to_vec();
     // Protocol version 3.0.
     startup.extend_from_slice(&196_608_u32.to_be_bytes());
