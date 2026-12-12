@@ -2283,7 +2283,7 @@ fn mysql_build_recipe_builds_openssl_prefix_for_cmake() -> Result<()> {
     assert!(run.record_json.is_some(), "MySQL record was not written");
     assert_eq!(
         run.validate_log,
-        "archive=mysql-8.4.9-pv1-darwin-arm64.tar.gz record=mysql-8.4.9-pv1-darwin-arm64.json smoke=smoke.sh\n"
+        "archive=mysql-8.4.13-pv2-darwin-arm64.tar.gz record=mysql-8.4.13-pv2-darwin-arm64.json smoke=smoke.sh\n"
     );
     let cmake_log = run.cmake_log.replace(&run.openssl_prefix, "<openssl>");
     let cmake_log = cmake_log.replace(&run.bison_executable, "<bison>");
@@ -2932,7 +2932,7 @@ impl Default for MysqlBuildRecipeOptions {
     fn default() -> Self {
         Self {
             track: "8.4",
-            upstream_version: "8.4.9",
+            upstream_version: "8.4.13",
             install_broken_plugin_symlink: false,
             install_broken_required_symlink: false,
         }
@@ -3644,7 +3644,8 @@ fn run_mysql_build_recipe_smoke_with_options(
     let openssl_source_archive = tempdir.path().join("openssl-source.tar.gz");
     let boost_source_gzip = tempdir.path().join("boost-source.tar.gz");
     let boost_source_archive = tempdir.path().join("boost-source.tar.bz2");
-    let artifact_basename = format!("mysql-{}-pv1-darwin-arm64", options.upstream_version);
+    let artifact_version = format!("{}-pv2", options.upstream_version);
+    let artifact_basename = format!("mysql-{artifact_version}-darwin-arm64");
     let openssl_prefix = out_dir
         .join("work")
         .join(&artifact_basename)
@@ -3658,7 +3659,7 @@ fn run_mysql_build_recipe_smoke_with_options(
     let codesign_log = tempdir.path().join("codesign.log");
 
     create_dir_all(&fake_bin)?;
-    write_source_archive(&source_archive, "mysql-source")?;
+    write_single_file_archive(&source_archive, "mysql-source/LICENSE", b"license fixture")?;
     write_openssl_source_archive(&openssl_source_archive)?;
     write_source_archive(&boost_source_gzip, "boost-source")?;
     let compressed = StdCommand::new("bash")
@@ -3751,13 +3752,13 @@ fn run_mysql_build_recipe_smoke_with_options(
         .env("PV_TEST_OPENSSL_PREFIX", &openssl_prefix)
         .env("PV_TEST_OPENSSL_SOURCE_ARCHIVE", &openssl_source_archive)
         .env("PV_TEST_RESOURCE", "mysql")
+        .env("PV_TEST_PV_BUILD_REVISION", "pv2")
         .env("PV_TEST_SOURCE_ARCHIVE", &source_archive)
         .env("PV_TEST_SOURCE_SHA256", file_sha256(&source_archive)?)
         .env("PV_TEST_UPSTREAM_VERSION", options.upstream_version)
         .env("PV_TEST_VALIDATE_LOG", &validate_log)
         .output()?;
 
-    let artifact_version = format!("{}-pv1", options.upstream_version);
     let archive = out_dir.join(format!("{artifact_basename}.tar.gz"));
     let record = record_dir
         .join("mysql")
