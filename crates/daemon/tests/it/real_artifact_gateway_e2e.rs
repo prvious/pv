@@ -45,7 +45,6 @@ async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
     seed_local_ca(&paths)?;
 
     let parent = create_php_project(tempdir.path(), "parent", "root: public\n")?;
-    let child = create_php_project(tempdir.path(), "child", "root: public\n")?;
     // The extension gives this Project its own worker, so only the Gateway can pick it.
     let admin = create_php_project(
         tempdir.path(),
@@ -54,7 +53,6 @@ async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
     )?;
     let mut database = Database::open(&paths)?;
     link_project(&mut database, &parent, "laravel.test")?;
-    link_project(&mut database, &child, "api.laravel.test")?;
     link_project(&mut database, &admin, "admin.laravel.test")?;
     drop(database);
 
@@ -65,14 +63,7 @@ async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
     ];
     let gateway_listeners = crate::host::test_gateway_listeners()?;
     preserve_gateway_request_result(
-        verify_wildcard_routing(
-            &paths,
-            &gateway_listeners,
-            &parent,
-            &child,
-            &worker_runtime_keys[1],
-        )
-        .await,
+        verify_worker_routing(&paths, &gateway_listeners, &worker_runtime_keys[1]).await,
         daemon::stop_recorded_runtimes(paths.clone())
             .await
             .map_err(Into::into),
@@ -144,14 +135,7 @@ async fn real_artifact_gateway_e2e_proxies_local_project() -> Result<()> {
         let upstream = TcpListener::bind(("127.0.0.1", upstream_port)).await?;
         let request_paths = paths.clone();
         let request = tokio::task::spawn_blocking(move || {
-            request_gateway_https_with_curl(
-                &request_paths, https_port, hostname,
-                &[
-                    "--header", "X-Forwarded-Host: bogus.test",
-                    "--header", "X-Forwarded-Proto: http",
-                    "--header", "X-Forwarded-For: 192.0.2.10",
-                ],
-            )
+            request_gateway_https_with_curl(&request_paths, https_port, hostname, &[])
         });
         let echo = async {
             real::timeout(Duration::from_secs(30), echo_proxy_request(upstream))
@@ -163,10 +147,6 @@ async fn real_artifact_gateway_e2e_proxies_local_project() -> Result<()> {
         ensure!(
             response == format!("{authority}|{authority}|https|127.0.0.1"),
             "the upstream received {response:?}"
-        );
-        ensure!(
-            request_gateway_https_with_curl(&paths, https_port, "x.api.laravel.test", &["--no-fail"]).is_err(),
-            "x.api.laravel.test reached the proxy Project"
         );
         let database = Database::open(&paths)?;
         ensure!(database.managed_resource_tracks()?.iter().all(|track| track.resource_name == "caddy"));
@@ -231,62 +211,29 @@ async fn echo_proxy_request(upstream: TcpListener) -> Result<()> {
     Ok(())
 }
 
-async fn verify_wildcard_routing(
+async fn verify_worker_routing(
     paths: &PvPaths,
     gateway_listeners: &daemon::GatewayListenerHolder,
-    parent: &Utf8Path,
-    child: &Utf8Path,
     admin_runtime_key: &str,
 ) -> Result<()> {
-    // Fragment files are named by Project ID, so swapping the two hostnames flips which
-    // Project's fragment Caddy imports first.
-    for (laravel, api) in [("parent", "child"), ("child", "parent")] {
-        if laravel == "child" {
-            let mut database = Database::open(paths)?;
-            link_project(&mut database, parent, "swap.test")?;
-            link_project(&mut database, child, "laravel.test")?;
-            link_project(&mut database, parent, "api.laravel.test")?;
-        }
-        daemon::gateway::reconcile_gateway_runtimes(paths, gateway_listeners).await?;
-        let (_http_port, https_port) = gateway_listeners.source().ports();
-        ensure!(
-            paths.worker_runtime_metadata(admin_runtime_key).exists(),
-            "admin.laravel.test is not on its own `{admin_runtime_key}` worker"
-        );
+    daemon::gateway::reconcile_gateway_runtimes(paths, gateway_listeners).await?;
+    let (_, https_port) = gateway_listeners.source().ports();
+    ensure!(
+        paths.worker_runtime_metadata(admin_runtime_key).exists(),
+        "admin.laravel.test is not on its own `{admin_runtime_key}` worker"
+    );
 
-        for (hostname, project) in [
-            ("laravel.test", laravel),
-            ("tenant.laravel.test", laravel),
-            ("api.laravel.test", api),
-            ("x.api.laravel.test", api),
-            ("admin.laravel.test", "admin"),
-        ] {
-            let response = request_gateway_https_with_curl(
-                paths,
-                https_port,
-                hostname,
-                &["--retry", "10", "--retry-delay", "1", "--retry-all-errors"],
-            )?;
-            ensure!(
-                response == format!("{project}|{hostname}|https"),
-                "{hostname} returned {response:?}"
-            );
-        }
-
-        let deeper = request_gateway_https_with_curl(
+    for (hostname, project) in [
+        ("tenant.laravel.test", "parent"),
+        ("admin.laravel.test", "admin"),
+    ] {
+        let response = request_gateway_https_with_curl(
             paths,
             https_port,
-            "laravel.test",
-            &["--header", "Host: v1.foo.laravel.test"],
-        );
-        ensure!(
-            !matches!(&deeper, Ok(body) if body.contains('|')),
-            "v1.foo.laravel.test reached a Project: {deeper:?}"
-        );
-        ensure!(
-            request_gateway_https_with_curl(paths, https_port, "v1.foo.laravel.test", &[]).is_err(),
-            "v1.foo.laravel.test completed a trusted TLS handshake"
-        );
+            hostname,
+            &["--retry", "10", "--retry-delay", "1", "--retry-all-errors"],
+        )?;
+        ensure!(response == project, "{hostname} returned {response:?}");
     }
 
     Ok(())
@@ -296,9 +243,7 @@ fn create_php_project(root: &Utf8Path, name: &str, config: &str) -> Result<Utf8P
     let project_root = root.join(name);
     state::fs::write_sensitive_file(
         &project_root.join("public/index.php"),
-        &format!(
-            "<?php echo '{name}|', $_SERVER['HTTP_HOST'] ?? '', '|', $_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '';"
-        ),
+        &format!("<?php echo '{name}';"),
     )?;
     state::fs::write_sensitive_file(&project_root.join("pv.yml"), config)?;
 

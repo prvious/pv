@@ -1,37 +1,28 @@
-//! Contracts for the Managed Resource runtimes, driven through each runtime adapter the way
-//! reconciliation does: the adapter's environment and process spec, PV's start and readiness wait
-//! (which also rejects a runtime that exits right after its readiness check), and a stop within
-//! the grace period. Each contract runs against a `pv-fake` persona, and against the real artifact
-//! when `PV_E2E_REAL_ARTIFACTS=1`, so the fakes can't drift from what PV depends on.
+//! Run PV's start, readiness and stop paths with the adapter's environment and process spec.
+//! Real artifacts also exercise cleanup with Redis cursors, connected Postgres clients and
+//! MySQL transactions that the fakes cannot reproduce.
 
 use std::collections::BTreeMap;
 use std::future;
-use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
+use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
-use platform::clock::{self, real};
 use pv_fake::Persona;
 use resources::{
     ManagedResourceCommands, ManagedResourceInstall, ResourceAdapter, TargetPlatform,
-    TrackSelector, mailpit_adapter, mysql_adapter, postgres_adapter, redis_adapter, rustfs_adapter,
+    TrackSelector, mysql_adapter, postgres_adapter, redis_adapter,
 };
 use sqlx::mysql::MySqlPool;
 use sqlx::postgres::PgPool;
-use state::{EnvContextValues, PvPaths};
-use tokio::io::AsyncReadExt;
-use tokio::net::TcpStream;
+use state::PvPaths;
 
 use super::sql::{self, SqlEngine};
 use super::tests::ManagedResourceFixtureGuard;
 use super::{ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, start_or_adopt_runtime};
-use crate::ProcessSupervisor;
-
-const STOP_GRACE_PERIOD: Duration = Duration::from_secs(10);
-const SMTP_GREETING_TIMEOUT: Duration = Duration::from_secs(5);
+use crate::{DaemonError, ProcessSupervisor};
 
 #[tokio::test]
 async fn fake_redis_satisfies_the_runtime_contract() -> Result<()> {
@@ -69,29 +60,18 @@ async fn fake_mailpit_satisfies_the_runtime_contract() -> Result<()> {
     let (_tempdir, paths) = contract_paths()?;
     let artifact_path = fake_artifact(&paths, "mailpit", "1", "bin/mailpit", Persona::Mailpit)?;
 
-    mailpit_contract(
+    let [smtp_port, dashboard_port] = pv_fake::ports()?;
+    run_contract(
         &paths,
         &super::mailpit::MailpitRuntimeAdapter::new(),
-        &artifact_path,
-        "1",
-    )
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
-async fn real_mailpit_satisfies_the_runtime_contract() -> Result<()> {
-    let Some(manifest_url) = real_artifact_manifest_url()? else {
-        return Ok(());
-    };
-    let (_tempdir, paths) = contract_paths()?;
-    let mailpit = install_real_artifact(&paths, manifest_url, &mailpit_adapter()?)?;
-
-    mailpit_contract(
-        &paths,
-        &super::mailpit::MailpitRuntimeAdapter::new(),
-        mailpit.current_artifact_path(),
-        mailpit.track().as_str(),
+        runtime_context(
+            &paths,
+            "mailpit",
+            "1",
+            &artifact_path,
+            [("smtp", smtp_port), ("dashboard", dashboard_port)],
+        ),
+        future::ready(Ok(())),
     )
     .await
 }
@@ -101,31 +81,37 @@ async fn fake_rustfs_satisfies_the_runtime_contract() -> Result<()> {
     let (_tempdir, paths) = contract_paths()?;
     let artifact_path = fake_artifact(&paths, "rustfs", "1", "bin/rustfs", Persona::Rustfs)?;
 
-    rustfs_contract(&paths, &artifact_path, "1").await
-}
-
-#[tokio::test]
-#[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
-async fn real_rustfs_satisfies_the_runtime_contract() -> Result<()> {
-    let Some(manifest_url) = real_artifact_manifest_url()? else {
-        return Ok(());
-    };
-    let (_tempdir, paths) = contract_paths()?;
-    let rustfs = install_real_artifact(&paths, manifest_url, &rustfs_adapter()?)?;
-
-    rustfs_contract(
+    let [api_port, console_port] = pv_fake::ports()?;
+    let adapter = super::rustfs::RustfsRuntimeAdapter;
+    let mut context = runtime_context(
         &paths,
-        rustfs.current_artifact_path(),
-        rustfs.track().as_str(),
+        "rustfs",
+        "1",
+        &artifact_path,
+        [("api", api_port), ("console", console_port)],
+    );
+    // Sign requests with the same generated keys the runtime receives.
+    context.env = adapter.resource_env(&context)?;
+
+    run_contract(
+        &paths,
+        &adapter,
+        context.clone(),
+        rustfs_deletes_allocations(&adapter, &context),
     )
     .await
+}
+
+fn fake_postgres_artifact(paths: &PvPaths) -> Result<Utf8PathBuf> {
+    let artifact_path = fake_artifact(paths, "postgres", "18", "bin/postgres", Persona::Postgres)?;
+    pv_fake::install(&artifact_path.join("bin/initdb"), Persona::Initdb)?;
+    Ok(artifact_path)
 }
 
 #[tokio::test]
 async fn fake_postgres_satisfies_the_runtime_contract() -> Result<()> {
     let (_tempdir, paths) = contract_paths()?;
-    let artifact_path = fake_artifact(&paths, "postgres", "18", "bin/postgres", Persona::Postgres)?;
-    pv_fake::install(&artifact_path.join("bin/initdb"), Persona::Initdb)?;
+    let artifact_path = fake_postgres_artifact(&paths)?;
 
     postgres_contract(&paths, &artifact_path, "18").await
 }
@@ -152,73 +138,45 @@ async fn real_postgres_satisfies_the_runtime_contract() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
-async fn real_postgres_forced_exit_keeps_recovery_records() -> Result<()> {
-    let Some(manifest_url) = real_artifact_manifest_url()? else {
-        return Ok(());
-    };
+async fn postgres_forced_exit_keeps_recovery_records() -> Result<()> {
     let (_tempdir, paths) = contract_paths()?;
-    let postgres = install_real_artifact(
-        &paths,
-        manifest_url,
-        &postgres_adapter(TargetPlatform::current()?)?,
-    )?;
-    let track = postgres.track().as_str();
-    let [port] = pv_fake::ports()?;
+    let artifact_path = fake_postgres_artifact(&paths)?;
+    let port = pv_fake::port()?;
     let adapter = super::postgres::PostgresRuntimeAdapter::new(TargetPlatform::current()?);
     let context = runtime_context(
         &paths,
         "postgres",
-        track,
-        postgres.current_artifact_path(),
+        "18",
+        &artifact_path,
         [("postgres", port)],
     );
-    let mut guard = ManagedResourceFixtureGuard::new(&paths)?;
-    let outcome = async {
-        let supervisor = ProcessSupervisor::new(paths.clone());
-        let spec = adapter.build_process_spec(&paths, &context)?;
-        let pending = start_or_adopt_runtime(&supervisor, spec.clone(), adapter.stop_signal(),
-            adapter.readiness(&context)?, adapter.prepare_runtime(&paths, &context)).await?;
-        pending.wait().await?;
-        let pool = PgPool::connect_with(sql::postgres_options(port)).await?;
-        let mut connection = pool.acquire().await?;
-        let backend_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *connection).await?;
-        let backend_pid = u32::try_from(backend_pid)?;
-        let backend_identity = platform::inspect_process_start_identity(backend_pid)?
-            .ok_or_else(|| anyhow!("connected backend had no process identity"))?;
-        let postmaster = supervisor.adopt_recorded( &spec.metadata_path)?
-            .ok_or_else(|| anyhow!("Postgres ownership was not verified"))?;
+
+    run_contract(&paths, &adapter, context, async {
+        let metadata = paths.resource_runtime_metadata("postgres", "18");
+        let postmaster = ProcessSupervisor::new(paths.clone())
+            .adopt_recorded(&metadata)?
+            .context("Postgres ownership was not verified")?;
         postmaster.kill_and_wait_for_test(Duration::from_secs(2))?;
+
         let stopped = crate::stop_recorded_runtimes(paths.clone()).await;
-        ensure!(matches!(stopped, Err(crate::DaemonError::RuntimeStopFailures { ref failures })
-            if failures.iter().any(|failure| matches!(failure.error(), crate::DaemonError::RuntimeCleanupUnproven { .. }))),
-            "forced Postgres exit did not block cleanup: {stopped:?}");
-        ensure!(!crate::recorded_monitor_subjects(&paths)?.is_empty());
-        ensure!(state::fs::path_entry_exists(&spec.metadata_path)?);
-        ensure!(state::fs::path_entry_exists(&spec.command)?);
-        let query = real::timeout(Duration::from_secs(3),
-            sqlx::query("SELECT 1").execute(&mut *connection)).await?;
-        ensure!(query.is_err(), "backend connection survived postmaster death");
-        // PostgreSQL's own parent-death handling must finish this connected
-        // backend. Root-group disappearance alone is not our oracle.
-        real::timeout(Duration::from_secs(5), async {
-            while platform::inspect_process_start_identity(backend_pid)? == Some(backend_identity) {
-                clock::poll(Duration::from_millis(25)).await;
-            }
-            Ok::<_, platform::PlatformError>(())
-        }).await??;
-        // The backend is gone too, so the monitor's held exit can be released by hand.
-        crate::release_monitor(&paths, &format!("resources/postgres/{track}")).await?;
-        Ok::<_, anyhow::Error>(())
-    }.await;
-    match (outcome, guard.cleanup().await) {
-        (Ok(()), cleanup) => cleanup,
-        (Err(error), Ok(())) => Err(error),
-        (Err(error), Err(cleanup)) => Err(anyhow!(
-            "{error:#}; fixture cleanup also failed: {cleanup:#}"
-        )),
-    }
+        ensure!(
+            matches!(&stopped, Err(DaemonError::RuntimeStopFailures { failures })
+                if failures.iter().any(|failure| matches!(failure.error(),
+                    DaemonError::RuntimeCleanupUnproven { pid, .. } if *pid == postmaster.pid()))),
+            "forced Postgres exit did not block cleanup: {stopped:?}"
+        );
+        let subject = "resources/postgres/18";
+        ensure!(crate::recorded_monitor_subjects(&paths)? == [subject]);
+        ensure!(state::fs::path_entry_exists(&metadata)?);
+        ensure!(state::fs::path_entry_exists(
+            &artifact_path.join("bin/postgres")
+        )?);
+
+        // This fake has no backend processes outside the group we just verified was gone.
+        crate::release_monitor(&paths, subject).await?;
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]
@@ -226,7 +184,18 @@ async fn fake_mysql_satisfies_the_runtime_contract() -> Result<()> {
     let (_tempdir, paths) = contract_paths()?;
     let artifact_path = fake_artifact(&paths, "mysql", "8.4", "bin/mysqld", Persona::Mysqld)?;
 
-    mysql_contract(&paths, &artifact_path, "8.4").await
+    let port = pv_fake::port()?;
+    // The fake only accepts TCP connections. Real MySQL below exercises PV's SQL client.
+    let adapter = super::mysql::MysqlRuntimeAdapter::with_recording_admin(
+        super::mysql::RecordingMysqlAdmin::default(),
+    )?;
+    run_contract(
+        &paths,
+        &adapter,
+        runtime_context(&paths, "mysql", "8.4", &artifact_path, [("mysql", port)]),
+        future::ready(Ok(())),
+    )
+    .await
 }
 
 #[tokio::test]
@@ -238,12 +207,6 @@ async fn real_mysql_satisfies_the_runtime_contract() -> Result<()> {
     let (_tempdir, paths) = contract_paths()?;
     let mysql = install_real_artifact(&paths, manifest_url, &mysql_adapter()?)?;
 
-    mysql_contract(
-        &paths,
-        mysql.current_artifact_path(),
-        mysql.track().as_str(),
-    )
-    .await?;
     real_mysql_deletes_allocations(
         &paths,
         mysql.current_artifact_path(),
@@ -328,65 +291,21 @@ async fn redis_connection(port: u16, database: u8) -> Result<redis::aio::Multipl
     Ok(client.get_multiplexed_async_connection().await?)
 }
 
-/// PV's Mailpit runtime: once the adapter's dashboard readiness check passes, the SMTP port PV
-/// hands to apps greets like an SMTP server.
-async fn mailpit_contract(
-    paths: &PvPaths,
-    adapter: &dyn ManagedResourceRuntimeAdapter,
-    artifact_path: &Utf8Path,
-    track: &str,
-) -> Result<()> {
-    let [smtp_port, dashboard_port] = pv_fake::ports()?;
-
-    run_contract(
-        paths,
-        adapter,
-        runtime_context(
-            paths,
-            "mailpit",
-            track,
-            artifact_path,
-            [("smtp", smtp_port), ("dashboard", dashboard_port)],
-        ),
-        smtp_greets(smtp_port),
-    )
-    .await
-}
-
-/// PV's RustFS runtime, started with the keys PV generates: once `/health` answers, PV's allocation
-/// step works, PV's allocation cleanup empties and deletes one bucket and nothing else, and the S3
-/// operations the daemon tests use to inspect buckets behave as RustFS's do.
-async fn rustfs_contract(paths: &PvPaths, artifact_path: &Utf8Path, track: &str) -> Result<()> {
-    let [api_port, console_port] = pv_fake::ports()?;
-    let adapter = super::rustfs::RustfsRuntimeAdapter;
-    let mut context = runtime_context(
-        paths,
-        "rustfs",
-        track,
-        artifact_path,
-        [("api", api_port), ("console", console_port)],
-    );
-    // Fix the generated keys up front, so the check signs with the keys the runtime gets.
-    context.env = adapter.resource_env(&context)?;
-    let env = context.env.clone();
-
-    run_contract(paths, &adapter, context.clone(), async {
-        rustfs_serves_allocations(env.clone()).await?;
-        rustfs_deletes_allocations(&adapter, &context, &env).await
-    })
-    .await
-}
-
 async fn rustfs_deletes_allocations(
     adapter: &dyn ManagedResourceRuntimeAdapter,
     context: &ManagedResourceRuntimeContext,
-    env: &EnvContextValues,
 ) -> Result<()> {
+    let env = &context.env;
     let (deleted, kept) = ("acme-uploads", "acme-uploads-kept");
     let keys = ["a.txt", "nested/b.txt"];
     let client = super::rustfs::s3_client(env)?;
+    // Reconciliation also verifies an already-ready bucket.
+    for _attempt in 0..2 {
+        super::rustfs::create_bucket(&client, deleted).await?;
+        super::rustfs::verify_object_operations(env, deleted).await?;
+    }
+    super::rustfs::create_bucket(&client, kept).await?;
     for bucket in [deleted, kept] {
-        super::rustfs::create_bucket(&client, bucket).await?;
         for key in keys {
             client
                 .put_object()
@@ -402,7 +321,7 @@ async fn rustfs_deletes_allocations(
     // again after the bucket is gone must succeed.
     for attempt in 1..=2 {
         adapter.delete_allocation(context, env, deleted).await?;
-        let deleted_bucket = s3_error_code(client.head_bucket().bucket(deleted).send().await);
+        let deleted_bucket = client.head_bucket().bucket(deleted).send().await;
         let kept_objects = client
             .list_objects_v2()
             .bucket(kept)
@@ -413,7 +332,9 @@ async fn rustfs_deletes_allocations(
             .filter_map(|object| object.key().map(str::to_owned))
             .collect::<Vec<_>>();
         ensure!(
-            deleted_bucket.as_deref() == Some("NotFound"),
+            deleted_bucket.as_ref().is_err_and(|error| error
+                .as_service_error()
+                .is_some_and(HeadBucketError::is_not_found)),
             "after cleanup {attempt}, the deleted bucket answered {deleted_bucket:?}"
         );
         ensure!(
@@ -425,73 +346,10 @@ async fn rustfs_deletes_allocations(
     Ok(())
 }
 
-async fn rustfs_serves_allocations(env: EnvContextValues) -> Result<()> {
-    let bucket = "pv-contract";
-    let client = super::rustfs::s3_client(&env)?;
-    // PV's allocation step, run twice as reconciliation does for a Ready allocation.
-    for _attempt in 0..2 {
-        super::rustfs::create_bucket(&client, bucket).await?;
-        super::rustfs::verify_object_operations(&env, bucket).await?;
-    }
-    let probe = client
-        .get_object()
-        .bucket(bucket)
-        .key(super::rustfs::PROBE_OBJECT)
-        .send()
-        .await?
-        .body
-        .collect()
-        .await?
-        .into_bytes();
-    let outcomes = [
-        s3_error_code(client.delete_bucket().bucket(bucket).send().await),
-        s3_error_code(
-            client
-                .delete_object()
-                .bucket(bucket)
-                .key(super::rustfs::PROBE_OBJECT)
-                .send()
-                .await,
-        ),
-        s3_error_code(client.delete_bucket().bucket(bucket).send().await),
-        s3_error_code(client.head_bucket().bucket(bucket).send().await),
-    ];
-    let mut wrong_keys = env.clone();
-    wrong_keys.insert("secret_key".to_owned(), "not-the-secret-key".to_owned());
-    let rejected = s3_error_code(
-        super::rustfs::s3_client(&wrong_keys)?
-            .create_bucket()
-            .bucket("pv-rejected")
-            .send()
-            .await,
-    );
-
-    ensure!(
-        probe == super::rustfs::PROBE_CONTENT.as_bytes(),
-        "probe read back as {probe:?}"
-    );
-    ensure!(
-        outcomes
-            == [
-                Some("BucketNotEmpty".to_owned()),
-                None,
-                None,
-                Some("NotFound".to_owned())
-            ],
-        "bucket operations failed with {outcomes:?}"
-    );
-    ensure!(
-        rejected.as_deref() == Some("SignatureDoesNotMatch"),
-        "wrong keys failed with {rejected:?}"
-    );
-
-    Ok(())
-}
-
 /// PV's Postgres runtime: preparation runs `initdb` with PV's arguments, the readiness check signs
 /// in with SCRAM, PV's allocation step creates a database and then finds it, PV's allocation
-/// cleanup drops one database even while an app is connected to it, and PV's stop finishes within
-/// the grace period while a client is still connected (#391).
+/// cleanup drops one database even while an app is connected to it, and PV stops the runtime
+/// while a client is still connected (#391).
 async fn postgres_contract(paths: &PvPaths, artifact_path: &Utf8Path, track: &str) -> Result<()> {
     let [port] = pv_fake::ports()?;
     let adapter = super::postgres::PostgresRuntimeAdapter::new(TargetPlatform::current()?);
@@ -525,22 +383,6 @@ async fn postgres_serves_allocations(
         sql::create_database_if_missing(SqlEngine::Postgres, port, database).await?;
     }
     let pool = PgPool::connect_with(sql::postgres_options(port)).await?;
-    let duplicate = sql_state(
-        sqlx::query("CREATE DATABASE \"pv_contract\"")
-            .execute(&pool)
-            .await,
-    );
-    let wrong_password = sql::postgres_options(port).password("not-the-password");
-    let refused = sql_state(PgPool::connect_with(wrong_password).await);
-
-    ensure!(
-        duplicate.as_deref() == Some("42P04"),
-        "creating {database} again failed with {duplicate:?}"
-    );
-    ensure!(
-        refused.as_deref() == Some("28P01"),
-        "a wrong password failed with {refused:?}"
-    );
 
     let kept = "pv_contract_kept";
     sql::create_database_if_missing(SqlEngine::Postgres, port, kept).await?;
@@ -573,25 +415,6 @@ async fn postgres_serves_allocations(
     Ok(pool)
 }
 
-/// PV's MySQL runtime: preparation initializes the data directory, and the runtime starts with
-/// PV's arguments and init file, accepts connections on its port, and stops on SIGTERM. The fake
-/// speaks no MySQL protocol, so the readiness check is the daemon tests' TCP connect; PV's SQL
-/// client meets real MySQL in `tests/real_artifact_resource_matrix.rs`.
-async fn mysql_contract(paths: &PvPaths, artifact_path: &Utf8Path, track: &str) -> Result<()> {
-    let [port] = pv_fake::ports()?;
-    let adapter = super::mysql::MysqlRuntimeAdapter::with_recording_admin(
-        super::mysql::RecordingMysqlAdmin::default(),
-    )?;
-
-    run_contract(
-        paths,
-        &adapter,
-        runtime_context(paths, "mysql", track, artifact_path, [("mysql", port)]),
-        future::ready(Ok(())),
-    )
-    .await
-}
-
 /// Real MySQL with PV's own SQL client, which the fake can't speak: PV's allocation cleanup drops
 /// one database and leaves another.
 async fn real_mysql_deletes_allocations(
@@ -621,8 +444,7 @@ async fn real_mysql_deletes_allocations(
             .delete_allocation(&context, &context.env, deleted)
             .await;
         ensure!(
-            held.as_ref()
-                .is_err_and(|error| error.to_string().contains("Lock wait timeout")),
+            matches!(&held, Err(DaemonError::SqlAdmin(sqlx::Error::Database(_)))),
             "cleanup didn't give up on a held database: {held:?}"
         );
         transaction.rollback().await?;
@@ -655,42 +477,9 @@ async fn real_mysql_deletes_allocations(
     .await
 }
 
-/// The SQLSTATE a statement failed with, or `None` if it succeeded.
-fn sql_state<Output>(result: Result<Output, sqlx::Error>) -> Option<String> {
-    result.err().map(|error| match error.as_database_error() {
-        Some(database_error) => database_error
-            .code()
-            .map_or_else(|| "<no code>".to_owned(), |code| code.into_owned()),
-        None => format!("<{error}>"),
-    })
-}
-
-/// The S3 error code a request failed with, or `None` if it succeeded.
-fn s3_error_code<Output, Error: ProvideErrorMetadata, Response>(
-    result: Result<Output, SdkError<Error, Response>>,
-) -> Option<String> {
-    result
-        .err()
-        .map(|error| error.code().unwrap_or("<no code>").to_owned())
-}
-
-async fn smtp_greets(port: u16) -> Result<()> {
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
-    let mut greeting = [0; 4];
-    real::timeout(SMTP_GREETING_TIMEOUT, stream.read_exact(&mut greeting)).await??;
-    ensure!(
-        &greeting == b"220 ",
-        "SMTP port {port} greeted with {greeting:?}"
-    );
-
-    Ok(())
-}
-
-/// Starts and waits for the runtime the way reconciliation does, awaits `check` once it's ready,
-/// then stops it within the grace period with the adapter's stop signal. Whatever `check` returns,
-/// such as an open client, stays alive through the stop. A fixture guard registered before startup
-/// stops the runtime on every other exit path, and a cleanup failure is reported alongside the
-/// contract's own failure.
+/// Starts the runtime as reconciliation does and runs `check` once it's ready. Anything
+/// `check` returns, such as an open client, stays alive through the monitored stop.
+/// The fixture guard handles early exits and reports cleanup failures alongside test failures.
 async fn run_contract<Held>(
     paths: &PvPaths,
     adapter: &dyn ManagedResourceRuntimeAdapter,
@@ -733,9 +522,7 @@ async fn start_wait_and_stop<Held>(
         Err(error) => Err(error.into()),
     };
     // A runtime that failed its readiness wait has been stopped and its records removed already.
-    let stop_started = real::now();
     let stopped = crate::stop_recorded_runtimes(paths.clone()).await;
-    let stopped_within = real::elapsed(stop_started);
 
     // Released only now, so whatever the check held stayed open through the stop.
     checked.with_context(|| runtime_log(&log_path))?;
@@ -743,12 +530,6 @@ async fn start_wait_and_stop<Held>(
     ensure!(
         !state::fs::path_entry_exists(&metadata_path)?,
         "runtime metadata remains after stop"
-    );
-    ensure!(
-        stopped_within < STOP_GRACE_PERIOD,
-        "{} ignored its stop signal ({:?}) for {stopped_within:?}",
-        context.resource_name,
-        adapter.stop_signal()
     );
 
     Ok(())

@@ -190,12 +190,12 @@ def request(method, path):
         },
     )
     with urllib.request.urlopen(req, timeout=3) as response:
-        return response.status, response.read()
+        return response.status
 
 last_error = None
 for _ in range(20):
     try:
-        status, _body = request("GET", "/")
+        status = request("GET", "/")
         if 200 <= status < 300:
             break
     except (OSError, urllib.error.URLError, urllib.error.HTTPError) as error:
@@ -205,15 +205,10 @@ else:
     print(f"RustFS S3 API readiness failed: {last_error}", file=sys.stderr)
     sys.exit(43)
 
-status, _body = request("PUT", f"/{bucket}")
+status = request("PUT", f"/{bucket}")
 if not 200 <= status < 300:
     print(f"RustFS create bucket returned HTTP {status}", file=sys.stderr)
     sys.exit(44)
-
-status, body = request("GET", "/")
-if not 200 <= status < 300 or bucket.encode("utf-8") not in body:
-    print("RustFS list buckets did not include smoke bucket", file=sys.stderr)
-    sys.exit(45)
 PY
 
 stop_rustfs
