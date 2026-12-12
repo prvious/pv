@@ -690,6 +690,10 @@ fn run_initdb(root: &Utf8Path, data_dir: &Utf8Path) -> Result<Option<i32>> {
         &[
             "-D",
             data_dir.as_str(),
+            "--encoding",
+            "UTF8",
+            "--locale",
+            "C.UTF-8",
             "--username",
             "postgres",
             "--pwfile",
