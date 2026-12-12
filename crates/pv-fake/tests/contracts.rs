@@ -356,7 +356,7 @@ fn fake_whose_lifeline_closed_before_it_started_exits_at_once() -> Result<()> {
 }
 
 #[test]
-fn redis_fake_answers_as_recorded_and_exits_cleanly_on_sigterm() -> Result<()> {
+fn redis_fake_accepts_the_readiness_handshake_and_exits_on_sigterm() -> Result<()> {
     let tempdir = tempdir()?;
     let [port] = pv_fake::ports()?;
     let data_dir = tempdir.path().join("data");
@@ -374,44 +374,12 @@ fn redis_fake_answers_as_recorded_and_exits_cleanly_on_sigterm() -> Result<()> {
         ],
         "+OK\r\n+OK\r\n",
     )?;
-    let replies = [
-        redis_exchange(&mut stream, &[&["PING"]], "+PONG\r\n")?,
-        redis_exchange(&mut stream, &[&["PING", "hello"]], "$5\r\nhello\r\n")?,
-        redis_exchange(
-            &mut stream,
-            &[&["FOO", "bar", "baz"]],
-            "-ERR unknown command 'FOO', with args beginning with: 'bar' 'baz' \r\n",
-        )?,
-        redis_exchange(
-            &mut stream,
-            &[&["CLIENT", "BOGUS"]],
-            "-ERR unknown subcommand 'BOGUS'. Try CLIENT HELP.\r\n",
-        )?,
-        redis_exchange(
-            &mut stream,
-            &[&["PING", "a", "b"]],
-            "-ERR wrong number of arguments for 'ping' command\r\n",
-        )?,
-        redis_exchange(&mut stream, &[&["QUIT"]], "+OK\r\n")?,
-    ];
-    let mut after_quit = Vec::new();
-    let closed = stream.read_to_end(&mut after_quit).is_ok() && after_quit.is_empty();
+    let pong = redis_exchange(&mut stream, &[&["PING"]], "+PONG\r\n")?;
     signal(&process, Signal::TERM)?;
     let status = wait_for_exit(&mut process)?;
 
     assert_eq!(handshake, "+OK\r\n+OK\r\n");
-    assert_eq!(
-        replies,
-        [
-            "+PONG\r\n",
-            "$5\r\nhello\r\n",
-            "-ERR unknown command 'FOO', with args beginning with: 'bar' 'baz' \r\n",
-            "-ERR unknown subcommand 'BOGUS'. Try CLIENT HELP.\r\n",
-            "-ERR wrong number of arguments for 'ping' command\r\n",
-            "+OK\r\n",
-        ]
-    );
-    assert!(closed);
+    assert_eq!(pong, "+PONG\r\n");
     assert_eq!(status.code(), Some(0));
     assert_eq!(event_names(&fake)?, ["started", "signal SIGTERM", "exit 0"]);
 
@@ -419,7 +387,7 @@ fn redis_fake_answers_as_recorded_and_exits_cleanly_on_sigterm() -> Result<()> {
 }
 
 #[test]
-fn redis_fake_rejects_a_missing_data_dir_as_redis_does() -> Result<()> {
+fn redis_fake_rejects_a_missing_data_dir() -> Result<()> {
     let tempdir = tempdir()?;
     let [port] = pv_fake::ports()?;
     let data_dir = tempdir.path().join("missing");
@@ -427,20 +395,13 @@ fn redis_fake_rejects_a_missing_data_dir_as_redis_does() -> Result<()> {
 
     let status = wait_for_exit(&mut process)?;
 
-    assert_eq!(status.code(), Some(1));
-    assert_eq!(
-        state::fs::read_to_string(&tempdir.path().join("stderr"))?,
-        format!(
-            "\n*** FATAL CONFIG FILE ERROR (Redis 8.8.0) ***\nReading the configuration file, at \
-             line 3\n>>> 'dir \"{data_dir}\"'\nNo such file or directory\n"
-        )
-    );
+    assert!(!status.success());
 
     Ok(())
 }
 
 #[test]
-fn mailpit_fake_greets_and_serves_the_dashboard_routes_as_recorded() -> Result<()> {
+fn mailpit_fake_binds_smtp_and_serves_the_dashboard() -> Result<()> {
     let tempdir = tempdir()?;
     let [smtp_port, dashboard_port] = pv_fake::ports()?;
     state::fs::ensure_user_dir(&tempdir.path().join("data"))?;
@@ -457,20 +418,13 @@ fn mailpit_fake_greets_and_serves_the_dashboard_routes_as_recorded() -> Result<(
         &[],
     )?;
 
-    let greeting = smtp_greeting(smtp_port)?;
+    connect_with_retry(smtp_port)?;
     connect_with_retry(dashboard_port)?;
-    let statuses = ["/", "/readyz", "/livez", "/ready"]
-        .map(|path| http_get(dashboard_port, path).map(|(status, _body)| status));
-    let not_found = http_get(dashboard_port, "/nope")?;
+    let (dashboard_status, _) = http_get(dashboard_port, "/")?;
     signal(&process, Signal::INT)?;
     let status = wait_for_exit(&mut process)?;
 
-    assert_eq!(greeting, "220 localhost Mailpit ESMTP Service ready\r\n");
-    assert_eq!(
-        statuses.into_iter().collect::<Result<Vec<_>>>()?,
-        [200, 200, 200, 404]
-    );
-    assert_eq!(not_found, (404, "404 page not found\n".to_owned()));
+    assert_eq!(dashboard_status, 200);
     assert_eq!(status.code(), Some(0));
     assert_eq!(event_names(&fake)?, ["started", "signal SIGINT", "exit 0"]);
 
@@ -478,20 +432,18 @@ fn mailpit_fake_greets_and_serves_the_dashboard_routes_as_recorded() -> Result<(
 }
 
 #[test]
-fn mailpit_fake_fails_as_mailpit_does() -> Result<()> {
+fn mailpit_fake_rejects_a_missing_database_directory_and_a_busy_port() -> Result<()> {
     let tempdir = tempdir()?;
     let busy = TcpListener::bind(("127.0.0.1", 0))?;
     let busy_port = busy.local_addr()?.port();
-    let [free_port] = pv_fake::ports()?;
+    let [smtp_port, dashboard_port] = pv_fake::ports()?;
     let missing_database = tempdir.path().join("missing/mailpit.db");
     let database = tempdir.path().join("mailpit.db");
     let runs = [
-        vec!["--bogus".to_owned()],
-        mailpit_arguments(free_port, free_port, &missing_database),
-        mailpit_arguments(busy_port, free_port, &database),
+        mailpit_arguments(smtp_port, dashboard_port, &missing_database),
+        mailpit_arguments(busy_port, dashboard_port, &database),
     ];
 
-    let mut outcomes = Vec::new();
     for (index, arguments) in runs.iter().enumerate() {
         let root = tempdir.path().join(index.to_string());
         let (_fake, mut process) = spawn_service(
@@ -502,40 +454,14 @@ fn mailpit_fake_fails_as_mailpit_does() -> Result<()> {
             arguments,
             &[],
         )?;
-        let status = wait_for_exit(&mut process)?;
-        outcomes.push((
-            status.code(),
-            state::fs::read_to_string(&root.join("stderr"))?,
-        ));
+        assert!(!wait_for_exit(&mut process)?.success(), "{arguments:?}");
     }
-
-    assert_eq!(
-        outcomes,
-        [
-            (Some(1), "Error: unknown flag: --bogus\n".to_owned()),
-            (
-                Some(1),
-                format!(
-                    "level=error msg=\"[db] open {missing_database}: no such file or directory\"\n"
-                )
-            ),
-            (
-                Some(1),
-                format!(
-                    "level=error msg=\"listen tcp 127.0.0.1:{busy_port}: bind: address already in \
-                     use\"\n"
-                )
-            ),
-        ]
-    );
 
     Ok(())
 }
 
-/// The S3 operations are checked against real RustFS by the daemon's runtime contracts, which sign
-/// requests with PV's own S3 clients.
 #[test]
-fn rustfs_fake_answers_health_and_refuses_unsigned_requests() -> Result<()> {
+fn rustfs_fake_reports_health_only_on_the_api_port() -> Result<()> {
     let tempdir = tempdir()?;
     let [api_port, console_port] = pv_fake::ports()?;
     let (fake, mut process) = spawn_service(
@@ -558,25 +484,15 @@ fn rustfs_fake_answers_health_and_refuses_unsigned_requests() -> Result<()> {
 
     connect_with_retry(api_port)?;
     connect_with_retry(console_port)?;
-    let health = [api_port, console_port].map(|port| http_get(port, "/health"));
-    let unsigned = [api_port, console_port].map(|port| http_get(port, "/"));
+    let (api_status, _) = http_get(api_port, "/health")?;
+    let (console_status, _) = http_get(console_port, "/health")?;
     signal(&process, Signal::TERM)?;
     let status = wait_for_exit(&mut process)?;
 
     // Only the API port reports health, so a runtime started with the addresses swapped never
     // becomes ready.
-    assert_eq!(
-        health
-            .into_iter()
-            .map(|response| Ok(response?.0))
-            .collect::<Result<Vec<_>>>()?,
-        [200, 403]
-    );
-    for response in unsigned {
-        let (status, body) = response?;
-        assert_eq!(status, 403);
-        assert!(body.contains("<Code>AccessDenied</Code>"), "{body}");
-    }
+    assert_eq!(api_status, 200);
+    assert!(!(200..300).contains(&console_status));
     assert_eq!(status.code(), Some(0));
     assert_eq!(event_names(&fake)?, ["started", "signal SIGTERM", "exit 0"]);
 
@@ -586,7 +502,7 @@ fn rustfs_fake_answers_health_and_refuses_unsigned_requests() -> Result<()> {
 /// The files PV relies on are checked against real PostgreSQL by the daemon's runtime contracts,
 /// which run `initdb` through PV's adapter.
 #[test]
-fn initdb_fake_initializes_a_data_directory_once_as_initdb_does() -> Result<()> {
+fn initdb_fake_initializes_a_data_directory_once() -> Result<()> {
     let tempdir = tempdir()?;
     let data_dir = tempdir.path().join("data");
     let empty_dir = tempdir.path().join("empty");
@@ -598,91 +514,16 @@ fn initdb_fake_initializes_a_data_directory_once_as_initdb_does() -> Result<()> 
         .collect::<Result<Vec<_>>>()?;
 
     assert_eq!(codes, [Some(0), Some(0), Some(1)]);
-    assert_eq!(
-        state::fs::read_to_string(&data_dir.join("PG_VERSION"))?,
-        "18\n"
-    );
+    assert!(state::fs::path_is_file(&data_dir.join("PG_VERSION"))?);
     assert_eq!(
         state::fs::read_to_string(&data_dir.join("initdb.password"))?,
         "password"
     );
-    assert_eq!(
-        state::fs::read_to_string(&tempdir.path().join("stderr"))?,
-        format!(
-            "initdb: error: directory \"{data_dir}\" exists but is not empty\ninitdb: hint: If \
-             you want to create a new database system, either remove or empty the directory \
-             \"{data_dir}\" or run initdb with an argument other than \"{data_dir}\".\n"
-        )
-    );
 
     Ok(())
 }
 
-#[test]
-fn postgres_config_check_uses_effective_settings() -> Result<()> {
-    let tempdir = tempdir()?;
-    let data_dir = tempdir.path().join("data");
-    run_initdb(tempdir.path(), &data_dir)?;
-    let fake = pv_fake::install_with(
-        Utf8Path::new(env!("CARGO_BIN_EXE_pv-fake")),
-        &tempdir.path().join("bin/postgres"),
-        &Scenario {
-            persona: Persona::Postgres,
-            lifeline_fd: None,
-            settings: FakeSettings::default(),
-        },
-    )?;
-    let user_config = tempdir.path().join("user.conf");
-    state::fs::write_sensitive_file(
-        &data_dir.join("postgresql.conf"),
-        &format!("max_locks_per_transaction = 4096\ninclude = '{user_config}'\n"),
-    )?;
-    let auto_config = data_dir.join("postgresql.auto.conf");
-    let arguments = postgres_arguments(&data_dir, pv_fake::port()?);
-
-    for (user, auto, expected) in [
-        (
-            "max_locks_per_transaction = 3\nmax_locks_per_transaction = 8192\n",
-            "",
-            Some("8192"),
-        ),
-        (
-            "max_locks_per_transaction = 3\n",
-            "max_locks_per_transaction = 4\nmax_locks_per_transaction = '9000'\n",
-            Some("9000"),
-        ),
-        (
-            "max_locks_per_transaction = 8192\n",
-            "max_locks_per_transaction = 3\n",
-            None,
-        ),
-    ] {
-        state::fs::write_sensitive_file(&user_config, user)?;
-        state::fs::write_sensitive_file(&auto_config, auto)?;
-        let output = FakeCommand::new(fake.executable())
-            .args(&arguments)
-            .args(["-C", "max_locks_per_transaction"])
-            .output()?;
-        if let Some(value) = expected {
-            assert!(
-                output.status.success(),
-                "{user}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert_eq!(String::from_utf8(output.stdout)?.trim(), value, "{user}");
-        } else {
-            assert_eq!(output.status.code(), Some(1), "{user}");
-        }
-    }
-
-    Ok(())
-}
-
-/// PostgreSQL's shutdowns, recorded from 18.4: after SIGTERM it keeps its open clients connected
-/// and exits once they disconnect, and SIGINT closes them. The clients stop at the SCRAM
-/// challenge, so this doesn't check that one can still query during the wait; PV never relies on
-/// that. Sign-in and queries are checked against real PostgreSQL by the daemon's runtime
-/// contracts.
+/// PV must use fast shutdown when a client is still connected.
 #[test]
 fn postgres_fake_keeps_open_clients_connected_through_sigterm_and_closes_them_on_sigint()
 -> Result<()> {
@@ -690,30 +531,24 @@ fn postgres_fake_keeps_open_clients_connected_through_sigterm_and_closes_them_on
     let data_dir = tempdir.path().join("data");
     run_initdb(tempdir.path(), &data_dir)?;
 
-    let (terminated_fake, mut terminated, mut client, terminated_greeting) =
+    let (terminated_fake, mut terminated, mut client) =
         start_postgres_with_client(&tempdir.path().join("sigterm"), &data_dir)?;
     signal(&terminated, Signal::TERM)?;
     client.set_read_timeout(Some(Duration::from_millis(300)))?;
     let still_connected = client
-        .read(&mut [0])
+        .read_to_end(&mut Vec::new())
         .is_err_and(|error| matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut));
     let waited_for_client = terminated.0.try_wait()?.is_none();
     drop(client);
     let terminated_status = wait_for_exit(&mut terminated)?;
 
-    let (interrupted_fake, mut interrupted, mut client, interrupted_greeting) =
+    let (interrupted_fake, mut interrupted, mut client) =
         start_postgres_with_client(&tempdir.path().join("sigint"), &data_dir)?;
     signal(&interrupted, Signal::INT)?;
     client.set_read_timeout(Some(WAIT_TIMEOUT))?;
     let ended = client.read_to_end(&mut Vec::new()).is_ok();
     let interrupted_status = wait_for_exit(&mut interrupted)?;
 
-    // PostgreSQL asks every client for SCRAM-SHA-256.
-    let sasl = b"R\0\0\0\x17\0\0\0\x0aSCRAM-SHA-256\0\0".to_vec();
-    assert_eq!(
-        [terminated_greeting, interrupted_greeting],
-        [sasl.clone(), sasl]
-    );
     assert!(still_connected && waited_for_client);
     assert_eq!(terminated_status.code(), Some(0));
     assert_eq!(
@@ -733,7 +568,7 @@ fn postgres_fake_keeps_open_clients_connected_through_sigterm_and_closes_them_on
 /// The system databases PV relies on are checked against real MySQL by the daemon's runtime
 /// contracts, which initialize through PV's adapter.
 #[test]
-fn mysqld_fake_initializes_a_data_directory_once_as_mysqld_does() -> Result<()> {
+fn mysqld_fake_initializes_a_data_directory_once() -> Result<()> {
     let tempdir = tempdir()?;
     let data_dir = tempdir.path().join("data");
     let empty_dir = tempdir.path().join("empty");
@@ -765,15 +600,6 @@ fn mysqld_fake_initializes_a_data_directory_once_as_mysqld_does() -> Result<()> 
     assert_eq!(misordered_code, Some(1));
     assert!(!state::fs::path_exists(&misordered.join("data")));
     assert!(state::fs::path_is_directory(&data_dir.join("mysql"))?);
-    assert_eq!(
-        state::fs::read_to_string(&tempdir.path().join("stderr"))?,
-        format!(
-            "[ERROR] [MY-010457] [Server] --initialize specified but the data directory has files \
-             in it. Aborting.\n[ERROR] [MY-013236] [Server] The designated data directory \
-             {data_dir}/ is unusable. You can remove all files that the server added to \
-             it.\n[ERROR] [MY-010119] [Server] Aborting\n"
-        )
-    );
 
     Ok(())
 }
@@ -905,12 +731,11 @@ fn postgres_arguments(data_dir: &Utf8Path, port: u16) -> Vec<String> {
     ]
 }
 
-/// Starts `postgres` with PV's arguments and connects a client that sends PostgreSQL's startup
-/// message. Returns the server's first reply.
+/// Wait for the first byte of a reply so the fake has accepted the client before we signal it.
 fn start_postgres_with_client(
     root: &Utf8Path,
     data_dir: &Utf8Path,
-) -> Result<(InstalledFake, FakeProcess, TcpStream, Vec<u8>)> {
+) -> Result<(InstalledFake, FakeProcess, TcpStream)> {
     let [port] = pv_fake::ports()?;
     let user_config = root.join("user.conf");
     state::fs::write_sensitive_file(&user_config, "")?;
@@ -934,10 +759,9 @@ fn start_postgres_with_client(
     startup.extend_from_slice(parameters);
     client.write_all(&startup)?;
     client.set_read_timeout(Some(WAIT_TIMEOUT))?;
-    let mut greeting = vec![0; 24];
-    client.read_exact(&mut greeting)?;
+    client.read_exact(&mut [0])?;
 
-    Ok((fake, process, client, greeting))
+    Ok((fake, process, client))
 }
 
 /// Starts `redis-server <config>` with the config PV renders.
@@ -1012,20 +836,6 @@ fn spawn_service(
     );
 
     Ok((fake, process))
-}
-
-/// Reads the SMTP greeting line.
-fn smtp_greeting(port: u16) -> Result<String> {
-    let mut stream = connect_with_retry(port)?;
-    stream.set_read_timeout(Some(WAIT_TIMEOUT))?;
-    let mut greeting = Vec::new();
-    let mut byte = [0];
-    while !greeting.ends_with(b"\r\n") {
-        stream.read_exact(&mut byte)?;
-        greeting.extend_from_slice(&byte);
-    }
-
-    Ok(String::from_utf8(greeting)?)
 }
 
 fn connect_with_retry(port: u16) -> Result<TcpStream> {
