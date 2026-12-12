@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::io;
 
 use camino::Utf8Path;
+use sqlx::MySqlConnection;
 use state::{Database, EnvContextValues, PvPaths, ResourceAllocationRecord};
 
 #[cfg(test)]
@@ -21,6 +22,8 @@ use super::{ManagedResourceInstallOptions, ManagedResourceRuntimeCatalog};
 use crate::{DaemonError, ProcessSpec};
 
 pub(crate) const RESOURCE_NAME: &str = "mysql";
+const ZONEINFO: &str = "/usr/share/zoneinfo";
+const TIME_ZONE_QUERY: &str = "SELECT 1 FROM mysql.time_zone_name LIMIT 1";
 const MYSQL_PORT_NAME: &str = "mysql";
 const PORTS: &[ManagedResourcePortSpec] = &[ManagedResourcePortSpec {
     name: MYSQL_PORT_NAME,
@@ -202,29 +205,15 @@ impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
         Box::pin(async move {
             let port = required_mysql_port(context)?;
 
-            let requests = allocations
-                .iter()
-                .map(|allocation| sql::SqlAllocationRequest {
-                    project_id: &allocation.project_id,
-                    resource_name: RESOURCE_NAME,
-                    track: &allocation.track,
-                    allocation_name: &allocation.allocation_name,
-                    engine: sql::SqlEngine::Mysql,
-                    port,
-                });
-            match &self.admin {
-                MysqlAdmin::Production => {
-                    ensure_time_zones(port, &context.artifact_path).await?;
-                    for request in requests {
-                        sql::ensure_database_allocation(database, request).await?;
-                    }
-                }
-                #[cfg(test)]
-                MysqlAdmin::Recording(admin) => {
-                    for request in requests {
-                        admin.ensure_database_allocation(database, request).await?;
-                    }
-                }
+            // Reconciliation covers existing data directories and keeps health scans read-only.
+            self.admin
+                .ensure_time_zones(port, &context.artifact_path)
+                .await?;
+
+            for allocation in allocations {
+                self.admin
+                    .ensure_database_allocation(database, allocation, port)
+                    .await?;
             }
 
             Ok(())
@@ -256,6 +245,46 @@ impl MysqlAdmin {
         }
     }
 
+    async fn ensure_time_zones(
+        &self,
+        port: u16,
+        artifact_path: &Utf8Path,
+    ) -> Result<(), DaemonError> {
+        match self {
+            Self::Production => {
+                let mut connection = sql::mysql_ddl_connection(port).await?;
+                connection.ensure_time_zones(artifact_path).await
+            }
+            #[cfg(test)]
+            Self::Recording(admin) => {
+                let mut connection = admin.inner.lock().await;
+                connection.ensure_time_zones(artifact_path).await
+            }
+        }
+    }
+
+    async fn ensure_database_allocation(
+        &self,
+        database: &mut Database,
+        allocation: &ResourceAllocationRecord,
+        port: u16,
+    ) -> Result<(), DaemonError> {
+        let request = sql::SqlAllocationRequest {
+            project_id: &allocation.project_id,
+            resource_name: RESOURCE_NAME,
+            track: &allocation.track,
+            allocation_name: &allocation.allocation_name,
+            engine: sql::SqlEngine::Mysql,
+            port,
+        };
+
+        match self {
+            Self::Production => sql::ensure_database_allocation(database, request).await,
+            #[cfg(test)]
+            Self::Recording(admin) => admin.ensure_database_allocation(database, request).await,
+        }
+    }
+
     async fn drop_database_if_exists(&self, port: u16, database: &str) -> Result<(), DaemonError> {
         match self {
             Self::Production => {
@@ -275,6 +304,10 @@ impl RecordingMysqlAdmin {
         let admin = self.inner.lock().await;
 
         Ok(admin.operations().to_vec())
+    }
+
+    pub(crate) async fn take_operations(&self) -> Vec<sql::RecordedSqlAdminOperation> {
+        std::mem::take(&mut self.inner.lock().await.operations)
     }
 
     async fn ping_admin(&self, port: u16) -> Result<(), DaemonError> {
@@ -329,52 +362,83 @@ fn required_mysql_port(context: &ManagedResourceRuntimeContext) -> Result<u16, D
     })
 }
 
-// Reconcile existing data directories too. Readiness also runs on read-only health scans.
-#[expect(
-    clippy::disallowed_types,
-    reason = "MySQL adapter runs the artifact's one-shot time zone converter"
-)]
-async fn ensure_time_zones(port: u16, artifact_path: &Utf8Path) -> Result<(), DaemonError> {
-    const ZONE: &str = "SELECT 1 FROM mysql.time_zone_name LIMIT 1";
-    let mut connection = sql::mysql_ddl_connection(port).await?;
-    if sqlx::query(ZONE)
-        .fetch_optional(&mut connection)
-        .await?
-        .is_some()
-    {
-        return Ok(());
+trait TimeZoneTables {
+    async fn has_time_zones(&mut self) -> Result<bool, DaemonError>;
+    async fn import_time_zones(&mut self, converter: &Utf8Path) -> Result<(), DaemonError>;
+
+    async fn ensure_time_zones(&mut self, artifact_path: &Utf8Path) -> Result<(), DaemonError> {
+        if self.has_time_zones().await? {
+            return Ok(());
+        }
+
+        self.import_time_zones(&artifact_path.join("bin/mysql_tzinfo_to_sql"))
+            .await?;
+        // The converter succeeds even if it found no usable zone files.
+        if !self.has_time_zones().await? {
+            return Err(DaemonError::UnexpectedProtocolResponse {
+                reason: format!("mysql_tzinfo_to_sql found no time zones in {ZONEINFO}"),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl TimeZoneTables for MySqlConnection {
+    async fn has_time_zones(&mut self) -> Result<bool, DaemonError> {
+        Ok(sqlx::query(TIME_ZONE_QUERY)
+            .fetch_optional(self)
+            .await?
+            .is_some())
     }
 
-    let output = tokio::process::Command::new(artifact_path.join("bin/mysql_tzinfo_to_sql"))
-        .arg("/usr/share/zoneinfo")
-        .kill_on_drop(true)
-        .output()
-        .await?;
-    if !output.status.success() {
-        return Err(DaemonError::UnexpectedProtocolResponse {
-            reason: format!(
-                "mysql_tzinfo_to_sql failed with {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
-        });
+    #[expect(
+        clippy::disallowed_types,
+        reason = "MySQL adapter runs the artifact's one-shot time zone converter"
+    )]
+    async fn import_time_zones(&mut self, converter: &Utf8Path) -> Result<(), DaemonError> {
+        let output = tokio::process::Command::new(converter)
+            .arg(ZONEINFO)
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        if !output.status.success() {
+            return Err(DaemonError::UnexpectedProtocolResponse {
+                reason: format!(
+                    "mysql_tzinfo_to_sql failed with {}: {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            });
+        }
+        // The converter emits a transaction with session variables and unqualified table names.
+        let script = String::from_utf8(output.stdout).map_err(io::Error::other)?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(script))
+            .execute(self)
+            .await?;
+        Ok(())
     }
-    // The converter emits a transaction with session variables and unqualified table names.
-    let script = String::from_utf8(output.stdout).map_err(io::Error::other)?;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(script))
-        .execute(&mut connection)
-        .await?;
-    // The converter succeeds even if it found no usable zone files.
-    if sqlx::query(ZONE)
-        .fetch_optional(&mut connection)
-        .await?
-        .is_none()
-    {
-        return Err(DaemonError::UnexpectedProtocolResponse {
-            reason: "mysql_tzinfo_to_sql found no time zones in /usr/share/zoneinfo".to_owned(),
+}
+
+#[cfg(test)]
+impl TimeZoneTables for sql::RecordingSqlAdmin {
+    async fn has_time_zones(&mut self) -> Result<bool, DaemonError> {
+        self.operations.push(sql::RecordedSqlAdminOperation {
+            engine: sql::SqlEngine::Mysql,
+            database: "mysql".to_owned(),
+            statement: TIME_ZONE_QUERY.to_owned(),
         });
+        Ok(self.mysql_time_zones_loaded)
     }
-    Ok(())
+
+    async fn import_time_zones(&mut self, converter: &Utf8Path) -> Result<(), DaemonError> {
+        self.operations.push(sql::RecordedSqlAdminOperation {
+            engine: sql::SqlEngine::Mysql,
+            database: "mysql".to_owned(),
+            statement: format!("{converter} {ZONEINFO}"),
+        });
+        self.mysql_time_zones_loaded = true;
+        Ok(())
+    }
 }
 
 fn initialize_data_dir_if_missing(

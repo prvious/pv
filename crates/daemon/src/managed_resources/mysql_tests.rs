@@ -87,12 +87,17 @@ async fn mysql_reconciliation_creates_database_allocation_and_renders_env() -> R
     let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
     seed_mysql_fixture_artifact(&paths, MYSQL_TRACK)?;
 
-    crate::project_env::reconcile_project_env_with_catalog(&paths, &project.id, &catalog).await?;
+    let mut operations = Vec::new();
+    for zones in ["empty", "populated"] {
+        crate::project_env::reconcile_project_env_with_catalog(&paths, &project.id, &catalog)
+            .await?;
+        operations.push((zones, admin.take_operations().await));
+    }
     let snapshot = {
         let database = Database::open(&paths)?;
 
         (
-            admin.operations().await?,
+            operations,
             read_dotenv(&project)?,
             database.managed_resource_track("mysql", MYSQL_TRACK)?,
             database.assigned_ports()?,

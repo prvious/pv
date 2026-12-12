@@ -1,3 +1,7 @@
+use std::io;
+use std::time::Duration;
+
+use platform::clock::{self, Limit};
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgSslMode};
 use sqlx::{Connection, MySqlConnection};
@@ -7,6 +11,8 @@ use state::{
 
 use super::RESOURCE_HOST;
 use crate::DaemonError;
+
+const MYSQL_CONNECT_TIMEOUT: Limit = Limit::new("MySQL admin connection", Duration::from_secs(30));
 
 pub(crate) const MYSQL_USER: &str = "root";
 pub(crate) const POSTGRES_USER: &str = "postgres";
@@ -65,8 +71,12 @@ pub(crate) async fn ping_admin(engine: SqlEngine, port: u16) -> Result<(), Daemo
 }
 
 pub(super) async fn mysql_ddl_connection(port: u16) -> Result<MySqlConnection, DaemonError> {
-    let mut connection =
-        MySqlConnection::connect_with(&mysql_options(port).database("mysql")).await?;
+    let mut connection = clock::timeout(
+        &MYSQL_CONNECT_TIMEOUT,
+        MySqlConnection::connect_with(&mysql_options(port).database("mysql")),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "MySQL admin connection timed out"))??;
     // An open transaction can block even CREATE DATABASE IF NOT EXISTS. MySQL's default
     // metadata lock wait is a year, which would hold up every daemon job.
     sqlx::query("SET SESSION lock_wait_timeout = 10")
@@ -143,7 +153,8 @@ pub(crate) async fn ensure_database_allocation(
 #[cfg(test)]
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct RecordingSqlAdmin {
-    operations: Vec<RecordedSqlAdminOperation>,
+    pub(super) operations: Vec<RecordedSqlAdminOperation>,
+    pub(super) mysql_time_zones_loaded: bool,
 }
 
 #[cfg(test)]
