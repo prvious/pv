@@ -1,0 +1,7 @@
+#!/bin/sh
+# StaticPHP mixes nm warnings into symbol names (https://github.com/prvious/pv/issues/579).
+# Remove this wrapper when StaticPHP fixes crazywhalecc/static-php-cli#1294.
+if [ "$#" -eq 4 ] && [ "$1 $2 $3" = "-g --defined-only -P" ] && [ "${4##*/}" = libphp.a ]; then
+  set -- --quiet "$@"
+fi
+exec /usr/bin/nm "$@"

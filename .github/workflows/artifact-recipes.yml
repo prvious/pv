@@ -28,7 +28,7 @@ on:
         default: "all"
         type: string
       platform:
-        description: "Artifact platform: all uses darwin-arm64 for native recipes, adds darwin-amd64 for Postgres and Caddy, and uses any for Composer; choose a platform explicitly, or all-linux for both Linux CPUs"
+        description: "Artifact platform: all uses darwin-arm64 for native recipes, adds darwin-amd64 for PHP, Postgres and Caddy, and uses any for Composer; choose a platform explicitly, or all-linux for both Linux CPUs"
         required: true
         default: "all"
         type: choice
@@ -159,11 +159,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # StaticPHP v3 currently fails the FrankenPHP macOS Intel link step, and
-        # explicit darwin-amd64 dispatch remains available only for diagnostics
-        # until upstream v3 is fixed.
         track: ${{ fromJSON(inputs.track == 'all' && '["8.3","8.4","8.5"]' || format('["{0}"]', inputs.track)) }}
-        platform: ${{ fromJSON(inputs.platform == 'all' && '["darwin-arm64"]' || format('["{0}"]', inputs.platform)) }}
+        platform: ${{ fromJSON(inputs.platform == 'all' && '["darwin-arm64","darwin-amd64"]' || format('["{0}"]', inputs.platform)) }}
 
     steps:
       - name: Checkout
@@ -173,35 +170,19 @@ jobs:
         run: rustc --version
 
       - name: Install PHP runtime dependency
+        if: matrix.platform == 'darwin-arm64'
         run: |
           set -eu
           brew update
           brew install php pkgconf
 
-      - name: Install StaticPHP CLI
+      - name: Isolate Intel runner OpenSSL headers
+        if: matrix.platform == 'darwin-amd64'
         run: |
-          set -eu
-          runner_architecture=$(uname -m)
-          case "$runner_architecture" in
-            arm64) static_php_architecture=aarch64 ;;
-            x86_64) static_php_architecture=x86_64 ;;
-            *)
-              printf '%s\n' "unsupported StaticPHP CLI architecture: $runner_architecture" >&2
-              exit 1
-              ;;
-          esac
-
-          mkdir -p "${RUNNER_TEMP:?}/pv-tools"
-          curl -L --fail --show-error --silent \
-            --retry 3 --retry-delay 2 --retry-all-errors \
-            --connect-timeout 20 --max-time 600 \
-            "https://dl.static-php.dev/v3/spc-bin/nightly/spc-macos-$static_php_architecture" \
-            -o "$RUNNER_TEMP/pv-tools/spc"
-          chmod +x "$RUNNER_TEMP/pv-tools/spc"
-          "$RUNNER_TEMP/pv-tools/spc" --version
-          "$RUNNER_TEMP/pv-tools/spc" build:php --help | grep -- '--build-frankenphp' >/dev/null
-          "$RUNNER_TEMP/pv-tools/spc" build:php --help | grep -- '--dl-custom-local' >/dev/null
-          printf '%s\n' "$RUNNER_TEMP/pv-tools" >>"${GITHUB_PATH:?}"
+          # curl otherwise compiles against the runner's headers and links StaticPHP's OpenSSL.
+          if [ -e /usr/local/include/openssl ] || [ -L /usr/local/include/openssl ]; then
+            sudo -n mv /usr/local/include/openssl "$RUNNER_TEMP/pv-host-openssl-headers"
+          fi
 
       - name: Build PHP and FrankenPHP artifacts
         env:
@@ -232,7 +213,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: pv-artifact-recipes-staticphp-logs-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
-          path: ${{ runner.temp }}/pv-artifacts/work/**/staticphp/log/*.log
+          path: |
+            ${{ runner.temp }}/pv-artifacts/work/**/staticphp/log/*.log
+            ${{ runner.temp }}/pv-artifacts/php-pair-*-inputs.txt
           if-no-files-found: ignore
 
       - name: Generate manifest from records
@@ -268,6 +251,7 @@ jobs:
           name: pv-artifact-recipes-php-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/pv-artifacts/*.tar.gz
+            ${{ runner.temp }}/pv-artifacts/php-pair-*-inputs.txt
             ${{ runner.temp }}/pv-artifacts/manifest.json
             ${{ runner.temp }}/pv-records/**/*.json
           if-no-files-found: error
@@ -941,7 +925,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: pv-artifact-recipes-linux-logs-${{ matrix.resource }}-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
-          path: ${{ runner.temp }}/pv-artifacts/work/**/*.log
+          path: |
+            ${{ runner.temp }}/pv-artifacts/work/**/*.log
+            ${{ runner.temp }}/pv-artifacts/php-pair-*-inputs.txt
           if-no-files-found: ignore
       - name: Upload artifact archives and records
         uses: actions/upload-artifact@v7
@@ -949,6 +935,7 @@ jobs:
           name: pv-artifact-recipes-${{ matrix.resource }}-${{ matrix.track }}-${{ matrix.platform }}-${{ github.run_id }}
           path: |
             ${{ runner.temp }}/pv-artifacts/*.tar.gz
+            ${{ runner.temp }}/pv-artifacts/php-pair-*-inputs.txt
             ${{ runner.temp }}/pv-artifacts/manifest.json
             ${{ runner.temp }}/pv-records/**/*.json
           if-no-files-found: error

@@ -7,6 +7,7 @@ use flate2::write::GzEncoder;
 use insta::{assert_debug_snapshot, assert_snapshot};
 use platform::clock;
 use pv_release::ReleaseError;
+use pv_release::archive::validate_archive;
 use pv_release::smoke::{SMOKE_HOOK_TIMEOUT, run_smoke_hook};
 use resources::TargetPlatform;
 use serde_json::Value;
@@ -894,15 +895,16 @@ fn php_build_recipe_smoke() -> Result<()> {
         "{}/work/php-pair-8.4-darwin-arm64/staticphp/buildroot/lib/pkgconfig",
         run.out_dir
     );
+    let work_dir = format!("{}/work/php-pair-8.4-darwin-arm64", run.out_dir);
     let expected_log = format!(
         "pwd={}/work/php-pair-8.4-darwin-arm64/staticphp\n\
 spc-cflags=-I{imagick_include}\n\
 spc-cxxflags=-I{imagick_include}\n\
-spc-php-extra-ldflags=-Wl,-export_dynamic -framework CoreFoundation -framework CoreServices -framework SystemConfiguration\n\
+spc-php-extra-ldflags=-Wl,-export_dynamic\n\
 spc-frankenphp-ldflags=-Wl,-export_dynamic\n\
 spc-pkg-config=pkg-config\n\
 spc-pkg-config-libdir={pkg_config_libdir}\n\
-argv=[build:php][json,mbregex][--build-shared=redis,xdebug,imagick,rar][--with-libs=freetype,libjpeg,libavif,libwebp][--build-cli][--build-frankenphp][--enable-zts][--with-config-file-path=/var/empty/com.prvious.pv/php][--with-config-file-scan-dir=/var/empty/com.prvious.pv/php/conf.d][--dl-with-php=8.4.20][--dl-retry=3][--dl-custom-local][ext-rar:{rar_source_dir}][--dl-custom-local][php-src:{php_source_dir}][--dl-custom-local][frankenphp:{frankenphp_source_dir}]\n",
+argv=[build:php][json,mbregex][--build-shared=redis,xdebug,imagick,rar][--with-packages=freetype,libjpeg,libavif,libwebp][--build-cli][--build-frankenphp][--enable-zts][--with-config-file-path=/var/empty/com.prvious.pv/php][--with-config-file-scan-dir=/var/empty/com.prvious.pv/php/conf.d][--dl-with-php=8.4.20][--dl-retry=3][--dl-custom-url][libtiff:file://{work_dir}/tiff-4.7.2.tar.xz][--dl-custom-url][libjxl:file://{work_dir}/libjxl.tar.gz][--dl-custom-local][ext-rar:{rar_source_dir}][--dl-custom-local][php-src:{php_source_dir}][--dl-custom-local][frankenphp:{frankenphp_source_dir}]\n",
         run.out_dir
     );
 
@@ -918,12 +920,18 @@ argv=[build:php][json,mbregex][--build-shared=redis,xdebug,imagick,rar][--with-l
         run.spc_log
     );
     let expected_curl_log = format!(
-        "argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://sources.example.test/php.tar.gz][-o][{}/sources/php-8.4.20-source.tar.gz]\n\
+        "argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://github.com/crazywhalecc/static-php-cli/releases/download/0.0.0/spc-macos-aarch64.tar.gz][-o][{}/work/php-pair-8.4-darwin-arm64/spc-macos-aarch64.tar.gz]\n\
+argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://sources.example.test/php.tar.gz][-o][{}/sources/php-8.4.20-source.tar.gz]\n\
 argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://sources.example.test/frankenphp.tar.gz][-o][{}/sources/frankenphp-8.4.20-frankenphp1.12.3-pv1-source.tar.gz]\n\
-argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://sources.example.test/php-rar.tar.gz][-o][{}/sources/php-rar-0123456789abcdef0123456789abcdef01234567-source.tar.gz]\n",
-        run.out_dir, run.out_dir, run.out_dir
+argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://sources.example.test/php-rar.tar.gz][-o][{}/sources/php-rar-0123456789abcdef0123456789abcdef01234567-source.tar.gz]\n\
+argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://github.com/caddyserver/xcaddy/releases/download/v0.0.0/xcaddy_0.0.0_mac_arm64.tar.gz][-o][{work_dir}/xcaddy_0.0.0_mac_arm64.tar.gz]\n\
+argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://sources.example.test/tiff-4.7.2.tar.xz][-o][{work_dir}/tiff-4.7.2.tar.xz]\n\
+argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://sources.example.test/libjxl-1.tar.gz][-o][{work_dir}/libjxl-1.tar.gz]\n\
+argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][600][https://sources.example.test/highway-2.tar.gz][-o][{work_dir}/highway-2.tar.gz]\n",
+        run.out_dir, run.out_dir, run.out_dir, run.out_dir
     );
     assert_eq!(run.curl_log, expected_curl_log);
+    assert_snapshot!(run.inputs);
     assert!(run.php_record_json.is_some(), "PHP record was not written");
     assert_eq!(
         build_recipe_record_php_extension_names(run.php_record_json.as_deref())?,
@@ -999,25 +1007,29 @@ fn php_macos_pair_builds_sqlsrv_extensions_for_both_artifacts() -> Result<()> {
 }
 
 #[test]
-fn php_pair_build_smoke_prepares_staticphp_php83_compatibility_context() -> Result<()> {
+fn php_build_recipe_rejects_mismatched_staticphp_checksum() -> Result<()> {
     let run = run_php_build_recipe_smoke_with_options(BuildRecipeOptions {
-        recipe_track: "8.3",
-        php_version: "8.3.31",
-        frankenphp_version: "1.12.4",
-        require_staticphp_php83_frankenphp_patch_context: true,
+        invalid_staticphp_checksum: true,
         ..default_build_recipe_options()
     })?;
 
-    assert!(
-        run.output.status.success(),
-        "build recipe failed: {}",
-        command_output_debug(&run.output)
-    );
-    assert!(
-        run.frankenphp_archive_exists,
-        "FrankenPHP archive was not written"
-    );
+    assert_eq!(run.output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&run.output.stderr).contains("checksum mismatch"));
+    assert!(run.spc_log.is_empty());
+    Ok(())
+}
 
+#[test]
+fn php_build_recipe_rejects_xcaddy_replaced_by_staticphp() -> Result<()> {
+    let run = run_php_build_recipe_smoke_with_options(BuildRecipeOptions {
+        replace_xcaddy: true,
+        ..default_build_recipe_options()
+    })?;
+
+    assert_eq!(run.output.status.code(), Some(1));
+    assert!(!run.spc_log.is_empty());
+    assert!(run.validate_log.is_empty());
+    assert!(!run.php_archive_exists && !run.frankenphp_archive_exists);
     Ok(())
 }
 
@@ -2827,6 +2839,7 @@ struct BuildRecipeRun {
     php_notice: Option<String>,
     frankenphp_notice: Option<String>,
     spc_log: String,
+    inputs: String,
     curl_log: String,
     validate_log: String,
     deleted_rpath_log: String,
@@ -2957,9 +2970,8 @@ struct BackingBuildRecipeRun {
 struct BuildRecipeOptions<'a> {
     platform: &'a str,
     invalid_elf: bool,
-    recipe_track: &'a str,
-    php_version: &'a str,
-    frankenphp_version: &'a str,
+    invalid_staticphp_checksum: bool,
+    replace_xcaddy: bool,
     lipo_archs: &'a str,
     macho_minos: &'a str,
     macho_libraries: &'a str,
@@ -2969,7 +2981,6 @@ struct BuildRecipeOptions<'a> {
     frankenphp_macho_libraries: &'a str,
     frankenphp_macho_rpaths: &'a str,
     validate_archive_failure_resource: &'a str,
-    require_staticphp_php83_frankenphp_patch_context: bool,
     php_optional_extensions: &'a str,
 }
 
@@ -2984,76 +2995,6 @@ struct BackingBuildRecipeOptions<'a> {
     macho_libraries: &'a str,
     macho_rpaths: &'a str,
 }
-
-const PHP_83_AVX512_ORIGINAL_M4: &str = r#"dnl PHP_CHECK_AVX512_SUPPORTS
-dnl
-AC_DEFUN([PHP_CHECK_AVX512_SUPPORTS], [
-  AC_MSG_CHECKING([for avx512 supports in compiler])
-  save_CFLAGS="$CFLAGS"
-  CFLAGS="-mavx512f -mavx512cd -mavx512vl -mavx512dq -mavx512bw $CFLAGS"
-
-  AC_LINK_IFELSE([AC_LANG_SOURCE([[
-    #include <immintrin.h>
-      int main(void) {
-        __m512i mask = _mm512_set1_epi32(0x1);
-        char out[32];
-        _mm512_storeu_si512(out, _mm512_shuffle_epi8(mask, mask));
-        return 0;
-    }]])], [
-    have_avx512_supports=1
-    AC_MSG_RESULT([yes])
-  ], [
-    have_avx512_supports=0
-    AC_MSG_RESULT([no])
-  ])
-
-  CFLAGS="$save_CFLAGS"
-
-  AC_DEFINE_UNQUOTED([PHP_HAVE_AVX512_SUPPORTS],
-   [$have_avx512_supports], [Whether the compiler supports AVX512])
-])
-
-dnl PHP_CHECK_AVX512_VBMI_SUPPORTS
-dnl
-AC_DEFUN([PHP_CHECK_AVX512_VBMI_SUPPORTS], [
-  AC_MSG_CHECKING([for avx512 vbmi supports in compiler])
-  save_CFLAGS="$CFLAGS"
-  CFLAGS="-mavx512f -mavx512cd -mavx512vl -mavx512dq -mavx512bw -mavx512vbmi $CFLAGS"
-  AC_LINK_IFELSE([AC_LANG_SOURCE([[
-    #include <immintrin.h>
-      int main(void) {
-        __m512i mask = _mm512_set1_epi32(0x1);
-        char out[32];
-        _mm512_storeu_si512(out, _mm512_permutexvar_epi8(mask, mask));
-        return 0;
-    }]])], [
-    have_avx512_vbmi_supports=1
-    AC_MSG_RESULT([yes])
-  ], [
-    have_avx512_vbmi_supports=0
-    AC_MSG_RESULT([no])
-  ])
-  CFLAGS="$save_CFLAGS"
-  AC_DEFINE_UNQUOTED([PHP_HAVE_AVX512_VBMI_SUPPORTS],
-   [$have_avx512_vbmi_supports], [Whether the compiler supports AVX512 VBMI])
-])
-"#;
-
-const PHP_83_PDO_PGSQL_ORIGINAL_M4: &str = r#"  AC_DEFINE(HAVE_PDO_PGSQL,1,[Whether to build PostgreSQL for PDO support or not])
-
-  old_LIBS=$LIBS
-  old_LDFLAGS=$LDFLAGS
-  LDFLAGS="-L$PGSQL_LIBDIR $LDFLAGS"
-
-"#;
-
-const PHP_83_PGSQL_ORIGINAL_M4: &str = r#"
-  AC_DEFINE(HAVE_PGSQL,1,[Whether to build PostgreSQL support or not])
-  old_LIBS=$LIBS
-  old_LDFLAGS=$LDFLAGS
-  LDFLAGS="-L$PGSQL_LIBDIR $LDFLAGS"
-  AC_CHECK_LIB(pq, PQlibVersion,, AC_MSG_ERROR([Unable to build the PostgreSQL extension: at least libpq 9.1 is required]))
-"#;
 
 impl BackingBuildRecipe {
     fn all() -> [Self; 4] {
@@ -3111,11 +3052,6 @@ fn php_smoke_hook() -> camino::Utf8PathBuf {
 
 fn caddy_smoke_hook() -> camino::Utf8PathBuf {
     Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../../release/artifacts/recipes/caddy/smoke.sh")
-}
-
-fn php_staticphp_avx512_patch() -> camino::Utf8PathBuf {
-    Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../release/artifacts/recipes/php/patches/staticphp/spc_fix_avx512_cache_before_80400.patch")
 }
 
 fn composer_smoke_hook() -> camino::Utf8PathBuf {
@@ -4078,9 +4014,8 @@ fn default_build_recipe_options() -> BuildRecipeOptions<'static> {
     BuildRecipeOptions {
         platform: "darwin-arm64",
         invalid_elf: false,
-        recipe_track: "8.4",
-        php_version: "8.4.20",
-        frankenphp_version: "1.12.3",
+        invalid_staticphp_checksum: false,
+        replace_xcaddy: false,
         lipo_archs: "arm64",
         macho_minos: "13.0",
         macho_libraries: "",
@@ -4090,7 +4025,6 @@ fn default_build_recipe_options() -> BuildRecipeOptions<'static> {
         frankenphp_macho_libraries: "",
         frankenphp_macho_rpaths: "",
         validate_archive_failure_resource: "",
-        require_staticphp_php83_frankenphp_patch_context: false,
         php_optional_extensions: "redis,xdebug",
     }
 }
@@ -4098,13 +4032,21 @@ fn default_build_recipe_options() -> BuildRecipeOptions<'static> {
 fn run_php_build_recipe_smoke_with_options(
     options: BuildRecipeOptions<'_>,
 ) -> Result<BuildRecipeRun> {
+    let recipe_track = "8.4";
+    let php_version = "8.4.20";
+    let frankenphp_version = "1.12.3";
     let tempdir = tempdir()?;
     let fake_bin = tempdir.path().join("bin");
     let out_dir = tempdir.path().join("out");
     let record_dir = tempdir.path().join("records");
     let source_archive = tempdir.path().join("source.tar.gz");
     let php_source_archive = tempdir.path().join("php-source.tar.gz");
+    let work_dir = out_dir
+        .join("work")
+        .join(format!("php-pair-{recipe_track}-{}", options.platform));
     let rar_source_archive = tempdir.path().join("php-rar-source.tar.gz");
+    let spc_archive = tempdir.path().join("staticphp.tar.gz");
+    let xcaddy_archive = tempdir.path().join("xcaddy.tar.gz");
     let curl_log = tempdir.path().join("curl.log");
     let spc_log = tempdir.path().join("spc.log");
     let validate_log = tempdir.path().join("validate.log");
@@ -4122,11 +4064,7 @@ fn run_php_build_recipe_smoke_with_options(
     } else {
         write_source_archive(&source_archive, "frankenphp-source")?;
     }
-    if options.require_staticphp_php83_frankenphp_patch_context {
-        write_php_source_archive(&php_source_archive)?;
-    } else {
-        write_source_archive(&php_source_archive, "php-source")?;
-    }
+    write_source_archive(&php_source_archive, "php-source")?;
     write_rar_source_archive(&rar_source_archive)?;
     write_fake_cargo(&fake_bin.join("cargo"))?;
     write_fake_curl(&fake_bin.join("curl"))?;
@@ -4137,7 +4075,10 @@ fn run_php_build_recipe_smoke_with_options(
         write_fake_macho_file(&fake_bin.join("file"))?;
         write_fake_pkg_config(&fake_bin.join("pkg-config"))?;
     }
-    write_fake_spc(&fake_bin.join("spc"))?;
+    let spc = tempdir.path().join("spc");
+    write_fake_spc(&spc)?;
+    write_single_file_archive(&spc_archive, "spc", &read_bytes(&spc)?)?;
+    write_single_file_archive(&xcaddy_archive, "xcaddy", b"xcaddy fixture")?;
     write_file(&curl_log, "")?;
     write_file(&deleted_rpath_log, "")?;
     write_file(&install_name_log, "")?;
@@ -4145,8 +4086,43 @@ fn run_php_build_recipe_smoke_with_options(
     write_file(&spc_log, "")?;
     write_file(&validate_log, "")?;
 
-    let build_script = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../release/artifacts/recipes/php/build.sh");
+    let recipes = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../../release/artifacts/recipes");
+    let fixture_recipes = tempdir.path().join("release/artifacts/recipes");
+    create_dir_all(&fixture_recipes)?;
+    let copy = StdCommand::new("cp")
+        .arg("-R")
+        .arg(recipes.join("common.sh"))
+        .arg(recipes.join("php"))
+        .arg(&fixture_recipes)
+        .output()?;
+    assert!(copy.status.success(), "{}", command_output_debug(&copy));
+    let spc_checksum = if options.invalid_staticphp_checksum {
+        "0".repeat(64)
+    } else {
+        file_sha256(&spc_archive)?
+    };
+    let source_checksum = file_sha256(&source_archive)?;
+    let xcaddy_checksum = file_sha256(&xcaddy_archive)?;
+    let fixture_recipe = fixture_recipes.join("php");
+    write_file(
+        &fixture_recipe.join("staticphp.env"),
+        &format!(
+            "PV_STATICPHP_VERSION=0.0.0\n\
+             PV_STATICPHP_MACOS_AARCH64_SHA256={spc_checksum}\n\
+             PV_STATICPHP_MACOS_X86_64_SHA256={spc_checksum}\n\
+             PV_STATICPHP_LINUX_AARCH64_SHA256={spc_checksum}\n\
+             PV_STATICPHP_LINUX_X86_64_SHA256={spc_checksum}\n\
+             PV_XCADDY_VERSION=0.0.0\n\
+             PV_XCADDY_MAC_ARM64_SHA256={xcaddy_checksum}\n\
+             PV_XCADDY_MAC_AMD64_SHA256={xcaddy_checksum}\n\
+             PV_XCADDY_LINUX_ARM64_SHA256={xcaddy_checksum}\n\
+             PV_XCADDY_LINUX_AMD64_SHA256={xcaddy_checksum}\n\
+             PV_STATICPHP_SOURCES='libtiff https://sources.example.test/tiff-4.7.2.tar.xz {source_checksum}'\n\
+             PV_LIBJXL_SOURCES='. https://sources.example.test/libjxl-1.tar.gz {source_checksum}\n\
+             third_party/highway https://sources.example.test/highway-2.tar.gz {source_checksum}'\n"
+        ),
+    )?;
+    let build_script = fixture_recipe.join("build.sh");
     let mut command = StdCommand::new(build_script);
     command
         .env("PATH", format!("{fake_bin}:/usr/bin:/bin:/usr/sbin:/sbin"))
@@ -4160,8 +4136,8 @@ fn run_php_build_recipe_smoke_with_options(
             if options.invalid_elf { "1" } else { "" },
         )
         .env("PV_BUILD_JOBS", "2")
-        .env("PV_RECIPE_TRACK", options.recipe_track)
-        .env("PV_TEST_FRANKENPHP_VERSION", options.frankenphp_version)
+        .env("PV_RECIPE_TRACK", recipe_track)
+        .env("PV_TEST_FRANKENPHP_VERSION", frankenphp_version)
         .env(
             "PV_TEST_FRANKENPHP_MACHO_LIBRARIES",
             options.frankenphp_macho_libraries,
@@ -4184,15 +4160,7 @@ fn run_php_build_recipe_smoke_with_options(
         )
         .env(
             "PV_TEST_STATICPHP_BUILDROOT_LIB",
-            out_dir
-                .join("work")
-                .join(format!(
-                    "php-pair-{}-{}",
-                    options.recipe_track, options.platform
-                ))
-                .join("staticphp")
-                .join("buildroot")
-                .join("lib"),
+            work_dir.join("staticphp/buildroot/lib"),
         )
         .env("PV_TEST_CURL_LOG", &curl_log)
         .env("PV_TEST_DELETED_RPATH_LOG", &deleted_rpath_log)
@@ -4203,30 +4171,21 @@ fn run_php_build_recipe_smoke_with_options(
             file_sha256(&php_source_archive)?,
         )
         .env("PV_TEST_RAR_SOURCE_ARCHIVE", &rar_source_archive)
+        .env("PV_TEST_SPC_ARCHIVE", &spc_archive)
+        .env("PV_TEST_XCADDY_ARCHIVE", &xcaddy_archive)
+        .env("PV_TEST_REPLACE_XCADDY", options.replace_xcaddy.to_string())
         .env(
             "PV_TEST_RAR_SOURCE_SHA256",
             file_sha256(&rar_source_archive)?,
         )
-        .env("PV_TEST_PHP_VERSION", options.php_version)
+        .env("PV_TEST_PHP_VERSION", php_version)
         .env(
             "PV_TEST_PHP_OPTIONAL_EXTENSIONS",
             options.php_optional_extensions,
         )
         .env("PV_TEST_REMOVED_RPATHS_LOG", &removed_rpaths_log)
-        .env(
-            "PV_TEST_REQUIRE_STATICPHP_PHP83_FRANKENPHP_PATCH_CONTEXT",
-            if options.require_staticphp_php83_frankenphp_patch_context {
-                "1"
-            } else {
-                ""
-            },
-        )
         .env("PV_TEST_SOURCE_ARCHIVE", &source_archive)
         .env("PV_TEST_SOURCE_SHA256", file_sha256(&source_archive)?)
-        .env(
-            "PV_TEST_STATICPHP_PHP83_AVX512_PATCH",
-            php_staticphp_avx512_patch(),
-        )
         .env(
             "PV_TEST_VALIDATE_ARCHIVE_FAILURE_RESOURCE",
             options.validate_archive_failure_resource,
@@ -4240,28 +4199,18 @@ fn run_php_build_recipe_smoke_with_options(
     }
     let output = command.output()?;
 
-    let php_artifact_version = format!("{}-pv1", options.php_version);
+    let php_artifact_version = format!("{php_version}-pv1");
     let php_artifact_basename = format!("php-{php_artifact_version}-{}", options.platform);
     let php_archive = out_dir.join(format!("{php_artifact_basename}.tar.gz"));
     let php_record = record_dir
         .join("php")
-        .join(options.recipe_track)
+        .join(recipe_track)
         .join(&php_artifact_version)
         .join(options.platform)
         .join(format!("{php_artifact_basename}.json"));
-    let php_notice = out_dir
-        .join("work")
-        .join(format!(
-            "php-pair-{}-{}",
-            options.recipe_track, options.platform
-        ))
-        .join(&php_artifact_basename)
-        .join("NOTICE");
+    let php_notice = work_dir.join(&php_artifact_basename).join("NOTICE");
 
-    let frankenphp_artifact_version = format!(
-        "{}-frankenphp{}-pv1",
-        options.php_version, options.frankenphp_version
-    );
+    let frankenphp_artifact_version = format!("{php_version}-frankenphp{frankenphp_version}-pv1");
     let frankenphp_artifact_basename = format!(
         "frankenphp-{frankenphp_artifact_version}-{}",
         options.platform
@@ -4269,18 +4218,11 @@ fn run_php_build_recipe_smoke_with_options(
     let frankenphp_archive = out_dir.join(format!("{frankenphp_artifact_basename}.tar.gz"));
     let frankenphp_record = record_dir
         .join("frankenphp")
-        .join(options.recipe_track)
+        .join(recipe_track)
         .join(&frankenphp_artifact_version)
         .join(options.platform)
         .join(format!("{frankenphp_artifact_basename}.json"));
-    let frankenphp_notice = out_dir
-        .join("work")
-        .join(format!(
-            "php-pair-{}-{}",
-            options.recipe_track, options.platform
-        ))
-        .join(&frankenphp_artifact_basename)
-        .join("NOTICE");
+    let frankenphp_notice = work_dir.join(&frankenphp_artifact_basename).join("NOTICE");
 
     let php_record_json = read_optional_file(&php_record)?;
     let frankenphp_record_json = read_optional_file(&frankenphp_record)?;
@@ -4331,6 +4273,21 @@ fn run_php_build_recipe_smoke_with_options(
         }
     }
 
+    let inputs = if output.status.success() {
+        let inputs = read_file(&out_dir.join(format!(
+            "php-pair-{recipe_track}-{}-inputs.txt",
+            options.platform
+        )))?;
+        assert!(String::from_utf8_lossy(&output.stdout).contains(&inputs));
+        for archive in [&php_archive, &frankenphp_archive] {
+            let validation = validate_archive(archive, &["LICENSE"], &["NOTICE"])?;
+            let path = format!("{}/share/pv/build-inputs.txt", validation.root());
+            assert_eq!(validation.read_regular_file_to_string(&path)?, inputs);
+        }
+        inputs.replace(&spc_checksum, "<staticphp-sha256>")
+    } else {
+        String::new()
+    };
     Ok(BuildRecipeRun {
         out_dir: out_dir.to_string(),
         output,
@@ -4339,6 +4296,7 @@ fn run_php_build_recipe_smoke_with_options(
         php_notice,
         frankenphp_notice,
         spc_log: read_file(&spc_log)?,
+        inputs,
         curl_log: read_file(&curl_log)?,
         validate_log: read_file(&validate_log)?,
         deleted_rpath_log: read_file(&deleted_rpath_log)?,
@@ -5042,6 +5000,12 @@ done
 
 [ -n "$output" ] || exit 78
 case "$url" in
+  https://github.com/crazywhalecc/static-php-cli/releases/download/0.0.0/spc-*.tar.gz)
+    cp "$PV_TEST_SPC_ARCHIVE" "$output"
+    ;;
+  https://github.com/caddyserver/xcaddy/releases/download/v0.0.0/xcaddy_*.tar.gz)
+    cp "$PV_TEST_XCADDY_ARCHIVE" "$output"
+    ;;
   https://sources.example.test/php.tar.gz)
     cp "$PV_TEST_PHP_SOURCE_ARCHIVE" "$output"
     ;;
@@ -6199,6 +6163,22 @@ fn write_fake_spc(path: &Utf8Path) -> Result<()> {
         r#"#!/bin/sh
 set -eu
 
+if [ "$1" = download ] && [ "$2" = go-xcaddy ]; then
+  mkdir -p downloads go/bin
+  printf '%s\n' '#!/bin/sh' \
+    'printf "\tdep\tgithub.com/caddyserver/caddy/v2\tv2.10.0\th1:fixture\n"' \
+    'printf "\t=>\t%s/source/frankenphp\t(devel)\n\tbuild\tCGO_CFLAGS=-I%s/buildroot\n" "$PWD" "$PWD"' >go/bin/go
+  chmod +x go/bin/go
+  tar -czf downloads/go1.26.tar.gz go
+  printf '%s\n' '{"go-xcaddy":{"binary":{"host":{"hash":"go-hash","version":"go1.26"}}},"zlib":{"source":{"hash":"zlib-hash","version":"1.4"},"binary":[]}}' >downloads/.cache.json
+  exit 0
+fi
+[ "$(cat "$PKG_ROOT_PATH/go-xcaddy/.spc-hash")" = go-hash ]
+[ "$(cat "$PKG_ROOT_PATH/go-xcaddy/bin/xcaddy")" = 'xcaddy fixture' ]
+if [ "$PV_TEST_REPLACE_XCADDY" = true ]; then
+  printf 'xcaddy@master' >"$PKG_ROOT_PATH/go-xcaddy/bin/xcaddy"
+fi
+
 printf 'pwd=%s\n' "$(pwd)" >>"$PV_TEST_SPC_LOG"
 printf 'spc-cflags=%s\n' "${CFLAGS:-}" >>"$PV_TEST_SPC_LOG"
 printf 'spc-cxxflags=%s\n' "${CXXFLAGS:-}" >>"$PV_TEST_SPC_LOG"
@@ -6221,44 +6201,23 @@ printf '\n' >>"$PV_TEST_SPC_LOG"
   exit 78
 }
 
-php_source_dir=
-frankenphp_source_dir=
 rar_source_dir=
 previous_arg=
 for arg in "$@"; do
+  case "$arg" in
+    libjxl:file://*) tar -tzf "${arg#libjxl:file://}" libjxl/third_party/highway/ >/dev/null ;;
+  esac
   if [ "$previous_arg" = "--dl-custom-local" ]; then
     source_name=${arg%%:*}
     source_dir=${arg#*:}
     [ -L "source/$source_name" ] || exit 87
     [ "$(readlink "source/$source_name")" = "$source_dir" ] || exit 88
-    case "$source_name" in
-      php-src) php_source_dir=$source_dir ;;
-      frankenphp) frankenphp_source_dir=$source_dir ;;
-      ext-rar) rar_source_dir=$source_dir ;;
-    esac
+    if [ "$source_name" = ext-rar ]; then
+      rar_source_dir=$source_dir
+    fi
   fi
   previous_arg=$arg
 done
-
-if [ -n "${PV_TEST_REQUIRE_STATICPHP_PHP83_FRANKENPHP_PATCH_CONTEXT:-}" ]; then
-  [ -n "$php_source_dir" ] || exit 89
-  [ -n "$frankenphp_source_dir" ] || exit 79
-  [ -f "$frankenphp_source_dir/build/php.m4" ] || exit 80
-  patch --dry-run -R -d "$frankenphp_source_dir" -p1 \
-    <"$PV_TEST_STATICPHP_PHP83_AVX512_PATCH" >/dev/null || exit 81
-  for extension in pdo_pgsql pgsql; do
-    grep -F -x '  LIBS="-lpgcommon -lpgport $LIBS"' \
-      "$php_source_dir/ext/$extension/config.m4" >/dev/null || exit 90
-  done
-fi
-
-case " $* " in
-  *" --build-shared="*xdebug*)
-    [ -n "$php_source_dir" ] || exit 82
-    [ -L "$php_source_dir/m4" ] || exit 83
-    [ "$(readlink "$php_source_dir/m4")" = "ext/xdebug/m4" ] || exit 84
-    ;;
-esac
 
 case " $* " in
   *" --build-shared="*rar*)
@@ -6403,35 +6362,6 @@ fn write_source_archive(path: &Utf8Path, top_level_dir: &str) -> Result<()> {
     header.set_mode(0o644);
     header.set_cksum();
     builder.append(&header, content as &[u8])?;
-
-    let encoder = builder.into_inner()?;
-    encoder.finish()?;
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "release tooling tests create source tarball fixtures directly"
-)]
-fn write_php_source_archive(path: &Utf8Path) -> Result<()> {
-    let file = std::fs::File::create(path)?;
-    let encoder = GzEncoder::new(file, Compression::default());
-    let mut builder = Builder::new(encoder);
-    append_archive_file(
-        &mut builder,
-        "php-source/build/php.m4",
-        PHP_83_AVX512_ORIGINAL_M4.as_bytes(),
-    )?;
-    append_archive_file(
-        &mut builder,
-        "php-source/ext/pdo_pgsql/config.m4",
-        PHP_83_PDO_PGSQL_ORIGINAL_M4.as_bytes(),
-    )?;
-    append_archive_file(
-        &mut builder,
-        "php-source/ext/pgsql/config.m4",
-        PHP_83_PGSQL_ORIGINAL_M4.as_bytes(),
-    )?;
 
     let encoder = builder.into_inner()?;
     encoder.finish()?;
