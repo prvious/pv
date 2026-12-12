@@ -195,7 +195,11 @@ copy_install_tree() {
       pv_recipe_validate_elf_tree "$root_dir" "$PLATFORM"
       ;;
   esac
-  cp "$recipe_dir/LICENSE" "$root_dir/LICENSE"
+  if [ "$PV_TRACK" = "8.4" ]; then
+    cp "$source_dir/LICENSE" "$root_dir/LICENSE"
+  else
+    cp "$recipe_dir/LICENSE" "$root_dir/LICENSE"
+  fi
   cp "$recipe_dir/NOTICE" "$root_dir/NOTICE"
 }
 

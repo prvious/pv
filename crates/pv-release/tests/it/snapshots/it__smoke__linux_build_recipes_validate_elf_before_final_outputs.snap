@@ -18,14 +18,14 @@ expression: summaries
     (
         "mailpit",
         false,
-        "archive=mailpit-1.30.1-pv1-<native-platform>.tar.gz record=mailpit-1.30.1-pv1-<native-platform>.json smoke=smoke.sh\n",
+        "archive=mailpit-1.35.0-pv1-<native-platform>.tar.gz record=mailpit-1.35.0-pv1-<native-platform>.json smoke=smoke.sh\n",
         "",
     ),
     (
         "mailpit",
         true,
         "",
-        "error: <out>/work/mailpit-1.30.1-pv1-<native-platform>/mailpit-1.30.1-pv1-<native-platform>/bin/mailpit ELF library search path is not ORIGIN-relative: /tmp/build/lib\n",
+        "error: <out>/work/mailpit-1.35.0-pv1-<native-platform>/mailpit-1.35.0-pv1-<native-platform>/bin/mailpit ELF library search path is not ORIGIN-relative: /tmp/build/lib\n",
     ),
     (
         "caddy",
@@ -42,13 +42,13 @@ expression: summaries
     (
         "rustfs",
         false,
-        "archive=rustfs-1.0.0-beta.7-pv1-<native-platform>.tar.gz record=rustfs-1.0.0-beta.7-pv1-<native-platform>.json smoke=smoke.sh\n",
+        "archive=rustfs-1.0.0-beta.9-pv1-<native-platform>.tar.gz record=rustfs-1.0.0-beta.9-pv1-<native-platform>.json smoke=smoke.sh\n",
         "",
     ),
     (
         "rustfs",
         true,
         "",
-        "error: <out>/work/rustfs-1.0.0-beta.7-pv1-<native-platform>/rustfs-1.0.0-beta.7-pv1-<native-platform>/bin/rustfs ELF library search path is not ORIGIN-relative: /tmp/build/lib\n",
+        "error: <out>/work/rustfs-1.0.0-beta.9-pv1-<native-platform>/rustfs-1.0.0-beta.9-pv1-<native-platform>/bin/rustfs ELF library search path is not ORIGIN-relative: /tmp/build/lib\n",
     ),
 ]

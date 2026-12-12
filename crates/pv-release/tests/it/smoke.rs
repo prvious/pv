@@ -858,7 +858,7 @@ fn composer_smoke_requires_php_binary() -> Result<()> {
     let output = StdCommand::new(composer_smoke_hook())
         .arg(&artifact_root)
         .env_remove("PV_COMPOSER_SMOKE_PHP")
-        .env("PV_UPSTREAM_VERSION", "2.10.1")
+        .env("PV_UPSTREAM_VERSION", "2.11.4")
         .output()?;
 
     assert!(
@@ -1051,10 +1051,10 @@ fn composer_build_smoke_uses_platform_suffixed_archive_name() -> Result<()> {
     );
     assert_eq!(
         run.validate_log,
-        "archive=composer-2.10.1-pv1-any.tar.gz record=composer-2.10.1-pv1-any.json smoke=smoke.sh\n"
+        "archive=composer-2.11.4-pv1-any.tar.gz record=composer-2.11.4-pv1-any.json smoke=smoke.sh\n"
     );
     let expected_curl_log = format!(
-        "argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][300][https://sources.example.test/composer.phar][-o][{}/work/composer-2.10.1-pv1-any/composer-2.10.1-pv1-any/composer.phar]\n",
+        "argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][300][https://sources.example.test/composer.phar][-o][{}/work/composer-2.11.4-pv1-any/composer-2.11.4-pv1-any/composer.phar]\n",
         run.out_dir
     );
     assert_eq!(run.curl_log, expected_curl_log);
@@ -1066,7 +1066,7 @@ fn composer_build_smoke_uses_platform_suffixed_archive_name() -> Result<()> {
     let record: Value = serde_json::from_str(record_json)?;
     assert_eq!(
         record["object_key"],
-        "resources/composer/2/2.10.1-pv1/any/composer-2.10.1-pv1-any.tar.gz"
+        "resources/composer/2/2.11.4-pv1/any/composer-2.11.4-pv1-any.tar.gz"
     );
 
     Ok(())
@@ -2280,7 +2280,7 @@ fn mysql_build_recipe_builds_openssl_prefix_for_cmake() -> Result<()> {
     assert!(run.record_json.is_some(), "MySQL record was not written");
     assert_eq!(
         run.validate_log,
-        "archive=mysql-8.4.9-pv1-darwin-arm64.tar.gz record=mysql-8.4.9-pv1-darwin-arm64.json smoke=smoke.sh\n"
+        "archive=mysql-8.4.13.1-pv2-darwin-arm64.tar.gz record=mysql-8.4.13.1-pv2-darwin-arm64.json smoke=smoke.sh\n"
     );
     let cmake_log = run.cmake_log.replace(&run.openssl_prefix, "<openssl>");
     let cmake_log = cmake_log.replace(&run.bison_executable, "<bison>");
@@ -2929,7 +2929,7 @@ impl Default for MysqlBuildRecipeOptions {
     fn default() -> Self {
         Self {
             track: "8.4",
-            upstream_version: "8.4.9",
+            upstream_version: "8.4.13.1",
             install_broken_plugin_symlink: false,
             install_broken_required_symlink: false,
         }
@@ -3007,8 +3007,8 @@ impl BackingBuildRecipe {
             Self {
                 resource: "mailpit",
                 track: "1",
-                upstream_version: "1.30.1",
-                artifact_version: "1.30.1-pv1",
+                upstream_version: "1.35.0",
+                artifact_version: "1.35.0-pv1",
                 platform: "darwin-arm64",
                 source_kind: BackingSourceKind::TarGzBinary,
                 signed_files: &["mailpit"],
@@ -3025,8 +3025,8 @@ impl BackingBuildRecipe {
             Self {
                 resource: "rustfs",
                 track: "1",
-                upstream_version: "1.0.0-beta.7",
-                artifact_version: "1.0.0-beta.7-pv1",
+                upstream_version: "1.0.0-beta.9",
+                artifact_version: "1.0.0-beta.9-pv1",
                 platform: "darwin-arm64",
                 source_kind: BackingSourceKind::ZipBinary,
                 signed_files: &["rustfs"],
@@ -3641,7 +3641,8 @@ fn run_mysql_build_recipe_smoke_with_options(
     let openssl_source_archive = tempdir.path().join("openssl-source.tar.gz");
     let boost_source_gzip = tempdir.path().join("boost-source.tar.gz");
     let boost_source_archive = tempdir.path().join("boost-source.tar.bz2");
-    let artifact_basename = format!("mysql-{}-pv1-darwin-arm64", options.upstream_version);
+    let artifact_version = format!("{}-pv2", options.upstream_version);
+    let artifact_basename = format!("mysql-{artifact_version}-darwin-arm64");
     let openssl_prefix = out_dir
         .join("work")
         .join(&artifact_basename)
@@ -3655,7 +3656,7 @@ fn run_mysql_build_recipe_smoke_with_options(
     let codesign_log = tempdir.path().join("codesign.log");
 
     create_dir_all(&fake_bin)?;
-    write_source_archive(&source_archive, "mysql-source")?;
+    write_single_file_archive(&source_archive, "mysql-source/LICENSE", b"license fixture")?;
     write_openssl_source_archive(&openssl_source_archive)?;
     write_source_archive(&boost_source_gzip, "boost-source")?;
     let compressed = StdCommand::new("bash")
@@ -3748,13 +3749,13 @@ fn run_mysql_build_recipe_smoke_with_options(
         .env("PV_TEST_OPENSSL_PREFIX", &openssl_prefix)
         .env("PV_TEST_OPENSSL_SOURCE_ARCHIVE", &openssl_source_archive)
         .env("PV_TEST_RESOURCE", "mysql")
+        .env("PV_TEST_PV_BUILD_REVISION", "pv2")
         .env("PV_TEST_SOURCE_ARCHIVE", &source_archive)
         .env("PV_TEST_SOURCE_SHA256", file_sha256(&source_archive)?)
         .env("PV_TEST_UPSTREAM_VERSION", options.upstream_version)
         .env("PV_TEST_VALIDATE_LOG", &validate_log)
         .output()?;
 
-    let artifact_version = format!("{}-pv1", options.upstream_version);
     let archive = out_dir.join(format!("{artifact_basename}.tar.gz"));
     let record = record_dir
         .join("mysql")
@@ -3787,13 +3788,13 @@ fn default_backing_build_recipe_options() -> BackingBuildRecipeOptions<'static> 
 fn run_mailpit_build_recipe_smoke(
     options: BackingBuildRecipeOptions<'_>,
 ) -> Result<BackingBuildRecipeRun> {
-    run_backing_build_recipe_smoke("mailpit", "1.30.1", "mailpit", "tar.gz", options)
+    run_backing_build_recipe_smoke("mailpit", "1.35.0", "mailpit", "tar.gz", options)
 }
 
 fn run_rustfs_build_recipe_smoke(
     options: BackingBuildRecipeOptions<'_>,
 ) -> Result<BackingBuildRecipeRun> {
-    run_backing_build_recipe_smoke("rustfs", "1.0.0-beta.7", "rustfs", "zip", options)
+    run_backing_build_recipe_smoke("rustfs", "1.0.0-beta.9", "rustfs", "zip", options)
 }
 
 fn run_backing_build_recipe_smoke(
@@ -3908,8 +3909,8 @@ fn run_composer_build_recipe_smoke() -> Result<ComposerBuildRecipeRun> {
         .env("PV_TEST_VALIDATE_LOG", &validate_log)
         .output()?;
 
-    let artifact_version = "2.10.1-pv1";
-    let platform_artifact_basename = "composer-2.10.1-pv1-any";
+    let artifact_version = "2.11.4-pv1";
+    let platform_artifact_basename = "composer-2.11.4-pv1-any";
     let record = record_dir
         .join("composer")
         .join("2")
@@ -3926,7 +3927,7 @@ fn run_composer_build_recipe_smoke() -> Result<ComposerBuildRecipeRun> {
         platform_archive_exists: path_exists(
             &out_dir.join(format!("{platform_artifact_basename}.tar.gz")),
         ),
-        legacy_archive_exists: path_exists(&out_dir.join("composer-2.10.1-pv1.tar.gz")),
+        legacy_archive_exists: path_exists(&out_dir.join("composer-2.11.4-pv1.tar.gz")),
     })
 }
 
@@ -4868,8 +4869,8 @@ if [ "$#" -ge 5 ] && [ "$1" = "run" ] && [ "$2" = "-p" ] && [ "$3" = "pv-release
 PV_RESOURCE=composer
 PV_TRACK=2
 PV_PLATFORM=any
-PV_UPSTREAM_VERSION=2.10.1
-PV_ARTIFACT_VERSION=2.10.1-pv1
+PV_UPSTREAM_VERSION=2.11.4
+PV_ARTIFACT_VERSION=2.11.4-pv1
 PV_SOURCE_URL=https://sources.example.test/composer.phar
 PV_SOURCE_SHA256=$PV_TEST_SOURCE_SHA256
 PV_MINIMUM_PV_VERSION=0.1.0

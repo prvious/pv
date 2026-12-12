@@ -76,8 +76,8 @@ fn backing_recipe_metadata_rejects_invalid_shapes() -> Result<()> {
         r#"
 [[tracks.sources]]
 platform = "darwin-amd64"
-source_url = "https://github.com/axllent/mailpit/releases/download/v1.30.1/mailpit-darwin-amd64.tar.gz"
-source_sha256 = "a2d7df1b34967e51604b42136260789b75a45233a03c9dc773b98024e1390974"
+source_url = "https://github.com/axllent/mailpit/releases/download/v1.35.0/mailpit-darwin-amd64.tar.gz"
+source_sha256 = "a0d94ea13e8aefa3981dfd3a73fbdb49891d9b43e4e40b42b610b96a91ad8509"
 "#,
         "",
     );
@@ -86,8 +86,8 @@ source_sha256 = "a2d7df1b34967e51604b42136260789b75a45233a03c9dc773b98024e139097
     let unsupported_platform_source =
         VALID_MAILPIT_TOML.replace("platform = \"darwin-amd64\"", "platform = \"any\"");
     let mixed_common_and_platform_sources = VALID_MAILPIT_TOML.replace(
-        "upstream_version = \"1.30.1\"\n\n[[tracks.sources]]",
-        "upstream_version = \"1.30.1\"\nsource_url = \"https://github.com/axllent/mailpit/releases/download/v1.30.1/mailpit-darwin-arm64.tar.gz\"\nsource_sha256 = \"1cce392a19a6093fcc859aeb87d9999671fed9a0a7a1c227a7f7df6307741be2\"\n\n[[tracks.sources]]",
+        "upstream_version = \"1.35.0\"\n\n[[tracks.sources]]",
+        "upstream_version = \"1.35.0\"\nsource_url = \"https://github.com/axllent/mailpit/releases/download/v1.35.0/mailpit-darwin-arm64.tar.gz\"\nsource_sha256 = \"fe06e41ba3d4d91687377236a05c3d11adc2736c7576d52fb0debcc9dedc1b76\"\n\n[[tracks.sources]]",
     );
 
     assert_debug_snapshot!((
@@ -156,7 +156,7 @@ fn recipe_metadata_rejects_invalid_shapes() -> Result<()> {
     let duplicate_track = VALID_PHP_TOML.replace("name = \"8.3\"", "name = \"8.4\"");
     let missing_extension = VALID_PHP_TOML.replace("\"phar\", \"posix\"", "\"posix\"");
     let bad_checksum = VALID_COMPOSER_TOML.replace(
-        "345b9c6a98da5c30dcbd4b0d99fc8710bf0ae98a3898eea18f7b2ad9dec93f06",
+        "564e8ef1c09f08d3e3244b652e61379ee5153a8ea014debce0490ac9f81ec8de",
         "bad",
     );
     let extra_license_file = VALID_PHP_TOML.replace(
@@ -316,8 +316,8 @@ fn print_composer_recipe_env_quotes_shell_values() -> Result<()> {
     let tempdir = tempdir()?;
     let composer = tempdir.path().join("composer.toml");
     let source_url_with_query = VALID_COMPOSER_TOML.replace(
-        "https://getcomposer.org/download/2.10.1/composer.phar",
-        "https://getcomposer.org/download/2.10.1/composer.phar?mirror=primary&fallback=1",
+        "https://getcomposer.org/download/2.11.4/composer.phar",
+        "https://getcomposer.org/download/2.11.4/composer.phar?mirror=primary&fallback=1",
     );
     write_file(&composer, &source_url_with_query)?;
 
@@ -435,9 +435,9 @@ notice_files = ["NOTICE"]
 
 [[tracks]]
 name = "2"
-upstream_version = "2.10.1"
-source_url = "https://getcomposer.org/download/2.10.1/composer.phar"
-source_sha256 = "345b9c6a98da5c30dcbd4b0d99fc8710bf0ae98a3898eea18f7b2ad9dec93f06"
+upstream_version = "2.11.4"
+source_url = "https://getcomposer.org/download/2.11.4/composer.phar"
+source_sha256 = "564e8ef1c09f08d3e3244b652e61379ee5153a8ea014debce0490ac9f81ec8de"
 "#;
 
 const VALID_REDIS_TOML: &str = r#"
@@ -475,25 +475,25 @@ payload_paths = ["bin/mailpit"]
 
 [[tracks]]
 name = "1"
-upstream_version = "1.30.1"
+upstream_version = "1.35.0"
 
 [[tracks.sources]]
 platform = "darwin-arm64"
-source_url = "https://github.com/axllent/mailpit/releases/download/v1.30.1/mailpit-darwin-arm64.tar.gz"
-source_sha256 = "1cce392a19a6093fcc859aeb87d9999671fed9a0a7a1c227a7f7df6307741be2"
+source_url = "https://github.com/axllent/mailpit/releases/download/v1.35.0/mailpit-darwin-arm64.tar.gz"
+source_sha256 = "fe06e41ba3d4d91687377236a05c3d11adc2736c7576d52fb0debcc9dedc1b76"
 
 [[tracks.sources]]
 platform = "darwin-amd64"
-source_url = "https://github.com/axllent/mailpit/releases/download/v1.30.1/mailpit-darwin-amd64.tar.gz"
-source_sha256 = "a2d7df1b34967e51604b42136260789b75a45233a03c9dc773b98024e1390974"
+source_url = "https://github.com/axllent/mailpit/releases/download/v1.35.0/mailpit-darwin-amd64.tar.gz"
+source_sha256 = "a0d94ea13e8aefa3981dfd3a73fbdb49891d9b43e4e40b42b610b96a91ad8509"
 
 [[tracks.sources]]
 platform = "linux-amd64"
-source_url = "https://github.com/axllent/mailpit/releases/download/v1.30.1/mailpit-linux-amd64.tar.gz"
-source_sha256 = "0c7f96daad083977ee49a41ada6376799b998c82f98840ef8962b95fb2230955"
+source_url = "https://github.com/axllent/mailpit/releases/download/v1.35.0/mailpit-linux-amd64.tar.gz"
+source_sha256 = "5e1aa072d22fbd7a171a1cd55ae98ae6b9f237dee90ad9c9779c48e11674f130"
 
 [[tracks.sources]]
 platform = "linux-arm64"
-source_url = "https://github.com/axllent/mailpit/releases/download/v1.30.1/mailpit-linux-arm64.tar.gz"
-source_sha256 = "fdc4b97a9047f4eed875e8b1902db0074916d66d51a27856655c1f9f7f40f150"
+source_url = "https://github.com/axllent/mailpit/releases/download/v1.35.0/mailpit-linux-arm64.tar.gz"
+source_sha256 = "506ae5fe69ccbc01b6c55fa346b9ee5da5b2c7a88d544619907c9133dcc37f6a"
 "#;
