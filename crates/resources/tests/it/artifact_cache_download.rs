@@ -79,7 +79,8 @@ fn manifest_cache_rejects_invalid_manifest_url_with_or_without_cached_manifest()
 }
 
 #[test]
-fn manifest_cache_rejects_bad_latest_responses_even_when_cached_manifest_exists() -> Result<()> {
+fn manifest_cache_falls_back_only_when_latest_manifest_is_unavailable_or_unreadable() -> Result<()>
+{
     let tempdir = tempdir()?;
     let cache = ArtifactManifestCache::new(tempdir.path().join("downloads"));
     cache.refresh(
@@ -117,10 +118,18 @@ fn manifest_cache_rejects_bad_latest_responses_even_when_cached_manifest_exists(
     ];
     let results = cases
         .into_iter()
-        .map(|(name, client)| (name, cache.refresh(MANIFEST_URL, &client)))
+        .map(|(name, client)| {
+            (
+                name,
+                cache
+                    .refresh(MANIFEST_URL, &client)
+                    .map(|refresh| refresh.source().clone()),
+            )
+        })
         .collect::<Vec<_>>();
 
     assert_debug_snapshot!(results);
+    assert_eq!(state::fs::read_to_string(cache.path())?, VALID_MANIFEST);
 
     Ok(())
 }

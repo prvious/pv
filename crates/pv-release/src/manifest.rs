@@ -1,5 +1,5 @@
 use camino::Utf8Path;
-use resources::{ArtifactManifest, ResourceName, TrackName};
+use resources::{ArtifactManifest, PvVersion, ResourceName, TrackName};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -8,6 +8,8 @@ use crate::record::{
     PhpExtensionRecord, Provenance, ReleaseRecord, RevocationRecord, SourceInput,
     load_release_records, load_revocation_records,
 };
+
+const FIRST_VERSION_WITH_PER_ARTIFACT_MINIMUMS: &str = "0.3.2";
 
 pub fn generate_manifest_file_with_defaults(
     records: &Utf8Path,
@@ -46,11 +48,16 @@ fn generate_manifest_json_inner(
     defaults: &ManifestDefaults,
     base_url: &str,
 ) -> crate::Result<String> {
-    let Some((first_record, remaining_records)) = records.split_first() else {
+    let Some(highest_minimum) = records.iter().map(ReleaseRecord::minimum_pv_version).max() else {
         return Err(crate::ReleaseError::GeneratedManifestInvalid {
             reason: "release records must not be empty".to_string(),
         });
     };
+    let first_per_artifact_version = PvVersion::parse(FIRST_VERSION_WITH_PER_ARTIFACT_MINIMUMS)
+        .map_err(|error| crate::ReleaseError::GeneratedManifestInvalid {
+            reason: error.to_string(),
+        })?;
+    let manifest_minimum = highest_minimum.min(&first_per_artifact_version);
 
     let release_keys = records.iter().map(release_key).collect::<BTreeSet<_>>();
     let revoked_keys = revocations
@@ -66,13 +73,6 @@ fn generate_manifest_json_inner(
             });
         }
         validate_replacement(&release_keys, &revoked_keys, revocation)?;
-    }
-
-    let mut minimum_pv_version = first_record.minimum_pv_version();
-    for record in remaining_records {
-        if record.minimum_pv_version() > minimum_pv_version {
-            minimum_pv_version = record.minimum_pv_version();
-        }
     }
 
     let revocations_by_target = revocations
@@ -103,7 +103,7 @@ fn generate_manifest_json_inner(
         .collect::<crate::Result<Vec<_>>>()?;
     let manifest = ManifestJson {
         schema_version: 1,
-        minimum_pv_version: minimum_pv_version.as_str().to_string(),
+        minimum_pv_version: manifest_minimum.to_string(),
         resources,
     };
     let json = serde_json::to_string_pretty(&manifest).map_err(|error| {
@@ -112,7 +112,7 @@ fn generate_manifest_json_inner(
         }
     })?;
 
-    ArtifactManifest::parse(&json).map_err(|error| {
+    ArtifactManifest::parse_strict(&json).map_err(|error| {
         crate::ReleaseError::GeneratedManifestInvalid {
             reason: error.to_string(),
         }
@@ -144,6 +144,7 @@ struct ManifestTrackJson {
 #[derive(Serialize)]
 struct ManifestArtifactJson {
     artifact_version: String,
+    minimum_pv_version: String,
     upstream_version: String,
     pv_build_revision: String,
     platform: String,
@@ -221,6 +222,7 @@ impl ManifestArtifactJson {
     ) -> Self {
         Self {
             artifact_version: record.artifact_version().as_str().to_string(),
+            minimum_pv_version: record.minimum_pv_version().as_str().to_string(),
             upstream_version: record.upstream_version().to_string(),
             pv_build_revision: record.pv_build_revision().to_string(),
             platform: record.platform().as_str().to_string(),

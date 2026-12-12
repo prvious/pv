@@ -60,7 +60,7 @@ expression: snapshot
     [
         Object {
             "message": String("Managed Resource `postgres` track `17` is not running"),
-            "protocol_version": Number(3),
+            "protocol_version": Number(4),
             "status": String("error"),
             "type": String("response"),
         },
@@ -68,7 +68,7 @@ expression: snapshot
     [
         Object {
             "message": String("Managed Resource `postgres` track `18` is not installed"),
-            "protocol_version": Number(3),
+            "protocol_version": Number(4),
             "status": String("error"),
             "type": String("response"),
         },
@@ -76,7 +76,7 @@ expression: snapshot
     [
         Object {
             "message": String("Managed Resource `postgres` track `19` is not installed"),
-            "protocol_version": Number(3),
+            "protocol_version": Number(4),
             "status": String("error"),
             "type": String("response"),
         },

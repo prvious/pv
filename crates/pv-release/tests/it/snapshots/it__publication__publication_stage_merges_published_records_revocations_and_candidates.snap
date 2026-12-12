@@ -15,6 +15,7 @@ expression: stable_manifest
           "artifacts": [
             {
               "artifact_version": "8.2.2-pv1",
+              "minimum_pv_version": "0.1.0",
               "upstream_version": "8.2.2",
               "pv_build_revision": "pv1",
               "platform": "darwin-amd64",
@@ -32,6 +33,7 @@ expression: stable_manifest
             },
             {
               "artifact_version": "8.2.2-pv1",
+              "minimum_pv_version": "0.1.0",
               "upstream_version": "8.2.2",
               "pv_build_revision": "pv1",
               "platform": "darwin-arm64",
@@ -49,6 +51,7 @@ expression: stable_manifest
             },
             {
               "artifact_version": "8.2.1-pv1",
+              "minimum_pv_version": "0.1.0",
               "upstream_version": "8.2.1",
               "pv_build_revision": "pv1",
               "platform": "darwin-arm64",

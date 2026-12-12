@@ -1,0 +1,18 @@
+---
+source: crates/daemon/src/jobs.rs
+expression: "(job.summary, composer.installed_version, php.installed_version,\nfrankenphp.installed_version,)"
+---
+(
+    Some(
+        "updated 1 artifact(s); reconciled: Gateway runtime reconciled; php/frankenphp 8.5: blocked (no matching PHP and FrankenPHP patch is installable for track 8.5 on <platform>)",
+    ),
+    Some(
+        "2.8.1-pv1",
+    ),
+    Some(
+        "8.5.0-pv1",
+    ),
+    Some(
+        "8.5.0-pv1",
+    ),
+)

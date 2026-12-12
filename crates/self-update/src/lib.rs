@@ -2,6 +2,8 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::value::RawValue;
 use thiserror::Error;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -26,6 +28,7 @@ pub struct AppUpdateManifest {
     minimum_pv_version: AppUpdateVersion,
     published_at: AppUpdatePublishedAt,
     assets: Vec<AppUpdateAsset>,
+    warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -135,12 +138,18 @@ struct RawManifest {
     version: String,
     minimum_pv_version: String,
     published_at: String,
-    assets: Vec<RawAsset>,
+    assets: Vec<Box<RawValue>>,
+}
+
+#[derive(Deserialize)]
+struct RawAssetPlatform {
+    platform: String,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawAsset {
-    platform: String,
+    #[serde(rename = "platform")]
+    _platform: String,
     url: String,
     sha256: String,
     size: u64,
@@ -156,15 +165,37 @@ struct RawPrivilegedHelperAsset {
     size: u64,
 }
 
+fn read_json<T: DeserializeOwned>(json: &str, path: &str, warnings: &mut Vec<String>) -> Result<T> {
+    let mut deserializer = serde_json::Deserializer::from_str(json);
+    serde_ignored::deserialize(&mut deserializer, |field| {
+        warnings.push(format!("ignoring unknown field `{path}.{field}`"));
+    })
+    .and_then(|value| deserializer.end().map(|()| value))
+    .map_err(|error| AppUpdateManifestError::InvalidManifest {
+        reason: error.to_string(),
+    })
+}
+
 impl AppUpdateManifest {
     pub fn parse(json: &str) -> Result<Self> {
-        let raw: RawManifest = serde_json::from_str(json).map_err(|error| {
-            AppUpdateManifestError::InvalidManifest {
-                reason: error.to_string(),
-            }
-        })?;
+        let mut warnings = Vec::new();
+        let raw = read_json(json, "manifest", &mut warnings)?;
+        Self::from_raw(raw, warnings)
+    }
 
-        Self::from_raw(raw)
+    /// Validates a manifest for publication, including unfamiliar entries and fields.
+    pub fn parse_strict(json: &str) -> Result<Self> {
+        let manifest = Self::parse(json)?;
+        if let Some(warning) = manifest.warnings.first() {
+            return Err(AppUpdateManifestError::InvalidManifest {
+                reason: warning.clone(),
+            });
+        }
+        Ok(manifest)
+    }
+
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     pub fn select_platform(&self, platform: AppUpdatePlatform) -> Result<&AppUpdateAsset> {
@@ -204,7 +235,7 @@ impl AppUpdateManifest {
         &self.assets
     }
 
-    fn from_raw(raw: RawManifest) -> Result<Self> {
+    fn from_raw(raw: RawManifest, mut warnings: Vec<String>) -> Result<Self> {
         if raw.schema_version != SUPPORTED_SCHEMA_VERSION {
             return Err(AppUpdateManifestError::UnsupportedManifestSchema {
                 schema_version: raw.schema_version,
@@ -229,7 +260,7 @@ impl AppUpdateManifest {
         }
 
         let published_at = AppUpdatePublishedAt::parse(raw.published_at)?;
-        let assets = parse_assets(raw.assets)?;
+        let assets = parse_assets(raw.assets, &mut warnings)?;
 
         Ok(Self {
             schema_version: raw.schema_version,
@@ -238,6 +269,7 @@ impl AppUpdateManifest {
             minimum_pv_version,
             published_at,
             assets,
+            warnings,
         })
     }
 }
@@ -343,8 +375,7 @@ impl AppUpdateAsset {
         &self.helper
     }
 
-    fn from_raw(raw: RawAsset) -> Result<Self> {
-        let platform = AppUpdatePlatform::parse(&raw.platform)?;
+    fn from_raw(raw: RawAsset, platform: AppUpdatePlatform) -> Result<Self> {
         if raw.size == 0 {
             return Err(AppUpdateManifestError::InvalidAssetSize {
                 platform: platform.as_str().to_string(),
@@ -440,25 +471,43 @@ impl fmt::Display for AppUpdatePlatform {
     }
 }
 
-fn parse_assets(raw_assets: Vec<RawAsset>) -> Result<Vec<AppUpdateAsset>> {
+fn parse_assets(
+    raw_assets: Vec<Box<RawValue>>,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<AppUpdateAsset>> {
     if raw_assets.is_empty() {
         return Err(AppUpdateManifestError::NoAssets);
     }
 
     let mut seen_platforms = BTreeSet::new();
-    raw_assets
-        .into_iter()
-        .map(|asset| {
-            let platform = AppUpdatePlatform::parse(&asset.platform)?;
-            if !seen_platforms.insert(platform) {
-                return Err(AppUpdateManifestError::DuplicatePlatform {
-                    platform: platform.as_str().to_string(),
-                });
+    let mut assets = Vec::new();
+    for (index, asset) in raw_assets.into_iter().enumerate() {
+        let path = format!("manifest.assets.{index}");
+        let RawAssetPlatform { platform } = serde_json::from_str(asset.get()).map_err(|error| {
+            AppUpdateManifestError::InvalidManifest {
+                reason: error.to_string(),
             }
+        })?;
+        let platform = match AppUpdatePlatform::parse(&platform) {
+            Ok(platform) => platform,
+            Err(AppUpdateManifestError::UnsupportedPlatform { platform }) => {
+                warnings.push(format!(
+                    "skipping unknown platform `{platform}` at `{path}`"
+                ));
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if !seen_platforms.insert(platform) {
+            return Err(AppUpdateManifestError::DuplicatePlatform {
+                platform: platform.as_str().to_string(),
+            });
+        }
 
-            AppUpdateAsset::from_raw(asset)
-        })
-        .collect()
+        let asset = read_json(asset.get(), &path, warnings)?;
+        assets.push(AppUpdateAsset::from_raw(asset, platform)?);
+    }
+    Ok(assets)
 }
 
 fn validate_asset_url(url: String) -> Result<String> {

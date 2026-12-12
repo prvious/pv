@@ -117,6 +117,19 @@ impl FailedUpdateJob {
             subject,
         }
     }
+
+    fn with_blocked_tracks(self, blocked_tracks: String) -> Self {
+        if blocked_tracks.is_empty() {
+            return self;
+        }
+        Self::new(
+            DaemonError::ManagedResourceUpdateWithBlockedTracks {
+                source: self.error,
+                blocked_tracks,
+            },
+            self.subject,
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -289,6 +302,16 @@ impl resources::DownloadProgress for DaemonDownloadProgress {
             Err(poisoned) => poisoned.into_inner(),
         };
         phase_log.report_progress(resource_operation_phase(operation));
+    }
+
+    fn manifest_warning(&self, warning: &str) {
+        if let Some(phase_log) = &self.phase_log {
+            let phase_log = match phase_log.lock() {
+                Ok(phase_log) => phase_log,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            phase_log.artifact_manifest_warning(warning);
+        }
     }
 
     fn operation_finished(&self, event: resources::ResourceOperationEvent<'_, '_>) {
@@ -1780,24 +1803,36 @@ async fn complete_update_job_inner(
     }
     .map_err(|error| FailedUpdateJob::new(error, JobDiagnosticSubject::UpdateAssessment))?;
 
+    let blocked_tracks = report.blocked_tracks().join("; ");
+    let updated_count = report.updated_count;
     let report = match report.into_result() {
         Ok(report) => report,
         Err(update_error) => {
-            return Err(reconcile_partial_update_failure(
-                paths,
-                runtime_catalog,
-                progress,
-                phase_log,
-                update_error,
-                options,
-            )
-            .await);
+            let failure = if updated_count == 0 {
+                FailedUpdateJob::new(update_error, JobDiagnosticSubject::UpdateAssessment)
+            } else {
+                reconcile_partial_update_failure(
+                    paths,
+                    runtime_catalog,
+                    progress,
+                    phase_log,
+                    update_error,
+                    options,
+                )
+                .await
+            };
+            return Err(failure.with_blocked_tracks(blocked_tracks));
         }
     };
 
-    if report.updated_count == 0 {
+    if updated_count == 0 {
+        let summary = if blocked_tracks.is_empty() {
+            unchanged_update_summary(&report)
+        } else {
+            blocked_tracks
+        };
         return Ok(CompletedUpdateJob {
-            summary: unchanged_update_summary(&report),
+            summary,
             coverage: Vec::new(),
         });
     }
@@ -1823,14 +1858,19 @@ async fn complete_update_job_inner(
                 failure_subject,
                 phase_log,
             )
-            .await);
+            .await
+            .with_blocked_tracks(blocked_tracks));
         }
     };
 
-    let summary = format!(
-        "updated {} artifact(s); reconciled: {}",
-        report.updated_count, completed.summary,
+    let mut summary = format!(
+        "updated {updated_count} artifact(s); reconciled: {}",
+        completed.summary,
     );
+    if !blocked_tracks.is_empty() {
+        summary.push_str("; ");
+        summary.push_str(&blocked_tracks);
+    }
 
     Ok(CompletedUpdateJob {
         summary,
@@ -7032,6 +7072,222 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn update_job_reports_blocked_php_and_updates_composer() -> anyhow::Result<()> {
+        for (case, revoked, minimum, all_blocked, missing_frankenphp_pointer) in [
+            (
+                "update_job_reports_blocked_php_and_updates_composer",
+                true,
+                None,
+                false,
+                false,
+            ),
+            (
+                "update_job_reports_unmatched_php_and_updates_composer",
+                false,
+                None,
+                false,
+                false,
+            ),
+            (
+                "update_job_succeeds_when_every_track_is_blocked",
+                false,
+                None,
+                true,
+                false,
+            ),
+            (
+                "update_job_rejects_pair_with_missing_frankenphp_pointer",
+                false,
+                None,
+                false,
+                true,
+            ),
+            (
+                "update_job_skips_version_blocked_php_and_caddy",
+                false,
+                Some("999.0.0"),
+                false,
+                false,
+            ),
+        ] {
+            let tempdir = tempdir()?;
+            let paths = PvPaths::for_home(tempdir.path().join("home"));
+            seed_installed_caddy(&paths)?;
+            let mut runtime_guard = SeededRuntimeGuard::new(paths.clone())?;
+            for (resource, executable) in [("php", "bin/php"), ("frankenphp", "bin/frankenphp")] {
+                seed_installed_artifact(
+                    &paths,
+                    resource,
+                    PHP_TEST_TRACK,
+                    PHP_TEST_ARTIFACT_VERSION,
+                    executable,
+                )?;
+            }
+            if missing_frankenphp_pointer {
+                state::fs::delete_file(
+                    &paths
+                        .resources()
+                        .join("frankenphp")
+                        .join(PHP_TEST_TRACK)
+                        .join("current"),
+                )?;
+            }
+            seed_installed_artifact(
+                &paths,
+                "composer",
+                COMPOSER_TEST_TRACK,
+                COMPOSER_TEST_ARTIFACT_VERSION,
+                "composer.phar",
+            )?;
+            let (mut client, _) = scripted_artifact_client(
+                tempdir.path(),
+                "composer",
+                COMPOSER_TEST_TRACK,
+                "2.8.1-pv1",
+                "composer-2.8.1-pv1-any.tar.gz",
+                "composer.phar",
+            )?;
+            let mut manifest: serde_json::Value = serde_json::from_str(&client.manifest)?;
+            let resources = manifest["resources"]
+                .as_array_mut()
+                .ok_or_else(|| anyhow::anyhow!("missing resource fixtures"))?;
+            let frankenphp_version = if missing_frankenphp_pointer {
+                "8.5.1-pv1"
+            } else {
+                PHP_TEST_ARTIFACT_VERSION
+            };
+            for (resource, track, version) in [
+                ("caddy", CADDY_TEST_TRACK, CADDY_TEST_ARTIFACT_VERSION),
+                ("php", PHP_TEST_TRACK, "8.5.1-pv1"),
+                ("frankenphp", PHP_TEST_TRACK, frankenphp_version),
+            ] {
+                let upstream_version = version.strip_suffix("-pv1").unwrap_or(version);
+                let url = format!("https://artifacts.example.test/{resource}-{version}-any.tar.gz");
+                let mut artifact =
+                    manifest_artifact(version, upstream_version, &url, &"0".repeat(64), 1);
+                if resource == "frankenphp" && revoked {
+                    artifact["revoked"] = json!(true);
+                    artifact["revocation_reason"] = json!("bad build");
+                }
+                if let Some(minimum) = minimum
+                    && matches!(resource, "php" | "caddy")
+                {
+                    artifact["minimum_pv_version"] = json!(minimum);
+                }
+                resources.push(json!({
+                    "name": resource,
+                    "default_track": track,
+                    "tracks": [{"name": track, "artifacts": [artifact]}],
+                }));
+            }
+            if all_blocked {
+                resources.clear();
+            }
+            client.manifest = manifest.to_string();
+            let catalog = crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_client(
+                OFFLINE_TEST_MANIFEST_URL,
+                client,
+            )?;
+            let check = crate::managed_resources::update_check(paths.clone(), Some(&catalog))?;
+            assert_eq!(check.managed_resources.len(), 4);
+            for name in ["php", "frankenphp", "composer", "caddy"] {
+                let row = check
+                    .managed_resources
+                    .iter()
+                    .find(|row| row.resource == name)
+                    .ok_or_else(|| anyhow::anyhow!("missing update check for {name}"))?;
+                if name == "composer" && !all_blocked {
+                    assert_eq!(
+                        row.status,
+                        protocol::ManagedResourceUpdateStatus::UpdateAvailable
+                    );
+                    assert_eq!(row.latest_artifact_version.as_deref(), Some("2.8.1-pv1"));
+                } else if name == "caddy" && minimum.is_none() && !all_blocked {
+                    assert_eq!(row.status, protocol::ManagedResourceUpdateStatus::Current);
+                } else {
+                    let status = match (name, missing_frankenphp_pointer, revoked) {
+                        ("frankenphp", true, _) => protocol::ManagedResourceUpdateStatus::Failed,
+                        ("frankenphp", false, true) => {
+                            protocol::ManagedResourceUpdateStatus::Revoked
+                        }
+                        _ => protocol::ManagedResourceUpdateStatus::Blocked,
+                    };
+                    assert_eq!(row.status, status, "{row:?}");
+                    assert!(row.latest_artifact_version.is_none());
+                    if let Some(minimum) = minimum {
+                        assert_eq!(
+                            row.blocked_by
+                                .as_ref()
+                                .map(|blocker| blocker.minimum_pv_version.as_str()),
+                            Some(minimum),
+                        );
+                    } else {
+                        assert!(
+                            row.reason
+                                .as_deref()
+                                .is_some_and(|reason| (!revoked && !missing_frankenphp_pointer)
+                                    || reason.contains("frankenphp")),
+                            "{row:?}"
+                        );
+                    }
+                }
+            }
+            let job_id = start_update_job(&paths)?;
+            let events = update_events(paths.clone(), &job_id, &catalog, None).await;
+            let cleanup = runtime_guard.cleanup().await;
+            let events = events?;
+            cleanup?;
+
+            let database = Database::open(&paths)?;
+            let job = database
+                .recent_jobs()?
+                .into_iter()
+                .find(|job| job.id == job_id)
+                .ok_or_else(|| anyhow::anyhow!("missing update job {job_id}"))?;
+            let completion = events
+                .last()
+                .ok_or_else(|| anyhow::anyhow!("missing update completion event"))?;
+            if missing_frankenphp_pointer {
+                assert_eq!(completion["type"], "job_failed", "{completion}");
+                assert_eq!(job.status, state::JobStatus::Failed);
+                assert!(
+                    job.error.as_deref().is_some_and(
+                        |error| error.contains("invalid artifact layout for `frankenphp`")
+                    ),
+                    "{job:?}"
+                );
+                assert!(
+                    events
+                        .iter()
+                        .all(|event| event["type"] != "download_progress")
+                );
+                continue;
+            }
+            assert_eq!(completion["type"], "job_completed", "{completion}");
+            assert_eq!(job.status, state::JobStatus::Succeeded);
+            assert_eq!(completion["summary"].as_str(), job.summary.as_deref());
+            let composer = database.managed_resource_track("composer", COMPOSER_TEST_TRACK)?;
+            let php = database.managed_resource_track("php", PHP_TEST_TRACK)?;
+            let frankenphp = database.managed_resource_track("frankenphp", PHP_TEST_TRACK)?;
+            let mut settings = Settings::clone_current();
+            settings.add_filter(resources::TargetPlatform::current()?.as_str(), "<platform>");
+            settings.bind(|| {
+                assert_debug_snapshot!(
+                    case,
+                    (
+                        job.summary,
+                        composer.installed_version,
+                        php.installed_version,
+                        frankenphp.installed_version,
+                    )
+                );
+            });
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn partial_update_reconciliation_failure_reports_completed_artifacts()
     -> anyhow::Result<()> {
         let tempdir = tempdir()?;
@@ -7528,7 +7784,12 @@ mod tests {
             .find(|event| event["type"] == "job_failed")
             .ok_or_else(|| anyhow::anyhow!("expected streamed failure"))?;
         assert_eq!(failed_event["error"].as_str(), job.error.as_deref());
-        assert_snapshot!(job.error.as_deref().ok_or_else(|| anyhow::anyhow!("expected persisted failure"))?, @r"Managed Resource default installs failed: caddy 2: Managed Resource command failed: invalid artifact manifest: expected ident at line 1 column 2; composer 2: Managed Resource command failed: invalid artifact manifest: expected ident at line 1 column 2");
+        let persisted_error = job
+            .error
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("expected persisted failure"))?;
+        let normalized_error = persisted_error.replace(tempdir.path().as_str(), "<tempdir>");
+        assert_snapshot!(normalized_error, @r#"Managed Resource default installs failed: caddy 2: Managed Resource command failed: artifact manifest is unavailable from `https://127.0.0.1:9/manifest.json` and cache `<tempdir>/home/.pv/downloads/manifest.json`: invalid artifact manifest: expected ident at line 1 column 2; cache fallback failed: filesystem error at "<tempdir>/home/.pv/downloads/manifest.json": No such file or directory (os error 2); composer 2: Managed Resource command failed: artifact manifest is unavailable from `https://127.0.0.1:9/manifest.json` and cache `<tempdir>/home/.pv/downloads/manifest.json`: invalid artifact manifest: expected ident at line 1 column 2; cache fallback failed: filesystem error at "<tempdir>/home/.pv/downloads/manifest.json": No such file or directory (os error 2)"#);
         let phases = reconciliation_phase_events(&paths, &job_id)?;
         // The manifest failure is reported by the Resources phase that owns it; timing it
         // separately inside that phase would nest one timer inside another. A persistent failure

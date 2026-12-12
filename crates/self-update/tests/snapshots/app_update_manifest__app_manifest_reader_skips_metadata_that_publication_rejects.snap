@@ -1,0 +1,8 @@
+---
+source: crates/self-update/tests/app_update_manifest.rs
+expression: warnings
+---
+[
+    "skipping unknown platform `windows-amd64` at `manifest.assets.0`",
+    "ignoring unknown field `manifest.assets.0.helper.extra_metadata`",
+]

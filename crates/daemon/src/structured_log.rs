@@ -137,6 +137,10 @@ impl ReconciliationPhaseLog {
         );
     }
 
+    pub(crate) fn artifact_manifest_warning(&self, warning: &str) {
+        artifact_manifest_warning(&self.paths, warning);
+    }
+
     pub(crate) fn completed(
         &self,
         phase: ReconciliationPhase,
@@ -250,6 +254,17 @@ impl Drop for PhaseTimer {
             &[],
         );
     }
+}
+
+pub(crate) fn artifact_manifest_warning(paths: &PvPaths, warning: &str) {
+    append_best_effort(
+        paths,
+        "warn",
+        "resources",
+        "artifact_manifest_warning",
+        warning,
+        &[],
+    );
 }
 
 pub(crate) fn daemon_started(paths: &PvPaths) {

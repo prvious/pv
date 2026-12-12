@@ -825,7 +825,7 @@ pub fn generate_app_manifest_json(
             reason: error.to_string(),
         }
     })?;
-    AppUpdateManifest::parse(&json).map_err(|error| {
+    AppUpdateManifest::parse_strict(&json).map_err(|error| {
         crate::ReleaseError::GeneratedAppManifestInvalid {
             reason: error.to_string(),
         }

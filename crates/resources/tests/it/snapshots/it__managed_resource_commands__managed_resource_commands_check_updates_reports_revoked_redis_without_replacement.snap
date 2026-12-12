@@ -1,0 +1,25 @@
+---
+source: crates/resources/tests/it/managed_resource_commands.rs
+expression: "managed_resource_update_check_summary(&checked, tempdir.path())?"
+---
+[
+    UpdateCheckTrackSnapshot {
+        status: "Revoked",
+        resource_name: "redis",
+        track: "7.2",
+        current_artifact_version: "7.2.5-pv1",
+        current_artifact_path: "home/.pv/resources/redis/7.2/releases/7.2.5-pv1",
+        latest_artifact_version: None,
+        current_revocation: Some(
+            RevokedLatestSnapshot {
+                artifact_version: "7.2.5-pv1",
+                reason: "bad package",
+            },
+        ),
+        latest_revocation: None,
+        blocked_by: None,
+        reason: Some(
+            "no installable artifact exists for redis track 7.2 on darwin-arm64",
+        ),
+    },
+]

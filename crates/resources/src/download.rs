@@ -95,6 +95,9 @@ pub trait DownloadProgress {
     /// Receives one synchronous completion event for each started operation, including cache hits,
     /// skipped existing-release attempts, and after all download retries.
     fn operation_finished(&self, _event: ResourceOperationEvent<'_, '_>) {}
+
+    /// Reports metadata the manifest reader could not interpret.
+    fn manifest_warning(&self, _warning: &str) {}
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

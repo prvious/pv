@@ -202,6 +202,10 @@ pub(crate) struct ManagedResourceUpdateReport {
 }
 
 impl ManagedResourceUpdateReport {
+    pub(crate) fn blocked_tracks(&self) -> &[String] {
+        self.update.blocked_tracks()
+    }
+
     pub(crate) fn rollback_caddy(&self, paths: &PvPaths) -> Result<bool, DaemonError> {
         self.update.rollback_caddy(paths).map_err(DaemonError::from)
     }
@@ -210,6 +214,9 @@ impl ManagedResourceUpdateReport {
         let Some(source) = self.failure else {
             return Ok(self);
         };
+        if self.updated_count == 0 {
+            return Err(source);
+        }
 
         Err(DaemonError::ManagedResourcePartialUpdateFailed {
             update: self.update,
@@ -796,7 +803,7 @@ fn update_check_with_catalog(
     catalog: &ManagedResourceRuntimeCatalog,
 ) -> Result<ProtocolUpdateCheck, DaemonError> {
     let commands = ManagedResourceCommands::new(
-        paths,
+        paths.clone(),
         catalog.install_options.manifest_url.clone(),
         catalog.install_options.target_platform,
     );
@@ -807,6 +814,9 @@ fn update_check_with_catalog(
 
         commands.check_updates(&client)?
     };
+    for warning in check.manifest_warnings() {
+        crate::structured_log::artifact_manifest_warning(&paths, warning);
+    }
     let managed_resources = check
         .tracks()
         .iter()
@@ -1564,11 +1574,7 @@ fn resolve_desired_resource_install(
     match install {
         DesiredResourceInstall::PhpPair { track } => {
             let track = TrackName::new(track)?;
-            let php_adapter = resources::php_adapter()?;
-            let frankenphp_adapter = resources::frankenphp_adapter()?;
-            let php = commands.resolve_install_artifact(&php_adapter, track.clone(), manifest)?;
-            let frankenphp =
-                commands.resolve_install_artifact(&frankenphp_adapter, track, manifest)?;
+            let (php, frankenphp) = commands.resolve_install_php_pair(&track, manifest)?;
 
             Ok(ResolvedDesiredResourceInstallKind::PhpPair {
                 php,

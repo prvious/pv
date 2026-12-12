@@ -6,7 +6,7 @@ expression: responses
     [
         Object {
             "message": String("unsupported daemon job `restart` with scope `system`"),
-            "protocol_version": Number(3),
+            "protocol_version": Number(4),
             "status": String("error"),
             "type": String("response"),
         },
@@ -14,7 +14,7 @@ expression: responses
     [
         Object {
             "message": String("unsupported daemon job `restart` with scope `project:acme`"),
-            "protocol_version": Number(3),
+            "protocol_version": Number(4),
             "status": String("error"),
             "type": String("response"),
         },
@@ -22,7 +22,7 @@ expression: responses
     [
         Object {
             "message": String("unsupported daemon job `restart` with scope `resource:unknown:1`"),
-            "protocol_version": Number(3),
+            "protocol_version": Number(4),
             "status": String("error"),
             "type": String("response"),
         },
@@ -30,7 +30,7 @@ expression: responses
     [
         Object {
             "message": String("unsupported daemon job `restart` with scope `resource:caddy:2`"),
-            "protocol_version": Number(3),
+            "protocol_version": Number(4),
             "status": String("error"),
             "type": String("response"),
         },
@@ -38,7 +38,7 @@ expression: responses
     [
         Object {
             "message": String("unsupported daemon job `restart` with scope `resource:frankenphp:8.4`"),
-            "protocol_version": Number(3),
+            "protocol_version": Number(4),
             "status": String("error"),
             "type": String("response"),
         },

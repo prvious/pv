@@ -135,23 +135,42 @@ fn latest_selection_chooses_newer_any_artifact_when_version_has_no_exact_platfor
 
 #[test]
 fn latest_selection_reports_revoked_newest_fallback() -> Result<()> {
-    let manifest = ArtifactManifest::parse(REVOKED_SELECTION_MANIFEST)?;
+    let revoked_version = ArtifactVersion::new("7.2.6-pv1")?;
+    let too_new = REVOKED_SELECTION_MANIFEST
+        .replacen(
+            r#""artifact_version": "7.2.6-pv1","#,
+            r#""artifact_version": "7.2.6-pv1", "minimum_pv_version": "999.0.0","#,
+            1,
+        )
+        .replacen(
+            r#""url": "https://artifacts.example.test/redis-7.2.6-pv1-darwin-arm64.tar.gz","#,
+            r#""url": {"future_encoding": true},"#,
+            1,
+        );
     let resource = ResourceName::new("redis")?;
     let track = TrackName::new("7")?;
-    let selected =
-        manifest.select_latest(&resource, &track, TargetPlatform::new("darwin-arm64")?)?;
-
-    match selected {
-        ManifestSelection::RevokedFallback {
+    let target = TargetPlatform::DarwinArm64;
+    for json in [REVOKED_SELECTION_MANIFEST, &too_new] {
+        let manifest = ArtifactManifest::parse(json)?;
+        let selected = manifest.select_latest(&resource, &track, target)?;
+        let ManifestSelection::RevokedFallback {
             artifact,
             revoked_latest,
-        } => {
-            assert_eq!(artifact.artifact_version().as_str(), "7.2.5-pv1");
-            assert_eq!(revoked_latest.artifact_version().as_str(), "7.2.6-pv1");
-        }
-        ManifestSelection::Latest(_) => {
-            return Err(anyhow::anyhow!("expected revoked fallback selection"));
-        }
+        } = selected
+        else {
+            anyhow::bail!("expected revoked fallback selection");
+        };
+        assert_eq!(artifact.artifact_version().as_str(), "7.2.5-pv1");
+        assert_eq!(revoked_latest.artifact_version(), &revoked_version);
+
+        let revoked = manifest
+            .select_artifact(&resource, &track, &revoked_version, target)?
+            .ok_or_else(|| anyhow::anyhow!("expected to find the revoked artifact"))?;
+        assert_eq!(revoked.revocation_state().reason(), Some("bad package"));
+        assert_eq!(
+            revoked_latest.revocation_state(),
+            revoked.revocation_state()
+        );
     }
 
     Ok(())
@@ -313,10 +332,6 @@ fn manifest_rejects_invalid_manifests() -> Result<()> {
             VALID_MANIFEST.replacen("\"name\": \"redis\"", "\"name\": \"pg\"", 1),
         ),
         (
-            "unknown_resource",
-            VALID_MANIFEST.replacen("\"name\": \"redis\"", "\"name\": \"unknown\"", 1),
-        ),
-        (
             "revoked_without_reason",
             VALID_MANIFEST.replacen(
                 "\"published_at\": \"2026-05-26T14:30:00Z\"",
@@ -383,14 +398,6 @@ fn manifest_rejects_invalid_manifests() -> Result<()> {
             VALID_MANIFEST.replacen("2026-05-26T14:30:00Z", "not-a-date", 1),
         ),
         (
-            "unsupported_platform",
-            VALID_MANIFEST.replacen(
-                "\"platform\": \"darwin-arm64\"",
-                "\"platform\": \"windows-amd64\"",
-                1,
-            ),
-        ),
-        (
             "php_extension_empty_path",
             manifest_with_php_extension_metadata()
                 .replace("\"path\":\"lib/php/extensions/redis.so\"", "\"path\":\"\""),
@@ -422,6 +429,44 @@ fn manifest_rejects_invalid_manifests() -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
 
     assert_debug_snapshot!(errors);
+
+    Ok(())
+}
+
+#[test]
+fn manifest_reader_skips_metadata_that_publication_rejects() -> Result<()> {
+    let cases = [
+        VALID_MANIFEST.replacen(
+            r#""resources": ["#,
+            r#""resources": [{"name": "future-resource"},"#,
+            1,
+        ),
+        VALID_MANIFEST.replacen(
+            r#""artifacts": ["#,
+            r#""artifacts": [{"platform": "windows-amd64"},"#,
+            1,
+        ),
+        VALID_MANIFEST.replacen(
+            r#""size": 12345,"#,
+            r#""size": 12345, "extra_metadata": true,"#,
+            1,
+        ),
+    ];
+    let mut warnings = Vec::new();
+    for json in cases {
+        let manifest = ArtifactManifest::parse(&json)?;
+        manifest.select_latest(
+            &ResourceName::new("redis")?,
+            &TrackName::new("7")?,
+            TargetPlatform::DarwinArm64,
+        )?;
+        assert!(matches!(
+            ArtifactManifest::parse_strict(&json),
+            Err(ResourcesError::InvalidManifest { .. })
+        ));
+        warnings.extend_from_slice(manifest.warnings());
+    }
+    assert_debug_snapshot!(warnings);
 
     Ok(())
 }

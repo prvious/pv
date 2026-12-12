@@ -1,0 +1,34 @@
+---
+source: crates/resources/tests/it/managed_resource_commands.rs
+expression: "managed_resource_update_check_summary(&checked, tempdir.path())?"
+---
+[
+    UpdateCheckTrackSnapshot {
+        status: "Current",
+        resource_name: "mailpit",
+        track: "1",
+        current_artifact_version: "1.0.0-pv1",
+        current_artifact_path: "home/.pv/resources/mailpit/1/releases/1.0.0-pv1",
+        latest_artifact_version: Some(
+            "1.0.0-pv1",
+        ),
+        current_revocation: None,
+        latest_revocation: None,
+        blocked_by: None,
+        reason: None,
+    },
+    UpdateCheckTrackSnapshot {
+        status: "Blocked",
+        resource_name: "redis",
+        track: "7.2",
+        current_artifact_version: "7.2.5-pv1",
+        current_artifact_path: "home/.pv/resources/redis/7.2/releases/7.2.5-pv1",
+        latest_artifact_version: None,
+        current_revocation: None,
+        latest_revocation: None,
+        blocked_by: Some(
+            "requires PV 998.0.0, current PV 0.3.1",
+        ),
+        reason: None,
+    },
+]

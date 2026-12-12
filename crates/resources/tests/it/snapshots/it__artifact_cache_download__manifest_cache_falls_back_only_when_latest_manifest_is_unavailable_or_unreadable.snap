@@ -23,18 +23,17 @@ expression: results
     ),
     (
         "status_500",
-        Err(
-            HttpStatusFailed {
-                url: "https://artifacts.example.test/manifest.json",
-                status_code: 500,
+        Ok(
+            Cached {
+                reason: "HTTP status 500 for `https://artifacts.example.test/manifest.json`",
             },
         ),
     ),
     (
         "invalid_payload",
-        Err(
-            InvalidManifest {
-                reason: "EOF while parsing an object at line 1 column 1",
+        Ok(
+            Cached {
+                reason: "invalid artifact manifest: EOF while parsing an object at line 1 column 1",
             },
         ),
     ),
@@ -49,10 +48,9 @@ expression: results
     ),
     (
         "unsupported_schema_version",
-        Err(
-            UnsupportedManifestSchema {
-                schema_version: 2,
-                supported_schema_version: 1,
+        Ok(
+            Cached {
+                reason: "unsupported artifact manifest schema version 2, expected 1",
             },
         ),
     ),

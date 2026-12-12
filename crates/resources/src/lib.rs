@@ -44,7 +44,10 @@ pub use identity::{
     TrackName, TrackSelector,
 };
 pub use install::{ArtifactInstall, ArtifactInstaller, ResourceAdapter};
-pub use manifest::{ArtifactManifest, ManifestArtifact, ManifestSelection, RevocationState};
+pub use manifest::{
+    ArtifactManifest, ManifestArtifact, ManifestArtifactMetadata, ManifestSelection,
+    RevocationState,
+};
 pub use php_defaults::{
     PHP_TRACK_DEFAULT_INI, PhpTrackDefaults, ensure_php_track_defaults, php_track_defaults,
     php_track_environment, php_track_exec_environment,

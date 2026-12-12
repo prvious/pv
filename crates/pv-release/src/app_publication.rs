@@ -257,7 +257,7 @@ fn validate_app_release_continuity(
     drop_platforms: &[AppUpdatePlatform],
 ) -> crate::Result<()> {
     let current_json = read_to_string(current_app_manifest)?;
-    let current_manifest = AppUpdateManifest::parse(&current_json).map_err(|error| {
+    let current_manifest = AppUpdateManifest::parse_strict(&current_json).map_err(|error| {
         crate::ReleaseError::InvalidPublicationInput {
             path: current_app_manifest.to_string(),
             reason: format!("failed to parse current stable app manifest: {error}"),
@@ -340,7 +340,7 @@ fn validate_equal_version_helper_update(
     base_url: &str,
 ) -> crate::Result<()> {
     let current_json = read_to_string(current_app_manifest)?;
-    let current_manifest = AppUpdateManifest::parse(&current_json).map_err(|error| {
+    let current_manifest = AppUpdateManifest::parse_strict(&current_json).map_err(|error| {
         crate::ReleaseError::InvalidPublicationInput {
             path: current_app_manifest.to_string(),
             reason: format!("failed to parse current stable app manifest: {error}"),
@@ -445,7 +445,7 @@ fn current_stable_app_manifest_version(
     current_app_manifest: &Utf8Path,
 ) -> crate::Result<AppUpdateVersion> {
     let current_json = read_to_string(current_app_manifest)?;
-    let current_manifest = AppUpdateManifest::parse(&current_json).map_err(|error| {
+    let current_manifest = AppUpdateManifest::parse_strict(&current_json).map_err(|error| {
         crate::ReleaseError::InvalidPublicationInput {
             path: current_app_manifest.to_string(),
             reason: format!("failed to parse current stable app manifest: {error}"),

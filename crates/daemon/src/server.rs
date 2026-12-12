@@ -557,7 +557,9 @@ async fn handle_connection(
         }
     };
 
-    if request.protocol_version != PROTOCOL_VERSION {
+    if request.protocol_version != PROTOCOL_VERSION
+        && !matches!(request.command, DaemonCommand::Health)
+    {
         write_line(
             &mut transport,
             &DaemonResponse::error("daemon protocol mismatch; run `pv daemon:restart`"),

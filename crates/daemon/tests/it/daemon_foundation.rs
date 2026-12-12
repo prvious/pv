@@ -2604,14 +2604,26 @@ async fn protocol_mismatch_returns_restart_guidance_without_creating_a_job() -> 
     crate::file_events::wait_for_file_events_before_now().await?;
     let daemon = daemon::RunningDaemon::start(paths.clone(), crate::host::test_host()?).await?;
 
-    let lines = request_lines(
+    let mut lines = request_lines(
         &paths,
         json!({
-            "protocol_version": daemon::PROTOCOL_VERSION + 1,
+            "protocol_version": 3,
             "command": "health",
         }),
     )
     .await?;
+    lines.extend(
+        request_lines(
+            &paths,
+            json!({
+                "protocol_version": 3,
+                "command": "run_job",
+                "kind": "reconcile",
+                "scope": "system",
+            }),
+        )
+        .await?,
+    );
 
     daemon.shutdown().await?;
 

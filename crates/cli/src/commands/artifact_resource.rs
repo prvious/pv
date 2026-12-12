@@ -41,7 +41,7 @@ pub(crate) fn install(
     let adapter = (spec.adapter)(environment.resolve_target_platform()?)?;
     let commands = resource_commands(&paths, environment)?;
     let jobs_lock = super::acquire_jobs_lock(&paths)?;
-    let progress = DownloadProgressRenderer::new(&streams.err);
+    let progress = DownloadProgressRenderer::with_output(&mut streams.err);
     let installed = with_resource_http_client(environment, |client| {
         commands.install_with_progress(&adapter, selector, client, &progress)
     })?;
@@ -78,7 +78,7 @@ pub(crate) fn update(
     let adapter = (spec.adapter)(environment.resolve_target_platform()?)?;
     let commands = resource_commands(&paths, environment)?;
     let jobs_lock = super::acquire_jobs_lock(&paths)?;
-    let progress = DownloadProgressRenderer::new(&streams.err);
+    let progress = DownloadProgressRenderer::with_output(&mut streams.err);
     let updated = with_resource_http_client(environment, |client| {
         commands.update_with_progress(&adapter, client, &progress)
     })?;

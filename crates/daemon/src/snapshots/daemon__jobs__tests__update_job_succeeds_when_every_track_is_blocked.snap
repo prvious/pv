@@ -1,0 +1,18 @@
+---
+source: crates/daemon/src/jobs.rs
+expression: "(job.summary, composer.installed_version, php.installed_version,\nfrankenphp.installed_version,)"
+---
+(
+    Some(
+        "php/frankenphp 8.5: blocked (artifact manifest does not include Managed Resource `php`); composer 2: blocked (artifact manifest does not include Managed Resource `composer`); caddy 2: blocked (artifact manifest does not include Managed Resource `caddy`)",
+    ),
+    Some(
+        "2.8.0-pv1",
+    ),
+    Some(
+        "8.5.0-pv1",
+    ),
+    Some(
+        "8.5.0-pv1",
+    ),
+)

@@ -143,7 +143,7 @@ pub fn prepare_publication(request: &PublicationRequest) -> crate::Result<()> {
         &request.base_url,
     )?;
     let manifest_json = read_to_string(&versioned_manifest_path)?;
-    let manifest = ArtifactManifest::parse(&manifest_json).map_err(|error| {
+    let manifest = ArtifactManifest::parse_strict(&manifest_json).map_err(|error| {
         crate::ReleaseError::GeneratedManifestInvalid {
             reason: error.to_string(),
         }

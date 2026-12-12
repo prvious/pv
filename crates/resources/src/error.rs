@@ -42,6 +42,12 @@ pub enum ResourcesError {
         current_pv_version: String,
     },
 
+    #[error("needs PV {minimum_pv_version}; run `pv update`")]
+    ArtifactRequiresNewerPv {
+        minimum_pv_version: String,
+        current_pv_version: String,
+    },
+
     #[error(
         "artifact manifests must use canonical resource name `{canonical}`, not alias `{alias}`"
     )]
@@ -81,6 +87,9 @@ pub enum ResourcesError {
     #[error("unsupported artifact platform `{platform}`")]
     UnsupportedPlatform { platform: String },
 
+    #[error("unknown value `{value}` for artifact field `{field}`")]
+    UnknownArtifactValue { field: &'static str, value: String },
+
     #[error("artifact selection is ambiguous for {resource} track {track} on {platform}")]
     AmbiguousArtifactSelection {
         resource: String,
@@ -94,6 +103,9 @@ pub enum ResourcesError {
         track: String,
         platform: String,
     },
+
+    #[error("no matching PHP and FrankenPHP patch is installable for track {track} on {platform}")]
+    NoInstallablePhpPair { track: String, platform: String },
 
     #[error("failed to parse published_at `{value}`")]
     InvalidPublishedAt { value: String },

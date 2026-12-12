@@ -21,23 +21,41 @@ fn manifest_generator_merges_release_and_revocation_records() -> Result<()> {
         REDIS_7_2_5_ARM64,
     )?;
     write_file(
-        &records_dir.join("redis-7.2.6-pv1-darwin-arm64.json"),
-        REDIS_7_2_6_ARM64,
-    )?;
-    write_file(
         &revocations_dir.join("redis-7.2.5-pv1-darwin-arm64.json"),
         REDIS_7_2_5_REVOCATION,
     )?;
 
-    generate_manifest_file_with_defaults(
-        &records_dir,
-        &revocations_dir,
-        None,
-        &output,
-        "https://artifacts.example.test",
-    )?;
+    for (artifact_minimum, expected_floor) in [("0.3.1", "0.3.1"), ("999.0.0", "0.3.2")] {
+        write_file(
+            &records_dir.join("redis-7.2.6-pv1-darwin-arm64.json"),
+            &REDIS_7_2_6_ARM64.replacen(
+                r#""minimum_pv_version": "0.1.0""#,
+                &format!(r#""minimum_pv_version": "{artifact_minimum}""#),
+                1,
+            ),
+        )?;
+        generate_manifest_file_with_defaults(
+            &records_dir,
+            &revocations_dir,
+            None,
+            &output,
+            "https://artifacts.example.test",
+        )?;
+        let manifest: Value = serde_json::from_str(&read_file(&output)?)?;
+        assert_eq!(
+            string_field(&manifest, "minimum_pv_version")?,
+            expected_floor
+        );
+        assert_eq!(
+            string_field(
+                artifact_by_version(&manifest, "7.2.6-pv1")?,
+                "minimum_pv_version"
+            )?,
+            artifact_minimum
+        );
+    }
+
     let manifest_json = read_file(&output)?;
-    ArtifactManifest::parse(&manifest_json)?;
     assert_manifest_includes_release_operation_metadata(&manifest_json)?;
 
     assert_snapshot!(manifest_json);

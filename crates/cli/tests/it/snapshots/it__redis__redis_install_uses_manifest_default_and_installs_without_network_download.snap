@@ -10,7 +10,7 @@ expression: snapshot
             ),
         ),
         stdout: "Installed Redis track 7 (7.2.5-pv1)\n",
-        stderr: "warning: PV daemon is not running; reconciliation will run after `pv setup` starts it\n",
+        stderr: "warning: skipping unknown platform `windows-amd64` at `manifest.resources.0.tracks.0.artifacts.0`\nwarning: PV daemon is not running; reconciliation will run after `pv setup` starts it\n",
     },
     [
         ResourceRecordSnapshot {

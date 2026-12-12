@@ -1,0 +1,18 @@
+---
+source: crates/daemon/src/jobs.rs
+expression: "(job.summary, composer.installed_version, php.installed_version,\nfrankenphp.installed_version,)"
+---
+(
+    Some(
+        "updated 1 artifact(s); reconciled: Gateway runtime reconciled; php/frankenphp 8.5: blocked (needs PV 999.0.0; run `pv update`); caddy 2: blocked (needs PV 999.0.0; run `pv update`)",
+    ),
+    Some(
+        "2.8.1-pv1",
+    ),
+    Some(
+        "8.5.0-pv1",
+    ),
+    Some(
+        "8.5.0-pv1",
+    ),
+)

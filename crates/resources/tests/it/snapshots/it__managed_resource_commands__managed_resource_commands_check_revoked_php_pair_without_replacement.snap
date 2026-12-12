@@ -1,0 +1,80 @@
+---
+source: crates/resources/tests/it/managed_resource_commands.rs
+expression: "(managed_resource_update_check_summary(&checked, tempdir.path())?,\ntrack_records_summary(&listed_after_check, tempdir.path())?,\nclient.text_request_count(), client.byte_request_count(),)"
+---
+(
+    [
+        UpdateCheckTrackSnapshot {
+            status: "Revoked",
+            resource_name: "frankenphp",
+            track: "8.4",
+            current_artifact_version: "8.4.8-pv1",
+            current_artifact_path: "home/.pv/resources/frankenphp/8.4/releases/8.4.8-pv1",
+            latest_artifact_version: None,
+            current_revocation: Some(
+                RevokedLatestSnapshot {
+                    artifact_version: "8.4.8-pv1",
+                    reason: "bad build",
+                },
+            ),
+            latest_revocation: None,
+            blocked_by: None,
+            reason: Some(
+                "no matching PHP and FrankenPHP patch is installable for track 8.4 on darwin-arm64",
+            ),
+        },
+        UpdateCheckTrackSnapshot {
+            status: "Blocked",
+            resource_name: "php",
+            track: "8.4",
+            current_artifact_version: "8.4.8-pv1",
+            current_artifact_path: "home/.pv/resources/php/8.4/releases/8.4.8-pv1",
+            latest_artifact_version: None,
+            current_revocation: None,
+            latest_revocation: None,
+            blocked_by: None,
+            reason: Some(
+                "no matching PHP and FrankenPHP patch is installable for track 8.4 on darwin-arm64",
+            ),
+        },
+        UpdateCheckTrackSnapshot {
+            status: "UpdateAvailable",
+            resource_name: "redis",
+            track: "7.2",
+            current_artifact_version: "7.2.5-pv1",
+            current_artifact_path: "home/.pv/resources/redis/7.2/releases/7.2.5-pv1",
+            latest_artifact_version: Some(
+                "7.2.6-pv1",
+            ),
+            current_revocation: None,
+            latest_revocation: None,
+            blocked_by: None,
+            reason: None,
+        },
+    ],
+    [
+        TrackRecordSnapshot {
+            resource_name: "frankenphp",
+            track: "8.4",
+            installed_version: "8.4.8-pv1",
+            current_artifact_path: "home/.pv/resources/frankenphp/8.4/releases/8.4.8-pv1",
+            usage_count: 0,
+        },
+        TrackRecordSnapshot {
+            resource_name: "php",
+            track: "8.4",
+            installed_version: "8.4.8-pv1",
+            current_artifact_path: "home/.pv/resources/php/8.4/releases/8.4.8-pv1",
+            usage_count: 0,
+        },
+        TrackRecordSnapshot {
+            resource_name: "redis",
+            track: "7.2",
+            installed_version: "7.2.5-pv1",
+            current_artifact_path: "home/.pv/resources/redis/7.2/releases/7.2.5-pv1",
+            usage_count: 0,
+        },
+    ],
+    4,
+    3,
+)

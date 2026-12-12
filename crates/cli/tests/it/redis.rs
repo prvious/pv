@@ -31,10 +31,15 @@ fn redis_install_uses_manifest_default_and_installs_without_network_download() -
     create_dir(&current_dir)?;
     let artifact = fixture_artifact(NEW_VERSION);
     prepare_existing_release(&home, DEFAULT_TRACK, &artifact, RESOURCE)?;
+    let manifest = resource_manifest(DEFAULT_TRACK, &[&artifact], RESOURCE).replacen(
+        r#""artifacts": ["#,
+        r#""artifacts": [{"platform": "windows-amd64"},"#,
+        1,
+    );
     let environment = TestEnvironment::new(
         &home,
         &current_dir,
-        ScriptedClient::new().with_text(&resource_manifest(DEFAULT_TRACK, &[&artifact], RESOURCE)),
+        ScriptedClient::new().with_text(&manifest),
     );
 
     let output = run_pv(&["redis:install"], &environment)?;

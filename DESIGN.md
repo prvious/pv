@@ -54,7 +54,7 @@ Windows is a committed subsequent platform. The installed application and runtim
 
 Native Windows compile support and explicit unsupported behavior do not make Windows supported or authorize publishing Windows binaries.
 
-Resource and application manifests recognize `linux-amd64` and `linux-arm64` alongside the two macOS platforms. Before any Linux entries are published, the macOS release that recognizes these platform names must be installed on both maintainer laptops; older clients reject manifests containing unknown platforms.
+Tolerant PV releases log and skip entries with unfamiliar Managed Resources, platforms, or values so other entries remain usable. Before publishing any of these additions, update every machine to a tolerant PV release because earlier readers can reject the entire manifest.
 
 The design may use macOS-specific primitives where they materially improve the v1 experience, including launch agents for daemon startup and the macOS System keychain for local CA trust.
 
@@ -229,7 +229,7 @@ Default tool/resource installation is owned by the daemon. `pv setup` records de
 
 One-off CLI commands communicate with the daemon through a Unix domain socket at `~/.pv/run/pv.sock` using newline-delimited JSON messages. Each request is one JSON line and includes a daemon protocol version field. The immediate response is one JSON line. For long-running work, the daemon then emits best-effort NDJSON progress snapshots over the same connection. Event types include `job_started`, `progress`, `download_progress`, `log`, `job_completed`, and `job_failed`. `pv setup` listens to the progress stream, renders live progress on stderr only when stderr is a terminal (sparse phase lines on stderr otherwise), clears that progress before final command output, and exits when the reconciliation job completes or fails. Live phase progress is published before the corresponding work begins; completion still records timing and outcome, and explicitly skipped phases remain visible.
 
-If the CLI and daemon protocol versions are incompatible, commands print a clear repair command such as `pv daemon:restart` rather than automatically restarting the daemon. `pv update` may handle daemon restart explicitly as part of the update flow.
+If the CLI and daemon protocol versions are incompatible, commands print a clear repair command such as `pv daemon:restart` rather than automatically restarting the daemon. `pv update` may handle daemon restart explicitly as part of the update flow. The daemon answers Health probes across protocol versions so an older PV can hand over to a newer one.
 
 The daemon rejects unrecognized or malformed requests with an immediate error response and leaves no job record.
 
@@ -480,7 +480,7 @@ The initial bundled optional extension catalog is `redis`, `xdebug`, `apcu`, `pc
 
 For a given PHP runtime identity, standalone PHP and FrankenPHP must expose the same loaded PHP extension set so CLI and browser execution do not drift.
 
-For a given PHP track, standalone PHP and FrankenPHP must use the exact same PHP patch version. For example, if the `8.4` track resolves to PHP `8.4.8`, both the standalone PHP artifact and the FrankenPHP artifact for that track use PHP `8.4.8`.
+For a given PHP track, standalone PHP and FrankenPHP must use the exact same PHP patch version. Installs, updates, and update checks select the newest patch available for both. For example, if the `8.4` track resolves to PHP `8.4.8`, both the standalone PHP artifact and the FrankenPHP artifact for that track use PHP `8.4.8`.
 
 PV ships one PHP artifact pair per PHP track. Optional extension combinations do not create separate downloaded artifact flavors in the first implementation; they create runtime-specific ini overlays and FrankenPHP workers from the same installed track artifact.
 
@@ -508,7 +508,7 @@ If Project config asks for a PHP version that is not installed, daemon reconcili
 
 `pv php:use <track>` sets the current linked Project's PHP track. It resolves and validates the current Project config, installs the standalone PHP and matching FrankenPHP artifacts for the resolved track, updates the preferred Project config file (`pv.yml` when present, otherwise `pv.yaml`, otherwise a new `pv.yml`), and records the resolved concrete track in `pv.db`. It requests system reconciliation when either installed artifact path changes, so all Projects using the track get their updated PHP overlays and workers. If both artifact paths stay the same, it requests Project reconciliation.
 
-`pv php:use <track> --global` sets the global default PHP track. It resolves the requested track, installs the standalone PHP and matching FrankenPHP artifacts, then records the resolved concrete track in `pv.db`. The global default is used outside linked Projects and by linked Projects without `php` in Project config.
+`pv php:use <track> --global` sets the global default PHP track. It resolves the requested track, installs the standalone PHP and matching FrankenPHP artifacts, then records the resolved concrete track in `pv.db`. The global default is used outside linked Projects and by linked Projects without `php` in Project config. A linked Project that already resolved the manifest default keeps its previously resolved PHP track when the manifest no longer provides a usable default.
 
 Setup records the machine's global PHP track once a matching PHP and FrankenPHP pair is installed, using the manifest default on a fresh machine, and only `pv php:use <track> --global` changes it afterward.
 
@@ -590,7 +590,7 @@ When an application update is available, the first line is `PV application: upda
 
 The helper line follows the app line as `Privileged helper: current <version> (protocol <protocol>)`, `Privileged helper: update required <current-version> -> <latest-version> (protocol <protocol>)`, or `Privileged helper: unavailable (<reason>)`. An older app manifest cannot repair a missing or protocol-mismatched helper and reports that no applicable helper repair exists.
 
-Installed Managed Resource tracks are listed one per line as `  <resource> <track>: <status> <details>`. Status values are `current`, `update available`, `blocked`, `revoked`, and `unavailable`. `current` includes the installed artifact version. `update available` includes `<current-artifact-version> -> <latest-artifact-version>`. `blocked` includes `requires PV <minimum-pv-version>, current PV <current-pv-version>` and is used when artifact metadata cannot be interpreted until PV itself is updated. `revoked` is used when the currently installed artifact is explicitly revoked in the refreshed artifact manifest; it includes the installed artifact version, revocation reason, and the replacement artifact version when one is available. `unavailable` is used for per-track metadata problems such as a missing resource, missing track, no installable platform candidate, or ambiguous artifact selection; it includes the installed artifact version and the reason. If the newest candidate in the refreshed artifact manifest is revoked but a non-revoked fallback exists, output keeps the normal `current`, `update available`, or `revoked` status and appends `; newest <revoked-artifact-version> revoked: <reason>`.
+Installed Managed Resource tracks are listed one per line as `  <resource> <track>: <status> <details>`. Status values are `current`, `update available`, `blocked`, `failed`, `revoked`, and `unavailable`. `current` includes the installed artifact version. `update available` includes `<current-artifact-version> -> <latest-artifact-version>`. `blocked` includes the same reason as the update when a resource or track is missing, no artifact is installable on the current platform, or the manifest requires a newer PV. `failed` includes the installed artifact version and validation error when the recorded release or its current pointer is missing or invalid. `revoked` is used when the currently installed artifact is explicitly revoked in the refreshed artifact manifest; it includes the installed artifact version, revocation reason, and the replacement artifact version when one is available. When a blocker prevents selecting a replacement, the check keeps the revoked status and explains the blocker. `unavailable` is used for per-track metadata problems such as ambiguous artifact selection; it includes the installed artifact version and the reason. If the newest candidate in the refreshed artifact manifest is revoked but a non-revoked fallback exists, output keeps the normal `current`, `update available`, or `revoked` status and appends `; newest <revoked-artifact-version> revoked: <reason>`.
 
 `pv update --check --json` writes this command-specific object to stdout on successful checks:
 
@@ -636,13 +636,13 @@ Installed Managed Resource tracks are listed one per line as `  <resource> <trac
 }
 ```
 
-The JSON `app.status` values are `current`, `update_available`, and `unavailable`. `latest_version` and `asset` are `null` only for `unavailable`. `app.helper` is present when a platform asset was selected and contains its own `status`, current/latest version, current/latest protocol, URL, checksum, size, and nullable reason. Helper status values are `current`, `update_available`, and `unavailable`; current identity fields are null when the helper cannot report them, and `reason` explains `unavailable`. The JSON Managed Resource `status` values are `current`, `update_available`, `blocked`, `revoked`, and `unavailable`. `current_artifact_version`, `current_artifact_path`, `resource`, and `track` always identify the installed track. `latest_artifact_version` is `null` only when no installable latest artifact can be selected or the check is blocked before parsing artifact metadata. `current_revocation`, `latest_revocation`, and `blocked_by` are nullable objects. Revocation objects contain `artifact_version` and `reason`. `blocked_by` contains `minimum_pv_version` and `current_pv_version`. `reason` is `null` except for `unavailable` statuses.
+The JSON `app.status` values are `current`, `update_available`, and `unavailable`. `latest_version` and `asset` are `null` only for `unavailable`. `app.helper` is present when a platform asset was selected and contains its own `status`, current/latest version, current/latest protocol, URL, checksum, size, and nullable reason. Helper status values are `current`, `update_available`, and `unavailable`; current identity fields are null when the helper cannot report them, and `reason` explains `unavailable`. The JSON Managed Resource `status` values are `current`, `update_available`, `blocked`, `failed`, `revoked`, and `unavailable`. `current_artifact_version`, `current_artifact_path`, `resource`, and `track` always identify the installed track. `latest_artifact_version` is `null` when PV cannot select an installable latest artifact, the manifest requires a newer PV, or installed-release validation fails. `current_revocation`, `latest_revocation`, and `blocked_by` are nullable objects. Revocation objects contain `artifact_version` and `reason`. `blocked_by` contains `minimum_pv_version` and `current_pv_version`. `reason` explains a failed track, an unavailable track, a blocker without a `blocked_by` version requirement, or a blocker for a revoked track.
 
 The daemon protocol adds a read-only `managed_resource_update_check` request:
 
 ```json
 {
-  "protocol_version": 3,
+  "protocol_version": 4,
   "command": "managed_resource_update_check"
 }
 ```
@@ -652,7 +652,7 @@ The daemon response is a normal response line with `status: "ok"` and an `update
 ```json
 {
   "type": "response",
-  "protocol_version": 3,
+  "protocol_version": 4,
   "status": "ok",
   "message": "Managed Resource update check completed",
   "update_check": {
@@ -674,7 +674,7 @@ The daemon response is a normal response line with `status: "ok"` and an `update
 }
 ```
 
-The daemon returns all installed Managed Resource tracks, including current tracks, not only tracks with available updates. If the artifact manifest requires a newer PV version, the daemon still returns all installed tracks from local state and marks each one `blocked` with `blocked_by`. Per-track metadata errors are reported as `unavailable` entries so one bad resource or track does not hide other successful checks. Global refresh failures other than manifest incompatibility, such as network failure with no usable metadata, return a normal daemon error response and make the command fail.
+The daemon returns all installed Managed Resource tracks, including current tracks, not only tracks with available updates. If the artifact manifest requires a newer PV version, the daemon still returns all installed tracks from local state and marks each one `blocked` with `blocked_by`. For a compatible manifest, PV checks that each installed track has its recorded release and points to it before assessing the track’s update. A track with only artifacts requiring a newer PV reports the minimum version. A PHP or FrankenPHP update is available only when its installed members pass validation and the pair has a selectable common PHP patch. The check names any member that fails validation or has no candidate. Per-track failures and blockers still let the check report all other tracks. Global refresh failures other than manifest incompatibility, such as network failure with no usable metadata, return a normal daemon error response and make the command fail.
 
 PV does not auto-check for updates in the background. Update-related network checks happen only when users run `pv update`, `pv update --check`, setup/install commands that need manifests, or explicit install/update commands for Managed Resources.
 
@@ -754,11 +754,11 @@ The two locks cover the network fetch, binary swap, and daemon transition. `pv u
 
 If the PV application and helper are already current, top-level `pv update` reports both current and continues to the daemon-owned Managed Resource update phase without download, reinstall, reactivation, or daemon restart. A helper-only update downloads and explicitly authenticates only the helper lifecycle operation, does not reactivate the app, and does not restart the daemon. Helper-only publication reuses and verifies the immutable current app assets, publishes new helper-version-scoped release records, and rejects protocol changes because those require a matching app release. An app-only update does not replace the registered helper and does not prompt for administrator authentication.
 
-Top-level `pv update` updates all installed Managed Resource tracks, not only tracks currently needed by linked Projects.
+Top-level `pv update` covers all installed Managed Resource tracks, including tracks that no linked Project uses. When an intact installed track has no installable artifact, PV reports it as blocked with the reason, keeps its installed version, and continues updating other tracks. A blocked track alone does not cause the update to fail.
 
 The daemon `update system` job refreshes the Managed Resource artifact manifest once for the whole top-level Managed Resource phase, including when no Managed Resource tracks are installed. All installed-track update decisions in that phase use the same refreshed manifest snapshot. The job considers installed PHP/FrankenPHP tracks as paired update groups, then Composer track `2` when installed, then backing service tracks in deterministic canonical order. It updates only installed tracks within their existing tracks, does not install manifest defaults just because they exist, does not install tracks that are only demanded by Project config, and does not rewrite Project config.
 
-After one or more Managed Resource artifacts change, the daemon update job runs system reconciliation before reporting success so running updated resources restart or continue under existing runtime ownership rules. If no tracks changed, the job may skip heavier runtime restart work and report `current` or `none installed`. If reconciliation fails after artifacts were updated, the update job fails and reports the reconciliation/runtime failure. PR 22E does not add a global all-resource rollback; each track or PHP/FrankenPHP pair keeps its existing atomic update behavior, the previous artifact revision remains retained where the installer supports it, and successful earlier resource updates remain in place.
+After one or more Managed Resource artifacts change, the daemon update job runs system reconciliation before reporting success so running updated resources restart or continue under existing runtime ownership rules. If no tracks changed, the job may skip heavier runtime restart work and report the blocked tracks, `current`, or `none installed`. If reconciliation fails after artifacts were updated, the update job fails and reports the reconciliation/runtime failure. PR 22E does not add a global all-resource rollback; each track or PHP/FrankenPHP pair keeps its existing atomic update behavior, the previous artifact revision remains retained where the installer supports it, and successful earlier resource updates remain in place.
 
 For `pv update --check`, the CLI fetches the PV app update manifest and computes PV application update availability, then asks the daemon to refresh the Managed Resource artifact manifest and report installed Managed Resource track update availability.
 
@@ -1025,7 +1025,9 @@ The artifact manifest does not define Managed Resource lifecycle behavior or res
 
 PV resource adapters are compiled into the Rust binary. PV will not support plugin resource adapters; all control-plane and adapter behavior lives in the single `pv` binary. Managed Resources remain external binaries/artifacts managed by PV.
 
-If the artifact manifest schema is unsupported, or the manifest requires a newer PV version than the installed PV application, commands that need artifact metadata fail clearly and tell the user to run `pv update`.
+Each Managed Resource artifact declares its own minimum PV version. If a track only has active artifacts for newer PV releases on the current platform, the command reports `needs PV <version>; run pv update` with the lowest PV version that can install one of them. Other compatible artifacts in the same manifest remain installable. The resource manifest protects older readers by setting its version floor to the highest artifact minimum, capped at the first PV release that supports per-artifact minimums. The app update manifest keeps its manifest-wide minimum so an update can require an intermediate release.
+
+A manifest version floor that the installed PV cannot meet is reported as an upgrade requirement. If a manifest format needs a breaking change, it gets a new address and the previous address remains available to installed clients.
 
 Manifest incompatibility does not stop already-installed local runtime from working. Existing linked Projects, Gateway, DNS, installed Managed Resources, and desired state continue using local `pv.db` and installed artifacts. Only commands that need artifact metadata fail.
 
@@ -1035,7 +1037,7 @@ Examples: MySQL `8.0` tracks update within `8.0.x`, MySQL `8.4` tracks update wi
 
 The initial v1 Managed Resource artifact track set is Caddy `2`; PHP/FrankenPHP `8.3`, `8.4`, and `8.5`; MySQL `8.0`, `8.4`, and `9.7`; Postgres `17` and `18`; Redis `8.8`; Composer `2`; Mailpit `1`; and RustFS `1`. Manifest defaults are Caddy `2`, PHP/FrankenPHP `8.5`, MySQL `8.4`, Postgres `18`, Redis `8.8`, Composer `2`, Mailpit `1`, and RustFS `1`. MySQL `8.0` is compatibility-only, not a default.
 
-Install commands and Project config versions resolve to the latest artifact in the requested track. "Latest" means the non-revoked artifact with the newest `published_at` timestamp after platform selection. If two candidate artifacts for the same resource, track, and platform have the same `published_at`, the manifest is ambiguous and invalid. For example, `pv mysql:install 8.0` installs the latest available MySQL artifact in the `8.0` track.
+Install commands and Project config versions resolve to the latest artifact in the requested track. "Latest" means the compatible, non-revoked artifact with the newest `published_at` timestamp after platform selection. If two candidate artifacts for the same resource, track, and platform have the same `published_at`, the manifest is ambiguous and invalid. For example, `pv mysql:install 8.0` installs the latest available MySQL artifact in the `8.0` track.
 
 `latest` is accepted as a version alias that resolves to the manifest's default track for that Managed Resource. PV stores the resolved track, not `latest`, so existing Projects do not float when manifest defaults change later.
 
@@ -1049,9 +1051,9 @@ Projects attach to Managed Resource tracks. When PV updates an installed track t
 
 When updating a running Managed Resource track, PV restarts it immediately as part of the explicit update command. If restart fails, PV preserves the previous artifact when possible and reports the failure.
 
-PV caches the last successfully fetched artifact manifest under `~/.pv/downloads/manifest.json`. When offline, PV can use cached metadata and already-downloaded or installed resources, but cannot install versions missing from the cache/downloads. Offline or stale-manifest failures should be reported clearly.
+PV saves the last valid artifact manifest. Setup, installs, and Project starts can use that copy after a network failure, server error, or unreadable response. PV reports the cause when it uses the saved copy.
 
-`pv update` refreshes the artifact manifest every time. The top-level Managed Resource phase refreshes it once per run and uses that same snapshot for every installed-track decision, including the no-installed-tracks case. Setup and install commands try to fetch the latest manifest and fall back to the cached manifest when offline. PV v1 does not need a manifest cache TTL.
+`pv update` refreshes the artifact manifest every time. The top-level Managed Resource phase refreshes it once per run and uses that same snapshot for every installed-track decision, including the no-installed-tracks case. Update checks report a failure when PV cannot read the current manifest. They need fresh metadata to report update availability.
 
 `pv setup` fails if it cannot fetch the artifact manifest and no cached manifest exists, because default Managed Resource installation cannot be planned without artifact metadata. Completed system integration steps remain in place and setup remains safe to rerun.
 
@@ -1075,7 +1077,7 @@ Managed Resource updates are atomic. PV installs the new artifact side-by-side, 
 
 After a successful Managed Resource update, PV keeps the current artifact revision plus one previous artifact revision per track for rollback. Older non-current artifact revisions are pruned. Mutable data/config outside `releases/` is never pruned by update cleanup.
 
-PV v1 relies on HTTPS trust for the artifact manifest itself plus SHA-256 verification for each downloaded artifact archive. PV v1 does not require cryptographic manifest signatures. The manifest format should allow signatures to be added later without breaking compatibility.
+PV v1 relies on HTTPS trust for the artifact manifest itself plus SHA-256 verification for each downloaded artifact archive. PV v1 does not require cryptographic manifest signatures. The manifest format should allow signatures to be added later without breaking compatibility. A manifest can add another digest alongside SHA-256. Replacing SHA-256 or changing the archive encoding requires a new manifest format at a new address.
 
 Public v1 should support separate Managed Resource artifacts for both Apple Silicon and Intel macOS: `darwin-arm64` and `darwin-amd64`. PV v1 does not use universal macOS Managed Resource artifacts. If build complexity blocks progress, Apple Silicon-only is acceptable for an initial preview, but not as the intended public v1 scope.
 
