@@ -3,7 +3,7 @@ source: crates/daemon/src/managed_resources/tests.rs
 expression: snapshot
 ---
 (
-    "max_connections = 300\nmax_locks_per_transaction = 4096\ninclude = '<tempdir>/home/.pv/resources/postgres/16/etc/postgresql.conf'\n",
+    "max_connections = 300\nmax_locks_per_transaction = 4096\ntimezone = 'UTC'\nlog_timezone = 'UTC'\ndefault_text_search_config = 'pg_catalog.english'\nwal_buffers = 16MB\nsynchronous_commit = off\ninclude = '<tempdir>/home/.pv/resources/postgres/16/etc/postgresql.conf'\n",
     [
         "-D",
         "<tempdir>/home/.pv/resources/postgres/16/data",
