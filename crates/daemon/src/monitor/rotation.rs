@@ -8,17 +8,22 @@ use std::io::{self, Write as _};
 use std::os::unix::fs::FileExt as _;
 
 use camino::{Utf8Path, Utf8PathBuf};
+use platform::clock;
 use state::fs;
-use time::OffsetDateTime;
+use time::format_description::BorrowedFormatItem;
 use time::macros::format_description;
+use time::{OffsetDateTime, PlainDateTime, SignedDuration};
 
 use crate::DaemonError;
 
 /// How many archives a log keeps.
 const KEEP: usize = 5;
+pub(crate) const ROTATION_BYTES: u64 = 10 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
 /// `YYYYMMDD-HHMMSS-mmm`.
 const STAMP_LENGTH: usize = 19;
+const STAMP_FORMAT: &[BorrowedFormatItem<'_>] =
+    format_description!("[year][month][day]-[hour][minute][second]-[subsecond digits:3]");
 
 /// Once `log` reaches `threshold` bytes, archives exactly those bytes as
 /// `<stem>-YYYYMMDD-HHMMSS-mmm.log` in UTC, beside `path`, truncates `log`, and keeps the
@@ -53,10 +58,10 @@ pub(super) fn rotate_if_needed(
         let _remove_result = fs::remove_file_if_exists(&temporary);
         return Err(error);
     }
-    let stamp = OffsetDateTime::now_utc().format(format_description!(
-        "[year][month][day]-[hour][minute][second]-[subsecond digits:3]"
-    ))?;
-    fs::rename(&temporary, &parent.join(format!("{stem}-{stamp}.log")))?;
+    fs::rename(
+        &temporary,
+        &archive_path(parent, stem, OffsetDateTime::now_utc())?,
+    )?;
     log.set_len(0)?;
 
     prune(parent, stem)
@@ -92,7 +97,45 @@ fn copy_prefix(
     Ok(())
 }
 
-fn prune(parent: &Utf8Path, stem: &str) -> Result<(), DaemonError> {
+fn archive_path(
+    parent: &Utf8Path,
+    stem: &str,
+    stamp: OffsetDateTime,
+) -> Result<Utf8PathBuf, DaemonError> {
+    let stamp = stamp.format(STAMP_FORMAT)?;
+    Ok(parent.join(format!("{stem}-{stamp}.log")))
+}
+
+/// Chooses the next daemon archive name in log order, even if wall-clock time moves back.
+pub(crate) fn next_archive_path(parent: &Utf8Path, stem: &str) -> Result<Utf8PathBuf, DaemonError> {
+    let prefix = format!("{stem}-");
+    let newest = archives(parent, stem)?.iter().rev().find_map(|path| {
+        let stamp = path.file_stem()?.strip_prefix(&prefix)?;
+        Some(PlainDateTime::parse(stamp, STAMP_FORMAT).ok()?.assume_utc())
+    });
+    let mut stamp = OffsetDateTime::from(clock::system_time());
+    if let Some(newest) = newest {
+        let next = newest
+            .checked_add(SignedDuration::milliseconds(1))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "log archive timestamp overflow")
+            })?;
+        stamp = stamp.max(next);
+    }
+    archive_path(parent, stem, stamp)
+}
+
+pub(crate) fn prune(parent: &Utf8Path, stem: &str) -> Result<(), DaemonError> {
+    let archives = archives(parent, stem)?;
+    let excess = archives.len().saturating_sub(KEEP);
+    for archive in archives.iter().take(excess) {
+        fs::remove_file_if_exists(archive)?;
+    }
+
+    Ok(())
+}
+
+fn archives(parent: &Utf8Path, stem: &str) -> Result<Vec<Utf8PathBuf>, DaemonError> {
     let prefix = format!("{stem}-");
     let mut archives = fs::read_dir_paths(parent)?
         .into_iter()
@@ -103,12 +146,7 @@ fn prune(parent: &Utf8Path, stem: &str) -> Result<(), DaemonError> {
         .collect::<Vec<Utf8PathBuf>>();
     // Stamps sort in time order.
     archives.sort();
-    let excess = archives.len().saturating_sub(KEEP);
-    for archive in archives.iter().take(excess) {
-        fs::remove_file_if_exists(archive)?;
-    }
-
-    Ok(())
+    Ok(archives)
 }
 
 fn is_archive(name: &str, prefix: &str) -> bool {

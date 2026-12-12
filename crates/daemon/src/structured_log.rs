@@ -1,12 +1,49 @@
 use std::io::{self, Write as _};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
+#[cfg(unix)]
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use camino::Utf8PathBuf;
 use platform::clock;
 use serde_json::{Map, Value};
 use state::{PvPaths, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind};
 use tokio::sync::watch;
 
 use crate::DaemonError;
+#[cfg(unix)]
+use crate::monitor::rotation;
+
+#[cfg(unix)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "the daemon log retains its open file for appends and rotation"
+)]
+struct DaemonLog {
+    path: Utf8PathBuf,
+    file: std::fs::File,
+    identity: (u64, u64),
+    bytes: u64,
+}
+
+#[cfg(unix)]
+impl DaemonLog {
+    fn open(path: Utf8PathBuf) -> Result<Self, DaemonError> {
+        let file = state::fs::open_private_log_file(&path)?;
+        let metadata = file.metadata()?;
+        Ok(Self {
+            path,
+            file,
+            identity: (metadata.dev(), metadata.ino()),
+            bytes: metadata.len(),
+        })
+    }
+}
+
+#[cfg(unix)]
+static DAEMON_LOG: Mutex<Option<DaemonLog>> = Mutex::new(None);
 
 #[derive(Clone, Debug)]
 pub(crate) struct ReconciliationPhaseLog {
@@ -452,14 +489,24 @@ pub(crate) fn worktree_cleanup_failed(paths: &PvPaths, error: &str) {
 
 /// Records how a monitored runtime exited before its monitor is released and forgets it.
 pub(crate) fn runtime_exited(paths: &PvPaths, subject: &str, exit: &str) {
-    append_best_effort(
-        paths,
+    let _append_result =
+        runtime_exit_line(subject, exit).and_then(|line| append_line(paths, &line));
+}
+
+/// Records a foreground stop after the daemon has exited.
+pub(crate) fn shutdown_runtime_exited(paths: &PvPaths, subject: &str, exit: &str) {
+    let _append_result =
+        runtime_exit_line(subject, exit).and_then(|line| append_unrotated_line(paths, &line));
+}
+
+fn runtime_exit_line(subject: &str, exit: &str) -> Result<String, DaemonError> {
+    event_line(
         "info",
         "runtime",
         "runtime_exited",
         "runtime exited",
         &[("subject", subject), ("exit", exit)],
-    );
+    )
 }
 
 /// Records a reconciliation that found the jobs lock held by another process. It retries until the
@@ -659,6 +706,16 @@ fn append(
     message: &str,
     fields: &[(&str, &str)],
 ) -> Result<(), DaemonError> {
+    append_line(paths, &event_line(level, target, event, message, fields)?)
+}
+
+fn event_line(
+    level: &str,
+    target: &str,
+    event: &str,
+    message: &str,
+    fields: &[(&str, &str)],
+) -> Result<String, DaemonError> {
     let mut record = Map::new();
     record.insert("timestamp".to_string(), Value::String(timestamp()?));
     record.insert("level".to_string(), Value::String(level.to_string()));
@@ -670,7 +727,7 @@ fn append(
         record.insert((*key).to_string(), Value::String((*value).to_string()));
     }
 
-    append_record(paths, record)
+    Ok(record_line(record))
 }
 
 fn append_phase(
@@ -719,12 +776,56 @@ fn append_phase(
         Value::from(elapsed_milliseconds(elapsed)),
     );
     record.insert("subject".to_string(), Value::String(subject.to_string()));
-    append_record(&log.paths, record)
+    append_line(&log.paths, &record_line(record))
 }
 
-fn append_record(paths: &PvPaths, record: Map<String, Value>) -> Result<(), DaemonError> {
-    // Serialize the full line before appending to avoid interleaving JSON fragments.
-    let line = format!("{}\n", Value::Object(record));
+fn record_line(record: Map<String, Value>) -> String {
+    format!("{}\n", Value::Object(record))
+}
+
+#[cfg(unix)]
+fn append_line(paths: &PvPaths, line: &str) -> Result<(), DaemonError> {
+    let path = paths.daemon_log();
+    let mut cached = DAEMON_LOG
+        .lock()
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    if let Some(log) = &*cached
+        && (log.path != path || state::fs::file_identity(&path)? != Some(log.identity))
+    {
+        *cached = None;
+    }
+    let log = match cached.as_mut() {
+        Some(log) => log,
+        None => cached.insert(DaemonLog::open(path.clone())?),
+    };
+
+    if let Err(error) = log.file.write_all(line.as_bytes()) {
+        // A partial write can change the size. Read it again on the next open.
+        *cached = None;
+        return Err(error.into());
+    }
+    log.bytes += line.len() as u64;
+    if log.bytes >= rotation::ROTATION_BYTES {
+        let archive = rotation::next_archive_path(paths.logs(), "daemon")?;
+        let renamed = state::fs::rename(&path, &archive);
+        *cached = None;
+        renamed?;
+        *cached = Some(DaemonLog::open(path)?);
+        rotation::prune(paths.logs(), "daemon")?;
+    }
+
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn append_line(paths: &PvPaths, line: &str) -> Result<(), DaemonError> {
+    append_unrotated_line(paths, line)
+}
+
+fn append_unrotated_line(paths: &PvPaths, line: &str) -> Result<(), DaemonError> {
+    #[cfg(unix)]
+    let mut file = state::fs::open_private_log_file(&paths.daemon_log())?;
+    #[cfg(not(unix))]
     let mut file = state::fs::open_append_file(&paths.daemon_log())?;
     file.write_all(line.as_bytes())?;
 
@@ -753,6 +854,31 @@ mod tests {
     use state::PvPaths;
 
     use super::{PhaseOutcome, ReconciliationPhase, ReconciliationPhaseLog, job_started};
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_log_reopens_after_deletion_and_replacement() -> anyhow::Result<()> {
+        let tempdir = tempdir()?;
+        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let path = paths.daemon_log();
+        super::append_line(&paths, "before deletion\n")?;
+        state::fs::remove_file(&path)?;
+
+        super::append_line(&paths, "after deletion\n")?;
+        assert_eq!(state::fs::read_to_string(&path)?, "after deletion\n");
+
+        let renamed = path.with_extension("previous");
+        state::fs::rename(&path, &renamed)?;
+        state::fs::write_sensitive_file(&path, "replacement\n")?;
+        super::append_line(&paths, "after replacement\n")?;
+        assert_eq!(
+            state::fs::read_to_string(&path)?,
+            "replacement\nafter replacement\n"
+        );
+        assert_eq!(state::fs::read_to_string(&renamed)?, "after deletion\n");
+
+        Ok(())
+    }
 
     #[test]
     fn concurrent_phase_and_job_events_remain_complete_json_lines() -> anyhow::Result<()> {

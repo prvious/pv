@@ -19,7 +19,7 @@
 use std::fmt;
 use std::future::{self, Future};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(feature = "test-support")]
 pub use fake::{FakeClock, LimitNotPending, install_fake_for_test};
@@ -67,6 +67,16 @@ pub fn now() -> Instant {
     }
 
     Instant::now()
+}
+
+/// Returns wall-clock time, advancing with the fake clock when a test installed one.
+pub fn system_time() -> SystemTime {
+    #[cfg(feature = "test-support")]
+    if let Some(fake) = fake::installed() {
+        return fake.system_time();
+    }
+
+    SystemTime::now()
 }
 
 /// How long has passed since `since`, a moment read from [`now`].
@@ -229,7 +239,7 @@ mod fake {
     use std::pin::Pin;
     use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
     use std::task::{Context, Poll, Waker};
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime};
     use std::{process, thread};
 
     use thiserror::Error;
@@ -257,6 +267,7 @@ mod fake {
         FAKE.get_or_init(|| FakeClock {
             shared: Arc::new(Shared {
                 start: Instant::now(),
+                wall_start: SystemTime::now(),
                 state: Mutex::new(State::default()),
             }),
         })
@@ -272,6 +283,7 @@ mod fake {
     #[derive(Debug)]
     struct Shared {
         start: Instant,
+        wall_start: SystemTime,
         state: Mutex<State>,
     }
 
@@ -395,6 +407,10 @@ mod fake {
 
         pub(super) fn now(&self) -> Instant {
             self.shared.start + self.lock().elapsed
+        }
+
+        pub(super) fn system_time(&self) -> SystemTime {
+            self.shared.wall_start + self.lock().elapsed
         }
 
         pub(super) async fn timeout<F: Future>(

@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
 use std::process::ExitCode;
 use std::sync::mpsc;
 
@@ -486,10 +488,15 @@ fn follow_sources_until(
     Ok(())
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "following rotation requires retaining the active log's open handle"
+)]
 struct FollowedLog {
     /// The active log in its canonical directory, as file events name it.
     path: Utf8PathBuf,
     prefix: String,
+    file: Option<std::fs::File>,
     offset: u64,
     /// The start of a line whose end hasn't been written yet.
     partial: Vec<u8>,
@@ -508,7 +515,8 @@ impl FollowedLog {
             .into());
         };
         let path = state::fs::canonicalize(directory)?.join(file_name);
-        let offset = match state::fs::open_read_file(&path)? {
+        let file = state::fs::open_read_file(&path)?;
+        let offset = match &file {
             Some(file) => file.metadata()?.len(),
             None => 0,
         };
@@ -516,17 +524,40 @@ impl FollowedLog {
         Ok(Self {
             path,
             prefix,
+            file,
             offset,
             partial: Vec::new(),
         })
     }
 
-    /// The complete lines appended since the last read, each with its newline, as stored. A log
-    /// created later is read from its start, and so is one that shrank, as a monitor's rotation
-    /// truncates the log in place.
+    /// Drains complete lines from the open log before switching to its replacement.
     fn read_new_lines(&mut self) -> Result<Vec<Vec<u8>>, ExecuteError> {
-        let file = state::fs::open_read_file(&self.path)?;
-        let length = match &file {
+        #[cfg(unix)]
+        if let Some(file) = &self.file {
+            let metadata = file.metadata()?;
+            if state::fs::file_identity(&self.path)?
+                .is_none_or(|identity| identity == (metadata.dev(), metadata.ino()))
+            {
+                return self.read_open_file();
+            }
+            let Some(replacement) = state::fs::open_read_file(&self.path)? else {
+                return self.read_open_file();
+            };
+            let mut lines = self.read_open_file()?;
+            self.file = Some(replacement);
+            self.offset = 0;
+            self.partial.clear();
+            lines.extend(self.read_open_file()?);
+            return Ok(lines);
+        }
+
+        self.file = state::fs::open_read_file(&self.path)?;
+        self.read_open_file()
+    }
+
+    /// Returns complete lines with their newlines as stored. Service monitors truncate in place.
+    fn read_open_file(&mut self) -> Result<Vec<Vec<u8>>, ExecuteError> {
+        let length = match &self.file {
             Some(file) => file.metadata()?.len(),
             None => 0,
         };
@@ -534,7 +565,7 @@ impl FollowedLog {
             self.offset = 0;
             self.partial.clear();
         }
-        let Some(mut file) = file else {
+        let Some(file) = &mut self.file else {
             return Ok(Vec::new());
         };
         file.seek(SeekFrom::Start(self.offset))?;
@@ -674,6 +705,38 @@ mod tests {
         stdout.extend(log.read_new_lines()?.concat());
 
         assert_eq!(String::from_utf8(stdout)?, "before rotation\nafter\n");
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn followed_log_drains_the_renamed_file_before_reading_its_replacement() -> anyhow::Result<()> {
+        let tempdir = tempdir()?;
+        let daemon_log = tempdir.path().join("daemon.log");
+        write_test_file(&daemon_log, "before follow\n")?;
+        let source = LogSource {
+            label: "daemon".to_string(),
+            active_path: daemon_log.clone(),
+        };
+        let mut log = FollowedLog::new(&source, String::new())?;
+        append_test_file(&daemon_log, "last ")?;
+        assert!(log.read_new_lines()?.is_empty());
+
+        append_test_file(&daemon_log, "archived line\nunfinished")?;
+        state::fs::rename(
+            &daemon_log,
+            &tempdir.path().join("daemon-20261208-120000-000.log"),
+        )?;
+        write_test_file(&daemon_log, "first active line\n")?;
+
+        let mut stdout = log.read_new_lines()?.concat();
+        append_test_file(&daemon_log, "next active line\n")?;
+        stdout.extend(log.read_new_lines()?.concat());
+        assert_eq!(
+            String::from_utf8(stdout)?,
+            "last archived line\nfirst active line\nnext active line\n"
+        );
 
         Ok(())
     }

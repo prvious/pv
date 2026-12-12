@@ -222,7 +222,10 @@ impl RuntimeRecoveryBackoff {
             if observed_states.iter().any(|observed| {
                 observed.subject == subject
                     && observed.status == RuntimeObservedStatus::Failed
-                    && observed.message.as_deref() == Some(RUNTIME_RECOVERY_EXHAUSTED)
+                    && observed
+                        .message
+                        .as_ref()
+                        .is_some_and(|message| !message.is_empty())
             }) {
                 continue;
             }
@@ -866,37 +869,43 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn exhausted_recovery_records_runtime_failure() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
-        Database::open(&paths)?;
-        let scan = scan(false)?;
-        let subject = scan.observations[0].subject.clone();
-        let mut database = Database::open(&paths)?;
-        database.record_runtime_observed_snapshot(
-            subject.clone(),
-            state::RuntimeObservedStatus::Running,
-            Some("runtime was ready"),
-        )?;
-        drop(database);
-        let mut backoff = RuntimeRecoveryBackoff::default();
-        backoff.entries.insert(
-            subject.clone(),
-            RuntimeRecoveryEntry::after_failure(clock::now(), RUNTIME_RETRY_DELAYS.len()),
-        );
+        let diagnostic =
+            "Cannot prove Postgres stopped. Restart your computer, then run `pv setup`.";
+        for (previous_status, previous_message, expected) in [
+            (
+                state::RuntimeObservedStatus::Running,
+                "runtime was ready",
+                RUNTIME_RECOVERY_EXHAUSTED,
+            ),
+            (state::RuntimeObservedStatus::Failed, diagnostic, diagnostic),
+        ] {
+            let tempdir = tempdir()?;
+            let paths = PvPaths::for_home(tempdir.path().join("home"));
+            let scan = scan(false)?;
+            let subject = scan.observations[0].subject.clone();
+            Database::open(&paths)?.record_runtime_observed_snapshot(
+                subject.clone(),
+                previous_status,
+                Some(previous_message),
+            )?;
+            let mut backoff = RuntimeRecoveryBackoff::default();
+            let mut now = clock::now();
+            for delay in RUNTIME_RETRY_DELAYS {
+                backoff.scopes_due(now, &scan);
+                now += delay;
+                accept_due(&mut backoff, now, &scan);
+            }
+            backoff.record_exhausted_failures(&paths, &scan)?;
+            backoff.record_exhausted_failures(&paths, &scan)?;
 
-        backoff.record_exhausted_failures(&paths, &scan)?;
-        backoff.record_exhausted_failures(&paths, &scan)?;
-
-        let observed = Database::open(&paths)?
-            .runtime_observed_states()?
-            .into_iter()
-            .find(|observed| observed.subject == subject)
-            .ok_or_else(|| anyhow!("missing exhausted runtime observation"))?;
-        assert_eq!(observed.status, state::RuntimeObservedStatus::Failed);
-        assert_eq!(
-            observed.message.as_deref(),
-            Some(RUNTIME_RECOVERY_EXHAUSTED)
-        );
+            let observed = Database::open(&paths)?
+                .runtime_observed_states()?
+                .into_iter()
+                .find(|observed| observed.subject == subject)
+                .ok_or_else(|| anyhow!("missing exhausted runtime observation"))?;
+            assert_eq!(observed.status, state::RuntimeObservedStatus::Failed);
+            assert_eq!(observed.message.as_deref(), Some(expected));
+        }
 
         Ok(())
     }

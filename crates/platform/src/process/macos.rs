@@ -23,6 +23,38 @@ pub(super) fn current_boot_session_id() -> Result<BootSessionId, PlatformError> 
     read_boot_session_id().map_err(PlatformError::BootSessionInspection)
 }
 
+pub(super) fn current_boot_time_secs() -> Result<u64, PlatformError> {
+    let mut boot_time = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let mut length = mem::size_of_val(&boot_time);
+    // SAFETY: kern.boottime is a read-only key returning a timeval. The pointer and
+    // length describe the writable timeval above, with no buffer for a new value.
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"kern.boottime".as_ptr(),
+            (&raw mut boot_time).cast(),
+            &mut length,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if status != 0 {
+        return Err(PlatformError::BootSessionInspection(
+            io::Error::last_os_error(),
+        ));
+    }
+    if length != mem::size_of_val(&boot_time) || boot_time.tv_sec <= 0 {
+        return Err(PlatformError::BootSessionInspection(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid kernel boot time",
+        )));
+    }
+    u64::try_from(boot_time.tv_sec)
+        .map_err(|source| PlatformError::BootSessionInspection(io::Error::other(source)))
+}
+
 fn read_boot_session_id() -> io::Result<BootSessionId> {
     let mut buffer = [0_u8; 37];
     let mut length = buffer.len();

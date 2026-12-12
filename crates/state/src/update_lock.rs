@@ -75,6 +75,16 @@ impl MonitorReservation {
         Ok(Self { file, path })
     }
 
+    /// Checks existing reservations without waiting. An unlocked file is harmless.
+    pub fn require_none_held(paths: &PvPaths) -> Result<(), StateError> {
+        for path in fs::read_dir_paths(&paths.monitors())? {
+            if path.extension() == Some("lock") && fs::path_is_file(&path)? {
+                require_lock_not_held(&path)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Another descriptor for the same locked file, for a child process's stdin. The lock stays
     /// held while any descriptor for the file is open.
     pub fn child_stdio(&self) -> Result<std::process::Stdio, StateError> {
@@ -200,7 +210,7 @@ impl UpdateLock {
 
     pub fn require_no_update_in_progress(paths: &PvPaths) -> Result<(), StateError> {
         let path = paths.update_lock();
-        require_no_update_in_progress_at_path(&path)
+        require_lock_not_held(&path)
     }
 }
 
@@ -232,8 +242,8 @@ impl HelperLifecycleLock {
 }
 
 #[cfg(unix)]
-fn require_no_update_in_progress_at_path(path: &Utf8Path) -> Result<(), StateError> {
-    let file = match open_existing_update_lock_file(path) {
+fn require_lock_not_held(path: &Utf8Path) -> Result<(), StateError> {
+    let file = match open_existing_lock_file(path) {
         Ok(file) => file,
         Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
             return Ok(());
@@ -245,7 +255,7 @@ fn require_no_update_in_progress_at_path(path: &Utf8Path) -> Result<(), StateErr
 }
 
 #[cfg(not(unix))]
-fn require_no_update_in_progress_at_path(path: &Utf8Path) -> Result<(), StateError> {
+fn require_lock_not_held(path: &Utf8Path) -> Result<(), StateError> {
     if !fs::path_entry_exists(path)? {
         return Ok(());
     }
@@ -363,7 +373,7 @@ fn open_lock_file(path: &Utf8Path) -> Result<std::fs::File, StateError> {
     clippy::disallowed_types,
     reason = "coordination lock helper owns direct file handles for OS lock inspection"
 )]
-fn open_existing_update_lock_file(path: &Utf8Path) -> Result<std::fs::File, StateError> {
+fn open_existing_lock_file(path: &Utf8Path) -> Result<std::fs::File, StateError> {
     std::fs::OpenOptions::new()
         .read(true)
         .write(true)

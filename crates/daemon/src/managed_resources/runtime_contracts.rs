@@ -182,11 +182,10 @@ async fn real_postgres_forced_exit_keeps_recovery_records() -> Result<()> {
     };
     let mut guard = ManagedResourceFixtureGuard::new(&paths)?;
     let outcome = async {
-        adapter.prepare_runtime(&paths, &context).await?;
         let supervisor = ProcessSupervisor::new(paths.clone());
         let spec = adapter.build_process_spec(&paths, &context)?;
         let pending = start_or_adopt_runtime(&supervisor, spec.clone(), adapter.stop_signal(),
-            adapter.readiness(&context)?).await?;
+            adapter.readiness(&context)?, adapter.prepare_runtime(&paths, &context)).await?;
         pending.wait().await?;
         let pool = PgPool::connect_with(sql::postgres_options(&admin)).await?;
         let mut connection = pool.acquire().await?;
@@ -753,13 +752,13 @@ async fn start_wait_and_stop<Held>(
 ) -> Result<()> {
     let spec = adapter.build_process_spec(paths, context)?;
     let (log_path, metadata_path) = (spec.log_path.clone(), spec.metadata_path.clone());
-    adapter.prepare_runtime(paths, context).await?;
     let supervisor = ProcessSupervisor::new(paths.clone());
     let pending = start_or_adopt_runtime(
         &supervisor,
         spec,
         adapter.stop_signal(),
         adapter.readiness(context)?,
+        adapter.prepare_runtime(paths, context),
     )
     .await?;
     let checked = match pending.wait().await {

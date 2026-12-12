@@ -242,6 +242,14 @@ pub fn read_to_string(path: &Utf8Path) -> Result<String, StateError> {
 
 #[expect(
     clippy::disallowed_methods,
+    reason = "PV filesystem helper owns direct filesystem access"
+)]
+pub fn read_bytes(path: &Utf8Path) -> Result<Vec<u8>, StateError> {
+    std::fs::read(path).map_err(|source| StateError::filesystem(path.to_path_buf(), source))
+}
+
+#[expect(
+    clippy::disallowed_methods,
     reason = "PV filesystem helper owns path canonicalization"
 )]
 pub fn canonicalize(path: &Utf8Path) -> Result<Utf8PathBuf, StateError> {
@@ -258,6 +266,20 @@ pub fn canonicalize(path: &Utf8Path) -> Result<Utf8PathBuf, StateError> {
 
 pub fn read_dir_paths(path: &Utf8Path) -> Result<Vec<Utf8PathBuf>, StateError> {
     read_dir_utf8_paths(path)
+}
+
+/// The device and inode of the file at `path`, following symlinks.
+#[cfg(unix)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "PV filesystem helper owns direct file metadata reads"
+)]
+pub fn file_identity(path: &Utf8Path) -> Result<Option<(u64, u64)>, StateError> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(Some((metadata.dev(), metadata.ino()))),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(StateError::filesystem(path.to_path_buf(), source)),
+    }
 }
 
 pub fn modified_at(path: &Utf8Path) -> Result<Option<SystemTime>, StateError> {

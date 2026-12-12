@@ -1,0 +1,5 @@
+---
+source: crates/cli/tests/it/setup.rs
+expression: output.stderr
+---
+error: a service is still starting. Retry this command in a few seconds

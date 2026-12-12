@@ -296,9 +296,9 @@ PV uses a default 15-second readiness timeout per child process, with resource-s
 
 Before reconciliation starts a runtime, PV stops and releases any monitor already running for it, including one left without a record by a cancelled start or daemon death, and only then checks whether something else holds the runtime's ports. PV logs a held exit status to the daemon log before it releases the monitor. When a monitor itself died, PV stops its runtime only if the recorded runtime identity and boot session still match.
 
-`pv daemon:disable` and `pv uninstall` stop and release every monitor, then remove records that no monitor backs. Only a successful Postgres exit status proves that its escaped backends are gone. Postgres exits 0 only after its backends exit, so a held exit 0 counts whoever stopped it. If Postgres ended by a signal, including a force-kill, or with another exit code, or its monitor is unavailable during the current boot, PV keeps its monitor and records; `--force` does not bypass this proof. A monitor record from an earlier boot is removed without signalling anything it names. A monitor record PV cannot read, such as one from another monitor protocol version, makes the command fail and keeps the records.
+`pv daemon:disable` and `pv uninstall` stop and release every monitor, then remove a runtime record only when PV can confirm the old runtime is gone. If a monitor is still starting, PV refuses to finish shutdown or prune state and asks the owner to retry. Only a successful Postgres exit status proves that its escaped backends are gone during the current boot. Postgres exits 0 only after its backends exit, so a held exit 0 counts whoever stopped it. If Postgres ended by a signal, including a force-kill, or with another exit code, or its monitor is unavailable during the current boot, PV keeps its monitor and records; `--force` does not bypass this proof. A monitor record from an earlier boot is removed without signalling anything it names. A monitor record PV cannot read, such as one from another monitor protocol version, makes the command fail and keeps the records.
 
-After daemon restart, PV adopts running runtimes through their monitors when their spec and config match desired state, so their PIDs stay the same. Reconciliation restarts runtimes that are stale, mismatched, exited, or no longer desired.
+After daemon restart, PV adopts running runtimes through their monitors when their spec and config match desired state, so their PIDs stay the same. When PV cannot adopt a runtime, it starts a replacement and prepares its data only after proving the old runtime stopped, with the same clean-exit requirement for Postgres as disable and uninstall. PV checks Postgres cluster locks even when PV's runtime records are missing. A current-boot lock that names a live process or process group blocks replacement, shutdown completion, and data pruning. PV leaves a stale current-boot lock for Postgres to handle and keeps a dated copy of a lock it identifies as being from an earlier boot when starting a replacement. If PV cannot prove the stop, it reports the runtime as failed and keeps the recovery command visible in `pv status`.
 
 PV starts each supervised runtime in its own process group so it can stop the PV-owned group safely. The monitor runs each stop and verifies that the process group has exited.
 
@@ -1065,7 +1065,7 @@ Parallel artifact downloads are limited to 4 concurrent downloads.
 
 PV v1 does not support resumable artifact downloads. Failed partial downloads are deleted and retried from scratch.
 
-Successfully downloaded artifacts are cached under `~/.pv/downloads/` after installation so reinstall and repair operations can avoid network when the cached artifact checksum still matches.
+PV removes Managed Resource downloads after a successful install and expires leftover archives older than seven days. A retry can reuse a leftover archive whose checksum still matches. Reinstalling a valid local release works without downloading it again.
 
 Managed Resource installation is atomic. PV unpacks/installs into a temporary directory, verifies expected files, then renames into the final resource track location. If installation fails, PV deletes the temporary directory and leaves any previous installed version intact.
 
@@ -1829,7 +1829,7 @@ When showing the last N lines, `pv logs` includes recent rotated log files if th
 
 `pv logs --follow` shows the last N lines first, then streams new lines. `pv logs --follow -n 0` streams only new lines.
 
-`pv logs --follow` uses rotated files only for the initial last-N output. After startup, it follows active log files only.
+`pv logs --follow` uses existing archives for its initial last-N output. If an active log is renamed while PV follows it, PV reads the remaining complete lines from that file before continuing from the start of its replacement.
 
 When `pv logs --follow` streams multiple files, PV prefixes each line with the source, such as `daemon`, `launchd:stdout`, or `launchd:stderr`.
 

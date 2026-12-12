@@ -6,6 +6,7 @@
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::process::CommandExt as _;
@@ -567,6 +568,33 @@ async fn recovery_never_signals_a_changed_foreign_or_previous_boot_runtime() -> 
     harness.write_record(2, pid, &serde_json::json!(birth), &current_boot)?;
     let foreign_recovery = daemon::recover_monitor(&harness.paths, SUBJECT).await;
     let foreign_records = state::fs::path_exists(&harness.monitor_dir().join("monitor.json"));
+    let record_path = harness.monitor_dir().join("monitor.json");
+    for corrupt_record in [
+        br#"{"version":1,"boot_session_id":"#.as_slice(),
+        b"{\"version\":1,\"subject\":\"\xff\"}",
+    ] {
+        state::fs::remove_file_if_exists(&record_path)?;
+        state::fs::open_append_file(&record_path)?.write_all(corrupt_record)?;
+        let recovery = daemon::recover_monitor(&harness.paths, SUBJECT).await;
+        assert!(
+            matches!(recovery, Err(DaemonError::CorruptMonitorRecord { .. })),
+            "{recovery:?}"
+        );
+    }
+    // The truncated record cannot prove which boot it came from. Moving it aside manually
+    // after a restart leaves an empty reservation that can be recovered without signalling.
+    state::fs::rename(
+        &record_path,
+        &harness.tempdir.path().join("corrupt-monitor.json"),
+    )?;
+    daemon::recover_monitor(&harness.paths, SUBJECT).await?;
+    let fake = harness.fake(Persona::LongRunning)?;
+    harness
+        .start(harness.start_for(fake.executable(), &[])?)
+        .await?;
+    wait_for_fake_start(&fake).await?;
+    daemon::stop_monitor(&harness.paths, SUBJECT, STOP).await?;
+    daemon::release_monitor(&harness.paths, SUBJECT).await?;
     harness.write_record(1, pid, &changed_birth, &current_boot)?;
     let changed_recovery = daemon::recover_monitor(&harness.paths, SUBJECT).await;
 
@@ -574,7 +602,7 @@ async fn recovery_never_signals_a_changed_foreign_or_previous_boot_runtime() -> 
     assert!(!previous_boot_records);
     assert!(matches!(
         foreign_recovery,
-        Err(DaemonError::InvalidRuntimeRecord { .. })
+        Err(DaemonError::IncompatibleMonitorRecord { .. })
     ));
     assert!(foreign_records);
     assert!(matches!(

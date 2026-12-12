@@ -29,7 +29,9 @@ use resources::{
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use state::{Database, ManagedResourceDesiredState, PortOwner, PvPaths, StateError};
+use state::{
+    Database, ManagedResourceDesiredState, MonitorReservation, PortOwner, PvPaths, StateError,
+};
 
 const MANIFEST_URL: &str = "https://artifacts.example.test/manifest.json";
 
@@ -51,6 +53,64 @@ fn uninstall_stops_live_runtime_before_removing_files() -> anyhow::Result<()> {
         assert!(runtime.records_absent()?);
         assert!(!state::fs::path_entry_exists(fixture.paths.run())?);
         runtime.cleanup()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn disable_and_prune_preserve_postgres_data_when_shutdown_is_unproven() -> anyhow::Result<()> {
+    let commands = [
+        &["daemon:disable"][..],
+        &["uninstall", "--prune", "--force"][..],
+    ];
+    for has_postmaster_lock in [true, false] {
+        let tempdir = tempdir()?;
+        let fixture = Fixture::new(tempdir.path());
+        let data = fixture.paths.resource_data_dir("postgres", "18");
+        let lock = data.join("postmaster.pid");
+        let database_file = data.join("PG_VERSION");
+        write_file(&database_file, "18\n")?;
+
+        let (lock_contents, reservation) = if has_postmaster_lock {
+            let contents = format!(
+                "{}\n{data}\n{}\n",
+                std::process::id(),
+                platform::current_boot_time_secs()?
+            );
+            write_file(&lock, &contents)?;
+            (Some(contents), None)
+        } else {
+            (
+                None,
+                Some(MonitorReservation::acquire(
+                    &fixture.paths,
+                    "resources/postgres/18",
+                )?),
+            )
+        };
+
+        for arguments in commands {
+            let output = run_pv(arguments, fixture.environment.as_ref())?;
+            assert_eq!(output.exit_code, ExitCode::FAILURE, "{output:?}");
+            assert_eq!(state::fs::read_to_string(&database_file)?, "18\n");
+            if let Some(contents) = &lock_contents {
+                assert_eq!(&state::fs::read_to_string(&lock)?, contents);
+            } else if arguments == ["daemon:disable"] {
+                assert_snapshot!("disable_while_a_monitor_is_starting", output.stderr);
+            }
+        }
+
+        if let Some(reservation) = reservation {
+            drop(reservation);
+            assert!(state::fs::path_is_file(
+                &fixture.paths.monitor_lock("resources/postgres/18")
+            )?);
+            for arguments in commands {
+                let output = run_pv(arguments, fixture.environment.as_ref())?;
+                assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
+            }
+            assert!(!state::fs::path_entry_exists(&database_file)?);
+        }
     }
     Ok(())
 }

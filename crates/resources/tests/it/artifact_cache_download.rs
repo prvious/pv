@@ -2,11 +2,13 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::{Error, Read, Write};
 use std::net::TcpListener;
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use insta::assert_debug_snapshot;
+use platform::clock;
 use resources::{
     ArtifactDownloader, ArtifactManifest, ArtifactManifestCache, ArtifactManifestSource,
     DOWNLOAD_RETRY_BACKOFF, DownloadProgress, DownloadProgressEvent, ManifestArtifact,
@@ -149,6 +151,68 @@ fn artifact_downloader_caches_verified_artifacts_by_manifest_checksum() -> Resul
         vec![cached.path().to_path_buf()],
         "live verified snapshots must stay outside persistent downloads"
     );
+
+    Ok(())
+}
+
+#[test]
+fn artifact_downloader_expires_only_old_resource_downloads() -> Result<()> {
+    clock::install_fake_for_test();
+    let tempdir = tempdir()?;
+    let downloads_dir = tempdir.path().join("downloads");
+    let old = downloads_dir.join(format!("{}-old.tar.gz", "0".repeat(64)));
+    let recent = downloads_dir.join(format!("{}-recent.tar.gz", "1".repeat(64)));
+    let partial = downloads_dir.join(format!("{}-old.tar.gz.123.0.tmp", "2".repeat(64)));
+    let unrelated = downloads_dir.join(format!("{}-unrelated.tar.gz", "A".repeat(64)));
+    let manifest = downloads_dir.join("manifest.json");
+    let rollback = downloads_dir.join("pv-helper-rollback-123-0.tmp");
+    let now = clock::system_time();
+    for (path, days_old) in [
+        (&old, 8),
+        (&recent, 6),
+        (&partial, 8),
+        (&unrelated, 8),
+        (&manifest, 8),
+        (&rollback, 8),
+    ] {
+        let file = state::fs::open_append_file(path)?;
+        file.set_modified(now - Duration::from_secs(days_old * 24 * 60 * 60))?;
+    }
+
+    let artifact = redis_artifact()?;
+    let client = ScriptedClient::new().with_bytes(ARTIFACT_BYTES);
+    ArtifactDownloader::new(&downloads_dir).download(&artifact, &client)?;
+
+    assert!(!old.exists());
+    assert!(recent.exists());
+    assert!(!partial.exists());
+    assert!(unrelated.exists());
+    assert!(manifest.exists());
+    assert!(rollback.exists());
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn artifact_downloader_skips_expiry_in_a_symlinked_download_directory() -> Result<()> {
+    clock::install_fake_for_test();
+    let tempdir = tempdir()?;
+    let target = tempdir.path().join("target");
+    let downloads_dir = tempdir.path().join("downloads");
+    let artifact = redis_artifact()?;
+    let client = ScriptedClient::new()
+        .with_bytes(ARTIFACT_BYTES)
+        .with_bytes(ARTIFACT_BYTES);
+    let archive = ArtifactDownloader::new(&target).download(&artifact, &client)?;
+    state::fs::open_append_file(archive.path())?
+        .set_modified(clock::system_time() - Duration::from_secs(8 * 24 * 60 * 60))?;
+    state::fs::symlink_file(&target, &downloads_dir)?;
+
+    let cached = ArtifactDownloader::new(&downloads_dir).download(&artifact, &client)?;
+
+    assert!(cached.is_from_cache());
+    assert!(archive.path().exists());
 
     Ok(())
 }

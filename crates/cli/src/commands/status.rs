@@ -185,6 +185,9 @@ impl StatusSnapshot {
                     resource.projects,
                     resource.version.as_deref().unwrap_or("-"),
                 ))?;
+                if let Some(message) = &resource.message {
+                    output.line(&format!("    {message}"))?;
+                }
             }
         }
         if !self.runtimes.is_empty() {
@@ -424,6 +427,11 @@ impl StatusSnapshot {
                 ]);
             }
             output.table(&table)?;
+            for resource in &self.managed_resources {
+                if let Some(message) = &resource.message {
+                    output.detail(format!("{} {}: {message}", resource.name, resource.track))?;
+                }
+            }
         }
 
         let other_runtimes = self
@@ -640,6 +648,8 @@ struct ManagedResourceStatus {
     status: &'static str,
     projects: i64,
     version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
     failure: bool,
     #[serde(skip)]
     mark: Mark,
@@ -709,7 +719,7 @@ fn managed_resource_statuses(
         .iter()
         .filter_map(|state| {
             if let RuntimeSubject::Resource { name, track } = &state.subject {
-                return Some(((name.as_str(), track.as_str()), state.status));
+                return Some(((name.as_str(), track.as_str()), state));
             }
 
             None
@@ -725,11 +735,12 @@ fn managed_resource_statuses(
 
 fn managed_resource_status(
     track: ManagedResourceTrackRecord,
-    runtime_by_resource: &std::collections::BTreeMap<(&str, &str), RuntimeObservedStatus>,
+    runtime_by_resource: &std::collections::BTreeMap<(&str, &str), &RuntimeObservedStateRecord>,
 ) -> ManagedResourceStatus {
-    let runtime_status = runtime_by_resource
+    let observation = runtime_by_resource
         .get(&(track.resource_name.as_str(), track.track.as_str()))
         .copied();
+    let runtime_status = observation.map(|state| state.status);
     let status = runtime_status
         .map(runtime_status_label)
         .unwrap_or("not-running");
@@ -742,6 +753,9 @@ fn managed_resource_status(
         status,
         projects: track.usage_count,
         version: track.installed_version,
+        message: observation
+            .filter(|state| state.status == RuntimeObservedStatus::Failed)
+            .and_then(|state| state.message.clone()),
         failure: mark == Mark::Failure,
         mark,
     }

@@ -6359,12 +6359,15 @@ mod tests {
                 assert!(matches!(
                     failures.as_slice(),
                     [
-                        DaemonError::Json(_),
+                        DaemonError::CorruptMonitorRecord { .. },
                         DaemonError::UnexpectedProtocolResponse { .. }
                     ]
                 ));
             } else {
-                assert!(matches!(error, DaemonError::Json(_)), "{error:?}");
+                assert!(
+                    matches!(error, DaemonError::CorruptMonitorRecord { .. }),
+                    "{error:?}"
+                );
             }
             let database = Database::open(&paths)?;
             let project = database

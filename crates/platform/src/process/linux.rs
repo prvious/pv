@@ -23,6 +23,11 @@ pub(super) fn current_boot_session_id() -> Result<BootSessionId, PlatformError> 
         .map_err(PlatformError::BootSessionInspection)
 }
 
+pub(super) fn current_boot_time_secs() -> Result<u64, PlatformError> {
+    procfs::boot_time_secs()
+        .map_err(|source| PlatformError::BootSessionInspection(io::Error::other(source)))
+}
+
 /// Observes a child's exit without reaping it. Callers register this descriptor with
 /// their event loop and recheck the process birth identity before signalling.
 #[derive(Debug)]

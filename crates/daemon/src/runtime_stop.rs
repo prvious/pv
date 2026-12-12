@@ -7,9 +7,9 @@ use platform::clock::{self, Deadline, Limit};
 #[cfg(target_os = "linux")]
 use platform::{BootSessionId, current_boot_session_id};
 use serde::{Deserialize, Serialize};
-use state::{PvPaths, fs};
+use state::{MonitorReservation, PvPaths, StateError, fs};
 
-use crate::supervisor::monitor_subject;
+use crate::supervisor::{PostgresLock, monitor_subject, read_postgres_lock};
 use crate::{DaemonError, ProcessSupervisor, RuntimeReconciliationFailure, monitor};
 
 /// How long the previous daemon gets to exit after PV unloads its LaunchAgent.
@@ -186,22 +186,34 @@ pub fn stop_recorded_runtimes_blocking(paths: PvPaths) -> Result<(), DaemonError
 pub async fn stop_recorded_runtimes(paths: PvPaths) -> Result<(), DaemonError> {
     platform::require_capability(platform::PlatformCapability::ProcessContainment)?;
     if !fs::path_entry_exists(paths.run())? {
-        return Ok(());
+        return require_runtimes_stopped(&paths);
     }
     require_directory(paths.run())?;
     let _jobs_lock = state::JobsLock::acquire(&paths)?;
     let records = runtime_records(&paths)?;
     let supervisor = ProcessSupervisor::new(paths.clone());
     let mut failures = Vec::new();
-    // Every runtime started since monitors, including one whose record never got written.
+    let mut stopped_subjects = BTreeSet::new();
+    // A published monitor record is enough even when the runtime metadata was never written.
     for subject in monitor::recorded_monitor_subjects(&paths)? {
-        if let Err(error) = supervisor.stop_monitored_for_shutdown(&subject).await {
-            failures.push(RuntimeReconciliationFailure::new(subject, error));
+        match supervisor.stop_monitored_for_shutdown(&subject).await {
+            Ok(true) => {
+                stopped_subjects.insert(subject);
+            }
+            Ok(false) => {}
+            Err(error) => failures.push(RuntimeReconciliationFailure::new(subject, error)),
         }
     }
     // Only proofs remain once a monitored runtime is gone; one still running keeps them.
     for metadata_path in records {
-        if let Err(error) = remove_record_without_monitor(&paths, &metadata_path) {
+        let subject = monitor_subject(&paths, &metadata_path)?;
+        if let Err(error) = remove_record_without_monitor(
+            &paths,
+            &supervisor,
+            &metadata_path,
+            &subject,
+            stopped_subjects.contains(&subject),
+        ) {
             failures.push(RuntimeReconciliationFailure::new(
                 metadata_path.to_string(),
                 error,
@@ -209,9 +221,35 @@ pub async fn stop_recorded_runtimes(paths: PvPaths) -> Result<(), DaemonError> {
         }
     }
     if failures.is_empty() {
-        Ok(())
+        require_runtimes_stopped(&paths)
     } else {
         Err(DaemonError::RuntimeStopFailures { failures })
+    }
+}
+
+/// Checks for pending monitor starts and live Postgres clusters after the daemon has stopped.
+/// The caller must hold exclusive lifecycle admission.
+pub fn require_runtimes_stopped(paths: &PvPaths) -> Result<(), DaemonError> {
+    MonitorReservation::require_none_held(paths).map_err(shutdown_reservation_error)?;
+    // A monitor may have published and exited since the initial shutdown scan. Read records
+    // after checking reservations, as publication precedes permission for a runtime to start.
+    if !monitor::recorded_monitor_subjects(paths)?.is_empty() {
+        return Err(DaemonError::RuntimeStillStarting);
+    }
+    for track in fs::read_dir_paths(&paths.resources().join("postgres"))? {
+        if fs::path_is_directory(&track)?
+            && let Some(PostgresLock::Live(path)) = read_postgres_lock(&track.join("data"))?
+        {
+            return Err(DaemonError::PostgresDataMayBeInUse { path });
+        }
+    }
+    Ok(())
+}
+
+fn shutdown_reservation_error(error: StateError) -> DaemonError {
+    match error {
+        StateError::CoordinationLockHeld { .. } => DaemonError::RuntimeStillStarting,
+        error => error.into(),
     }
 }
 
@@ -232,30 +270,40 @@ async fn stop_recorded_gateway(paths: PvPaths) -> Result<(), DaemonError> {
     // A monitor that is still starting holds the listeners and its reservation before it publishes
     // the record a stop needs, so stop until no monitor holds the reservation.
     let deadline = Deadline::after(&GATEWAY_MONITOR_START);
+    let mut stop_proven = false;
     loop {
-        supervisor.stop_monitored_for_shutdown(&subject).await?;
-        match state::MonitorReservation::acquire(&paths, &subject) {
+        stop_proven |= supervisor.stop_monitored_for_shutdown(&subject).await?;
+        match MonitorReservation::acquire(&paths, &subject) {
             Ok(_reservation) => break,
-            Err(state::StateError::CoordinationLockHeld { .. }) if !deadline.is_expired() => {
+            Err(StateError::CoordinationLockHeld { .. }) if !deadline.is_expired() => {
                 clock::poll(MONITOR_POLL_INTERVAL).await;
             }
             Err(error) => return Err(error.into()),
         }
     }
 
-    remove_record_without_monitor(&paths, &metadata_path)
+    remove_record_without_monitor(&paths, &supervisor, &metadata_path, &subject, stop_proven)
 }
 
 fn remove_record_without_monitor(
     paths: &PvPaths,
+    supervisor: &ProcessSupervisor,
     metadata_path: &Utf8Path,
+    subject: &str,
+    stop_proven: bool,
 ) -> Result<(), DaemonError> {
-    let subject = monitor_subject(paths, metadata_path)?;
-    if monitor::recorded_monitor_instance(paths, &subject)?.is_none() {
-        fs::remove_file_if_exists(metadata_path)?;
+    if monitor::recorded_monitor_instance(paths, subject)?.is_some() {
+        return Ok(());
     }
-
-    Ok(())
+    let _reservation =
+        MonitorReservation::acquire(paths, subject).map_err(shutdown_reservation_error)?;
+    if monitor::recorded_monitor_instance(paths, subject)?.is_some() {
+        return Ok(());
+    }
+    if !stop_proven {
+        supervisor.require_no_unmonitored_runtime(metadata_path, subject)?;
+    }
+    Ok(fs::remove_file_if_exists(metadata_path)?)
 }
 
 /// The path of every runtime's JSON record.

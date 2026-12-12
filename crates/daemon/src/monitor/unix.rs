@@ -53,7 +53,6 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// 150 s of [`POLL_INTERVAL`]s.
 const PAUSE_POLLS: u32 = 15_000;
 const ROTATION_INTERVAL: Duration = Duration::from_secs(60);
-const ROTATION_BYTES: u64 = 10 * 1024 * 1024;
 
 /// The startup request a controller writes to a new monitor's stdout socket.
 #[derive(Deserialize, Serialize)]
@@ -1084,7 +1083,7 @@ impl Monitor {
     ) -> Result<JoinHandle<Result<(), DaemonError>>, DaemonError> {
         let log = self.log.try_clone()?;
         let path = self.record.log_path.clone();
-        let threshold = hooks.rotation_bytes.unwrap_or(ROTATION_BYTES);
+        let threshold = hooks.rotation_bytes.unwrap_or(rotation::ROTATION_BYTES);
         let hooks = hooks.clone();
 
         Ok(tokio::task::spawn_blocking(move || {
@@ -1332,14 +1331,20 @@ fn read_record(paths: &PvPaths, subject: &str) -> Result<Option<MonitorRecord>, 
 /// The monitor record at `path`, refusing one written under another protocol version: its
 /// identities and stop policy may not mean what this version reads them as.
 fn read_record_at(path: Utf8PathBuf) -> Result<Option<MonitorRecord>, DaemonError> {
-    match fs::read_to_string(&path) {
+    match fs::read_bytes(&path) {
         Ok(content) => {
-            let record: MonitorRecord = serde_json::from_str(&content)?;
-            if record.version != PROTOCOL_VERSION {
-                return Err(DaemonError::InvalidRuntimeRecord { path });
+            let corrupt = |source| DaemonError::CorruptMonitorRecord {
+                path: path.clone(),
+                source,
+            };
+            let record: serde_json::Value = serde_json::from_slice(&content).map_err(corrupt)?;
+            if let Some(version) = record["version"].as_u64()
+                && version != u64::from(PROTOCOL_VERSION)
+            {
+                return Err(DaemonError::IncompatibleMonitorRecord { path, version });
             }
 
-            Ok(Some(record))
+            Ok(Some(serde_json::from_value(record).map_err(corrupt)?))
         }
         Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
             Ok(None)

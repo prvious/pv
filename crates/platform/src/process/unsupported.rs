@@ -7,6 +7,10 @@ pub(super) fn current_boot_session_id() -> Result<BootSessionId, PlatformError> 
     Err(unsupported(PlatformCapability::ProcessInspection)?)
 }
 
+pub(super) fn current_boot_time_secs() -> Result<u64, PlatformError> {
+    Err(unsupported(PlatformCapability::ProcessInspection)?)
+}
+
 #[derive(Debug)]
 pub struct ProcessExitWatch;
 

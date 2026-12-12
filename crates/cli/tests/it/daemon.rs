@@ -14,7 +14,7 @@ use std::time::Duration;
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use cli::Environment;
-use daemon::DAEMON_EXIT_GRACE;
+use daemon::{DAEMON_EXIT_GRACE, ProcessSupervisor, StopSignal};
 use insta::assert_debug_snapshot;
 use platform::clock::{self, real};
 use platform::{DAEMON_REGISTRATION_LABEL, DaemonRegistrationConfig};
@@ -419,19 +419,31 @@ fn daemon_disable_stops_live_runtimes_without_a_plist_or_database() -> anyhow::R
     mysql.command = paths.resources().join("mysql/8.4/fixture/bin/mysqld");
     mysql.metadata_path = paths.resource_runtime_metadata("mysql", "8.4");
     let mut fixtures = Vec::new();
-    for spec in [gateway, worker, resource, mysql] {
+    for spec in [gateway, worker, mysql] {
         fixtures.push(RuntimeFixture::start(&paths, spec)?);
     }
     // Real MySQL creates this ancillary socket beside its runtime directory.
     let _mysql_socket = UnixListener::bind(paths.run().join("resources/mysql-8.4.sock"))?;
     // A runtime that stopped earlier leaves only its config proofs.
-    let retained_proof = paths.resource_runtime_metadata("redis", "7");
-    state::fs::write_sensitive_file(&retained_proof, r#"{"desired_config_fingerprint":"a"}"#)?;
+    let retained_proof = resource.metadata_path.clone();
+    let mut stopped = RuntimeFixture::start(&paths, resource)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    assert!(
+        runtime.block_on(ProcessSupervisor::new(paths.clone()).stop_subject(
+            &retained_proof,
+            StopSignal::Terminate,
+            Duration::from_secs(1),
+        ))?
+    );
+    stopped.cleanup()?;
+    assert!(state::fs::path_entry_exists(&retained_proof)?);
     let mut watch = platform::ProcessExitWatch::new(fixtures[0].descendant_pid()?)?;
     // Maintenance stop must work even when the database cannot be opened.
     state::fs::write_sensitive_file(paths.db(), "invalid database")?;
     let output = run_pv(&["daemon:disable"], &environment)?;
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
+    assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
     assert!(!state::fs::path_entry_exists(&retained_proof)?);
     for monitor in state::fs::read_dir_paths(&paths.monitors())? {
         assert!(
@@ -511,6 +523,36 @@ fn daemon_disable_waits_for_process_death_after_its_socket_is_gone() -> anyhow::
     assert_eq!(stopped.exit_code, ExitCode::SUCCESS, "{stopped:?}");
     assert!(runtime.records_absent()?);
     runtime.cleanup()?;
+    Ok(())
+}
+
+#[test]
+fn daemon_disable_keeps_a_live_runtime_record_without_a_monitor_record() -> anyhow::Result<()> {
+    let tempdir = tempdir()?;
+    let home = tempdir.path().join("home");
+    let paths = PvPaths::for_home(&home);
+    let environment = TestEnvironment::new(
+        &home,
+        tempdir.path(),
+        &paths.active_pv_binary(),
+        &tempdir.path().join("absent.plist"),
+    );
+    let mut runtime = RuntimeFixture::start(&paths, gateway_spec(&paths))?;
+    let held_monitors = tempdir.path().join("held-monitors");
+    state::fs::rename(&paths.monitors(), &held_monitors)?;
+
+    let output = run_pv(&["daemon:disable"], &environment);
+    if state::fs::path_entry_exists(&paths.monitors())? {
+        state::fs::delete_dir_all(&paths.monitors())?;
+    }
+    state::fs::rename(&held_monitors, &paths.monitors())?;
+    let record_kept = runtime.records_exist()?;
+    let runtime_live = platform::process_group_has_live_members(runtime.pid()?)?;
+    let cleanup = runtime.cleanup();
+    assert_eq!(output?.exit_code, ExitCode::FAILURE);
+    assert!(record_kept);
+    assert!(runtime_live);
+    cleanup?;
     Ok(())
 }
 

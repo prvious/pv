@@ -9,7 +9,7 @@
 //! lock proves when it has exited.
 
 #[cfg(unix)]
-mod rotation;
+pub(crate) mod rotation;
 #[cfg(unix)]
 mod unix;
 

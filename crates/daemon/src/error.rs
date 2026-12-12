@@ -283,6 +283,9 @@ pub enum DaemonError {
     #[error("the monitor of `{subject}` failed to start: {message}")]
     MonitorStartupFailed { subject: String, message: String },
 
+    #[error("a service is still starting. Retry this command in a few seconds")]
+    RuntimeStillStarting,
+
     #[error("the monitor of `{subject}` is unavailable: {reason}")]
     MonitorUnavailable { subject: String, reason: String },
 
@@ -295,6 +298,47 @@ pub enum DaemonError {
 
     #[error("runtime record is incomplete or invalid: {path}")]
     InvalidRuntimeRecord { path: camino::Utf8PathBuf },
+
+    #[error(
+        "monitor record {path} uses unsupported protocol {version}; run `pv daemon:disable` with the PV version that started the runtime, then run `pv setup` with this version"
+    )]
+    IncompatibleMonitorRecord {
+        path: camino::Utf8PathBuf,
+        version: u64,
+    },
+
+    #[error(
+        "monitor record {path} is corrupt: {source}; restart your computer, move the corrupt record and any runtime metadata for that service aside, then run `pv setup`"
+    )]
+    CorruptMonitorRecord {
+        path: camino::Utf8PathBuf,
+        #[source]
+        source: JsonError,
+    },
+
+    #[error(
+        "cannot prove Postgres stopped using {path}; stop the existing Postgres server or restart your computer, then run `pv setup`"
+    )]
+    UnprovenPostgresLock { path: camino::Utf8PathBuf },
+
+    #[error(
+        "cannot confirm Postgres stopped using {path}. Stop the Postgres server or restart your computer, then retry this command"
+    )]
+    PostgresDataMayBeInUse { path: camino::Utf8PathBuf },
+
+    #[error(
+        "cannot prove the previous runtime stopped using {path}; restart your computer, move that runtime record aside, then run `pv daemon:restart`"
+    )]
+    UnprovenUnmonitoredRuntime { path: camino::Utf8PathBuf },
+
+    #[error(
+        "cannot confirm that `{subject}` stopped: {source}; restart your computer, then run `pv daemon:restart`"
+    )]
+    RuntimeReplacementBlocked {
+        subject: String,
+        #[source]
+        source: Box<DaemonError>,
+    },
 
     #[error("cannot read daemon identity record {path}: {source}")]
     InvalidDaemonProcessRecord {

@@ -7,6 +7,9 @@ mod composer;
 mod daemon;
 mod dns;
 mod doctor;
+#[cfg(unix)]
+#[path = "../../../daemon/tests/it/file_events.rs"]
+mod file_events;
 mod init;
 mod jobs;
 mod linux_daemon_registration;

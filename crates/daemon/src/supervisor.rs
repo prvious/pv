@@ -12,7 +12,7 @@ use rustix::process::{Pid, Signal, WaitOptions, kill_process, kill_process_group
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use state::{PvPaths, StateError, fs};
+use state::{MonitorReservation, PvPaths, StateError, fs};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -35,6 +35,9 @@ const PROCESS_GROUP_KILL_TIMEOUT: Limit = Limit::new("process group kill", Durat
 const PRIVATE_ENVIRONMENT_REDACTION: &str = "<redacted>";
 const PRIVATE_ENVIRONMENT_FINGERPRINT_PREFIX: &str = "sha256:v1:";
 const POSTGRES_RECOVERY: &str = "Restart your computer, then run this command again.";
+// ponytail: A forward clock step larger than this margin can still misclassify a live lock.
+// Record the boot session ID beside the data directory when PV starts Postgres to remove that limit.
+const POSTGRES_BOOT_TIME_MARGIN_SECS: u64 = 10 * 60;
 pub(crate) const RUNTIME_READINESS_CONCURRENCY_LIMIT: usize = 4;
 
 /// The signal that begins a runtime's graceful shutdown.
@@ -257,6 +260,21 @@ impl ProcessSupervisor {
         // A monitor left by a cancelled start or an earlier daemon must not outlive its subject.
         self.stop_subject(&spec.metadata_path, stop.signal, stop.grace())
             .await?;
+        if let Some(track) = subject.strip_prefix("resources/postgres/") {
+            let _reservation = MonitorReservation::acquire(&self.paths, &subject)?;
+            let data = self.paths.resource_data_dir("postgres", track);
+            match read_postgres_lock(&data)? {
+                Some(PostgresLock::EarlierBoot(path)) => {
+                    let timestamp = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
+                    fs::rename(&path, &data.join(format!("postmaster.pid.{timestamp}")))?;
+                }
+                Some(PostgresLock::Live(path)) => {
+                    return Err(DaemonError::UnprovenPostgresLock { path });
+                }
+                // Postgres handles stale locks and checks for surviving backends on startup.
+                Some(PostgresLock::Stale) | None => {}
+            }
+        }
 
         let state = monitor::start_monitor_with_listeners(
             &self.paths,
@@ -290,9 +308,14 @@ impl ProcessSupervisor {
             metadata_path: spec.metadata_path.clone(),
         };
         if let Err(error) = write_runtime_metadata(&spec, process.pid, &process.instance) {
-            let _stop_result =
-                stop_monitored_runtime(&self.paths, &process.subject, &process.instance, stop)
-                    .await;
+            let _stop_result = stop_monitored_runtime(
+                &self.paths,
+                &process.subject,
+                &process.instance,
+                stop,
+                structured_log::runtime_exited,
+            )
+            .await;
             return Err(error);
         }
 
@@ -316,43 +339,19 @@ impl ProcessSupervisor {
     pub(crate) async fn stop_monitored_for_shutdown(
         &self,
         subject: &str,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<bool, DaemonError> {
         let Some(instance) = monitor::recorded_monitor_instance(&self.paths, subject)? else {
-            return Ok(());
+            return Ok(false);
         };
-        let postgres = subject_resource_name(subject) == "postgres";
-        let stop = stop_policy(subject_resource_name(subject));
-        match stop_monitor_instance(&self.paths, subject, &instance, stop).await? {
-            MonitorStopped::Stopped(state)
-                if postgres && state.exit != Some(MonitorExit::Code(0)) =>
-            {
-                Err(DaemonError::RuntimeCleanupUnproven {
-                    pid: state.runtime_pid,
-                    reason: format!(
-                        "Postgres ended with {}, so PV kept its records. {POSTGRES_RECOVERY}",
-                        exit_description(state.exit)
-                    ),
-                })
-            }
-            MonitorStopped::Stopped(state) => {
-                structured_log::runtime_exited(&self.paths, subject, &exit_description(state.exit));
-                monitor::release_monitor(&self.paths, subject).await
-            }
-            // A record from an earlier boot names nothing that still runs; recovery removes it
-            // without signalling anything.
-            MonitorStopped::Unavailable
-                if postgres && !monitor::monitor_from_earlier_boot(&self.paths, subject)? =>
-            {
-                Err(DaemonError::MonitorUnavailable {
-                    subject: subject.to_owned(),
-                    reason: format!(
-                        "PV could not confirm that Postgres shut down cleanly, so it kept its records. {POSTGRES_RECOVERY}"
-                    ),
-                })
-            }
-            MonitorStopped::Unavailable => monitor::recover_monitor(&self.paths, subject).await,
-            MonitorStopped::Gone => Ok(()),
-        }
+        stop_monitored_runtime(
+            &self.paths,
+            subject,
+            &instance,
+            stop_policy(subject_resource_name(subject)),
+            structured_log::shutdown_runtime_exited,
+        )
+        .await?;
+        Ok(true)
     }
 
     /// Stops and releases whatever monitor `metadata_path`'s subject has, including one with no
@@ -366,7 +365,20 @@ impl ProcessSupervisor {
     ) -> Result<bool, DaemonError> {
         require_process_containment()?;
         let subject = monitor_subject(&self.paths, metadata_path)?;
+        let blocked = |source| DaemonError::RuntimeReplacementBlocked {
+            subject: subject.clone(),
+            source: Box::new(source),
+        };
         let Some(instance) = monitor::recorded_monitor_instance(&self.paths, &subject)? else {
+            let _reservation = MonitorReservation::acquire(&self.paths, &subject)
+                .map_err(|error| blocked(error.into()))?;
+            if let Some(instance) = monitor::recorded_monitor_instance(&self.paths, &subject)? {
+                return Err(blocked(DaemonError::MonitorUnresolved {
+                    subject: subject.clone(),
+                    instance,
+                }));
+            }
+            self.require_no_unmonitored_runtime(metadata_path, &subject)?;
             return Ok(false);
         };
         stop_monitored_runtime(
@@ -374,10 +386,63 @@ impl ProcessSupervisor {
             &subject,
             &instance,
             monitor_stop(signal, grace_period),
+            structured_log::runtime_exited,
         )
-        .await?;
+        .await
+        .map_err(blocked)?;
+        if let Some(PostgresLock::Live(path)) = self.postgres_lock(&subject)? {
+            return Err(DaemonError::UnprovenPostgresLock { path });
+        }
+        // Failed adoption may leave unreadable metadata. The monitor has now proved the stop.
+        if subject_resource_name(&subject) == "postgres"
+            || matches!(
+                read_runtime_metadata(metadata_path),
+                Err(DaemonError::Json(_))
+            )
+        {
+            fs::remove_file_if_exists(metadata_path)?;
+        }
 
         Ok(true)
+    }
+
+    pub(crate) fn require_no_unmonitored_runtime(
+        &self,
+        metadata_path: &Utf8Path,
+        subject: &str,
+    ) -> Result<(), DaemonError> {
+        if let Some(PostgresLock::Live(path)) = self.postgres_lock(subject)? {
+            return Err(DaemonError::UnprovenPostgresLock { path });
+        }
+        let pid_path = metadata_path.with_extension("pid");
+        if fs::path_entry_exists(&pid_path)? {
+            return Err(DaemonError::UnprovenUnmonitoredRuntime { path: pid_path });
+        }
+        let Some(content) = read_optional_file(metadata_path)? else {
+            return Ok(());
+        };
+        let unproven = || DaemonError::UnprovenUnmonitoredRuntime {
+            path: metadata_path.to_owned(),
+        };
+        let record: serde_json::Value = serde_json::from_str(&content).map_err(|_| unproven())?;
+        let pid = record["pid"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|pid| *pid != 0)
+            .ok_or_else(unproven)?;
+        if platform::inspect_process_start_identity(pid)?.is_some()
+            || !process_group_has_exited(pid)?
+        {
+            return Err(unproven());
+        }
+        Ok(())
+    }
+
+    fn postgres_lock(&self, subject: &str) -> Result<Option<PostgresLock>, DaemonError> {
+        let Some(track) = subject.strip_prefix("resources/postgres/") else {
+            return Ok(None);
+        };
+        read_postgres_lock(&self.paths.resource_data_dir("postgres", track))
     }
 
     /// The runtime `spec` describes, if its monitor still runs it as recorded.
@@ -386,7 +451,7 @@ impl ProcessSupervisor {
         spec: &ProcessSpec,
     ) -> Result<Option<OwnedRuntime>, DaemonError> {
         require_process_containment()?;
-        let Some(metadata) = read_runtime_metadata(&spec.metadata_path)? else {
+        let Some(metadata) = runtime_metadata_for_adoption(&spec.metadata_path)? else {
             return Ok(None);
         };
         if !metadata.matches(spec) {
@@ -401,7 +466,7 @@ impl ProcessSupervisor {
         &self,
         spec: &ProcessSpec,
     ) -> Result<Option<RecordedConfigFingerprint>, DaemonError> {
-        let Some(metadata) = read_runtime_metadata(&spec.metadata_path)? else {
+        let Some(metadata) = runtime_metadata_for_adoption(&spec.metadata_path)? else {
             return Ok(None);
         };
         // A record that names no monitor is incomplete.
@@ -498,7 +563,7 @@ impl ProcessSupervisor {
         metadata_path: &Utf8Path,
     ) -> Result<Option<AdoptedProcess>, DaemonError> {
         require_process_containment()?;
-        let Some(metadata) = read_runtime_metadata(metadata_path)? else {
+        let Some(metadata) = runtime_metadata_for_adoption(metadata_path)? else {
             return Ok(None);
         };
 
@@ -587,6 +652,7 @@ impl ManagedProcess {
             &self.subject,
             &self.instance,
             monitor_stop(signal, grace_period),
+            structured_log::runtime_exited,
         )
         .await
     }
@@ -738,6 +804,7 @@ impl AdoptedProcess {
             &self.owned.subject,
             &self.owned.instance,
             monitor_stop(signal, grace_period),
+            structured_log::runtime_exited,
         )
         .await
     }
@@ -1189,11 +1256,32 @@ async fn stop_monitored_runtime(
     subject: &str,
     instance: &str,
     stop: MonitorStop,
+    log_exit: fn(&PvPaths, &str, &str),
 ) -> Result<(), DaemonError> {
+    let postgres = subject_resource_name(subject) == "postgres";
     match stop_monitor_instance(paths, subject, instance, stop).await? {
+        MonitorStopped::Stopped(state) if postgres && state.exit != Some(MonitorExit::Code(0)) => {
+            Err(DaemonError::RuntimeCleanupUnproven {
+                pid: state.runtime_pid,
+                reason: format!(
+                    "Postgres ended with {}, so PV kept its records. {POSTGRES_RECOVERY}",
+                    exit_description(state.exit)
+                ),
+            })
+        }
         MonitorStopped::Stopped(state) => {
-            structured_log::runtime_exited(paths, subject, &exit_description(state.exit));
+            log_exit(paths, subject, &exit_description(state.exit));
             monitor::release_monitor(paths, subject).await
+        }
+        MonitorStopped::Unavailable
+            if postgres && !monitor::monitor_from_earlier_boot(paths, subject)? =>
+        {
+            Err(DaemonError::MonitorUnavailable {
+                subject: subject.to_owned(),
+                reason: format!(
+                    "PV could not confirm that Postgres shut down cleanly, so it kept its records. {POSTGRES_RECOVERY}"
+                ),
+            })
         }
         MonitorStopped::Unavailable => monitor::recover_monitor(paths, subject).await,
         MonitorStopped::Gone => Ok(()),
@@ -1304,6 +1392,47 @@ fn read_runtime_metadata(path: &Utf8Path) -> Result<Option<RuntimeMetadata>, Dae
     };
 
     Ok(Some(serde_json::from_str(&content)?))
+}
+
+fn runtime_metadata_for_adoption(path: &Utf8Path) -> Result<Option<RuntimeMetadata>, DaemonError> {
+    match read_runtime_metadata(path) {
+        Err(DaemonError::Json(_)) => Ok(None),
+        result => result,
+    }
+}
+
+pub(crate) enum PostgresLock {
+    EarlierBoot(Utf8PathBuf),
+    Live(Utf8PathBuf),
+    Stale,
+}
+
+pub(crate) fn read_postgres_lock(data: &Utf8Path) -> Result<Option<PostgresLock>, DaemonError> {
+    let path = data.join("postmaster.pid");
+    let Some(content) = read_optional_file(&path)? else {
+        return Ok(None);
+    };
+    let mut lines = content.lines();
+    let pid = lines
+        .next()
+        .and_then(|line| line.parse::<i32>().ok())
+        .and_then(i32::checked_abs)
+        .filter(|pid| *pid != 0)
+        .and_then(|pid| u32::try_from(pid).ok())
+        .ok_or_else(|| DaemonError::UnprovenPostgresLock { path: path.clone() })?;
+    // PostgreSQL stores the postmaster's Unix start time on line three. A PID can
+    // refer to an unrelated live process if the lock file survived a reboot.
+    if let Some(started_at) = lines.nth(1).and_then(|line| line.parse::<u64>().ok())
+        && started_at != 0
+        && started_at
+            < platform::current_boot_time_secs()?.saturating_sub(POSTGRES_BOOT_TIME_MARGIN_SECS)
+    {
+        return Ok(Some(PostgresLock::EarlierBoot(path)));
+    }
+    if platform::inspect_process_start_identity(pid)?.is_some() || !process_group_has_exited(pid)? {
+        return Ok(Some(PostgresLock::Live(path)));
+    }
+    Ok(Some(PostgresLock::Stale))
 }
 
 fn read_optional_file(path: &Utf8Path) -> Result<Option<String>, DaemonError> {
