@@ -26,8 +26,7 @@ pub(crate) enum Mysqld {
 }
 
 /// Handles `mysqld --no-defaults --initialize-insecure --datadir <dir> --basedir <dir>`, and
-/// `mysqld --no-defaults --datadir <dir> --bind-address=<address> --port <port> --mysqlx=0
-/// --skip-log-bin --socket <path> --init-file <path>`, which listens on TCP only.
+/// the running server, which listens on TCP only.
 pub(crate) async fn start(argv: &[String]) -> Result<Mysqld> {
     let options = Options::parse(argv)?;
     let Some(data_dir) = options.data_dir else {
@@ -96,9 +95,14 @@ impl Options {
                 "--port" => {
                     options.port = Some(value.parse().with_context(|| format!("port {value}"))?);
                 }
-                // The persona signs no one in and serves TCP only: no accounts, Unix socket or
-                // X Protocol.
-                "--basedir" | "--init-file" | "--socket" | "--mysqlx" => {}
+                // The persona only accepts TCP connections. Real MySQL checks server settings.
+                "--basedir"
+                | "--init-file"
+                | "--socket"
+                | "--mysqlx"
+                | "--max-connections"
+                | "--innodb-flush-log-at-trx-commit"
+                | "--default-time-zone" => {}
                 _ => bail!("unexpected mysqld argument {argument}"),
             }
         }

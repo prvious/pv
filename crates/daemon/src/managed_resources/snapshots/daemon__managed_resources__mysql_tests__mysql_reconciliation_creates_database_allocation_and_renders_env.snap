@@ -4,11 +4,66 @@ expression: snapshot
 ---
 (
     [
-        RecordedSqlAdminOperation {
-            engine: Mysql,
-            database: "project_app_db",
-            statement: "CREATE DATABASE IF NOT EXISTS `project_app_db`",
-        },
+        (
+            "unavailable",
+            [
+                RecordedSqlAdminOperation {
+                    engine: Mysql,
+                    database: "mysql",
+                    statement: "SELECT 1 FROM mysql.time_zone_name LIMIT 1",
+                },
+                RecordedSqlAdminOperation {
+                    engine: Mysql,
+                    database: "mysql",
+                    statement: "<tempdir>/home/.pv/resources/mysql/8.0/releases/8.0.35-pv1/bin/mysql_tzinfo_to_sql /usr/share/zoneinfo",
+                },
+                RecordedSqlAdminOperation {
+                    engine: Mysql,
+                    database: "project_app_db",
+                    statement: "CREATE DATABASE IF NOT EXISTS `project_app_db`",
+                },
+            ],
+        ),
+        (
+            "empty",
+            [
+                RecordedSqlAdminOperation {
+                    engine: Mysql,
+                    database: "mysql",
+                    statement: "SELECT 1 FROM mysql.time_zone_name LIMIT 1",
+                },
+                RecordedSqlAdminOperation {
+                    engine: Mysql,
+                    database: "mysql",
+                    statement: "<tempdir>/home/.pv/resources/mysql/8.0/releases/8.0.35-pv1/bin/mysql_tzinfo_to_sql /usr/share/zoneinfo",
+                },
+                RecordedSqlAdminOperation {
+                    engine: Mysql,
+                    database: "mysql",
+                    statement: "SELECT 1 FROM mysql.time_zone_name LIMIT 1",
+                },
+                RecordedSqlAdminOperation {
+                    engine: Mysql,
+                    database: "project_app_db",
+                    statement: "CREATE DATABASE IF NOT EXISTS `project_app_db`",
+                },
+            ],
+        ),
+        (
+            "populated",
+            [
+                RecordedSqlAdminOperation {
+                    engine: Mysql,
+                    database: "mysql",
+                    statement: "SELECT 1 FROM mysql.time_zone_name LIMIT 1",
+                },
+                RecordedSqlAdminOperation {
+                    engine: Mysql,
+                    database: "project_app_db",
+                    statement: "CREATE DATABASE IF NOT EXISTS `project_app_db`",
+                },
+            ],
+        ),
     ],
     "# >>> PV MANAGED\nAPP_URL=https://acme.test\nDATABASE_URL=mysql://root:password@127.0.0.1:<mysql_port>/project_app_db\nDB_DATABASE=project_app_db\nDB_HOST=127.0.0.1\nDB_PASSWORD=password\nDB_PORT=<mysql_port>\nDB_USERNAME=root\n# <<< PV MANAGED\n",
     ManagedResourceTrackRecord {
@@ -88,6 +143,9 @@ expression: snapshot
             String("<mysql_port>"),
             String("--mysqlx=0"),
             String("--skip-log-bin"),
+            String("--max-connections=300"),
+            String("--innodb-flush-log-at-trx-commit=2"),
+            String("--default-time-zone=+00:00"),
             String("--socket"),
             String("<tempdir>/home/.pv/run/resources/mysql-8.0.sock"),
             String("--init-file"),

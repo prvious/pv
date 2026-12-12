@@ -548,6 +548,17 @@ pub(crate) fn runtime_config_cleanup_failed(paths: &PvPaths, runtime: &str, erro
     );
 }
 
+pub(crate) fn mysql_time_zones_not_loaded(paths: &PvPaths, track: &str, error: &str) {
+    append_best_effort(
+        paths,
+        "warn",
+        "resource",
+        "mysql_time_zones_not_loaded",
+        "MySQL named time zones were not loaded",
+        &[("track", track), ("error", error)],
+    );
+}
+
 pub(crate) fn project_tls_maintenance_failed(paths: &PvPaths, project_id: &str, error: &str) {
     append_best_effort(
         paths,
