@@ -1994,8 +1994,7 @@ fn postgres_smoke_uses_pv_auth_and_validates_supplied_extensions() -> Result<()>
     assert!(psql_log.contains("cipher-algo=aes256"));
     assert!(psql_log.contains("NOT ssl_is_used()"));
     let bootstrap_summary = format!(
-        "initdb_username_pv_root={}\ninitdb_password_file={}\ninitdb_host_scram={}\ninitdb_local_trust={}\nlisten_tcp={}\nunix_sockets_disabled={}\nstarts={}\nstops={}",
-        initdb_log.contains("[--username][pv_root]"),
+        "initdb_password_file={}\ninitdb_host_scram={}\ninitdb_local_trust={}\nlisten_tcp={}\nunix_sockets_disabled={}\nstarts={}\nstops={}",
         initdb_log.contains("[--pwfile]"),
         initdb_log.contains("[--auth-host][scram-sha-256]"),
         initdb_log.contains("[--auth-local][trust]"),
@@ -5816,9 +5815,9 @@ done
 
 [ "$host" = 127.0.0.1 ] || exit 78
 case "$port" in '' | *[!0-9]*) exit 78 ;; esac
-[ "$user" = pv_root ] || exit 78
+[ "$user" = postgres ] || exit 78
 [ -n "$database" ] || exit 78
-[ "${PGPASSWORD:-}" = pv_local_password ] || exit 78
+[ "${PGPASSWORD:-}" = password ] || exit 78
 
 case "$sql" in
   "DROP DATABASE \"$database\"")

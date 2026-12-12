@@ -19,13 +19,13 @@ use resources::{
     ManagedResourceCommands, ManagedResourceInstall, ResourceAdapter, TargetPlatform,
     TrackSelector, mailpit_adapter, mysql_adapter, postgres_adapter, redis_adapter, rustfs_adapter,
 };
-use sqlx::mysql::{MySqlConnectOptions, MySqlPool};
+use sqlx::mysql::MySqlPool;
 use sqlx::postgres::PgPool;
 use state::{EnvContextValues, PvPaths};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
-use super::sql::{self, SqlAdminContext, SqlEngine};
+use super::sql::{self, SqlEngine};
 use super::tests::ManagedResourceFixtureGuard;
 use super::{ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, start_or_adopt_runtime};
 use crate::ProcessSupervisor;
@@ -166,20 +166,13 @@ async fn real_postgres_forced_exit_keeps_recovery_records() -> Result<()> {
     let track = postgres.track().as_str();
     let [port] = pv_fake::ports()?;
     let adapter = super::postgres::PostgresRuntimeAdapter::new(TargetPlatform::current()?);
-    let mut context = runtime_context(
+    let context = runtime_context(
         &paths,
         "postgres",
         track,
         postgres.current_artifact_path(),
         [("postgres", port)],
     );
-    context.env = adapter.resource_env(&context)?;
-    let admin = SqlAdminContext {
-        host: Ipv4Addr::LOCALHOST.to_string(),
-        port,
-        username: context.env.get("username").cloned().unwrap_or_default(),
-        password: context.env.get("password").cloned().unwrap_or_default(),
-    };
     let mut guard = ManagedResourceFixtureGuard::new(&paths)?;
     let outcome = async {
         let supervisor = ProcessSupervisor::new(paths.clone());
@@ -187,7 +180,7 @@ async fn real_postgres_forced_exit_keeps_recovery_records() -> Result<()> {
         let pending = start_or_adopt_runtime(&supervisor, spec.clone(), adapter.stop_signal(),
             adapter.readiness(&context)?, adapter.prepare_runtime(&paths, &context)).await?;
         pending.wait().await?;
-        let pool = PgPool::connect_with(sql::postgres_options(&admin)).await?;
+        let pool = PgPool::connect_with(sql::postgres_options(port)).await?;
         let mut connection = pool.acquire().await?;
         let backend_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *connection).await?;
@@ -502,27 +495,19 @@ async fn rustfs_serves_allocations(env: EnvContextValues) -> Result<()> {
 async fn postgres_contract(paths: &PvPaths, artifact_path: &Utf8Path, track: &str) -> Result<()> {
     let [port] = pv_fake::ports()?;
     let adapter = super::postgres::PostgresRuntimeAdapter::new(TargetPlatform::current()?);
-    let mut context = runtime_context(
+    let context = runtime_context(
         paths,
         "postgres",
         track,
         artifact_path,
         [("postgres", port)],
     );
-    // Fix the generated password up front, so the check signs in with the one `initdb` gets.
-    context.env = adapter.resource_env(&context)?;
-    let admin = SqlAdminContext {
-        host: Ipv4Addr::LOCALHOST.to_string(),
-        port,
-        username: context.env.get("username").cloned().unwrap_or_default(),
-        password: context.env.get("password").cloned().unwrap_or_default(),
-    };
 
     run_contract(
         paths,
         &adapter,
         context.clone(),
-        postgres_serves_allocations(&adapter, &context, admin),
+        postgres_serves_allocations(&adapter, &context, port),
     )
     .await
 }
@@ -531,25 +516,22 @@ async fn postgres_contract(paths: &PvPaths, artifact_path: &Utf8Path, track: &st
 async fn postgres_serves_allocations(
     adapter: &dyn ManagedResourceRuntimeAdapter,
     context: &ManagedResourceRuntimeContext,
-    admin: SqlAdminContext,
+    port: u16,
 ) -> Result<PgPool> {
     let database = "pv_contract";
     // PV's allocation step, run twice as reconciliation does for a Ready allocation. The second
     // run creates nothing only if the first database is found.
     for _attempt in 0..2 {
-        sql::create_database_if_missing(&admin, SqlEngine::Postgres, database).await?;
+        sql::create_database_if_missing(SqlEngine::Postgres, port, database).await?;
     }
-    let pool = PgPool::connect_with(sql::postgres_options(&admin)).await?;
+    let pool = PgPool::connect_with(sql::postgres_options(port)).await?;
     let duplicate = sql_state(
         sqlx::query("CREATE DATABASE \"pv_contract\"")
             .execute(&pool)
             .await,
     );
-    let wrong_password = SqlAdminContext {
-        password: "not-the-password".to_owned(),
-        ..admin.clone()
-    };
-    let refused = sql_state(PgPool::connect_with(sql::postgres_options(&wrong_password)).await);
+    let wrong_password = sql::postgres_options(port).password("not-the-password");
+    let refused = sql_state(PgPool::connect_with(wrong_password).await);
 
     ensure!(
         duplicate.as_deref() == Some("42P04"),
@@ -561,9 +543,9 @@ async fn postgres_serves_allocations(
     );
 
     let kept = "pv_contract_kept";
-    sql::create_database_if_missing(&admin, SqlEngine::Postgres, kept).await?;
+    sql::create_database_if_missing(SqlEngine::Postgres, port, kept).await?;
     // An app connected to the database doesn't stop cleanup.
-    let app = PgPool::connect_with(sql::postgres_options(&admin).database(database)).await?;
+    let app = PgPool::connect_with(sql::postgres_options(port).database(database)).await?;
     // Checked after each call: the first must finish the job, and a retried cleanup that runs
     // again after the database is gone must succeed.
     for attempt in 1..=2 {
@@ -619,29 +601,14 @@ async fn real_mysql_deletes_allocations(
 ) -> Result<()> {
     let [port] = pv_fake::ports()?;
     let adapter = super::mysql::MysqlRuntimeAdapter::new();
-    let mut context = runtime_context(paths, "mysql", track, artifact_path, [("mysql", port)]);
-    // Fix the generated password up front, so the check signs in with the one MySQL gets.
-    context.env = adapter.resource_env(&context)?;
-    let admin = SqlAdminContext {
-        host: Ipv4Addr::LOCALHOST.to_string(),
-        port,
-        username: context.env.get("username").cloned().unwrap_or_default(),
-        password: context.env.get("password").cloned().unwrap_or_default(),
-    };
+    let context = runtime_context(paths, "mysql", track, artifact_path, [("mysql", port)]);
 
     run_contract(paths, &adapter, context.clone(), async {
         let (deleted, kept) = ("pv_contract", "pv_contract_kept");
         for database in [deleted, kept] {
-            sql::create_database_if_missing(&admin, SqlEngine::Mysql, database).await?;
+            sql::create_database_if_missing(SqlEngine::Mysql, port, database).await?;
         }
-        let pool = MySqlPool::connect_with(
-            MySqlConnectOptions::new()
-                .host(&admin.host)
-                .port(admin.port)
-                .username(&admin.username)
-                .password(&admin.password),
-        )
-        .await?;
+        let pool = MySqlPool::connect(&adapter.resource_env(&context)?["url"]).await?;
         // A client's open transaction holds the database, so cleanup gives up rather than wait.
         sqlx::query("CREATE TABLE pv_contract.items (id INT)")
             .execute(&pool)

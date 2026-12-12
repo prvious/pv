@@ -3,7 +3,7 @@ source: crates/daemon/src/managed_resources/tests.rs
 expression: snapshot
 ---
 (
-    "# >>> PV MANAGED\nDATABASE_URL=postgres://pv_root:<postgres_password>@127.0.0.1:<postgres_port>/project_app_db\nDB_DATABASE=project_app_db\nDB_HOST=127.0.0.1\nDB_PASSWORD=<postgres_password>\nDB_PORT=<postgres_port>\nDB_USERNAME=pv_root\nPGHOST=127.0.0.1\nPGPASSWORD=<postgres_password>\nPGPORT=<postgres_port>\nPGUSER=pv_root\n# <<< PV MANAGED\n",
+    "# >>> PV MANAGED\nDATABASE_URL=postgres://postgres:password@127.0.0.1:<postgres_port>/project_app_db\nDB_DATABASE=project_app_db\nDB_HOST=127.0.0.1\nDB_PASSWORD=password\nDB_PORT=<postgres_port>\nDB_USERNAME=postgres\nPGHOST=127.0.0.1\nPGPASSWORD=password\nPGPORT=<postgres_port>\nPGUSER=postgres\n# <<< PV MANAGED\n",
     ManagedResourceTrackRecord {
         resource_name: "postgres",
         track: "16",
@@ -16,10 +16,10 @@ expression: snapshot
         ),
         env: {
             "host": "127.0.0.1",
-            "password": "<postgres_password>",
+            "password": "password",
             "port": "<postgres_port>",
-            "url": "postgres://pv_root:<postgres_password>@127.0.0.1:<postgres_port>",
-            "username": "pv_root",
+            "url": "postgres://postgres:password@127.0.0.1:<postgres_port>",
+            "username": "postgres",
         },
         usage_count: 1,
         removal_prune: false,
@@ -48,10 +48,10 @@ expression: snapshot
             env: {
                 "database": "project_app_db",
                 "host": "127.0.0.1",
-                "password": "<postgres_password>",
+                "password": "password",
                 "port": "<postgres_port>",
-                "url": "postgres://pv_root:<postgres_password>@127.0.0.1:<postgres_port>/project_app_db",
-                "username": "pv_root",
+                "url": "postgres://postgres:password@127.0.0.1:<postgres_port>/project_app_db",
+                "username": "postgres",
             },
             status: Ready,
             created_at: "<timestamp>",

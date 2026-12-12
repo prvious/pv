@@ -271,10 +271,8 @@ async fn monitor_stop_outlives_its_client_and_keeps_its_first_deadline() -> Resu
     harness.start(start).await?;
     // This fixture waits on an open client after SIGTERM. Its subject uses the ordinary policy.
     let address = wait_for_postgres_to_serve(&fake).await?;
-    let _client = PgConnection::connect(&format!(
-        "postgres://pv_root:test-password@{address}/postgres"
-    ))
-    .await?;
+    let _client =
+        PgConnection::connect(&format!("postgres://postgres:password@{address}/postgres")).await?;
     let instance = harness.instance()?;
 
     // The raw request disconnects as soon as it is accepted.
@@ -972,8 +970,8 @@ pub(super) fn postgres_stop_fixture(
     state::fs::ensure_user_dir(&data)?;
     for (file, value) in [
         ("PG_VERSION", "18\n"),
-        ("initdb.username", "pv_root"),
-        ("initdb.password", "test-password"),
+        ("initdb.username", "postgres"),
+        ("initdb.password", "password"),
         ("databases/postgres", ""),
     ] {
         state::fs::write_sensitive_file(&data.join(file), value)?;
