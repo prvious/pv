@@ -363,6 +363,8 @@ The last column is the difference that matters. You want the first group, where 
 - the job that changes stable's channel files runs only after your approval;
 - Cloudflare's bucket locks, set on the folders that hold published files, stop any script from overwriting or deleting them.
 
+The locks do not cover the channel files themselves, which have to stay writable. Until signing (section 3.13) is added, the approval is therefore a procedure, not a barrier: the beta job's token could still write stable's channel files. Signing closes it, because the signing key is available only to the approved job and PV rejects a channel file without a valid signature.
+
 **What happens to the staging bucket (decided).** It leaves the release flow and is kept only as a scratch area for testing changes to the release workflows themselves, with its own token that cannot touch the real bucket.
 
 ### 3.13 Signing
@@ -391,7 +393,13 @@ I had first recommended signing before production. You asked for what is needed 
 3. The approved release job signs the channel file and uploads the signature as a separate small file next to it.
 4. PV downloads both, checks the signature, then checks each file's checksum as it does today. The channel file already lists every checksum, so one signature covers everything.
 5. If the key is lost, restore it from the password manager. If both copies are gone, make a new key and users reinstall.
-6. If the key leaks, make a new one and ship a release, signed with the old key, that carries the new one.
+6. If the key leaks, make a new one and tell users to reinstall. A release signed with the leaked key cannot be trusted to announce the new one, because whoever holds the leaked key can sign a competing announcement.
+
+Three things still need designing at that step, all raised in review of this plan:
+
+- **The first install.** PV cannot check the install script, because PV is not installed yet when the script runs. The script must come from somewhere other than the release bucket (for example the repository on GitHub), and it must check the channel signature with the public key it carries before it runs anything it downloads.
+- **Old signed files replayed.** Someone who can write to the bucket could put back an older, validly signed channel file, for example one that still lists a withdrawn build. Installed copies refuse a channel file older than the last one they saw; fresh installs also need protection, such as an expiry date in the signed file.
+- **Key rotation.** Covered in step 6: a reinstall, or a second offline key added before there are users who cannot simply be messaged.
 
 About a day of work and nothing extra per release (Estimate). The checking code is a small, widely used library with no dependencies of its own, maintained by the author of the signing format.
 
@@ -467,15 +475,15 @@ You are the only user today, so none of this is urgent in calendar terms. It is 
 | 2.2 | Minimum PV version per resource artifact; the app manifest keeps its single minimum | Same | An artifact that is too new is skipped with the "run `pv update`" message | S |
 | 2.3 | Saved-manifest fallback on server errors; a breaking format gets a new address | Same | A simulated server error still lets an install proceed | S |
 | 2.4 | Channels: one bucket, permanent versioned files, a pair of channel files each for `stable` and `beta`, the channel saved as a machine setting, `--channel` on the install script and on `pv update` | The address and layout are what installed copies remember | Install with `--channel beta`: the tool and the daemon both read beta's files. Promoting changes what a stable install sees | M–L |
-| 2.5 | Approval before stable's channel files change; bucket locks on published files; PV refuses to install an older version | Cheap protection that does not depend on signing | A beta publish cannot change stable without approval; overwriting a published file is refused | S |
+| 2.5 | Approval before stable's channel files change; bucket locks on published files; PV refuses to install an older version | Cheap protection that does not depend on signing | Only the approved job writes stable's channel files; overwriting a published file is refused. Until 2.13, the beta job's token could still write stable's channel files (section 3.12) | S |
 | 2.6 | Cache headers on every upload (long-lived for permanent files, short for channel files); the install script also served at `/install` | Without headers Cloudflare may serve a stale channel file. The public address should be final from day one | The headers appear in a request; `/install` returns the script | S |
 | 2.7 | The withdrawal list in the repository; the two unread fields removed | Installed copies will read the withdrawal field for as long as they exist, so its meaning should be settled | Withdraw an artifact on beta and reverse it | M |
 | 2.8 | Scope cuts: Windows stubs and job, MySQL 8.0 | Each is far cheaper to remove before anyone depends on it | The Windows check is gone; the MySQL builds drop by a third | M |
-| 2.9 | The helper ships inside each app release under one version; helper-only releases are removed | It simplifies every later release | An ordinary update needs no password; a helper change prompts once | M |
+| 2.9 | The helper ships inside each app release under one version; helper-only releases are removed. The helper also accepts requests from the previous protocol version, so an app rolled back after a helper update keeps working (the same rule as the state database) | It simplifies every later release | An ordinary update needs no password; a helper change prompts once; a rolled-back app can still ask the newer helper to repair DNS | M |
 | 2.10 | Removed worktree data is kept for a configurable period, 12 hours by default (section 3.8) | Deleting data on a weak signal should not reach other users | Remove a worktree: `pv status` shows it waiting with a deletion time; `pv cleanup:run` deletes it now | M |
 | 2.11 | Build pgvector into the Postgres artifacts; delete the unused preload code | It is the one third-party extension you have asked for yourself (issue 353) | `CREATE EXTENSION vector` works in the built artifact | M |
 | 2.12 | Reinstall as upgrade (section 3.10): setup respects earlier uninstalls; a failed service takeover restarts the service and never starts a duplicate; a before-and-after check script | It is what makes "change anything and reinstall" true | The script reports identical projects, databases and service counts | S–M |
-| 2.13 | Signing with one key (section 3.13) | Only when the first other person is about to install | A tampered channel file is rejected | S–M |
+| 2.13 | Signing with one key, a trusted first install, and protection against replayed channel files (section 3.13) | Only when the first other person is about to install | A tampered or replayed channel file is rejected; the install script comes from outside the release bucket | M |
 | 2.14 | Finish Intel Mac support: build PHP and FrankenPHP for Intel, and include Intel in a full build of every resource | An Intel Mac cannot run a project today. Depends on the trial in step 1.3 | A full build produces every artifact for Intel; a project serves on an Intel Mac | M, if the trial passes |
 
 Steps 2.4 to 2.6 need you to do something outside the repository: bucket locks and cache rules in Cloudflare, and the approval rule on GitHub.
@@ -635,10 +643,17 @@ All eighteen were settled in discussion on 2026-12-07 and 2026-12-08. Two went a
 | 12 | `pv link` while the daemon is setting up the same project | Attach to that run, under the rule in section 3.7 that `pv link` fails only when setup itself fails |
 | 13 | Restart command | One `pv restart`; `daemon:restart` is removed |
 | 14 | `pv link` after setup already succeeded | Report ready and run nothing. **A new `pv hooks:run` command** runs the commands again on purpose. This was your idea, in place of the flag I proposed |
-| 15 | What DESIGN.md is for | Outcomes and safety promises only. Agents choose the simplest mechanics and note it |
+| 15 | What DESIGN.md is for | Outcomes, safety promises, and the few mechanisms that are themselves product decisions (for example, the gateway is Caddy). Agents choose the simplest mechanics and note it |
 | 16 | Withdrawing an artifact | A file in the repository. Chosen as the simplest: one small file replaces a record type, a storage folder and a sync step |
 | 17 | Failed worker elsewhere forcing a whole-system update | Rule removed |
 | 18 | Separate gateway validation step | Run the trial; drop the step only if it passes |
+| 19 | A machine's default PHP track | Recorded at setup; changes only with `pv php:use --global`. A newer manifest default applies to fresh machines |
+| 20 | Default services on `pv setup` | Added only if PV has never recorded that resource in any track, so a reinstall never brings back an uninstalled service |
+| 21 | Intel Macs | A local workaround for StaticPHP's export-list bug. StaticPHP problems are recorded as issues in this repository; nothing is reported upstream until the owner decides |
+| 22 | Pinning PHP build inputs | Pin only inputs that are not releases (built from a moving branch) and inputs PV's own fixes depend on. Everything else follows upstream's latest release; each build records what it used |
+| 23 | Release address | `blob.pv.prvious.dev`, on the `pv-main` bucket |
+| 24 | Stable promotion | The owner approves their own runs |
+| 25 | Moving installs to the new address | The owner reinstalls both laptops; no bridge from the staging feed |
 
 Signing (section 3.13) is not on this list because it is not a decision to make now: it is added once, right before anyone other than you installs PV.
 
@@ -729,9 +744,10 @@ Deferred findings, recorded so the later step picks them up:
 - After #538 and #548 both merge: `blocked_update_reason` must treat `ArtifactRequiresNewerPv` as a blocked track.
 - Channels: with bucket locks, a duplicate upload returns 409 `ObjectLockedByBucketPolicy` before `If-None-Match` is evaluated, so the retry logic from #535 must read back and compare on 409 as it does on 412.
 - Daemon: Mailpit, RustFS and Redis create or chmod data folders, and Redis rewrites its config, before the takeover check; move into deferred runtime preparation. If PV's `run/` records vanish while Redis runs, its port can be reassigned and a second Redis started.
+- Follow-up to step 2.12 (owns the "never a duplicate" promise): when a stateful resource's saved port is occupied and PV has no record of the process using it, refuse to start that resource and report the conflict with the command that fixes it, instead of moving it to a new port.
 - Step 5.5: CONTRIBUTING.md should say that integration-test crate roots carry `#![cfg(test)]` so the test exceptions in `clippy.toml` apply (#539).
 
-Decisions made while carrying out the plan:
+Decisions made while carrying out the plan (also recorded as rows 19 to 25 in section 6, where AGENTS.md gives them precedence over DESIGN.md):
 
 - A machine's default PHP track is recorded at setup and changes only with `pv php:use --global`; a newer manifest default applies to fresh machines (#545).
 - `pv setup` adds a default service only if PV has never recorded that resource in any track (#545).
