@@ -15,7 +15,7 @@ use resources::{
     ManagedResourceCommands, ManagedResourceInstall, ResourceAdapter, TargetPlatform,
     TrackSelector, mysql_adapter, postgres_adapter, redis_adapter,
 };
-use sqlx::mysql::MySqlPool;
+use sqlx::mysql::{MySqlDatabaseError, MySqlPool};
 use sqlx::postgres::PgPool;
 use state::{Database, PvPaths};
 
@@ -454,8 +454,13 @@ async fn real_mysql_deletes_allocations(
             adapter.delete_allocation(&context, &context.env, deleted),
         );
         for (operation, held) in [("create", create), ("drop", drop)] {
+            // ER_LOCK_WAIT_TIMEOUT: the held lock, not some other server error, stopped it.
             ensure!(
-                matches!(&held, Err(DaemonError::SqlAdmin(sqlx::Error::Database(_)))),
+                matches!(
+                    &held,
+                    Err(DaemonError::SqlAdmin(sqlx::Error::Database(error)))
+                        if error.downcast_ref::<MySqlDatabaseError>().number() == 1205
+                ),
                 "{operation} didn't give up on a held database: {held:?}"
             );
         }

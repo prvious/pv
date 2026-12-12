@@ -19,7 +19,7 @@ use super::{
 };
 #[cfg(test)]
 use super::{ManagedResourceInstallOptions, ManagedResourceRuntimeCatalog};
-use crate::{DaemonError, ProcessSpec};
+use crate::{DaemonError, ProcessSpec, structured_log};
 
 pub(crate) const RESOURCE_NAME: &str = "mysql";
 const ZONEINFO: &str = "/usr/share/zoneinfo";
@@ -196,7 +196,7 @@ impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
 
     fn reconcile_allocations<'a>(
         &'a self,
-        _paths: &'a PvPaths,
+        paths: &'a PvPaths,
         database: &'a mut Database,
         context: &'a ManagedResourceRuntimeContext,
         _resource_env: &'a EnvContextValues,
@@ -206,9 +206,19 @@ impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
             let port = required_mysql_port(context)?;
 
             // Reconciliation covers existing data directories and keeps health scans read-only.
-            self.admin
+            // Named zones are optional: a host without zone data, such as a minimal Linux
+            // install, must still get its databases.
+            if let Err(error) = self
+                .admin
                 .ensure_time_zones(port, &context.artifact_path)
-                .await?;
+                .await
+            {
+                structured_log::mysql_time_zones_not_loaded(
+                    paths,
+                    &context.track,
+                    &error.to_string(),
+                );
+            }
 
             for allocation in allocations {
                 self.admin
