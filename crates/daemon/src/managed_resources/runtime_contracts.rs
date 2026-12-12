@@ -299,13 +299,8 @@ async fn rustfs_deletes_allocations(
     let (deleted, kept) = ("acme-uploads", "acme-uploads-kept");
     let keys = ["a.txt", "nested/b.txt"];
     let client = super::rustfs::s3_client(env)?;
-    // Reconciliation also verifies an already-ready bucket.
-    for _attempt in 0..2 {
-        super::rustfs::create_bucket(&client, deleted).await?;
-        super::rustfs::verify_object_operations(env, deleted).await?;
-    }
-    super::rustfs::create_bucket(&client, kept).await?;
     for bucket in [deleted, kept] {
+        client.create_bucket().bucket(bucket).send().await?;
         for key in keys {
             client
                 .put_object()

@@ -1281,7 +1281,7 @@ PV manages RustFS buckets through S3-compatible APIs from PV's Rust code. PV sho
 
 PV uses path-style S3 addressing for local RustFS endpoints, such as `http://127.0.0.1:<port>/<bucket>`, instead of virtual-hosted bucket subdomains. This avoids extra local hostname, certificate, and Gateway routing requirements for buckets.
 
-After creating or confirming a RustFS Resource allocation bucket, PV checks that the bucket exists and is accessible with the credentials PV will render for the Project.
+After creating or confirming a RustFS Resource allocation bucket, PV checks that the bucket exists and is accessible with the credentials PV will render for the Project. This check leaves the bucket contents unchanged.
 
 Each Managed Resource uses a generic `allocations:` map for Project-specific Resource allocations. Allocation names are scoped to the Project and Managed Resource. PV does not require an allocation `type` field in v1.
 

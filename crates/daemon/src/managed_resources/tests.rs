@@ -23,7 +23,6 @@ use crate::{
     reconciliation::{EnqueueResult, ReconciliationQueue, ReconciliationScope},
 };
 use anyhow::{Context, Result, anyhow, bail};
-use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
@@ -2715,7 +2714,7 @@ async fn rustfs_reconciliation_creates_bucket_and_renders_env() -> Result<()> {
         (
             read_dotenv(&project)?,
             database.managed_resource_track("rustfs", RUSTFS_TRACK)?,
-            read_optional_rustfs_probe(&paths, &allocation.generated_name).await?,
+            rustfs_bucket_exists(&paths, &allocation.generated_name).await?,
             allocations,
             database.assigned_ports()?,
             database.runtime_observed_states()?,
@@ -2759,10 +2758,14 @@ async fn rustfs_ready_allocation_reconciliation_repairs_missing_bucket_and_prese
 
         (allocation.generated_name.clone(), allocation.env.clone())
     };
-    delete_rustfs_bucket(&paths, &bucket).await?;
+    // Deleting the bucket directly also verifies that reconciliation left it empty.
+    rustfs_client(&paths)?
+        .delete_bucket()
+        .bucket(&bucket)
+        .send()
+        .await?;
 
     reconcile_project_env_with_rustfs_runtime_catalog(&paths, &project.id).await?;
-    let repaired_probe = read_optional_rustfs_probe(&paths, &bucket).await?;
     let snapshot = {
         let database = Database::open(&paths)?;
         let allocations = database.resource_allocations(&project.id, "rustfs")?;
@@ -2774,17 +2777,11 @@ async fn rustfs_ready_allocation_reconciliation_repairs_missing_bucket_and_prese
             allocation.env, allocation_env_before,
             "Ready RustFS allocation env should not change during drift repair"
         );
-        assert_eq!(
-            repaired_probe,
-            Some("pv rustfs probe".to_string()),
-            "Ready RustFS allocation reconciliation should verify object access"
-        );
 
         (
             read_dotenv(&project)?,
             allocations,
             rustfs_bucket_exists(&paths, &bucket).await?,
-            repaired_probe,
         )
     };
 
@@ -3210,7 +3207,7 @@ async fn failed_ready_allocation_rechecks_block_unrelated_resource_env_refresh()
                 expected.updated_at.clone_from(&actual.updated_at);
             }
             phase_checks.extend([
-                ("real repair preserves allocation identity and env", repaired.0 == repaired_allocations && read_optional_rustfs_probe(&paths, &bucket).await? == Some("pv rustfs probe".to_owned())),
+                ("real repair preserves allocation identity and env", repaired.0 == repaired_allocations && rustfs_bucket_exists(&paths, &bucket).await?),
                 ("real repair renders pending env change", repaired.1 == initial.1.replace("REVISION=initial", "REVISION=changed") && repaired.2.as_ref().is_some_and(|state| state.status == ProjectEnvObservedStatus::Rendered)),
                 ("real repair covers both verified Projects", repaired_job.0 == JobStatus::Succeeded && repaired_job.2 == BTreeSet::from([
                     ("resource".to_owned(), "rustfs:1.0".to_owned()), ("project".to_owned(), healthy.id.clone()), ("project".to_owned(), broken.id.clone()),
@@ -4822,20 +4819,6 @@ fn rustfs_client(paths: &PvPaths) -> Result<aws_sdk_s3::Client> {
     Ok(super::rustfs::s3_client(&track.env)?)
 }
 
-/// Removes a bucket and its probe behind PV's back.
-async fn delete_rustfs_bucket(paths: &PvPaths, bucket: &str) -> Result<()> {
-    let client = rustfs_client(paths)?;
-    client
-        .delete_object()
-        .bucket(bucket)
-        .key(super::rustfs::PROBE_OBJECT)
-        .send()
-        .await?;
-    client.delete_bucket().bucket(bucket).send().await?;
-
-    Ok(())
-}
-
 async fn stop_recorded_rustfs_runtime(paths: &PvPaths) -> Result<()> {
     if let Some(process) = ProcessSupervisor::new(paths.clone())
         .adopt_recorded(&paths.resource_runtime_metadata("rustfs", RUSTFS_TRACK))?
@@ -4871,22 +4854,6 @@ async fn rustfs_bucket_exists(paths: &PvPaths, bucket: &str) -> Result<bool> {
         {
             Ok(false)
         }
-        Err(error) => Err(error.into()),
-    }
-}
-
-async fn read_optional_rustfs_probe(paths: &PvPaths, bucket: &str) -> Result<Option<String>> {
-    let probe = rustfs_client(paths)?
-        .get_object()
-        .bucket(bucket)
-        .key(super::rustfs::PROBE_OBJECT)
-        .send()
-        .await;
-    match probe {
-        Ok(output) => Ok(Some(String::from_utf8(
-            output.body.collect().await?.to_vec(),
-        )?)),
-        Err(error) if matches!(error.code(), Some("NoSuchKey" | "NoSuchBucket")) => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
