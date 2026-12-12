@@ -3028,8 +3028,8 @@ impl BackingBuildRecipe {
             Self {
                 resource: "rustfs",
                 track: "1",
-                upstream_version: "1.0.0-beta.7",
-                artifact_version: "1.0.0-beta.7-pv1",
+                upstream_version: "1.0.0-beta.9",
+                artifact_version: "1.0.0-beta.9-pv1",
                 platform: "darwin-arm64",
                 source_kind: BackingSourceKind::ZipBinary,
                 signed_files: &["rustfs"],
@@ -3796,7 +3796,7 @@ fn run_mailpit_build_recipe_smoke(
 fn run_rustfs_build_recipe_smoke(
     options: BackingBuildRecipeOptions<'_>,
 ) -> Result<BackingBuildRecipeRun> {
-    run_backing_build_recipe_smoke("rustfs", "1.0.0-beta.7", "rustfs", "zip", options)
+    run_backing_build_recipe_smoke("rustfs", "1.0.0-beta.9", "rustfs", "zip", options)
 }
 
 fn run_backing_build_recipe_smoke(

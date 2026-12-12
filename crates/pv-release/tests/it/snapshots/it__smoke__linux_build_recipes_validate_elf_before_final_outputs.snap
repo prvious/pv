@@ -42,13 +42,13 @@ expression: summaries
     (
         "rustfs",
         false,
-        "archive=rustfs-1.0.0-beta.7-pv1-<native-platform>.tar.gz record=rustfs-1.0.0-beta.7-pv1-<native-platform>.json smoke=smoke.sh\n",
+        "archive=rustfs-1.0.0-beta.9-pv1-<native-platform>.tar.gz record=rustfs-1.0.0-beta.9-pv1-<native-platform>.json smoke=smoke.sh\n",
         "",
     ),
     (
         "rustfs",
         true,
         "",
-        "error: <out>/work/rustfs-1.0.0-beta.7-pv1-<native-platform>/rustfs-1.0.0-beta.7-pv1-<native-platform>/bin/rustfs ELF library search path is not ORIGIN-relative: /tmp/build/lib\n",
+        "error: <out>/work/rustfs-1.0.0-beta.9-pv1-<native-platform>/rustfs-1.0.0-beta.9-pv1-<native-platform>/bin/rustfs ELF library search path is not ORIGIN-relative: /tmp/build/lib\n",
     ),
 ]

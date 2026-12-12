@@ -30,6 +30,6 @@ expression: summaries
         [
             "rustfs",
         ],
-        "archive=rustfs-1.0.0-beta.7-pv1-darwin-arm64.tar.gz record=rustfs-1.0.0-beta.7-pv1-darwin-arm64.json smoke=smoke.sh\n",
+        "archive=rustfs-1.0.0-beta.9-pv1-darwin-arm64.tar.gz record=rustfs-1.0.0-beta.9-pv1-darwin-arm64.json smoke=smoke.sh\n",
     ),
 ]

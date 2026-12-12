@@ -12,24 +12,24 @@ payload_paths = ["bin/rustfs"]
 
 [[tracks]]
 name = "1"
-upstream_version = "1.0.0-beta.7"
+upstream_version = "1.0.0-beta.9"
 
 [[tracks.sources]]
 platform = "darwin-arm64"
-source_url = "https://github.com/rustfs/rustfs/releases/download/1.0.0-beta.7/rustfs-macos-aarch64-v1.0.0-beta.7.zip"
-source_sha256 = "8ff8db2068db450b22c4dbaa86b7abcf35110307f8e036aa83db387f540a2b53"
+source_url = "https://github.com/rustfs/rustfs/releases/download/1.0.0-beta.9/rustfs-macos-aarch64-v1.0.0-beta.9.zip"
+source_sha256 = "a51844a9ed881b026bea2204162b0c4929f15aa2763c5a5a1117e06923393590"
 
 [[tracks.sources]]
 platform = "darwin-amd64"
-source_url = "https://github.com/rustfs/rustfs/releases/download/1.0.0-beta.7/rustfs-macos-x86_64-v1.0.0-beta.7.zip"
-source_sha256 = "b45cd47c3b3c903ab31b2b6d936be474d5ee64527a40271e7817dd6c961d5387"
+source_url = "https://github.com/rustfs/rustfs/releases/download/1.0.0-beta.9/rustfs-macos-x86_64-v1.0.0-beta.9.zip"
+source_sha256 = "93c860bfb32df84acad556786d2fbae8317b9c8df8cf449b9e97d7eaa1fdba11"
 
 [[tracks.sources]]
 platform = "linux-amd64"
-source_url = "https://github.com/rustfs/rustfs/releases/download/1.0.0-beta.7/rustfs-linux-x86_64-musl-v1.0.0-beta.7.zip"
-source_sha256 = "f13bc89efa7881a199bf286390a89c7320ee2e52d90c341affd41bc5e7ba2677"
+source_url = "https://github.com/rustfs/rustfs/releases/download/1.0.0-beta.9/rustfs-linux-x86_64-musl-v1.0.0-beta.9.zip"
+source_sha256 = "244e1fe098456938627f5cebbeed76033c7c862fec4dc52c386e4577a7edca39"
 
 [[tracks.sources]]
 platform = "linux-arm64"
-source_url = "https://github.com/rustfs/rustfs/releases/download/1.0.0-beta.7/rustfs-linux-aarch64-musl-v1.0.0-beta.7.zip"
-source_sha256 = "989552479bfb2cc8e1ffa3af9c95da072d082a2e7124f54a1af1b1dcb68264ce"
+source_url = "https://github.com/rustfs/rustfs/releases/download/1.0.0-beta.9/rustfs-linux-aarch64-musl-v1.0.0-beta.9.zip"
+source_sha256 = "2b863c36d31ed1ed8708108f92a0f59d510d2a213b64d02ca5310577afb1c7c5"
