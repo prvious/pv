@@ -33,6 +33,9 @@ check_extensions() {
       sub(/^[[:space:]]+/, "")
       sub(/[[:space:]]+$/, "")
       extension = tolower($0)
+      if (extension == "zend opcache") {
+        extension = "opcache"
+      }
       if (extension == "" || extension ~ /^\[[^]]+\]$/) {
         next
       }

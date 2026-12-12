@@ -344,7 +344,8 @@ case "$1" in
       'Reflection' \
       'standard' \
       'json' \
-      '[Zend Modules]'
+      '[Zend Modules]' \
+      'Zend OPcache'
     ;;
   -r) exit 0 ;;
   *) exit 99 ;;
@@ -356,7 +357,7 @@ esac
     let output = StdCommand::new(smoke_hook)
         .arg(&artifact_root)
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("PV_EXPECTED_EXTENSIONS", "json,pdo,phar,simplexml")
+        .env("PV_EXPECTED_EXTENSIONS", "json,opcache,pdo,phar,simplexml")
         .env("PV_UPSTREAM_VERSION", "8.4.20")
         .output()?;
 

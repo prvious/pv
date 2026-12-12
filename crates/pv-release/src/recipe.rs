@@ -22,6 +22,8 @@ const REQUIRED_PHP_EXTENSIONS: &[&str] = &[
     "json",
     "libxml",
     "mbstring",
+    "mysqli",
+    "opcache",
     "openssl",
     "pcntl",
     "pcre",
