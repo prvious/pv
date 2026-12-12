@@ -1,6 +1,8 @@
 //! Terminal ownership tests: run the real `pv` binary in a pseudo-terminal,
 //! press keys, and snapshot the screen a user would see.
 
+#![cfg(test)]
+
 use std::io::{Read, Write};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;

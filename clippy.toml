@@ -108,17 +108,12 @@ disallowed-methods = [
   { path = "tokio::time::interval_at", reason = "use platform::clock, so a test can move PV's time and every real wait is named" },
 ]
 
-disallowed-macros = [
-  { path = "std::dbg", reason = "remove debug output before commit" },
-  { path = "std::eprint", reason = "use PV output helpers or tracing" },
-  { path = "std::eprintln", reason = "use PV output helpers or tracing" },
-  { path = "std::print", reason = "use PV output helpers or tracing" },
-  { path = "std::println", reason = "use PV output helpers or tracing" },
-]
-
 accept-comment-above-attributes = true
+allow-dbg-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-print-in-tests = true
+allow-unwrap-in-tests = true
 avoid-breaking-exported-api = false
 enum-variant-size-threshold = 128
-pass-by-value-size-limit = 64
-stack-size-threshold = 131072
 too-large-for-stack = 4096

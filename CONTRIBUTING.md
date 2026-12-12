@@ -14,7 +14,7 @@ Use typed error variants when PV needs different behavior for different failures
 
 Tests should prefer asserting typed error variants over substring assertions when the error comes from a domain crate.
 
-Avoid `panic!`, `unreachable!`, `.unwrap()`, and `.expect()` in production code. Propagate or handle fallible behavior explicitly.
+In production, propagate or handle errors explicitly. Use `.expect("why this cannot fail")` only for real invariants. Tests may freely use `panic!`, `unreachable!`, `.unwrap()`, and `.expect()`.
 
 ## Testing
 
@@ -211,13 +211,13 @@ shellcheck <script>
 cargo shear
 ```
 
-Treat Clippy warnings as issues to fix, not as pre-existing noise.
+Clippy reports warnings in local runs by default. CI passes `-D warnings` to make them errors.
 
-The root `clippy.toml` configures PV-specific lint behavior. It intentionally disallows direct use of risky primitives such as raw filesystem methods, raw process spawning, raw environment access, direct terminal printing, direct timers (see [Time in Tests](#time-in-tests)), `dbg!`, and unsafe zero-initialization.
+The root `clippy.toml` restricts raw filesystem methods, process spawning, environment access, timers (see [Time in Tests](#time-in-tests)), and unsafe zero-initialization. The workspace also checks direct printing and `dbg!` in production and requires `SAFETY` comments for unsafe blocks. Tests may print and use `dbg!`.
 
 Use PV helpers instead, so permissions, atomic writes, injected test homes, process ownership checks, structured output, and diagnostics stay consistent.
 
-`clippy.toml` configures these lint details, and the Cargo workspace enables the policy through `[workspace.lints.clippy]`. Every workspace package should opt in with `[lints] workspace = true`, so CI and local checks only need `-D warnings`.
+The Cargo workspace enables these lints through `[workspace.lints.clippy]`. Every workspace package should opt in with `[lints] workspace = true`.
 
 If a lint must be silenced, prefer `#[expect(...)]` over `#[allow(...)]`, and keep the reason local and specific.
 

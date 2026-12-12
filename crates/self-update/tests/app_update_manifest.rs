@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use anyhow::Result;
 use insta::{Settings, assert_debug_snapshot};
 use self_update::{AppUpdateManifest, AppUpdateManifestError, AppUpdatePlatform, AppUpdateVersion};

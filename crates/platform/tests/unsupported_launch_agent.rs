@@ -1,3 +1,4 @@
+#![cfg(test)]
 #![cfg(target_os = "windows")]
 
 use camino::Utf8Path;

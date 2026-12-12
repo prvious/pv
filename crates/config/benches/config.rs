@@ -1,5 +1,3 @@
-#![allow(clippy::expect_used)]
-
 use std::collections::BTreeMap;
 
 use camino::Utf8Path;
