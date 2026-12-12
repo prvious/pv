@@ -12,9 +12,11 @@ RUN apt-get update \
         python3 re2c unzip xz-utils \
     && rm -rf /var/lib/apt/lists/*
 
+COPY rust-toolchain.toml /
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup.sh \
-    && sh /tmp/rustup.sh -y --profile minimal --default-toolchain stable \
+    && sh /tmp/rustup.sh -y --default-toolchain none \
     && rm /tmp/rustup.sh \
+    && rustc --version \
     && case "$TARGETARCH" in \
         amd64) nextest_platform=linux ;; \
         arm64) nextest_platform=linux-arm ;; \

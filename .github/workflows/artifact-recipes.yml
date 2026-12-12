@@ -71,7 +71,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        run: rustc --version
 
       - name: Validate selected inputs
         env:
@@ -170,7 +170,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        run: rustc --version
 
       - name: Install PHP runtime dependency
         run: |
@@ -290,7 +290,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        run: rustc --version
 
       - name: Build Caddy artifact
         env:
@@ -358,7 +358,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        run: rustc --version
 
       - name: Install PHP runtime dependency
         run: |
@@ -433,7 +433,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        run: rustc --version
 
       - name: Build Redis artifact
         env:
@@ -501,7 +501,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        run: rustc --version
 
       - name: Build MySQL artifact
         env:
@@ -650,7 +650,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        run: rustc --version
 
       - name: Download validated OpenSSL bundle
         uses: actions/download-artifact@v8
@@ -776,7 +776,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        run: rustc --version
 
       - name: Build Mailpit artifact
         env:
@@ -844,7 +844,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        run: rustc --version
 
       - name: Build RustFS artifact
         env:
