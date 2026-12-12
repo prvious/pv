@@ -48,7 +48,10 @@ use crate::{
 };
 
 const RESOURCE_HOST: &str = "127.0.0.1";
-/// How long a managed resource gets to become ready after PV starts or adopts it.
+/// Give a newly started database time to replay its logs before we stop it for failing readiness.
+pub(crate) const RESOURCE_STARTUP_TIMEOUT: Limit =
+    Limit::new("resource startup", Duration::from_secs(120));
+/// Adoption and checks of an already running resource use the shorter budget.
 pub(crate) const RESOURCE_READINESS_TIMEOUT: Limit =
     Limit::new("resource readiness", Duration::from_secs(15));
 const ASYNC_READINESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -2309,14 +2312,17 @@ struct PendingManagedResourceReadiness {
 
 impl PendingManagedResourceReadiness {
     async fn wait(mut self) -> Result<(), DaemonError> {
-        let readiness_wait = wait_for_managed_resource_readiness(&self.readiness);
         let Some(mut process) = self.process.take() else {
-            return readiness_wait.await;
+            return wait_for_managed_resource_readiness(
+                &self.readiness,
+                &RESOURCE_READINESS_TIMEOUT,
+            )
+            .await;
         };
         if let Err(error) = wait_for_started_runtime_readiness(
             &mut process,
             &self.spec.name,
-            readiness_wait,
+            wait_for_managed_resource_readiness(&self.readiness, &RESOURCE_STARTUP_TIMEOUT),
             RESOURCE_PROCESS_EXIT_POLL_INTERVAL,
         )
         .await
@@ -2345,26 +2351,23 @@ impl PendingManagedResourceReadiness {
 
 async fn wait_for_managed_resource_readiness(
     readiness: &ManagedResourceReadiness,
+    budget: &Limit,
 ) -> Result<(), DaemonError> {
     match readiness {
-        ManagedResourceReadiness::TcpHttp(check) => {
-            wait_for_readiness(check.clone(), &RESOURCE_READINESS_TIMEOUT).await
-        }
-        ManagedResourceReadiness::Async(check) => wait_for_async_readiness(check).await,
+        ManagedResourceReadiness::TcpHttp(check) => wait_for_readiness(check.clone(), budget).await,
+        ManagedResourceReadiness::Async(check) => wait_for_async_readiness(check, budget).await,
     }
 }
 
 async fn wait_for_async_readiness(
     readiness: &AsyncManagedResourceReadiness,
+    budget: &Limit,
 ) -> Result<(), DaemonError> {
-    let deadline = Deadline::after(&RESOURCE_READINESS_TIMEOUT);
+    let deadline = Deadline::after(budget);
 
     // Check at least once, even when the budget passed before the first check could start.
     let last_error = loop {
-        let error = match deadline
-            .timeout(&RESOURCE_READINESS_TIMEOUT, (readiness.check)())
-            .await
-        {
+        let error = match deadline.timeout(budget, (readiness.check)()).await {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(error)) => error.to_string(),
             Err(elapsed) => break elapsed.to_string(),
@@ -2377,7 +2380,7 @@ async fn wait_for_async_readiness(
 
     Err(DaemonError::ReadinessTimedOut {
         check: format!("async:{}", readiness.name),
-        timeout_ms: RESOURCE_READINESS_TIMEOUT.duration().as_millis(),
+        timeout_ms: budget.duration().as_millis(),
         last_error: Some(last_error),
     })
 }

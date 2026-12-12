@@ -13,7 +13,7 @@ use crate::{
     managed_resources::{
         ManagedResourceAllocationFuture, ManagedResourceInstallOptions, ManagedResourcePortSpec,
         ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeCatalog,
-        ManagedResourceRuntimeContext, RESOURCE_READINESS_TIMEOUT,
+        ManagedResourceRuntimeContext, RESOURCE_READINESS_TIMEOUT, RESOURCE_STARTUP_TIMEOUT,
         mysql::{RecordingMysqlAdmin, mysql_runtime_catalog_with_recording_admin},
         reconcile_persisted_resource_track_for_projects_with_progress,
         redis::RedisRuntimeAdapter,
@@ -3313,6 +3313,41 @@ async fn rustfs_runtime_receives_private_credentials_without_persisting_them() -
 }
 
 #[tokio::test]
+async fn adopted_resource_keeps_the_short_readiness_timeout() -> Result<()> {
+    let tempdir = tempdir()?;
+    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let project = link_project(
+        &paths,
+        &tempdir.path().join("project"),
+        "acme.test",
+        "mailpit:\n  version: '1.0'\n",
+    )?;
+    let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
+    seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
+    seed_mailpit_runtime_ports(&paths, FAKE_MAILPIT_TRACK)?;
+    reconcile_project_env_with_fake_runtime_catalog(&paths, &project.id).await?;
+
+    // Keep the process spec identical but request a route the running fake does not serve.
+    let catalog = super::fake_unready_runtime_catalog(OFFLINE_TEST_MANIFEST_URL)?;
+    let clock = clock::install_fake_for_test();
+    let (result, advanced) = tokio::join!(
+        crate::project_env::reconcile_project_env_with_catalog(&paths, &project.id, &catalog),
+        clock.advance_when_waiting(&RESOURCE_READINESS_TIMEOUT),
+    );
+    advanced?;
+    runtimes.cleanup().await?;
+    assert!(matches!(
+        result,
+        Err(DaemonError::ReadinessTimedOut {
+            timeout_ms: 15_000,
+            ..
+        })
+    ));
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn demanded_resource_records_failed_runtime_when_readiness_fails_before_env_rendering()
 -> Result<()> {
     let tempdir = tempdir()?;
@@ -4506,7 +4541,7 @@ async fn reconcile_project_env_with_unready_fake_runtime_catalog(
     project_id: &str,
 ) -> Result<(), DaemonError> {
     let catalog = super::fake_unready_runtime_catalog(resources::default_artifact_manifest_url())?;
-    clock::install_fake_for_test().advance_when_waiting_in_background(&RESOURCE_READINESS_TIMEOUT);
+    clock::install_fake_for_test().advance_when_waiting_in_background(&RESOURCE_STARTUP_TIMEOUT);
 
     crate::project_env::reconcile_project_env_with_catalog(paths, project_id, &catalog).await?;
 
@@ -4549,7 +4584,7 @@ async fn reconcile_project_env_with_unready_postgres_runtime_catalog(
                 clock::poll(Duration::from_millis(10)).await;
             }
             fake_clock
-                .advance_when_waiting(&RESOURCE_READINESS_TIMEOUT)
+                .advance_when_waiting(&RESOURCE_STARTUP_TIMEOUT)
                 .await?;
             Ok::<_, anyhow::Error>(())
         }),
