@@ -2283,7 +2283,7 @@ fn mysql_build_recipe_builds_openssl_prefix_for_cmake() -> Result<()> {
     assert!(run.record_json.is_some(), "MySQL record was not written");
     assert_eq!(
         run.validate_log,
-        "archive=mysql-8.4.13-pv2-darwin-arm64.tar.gz record=mysql-8.4.13-pv2-darwin-arm64.json smoke=smoke.sh\n"
+        "archive=mysql-8.4.13.1-pv2-darwin-arm64.tar.gz record=mysql-8.4.13.1-pv2-darwin-arm64.json smoke=smoke.sh\n"
     );
     let cmake_log = run.cmake_log.replace(&run.openssl_prefix, "<openssl>");
     let cmake_log = cmake_log.replace(&run.bison_executable, "<bison>");
@@ -2932,7 +2932,7 @@ impl Default for MysqlBuildRecipeOptions {
     fn default() -> Self {
         Self {
             track: "8.4",
-            upstream_version: "8.4.13",
+            upstream_version: "8.4.13.1",
             install_broken_plugin_symlink: false,
             install_broken_required_symlink: false,
         }

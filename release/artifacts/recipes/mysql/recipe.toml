@@ -18,9 +18,9 @@ source_sha256 = "e0d1a98ae5188c6a4efed74c74ff28115d4b791bc9d591a78e14d20aded6734
 
 [[tracks]]
 name = "8.4"
-upstream_version = "8.4.13"
-source_url = "https://cdn.mysql.com/Downloads/MySQL-8.4/mysql-8.4.13.tar.gz"
-source_sha256 = "f6ddc7f7fb6462bab8b533b13c06af3fff57fa9ca12259b81ab13cd9930b9d58"
+upstream_version = "8.4.13.1"
+source_url = "https://cdn.mysql.com/Downloads/MySQL-8.4/mysql-8.4.13.1.tar.gz"
+source_sha256 = "e4b78afe83375e672f674662725049e17db17db2fb18060c64933e54e1ec6502"
 
 [[tracks]]
 name = "9.7"
