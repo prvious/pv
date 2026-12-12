@@ -1,0 +1,26 @@
+[package]
+name = "pv-perf"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+default-run = "pv-perf"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+camino = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+state = { path = "../../crates/state" }
+resources = { path = "../../crates/resources" }
+
+[dev-dependencies]
+camino-tempfile = { workspace = true }
+divan = { version = "4.7.0", package = "codspeed-divan-compat" }
+
+[[bench]]
+name = "state"
+harness = false
