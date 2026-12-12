@@ -1,0 +1,96 @@
+---
+source: crates/pv-release/tests/it/app_publication.rs
+expression: failures
+---
+[
+    (
+        "drop flag for a platform absent from both manifests",
+        CommandFailure {
+            status_code: Some(
+                1,
+            ),
+            stdout: "",
+            stderr: "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/current-pv-app-manifest.json`: `--drop-platform linux-amd64` does not match a platform being dropped\n",
+        },
+    ),
+    (
+        "drop flag for a platform still published",
+        CommandFailure {
+            status_code: Some(
+                1,
+            ),
+            stdout: "",
+            stderr: "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/current-pv-app-manifest.json`: `--drop-platform darwin-arm64` does not match a platform being dropped\n",
+        },
+    ),
+    (
+        "drop flag for the first publication",
+        CommandFailure {
+            status_code: Some(
+                1,
+            ),
+            stdout: "",
+            stderr: "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/candidate-records`: `--drop-platform darwin-arm64` does not match a platform being dropped because there is no current app manifest\n",
+        },
+    ),
+    (
+        "platform removed at the same version",
+        CommandFailure {
+            status_code: Some(
+                1,
+            ),
+            stdout: "",
+            stderr: "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/current-pv-app-manifest.json`: candidate app release omits darwin-amd64 from the current app manifest. Pass `--drop-platform <platform>` for each intentional removal\n",
+        },
+    ),
+    (
+        "platform removed at a newer version",
+        CommandFailure {
+            status_code: Some(
+                1,
+            ),
+            stdout: "",
+            stderr: "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/current-pv-app-manifest.json`: candidate app release omits darwin-amd64 from the current app manifest. Pass `--drop-platform <platform>` for each intentional removal\n",
+        },
+    ),
+    (
+        "minimum PV version changed",
+        CommandFailure {
+            status_code: Some(
+                1,
+            ),
+            stdout: "",
+            stderr: "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/current-pv-app-manifest.json`: equal-version app publication must preserve minimum_pv_version\n",
+        },
+    ),
+    (
+        "base URL changed",
+        CommandFailure {
+            status_code: Some(
+                1,
+            ),
+            stdout: "",
+            stderr: "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/candidate-records/pv-darwin-amd64.json`: equal-version app publication must preserve the current darwin-amd64 app asset\n",
+        },
+    ),
+    (
+        "app binary changed",
+        CommandFailure {
+            status_code: Some(
+                1,
+            ),
+            stdout: "",
+            stderr: "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/candidate-records/pv-darwin-arm64.json`: equal-version app publication must preserve the current darwin-arm64 app asset\n",
+        },
+    ),
+    (
+        "helper protocol changed",
+        CommandFailure {
+            status_code: Some(
+                1,
+            ),
+            stdout: "",
+            stderr: "Error: failed to stage app publication\n\nCaused by:\n    invalid publication input `<tempdir>/candidate-records/pv-darwin-amd64.json`: a helper protocol change requires a newer app version\n",
+        },
+    ),
+]

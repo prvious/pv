@@ -2,6 +2,7 @@ use anyhow::Context;
 use camino::{Utf8Path, Utf8PathBuf};
 use clap::{Parser, Subcommand};
 use resources::ArtifactPlatform;
+use self_update::AppUpdatePlatform;
 use std::io::{self, Write};
 
 use crate::app::WriteAppReleaseRecordRequest;
@@ -87,6 +88,9 @@ enum Command {
         current_app_manifest: Option<Utf8PathBuf>,
         #[arg(long)]
         current_app_installer: Option<Utf8PathBuf>,
+        /// Allow omitting a previously published platform. Repeat for each platform to drop.
+        #[arg(long = "drop-platform", value_name = "PLATFORM", value_parser = AppUpdatePlatform::parse)]
+        drop_platforms: Vec<AppUpdatePlatform>,
     },
     GenerateRecipeFixtures {
         #[arg(long)]
@@ -283,6 +287,7 @@ pub fn run() -> anyhow::Result<()> {
             base_url,
             current_app_manifest,
             current_app_installer,
+            drop_platforms,
         } => crate::app_publication::stage_app_publication(&AppPublicationRequest {
             source_binaries,
             candidate_records,
@@ -291,6 +296,7 @@ pub fn run() -> anyhow::Result<()> {
             base_url,
             current_app_manifest,
             current_app_installer,
+            drop_platforms,
         })
         .context("failed to stage app publication"),
         Command::GenerateRecipeFixtures {
