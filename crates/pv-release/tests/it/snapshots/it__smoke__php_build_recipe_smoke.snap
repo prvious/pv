@@ -16,5 +16,7 @@ StaticPHP artifact	Version or archive	SHA-1 or Git commit
 go-xcaddy	go1.26	go-hash
 zlib	1.4	zlib-hash
 
+xcaddy binary SHA-256  d983787cfe40238cad2deeced1ae291a84a618eb30ccf35f2099d5c3a8dfd1f0
+
 FrankenPHP Go modules
 	dep	github.com/caddyserver/caddy/v2	v2.10.0	h1:fixture

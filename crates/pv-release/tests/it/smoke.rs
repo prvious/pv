@@ -7,6 +7,7 @@ use flate2::write::GzEncoder;
 use insta::{assert_debug_snapshot, assert_snapshot};
 use platform::clock;
 use pv_release::ReleaseError;
+use pv_release::archive::validate_archive;
 use pv_release::smoke::{SMOKE_HOOK_TIMEOUT, run_smoke_hook};
 use resources::TargetPlatform;
 use serde_json::Value;
@@ -1015,6 +1016,20 @@ fn php_build_recipe_rejects_mismatched_staticphp_checksum() -> Result<()> {
     assert_eq!(run.output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&run.output.stderr).contains("checksum mismatch"));
     assert!(run.spc_log.is_empty());
+    Ok(())
+}
+
+#[test]
+fn php_build_recipe_rejects_xcaddy_replaced_by_staticphp() -> Result<()> {
+    let run = run_php_build_recipe_smoke_with_options(BuildRecipeOptions {
+        replace_xcaddy: true,
+        ..default_build_recipe_options()
+    })?;
+
+    assert_eq!(run.output.status.code(), Some(1));
+    assert!(!run.spc_log.is_empty());
+    assert!(run.validate_log.is_empty());
+    assert!(!run.php_archive_exists && !run.frankenphp_archive_exists);
     Ok(())
 }
 
@@ -2956,6 +2971,7 @@ struct BuildRecipeOptions<'a> {
     platform: &'a str,
     invalid_elf: bool,
     invalid_staticphp_checksum: bool,
+    replace_xcaddy: bool,
     lipo_archs: &'a str,
     macho_minos: &'a str,
     macho_libraries: &'a str,
@@ -3999,6 +4015,7 @@ fn default_build_recipe_options() -> BuildRecipeOptions<'static> {
         platform: "darwin-arm64",
         invalid_elf: false,
         invalid_staticphp_checksum: false,
+        replace_xcaddy: false,
         lipo_archs: "arm64",
         macho_minos: "13.0",
         macho_libraries: "",
@@ -4156,6 +4173,7 @@ fn run_php_build_recipe_smoke_with_options(
         .env("PV_TEST_RAR_SOURCE_ARCHIVE", &rar_source_archive)
         .env("PV_TEST_SPC_ARCHIVE", &spc_archive)
         .env("PV_TEST_XCADDY_ARCHIVE", &xcaddy_archive)
+        .env("PV_TEST_REPLACE_XCADDY", options.replace_xcaddy.to_string())
         .env(
             "PV_TEST_RAR_SOURCE_SHA256",
             file_sha256(&rar_source_archive)?,
@@ -4261,6 +4279,11 @@ fn run_php_build_recipe_smoke_with_options(
             options.platform
         )))?;
         assert!(String::from_utf8_lossy(&output.stdout).contains(&inputs));
+        for archive in [&php_archive, &frankenphp_archive] {
+            let validation = validate_archive(archive, &["LICENSE"], &["NOTICE"])?;
+            let path = format!("{}/share/pv/build-inputs.txt", validation.root());
+            assert_eq!(validation.read_regular_file_to_string(&path)?, inputs);
+        }
         inputs.replace(&spc_checksum, "<staticphp-sha256>")
     } else {
         String::new()
@@ -6142,7 +6165,9 @@ set -eu
 
 if [ "$1" = download ] && [ "$2" = go-xcaddy ]; then
   mkdir -p downloads go/bin
-  printf '%s\n' '#!/bin/sh' 'printf "\tdep\tgithub.com/caddyserver/caddy/v2\tv2.10.0\th1:fixture\n"' >go/bin/go
+  printf '%s\n' '#!/bin/sh' \
+    'printf "\tdep\tgithub.com/caddyserver/caddy/v2\tv2.10.0\th1:fixture\n"' \
+    'printf "\t=>\t%s/source/frankenphp\t(devel)\n\tbuild\tCGO_CFLAGS=-I%s/buildroot\n" "$PWD" "$PWD"' >go/bin/go
   chmod +x go/bin/go
   tar -czf downloads/go1.26.tar.gz go
   printf '%s\n' '{"go-xcaddy":{"binary":{"host":{"hash":"go-hash","version":"go1.26"}}},"zlib":{"source":{"hash":"zlib-hash","version":"1.4"},"binary":[]}}' >downloads/.cache.json
@@ -6150,6 +6175,9 @@ if [ "$1" = download ] && [ "$2" = go-xcaddy ]; then
 fi
 [ "$(cat "$PKG_ROOT_PATH/go-xcaddy/.spc-hash")" = go-hash ]
 [ "$(cat "$PKG_ROOT_PATH/go-xcaddy/bin/xcaddy")" = 'xcaddy fixture' ]
+if [ "$PV_TEST_REPLACE_XCADDY" = true ]; then
+  printf 'xcaddy@master' >"$PKG_ROOT_PATH/go-xcaddy/bin/xcaddy"
+fi
 
 printf 'pwd=%s\n' "$(pwd)" >>"$PV_TEST_SPC_LOG"
 printf 'spc-cflags=%s\n' "${CFLAGS:-}" >>"$PV_TEST_SPC_LOG"

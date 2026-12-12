@@ -389,6 +389,7 @@ fi
   mkdir -p "$go_root"
   tar -xzf downloads/go*.tar.gz -C "$go_root" --strip-components 1
   tar -xzf "$work_dir/$xcaddy_asset" -C "$go_root/bin" xcaddy
+  xcaddy_binary_sha256=$(sha256_file "$go_root/bin/xcaddy")
   jq -jer '.["go-xcaddy"].binary[].hash' downloads/.cache.json >"$go_root/.spc-hash"
 
   set --
@@ -469,8 +470,12 @@ EOF
     jq -r 'to_entries[] | .key as $name | (.value.source, .value.binary[]) |
       select(.hash) | [$name, (.version // .filename), .hash] | @tsv' downloads/.cache.json
     if [ "$build_status" = 0 ]; then
+      require_sha256 "$go_root/bin/xcaddy" "$xcaddy_binary_sha256"
+      printf '\nxcaddy binary SHA-256  %s\n' "$xcaddy_binary_sha256"
       printf '\nFrankenPHP Go modules\n'
-      "$go_root/bin/go" version -m buildroot/bin/frankenphp
+      # Keep downloaded modules without embedding local replacements or compiler paths.
+      go_modules=$("$go_root/bin/go" version -m buildroot/bin/frankenphp)
+      printf '%s\n' "$go_modules" | awk '($1 == "dep" || $1 == "=>") && $4 ~ /^h1:/'
     fi
   } >>"$inputs"
   if [ "$build_status" != 0 ]; then
@@ -533,6 +538,7 @@ stage_artifact() {
   cp "$spc_work_dir/buildroot/bin/$binary_name" "$root_dir/bin/$binary_name"
   [ -f "$root_dir/bin/$binary_name" ] || die "$resource artifact did not produce bin/$binary_name"
   stage_optional_php_extensions "$root_dir" "$optional_extensions"
+  cp "$inputs" "$root_dir/share/pv/build-inputs.txt"
   case "$PLATFORM" in
     darwin-arm64 | darwin-amd64)
       delete_known_stale_macho_rpaths "$root_dir/bin/$binary_name"
