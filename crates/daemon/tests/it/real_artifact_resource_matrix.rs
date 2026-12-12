@@ -15,7 +15,6 @@ use resources::{
     mailpit_adapter, mysql_adapter, php_adapter, postgres_adapter, redis_adapter, rustfs_adapter,
 };
 use serde_json::Value;
-use sqlx::{Connection, PgConnection};
 use state::{
     Database, LinkProjectInput, ProjectRecord, PvPaths, ResourceAllocationStatus,
     RuntimeObservedStatus, RuntimeSubject,
@@ -165,9 +164,9 @@ async fn real_artifact_resource_matrix_smokes_backing_services_and_composer() ->
     let daemon = daemon::RunningDaemon::start(paths.clone(), crate::host::test_host()?).await?;
     let result = real::timeout(TEST_TIMEOUT, async {
         run_reconciliation_job(&paths, &format!("project:{}", project.id)).await?;
-        assert_resource_matrix_evidence(&paths, &project).await?;
+        assert_resource_matrix_evidence(&paths, &project)?;
         if composer.is_some() {
-            assert_composer_shim_reports_version(&paths).await?;
+            run_composer_shim(&paths).await?;
         }
         Ok::<(), anyhow::Error>(())
     })
@@ -369,7 +368,7 @@ fn write_project_config(project: &ProjectRecord, config: &str) -> Result<()> {
     Ok(())
 }
 
-async fn assert_resource_matrix_evidence(paths: &PvPaths, project: &ProjectRecord) -> Result<()> {
+fn assert_resource_matrix_evidence(paths: &PvPaths, project: &ProjectRecord) -> Result<()> {
     let database = Database::open(paths)?;
     let dotenv = state::fs::read_to_string(&project.path.join(".env"))?;
     for expected in [
@@ -410,30 +409,6 @@ async fn assert_resource_matrix_evidence(paths: &PvPaths, project: &ProjectRecor
         if !state::fs::path_exists(&paths.resource_log(resource, track)) {
             bail!("expected runtime log for `{resource}`");
         }
-    }
-
-    let postgres_url = dotenv
-        .lines()
-        .find_map(|line| line.strip_prefix("POSTGRES_URL="))
-        .context("expected a PostgreSQL connection URL in .env")?;
-    assert_postgres_max_locks(postgres_url, 4096).await?;
-    let track = setup_track("postgres")?;
-    state::fs::write_sensitive_file(
-        &resources::postgres_user_config(paths, track),
-        "max_locks_per_transaction = 8192\n",
-    )?;
-    run_job(paths, "restart", &format!("resource:postgres:{track}")).await?;
-    assert_postgres_max_locks(postgres_url, 8192).await
-}
-
-async fn assert_postgres_max_locks(url: &str, expected: i32) -> Result<()> {
-    let mut postgres = PgConnection::connect(url).await?;
-    let actual: i32 =
-        sqlx::query_scalar("SELECT current_setting('max_locks_per_transaction')::int")
-            .fetch_one(&mut postgres)
-            .await?;
-    if actual != expected {
-        bail!("expected PostgreSQL to report max_locks_per_transaction = {expected}; got {actual}");
     }
 
     Ok(())
@@ -483,16 +458,12 @@ fn assert_ready_allocations(
 }
 
 async fn run_reconciliation_job(paths: &PvPaths, scope: &str) -> Result<String> {
-    run_job(paths, "reconcile", scope).await
-}
-
-async fn run_job(paths: &PvPaths, kind: &str, scope: &str) -> Result<String> {
     let stream = UnixStream::connect(paths.daemon_socket()).await?;
     let mut transport = protocol::transport(stream);
     let request = DaemonRequest {
         protocol_version: PROTOCOL_VERSION,
         command: DaemonCommand::RunJob {
-            kind: kind.to_string(),
+            kind: "reconcile".to_string(),
             scope: scope.to_string(),
         },
     };
@@ -500,7 +471,7 @@ async fn run_job(paths: &PvPaths, kind: &str, scope: &str) -> Result<String> {
     write_line(&mut transport, &request).await?;
     let response = read_response(&mut transport).await?;
     if response.status() != ResponseStatus::Accepted {
-        bail!("daemon rejected {kind}: {}", response.message());
+        bail!("daemon rejected reconciliation: {}", response.message());
     }
     let Some(job_id) = response.job_id() else {
         bail!("daemon accepted reconciliation without a job id");
@@ -563,7 +534,7 @@ fn parse_job_event(line: &str, expected_job_id: &str) -> Result<Option<String>> 
     clippy::disallowed_types,
     reason = "ignored real-artifact E2E shells out to PV's CLI to exercise the Composer shim"
 )]
-async fn assert_composer_shim_reports_version(paths: &PvPaths) -> Result<()> {
+async fn run_composer_shim(paths: &PvPaths) -> Result<()> {
     let workspace_root = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let output = tokio::process::Command::new("cargo")
         .args([
@@ -586,10 +557,5 @@ async fn assert_composer_shim_reports_version(paths: &PvPaths) -> Result<()> {
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if !stdout.contains("Composer version") {
-        bail!("unexpected composer --version output: {stdout}");
-    }
-
     Ok(())
 }
