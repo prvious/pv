@@ -50,7 +50,7 @@ pub use gateway::write_gateway_control;
 #[cfg(unix)]
 pub use install::{
     InstalledFake, binary, example_binary, install, install_monitor, install_with,
-    install_with_settings, lifeline_fd,
+    install_with_settings, lifeline_fd, seed_local_ca, write_fixture,
 };
 pub use port::{port, ports, seed_dns_port};
 

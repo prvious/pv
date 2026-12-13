@@ -21,6 +21,8 @@ use state::{
 };
 use tokio::net::UnixStream;
 
+use crate::host::real_artifact_manifest_url;
+
 const TEST_TIMEOUT: Duration = Duration::from_secs(600);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 const EVENT_TIMEOUT: Duration = Duration::from_secs(180);
@@ -157,7 +159,7 @@ async fn real_artifact_resource_matrix_smokes_backing_services_and_composer() ->
         mailpit.track().as_str(),
         rustfs.track().as_str(),
     )?;
-    seed_local_ca(&paths)?;
+    pv_fake::seed_local_ca(&paths)?;
     pv_fake::seed_dns_port(&paths)?;
     crate::file_events::wait_for_file_events_before_now().await?;
     let daemon = daemon::RunningDaemon::start(paths.clone(), crate::host::test_host()?).await?;
@@ -242,29 +244,6 @@ async fn await_cleanup_reconciliation_with_timeout(
     real::timeout(duration, reconciliation)
         .await
         .context("cleanup reconciliation timed out")??;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "ignored real-artifact E2E uses environment variables as an explicit opt-in gate"
-)]
-fn real_artifact_manifest_url() -> Result<Option<String>> {
-    if std::env::var("PV_E2E_REAL_ARTIFACTS").as_deref() != Ok("1") {
-        return Ok(None);
-    }
-
-    match std::env::var("PV_E2E_ARTIFACT_MANIFEST_URL") {
-        Ok(url) => Ok(Some(url)),
-        Err(error) => bail!("PV_E2E_ARTIFACT_MANIFEST_URL is required: {error}"),
-    }
-}
-
-fn seed_local_ca(paths: &PvPaths) -> Result<()> {
-    let local_ca = platform::generate_local_ca()?;
-    state::fs::write_sensitive_file(&paths.ca_certificate(), &local_ca.certificate_pem)?;
-    state::fs::write_sensitive_file(&paths.ca_private_key(), &local_ca.private_key_pem)?;
 
     Ok(())
 }

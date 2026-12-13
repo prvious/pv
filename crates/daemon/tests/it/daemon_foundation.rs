@@ -10,7 +10,7 @@ use insta::{Settings, assert_debug_snapshot};
 use platform::clock::{self, real};
 #[cfg(target_os = "macos")]
 use platform::{KeychainCertificate, KeychainTrustResult, PlatformError, SystemTrustInspector};
-use pv_fake::{EventKind, FakeSettings, InstalledFake, Pause, Persona};
+use pv_fake::{EventKind, FakeSettings, InstalledFake, Pause, Persona, write_fixture};
 use rusqlite::{Connection, params};
 #[cfg(unix)]
 use rustix::process::getpgid;
@@ -437,7 +437,7 @@ async fn daemon_shutdown_drains_active_startup_reconciliation() -> Result<()> {
         let shutdown_was_pending = {
             let mut shutdown = Box::pin(gateway_guard.shutdown_daemon());
             let early_shutdown = real::timeout(Duration::from_millis(100), &mut shutdown).await;
-            state::fs::write_sensitive_file(&release_validation, "release\n")?;
+            write_fixture(&release_validation, "release\n")?;
             match early_shutdown {
                 Ok(result) => {
                     result?;
@@ -497,7 +497,7 @@ async fn seeded_gateway_drop_current_thread_inner() -> Result<()> {
         daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?;
     gateway_guard.attach_daemon(daemon);
     wait_for_succeeded_job_scope(&paths, "system").await?;
-    state::fs::write_sensitive_file(
+    write_fixture(
         &paths.run().join("captured-gateway-leader.pid"),
         &recorded_runtime_pid(&paths.gateway_runtime_metadata())?
             .as_raw_pid()
@@ -505,7 +505,7 @@ async fn seeded_gateway_drop_current_thread_inner() -> Result<()> {
     )?;
     // The outer test reads these records after this process is gone.
     let gateway_descendant = wait_for_runtime_descendant(&caddy).await?;
-    state::fs::write_sensitive_file(
+    write_fixture(
         &paths.run().join("gateway-descendant.pid"),
         &gateway_descendant.as_raw_pid().to_string(),
     )?;
@@ -547,9 +547,9 @@ async fn seeded_gateway_drop_current_thread_inner() -> Result<()> {
             validation.fragment_candidate.to_string(),
         ),
     ] {
-        state::fs::write_sensitive_file(&paths.run().join(record), &value)?;
+        write_fixture(&paths.run().join(record), &value)?;
     }
-    state::fs::write_sensitive_file(&paths.run().join("nested-fallback-ready"), "ready\n")?;
+    write_fixture(&paths.run().join("nested-fallback-ready"), "ready\n")?;
     wait_for_path(&paths.run().join("nested-fallback-release")).await?;
 
     Err(anyhow!("seeded gateway fallback sentinel"))
@@ -633,8 +633,8 @@ async fn openssl_ca_health_caches_hash_and_reports_repair_transitions() -> Resul
     let paths = PvPaths::for_home(scratch.path().join("home"));
     seed_foundation_caddy(&paths)?;
     let ca = platform::generate_local_ca()?;
-    state::fs::write_sensitive_file(&paths.ca_certificate(), &ca.certificate_pem)?;
-    state::fs::write_sensitive_file(&paths.ca_private_key(), &ca.private_key_pem)?;
+    write_fixture(&paths.ca_certificate(), &ca.certificate_pem)?;
+    write_fixture(&paths.ca_private_key(), &ca.private_key_pem)?;
     let openssl = Arc::new(FakeOpenSslCaHost {
         directory: scratch.path().join("certs"),
         certificate: KeychainCertificate {
@@ -667,7 +667,7 @@ async fn openssl_ca_health_caches_hash_and_reports_repair_transitions() -> Resul
             .await?;
             if tick == 2 {
                 let hash = platform::openssl_ca_subject_hash(&paths.ca_certificate())?;
-                state::fs::write_sensitive_file(
+                write_fixture(
                     &openssl.directory.join(format!("{hash}.0")),
                     &ca.certificate_pem,
                 )?;
@@ -847,7 +847,7 @@ async fn daemon_shutdown_joins_health_triggered_worker_recovery() -> Result<()> 
     let mut shutdown_task = tokio::spawn(daemon.shutdown());
     let early_shutdown = real::timeout(Duration::from_millis(100), &mut shutdown_task).await;
     let shutdown_completed_before_recovery = early_shutdown.is_ok();
-    state::fs::write_sensitive_file(&release_validation, "release\n")?;
+    write_fixture(&release_validation, "release\n")?;
     match early_shutdown {
         Ok(result) => result??,
         Err(_elapsed) => shutdown_task.await??,
@@ -1025,7 +1025,7 @@ async fn only_the_gateway_inherits_the_listeners_and_serves_them_through_reloads
     )?;
     let worker = pv_fake::install(&foundation_worker_executable(&paths), Persona::FrankenPhp)?;
     let second_project = tempdir.path().join("second");
-    state::fs::write_sensitive_file(&second_project.join("pv.yml"), "php: \"8.4\"\n")?;
+    write_fixture(&second_project.join("pv.yml"), "php: \"8.4\"\n")?;
     pv_fake::seed_dns_port(&paths)?;
     let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
 
@@ -1110,7 +1110,7 @@ async fn startup_replaces_a_gateway_started_without_inherited_listeners() -> Res
     let caddy = seed_foundation_caddy(&paths)?;
     pv_fake::seed_dns_port(&paths)?;
     let [old_port] = pv_fake::ports()?;
-    state::fs::write_sensitive_file(
+    write_fixture(
         &paths.gateway_root_config(),
         &format!(
             "{{\n    admin \"unix/{}|0600\"\n}}\n\nhttp://pv-gateway.localhost:{old_port} {{\n    bind \
@@ -1391,7 +1391,7 @@ async fn repeated_system_requests_during_startup_create_one_trailing_job() -> Re
                     .as_str()
                     .is_some_and(|status| status == "accepted" || status == "coalesced")
         }));
-        state::fs::write_sensitive_file(&release_validation, "release\n")?;
+        write_fixture(&release_validation, "release\n")?;
 
         for (reader_index, mut reader) in readers.into_iter().enumerate() {
             loop {
@@ -1453,7 +1453,7 @@ async fn daemon_start_removes_stale_startup_marker_before_health() -> Result<()>
     let tempdir = tempdir()?;
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     state::fs::ensure_layout(&paths)?;
-    state::fs::write_sensitive_file(
+    write_fixture(
         &paths.daemon_startup_error(),
         r#"{"kind":"startup_failed","message":"stale"}"#,
     )?;
@@ -1599,7 +1599,7 @@ async fn update_job_refreshes_manifest_without_installed_tracks_and_persists_suc
         camino::Utf8Path::new("releases/2.11.4-pv1"),
         &paths.resources().join("caddy/2/current"),
     )?;
-    seed_local_ca(&paths)?;
+    pv_fake::seed_local_ca(&paths)?;
     let mut database = Database::open(&paths)?;
     database.record_managed_resource_track_installed("caddy", "2", "2.11.4-pv1", &caddy_path)?;
     drop(database);
@@ -1729,7 +1729,7 @@ fn seed_foundation_caddy_with(paths: &PvPaths, settings: FakeSettings) -> Result
     let release_path = paths.home().join("fake-caddy-release");
     let caddy =
         pv_fake::install_with_settings(&release_path.join("bin/caddy"), Persona::Caddy, settings)?;
-    seed_local_ca(paths)?;
+    pv_fake::seed_local_ca(paths)?;
 
     let mut database = Database::open(paths)?;
     database.record_managed_resource_track_installed(
@@ -1740,14 +1740,6 @@ fn seed_foundation_caddy_with(paths: &PvPaths, settings: FakeSettings) -> Result
     )?;
 
     Ok(caddy)
-}
-
-fn seed_local_ca(paths: &PvPaths) -> Result<()> {
-    let local_ca = platform::generate_local_ca()?;
-    state::fs::write_sensitive_file(&paths.ca_certificate(), &local_ca.certificate_pem)?;
-    state::fs::write_sensitive_file(&paths.ca_private_key(), &local_ca.private_key_pem)?;
-
-    Ok(())
 }
 
 fn seed_foundation_php_project(
@@ -1767,16 +1759,16 @@ fn seed_foundation_php_project_after_caddy(
     let manifest_cache = resources::ArtifactManifestCache::new(paths.downloads());
     let php_track = "8.4";
     let php_release = paths.home().join("8.4-php-release");
-    state::fs::write_sensitive_file(&php_release.join("bin/php"), "#!/bin/sh\n")?;
-    state::fs::write_sensitive_file(&php_release.join("share/pv/php-extensions.json"), "[]")?;
+    write_fixture(&php_release.join("bin/php"), "#!/bin/sh\n")?;
+    write_fixture(&php_release.join("share/pv/php-extensions.json"), "[]")?;
 
     let frankenphp_release = paths.home().join("8.4-frankenphp-release");
     pv_fake::install(&foundation_worker_executable(paths), Persona::FrankenPhp)?;
-    state::fs::write_sensitive_file(
+    write_fixture(
         &frankenphp_release.join("share/pv/php-extensions.json"),
         "[]",
     )?;
-    state::fs::write_sensitive_file(manifest_cache.path(), CADDY_ARTIFACT_MANIFEST)?;
+    write_fixture(manifest_cache.path(), CADDY_ARTIFACT_MANIFEST)?;
 
     let mut database = Database::open(paths)?;
     database.record_managed_resource_track_installed(
@@ -1802,7 +1794,7 @@ fn seed_foundation_php_project_after_caddy(
         |_port| true,
     )?;
     let config_path = project_path.join("pv.yml");
-    state::fs::write_sensitive_file(&config_path, config)?;
+    write_fixture(&config_path, config)?;
     let project = database
         .link_project(LinkProjectInput {
             path: project_path.to_owned(),
@@ -2296,19 +2288,19 @@ async fn run_targeted_gateway_phase_scenario() -> Result<(JobStatus, Vec<Value>)
     let tempdir = tempdir()?;
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     seed_foundation_caddy(&paths)?;
-    state::fs::write_sensitive_file(
+    write_fixture(
         resources::ArtifactManifestCache::new(paths.downloads()).path(),
         CADDY_ARTIFACT_MANIFEST,
     )?;
 
     let php_track = "8.4";
     let php_release = paths.home().join("8.4-php-release");
-    state::fs::write_sensitive_file(&php_release.join("bin/php"), "#!/bin/sh\n")?;
-    state::fs::write_sensitive_file(&php_release.join("share/pv/php-extensions.json"), "[]")?;
+    write_fixture(&php_release.join("bin/php"), "#!/bin/sh\n")?;
+    write_fixture(&php_release.join("share/pv/php-extensions.json"), "[]")?;
     let frankenphp_release = paths.home().join("8.4-frankenphp-release");
     let frankenphp_executable = foundation_worker_executable(&paths);
     pv_fake::install(&frankenphp_executable, Persona::FrankenPhp)?;
-    state::fs::write_sensitive_file(
+    write_fixture(
         &frankenphp_release.join("share/pv/php-extensions.json"),
         "[]",
     )?;
@@ -2339,7 +2331,7 @@ async fn run_targeted_gateway_phase_scenario() -> Result<(JobStatus, Vec<Value>)
 
     let target_path = tempdir.path().join("target-project");
     let target_config_path = target_path.join("pv.yml");
-    state::fs::write_sensitive_file(&target_config_path, "php: \"8.4\"\n")?;
+    write_fixture(&target_config_path, "php: \"8.4\"\n")?;
     let target = database
         .link_project(LinkProjectInput {
             path: target_path.clone(),
@@ -2351,7 +2343,7 @@ async fn run_targeted_gateway_phase_scenario() -> Result<(JobStatus, Vec<Value>)
         .project;
     let retained_path = tempdir.path().join("retained-project");
     let retained_config_path = retained_path.join("pv.yml");
-    state::fs::write_sensitive_file(&retained_config_path, "php: \"8.4\"\n")?;
+    write_fixture(&retained_config_path, "php: \"8.4\"\n")?;
     database.link_project(LinkProjectInput {
         path: retained_path.clone(),
         original_path: retained_path,
@@ -2381,7 +2373,7 @@ async fn run_targeted_gateway_phase_scenario() -> Result<(JobStatus, Vec<Value>)
         let initial_job_id = required_response_job_id(&initial_lines)?;
         wait_for_succeeded_job_id(&paths, initial_job_id).await?;
 
-        state::fs::write_sensitive_file(&target_config_path, "serve: false\n")?;
+        write_fixture(&target_config_path, "serve: false\n")?;
 
         let lines = request_lines(
             &paths,
@@ -2456,7 +2448,7 @@ async fn daemon_health_automatically_recovers_killed_worker_with_invalid_project
         .adopt_recorded(&paths.worker_runtime_metadata("8.4"))?
         .ok_or_else(|| anyhow!("worker was not running before health recovery"))?;
     let initial_worker_pid = initial_worker.pid();
-    state::fs::write_sensitive_file(&config_path, "php: [\n")?;
+    write_fixture(&config_path, "php: [\n")?;
 
     crate::file_events::wait_for_file_events_before_now().await?;
     let daemon =
@@ -2741,7 +2733,7 @@ async fn daemon_process_identity_is_scoped_to_the_current_boot() -> Result<()> {
             "boot_session_id": boot_session_id,
         });
         let record = serde_json::to_string(&value)?;
-        state::fs::write_sensitive_file(&paths.daemon_process_record(), &record)?;
+        write_fixture(&paths.daemon_process_record(), &record)?;
         let process: daemon::DaemonProcess = serde_json::from_value(value)?;
 
         let capture_paths = paths.clone();
@@ -2908,7 +2900,7 @@ async fn project_config_watcher_enqueues_project_reconciliation() -> Result<()> 
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     let project_path = tempdir.path().join("project");
     let config_path = project_path.join("pv.yml");
-    state::fs::write_sensitive_file(&config_path, "php: '8.3'\n")?;
+    write_fixture(&config_path, "php: '8.3'\n")?;
     let mut database = Database::open(&paths)?;
     state::testing::transaction(&mut database, |transaction| {
         transaction.execute(
@@ -2959,7 +2951,7 @@ async fn project_config_watcher_follows_a_project_linked_after_startup() -> Resu
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     let project_path = tempdir.path().join("project");
     let config_path = project_path.join("pv.yml");
-    state::fs::write_sensitive_file(&config_path, "php: '8.3'\n")?;
+    write_fixture(&config_path, "php: '8.3'\n")?;
     pv_fake::seed_dns_port(&paths)?;
     crate::file_events::wait_for_file_events_before_now().await?;
     let daemon =
@@ -2990,7 +2982,7 @@ async fn project_config_watcher_follows_a_project_linked_after_startup() -> Resu
     })
     .await??;
     wait_for_succeeded_job_id(&paths, &linked.id).await?;
-    state::fs::write_sensitive_file(
+    write_fixture(
         &config_path,
         "env:\n  APP_URL: \"${url}\"\n  APP_NAME: watched\n",
     )?;
@@ -3014,7 +3006,7 @@ async fn worktree_discovery_follows_git_worktree_events() -> Result<()> {
     let paths = PvPaths::for_home(root.join("home"));
     let main_checkout = root.join("acme");
     state::fs::ensure_user_dir(&main_checkout.join(".git"))?;
-    state::fs::write_sensitive_file(&main_checkout.join("pv.yml"), "serve: false\n")?;
+    write_fixture(&main_checkout.join("pv.yml"), "serve: false\n")?;
     Database::open(&paths)?.link_project(LinkProjectInput {
         path: main_checkout.clone(),
         original_path: main_checkout.clone(),
@@ -3033,9 +3025,9 @@ async fn worktree_discovery_follows_git_worktree_events() -> Result<()> {
     // `git worktree add` checks the worktree out and registers it under `.git/worktrees/`.
     let worktree = root.join("worktrees/feature");
     let entry = main_checkout.join(".git/worktrees/feature");
-    state::fs::write_sensitive_file(&worktree.join("pv.yml"), "serve: false\n")?;
-    state::fs::write_sensitive_file(&worktree.join(".git"), &format!("gitdir: {entry}\n"))?;
-    state::fs::write_sensitive_file(&entry.join("gitdir"), &format!("{worktree}/.git\n"))?;
+    write_fixture(&worktree.join("pv.yml"), "serve: false\n")?;
+    write_fixture(&worktree.join(".git"), &format!("gitdir: {entry}\n"))?;
+    write_fixture(&entry.join("gitdir"), &format!("{worktree}/.git\n"))?;
     // The 30-second health scan would find it too, so this waits for less.
     let discovered = real::timeout(Duration::from_secs(10), async {
         loop {
@@ -3447,7 +3439,7 @@ async fn write_file_after_modified_time_tick(path: &camino::Utf8Path, content: &
 
     for _attempt in 0..20 {
         clock::poll(Duration::from_millis(100)).await;
-        state::fs::write_sensitive_file(path, content)?;
+        write_fixture(path, content)?;
 
         if state::fs::modified_at(path)? != before {
             return Ok(());

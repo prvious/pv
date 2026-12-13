@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -12,21 +13,14 @@ use state::{Database, LinkProjectInput, PortOwner, PvPaths};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
+use crate::host::real_artifact_manifest_url;
+
 #[tokio::test]
 #[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "ignored real-artifact E2E uses environment variables as an explicit opt-in gate"
-)]
 async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
-    if std::env::var("PV_E2E_REAL_ARTIFACTS").as_deref() != Ok("1") {
+    let Some(manifest_url) = real_artifact_manifest_url()? else {
         return Ok(());
-    }
-    let manifest_url = match std::env::var("PV_E2E_ARTIFACT_MANIFEST_URL") {
-        Ok(url) => url,
-        Err(error) => bail!("PV_E2E_ARTIFACT_MANIFEST_URL is required: {error}"),
     };
-
     let tempdir = tempdir()?;
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     pv_fake::install_monitor(&paths)?;
@@ -41,7 +35,7 @@ async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
         TrackSelector::Track(php_install.track().clone()),
         &client,
     )?;
-    seed_local_ca(&paths)?;
+    pv_fake::seed_local_ca(&paths)?;
 
     let parent = create_php_project(tempdir.path(), "parent", "root: public\n")?;
     // The extension gives this Project its own worker, so only the Gateway can pick it.
@@ -72,15 +66,10 @@ async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "ignored real-artifact E2E uses environment variables as an explicit opt-in gate"
-)]
 async fn real_artifact_gateway_e2e_proxies_local_project() -> Result<()> {
-    if std::env::var("PV_E2E_REAL_ARTIFACTS").as_deref() != Ok("1") {
+    let Some(manifest_url) = real_artifact_manifest_url()? else {
         return Ok(());
-    }
-    let manifest_url = std::env::var("PV_E2E_ARTIFACT_MANIFEST_URL")?;
+    };
     let tempdir = tempdir()?;
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     pv_fake::install_monitor(&paths)?;
@@ -92,7 +81,7 @@ async fn real_artifact_gateway_e2e_proxies_local_project() -> Result<()> {
         TrackSelector::Latest,
         &resources::UreqResourceHttpClient::new(),
     )?;
-    seed_local_ca(&paths)?;
+    pv_fake::seed_local_ca(&paths)?;
 
     let upstream_port = pv_fake::port()?;
     let project_root = tempdir.path().join("api");
@@ -132,13 +121,17 @@ async fn real_artifact_gateway_e2e_proxies_local_project() -> Result<()> {
         let request = tokio::task::spawn_blocking(move || {
             request_gateway_https_with_curl(&request_paths, https_port, hostname, &[])
         });
-        let serve = async {
-            real::timeout(Duration::from_secs(30), serve_proxy_request(upstream))
+        let echo = async {
+            real::timeout(Duration::from_secs(30), echo_proxy_request(upstream))
                 .await
                 .context("the Gateway did not forward the request to the upstream")?
         };
-        let ((), response) = tokio::try_join!(serve, async { request.await? })?;
-        ensure!(response == "api", "the saved route returned {response:?}");
+        let ((), response) = tokio::try_join!(echo, async { request.await? })?;
+        let authority = format!("{hostname}:{https_port}");
+        ensure!(
+            response == format!("{authority}|{authority}|https|127.0.0.1"),
+            "the upstream received {response:?}"
+        );
         let database = Database::open(&paths)?;
         ensure!(database.managed_resource_tracks()?.iter().all(|track| track.resource_name == "caddy"));
         ensure!(database.assigned_ports()?.iter().all(|port| !matches!(port.owner, PortOwner::PhpWorker { .. })));
@@ -173,17 +166,32 @@ async fn reconcile(paths: &PvPaths, scope: &str) -> Result<daemon::CompletedJob>
     )
 }
 
-async fn serve_proxy_request(upstream: TcpListener) -> Result<()> {
+async fn echo_proxy_request(upstream: TcpListener) -> Result<()> {
     let (stream, _) = upstream.accept().await?;
     let mut stream = BufReader::new(stream);
-    let mut line = String::new();
-    while stream.read_line(&mut line).await? != 0 && line != "\r\n" {
-        line.clear();
+    let mut headers = BTreeMap::new();
+    loop {
+        let mut line = String::new();
+        if stream.read_line(&mut line).await? == 0 || line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.trim_end().split_once(':') {
+            headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+        }
     }
-    stream
-        .get_mut()
-        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\napi")
-        .await?;
+    let body = [
+        "host",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "x-forwarded-for",
+    ]
+    .map(|name| headers.get(name).map_or("", String::as_str))
+    .join("|");
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.get_mut().write_all(response.as_bytes()).await?;
     Ok(())
 }
 
@@ -287,14 +295,6 @@ fn append_optional_file(diagnostics: &mut String, path: &Utf8Path) {
         Ok(content) => diagnostics.push_str(&format!("--- {path} ---\n{content}\n")),
         Err(error) => diagnostics.push_str(&format!("--- {path} unavailable: {error} ---\n")),
     }
-}
-
-fn seed_local_ca(paths: &PvPaths) -> Result<()> {
-    let local_ca = platform::generate_local_ca()?;
-    state::fs::write_sensitive_file(&paths.ca_certificate(), &local_ca.certificate_pem)?;
-    state::fs::write_sensitive_file(&paths.ca_private_key(), &local_ca.private_key_pem)?;
-
-    Ok(())
 }
 
 #[expect(

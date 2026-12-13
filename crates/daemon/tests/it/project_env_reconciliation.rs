@@ -10,13 +10,13 @@ use camino_tempfile::tempdir;
 use insta::{Settings, assert_debug_snapshot, assert_snapshot};
 use platform::GeneratedLocalCa;
 use platform::clock::{self, real};
-use pv_fake::Persona;
+use pv_fake::{Persona, write_fixture};
 use rcgen::{
     CertificateParams, DnType, ExtendedKeyUsagePurpose, Issuer, KeyPair, KeyUsagePurpose,
     PKCS_ECDSA_P256_SHA256,
 };
 use serde_json::{Value, json};
-use state::fs::{open_read_file, read_dir_paths, read_to_string, write_sensitive_file};
+use state::fs::{open_read_file, read_dir_paths, read_to_string};
 use state::{
     Database, EnvContextValues, JobRecord, LinkProjectInput, PortRequest, ProjectEnvObservedStatus,
     ProjectManagedResourceInput, ProjectMode, ProjectRecord, PvPaths, ResourceAllocationInput,
@@ -350,7 +350,7 @@ async fn root_only_env_rendering_writes_dotenv_and_records_rendered_state() -> R
   PV_TLS_CA: "${tls.ca}"
 "#,
     )?;
-    let local_ca = seed_local_ca(&paths)?;
+    let local_ca = pv_fake::seed_local_ca(&paths)?;
     write_project_certificate_with_remaining_days(&paths, &project, &local_ca, 365)?;
 
     let lines = run_project_reconciliation(&paths, &project).await?;
@@ -430,7 +430,7 @@ async fn tls_placeholders_generate_and_refresh_primary_hostname_certificate() ->
   VITE_DEV_SERVER_CERT: "${tls.cert}"
 "#,
     )?;
-    let local_ca = seed_local_ca(&paths)?;
+    let local_ca = pv_fake::seed_local_ca(&paths)?;
 
     run_project_reconciliation(&paths, &project).await?;
     let (initial_certificate_pem, initial_private_key_pem) =
@@ -493,7 +493,7 @@ async fn disabling_serving_retains_tls_files_without_refreshing_them() -> Result
         "acme.test",
         "env:\n  VITE_DEV_SERVER_CERT: \"${tls.cert}\"\n",
     )?;
-    let local_ca = seed_local_ca(&paths)?;
+    let local_ca = pv_fake::seed_local_ca(&paths)?;
     write_project_certificate_with_remaining_days(&paths, &project, &local_ca, 7)?;
     let certificate_before =
         state::fs::read_to_string(&paths.project_tls_certificate(&project.id))?;
@@ -534,7 +534,7 @@ async fn serving_transition_clears_and_restores_all_dormant_env_entries() -> Res
         "acme.test",
         "env:\n  APP_URL: \"${url}\"\n",
     )?;
-    write_sensitive_file(&project.path.join(".env"), "USER_VALUE=kept\n")?;
+    write_fixture(&project.path.join(".env"), "USER_VALUE=kept\n")?;
 
     run_project_reconciliation(&paths, &project).await?;
     assert_eq!(
@@ -586,7 +586,7 @@ async fn daemon_health_tick_replaces_expiring_tls_certificate_without_explicit_r
   VITE_DEV_SERVER_KEY: "${tls.key}"
 "#,
     )?;
-    let local_ca = seed_local_ca(&paths)?;
+    let local_ca = pv_fake::seed_local_ca(&paths)?;
     let config_modified_at = state::fs::modified_at(&project.config_path)?;
 
     let finished_system_jobs = finished_system_job_count(&paths)?;
@@ -641,15 +641,15 @@ async fn project_env_reconciliation_uses_project_root_not_config_path_for_dotenv
     let original_path = tempdir.path().join("typed-project-path");
     let stored_config_path = tempdir.path().join("stale-config-location/pv.yml");
 
-    write_sensitive_file(
+    write_fixture(
         &project_root.join("pv.yml"),
         "env:\n  APP_URL: \"${url}\"\n  APP_NAME: canonical\n",
     )?;
-    write_sensitive_file(
+    write_fixture(
         &original_path.join(".env"),
         "ORIGINAL_PATH_VALUE=must-not-change\n",
     )?;
-    write_sensitive_file(&stored_config_path, "env:\n  APP_NAME: stale-config-path\n")?;
+    write_fixture(&stored_config_path, "env:\n  APP_NAME: stale-config-path\n")?;
 
     let mut database = Database::open(&paths)?;
     let project = database.link_project(LinkProjectInput {
@@ -730,15 +730,15 @@ async fn project_env_reconciliation_persists_php_extension_runtime() -> Result<(
             if resource == "frankenphp" {
                 pv_fake::install(&release.join("bin/frankenphp"), Persona::FrankenPhp)?;
             } else {
-                write_sensitive_file(&release.join("bin/php"), "fixture executable")?;
+                write_fixture(&release.join("bin/php"), "fixture executable")?;
             }
             let mut metadata = Vec::new();
             for extension in extensions {
                 let path = format!("lib/{resource}/{extension}.so");
-                write_sensitive_file(&release.join(&path), "")?;
+                write_fixture(&release.join(&path), "")?;
                 metadata.push(json!({"name": extension, "load_kind": "extension", "path": path}));
             }
-            write_sensitive_file(
+            write_fixture(
                 &release.join("share/pv/php-extensions.json"),
                 &serde_json::to_string(&metadata)?,
             )?;
@@ -836,16 +836,16 @@ async fn project_env_reconciliation_prepares_cli_php_overlay() -> Result<()> {
         "serve: false\nphp:\n  version: \"8.4\"\n  extensions: [redis]\n",
     )?;
     let release = paths.resources().join("php/8.4/releases/8.4.8-pv1");
-    write_sensitive_file(&release.join("bin/php"), "")?;
-    write_sensitive_file(
+    write_fixture(&release.join("bin/php"), "")?;
+    write_fixture(
         &release.join("share/pv/php-extensions.json"),
         r#"[{"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"}]"#,
     )?;
-    write_sensitive_file(&release.join("lib/php/extensions/redis.so"), "")?;
+    write_fixture(&release.join("lib/php/extensions/redis.so"), "")?;
     let frankenphp_release = paths
         .resources()
         .join("frankenphp/8.4/releases/8.4.8-frankenphp-pv1");
-    write_sensitive_file(&frankenphp_release.join("bin/frankenphp"), "")?;
+    write_fixture(&frankenphp_release.join("bin/frankenphp"), "")?;
     {
         let mut database = Database::open(&paths)?;
         database.record_managed_resource_track_installed("php", "8.4", "8.4.8-pv1", &release)?;
@@ -935,7 +935,7 @@ async fn project_env_reconciliation_persists_default_php_track_when_config_omits
         .ok_or_else(|| anyhow!("missing manifest resources"))?
         .retain(|resource| resource["name"] != "php");
     for manifest in [missing_php.to_string(), "{".to_owned()] {
-        write_sensitive_file(&paths.downloads().join("manifest.json"), &manifest)?;
+        write_fixture(&paths.downloads().join("manifest.json"), &manifest)?;
         run_project_reconciliation(&paths, &project).await?;
 
         let database = Database::open(&paths)?;
@@ -1041,7 +1041,7 @@ async fn missing_context_leaves_dotenv_unchanged_and_records_failure() -> Result
         "acme.test",
         "postgres:\n  version: \"8.0\"\n  env:\n    DB_HOST: \"${host}\"\n",
     )?;
-    write_sensitive_file(&project.path.join(".env"), "USER_VALUE=kept\n")?;
+    write_fixture(&project.path.join(".env"), "USER_VALUE=kept\n")?;
 
     let lines = run_project_reconciliation(&paths, &project).await?;
     let database = Database::open(&paths)?;
@@ -1069,7 +1069,7 @@ async fn root_env_with_resource_waits_for_resource_context_before_dotenv() -> Re
         "acme.test",
         "env:\n  APP_URL: \"${url}\"\npostgres:\n  version: \"8.0\"\n",
     )?;
-    write_sensitive_file(&project.path.join(".env"), "USER_VALUE=kept\n")?;
+    write_fixture(&project.path.join(".env"), "USER_VALUE=kept\n")?;
 
     let lines = run_project_reconciliation(&paths, &project).await?;
     let database = Database::open(&paths)?;
@@ -1138,7 +1138,7 @@ async fn malformed_pv_block_preflight_preserves_resource_and_hostname_state() ->
     DB_HOST: "${host}"
 "#,
     )?;
-    write_sensitive_file(
+    write_fixture(
         &project.path.join(".env"),
         "USER_VALUE=kept\n# >>> PV MANAGED\nAPP_URL=https://old.test\n",
     )?;
@@ -1175,7 +1175,7 @@ async fn removing_env_mappings_restores_commented_assignments() -> Result<()> {
         "acme.test",
         "env:\n  APP_NAME: acme\n  APP_URL: \"${url}\"\n",
     )?;
-    write_sensitive_file(
+    write_fixture(
         &project.path.join(".env"),
         "APP_NAME=user\nAPP_URL=https://user.test\nUSER_ONLY=1\n",
     )?;
@@ -1368,7 +1368,7 @@ async fn malformed_config_with_existing_tls_is_renewed_by_daemon_health() -> Res
   VITE_DEV_SERVER_CERT: "${tls.cert}"
 "#,
     )?;
-    let local_ca = seed_local_ca(&paths)?;
+    let local_ca = pv_fake::seed_local_ca(&paths)?;
     write_project_certificate_with_remaining_days(&paths, &project, &local_ca, 7)?;
     let (certificate_before, private_key_before) = read_project_tls_files(&paths, &project)?;
     assert!(!platform::project_certificate_matches(
@@ -1378,7 +1378,7 @@ async fn malformed_config_with_existing_tls_is_renewed_by_daemon_health() -> Res
         &local_ca.certificate_pem,
     ));
     state::fs::remove_file(&paths.project_tls_private_key(&project.id))?;
-    write_sensitive_file(&project.path.join(".env"), "USER_VALUE=kept\n")?;
+    write_fixture(&project.path.join(".env"), "USER_VALUE=kept\n")?;
     let dotenv_before = read_dotenv(&project)?;
     let malformed_config = "env: [\n";
     write_project_config(&project, malformed_config)?;
@@ -1454,7 +1454,7 @@ async fn no_mappings_do_not_touch_existing_dotenv_and_record_noop_success() -> R
         "acme.test",
         "php: \"8.4\"\n",
     )?;
-    write_sensitive_file(&project.path.join(".env"), "USER_VALUE=kept\n")?;
+    write_fixture(&project.path.join(".env"), "USER_VALUE=kept\n")?;
 
     let lines = run_project_reconciliation(&paths, &project).await?;
     let database = Database::open(&paths)?;
@@ -1482,7 +1482,7 @@ async fn no_mappings_cleanup_leaves_malformed_dotenv_unchanged_and_records_failu
         "acme.test",
         "php: \"8.4\"\n",
     )?;
-    write_sensitive_file(
+    write_fixture(
         &project.path.join(".env"),
         "# pv: APP_URL=https://user.test\n# >>> PV MANAGED\nAPP_URL=https://old.test\n",
     )?;
@@ -1887,7 +1887,7 @@ fn link_project(
 ) -> Result<ProjectRecord> {
     let config_path = project_path.join("pv.yml");
 
-    write_sensitive_file(&config_path, config_source)?;
+    write_fixture(&config_path, config_source)?;
 
     let mut database = Database::open(paths)?;
     let result = database.link_project(LinkProjectInput {
@@ -1907,7 +1907,7 @@ fn link_resource_only_project(
     config_source: &str,
 ) -> Result<ProjectRecord> {
     let config_path = project_path.join("pv.yml");
-    write_sensitive_file(&config_path, config_source)?;
+    write_fixture(&config_path, config_source)?;
 
     let mut database = Database::open(paths)?;
     let result = database.link_project_with_mode(
@@ -1925,7 +1925,7 @@ fn link_resource_only_project(
 }
 
 fn write_project_config(project: &ProjectRecord, config_source: &str) -> Result<()> {
-    write_sensitive_file(&project.config_path, config_source)?;
+    write_fixture(&project.config_path, config_source)?;
 
     Ok(())
 }
@@ -2015,21 +2015,12 @@ fn seed_postgres_resource_context_for_track_in_database(
 }
 
 fn seed_manifest(paths: &PvPaths, default_track: &str) -> Result<()> {
-    write_sensitive_file(
+    write_fixture(
         &paths.downloads().join("manifest.json"),
         &test_manifest(default_track),
     )?;
 
     Ok(())
-}
-
-fn seed_local_ca(paths: &PvPaths) -> Result<GeneratedLocalCa> {
-    let local_ca = platform::generate_local_ca()?;
-
-    write_sensitive_file(&paths.ca_certificate(), &local_ca.certificate_pem)?;
-    write_sensitive_file(&paths.ca_private_key(), &local_ca.private_key_pem)?;
-
-    Ok(local_ca)
 }
 
 fn write_project_certificate_with_remaining_days(
@@ -2054,11 +2045,11 @@ fn write_project_certificate_with_remaining_days(
     let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
     let certificate = params.signed_by(&key_pair, &issuer)?;
 
-    write_sensitive_file(
+    write_fixture(
         &paths.project_tls_certificate(&project.id),
         &format!("{}{}", certificate.pem(), local_ca.certificate_pem),
     )?;
-    write_sensitive_file(
+    write_fixture(
         &paths.project_tls_private_key(&project.id),
         &key_pair.serialize_pem(),
     )?;

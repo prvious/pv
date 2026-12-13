@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use daemon::{DnsRepair, GatewayListenerHolder, HostIntegration};
 use platform::GatewayListenerSource;
 
@@ -23,4 +23,17 @@ pub(crate) fn test_host() -> Result<HostIntegration> {
 /// The Gateway's listeners for a test that reconciles without a daemon.
 pub(crate) fn test_gateway_listeners() -> Result<GatewayListenerHolder> {
     Ok(GatewayListenerHolder::new(test_host()?.gateway_listeners))
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "real-artifact tests require an explicit opt-in and a manifest URL"
+)]
+pub(crate) fn real_artifact_manifest_url() -> Result<Option<String>> {
+    if std::env::var("PV_E2E_REAL_ARTIFACTS").as_deref() != Ok("1") {
+        return Ok(None);
+    }
+    std::env::var("PV_E2E_ARTIFACT_MANIFEST_URL")
+        .context("PV_E2E_ARTIFACT_MANIFEST_URL is required")
+        .map(Some)
 }

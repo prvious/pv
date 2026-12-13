@@ -32,7 +32,7 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::{FakeSettings, accept};
+use crate::{FakeSettings, accept, write_fixture};
 
 const PG_VERSION: &str = "18\n";
 const SERVER_VERSION: &str = "18.4";
@@ -110,12 +110,12 @@ pub(crate) fn initdb(argv: &[String]) -> Result<u8> {
     state::fs::ensure_user_dir(&data_dir)?;
     state::fs::ensure_user_dir(&data_dir.join("databases"))?;
     for database in INITIAL_DATABASES {
-        state::fs::write_sensitive_file(&database_path(&data_dir, database), "")?;
+        write_fixture(&database_path(&data_dir, database), "")?;
     }
-    state::fs::write_sensitive_file(&data_dir.join("initdb.username"), username)?;
-    state::fs::write_sensitive_file(&data_dir.join("initdb.password"), password)?;
+    write_fixture(&data_dir.join("initdb.username"), username)?;
+    write_fixture(&data_dir.join("initdb.password"), password)?;
     // Last: PV takes `PG_VERSION` to mean the data directory is initialized.
-    state::fs::write_sensitive_file(&data_dir.join("PG_VERSION"), PG_VERSION)?;
+    write_fixture(&data_dir.join("PG_VERSION"), PG_VERSION)?;
 
     Ok(0)
 }
@@ -294,8 +294,7 @@ impl Cluster {
                 format!("database \"{name}\" already exists"),
             ));
         }
-        state::fs::write_sensitive_file(&path, "")
-            .map_err(|source| PgWireError::ApiError(Box::new(source)))?;
+        write_fixture(&path, "").map_err(|source| PgWireError::ApiError(source.into()))?;
 
         Ok(Response::Execution(Tag::new("CREATE DATABASE")))
     }

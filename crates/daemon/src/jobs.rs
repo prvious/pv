@@ -3379,7 +3379,6 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr, TcpStream};
     use std::os::unix::fs::PermissionsExt;
     use std::pin::Pin;
-    use std::process;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::task::{Context, Poll};
@@ -3391,7 +3390,7 @@ mod tests {
     use futures_util::StreamExt;
     use insta::{Settings, allow_duplicates, assert_debug_snapshot, assert_snapshot};
     use platform::clock::{self, real};
-    use pv_fake::Persona;
+    use pv_fake::{Persona, write_fixture};
     use resources::{ManagedResourceCommandError, ResourceHttpClient, ResourcesError};
     use rusqlite::{Connection, Error as SqliteError};
     use serde_json::json;
@@ -3407,6 +3406,7 @@ mod tests {
     use tokio::net::UnixStream;
     use tokio::sync::{mpsc::channel, oneshot, watch};
 
+    use crate::artifact_fixture::{TestArtifact, manifest, manifest_artifact, write_stub};
     use crate::gateway::reconcile_gateway_runtimes;
     use crate::project_env::reconcile_project_env_from_persisted_state;
 
@@ -3442,17 +3442,12 @@ mod tests {
     const OFFLINE_TEST_MANIFEST_URL: &str = "https://127.0.0.1:9/manifest.json";
     const CADDY_TEST_TRACK: &str = "2";
     const CADDY_TEST_ARTIFACT_VERSION: &str = "2.11.4-pv1";
-    const CADDY_TEST_ARCHIVE_FILE_NAME: &str = "caddy-2.11.4-pv1-any.tar.gz";
     const PHP_TEST_TRACK: &str = "8.5";
     const PHP_TEST_ARTIFACT_VERSION: &str = "8.5.0-pv1";
-    const PHP_TEST_ARCHIVE_FILE_NAME: &str = "php-8.5.0-pv1-any.tar.gz";
-    const FRANKENPHP_TEST_ARCHIVE_FILE_NAME: &str = "frankenphp-8.5.0-pv1-any.tar.gz";
     const COMPOSER_TEST_TRACK: &str = "2";
     const COMPOSER_TEST_ARTIFACT_VERSION: &str = "2.8.0-pv1";
-    const COMPOSER_TEST_ARCHIVE_FILE_NAME: &str = "composer-2.8.0-pv1-any.tar.gz";
     const MAILPIT_TEST_TRACK: &str = "1.0";
     const MAILPIT_TEST_ARTIFACT_VERSION: &str = "1.0.0-pv1";
-    const MAILPIT_TEST_ARCHIVE_FILE_NAME: &str = "mailpit-1.0.0-pv1-any.tar.gz";
 
     #[tokio::test]
     async fn invalid_project_config_does_not_block_crashed_worker_recovery() -> anyhow::Result<()> {
@@ -3466,7 +3461,7 @@ mod tests {
         pv_fake::install(&executable, Persona::FrankenPhp)?;
         let project_path = tempdir.path().join("project");
         let config_path = project_path.join("pv.yml");
-        state::fs::write_sensitive_file(&config_path, "php: \"8.4\"\n")?;
+        write_fixture(&config_path, "php: \"8.4\"\n")?;
         let mut database = Database::open(&paths)?;
         let project = database
             .link_project(LinkProjectInput {
@@ -3495,7 +3490,7 @@ mod tests {
             .adopt_recorded(&paths.worker_runtime_metadata("8.4"))?
             .ok_or_else(|| anyhow::anyhow!("worker not running after setup"))?;
         worker.stop(Duration::from_secs(1)).await?;
-        state::fs::write_sensitive_file(&config_path, "php: [\n")?;
+        write_fixture(&config_path, "php: [\n")?;
         let scope = ReconciliationScope::project(project.id.clone())?;
         let result = run_background_reconciliation_job(
             paths.clone(),
@@ -3546,7 +3541,7 @@ mod tests {
         let mut caddy_guard = SeededRuntimeGuard::new(paths.clone())?;
         let project_path = tempdir.path().join("project");
         let config_path = project_path.join("pv.yml");
-        state::fs::write_sensitive_file(&config_path, "php: [\n")?;
+        write_fixture(&config_path, "php: [\n")?;
         let project = Database::open(&paths)?
             .link_project(LinkProjectInput {
                 path: project_path.clone(),
@@ -3590,8 +3585,8 @@ mod tests {
         let config_path = project_path.join("pv.yml");
         let uncertain_path = tempdir.path().join("uncertain");
         let uncertain_config_path = uncertain_path.join("pv.yml");
-        state::fs::write_sensitive_file(&config_path, "serve: false\n")?;
-        state::fs::write_sensitive_file(&uncertain_config_path, "serve: false\n")?;
+        write_fixture(&config_path, "serve: false\n")?;
+        write_fixture(&uncertain_config_path, "serve: false\n")?;
         let mut database = Database::open(&paths)?;
         let project = database
             .link_project_with_mode(
@@ -3676,7 +3671,7 @@ mod tests {
         let paths = PvPaths::for_home(tempdir.path().join("home"));
         let project_path = tempdir.path().join("resource-only");
         let config_path = project_path.join("pv.yml");
-        state::fs::write_sensitive_file(&config_path, "serve: false\n")?;
+        write_fixture(&config_path, "serve: false\n")?;
         let mut database = Database::open(&paths)?;
         let project = database
             .link_project_with_mode(
@@ -3793,8 +3788,8 @@ mod tests {
         let target_config_path = target_path.join("pv.yml");
         let uncertain_path = tempdir.path().join("uncertain");
         let uncertain_config_path = uncertain_path.join("pv.yml");
-        state::fs::write_sensitive_file(&target_config_path, "serve: false\n")?;
-        state::fs::write_sensitive_file(&uncertain_config_path, "serve: false\n")?;
+        write_fixture(&target_config_path, "serve: false\n")?;
+        write_fixture(&uncertain_config_path, "serve: false\n")?;
         let mut database = Database::open(&paths)?;
         let target = database
             .link_project_with_mode(
@@ -3818,7 +3813,7 @@ mod tests {
             })?
             .project;
         drop(database);
-        state::fs::write_sensitive_file(
+        write_fixture(
             &paths
                 .gateway_projects_config_dir()
                 .join(format!("{}.Caddyfile", target.id)),
@@ -3891,7 +3886,7 @@ mod tests {
         for name in ["acme", "beta", "unrelated"] {
             let project_path = tempdir.path().join(name);
             let config_path = project_path.join("pv.yml");
-            state::fs::write_sensitive_file(&config_path, project_config)?;
+            write_fixture(&config_path, project_config)?;
             let linked = database.link_project(LinkProjectInput {
                 path: project_path.clone(),
                 original_path: project_path,
@@ -3963,7 +3958,7 @@ mod tests {
         )?;
         drop(database);
 
-        state::fs::write_sensitive_file(
+        write_fixture(
             &projects[1].config_path,
             r#"mailpit:
   version: "1.1"
@@ -4031,7 +4026,7 @@ mod tests {
             state::fs::path_entry_exists(&projects[2].path.join(".env"))?,
         );
 
-        state::fs::write_sensitive_file(
+        write_fixture(
             &projects[1].config_path,
             &format!(
                 "php:\n  version: \"8.5\"\n  extensions: [unsupported_fixture]\n{project_config}"
@@ -4048,7 +4043,7 @@ mod tests {
                 .map(|observed| observed.status),
             Some(ProjectEnvObservedStatus::Warning)
         );
-        state::fs::write_sensitive_file(&projects[1].path.join(".env"), "EXISTING=beta\n")?;
+        write_fixture(&projects[1].path.join(".env"), "EXISTING=beta\n")?;
         let allocation_report = reconcile_persisted_project_envs(
             &paths,
             &projects[..2],
@@ -4217,11 +4212,11 @@ mod tests {
             for name in ["acme", "beta", "unrelated"] {
                 let project_path = tempdir.path().join(name);
                 let config_path = project_path.join("pv.yml");
-                state::fs::write_sensitive_file(
+                write_fixture(
                     &config_path,
                     "mailpit:\n  version: \"1.0\"\n  env:\n    MAIL_HOST: \"${smtp_host}\"\n",
                 )?;
-                state::fs::write_sensitive_file(&project_path.join(".env"), previous_env)?;
+                write_fixture(&project_path.join(".env"), previous_env)?;
                 let project = database
                     .link_project(LinkProjectInput {
                         path: project_path.clone(),
@@ -4387,7 +4382,7 @@ mod tests {
         for name in ["acme", "beta"] {
             let project_path = tempdir.path().join(name);
             let config_path = project_path.join("pv.yml");
-            state::fs::write_sensitive_file(&config_path, config)?;
+            write_fixture(&config_path, config)?;
             let project = database
                 .link_project(LinkProjectInput {
                     path: project_path.clone(),
@@ -4436,7 +4431,7 @@ mod tests {
             .into_iter()
             .map(|job| job.id)
             .collect::<BTreeSet<_>>();
-        state::fs::write_sensitive_file(
+        write_fixture(
             &projects[0].path.join(".env"),
             "USER_VALUE=kept\n# >>> PV MANAGED\nMAIL_HOST=previous\n# <<< PV MANAGED\n",
         )?;
@@ -4535,7 +4530,7 @@ mod tests {
             let paths = PvPaths::for_home(tempdir.path().join("home"));
             let project_path = tempdir.path().join("project");
             let config_path = project_path.join("pv.yml");
-            state::fs::write_sensitive_file(
+            write_fixture(
                 &config_path,
                 &format!(
                     "serve: false\n{php_config}mailpit:\n  version: \"1.0\"\n  env:\n    MAIL_HOST: \"${{smtp_host}}\"\n"
@@ -4581,7 +4576,7 @@ mod tests {
                 &[],
             )?;
             let previous_env = "USER_VALUE=kept\n";
-            state::fs::write_sensitive_file(&project.path.join(".env"), previous_env)?;
+            write_fixture(&project.path.join(".env"), previous_env)?;
             let result =
                 reconcile_project_env_from_persisted_state(&paths, &mut database, &project.id);
             if applied {
@@ -4658,7 +4653,7 @@ mod tests {
             let paths = PvPaths::for_home(tempdir.path().join("home"));
             let project_path = tempdir.path().join("project");
             let config_path = project_path.join("pv.yml");
-            state::fs::write_sensitive_file(
+            write_fixture(
                 &config_path,
                 "php: \"8.5\"\nmailpit:\n  version: \"1.0\"\n  env:\n    MAIL_HOST: \"${smtp_host}\"\n",
             )?;
@@ -4713,7 +4708,7 @@ mod tests {
                 Some("fixture mailpit readiness diagnostic"),
             )?;
             let previous_env = "USER_VALUE=kept\n";
-            state::fs::write_sensitive_file(&project.path.join(".env"), previous_env)?;
+            write_fixture(&project.path.join(".env"), previous_env)?;
 
             let result =
                 reconcile_project_env_from_persisted_state(&paths, &mut database, &project.id);
@@ -4798,7 +4793,7 @@ mod tests {
             } else {
                 ""
             };
-            state::fs::write_sensitive_file(
+            write_fixture(
                 &config_path,
                 &format!(
                     "mailpit:\n  version: \"1.0\"\n{mappings}mysql:\n  version: \"8.0\"\n{allocations}"
@@ -4896,7 +4891,7 @@ mod tests {
                     )?;
                 }
                 let resource_observations = database.runtime_observed_states()?;
-                state::fs::write_sensitive_file(&project_path.join(".env"), previous_env)?;
+                write_fixture(&project_path.join(".env"), previous_env)?;
                 let (prior_status, prior_message) = if status.is_none() {
                     (
                         ProjectEnvObservedStatus::Failed,
@@ -5033,7 +5028,7 @@ mod tests {
         let mut database = Database::open(&paths)?;
         let project_path = tempdir.path().join("project");
         let config_path = project_path.join("pv.yml");
-        state::fs::write_sensitive_file(
+        write_fixture(
             &config_path,
             "mailpit:\n  version: \"1.0\"\nmysql:\n  version: \"8.0\"\nrustfs:\n  version: \"1.0\"\n",
         )?;
@@ -5216,20 +5211,15 @@ mod tests {
         for (fail_install, fail_env) in [(false, false), (true, false), (true, true)] {
             let tempdir = tempdir()?;
             let paths = PvPaths::for_home(tempdir.path().join("home"));
-            seed_cached_php_pair(&paths, tempdir.path())?;
+            let php_cache = seed_cached_php_pair(&paths)?;
             let mut caddy_guard = SeededRuntimeGuard::new(paths.clone())?;
-            seed_local_ca(&paths)?;
+            pv_fake::seed_local_ca(&paths)?;
             if fail_install {
-                let sha256 = sha256_file(&tempdir.path().join(PHP_TEST_ARCHIVE_FILE_NAME))?;
-                state::fs::remove_file(
-                    &paths
-                        .downloads()
-                        .join(format!("{sha256}-{PHP_TEST_ARCHIVE_FILE_NAME}")),
-                )?;
+                state::fs::remove_file(&php_cache)?;
             }
             let project_path = tempdir.path().join("project");
             let config_path = project_path.join("pv.yml");
-            state::fs::write_sensitive_file(
+            write_fixture(
                 &config_path,
                 "serve: false\nphp: \"8.5\"\nenv:\n  APP_NAME: late\n",
             )?;
@@ -5237,11 +5227,11 @@ mod tests {
             let env_project = if fail_env {
                 let env_project_path = tempdir.path().join("invalid-env");
                 let env_config_path = env_project_path.join("pv.yml");
-                state::fs::write_sensitive_file(
+                write_fixture(
                     &env_config_path,
                     "serve: false\nenv:\n  APP_NAME: project\n",
                 )?;
-                state::fs::write_sensitive_file(&env_project_path.join(".env"), malformed_env)?;
+                write_fixture(&env_project_path.join(".env"), malformed_env)?;
                 Some(
                     Database::open(&paths)?
                         .link_project_with_mode(
@@ -5535,11 +5525,11 @@ mod tests {
         let project_path = tempdir.path().join("project");
         let config_path = project_path.join("pv.yml");
 
-        state::fs::write_sensitive_file(
+        write_fixture(
             &config_path,
             "serve: true\nphp:\n  version: latest\n  extensions: [redis]\nenv:\n  APP_NAME: project\n",
         )?;
-        seed_cached_php_pair(&paths, tempdir.path())?;
+        seed_cached_php_pair(&paths)?;
         let cached_manifest_path = paths.downloads().join("manifest.json");
         let cached_manifest = state::fs::read_to_string(&cached_manifest_path)?;
         let mut refreshed_manifest = serde_json::from_str::<serde_json::Value>(&cached_manifest)?;
@@ -5681,7 +5671,7 @@ mod tests {
         let gateway_listeners = test_gateway_listeners()?;
         let tempdir = tempdir()?;
         let paths = PvPaths::for_home(tempdir.path().join("home"));
-        seed_cached_php_pair(&paths, tempdir.path())?;
+        seed_cached_php_pair(&paths)?;
         seed_installed_caddy(&paths)?;
         let mut caddy_guard = SeededRuntimeGuard::new(paths.clone())?;
         let manifest = state::fs::read_to_string(&paths.downloads().join("manifest.json"))?;
@@ -5696,7 +5686,7 @@ mod tests {
         ] {
             let project_path = tempdir.path().join(name);
             let config_path = project_path.join("pv.yml");
-            state::fs::write_sensitive_file(&config_path, config)?;
+            write_fixture(&config_path, config)?;
             let linked = database.link_project(LinkProjectInput {
                 path: project_path.clone(),
                 original_path: project_path,
@@ -5811,18 +5801,9 @@ mod tests {
                 .join("mailpit/1.0/current/bin/pv-fake-mailpit"),
             Persona::PvFakeMailpit,
         )?;
-        let (client, _) = scripted_artifact_client(
-            tempdir.path(),
-            "mailpit",
-            "1.1",
-            "1.1.0-pv1",
-            "mailpit-1.1.0-pv1-any.tar.gz",
-            "bin/pv-fake-mailpit",
-        )?;
-        state::fs::write_sensitive_file(
-            &paths.downloads().join("manifest.json"),
-            &client.manifest,
-        )?;
+        let (client, _) =
+            scripted_artifact_client("mailpit", "1.1", "1.1.0-pv1", "bin/pv-fake-mailpit")?;
+        write_fixture(&paths.downloads().join("manifest.json"), &client.manifest)?;
         let catalog = crate::managed_resources::fake_runtime_catalog_with_manifest_client(
             OFFLINE_TEST_MANIFEST_URL,
             MultiArtifactClient {
@@ -5834,7 +5815,7 @@ mod tests {
         let config_path = project_path.join("pv.yml");
         let config =
             "serve: false\nmailpit:\n  version: \"1.0\"\n  env:\n    MAIL_PORT: \"${smtp_port}\"\n";
-        state::fs::write_sensitive_file(&config_path, config)?;
+        write_fixture(&config_path, config)?;
         let mut database = Database::open(&paths)?;
         let linked = database.link_project(LinkProjectInput {
             path: project_path.clone(),
@@ -5868,7 +5849,7 @@ mod tests {
             )?;
             let ready_path = tempdir.path().join("ready");
             let ready_config = ready_path.join("pv.yml");
-            state::fs::write_sensitive_file(
+            write_fixture(
                 &ready_config,
                 "serve: false\nenv:\n  APP_NAME: independent\n",
             )?;
@@ -5879,7 +5860,7 @@ mod tests {
                 config_path: ready_config,
                 desired_php_track: None,
             })?;
-            state::fs::write_sensitive_file(&config_path, &config.replace("1.0", "1.1"))?;
+            write_fixture(&config_path, &config.replace("1.0", "1.1"))?;
             let phase_log = crate::structured_log::ReconciliationPhaseLog::new(
                 &paths,
                 "system-replacement-failure-test",
@@ -5991,11 +5972,6 @@ mod tests {
                 .resource_runtime_metadata("mailpit", MAILPIT_TEST_TRACK)
                 .exists()
         );
-        assert!(
-            !paths
-                .resource_runtime_metadata("mailpit", MAILPIT_TEST_TRACK)
-                .exists()
-        );
         assert!(TcpStream::connect(smtp_address).is_err());
         Ok(())
     }
@@ -6007,20 +5983,15 @@ mod tests {
         for download_failures in [1, 2] {
             let tempdir = tempdir()?;
             let paths = PvPaths::for_home(tempdir.path().join("home"));
-            seed_cached_php_pair(&paths, tempdir.path())?;
+            let php_cache = seed_cached_php_pair(&paths)?;
             seed_installed_caddy(&paths)?;
             let mut caddy_guard = SeededRuntimeGuard::new(paths.clone())?;
-            let archive_path = tempdir.path().join(PHP_TEST_ARCHIVE_FILE_NAME);
-            let sha256 = sha256_file(&archive_path)?;
-            state::fs::remove_file(
-                &paths
-                    .downloads()
-                    .join(format!("{sha256}-{PHP_TEST_ARCHIVE_FILE_NAME}")),
-            )?;
+            let archive = state::fs::read_bytes(&php_cache)?;
+            state::fs::remove_file(&php_cache)?;
             let manifest = state::fs::read_to_string(&paths.downloads().join("manifest.json"))?;
             let project_path = tempdir.path().join("project");
             let config_path = project_path.join("pv.yml");
-            state::fs::write_sensitive_file(
+            write_fixture(
                 &config_path,
                 "serve: false\nphp:\n  version: \"8.5\"\nenv:\n  APP_NAME: recovered\n",
             )?;
@@ -6036,7 +6007,7 @@ mod tests {
             let catalog = crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_client(
                 OFFLINE_TEST_MANIFEST_URL,
                 FailingArtifactClient {
-                    inner: ScriptedArtifactClient { manifest, archive: read_file(&archive_path)? },
+                    inner: ScriptedArtifactClient { manifest, archive },
                     download_failures,
                     download_attempts: Arc::clone(&download_attempts),
                     manifest_requests: Arc::clone(&manifest_requests),
@@ -6164,23 +6135,15 @@ mod tests {
             seed_installed_caddy(&paths)?;
             let mut caddy_guard = SeededRuntimeGuard::new(paths.clone())?;
             let (client, _) = scripted_artifact_client(
-                tempdir.path(),
                 "mailpit",
                 MAILPIT_TEST_TRACK,
                 MAILPIT_TEST_ARTIFACT_VERSION,
-                MAILPIT_TEST_ARCHIVE_FILE_NAME,
                 "bin/pv-fake-mailpit",
             )?;
-            state::fs::write_sensitive_file(
-                &paths.downloads().join("manifest.json"),
-                &client.manifest,
-            )?;
+            write_fixture(&paths.downloads().join("manifest.json"), &client.manifest)?;
             let project_path = tempdir.path().join("project");
             let config_path = project_path.join("pv.yml");
-            state::fs::write_sensitive_file(
-                &config_path,
-                "serve: false\nmailpit:\n  version: \"1.0\"\n",
-            )?;
+            write_fixture(&config_path, "serve: false\nmailpit:\n  version: \"1.0\"\n")?;
             let linked = Database::open(&paths)?.link_project(LinkProjectInput {
                 path: project_path.clone(),
                 original_path: project_path,
@@ -6325,7 +6288,7 @@ mod tests {
         for fail_gateway in [false, true] {
             let tempdir = tempdir()?;
             let paths = PvPaths::for_home(tempdir.path().join("home"));
-            seed_cached_php_pair(&paths, tempdir.path())?;
+            seed_cached_php_pair(&paths)?;
             seed_installed_caddy(&paths)?;
             let mut caddy_guard = SeededRuntimeGuard::new(paths.clone())?;
             seed_installed_artifact(
@@ -6337,13 +6300,13 @@ mod tests {
             )?;
             if fail_gateway {
                 let caddy_path = paths.resources().join("caddy/2/current/bin/caddy");
-                state::fs::write_sensitive_file(&caddy_path, "#!/bin/sh\nexit 1\n")?;
+                write_fixture(&caddy_path, "#!/bin/sh\nexit 1\n")?;
                 set_executable(&caddy_path)?;
             }
             let manifest = state::fs::read_to_string(&paths.downloads().join("manifest.json"))?;
             let project_path = tempdir.path().join("project");
             let config_path = project_path.join("pv.yml");
-            state::fs::write_sensitive_file(
+            write_fixture(
                 &config_path,
                 "php:\n  version: \"8.5\"\nmailpit:\n  version: \"1.0\"\n",
             )?;
@@ -6359,7 +6322,7 @@ mod tests {
             // A monitor record the undemanded runtime's stop cannot read.
             let broken_monitor =
                 paths.monitor_dir(&format!("resources/mailpit/{MAILPIT_TEST_TRACK}"));
-            state::fs::write_sensitive_file(&broken_monitor.join("monitor.json"), "not JSON")?;
+            write_fixture(&broken_monitor.join("monitor.json"), "not JSON")?;
             let catalog = crate::managed_resources::fake_runtime_catalog_with_manifest_client(
                 OFFLINE_TEST_MANIFEST_URL,
                 ReconfiguringProjectArtifactClient {
@@ -6440,10 +6403,7 @@ mod tests {
         for name in ["first", "second"] {
             let project_path = tempdir.path().join(name);
             let config_path = project_path.join("pv.yml");
-            state::fs::write_sensitive_file(
-                &config_path,
-                "serve: false\nmailpit:\n  version: \"1.0\"\n",
-            )?;
+            write_fixture(&config_path, "serve: false\nmailpit:\n  version: \"1.0\"\n")?;
             let linked = database.link_project(LinkProjectInput {
                 path: project_path.clone(),
                 original_path: project_path,
@@ -6494,7 +6454,7 @@ mod tests {
         let paths = PvPaths::for_home(tempdir.path().join("home"));
         let project_path = tempdir.path().join("project");
         let config_path = project_path.join("pv.yml");
-        state::fs::write_sensitive_file(&config_path, "php: [\n")?;
+        write_fixture(&config_path, "php: [\n")?;
         let mut database = Database::open(&paths)?;
         let linked = database.link_project(LinkProjectInput {
             path: project_path.clone(),
@@ -6560,7 +6520,7 @@ mod tests {
         ] {
             let tempdir = tempdir()?;
             let paths = PvPaths::for_home(tempdir.path().join("home"));
-            seed_cached_php_pair(&paths, tempdir.path())?;
+            seed_cached_php_pair(&paths)?;
             for (track, artifact_version) in [("8.5", "8.5.0-pv1"), ("8.4", "8.4.0-pv1")] {
                 for resource in ["php", "frankenphp"] {
                     seed_installed_artifact(
@@ -6574,7 +6534,7 @@ mod tests {
             }
             let project_path = tempdir.path().join("project");
             let config_path = project_path.join("pv.yml");
-            state::fs::write_sensitive_file(&config_path, config)?;
+            write_fixture(&config_path, config)?;
             let mut database = Database::open(&paths)?;
             let linked = database.link_project(LinkProjectInput {
                 path: project_path.clone(),
@@ -6599,10 +6559,7 @@ mod tests {
             if name == "latest" {
                 let manifest_path = paths.downloads().join("manifest.json");
                 let manifest = state::fs::read_to_string(&manifest_path)?;
-                state::fs::write_sensitive_file(
-                    &manifest_path,
-                    &manifest.replace("\"8.5\"", "\"8.4\""),
-                )?;
+                write_fixture(&manifest_path, &manifest.replace("\"8.5\"", "\"8.4\""))?;
             }
             drop(database);
             let catalog =
@@ -6661,11 +6618,11 @@ mod tests {
         let project_path = tempdir.path().join("project");
         let config_path = project_path.join("pv.yml");
 
-        state::fs::write_sensitive_file(
+        write_fixture(
             &config_path,
             "php:\n  version: \"8.5\"\n  extensions: [redis]\n",
         )?;
-        seed_cached_php_pair(&paths, tempdir.path())?;
+        seed_cached_php_pair(&paths)?;
         let mut database = Database::open(&paths)?;
         let linked = database.link_project(LinkProjectInput {
             path: project_path.clone(),
@@ -6723,7 +6680,7 @@ mod tests {
         let project_path = tempdir.path().join("project");
         let config_path = project_path.join("pv.yml");
 
-        state::fs::write_sensitive_file(&config_path, "serve: false\n")?;
+        write_fixture(&config_path, "serve: false\n")?;
         let mut database = Database::open(&paths)?;
         // Desired but missing, and unrelated to the scope, so it must not be installed here.
         database.record_managed_resource_track_desired(
@@ -6811,10 +6768,10 @@ mod tests {
         let project_path = tempdir.path().join("project");
         let config_path = project_path.join("pv.yml");
 
-        state::fs::write_sensitive_file(&config_path, "bogus_key: true\n")?;
+        write_fixture(&config_path, "bogus_key: true\n")?;
         // The catalog is offline, so Resources needs a cached manifest to fall back to;
         // without one it fails before the final Project Apply could run at all.
-        seed_cached_php_pair(&paths, tempdir.path())?;
+        seed_cached_php_pair(&paths)?;
         let mut database = Database::open(&paths)?;
         let linked = database.link_project(LinkProjectInput {
             path: project_path.clone(),
@@ -6886,7 +6843,7 @@ mod tests {
         let project_path = tempdir.path().join("project");
         let config_path = project_path.join("pv.yml");
 
-        state::fs::write_sensitive_file(
+        write_fixture(
             &config_path,
             "mailpit:\n  version: \"1.0\"\n  env:\n    MAIL_HOST: \"${smtp_host}\"\n",
         )?;
@@ -7004,7 +6961,7 @@ mod tests {
         let gateway_listeners = test_gateway_listeners()?;
         let tempdir = tempdir()?;
         let paths = PvPaths::for_home(tempdir.path().join("home"));
-        seed_cached_php_pair(&paths, tempdir.path())?;
+        seed_cached_php_pair(&paths)?;
         seed_installed_caddy(&paths)?;
 
         let (prior_system_failure_id, prior_gateway_failure_id) = {
@@ -7140,11 +7097,9 @@ mod tests {
                 "composer.phar",
             )?;
             let (mut client, _) = scripted_artifact_client(
-                tempdir.path(),
                 "composer",
                 COMPOSER_TEST_TRACK,
                 "2.8.1-pv1",
-                "composer-2.8.1-pv1-any.tar.gz",
                 "composer.phar",
             )?;
             let mut manifest: serde_json::Value = serde_json::from_str(&client.manifest)?;
@@ -7293,52 +7248,26 @@ mod tests {
         let tempdir = tempdir()?;
         let paths = PvPaths::for_home(tempdir.path().join("home"));
 
-        let composer_update_version = "2.8.1-pv1";
-        let composer_update_archive_path = tempdir.path().join("composer-2.8.1-pv1-any.tar.gz");
-        seed_artifact_archive(
-            tempdir.path(),
-            &composer_update_archive_path,
+        let composer = TestArtifact::stub(
             "composer",
-            composer_update_version,
+            COMPOSER_TEST_TRACK,
+            "2.8.1-pv1",
             "composer.phar",
         )?;
-        let composer_update_archive = read_file(&composer_update_archive_path)?;
-        let composer_update_url = "https://artifacts.example.test/composer-2.8.1-pv1-any.tar.gz";
         let caddy_update_url = "https://artifacts.example.test/caddy-2.11.5-pv1-any.tar.gz";
-        let manifest = serde_json::to_string(&json!({
-            "schema_version": 1,
-            "minimum_pv_version": "0.1.0",
-            "resources": [
-                {
-                    "name": "composer",
-                    "default_track": COMPOSER_TEST_TRACK,
-                    "tracks": [{
-                        "name": COMPOSER_TEST_TRACK,
-                        "artifacts": [manifest_artifact(
-                            composer_update_version,
-                            "2.8.1",
-                            composer_update_url,
-                            &sha256_file(&composer_update_archive_path)?,
-                            composer_update_archive.len() as u64,
-                        )],
-                    }],
-                },
-                {
-                    "name": "caddy",
-                    "default_track": CADDY_TEST_TRACK,
-                    "tracks": [{
-                        "name": CADDY_TEST_TRACK,
-                        "artifacts": [manifest_artifact(
-                            "2.11.5-pv1",
-                            "2.11.5",
-                            caddy_update_url,
-                            &"0".repeat(64),
-                            1,
-                        )],
-                    }],
-                },
-            ],
-        }))?;
+        let manifest = manifest(&[
+            composer.resource,
+            json!({
+                "name": "caddy",
+                "default_track": CADDY_TEST_TRACK,
+                "tracks": [{
+                    "name": CADDY_TEST_TRACK,
+                    "artifacts": [manifest_artifact(
+                        "2.11.5-pv1", "2.11.5", caddy_update_url, &"0".repeat(64), 1,
+                    )],
+                }],
+            }),
+        ]);
         seed_installed_artifact(
             &paths,
             "composer",
@@ -7358,10 +7287,7 @@ mod tests {
             OFFLINE_TEST_MANIFEST_URL,
             MultiArtifactClient {
                 manifest,
-                archives: BTreeMap::from([(
-                    composer_update_url.to_string(),
-                    composer_update_archive,
-                )]),
+                archives: BTreeMap::from([(composer.url, composer.archive)]),
             },
         )?;
         Database::open(&paths)?.record_managed_resource_track_desired(
@@ -7430,14 +7356,8 @@ mod tests {
         let paths = PvPaths::for_home(tempdir.path().join("home"));
         seed_installed_caddy(&paths)?;
         let mut caddy_guard = SeededRuntimeGuard::new(paths.clone())?;
-        let (client, _total_bytes) = scripted_artifact_client(
-            tempdir.path(),
-            "caddy",
-            CADDY_TEST_TRACK,
-            "2.11.5-pv1",
-            "caddy-2.11.5-pv1-any.tar.gz",
-            "bin/caddy",
-        )?;
+        let (client, _total_bytes) =
+            scripted_artifact_client("caddy", CADDY_TEST_TRACK, "2.11.5-pv1", "bin/caddy")?;
         let catalog = crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_client(
             OFFLINE_TEST_MANIFEST_URL,
             client,
@@ -7519,11 +7439,9 @@ mod tests {
         let tempdir = tempdir()?;
         let paths = PvPaths::for_home(tempdir.path().join("home"));
         let (resource_client, total_bytes) = scripted_artifact_client(
-            tempdir.path(),
             "composer",
             COMPOSER_TEST_TRACK,
             COMPOSER_TEST_ARTIFACT_VERSION,
-            COMPOSER_TEST_ARCHIVE_FILE_NAME,
             "bin/composer",
         )?;
 
@@ -7624,11 +7542,9 @@ mod tests {
         let tempdir = tempdir()?;
         let paths = PvPaths::for_home(tempdir.path().join("home"));
         let (resource_client, _total_bytes) = scripted_artifact_client(
-            tempdir.path(),
             "composer",
             COMPOSER_TEST_TRACK,
             COMPOSER_TEST_ARTIFACT_VERSION,
-            COMPOSER_TEST_ARCHIVE_FILE_NAME,
             "bin/composer",
         )?;
         let (release_sender, release_receiver) = mpsc::channel();
@@ -7815,16 +7731,14 @@ mod tests {
         let project_path = tempdir.path().join("project");
         let config_path = project_path.join("pv.yml");
 
-        state::fs::write_sensitive_file(
+        write_fixture(
             &config_path,
             "mailpit:\n  version: \"1.0\"\n  env:\n    MAIL_HOST: \"${smtp_host}\"\n",
         )?;
         let (resource_client, total_bytes) = scripted_artifact_client(
-            tempdir.path(),
             "mailpit",
             MAILPIT_TEST_TRACK,
             MAILPIT_TEST_ARTIFACT_VERSION,
-            MAILPIT_TEST_ARCHIVE_FILE_NAME,
             "bin/pv-fake-mailpit",
         )?;
         let mut database = Database::open(&paths)?;
@@ -7891,64 +7805,15 @@ mod tests {
     -> anyhow::Result<()> {
         let tempdir = tempdir()?;
         let paths = PvPaths::for_home(tempdir.path().join("home"));
-        let mailpit_archive_path = tempdir.path().join("mailpit-1.0.1-pv1-any.tar.gz");
-        let composer_archive_path = tempdir.path().join("composer-2.8.1-pv1-any.tar.gz");
-
-        seed_artifact_archive(
-            tempdir.path(),
-            &mailpit_archive_path,
-            "mailpit",
-            "1.0.1-pv1",
-            "bin/pv-fake-mailpit",
-        )?;
-        seed_artifact_archive(
-            tempdir.path(),
-            &composer_archive_path,
+        let mailpit = TestArtifact::stub("mailpit", "1.0", "1.0.1-pv1", "bin/pv-fake-mailpit")?;
+        let composer = TestArtifact::stub(
             "composer",
+            COMPOSER_TEST_TRACK,
             "2.8.1-pv1",
             "composer.phar",
         )?;
-
-        let mailpit_archive = read_file(&mailpit_archive_path)?;
-        let composer_archive = read_file(&composer_archive_path)?;
-        let mailpit_size = mailpit_archive.len() as u64;
-        let composer_size = composer_archive.len() as u64;
-        let mailpit_url = "https://artifacts.example.test/mailpit-1.0.1-pv1-any.tar.gz";
-        let composer_url = "https://artifacts.example.test/composer-2.8.1-pv1-any.tar.gz";
-        let manifest = serde_json::to_string(&json!({
-            "schema_version": 1,
-            "minimum_pv_version": "0.1.0",
-            "resources": [
-                {
-                    "name": "mailpit",
-                    "default_track": "1.0",
-                    "tracks": [{
-                        "name": "1.0",
-                        "artifacts": [manifest_artifact(
-                            "1.0.1-pv1",
-                            "1.0.1",
-                            mailpit_url,
-                            &sha256_file(&mailpit_archive_path)?,
-                            mailpit_size,
-                        )],
-                    }],
-                },
-                {
-                    "name": "composer",
-                    "default_track": "2",
-                    "tracks": [{
-                        "name": "2",
-                        "artifacts": [manifest_artifact(
-                            "2.8.1-pv1",
-                            "2.8.1",
-                            composer_url,
-                            &sha256_file(&composer_archive_path)?,
-                            composer_size,
-                        )],
-                    }],
-                },
-            ],
-        }))?;
+        let composer_size = composer.archive.len() as u64;
+        let manifest = manifest(&[mailpit.resource, composer.resource]);
         let manifest_requests = Arc::new(AtomicUsize::new(0));
         let client = SequencedMultiArtifactClient {
             manifests: Mutex::new(VecDeque::from([
@@ -7960,15 +7825,14 @@ mod tests {
                 }))?,
             ])),
             archives: BTreeMap::from([
-                (mailpit_url.to_string(), mailpit_archive),
-                (composer_url.to_string(), composer_archive),
+                (mailpit.url, mailpit.archive),
+                (composer.url.clone(), composer.archive),
             ]),
             manifest_requests: Arc::clone(&manifest_requests),
         };
         let installed_mailpit_release = paths.resources().join("mailpit/1.0/releases/1.0.0-pv1");
         let installed_mailpit_executable = installed_mailpit_release.join("bin/pv-fake-mailpit");
-        state::fs::write_sensitive_file(&installed_mailpit_executable, "#!/bin/sh\nexit 0\n")?;
-        set_executable(&installed_mailpit_executable)?;
+        write_stub(&installed_mailpit_executable)?;
         state::fs::symlink_file(
             &Utf8PathBuf::from("releases/1.0.0-pv1"),
             &paths.resources().join("mailpit/1.0/current"),
@@ -7992,7 +7856,7 @@ mod tests {
             OFFLINE_TEST_MANIFEST_URL,
             HeldDownloadArtifactClient {
                 inner: client,
-                held_url: Some(composer_url),
+                held_url: Some(composer.url),
                 release_receiver: Mutex::new(release_receiver),
             },
         )?;
@@ -8927,7 +8791,7 @@ mod tests {
         let paths = PvPaths::for_home(tempdir.path().join("home"));
         let error = crate::DaemonError::Io(io::Error::other("background task failed"));
         Database::open(&paths)?;
-        create_directory(&paths.daemon_log())?;
+        state::fs::ensure_user_dir(&paths.daemon_log())?;
 
         record_background_reconciliation_error(&paths, "project:project_1", &error)?;
 
@@ -9005,7 +8869,7 @@ mod tests {
         let gateway_listeners = test_gateway_listeners()?;
         let tempdir = tempdir()?;
         let paths = PvPaths::for_home(tempdir.path().join("home"));
-        state::fs::write_sensitive_file(paths.db(), "not a database")?;
+        write_fixture(paths.db(), "not a database")?;
         let (shutdown_sender, shutdown_receiver) = oneshot::channel();
         shutdown_sender
             .send(())
@@ -9510,7 +9374,7 @@ mod tests {
         primary_hostname: &str,
     ) -> anyhow::Result<String> {
         let config_path = project_path.join("pv.yml");
-        state::fs::write_sensitive_file(&config_path, "php: \"8.4\"\n")?;
+        write_fixture(&config_path, "php: \"8.4\"\n")?;
         let project = Database::open(paths)?
             .link_project(LinkProjectInput {
                 path: project_path.to_path_buf(),
@@ -9793,50 +9657,37 @@ mod tests {
         Ok(events)
     }
 
-    fn seed_cached_php_pair(paths: &PvPaths, tempdir: &Utf8Path) -> anyhow::Result<()> {
-        seed_cached_php_pair_with_php_archive(paths, tempdir, seed_php_archive)
-    }
-
-    fn seed_cached_php_pair_with_php_archive(
-        paths: &PvPaths,
-        tempdir: &Utf8Path,
-        seed_php_archive: fn(&Utf8Path, &Utf8Path) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        let caddy = CachedArtifact::new(
+    fn seed_cached_php_pair(paths: &PvPaths) -> anyhow::Result<Utf8PathBuf> {
+        let source = tempdir()?;
+        let caddy = source.path().join("caddy");
+        write_caddy_fixture(&caddy.join("bin/caddy"))?;
+        let caddy = TestArtifact::from_directory(
             "caddy",
-            CADDY_TEST_ARCHIVE_FILE_NAME,
+            CADDY_TEST_TRACK,
             CADDY_TEST_ARTIFACT_VERSION,
-            seed_caddy_archive,
-        );
-        let php = CachedArtifact::new(
-            "php",
-            PHP_TEST_ARCHIVE_FILE_NAME,
-            PHP_TEST_ARTIFACT_VERSION,
-            seed_php_archive,
-        );
-        let frankenphp = CachedArtifact::new(
-            "frankenphp",
-            FRANKENPHP_TEST_ARCHIVE_FILE_NAME,
-            PHP_TEST_ARTIFACT_VERSION,
-            seed_frankenphp_archive,
-        );
-        let caddy = cache_artifact(paths, tempdir, caddy)?;
-        let php = cache_artifact(paths, tempdir, php)?;
-        let frankenphp = cache_artifact(paths, tempdir, frankenphp)?;
-        let manifest = php_pair_manifest(&[caddy, php, frankenphp]);
-
-        state::fs::write_sensitive_file(&paths.downloads().join("manifest.json"), &manifest)?;
-
-        Ok(())
+            &caddy,
+        )?;
+        caddy.cache(paths)?;
+        let php = php_archive(source.path(), "php")?;
+        let php_cache = php.cache(paths)?;
+        let frankenphp = php_archive(source.path(), "frankenphp")?;
+        frankenphp.cache(paths)?;
+        write_fixture(
+            &paths.downloads().join("manifest.json"),
+            &manifest(&[caddy.resource, php.resource, frankenphp.resource]),
+        )?;
+        Ok(php_cache)
     }
 
-    fn seed_caddy_archive(tempdir: &Utf8Path, archive_path: &Utf8Path) -> anyhow::Result<()> {
-        let archive_parent = tempdir.join("caddy-archive");
-        let root_name = format!("caddy-{CADDY_TEST_ARTIFACT_VERSION}");
-        let executable = archive_parent.join(&root_name).join("bin/caddy");
-
-        write_caddy_fixture(&executable)?;
-        create_archive(&archive_parent, archive_path, &root_name)
+    fn php_archive(tempdir: &Utf8Path, name: &str) -> anyhow::Result<TestArtifact> {
+        let root = tempdir.join(name);
+        write_stub(&root.join("bin").join(name))?;
+        write_fixture(
+            &root.join("share/pv/php-extensions.json"),
+            r#"[{"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"}]"#,
+        )?;
+        state::fs::create_new_file(&root.join("lib/php/extensions/redis.so"))?;
+        TestArtifact::from_directory(name, PHP_TEST_TRACK, PHP_TEST_ARTIFACT_VERSION, &root)
     }
 
     fn seed_installed_caddy(paths: &PvPaths) -> anyhow::Result<()> {
@@ -9857,7 +9708,7 @@ mod tests {
             &current_path,
         )?;
 
-        seed_local_ca(paths)?;
+        pv_fake::seed_local_ca(paths)?;
 
         let mut database = Database::open(paths)?;
         database.record_managed_resource_track_installed(
@@ -9866,14 +9717,6 @@ mod tests {
             CADDY_TEST_ARTIFACT_VERSION,
             &release_path,
         )?;
-
-        Ok(())
-    }
-
-    fn seed_local_ca(paths: &PvPaths) -> anyhow::Result<()> {
-        let local_ca = platform::generate_local_ca()?;
-        state::fs::write_sensitive_file(&paths.ca_certificate(), &local_ca.certificate_pem)?;
-        state::fs::write_sensitive_file(&paths.ca_private_key(), &local_ca.private_key_pem)?;
 
         Ok(())
     }
@@ -9967,165 +9810,26 @@ mod tests {
         Ok(())
     }
 
-    #[derive(Clone, Copy)]
-    struct CachedArtifact {
-        resource_name: &'static str,
-        archive_file_name: &'static str,
-        artifact_version: &'static str,
-        seed_archive: fn(&Utf8Path, &Utf8Path) -> anyhow::Result<()>,
-    }
-
-    impl CachedArtifact {
-        fn new(
-            resource_name: &'static str,
-            archive_file_name: &'static str,
-            artifact_version: &'static str,
-            seed_archive: fn(&Utf8Path, &Utf8Path) -> anyhow::Result<()>,
-        ) -> Self {
-            Self {
-                resource_name,
-                archive_file_name,
-                artifact_version,
-                seed_archive,
-            }
-        }
-    }
-
-    struct CachedManifestArtifact {
-        artifact: CachedArtifact,
-        sha256: String,
-        size: u64,
-    }
-
-    fn cache_artifact(
-        paths: &PvPaths,
-        tempdir: &Utf8Path,
-        artifact: CachedArtifact,
-    ) -> anyhow::Result<CachedManifestArtifact> {
-        let archive_path = tempdir.join(artifact.archive_file_name);
-
-        (artifact.seed_archive)(tempdir, &archive_path)?;
-        let sha256 = sha256_file(&archive_path)?;
-        let cache_path = paths
-            .downloads()
-            .join(format!("{sha256}-{}", artifact.archive_file_name));
-
-        copy_file(&archive_path, &cache_path)?;
-
-        Ok(CachedManifestArtifact {
-            artifact,
-            sha256,
-            size: file_size(&cache_path)?,
-        })
-    }
-
-    fn seed_php_archive(tempdir: &Utf8Path, archive_path: &Utf8Path) -> anyhow::Result<()> {
-        seed_php_archive_with_extension_metadata(
-            tempdir,
-            archive_path,
-            r#"[{"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"}]"#,
-        )
-    }
-
-    fn seed_php_archive_with_extension_metadata(
-        tempdir: &Utf8Path,
-        archive_path: &Utf8Path,
-        extension_metadata: &str,
-    ) -> anyhow::Result<()> {
-        let archive_parent = tempdir.join("php-archive");
-        let root_name = format!("php-{PHP_TEST_ARTIFACT_VERSION}");
-        let root = archive_parent.join(&root_name);
-        let executable = root.join("bin/php");
-
-        state::fs::write_sensitive_file(&executable, "#!/bin/sh\nexit 0\n")?;
-        set_executable(&executable)?;
-        state::fs::write_sensitive_file(
-            &root.join("share/pv/php-extensions.json"),
-            extension_metadata,
-        )?;
-        state::fs::write_sensitive_file(&root.join("lib/php/extensions/redis.so"), "")?;
-        create_archive(&archive_parent, archive_path, &root_name)
-    }
-
-    fn seed_frankenphp_archive(tempdir: &Utf8Path, archive_path: &Utf8Path) -> anyhow::Result<()> {
-        let archive_parent = tempdir.join("frankenphp-archive");
-        let root_name = format!("frankenphp-{PHP_TEST_ARTIFACT_VERSION}");
-        let root = archive_parent.join(&root_name);
-        let executable = root.join("bin/frankenphp");
-
-        state::fs::write_sensitive_file(&executable, "#!/bin/sh\nexit 0\n")?;
-        set_executable(&executable)?;
-        state::fs::write_sensitive_file(
-            &root.join("share/pv/php-extensions.json"),
-            r#"[{"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"}]"#,
-        )?;
-        state::fs::write_sensitive_file(&root.join("lib/php/extensions/redis.so"), "")?;
-        create_archive(&archive_parent, archive_path, &root_name)
-    }
-
     fn scripted_artifact_client(
-        tempdir: &Utf8Path,
         resource_name: &str,
         track: &str,
         artifact_version: &str,
-        archive_file_name: &str,
         executable_relative_path: &str,
     ) -> anyhow::Result<(ScriptedArtifactClient, u64)> {
-        let archive_path = tempdir.join(archive_file_name);
-
-        seed_artifact_archive(
-            tempdir,
-            &archive_path,
+        let artifact = TestArtifact::stub(
             resource_name,
+            track,
             artifact_version,
             executable_relative_path,
         )?;
-        let archive = read_file(&archive_path)?;
-        let total_bytes = archive.len() as u64;
-        let sha256 = sha256_file(&archive_path)?;
-        let upstream_version = artifact_version
-            .strip_suffix("-pv1")
-            .unwrap_or(artifact_version);
-        let manifest = serde_json::to_string(&json!({
-            "schema_version": 1,
-            "minimum_pv_version": "0.1.0",
-            "resources": [{
-                "name": resource_name,
-                "default_track": track,
-                "tracks": [{
-                    "name": track,
-                    "artifacts": [{
-                        "artifact_version": artifact_version,
-                        "upstream_version": upstream_version,
-                        "pv_build_revision": "1",
-                        "platform": "any",
-                        "url": format!("https://artifacts.example.test/{archive_file_name}"),
-                        "sha256": sha256,
-                        "size": total_bytes,
-                        "published_at": "2026-06-08T00:00:00Z",
-                    }],
-                }],
-            }],
-        }))?;
-
-        Ok((ScriptedArtifactClient { manifest, archive }, total_bytes))
-    }
-
-    fn seed_artifact_archive(
-        tempdir: &Utf8Path,
-        archive_path: &Utf8Path,
-        resource_name: &str,
-        artifact_version: &str,
-        executable_relative_path: &str,
-    ) -> anyhow::Result<()> {
-        let archive_parent = tempdir.join(format!("{resource_name}-archive"));
-        let root_name = format!("{resource_name}-{artifact_version}");
-        let root = archive_parent.join(&root_name);
-        let executable = root.join(executable_relative_path);
-
-        state::fs::write_sensitive_file(&executable, "#!/bin/sh\nexit 0\n")?;
-        set_executable(&executable)?;
-        create_archive(&archive_parent, archive_path, &root_name)
+        let total_bytes = artifact.archive.len() as u64;
+        Ok((
+            ScriptedArtifactClient {
+                manifest: manifest(&[artifact.resource]),
+                archive: artifact.archive,
+            },
+            total_bytes,
+        ))
     }
 
     fn seed_installed_artifact(
@@ -10142,8 +9846,7 @@ mod tests {
             .join("releases")
             .join(artifact_version);
         let executable = release_path.join(executable_relative_path);
-        state::fs::write_sensitive_file(&executable, "#!/bin/sh\nexit 0\n")?;
-        set_executable(&executable)?;
+        write_stub(&executable)?;
         state::fs::symlink_file(
             &Utf8PathBuf::from(format!("releases/{artifact_version}")),
             &paths
@@ -10216,7 +9919,7 @@ mod tests {
 
     struct HeldDownloadArtifactClient<Client> {
         inner: Client,
-        held_url: Option<&'static str>,
+        held_url: Option<String>,
         release_receiver: Mutex<mpsc::Receiver<()>>,
     }
 
@@ -10226,7 +9929,11 @@ mod tests {
         }
 
         fn download(&self, url: &str, writer: &mut dyn Write) -> resources::Result<()> {
-            if self.held_url.is_none_or(|held_url| url == held_url) {
+            if self
+                .held_url
+                .as_deref()
+                .is_none_or(|held_url| url == held_url)
+            {
                 let release_receiver = match self.release_receiver.lock() {
                     Ok(release_receiver) => release_receiver,
                     Err(poisoned) => poisoned.into_inner(),
@@ -10303,7 +10010,7 @@ mod tests {
 
     impl ResourceHttpClient for ReconfiguringProjectArtifactClient {
         fn get_text(&self, url: &str) -> resources::Result<String> {
-            state::fs::write_sensitive_file(&self.config_path, &self.config).map_err(|error| {
+            write_fixture(&self.config_path, &self.config).map_err(|error| {
                 ResourcesError::Filesystem {
                     path: self.config_path.to_string(),
                     reason: error.to_string(),
@@ -10377,168 +10084,6 @@ mod tests {
         }
     }
 
-    fn manifest_artifact(
-        artifact_version: &str,
-        upstream_version: &str,
-        url: &str,
-        sha256: &str,
-        size: u64,
-    ) -> serde_json::Value {
-        json!({
-            "artifact_version": artifact_version,
-            "upstream_version": upstream_version,
-            "pv_build_revision": "1",
-            "platform": "any",
-            "url": url,
-            "sha256": sha256,
-            "size": size,
-            "published_at": "2026-06-08T00:00:00Z",
-        })
-    }
-
-    fn php_pair_manifest(artifacts: &[CachedManifestArtifact]) -> String {
-        let resources = artifacts
-            .iter()
-            .map(php_pair_manifest_resource)
-            .collect::<Vec<_>>()
-            .join(",\n");
-
-        format!(
-            r#"{{
-  "schema_version": 1,
-  "minimum_pv_version": "0.1.0",
-  "resources": [
-{resources}
-  ]
-}}
-"#
-        )
-    }
-
-    fn php_pair_manifest_resource(cached: &CachedManifestArtifact) -> String {
-        let artifact = cached.artifact;
-        let track = if artifact.resource_name == "caddy" {
-            CADDY_TEST_TRACK
-        } else {
-            PHP_TEST_TRACK
-        };
-        let upstream_version = artifact
-            .artifact_version
-            .strip_suffix("-pv1")
-            .unwrap_or(artifact.artifact_version);
-
-        format!(
-            r#"    {{
-      "name": "{resource_name}",
-      "default_track": "{track}",
-      "tracks": [
-        {{
-          "name": "{track}",
-          "artifacts": [
-            {{
-              "artifact_version": "{artifact_version}",
-              "upstream_version": "{upstream_version}",
-              "pv_build_revision": "1",
-              "platform": "any",
-              "url": "https://artifacts.example.test/{archive_file_name}",
-              "sha256": "{sha256}",
-              "size": {size},
-              "published_at": "2026-06-08T00:00:00Z"
-            }}
-          ]
-        }}
-      ]
-            }}"#,
-            resource_name = artifact.resource_name,
-            track = track,
-            artifact_version = artifact.artifact_version,
-            upstream_version = upstream_version,
-            archive_file_name = artifact.archive_file_name,
-            sha256 = cached.sha256,
-            size = cached.size,
-        )
-    }
-
-    fn create_archive(
-        archive_parent: &Utf8Path,
-        archive_path: &Utf8Path,
-        root_name: &str,
-    ) -> anyhow::Result<()> {
-        run_fixture_command(
-            "tar",
-            &[
-                "--use-compress-program",
-                "gzip -1",
-                "-cf",
-                archive_path.as_str(),
-                "-C",
-                archive_parent.as_str(),
-                root_name,
-            ],
-        )?;
-
-        Ok(())
-    }
-
-    fn sha256_file(path: &Utf8Path) -> anyhow::Result<String> {
-        let output = run_fixture_command("shasum", &["-a", "256", path.as_str()])
-            .or_else(|_error| run_fixture_command("sha256sum", &[path.as_str()]))?;
-        let text = String::from_utf8(output)?;
-        let Some(sha256) = text.split_whitespace().next() else {
-            anyhow::bail!("shasum output did not include a sha256 digest");
-        };
-
-        Ok(sha256.to_string())
-    }
-
-    #[expect(
-        clippy::disallowed_types,
-        reason = "daemon jobs tests shell out to build archive fixtures without extra dev-dependencies"
-    )]
-    fn run_fixture_command(program: &str, args: &[&str]) -> anyhow::Result<Vec<u8>> {
-        let output = process::Command::new(program)
-            .env("COPYFILE_DISABLE", "1")
-            .args(args)
-            .output()?;
-        if !output.status.success() {
-            anyhow::bail!(
-                "fixture command `{program}` failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-
-        Ok(output.stdout)
-    }
-
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "daemon jobs tests seed cached artifact fixtures directly"
-    )]
-    fn copy_file(from: &Utf8Path, to: &Utf8Path) -> anyhow::Result<()> {
-        if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(from, to)?;
-
-        Ok(())
-    }
-
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "daemon jobs tests read generated archive fixture bytes"
-    )]
-    fn read_file(path: &Utf8Path) -> anyhow::Result<Vec<u8>> {
-        Ok(fs::read(path)?)
-    }
-
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "daemon jobs tests read fixture archive metadata for manifest size"
-    )]
-    fn file_size(path: &Utf8Path) -> anyhow::Result<u64> {
-        Ok(fs::metadata(path)?.len())
-    }
-
     #[expect(
         clippy::disallowed_methods,
         reason = "daemon jobs tests set fixture executable bits directly"
@@ -10547,16 +10092,6 @@ mod tests {
         let mut permissions = fs::metadata(path)?.permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(path, permissions)?;
-
-        Ok(())
-    }
-
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "daemon jobs tests create fixture directories"
-    )]
-    fn create_directory(path: &Utf8Path) -> anyhow::Result<()> {
-        std::fs::create_dir_all(path)?;
 
         Ok(())
     }

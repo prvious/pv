@@ -1,11 +1,35 @@
-use anyhow::{Result, bail};
+use std::io::Write;
+
+use anyhow::{Context, Result, bail};
 use camino::{Utf8Path, Utf8PathBuf};
+use camino_tempfile::NamedUtf8TempFile;
+use platform::GeneratedLocalCa;
 use state::PvPaths;
 
 use crate::events::{Event, read_events};
 use crate::{
     BUILD_ID, FakeSettings, Persona, Scenario, ScenarioFile, events_path, lifeline, scenario_path,
 };
+
+/// Atomically publish an owner-only file in a disposable test home. A fake and a
+/// test can read each other's updates, but neither needs them after a power loss.
+pub fn write_fixture(path: &Utf8Path, content: &str) -> Result<()> {
+    let parent = path.parent().context("fixture path needs a parent")?;
+    state::fs::ensure_user_dir(parent)?;
+    let mut file = NamedUtf8TempFile::new_in(parent)?;
+    file.write_all(content.as_bytes())?;
+    file.persist(path)
+        .with_context(|| format!("publishing {path}"))?;
+    Ok(())
+}
+
+/// Provide the Gateway a local CA without installing trust on the host.
+pub fn seed_local_ca(paths: &PvPaths) -> Result<GeneratedLocalCa> {
+    let ca = platform::generate_local_ca()?;
+    write_fixture(&paths.ca_certificate(), &ca.certificate_pem)?;
+    write_fixture(&paths.ca_private_key(), &ca.private_key_pem)?;
+    Ok(ca)
+}
 
 /// A fake installed at a runtime's executable path.
 #[derive(Clone, Debug)]
@@ -71,7 +95,7 @@ pub fn install_with(
         build_id: BUILD_ID.to_owned(),
         scenario,
     };
-    state::fs::write_sensitive_file(
+    write_fixture(
         &scenario_path(executable),
         &serde_json::to_string_pretty(&scenario_file)?,
     )?;
@@ -131,7 +155,7 @@ pub fn install_monitor(paths: &PvPaths) -> Result<()> {
     let hooks_path = paths.home().join("pv-monitor-hooks.json");
     if !state::fs::path_exists(&hooks_path) {
         let hooks = serde_json::json!({ "lifeline_fd": lifeline::test_process_read_fd()? });
-        state::fs::write_sensitive_file(&hooks_path, &hooks.to_string())?;
+        write_fixture(&hooks_path, &hooks.to_string())?;
     }
 
     Ok(())
