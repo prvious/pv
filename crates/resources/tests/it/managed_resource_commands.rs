@@ -1,5 +1,4 @@
-use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::cell::RefCell;
 use std::io::{ErrorKind, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -11,18 +10,18 @@ use flate2::write::GzEncoder;
 use insta::assert_debug_snapshot;
 use resources::{
     ArtifactDownloader, ArtifactManifest, ArtifactManifestCache, ArtifactManifestSource,
-    ArtifactVersion, DownloadProgress, DownloadProgressEvent, ManagedResourceCommandError,
-    ManagedResourceCommands, ManagedResourceInstall, ManagedResourceRemovalIntent,
-    ManagedResourceTrack, ManagedResourceUninstallOptions, ManagedResourceUpdate,
-    ManagedResourceUpdateCheck, ManagedResourceUpdateCheckTrack, ManagedResourceUpdateStatus,
-    NoDownloadProgress, PHP_TRACK_DEFAULT_INI, ResourceAdapter, ResourceHttpClient, ResourceName,
-    ResourceOperation, ResourceOperationEvent, ResourceOperationOutcome, ResourcesError,
-    TargetPlatform, TrackName, TrackSelector, composer_adapter, frankenphp_adapter, php_adapter,
-    php_track_defaults,
+    ArtifactVersion, ManagedResourceCommandError, ManagedResourceCommands, ManagedResourceInstall,
+    ManagedResourceRemovalIntent, ManagedResourceTrack, ManagedResourceUninstallOptions,
+    ManagedResourceUpdate, ManagedResourceUpdateCheck, ManagedResourceUpdateCheckTrack,
+    ManagedResourceUpdateStatus, NoDownloadProgress, PHP_TRACK_DEFAULT_INI, ResourceAdapter,
+    ResourceHttpClient, ResourceName, ResourcesError, TargetPlatform, TrackName, TrackSelector,
+    composer_adapter, frankenphp_adapter, php_adapter, php_track_defaults,
 };
 use sha2::{Digest, Sha256};
 use state::{Database, ManagedResourceTrackRecord, PvPaths, fs};
 use tar::{Builder, Header};
+
+use crate::download::{RecordingDownloadProgress, ScriptedClient};
 
 #[test]
 fn managed_resource_commands_install_update_list_and_uninstall_fake_adapter() -> Result<()> {
@@ -2572,14 +2571,6 @@ fn raw_track_record_summary(
 }
 
 #[derive(Debug)]
-struct ScriptedClient {
-    text_responses: RefCell<VecDeque<Result<String, ResourcesError>>>,
-    byte_responses: RefCell<VecDeque<ScriptedByteResponse>>,
-    text_request_count: Cell<usize>,
-    byte_request_count: Cell<usize>,
-}
-
-#[derive(Debug)]
 struct CountingBytesClient {
     bytes: Vec<u8>,
     request_count: AtomicUsize,
@@ -2614,197 +2605,6 @@ impl ResourceHttpClient for CountingBytesClient {
                 url: url.to_string(),
                 reason: source.to_string(),
             })
-    }
-}
-
-enum ScriptedByteResponse {
-    Bytes(Vec<u8>),
-    Error(ResourcesError),
-}
-
-impl std::fmt::Debug for ScriptedByteResponse {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Bytes(bytes) => formatter
-                .debug_tuple("Bytes")
-                .field(&format!("{} byte(s)", bytes.len()))
-                .finish(),
-            Self::Error(error) => formatter.debug_tuple("Error").field(error).finish(),
-        }
-    }
-}
-
-impl ScriptedClient {
-    fn new() -> Self {
-        Self {
-            text_responses: RefCell::new(VecDeque::new()),
-            byte_responses: RefCell::new(VecDeque::new()),
-            text_request_count: Cell::new(0),
-            byte_request_count: Cell::new(0),
-        }
-    }
-
-    fn with_text(self, text: &str) -> Self {
-        self.text_responses
-            .borrow_mut()
-            .push_back(Ok(text.to_string()));
-        self
-    }
-
-    fn with_text_error(self, error: ResourcesError) -> Self {
-        self.text_responses.borrow_mut().push_back(Err(error));
-        self
-    }
-
-    fn with_bytes(self, bytes: &[u8]) -> Self {
-        self.byte_responses
-            .borrow_mut()
-            .push_back(ScriptedByteResponse::Bytes(bytes.to_vec()));
-        self
-    }
-
-    fn text_request_count(&self) -> usize {
-        self.text_request_count.get()
-    }
-
-    fn byte_request_count(&self) -> usize {
-        self.byte_request_count.get()
-    }
-}
-
-impl ResourceHttpClient for ScriptedClient {
-    fn get_text(&self, url: &str) -> resources::Result<String> {
-        self.text_request_count
-            .set(self.text_request_count.get() + 1);
-        self.text_responses
-            .borrow_mut()
-            .pop_front()
-            .unwrap_or_else(|| {
-                Err(ResourcesError::HttpRequestFailed {
-                    url: url.to_string(),
-                    reason: "no scripted text response".to_string(),
-                })
-            })
-    }
-
-    fn download(&self, url: &str, writer: &mut dyn Write) -> resources::Result<()> {
-        self.byte_request_count
-            .set(self.byte_request_count.get() + 1);
-        let response = self
-            .byte_responses
-            .borrow_mut()
-            .pop_front()
-            .unwrap_or_else(|| {
-                ScriptedByteResponse::Error(ResourcesError::HttpRequestFailed {
-                    url: url.to_string(),
-                    reason: "no scripted byte response".to_string(),
-                })
-            });
-        let bytes = match response {
-            ScriptedByteResponse::Bytes(bytes) => bytes,
-            ScriptedByteResponse::Error(error) => return Err(error),
-        };
-        writer
-            .write_all(&bytes)
-            .map_err(|source| ResourcesError::DownloadWriteFailed {
-                url: url.to_string(),
-                reason: source.to_string(),
-            })
-    }
-}
-
-#[derive(Default)]
-struct RecordingDownloadProgress {
-    events: RefCell<Vec<String>>,
-    operations: RefCell<Vec<String>>,
-}
-
-impl RecordingDownloadProgress {
-    fn events(&self) -> Vec<String> {
-        self.events.borrow().clone()
-    }
-
-    fn operations(&self) -> Vec<String> {
-        self.operations.borrow().clone()
-    }
-}
-
-impl DownloadProgress for RecordingDownloadProgress {
-    fn report(&self, event: DownloadProgressEvent<'_>) {
-        self.events.borrow_mut().push(match event {
-            DownloadProgressEvent::Started { artifact } => {
-                format!(
-                    "started {} {} {} total={}",
-                    artifact.resource_name(),
-                    artifact.track(),
-                    artifact.artifact_version(),
-                    artifact.size()
-                )
-            }
-            DownloadProgressEvent::Advanced {
-                artifact,
-                downloaded_bytes,
-            } => {
-                format!(
-                    "advanced {} {} {} downloaded={}/{}",
-                    artifact.resource_name(),
-                    artifact.track(),
-                    artifact.artifact_version(),
-                    downloaded_bytes,
-                    artifact.size()
-                )
-            }
-            DownloadProgressEvent::Finished {
-                artifact,
-                downloaded_bytes,
-            } => {
-                format!(
-                    "finished {} {} {} downloaded={}/{}",
-                    artifact.resource_name(),
-                    artifact.track(),
-                    artifact.artifact_version(),
-                    downloaded_bytes,
-                    artifact.size()
-                )
-            }
-        });
-    }
-
-    fn operation_started(&self, operation: ResourceOperation<'_>) {
-        self.operations
-            .borrow_mut()
-            .push(format!("{} started", resource_operation_name(operation)));
-    }
-
-    fn operation_finished(&self, event: ResourceOperationEvent<'_, '_>) {
-        let operation = resource_operation_name(event.operation);
-        let outcome = match event.outcome {
-            ResourceOperationOutcome::Succeeded => "succeeded".to_owned(),
-            ResourceOperationOutcome::Failed => "failed".to_owned(),
-            ResourceOperationOutcome::Skipped => "skipped".to_owned(),
-            ResourceOperationOutcome::Fallback { reason } => format!("fallback: {reason}"),
-        };
-        self.operations
-            .borrow_mut()
-            .push(format!("{operation} {outcome}"));
-    }
-}
-
-fn resource_operation_name(operation: ResourceOperation<'_>) -> String {
-    match operation {
-        ResourceOperation::Manifest => "manifest".to_owned(),
-        ResourceOperation::Download(artifact) => format!(
-            "download {}:{}:{}",
-            artifact.resource_name(),
-            artifact.track(),
-            artifact.artifact_version()
-        ),
-        ResourceOperation::Install(artifact) => format!(
-            "install {}:{}:{}",
-            artifact.resource_name(),
-            artifact.track(),
-            artifact.artifact_version()
-        ),
     }
 }
 
