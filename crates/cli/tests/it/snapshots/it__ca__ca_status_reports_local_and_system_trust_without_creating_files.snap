@@ -27,7 +27,7 @@ expression: "(missing, current, current_on_terminal, unreadable)"
                 0,
             ),
         ),
-        stdout: "[pv] ca:status\n────────────────────────────────────────────────────────────────────────────────\n✓  Local CA files: current\n   certificate:\n   <tempdir>/home/.pv/certificates/ca.pem\n   private key:\n   <tempdir>/home/.pv/certificates/ca-key.pem\n   common name: PV Local Development CA\n   fingerprint: <fingerprint>\n✓  System keychain trust: current\n   fingerprint: <fingerprint>\n",
+        stdout: "[pv] ca:status\n────────────────────────────────────────\n✓  Local CA files: current\n   certificate:\n   <tempdir>/home/.pv/certificates/ca.pem\n   private key:\n   <tempdir>/home/.pv/certificates/ca-key.pem\n   common name: PV Local Development CA\n   fingerprint:\n   <fingerprint>\n✓  System keychain trust: current\n   fingerprint:\n   <fingerprint>\n",
         stderr: "",
     },
     RunOutput {
