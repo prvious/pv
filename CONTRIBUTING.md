@@ -55,6 +55,10 @@ syncs a second however many tests are waiting, so the tests queue for it. The RA
 up to 4 GB and is ejected when the run ends. On other systems the script runs nextest
 unchanged.
 
+On the RAM disk a test spends about half its time waiting for a process or a file event, so
+the script runs twice as many tests at once as the machine has cores. `--test-threads`
+overrides that.
+
 The script moves the temporary directory, so its path changes length. A snapshot of wrapped
 terminal output must not depend on that length: give the test a terminal width that wraps the
 path however short it is.

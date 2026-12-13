@@ -41,6 +41,11 @@ if [ "$(uname -s)" = Darwin ]; then
   TMPDIR="/Volumes/$volume"
   ln -s "$port_locks" "$TMPDIR/pv-test-ports"
   export TMPDIR
+
+  # On the RAM disk a test spends about half its time waiting for a process or a file event, so
+  # twice as many tests as cores finish sooner. --test-threads still overrides this.
+  NEXTEST_TEST_THREADS=${NEXTEST_TEST_THREADS:-$(($(sysctl -n hw.ncpu) * 2))}
+  export NEXTEST_TEST_THREADS
 fi
 
 cargo nextest run "$@"
