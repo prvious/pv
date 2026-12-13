@@ -157,3 +157,11 @@ opt-level = 3
 
 [profile.dev.package.tar]
 opt-level = 3
+
+# Every test opens pv.db and runs its migrations, and most compare snapshots. Cargo otherwise
+# compiles the bundled SQLite and insta unoptimized, which cost a fifth of the tests' user CPU time.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.dev.package.insta]
+opt-level = 3
