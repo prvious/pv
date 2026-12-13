@@ -114,7 +114,7 @@ jobs:
           # v0 caches lack every crate whose name has a hyphen.
           prefix-key: v1-rust
           key: ${{ matrix.lane.runner }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: true
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@v2
@@ -145,6 +145,24 @@ jobs:
         with:
           name: nextest-run-${{ matrix.lane.runner }}
           path: ${{ runner.temp }}/nextest-run.zip
+
+      - name: "MEASURE: host"
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          sw_vers
+          sysctl -n hw.ncpu hw.memsize
+          python3 scripts/ci/measure-host.py target/debug/examples/pv-fake "$RUNNER_TEMP"
+
+      - name: "MEASURE: tests on a RAM disk"
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: scripts/test.sh --profile ci --workspace --all-features --locked --no-fail-fast
+
+      - name: "MEASURE: tests on the drive again"
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: cargo nextest run --profile ci --workspace --all-features --locked --no-fail-fast
 
       - name: Check root low-port conflicts against a separate process
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
@@ -216,7 +234,7 @@ jobs:
           # v0 caches lack every crate whose name has a hyphen.
           prefix-key: v1-rust
           key: ${{ matrix.runner }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: true
 
       - name: Install development tools
         uses: taiki-e/install-action@v2
@@ -245,6 +263,27 @@ jobs:
         with:
           name: nextest-run-${{ matrix.runner }}
           path: ${{ runner.temp }}/nextest-run.zip
+
+      - name: "MEASURE: host"
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          nproc
+          free -g
+          df -h /dev/shm /tmp
+          python3 scripts/ci/measure-host.py target/debug/examples/pv-fake /tmp /dev/shm
+
+      - name: "MEASURE: tests in memory"
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          directory=$(mktemp -d /dev/shm/pv-test.XXXXXX)
+          TMPDIR=$directory cargo nextest run --profile ci --workspace --all-features --locked --no-fail-fast
+
+      - name: "MEASURE: tests on the drive again"
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: cargo nextest run --profile ci --workspace --all-features --locked --no-fail-fast
 
       - name: Prepare native Linux system tests
         shell: bash
