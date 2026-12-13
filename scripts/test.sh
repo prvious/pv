@@ -13,7 +13,10 @@ device=
 # Invoked by the EXIT trap below.
 # shellcheck disable=SC2329
 cleanup() {
-  [ -z "$device" ] || diskutil eject "$device" >/dev/null ||
+  [ -n "$device" ] || return 0
+  # A process a test left behind can still hold a file on the disk, which stops a plain eject.
+  diskutil eject "$device" >/dev/null 2>&1 ||
+    { diskutil unmountDisk force "$device" >/dev/null 2>&1 && diskutil eject "$device" >/dev/null 2>&1; } ||
     printf '%s\n' "couldn't eject the tests' RAM disk; run: diskutil eject $device" >&2
 }
 
