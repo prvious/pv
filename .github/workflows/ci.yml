@@ -242,7 +242,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked --all-features -p pv -p daemon -p pv-privileged-helper --examples --bins
+          # The same packages and features as the workspace tests, so this reuses their build.
+          cargo build --locked --workspace --all-features --examples --bins
           runner_account=$(id -un)
           runner_uid=$(id -u)
           sudo -n loginctl enable-linger "$runner_account"
@@ -265,7 +266,7 @@ jobs:
           PV_LINUX_SYSTEM_HELPER: ${{ github.workspace }}/target/debug/pv-helper
         run: |
           cargo nextest run --profile ci --user-config-file "$RUNNER_TEMP/nextest-user.toml" \
-            --run-ignored only -p cli -p daemon --all-features --locked --test-threads 1 \
+            --run-ignored only --workspace --all-features --locked --test-threads 1 \
             -E 'test(/^linux_(daemon_registration|helper)_system::/)'
 
       - name: Export Linux system test recording
