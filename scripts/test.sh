@@ -1,0 +1,35 @@
+#!/bin/sh
+# Runs `cargo nextest run` with the tests' temporary files on a RAM disk. Arguments go to nextest.
+#
+# PV syncs every file it writes to the drive. A Mac's drive completes a few hundred of those syncs
+# a second however many tests are waiting, so the tests queue for it. A sync to memory returns at
+# once. Other systems run nextest unchanged.
+set -eu
+
+# 4 GiB in 512-byte sectors. macOS takes the memory only as the tests fill it.
+ram_disk_sectors=8388608
+device=
+
+# Invoked by the EXIT trap below.
+# shellcheck disable=SC2329
+cleanup() {
+  [ -z "$device" ] || diskutil eject "$device" >/dev/null ||
+    printf '%s\n' "couldn't eject the tests' RAM disk; run: diskutil eject $device" >&2
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if [ "$(uname -s)" = Darwin ]; then
+  # macOS 27 deprecates the hdiutil form, and earlier releases have no other.
+  device=$(diskutil image attach --noMount "ram://$ram_disk_sectors" 2>/dev/null ||
+    hdiutil attach -nomount "ram://$ram_disk_sectors")
+  device=${device%%[[:space:]]*}
+  volume="pv-test-$$"
+  diskutil erasevolume APFS "$volume" "$device" >/dev/null
+  TMPDIR="/Volumes/$volume"
+  export TMPDIR
+fi
+
+cargo nextest run "$@"
