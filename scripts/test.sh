@@ -27,7 +27,7 @@ if [ "$(uname -s)" = Darwin ]; then
   port_locks=${TMPDIR:-$(getconf DARWIN_USER_TEMP_DIR)}
   port_locks=${port_locks%/}/pv-test-ports
   mkdir -p "$port_locks"
-  port_locks=$(cd "$port_locks" && pwd)
+  port_locks=$(CDPATH='' cd -- "$port_locks" && pwd)
 
   # macOS 27 deprecates the hdiutil form, and earlier releases have no other.
   device=$(diskutil image attach --noMount "ram://$ram_disk_sectors" 2>/dev/null ||
