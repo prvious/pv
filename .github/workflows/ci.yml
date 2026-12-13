@@ -226,7 +226,7 @@ jobs:
           [record]
           enabled = true
           EOF
-          cargo nextest run --profile ci --user-config-file "$RUNNER_TEMP/nextest-user.toml" --workspace --all-features --locked --test-threads 8
+          cargo nextest run --profile ci --user-config-file "$RUNNER_TEMP/nextest-user.toml" --workspace --all-features --locked
 
       - name: Export test recording
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
