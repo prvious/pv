@@ -32,8 +32,10 @@ jobs:
         run: rustc --version
 
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
+          # v0 caches lack every crate whose name has a hyphen.
+          prefix-key: v1-rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-shear
@@ -107,8 +109,10 @@ jobs:
         run: rustc --version
 
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
+          # v0 caches lack every crate whose name has a hyphen.
+          prefix-key: v1-rust
           key: ${{ matrix.lane.runner }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -179,8 +183,10 @@ jobs:
       - name: Install Rust
         run: rustc --version
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
+          # v0 caches lack every crate whose name has a hyphen.
+          prefix-key: v1-rust
           key: linux-clippy
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run Clippy including Linux implementations
@@ -205,8 +211,10 @@ jobs:
         run: rustc --version
 
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
+          # v0 caches lack every crate whose name has a hyphen.
+          prefix-key: v1-rust
           key: ${{ matrix.runner }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
@@ -302,8 +310,10 @@ jobs:
         run: rustc --version
 
       - name: Cache Rust build
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
+          # v0 caches lack every crate whose name has a hyphen.
+          prefix-key: v1-rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Compile installed runtime
