@@ -24,9 +24,10 @@ trap 'exit 143' TERM
 if [ "$(uname -s)" = Darwin ]; then
   # Tests reserve ports with lock files under the temporary directory. The RAM disk links to the
   # usual one, so a run somewhere else at the same time is never handed the same port.
-  port_locks=${TMPDIR:-/tmp}
+  port_locks=${TMPDIR:-$(getconf DARWIN_USER_TEMP_DIR)}
   port_locks=${port_locks%/}/pv-test-ports
   mkdir -p "$port_locks"
+  port_locks=$(cd "$port_locks" && pwd)
 
   # macOS 27 deprecates the hdiutil form, and earlier releases have no other.
   device=$(diskutil image attach --noMount "ram://$ram_disk_sectors" 2>/dev/null ||
