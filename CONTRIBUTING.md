@@ -55,11 +55,6 @@ syncs a second however many tests are waiting, so the tests queue for it. The RA
 up to 4 GB and is ejected when the run ends. On other systems the script runs nextest
 unchanged.
 
-macOS also scans every new executable the first time it runs, so each fake and script a test
-installs costs a scan. To skip the scans, run `sudo spctl developer-mode enable-terminal`,
-turn on your terminal under System Settings → Privacy & Security → Developer Tools, and
-restart the terminal.
-
 The script moves the temporary directory, so its path changes length. A snapshot of wrapped
 terminal output must not depend on that length: give the test a terminal width that wraps the
 path however short it is.
