@@ -142,6 +142,16 @@ jobs:
           name: nextest-run-${{ matrix.lane.runner }}
           path: ${{ runner.temp }}/nextest-run.zip
 
+      - name: "MEASURE: tests without the two optimized crates"
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: cargo nextest run --config 'profile.dev.package.libsqlite3-sys.opt-level=0' --config 'profile.dev.package.insta.opt-level=0' --profile ci --workspace --all-features --locked --no-fail-fast
+
+      - name: "MEASURE: tests with them again"
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: cargo nextest run --profile ci --workspace --all-features --locked --no-fail-fast
+
       - name: Check root low-port conflicts against a separate process
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
         timeout-minutes: 10
@@ -240,6 +250,22 @@ jobs:
         with:
           name: nextest-run-${{ matrix.runner }}
           path: ${{ runner.temp }}/nextest-run.zip
+
+      - name: "MEASURE: tests without the two optimized crates"
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          TMPDIR=$(mktemp -d /dev/shm/pv-test.XXXXXX)
+          export TMPDIR
+          cargo nextest run --config 'profile.dev.package.libsqlite3-sys.opt-level=0' --config 'profile.dev.package.insta.opt-level=0' --profile ci --workspace --all-features --locked --no-fail-fast
+
+      - name: "MEASURE: tests with them again"
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          TMPDIR=$(mktemp -d /dev/shm/pv-test.XXXXXX)
+          export TMPDIR
+          cargo nextest run --profile ci --workspace --all-features --locked --no-fail-fast
 
       - name: Prepare native Linux system tests
         shell: bash
