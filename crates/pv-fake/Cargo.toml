@@ -17,6 +17,7 @@ futures-util = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["server"] }
 hyper-util = { workspace = true }
+notify = { workspace = true }
 pgwire = { workspace = true }
 platform = { path = "../platform" }
 rcgen = { workspace = true }

@@ -6,11 +6,11 @@ use std::collections::BTreeMap;
 use std::future;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
-use pv_fake::Persona;
+use pv_fake::{Persona, real_artifact_manifest_url};
 use resources::{
     ManagedResourceCommands, ManagedResourceInstall, ResourceAdapter, TargetPlatform,
     TrackSelector, mysql_adapter, postgres_adapter, redis_adapter,
@@ -576,19 +576,4 @@ fn contract_paths() -> Result<(Utf8TempDir, PvPaths)> {
 fn runtime_log(path: &Utf8Path) -> String {
     let log = state::fs::read_to_string(path).unwrap_or_default();
     format!("runtime log {path}:\n{log}")
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "ignored real-artifact contracts use environment variables as an explicit opt-in gate"
-)]
-fn real_artifact_manifest_url() -> Result<Option<String>> {
-    if std::env::var("PV_E2E_REAL_ARTIFACTS").as_deref() != Ok("1") {
-        return Ok(None);
-    }
-
-    match std::env::var("PV_E2E_ARTIFACT_MANIFEST_URL") {
-        Ok(url) => Ok(Some(url)),
-        Err(error) => bail!("PV_E2E_ARTIFACT_MANIFEST_URL is required: {error}"),
-    }
 }

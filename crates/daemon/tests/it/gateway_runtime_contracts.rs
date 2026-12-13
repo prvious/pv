@@ -24,14 +24,12 @@ use daemon::{
 };
 use platform::GatewayListenerSource;
 use platform::clock::Limit;
-use pv_fake::Persona;
+use pv_fake::{Persona, real_artifact_manifest_url};
 use resources::{
     ManagedResourceCommands, TargetPlatform, TrackSelector, caddy_adapter, frankenphp_adapter,
     php_adapter,
 };
 use state::PvPaths;
-
-use crate::host::real_artifact_manifest_url;
 
 #[expect(
     clippy::disallowed_types,

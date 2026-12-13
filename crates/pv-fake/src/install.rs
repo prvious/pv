@@ -31,6 +31,20 @@ pub fn seed_local_ca(paths: &PvPaths) -> Result<GeneratedLocalCa> {
     Ok(ca)
 }
 
+/// The published manifest for tests that opt into installing real resources.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "real-artifact tests require an explicit opt-in and a manifest URL"
+)]
+pub fn real_artifact_manifest_url() -> Result<Option<String>> {
+    if std::env::var("PV_E2E_REAL_ARTIFACTS").as_deref() != Ok("1") {
+        return Ok(None);
+    }
+    std::env::var("PV_E2E_ARTIFACT_MANIFEST_URL")
+        .context("PV_E2E_ARTIFACT_MANIFEST_URL is required")
+        .map(Some)
+}
+
 /// A fake installed at a runtime's executable path.
 #[derive(Clone, Debug)]
 pub struct InstalledFake {
