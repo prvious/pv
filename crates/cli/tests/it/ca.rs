@@ -433,7 +433,9 @@ fn ca_status_reports_local_and_system_trust_without_creating_files() -> anyhow::
                 metadata: generated.metadata.clone(),
                 trust: KeychainTrustResult::TrustRoot,
             })
-            .on_terminal(80),
+            // Forty columns hold every label but never a path, however short the temporary
+            // directory's own path is.
+            .on_terminal(40),
     )?;
 
     let unreadable_environment =
