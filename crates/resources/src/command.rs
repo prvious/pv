@@ -63,6 +63,25 @@ pub enum ManagedResourceCommandError {
     },
 }
 
+impl ManagedResourceCommandError {
+    // Try every pointer even if one fails, and report the first recovery error.
+    fn with_rollback(self, attempts: impl Iterator<Item = crate::Result<()>>) -> Self {
+        let mut first_error = None;
+        for result in attempts {
+            if let Err(error) = result {
+                first_error.get_or_insert(error);
+            }
+        }
+        match first_error {
+            Some(rollback_error) => Self::RollbackFailed {
+                original_error: Box::new(self),
+                rollback_error,
+            },
+            None => self,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ManagedResourceCommands {
     paths: PvPaths,
@@ -478,19 +497,11 @@ impl ManagedResourceCommands {
         installs: &[&ManagedResourceInstall],
         original_error: ManagedResourceCommandError,
     ) -> ManagedResourceCommandError {
-        let mut first_error = None;
-        for install in installs {
-            if let Err(error) = install.artifact_install.rollback() {
-                first_error.get_or_insert(error);
-            }
-        }
-        match first_error {
-            Some(rollback_error) => ManagedResourceCommandError::RollbackFailed {
-                original_error: Box::new(original_error),
-                rollback_error,
-            },
-            None => original_error,
-        }
+        original_error.with_rollback(
+            installs
+                .iter()
+                .map(|install| install.artifact_install.rollback()),
+        )
     }
 
     fn commit_php_pair(
@@ -563,6 +574,7 @@ impl ManagedResourceCommands {
 
     pub fn update_php_pairs(
         &self,
+        manifest: &ArtifactManifest,
         client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<ManagedResourceUpdate> {
@@ -574,28 +586,22 @@ impl ManagedResourceCommands {
                 tracks.insert(record.track);
             }
         }
-        if tracks.is_empty() {
-            return Ok(ManagedResourceUpdate::default());
-        }
-        let manifest = self.manifest_snapshot(ManifestPolicy::LatestOnly, client, progress)?;
-
         let selections = tracks
             .iter()
             .map(|track| manifest.select_php_pair(track, self.target_platform))
             .collect::<crate::Result<Vec<_>>>()?;
 
-        let mut installs = Vec::new();
+        let mut update = ManagedResourceUpdate::default();
         for selections in selections {
-            let pair =
-                self.prepare_php_pair(selections, [DownloadSource::Direct(client); 2], progress)?;
-            let pair = self.commit_php_pair(pair, None)?;
-            installs.extend([pair.php, pair.frankenphp]);
+            let result = self
+                .prepare_php_pair(selections, [DownloadSource::Direct(client); 2], progress)
+                .and_then(|pair| self.commit_php_pair(pair, None));
+            match result {
+                Ok(pair) => update.installs.extend([pair.php, pair.frankenphp]),
+                Err(error) => return Err(partial_update_error(error, update)),
+            }
         }
-
-        Ok(ManagedResourceUpdate {
-            installs,
-            ..Default::default()
-        })
+        Ok(update)
     }
 
     pub fn install_composer_with_php_pair(
@@ -970,6 +976,18 @@ impl ManagedResourceCommands {
 }
 
 impl ManagedResourceInstall {
+    pub fn revoked_latest_warning(&self) -> Option<String> {
+        let revoked = self.revoked_latest.as_ref()?;
+        Some(format!(
+            "newest {} artifact {} for track {} was revoked ({}); installed fallback {}",
+            self.resource_name(),
+            revoked.artifact_version,
+            self.track(),
+            revoked.reason,
+            self.artifact_version(),
+        ))
+    }
+
     fn install_record(&self) -> ManagedResourceTrackInstallInput<'_> {
         ManagedResourceTrackInstallInput {
             resource_name: self.resource_name().as_str(),
@@ -1008,42 +1026,105 @@ impl ManagedResourceInstall {
 }
 
 impl ManagedResourceUpdate {
-    pub fn rollback_caddy(&self, paths: &PvPaths) -> ManagedResourceCommandResult<bool> {
-        let Some(install) = self
-            .installs
-            .iter()
-            .find(|install| install.resource_name().as_str() == "caddy")
-        else {
-            return Ok(false);
-        };
-        let Some((previous_release, previous_artifact_path)) =
-            install.artifact_install.previous_release()
-        else {
-            return Ok(false);
-        };
-        install.artifact_install.switch_to_previous_release()?;
-        let record_previous_release = || -> ManagedResourceCommandResult<()> {
-            let mut database = Database::open(paths)?;
-            database.record_managed_resource_track_installed(
-                install.resource_name().as_str(),
-                install.track().as_str(),
-                previous_release.as_str(),
-                &previous_artifact_path,
-            )?;
+    pub fn rollback_caddy(&mut self, paths: &PvPaths) -> ManagedResourceCommandResult<bool> {
+        self.rollback_group(
+            paths,
+            |install| install.resource_name().as_str() == "caddy",
+            None,
+        )
+    }
 
-            Ok(())
-        };
-        if let Err(original_error) = record_previous_release() {
-            if let Err(rollback_error) = install.artifact_install.switch_to_installed_release() {
-                return Err(ManagedResourceCommandError::RollbackFailed {
-                    original_error: Box::new(original_error),
-                    rollback_error,
-                });
+    pub fn rollback_php_pair(
+        &mut self,
+        paths: &PvPaths,
+        track: &str,
+        manifest: &ArtifactManifest,
+        target: TargetPlatform,
+    ) -> ManagedResourceCommandResult<bool> {
+        self.rollback_group(
+            paths,
+            |install| {
+                install.resource_name().php_pair_index().is_some()
+                    && install.track().as_str() == track
+            },
+            Some((manifest, target)),
+        )
+    }
+
+    /// Verify both members before changing either pointer. Keep the installed releases on
+    /// disk until their previous versions have been recorded together.
+    fn rollback_group(
+        &mut self,
+        paths: &PvPaths,
+        selected: impl Fn(&ManagedResourceInstall) -> bool,
+        php_manifest: Option<(&ArtifactManifest, TargetPlatform)>,
+    ) -> ManagedResourceCommandResult<bool> {
+        let mut previous = Vec::new();
+        for install in self.installs.iter().filter(|install| selected(install)) {
+            let resource = install.resource_name();
+            let track = install.track();
+            let invalid = |reason| ResourcesError::InvalidArtifactLayout {
+                resource: resource.to_string(),
+                reason,
+            };
+            let Some((version, path)) = install.artifact_install.previous_release() else {
+                return Err(invalid(format!("no previous release for track `{track}`")).into());
+            };
+            if version == install.artifact_version() {
+                continue;
             }
-
-            return Err(original_error);
+            if let Some((manifest, target)) = php_manifest
+                && manifest
+                    .select_artifact(resource, track, version, target)?
+                    .is_some_and(|artifact| artifact.revocation_state().is_revoked())
+            {
+                return Err(invalid(format!(
+                    "previous release `{version}` for track `{track}` was revoked"
+                ))
+                .into());
+            }
+            if !state::fs::path_is_directory(&path)? {
+                return Err(invalid(format!("previous release `{path}` is missing")).into());
+            }
+            previous.push((&install.artifact_install, version, path));
+        }
+        if previous.is_empty() {
+            return Ok(false);
         }
 
+        let mut database = Database::open(paths)?;
+        let mut restore = || -> ManagedResourceCommandResult<()> {
+            let mut records = Vec::new();
+            for (install, version, path) in &previous {
+                install.switch_to_previous_release()?;
+                records.push(ManagedResourceTrackInstallInput {
+                    resource_name: install.resource_name().as_str(),
+                    track: install.track().as_str(),
+                    installed_version: version.as_str(),
+                    current_artifact_path: path,
+                });
+            }
+            if let [record] = records.as_slice() {
+                database.record_managed_resource_track_installed(
+                    record.resource_name,
+                    record.track,
+                    record.installed_version,
+                    record.current_artifact_path,
+                )?;
+            } else {
+                database.record_managed_resource_tracks_desired_and_installed(&records)?;
+            }
+            Ok(())
+        };
+
+        if let Err(original_error) = restore() {
+            return Err(original_error.with_rollback(
+                previous
+                    .into_iter()
+                    .map(|(install, _, _)| install.switch_to_installed_release()),
+            ));
+        }
+        self.installs.retain(|install| !selected(install));
         Ok(true)
     }
 }

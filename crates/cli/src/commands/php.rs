@@ -1,12 +1,10 @@
 use std::collections::HashMap;
-use std::io;
 use std::process::ExitCode;
 
-use daemon::block_on;
+use daemon::{DaemonError, block_on};
 use platform::hooks::composer_env_overlay;
 use resources::{
-    ArtifactManifestCache, COMPOSER_TRACK, ManagedResourceInstall, ManagedResourceTrack, TrackName,
-    TrackSelector,
+    ArtifactManifestCache, COMPOSER_TRACK, ManagedResourceTrack, TrackName, TrackSelector,
 };
 use serde::Serialize;
 use state::{
@@ -102,25 +100,21 @@ pub(crate) fn use_track(args: PhpUseArgs, context: &mut CommandContext<'_>) -> E
     Ok(())
 }
 
-pub(super) fn write_update(
-    installs: &[ManagedResourceInstall],
-    context: &mut CommandContext<'_>,
-) -> io::Result<()> {
-    let output = &mut context.out;
-
-    super::write_revoked_latest_warnings(installs, &mut context.err);
-    let what = if output.surface.decorated {
-        "PHP runtime artifacts"
-    } else {
-        "PHP runtime artifact(s)"
-    };
-    super::write_updated(output, installs.len(), what)?;
-    for install in installs {
-        output.detail(
-            Line::from(format!("{} {}  ", install.resource_name(), install.track()))
-                .value(install.artifact_version().as_str()),
-        )?;
-    }
+pub(super) fn update(paths: &PvPaths, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+    let mut progress = DownloadProgressRenderer::with_output(&mut context.err);
+    let job =
+        block_on(daemon::run_job(paths, "update", "php", &mut progress)).map_err(|error| {
+            match error {
+                DaemonError::DaemonRejected { message } => {
+                    CliError::PhpUpdateFailed { message }.into()
+                }
+                DaemonError::Io(source) if super::daemon_is_unavailable(&source) => {
+                    CliError::PhpUpdateDaemonUnavailable.into()
+                }
+                error => ExecuteError::from(error),
+            }
+        })?;
+    context.out.success(job.summary)?;
     Ok(())
 }
 

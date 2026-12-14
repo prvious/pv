@@ -52,11 +52,18 @@ pub enum DaemonError {
         cleanup: Box<DaemonError>,
     },
 
-    #[error("Caddy update failed with `{source}`; compensation also failed: {compensation}")]
-    CaddyUpdateCompensationFailed {
+    #[error("{source}. Restored previous PHP and FrankenPHP releases for {tracks}")]
+    PhpUpdateRolledBack {
         #[source]
         source: Box<DaemonError>,
-        compensation: Box<DaemonError>,
+        tracks: String,
+    },
+
+    #[error("{source}. Additional error during update recovery: {recovery}")]
+    UpdateRecoveryFailed {
+        #[source]
+        source: Box<DaemonError>,
+        recovery: Box<DaemonError>,
     },
 
     #[error(
@@ -408,6 +415,13 @@ impl From<pv_fs::Error> for DaemonError {
 }
 
 impl DaemonError {
+    pub(crate) fn with_recovery_failure(self, recovery: impl Into<Self>) -> Self {
+        Self::UpdateRecoveryFailed {
+            source: Box::new(self),
+            recovery: Box::new(recovery.into()),
+        }
+    }
+
     pub(crate) fn unexpected(reason: impl Into<String>) -> Self {
         Self::UnexpectedProtocolResponse {
             reason: reason.into(),

@@ -205,6 +205,14 @@ impl Environment for TestEnvironment {
         Ok(ExitCode::SUCCESS)
     }
 
+    fn privileged_helper_status(&self) -> platform::Result<platform::PrivilegedHelperStatus> {
+        Ok(platform::PrivilegedHelperStatus {
+            version: platform::PRIVILEGED_HELPER_VERSION.to_owned(),
+            protocol_version: platform::HELPER_PROTOCOL_VERSION,
+            owner_uid: 501,
+        })
+    }
+
     fn resource_http_client(&self) -> Option<&dyn ResourceHttpClient> {
         self.resource_target.map(|_| &self.client as _)
     }

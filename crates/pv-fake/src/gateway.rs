@@ -76,6 +76,9 @@ pub(crate) async fn start(
             }
         }
         Some("run") => {
+            if let Some(code) = settings.run_exit_code {
+                return Ok(Started::Exited(code));
+            }
             serve(&config_path, settings, events, inherited).await?;
             Ok(Started::Serving)
         }

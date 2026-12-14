@@ -568,16 +568,7 @@ fn write_revoked_latest_warnings(installs: &[ManagedResourceInstall], stderr: &m
 }
 
 fn write_revoked_latest_warning(install: &ManagedResourceInstall, stderr: &mut Output<'_>) {
-    let Some(revoked_latest) = install.revoked_latest.as_ref() else {
-        return;
-    };
-
-    let _ = stderr.warning(&format!(
-        "newest {} artifact {} for track {} was revoked ({}); installed fallback {}",
-        install.resource_name(),
-        revoked_latest.artifact_version,
-        install.track(),
-        revoked_latest.reason,
-        install.artifact_version(),
-    ));
+    if let Some(warning) = install.revoked_latest_warning() {
+        let _ = stderr.warning(&warning);
+    }
 }

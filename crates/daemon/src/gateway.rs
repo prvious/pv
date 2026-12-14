@@ -38,7 +38,7 @@ use crate::gateway_config::{
     render_php_worker_config, render_php_worker_project_config, worker_health_response,
     worker_project_sites_match,
 };
-use crate::jobs::{JobSuccess, ResourceRestartProgress};
+use crate::jobs::{ForegroundJobProgress, JobSuccess};
 use crate::project_env::{
     plan_project_resources, record_project_env_failure, resolve_project_php_runtime,
 };
@@ -174,8 +174,12 @@ pub async fn reconcile_project_gateway_runtimes(
         let gateway = reconcile_gateway_runtimes(paths, listeners, phase_log).await?;
         return Ok(Evaluated(gateway.summary));
     };
-    let Some(mut targeted) = plan_gateway_projects(paths, GatewayScope::Project(project_id))
-        .map_err(|error| record_primary_error(paths, RuntimeSubject::Gateway, error))?
+    let Some(mut targeted) = plan_gateway_projects(
+        paths,
+        GatewayScope::Project(project_id),
+        &mut BTreeSet::new(),
+    )
+    .map_err(|error| record_primary_error(paths, RuntimeSubject::Gateway, error))?
     else {
         return Ok(PromoteSystem);
     };
@@ -286,6 +290,15 @@ pub async fn reconcile_gateway_runtimes(
     listeners: &GatewayListenerHolder,
     phase_log: &ReconciliationPhaseLog,
 ) -> Result<JobSuccess> {
+    reconcile_all_gateway_runtimes(paths, listeners, phase_log, &mut BTreeSet::new()).await
+}
+
+pub(crate) async fn reconcile_all_gateway_runtimes(
+    paths: &PvPaths,
+    listeners: &GatewayListenerHolder,
+    phase_log: &ReconciliationPhaseLog,
+    failed_php_tracks: &mut BTreeSet<String>,
+) -> Result<JobSuccess> {
     let failed = |start| {
         phase_log.completed(
             ReconciliationPhase::Gateway,
@@ -346,7 +359,7 @@ pub async fn reconcile_gateway_runtimes(
             return Err(combined_runtime_reconciliation_error(failures));
         }
     };
-    let plan = match build_runtime_plan(paths) {
+    let plan = match system_runtime_plan(paths, failed_php_tracks) {
         Ok(plan) => plan,
         Err(error) => {
             let recording = record_runtime_error(paths, RuntimeSubject::Gateway, &error).err();
@@ -416,6 +429,10 @@ pub async fn reconcile_gateway_runtimes(
         }
     }
     if !worker_failures.is_empty() {
+        // A worker key can include extensions. Roll back the track once for all of its workers.
+        for (key, _) in &worker_failures {
+            failed_php_tracks.insert(plan.workers[key].php_track.clone());
+        }
         let recovery = recover_previous_gateway(
             paths,
             listeners,
@@ -456,6 +473,7 @@ pub async fn reconcile_gateway_runtimes(
     let mut cleanup_failures = Vec::new();
     for worker in moved_workers {
         if let Err(error) = reconcile_planned_worker(paths, worker, None, None).await {
+            failed_php_tracks.insert(worker.php_track.clone());
             cleanup_failures.push((worker.runtime_key.clone(), error));
         }
     }
@@ -503,6 +521,14 @@ async fn recover_previous_gateway(
     plan: Option<&RuntimePlan>,
     snapshot: Option<ActiveRuntimeConfigSnapshot>,
 ) -> Result<()> {
+    // An update can change the installed Caddy while the previous one is still serving.
+    // Don't stop it to try a new binary while its workers are failing.
+    if let Some(gateway) = supervisor::adopt_recorded(paths, &gateway_spec.metadata_path)?
+        && gateway.applied_config_fingerprint().is_some()
+        && !gateway.uses_current_artifact(&gateway_spec.command)
+    {
+        return Ok(());
+    }
     let Some(snapshot) = snapshot else {
         // Prior bytes are unprovable: only a previously recorded Gateway that is now
         // definitively absent may be started from the desired plan, exactly once. A live,
@@ -631,7 +657,7 @@ pub(crate) fn require_php_restart_eligible(
 pub(crate) async fn restart_running_php_workers(
     paths: &PvPaths,
     track: &str,
-    progress: ResourceRestartProgress,
+    progress: ForegroundJobProgress,
 ) -> Result<JobSuccess> {
     let mut database = Database::open(paths)?;
     let (frankenphp, keys) = match require_php_restart_eligible(paths, &database, track) {
@@ -1192,8 +1218,17 @@ pub fn worker_process_spec(
 }
 
 pub fn build_runtime_plan(paths: &PvPaths) -> Result<RuntimePlan> {
-    Ok(plan_gateway_projects(paths, GatewayScope::System)?
-        .expect("only a Project scope can request promotion to System"))
+    system_runtime_plan(paths, &mut BTreeSet::new())
+}
+
+fn system_runtime_plan(
+    paths: &PvPaths,
+    failed_php_tracks: &mut BTreeSet<String>,
+) -> Result<RuntimePlan> {
+    Ok(
+        plan_gateway_projects(paths, GatewayScope::System, failed_php_tracks)?
+            .expect("only a Project scope can request promotion to System"),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -1204,7 +1239,11 @@ enum GatewayScope<'a> {
 
 /// A Project scope reads only that Project's config. A valid change of mode,
 /// proxy port or worker returns None so System reconciliation can apply it.
-fn plan_gateway_projects(paths: &PvPaths, scope: GatewayScope<'_>) -> Result<Option<RuntimePlan>> {
+fn plan_gateway_projects(
+    paths: &PvPaths,
+    scope: GatewayScope<'_>,
+    failed_php_tracks: &mut BTreeSet<String>,
+) -> Result<Option<RuntimePlan>> {
     let mut database = Database::open(paths)?;
     let mut workers = BTreeMap::new();
     let mut proxy_routes = Vec::new();
@@ -1242,7 +1281,8 @@ fn plan_gateway_projects(paths: &PvPaths, scope: GatewayScope<'_>) -> Result<Opt
             continue;
         }
         let primary_hostname = project.served_hostname()?.to_owned();
-        let runtime = resolve_project_php_runtime(paths, &database, &project, &config)?;
+        let runtime =
+            resolve_project_php_runtime(paths, &database, &project, &config, failed_php_tracks)?;
         if targeted
             && persisted_project_runtime(&project)?
                 .is_none_or(|(_, key)| key != runtime.runtime_key)
@@ -2669,7 +2709,7 @@ fn frankenphp_worker_environment(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use anyhow::Result;
     use camino::Utf8PathBuf;
@@ -2736,7 +2776,11 @@ mod tests {
         drop(database);
 
         assert!(matches!(
-            plan_gateway_projects(&paths, GatewayScope::Project(&project.id)),
+            plan_gateway_projects(
+                &paths,
+                GatewayScope::Project(&project.id),
+                &mut BTreeSet::new()
+            ),
             Err(crate::DaemonError::Config(_))
         ));
 

@@ -617,6 +617,9 @@ fn recent_jobs_check(database: Option<&Database>) -> ExecuteResult<DoctorCheck> 
 fn repair_for_job_subject(subject: &JobDiagnosticSubject) -> String {
     match subject {
         JobDiagnosticSubject::UpdateAssessment => "pv update".to_owned(),
+        JobDiagnosticSubject::Other { kind, scope } if kind == "update" && scope == "php" => {
+            "pv php:update".to_owned()
+        }
         JobDiagnosticSubject::Resource(resource) if resource.resource_name == "composer" => {
             "pv composer:install".to_owned()
         }

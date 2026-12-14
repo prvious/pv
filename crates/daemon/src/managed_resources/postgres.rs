@@ -8,7 +8,7 @@ use state::PvPaths;
 use std::process::Command;
 use tokio::process::Command as AsyncCommand;
 
-use crate::jobs::ResourceRestartProgress;
+use crate::jobs::ForegroundJobProgress;
 use crate::managed_resources::sql;
 use crate::managed_resources::{
     ManagedResourceRuntimeContext, RESOURCE_HOST, RESOURCE_READINESS_TIMEOUT,
@@ -43,7 +43,7 @@ pub(super) async fn check_restart_config(
     paths: &PvPaths,
     context: &ManagedResourceRuntimeContext,
     spec: &ProcessSpec,
-    progress: &ResourceRestartProgress,
+    progress: &ForegroundJobProgress,
 ) -> Result<Option<String>> {
     progress.log("Checking PostgreSQL configuration").await;
     let user_config = postgres_user_config(paths, &context.track);
@@ -109,7 +109,7 @@ pub(super) async fn check_restart_config(
 
 pub(super) async fn warn_on_unapplied_settings(
     context: &ManagedResourceRuntimeContext,
-    progress: &ResourceRestartProgress,
+    progress: &ForegroundJobProgress,
 ) -> Vec<String> {
     let settings =
         query_settings::<(Option<String>, String, i32, String)>(context, USER_SETTING_ERRORS).await;

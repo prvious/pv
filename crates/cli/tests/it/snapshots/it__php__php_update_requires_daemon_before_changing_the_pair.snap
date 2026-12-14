@@ -1,16 +1,16 @@
 ---
 source: crates/cli/tests/it/php.rs
-expression: "(output, records, environment.text_request_count(),\nenvironment.byte_request_count(),)"
+expression: "environment.run_resource(&[\"php:update\"], tempdir.path())?"
 ---
 (
     RunOutput {
         exit_code: ExitCode(
             unix_exit_status(
-                0,
+                1,
             ),
         ),
-        stdout: "Updated 2 PHP runtime artifact(s)\n  php 8.4  8.4.8-pv1\n  frankenphp 8.4  8.4.8-pv1\n",
-        stderr: "warning: PV daemon is not running; reconciliation will run after `pv setup` starts it\n",
+        stdout: "",
+        stderr: "error: pv php:update requires the PV daemon; run `pv daemon:restart` or `pv setup`\n",
     },
     [
         ManagedResourceTrackRecord {
@@ -18,10 +18,10 @@ expression: "(output, records, environment.text_request_count(),\nenvironment.by
             track: "8.4",
             desired_state: Installed,
             installed_version: Some(
-                "8.4.8-pv1",
+                "8.4.7-pv1",
             ),
             current_artifact_path: Some(
-                "home/.pv/resources/frankenphp/8.4/releases/8.4.8-pv1",
+                "home/.pv/resources/frankenphp/8.4/releases/8.4.7-pv1",
             ),
             env: {},
             usage_count: 0,
@@ -34,10 +34,10 @@ expression: "(output, records, environment.text_request_count(),\nenvironment.by
             track: "8.4",
             desired_state: Installed,
             installed_version: Some(
-                "8.4.8-pv1",
+                "8.4.7-pv1",
             ),
             current_artifact_path: Some(
-                "home/.pv/resources/php/8.4/releases/8.4.8-pv1",
+                "home/.pv/resources/php/8.4/releases/8.4.7-pv1",
             ),
             env: {},
             usage_count: 0,
@@ -46,6 +46,6 @@ expression: "(output, records, environment.text_request_count(),\nenvironment.by
             updated_at: "",
         },
     ],
-    1,
+    0,
     0,
 )

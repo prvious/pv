@@ -507,13 +507,7 @@ fn managed_resource_commands_update_without_installed_tracks_does_not_refresh_ma
     let client = ScriptedClient::default();
 
     let updated = commands.update(&adapter, &client, &NoDownloadProgress)?;
-    let updated_php_pairs = commands.update_php_pairs(&client, &NoDownloadProgress)?;
-
-    assert_debug_snapshot!((
-        updated,
-        updated_php_pairs.installs,
-        client.text_request_count(),
-    ));
+    assert_debug_snapshot!((updated, client.text_request_count()));
 
     Ok(())
 }
@@ -918,7 +912,8 @@ fn managed_resource_commands_update_php_pairs_uses_installed_track_union_and_one
         &client,
     )?;
     let manifest_requests_before_update = client.text_request_count();
-    let updated = commands.update_php_pairs(&client, &NoDownloadProgress)?;
+    let snapshot = commands.manifest_snapshot(LatestOnly, &client, &NoDownloadProgress)?;
+    let updated = commands.update_php_pairs(&snapshot, &client, &NoDownloadProgress)?;
     let listed_after_update = commands.list(None)?;
     let manifest_refreshes_during_update =
         client.text_request_count() - manifest_requests_before_update;
@@ -951,7 +946,8 @@ fn managed_resource_commands_update_php_pairs_preserves_existing_php_ini() -> Re
     let defaults = checked_php_defaults(&paths, "8.4")?;
     fs::write_sensitive_file(&defaults.php_ini, "memory_limit = 768M\n")?;
 
-    let updated = commands.update_php_pairs(&client, &NoDownloadProgress)?;
+    let snapshot = commands.manifest_snapshot(LatestOnly, &client, &NoDownloadProgress)?;
+    let updated = commands.update_php_pairs(&snapshot, &client, &NoDownloadProgress)?;
 
     assert_eq!(
         fs::read_to_string(&defaults.php_ini)?,
@@ -992,7 +988,8 @@ fn update_php_pair_failures_preserve_installed_state() -> Result<()> {
         commands.install_php_pair(TrackSelector::Latest, &client, &NoDownloadProgress)?;
         let state_before_update = Database::open(&paths)?.managed_resource_tracks()?;
         let byte_downloads_before_update = client.byte_request_count();
-        let result = commands.update_php_pairs(&client, &NoDownloadProgress);
+        let snapshot = commands.manifest_snapshot(LatestOnly, &client, &NoDownloadProgress)?;
+        let result = commands.update_php_pairs(&snapshot, &client, &NoDownloadProgress);
         assert_eq!(
             Database::open(&paths)?.managed_resource_tracks()?,
             state_before_update,

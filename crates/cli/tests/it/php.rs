@@ -2,28 +2,31 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
 use cli::run_with_environment;
 use config::ProjectConfigFile;
 use insta::{assert_debug_snapshot, assert_snapshot};
 use platform::clock::{self, real};
-use pv_fake::{acme_project, write_fixture};
-use resources::TargetPlatform;
+use pv_fake::{FakeSettings, Persona, acme_project, write_fixture};
 use resources::testing::{
-    manifest_resource, manifest_track, manifest_with_resources, single_track,
+    FixtureArtifact, manifest_resource, manifest_track, manifest_with_resources, single_track,
 };
+use resources::{PHP_EXTENSION_METADATA_PATH, TargetPlatform};
+use serde_json::json;
 use state::testing::test_home;
 use state::{
-    Database, JobRecord, JobStatus, JobsLock, ProjectRecord, PvPaths, RuntimeLifecycleLock,
-    StateError, fs, php_runtime_input,
+    Database, JobRecord, JobStatus, JobsLock, PortRequest, ProjectRecord, PvPaths,
+    RuntimeLifecycleLock, StateError, app_release, fs, php_runtime_input,
 };
 
 use crate::support::php_cli::{PhpPair, php83, php84, write_extension_catalog};
-use crate::support::resource_cli::{ClosedStderr, ScriptedClient, release_path, resource_records};
-use crate::support::start_offline_daemon;
+use crate::support::resource_cli::{
+    ClosedStderr, ScriptedClient, record_installed_artifact, release_path, resource_records,
+};
 use crate::support::{ExecCall, TestEnvironment, prompts::Step};
 use crate::support::{register_project, run_pv, tempdir_settings};
+use crate::support::{start_offline_daemon, test_host};
 
 fn linked_project(config: &str) -> anyhow::Result<(Utf8TempDir, PvPaths, ProjectRecord)> {
     let (directory, paths, root) = acme_project(config)?;
@@ -435,10 +438,18 @@ async fn php_use_refreshes_other_project_cli_overlay_after_track_upgrade() -> an
         Ok(())
     }
     .await;
+    finish_php_daemon_test(&paths, daemon, outcome).await
+}
+
+async fn finish_php_daemon_test(
+    paths: &PvPaths,
+    daemon: daemon::RunningDaemon,
+    outcome: anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let shutdown = daemon.shutdown().await;
     let stop_runtimes = async {
-        let _lifecycle_lock = RuntimeLifecycleLock::acquire_exclusive(&paths)?;
-        daemon::stop_recorded_runtimes(&paths).await
+        let _lifecycle_lock = RuntimeLifecycleLock::acquire_exclusive(paths)?;
+        daemon::stop_recorded_runtimes(paths).await
     }
     .await;
     let cleanup = pv_fake::propagate_after_cleanup(
@@ -615,8 +626,360 @@ fn php_install_warns_when_newest_artifact_is_revoked() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn current_app_manifest(paths: &PvPaths) -> anyhow::Result<String> {
+    // Keep the test monitor as the active binary through the real app-current update phase.
+    let version = env!("CARGO_PKG_VERSION");
+    app_release::install_binary(paths, version, &pv_fake::example_binary("pv-monitor")?)?;
+    app_release::activate(paths, version)?;
+    platform::write_daemon_registration_file(
+        &Utf8PathBuf::try_from(platform::daemon_registration_path(
+            paths.home().as_std_path(),
+        ))?,
+        &platform::DaemonRegistrationConfig::for_paths(paths),
+    )?;
+    Ok(json!({
+        "schema_version": 2, "channel": "stable", "version": version,
+        "minimum_pv_version": "0.1.0", "published_at": "2026-06-11T12:00:00Z",
+        "assets": [{
+            "platform": TargetPlatform::current()?.as_str(),
+            "url": "https://example.test/pv", "sha256": "a".repeat(64), "size": 1,
+            "helper": {
+                "version": platform::PRIVILEGED_HELPER_VERSION,
+                "protocol_version": platform::HELPER_PROTOCOL_VERSION,
+                "url": "https://example.test/pv-helper", "sha256": "b".repeat(64), "size": 1,
+            }
+        }]
+    })
+    .to_string())
+}
+
+#[tokio::test]
+async fn php_update_rolls_back_rejected_worker_config() -> anyhow::Result<()> {
+    for command in ["update", "php:update"] {
+        exercise_php_update(command, WorkerUpdate::Rejected).await?;
+    }
+    exercise_php_update("update", WorkerUpdate::BothRejected).await
+}
+
+#[tokio::test]
+async fn php_update_rolls_back_worker_start_failure() -> anyhow::Result<()> {
+    for command in ["update", "php:update"] {
+        exercise_php_update(command, WorkerUpdate::Exited).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn php_update_restores_the_applied_extensions_after_a_bad_build() -> anyhow::Result<()> {
+    for outcome in [WorkerUpdate::BadCatalog, WorkerUpdate::ChangedExtensions] {
+        exercise_php_update("php:update", outcome).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn php_update_refuses_a_revoked_previous_pair_and_still_recovers_caddy() -> anyhow::Result<()>
+{
+    exercise_php_update("update", WorkerUpdate::PreviousRevoked).await
+}
+
+#[tokio::test]
+async fn php_update_waits_for_ready_workers_and_warns_about_revocations() -> anyhow::Result<()> {
+    exercise_php_update("php:update", WorkerUpdate::Ready).await
+}
+
+#[tokio::test]
+async fn php_update_recovers_an_earlier_pair_when_a_later_download_fails() -> anyhow::Result<()> {
+    for command in ["update", "php:update"] {
+        exercise_php_update(command, WorkerUpdate::Partial).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn php_update_reports_restore_failure_and_keeps_links_in_sync_with_records()
+-> anyhow::Result<()> {
+    exercise_php_update("php:update", WorkerUpdate::RestoreFailed).await
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum WorkerUpdate {
+    Rejected,
+    BothRejected,
+    BadCatalog,
+    ChangedExtensions,
+    PreviousRevoked,
+    Exited,
+    Ready,
+    Partial,
+    RestoreFailed,
+}
+
+fn check_current_release(
+    home: &Utf8Path,
+    track: &str,
+    artifact: &FixtureArtifact,
+) -> anyhow::Result<()> {
+    let paths = PvPaths::for_home(home);
+    let record = Database::open(&paths)?.managed_resource_track(&artifact.resource_name, track)?;
+    ensure!(
+        record.installed_version.as_ref() == Some(&artifact.version),
+        "{record:?}"
+    );
+    ensure!(
+        record.current_artifact_path == Some(release_path(home, track, artifact)),
+        "{record:?}"
+    );
+    let current = paths
+        .resources()
+        .join(&artifact.resource_name)
+        .join(track)
+        .join("current");
+    ensure!(fs::read_link(&current)? == format!("releases/{}", artifact.version));
+    Ok(())
+}
+
+async fn exercise_php_update(command: &'static str, outcome: WorkerUpdate) -> anyhow::Result<()> {
+    let (_directory, paths, project) =
+        linked_project("php:\n  version: '8.4'\n  extensions: [redis]\nroot: .\n")?;
+    let home = paths.home();
+    let mut database = Database::open(&paths)?;
+    let runtime_key = "8.4+redis";
+    database.assign_port(
+        PortRequest::php_worker(runtime_key, pv_fake::port()?),
+        |_| true,
+    )?;
+
+    let target = TargetPlatform::current()?;
+    let old = PhpPair::for_target("8.4", "8.4.7-pv1", target);
+    let new = PhpPair::for_target("8.4", "8.4.8-pv1", target);
+    old.record_with_extensions(home, &["redis"])?;
+    new.prepare(home)?;
+    for artifact in [&new.php, &new.frankenphp] {
+        write_extension_catalog(&release_path(home, "8.4", artifact), &["redis"])?;
+    }
+    let worker =
+        |pair: &PhpPair| release_path(home, "8.4", &pair.frankenphp).join("bin/frankenphp");
+    pv_fake::install(&worker(&old), Persona::FrankenPhp)?;
+    let mut settings = FakeSettings::default();
+    match outcome {
+        WorkerUpdate::BadCatalog => write_fixture(
+            &release_path(home, "8.4", &new.frankenphp).join(PHP_EXTENSION_METADATA_PATH),
+            "invalid",
+        )?,
+        WorkerUpdate::ChangedExtensions => {
+            write_extension_catalog(&release_path(home, "8.4", &new.frankenphp), &[])?;
+            database.assign_port(PortRequest::php_worker("8.4", pv_fake::port()?), |_| true)?;
+            settings.validate_exit_code = Some(42);
+        }
+        WorkerUpdate::Rejected
+        | WorkerUpdate::BothRejected
+        | WorkerUpdate::PreviousRevoked
+        | WorkerUpdate::Partial
+        | WorkerUpdate::RestoreFailed => settings.validate_exit_code = Some(42),
+        WorkerUpdate::Exited => settings.run_exit_code = Some(42),
+        WorkerUpdate::Ready => {}
+    }
+    let candidate = pv_fake::install_with_settings(&worker(&new), Persona::FrankenPhp, settings)?;
+
+    // An unrelated PHP track should advance through either command, and Caddy only through pv update.
+    let other = PhpPair::for_target("8.3", "8.3.8-pv1", target);
+    PhpPair::for_target("8.3", "8.3.7-pv1", target).record(home)?;
+    other.prepare(home)?;
+    let caddy = FixtureArtifact::new("caddy", "2.11.4-pv1", target.as_str());
+    let next_caddy = FixtureArtifact::new("caddy", "2.11.5-pv1", target.as_str());
+    let gateway = |artifact: &FixtureArtifact| release_path(home, "2", artifact).join("bin/caddy");
+    record_installed_artifact(home, "2", &caddy)?;
+    pv_fake::install(&gateway(&caddy), Persona::Caddy)?;
+    pv_fake::install_with_settings(
+        &gateway(&next_caddy),
+        Persona::Caddy,
+        FakeSettings {
+            validate_exit_code: (outcome == WorkerUpdate::BothRejected).then_some(53),
+            run_exit_code: (outcome == WorkerUpdate::PreviousRevoked).then_some(53),
+            ..FakeSettings::default()
+        },
+    )?;
+    pv_fake::seed_local_ca(&paths)?;
+    let missing = PhpPair::for_target("8.5", "8.5.2-pv1", target);
+    if outcome == WorkerUpdate::Partial {
+        PhpPair::for_target("8.5", "8.5.1-pv1", target).record(home)?;
+    }
+    let revoked = PhpPair::for_target("8.4", "8.4.9-pv1", target);
+    let previous = if outcome == WorkerUpdate::PreviousRevoked {
+        old.frankenphp.clone().revoked("withdrawn")
+    } else {
+        old.frankenphp.clone()
+    };
+    let revoked_php = revoked.php.revoked("failed smoke test");
+    let revoked_worker = revoked.frankenphp.revoked("failed smoke test");
+    let manifest = manifest_with_resources(&[
+        manifest_resource(
+            "php",
+            "8.4",
+            vec![
+                manifest_track("8.3", &[&other.php]),
+                manifest_track("8.4", &[&new.php, &revoked_php]),
+                manifest_track("8.5", &[&missing.php]),
+            ],
+        ),
+        manifest_resource(
+            "frankenphp",
+            "8.4",
+            vec![
+                manifest_track("8.3", &[&other.frankenphp]),
+                manifest_track("8.4", &[&previous, &new.frankenphp, &revoked_worker]),
+                manifest_track("8.5", &[&missing.frankenphp]),
+            ],
+        ),
+        single_track("caddy", "2", &[&next_caddy]),
+    ]);
+    cache_manifest(home, &old.manifest())?;
+    let app_manifest = (command == "update")
+        .then(|| current_app_manifest(&paths))
+        .transpose()?;
+    pv_fake::seed_dns_port(&paths)?;
+    let host = test_host()?;
+    let client = ScriptedClient::serving(manifest, [])
+        .with_download_status(404)
+        .with_download_status(404);
+    let catalog = daemon::RuntimeCatalog::new("https://example.test/manifest.json", client)?;
+    crate::file_events::wait_for_file_events_before_now().await?;
+    let daemon = daemon::RunningDaemon::start_with_catalog(paths.clone(), host, catalog).await?;
+    let outcome = async {
+        let startup = wait_for_php_reconciliation(&paths, "job_000001").await?;
+        ensure!(startup.status == JobStatus::Succeeded, "{startup:?}");
+        let runtime_pid = |metadata: &Utf8Path| -> anyhow::Result<_> {
+            Ok(daemon::supervisor::adopt_recorded(&paths, metadata)?
+                .with_context(|| format!("no running process for {metadata}"))?
+                .pid())
+        };
+        let worker_pid = || runtime_pid(&paths.worker_runtime_metadata(runtime_key));
+        let gateway_pid = || runtime_pid(&paths.gateway_runtime_metadata());
+        let gateway_before = gateway_pid()?;
+        let before = worker_pid()?;
+        let applied = database.require_project(&project.id)?.php_runtime;
+        if outcome == WorkerUpdate::RestoreFailed {
+            state::testing::execute_batch(
+                &mut database,
+                "CREATE TRIGGER reject_restore BEFORE UPDATE OF installed_version ON managed_resource_tracks
+                 WHEN NEW.resource_name = 'frankenphp' AND NEW.installed_version = '8.4.7-pv1'
+                 BEGIN SELECT RAISE(ABORT, 'forced restore failure'); END;",
+            )?;
+        }
+        let run = |args: &[&'static str]| {
+            let home = home.to_owned();
+            let manifest = app_manifest.clone();
+            let args = args.to_vec();
+            tokio::task::spawn_blocking(move || {
+                let mut client = ScriptedClient::default();
+                if let Some(manifest) = manifest {
+                    client = client.with_text(&manifest);
+                }
+                let mut environment = TestEnvironment::for_resources(&home, &home, client);
+                environment.resource_target = Some(target);
+                run_pv(&args, &environment)
+            })
+        };
+        let output = run(&[command]).await??;
+        let job = database
+            .recent_jobs()?
+            .into_iter()
+            .find(|job| job.kind == "update")
+            .context("missing update job")?;
+        ensure!(
+            job.scope == if command == "update" { "system" } else { "php" },
+            "{job:?}"
+        );
+        assert_eq!(
+            candidate.events()?.is_empty(),
+            outcome == WorkerUpdate::BadCatalog,
+            "{command}: {output:?}"
+        );
+        check_current_release(home, "8.3", &other.php)?;
+        check_current_release(home, "8.3", &other.frankenphp)?;
+        let expected_caddy = match (command, outcome) {
+            ("php:update", _)
+            | (_, WorkerUpdate::Partial | WorkerUpdate::BothRejected | WorkerUpdate::PreviousRevoked) => {
+                &caddy
+            }
+            _ => &next_caddy,
+        };
+        check_current_release(home, "2", expected_caddy)?;
+        assert_eq!(
+            gateway_pid()? == gateway_before,
+            expected_caddy.version == caddy.version
+        );
+        if outcome == WorkerUpdate::Ready {
+            ensure!(
+                output.exit_code == ExitCode::SUCCESS && job.status == JobStatus::Succeeded,
+                "{output:?}"
+            );
+            ensure!(worker_pid()? != before);
+            check_current_release(home, "8.4", &new.php)?;
+            check_current_release(home, "8.4", &new.frankenphp)?;
+            let warnings = output
+                .stderr
+                .lines()
+                .filter(|line| line.starts_with("warning: "))
+                .collect::<Vec<_>>();
+            assert_debug_snapshot!("php_update_success", (output.stdout, warnings));
+            return Ok(());
+        }
+        ensure!(
+            output.exit_code == ExitCode::FAILURE && job.status == JobStatus::Failed,
+            "{output:?}"
+        );
+        let error = job.error.context("missing update failure")?;
+        ensure!(output.stderr.contains(&error), "{output:?} {error}");
+        ensure!(
+            error.contains(match outcome {
+                WorkerUpdate::Exited => "exited before readiness",
+                WorkerUpdate::BadCatalog => "invalid PHP extension metadata",
+                _ => "FrankenPHP config validation failed",
+            }),
+            "{error}"
+        );
+        if outcome == WorkerUpdate::BothRejected {
+            ensure!(error.contains("Caddy config validation failed"), "{error}");
+        }
+        if matches!(
+            outcome,
+            WorkerUpdate::RestoreFailed | WorkerUpdate::PreviousRevoked
+        ) {
+            let failure = if outcome == WorkerUpdate::PreviousRevoked {
+                "was revoked"
+            } else {
+                "forced restore failure"
+            };
+            ensure!(error.contains(failure), "{error}");
+            check_current_release(home, "8.4", &new.php)?;
+            check_current_release(home, "8.4", &new.frankenphp)?;
+            ensure!(worker_pid()? == before);
+            return Ok(());
+        }
+        if outcome == WorkerUpdate::Partial {
+            ensure!(
+                error.contains("HTTP status 404") && error.contains("updated 2 artifact(s)"),
+                "{error}"
+            );
+        }
+        check_current_release(home, "8.4", &old.php)?;
+        check_current_release(home, "8.4", &old.frankenphp)?;
+        assert_eq!(database.require_project(&project.id)?.php_runtime, applied);
+        let recovered = worker_pid()?;
+        ensure!((before != recovered) == (outcome == WorkerUpdate::Exited));
+        let restart = run(&["php:restart", "8.4"]).await??;
+        ensure!(restart.exit_code == ExitCode::SUCCESS, "{restart:?}");
+        ensure!(worker_pid()? != recovered);
+        Ok(())
+    }
+    .await;
+    finish_php_daemon_test(&paths, daemon, outcome).await
+}
+
 #[test]
-fn php_update_reports_missing_daemon_after_resource_update() -> anyhow::Result<()> {
+fn php_update_requires_daemon_before_changing_the_pair() -> anyhow::Result<()> {
     let (tempdir, paths) = test_home()?;
     PhpPair::new("8.4", "8.4.7-pv1").record(paths.home())?;
     let environment = php84_environment(paths.home(), tempdir.path())?;

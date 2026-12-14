@@ -223,6 +223,12 @@ pub enum CliError {
     #[error("pv update Managed Resource phase failed: {message}")]
     ManagedResourceUpdateFailed { message: String },
 
+    #[error("pv php:update requires the PV daemon; run `pv daemon:restart` or `pv setup`")]
+    PhpUpdateDaemonUnavailable,
+
+    #[error("PHP update failed: {message}")]
+    PhpUpdateFailed { message: String },
+
     #[error("pv {resource}:restart requires the PV daemon; run `pv daemon:restart` or `pv setup`")]
     ResourceRestartDaemonUnavailable { resource: &'static str },
 

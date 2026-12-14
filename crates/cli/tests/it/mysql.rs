@@ -19,7 +19,6 @@ const DIRECT_ARTIFACT_MUTATIONS: &[&[&str]] = &[
     &["composer:install"],
     &["composer:update"],
     &["php:install"],
-    &["php:update"],
     &["php:use", "8.4", "--global"],
 ];
 

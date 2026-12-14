@@ -216,7 +216,7 @@ impl JobDiagnosticSubject {
         }
     }
 
-    fn from_job_identity(kind: &str, scope: &str) -> Self {
+    pub fn from_job_identity(kind: &str, scope: &str) -> Self {
         let components = scope.split(':').collect::<Vec<_>>();
         match (kind, components.as_slice()) {
             ("update", ["system"]) => Self::UpdateAssessment,
