@@ -3,7 +3,7 @@ source: crates/daemon/src/managed_resources/tests.rs
 expression: snapshot
 ---
 (
-    "Err(\n    ReadinessTimedOut {\n        check: \"http:127.0.0.1:<readiness_port>/\",\n        timeout_ms: <timeout_ms>,\n        last_error: Some(\n            \"I/O error: readiness unavailable\",\n        ),\n    },\n)",
+    "Err(\n    ReadinessTimedOut {\n        check: \"http:127.0.0.1:<dashboard_port>/\",\n        timeout_ms: 120000,\n        last_error: Some(\n            \"I/O error: readiness unavailable\",\n        ),\n    },\n)",
     None,
     ManagedResourceTrackRecord {
         resource_name: "mailpit",
@@ -32,7 +32,7 @@ expression: snapshot
                 track: "1.0",
                 port: "dashboard",
             },
-            port: <port>,
+            port: <dashboard_port>,
             updated_at: "<timestamp>",
         },
         PortAssignment {
@@ -41,7 +41,7 @@ expression: snapshot
                 track: "1.0",
                 port: "smtp",
             },
-            port: <port>,
+            port: <smtp_port>,
             updated_at: "<timestamp>",
         },
     ],
@@ -53,7 +53,7 @@ expression: snapshot
             },
             status: Failed,
             message: Some(
-                "readiness check `http:127.0.0.1:<readiness_port>/` timed out after 120000ms; last error: Some(\"I/O error: readiness unavailable\")",
+                "readiness check `http:127.0.0.1:<dashboard_port>/` timed out after 120000ms; last error: Some(\"I/O error: readiness unavailable\")",
             ),
             observed_at: "<timestamp>",
         },
@@ -67,7 +67,7 @@ expression: snapshot
             project_id: "<project_id>",
             status: Failed,
             message: Some(
-                "readiness check `http:127.0.0.1:<readiness_port>/` timed out after 120000ms; last error: Some(\"I/O error: readiness unavailable\")",
+                "readiness check `http:127.0.0.1:<dashboard_port>/` timed out after 120000ms; last error: Some(\"I/O error: readiness unavailable\")",
             ),
             observed_at: "<timestamp>",
             warnings: [],

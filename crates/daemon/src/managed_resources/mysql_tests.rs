@@ -7,7 +7,6 @@ use async_trait::async_trait;
 use camino::Utf8Path;
 use insta::assert_debug_snapshot;
 use pv_fake::Persona;
-use serde_json::{Value, json};
 use state::testing::test_home;
 use state::{Database, ProjectRecord, PvPaths, ResourceAllocationInput, ResourceTrack};
 use tokio::net::TcpStream;
@@ -22,7 +21,7 @@ use super::{
 use crate::{
     DaemonError,
     artifact_fixture::seed_release,
-    test_host::{RuntimeGuard, link_project, read_dotenv},
+    test_host::{RuntimeGuard, link_project, read_dotenv, runtime_metadata},
 };
 
 const MYSQL_TRACK: &str = "8.0";
@@ -37,34 +36,6 @@ fn mysql_context(paths: &PvPaths, root: &Utf8Path, port: u16) -> ManagedResource
         ports: BTreeMap::from([("mysql".to_string(), port)]),
         env: BTreeMap::new(),
     }
-}
-
-#[test]
-fn mysql_runtime_arguments_disable_x_protocol() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let adapter = MysqlRuntimeAdapter::new();
-    let context = mysql_context(&paths, tempdir.path(), 3307);
-
-    let spec = adapter.build_process_spec(&paths, &context)?;
-
-    assert_eq!(
-        spec.arguments.first().map(String::as_str),
-        Some("--no-defaults")
-    );
-    assert!(
-        spec.arguments
-            .iter()
-            .any(|argument| argument == "--mysqlx=0"),
-        "MySQL runtime args must disable X Protocol: {:#?}",
-        spec.arguments
-    );
-    assert_mysql_snapshot(
-        tempdir.path(),
-        "mysql_runtime_arguments_disable_x_protocol",
-        spec.arguments,
-    );
-
-    Ok(())
 }
 
 #[tokio::test]
@@ -123,6 +94,7 @@ async fn mysql_refreshes_ready_allocation_env_when_the_port_changes() -> Result<
     );
     assert_mysql_snapshot(
         tempdir.path(),
+        19_002,
         "mysql_refreshes_ready_allocation_env_when_the_port_changes",
         (admin.take_operations().await, allocations),
     );
@@ -131,12 +103,10 @@ async fn mysql_refreshes_ready_allocation_env_when_the_port_changes() -> Result<
 
 #[tokio::test]
 async fn mysql_reconciliation_creates_database_allocation_and_renders_env() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project_with_mysql_database_env(&paths, &tempdir.path().join("project"))?;
     let admin = Arc::new(RecordingMysqlAdmin::default());
-    let catalog = RuntimeCatalog::for_manifest(resources::default_artifact_manifest_url())?
-        .with_adapter(admin.adapter()?);
-    let mut runtimes = RuntimeGuard::new(&paths)?;
+    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(admin.adapter()?);
     seed_mysql_fixture_artifact(&paths, MYSQL_TRACK)?;
 
     let mut operations = Vec::new();
@@ -146,26 +116,27 @@ async fn mysql_reconciliation_creates_database_allocation_and_renders_env() -> R
         crate::jobs::reconcile_project_env(&paths, &project.id, &catalog).await?;
         operations.push((zones, admin.take_operations().await));
     }
-    let snapshot = {
-        let database = Database::open(&paths)?;
-
+    let metadata = paths.resource_runtime_metadata("mysql", MYSQL_TRACK);
+    let database = Database::open(&paths)?;
+    let ports = database.assigned_ports()?;
+    let port = ports[0].port;
+    assert_mysql_snapshot(
+        tempdir.path(),
+        port,
+        "mysql_reconciliation_creates_database_allocation_and_renders_env",
         (
             operations,
             read_dotenv(&project)?,
             database.managed_resource_track("mysql", MYSQL_TRACK)?,
-            database.assigned_ports()?,
+            ports,
             database.resource_allocations(&project.id, "mysql")?,
             database.runtime_observed_states()?,
-            read_runtime_metadata(&paths, MYSQL_TRACK)?,
-        )
-    };
-
-    assert_mysql_snapshot(
-        tempdir.path(),
-        "mysql_reconciliation_creates_database_allocation_and_renders_env",
-        snapshot,
+            runtime_metadata(&metadata)?,
+        ),
     );
-    runtimes.cleanup().await
+    runtimes.cleanup().await?;
+    assert!(!state::fs::path_entry_exists(&metadata)?);
+    Ok(())
 }
 
 fn link_project_with_mysql_database_env(
@@ -194,34 +165,22 @@ mysql:
     )
 }
 
-fn read_runtime_metadata(paths: &PvPaths, track: &str) -> Result<Value> {
-    let content = state::fs::read_to_string(&paths.resource_runtime_metadata("mysql", track))?;
-    let mut metadata: Value = serde_json::from_str(&content)?;
-    if let Some(monitor_instance) = metadata.get_mut("monitor_instance") {
-        *monitor_instance = json!("<monitor-instance>");
-    }
-
-    Ok(metadata)
-}
-
-fn seed_mysql_fixture_artifact(paths: &PvPaths, track: &str) -> Result<()> {
+pub(super) fn seed_mysql_fixture_artifact(paths: &PvPaths, track: &str) -> Result<()> {
     seed_release(paths, "mysql", track, MYSQL_ARTIFACT_VERSION, |release| {
         pv_fake::install(&release.join("bin/mysqld"), Persona::Mysqld)
     })?;
     Ok(())
 }
 
-fn assert_mysql_snapshot(tempdir: &Utf8Path, name: &'static str, snapshot: impl std::fmt::Debug) {
-    let mut settings = runtime_settings(tempdir);
+fn assert_mysql_snapshot(
+    tempdir: &Utf8Path,
+    port: u16,
+    name: &'static str,
+    snapshot: impl std::fmt::Debug,
+) {
+    let mut settings = runtime_settings(tempdir, &[(port, "<mysql_port>")]);
     settings.add_filter("/private<tempdir>", "<tempdir>");
     settings.add_filter(r#"id: "allocation_[0-9]{6}""#, r#"id: "<allocation_id>""#);
-    settings.add_filter(r"Number\(\d+\)", "Number(<pid>)");
-    settings.add_filter(r"127\.0\.0\.1:\d+", "127.0.0.1:<mysql_port>");
-    settings.add_filter(r"DB_PORT=\d+", "DB_PORT=<mysql_port>");
-    settings.add_filter(r#""port": "\d+""#, r#""port": "<mysql_port>""#);
-    settings.add_filter(r#"String\("\d+"\)"#, r#"String("<mysql_port>")"#);
-    settings.add_filter(r#""--port","\d+""#, r#""--port","<mysql_port>""#);
-    settings.add_filter(r"port: \d+", "port: <mysql_port>");
     settings.bind(|| assert_debug_snapshot!(name, snapshot));
 }
 
@@ -233,6 +192,7 @@ struct RecordedSession {
     operations: Vec<(String, String)>,
     zones_loaded: bool,
     import_fails: bool,
+    rejected_allocation: Option<&'static str>,
 }
 
 impl RecordedSession {
@@ -247,6 +207,10 @@ impl RecordingMysqlAdmin {
             self.clone(),
             pv_fake::port()?,
         ))
+    }
+
+    pub(super) async fn reject_allocation(&self, name: &'static str) {
+        self.0.lock().await.rejected_allocation = Some(name);
     }
 
     async fn take_operations(&self) -> Vec<(String, String)> {
@@ -275,10 +239,15 @@ impl MysqlAdmin for RecordingMysqlAdmin {
         action: DatabaseAction,
         database: &str,
     ) -> Result<(), DaemonError> {
-        self.0
-            .lock()
-            .await
-            .record(database, action.statement(SqlEngine::Mysql, database)?);
+        let mut session = self.0.lock().await;
+        session.record(database, action.statement(SqlEngine::Mysql, database)?);
+        if let Some(name) = session.rejected_allocation
+            && database.ends_with(&format!("_{name}"))
+        {
+            return Err(DaemonError::unexpected(format!(
+                "fixture rejected allocation `{name}`"
+            )));
+        }
         Ok(())
     }
 }

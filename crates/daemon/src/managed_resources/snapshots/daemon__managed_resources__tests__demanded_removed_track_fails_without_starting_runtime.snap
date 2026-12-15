@@ -28,7 +28,7 @@ expression: snapshot
                 track: "1.0",
                 port: "dashboard",
             },
-            port: <port>,
+            port: <dashboard_port>,
             updated_at: "<timestamp>",
         },
         PortAssignment {
@@ -37,7 +37,7 @@ expression: snapshot
                 track: "1.0",
                 port: "smtp",
             },
-            port: <port>,
+            port: <smtp_port>,
             updated_at: "<timestamp>",
         },
     ],

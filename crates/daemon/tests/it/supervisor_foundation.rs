@@ -212,24 +212,24 @@ async fn supervisor_captures_logs_and_runtime_metadata_then_stops_child() -> Res
     let (_tempdir, paths) = test_home()?;
     state::fs::ensure_layout(&paths)?;
     pv_fake::install_monitor(&paths)?;
-    let process = supervisor::start(
+    let spec = process_spec(
         &paths,
-        &process_spec(
-            &paths,
-            "test-runtime",
-            "/bin/sh",
-            vec![
-                "-c".to_string(),
-                "printf 'runtime ready\\n'; sleep 30".to_string(),
-            ],
-        ),
-    )
-    .await?;
+        "test-runtime",
+        "/bin/sh",
+        vec![
+            "-c".to_string(),
+            "printf 'runtime ready\\n'; sleep 30".to_string(),
+        ],
+    );
+    let process = supervisor::start(&paths, &spec).await?;
 
-    let log = wait_for_file_contains(process.log_path(), "runtime ready").await?;
-    let mut metadata = runtime_metadata(process.metadata_path())?;
+    let log = wait_for_file_contains(&spec.log_path, "runtime ready").await?;
+    let mut metadata = runtime_metadata(&spec.metadata_path)?;
     let pid = process.pid();
     assert!(pid > 0);
+    assert_eq!(metadata["pid"], pid);
+    assert_eq!(metadata["log_path"], spec.log_path.as_str());
+    assert_eq!(metadata["config_path"], spec.config_path.as_str());
     metadata["pid"] = json!("<pid>");
     metadata["monitor_instance"] = json!("<monitor-instance>");
     metadata["config_path"] = json!("<home>/.pv/config/test-runtime.json");
@@ -340,10 +340,10 @@ async fn supervisor_verifies_and_adopts_owned_runtime_metadata() -> Result<()> {
         applied.applied_config_fingerprint(),
         Some("sha256:v1:applied")
     );
-    let mut invalid_metadata = runtime_metadata(process.metadata_path())?;
+    let mut invalid_metadata = runtime_metadata(&spec.metadata_path)?;
     invalid_metadata["replacement_required"] = json!(true);
     state::fs::write_sensitive_file(
-        process.metadata_path(),
+        &spec.metadata_path,
         &serde_json::to_string(&invalid_metadata)?,
     )?;
     let invalid = supervisor::verify_ownership(&paths, &spec)?
@@ -359,7 +359,7 @@ async fn supervisor_verifies_and_adopts_owned_runtime_metadata() -> Result<()> {
         &spec,
         "sha256:v1:pending"
     )?);
-    let pending_metadata = runtime_metadata(process.metadata_path())?;
+    let pending_metadata = runtime_metadata(&spec.metadata_path)?;
     assert_eq!(pending_metadata["replacement_required"], true);
     assert!(pending_metadata["applied_config_fingerprint"].is_null());
     assert_eq!(
@@ -373,7 +373,7 @@ async fn supervisor_verifies_and_adopts_owned_runtime_metadata() -> Result<()> {
         .context("replacement-required runtime was not adoptable by its record")?;
     assert_eq!(replacement.pid(), process.pid());
     assert!(supervisor::clear_replacement_required(&paths, &spec)?);
-    let cleared_metadata = runtime_metadata(process.metadata_path())?;
+    let cleared_metadata = runtime_metadata(&spec.metadata_path)?;
     assert_eq!(
         cleared_metadata["desired_config_fingerprint"],
         "sha256:v1:pending"
@@ -385,7 +385,8 @@ async fn supervisor_verifies_and_adopts_owned_runtime_metadata() -> Result<()> {
     );
 
     process.stop(Duration::from_secs(1)).await?;
-
+    // The owner already released the monitor. An adopted handle can finish too.
+    replacement.stop(Duration::from_secs(1)).await?;
     assert!(supervisor::verify_ownership(&paths, &spec)?.is_none());
 
     Ok(())
@@ -469,7 +470,7 @@ printf '%s' "${{PHP_INI_SCAN_DIR-}}" > {}
     .context("timed out waiting for fixture readiness")
     .and_then(|result| result)
     .with_context(|| {
-        let log_path = process.log_path();
+        let log_path = &spec.log_path;
         let log = state::fs::read_to_string(log_path)
             .unwrap_or_else(|error| format!("could not read fixture log: {error}"));
         format!("PHP environment fixture did not write {ready}\n{log_path}:\n{log}")
@@ -514,31 +515,6 @@ async fn supervisor_stop_waits_for_process_group_descendants() -> Result<()> {
     process.stop(Duration::from_millis(50)).await?;
 
     wait_for_process_exit(child_pid).await
-}
-
-#[tokio::test]
-async fn adopted_stop_accepts_runtime_already_stopped_by_its_owner() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    state::fs::ensure_layout(&paths)?;
-    pv_fake::install_monitor(&paths)?;
-    let fake = pv_fake::install(
-        &paths.root().join("fake-release/bin/runtime"),
-        Persona::LongRunning,
-    )?;
-    let spec = process_spec(
-        &paths,
-        "already-stopped-runtime",
-        fake.executable(),
-        Vec::new(),
-    );
-    let process = supervisor::start(&paths, &spec).await?;
-    let adopted = supervisor::adopt_recorded(&paths, &spec.metadata_path)?
-        .context("runtime was not adoptable before owner cleanup")?;
-
-    process.stop(Duration::from_secs(1)).await?;
-    adopted.stop(Duration::from_secs(1)).await?;
-
-    Ok(())
 }
 
 #[tokio::test]

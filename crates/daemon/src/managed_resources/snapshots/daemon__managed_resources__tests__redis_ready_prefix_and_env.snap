@@ -50,7 +50,7 @@ expression: snapshot
                 track: "7.2",
                 port: "redis",
             },
-            port: <port>,
+            port: <redis_port>,
             updated_at: "<timestamp>",
         },
     ],

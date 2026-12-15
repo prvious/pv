@@ -51,7 +51,7 @@ expression: snapshot
                 track: "1.0",
                 port: "api",
             },
-            port: <port>,
+            port: <api_port>,
             updated_at: "<timestamp>",
         },
         PortAssignment {
@@ -60,7 +60,7 @@ expression: snapshot
                 track: "1.0",
                 port: "console",
             },
-            port: <port>,
+            port: <console_port>,
             updated_at: "<timestamp>",
         },
     ],

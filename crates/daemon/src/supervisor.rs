@@ -48,12 +48,6 @@ pub enum StopSignal {
     Interrupt,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ProcessSignal {
-    Stop(StopSignal),
-    Kill,
-}
-
 #[derive(Clone, Eq, PartialEq)]
 pub struct ProcessSpec {
     pub name: String,
@@ -115,8 +109,6 @@ pub struct ManagedProcess {
     start_identity: Option<platform::ProcessStartIdentity>,
     subject: String,
     instance: String,
-    log_path: Utf8PathBuf,
-    metadata_path: Utf8PathBuf,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -272,8 +264,6 @@ async fn start_with_listeners(
         start_identity: platform::inspect_process_start_identity(state.runtime_pid)?,
         subject,
         instance,
-        log_path: spec.log_path.clone(),
-        metadata_path: spec.metadata_path.clone(),
     };
     if let Err(error) = write_runtime_metadata(spec, process.pid, &process.instance) {
         let _stop_result = stop_monitored_runtime(
@@ -560,14 +550,6 @@ impl ManagedProcess {
         self.pid
     }
 
-    pub fn log_path(&self) -> &Utf8Path {
-        &self.log_path
-    }
-
-    pub fn metadata_path(&self) -> &Utf8Path {
-        &self.metadata_path
-    }
-
     /// Whether the runtime has exited. An identity lookup never finds an exited process, so a
     /// changed identity is enough; the monitor keeps the exit status.
     pub fn has_exited(&self) -> Result<bool, DaemonError> {
@@ -668,7 +650,7 @@ impl OwnedRuntime {
             return Ok(());
         }
 
-        signal_process_group(self.pid, ProcessSignal::Kill)?;
+        signal_process_group(self.pid, Signal::KILL)?;
         let deadline = Deadline::after(&Limit::new("test process group kill", timeout));
         loop {
             if process_group_has_exited(self.pid)? {
@@ -937,14 +919,8 @@ fn process_group_pid(pid: u32) -> Result<Pid, DaemonError> {
     })
 }
 
-fn signal_process_group(pid: u32, signal: ProcessSignal) -> Result<(), DaemonError> {
+fn signal_process_group(pid: u32, signal: Signal) -> Result<(), DaemonError> {
     let process_group = process_group_pid(pid)?;
-    let signal = match signal {
-        ProcessSignal::Stop(StopSignal::Terminate) => Signal::TERM,
-        ProcessSignal::Stop(StopSignal::Interrupt) => Signal::INT,
-        ProcessSignal::Kill => Signal::KILL,
-    };
-
     match kill_process_group(process_group, signal) {
         // macOS answers EPERM, not ESRCH, when no member can take a signal: each is an
         // unreaped zombie or already exiting, as a killed runtime's children briefly are.
@@ -962,7 +938,11 @@ pub(crate) async fn stop_process_group(
     postgres: bool,
     leader_still_owned: impl Fn() -> Result<bool, DaemonError>,
 ) -> Result<(), DaemonError> {
-    signal_process_group(pid, ProcessSignal::Stop(stop.signal))?;
+    let signal = match stop.signal {
+        StopSignal::Terminate => Signal::TERM,
+        StopSignal::Interrupt => Signal::INT,
+    };
+    signal_process_group(pid, signal)?;
 
     if wait_for_process_group_exit(pid, &Limit::new("stop grace", stop.grace())).await? {
         return Ok(());
@@ -991,7 +971,7 @@ pub(crate) async fn stop_process_group(
         }
     }
     prove_ownership()?;
-    signal_process_group(pid, ProcessSignal::Kill)?;
+    signal_process_group(pid, Signal::KILL)?;
 
     if wait_for_process_group_exit(pid, &PROCESS_GROUP_KILL_TIMEOUT).await? {
         return Ok(());

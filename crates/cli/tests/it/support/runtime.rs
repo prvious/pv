@@ -58,7 +58,7 @@ impl RuntimeFixture {
                 } else {
                     "timed out"
                 };
-                let log_path = process.log_path();
+                let log_path = &fixture.spec.log_path;
                 let log = fs::read_to_string(log_path)
                     .unwrap_or_else(|error| format!("could not read fixture log: {error}"));
                 bail!("{reason} waiting for DescendantSpawned\n{log_path}:\n{log}");

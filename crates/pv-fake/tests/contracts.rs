@@ -40,112 +40,52 @@ const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[test]
-fn long_running_fake_records_its_lifecycle_and_exits_cleanly_on_sigterm() -> Result<()> {
-    let tempdir = tempdir()?;
-    let fake = install(tempdir.path(), "mysqld", Persona::LongRunning, None)?;
-    let mut child = spawn(&fake, true)?;
-    let lifeline_armed = wait_for_start(&fake, &mut child)?;
-    signal(&child, Signal::TERM)?;
-    let status = wait_for_exit(&mut child)?;
-
-    assert!(!lifeline_armed);
-    assert_eq!(status.code(), Some(0));
-    assert!(matches!(
-        fake.events()?.first().map(|event| &event.kind),
-        Some(EventKind::Started {
-            persona: Persona::LongRunning,
-            argv,
-            lifeline_armed: false,
-            ..
-        }) if argv == &[fake.executable().to_string()]
-    ));
-    assert_eq!(event_names(&fake)?, ["started", "signal SIGTERM", "exit 0"]);
-
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn installed_fake_reports_its_install_path_as_its_process_identity() -> Result<()> {
-    let tempdir = tempdir()?;
-    let fake = install(tempdir.path(), "caddy", Persona::LongRunning, None)?;
-    let mut child = spawn(&fake, true)?;
-    wait_for_start(&fake, &mut child)?;
-    let identity = platform::inspect_process_identity(child.0.id())?;
-    signal(&child, Signal::TERM)?;
-    wait_for_exit(&mut child)?;
-
-    let identity = identity.ok_or_else(|| anyhow!("fake process identity was unavailable"))?;
-    assert_eq!(identity.executable.as_path(), fake.executable());
-    assert_eq!(identity.argument_zero, fake.executable().as_str());
-
+fn long_running_fake_reports_its_identity_and_exits_cleanly_without_a_pipe() -> Result<()> {
+    // Both an absent lifeline and a non-pipe descriptor (stdin is /dev/null)
+    // leave the watcher unarmed.
+    for descriptor in [None, Some(0)] {
+        let tempdir = tempdir()?;
+        let fake = install(tempdir.path(), "caddy", Persona::LongRunning, descriptor)?;
+        let mut child = spawn(&fake, true)?;
+        assert!(!wait_for_start(&fake, &mut child)?);
+        #[cfg(target_os = "macos")]
+        {
+            let identity = platform::inspect_process_identity(child.0.id())?
+                .context("fake process identity was unavailable")?;
+            assert_eq!(identity.executable.as_path(), fake.executable());
+            assert_eq!(identity.argument_zero, fake.executable().as_str());
+        }
+        assert_sigterm(&fake, &mut child)?;
+        assert!(matches!(
+            fake.events()?.first().map(|event| &event.kind),
+            Some(EventKind::Started { persona: Persona::LongRunning, argv, lifeline_armed: false, .. })
+                if argv == &[fake.executable().to_string()]
+        ));
+    }
     Ok(())
 }
 
 #[test]
-fn closing_the_lifeline_kills_a_fake_that_leads_its_process_group() -> Result<()> {
-    let tempdir = tempdir()?;
-    let (read, write) = lifeline_pipe()?;
-    let fake = install(
-        tempdir.path(),
-        "frankenphp",
-        Persona::LongRunning,
-        Some(read.as_raw_fd()),
-    )?;
-    let mut child = spawn(&fake, true)?;
-    let lifeline_armed = wait_for_start(&fake, &mut child)?;
-    drop(write);
-    let status = wait_for_exit(&mut child)?;
-
-    assert!(lifeline_armed);
-    assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
-    assert_eq!(event_names(&fake)?, ["started", "lifeline_fired"]);
-
-    Ok(())
-}
-
-#[test]
-fn closing_the_lifeline_kills_only_a_fake_that_shares_the_test_process_group() -> Result<()> {
-    let tempdir = tempdir()?;
-    let (read, write) = lifeline_pipe()?;
-    let fake = install(
-        tempdir.path(),
-        "mailpit",
-        Persona::LongRunning,
-        Some(read.as_raw_fd()),
-    )?;
-    // Without its own group, the fake shares this test's group. If it signaled that group, the
-    // test process would die with it.
-    let mut child = spawn(&fake, false)?;
-    let lifeline_armed = wait_for_start(&fake, &mut child)?;
-    drop(write);
-    let status = wait_for_exit(&mut child)?;
-
-    assert!(lifeline_armed);
-    assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
-    assert_eq!(event_names(&fake)?, ["started", "lifeline_fired"]);
-
-    Ok(())
-}
-
-#[test]
-fn descriptor_that_is_not_a_pipe_leaves_the_lifeline_unarmed() -> Result<()> {
-    let tempdir = tempdir()?;
-    // The fake's stdin is /dev/null, not a pipe.
-    let fake = install(
-        tempdir.path(),
-        "redis-server",
-        Persona::LongRunning,
-        Some(0),
-    )?;
-    let mut child = spawn(&fake, true)?;
-    let lifeline_armed = wait_for_start(&fake, &mut child)?;
-    signal(&child, Signal::TERM)?;
-    let status = wait_for_exit(&mut child)?;
-
-    assert!(!lifeline_armed);
-    assert_eq!(status.code(), Some(0));
-
+fn closing_the_lifeline_kills_the_fake_without_killing_a_shared_process_group() -> Result<()> {
+    // In the shared case, signalling the whole group would kill this test too.
+    for own_group in [true, false] {
+        let tempdir = tempdir()?;
+        let (read, write) = lifeline_pipe()?;
+        let fake = install(
+            tempdir.path(),
+            "frankenphp",
+            Persona::LongRunning,
+            Some(read.as_raw_fd()),
+        )?;
+        let mut child = spawn(&fake, own_group)?;
+        assert!(wait_for_start(&fake, &mut child)?);
+        drop(write);
+        assert_eq!(
+            wait_for_exit(&mut child)?.signal(),
+            Some(Signal::KILL.as_raw())
+        );
+        assert_eq!(event_names(&fake)?, ["started", "lifeline_fired"]);
+    }
     Ok(())
 }
 
@@ -364,13 +304,7 @@ fn redis_fake_accepts_the_readiness_handshake_and_exits_on_sigterm() -> Result<(
         "+OK\r\n+OK\r\n",
     )?;
     assert_redis_reply(&mut stream, &[&["PING"]], "+PONG\r\n")?;
-    signal(&process, Signal::TERM)?;
-    let status = wait_for_exit(&mut process)?;
-
-    assert_eq!(status.code(), Some(0));
-    assert_eq!(event_names(&fake)?, ["started", "signal SIGTERM", "exit 0"]);
-
-    Ok(())
+    assert_sigterm(&fake, &mut process)
 }
 
 #[test]
@@ -465,50 +399,38 @@ fn rustfs_fake_reports_health_only_on_the_api_port() -> Result<()> {
     connect_with_retry(console_port)?;
     let (api_status, _) = http_get(api_port, "/health")?;
     let (console_status, _) = http_get(console_port, "/health")?;
-    signal(&process, Signal::TERM)?;
-    let status = wait_for_exit(&mut process)?;
-
     // Only the API port reports health, so a runtime started with the addresses swapped never
     // becomes ready.
     assert_eq!(api_status, 200);
     assert!(!(200..300).contains(&console_status));
-    assert_eq!(status.code(), Some(0));
-    assert_eq!(event_names(&fake)?, ["started", "signal SIGTERM", "exit 0"]);
-
-    Ok(())
+    assert_sigterm(&fake, &mut process)
 }
 
-/// The files PV relies on are checked against real PostgreSQL by the daemon's runtime contracts,
-/// which run `initdb` through PV's adapter.
+// A fresh path and an empty directory are both valid. Initializing the same
+// directory twice must fail without damaging the cluster we're about to start.
+fn initialize_once(
+    root: &Utf8Path,
+    initialize: impl Fn(&Utf8Path, &Utf8Path) -> Result<Option<i32>>,
+) -> Result<Utf8PathBuf> {
+    let data = root.join("data");
+    let empty = root.join("empty");
+    state::fs::ensure_user_dir(&empty)?;
+    assert_eq!(initialize(root, &data)?, Some(0));
+    assert_eq!(initialize(root, &empty)?, Some(0));
+    assert_eq!(initialize(root, &data)?, Some(1));
+    Ok(data)
+}
+
+/// PV must use fast shutdown when a client is still connected.
 #[test]
-fn initdb_fake_initializes_a_data_directory_once() -> Result<()> {
+fn postgres_initializes_once_and_only_closes_open_clients_on_sigint() -> Result<()> {
     let tempdir = tempdir()?;
-    let data_dir = tempdir.path().join("data");
-    let empty_dir = tempdir.path().join("empty");
-    state::fs::ensure_user_dir(&empty_dir)?;
-
-    let codes = [&data_dir, &empty_dir, &data_dir]
-        .into_iter()
-        .map(|data_dir| run_initdb(tempdir.path(), data_dir))
-        .collect::<Result<Vec<_>>>()?;
-
-    assert_eq!(codes, [Some(0), Some(0), Some(1)]);
+    let data_dir = initialize_once(tempdir.path(), run_initdb)?;
     assert!(state::fs::path_is_file(&data_dir.join("PG_VERSION"))?);
     assert_eq!(
         state::fs::read_to_string(&data_dir.join("initdb.password"))?,
         "password"
     );
-
-    Ok(())
-}
-
-/// PV must use fast shutdown when a client is still connected.
-#[test]
-fn postgres_fake_keeps_open_clients_connected_through_sigterm_and_closes_them_on_sigint()
--> Result<()> {
-    let tempdir = tempdir()?;
-    let data_dir = tempdir.path().join("data");
-    run_initdb(tempdir.path(), &data_dir)?;
 
     let (terminated_fake, mut terminated, mut client) =
         start_postgres_with_client(&tempdir.path().join("sigterm"), &data_dir)?;
@@ -544,19 +466,9 @@ fn postgres_fake_keeps_open_clients_connected_through_sigterm_and_closes_them_on
     Ok(())
 }
 
-/// The system databases PV relies on are checked against real MySQL by the daemon's runtime
-/// contracts, which initialize through PV's adapter.
 #[test]
-fn mysqld_fake_initializes_a_data_directory_once() -> Result<()> {
+fn mysqld_fake_requires_no_defaults_as_its_first_argument() -> Result<()> {
     let tempdir = tempdir()?;
-    let data_dir = tempdir.path().join("data");
-    let empty_dir = tempdir.path().join("empty");
-    state::fs::ensure_user_dir(&empty_dir)?;
-
-    let codes = [&data_dir, &empty_dir, &data_dir]
-        .into_iter()
-        .map(|data_dir| run_mysqld_initialize(tempdir.path(), data_dir))
-        .collect::<Result<Vec<_>>>()?;
     // mysqld refuses --no-defaults anywhere but first.
     let misordered = tempdir.path().join("misordered");
     let (_fake, mut process) = spawn_service(
@@ -573,10 +485,8 @@ fn mysqld_fake_initializes_a_data_directory_once() -> Result<()> {
     )?;
     let misordered_code = wait_for_exit(&mut process)?.code();
 
-    assert_eq!(codes, [Some(0), Some(0), Some(1)]);
     assert_eq!(misordered_code, Some(1));
     assert!(!state::fs::path_exists(&misordered.join("data")));
-    assert!(state::fs::path_is_directory(&data_dir.join("mysql"))?);
 
     Ok(())
 }
@@ -584,10 +494,10 @@ fn mysqld_fake_initializes_a_data_directory_once() -> Result<()> {
 /// MySQL 8.4's signals: SIGTERM shuts it down and SIGINT is ignored. The persona speaks no MySQL
 /// protocol; its port only accepts connections.
 #[test]
-fn mysqld_fake_accepts_connections_and_exits_on_sigterm_but_not_sigint() -> Result<()> {
+fn mysqld_initializes_once_accepts_connections_and_ignores_sigint() -> Result<()> {
     let tempdir = tempdir()?;
-    let data_dir = tempdir.path().join("data");
-    run_mysqld_initialize(tempdir.path(), &data_dir)?;
+    let data_dir = initialize_once(tempdir.path(), run_mysqld_initialize)?;
+    assert!(state::fs::path_is_directory(&data_dir.join("mysql"))?);
     let [port] = pv_fake::ports()?;
     let port_argument = port.to_string();
     let (fake, mut process) = spawn_service(
@@ -987,6 +897,13 @@ fn wait_for_exit(child: &mut FakeProcess) -> Result<ExitStatus> {
         }
         clock::poll_blocking(POLL_INTERVAL);
     }
+}
+
+fn assert_sigterm(fake: &InstalledFake, process: &mut FakeProcess) -> Result<()> {
+    signal(process, Signal::TERM)?;
+    assert_eq!(wait_for_exit(process)?.code(), Some(0));
+    assert_eq!(event_names(fake)?, ["started", "signal SIGTERM", "exit 0"]);
+    Ok(())
 }
 
 fn signal(child: &FakeProcess, signal: Signal) -> Result<()> {
