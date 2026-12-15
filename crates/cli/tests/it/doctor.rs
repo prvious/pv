@@ -2,7 +2,7 @@
 
 use std::process::ExitCode;
 
-use crate::support::daemon_fixture::scripted::{self, health_response};
+use crate::support::daemon_fixture::{self, health_response};
 use crate::support::diagnostics::{DiagnosticEnvironment, diagnostic_home};
 use crate::support::{
     RunOutput, run_pv, seed_openssl_ca, seed_worktree_discovery, tempdir_settings,
@@ -342,7 +342,7 @@ fn with_healthy_daemon(
     environment: &DiagnosticEnvironment,
     args: &[&str],
 ) -> anyhow::Result<RunOutput> {
-    scripted::run(paths, environment, args, [health_response()])
+    daemon_fixture::run(paths, environment, args, [health_response()])
 }
 
 fn assert_doctor_snapshot(name: &'static str, tempdir: &Utf8Path, snapshot: impl std::fmt::Debug) {

@@ -1,4 +1,4 @@
-mod app_release;
+pub mod app_release;
 mod backup;
 mod database;
 mod error;
@@ -8,7 +8,7 @@ mod migrations;
 mod paths;
 mod update_lock;
 
-pub use app_release::{AppReleaseLayout, version_components};
+pub use app_release::version_components;
 pub use database::{
     DNS_PREFERRED_PORT, Database, DatabaseInspection, DiscoveredWorktree, EnvContextValues,
     JobDiagnosticSubject, JobRecord, JobStatus, LinkDiscoveredProjectInput, LinkProjectInput,

@@ -2,108 +2,87 @@ use camino::{Utf8Path, Utf8PathBuf};
 
 use crate::{PvPaths, StateError, fs};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AppReleaseLayout {
-    paths: PvPaths,
+pub fn install_binary(paths: &PvPaths, version: &str, source: &Utf8Path) -> Result<(), StateError> {
+    validate_app_release_version(version)?;
+    install_executable(source, &paths.app_release_binary(version))
 }
 
-impl AppReleaseLayout {
-    pub fn new(paths: PvPaths) -> Self {
-        Self { paths }
+pub fn install_helper(
+    paths: &PvPaths,
+    version: &str,
+    source: &Utf8Path,
+) -> Result<Utf8PathBuf, StateError> {
+    validate_app_release_version(version)?;
+    let helper = paths.app_release_helper(version);
+    install_executable(source, &helper)?;
+    Ok(helper)
+}
+
+pub fn activate(paths: &PvPaths, version: &str) -> Result<(), StateError> {
+    validate_app_release_version(version)?;
+    let release_binary = paths.app_release_binary(version);
+    if !fs::path_is_file(&release_binary)? {
+        return Err(StateError::AppReleaseMissing {
+            version: version.to_string(),
+            path: release_binary,
+        });
     }
 
-    pub fn install_release_binary(
-        &self,
-        version: &str,
-        source: &Utf8Path,
-    ) -> Result<(), StateError> {
-        validate_app_release_version(version)?;
-        install_executable(source, &self.paths.app_release_binary(version))
+    pv_fs::replace_symlink(
+        Utf8Path::new(&format!("releases/{version}/pv")),
+        &paths.active_pv_binary(),
+    )?;
+    Ok(())
+}
+
+pub fn active_version(paths: &PvPaths) -> Result<Option<String>, StateError> {
+    let active_path = paths.active_pv_binary();
+    if !fs::path_entry_exists(&active_path)? {
+        return Ok(None);
     }
 
-    pub fn install_release_helper(
-        &self,
-        version: &str,
-        source: &Utf8Path,
-    ) -> Result<Utf8PathBuf, StateError> {
-        validate_app_release_version(version)?;
-        let helper = self.paths.app_release_helper(version);
-        install_executable(source, &helper)?;
-        Ok(helper)
+    let target = fs::read_link(&active_path)?;
+    let target_text = target.as_str();
+    let Some(version) = target_text
+        .strip_prefix("releases/")
+        .and_then(|value| value.strip_suffix("/pv"))
+    else {
+        return Err(invalid_pointer(&active_path, target_text));
+    };
+    validate_app_release_version(version)?;
+
+    let release_binary = paths.bin().join(target_text);
+    if !fs::path_is_file(&release_binary)? {
+        return Err(invalid_pointer(&active_path, target_text));
     }
 
-    pub fn activate_release(&self, version: &str) -> Result<(), StateError> {
-        validate_app_release_version(version)?;
-        let release_binary = self.paths.app_release_binary(version);
-        if !fs::path_is_file(&release_binary)? {
-            return Err(StateError::AppReleaseMissing {
-                version: version.to_string(),
-                path: release_binary,
-            });
-        }
+    Ok(Some(version.to_string()))
+}
 
-        pv_fs::replace_symlink(
-            Utf8Path::new(&format!("releases/{version}/pv")),
-            &self.paths.active_pv_binary(),
-        )?;
-        Ok(())
-    }
-
-    pub fn active_release(&self) -> Result<Option<String>, StateError> {
-        let active_path = self.paths.active_pv_binary();
-        if !fs::path_entry_exists(&active_path)? {
-            return Ok(None);
-        }
-
-        let target = fs::read_link(&active_path)?;
-        let target_text = target.as_str();
-        let Some(version) = target_text
-            .strip_prefix("releases/")
-            .and_then(|value| value.strip_suffix("/pv"))
-        else {
-            return Err(invalid_pointer(&active_path, target_text));
+pub fn prune(paths: &PvPaths, previous_version: &str) -> Result<(), StateError> {
+    validate_app_release_version(previous_version)?;
+    let Some(active_version) = active_version(paths)? else {
+        return Ok(());
+    };
+    for release_path in fs::read_dir_paths(&paths.app_releases_dir())? {
+        let Some(version) = release_path.file_name() else {
+            continue;
         };
-        validate_app_release_version(version)?;
-
-        let release_binary = self.paths.bin().join(target_text);
-        if !fs::path_is_file(&release_binary)? {
-            return Err(invalid_pointer(&active_path, target_text));
+        if version == active_version || version == previous_version {
+            continue;
         }
 
-        Ok(Some(version.to_string()))
+        fs::delete_dir_all(&release_path)?;
     }
 
-    pub fn prune_releases(&self, previous_version: &str) -> Result<(), StateError> {
-        validate_app_release_version(previous_version)?;
-        let active_version = match self.active_release()? {
-            Some(version) => version,
-            None => return Ok(()),
-        };
-        let releases_dir = self.paths.app_releases_dir();
-        if !fs::path_entry_exists(&releases_dir)? {
-            return Ok(());
-        }
+    Ok(())
+}
 
-        for release_path in fs::read_dir_paths(&releases_dir)? {
-            let Some(version) = release_path.file_name() else {
-                continue;
-            };
-            if version == active_version || version == previous_version {
-                continue;
-            }
-
-            fs::delete_dir_all(&release_path)?;
-        }
-
-        Ok(())
-    }
-
-    pub fn remove_release(&self, version: &str) -> Result<(), StateError> {
-        validate_app_release_version(version)?;
-        let release_path = self.paths.app_releases_dir().join(version);
-        fs::remove_dir_all_if_exists(&release_path)?;
-        Ok(())
-    }
+pub fn remove(paths: &PvPaths, version: &str) -> Result<(), StateError> {
+    validate_app_release_version(version)?;
+    let release_path = paths.app_releases_dir().join(version);
+    fs::remove_dir_all_if_exists(&release_path)?;
+    Ok(())
 }
 
 fn install_executable(source: &Utf8Path, destination: &Utf8Path) -> Result<(), StateError> {

@@ -2084,8 +2084,8 @@ pub(crate) mod tests {
     use protocol::DaemonTransport;
     use pv_fake::{Persona, write_fixture};
     use resources::testing::{
-        ObservedClient, Request, ScriptedClient, manifest_with_resources as manifest,
-        write_php_extensions,
+        FixtureArtifact, ObservedClient, Request, ScriptedClient,
+        manifest_with_resources as manifest, single_track, write_php_extensions,
     };
     use resources::{ManagedResourceCommandError, ResourcesError};
     use rusqlite::{Connection, Error as SqliteError};
@@ -3808,182 +3808,113 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn update_job_reports_blocked_php_and_updates_composer() -> anyhow::Result<()> {
-        for (case, revoked, minimum, all_blocked, missing_frankenphp_pointer) in [
-            (
-                "update_job_reports_blocked_php_and_updates_composer",
-                true,
-                None,
-                false,
-                false,
-            ),
-            (
-                "update_job_reports_unmatched_php_and_updates_composer",
-                false,
-                None,
-                false,
-                false,
-            ),
-            (
-                "update_job_succeeds_when_every_track_is_blocked",
-                false,
-                None,
-                true,
-                false,
-            ),
-            (
-                "update_job_rejects_pair_with_missing_frankenphp_pointer",
-                false,
-                None,
-                false,
-                true,
-            ),
-            (
-                "update_job_skips_version_blocked_php_and_caddy",
-                false,
-                Some("999.0.0"),
-                false,
-                false,
-            ),
+        #[derive(Debug, Eq, PartialEq)]
+        enum Case {
+            Revoked,
+            Unmatched,
+            EmptyManifest,
+            MissingPointer,
+            UpgradeRequired,
+        }
+
+        for case in [
+            Case::Revoked,
+            Case::Unmatched,
+            Case::EmptyManifest,
+            Case::MissingPointer,
+            Case::UpgradeRequired,
         ] {
             let (_tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
             seed_installed_caddy(&paths)?;
-            for resource in ["php", "frankenphp"] {
-                seed_installed_stub(&paths, resource, PHP_TEST_TRACK, PHP_TEST_ARTIFACT_VERSION)?;
-            }
-            if missing_frankenphp_pointer {
-                state::fs::remove_file(
-                    &paths
-                        .resources()
-                        .join("frankenphp")
-                        .join(PHP_TEST_TRACK)
-                        .join("current"),
-                )?;
-            }
-            seed_installed_stub(
-                &paths,
-                "composer",
-                COMPOSER_TEST_TRACK,
-                COMPOSER_TEST_ARTIFACT_VERSION,
-            )?;
-            let composer = composer_update()?;
-            let mut resources = vec![composer.resource];
-            let frankenphp_version = if missing_frankenphp_pointer {
-                "8.5.1-pv1"
-            } else {
-                PHP_TEST_ARTIFACT_VERSION
-            };
-            for (resource, track, version) in [
-                ("caddy", CADDY_TEST_TRACK, CADDY_TEST_ARTIFACT_VERSION),
-                ("php", PHP_TEST_TRACK, "8.5.1-pv1"),
-                ("frankenphp", PHP_TEST_TRACK, frankenphp_version),
+            for (name, track, version) in [
+                ("php", PHP_TEST_TRACK, PHP_TEST_ARTIFACT_VERSION),
+                ("frankenphp", PHP_TEST_TRACK, PHP_TEST_ARTIFACT_VERSION),
+                (
+                    "composer",
+                    COMPOSER_TEST_TRACK,
+                    COMPOSER_TEST_ARTIFACT_VERSION,
+                ),
             ] {
-                let upstream_version = version.strip_suffix("-pv1").unwrap_or(version);
-                let url = format!("https://artifacts.example.test/{resource}-{version}-any.tar.gz");
-                let mut artifact =
-                    manifest_artifact(version, upstream_version, &url, &"0".repeat(64), 1);
-                if resource == "frankenphp" && revoked {
-                    artifact["revoked"] = json!(true);
-                    artifact["revocation_reason"] = json!("bad build");
-                }
-                if let Some(minimum) = minimum
-                    && matches!(resource, "php" | "caddy")
-                {
-                    artifact["minimum_pv_version"] = json!(minimum);
-                }
-                resources.push(json!({
-                    "name": resource,
-                    "default_track": track,
-                    "tracks": [{"name": track, "artifacts": [artifact]}],
-                }));
+                seed_installed_stub(&paths, name, track, version)?;
             }
-            if all_blocked {
-                resources.clear();
-            }
-            let client =
-                ScriptedClient::serving(manifest(&resources), [(composer.url, composer.archive)]);
-            let catalog = RuntimeCatalog::new(OFFLINE_MANIFEST_URL, client)?;
-            let check = crate::managed_resources::update_check(paths.clone(), &catalog)?;
-            assert_eq!(check.managed_resources.len(), 4);
-            for name in ["php", "frankenphp", "composer", "caddy"] {
-                let row = check
-                    .managed_resources
-                    .iter()
-                    .find(|row| row.resource == name)
-                    .ok_or_else(|| anyhow::anyhow!("missing update check for {name}"))?;
-                if name == "composer" && !all_blocked {
-                    assert_eq!(
-                        row.status,
-                        protocol::ManagedResourceUpdateStatus::UpdateAvailable
-                    );
-                    assert_eq!(row.latest_artifact_version.as_deref(), Some("2.8.1-pv1"));
-                } else if name == "caddy" && minimum.is_none() && !all_blocked {
-                    assert_eq!(row.status, protocol::ManagedResourceUpdateStatus::Current);
-                } else {
-                    let status = match (name, missing_frankenphp_pointer, revoked) {
-                        ("frankenphp", true, _) => protocol::ManagedResourceUpdateStatus::Failed,
-                        ("frankenphp", false, true) => {
-                            protocol::ManagedResourceUpdateStatus::Revoked
-                        }
-                        _ => protocol::ManagedResourceUpdateStatus::Blocked,
-                    };
-                    assert_eq!(row.status, status, "{row:?}");
-                    assert!(row.latest_artifact_version.is_none());
-                    if let Some(minimum) = minimum {
-                        assert_eq!(
-                            row.blocked_by
-                                .as_ref()
-                                .map(|blocker| blocker.minimum_pv_version.as_str()),
-                            Some(minimum),
-                        );
-                    } else {
-                        assert!(
-                            row.reason
-                                .as_deref()
-                                .is_some_and(|reason| (!revoked && !missing_frankenphp_pointer)
-                                    || reason.contains("frankenphp")),
-                            "{row:?}"
-                        );
+
+            let composer = composer_update()?;
+            let next = "8.5.1-pv1";
+            let mut caddy =
+                FixtureArtifact::new("caddy", CADDY_TEST_ARTIFACT_VERSION, "any", "bin/caddy");
+            let mut php = FixtureArtifact::new("php", next, "any", "bin/php");
+            let worker = |version: &str| {
+                FixtureArtifact::new("frankenphp", version, "any", "bin/frankenphp")
+            };
+            let mut frankenphp = worker(PHP_TEST_ARTIFACT_VERSION);
+            match case {
+                Case::MissingPointer => {
+                    state::fs::remove_file(
+                        &paths
+                            .resources()
+                            .join("frankenphp")
+                            .join(PHP_TEST_TRACK)
+                            .join("current"),
+                    )?;
+                    frankenphp = worker(next);
+                }
+                Case::Revoked => frankenphp = frankenphp.revoked("bad build"),
+                Case::UpgradeRequired => {
+                    for artifact in [&mut caddy, &mut php] {
+                        artifact.entry["minimum_pv_version"] = json!("999.0.0");
                     }
                 }
+                Case::Unmatched | Case::EmptyManifest => {}
             }
-            let result =
-                foreground_events(&paths, QueueRequest::UpdateSystem, &catalog, None).await;
-            let cleanup = runtime_guard.cleanup().await;
-            let (job, events) = result?;
-            cleanup?;
-            if missing_frankenphp_pointer {
-                assert_eq!(job.status, JobStatus::Failed);
-                assert!(
-                    job.error.as_deref().is_some_and(
-                        |error| error.contains("invalid artifact layout for `frankenphp`")
-                    ),
-                    "{job:?}"
-                );
+            let resources = if case == Case::EmptyManifest {
+                vec![]
+            } else {
+                vec![
+                    composer.resource,
+                    single_track("caddy", CADDY_TEST_TRACK, &[&caddy]),
+                    single_track("php", PHP_TEST_TRACK, &[&php]),
+                    single_track("frankenphp", PHP_TEST_TRACK, &[&frankenphp]),
+                ]
+            };
+            let client =
+                ScriptedClient::serving(manifest(&resources), [(composer.url, composer.archive)]);
+            let catalog = RuntimeCatalog::new(OFFLINE_MANIFEST_URL, client.clone())?;
+            let check = crate::managed_resources::update_check(paths.clone(), &catalog)?;
+            let (job, events) =
+                foreground_events(&paths, QueueRequest::UpdateSystem, &catalog, None).await?;
+            runtime_guard.cleanup().await?;
+            if case == Case::MissingPointer {
+                assert_eq!(client.byte_request_count(), 0);
                 assert!(
                     events
                         .iter()
                         .all(|event| event["type"] != "download_progress")
                 );
-                continue;
             }
-            assert_eq!(job.status, JobStatus::Succeeded);
             let database = Database::open(&paths)?;
-            let composer = database.managed_resource_track("composer", COMPOSER_TEST_TRACK)?;
-            let php = database.managed_resource_track("php", PHP_TEST_TRACK)?;
-            let frankenphp = database.managed_resource_track("frankenphp", PHP_TEST_TRACK)?;
+            let mut report = vec![format!(
+                "{:?} summary={:?} error={:?}",
+                job.status, job.summary, job.error
+            )];
+            for row in &check.managed_resources {
+                let installed = database.managed_resource_track(&row.resource, &row.track)?;
+                report.push(format!(
+                    "{} {} {:?} current={:?} latest={:?} installed={:?} minimum={:?} reason={:?}",
+                    row.resource,
+                    row.track,
+                    row.status,
+                    row.current_artifact_version,
+                    row.latest_artifact_version,
+                    installed.installed_version,
+                    row.blocked_by
+                        .as_ref()
+                        .map(|blocker| &blocker.minimum_pv_version),
+                    row.reason,
+                ));
+            }
             let mut settings = Settings::clone_current();
             settings.add_filter(resources::TargetPlatform::current()?.as_str(), "<platform>");
-            settings.bind(|| {
-                assert_debug_snapshot!(
-                    case,
-                    (
-                        job.summary,
-                        composer.installed_version,
-                        php.installed_version,
-                        frankenphp.installed_version,
-                    )
-                );
-            });
+            settings.bind(|| assert_snapshot!(format!("update_job_{case:?}"), report.join("\n")));
         }
 
         Ok(())

@@ -12,7 +12,7 @@ use resources::{TargetPlatform, testing::postgres_support_files};
 use state::testing::test_home;
 use state::{Database, PvPaths};
 
-use crate::support::daemon_fixture::scripted;
+use crate::support::daemon_fixture;
 use crate::support::{TestEnvironment, run_pv, tempdir_settings};
 
 const RESOURCE: ResourceCliSpec = ResourceCliSpec {
@@ -107,7 +107,7 @@ fn resource_restart_commands_stream_daemon_results() -> anyhow::Result<()> {
             kind: "restart".to_owned(),
             scope,
         };
-        let output = scripted::run(
+        let output = daemon_fixture::run(
             &paths,
             &environment,
             &[&format!("{alias}:restart"), track],

@@ -9,7 +9,7 @@ use resources::{
     ArtifactManifest, ArtifactManifestCache, ArtifactManifestSource, ManifestPolicy, ResourceName,
     TargetPlatform, TrackName, TrackSelector,
 };
-use state::{Database, PortOwner, PvPaths, StateError};
+use state::{Database, PortOwner, PvPaths, StateError, app_release};
 
 use super::{ca, daemon as daemon_command, dns};
 use super::{pv_paths, with_resource_http_client};
@@ -540,8 +540,7 @@ fn helper_to_install(
     environment: &impl Environment,
     paths: &PvPaths,
 ) -> Result<Option<(Utf8PathBuf, HelperReleaseMetadata)>, ExecuteError> {
-    let layout = state::AppReleaseLayout::new(paths.clone());
-    let path = if let Some(active_version) = layout.active_release()? {
+    let path = if let Some(active_version) = app_release::active_version(paths)? {
         paths.app_release_helper(&active_version)
     } else {
         current_executable(environment)?.with_file_name("pv-helper")

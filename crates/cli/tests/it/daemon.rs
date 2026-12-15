@@ -18,12 +18,12 @@ use daemon::{DAEMON_EXIT_GRACE, ProcessSpec, block_on, supervisor};
 use insta::assert_debug_snapshot;
 use platform::clock::{self, real};
 use platform::{DAEMON_REGISTRATION_LABEL, DaemonRegistrationConfig};
-use protocol::{DaemonCommand, DaemonResponse};
+use protocol::DaemonResponse;
 use pv_fake::write_fixture;
 use serde_json::json;
 use state::PvPaths;
 
-use crate::support::daemon_fixture::scripted::{self, health_response};
+use crate::support::daemon_fixture::{self, health_response};
 use crate::support::runtime::{ForeignMonitorRecord, RuntimeFixture, gateway_spec};
 use crate::support::{RunOutput, TestCommand, run_pv, tempdir_settings};
 
@@ -634,15 +634,12 @@ fn run_with_daemon(
     health_checks: usize,
 ) -> anyhow::Result<RunOutput> {
     state::fs::ensure_layout(paths)?;
-    let reconcile = (
-        DaemonCommand::RunJob {
-            kind: "reconcile".to_owned(),
-            scope: "system".to_owned(),
-        },
-        serde_json::to_string(&DaemonResponse::accepted("job accepted", "job_enable_1"))?,
-    );
+    let reconcile = daemon_fixture::reconcile(serde_json::to_string(&DaemonResponse::accepted(
+        "job accepted",
+        "job_enable_1",
+    ))?);
     let exchanges = (0..health_checks)
         .map(|_| health_response())
         .chain([reconcile]);
-    scripted::run(paths, environment, &[command], exchanges)
+    daemon_fixture::run(paths, environment, &[command], exchanges)
 }

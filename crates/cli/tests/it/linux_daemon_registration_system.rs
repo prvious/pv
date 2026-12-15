@@ -14,8 +14,7 @@ use pv_fake::{FakeSettings, Persona, Scenario};
 use serde_json::Value;
 use state::testing::project_input;
 use state::{
-    AppReleaseLayout, Database, JobStatus, MonitorReservation, PortRequest, ProjectMode, PvPaths,
-    fs,
+    Database, JobStatus, MonitorReservation, PortRequest, ProjectMode, PvPaths, app_release, fs,
 };
 
 const REDIS_SUBJECT: &str = "resources/redis/7.2";
@@ -67,9 +66,8 @@ fn exercise_registration(fixture: &mut RegistrationFixture, binary: &Utf8Path) -
     let environment = ProcessEnvironment;
     fs::ensure_layout(&fixture.paths)?;
     seed_resources(&fixture.paths)?;
-    let layout = AppReleaseLayout::new(fixture.paths.clone());
-    layout.install_release_binary(env!("CARGO_PKG_VERSION"), binary)?;
-    layout.activate_release(env!("CARGO_PKG_VERSION"))?;
+    app_release::install_binary(&fixture.paths, env!("CARGO_PKG_VERSION"), binary)?;
+    app_release::activate(&fixture.paths, env!("CARGO_PKG_VERSION"))?;
     pv_fake::seed_dns_port(&fixture.paths)?;
     let config = DaemonRegistrationConfig::for_paths(&fixture.paths);
     // This file has never been loaded: lifecycle ownership must resolve it first.

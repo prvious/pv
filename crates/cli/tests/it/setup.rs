@@ -5,11 +5,10 @@ use std::ffi::OsString;
 use std::fs::Permissions;
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt as _;
-use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use crate::support::daemon_fixture::run_with_daemon_fixture;
+use crate::support::daemon_fixture;
 use crate::support::prompts::{ScriptedPrompts, Step};
 use crate::support::{
     RunOutput, TestCommand, run_pv, seed_rotated_openssl_ca, tempdir_settings, trust_certificate,
@@ -23,7 +22,7 @@ use platform::{
     KeychainCertificate, KeychainTrustResult, LowPortInspection, LowPortState,
     PRIVILEGED_HELPER_VERSION, PrivilegedHelperStatus, ResolverConfig, ResolverFileState,
 };
-use protocol::{DaemonCommand, DaemonEvent, DaemonRequest, DaemonResponse};
+use protocol::{DaemonEvent, DaemonResponse};
 use pv_fake::{seed_local_ca, write_fixture};
 use resources::testing::{
     FixtureArtifact, ScriptedClient, manifest_resource, manifest_track, manifest_with_resources,
@@ -35,6 +34,7 @@ use resources::{
 use sha2::{Digest, Sha256};
 use state::{
     Database, ManagedResourceDesiredState, MonitorReservation, PortOwner, PvPaths, StateError,
+    app_release,
 };
 
 use crate::support::runtime::{ForeignMonitorRecord, RuntimeFixture, gateway_spec};
@@ -415,7 +415,7 @@ fn setup_no_path_configures_system_integrations_and_waits_for_reconciliation() -
     seed_bundled_helper_metadata(&fixture)?;
     script_setup_manifest(&fixture);
 
-    let (output, daemon_requests) = fixture.setup(&["setup", "--no-path"])?;
+    let output = fixture.setup(&["setup", "--no-path"])?;
     let observed_tracks = observed_setup_tracks(&fixture.paths)?;
     let system_resolver = state::fs::read_to_string(&fixture.system_resolver_path)?;
     let dns_port = Database::open(&fixture.paths)?
@@ -453,12 +453,7 @@ fn setup_no_path_configures_system_integrations_and_waits_for_reconciliation() -
     }
 
     fixture.snapshot(|| {
-        assert_debug_snapshot!((
-            output,
-            parsed_launch_agent,
-            fixture.operations(),
-            daemon_requests,
-        ));
+        assert_debug_snapshot!((output, parsed_launch_agent, fixture.operations(),));
     });
 
     Ok(())
@@ -485,7 +480,7 @@ fn assert_setup_preserves_resource_intent(
     seed_bundled_helper_metadata(&fixture)?;
     let setup = |manifest| -> anyhow::Result<()> {
         fixture.client.queue_text(Ok(manifest));
-        let (output, _) = fixture.setup(&["setup", "--no-path"])?;
+        let output = fixture.setup(&["setup", "--no-path"])?;
         assert_eq!(output.exit_code, ExitCode::SUCCESS);
         Ok(())
     };
@@ -608,7 +603,7 @@ fn setup_saves_the_older_php_track_only_after_its_pair_is_installed() -> anyhow:
     )?;
     drop(database);
     script_setup_manifest(&fixture);
-    let (failed, _) = fixture.setup_with_job(&["setup", "--no-path"], "php install", || {
+    let failed = fixture.setup_with_job(&["setup", "--no-path"], "php install", || {
         anyhow::bail!("fixture could not install the FrankenPHP artifact");
     })?;
     assert_eq!(failed.exit_code, ExitCode::FAILURE, "{failed:?}");
@@ -642,7 +637,7 @@ fn setup_installing_php(fixture: &Fixture, track: &str) -> anyhow::Result<RunOut
     let selector = TrackSelector::parse(track)?;
     let platform = fixture.target_platform()?;
     let client = &fixture.client;
-    let (output, _) = fixture.setup_with_job(&["setup", "--no-path"], "php installed", || {
+    fixture.setup_with_job(&["setup", "--no-path"], "php installed", || {
         anyhow::ensure!(
             Database::open(&paths)?
                 .global_php_default_track()?
@@ -652,8 +647,7 @@ fn setup_installing_php(fixture: &Fixture, track: &str) -> anyhow::Result<RunOut
         ManagedResourceCommands::new(paths, resources::default_artifact_manifest_url(), platform)
             .install_php_pair(selector, client, &NoDownloadProgress)?;
         Ok(())
-    })?;
-    Ok(output)
+    })
 }
 
 #[test]
@@ -679,7 +673,7 @@ fn setup_offline_requires_a_cached_manifest_before_changing_the_system() -> anyh
         let args = &["setup", "--no-path"];
         let mut output = if cached {
             seed_setup_manifest(&fixture)?;
-            let (output, _) = fixture.setup(args)?;
+            let output = fixture.setup(args)?;
             assert_eq!(
                 observed_setup_tracks(&fixture.paths)?,
                 expected_setup_tracks_except(&[])
@@ -719,7 +713,7 @@ fn setup_manifest_missing_default_continues_core_setup_and_records_remaining_def
             .queue_text(Ok(manifest_with_resources(&resources)));
         fixture.terminals = (terminal, false);
 
-        let (output, _) = fixture.setup(&["setup", "--no-path", "--no-color"])?;
+        let output = fixture.setup(&["setup", "--no-path", "--no-color"])?;
         let observed = observed_setup_tracks(&fixture.paths)?;
 
         assert_eq!(output.exit_code, ExitCode::FAILURE, "{name}");
@@ -769,7 +763,7 @@ fn setup_installs_missing_helper_before_system_integrations() -> anyhow::Result<
     let fixture = Fixture::online()?;
     fixture.helper_status.take();
 
-    let (output, _) = fixture.setup(&["setup", "--no-path", "--yes"])?;
+    let output = fixture.setup(&["setup", "--no-path", "--yes"])?;
     let operations = fixture.operations();
 
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
@@ -811,8 +805,7 @@ fn setup_repairs_from_active_release_helper_metadata() -> anyhow::Result<()> {
     let release_version = env!("CARGO_PKG_VERSION");
     let app_source = fixture.tempdir.path().join("release-pv");
     state::fs::write_sensitive_file(&app_source, "pv\n")?;
-    let layout = state::AppReleaseLayout::new(fixture.paths.clone());
-    layout.install_release_binary(release_version, &app_source)?;
+    app_release::install_binary(&fixture.paths, release_version, &app_source)?;
     let release_helper = fixture.paths.app_release_helper(release_version);
     state::fs::write_sensitive_file(&release_helper, std::str::from_utf8(helper_bytes)?)?;
     state::fs::write_sensitive_file(
@@ -821,9 +814,9 @@ fn setup_repairs_from_active_release_helper_metadata() -> anyhow::Result<()> {
             "{{\n  \"version\": \"5.1.0\",\n  \"protocol_version\": 5,\n  \"sha256\": \"{helper_sha256}\"\n}}\n"
         ),
     )?;
-    layout.activate_release(release_version)?;
+    app_release::activate(&fixture.paths, release_version)?;
 
-    let (output, _) = fixture.setup(&["setup", "--no-path", "--yes"])?;
+    let output = fixture.setup(&["setup", "--no-path", "--yes"])?;
     let operations = fixture.operations();
 
     assert_eq!(
@@ -873,7 +866,7 @@ fn uninstall_prunes_user_data_only_when_requested() -> anyhow::Result<()> {
     ] {
         let fixture = Fixture::online()?;
 
-        let (setup, _) = fixture.setup(&["setup", "--no-path"])?;
+        let setup = fixture.setup(&["setup", "--no-path"])?;
         seed_uninstall_files(&fixture.paths)?;
         let project_path = fixture.tempdir.path().join("project-outside-pv");
         let project_env_path = project_path.join(".env");
@@ -986,7 +979,7 @@ fn uninstall_removes_old_helper_when_ca_trust_is_absent() -> anyhow::Result<()> 
 fn uninstall_removes_stale_ca_trust_when_local_ca_files_are_missing() -> anyhow::Result<()> {
     let fixture = Fixture::online()?;
 
-    let (setup, _) = fixture.setup(&["setup", "--no-path"])?;
+    let setup = fixture.setup(&["setup", "--no-path"])?;
     let trusted_before = fixture.certificates();
     let fingerprint = trusted_before
         .first()
@@ -1105,11 +1098,11 @@ fn setup_yes_creates_and_uninstall_removes_shell_profile_block() -> anyhow::Resu
 
     write_fixture(&profile_path, "export EXISTING=1\n\n")?;
 
-    let (setup, _) = fixture.setup(&["setup", "--yes"])?;
+    let setup = fixture.setup(&["setup", "--yes"])?;
     let profile_after_setup = state::fs::read_to_string(&profile_path)?;
 
     script_setup_manifest(&fixture);
-    let (second_setup, _) = fixture.setup(&["setup", "--yes", "--non-interactive"])?;
+    let second_setup = fixture.setup(&["setup", "--yes", "--non-interactive"])?;
     let profile_after_second_setup = state::fs::read_to_string(&profile_path)?;
 
     let uninstall = run_pv(&["uninstall"], &fixture)?;
@@ -1151,7 +1144,7 @@ fn setup_continues_after_declining_shell_profile_edit() -> anyhow::Result<()> {
         Step::Answer(Answer::Confirmed(false)),
     ]));
 
-    let (setup, _) = fixture.setup(&["setup", "--no-color"])?;
+    let setup = fixture.setup(&["setup", "--no-color"])?;
 
     assert_eq!(setup.exit_code, ExitCode::SUCCESS, "{setup:?}");
     assert_eq!(state::fs::read_to_string(&profile_path)?, original_profile);
@@ -1173,7 +1166,7 @@ fn setup_and_uninstall_on_a_terminal_render_flows() -> anyhow::Result<()> {
     )?;
     fixture.terminals = (true, true);
 
-    let (setup, _) = fixture.setup(&["setup", "--yes", "--no-color"])?;
+    let setup = fixture.setup(&["setup", "--yes", "--no-color"])?;
     let uninstall = run_pv(&["uninstall", "--no-color"], &fixture)?;
 
     assert_eq!(setup.exit_code, ExitCode::SUCCESS);
@@ -1212,7 +1205,7 @@ fn setup_stops_at_a_failed_required_step_on_both_surfaces() -> anyhow::Result<()
 }
 
 impl Fixture {
-    fn setup(&self, args: &[&str]) -> anyhow::Result<(RunOutput, Vec<String>)> {
+    fn setup(&self, args: &[&str]) -> anyhow::Result<RunOutput> {
         self.setup_with_job(args, "stub job completed", || Ok(()))
     }
 
@@ -1221,62 +1214,45 @@ impl Fixture {
         args: &[&str],
         summary: &str,
         job: impl FnOnce() -> anyhow::Result<()> + Send,
-    ) -> anyhow::Result<(RunOutput, Vec<String>)> {
+    ) -> anyhow::Result<RunOutput> {
         state::fs::ensure_layout(&self.paths)?;
-        state::fs::remove_file_if_exists(&self.paths.daemon_socket())?;
-        let listener = UnixListener::bind(self.paths.daemon_socket())?;
         let mut job = Some(job);
-        let result = run_with_daemon_fixture(
-            listener,
+        daemon_fixture::serve(
+            &self.paths,
             2,
             || run_pv(args, self),
-            |line| {
-                let request: DaemonRequest = serde_json::from_str(line)?;
-                assert_eq!(request.protocol_version, protocol::PROTOCOL_VERSION);
-                let reply = match request.command {
-                    DaemonCommand::Health => {
-                        serde_json::to_string(&DaemonResponse::ok("daemon healthy"))?
+            |number| {
+                if number == 1 {
+                    return Ok(daemon_fixture::health_response());
+                }
+                let job_id = "job_setup_1";
+                let run = job.take().expect("only one reconciliation");
+                let terminal = match run() {
+                    Ok(()) => {
+                        serde_json::to_string(&DaemonEvent::JobCompleted { job_id, summary })?
                     }
-                    DaemonCommand::RunJob { kind, scope } => {
-                        assert_eq!(kind, "reconcile");
-                        assert_eq!(scope, "system");
-                        let job_id = "job_setup_1";
-                        let run = job.take().expect("only one reconciliation");
-                        let terminal = match run() {
-                            Ok(()) => serde_json::to_string(&DaemonEvent::JobCompleted {
-                                job_id,
-                                summary,
-                            })?,
-                            Err(error) => serde_json::to_string(&DaemonEvent::JobFailed {
-                                job_id,
-                                error: &error.to_string(),
-                            })?,
-                        };
-                        [
-                            serde_json::to_string(&DaemonResponse::accepted(
-                                "job accepted",
-                                job_id,
-                            ))?,
-                            serde_json::to_string(&DaemonEvent::JobStarted {
-                                job_id,
-                                kind: &kind,
-                                scope: &scope,
-                            })?,
-                            serde_json::to_string(&DaemonEvent::Progress {
-                                job_id,
-                                message: "stub job completed without reconciliation work",
-                            })?,
-                            terminal,
-                        ]
-                        .join("\n")
-                    }
-                    other => anyhow::bail!("unexpected setup request {other:?}"),
+                    Err(error) => serde_json::to_string(&DaemonEvent::JobFailed {
+                        job_id,
+                        error: &error.to_string(),
+                    })?,
                 };
-                Ok((line.to_owned(), reply))
+                let reply = [
+                    serde_json::to_string(&DaemonResponse::accepted("job accepted", job_id))?,
+                    serde_json::to_string(&DaemonEvent::JobStarted {
+                        job_id,
+                        kind: "reconcile",
+                        scope: "system",
+                    })?,
+                    serde_json::to_string(&DaemonEvent::Progress {
+                        job_id,
+                        message: "stub job completed without reconciliation work",
+                    })?,
+                    terminal,
+                ]
+                .join("\n");
+                Ok(daemon_fixture::reconcile(reply))
             },
-        )?;
-        assert!(job.is_none(), "setup must request a reconciliation");
-        Ok(result)
+        )
     }
 }
 

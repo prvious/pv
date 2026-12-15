@@ -1,6 +1,6 @@
 ---
 source: crates/cli/tests/it/mysql.rs
-expression: "(output, request, records,)"
+expression: "(output, records)"
 ---
 (
     RunOutput {
@@ -11,12 +11,6 @@ expression: "(output, request, records,)"
         ),
         stdout: "Installed MySQL track 8.0 (8.0.36-pv1)\nSystem reconciliation requested: job_lock_1\n",
         stderr: "",
-    },
-    Object {
-        "command": String("run_job"),
-        "kind": String("reconcile"),
-        "protocol_version": Number(4),
-        "scope": String("system"),
     },
     [
         ManagedResourceTrackRecord {

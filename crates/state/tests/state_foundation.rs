@@ -23,13 +23,13 @@ use state::testing::{
     project_input, relink_input, rendered_project, test_database, test_home,
 };
 use state::{
-    AppReleaseLayout, Database, HelperLifecycleLock, JobDiagnosticSubject, JobStatus, JobsLock,
+    Database, HelperLifecycleLock, JobDiagnosticSubject, JobStatus, JobsLock,
     LinkDiscoveredProjectInput, LinkProjectInput, ManagedResourceDesiredState,
     ManagedResourceTrackInstallInput, PortOwner, PortRequest, ProjectEnvObservedStatus,
     ProjectEnvObservedWarningInput, ProjectMode, ProjectPhpRuntimeInput,
     ProjectReconciliationStateInput, ProjectRecord, PvPaths, RUNTIME_PORTS,
     ResourceAllocationInput, ResourceAllocationStatus, ResourceTrack, RuntimeLifecycleLock,
-    RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock,
+    RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock, app_release,
 };
 
 #[test]
@@ -359,7 +359,6 @@ fn layout_creates_expected_directories_with_user_only_modes() -> Result<()> {
 #[test]
 fn app_release_layout_activates_binaries_and_prunes_only_obsolete_releases() -> Result<()> {
     let (tempdir, paths) = test_home()?;
-    let layout = AppReleaseLayout::new(paths.clone());
     let releases = || -> Result<Vec<String>> {
         let mut entries = state::fs::read_dir_paths(&paths.app_releases_dir())?
             .into_iter()
@@ -373,17 +372,23 @@ fn app_release_layout_activates_binaries_and_prunes_only_obsolete_releases() -> 
         let source = tempdir.path().join(format!("pv-{version}"));
         let content = format!("pv {version}\n");
         state::fs::write_sensitive_file(&source, &content)?;
-        layout.install_release_binary(version, &source)?;
-        layout.activate_release(version)?;
-        assert_eq!(layout.active_release()?.as_deref(), Some(version));
+        app_release::install_binary(&paths, version, &source)?;
+        app_release::activate(&paths, version)?;
+        assert_eq!(
+            app_release::active_version(&paths)?.as_deref(),
+            Some(version)
+        );
         let binary = paths.app_release_binary(version);
         assert_eq!(state::fs::read_to_string(&binary)?, content);
         assert_eq!(file_mode(&binary)?, "700");
     }
     assert_eq!(releases()?, ["0.1.0", "0.2.0", "0.3.0"]);
 
-    layout.prune_releases("0.2.0")?;
-    assert_eq!(layout.active_release()?.as_deref(), Some("0.3.0"));
+    app_release::prune(&paths, "0.2.0")?;
+    assert_eq!(
+        app_release::active_version(&paths)?.as_deref(),
+        Some("0.3.0")
+    );
     assert_eq!(releases()?, ["0.2.0", "0.3.0"]);
     assert_eq!(
         state::fs::read_to_string(&paths.app_release_binary("0.2.0"))?,
@@ -405,13 +410,12 @@ fn file_mode(path: &Utf8Path) -> Result<String> {
 #[test]
 fn app_release_layout_rejects_unsafe_versions() -> Result<()> {
     let (tempdir, paths) = test_home()?;
-    let layout = AppReleaseLayout::new(paths);
     let source = tempdir.path().join("pv");
     state::fs::write_sensitive_file(&source, "pv\n")?;
 
     for version in ["", ".", "..", "../0.2.0", "0.2.0/pv", "0.2.0\\pv"] {
         assert!(matches!(
-            layout.install_release_binary(version, &source),
+            app_release::install_binary(&paths, version, &source),
             Err(StateError::InvalidAppReleaseVersion { .. })
         ));
     }

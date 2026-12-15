@@ -16,7 +16,7 @@ use resources::{PvVersion, TargetPlatform};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use state::fs::remove_file_if_exists;
-use state::{PvPaths, StateError};
+use state::{PvPaths, StateError, app_release};
 
 use super::{acquire_jobs_lock, coordination_lock_error, pv_paths, with_resource_http_client};
 use crate::args::UpdateArgs;
@@ -35,18 +35,16 @@ pub(crate) fn run(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
 ) -> Result<ExitCode, ExecuteError> {
+    let paths = pv_paths(environment)?;
     if !args.check {
-        return match run_app_update_phase(environment, streams)? {
-            AppUpdateOutcome::Current { paths } => {
-                run_managed_resource_update_phase(paths, streams)
-            }
-            AppUpdateOutcome::Updated { paths } => {
+        return match run_app_update_phase(environment, &paths, streams)? {
+            UpdateContinuation::InProcess => run_managed_resource_update_phase(&paths, streams),
+            UpdateContinuation::Reexec => {
                 reexec_managed_resource_update(environment, &paths.active_pv_binary(), streams)
             }
         };
     }
 
-    let paths = pv_paths(environment)?;
     block_on(daemon::health(&paths)).map_err(update_check_daemon_error)?;
     let app = app_update_status(environment, &mut streams.err)?;
     let managed_resources = block_on(daemon::managed_resource_update_check(&paths))
@@ -72,9 +70,8 @@ pub(crate) fn run_managed_resource_continuation(
     // This process continues the flow the updating `pv update` opened.
     streams.out.flow_resume(UPDATE_TITLE);
     let paths = pv_paths(environment)?;
-    let layout = state::AppReleaseLayout::new(paths.clone());
     let current_version = app_update::current_version()?;
-    validate_active_release(&layout, &current_version)?;
+    validate_active_release(&paths, &current_version)?;
     // The previous version normalized the registration against its own template. This version's
     // LaunchAgent declares the Gateway's sockets, which launchd opens only when it loads it.
     let (registration_path, rewritten) = normalize_daemon_registration(environment, &paths)?;
@@ -87,15 +84,15 @@ pub(crate) fn run_managed_resource_continuation(
         )?;
     }
 
-    run_managed_resource_update_phase(paths, streams)
+    run_managed_resource_update_phase(&paths, streams)
 }
 
 fn run_managed_resource_update_phase(
-    paths: PvPaths,
+    paths: &PvPaths,
     streams: &mut Streams<'_>,
 ) -> Result<ExitCode, ExecuteError> {
     let mut progress = DownloadProgressRenderer::with_output(&mut streams.err);
-    let job = block_on(daemon::run_job(&paths, "update", "system", &mut progress))
+    let job = block_on(daemon::run_job(paths, "update", "system", &mut progress))
         .map_err(managed_resource_update_daemon_error)?;
     drop(progress);
     write_managed_resource_update_summary(&mut streams.out, &job.summary)?;
@@ -144,11 +141,10 @@ fn write_managed_resource_update_summary(
 }
 
 fn validate_active_release(
-    layout: &state::AppReleaseLayout,
+    paths: &PvPaths,
     current_version: &PvVersion,
-) -> Result<String, ExecuteError> {
-    let active_version = layout
-        .active_release()
+) -> Result<(), ExecuteError> {
+    let active_version = app_release::active_version(paths)
         .map_err(|error| CliError::AppUpdateInvalidActiveRelease {
             message: error.to_string(),
         })?
@@ -163,7 +159,7 @@ fn validate_active_release(
         .into());
     }
 
-    Ok(active_version)
+    Ok(())
 }
 
 /// Rewrites a stale daemon registration from this version's template. Returns its path and
@@ -291,36 +287,32 @@ fn temporary_app_download_path(paths: &PvPaths, name: &str) -> Utf8PathBuf {
         .join(format!("pv-{name}-{process_id}-{counter}.tmp"))
 }
 
-enum AppUpdateOutcome {
-    Current { paths: PvPaths },
-    Updated { paths: PvPaths },
+enum UpdateContinuation {
+    InProcess,
+    Reexec,
 }
 
 fn run_app_update_phase(
     environment: &impl Environment,
+    paths: &PvPaths,
     streams: &mut Streams<'_>,
-) -> Result<AppUpdateOutcome, ExecuteError> {
-    let paths = pv_paths(environment)?;
-    let Streams {
-        out: output,
-        err: stderr,
-        ..
-    } = streams;
+) -> Result<UpdateContinuation, ExecuteError> {
+    let output = &mut streams.out;
+    let stderr = &mut streams.err;
     output.flow_start("update", UPDATE_TITLE, None)?;
 
-    let _update_lock = state::UpdateLock::acquire(&paths).map_err(coordination_lock_error)?;
-    let _jobs_lock = acquire_jobs_lock(&paths)?;
-    state::fs::ensure_layout(&paths)?;
+    let _update_lock = state::UpdateLock::acquire(paths).map_err(coordination_lock_error)?;
+    let _jobs_lock = acquire_jobs_lock(paths)?;
+    state::fs::ensure_layout(paths)?;
 
-    let layout = state::AppReleaseLayout::new(paths.clone());
     let current_version = app_update::current_version()?;
-    let previous_version = validate_active_release(&layout, &current_version)?;
-    let (daemon_registration_path, _rewritten) =
-        normalize_daemon_registration(environment, &paths)?;
+    validate_active_release(paths, &current_version)?;
+    let previous_version = current_version.as_str();
+    let (daemon_registration_path, _) = normalize_daemon_registration(environment, paths)?;
 
     let manifest = fetch_app_update_manifest(environment, stderr)?;
     let asset = manifest.select_platform(app_platform(environment)?)?;
-    let _helper_lifecycle_lock = state::HelperLifecycleLock::acquire(&paths)?;
+    let _helper_lifecycle_lock = state::HelperLifecycleLock::acquire(paths)?;
     let installed_helper = installed_helper_state(environment)?;
     let latest = manifest.version();
     let helper = asset.helper();
@@ -355,38 +347,38 @@ fn run_app_update_phase(
                 "Privileged helper: protocol mismatch; the older app manifest has no applicable repair",
             )?,
         }
-        return Ok(AppUpdateOutcome::Current { paths });
+        return Ok(UpdateContinuation::InProcess);
     }
 
     let helper_rollback = helper_update_required
-        .then(|| prepare_helper_rollback(&paths, &current_version, &installed_helper))
+        .then(|| prepare_helper_rollback(paths, &current_version, &installed_helper))
         .transpose()?;
     let progress = DownloadProgressRenderer::new(stderr);
     if app_update_required {
         let download = download_verified_asset(
             environment,
-            &paths,
+            paths,
             &format!("app-{latest}"),
             latest.as_str(),
             &asset.download,
             &progress,
             stderr,
         )?;
-        let install = layout.install_release_binary(latest.as_str(), &download);
+        let install = app_release::install_binary(paths, latest.as_str(), &download);
         finish_download(install.map_err(Into::into), &download, stderr, || None)?;
     }
 
     let release_version = latest.max(&current_version).as_str();
     let cleanup_release = || {
         if app_update_required {
-            cleanup_failed_release(&layout, release_version)
+            cleanup_failed_release(paths, release_version)
         } else {
             None
         }
     };
     let stage_helper =
         |source: &Utf8Path, metadata: &HelperReleaseMetadata| -> Result<_, ExecuteError> {
-            let candidate = layout.install_release_helper(release_version, source)?;
+            let candidate = app_release::install_helper(paths, release_version, source)?;
             metadata.write(&candidate)?;
             Ok(candidate)
         };
@@ -400,7 +392,7 @@ fn run_app_update_phase(
         };
         let download = download_verified_asset(
             environment,
-            &paths,
+            paths,
             &format!("helper-{helper_version}"),
             &format!("helper {helper_version}"),
             &helper.download,
@@ -488,46 +480,29 @@ fn run_app_update_phase(
         None
     };
 
+    let helper_rollback = helper_rollback.as_ref();
     if app_update_required {
-        let transition_result = layout
-            .activate_release(release_version)
-            .map_err(ExecuteError::from)
-            .and_then(|()| {
-                super::daemon::restart_daemon_without_reconciliation(
-                    environment,
-                    &paths,
-                    &daemon_registration_path,
-                    ProtocolCheck::AllowMismatch,
-                )
-            });
-        if let Err(error) = transition_result {
-            return rollback_app_update(
-                environment,
-                RollbackContext {
-                    paths: &paths,
-                    layout: &layout,
-                    daemon_registration_path: &daemon_registration_path,
-                    helper_rollback: helper_rollback.as_ref(),
-                    previous: &previous_version,
-                    failed: release_version,
-                },
-                error,
-                output,
-                stderr,
-            );
-        }
+        activate_app_update(
+            environment,
+            paths,
+            &daemon_registration_path,
+            previous_version,
+            release_version,
+            helper_rollback,
+            streams,
+        )?;
     } else {
-        let _ = write_warnings(stderr, [cleanup_helper_rollback(helper_rollback.as_ref())]);
+        let _ = write_warnings(stderr, [cleanup_helper_rollback(helper_rollback)]);
     }
 
     if helper_update_required {
-        output.flow_step(
+        streams.out.flow_step(
             Mark::Done,
             format!("Privileged helper: updated to {helper_version} (protocol {protocol})"),
         )?;
-        let _ = write_warnings(stderr, [helper_install_cleanup_warning]);
+        let _ = write_warnings(&mut streams.err, [helper_install_cleanup_warning]);
     } else if let InstalledHelperState::Ready(status) = &installed_helper {
-        output.flow_step(Mark::Done, current_helper(status))?;
+        streams.out.flow_step(Mark::Done, current_helper(status))?;
     }
     if !app_update_required {
         let summary = if older_manifest {
@@ -535,30 +510,25 @@ fn run_app_update_phase(
         } else {
             current_app
         };
-        output.flow_step(Mark::Done, summary)?;
-        return Ok(AppUpdateOutcome::Current { paths });
+        streams.out.flow_step(Mark::Done, summary)?;
+        return Ok(UpdateContinuation::InProcess);
     }
 
-    output.flow_step(
+    streams.out.flow_step(
         Mark::Done,
         format!("PV application: updated {previous_version} -> {latest}"),
     )?;
-    output.flow_step(Mark::Done, "Daemon restarted and healthy")?;
-    let _ = write_warnings(stderr, [cleanup_helper_rollback(helper_rollback.as_ref())]);
-    if let Err(error) = layout.prune_releases(&previous_version) {
-        let _ = stderr.warning(&format!("failed to prune old PV app releases: {error}"));
+    streams
+        .out
+        .flow_step(Mark::Done, "Daemon restarted and healthy")?;
+    let _ = write_warnings(&mut streams.err, [cleanup_helper_rollback(helper_rollback)]);
+    if let Err(error) = app_release::prune(paths, previous_version) {
+        let _ = streams
+            .err
+            .warning(&format!("failed to prune old PV app releases: {error}"));
     }
 
-    Ok(AppUpdateOutcome::Updated { paths })
-}
-
-struct RollbackContext<'a> {
-    previous: &'a str,
-    failed: &'a str,
-    paths: &'a PvPaths,
-    layout: &'a state::AppReleaseLayout,
-    daemon_registration_path: &'a Utf8Path,
-    helper_rollback: Option<&'a HelperRollbackPlan>,
+    Ok(UpdateContinuation::Reexec)
 }
 
 enum InstalledHelperState {
@@ -779,50 +749,55 @@ fn rollback_helper_update(
 
 fn restore_helper_release(rollback: &HelperRollbackPlan) -> Result<(), ExecuteError> {
     state::fs::copy_file_atomically(&rollback.release_candidate, &rollback.release_path)?;
-    rollback.release_metadata.write(&rollback.release_path)?;
-
-    Ok(())
+    rollback.release_metadata.write(&rollback.release_path)
 }
 
-fn rollback_app_update(
+fn activate_app_update(
     environment: &impl Environment,
-    context: RollbackContext<'_>,
-    original_error: ExecuteError,
-    output: &mut Output<'_>,
-    stderr: &mut Output<'_>,
-) -> Result<AppUpdateOutcome, ExecuteError> {
-    let restart_daemon = || {
+    paths: &PvPaths,
+    registration: &Utf8Path,
+    previous: &str,
+    release: &str,
+    helper_rollback: Option<&HelperRollbackPlan>,
+    streams: &mut Streams<'_>,
+) -> Result<(), ExecuteError> {
+    let restart = |protocol| {
         super::daemon::restart_daemon_without_reconciliation(
             environment,
-            context.paths,
-            context.daemon_registration_path,
-            ProtocolCheck::Current,
+            paths,
+            registration,
+            protocol,
         )
     };
-    let original_message = app_update_failure_message(context.paths, &original_error);
+    let Err(error) = app_release::activate(paths, release)
+        .map_err(ExecuteError::from)
+        .and_then(|()| restart(ProtocolCheck::AllowMismatch))
+    else {
+        return Ok(());
+    };
+
+    let original_message = app_update_failure_message(paths, &error);
     let mut rollback_errors = Vec::new();
     let mut helper_restore_cleanup_warning = None;
-    let mut reactivation_error = None;
-    let previous_release_is_active = match context.layout.activate_release(context.previous) {
-        Ok(()) => true,
-        Err(restore_error) => match context.layout.active_release() {
-            Ok(Some(active_version)) if active_version == context.previous => {
-                reactivation_error = Some(restore_error);
-                true
-            }
-            Ok(_) => {
-                rollback_errors.push(format!("application: {restore_error}"));
-                false
-            }
-            Err(active_release_error) => {
-                rollback_errors.push(format!("application: {restore_error}"));
-                rollback_errors.push(format!("application state: {active_release_error}"));
-                false
+    // Activation can fail syncing the directory after switching the symlink.
+    // Only restore the old helper if the previous application is active again.
+    let reactivation_error = match app_release::activate(paths, previous) {
+        Ok(()) => None,
+        Err(error) => match app_release::active_version(paths) {
+            Ok(Some(version)) if version == previous => Some(error),
+            active => {
+                rollback_errors.push(format!("application: {error}"));
+                if let Err(error) = active {
+                    rollback_errors.push(format!("application state: {error}"));
+                }
+                None
             }
         },
     };
-    if previous_release_is_active && let Some(helper_rollback) = context.helper_rollback {
-        match restore_helper(environment, helper_rollback) {
+    if rollback_errors.is_empty()
+        && let Some(rollback) = helper_rollback
+    {
+        match restore_helper(environment, rollback) {
             Ok(cleanup_warning) => helper_restore_cleanup_warning = cleanup_warning,
             Err(restore_error) => {
                 rollback_errors.push(format!("privileged helper: {restore_error}"));
@@ -834,26 +809,26 @@ fn rollback_app_update(
         rollback_errors.push(format!("application reactivation: {reactivation_error}"));
         rollback_errors.push(format!(
             "retained failed application release at {}",
-            context.paths.app_releases_dir().join(context.failed)
+            paths.app_releases_dir().join(release)
         ));
-        if helper_restore_succeeded && let Err(restart_error) = restart_daemon() {
+        if helper_restore_succeeded && let Err(restart_error) = restart(ProtocolCheck::Current) {
             rollback_errors.push(format!("daemon restart: {restart_error}"));
         }
     }
     if !rollback_errors.is_empty() {
-        if let Some(helper_rollback) = context.helper_rollback {
+        if let Some(rollback) = helper_rollback {
             rollback_errors.push(format!(
                 "retained helper rollback candidate at {}",
-                helper_rollback.release_candidate
+                rollback.release_candidate
             ));
         }
-        if let Err(error) = output.flow_end(
+        if let Err(error) = streams.out.flow_end(
             Mark::Failure,
             "PV application: update failed; rollback failed",
         ) {
             rollback_errors.push(format!("failed to report rollback status: {error}"));
         }
-        if let Err(error) = write_warnings(stderr, [helper_restore_cleanup_warning]) {
+        if let Err(error) = write_warnings(&mut streams.err, [helper_restore_cleanup_warning]) {
             rollback_errors.push(format!(
                 "failed to report privileged-helper cleanup warning: {error}"
             ));
@@ -865,21 +840,18 @@ fn rollback_app_update(
         }
         .into());
     }
-    let helper_warning = cleanup_helper_rollback(context.helper_rollback);
-    let release_warning = cleanup_failed_release(context.layout, context.failed);
-    let restart = restart_daemon();
+    let helper_warning = cleanup_helper_rollback(helper_rollback);
+    let release_warning = cleanup_failed_release(paths, release);
+    let restart = restart(ProtocolCheck::Current);
     let action = if restart.is_ok() {
         "rolled back to"
     } else {
         "restored"
     };
     let mut report_errors = String::new();
-    if let Err(error) = output.flow_end(
+    if let Err(error) = streams.out.flow_end(
         Mark::Failure,
-        format!(
-            "PV application: update failed; {action} {}",
-            context.previous
-        ),
+        format!("PV application: update failed; {action} {previous}"),
     ) {
         report_errors.push_str(&format!("; failed to report rollback status: {error}"));
     }
@@ -888,7 +860,7 @@ fn rollback_app_update(
         ("privileged-helper", helper_restore_cleanup_warning),
         ("app", release_warning),
     ] {
-        if let Err(error) = write_warnings(stderr, [warning]) {
+        if let Err(error) = write_warnings(&mut streams.err, [warning]) {
             report_errors.push_str(&format!(
                 "; failed to report {target} cleanup warning: {error}"
             ));
@@ -911,9 +883,8 @@ fn download_warning(error: StateError) -> String {
     format!("failed to remove temporary PV app download: {error}")
 }
 
-fn cleanup_failed_release(layout: &state::AppReleaseLayout, version: &str) -> Option<String> {
-    layout
-        .remove_release(version)
+fn cleanup_failed_release(paths: &PvPaths, version: &str) -> Option<String> {
+    app_release::remove(paths, version)
         .err()
         .map(|error| format!("failed to remove failed PV app release: {error}"))
 }
@@ -956,36 +927,33 @@ struct UpdateCheckOutput {
 
 impl UpdateCheckOutput {
     fn write(&self, output: &mut Output<'_>) -> Result<(), ExecuteError> {
+        let mut updates = 0;
+        let mut needs_attention = 0;
+        let mut count = |mark| match mark {
+            Mark::Success => {}
+            Mark::UpdateAvailable => updates += 1,
+            _ => needs_attention += 1,
+        };
+
         let decorated = output.surface.decorated;
         output.report_heading("update --check", None)?;
-        self.app.write(output)?;
+        output.status(self.app.status.mark(), self.app.line(decorated))?;
+        count(self.app.status.mark());
+        if let Some(helper) = &self.app.helper {
+            helper.write(output)?;
+            count(helper.status.mark());
+        }
         output.section("Managed Resources")?;
         if self.managed_resources.is_empty() {
             output.section_row(Mark::Idle, "none installed")?;
         }
         for resource in &self.managed_resources {
-            let line = managed_resource_line(resource, decorated);
-            output.section_row(resource_update_mark(resource.status), line)?;
+            let mark = resource_update_mark(resource.status);
+            output.section_row(mark, managed_resource_line(resource, decorated))?;
+            count(mark);
         }
         if !decorated {
             return Ok(());
-        }
-
-        let mut updates = 0;
-        let mut needs_attention = 0;
-        let marks = std::iter::once(self.app.status.mark())
-            .chain(self.app.helper.iter().map(|helper| helper.status.mark()))
-            .chain(
-                self.managed_resources
-                    .iter()
-                    .map(|resource| resource_update_mark(resource.status)),
-            );
-        for mark in marks {
-            match mark {
-                Mark::Success => {}
-                Mark::UpdateAvailable => updates += 1,
-                _ => needs_attention += 1,
-            }
         }
 
         output.line("")?;
@@ -1036,15 +1004,14 @@ struct AppUpdateStatus {
 }
 
 impl AppUpdateStatus {
-    fn write(&self, output: &mut Output<'_>) -> Result<(), ExecuteError> {
-        let decorated = output.surface.decorated;
+    fn line(&self, decorated: bool) -> String {
         let label = if decorated {
             "PV application  "
         } else {
             "PV application: "
         };
         let current = &self.current_version;
-        let line = match self.status {
+        match self.status {
             UpdateStatus::Current => format!("{label}current {current}"),
             UpdateStatus::UpdateAvailable => {
                 let latest = self.latest_version.as_deref().unwrap_or("unknown");
@@ -1059,14 +1026,7 @@ impl AppUpdateStatus {
                 "{label}unavailable {current} ({})",
                 self.reason.as_deref().unwrap_or("unknown reason")
             ),
-        };
-        output.status(self.status.mark(), line)?;
-
-        if let Some(helper) = &self.helper {
-            helper.write(output)?;
         }
-
-        Ok(())
     }
 }
 
@@ -1107,10 +1067,7 @@ impl PrivilegedHelperUpdateStatus {
         let (summary, protocol) = match self.status {
             UpdateStatus::Current => (
                 format!("current {}", current.unwrap_or("unknown")),
-                Some(
-                    self.current_protocol_version
-                        .map_or_else(|| "unknown".to_string(), |version| version.to_string()),
-                ),
+                self.current_protocol_version,
             ),
             UpdateStatus::UpdateAvailable => {
                 let current = current.unwrap_or("not installed");
@@ -1120,7 +1077,7 @@ impl PrivilegedHelperUpdateStatus {
                 } else {
                     format!("update required {current} -> {latest}")
                 };
-                (summary, Some(self.latest_protocol_version.to_string()))
+                (summary, Some(self.latest_protocol_version))
             }
             UpdateStatus::Unavailable => (
                 format!(
@@ -1136,13 +1093,11 @@ impl PrivilegedHelperUpdateStatus {
                 output.detail(format!("protocol {protocol}"))?;
             }
         } else {
-            let suffix = protocol
-                .map(|version| format!(" (protocol {version})"))
-                .unwrap_or_default();
-            output.status(
-                self.status.mark(),
-                format!("Privileged helper: {summary}{suffix}"),
-            )?;
+            let mut line = format!("Privileged helper: {summary}");
+            if let Some(protocol) = protocol {
+                line.push_str(&format!(" (protocol {protocol})"));
+            }
+            output.status(self.status.mark(), line)?;
         }
         Ok(())
     }
@@ -1176,38 +1131,33 @@ fn app_update_status(
     } else {
         UpdateStatus::Current
     };
-    let installed = installed_helper_state(environment);
-    let current = match &installed {
-        Ok(InstalledHelperState::Ready(status)) => Some(status),
-        _ => None,
+    let target = asset.helper();
+    let (current, plan) = match installed_helper_state(environment) {
+        Ok(installed) => {
+            let plan = helper_update_plan(&current_version, manifest.version(), &installed, target);
+            let current = match installed {
+                InstalledHelperState::Ready(status) => Some(status),
+                _ => None,
+            };
+            (current, plan)
+        }
+        Err(error) => (None, Err(error)),
     };
-    let plan = installed
-        .as_ref()
-        .map_err(ToString::to_string)
-        .and_then(|installed| {
-            helper_update_plan(
-                &current_version,
-                manifest.version(),
-                installed,
-                asset.helper(),
-            )
-            .map_err(|error| error.to_string())
-        });
     let (helper_status, helper_reason) = match plan {
         Ok(UpdateStatus::Unavailable) => (
             UpdateStatus::Unavailable,
             Some("the older app manifest has no applicable helper repair".to_string()),
         ),
         Ok(status) => (status, None),
-        Err(reason) => (UpdateStatus::Unavailable, Some(reason)),
+        Err(error) => (UpdateStatus::Unavailable, Some(error.to_string())),
     };
     let helper = PrivilegedHelperUpdateStatus {
         status: helper_status,
-        current_version: current.map(|status| status.version.clone()),
-        latest_version: asset.helper().version().to_string(),
-        current_protocol_version: current.map(|status| status.protocol_version),
-        latest_protocol_version: asset.helper().protocol_version(),
-        download: asset.helper().download.clone(),
+        current_protocol_version: current.as_ref().map(|status| status.protocol_version),
+        current_version: current.map(|status| status.version),
+        latest_version: target.version().to_string(),
+        latest_protocol_version: target.protocol_version(),
+        download: target.download.clone(),
         reason: helper_reason,
     };
 
