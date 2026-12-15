@@ -1,6 +1,5 @@
 use std::process::ExitCode;
 
-use camino::Utf8PathBuf;
 use platform::{
     CaFileState, DAEMON_REGISTRATION_NAME, DaemonRegistrationFileState, ResolverConfig,
     ResolverFileState, TrustDomainState,
@@ -8,13 +7,13 @@ use platform::{
 use self_update::AppUpdateVersion;
 use serde::Serialize;
 use state::{
-    Database, JobDiagnosticSubject, PvPaths, RuntimeObservedStatus, RuntimeSubject, StateError,
+    Database, JobDiagnosticSubject, PvPaths, RuntimeObservedStatus, RuntimeSubject,
     WorktreeDiscoveryStatus,
 };
 
+use super::pv_paths;
 use crate::args::DoctorArgs;
 use crate::environment::Environment;
-use crate::error::CliError;
 use crate::error::ExecuteError;
 use crate::helper_release::HelperReleaseMetadata;
 use crate::output::{Line, Mark, Output, Streams, Tone};
@@ -66,7 +65,7 @@ impl DoctorReport {
     fn read(environment: &impl Environment) -> Result<Self, ExecuteError> {
         let paths = pv_paths(environment)?;
         let database = Database::open_read_only(&paths)?;
-        let daemon_registration_path = daemon_registration_path(environment)?;
+        let daemon_registration_path = super::daemon::daemon_registration_path(environment)?;
         let registration =
             platform::inspect_daemon_registration_file(&daemon_registration_path, None);
         let socket_check = daemon_socket_check(&paths, &registration);
@@ -850,7 +849,7 @@ fn runtime_states_check(database: Option<&Database>) -> Result<DoctorCheck, Exec
                     runtime_subject_label(&state.subject),
                     state
                         .message
-                        .unwrap_or_else(|| runtime_status_label(state.status).to_string())
+                        .unwrap_or_else(|| state.status.as_str().to_string())
                 )
             })
             .collect::<Vec<_>>()
@@ -930,26 +929,4 @@ fn runtime_subject_label(subject: &state::RuntimeSubject) -> String {
         }
         state::RuntimeSubject::Resource { name, track } => format!("{name}:{track}"),
     }
-}
-
-fn runtime_status_label(status: RuntimeObservedStatus) -> &'static str {
-    match status {
-        RuntimeObservedStatus::Pending => "pending",
-        RuntimeObservedStatus::Running => "running",
-        RuntimeObservedStatus::Degraded => "degraded",
-        RuntimeObservedStatus::Failed => "failed",
-        RuntimeObservedStatus::Stopped => "stopped",
-    }
-}
-
-fn daemon_registration_path(environment: &impl Environment) -> Result<Utf8PathBuf, ExecuteError> {
-    Utf8PathBuf::from_path_buf(environment.daemon_registration_path())
-        .map_err(|path| CliError::NonUtf8Path { path }.into())
-}
-
-fn pv_paths(environment: &impl Environment) -> Result<PvPaths, ExecuteError> {
-    let home = environment.home_dir().ok_or(StateError::MissingHome)?;
-    let home = Utf8PathBuf::from_path_buf(home).map_err(|path| StateError::NonUtf8Home { path })?;
-
-    Ok(PvPaths::for_home(home))
 }

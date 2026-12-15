@@ -3,14 +3,12 @@ use std::process::ExitCode;
 
 use camino::Utf8PathBuf;
 use platform::hooks::composer_env_overlay;
-use resources::{
-    ManagedResourceCommands, ManagedResourceUninstallOptions, ResourceAdapter, ResourceHttpClient,
-    TargetPlatform, TrackName, TrackSelector, UreqResourceHttpClient,
-};
-use state::{Database, ManagedResourceDesiredState, PvPaths, RuntimeLifecycleLock, StateError};
+use resources::{ManagedResourceUninstallOptions, ResourceAdapter, TrackName, TrackSelector};
+use state::{Database, ManagedResourceDesiredState, RuntimeLifecycleLock};
 
+use super::{pv_paths, resource_commands, with_resource_http_client};
 use crate::args::{ComposerUninstallArgs, ShimArgs};
-use crate::environment::{Environment, artifact_manifest_url};
+use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError};
 use crate::output::{Line, Streams};
 use crate::progress::DownloadProgressRenderer;
@@ -195,42 +193,4 @@ fn installed_composer_phar(database: &Database) -> Result<Utf8PathBuf, ExecuteEr
     adapter.validate_installation(&release)?;
 
     Ok(adapter.executable_path(&release))
-}
-
-fn pv_paths(environment: &impl Environment) -> Result<PvPaths, ExecuteError> {
-    let home = environment.home_dir().ok_or(StateError::MissingHome)?;
-    let home = Utf8PathBuf::from_path_buf(home).map_err(|path| StateError::NonUtf8Home { path })?;
-
-    Ok(PvPaths::for_home(home))
-}
-
-fn resource_commands(
-    paths: &PvPaths,
-    environment: &impl Environment,
-) -> Result<ManagedResourceCommands, ExecuteError> {
-    Ok(ManagedResourceCommands::new(
-        paths.clone(),
-        artifact_manifest_url(environment),
-        target_platform(environment)?,
-    ))
-}
-
-fn target_platform(environment: &impl Environment) -> Result<TargetPlatform, ExecuteError> {
-    if let Some(target_platform) = environment.target_platform() {
-        return Ok(target_platform);
-    }
-
-    Ok(TargetPlatform::current()?)
-}
-
-fn with_resource_http_client<T>(
-    environment: &impl Environment,
-    operation: impl FnOnce(&dyn ResourceHttpClient) -> Result<T, resources::ManagedResourceCommandError>,
-) -> Result<T, ExecuteError> {
-    if let Some(client) = environment.resource_http_client() {
-        return Ok(operation(client)?);
-    }
-
-    let client = UreqResourceHttpClient::default();
-    Ok(operation(&client)?)
 }

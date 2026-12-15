@@ -7,12 +7,12 @@ use platform::{
 };
 use serde::Serialize;
 use state::{
-    Database, JobRecord, ManagedResourceDesiredState, ManagedResourceTrackRecord,
-    ProjectEnvObservedStatus, ProjectRecord, PvPaths, RuntimeObservedStateRecord,
-    RuntimeObservedStatus, RuntimeSubject, StateError, WorktreeDiscoveryIssueKind,
-    WorktreeDiscoveryStatus,
+    Database, JobRecord, ManagedResourceTrackRecord, ProjectEnvObservedStatus, ProjectRecord,
+    PvPaths, RuntimeObservedStateRecord, RuntimeObservedStatus, RuntimeSubject,
+    WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus,
 };
 
+use super::pv_paths;
 use crate::args::StatusArgs;
 use crate::environment::Environment;
 use crate::error::ExecuteError;
@@ -742,14 +742,14 @@ fn managed_resource_status(
         .copied();
     let runtime_status = observation.map(|state| state.status);
     let status = runtime_status
-        .map(runtime_status_label)
+        .map(RuntimeObservedStatus::as_str)
         .unwrap_or("not-running");
     let mark = super::runtime_mark(runtime_status);
 
     ManagedResourceStatus {
         name: track.resource_name,
         track: track.track,
-        desired: desired_state_label(track.desired_state),
+        desired: track.desired_state.as_str(),
         status,
         projects: track.usage_count,
         version: track.installed_version,
@@ -771,7 +771,7 @@ fn runtime_statuses(runtime_states: &[RuntimeObservedStateRecord]) -> Vec<Runtim
                 let mark = super::runtime_mark(Some(state.status));
                 Some(RuntimeStatus {
                     subject: runtime_subject_label(&state.subject),
-                    status: runtime_status_label(state.status),
+                    status: state.status.as_str(),
                     message: state.message.clone(),
                     observed_at: state.observed_at.clone(),
                     failure: mark == Mark::Failure,
@@ -812,7 +812,7 @@ fn project_status(
             mark: Mark::Idle,
         };
     };
-    let env_status = project_env_status_label(observed.status);
+    let env_status = observed.status.as_str();
     let mark = match observed.status {
         ProjectEnvObservedStatus::Pending => Mark::Idle,
         ProjectEnvObservedStatus::Rendered => Mark::Success,
@@ -901,39 +901,6 @@ fn runtime_subject_label(subject: &RuntimeSubject) -> String {
         }
         RuntimeSubject::Resource { name, track } => format!("{name}:{track}"),
     }
-}
-
-fn runtime_status_label(status: RuntimeObservedStatus) -> &'static str {
-    match status {
-        RuntimeObservedStatus::Pending => "pending",
-        RuntimeObservedStatus::Running => "running",
-        RuntimeObservedStatus::Degraded => "degraded",
-        RuntimeObservedStatus::Failed => "failed",
-        RuntimeObservedStatus::Stopped => "stopped",
-    }
-}
-
-fn desired_state_label(state: ManagedResourceDesiredState) -> &'static str {
-    match state {
-        ManagedResourceDesiredState::Installed => "installed",
-        ManagedResourceDesiredState::Removed => "removed",
-    }
-}
-
-fn project_env_status_label(status: ProjectEnvObservedStatus) -> &'static str {
-    match status {
-        ProjectEnvObservedStatus::Pending => "pending",
-        ProjectEnvObservedStatus::Rendered => "rendered",
-        ProjectEnvObservedStatus::Warning => "warning",
-        ProjectEnvObservedStatus::Failed => "failed",
-    }
-}
-
-fn pv_paths(environment: &impl Environment) -> Result<PvPaths, ExecuteError> {
-    let home = environment.home_dir().ok_or(StateError::MissingHome)?;
-    let home = Utf8PathBuf::from_path_buf(home).map_err(|path| StateError::NonUtf8Home { path })?;
-
-    Ok(PvPaths::for_home(home))
 }
 
 #[cfg(test)]

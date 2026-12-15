@@ -16,6 +16,7 @@ use state::{
 };
 
 use super::project_hooks::{self, LinkHookRun};
+use super::{current_dir, pv_paths, resolve_project_path};
 use crate::args::{LinkArgs, ListArgs, OpenArgs, ProjectEnvArgs, UnlinkArgs};
 use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError};
@@ -859,42 +860,11 @@ fn served_project_hostname(project: &ProjectRecord) -> Result<&str, ExecuteError
         .map_err(Into::into)
 }
 
-fn resolve_project_path(
-    path: Option<&str>,
-    environment: &impl Environment,
-) -> Result<Utf8PathBuf, ExecuteError> {
-    let path = match path {
-        Some(path) => {
-            let path = Utf8Path::new(path);
-            if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                current_dir(environment)?.join(path)
-            }
-        }
-        None => current_dir(environment)?,
-    };
-
-    Ok(path)
-}
-
-fn current_dir(environment: &impl Environment) -> Result<Utf8PathBuf, ExecuteError> {
-    Utf8PathBuf::from_path_buf(environment.current_dir()?)
-        .map_err(|path| CliError::NonUtf8Path { path }.into())
-}
-
 fn project_root_from_config_path(config_path: &Utf8Path) -> Result<Utf8PathBuf, ExecuteError> {
     config_path
         .parent()
         .map(Utf8Path::to_path_buf)
         .ok_or_else(|| CliError::ProjectNotResolved.into())
-}
-
-fn pv_paths(environment: &impl Environment) -> Result<PvPaths, ExecuteError> {
-    let home = environment.home_dir().ok_or(StateError::MissingHome)?;
-    let home = Utf8PathBuf::from_path_buf(home).map_err(|path| StateError::NonUtf8Home { path })?;
-
-    Ok(PvPaths::for_home(home))
 }
 
 struct ProjectListStatus {

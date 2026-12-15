@@ -1,10 +1,11 @@
 use std::io;
 use std::process::ExitCode;
 
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::Utf8Path;
 use platform::{ResolverConfig, ResolverFileState};
-use state::{Database, PortOwner, PortRequest, PvPaths, StateError};
+use state::{Database, PortOwner, PortRequest, StateError};
 
+use super::pv_paths;
 use crate::environment::Environment;
 use crate::error::ExecuteError;
 use crate::output::{Line, Mark, Output, Streams};
@@ -219,11 +220,4 @@ pub(crate) fn assigned_dns_port(database: &Database) -> Result<Option<u16>, Stat
         .into_iter()
         .find(|assignment| assignment.owner == PortOwner::Dns)
         .map(|assignment| assignment.port))
-}
-
-fn pv_paths(environment: &impl Environment) -> Result<PvPaths, ExecuteError> {
-    let home = environment.home_dir().ok_or(StateError::MissingHome)?;
-    let home = Utf8PathBuf::from_path_buf(home).map_err(|path| StateError::NonUtf8Home { path })?;
-
-    Ok(PvPaths::for_home(home))
 }

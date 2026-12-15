@@ -8,7 +8,6 @@ use platform::{DaemonRegistrationConfig, DaemonRegistrationFileState};
 use protocol::{
     ManagedResourceUpdateCheckTrack, ManagedResourceUpdateStatus as ResourceUpdateStatus,
 };
-use resources::{ResourceHttpClient, UreqResourceHttpClient};
 use self_update::{
     AppUpdateAsset, AppUpdateManifest, AppUpdatePlatform, AppUpdateVersion,
     PrivilegedHelperUpdateAsset,
@@ -17,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use state::{PvPaths, StateError};
 
+use super::{pv_paths, with_resource_http_client};
 use crate::args::UpdateArgs;
 use crate::environment::{Environment, app_update_manifest_url};
 use crate::error::{CliError, ExecuteError};
@@ -195,7 +195,7 @@ fn normalize_daemon_registration(
     paths: &PvPaths,
 ) -> Result<(Utf8PathBuf, bool), ExecuteError> {
     let expected = DaemonRegistrationConfig::for_paths(paths);
-    let path = daemon_registration_path(environment)?;
+    let path = super::daemon::daemon_registration_path(environment)?;
     let normalized = match platform::inspect_daemon_registration_file(&path, Some(&expected)) {
         DaemonRegistrationFileState::Current { path, .. } => (path, false),
         DaemonRegistrationFileState::Stale { .. } => {
@@ -220,10 +220,6 @@ fn normalize_daemon_registration(
         }
     };
     Ok(normalized)
-}
-
-fn daemon_registration_path(environment: &impl Environment) -> Result<Utf8PathBuf, ExecuteError> {
-    utf8_path(environment.daemon_registration_path())
 }
 
 fn fetch_app_update_manifest(
@@ -309,7 +305,7 @@ fn download_verified_asset(
         with_resource_http_client(environment, |client| client.download(url, &mut writer));
     if let Err(error) = download_result {
         write_download_cleanup_warning(stderr, remove_download(&path).err())?;
-        return Err(error);
+        return Err(error.into());
     }
 
     let stats = writer.finish();
@@ -1914,27 +1910,4 @@ fn managed_resource_update_daemon_error(error: daemon::DaemonError) -> ExecuteEr
         }
         error => error.into(),
     }
-}
-
-fn with_resource_http_client<T>(
-    environment: &impl Environment,
-    operation: impl FnOnce(&dyn ResourceHttpClient) -> resources::Result<T>,
-) -> Result<T, ExecuteError> {
-    if let Some(client) = environment.resource_http_client() {
-        return Ok(operation(client)?);
-    }
-
-    let client = UreqResourceHttpClient::default();
-    Ok(operation(&client)?)
-}
-
-fn pv_paths(environment: &impl Environment) -> Result<PvPaths, ExecuteError> {
-    let home = environment.home_dir().ok_or(StateError::MissingHome)?;
-    let home = Utf8PathBuf::from_path_buf(home).map_err(|path| StateError::NonUtf8Home { path })?;
-
-    Ok(PvPaths::for_home(home))
-}
-
-fn utf8_path(path: impl Into<std::path::PathBuf>) -> Result<Utf8PathBuf, ExecuteError> {
-    Utf8PathBuf::from_path_buf(path.into()).map_err(|path| CliError::NonUtf8Path { path }.into())
 }

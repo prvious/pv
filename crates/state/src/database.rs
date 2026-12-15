@@ -145,7 +145,7 @@ pub enum JobStatus {
 }
 
 impl JobStatus {
-    const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Running => "running",
             Self::Succeeded => "succeeded",
@@ -3289,7 +3289,7 @@ fn record_project_env_observed_snapshot_in_transaction(
 }
 
 impl ManagedResourceDesiredState {
-    const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Installed => "installed",
             Self::Removed => "removed",
@@ -3605,7 +3605,7 @@ impl ResourceAllocationRow {
 }
 
 impl ProjectEnvObservedStatus {
-    const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
             Self::Rendered => "rendered",
@@ -3738,7 +3738,7 @@ impl RuntimeSubject {
 }
 
 impl RuntimeObservedStatus {
-    const fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
             Self::Running => "running",

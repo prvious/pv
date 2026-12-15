@@ -4,8 +4,9 @@ use std::process::ExitCode;
 use camino::{Utf8Path, Utf8PathBuf};
 use platform::{CaFileState, GeneratedLocalCa, LocalCaMetadata, TrustDomainState};
 use serde::Serialize;
-use state::{PvPaths, StateError};
+use state::PvPaths;
 
+use super::pv_paths;
 use crate::environment::Environment;
 use crate::error::ExecuteError;
 use crate::output::{Line, Mark, Output, Streams};
@@ -529,13 +530,6 @@ fn write_trust_state(
         TrustDomainState::Unknown { reason } => output.detail(reason.to_string()),
         TrustDomainState::Unreadable { message } => output.detail(message),
     }
-}
-
-fn pv_paths(environment: &impl Environment) -> Result<PvPaths, ExecuteError> {
-    let home = environment.home_dir().ok_or(StateError::MissingHome)?;
-    let home = Utf8PathBuf::from_path_buf(home).map_err(|path| StateError::NonUtf8Home { path })?;
-
-    Ok(PvPaths::for_home(home))
 }
 
 #[derive(Serialize)]

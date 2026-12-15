@@ -1,9 +1,9 @@
 use std::process::ExitCode;
 
-use camino::Utf8PathBuf;
 use serde::Serialize;
-use state::{Database, JobRecord, JobStatus, PvPaths, StateError};
+use state::{Database, JobRecord, JobStatus};
 
+use super::pv_paths;
 use crate::args::JobsArgs;
 use crate::environment::Environment;
 use crate::error::ExecuteError;
@@ -57,7 +57,7 @@ fn write_jobs(jobs: &[JobRecord], output: &mut Output<'_>) -> Result<(), Execute
             Line::default().value(job.id.as_str()),
             Line::from(job.kind.as_str()),
             Line::from(job.scope.as_str()),
-            Line::marked(mark, job_status_label(job.status)),
+            Line::marked(mark, job.status.as_str()),
             Line::from(job.started_at.as_str()),
             Line::from(job.finished_at.as_deref().unwrap_or("-")),
             Line::from(job_summary(job)),
@@ -97,21 +97,6 @@ fn job_summary(job: &JobRecord) -> &str {
         .unwrap_or("-")
 }
 
-fn job_status_label(status: JobStatus) -> &'static str {
-    match status {
-        JobStatus::Running => "running",
-        JobStatus::Succeeded => "succeeded",
-        JobStatus::Failed => "failed",
-    }
-}
-
-fn pv_paths(environment: &impl Environment) -> Result<PvPaths, ExecuteError> {
-    let home = environment.home_dir().ok_or(StateError::MissingHome)?;
-    let home = Utf8PathBuf::from_path_buf(home).map_err(|path| StateError::NonUtf8Home { path })?;
-
-    Ok(PvPaths::for_home(home))
-}
-
 #[derive(Serialize)]
 struct JobsJson<'job> {
     jobs: Vec<JobJson<'job>>,
@@ -143,7 +128,7 @@ impl<'job> JobJson<'job> {
             id: &job.id,
             kind: &job.kind,
             scope: &job.scope,
-            status: job_status_label(job.status),
+            status: job.status.as_str(),
             started_at: &job.started_at,
             finished_at: job.finished_at.as_deref(),
             summary: job.summary.as_deref(),

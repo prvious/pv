@@ -4,12 +4,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use resources::{
-    ArtifactManifest, ArtifactManifestCache, ArtifactManifestSource, ResourceHttpClient,
-    ResourceName, TargetPlatform, TrackName, TrackSelector, UreqResourceHttpClient,
+    ArtifactManifest, ArtifactManifestCache, ArtifactManifestSource, ResourceName, TargetPlatform,
+    TrackName, TrackSelector,
 };
 use state::{Database, ManagedResourceDesiredState, PortOwner, PvPaths, StateError};
 
 use super::{ca, daemon as daemon_command, dns};
+use super::{pv_paths, with_resource_http_client};
 use crate::args::{SetupArgs, UninstallArgs};
 use crate::environment::{Environment, artifact_manifest_url};
 use crate::error::{CliError, ExecuteError};
@@ -231,7 +232,7 @@ fn refresh_setup_artifact_manifest(
         let _ = streams.err.warning(warning);
     }
 
-    resolve_default_resource_plan(refresh.manifest(), target_platform(environment)?)
+    resolve_default_resource_plan(refresh.manifest(), environment.resolve_target_platform()?)
 }
 
 fn resolve_default_resource_plan(
@@ -308,27 +309,6 @@ fn setup_resource_track_selector(
             .map(TrackSelector::Track)
             .map_err(|error| error.to_string()),
     }
-}
-
-fn with_resource_http_client<T>(
-    environment: &impl Environment,
-    operation: impl FnOnce(&dyn ResourceHttpClient) -> resources::Result<T>,
-) -> resources::Result<T> {
-    if let Some(client) = environment.resource_http_client() {
-        return operation(client);
-    }
-
-    let client = UreqResourceHttpClient::default();
-
-    operation(&client)
-}
-
-fn target_platform(environment: &impl Environment) -> Result<TargetPlatform, ExecuteError> {
-    if let Some(target_platform) = environment.target_platform() {
-        return Ok(target_platform);
-    }
-
-    Ok(TargetPlatform::current()?)
 }
 
 fn install_command_shims(
@@ -1180,13 +1160,6 @@ fn shell_name(shell: Shell) -> &'static str {
         Shell::Fish => "fish",
         Shell::Zsh => "zsh",
     }
-}
-
-fn pv_paths(environment: &impl Environment) -> Result<PvPaths, ExecuteError> {
-    let home = environment.home_dir().ok_or(StateError::MissingHome)?;
-    let home = Utf8PathBuf::from_path_buf(home).map_err(|path| StateError::NonUtf8Home { path })?;
-
-    Ok(PvPaths::for_home(home))
 }
 
 fn current_executable(environment: &impl Environment) -> Result<Utf8PathBuf, ExecuteError> {

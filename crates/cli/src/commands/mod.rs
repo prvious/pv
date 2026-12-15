@@ -4,14 +4,14 @@ use std::time::Duration;
 
 use ::daemon::DaemonError;
 use camino::{Utf8Path, Utf8PathBuf};
+use resources::{ManagedResourceCommands, ResourceHttpClient, UreqResourceHttpClient};
 use state::{Database, PvPaths, RuntimeObservedStatus, StateError};
 
 use crate::args::{Cli, Command};
-use crate::environment::Environment;
+use crate::environment::{Environment, artifact_manifest_url};
 use crate::error::{CliError, ExecuteError};
 use crate::output::{Line, Mark, Output, Streams};
 
-mod artifact_resource;
 mod ca;
 mod completions;
 mod composer;
@@ -23,14 +23,10 @@ mod init;
 mod jobs;
 mod linux_distribution;
 mod logs;
-mod mailpit;
-mod mysql;
 mod php;
-mod postgres;
 mod project;
 mod project_hooks;
-mod redis;
-mod rustfs;
+mod service;
 mod setup;
 mod status;
 mod update;
@@ -84,68 +80,23 @@ pub(crate) fn execute(
         Command::PhpInstall(args) => php::install(args, environment, streams),
         Command::PhpUpdate => php::update(environment, streams),
         Command::PhpRestart(args) => {
-            artifact_resource::restart("php", "PHP worker", args.track, environment, streams)
+            service::restart("php", "PHP worker", args.track, environment, streams)
         }
         Command::PhpUninstall(args) => php::uninstall(args, environment, streams),
         Command::PhpList(args) => php::list(args, environment, streams),
         Command::ComposerInstall => composer::install(environment, streams),
         Command::ComposerUpdate => composer::update(environment, streams),
         Command::ComposerUninstall(args) => composer::uninstall(args, environment, streams),
-        Command::MailpitInstall(args) | Command::MailInstall(args) => {
-            mailpit::install(args, environment, streams)
-        }
-        Command::MailpitUpdate | Command::MailUpdate => mailpit::update(environment, streams),
-        Command::MailpitRestart(args) | Command::MailRestart(args) => {
-            artifact_resource::restart("mailpit", "Mailpit", args.track, environment, streams)
-        }
-        Command::MailpitUninstall(args) | Command::MailUninstall(args) => {
-            mailpit::uninstall(args, environment, streams)
-        }
-        Command::MailpitList(args) | Command::MailList(args) => {
-            mailpit::list(args, environment, streams)
-        }
-        Command::MailpitOpen | Command::MailOpen => mailpit::open(environment, streams),
-        Command::RedisInstall(args) => redis::install(args, environment, streams),
-        Command::RedisUpdate => redis::update(environment, streams),
-        Command::RedisRestart(args) => {
-            artifact_resource::restart("redis", "Redis", args.track, environment, streams)
-        }
-        Command::RedisUninstall(args) => redis::uninstall(args, environment, streams),
-        Command::RedisList(args) => redis::list(args, environment, streams),
-        Command::RustfsInstall(args) | Command::S3Install(args) => {
-            rustfs::install(args, environment, streams)
-        }
-        Command::RustfsUpdate | Command::S3Update => rustfs::update(environment, streams),
-        Command::RustfsRestart(args) | Command::S3Restart(args) => {
-            artifact_resource::restart("rustfs", "RustFS", args.track, environment, streams)
-        }
-        Command::RustfsUninstall(args) | Command::S3Uninstall(args) => {
-            rustfs::uninstall(args, environment, streams)
-        }
-        Command::RustfsList(args) | Command::S3List(args) => {
-            rustfs::list(args, environment, streams)
-        }
-        Command::RustfsOpen | Command::S3Open => rustfs::open(environment, streams),
-        Command::MysqlInstall(args) => mysql::install(args, environment, streams),
-        Command::MysqlUpdate => mysql::update(environment, streams),
-        Command::MysqlRestart(args) => {
-            artifact_resource::restart("mysql", "MySQL", args.track, environment, streams)
-        }
-        Command::MysqlUninstall(args) => mysql::uninstall(args, environment, streams),
-        Command::MysqlList(args) => mysql::list(args, environment, streams),
-        Command::PostgresInstall(args) | Command::PgInstall(args) => {
-            postgres::install(args, environment, streams)
-        }
-        Command::PostgresUpdate | Command::PgUpdate => postgres::update(environment, streams),
-        Command::PostgresRestart(args) | Command::PgRestart(args) => {
-            artifact_resource::restart("postgres", "Postgres", args.track, environment, streams)
-        }
-        Command::PostgresUninstall(args) | Command::PgUninstall(args) => {
-            postgres::uninstall(args, environment, streams)
-        }
-        Command::PostgresList(args) | Command::PgList(args) => {
-            postgres::list(args, environment, streams)
-        }
+        Command::Mailpit(args) => service::MAILPIT.run(args.into(), environment, streams),
+        Command::Mail(args) => service::MAILPIT.run(args.into(), environment, streams),
+        Command::Redis(args) => service::REDIS.run(args.into(), environment, streams),
+        Command::Rustfs(args) => service::RUSTFS.run(args.into(), environment, streams),
+        Command::S3(args) => service::RUSTFS.run(args.into(), environment, streams),
+        Command::Mysql(args) => service::MYSQL.run(args.into(), environment, streams),
+        Command::Postgres(args) => service::POSTGRES.run(args.into(), environment, streams),
+        Command::Pg(args) => service::POSTGRES.run(args.into(), environment, streams),
+        Command::MailpitOpen | Command::MailOpen => service::open_mailpit(environment, streams),
+        Command::RustfsOpen | Command::S3Open => service::open_rustfs(environment, streams),
     }
 }
 
@@ -197,6 +148,14 @@ fn require_no_update_in_progress(
 fn command_blocked_during_update(command: &Command) -> bool {
     match command {
         Command::Update(args) => args.check,
+        Command::Mailpit(args) => args.blocks_update(),
+        Command::Mail(args) => args.blocks_update(),
+        Command::Redis(args) => args.blocks_update(),
+        Command::Rustfs(args) => args.blocks_update(),
+        Command::S3(args) => args.blocks_update(),
+        Command::Mysql(args) => args.blocks_update(),
+        Command::Postgres(args) => args.blocks_update(),
+        Command::Pg(args) => args.blocks_update(),
         command => matches!(
             command,
             Command::Setup(_)
@@ -218,38 +177,6 @@ fn command_blocked_during_update(command: &Command) -> bool {
                 | Command::ComposerInstall
                 | Command::ComposerUpdate
                 | Command::ComposerUninstall(_)
-                | Command::MailpitInstall(_)
-                | Command::MailInstall(_)
-                | Command::MailpitUpdate
-                | Command::MailpitRestart(_)
-                | Command::MailUpdate
-                | Command::MailRestart(_)
-                | Command::MailpitUninstall(_)
-                | Command::MailUninstall(_)
-                | Command::RedisInstall(_)
-                | Command::RedisUpdate
-                | Command::RedisRestart(_)
-                | Command::RedisUninstall(_)
-                | Command::RustfsInstall(_)
-                | Command::S3Install(_)
-                | Command::RustfsUpdate
-                | Command::RustfsRestart(_)
-                | Command::S3Update
-                | Command::S3Restart(_)
-                | Command::RustfsUninstall(_)
-                | Command::S3Uninstall(_)
-                | Command::MysqlInstall(_)
-                | Command::MysqlUpdate
-                | Command::MysqlRestart(_)
-                | Command::MysqlUninstall(_)
-                | Command::PostgresInstall(_)
-                | Command::PgInstall(_)
-                | Command::PostgresUpdate
-                | Command::PgUpdate
-                | Command::PostgresRestart(_)
-                | Command::PgRestart(_)
-                | Command::PostgresUninstall(_)
-                | Command::PgUninstall(_)
         ),
     }
 }
@@ -539,6 +466,43 @@ fn pv_paths(environment: &impl Environment) -> Result<PvPaths, ExecuteError> {
     let home = Utf8PathBuf::from_path_buf(home).map_err(|path| StateError::NonUtf8Home { path })?;
 
     Ok(PvPaths::for_home(home))
+}
+
+fn current_dir(environment: &impl Environment) -> Result<Utf8PathBuf, ExecuteError> {
+    Utf8PathBuf::from_path_buf(environment.current_dir()?)
+        .map_err(|path| CliError::NonUtf8Path { path }.into())
+}
+
+fn resolve_project_path(
+    path: Option<&str>,
+    environment: &impl Environment,
+) -> Result<Utf8PathBuf, ExecuteError> {
+    match path.map(Utf8Path::new) {
+        Some(path) if path.is_absolute() => Ok(path.to_owned()),
+        Some(path) => Ok(current_dir(environment)?.join(path)),
+        None => current_dir(environment),
+    }
+}
+
+fn resource_commands(
+    paths: &PvPaths,
+    environment: &impl Environment,
+) -> Result<ManagedResourceCommands, ExecuteError> {
+    Ok(ManagedResourceCommands::new(
+        paths.clone(),
+        artifact_manifest_url(environment),
+        environment.resolve_target_platform()?,
+    ))
+}
+
+fn with_resource_http_client<T>(
+    environment: &impl Environment,
+    operation: impl FnOnce(&dyn ResourceHttpClient) -> T,
+) -> T {
+    match environment.resource_http_client() {
+        Some(client) => operation(client),
+        None => operation(&UreqResourceHttpClient::default()),
+    }
 }
 
 fn write_revoked_latest_warnings(

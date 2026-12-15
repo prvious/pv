@@ -9,6 +9,7 @@ use config::{
 };
 use resources::TrackSelector;
 
+use super::resolve_project_path;
 use crate::args::InitArgs;
 use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError};
@@ -475,28 +476,4 @@ fn resource_name(name: ProjectInitResourceName) -> &'static str {
         ProjectInitResourceName::Redis => "redis",
         ProjectInitResourceName::Rustfs => "rustfs",
     }
-}
-
-fn resolve_project_path(
-    path: Option<&str>,
-    environment: &impl Environment,
-) -> Result<Utf8PathBuf, ExecuteError> {
-    let path = match path {
-        Some(path) => {
-            let path = Utf8Path::new(path);
-            if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                current_dir(environment)?.join(path)
-            }
-        }
-        None => current_dir(environment)?,
-    };
-
-    Ok(path)
-}
-
-fn current_dir(environment: &impl Environment) -> Result<Utf8PathBuf, ExecuteError> {
-    Utf8PathBuf::from_path_buf(environment.current_dir()?)
-        .map_err(|path| CliError::NonUtf8Path { path }.into())
 }

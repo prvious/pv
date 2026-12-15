@@ -11,6 +11,7 @@ use notify::{Event, EventKind, RecursiveMode, Watcher};
 use resources::{ArtifactManifestCache, ResourceName, TrackSelector};
 use state::{Database, PvPaths, StateError};
 
+use super::pv_paths;
 use crate::args::LogsArgs;
 use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError};
@@ -579,13 +580,6 @@ impl FollowedLog {
             .map(<[u8]>::to_vec)
             .collect())
     }
-}
-
-fn pv_paths(environment: &impl Environment) -> Result<PvPaths, ExecuteError> {
-    let home = environment.home_dir().ok_or(StateError::MissingHome)?;
-    let home = Utf8PathBuf::from_path_buf(home).map_err(|path| StateError::NonUtf8Home { path })?;
-
-    Ok(PvPaths::for_home(home))
 }
 
 #[cfg(test)]

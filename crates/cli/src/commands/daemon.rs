@@ -3,8 +3,9 @@ use std::process::ExitCode;
 use ::daemon::MonitorHooks;
 use camino::{Utf8Path, Utf8PathBuf};
 use platform::{DAEMON_REGISTRATION_NAME, DaemonRegistrationConfig, DaemonRegistrationFileState};
-use state::{PvPaths, StateError};
+use state::PvPaths;
 
+use super::pv_paths;
 use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError};
 use crate::output::{Line, Output, Streams};
@@ -340,21 +341,11 @@ fn daemon_registration_is_already_stopped(error: &platform::PlatformError) -> bo
     }
 }
 
-fn pv_paths(environment: &impl Environment) -> Result<PvPaths, ExecuteError> {
-    let home = environment.home_dir().ok_or(StateError::MissingHome)?;
-    let home = Utf8PathBuf::from_path_buf(home).map_err(|path| StateError::NonUtf8Home { path })?;
-
-    Ok(PvPaths::for_home(home))
-}
-
 pub(super) fn daemon_registration_path(
     environment: &impl Environment,
 ) -> Result<Utf8PathBuf, ExecuteError> {
-    utf8_path(environment.daemon_registration_path())
-}
-
-fn utf8_path(path: impl Into<std::path::PathBuf>) -> Result<Utf8PathBuf, ExecuteError> {
-    Utf8PathBuf::from_path_buf(path.into()).map_err(|path| CliError::NonUtf8Path { path }.into())
+    Utf8PathBuf::from_path_buf(environment.daemon_registration_path())
+        .map_err(|path| CliError::NonUtf8Path { path }.into())
 }
 
 /// Unloads the daemon, waits for it to exit, and loads its registration again. launchd opens a

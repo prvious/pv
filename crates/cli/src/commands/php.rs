@@ -4,17 +4,15 @@ use std::process::ExitCode;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use resources::{
-    ArtifactManifestCache, ConcreteTrackName, ManagedResourceCommands,
-    ManagedResourceUninstallOptions, ResourceAdapter, ResourceHttpClient, ResourceName,
-    TargetPlatform, TrackName, TrackSelector, UreqResourceHttpClient,
+    ArtifactManifestCache, ConcreteTrackName, ManagedResourceUninstallOptions, ResourceAdapter,
+    ResourceName, TrackName, TrackSelector,
 };
 use serde::Serialize;
-use state::{
-    Database, ManagedResourceDesiredState, ProjectRecord, PvPaths, RuntimeLifecycleLock, StateError,
-};
+use state::{Database, ManagedResourceDesiredState, ProjectRecord, PvPaths, RuntimeLifecycleLock};
 
+use super::{current_dir, pv_paths, resource_commands, with_resource_http_client};
 use crate::args::{ListArgs, PhpInstallArgs, PhpUninstallArgs, PhpUseArgs, ShimArgs};
-use crate::environment::{Environment, artifact_manifest_url};
+use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError};
 use crate::output::{Line, Mark, Streams, Table};
 use crate::progress::DownloadProgressRenderer;
@@ -568,18 +566,6 @@ fn installed_php(database: &Database, track: &str) -> Result<InstalledPhp, Execu
     Ok(InstalledPhp { release })
 }
 
-fn pv_paths(environment: &impl Environment) -> Result<PvPaths, ExecuteError> {
-    let home = environment.home_dir().ok_or(StateError::MissingHome)?;
-    let home = Utf8PathBuf::from_path_buf(home).map_err(|path| StateError::NonUtf8Home { path })?;
-
-    Ok(PvPaths::for_home(home))
-}
-
-fn current_dir(environment: &impl Environment) -> Result<Utf8PathBuf, ExecuteError> {
-    Utf8PathBuf::from_path_buf(environment.current_dir()?)
-        .map_err(|path| CliError::NonUtf8Path { path }.into())
-}
-
 fn resolve_current_project(
     database: &Database,
     environment: &impl Environment,
@@ -590,21 +576,6 @@ fn resolve_current_project(
         Some(project) => Ok(project),
         None => Err(super::unresolved_project_error(database, &current_dir)?),
     }
-}
-
-fn resource_commands(
-    paths: &PvPaths,
-    environment: &impl Environment,
-) -> Result<ManagedResourceCommands, ExecuteError> {
-    Ok(ManagedResourceCommands::new(
-        paths.clone(),
-        artifact_manifest_url(environment),
-        target_platform(environment)?,
-    ))
-}
-
-fn target_platform(environment: &impl Environment) -> Result<TargetPlatform, ExecuteError> {
-    Ok(environment.resolve_target_platform()?)
 }
 
 fn active_php_selection_usage_count(
@@ -645,16 +616,4 @@ fn php_project_selection_counts(
     }
 
     Ok(counts)
-}
-
-fn with_resource_http_client<T>(
-    environment: &impl Environment,
-    operation: impl FnOnce(&dyn ResourceHttpClient) -> Result<T, resources::ManagedResourceCommandError>,
-) -> Result<T, ExecuteError> {
-    if let Some(client) = environment.resource_http_client() {
-        return Ok(operation(client)?);
-    }
-
-    let client = UreqResourceHttpClient::default();
-    Ok(operation(&client)?)
 }
