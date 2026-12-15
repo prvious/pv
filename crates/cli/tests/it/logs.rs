@@ -16,8 +16,6 @@ fn logs_without_daemon_logs_suggests_setup_on_a_terminal() -> anyhow::Result<()>
 
     let output = run_pv(&["logs", "--no-color"], &environment)?;
 
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(output.stderr.is_empty());
     assert_debug_snapshot!(output);
 
     Ok(())
@@ -55,8 +53,6 @@ fn logs_all_prefixes_initial_tail_when_only_one_file_exists() -> anyhow::Result<
 
     let output = run_pv(&["logs", "--all"], &environment)?;
 
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(output.stderr.is_empty());
     assert_debug_snapshot!(output);
 
     Ok(())
@@ -129,8 +125,6 @@ fn logs_rejects_negative_lines() -> anyhow::Result<()> {
 
     let output = run_pv(&["logs", "-n", "-1"], &environment)?;
 
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert!(output.stdout.is_empty());
     assert_debug_snapshot!(output);
 
     Ok(())
@@ -144,8 +138,6 @@ fn logs_reports_missing_selected_source() -> anyhow::Result<()> {
 
     let output = run_pv(&["logs", "--gateway"], &environment)?;
 
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(output.stderr.is_empty());
     assert_debug_snapshot!(output);
 
     Ok(())
@@ -161,23 +153,15 @@ fn logs_gateway_moves_from_combined_fallback_to_split_logs() -> anyhow::Result<(
 
     let combined = run_pv(&["logs", "--gateway", "-n", "1"], &environment)?;
 
-    assert_eq!(combined.exit_code, ExitCode::SUCCESS);
-    assert!(combined.stderr.is_empty());
-
     write_log(&paths.gateway_supervisor_log(), "supervisor diagnostic\n")?;
 
     let supervisor_only = run_pv(&["logs", "--gateway", "-n", "1"], &environment)?;
-
-    assert_eq!(supervisor_only.exit_code, ExitCode::SUCCESS);
-    assert!(supervisor_only.stderr.is_empty());
 
     write_log(&paths.gateway_access_log(), "access request\n")?;
     write_log(&paths.gateway_error_log(), "caddy error\n")?;
 
     let split = run_pv(&["logs", "--gateway", "-n", "1"], &environment)?;
 
-    assert_eq!(split.exit_code, ExitCode::SUCCESS);
-    assert!(split.stderr.is_empty());
     assert_debug_snapshot!((combined, supervisor_only, split));
 
     Ok(())
@@ -213,8 +197,6 @@ fn logs_gateway_tails_plain_rotated_access_and_error_logs() -> anyhow::Result<()
 
     let output = run_pv(&["logs", "--gateway", "-n", "4"], &environment)?;
 
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(output.stderr.is_empty());
     assert_debug_snapshot!(output);
 
     Ok(())
@@ -236,8 +218,6 @@ fn logs_worker_latest_uses_manifest_default_track() -> anyhow::Result<()> {
 
     let output = run_pv(&["logs", "--worker", "latest"], &environment)?;
 
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(output.stderr.is_empty());
     assert_debug_snapshot!(output);
 
     Ok(())
@@ -254,8 +234,6 @@ fn logs_resource_alias_requires_track_when_ambiguous() -> anyhow::Result<()> {
 
     let output = run_pv(&["logs", "--resource", "pg"], &environment)?;
 
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert!(output.stdout.is_empty());
     assert_debug_snapshot!(output);
 
     Ok(())
@@ -280,9 +258,6 @@ fn logs_resource_latest_resolves_manifest_default_track() -> anyhow::Result<()> 
         &environment,
     )?;
 
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(output.stderr.is_empty());
-    assert!(output.stdout.contains("postgres ready"));
     assert_debug_snapshot!(output);
 
     Ok(())

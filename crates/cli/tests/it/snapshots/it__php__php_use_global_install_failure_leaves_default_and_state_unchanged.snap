@@ -1,6 +1,6 @@
 ---
 source: crates/cli/tests/it/php.rs
-expression: "(output, default_track, resource_record_snapshots(&records, tempdir.path())?,\nenvironment.text_request_count(), environment.byte_request_count(),)"
+expression: "(output, default_track, records, environment.text_request_count(),\nenvironment.byte_request_count(),)"
 ---
 (
     RunOutput {
@@ -16,33 +16,37 @@ expression: "(output, default_track, resource_record_snapshots(&records, tempdir
         "8.3",
     ),
     [
-        ResourceRecordSnapshot {
+        ManagedResourceTrackRecord {
             resource_name: "frankenphp",
             track: "8.3",
-            desired_state: "Installed",
+            desired_state: Installed,
             installed_version: Some(
                 "8.3.24-pv1",
             ),
             current_artifact_path: Some(
                 "home/.pv/resources/frankenphp/8.3/releases/8.3.24-pv1",
             ),
+            env: {},
             usage_count: 0,
             removal_prune: false,
             removal_force: false,
+            updated_at: "",
         },
-        ResourceRecordSnapshot {
+        ManagedResourceTrackRecord {
             resource_name: "php",
             track: "8.3",
-            desired_state: "Installed",
+            desired_state: Installed,
             installed_version: Some(
                 "8.3.24-pv1",
             ),
             current_artifact_path: Some(
                 "home/.pv/resources/php/8.3/releases/8.3.24-pv1",
             ),
+            env: {},
             usage_count: 0,
             removal_prune: false,
             removal_force: false,
+            updated_at: "",
         },
     ],
     1,

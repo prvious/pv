@@ -3,7 +3,6 @@
 use std::cell::{Cell, RefCell};
 use std::io;
 use std::path::PathBuf;
-use std::process::ExitCode;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
@@ -167,7 +166,6 @@ fn linux_setup_checks_the_host_before_touching_pv_state() -> anyhow::Result<()> 
 
     let output = run_pv(&["setup", "--yes", "--no-path"], &environment)?;
 
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
     assert!(!fs::path_entry_exists(
         PvPaths::for_home(&environment.home).root()
     )?);

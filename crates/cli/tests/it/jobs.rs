@@ -14,8 +14,6 @@ fn jobs_lists_empty_history() -> anyhow::Result<()> {
 
     let output = run_pv(&["jobs"], &environment)?;
 
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(output.stderr.is_empty());
     assert!(!state::fs::path_exists(paths.root()));
     assert_debug_snapshot!(output);
 

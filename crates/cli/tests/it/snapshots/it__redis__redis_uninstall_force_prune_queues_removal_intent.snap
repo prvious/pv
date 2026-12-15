@@ -1,6 +1,6 @@
 ---
 source: crates/cli/tests/it/redis.rs
-expression: snapshot
+expression: "(output, records)"
 ---
 (
     RunOutput {
@@ -13,19 +13,21 @@ expression: snapshot
         stderr: "warning: PV daemon is not running; reconciliation will run after `pv setup` starts it\n",
     },
     [
-        ResourceRecordSnapshot {
+        ManagedResourceTrackRecord {
             resource_name: "redis",
             track: "7",
-            desired_state: "Removed",
+            desired_state: Removed,
             installed_version: Some(
                 "7.2.5-pv1",
             ),
             current_artifact_path: Some(
                 "home/.pv/resources/redis/7/releases/7.2.5-pv1",
             ),
+            env: {},
             usage_count: 0,
             removal_prune: true,
             removal_force: true,
+            updated_at: "",
         },
     ],
 )

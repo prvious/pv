@@ -10,18 +10,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "macos")]
-use camino::Utf8Path;
-use camino_tempfile::tempdir;
-#[cfg(target_os = "macos")]
 use cli::run_with_environment;
 use insta::assert_debug_snapshot;
-use state::{Database, JobsLock};
+use state::{Database, JobsLock, PvPaths};
 #[cfg(target_os = "macos")]
 use support::resource_cli::{
-    ResourceCliSpec, managed_resource_records, prepare_existing_release, resource_manifest,
-    resource_record_snapshots,
+    ClosedStderr, ResourceCliSpec, prepare_existing_release, resource_manifest, resource_records,
 };
-use support::resource_cli::{ScriptedClient, TestEnvironment, pv_paths};
+use support::resource_cli::{ScriptedClient, TestEnvironment, outside_project};
 
 use crate::support;
 #[cfg(target_os = "macos")]
@@ -40,20 +36,6 @@ const DEFAULT_TRACK: &str = "8.0";
 #[cfg(target_os = "macos")]
 const NEW_VERSION: &str = "8.0.36-pv1";
 
-#[cfg(target_os = "macos")]
-struct ClosedStderr;
-
-#[cfg(target_os = "macos")]
-impl Write for ClosedStderr {
-    fn write(&mut self, _buffer: &[u8]) -> std::io::Result<usize> {
-        Err(std::io::ErrorKind::BrokenPipe.into())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 const DIRECT_ARTIFACT_MUTATIONS: &[&[&str]] = &[
     &["mysql:install"],
     &["mysql:update"],
@@ -69,11 +51,8 @@ fn direct_artifact_mutations_reject_active_daemon_jobs_lock() -> anyhow::Result<
     let mut outputs = Vec::new();
 
     for command in DIRECT_ARTIFACT_MUTATIONS {
-        let tempdir = tempdir()?;
-        let home = tempdir.path().join("home");
-        let current_dir = tempdir.path().join("outside");
-        fs_err::create_dir_all(&current_dir)?;
-        let paths = pv_paths(&home);
+        let (tempdir, home, current_dir) = outside_project()?;
+        let paths = PvPaths::for_home(&home);
         let _jobs_lock = JobsLock::acquire(&paths)?;
         let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::default());
 
@@ -101,11 +80,8 @@ fn direct_artifact_mutations_reject_active_daemon_jobs_lock() -> anyhow::Result<
 #[cfg(target_os = "macos")]
 #[test]
 fn artifact_mutation_releases_jobs_lock_before_daemon_submission() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("outside");
-    fs_err::create_dir_all(&current_dir)?;
-    let paths = pv_paths(&home);
+    let (tempdir, home, current_dir) = outside_project()?;
+    let paths = PvPaths::for_home(&home);
     let artifact = RESOURCE.artifact(NEW_VERSION);
     prepare_existing_release(&home, DEFAULT_TRACK, &artifact)?;
     state::fs::ensure_layout(&paths)?;
@@ -140,17 +116,10 @@ fn artifact_mutation_releases_jobs_lock_before_daemon_submission() -> anyhow::Re
     let [request] = requests.as_slice() else {
         anyhow::bail!("expected one MySQL daemon request, got {requests:?}");
     };
-    let records = managed_resource_records(&Database::open(&paths)?, RESOURCE)?;
+    let records = resource_records(&Database::open(&paths)?, tempdir.path())?;
 
-    assert_resource_snapshot(
-        "artifact_mutation_releases_jobs_lock_before_daemon_submission",
-        tempdir.path(),
-        &(
-            output,
-            request,
-            resource_record_snapshots(&records, tempdir.path())?,
-        ),
-    );
+    let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+    assert_debug_snapshot!((output, request, records,),);
 
     Ok(())
 }
@@ -162,11 +131,8 @@ fn artifact_mutation_releases_jobs_lock_before_daemon_submission() -> anyhow::Re
     reason = "CLI test runs a bounded fake Unix socket daemon"
 )]
 fn artifact_mutation_retries_reconciliation_after_jobs_lock_handoff() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("outside");
-    fs_err::create_dir_all(&current_dir)?;
-    let paths = pv_paths(&home);
+    let (tempdir, home, current_dir) = outside_project()?;
+    let paths = PvPaths::for_home(&home);
     let artifact = RESOURCE.artifact(NEW_VERSION);
     prepare_existing_release(&home, DEFAULT_TRACK, &artifact)?;
     state::fs::ensure_layout(&paths)?;
@@ -246,29 +212,12 @@ fn artifact_mutation_retries_reconciliation_after_jobs_lock_handoff() -> anyhow:
     let requests = daemon_thread
         .join()
         .map_err(|_error| anyhow::anyhow!("fake daemon thread panicked"))??;
-    let records = managed_resource_records(&Database::open(&paths)?, RESOURCE)?;
+    let records = resource_records(&Database::open(&paths)?, tempdir.path())?;
 
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0], requests[1]);
-    assert_resource_snapshot(
-        "artifact_mutation_retries_reconciliation_after_jobs_lock_handoff",
-        tempdir.path(),
-        &(
-            exit_code,
-            String::from_utf8(stdout)?,
-            requests,
-            resource_record_snapshots(&records, tempdir.path())?,
-        ),
-    );
+    let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+    assert_debug_snapshot!((exit_code, String::from_utf8(stdout)?, requests, records,),);
 
     Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn assert_resource_snapshot(
-    name: &'static str,
-    tempdir: &Utf8Path,
-    snapshot: &impl std::fmt::Debug,
-) {
-    tempdir_settings(tempdir).bind(|| assert_debug_snapshot!(name, snapshot));
 }

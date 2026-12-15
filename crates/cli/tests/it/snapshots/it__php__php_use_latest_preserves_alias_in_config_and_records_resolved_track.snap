@@ -1,6 +1,6 @@
 ---
 source: crates/cli/tests/it/php.rs
-expression: "(output, config_after, config_file.config,\nproject_snapshot(&project_after, tempdir.path())?,\nresource_record_snapshots(&records, tempdir.path())?,\nenvironment.text_request_count(), environment.byte_request_count(),)"
+expression: "(output, config_after, config_file.config, project_after, records,\nenvironment.text_request_count(), environment.byte_request_count(),)"
 ---
 (
     RunOutput {
@@ -35,42 +35,63 @@ expression: "(output, config_after, config_file.config,\nproject_snapshot(&proje
         },
         resources: {},
     },
-    ProjectSnapshot {
-        primary_hostname: "acme.test",
-        path: "acme",
-        config_path: "acme/pv.yml",
+    ProjectRecord {
+        id: "",
+        slug: "acme",
+        mode: Served,
+        proxy_port: None,
+        path: "<tempdir>/acme",
+        original_path: "<tempdir>/acme",
+        primary_hostname: Some(
+            "acme.test",
+        ),
+        config_path: "<tempdir>/acme/pv.yml",
         desired_php_track: Some(
             "8.4",
         ),
+        php_runtime: ProjectPhpRuntimeRecord {
+            track: Some(
+                "8.4",
+            ),
+            requested_extensions: [],
+            loaded_extensions: [],
+            ignored_extensions: [],
+        },
+        created_at: "",
+        updated_at: "",
     },
     [
-        ResourceRecordSnapshot {
+        ManagedResourceTrackRecord {
             resource_name: "frankenphp",
             track: "8.4",
-            desired_state: "Installed",
+            desired_state: Installed,
             installed_version: Some(
                 "8.4.8-pv1",
             ),
             current_artifact_path: Some(
                 "home/.pv/resources/frankenphp/8.4/releases/8.4.8-pv1",
             ),
+            env: {},
             usage_count: 0,
             removal_prune: false,
             removal_force: false,
+            updated_at: "",
         },
-        ResourceRecordSnapshot {
+        ManagedResourceTrackRecord {
             resource_name: "php",
             track: "8.4",
-            desired_state: "Installed",
+            desired_state: Installed,
             installed_version: Some(
                 "8.4.8-pv1",
             ),
             current_artifact_path: Some(
                 "home/.pv/resources/php/8.4/releases/8.4.8-pv1",
             ),
+            env: {},
             usage_count: 0,
             removal_prune: false,
             removal_force: false,
+            updated_at: "",
         },
     ],
     1,

@@ -74,10 +74,6 @@ mysql:
     let output = run_pv(&["project:env", "acme.test"], &environment)?;
     let json = run_pv(&["project:env", "--json", "acme.test"], &environment)?;
 
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert_eq!(json.exit_code, ExitCode::SUCCESS);
-    assert!(output.stderr.is_empty());
-    assert!(json.stderr.is_empty());
     assert_debug_snapshot!((output, json));
 
     Ok(())
@@ -129,9 +125,6 @@ env:
 
     let output = run_pv(&["project:env", "resource-project"], &environment)?;
 
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert_eq!(output.stdout, "APP_NAME=resource-project\n");
-    assert!(output.stderr.is_empty());
     assert_eq!(fs_err::read_to_string(&env_path)?, env_before);
     assert_debug_snapshot!((output, env_before));
 
@@ -165,11 +158,6 @@ fn project_env_rejects_bare_slug_hostname_ambiguity() -> anyhow::Result<()> {
     let ambiguous = run_pv(&["project:env", "acme"], &environment)?;
     let explicit_hostname = run_pv(&["project:env", "acme.test"], &environment)?;
 
-    assert_eq!(ambiguous.exit_code, ExitCode::FAILURE);
-    assert!(ambiguous.stdout.is_empty());
-    assert!(ambiguous.stderr.contains("full `acme.test` hostname"));
-    assert_eq!(explicit_hostname.exit_code, ExitCode::SUCCESS);
-    assert_eq!(explicit_hostname.stdout, "PROJECT_KIND=served\n");
     assert_debug_snapshot!((ambiguous, explicit_hostname));
 
     Ok(())
@@ -194,10 +182,7 @@ fn project_env_previews_conflicting_keys_without_mutating_dotenv() -> anyhow::Re
     let database = Database::open(&pv_paths(&home))?;
     let jobs = database.recent_jobs()?;
 
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert_eq!(json.exit_code, ExitCode::SUCCESS);
     assert_eq!(env_after, existing_env);
-    assert!(jobs.is_empty());
     assert_debug_snapshot!((output, json, env_after, jobs));
 
     Ok(())
@@ -216,8 +201,6 @@ fn project_env_reports_config_errors_to_stderr() -> anyhow::Result<()> {
 
     let output = run_pv(&["project:env"], &environment)?;
 
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert!(output.stdout.is_empty());
     assert_debug_snapshot!(output);
 
     Ok(())
@@ -239,8 +222,6 @@ fn project_env_reports_malformed_env_blocks_without_stdout() -> anyhow::Result<(
     let output = run_pv(&["project:env"], &environment)?;
     let env_after = fs_err::read_to_string(&env_path)?;
 
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert!(output.stdout.is_empty());
     assert_eq!(env_after, existing_env);
     assert_debug_snapshot!((output, env_after));
 

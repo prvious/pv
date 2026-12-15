@@ -1,24 +1,23 @@
-use crate::support::tempdir_settings;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use crate::support::resource_cli::release_path;
 use anyhow::Context;
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use insta::assert_debug_snapshot;
 use protocol::{DaemonCommand, DaemonEvent, DaemonRequest, DaemonResponse, write_line};
 use resources::testing::FixtureArtifact;
-use state::Database;
+use state::{Database, PvPaths};
 use support::resource_cli::{
-    ResourceCliSpec, ScriptedClient, TestEnvironment, managed_resource_records,
-    prepare_existing_release, pv_paths, resource_manifest, resource_record_snapshots,
+    ResourceCliSpec, ScriptedClient, TestEnvironment, outside_project, prepare_existing_release,
+    release_path, resource_manifest, resource_records,
 };
 
-use crate::support;
-use crate::support::run_pv;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::UnixListener;
+
+use crate::support;
+use crate::support::{run_pv, tempdir_settings};
 
 const POSTGRES_SUPPORT_FILES: &[(&str, &str)] = &[
     ("bin/initdb", "fixture initdb\n"),
@@ -59,10 +58,7 @@ fn prepare_postgres(home: &Utf8Path, artifact: &FixtureArtifact) -> anyhow::Resu
 
 #[test]
 fn pg_alias_install_records_canonical_postgres_resource() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("outside");
-    fs_err::create_dir_all(&current_dir)?;
+    let (tempdir, home, current_dir) = outside_project()?;
     let artifact = RESOURCE.artifact(NEW_VERSION);
     prepare_postgres(&home, &artifact)?;
     let environment = TestEnvironment::new(
@@ -76,16 +72,11 @@ fn pg_alias_install_records_canonical_postgres_resource() -> anyhow::Result<()> 
     );
 
     let output = run_pv(&["pg:install", DEFAULT_TRACK], &environment)?;
-    let database = Database::open(&pv_paths(&home))?;
-    let records = managed_resource_records(&database, RESOURCE)?;
+    let database = Database::open(&PvPaths::for_home(&home))?;
+    let records = resource_records(&database, tempdir.path())?;
 
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(!output.stderr.contains("error:"));
-    assert_resource_snapshot(
-        "pg_alias_install_records_canonical_postgres_resource",
-        tempdir.path(),
-        &(output, resource_record_snapshots(&records, tempdir.path())?),
-    );
+    let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+    assert_debug_snapshot!((output, records),);
 
     Ok(())
 }
@@ -94,7 +85,7 @@ fn pg_alias_install_records_canonical_postgres_resource() -> anyhow::Result<()> 
 fn postgres_update_preserves_user_config_seeded_by_install() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
-    let paths = pv_paths(&home);
+    let paths = PvPaths::for_home(&home);
     let current_dir = tempdir.path().join("outside");
     fs_err::create_dir_all(&current_dir)?;
     let first = RESOURCE.artifact(NEW_VERSION);
@@ -139,7 +130,7 @@ fn postgres_update_preserves_user_config_seeded_by_install() -> anyhow::Result<(
 async fn resource_restart_commands_stream_daemon_results() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
-    let paths = pv_paths(&home);
+    let paths = PvPaths::for_home(&home);
     state::fs::ensure_layout(&paths)?;
     let listener = UnixListener::bind(paths.daemon_socket())?;
     let _clock = platform::clock::install_fake_for_test();
@@ -218,7 +209,6 @@ async fn resource_restart_commands_stream_daemon_results() -> anyhow::Result<()>
             };
             write_line(&mut transport, &DaemonResponse::error(message)).await?;
             let output = output.await??;
-            assert_ne!(output.exit_code, ExitCode::SUCCESS);
             assert_debug_snapshot!(snapshot, output);
             continue;
         }
@@ -300,16 +290,7 @@ async fn resource_restart_commands_stream_daemon_results() -> anyhow::Result<()>
             .await?;
         }
         let output = output.await??;
-        assert_eq!(output.exit_code == ExitCode::SUCCESS, !failure);
         assert_debug_snapshot!(snapshot, output);
     }
     Ok(())
-}
-
-fn assert_resource_snapshot(
-    name: &'static str,
-    tempdir: &Utf8Path,
-    snapshot: &impl std::fmt::Debug,
-) {
-    tempdir_settings(tempdir).bind(|| assert_debug_snapshot!(name, snapshot));
 }

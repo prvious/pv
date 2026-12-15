@@ -1,14 +1,19 @@
-use std::io;
-use std::path::PathBuf;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use cli::Environment;
+use camino_tempfile::{Utf8TempDir, tempdir};
+use cli::{Answer, Environment, Prompt, PromptKind};
 pub(crate) use resources::testing::ScriptedClient;
 use resources::testing::{FixtureArtifact, manifest_with_resources, single_track};
-use resources::{ResourceHttpClient, ResourcesError, TargetPlatform};
+use resources::{ResourceHttpClient, TargetPlatform};
 use state::{
-    Database, ManagedResourceTrackRecord, PortRequest, PvPaths, RuntimeObservedStatus,
-    RuntimeSubject, fs,
+    Database, ManagedResourceTrackRecord, PortRequest, PvPaths, RuntimeLifecycleLock,
+    RuntimeObservedStatus, RuntimeSubject, StateError, fs,
 };
 
 pub(crate) const MANIFEST_URL: &str = "https://artifacts.example.test/manifest.json";
@@ -21,23 +26,39 @@ pub(crate) struct ResourceCliSpec {
 
 #[derive(Debug)]
 pub(crate) struct TestEnvironment {
-    home: PathBuf,
+    home: Utf8PathBuf,
     current_dir: PathBuf,
+    vars: BTreeMap<String, OsString>,
     client: ScriptedClient,
-    pub(crate) target_platform_resolution_fails: bool,
-    /// Renders stdout as a terminal of this width.
+    pub(crate) target_platform: Option<TargetPlatform>,
+    exec_calls: RefCell<Vec<ExecCall>>,
     pub(crate) terminal_width: Option<usize>,
+    interactive: bool,
 }
 
 impl TestEnvironment {
     pub(crate) fn new(home: &Utf8Path, current_dir: &Utf8Path, client: ScriptedClient) -> Self {
         Self {
-            home: home.as_std_path().to_path_buf(),
+            home: home.to_owned(),
             current_dir: current_dir.as_std_path().to_path_buf(),
+            vars: BTreeMap::new(),
             client,
-            target_platform_resolution_fails: false,
+            target_platform: Some(TargetPlatform::DarwinArm64),
+            exec_calls: RefCell::new(Vec::new()),
             terminal_width: None,
+            interactive: false,
         }
+    }
+
+    pub(crate) fn with_terminal(mut self, width: usize) -> Self {
+        self.terminal_width = Some(width);
+        self.interactive = true;
+        self
+    }
+
+    pub(crate) fn with_var(mut self, key: &str, value: impl Into<OsString>) -> Self {
+        self.vars.insert(key.to_string(), value.into());
+        self
     }
 
     pub(crate) fn text_request_count(&self) -> usize {
@@ -47,14 +68,51 @@ impl TestEnvironment {
     pub(crate) fn byte_request_count(&self) -> usize {
         self.client.byte_request_count()
     }
+
+    pub(crate) fn exec_calls(&self) -> Vec<ExecCall> {
+        self.exec_calls.borrow().clone()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ExecCall {
+    pub(crate) program: PathBuf,
+    pub(crate) args: Vec<String>,
+    pub(crate) env: Vec<(String, String)>,
+}
+
+fn exec_env_snapshot(env: &[(OsString, OsString)]) -> Vec<(String, String)> {
+    env.iter()
+        .map(|(key, value)| {
+            (
+                key.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned(),
+            )
+        })
+        .collect()
 }
 
 impl Environment for TestEnvironment {
+    fn var_os(&self, key: &str) -> Option<OsString> {
+        self.vars.get(key).cloned()
+    }
+
     fn home_dir(&self) -> Option<PathBuf> {
-        Some(self.home.clone())
+        Some(self.home.clone().into_std_path_buf())
     }
 
     fn current_dir(&self) -> io::Result<PathBuf> {
+        if cfg!(target_os = "macos") {
+            let paths = PvPaths::for_home(&self.home);
+            if !matches!(
+                RuntimeLifecycleLock::acquire_exclusive(&paths),
+                Err(StateError::CoordinationLockHeld { .. })
+            ) {
+                return Err(io::Error::other(
+                    "initialization must hold lifecycle admission",
+                ));
+            }
+        }
         Ok(self.current_dir.clone())
     }
 
@@ -70,6 +128,47 @@ impl Environment for TestEnvironment {
         self.terminal_width
     }
 
+    fn stdin_is_terminal(&self) -> bool {
+        self.interactive
+    }
+
+    fn stderr_is_terminal(&self) -> bool {
+        self.interactive
+    }
+
+    fn prompt(&self, prompt: &Prompt<'_>) -> io::Result<Answer> {
+        let PromptKind::Confirm { default } = prompt.kind else {
+            return Err(io::Error::other("only confirmations are scripted"));
+        };
+
+        Ok(Answer::Confirmed(default))
+    }
+
+    fn exec(&self, program: &Path, args: &[String]) -> io::Result<ExitCode> {
+        self.exec_with_env(program, args, &[])
+    }
+
+    fn exec_with_env(
+        &self,
+        program: &Path,
+        args: &[String],
+        env: &[(OsString, OsString)],
+    ) -> io::Result<ExitCode> {
+        if cfg!(target_os = "macos") {
+            // PHP must not inherit the initialization lock for its lifetime.
+            let paths = PvPaths::for_home(&self.home);
+            let _exclusive =
+                RuntimeLifecycleLock::acquire_exclusive(&paths).map_err(io::Error::other)?;
+        }
+        self.exec_calls.borrow_mut().push(ExecCall {
+            program: program.to_path_buf(),
+            args: args.to_vec(),
+            env: exec_env_snapshot(env),
+        });
+
+        Ok(ExitCode::SUCCESS)
+    }
+
     fn artifact_manifest_url(&self) -> Option<String> {
         Some(MANIFEST_URL.to_string())
     }
@@ -79,75 +178,22 @@ impl Environment for TestEnvironment {
     }
 
     fn target_platform(&self) -> Option<TargetPlatform> {
-        Some(TargetPlatform::DarwinArm64)
-    }
-
-    fn resolve_target_platform(&self) -> resources::Result<TargetPlatform> {
-        if self.target_platform_resolution_fails {
-            return Err(ResourcesError::UnsupportedPlatform {
-                platform: "linux-aarch64".to_string(),
-            });
-        }
-
-        Ok(TargetPlatform::DarwinArm64)
+        self.target_platform
     }
 }
 
-pub(crate) fn managed_resource_records(
+pub(crate) fn resource_records(
     database: &Database,
-    spec: ResourceCliSpec,
+    root: &Utf8Path,
 ) -> anyhow::Result<Vec<ManagedResourceTrackRecord>> {
-    Ok(database
-        .managed_resource_tracks()?
-        .into_iter()
-        .filter(|record| record.resource_name == spec.resource_name)
-        .collect())
-}
-
-#[derive(Debug)]
-#[expect(
-    dead_code,
-    reason = "snapshot-only structure is read through derived Debug"
-)]
-pub(crate) struct ResourceRecordSnapshot {
-    resource_name: String,
-    track: String,
-    desired_state: String,
-    installed_version: Option<String>,
-    current_artifact_path: Option<String>,
-    usage_count: i64,
-    removal_prune: bool,
-    removal_force: bool,
-}
-
-pub(crate) fn resource_record_snapshots(
-    records: &[ManagedResourceTrackRecord],
-    root: &Utf8Path,
-) -> anyhow::Result<Vec<ResourceRecordSnapshot>> {
-    records
-        .iter()
-        .map(|record| resource_record_snapshot(record, root))
-        .collect()
-}
-
-fn resource_record_snapshot(
-    record: &ManagedResourceTrackRecord,
-    root: &Utf8Path,
-) -> anyhow::Result<ResourceRecordSnapshot> {
-    Ok(ResourceRecordSnapshot {
-        resource_name: record.resource_name.clone(),
-        track: record.track.clone(),
-        desired_state: format!("{:?}", record.desired_state),
-        installed_version: record.installed_version.clone(),
-        current_artifact_path: record
-            .current_artifact_path
-            .as_ref()
-            .map(|path| path.strip_prefix(root).map(Utf8Path::to_string))
-            .transpose()?,
-        usage_count: record.usage_count,
-        removal_prune: record.removal_prune,
-        removal_force: record.removal_force,
-    })
+    let mut records = database.managed_resource_tracks()?;
+    for record in &mut records {
+        record.updated_at.clear();
+        if let Some(path) = &mut record.current_artifact_path {
+            *path = path.strip_prefix(root)?.to_owned();
+        }
+    }
+    Ok(records)
 }
 
 impl ResourceCliSpec {
@@ -180,7 +226,7 @@ pub(crate) fn record_installed_artifact(
     prepare_existing_release(home, track, artifact)?;
     let release = release_path(home, track, artifact);
     point_current_release(home, track, artifact)?;
-    let mut database = Database::open(&pv_paths(home))?;
+    let mut database = Database::open(&PvPaths::for_home(home))?;
     database.record_managed_resource_track_installed(
         &artifact.resource_name,
         track,
@@ -196,7 +242,7 @@ fn point_current_release(
     track: &str,
     artifact: &FixtureArtifact,
 ) -> anyhow::Result<()> {
-    let current = pv_paths(home)
+    let current = PvPaths::for_home(home)
         .resources()
         .join(&artifact.resource_name)
         .join(track)
@@ -214,7 +260,7 @@ pub(crate) fn release_path(
     track: &str,
     artifact: &FixtureArtifact,
 ) -> Utf8PathBuf {
-    pv_paths(home)
+    PvPaths::for_home(home)
         .resources()
         .join(&artifact.resource_name)
         .join(track)
@@ -251,6 +297,22 @@ pub(crate) fn resource_manifest(
     manifest_with_resources(&[single_track(spec.resource_name, default_track, artifacts)])
 }
 
-pub(crate) fn pv_paths(home: &Utf8Path) -> PvPaths {
-    PvPaths::for_home(home.to_path_buf())
+pub(crate) fn outside_project() -> anyhow::Result<(Utf8TempDir, Utf8PathBuf, Utf8PathBuf)> {
+    let tempdir = tempdir()?;
+    let home = tempdir.path().join("home");
+    let current_dir = tempdir.path().join("outside");
+    fs_err::create_dir_all(&current_dir)?;
+    Ok((tempdir, home, current_dir))
+}
+
+pub(crate) struct ClosedStderr;
+
+impl Write for ClosedStderr {
+    fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
