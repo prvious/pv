@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
@@ -19,7 +18,7 @@ const DOWNLOAD_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// How long a download waits after a transient failure before its second attempt.
 pub const DOWNLOAD_RETRY_BACKOFF: Limit =
     Limit::new("download retry backoff", Duration::from_millis(300));
-pub const MAX_PARALLEL_ARTIFACT_DOWNLOADS: usize = 4;
+const MAX_PARALLEL_ARTIFACT_DOWNLOADS: usize = 4;
 
 #[derive(Debug)]
 pub struct ArtifactDownload {
@@ -178,22 +177,19 @@ impl ArtifactDownloader {
         self.remove_stale_downloads();
         let artifacts: Vec<_> = unique.into_values().collect();
         let next = AtomicUsize::new(0);
-        let (sender, receiver) = mpsc::channel();
+        let mut workers = [const { Vec::new() }; MAX_PARALLEL_ARTIFACT_DOWNLOADS];
         thread::scope(|scope| {
-            for _ in 0..artifacts.len().min(MAX_PARALLEL_ARTIFACT_DOWNLOADS) {
+            for downloads in workers.iter_mut().take(artifacts.len()) {
                 scope.spawn(|| {
                     while let Some(&artifact) = artifacts.get(next.fetch_add(1, Ordering::Relaxed))
                     {
                         let result = self.download_artifact(artifact, client, progress);
-                        if sender.send((artifact.download_key(), result)).is_err() {
-                            break;
-                        }
+                        downloads.push((artifact.download_key(), result));
                     }
                 });
             }
         });
-        drop(sender);
-        receiver.into_iter().collect()
+        workers.into_iter().flatten().collect()
     }
 
     fn remove_stale_downloads(&self) {

@@ -7,9 +7,9 @@ use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use resources::testing::{FixtureArtifact, single_track};
 use rustix::fs::{Mode, fchmod};
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use serde_json::Value;
 use state::{Database, PvPaths, fs};
 use tar::Builder;
 
@@ -35,22 +35,17 @@ impl TestArtifact {
     ) -> Result<Self> {
         let mut tar = Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
         tar.append_dir_all(format!("{name}-{version}"), root)?;
-        let archive = tar.into_inner()?.finish()?;
-        let sha256 = format!("{:x}", Sha256::digest(&archive));
-        let file_name = format!("{name}-{version}-any.tar.gz");
-        let url = format!("https://artifacts.example.test/{file_name}");
-        let upstream = version.strip_suffix("-pv1").unwrap_or(version);
-        let artifact = manifest_artifact(version, upstream, &url, &sha256, archive.len() as u64);
-        let resource = json!({
-            "name": name,
-            "default_track": track,
-            "tracks": [{"name": track, "artifacts": [artifact]}],
-        });
+        let mut artifact =
+            FixtureArtifact::new(name, version, "any").with_archive(tar.into_inner()?.finish()?);
+        artifact.entry["published_at"] = "2026-06-08T00:00:00Z".into();
+        let resource = single_track(name, track, &[&artifact]);
+        let url = artifact.entry["url"].as_str().unwrap().to_owned();
+        let sha256 = artifact.entry["sha256"].as_str().unwrap();
         Ok(Self {
-            archive,
+            archive: artifact.bytes,
             url,
             resource,
-            cache_name: format!("{sha256}-{file_name}"),
+            cache_name: format!("{sha256}-{name}-{version}-any.tar.gz"),
         })
     }
 
@@ -67,25 +62,6 @@ pub(crate) fn write_stub(path: &Utf8Path) -> Result<()> {
     file.write_all(b"#!/bin/sh\nexit 0\n")?;
     fchmod(&file, Mode::from_raw_mode(0o755))?;
     Ok(())
-}
-
-pub(crate) fn manifest_artifact(
-    artifact_version: &str,
-    upstream_version: &str,
-    url: &str,
-    sha256: &str,
-    size: u64,
-) -> Value {
-    json!({
-        "artifact_version": artifact_version,
-        "upstream_version": upstream_version,
-        "pv_build_revision": "1",
-        "platform": "any",
-        "url": url,
-        "sha256": sha256,
-        "size": size,
-        "published_at": "2026-06-08T00:00:00Z",
-    })
 }
 
 /// Put the runtime files and the installed-track record at the same release.

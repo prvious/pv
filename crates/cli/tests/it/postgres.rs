@@ -2,8 +2,8 @@ use std::iter;
 use std::process::ExitCode;
 
 use crate::support::resource_cli::{
-    ResourceCliSpec, ScriptedClient, outside_project, prepare_existing_release, release_path,
-    resource_manifest, resource_records,
+    cli_artifact, outside_project, prepare_existing_release, release_path, resource_environment,
+    resource_records,
 };
 use camino::Utf8Path;
 use insta::assert_debug_snapshot;
@@ -15,10 +15,6 @@ use state::{Database, PvPaths};
 use crate::support::daemon_fixture;
 use crate::support::{TestEnvironment, run_pv, tempdir_settings};
 
-const RESOURCE: ResourceCliSpec = ResourceCliSpec {
-    resource_name: "postgres",
-    executable_path: "bin/postgres",
-};
 const DEFAULT_TRACK: &str = "16";
 const NEW_VERSION: &str = "16.4-pv1";
 
@@ -27,18 +23,18 @@ fn prepare_postgres(
     current_dir: &Utf8Path,
     version: &str,
 ) -> anyhow::Result<TestEnvironment> {
-    let artifact = RESOURCE.artifact(version);
+    let artifact = cli_artifact("postgres", version);
     prepare_existing_release(home, DEFAULT_TRACK, &artifact)?;
     let release = release_path(home, DEFAULT_TRACK, &artifact);
     for file in iter::once("bin/initdb").chain(postgres_support_files(TargetPlatform::DarwinArm64))
     {
         pv_fake::write_fixture(&release.join(file), "postgres support file")?;
     }
-    let manifest = resource_manifest(DEFAULT_TRACK, &[&artifact], RESOURCE);
-    Ok(TestEnvironment::for_resources(
+    Ok(resource_environment(
         home,
         current_dir,
-        ScriptedClient::default().with_text(&manifest),
+        DEFAULT_TRACK,
+        &[&artifact],
     ))
 }
 

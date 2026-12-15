@@ -269,7 +269,7 @@ fn logs_resource_filters_canonical_resources_and_aliases() -> anyhow::Result<()>
 fn manifest_with_default_track(resource: &str, older: &str, default: &str) -> String {
     let tracks = [older, default].map(|track| {
         let version = format!("{track}.0-pv1");
-        let artifact = FixtureArtifact::new(resource, &version, "any", "bin/unused");
+        let artifact = FixtureArtifact::new(resource, &version, "any");
         manifest_track(track, &[&artifact])
     });
     manifest_with_resources(&[manifest_resource(resource, default, tracks.into())])

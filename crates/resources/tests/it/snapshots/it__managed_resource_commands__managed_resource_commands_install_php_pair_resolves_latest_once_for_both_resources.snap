@@ -1,6 +1,6 @@
 ---
 source: crates/resources/tests/it/managed_resource_commands.rs
-expression: "(defaults, installed.php, installed.frankenphp, commands.list(None)?,\nclient.text_request_count(),)"
+expression: "(defaults, installed.php, installed.frankenphp, commands.list(None)?,\nprogress.events(),)"
 ---
 (
     PhpTrackDefaults {
@@ -54,5 +54,12 @@ expression: "(defaults, installed.php, installed.frankenphp, commands.list(None)
             usage_count: 0,
         },
     ],
-    1,
+    [
+        "started php 8.4 8.4.8-pv1 total=109",
+        "advanced php 8.4 8.4.8-pv1 downloaded=109/109",
+        "finished php 8.4 8.4.8-pv1 downloaded=109/109",
+        "started frankenphp 8.4 8.4.8-pv1 total=116",
+        "advanced frankenphp 8.4 8.4.8-pv1 downloaded=116/116",
+        "finished frankenphp 8.4 8.4.8-pv1 downloaded=116/116",
+    ],
 )

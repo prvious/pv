@@ -284,17 +284,15 @@ impl ResourceHttpClient for ScriptedClient {
 pub struct FixtureArtifact {
     pub resource_name: String,
     pub version: String,
-    pub executable_path: String,
     pub entry: Value,
     pub bytes: Vec<u8>,
 }
 
 impl FixtureArtifact {
-    pub fn new(resource: &str, version: &str, platform: &str, executable: &str) -> Self {
+    pub fn new(resource: &str, version: &str, platform: &str) -> Self {
         Self {
             resource_name: resource.to_owned(),
             version: version.to_owned(),
-            executable_path: executable.to_owned(),
             bytes: Vec::new(),
             entry: json!({
                 "artifact_version": version,

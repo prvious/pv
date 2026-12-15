@@ -1,7 +1,7 @@
 use crate::support::daemon_fixture;
 use crate::support::resource_cli::{
-    ClosedStderr, ResourceCliSpec, ScriptedClient, outside_project, prepare_existing_release,
-    resource_manifest, resource_records,
+    ClosedStderr, cli_artifact, outside_project, prepare_existing_release, resource_environment,
+    resource_records,
 };
 use crate::support::{TestEnvironment, run_pv, tempdir_settings};
 use camino_tempfile::Utf8TempDir;
@@ -10,10 +10,6 @@ use insta::assert_debug_snapshot;
 use protocol::DaemonResponse;
 use state::{Database, JobsLock, PvPaths};
 
-const RESOURCE: ResourceCliSpec = ResourceCliSpec {
-    resource_name: "mysql",
-    executable_path: "bin/mysqld",
-};
 const DEFAULT_TRACK: &str = "8.0";
 const NEW_VERSION: &str = "8.0.36-pv1";
 
@@ -29,22 +25,19 @@ const DIRECT_ARTIFACT_MUTATIONS: &[&[&str]] = &[
 
 #[test]
 fn direct_artifact_mutations_reject_active_daemon_jobs_lock() -> anyhow::Result<()> {
+    let (tempdir, home, current_dir) = outside_project()?;
+    let paths = PvPaths::for_home(&home);
+    let _jobs_lock = JobsLock::acquire(&paths)?;
+    let environment = TestEnvironment::offline(&home, &current_dir);
     let mut outputs = Vec::new();
-
     for command in DIRECT_ARTIFACT_MUTATIONS {
-        let (tempdir, home, current_dir) = outside_project()?;
-        let paths = PvPaths::for_home(&home);
-        let _jobs_lock = JobsLock::acquire(&paths)?;
-        let environment = TestEnvironment::offline(&home, &current_dir);
-
         let output = run_pv(command, &environment)?;
 
         outputs.push((
             command.join(" "),
             format!("{output:?}").replace(tempdir.path().as_str(), "<tempdir>"),
         ));
-        assert_eq!(environment.client.text_request_count(), 0, "{command:?}");
-        assert_eq!(environment.client.byte_request_count(), 0, "{command:?}");
+        environment.assert_offline();
         let database = Database::open(&paths)?;
         assert!(
             database.managed_resource_tracks()?.is_empty(),
@@ -61,19 +54,10 @@ fn direct_artifact_mutations_reject_active_daemon_jobs_lock() -> anyhow::Result<
 fn mysql_fixture() -> anyhow::Result<(Utf8TempDir, PvPaths, TestEnvironment)> {
     let (tempdir, home, current_dir) = outside_project()?;
     let paths = PvPaths::for_home(&home);
-    let artifact = RESOURCE.artifact(NEW_VERSION);
+    let artifact = cli_artifact("mysql", NEW_VERSION);
     prepare_existing_release(&home, DEFAULT_TRACK, &artifact)?;
     state::fs::ensure_layout(&paths)?;
-    let environment = TestEnvironment::for_resources(
-        &home,
-        &current_dir,
-        ScriptedClient::default().with_text(&resource_manifest(
-            DEFAULT_TRACK,
-            &[&artifact],
-            RESOURCE,
-        )),
-    );
-
+    let environment = resource_environment(&home, &current_dir, DEFAULT_TRACK, &[&artifact]);
     Ok((tempdir, paths, environment))
 }
 

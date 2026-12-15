@@ -27,36 +27,6 @@ use crate::download::{RecordingDownloadProgress, ScriptedClient};
 const TARGET: TargetPlatform = TargetPlatform::DarwinArm64;
 
 #[test]
-fn managed_resource_commands_install_update_list_and_uninstall_redis() -> Result<()> {
-    let (tempdir, paths, commands) = test_commands()?;
-    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
-    let adapter = ResourceAdapter::for_target("redis", TARGET)?;
-    let second_artifact = fixture_artifact("7.2.6-pv1", "second")?;
-    let client = redis_update_client(&second_artifact)?;
-
-    let installed = commands.install(&adapter, TrackSelector::Latest, &client)?;
-    let updated = commands.update(&adapter, &client, &NoDownloadProgress)?;
-    let listed_after_update = commands.list(Some(adapter.resource_name()))?;
-    commands.uninstall(
-        adapter.resource_name(),
-        updated.installs[0].track(),
-        ManagedResourceUninstallOptions::default(),
-    )?;
-    let listed_after_uninstall = commands.list(Some(adapter.resource_name()))?;
-    let state_after_uninstall = Database::open(&paths)?.managed_resource_tracks()?;
-
-    assert_debug_snapshot!((
-        installed,
-        updated,
-        listed_after_update,
-        listed_after_uninstall,
-        state_after_uninstall,
-    ));
-
-    Ok(())
-}
-
-#[test]
 fn managed_resource_commands_install_redis_when_php_has_an_unknown_load_kind() -> Result<()> {
     let (_tempdir, _paths, commands) = test_commands()?;
     let target = TARGET;
@@ -90,25 +60,19 @@ fn managed_resource_commands_install_redis_when_php_has_an_unknown_load_kind() -
 }
 
 #[test]
-fn managed_resource_commands_report_download_progress() -> Result<()> {
-    let tempdir = tempdir()?;
-    let commands_in = |home: &str| {
-        ManagedResourceCommands::new(
-            PvPaths::for_home(tempdir.path().join(home)),
-            MANIFEST_URL,
-            TARGET,
-        )
-    };
-    // Start with a broken release. Progress must bracket its removal and promotion.
-    let release = PvPaths::for_home(tempdir.path().join("install"))
-        .resources()
-        .join("redis/7.2/releases/7.2.5-pv1");
+fn redis_repairs_reuses_and_updates_the_installed_release() -> Result<()> {
+    let (tempdir, paths, commands) = test_commands()?;
+    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let adapter = ResourceAdapter::for_target("redis", TARGET)?;
+    // Start with a broken release. Progress must bracket its removal and promotion.
+    let release = paths.resources().join("redis/7.2/releases/7.2.5-pv1");
+    let first = fixture_artifact("7.2.5-pv1", "first")?;
+    let second = fixture_artifact("7.2.6-pv1", "second")?;
     let executable = adapter.executable_path(&release);
     fs_err::create_dir_all(&executable)?;
     let install_progress = RecordingDownloadProgress::watching(executable);
     let install_client = ObservedClient {
-        client: redis_client(&fixture_artifact("7.2.5-pv1", "first")?),
+        client: redis_client(&first),
         before: |request: Request<'_>| {
             assert_eq!(
                 install_progress.operations().last().unwrap(),
@@ -119,31 +83,48 @@ fn managed_resource_commands_report_download_progress() -> Result<()> {
             )
         },
     };
-    commands_in("install").install_with_progress(
+    let installed = commands.install_with_progress(
         &adapter,
         TrackSelector::Latest,
         &install_client,
         &install_progress,
     )?;
 
+    assert_eq!(
+        fs::read_dir_paths(paths.downloads())?,
+        [paths.downloads().join("manifest.json")]
+    );
+    let client = install_client
+        .client
+        .with_text(&manifest_with_artifacts(&[&first]));
+    let reinstalled = commands.install(&adapter, TrackSelector::Latest, &client)?;
+    assert_eq!(client.byte_request_count(), 1);
+
     let update_progress = RecordingDownloadProgress::default();
-    let update_commands = commands_in("update");
-    let update_client = redis_update_client(&fixture_artifact("7.2.6-pv1", "second")?)?;
-    update_commands.install(&adapter, TrackSelector::Latest, &update_client)?;
-    update_commands.update(&adapter, &update_client, &update_progress)?;
-
-    let php_pair_progress = RecordingDownloadProgress::default();
-    commands_in("php-pair").install_php_pair(
-        TrackSelector::Latest,
-        &php_client(&php_pair()?, None),
-        &php_pair_progress,
+    let client = client
+        .with_text(&manifest_with_artifacts(&[&first, &second]))
+        .with_bytes(&second.bytes);
+    let updated = commands.update(&adapter, &client, &update_progress)?;
+    let listed_after_update = commands.list(Some(adapter.resource_name()))?;
+    commands.uninstall(
+        adapter.resource_name(),
+        updated.installs[0].track(),
+        ManagedResourceUninstallOptions::default(),
     )?;
+    let listed_after_uninstall = commands.list(Some(adapter.resource_name()))?;
+    let state_after_uninstall = Database::open(&paths)?.managed_resource_tracks()?;
 
-    assert_debug_snapshot!([
-        ("install", install_progress.events()),
-        ("update", update_progress.events()),
-        ("php_pair", php_pair_progress.events()),
-    ]);
+    assert_eq!(client.byte_request_count(), 2);
+    assert_debug_snapshot!((
+        installed,
+        install_progress.events(),
+        reinstalled,
+        updated,
+        update_progress.events(),
+        listed_after_update,
+        listed_after_uninstall,
+        state_after_uninstall,
+    ));
 
     Ok(())
 }
@@ -300,43 +281,36 @@ fn managed_resource_commands_install_rolls_back_artifact_when_installed_state_wr
 }
 
 #[test]
-fn managed_resource_commands_keep_installed_state_when_update_validation_fails() -> Result<()> {
-    let (tempdir, _paths, commands) = test_commands()?;
-    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
-    let adapter = ResourceAdapter::for_target("redis", TARGET)?;
-    let broken_artifact = runtime_fixture_artifact("redis", "7.2.6-pv1", "README.md", "broken")?;
-    let client = redis_update_client(&broken_artifact)?;
-
-    let installed = commands.install(&adapter, TrackSelector::Latest, &client)?;
-    let failed_update = commands.update(&adapter, &client, &NoDownloadProgress);
-    let listed_after_failure = commands.list(Some(adapter.resource_name()))?;
-
-    assert_debug_snapshot!((installed, failed_update, listed_after_failure,));
-
-    Ok(())
-}
-
-#[test]
-fn managed_resource_commands_reject_update_when_current_pointer_is_missing() -> Result<()> {
+fn redis_update_failures_keep_the_installed_track() -> Result<()> {
     let (tempdir, paths, commands) = test_commands()?;
     let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let adapter = ResourceAdapter::for_target("redis", TARGET)?;
     let first_artifact = fixture_artifact("7.2.5-pv1", "first")?;
+    let client = redis_client(&first_artifact);
+    let installed = commands.install(&adapter, TrackSelector::Latest, &client)?;
+    let listed = commands.list(Some(adapter.resource_name()))?;
+    let current = current_path(&paths, "redis", "7.2");
+    let target = symlink_target(&current)?;
+
+    let broken = runtime_fixture_artifact("redis", "7.2.6-pv1", "README.md", "broken")?;
+    let client = client
+        .with_text(&manifest_with_artifacts(&[&first_artifact, &broken]))
+        .with_bytes(&broken.bytes);
+    let invalid = commands.update(&adapter, &client, &NoDownloadProgress);
+    assert_eq!(symlink_target(&current)?, target);
+    assert_eq!(commands.list(Some(adapter.resource_name()))?, listed);
+    assert_eq!(client.byte_request_count(), 2);
+
     let second_artifact = fixture_artifact("8.0.1-pv1", "8.0")?;
-    let first_manifest = manifest_with_artifacts(&[&first_artifact]);
     let second_manifest =
         manifest_with_resources(&[single_track("redis", "8.0", &[&second_artifact])]);
-    let client = ScriptedClient::default()
-        .with_text(&first_manifest)
-        .with_bytes(&first_artifact.bytes)
+    let client = client
         .with_text(&second_manifest)
         .with_text(&second_manifest)
         .with_bytes(&second_artifact.bytes);
-    let installed = commands.install(&adapter, TrackSelector::Latest, &client)?;
-    fs::remove_file(&current_path(&paths, "redis", "7.2"))?;
+    fs::remove_file(&current)?;
 
     let checked = commands.check_updates(&client)?;
-    assert_debug_snapshot!(checked);
     let failed_update = commands.update(&adapter, &client, &NoDownloadProgress);
     let snapshot = commands.manifest_snapshot(AllowCached, &client, &NoDownloadProgress)?;
     let download_client = ScriptedClient::default().with_bytes(&second_artifact.bytes);
@@ -346,27 +320,18 @@ fn managed_resource_commands_reject_update_when_current_pointer_is_missing() -> 
         &download_client,
         &NoDownloadProgress,
     );
-    let listed_after_failure = commands.list(Some(adapter.resource_name()))?;
-
-    for result in [failed_update, failed_prefetched_update] {
-        assert!(
-            matches!(
-                &result,
-                Err(ManagedResourceCommandError::Resources(
-                    ResourcesError::InvalidArtifactLayout { resource, .. }
-                )) if resource == "redis"
-            ),
-            "{result:?}"
-        );
-    }
+    assert_eq!(commands.list(Some(adapter.resource_name()))?, listed);
     assert!(fs::path_entry_exists(installed.current_artifact_path())?);
-    assert_eq!(client.byte_request_count(), 1);
+    assert_eq!(client.byte_request_count(), 2);
     assert_eq!(download_client.byte_request_count(), 0);
-    assert_eq!(listed_after_failure.len(), 1);
-    assert_eq!(
-        listed_after_failure[0].installed_version.as_str(),
-        "7.2.5-pv1"
-    );
+    assert_debug_snapshot!((
+        installed,
+        invalid,
+        checked,
+        failed_update,
+        failed_prefetched_update,
+        listed
+    ));
 
     Ok(())
 }
@@ -748,8 +713,8 @@ fn managed_resource_commands_install_php_pair_resolves_latest_once_for_both_reso
             .with_bytes(&php_84_artifact.bytes)
             .with_bytes(&frankenphp_84_artifact.bytes);
 
-        let installed =
-            commands.install_php_pair(TrackSelector::Latest, &client, &NoDownloadProgress)?;
+        let progress = RecordingDownloadProgress::default();
+        let installed = commands.install_php_pair(TrackSelector::Latest, &client, &progress)?;
         assert_eq!(client.text_request_count(), 1);
         assert_eq!(
             installed.php.artifact_version().as_str(),
@@ -769,7 +734,7 @@ fn managed_resource_commands_install_php_pair_resolves_latest_once_for_both_reso
                 installed.php,
                 installed.frankenphp,
                 commands.list(None)?,
-                client.text_request_count(),
+                progress.events(),
             ));
         }
 
@@ -1069,59 +1034,49 @@ fn update_php_pair_failures_preserve_installed_state() -> Result<()> {
 }
 
 #[test]
-fn managed_resource_commands_uninstall_php_pair_records_both_removal_intents() -> Result<()> {
+fn php_pair_removal_is_atomic_and_requires_force_when_in_use() -> Result<()> {
     let (tempdir, paths, commands) = test_commands()?;
     let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
-    let client = php_client(&php_pair()?, None);
+    let [php, frankenphp] = php_pair()?;
+    let manifest = manifest_with_resources(&[
+        single_track("php", "8.4", &[&php]),
+        single_track("frankenphp", "8.4", &[&frankenphp]),
+    ]);
+    let client = ScriptedClient::default()
+        .with_text(&manifest)
+        .with_bytes(&php.bytes);
+    let installed = commands.install(&php_adapter()?, TrackSelector::Latest, &client)?;
+    let database = Database::open(&paths)?;
+    let refused = || -> Result<_> {
+        let before = database.managed_resource_tracks()?;
+        let error = commands
+            .uninstall_php_pair(
+                installed.track(),
+                ManagedResourceUninstallOptions::default(),
+            )
+            .unwrap_err();
+        assert_eq!(database.managed_resource_tracks()?, before);
+        Ok((error, before))
+    };
+    let missing_worker = refused()?;
 
+    let client = client.with_text(&manifest).with_bytes(&frankenphp.bytes);
     commands.install_php_pair(TrackSelector::Latest, &client, &NoDownloadProgress)?;
+    set_usage_count(&paths, "frankenphp", "8.4", 2)?;
+    let busy_worker = refused()?;
+
     commands.uninstall_php_pair(
-        &TrackName::new("8.4")?,
+        installed.track(),
         ManagedResourceUninstallOptions {
             prune: true,
             force: true,
         },
     )?;
-    let state_after_uninstall = Database::open(&paths)?.managed_resource_tracks()?;
-
-    assert_debug_snapshot!(state_after_uninstall);
-
-    Ok(())
-}
-
-#[test]
-fn managed_resource_commands_uninstall_php_pair_refusal_leaves_php_installed() -> Result<()> {
-    let tempdir = tempdir()?;
-    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
-    let mut results = Vec::new();
-
-    for case in ["missing_frankenphp", "in_use_frankenphp"] {
-        let root = tempdir.path().join(case);
-        let paths = PvPaths::for_home(root.join("home"));
-        let commands = ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TARGET);
-        let client = php_client(&php_pair()?, None);
-        if case == "missing_frankenphp" {
-            commands.install(&php_adapter()?, TrackSelector::Latest, &client)?;
-        } else {
-            commands.install_php_pair(TrackSelector::Latest, &client, &NoDownloadProgress)?;
-            set_usage_count(&paths, "frankenphp", "8.4", 2)?;
-        }
-
-        let state_before_uninstall = Database::open(&paths)?.managed_resource_tracks()?;
-        let result = commands.uninstall_php_pair(
-            &TrackName::new("8.4")?,
-            ManagedResourceUninstallOptions::default(),
-        );
-        assert_eq!(
-            Database::open(&paths)?.managed_resource_tracks()?,
-            state_before_uninstall,
-            "{case}"
-        );
-        results.push((case, result, state_before_uninstall));
-    }
-
-    assert_debug_snapshot!(results);
-
+    assert_debug_snapshot!((
+        missing_worker,
+        busy_worker,
+        database.managed_resource_tracks()?
+    ));
     Ok(())
 }
 
@@ -1278,32 +1233,6 @@ fn managed_resource_commands_install_reports_cached_manifest_fallback() -> Resul
 }
 
 #[test]
-fn managed_resource_commands_install_uses_existing_release_without_downloading_again() -> Result<()>
-{
-    let (tempdir, paths, commands) = test_commands()?;
-    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
-    let adapter = ResourceAdapter::for_target("redis", TARGET)?;
-    let artifact = fixture_artifact("7.2.5-pv1", "first")?;
-    let manifest = manifest_with_artifacts(&[&artifact]);
-    let client = ScriptedClient::default()
-        .with_text(&manifest)
-        .with_bytes(&artifact.bytes)
-        .with_text(&manifest);
-
-    let installed = commands.install(&adapter, TrackSelector::Latest, &client)?;
-    assert_eq!(
-        fs::read_dir_paths(paths.downloads())?,
-        [paths.downloads().join("manifest.json")]
-    );
-    let reinstalled = commands.install(&adapter, TrackSelector::Latest, &client)?;
-    let artifact_download_count = client.byte_request_count();
-
-    assert_debug_snapshot!((installed, reinstalled, artifact_download_count,));
-
-    Ok(())
-}
-
-#[test]
 fn managed_resource_commands_uninstall_rejects_in_use_tracks_without_force() -> Result<()> {
     let (tempdir, paths, commands) = test_commands()?;
     let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
@@ -1406,7 +1335,7 @@ fn runtime_fixture_artifact(
     };
     let path = format!("{resource_name}-{version}-{platform}/{executable_path}");
     let bytes = archive_bytes([TarEntry::File(&path, 0o755, marker.as_bytes())])?;
-    Ok(FixtureArtifact::new(resource_name, version, platform, executable_path).with_archive(bytes))
+    Ok(FixtureArtifact::new(resource_name, version, platform).with_archive(bytes))
 }
 
 fn composer_fixture_artifact(version: &str, marker: &str) -> Result<FixtureArtifact> {
@@ -1422,13 +1351,6 @@ fn redis_client(artifact: &FixtureArtifact) -> ScriptedClient {
     ScriptedClient::default()
         .with_text(&manifest_with_artifacts(&[artifact]))
         .with_bytes(&artifact.bytes)
-}
-
-fn redis_update_client(next: &FixtureArtifact) -> Result<ScriptedClient> {
-    let installed = fixture_artifact("7.2.5-pv1", "first")?;
-    Ok(redis_client(&installed)
-        .with_text(&manifest_with_artifacts(&[&installed, next]))
-        .with_bytes(&next.bytes))
 }
 
 fn php_pair() -> Result<[FixtureArtifact; 2]> {

@@ -1,6 +1,6 @@
 ---
 source: crates/resources/tests/it/managed_resource_commands.rs
-expression: "(installed, updated, listed_after_update, listed_after_uninstall,\nstate_after_uninstall,)"
+expression: "(installed, install_progress.events(), reinstalled, updated,\nupdate_progress.events(), listed_after_update, listed_after_uninstall,\nstate_after_uninstall,)"
 ---
 (
     ManagedResourceInstall {
@@ -16,6 +16,32 @@ expression: "(installed, updated, listed_after_update, listed_after_uninstall,\n
             track_dir: "<tempdir>/home/.pv/resources/redis/7.2",
             previous_release: None,
             release_existed_before: false,
+        },
+    },
+    [
+        "install redis:7.2:7.2.5-pv1 started, executable: directory",
+        "install redis:7.2:7.2.5-pv1 skipped, executable: absent",
+        "started redis 7.2 7.2.5-pv1 total=125",
+        "advanced redis 7.2 7.2.5-pv1 downloaded=125/125",
+        "finished redis 7.2 7.2.5-pv1 downloaded=125/125",
+        "install redis:7.2:7.2.5-pv1 started, executable: absent",
+        "install redis:7.2:7.2.5-pv1 succeeded, executable: file",
+    ],
+    ManagedResourceInstall {
+        manifest_source: Latest,
+        revoked_latest: None,
+        downloaded_from_cache: false,
+        download_path: None,
+        artifact_install: ArtifactInstall {
+            resource_name: ResourceName("redis"),
+            track: TrackName("7.2"),
+            artifact_version: ArtifactVersion("7.2.5-pv1"),
+            release_path: "<tempdir>/home/.pv/resources/redis/7.2/releases/7.2.5-pv1",
+            track_dir: "<tempdir>/home/.pv/resources/redis/7.2",
+            previous_release: Some(
+                ArtifactVersion("7.2.5-pv1"),
+            ),
+            release_existed_before: true,
         },
     },
     ManagedResourceUpdate {
@@ -40,6 +66,11 @@ expression: "(installed, updated, listed_after_update, listed_after_uninstall,\n
         ],
         blocked_tracks: [],
     },
+    [
+        "started redis 7.2 7.2.6-pv1 total=126",
+        "advanced redis 7.2 7.2.6-pv1 downloaded=126/126",
+        "finished redis 7.2 7.2.6-pv1 downloaded=126/126",
+    ],
     [
         ManagedResourceTrack {
             resource_name: ResourceName("redis"),

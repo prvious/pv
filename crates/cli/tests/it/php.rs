@@ -580,16 +580,7 @@ fn php_install_uses_manifest_default_and_installs_pair_without_network() -> anyh
     let (tempdir, home, current_dir) = outside_project()?;
     let environment = php84_environment(&home, &current_dir)?;
 
-    let output = run_pv(&["php:install"], &environment)?;
-    let database = Database::open(&PvPaths::for_home(&home))?;
-    let records = resource_records(&database, tempdir.path())?;
-
-    assert_debug_snapshot!((
-        output,
-        records,
-        environment.client.text_request_count(),
-        environment.client.byte_request_count(),
-    ));
+    assert_debug_snapshot!(environment.run_resource(&["php:install"], tempdir.path())?);
 
     Ok(())
 }
@@ -623,17 +614,7 @@ fn php_install_warns_when_newest_artifact_is_revoked() -> anyhow::Result<()> {
             .with_text(&manifest),
     );
 
-    let output = run_pv(&["php:install", "8.4"], &environment)?;
-    let database = Database::open(&PvPaths::for_home(&home))?;
-    let records = resource_records(&database, tempdir.path())?;
-
-    assert_eq!(environment.client.byte_request_count(), 0);
-    assert_debug_snapshot!((
-        output,
-        records,
-        environment.client.text_request_count(),
-        environment.client.byte_request_count(),
-    ));
+    assert_debug_snapshot!(environment.run_resource(&["php:install", "8.4"], tempdir.path())?);
 
     let mut stdout = Vec::new();
     let exit_code = run_with_environment(
@@ -653,16 +634,7 @@ fn php_update_reports_missing_daemon_after_resource_update() -> anyhow::Result<(
     PhpPair::new("8.4", "8.4.7-pv1").record(&home)?;
     let environment = php84_environment(&home, &current_dir)?;
 
-    let output = run_pv(&["php:update"], &environment)?;
-    let database = Database::open(&PvPaths::for_home(&home))?;
-    let records = resource_records(&database, tempdir.path())?;
-
-    assert_debug_snapshot!((
-        output,
-        records,
-        environment.client.text_request_count(),
-        environment.client.byte_request_count(),
-    ));
+    assert_debug_snapshot!(environment.run_resource(&["php:update"], tempdir.path())?);
 
     Ok(())
 }

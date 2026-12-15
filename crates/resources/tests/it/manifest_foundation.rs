@@ -166,7 +166,7 @@ fn manifest_rejects_invalid_artifact_urls() {
 #[test]
 fn manifest_rejects_invalid_manifests() -> Result<()> {
     // Control: the PHP manifest the php_extensions cases mutate parses, keeping metadata order.
-    let mut artifact = FixtureArtifact::new("php", "8.4.20-pv1", "darwin-arm64", "bin/php");
+    let mut artifact = FixtureArtifact::new("php", "8.4.20-pv1", "darwin-arm64");
     let extensions = json!([
         {"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"},
         {"name":"xdebug","load_kind":"zend_extension","path":"lib/php/extensions/xdebug.so"}
@@ -337,7 +337,7 @@ fn artifacts(document: &mut Value) -> &mut Vec<Value> {
 }
 
 fn redis(version: &str, platform: &str) -> FixtureArtifact {
-    FixtureArtifact::new("redis", version, platform, "bin/redis-server")
+    FixtureArtifact::new("redis", version, platform)
 }
 
 fn valid_manifest() -> Value {
@@ -346,12 +346,7 @@ fn valid_manifest() -> Value {
         single_track(
             "composer",
             "2",
-            &[&FixtureArtifact::new(
-                "composer",
-                "2.8.0-pv1",
-                "any",
-                "composer.phar",
-            )],
+            &[&FixtureArtifact::new("composer", "2.8.0-pv1", "any")],
         ),
     ])
 }
@@ -359,9 +354,8 @@ fn valid_manifest() -> Value {
 fn selection_manifest() -> Value {
     let mut older = redis("7.2.4-pv1", "darwin-arm64");
     older.entry["published_at"] = json!("2026-05-25T14:30:00Z");
-    let composer = FixtureArtifact::new("composer", "2.8.0-pv1", "any", "composer.phar")
-        .revoked("bad package");
-    let mut rebuild = FixtureArtifact::new("composer", "2.8.0-pv2", "any", "composer.phar");
+    let composer = FixtureArtifact::new("composer", "2.8.0-pv1", "any").revoked("bad package");
+    let mut rebuild = FixtureArtifact::new("composer", "2.8.0-pv2", "any");
     rebuild.entry["upstream_version"] = json!("2.8.0");
     rebuild.entry["pv_build_revision"] = json!("pv2");
     manifest_document(&[

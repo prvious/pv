@@ -1981,9 +1981,7 @@ pub(crate) mod tests {
     };
     use tokio::task::JoinHandle;
 
-    use crate::artifact_fixture::{
-        TestArtifact, manifest_artifact, seed_mailpit_ports, seed_release, write_stub,
-    };
+    use crate::artifact_fixture::{TestArtifact, seed_mailpit_ports, seed_release, write_stub};
     use crate::gateway::{ProjectGatewayReconciliationOutcome, reconcile_project_gateway_runtimes};
     use crate::managed_resources::{MailpitRuntimeAdapter, OFFLINE_MANIFEST_URL};
     use crate::test_host::{
@@ -3685,12 +3683,9 @@ pub(crate) mod tests {
 
             let composer = composer_update()?;
             let next = "8.5.1-pv1";
-            let mut caddy =
-                FixtureArtifact::new("caddy", CADDY_TEST_ARTIFACT_VERSION, "any", "bin/caddy");
-            let mut php = FixtureArtifact::new("php", next, "any", "bin/php");
-            let worker = |version: &str| {
-                FixtureArtifact::new("frankenphp", version, "any", "bin/frankenphp")
-            };
+            let mut caddy = FixtureArtifact::new("caddy", CADDY_TEST_ARTIFACT_VERSION, "any");
+            let mut php = FixtureArtifact::new("php", next, "any");
+            let worker = |version: &str| FixtureArtifact::new("frankenphp", version, "any");
             let mut frankenphp = worker(PHP_TEST_ARTIFACT_VERSION);
             match case {
                 Case::MissingPointer => {
@@ -3771,19 +3766,10 @@ pub(crate) mod tests {
         let (_tempdir, paths) = test_home()?;
 
         let composer = composer_update()?;
-        let caddy_update_url = "https://artifacts.example.test/caddy-2.11.5-pv1-any.tar.gz";
+        let caddy = FixtureArtifact::new("caddy", "2.11.5-pv1", "any");
         let manifest = manifest(&[
             composer.resource,
-            json!({
-                "name": "caddy",
-                "default_track": CADDY_TEST_TRACK,
-                "tracks": [{
-                    "name": CADDY_TEST_TRACK,
-                    "artifacts": [manifest_artifact(
-                        "2.11.5-pv1", "2.11.5", caddy_update_url, &"0".repeat(64), 1,
-                    )],
-                }],
-            }),
+            single_track("caddy", CADDY_TEST_TRACK, &[&caddy]),
         ]);
         seed_installed_stub(
             &paths,

@@ -24,7 +24,7 @@ fn install_archive(
     let target = TargetPlatform::new("darwin-arm64")?;
     let adapter = ResourceAdapter::for_target("redis", target)?;
     let track = TrackName::new("7.2")?;
-    let artifact = FixtureArtifact::new("redis", version, "darwin-arm64", "bin/redis-server");
+    let artifact = FixtureArtifact::new("redis", version, "darwin-arm64");
     let manifest = ArtifactManifest::parse(&manifest_with_resources(&[single_track(
         "redis",
         "7.2",

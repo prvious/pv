@@ -9,9 +9,14 @@ use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::Utf8TempDir;
 use cli::{Answer, Environment, Prompt};
 use resources::{ResourceHttpClient, TargetPlatform, testing::ScriptedClient};
-use state::{PvPaths, RuntimeLifecycleLock, StateError, testing::test_home};
+use state::{
+    Database, ManagedResourceTrackRecord, PvPaths, RuntimeLifecycleLock, StateError,
+    testing::test_home,
+};
 
 use super::prompts::{ScriptedPrompts, Step};
+use super::resource_cli::resource_records;
+use super::{RunOutput, run_pv};
 
 #[derive(Debug, Default)]
 pub(crate) struct TestEnvironment {
@@ -92,6 +97,22 @@ impl TestEnvironment {
     pub(crate) fn opened_urls(&self) -> Vec<String> {
         self.opened_urls.borrow().clone()
     }
+
+    pub(crate) fn run_resource(
+        &self,
+        args: &[&str],
+        root: &Utf8Path,
+    ) -> anyhow::Result<(RunOutput, Vec<ManagedResourceTrackRecord>, usize, usize)> {
+        let output = run_pv(args, self)?;
+        let database = Database::open(&PvPaths::for_home(&self.home))?;
+        Ok((
+            output,
+            resource_records(&database, root)?,
+            self.client.text_request_count(),
+            self.client.byte_request_count(),
+        ))
+    }
+
     pub(crate) fn assert_offline(&self) {
         assert_eq!(self.client.text_request_count(), 0);
         assert_eq!(self.client.byte_request_count(), 0);

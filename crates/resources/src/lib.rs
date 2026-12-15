@@ -32,8 +32,8 @@ pub use command::{
 };
 pub use download::{
     ArtifactDownload, ArtifactDownloader, DOWNLOAD_RETRY_BACKOFF, DownloadProgress,
-    DownloadProgressEvent, MAX_PARALLEL_ARTIFACT_DOWNLOADS, NoDownloadProgress, ResourceOperation,
-    ResourceOperationEvent, ResourceOperationOutcome,
+    DownloadProgressEvent, NoDownloadProgress, ResourceOperation, ResourceOperationEvent,
+    ResourceOperationOutcome,
 };
 pub use endpoint::{
     ARTIFACT_MANIFEST_URL_BUILD_ENV, STABLE_ARTIFACT_MANIFEST_URL, default_artifact_manifest_url,

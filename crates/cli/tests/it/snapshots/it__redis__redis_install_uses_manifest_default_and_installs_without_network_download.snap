@@ -9,7 +9,7 @@ expression: "(output, records, environment.text_request_count(),\nenvironment.by
                 0,
             ),
         ),
-        stdout: "Installed Redis track 7 (7.2.5-pv1)\n",
+        stdout: "Installed Redis track 7 (7.2.4-pv1)\n",
         stderr: "warning: skipping unknown platform `windows-amd64` at `manifest.resources.0.tracks.0.artifacts.0`\nwarning: PV daemon is not running; reconciliation will run after `pv setup` starts it\n",
     },
     [
@@ -18,10 +18,10 @@ expression: "(output, records, environment.text_request_count(),\nenvironment.by
             track: "7",
             desired_state: Installed,
             installed_version: Some(
-                "7.2.5-pv1",
+                "7.2.4-pv1",
             ),
             current_artifact_path: Some(
-                "home/.pv/resources/redis/7/releases/7.2.5-pv1",
+                "home/.pv/resources/redis/7/releases/7.2.4-pv1",
             ),
             env: {},
             usage_count: 0,

@@ -1,13 +1,11 @@
+use crate::support::TestEnvironment;
 use std::io::{self, Write};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
 pub(crate) use resources::testing::ScriptedClient;
 use resources::testing::{FixtureArtifact, manifest_with_resources, single_track};
-use state::{
-    Database, ManagedResourceTrackInstallInput, ManagedResourceTrackRecord, PortRequest, PvPaths,
-    RuntimeObservedStatus, RuntimeSubject, fs,
-};
+use state::{Database, ManagedResourceTrackInstallInput, ManagedResourceTrackRecord, PvPaths, fs};
 
 pub(crate) const REPORT_TRACKS: [(&str, &str, &str); 6] = [
     ("php", "8.4", "8.4.8-pv1"),
@@ -41,12 +39,6 @@ pub(crate) fn seed_installed_tracks<'a>(
     Ok(database)
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct ResourceCliSpec {
-    pub(crate) resource_name: &'static str,
-    pub(crate) executable_path: &'static str,
-}
-
 pub(crate) fn resource_records(
     database: &Database,
     root: &Utf8Path,
@@ -61,17 +53,10 @@ pub(crate) fn resource_records(
     Ok(records)
 }
 
-impl ResourceCliSpec {
-    pub(crate) fn artifact(self, version: &str) -> FixtureArtifact {
-        let mut artifact = FixtureArtifact::new(
-            self.resource_name,
-            version,
-            "darwin-arm64",
-            self.executable_path,
-        );
-        artifact.entry["published_at"] = "2026-05-26T13:30:00Z".into();
-        artifact
-    }
+pub(crate) fn cli_artifact(name: &str, version: &str) -> FixtureArtifact {
+    let mut artifact = FixtureArtifact::new(name, version, "darwin-arm64");
+    artifact.entry["published_at"] = "2026-05-26T13:30:00Z".into();
+    artifact
 }
 
 pub(crate) fn prepare_existing_release(
@@ -79,7 +64,13 @@ pub(crate) fn prepare_existing_release(
     track: &str,
     artifact: &FixtureArtifact,
 ) -> anyhow::Result<()> {
-    let executable = release_path(home, track, artifact).join(&artifact.executable_path);
+    let release = release_path(home, track, artifact);
+    let executable = match artifact.resource_name.as_str() {
+        "mysql" => release.join("bin/mysqld"),
+        "redis" => release.join("bin/redis-server"),
+        "composer" => release.join("composer.phar"),
+        name => release.join("bin").join(name),
+    };
     pv_fake::write_fixture(&executable, "fixture executable\n")
 }
 
@@ -90,8 +81,14 @@ pub(crate) fn record_installed_artifact(
 ) -> anyhow::Result<Utf8PathBuf> {
     prepare_existing_release(home, track, artifact)?;
     let release = release_path(home, track, artifact);
-    point_current_release(home, track, artifact)?;
-    let mut database = Database::open(&PvPaths::for_home(home))?;
+    let paths = PvPaths::for_home(home);
+    let current = paths
+        .resources()
+        .join(&artifact.resource_name)
+        .join(track)
+        .join("current");
+    fs::symlink_file(&Utf8Path::new("releases").join(&artifact.version), &current)?;
+    let mut database = Database::open(&paths)?;
     database.record_managed_resource_track_installed(
         &artifact.resource_name,
         track,
@@ -100,24 +97,6 @@ pub(crate) fn record_installed_artifact(
     )?;
 
     Ok(release)
-}
-
-fn point_current_release(
-    home: &Utf8Path,
-    track: &str,
-    artifact: &FixtureArtifact,
-) -> anyhow::Result<()> {
-    let current = PvPaths::for_home(home)
-        .resources()
-        .join(&artifact.resource_name)
-        .join(track)
-        .join("current");
-    fs::symlink_file(
-        &Utf8PathBuf::from(format!("releases/{}", artifact.version)),
-        &current,
-    )?;
-
-    Ok(())
 }
 
 pub(crate) fn release_path(
@@ -133,33 +112,19 @@ pub(crate) fn release_path(
         .join(&artifact.version)
 }
 
-pub(crate) fn seed_running_resource(
-    paths: &PvPaths,
+pub(crate) fn resource_environment(
+    home: &Utf8Path,
+    current_dir: &Utf8Path,
     track: &str,
-    port_name: &str,
-    port: u16,
-    spec: ResourceCliSpec,
-) -> anyhow::Result<()> {
-    let mut database = Database::open(paths)?;
-    database.assign_port(
-        PortRequest::resource(spec.resource_name, track, port_name, port),
-        |_| true,
-    )?;
-    database.record_runtime_observed_snapshot(
-        RuntimeSubject::resource(spec.resource_name, track),
-        RuntimeObservedStatus::Running,
-        Some("Managed Resource runtime is ready"),
-    )?;
-
-    Ok(())
-}
-
-pub(crate) fn resource_manifest(
-    default_track: &str,
     artifacts: &[&FixtureArtifact],
-    spec: ResourceCliSpec,
-) -> String {
-    manifest_with_resources(&[single_track(spec.resource_name, default_track, artifacts)])
+) -> TestEnvironment {
+    let manifest =
+        manifest_with_resources(&[single_track(&artifacts[0].resource_name, track, artifacts)]);
+    TestEnvironment::for_resources(
+        home,
+        current_dir,
+        ScriptedClient::default().with_text(&manifest),
+    )
 }
 
 pub(crate) fn outside_project() -> anyhow::Result<(Utf8TempDir, Utf8PathBuf, Utf8PathBuf)> {

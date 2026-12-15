@@ -16,7 +16,7 @@ use crate::support::resource_cli::{
 use crate::support::{TestEnvironment, acme_project, register_project, run_pv, tempdir_settings};
 
 fn composer_artifact() -> FixtureArtifact {
-    FixtureArtifact::new("composer", "2.8.1-pv1", "any", "composer.phar")
+    FixtureArtifact::new("composer", "2.8.1-pv1", "any")
 }
 
 #[test]
@@ -70,19 +70,12 @@ fn composer_install_uses_global_or_manifest_php_track() -> anyhow::Result<()> {
             ))
         };
         let environment = prepare(&home)?;
-        let output = run_pv(&["composer:install"], &environment)?;
-        let records =
-            resource_records(&Database::open(&PvPaths::for_home(&home))?, tempdir.path())?;
         let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
         assert_debug_snapshot!(
             name,
-            (
-                output,
-                records,
-                environment.client.text_request_count(),
-                environment.client.byte_request_count(),
-            )
+            environment.run_resource(&["composer:install"], tempdir.path())?
         );
+
         if global.is_none() {
             let terminal = prepare(&tempdir.path().join("terminal-home"))?
                 .on_terminal(100)

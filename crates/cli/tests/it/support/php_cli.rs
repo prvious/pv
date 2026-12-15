@@ -27,9 +27,7 @@ impl PhpPair {
     }
 
     pub(crate) fn for_target(track: &'static str, version: &str, target: TargetPlatform) -> Self {
-        let artifact = |name: &str| {
-            FixtureArtifact::new(name, version, target.as_str(), &format!("bin/{name}"))
-        };
+        let artifact = |name: &str| FixtureArtifact::new(name, version, target.as_str());
         Self {
             track,
             php: artifact("php"),

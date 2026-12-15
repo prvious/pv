@@ -182,7 +182,7 @@ struct GatedArtifactClient {
     inner: ScriptedClient,
     active: AtomicUsize,
     peak: AtomicUsize,
-    started: mpsc::Sender<mpsc::Sender<()>>,
+    started: tokio::sync::mpsc::UnboundedSender<mpsc::Sender<()>>,
 }
 
 impl resources::ResourceHttpClient for GatedArtifactClient {
@@ -196,8 +196,12 @@ impl resources::ResourceHttpClient for GatedArtifactClient {
         // The test holds the first batch. Closing its receiver frees later downloads.
         let (release, gate) = mpsc::channel();
         if self.started.send(release).is_ok() {
-            gate.recv_timeout(Duration::from_secs(5))
-                .expect("held download was not released");
+            // If the check fails, dropping the release handle also frees the worker.
+            assert_ne!(
+                gate.recv_timeout(Duration::from_secs(15)),
+                Err(mpsc::RecvTimeoutError::Timeout),
+                "held download was not released"
+            );
         }
         let result = self.inner.download(url, writer);
         self.active.fetch_sub(1, Ordering::SeqCst);
@@ -1352,78 +1356,69 @@ async fn system_reconciliation_installs_desired_setup_defaults_without_starting_
     let database = desired_setup_tracks(&paths, &setup_default_tracks)?;
     reconcile_system_resources(&paths, &offline_catalog()?).await?;
 
-    for fixture in SETUP_DEFAULTS {
-        assert_default_install(&database, fixture.key(), Some(fixture.artifact_version))?;
-    }
-    assert_no_default_runtimes(&database, &paths, &setup_default_tracks)
+    assert_idle_setup_defaults(&database, &paths)
 }
 
-#[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "test runs the blocking install plan on a thread so downloads can be gate-controlled"
-)]
-fn system_setup_default_downloads_are_parallel_and_bounded_at_four() -> Result<()> {
+fn assert_idle_setup_defaults(database: &Database, paths: &PvPaths) -> Result<()> {
+    assert_setup_installs(database, &SETUP_DEFAULTS, &[])?;
+    assert_no_default_runtimes(database, paths, &SETUP_DEFAULTS.map(SetupDefault::key))
+}
+
+#[tokio::test]
+async fn system_setup_adds_caddy_and_limits_default_downloads_to_four() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let (manifest, archives) = remote_setup_default_fixtures(tempdir.path(), &SETUP_DEFAULTS)?;
-    let (catalog, installs) = setup_plan(&paths, &SETUP_DEFAULTS.map(SetupDefault::key))?;
-
-    let (started, downloads) = mpsc::channel();
+    // Existing homes without Caddy still need the gateway.
+    let mut tracks = SETUP_DEFAULTS.map(SetupDefault::key).to_vec();
+    tracks.retain(|&track| track != DEFAULT_CADDY.key());
+    let database = desired_setup_tracks(&paths, &tracks)?;
+    let (started, mut downloads) = tokio::sync::mpsc::unbounded_channel();
     let client = Arc::new(GatedArtifactClient {
         inner: ScriptedClient::serving(manifest, archives),
         active: AtomicUsize::new(0),
         peak: AtomicUsize::new(0),
         started,
     });
-    let http_client = client.clone();
-    let commands = catalog.commands(paths.clone());
-    let install_thread = std::thread::spawn(move || {
-        super::install_missing_desired_resource_tracks_blocking(
-            commands,
-            http_client.as_ref(),
-            installs,
-            DaemonDownloadProgress::default(),
-        )
-    });
+    let mut catalog = RuntimeCatalog::production()?;
+    catalog.manifest_url = TEST_ARTIFACT_MANIFEST_URL.to_owned();
+    catalog.http_client = client.clone();
 
-    let mut releases = Vec::new();
-    for _ in 0..resources::MAX_PARALLEL_ARTIFACT_DOWNLOADS {
-        releases.push(downloads.recv_timeout(Duration::from_secs(5))?);
-    }
-    assert_eq!(
-        client.active.load(Ordering::SeqCst),
-        resources::MAX_PARALLEL_ARTIFACT_DOWNLOADS
-    );
-    assert!(
-        matches!(
-            downloads.recv_timeout(Duration::from_millis(250)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ),
-        "a fifth download started before the first four were released"
-    );
-    let database = Database::open(&paths)?;
-    assert!(
-        database
-            .managed_resource_tracks()?
-            .iter()
-            .all(|track| track.installed_version.is_none()),
-        "artifact state was committed before all downloads completed"
-    );
-    drop(database);
-    drop(downloads);
-    for release in releases {
-        release.send(())?;
-    }
-    install_thread
-        .join()
-        .expect("setup default install thread panicked")?;
-    assert_eq!(
-        client.peak.load(Ordering::SeqCst),
-        resources::MAX_PARALLEL_ARTIFACT_DOWNLOADS
-    );
+    let check_wave = async {
+        let mut releases = Vec::new();
+        for _ in 0..4 {
+            releases.push(
+                real::timeout(Duration::from_secs(5), downloads.recv())
+                    .await
+                    .context("expected four concurrent downloads")?
+                    .context("missing download")?,
+            );
+        }
+        assert_eq!(client.active.load(Ordering::SeqCst), 4);
+        assert!(
+            real::timeout(Duration::from_millis(250), downloads.recv())
+                .await
+                .is_err(),
+            "a fifth download started before the first four were released"
+        );
+        for track in database.managed_resource_tracks()? {
+            assert!(
+                track.installed_version.is_none() && track.current_artifact_path.is_none(),
+                "{track:?}"
+            );
+        }
+        drop(downloads);
+        for release in releases {
+            release.send(())?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let (installed, checked) =
+        tokio::join!(reconcile_system_resources(&paths, &catalog), check_wave);
+    installed?;
+    checked?;
+    assert_eq!(client.peak.load(Ordering::SeqCst), 4);
     assert_eq!(client.inner.text_request_count(), 1);
-
-    Ok(())
+    assert_idle_setup_defaults(&database, &paths)
 }
 
 #[test]
@@ -1527,24 +1522,6 @@ fn setup_plan_keeps_unsupported_tracks_and_only_fetches_a_manifest_for_supported
     Ok(())
 }
 
-#[tokio::test]
-async fn system_reconciliation_upserts_and_installs_caddy_for_existing_state() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-
-    seed_setup_default_cached_fixture(&paths, tempdir.path(), &[DEFAULT_CADDY])?;
-    let database = Database::open(&paths)?;
-    reconcile_system_resources(&paths, &offline_catalog()?).await?;
-
-    assert_default_install(
-        &database,
-        DEFAULT_CADDY.key(),
-        Some(DEFAULT_CADDY.artifact_version),
-    )?;
-    assert!(database.assigned_ports()?.is_empty());
-
-    Ok(())
-}
-
 async fn failed_setup_job(paths: &PvPaths) -> Result<(Database, JobRecord, DaemonError)> {
     let (job, result) = background_job(
         paths,
@@ -1570,7 +1547,7 @@ async fn system_reconciliation_job_records_missing_gateway_when_caddy_install_fa
         "caddy 2: Managed Resource command failed: artifact manifest does not include Managed Resource `caddy`",
     ]
     "#);
-    assert_default_install(&database, DEFAULT_CADDY.key(), None)?;
+    assert_setup_installs(&database, &[], &[DEFAULT_CADDY.key()])?;
     let states = database.runtime_observed_states()?;
     assert!(
         states
@@ -1609,9 +1586,7 @@ async fn system_reconciliation_rejects_incomplete_php_default_pair_without_parti
     };
 
     assert_eq!(resource, "frankenphp");
-    for track in pair {
-        assert_default_install(&database, track, None)?;
-    }
+    assert_setup_installs(&database, &[DEFAULT_CADDY], &pair)?;
     assert!(database.assigned_ports()?.is_empty());
     assert!(database.runtime_observed_states()?.is_empty());
     Ok(())
@@ -1641,7 +1616,7 @@ async fn system_reconciliation_job_fails_unsupported_manifest_track_without_part
         "mysql 9.9: Managed Resource command failed: artifact manifest resource `mysql` has no track `9.9`",
     ]
     "#);
-    assert_default_install(&database, ("mysql", unsupported_track), None)
+    assert_setup_installs(&database, &[DEFAULT_CADDY], &[("mysql", unsupported_track)])
 }
 
 #[tokio::test]
@@ -1673,13 +1648,14 @@ async fn system_reconciliation_continues_independent_setup_defaults_after_failur
     ]
     "###);
 
-    assert_default_install(
+    assert_setup_installs(
         &database,
-        DEFAULT_REDIS.key(),
-        Some(DEFAULT_REDIS.artifact_version),
+        &[DEFAULT_CADDY, DEFAULT_REDIS],
+        &[
+            ("mysql", missing_mysql_track),
+            ("unsupported", unsupported_track),
+        ],
     )?;
-    assert_default_install(&database, ("mysql", missing_mysql_track), None)?;
-    assert_default_install(&database, ("unsupported", unsupported_track), None)?;
     assert_no_default_runtimes(&database, &paths, &tracks)
 }
 
@@ -2816,32 +2792,38 @@ fn offline_catalog() -> Result<RuntimeCatalog> {
     Ok(catalog)
 }
 
-fn assert_default_install(
+fn assert_setup_installs(
     database: &Database,
-    (resource, track): (&str, &str),
-    version: Option<&str>,
+    installed: &[SetupDefault],
+    pending: &[(&str, &str)],
 ) -> Result<()> {
-    let record = database.managed_resource_track(resource, track)?;
-    assert_eq!(
-        record.desired_state,
-        ManagedResourceDesiredState::Installed,
-        "{resource} {track}"
-    );
-    assert_eq!(
-        record.installed_version.as_deref(),
-        version,
-        "{resource} {track}"
-    );
-    assert_eq!(
-        record.current_artifact_path.is_some(),
-        version.is_some(),
-        "{resource} {track}"
-    );
-    if let Some(path) = record.current_artifact_path {
-        assert!(
-            state::fs::path_entry_exists(&path)?,
-            "missing installed {resource} {track} at {path}"
+    let tracks = database.managed_resource_tracks()?;
+    assert_eq!(tracks.len(), installed.len() + pending.len(), "{tracks:?}");
+    for track in tracks {
+        let key = (track.resource_name.as_str(), track.track.as_str());
+        assert_eq!(
+            track.desired_state,
+            ManagedResourceDesiredState::Installed,
+            "{key:?}"
         );
+        if let Some(fixture) = installed.iter().find(|fixture| fixture.key() == key) {
+            assert_eq!(
+                track.installed_version.as_deref(),
+                Some(fixture.artifact_version),
+                "{key:?}"
+            );
+            let path = track
+                .current_artifact_path
+                .context("missing setup release")?
+                .join(fixture.executable_relative_path);
+            assert!(state::fs::path_is_file(&path)?, "missing {path}");
+        } else {
+            assert!(pending.contains(&key), "unexpected track {track:?}");
+            assert!(
+                track.installed_version.is_none() && track.current_artifact_path.is_none(),
+                "{track:?}"
+            );
+        }
     }
     Ok(())
 }

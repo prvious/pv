@@ -1257,7 +1257,7 @@ fn setup_resources(php: &str, postgres: &str, redis: &str) -> Vec<serde_json::Va
             .iter()
             .map(|track| {
                 let version = format!("{track}.0-pv1");
-                let artifact = FixtureArtifact::new(name, &version, "darwin-arm64", name);
+                let artifact = FixtureArtifact::new(name, &version, "darwin-arm64");
                 manifest_track(track, &[&artifact])
             })
             .collect();

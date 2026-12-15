@@ -40,8 +40,7 @@ fn catalog_resource(name: &str, default_track: &str, tracks: &[(&str, &str)]) ->
     let tracks = tracks
         .iter()
         .map(|(track, version)| {
-            let artifact =
-                FixtureArtifact::new(name, version, "darwin-arm64", &format!("bin/{name}"));
+            let artifact = FixtureArtifact::new(name, version, "darwin-arm64");
             manifest_track(track, &[&artifact])
         })
         .collect();
