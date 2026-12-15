@@ -12,12 +12,12 @@ use resources::testing::{
 };
 use resources::{
     ArtifactDownloader, ArtifactManifest, ArtifactManifestCache, ArtifactManifestSource,
-    ArtifactVersion, ManagedResourceCommandError, ManagedResourceCommands, ManagedResourceInstall,
-    ManagedResourceRemovalIntent, ManagedResourceTrack, ManagedResourceUninstallOptions,
-    ManagedResourceUpdate, ManagedResourceUpdateCheck, ManagedResourceUpdateCheckTrack,
-    ManagedResourceUpdateStatus, NoDownloadProgress, PHP_TRACK_DEFAULT_INI, ResourceAdapter,
-    ResourceHttpClient, ResourceName, ResourcesError, TargetPlatform, TrackName, TrackSelector,
-    composer_adapter, frankenphp_adapter, php_adapter, php_track_defaults,
+    ManagedResourceCommandError, ManagedResourceCommands, ManagedResourceInstall,
+    ManagedResourceTrack, ManagedResourceUninstallOptions, ManagedResourceUpdate,
+    ManagedResourceUpdateCheck, ManagedResourceUpdateCheckTrack, ManagedResourceUpdateStatus,
+    NoDownloadProgress, PHP_TRACK_DEFAULT_INI, ResourceAdapter, ResourceHttpClient, ResourceName,
+    ResourcesError, TargetPlatform, TrackName, TrackSelector, composer_adapter, frankenphp_adapter,
+    php_adapter, php_track_defaults,
 };
 use serde_json::json;
 use state::{Database, ManagedResourceTrackRecord, PvPaths, fs};
@@ -45,9 +45,9 @@ fn managed_resource_commands_install_update_list_and_uninstall_fake_adapter() ->
     let installed = commands.install(&adapter, TrackSelector::Latest, &client)?;
     let updated = commands.update(&adapter, &client)?;
     let listed_after_update = commands.list(Some(adapter.resource_name()))?;
-    let removal_intent = commands.uninstall(
+    commands.uninstall(
         adapter.resource_name(),
-        updated.installs()[0].track(),
+        updated.installs[0].track(),
         ManagedResourceUninstallOptions::default(),
     )?;
     let listed_after_uninstall = commands.list(Some(adapter.resource_name()))?;
@@ -57,7 +57,6 @@ fn managed_resource_commands_install_update_list_and_uninstall_fake_adapter() ->
         install_summary(&installed, tempdir.path())?,
         update_summary(&updated, tempdir.path())?,
         track_records_summary(&listed_after_update, tempdir.path())?,
-        removal_intent_summary(&removal_intent),
         track_records_summary(&listed_after_uninstall, tempdir.path())?,
         state_after_uninstall,
     ));
@@ -209,7 +208,7 @@ fn managed_resource_commands_install_uses_prefetched_download_snapshot_without_r
             fs::read_to_string(&install.current_artifact_path().join("bin/pv-fake-resource"))?;
 
         assert_eq!(installed_content, "fake resource original", "{home}");
-        assert_eq!(install.downloaded_from_cache(), from_cache);
+        assert_eq!(install.downloaded_from_cache, from_cache);
         assert_eq!(client.byte_request_count(), 1);
         assert_eq!(fs::path_entry_exists(download.path())?, symlinked);
     }
@@ -306,7 +305,7 @@ fn managed_resource_commands_install_rolls_back_artifact_when_installed_state_wr
         Ok(())
     })?;
     let retried = commands.install(&adapter, TrackSelector::Latest, &client)?;
-    assert!(retried.downloaded_from_cache());
+    assert!(retried.downloaded_from_cache);
     assert_eq!(client.byte_request_count(), 1);
     assert_eq!(
         fs::read_dir_paths(paths.downloads())?,
@@ -532,7 +531,7 @@ fn managed_resource_commands_prefetched_update_deduplicates_shared_artifacts_acr
         &NoDownloadProgress,
     )?;
     let installed_tracks = updated
-        .installs()
+        .installs
         .iter()
         .map(|install| install.track().as_str())
         .collect::<Vec<_>>();
@@ -631,16 +630,14 @@ fn managed_resource_commands_prefetched_update_reports_blocked_tracks_alongside_
         .with_text(&updated_manifest);
     let checked = commands.check_updates(&manifest_client)?;
     let checked_rustfs = checked
-        .tracks()
+        .tracks
         .iter()
-        .find(|track| track.resource_name() == rustfs.resource_name())
+        .find(|track| track.resource == rustfs.resource_name().as_str())
         .ok_or_else(|| anyhow::anyhow!("expected a RustFS update check"))?;
-    assert_eq!(
-        checked_rustfs.status(),
-        ManagedResourceUpdateStatus::Blocked
-    );
+    assert_eq!(checked_rustfs.status, ManagedResourceUpdateStatus::Blocked);
     let check_reason = checked_rustfs
-        .reason()
+        .reason
+        .as_deref()
         .ok_or_else(|| anyhow::anyhow!("expected a RustFS blocker reason"))?;
     let snapshot =
         commands.manifest_snapshot_with_progress(&manifest_client, &NoDownloadProgress)?;
@@ -657,7 +654,7 @@ fn managed_resource_commands_prefetched_update_reports_blocked_tracks_alongside_
         bail!("expected a partial update with failed shared Redis download");
     };
     assert_eq!(
-        update.blocked_tracks(),
+        update.blocked_tracks,
         [format!("rustfs 1.0: blocked ({check_reason})")]
     );
     let ManagedResourceCommandError::UpdateFailures { failures } = *source else {
@@ -677,7 +674,7 @@ fn managed_resource_commands_prefetched_update_reports_blocked_tracks_alongside_
         })
         .collect::<Result<Vec<_>>>()?;
     let completed = update
-        .installs()
+        .installs
         .iter()
         .map(|install| {
             (
@@ -699,7 +696,7 @@ fn managed_resource_commands_prefetched_update_reports_blocked_tracks_alongside_
         })
         .collect::<Vec<_>>();
 
-    assert_debug_snapshot!((completed, update.blocked_tracks(), failure_summary, download_client.byte_request_count(), installed), @r###"
+    assert_debug_snapshot!((completed, update.blocked_tracks, failure_summary, download_client.byte_request_count(), installed), @r###"
     (
         [
             (
@@ -767,7 +764,7 @@ fn managed_resource_commands_update_without_installed_tracks_does_not_refresh_ma
 
     assert_debug_snapshot!((
         update_summary(&updated, tempdir.path())?,
-        install_summaries(updated_php_pairs.installs(), tempdir.path())?,
+        install_summaries(&updated_php_pairs.installs, tempdir.path())?,
         client.text_request_count(),
     ));
 
@@ -810,7 +807,7 @@ fn managed_resource_commands_check_updates_is_read_only() -> Result<()> {
     commands.install(&adapter, TrackSelector::Latest, &client)?;
     commands.install_php_pair(TrackSelector::Latest, &client)?;
     let listed_before_check = commands.list(None)?;
-    let installed_patch = ArtifactVersion::new("8.4.8-pv1")?;
+    let installed_patch = "8.4.8-pv1";
     for (case, statuses) in [
         (
             "managed_resource_commands_check_updates_is_read_only",
@@ -830,14 +827,14 @@ fn managed_resource_commands_check_updates_is_read_only() -> Result<()> {
         assert_eq!(listed_after_check, listed_before_check);
         for (resource_name, status) in ["php", "frankenphp"].into_iter().zip(statuses) {
             let track = checked
-                .tracks()
+                .tracks
                 .iter()
-                .find(|track| track.resource_name().as_str() == resource_name)
+                .find(|track| track.resource == resource_name)
                 .ok_or_else(|| anyhow::anyhow!("expected update check for {resource_name}"))?;
-            assert_eq!(track.status(), status, "{resource_name}");
+            assert_eq!(track.status, status, "{resource_name}");
             assert_eq!(
-                track.latest_artifact_version(),
-                (status == ManagedResourceUpdateStatus::Current).then_some(&installed_patch),
+                track.latest_artifact_version.as_deref(),
+                (status == ManagedResourceUpdateStatus::Current).then_some(installed_patch),
             );
         }
 
@@ -1002,20 +999,20 @@ fn managed_resource_commands_install_php_pair_resolves_latest_once_for_both_reso
         let installed = commands.install_php_pair(TrackSelector::Latest, &client)?;
         assert_eq!(client.text_request_count(), 1);
         assert_eq!(
-            installed.php().artifact_version().as_str(),
+            installed.php.artifact_version().as_str(),
             "8.4.8-pv1",
             "{name}"
         );
         assert_eq!(
-            installed.frankenphp().artifact_version().as_str(),
+            installed.frankenphp.artifact_version().as_str(),
             "8.4.8-pv1",
             "{name}"
         );
 
         if name == "different_defaults" {
             assert_debug_snapshot!((
-                install_summary(installed.php(), &root)?,
-                install_summary(installed.frankenphp(), &root)?,
+                install_summary(&installed.php, &root)?,
+                install_summary(&installed.frankenphp, &root)?,
                 track_records_summary(&commands.list(None)?, &root)?,
                 client.text_request_count(),
             ));
@@ -1031,7 +1028,7 @@ fn managed_resource_commands_install_php_pair_resolves_latest_once_for_both_reso
             &client,
             &NoDownloadProgress,
         )?;
-        assert!(update.installs().is_empty(), "{name}");
+        assert!(update.installs.is_empty(), "{name}");
         assert_eq!(client.byte_request_count(), 0);
     }
 
@@ -1056,7 +1053,7 @@ fn managed_resource_commands_install_php_pair_seeds_track_defaults() -> Result<(
         .with_bytes(&frankenphp_artifact.bytes);
 
     let installed = commands.install_php_pair(TrackSelector::Latest, &client)?;
-    let defaults = php_track_defaults(&paths, installed.php().track().as_str())?;
+    let defaults = php_track_defaults(&paths, installed.php.track().as_str())?;
 
     assert_eq!(
         fs::read_to_string(defaults.php_ini())?,
@@ -1064,8 +1061,8 @@ fn managed_resource_commands_install_php_pair_seeds_track_defaults() -> Result<(
     );
     assert!(fs::path_is_directory(defaults.conf_dir())?);
     assert_debug_snapshot!((
-        install_summary(installed.php(), tempdir.path())?,
-        install_summary(installed.frankenphp(), tempdir.path())?,
+        install_summary(&installed.php, tempdir.path())?,
+        install_summary(&installed.frankenphp, tempdir.path())?,
         defaults.php_ini().strip_prefix(tempdir.path())?.to_string(),
         defaults
             .conf_dir()
@@ -1256,7 +1253,7 @@ fn managed_resource_commands_install_composer_with_php_pair_seeds_track_defaults
         .with_bytes(&composer_artifact.bytes);
 
     let installed = commands.install_composer_with_php_pair(TrackSelector::Latest, &client)?;
-    let defaults = php_track_defaults(&paths, installed.php_pair().php().track().as_str())?;
+    let defaults = php_track_defaults(&paths, installed.php_pair.php.track().as_str())?;
 
     assert_eq!(
         fs::read_to_string(defaults.php_ini())?,
@@ -1264,9 +1261,9 @@ fn managed_resource_commands_install_composer_with_php_pair_seeds_track_defaults
     );
     assert!(fs::path_is_directory(defaults.conf_dir())?);
     assert_debug_snapshot!((
-        install_summary(installed.php_pair().php(), tempdir.path())?,
-        install_summary(installed.php_pair().frankenphp(), tempdir.path())?,
-        install_summary(installed.composer(), tempdir.path())?,
+        install_summary(&installed.php_pair.php, tempdir.path())?,
+        install_summary(&installed.php_pair.frankenphp, tempdir.path())?,
+        install_summary(&installed.composer, tempdir.path())?,
         defaults.php_ini().strip_prefix(tempdir.path())?.to_string(),
         defaults
             .conf_dir()
@@ -1362,7 +1359,7 @@ fn managed_resource_commands_update_php_pairs_uses_installed_track_union_and_one
         client.text_request_count() - manifest_requests_before_update;
 
     assert_debug_snapshot!((
-        install_summaries(updated.installs(), tempdir.path())?,
+        install_summaries(&updated.installs, tempdir.path())?,
         track_records_summary(&listed_after_update, tempdir.path())?,
         manifest_refreshes_during_update,
     ));
@@ -1406,7 +1403,7 @@ fn managed_resource_commands_update_php_pairs_preserves_existing_php_ini() -> Re
         fs::read_to_string(defaults.php_ini())?,
         "memory_limit = 768M\n"
     );
-    assert_debug_snapshot!(install_summaries(updated.installs(), tempdir.path())?);
+    assert_debug_snapshot!(install_summaries(&updated.installs, tempdir.path())?);
 
     Ok(())
 }
@@ -1503,19 +1500,16 @@ fn managed_resource_commands_uninstall_php_pair_records_both_removal_intents() -
         .with_bytes(&frankenphp_artifact.bytes);
 
     commands.install_php_pair(TrackSelector::Latest, &client)?;
-    let intent = commands.uninstall_php_pair(
+    commands.uninstall_php_pair(
         &TrackName::new("8.4")?,
-        ManagedResourceUninstallOptions::new()
-            .prune(true)
-            .force(true),
+        ManagedResourceUninstallOptions {
+            prune: true,
+            force: true,
+        },
     )?;
     let state_after_uninstall = raw_track_records_summary(&paths, tempdir.path())?;
 
-    assert_debug_snapshot!((
-        removal_intent_summary(intent.php()),
-        removal_intent_summary(intent.frankenphp()),
-        state_after_uninstall,
-    ));
+    assert_debug_snapshot!(state_after_uninstall);
 
     Ok(())
 }
@@ -1584,13 +1578,15 @@ fn managed_resource_commands_install_update_and_uninstall_composer_track_two() -
 
     let installed = commands.install_composer(&client)?;
     let updated = commands.update_composer(&client)?;
-    let intent = commands.uninstall_composer(ManagedResourceUninstallOptions::new().prune(true))?;
+    commands.uninstall_composer(ManagedResourceUninstallOptions {
+        prune: true,
+        ..Default::default()
+    })?;
     let state_after_uninstall = raw_track_records_summary(&paths, tempdir.path())?;
 
     assert_debug_snapshot!((
         install_summary(&installed, tempdir.path())?,
         update_summary(&updated, tempdir.path())?,
-        removal_intent_summary(&intent),
         state_after_uninstall,
     ));
 
@@ -1836,13 +1832,16 @@ fn managed_resource_commands_uninstall_rejects_in_use_tracks_without_force() -> 
         &track,
         ManagedResourceUninstallOptions::default(),
     );
-    let forced = commands.uninstall(
+    commands.uninstall(
         &resource_name,
         &track,
-        ManagedResourceUninstallOptions::new().force(true),
+        ManagedResourceUninstallOptions {
+            force: true,
+            ..Default::default()
+        },
     )?;
 
-    assert_debug_snapshot!((rejected, removal_intent_summary(&forced)));
+    assert_debug_snapshot!((rejected, raw_track_records_summary(&paths, tempdir.path())?));
 
     Ok(())
 }
@@ -1989,18 +1988,6 @@ struct RevokedLatestSnapshot {
     dead_code,
     reason = "snapshot-only structure is read through derived Debug"
 )]
-struct RemovalIntentSnapshot {
-    resource_name: String,
-    track: String,
-    prune: bool,
-    force: bool,
-}
-
-#[derive(Debug)]
-#[expect(
-    dead_code,
-    reason = "snapshot-only structure is read through derived Debug"
-)]
 struct RawTrackRecordSnapshot {
     resource_name: String,
     track: String,
@@ -2031,7 +2018,7 @@ struct UpdateCheckTrackSnapshot {
 }
 
 fn update_summary(update: &ManagedResourceUpdate, root: &Utf8Path) -> Result<Vec<InstallSnapshot>> {
-    install_summaries(update.installs(), root)
+    install_summaries(&update.installs, root)
 }
 
 fn managed_resource_update_check_summary(
@@ -2039,7 +2026,7 @@ fn managed_resource_update_check_summary(
     root: &Utf8Path,
 ) -> Result<Vec<UpdateCheckTrackSnapshot>> {
     check
-        .tracks()
+        .tracks
         .iter()
         .map(|track| managed_resource_update_check_track_summary(track, root))
         .collect()
@@ -2050,23 +2037,24 @@ fn managed_resource_update_check_track_summary(
     root: &Utf8Path,
 ) -> Result<UpdateCheckTrackSnapshot> {
     Ok(UpdateCheckTrackSnapshot {
-        status: format!("{:?}", track.status()),
-        resource_name: track.resource_name().as_str().to_string(),
-        track: track.track().as_str().to_string(),
-        current_artifact_version: track.current_artifact_version().as_str().to_string(),
-        current_artifact_path: track
-            .current_artifact_path()
+        status: format!("{:?}", track.status),
+        resource_name: track.resource.clone(),
+        track: track.track.clone(),
+        current_artifact_version: track.current_artifact_version.clone(),
+        current_artifact_path: Utf8Path::new(&track.current_artifact_path)
             .strip_prefix(root)?
             .to_string(),
-        latest_artifact_version: track
-            .latest_artifact_version()
-            .map(|version| version.as_str().to_string()),
+        latest_artifact_version: track.latest_artifact_version.clone(),
         current_revocation: track
-            .current_revocation()
+            .current_revocation
+            .as_ref()
             .map(revoked_update_check_snapshot),
-        latest_revocation: track.latest_revocation().map(revoked_update_check_snapshot),
-        blocked_by: track.blocked_by().map(ToString::to_string),
-        reason: track.reason().map(ToString::to_string),
+        latest_revocation: track
+            .latest_revocation
+            .as_ref()
+            .map(revoked_update_check_snapshot),
+        blocked_by: track.blocked_by.as_ref().map(ToString::to_string),
+        reason: track.reason.clone(),
     })
 }
 
@@ -2074,8 +2062,8 @@ fn revoked_update_check_snapshot(
     revocation: &resources::ManagedResourceUpdateRevocation,
 ) -> RevokedLatestSnapshot {
     RevokedLatestSnapshot {
-        artifact_version: revocation.artifact_version().as_str().to_string(),
-        reason: revocation.reason().to_string(),
+        artifact_version: revocation.artifact_version.clone(),
+        reason: revocation.reason.clone(),
     }
 }
 
@@ -2098,14 +2086,12 @@ fn install_summary(install: &ManagedResourceInstall, root: &Utf8Path) -> Result<
             .current_artifact_path()
             .strip_prefix(root)?
             .to_string(),
-        manifest_source: manifest_source_summary(install.manifest_source()),
+        manifest_source: manifest_source_summary(&install.manifest_source),
         revoked_latest: install
-            .revoked_latest()
-            .map(|revoked_latest| RevokedLatestSnapshot {
-                artifact_version: revoked_latest.artifact_version().as_str().to_string(),
-                reason: revoked_latest.reason().to_string(),
-            }),
-        downloaded_from_cache: install.downloaded_from_cache(),
+            .revoked_latest
+            .as_ref()
+            .map(revoked_update_check_snapshot),
+        downloaded_from_cache: install.downloaded_from_cache,
     })
 }
 
@@ -2140,15 +2126,6 @@ fn track_record_summary(
             .to_string(),
         usage_count: record.usage_count(),
     })
-}
-
-fn removal_intent_summary(intent: &ManagedResourceRemovalIntent) -> RemovalIntentSnapshot {
-    RemovalIntentSnapshot {
-        resource_name: intent.resource_name().as_str().to_string(),
-        track: intent.track().as_str().to_string(),
-        prune: intent.prune(),
-        force: intent.force(),
-    }
 }
 
 fn raw_track_records_summary(

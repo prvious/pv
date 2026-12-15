@@ -36,7 +36,7 @@ pub(crate) fn use_track(
         })?;
         drop(progress);
         let output = &mut streams.out;
-        let track = installed.php().track().as_str().to_string();
+        let track = installed.php.track().as_str().to_string();
         let mut database = Database::open(&paths)?;
         database.record_global_php_default_track(&track)?;
         drop(jobs_lock);
@@ -62,7 +62,7 @@ pub(crate) fn use_track(
     let installed = with_resource_http_client(environment, |client| {
         commands.install_php_pair_with_progress(selector, client, &progress)
     })?;
-    let artifacts_changed = [installed.php(), installed.frankenphp()]
+    let artifacts_changed = [&installed.php, &installed.frankenphp]
         .into_iter()
         .any(|artifact| {
             !previous_tracks.iter().any(|record| {
@@ -75,7 +75,7 @@ pub(crate) fn use_track(
         });
     drop(progress);
     let output = &mut streams.out;
-    let track = installed.php().track().as_str().to_string();
+    let track = installed.php.track().as_str().to_string();
     let config_file = config::write_project_php_track(&project.path, &requested_track)?;
     let project = database.replace_project_desired_php_track(&project.id, Some(&track))?;
     drop(jobs_lock);
@@ -125,11 +125,11 @@ pub(crate) fn install(
     drop(jobs_lock);
 
     if streams.out.surface().decorated() {
-        super::write_revoked_latest_warning(installed.php(), &mut streams.err);
-        super::write_revoked_latest_warning(installed.frankenphp(), &mut streams.err);
+        super::write_revoked_latest_warning(&installed.php, &mut streams.err);
+        super::write_revoked_latest_warning(&installed.frankenphp, &mut streams.err);
         streams.out.success(
             Line::from("PHP ")
-                .value(installed.php().track().as_str())
+                .value(installed.php.track().as_str())
                 .text(" installed · includes FrankenPHP"),
         )?;
     } else {
@@ -155,14 +155,14 @@ pub(crate) fn update(
     drop(jobs_lock);
     let output = &mut streams.out;
 
-    super::write_revoked_latest_warnings(updated.installs(), &mut streams.err);
+    super::write_revoked_latest_warnings(&updated.installs, &mut streams.err);
     let what = if output.surface().decorated() {
         "PHP runtime artifacts"
     } else {
         "PHP runtime artifact(s)"
     };
-    super::write_updated(output, updated.installs().len(), what)?;
-    for install in updated.installs() {
+    super::write_updated(output, updated.installs.len(), what)?;
+    for install in &updated.installs {
         output.detail(
             Line::from(format!("{} {}  ", install.resource_name(), install.track()))
                 .value(install.artifact_version().as_str()),
@@ -208,26 +208,21 @@ pub(crate) fn uninstall(
         }
     }
 
-    let options = ManagedResourceUninstallOptions::new()
-        .prune(args.prune)
-        .force(args.force);
-    let removal = commands.uninstall_php_pair(&track, options)?;
+    let options = ManagedResourceUninstallOptions {
+        prune: args.prune,
+        force: args.force,
+    };
+    commands.uninstall_php_pair(&track, options)?;
     let output = &mut streams.out;
 
     if output.surface().decorated() {
         output.success(Line::field(
             "Removal requested for PHP/FrankenPHP track ",
-            removal.php().track(),
+            &track,
         ))?;
     } else {
-        output.success(Line::field(
-            "Queued removal for PHP track ",
-            removal.php().track(),
-        ))?;
-        output.success(Line::field(
-            "Queued removal for FrankenPHP track ",
-            removal.frankenphp().track(),
-        ))?;
+        output.success(Line::field("Queued removal for PHP track ", &track))?;
+        output.success(Line::field("Queued removal for FrankenPHP track ", &track))?;
     }
     super::request_system_reconciliation(&paths, streams)?;
 

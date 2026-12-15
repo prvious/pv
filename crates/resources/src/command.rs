@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use camino::{Utf8Path, Utf8PathBuf};
+use serde::{Deserialize, Serialize};
 use state::{
     Database, ManagedResourceDesiredState, ManagedResourceTrackInstallInput,
     ManagedResourceTrackRecord, ManagedResourceTrackRemovalInput, PvPaths, StateError,
@@ -71,42 +72,26 @@ pub struct ManagedResourceCommands {
     target_platform: TargetPlatform,
 }
 
-struct ArtifactInstallContext<'context, Client, Progress>
-where
-    Client: ResourceHttpClient + ?Sized,
-    Progress: DownloadProgress,
-{
-    manifest_source: &'context ArtifactManifestSource,
-    client: &'context Client,
-    progress: &'context Progress,
+#[derive(Clone, Copy)]
+struct ArtifactInstallContext<'a> {
+    manifest_source: &'a ArtifactManifestSource,
+    client: &'a dyn ResourceHttpClient,
+    progress: &'a dyn DownloadProgress,
 }
 
-impl<Client, Progress> Clone for ArtifactInstallContext<'_, Client, Progress>
-where
-    Client: ResourceHttpClient + ?Sized,
-    Progress: DownloadProgress,
-{
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<Client, Progress> Copy for ArtifactInstallContext<'_, Client, Progress>
-where
-    Client: ResourceHttpClient + ?Sized,
-    Progress: DownloadProgress,
-{
+enum InstallSource<'a> {
+    Direct(&'a dyn ResourceHttpClient),
+    Prefetched {
+        download: Option<&'a ArtifactDownload>,
+        required: bool,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManagedResourceInstall {
-    resource_name: ResourceName,
-    track: TrackName,
-    artifact_version: ArtifactVersion,
-    current_artifact_path: Utf8PathBuf,
-    manifest_source: ArtifactManifestSource,
-    revoked_latest: Option<ManagedResourceRevokedLatest>,
-    downloaded_from_cache: bool,
+    pub manifest_source: ArtifactManifestSource,
+    pub revoked_latest: Option<ManagedResourceUpdateRevocation>,
+    pub downloaded_from_cache: bool,
     download_path: Option<Utf8PathBuf>,
     artifact_install: ArtifactInstall,
 }
@@ -114,22 +99,16 @@ pub struct ManagedResourceInstall {
 #[derive(Clone, Debug)]
 pub struct ManagedResourceInstallArtifact {
     artifact: ManifestArtifact,
-    revoked_latest: Option<ManagedResourceRevokedLatest>,
+    revoked_latest: Option<ManagedResourceUpdateRevocation>,
     download_required: bool,
     manifest_source: ArtifactManifestSource,
     target_platform: TargetPlatform,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ManagedResourceRevokedLatest {
-    artifact_version: ArtifactVersion,
-    reason: String,
-}
-
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ManagedResourceUpdate {
-    installs: Vec<ManagedResourceInstall>,
-    blocked_tracks: Vec<String>,
+    pub installs: Vec<ManagedResourceInstall>,
+    pub blocked_tracks: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -184,25 +163,48 @@ type ArtifactDownloadKey = (String, String, String);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManagedResourceUpdateCheck {
-    tracks: Vec<ManagedResourceUpdateCheckTrack>,
-    manifest_warnings: Vec<String>,
+    pub tracks: Vec<ManagedResourceUpdateCheckTrack>,
+    pub manifest_warnings: Vec<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ManagedResourceUpdateCheckTrack {
-    status: ManagedResourceUpdateStatus,
-    resource_name: ResourceName,
-    track: TrackName,
-    current_artifact_version: ArtifactVersion,
-    current_artifact_path: Utf8PathBuf,
-    latest_artifact_version: Option<ArtifactVersion>,
-    current_revocation: Option<ManagedResourceUpdateRevocation>,
-    latest_revocation: Option<ManagedResourceUpdateRevocation>,
-    blocked_by: Option<ManagedResourceUpdateBlocker>,
-    reason: Option<String>,
+    pub status: ManagedResourceUpdateStatus,
+    pub resource: String,
+    pub track: String,
+    pub current_artifact_version: String,
+    pub current_artifact_path: String,
+    pub latest_artifact_version: Option<String>,
+    pub current_revocation: Option<ManagedResourceUpdateRevocation>,
+    pub latest_revocation: Option<ManagedResourceUpdateRevocation>,
+    pub blocked_by: Option<ManagedResourceUpdateBlocker>,
+    pub reason: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ManagedResourceUpdateRevocation {
+    pub artifact_version: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ManagedResourceUpdateBlocker {
+    pub minimum_pv_version: String,
+    pub current_pv_version: String,
+}
+
+impl std::fmt::Display for ManagedResourceUpdateBlocker {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "requires PV {}, current PV {}",
+            self.minimum_pv_version, self.current_pv_version
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ManagedResourceUpdateStatus {
     Current,
     UpdateAvailable,
@@ -213,52 +215,21 @@ pub enum ManagedResourceUpdateStatus {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ManagedResourceUpdateRevocation {
-    artifact_version: ArtifactVersion,
-    reason: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ManagedResourceUpdateBlocker {
-    minimum_pv_version: String,
-    current_pv_version: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PhpPairInstall {
-    php: ManagedResourceInstall,
-    frankenphp: ManagedResourceInstall,
+    pub php: ManagedResourceInstall,
+    pub frankenphp: ManagedResourceInstall,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ComposerWithPhpPairInstall {
-    php_pair: PhpPairInstall,
-    composer: ManagedResourceInstall,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PhpPairUpdate {
-    installs: Vec<ManagedResourceInstall>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PhpPairRemovalIntent {
-    php: ManagedResourceRemovalIntent,
-    frankenphp: ManagedResourceRemovalIntent,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ManagedResourceRemovalIntent {
-    resource_name: ResourceName,
-    track: TrackName,
-    prune: bool,
-    force: bool,
+    pub php_pair: PhpPairInstall,
+    pub composer: ManagedResourceInstall,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ManagedResourceUninstallOptions {
-    prune: bool,
-    force: bool,
+    pub prune: bool,
+    pub force: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -285,17 +256,7 @@ impl ManagedResourceCommands {
 
     fn refresh_manifest(
         &self,
-        client: &(impl ResourceHttpClient + ?Sized),
-        progress: &impl DownloadProgress,
-        latest_only: bool,
-    ) -> ManagedResourceCommandResult<ArtifactManifestRefresh> {
-        self.refresh_manifest_result(client, progress, latest_only)
-            .map_err(Into::into)
-    }
-
-    fn refresh_manifest_result(
-        &self,
-        client: &(impl ResourceHttpClient + ?Sized),
+        client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
         latest_only: bool,
     ) -> crate::Result<ArtifactManifestRefresh> {
@@ -327,18 +288,18 @@ impl ManagedResourceCommands {
 
     pub fn manifest_snapshot_with_progress(
         &self,
-        client: &(impl ResourceHttpClient + ?Sized),
+        client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
     ) -> crate::Result<ArtifactManifestRefresh> {
-        self.refresh_manifest_result(client, progress, false)
+        self.refresh_manifest(client, progress, false)
     }
 
     pub fn latest_manifest_snapshot_with_progress(
         &self,
-        client: &(impl ResourceHttpClient + ?Sized),
+        client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
     ) -> crate::Result<ArtifactManifestRefresh> {
-        self.refresh_manifest_result(client, progress, true)
+        self.refresh_manifest(client, progress, true)
     }
 
     pub fn resolve_install_artifact(
@@ -387,7 +348,7 @@ impl ManagedResourceCommands {
             artifact: selection.artifact().clone(),
             revoked_latest: selection
                 .revoked_latest()
-                .map(revoked_fallback_from_artifact),
+                .map(update_revocation_from_artifact),
             download_required,
             manifest_source: manifest_source.clone(),
             target_platform: self.target_platform,
@@ -402,23 +363,11 @@ impl ManagedResourceCommands {
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<ManagedResourceInstall> {
         validate_prefetched_install(self, adapter, &resolved, download)?;
-        let mut install =
-            self.install_prefetched_artifact(adapter, resolved, download, progress)?;
-        let mut database = match Database::open(&self.paths) {
-            Ok(database) => database,
-            Err(error) => return Err(self.rollback_after_error(&[&install], error.into())),
-        };
-        if let Err(error) = database.record_managed_resource_track_installed(
-            adapter.resource_name().as_str(),
-            install.track.as_str(),
-            install.artifact_version.as_str(),
-            &install.current_artifact_path,
-        ) {
-            return Err(self.rollback_after_error(&[&install], error.into()));
-        }
-        install.remove_download();
-
-        Ok(install)
+        let install = self.install_prefetched_artifact(adapter, resolved, download, progress)?;
+        // Prefetched installs do not commit any intent until the artifact is ready.
+        let mut database = Database::open(&self.paths)
+            .map_err(|error| self.rollback_after_error(&[&install], error.into()))?;
+        self.record_install(&mut database, install)
     }
 
     pub fn install_resolved_php_pair_with_progress(
@@ -467,19 +416,14 @@ impl ManagedResourceCommands {
             Ok(install) => install,
             Err(error) => return Err(self.rollback_after_error(&[&php], error)),
         };
-        let mut install = PhpPairInstall { php, frankenphp };
-        if let Err(error) = self.record_php_pair_install(&mut install) {
-            return Err(self.rollback_php_pair_after_error(&install, error));
-        }
-
-        Ok(install)
+        self.commit_php_pair(PhpPairInstall { php, frankenphp }, None)
     }
 
     pub fn install(
         &self,
         adapter: &(impl ResourceAdapter + ?Sized),
         selector: TrackSelector,
-        client: &(impl ResourceHttpClient + ?Sized),
+        client: &dyn ResourceHttpClient,
     ) -> ManagedResourceCommandResult<ManagedResourceInstall> {
         self.install_with_progress(adapter, selector, client, &NoDownloadProgress)
     }
@@ -488,7 +432,7 @@ impl ManagedResourceCommands {
         &self,
         adapter: &(impl ResourceAdapter + ?Sized),
         selector: TrackSelector,
-        client: &(impl ResourceHttpClient + ?Sized),
+        client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<ManagedResourceInstall> {
         registry::resolve_canonical(adapter.resource_name().as_str())?;
@@ -499,13 +443,13 @@ impl ManagedResourceCommands {
             .resolve_track(adapter.resource_name(), selector)?
             .clone();
 
-        self.install_track(adapter, track, manifest, refresh.source(), client, progress)
+        self.install_track(adapter, track, &refresh, client, progress)
     }
 
     pub fn install_php_pair(
         &self,
         selector: TrackSelector,
-        client: &(impl ResourceHttpClient + ?Sized),
+        client: &dyn ResourceHttpClient,
     ) -> ManagedResourceCommandResult<PhpPairInstall> {
         self.install_php_pair_with_progress(selector, client, &NoDownloadProgress)
     }
@@ -513,7 +457,7 @@ impl ManagedResourceCommands {
     pub fn install_php_pair_with_progress(
         &self,
         selector: TrackSelector,
-        client: &(impl ResourceHttpClient + ?Sized),
+        client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<PhpPairInstall> {
         let php = php_adapter()?;
@@ -533,29 +477,24 @@ impl ManagedResourceCommands {
             client,
             progress,
         };
-        let mut install =
-            self.prepare_php_pair_install_with_progress(&php, &frankenphp, selections, context)?;
-        if let Err(error) = self.record_php_pair_install(&mut install) {
-            return Err(self.rollback_php_pair_after_error(&install, error));
-        }
-
-        Ok(install)
+        let pair = self.prepare_php_pair(&php, &frankenphp, selections, context)?;
+        self.commit_php_pair(pair, None)
     }
 
     fn install_track(
         &self,
         adapter: &(impl ResourceAdapter + ?Sized),
         track: TrackName,
-        manifest: &ArtifactManifest,
-        manifest_source: &ArtifactManifestSource,
-        client: &(impl ResourceHttpClient + ?Sized),
+        refresh: &ArtifactManifestRefresh,
+        client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<ManagedResourceInstall> {
-        let selection =
-            manifest.select_latest(adapter.resource_name(), &track, self.target_platform)?;
-        let revoked_latest = selection
-            .revoked_latest()
-            .map(revoked_fallback_from_artifact);
+        let selection = refresh.manifest().select_latest(
+            adapter.resource_name(),
+            &track,
+            self.target_platform,
+        )?;
+        // Direct installs persist desired state before fetching, so reconciliation can retry.
         let mut database = Database::open(&self.paths)?;
         database.record_managed_resource_track_desired(
             adapter.resource_name().as_str(),
@@ -563,132 +502,48 @@ impl ManagedResourceCommands {
             ManagedResourceDesiredState::Installed,
         )?;
 
-        let artifact = selection.artifact().clone();
         let context = ArtifactInstallContext {
-            manifest_source,
+            manifest_source: refresh.source(),
             client,
             progress,
         };
-        let mut install =
-            self.install_selected_artifact(adapter, track, artifact, revoked_latest, context)?;
-        if let Err(error) = database.record_managed_resource_track_installed(
-            adapter.resource_name().as_str(),
-            install.track.as_str(),
-            install.artifact_version.as_str(),
-            &install.current_artifact_path,
-        ) {
-            return Err(self.rollback_after_error(&[&install], error.into()));
-        }
-        install.remove_download();
+        let install = self.prepare_selected_install(adapter, selection, context)?;
+        self.record_install(&mut database, install)
+    }
 
+    fn record_install(
+        &self,
+        database: &mut Database,
+        mut install: ManagedResourceInstall,
+    ) -> ManagedResourceCommandResult<ManagedResourceInstall> {
+        database
+            .record_managed_resource_track_installed(
+                install.resource_name().as_str(),
+                install.track().as_str(),
+                install.artifact_version().as_str(),
+                install.current_artifact_path(),
+            )
+            .map_err(|error| self.rollback_after_error(&[&install], error.into()))?;
+        install.remove_download();
         Ok(install)
     }
 
-    fn prepare_selected_install<Client, Progress>(
-        &self,
-        adapter: &impl ResourceAdapter,
-        selection: ManifestSelection<'_>,
-        context: ArtifactInstallContext<'_, Client, Progress>,
-    ) -> ManagedResourceCommandResult<ManagedResourceInstall>
-    where
-        Client: ResourceHttpClient + ?Sized,
-        Progress: DownloadProgress,
-    {
-        let artifact = selection.artifact();
-        let revoked_latest = selection
-            .revoked_latest()
-            .map(revoked_fallback_from_artifact);
-        self.install_selected_artifact(
-            adapter,
-            artifact.track().clone(),
-            artifact.clone(),
-            revoked_latest,
-            context,
-        )
-    }
-
-    fn install_selected_artifact<Client, Progress>(
+    fn prepare_selected_install(
         &self,
         adapter: &(impl ResourceAdapter + ?Sized),
-        track: TrackName,
-        artifact: ManifestArtifact,
-        revoked_latest: Option<ManagedResourceRevokedLatest>,
-        context: ArtifactInstallContext<'_, Client, Progress>,
-    ) -> ManagedResourceCommandResult<ManagedResourceInstall>
-    where
-        Client: ResourceHttpClient + ?Sized,
-        Progress: DownloadProgress,
-    {
-        if adapter.resource_name().as_str() == "postgres" {
-            crate::ensure_postgres_user_config(&self.paths, track.as_str())?;
-        }
-        let installer = ArtifactInstaller::new(self.paths.resources());
-        let existing_started_at =
-            start_resource_operation(context.progress, ResourceOperation::Install(&artifact));
-        let existing_install = installer.install_existing_release(adapter, &track, &artifact);
-        let (install, downloaded_from_cache, download_path) = match existing_install {
-            Ok(Some(existing_install)) => {
-                report_resource_operation(
-                    context.progress,
-                    ResourceOperation::Install(&artifact),
-                    existing_started_at,
-                    ResourceOperationOutcome::Succeeded,
-                );
-                (existing_install, false, None)
-            }
-            Ok(None) => {
-                report_resource_operation(
-                    context.progress,
-                    ResourceOperation::Install(&artifact),
-                    existing_started_at,
-                    ResourceOperationOutcome::Skipped,
-                );
-                let download = ArtifactDownloader::new(self.paths.downloads())
-                    .download_with_progress(&artifact, context.client, context.progress)?;
-                let install_started_at = start_resource_operation(
-                    context.progress,
-                    ResourceOperation::Install(&artifact),
-                );
-                let install =
-                    installer.install(adapter, &track, &artifact, download.install_path());
-                report_resource_operation(
-                    context.progress,
-                    ResourceOperation::Install(&artifact),
-                    install_started_at,
-                    ResourceOperationOutcome::from_succeeded(install.is_ok()),
-                );
-
-                (
-                    install?,
-                    download.is_from_cache(),
-                    Some(download.path().to_path_buf()),
-                )
-            }
-            Err(error) => {
-                report_resource_operation(
-                    context.progress,
-                    ResourceOperation::Install(&artifact),
-                    existing_started_at,
-                    ResourceOperationOutcome::Failed,
-                );
-
-                return Err(error.into());
-            }
-        };
-
-        let current_artifact_path = install.release_path().to_path_buf();
-
-        Ok(ManagedResourceInstall {
-            resource_name: adapter.resource_name().clone(),
-            track,
-            artifact_version: artifact.artifact_version().clone(),
-            current_artifact_path,
-            manifest_source: context.manifest_source.clone(),
-            revoked_latest,
-            downloaded_from_cache,
-            download_path,
-            artifact_install: install,
-        })
+        selection: ManifestSelection<'_>,
+        context: ArtifactInstallContext<'_>,
+    ) -> ManagedResourceCommandResult<ManagedResourceInstall> {
+        self.prepare_artifact(
+            adapter,
+            selection.artifact(),
+            selection
+                .revoked_latest()
+                .map(update_revocation_from_artifact),
+            context.manifest_source,
+            InstallSource::Direct(context.client),
+            context.progress,
+        )
     }
 
     fn install_prefetched_artifact(
@@ -698,68 +553,97 @@ impl ManagedResourceCommands {
         download: Option<&ArtifactDownload>,
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<ManagedResourceInstall> {
-        let ManagedResourceInstallArtifact {
-            artifact,
-            revoked_latest,
-            manifest_source,
-            download_required,
-            ..
-        } = resolved;
-        let track = artifact.track().clone();
+        self.prepare_artifact(
+            adapter,
+            &resolved.artifact,
+            resolved.revoked_latest,
+            &resolved.manifest_source,
+            InstallSource::Prefetched {
+                download,
+                required: resolved.download_required,
+            },
+            progress,
+        )
+    }
+
+    fn prepare_artifact(
+        &self,
+        adapter: &(impl ResourceAdapter + ?Sized),
+        artifact: &ManifestArtifact,
+        revoked_latest: Option<ManagedResourceUpdateRevocation>,
+        manifest_source: &ArtifactManifestSource,
+        source: InstallSource<'_>,
+        progress: &dyn DownloadProgress,
+    ) -> ManagedResourceCommandResult<ManagedResourceInstall> {
+        let track = artifact.track();
         if adapter.resource_name().as_str() == "postgres" {
             crate::ensure_postgres_user_config(&self.paths, track.as_str())?;
         }
-        let started_at = start_resource_operation(progress, ResourceOperation::Install(&artifact));
+        // A prefetched file still needs cleaning up if another install won the race.
+        let mut download_path = match source {
+            InstallSource::Prefetched {
+                download: Some(download),
+                required: true,
+            } => Some(download.path().to_path_buf()),
+            _ => None,
+        };
         let installer = ArtifactInstaller::new(self.paths.resources());
-        let install = match installer.install_existing_release(adapter, &track, &artifact) {
+        let operation = ResourceOperation::Install(artifact);
+        let mut started = start_resource_operation(progress, operation);
+        let result = match installer.install_existing_release(adapter, track, artifact) {
             Ok(Some(install)) => Ok((install, false)),
-            Ok(None) => download
-                .ok_or_else(|| ResourcesError::MissingArtifactDownload {
-                    resource: artifact.resource_name().as_str().to_string(),
-                    artifact_version: artifact.artifact_version().as_str().to_string(),
-                })
-                .and_then(|download| {
-                    installer
-                        .install(adapter, &track, &artifact, download.install_path())
-                        .map(|install| (install, download.is_from_cache()))
-                }),
+            Ok(None) => {
+                let fetched;
+                let download = match source {
+                    InstallSource::Direct(client) => {
+                        // Report the missing release before opening the download progress phase.
+                        report_resource_operation(
+                            progress,
+                            operation,
+                            started,
+                            ResourceOperationOutcome::Skipped,
+                        );
+                        fetched = ArtifactDownloader::new(self.paths.downloads())
+                            .download_with_progress(artifact, client, progress)?;
+                        download_path = Some(fetched.path().to_path_buf());
+                        started = start_resource_operation(progress, operation);
+                        Some(&fetched)
+                    }
+                    InstallSource::Prefetched { download, .. } => download,
+                };
+                download
+                    .ok_or_else(|| missing_download(artifact))
+                    .and_then(|download| {
+                        installer
+                            .install(adapter, track, artifact, download.install_path())
+                            .map(|install| (install, download.is_from_cache()))
+                    })
+            }
             Err(error) => Err(error),
         };
         report_resource_operation(
             progress,
-            ResourceOperation::Install(&artifact),
-            started_at,
-            ResourceOperationOutcome::from_succeeded(install.is_ok()),
+            operation,
+            started,
+            ResourceOperationOutcome::from_succeeded(result.is_ok()),
         );
-        let (install, downloaded_from_cache) = install?;
-        let current_artifact_path = install.release_path().to_path_buf();
-
+        let (install, downloaded_from_cache) = result?;
         Ok(ManagedResourceInstall {
-            resource_name: adapter.resource_name().clone(),
-            track,
-            artifact_version: artifact.artifact_version().clone(),
-            current_artifact_path,
-            manifest_source,
+            manifest_source: manifest_source.clone(),
             revoked_latest,
             downloaded_from_cache,
-            download_path: download
-                .filter(|_| download_required)
-                .map(|download| download.path().to_path_buf()),
+            download_path,
             artifact_install: install,
         })
     }
 
-    fn prepare_php_pair_install_with_progress<Client, Progress>(
+    fn prepare_php_pair(
         &self,
         php: &impl ResourceAdapter,
         frankenphp: &impl ResourceAdapter,
         (php_selection, frankenphp_selection): (ManifestSelection<'_>, ManifestSelection<'_>),
-        context: ArtifactInstallContext<'_, Client, Progress>,
-    ) -> ManagedResourceCommandResult<PhpPairInstall>
-    where
-        Client: ResourceHttpClient + ?Sized,
-        Progress: DownloadProgress,
-    {
+        context: ArtifactInstallContext<'_>,
+    ) -> ManagedResourceCommandResult<PhpPairInstall> {
         let php = self.prepare_selected_install(php, php_selection, context)?;
         let frankenphp =
             match self.prepare_selected_install(frankenphp, frankenphp_selection, context) {
@@ -770,144 +654,62 @@ impl ManagedResourceCommands {
         Ok(PhpPairInstall { php, frankenphp })
     }
 
-    fn rollback_php_pair_install(
-        &self,
-        install: &PhpPairInstall,
-    ) -> ManagedResourceCommandResult<()> {
-        self.rollback_prepared_installs(&[install.frankenphp(), install.php()])
-    }
-
-    fn rollback_prepared_installs(
-        &self,
-        installs: &[&ManagedResourceInstall],
-    ) -> ManagedResourceCommandResult<()> {
-        let installer = ArtifactInstaller::new(self.paths.resources());
-        let mut first_error = None;
-
-        for install in installs {
-            if let Err(error) = installer.rollback(&install.artifact_install)
-                && first_error.is_none()
-            {
-                first_error = Some(error);
-            }
-        }
-
-        if let Some(error) = first_error {
-            return Err(error.into());
-        }
-
-        Ok(())
-    }
-
     fn rollback_after_error(
         &self,
         installs: &[&ManagedResourceInstall],
         original_error: ManagedResourceCommandError,
     ) -> ManagedResourceCommandError {
-        match self.rollback_prepared_installs(installs) {
-            Ok(()) => original_error,
-            Err(ManagedResourceCommandError::Resources(rollback_error)) => {
-                ManagedResourceCommandError::RollbackFailed {
-                    original_error: Box::new(original_error),
-                    rollback_error,
-                }
+        let installer = ArtifactInstaller::new(self.paths.resources());
+        let mut first_error = None;
+        for install in installs {
+            if let Err(error) = installer.rollback(&install.artifact_install) {
+                first_error.get_or_insert(error);
             }
-            Err(error) => error,
+        }
+        match first_error {
+            Some(rollback_error) => ManagedResourceCommandError::RollbackFailed {
+                original_error: Box::new(original_error),
+                rollback_error,
+            },
+            None => original_error,
         }
     }
 
-    fn rollback_php_pair_after_error(
+    fn commit_php_pair(
         &self,
-        install: &PhpPairInstall,
-        original_error: ManagedResourceCommandError,
-    ) -> ManagedResourceCommandError {
-        match self.rollback_php_pair_install(install) {
-            Ok(()) => original_error,
-            Err(ManagedResourceCommandError::Resources(rollback_error)) => {
-                ManagedResourceCommandError::RollbackFailed {
-                    original_error: Box::new(original_error),
-                    rollback_error,
-                }
+        mut pair: PhpPairInstall,
+        composer: Option<&mut ManagedResourceInstall>,
+    ) -> ManagedResourceCommandResult<PhpPairInstall> {
+        let record = || -> ManagedResourceCommandResult<()> {
+            crate::ensure_php_track_defaults(&self.paths, pair.php.track().as_str())?;
+            let mut records = vec![pair.php.install_record(), pair.frankenphp.install_record()];
+            if let Some(composer) = composer.as_deref() {
+                records.push(composer.install_record());
             }
-            Err(error) => error,
+            Database::open(&self.paths)?
+                .record_managed_resource_tracks_desired_and_installed(&records)?;
+            Ok(())
+        };
+        if let Err(mut error) = record() {
+            // Undo the installs in reverse order. The pair must be restored even if
+            // rolling back Composer itself fails.
+            if let Some(composer) = composer {
+                error = self.rollback_after_error(&[composer], error);
+            }
+            return Err(self.rollback_after_error(&[&pair.frankenphp, &pair.php], error));
         }
-    }
-
-    fn ensure_php_pair_defaults(
-        &self,
-        install: &PhpPairInstall,
-    ) -> ManagedResourceCommandResult<()> {
-        crate::php_defaults::ensure_php_track_defaults(&self.paths, install.php.track.as_str())?;
-
-        Ok(())
-    }
-
-    fn record_php_pair_install(
-        &self,
-        install: &mut PhpPairInstall,
-    ) -> ManagedResourceCommandResult<()> {
-        self.ensure_php_pair_defaults(install)?;
-
-        let mut database = Database::open(&self.paths)?;
-        database.record_managed_resource_tracks_desired_and_installed(&[
-            ManagedResourceTrackInstallInput {
-                resource_name: install.php.resource_name.as_str(),
-                track: install.php.track.as_str(),
-                installed_version: install.php.artifact_version.as_str(),
-                current_artifact_path: &install.php.current_artifact_path,
-            },
-            ManagedResourceTrackInstallInput {
-                resource_name: install.frankenphp.resource_name.as_str(),
-                track: install.frankenphp.track.as_str(),
-                installed_version: install.frankenphp.artifact_version.as_str(),
-                current_artifact_path: &install.frankenphp.current_artifact_path,
-            },
-        ])?;
-        install.php.remove_download();
-        install.frankenphp.remove_download();
-
-        Ok(())
-    }
-
-    fn record_composer_with_php_pair_install(
-        &self,
-        php_pair: &mut PhpPairInstall,
-        composer: &mut ManagedResourceInstall,
-    ) -> ManagedResourceCommandResult<()> {
-        self.ensure_php_pair_defaults(php_pair)?;
-
-        let mut database = Database::open(&self.paths)?;
-        database.record_managed_resource_tracks_desired_and_installed(&[
-            ManagedResourceTrackInstallInput {
-                resource_name: php_pair.php.resource_name.as_str(),
-                track: php_pair.php.track.as_str(),
-                installed_version: php_pair.php.artifact_version.as_str(),
-                current_artifact_path: &php_pair.php.current_artifact_path,
-            },
-            ManagedResourceTrackInstallInput {
-                resource_name: php_pair.frankenphp.resource_name.as_str(),
-                track: php_pair.frankenphp.track.as_str(),
-                installed_version: php_pair.frankenphp.artifact_version.as_str(),
-                current_artifact_path: &php_pair.frankenphp.current_artifact_path,
-            },
-            ManagedResourceTrackInstallInput {
-                resource_name: composer.resource_name.as_str(),
-                track: composer.track.as_str(),
-                installed_version: composer.artifact_version.as_str(),
-                current_artifact_path: &composer.current_artifact_path,
-            },
-        ])?;
-        php_pair.php.remove_download();
-        php_pair.frankenphp.remove_download();
-        composer.remove_download();
-
-        Ok(())
+        pair.php.remove_download();
+        pair.frankenphp.remove_download();
+        if let Some(composer) = composer {
+            composer.remove_download();
+        }
+        Ok(pair)
     }
 
     pub fn update(
         &self,
         adapter: &(impl ResourceAdapter + ?Sized),
-        client: &(impl ResourceHttpClient + ?Sized),
+        client: &dyn ResourceHttpClient,
     ) -> ManagedResourceCommandResult<ManagedResourceUpdate> {
         self.update_with_progress(adapter, client, &NoDownloadProgress)
     }
@@ -915,13 +717,22 @@ impl ManagedResourceCommands {
     pub fn update_with_progress(
         &self,
         adapter: &(impl ResourceAdapter + ?Sized),
-        client: &(impl ResourceHttpClient + ?Sized),
+        client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<ManagedResourceUpdate> {
         registry::resolve_canonical(adapter.resource_name().as_str())?;
 
         let installed_tracks = self.list(Some(adapter.resource_name()))?;
-        let mut installs = Vec::new();
+        self.update_tracks(adapter, installed_tracks, client, progress)
+    }
+
+    fn update_tracks(
+        &self,
+        adapter: &(impl ResourceAdapter + ?Sized),
+        installed_tracks: Vec<ManagedResourceTrack>,
+        client: &dyn ResourceHttpClient,
+        progress: &impl DownloadProgress,
+    ) -> ManagedResourceCommandResult<ManagedResourceUpdate> {
         if installed_tracks.is_empty() {
             return Ok(ManagedResourceUpdate::default());
         }
@@ -931,15 +742,9 @@ impl ManagedResourceCommands {
 
         let refresh = self.refresh_manifest(client, progress, true)?;
 
+        let mut installs = Vec::new();
         for record in installed_tracks {
-            installs.push(self.install_track(
-                adapter,
-                record.track,
-                refresh.manifest(),
-                refresh.source(),
-                client,
-                progress,
-            )?);
+            installs.push(self.install_track(adapter, record.track, &refresh, client, progress)?);
         }
 
         Ok(ManagedResourceUpdate {
@@ -950,34 +755,29 @@ impl ManagedResourceCommands {
 
     pub fn update_php_pairs(
         &self,
-        client: &(impl ResourceHttpClient + ?Sized),
-    ) -> ManagedResourceCommandResult<PhpPairUpdate> {
+        client: &dyn ResourceHttpClient,
+    ) -> ManagedResourceCommandResult<ManagedResourceUpdate> {
         self.update_php_pairs_with_progress(client, &NoDownloadProgress)
     }
 
     pub fn update_php_pairs_with_progress(
         &self,
-        client: &(impl ResourceHttpClient + ?Sized),
+        client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
-    ) -> ManagedResourceCommandResult<PhpPairUpdate> {
+    ) -> ManagedResourceCommandResult<ManagedResourceUpdate> {
         let php = php_adapter()?;
         let frankenphp = frankenphp_adapter()?;
         let mut tracks = BTreeSet::new();
 
-        for record in self.list(Some(php.resource_name()))? {
-            self.validate_installed_track(&record)?;
-            tracks.insert(record.track().clone());
+        for resource in [php.resource_name(), frankenphp.resource_name()] {
+            for record in self.list(Some(resource))? {
+                self.validate_installed_track(&record)?;
+                tracks.insert(record.track);
+            }
         }
-        for record in self.list(Some(frankenphp.resource_name()))? {
-            self.validate_installed_track(&record)?;
-            tracks.insert(record.track().clone());
-        }
-
-        let mut installs = Vec::new();
         if tracks.is_empty() {
-            return Ok(PhpPairUpdate { installs });
+            return Ok(ManagedResourceUpdate::default());
         }
-
         let refresh = self.refresh_manifest(client, progress, true)?;
 
         let selections = tracks
@@ -989,31 +789,27 @@ impl ManagedResourceCommands {
             })
             .collect::<crate::Result<Vec<_>>>()?;
 
+        let mut installs = Vec::new();
+        let context = ArtifactInstallContext {
+            manifest_source: refresh.source(),
+            client,
+            progress,
+        };
         for selections in selections {
-            let context = ArtifactInstallContext {
-                manifest_source: refresh.source(),
-                client,
-                progress,
-            };
-            let mut install = self.prepare_php_pair_install_with_progress(
-                &php,
-                &frankenphp,
-                selections,
-                context,
-            )?;
-            if let Err(error) = self.record_php_pair_install(&mut install) {
-                return Err(self.rollback_php_pair_after_error(&install, error));
-            }
-            installs.push(install.php);
-            installs.push(install.frankenphp);
+            let pair = self.prepare_php_pair(&php, &frankenphp, selections, context)?;
+            let pair = self.commit_php_pair(pair, None)?;
+            installs.extend([pair.php, pair.frankenphp]);
         }
 
-        Ok(PhpPairUpdate { installs })
+        Ok(ManagedResourceUpdate {
+            installs,
+            ..Default::default()
+        })
     }
 
     pub fn install_composer(
         &self,
-        client: &(impl ResourceHttpClient + ?Sized),
+        client: &dyn ResourceHttpClient,
     ) -> ManagedResourceCommandResult<ManagedResourceInstall> {
         self.install_with_progress(
             &composer_adapter()?,
@@ -1023,23 +819,10 @@ impl ManagedResourceCommands {
         )
     }
 
-    pub fn install_composer_with_progress(
-        &self,
-        client: &(impl ResourceHttpClient + ?Sized),
-        progress: &impl DownloadProgress,
-    ) -> ManagedResourceCommandResult<ManagedResourceInstall> {
-        self.install_with_progress(
-            &composer_adapter()?,
-            TrackSelector::Track(composer_track()?),
-            client,
-            progress,
-        )
-    }
-
     pub fn install_composer_with_php_pair(
         &self,
         php_selector: TrackSelector,
-        client: &(impl ResourceHttpClient + ?Sized),
+        client: &dyn ResourceHttpClient,
     ) -> ManagedResourceCommandResult<ComposerWithPhpPairInstall> {
         self.install_composer_with_php_pair_and_progress(php_selector, client, &NoDownloadProgress)
     }
@@ -1047,7 +830,7 @@ impl ManagedResourceCommands {
     pub fn install_composer_with_php_pair_and_progress(
         &self,
         php_selector: TrackSelector,
-        client: &(impl ResourceHttpClient + ?Sized),
+        client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<ComposerWithPhpPairInstall> {
         let php = php_adapter()?;
@@ -1075,65 +858,37 @@ impl ManagedResourceCommands {
             client,
             progress,
         };
-        let mut php_pair = self.prepare_php_pair_install_with_progress(
-            &php,
-            &frankenphp,
-            php_selections,
-            context,
-        )?;
+        let php_pair = self.prepare_php_pair(&php, &frankenphp, php_selections, context)?;
         let mut composer =
             match self.prepare_selected_install(&composer, composer_selection, context) {
                 Ok(install) => install,
-                Err(error) => return Err(self.rollback_php_pair_after_error(&php_pair, error)),
+                Err(error) => {
+                    return Err(
+                        self.rollback_after_error(&[&php_pair.frankenphp, &php_pair.php], error)
+                    );
+                }
             };
-        if let Err(error) = self.record_composer_with_php_pair_install(&mut php_pair, &mut composer)
-        {
-            let error = self.rollback_after_error(&[&composer], error);
-
-            return Err(self.rollback_php_pair_after_error(&php_pair, error));
-        }
-
+        let php_pair = self.commit_php_pair(php_pair, Some(&mut composer))?;
         Ok(ComposerWithPhpPairInstall { php_pair, composer })
     }
 
     pub fn update_composer(
         &self,
-        client: &(impl ResourceHttpClient + ?Sized),
+        client: &dyn ResourceHttpClient,
     ) -> ManagedResourceCommandResult<ManagedResourceUpdate> {
         self.update_composer_with_progress(client, &NoDownloadProgress)
     }
 
     pub fn update_composer_with_progress(
         &self,
-        client: &(impl ResourceHttpClient + ?Sized),
+        client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<ManagedResourceUpdate> {
         let composer = composer_adapter()?;
         let track = composer_track()?;
-        let installed_tracks = self.list(Some(composer.resource_name()))?;
-        let mut installs = Vec::new();
-        let Some(installed) = installed_tracks
-            .iter()
-            .find(|record| record.track() == &track)
-        else {
-            return Ok(ManagedResourceUpdate::default());
-        };
-        self.validate_installed_track(installed)?;
-
-        let refresh = self.refresh_manifest(client, progress, true)?;
-        installs.push(self.install_track(
-            &composer,
-            track,
-            refresh.manifest(),
-            refresh.source(),
-            client,
-            progress,
-        )?);
-
-        Ok(ManagedResourceUpdate {
-            installs,
-            ..Default::default()
-        })
+        let mut installed = self.list(Some(composer.resource_name()))?;
+        installed.retain(|record| record.track == track);
+        self.update_tracks(&composer, installed, client, progress)
     }
 
     pub fn update_all_installed_from_manifest_prefetched_with_progress(
@@ -1428,7 +1183,7 @@ impl ManagedResourceCommands {
 
     pub fn check_updates(
         &self,
-        client: &(impl ResourceHttpClient + ?Sized),
+        client: &dyn ResourceHttpClient,
     ) -> ManagedResourceCommandResult<ManagedResourceUpdateCheck> {
         let installed_tracks = self.list(None)?;
         let refresh = ArtifactManifestCache::new(self.paths.downloads())
@@ -1513,64 +1268,54 @@ impl ManagedResourceCommands {
         resource_name: &ResourceName,
         track: &TrackName,
         options: ManagedResourceUninstallOptions,
-    ) -> ManagedResourceCommandResult<ManagedResourceRemovalIntent> {
+    ) -> ManagedResourceCommandResult<()> {
         validate_uninstall_request(resource_name, track)?;
         let mut database = Database::open(&self.paths)?;
         let records = database.managed_resource_tracks()?;
         validate_uninstall_eligibility(&records, resource_name, track, options)?;
 
-        record_removal_intent(&mut database, resource_name, track, options)
+        // Only record intent. Reconciliation stops the runtime and removes data.
+        database.record_managed_resource_track_removal_intent(
+            resource_name.as_str(),
+            track.as_str(),
+            options.prune,
+            options.force,
+        )?;
+        Ok(())
     }
 
     pub fn uninstall_php_pair(
         &self,
         track: &TrackName,
         options: ManagedResourceUninstallOptions,
-    ) -> ManagedResourceCommandResult<PhpPairRemovalIntent> {
+    ) -> ManagedResourceCommandResult<()> {
         let php = php_adapter()?;
         let frankenphp = frankenphp_adapter()?;
-        validate_uninstall_request(php.resource_name(), track)?;
-        validate_uninstall_request(frankenphp.resource_name(), track)?;
-
+        let resources = [php.resource_name(), frankenphp.resource_name()];
+        for resource in resources {
+            validate_uninstall_request(resource, track)?;
+        }
         let mut database = Database::open(&self.paths)?;
         let records = database.managed_resource_tracks()?;
-        validate_uninstall_eligibility(&records, php.resource_name(), track, options)?;
-        validate_uninstall_eligibility(&records, frankenphp.resource_name(), track, options)?;
+        for resource in resources {
+            validate_uninstall_eligibility(&records, resource, track, options)?;
+        }
 
-        database.record_managed_resource_tracks_removal_intent(&[
+        database.record_managed_resource_tracks_removal_intent(&resources.map(|resource| {
             ManagedResourceTrackRemovalInput {
-                resource_name: php.resource_name().as_str(),
+                resource_name: resource.as_str(),
                 track: track.as_str(),
                 prune: options.prune,
                 force: options.force,
-            },
-            ManagedResourceTrackRemovalInput {
-                resource_name: frankenphp.resource_name().as_str(),
-                track: track.as_str(),
-                prune: options.prune,
-                force: options.force,
-            },
-        ])?;
-        let php = ManagedResourceRemovalIntent {
-            resource_name: php.resource_name().clone(),
-            track: track.clone(),
-            prune: options.prune,
-            force: options.force,
-        };
-        let frankenphp = ManagedResourceRemovalIntent {
-            resource_name: frankenphp.resource_name().clone(),
-            track: track.clone(),
-            prune: options.prune,
-            force: options.force,
-        };
-
-        Ok(PhpPairRemovalIntent { php, frankenphp })
+            }
+        }))?;
+        Ok(())
     }
 
     pub fn uninstall_composer(
         &self,
         options: ManagedResourceUninstallOptions,
-    ) -> ManagedResourceCommandResult<ManagedResourceRemovalIntent> {
+    ) -> ManagedResourceCommandResult<()> {
         let composer = composer_adapter()?;
         let track = composer_track()?;
 
@@ -1628,6 +1373,15 @@ fn report_resource_operation(
 }
 
 impl ManagedResourceInstall {
+    fn install_record(&self) -> ManagedResourceTrackInstallInput<'_> {
+        ManagedResourceTrackInstallInput {
+            resource_name: self.resource_name().as_str(),
+            track: self.track().as_str(),
+            installed_version: self.artifact_version().as_str(),
+            current_artifact_path: self.current_artifact_path(),
+        }
+    }
+
     fn remove_download(&mut self) {
         if let Some(path) = self.download_path.take()
             && let Some(directory) = path.parent()
@@ -1640,31 +1394,19 @@ impl ManagedResourceInstall {
     }
 
     pub fn resource_name(&self) -> &ResourceName {
-        &self.resource_name
+        self.artifact_install.resource_name()
     }
 
     pub fn track(&self) -> &TrackName {
-        &self.track
+        self.artifact_install.track()
     }
 
     pub fn artifact_version(&self) -> &ArtifactVersion {
-        &self.artifact_version
+        self.artifact_install.artifact_version()
     }
 
     pub fn current_artifact_path(&self) -> &Utf8Path {
-        &self.current_artifact_path
-    }
-
-    pub fn manifest_source(&self) -> &ArtifactManifestSource {
-        &self.manifest_source
-    }
-
-    pub fn downloaded_from_cache(&self) -> bool {
-        self.downloaded_from_cache
-    }
-
-    pub fn revoked_latest(&self) -> Option<&ManagedResourceRevokedLatest> {
-        self.revoked_latest.as_ref()
+        self.artifact_install.release_path()
     }
 }
 
@@ -1682,42 +1424,24 @@ impl ManagedResourceInstallArtifact {
     }
 }
 
-impl ManagedResourceRevokedLatest {
-    pub fn artifact_version(&self) -> &ArtifactVersion {
-        &self.artifact_version
-    }
-
-    pub fn reason(&self) -> &str {
-        &self.reason
-    }
-}
-
 impl ManagedResourceUpdate {
-    pub fn installs(&self) -> &[ManagedResourceInstall] {
-        &self.installs
-    }
-
-    pub fn blocked_tracks(&self) -> &[String] {
-        &self.blocked_tracks
-    }
-
     pub fn rollback_caddy(&self, paths: &PvPaths) -> ManagedResourceCommandResult<bool> {
         let Some(install) = self
             .installs
             .iter()
-            .find(|install| install.resource_name.as_str() == "caddy")
+            .find(|install| install.resource_name().as_str() == "caddy")
         else {
             return Ok(false);
         };
         let Some(previous_release) = install.artifact_install.previous_release() else {
             return Ok(false);
         };
-        let Some(releases_dir) = install.current_artifact_path.parent() else {
+        let Some(releases_dir) = install.current_artifact_path().parent() else {
             return Err(ResourcesError::InvalidArtifactLayout {
-                resource: install.resource_name.as_str().to_string(),
+                resource: install.resource_name().as_str().to_string(),
                 reason: format!(
                     "installed artifact path `{}` has no release directory",
-                    install.current_artifact_path
+                    install.current_artifact_path()
                 ),
             }
             .into());
@@ -1729,8 +1453,8 @@ impl ManagedResourceUpdate {
         let record_previous_release = || -> ManagedResourceCommandResult<()> {
             let mut database = Database::open(paths)?;
             database.record_managed_resource_track_installed(
-                install.resource_name.as_str(),
-                install.track.as_str(),
+                install.resource_name().as_str(),
+                install.track().as_str(),
                 previous_release,
                 &previous_artifact_path,
             )?;
@@ -1768,29 +1492,26 @@ fn partial_update_error(
     }
 }
 
-impl ManagedResourceUpdateCheck {
-    pub fn manifest_warnings(&self) -> &[String] {
-        &self.manifest_warnings
-    }
-
-    pub fn tracks(&self) -> &[ManagedResourceUpdateCheckTrack] {
-        &self.tracks
-    }
-}
-
 impl ManagedResourceUpdateCheckTrack {
-    fn blocked(track: ManagedResourceTrack, blocked_by: ManagedResourceUpdateBlocker) -> Self {
+    fn new(track: ManagedResourceTrack, status: ManagedResourceUpdateStatus) -> Self {
         Self {
-            status: ManagedResourceUpdateStatus::Blocked,
-            resource_name: track.resource_name,
-            track: track.track,
-            current_artifact_version: track.installed_version,
-            current_artifact_path: track.current_artifact_path,
+            status,
+            resource: track.resource_name.to_string(),
+            track: track.track.to_string(),
+            current_artifact_version: track.installed_version.to_string(),
+            current_artifact_path: track.current_artifact_path.into_string(),
             latest_artifact_version: None,
             current_revocation: None,
             latest_revocation: None,
-            blocked_by: Some(blocked_by),
+            blocked_by: None,
             reason: None,
+        }
+    }
+
+    fn blocked(track: ManagedResourceTrack, blocked_by: ManagedResourceUpdateBlocker) -> Self {
+        Self {
+            blocked_by: Some(blocked_by),
+            ..Self::new(track, ManagedResourceUpdateStatus::Blocked)
         }
     }
 
@@ -1801,16 +1522,9 @@ impl ManagedResourceUpdateCheckTrack {
         current_revocation: Option<ManagedResourceUpdateRevocation>,
     ) -> Self {
         Self {
-            status,
-            resource_name: track.resource_name,
-            track: track.track,
-            current_artifact_version: track.installed_version,
-            current_artifact_path: track.current_artifact_path,
-            latest_artifact_version: None,
             current_revocation,
-            latest_revocation: None,
-            blocked_by: None,
             reason: Some(reason),
+            ..Self::new(track, status)
         }
     }
 
@@ -1825,154 +1539,6 @@ impl ManagedResourceUpdateCheckTrack {
             ManagedResourceUpdateStatus::Blocked
         };
         Self::without_candidate(track, status, reason, current_revocation)
-    }
-
-    pub fn status(&self) -> ManagedResourceUpdateStatus {
-        self.status
-    }
-
-    pub fn resource_name(&self) -> &ResourceName {
-        &self.resource_name
-    }
-
-    pub fn track(&self) -> &TrackName {
-        &self.track
-    }
-
-    pub fn current_artifact_version(&self) -> &ArtifactVersion {
-        &self.current_artifact_version
-    }
-
-    pub fn current_artifact_path(&self) -> &Utf8Path {
-        &self.current_artifact_path
-    }
-
-    pub fn latest_artifact_version(&self) -> Option<&ArtifactVersion> {
-        self.latest_artifact_version.as_ref()
-    }
-
-    pub fn current_revocation(&self) -> Option<&ManagedResourceUpdateRevocation> {
-        self.current_revocation.as_ref()
-    }
-
-    pub fn latest_revocation(&self) -> Option<&ManagedResourceUpdateRevocation> {
-        self.latest_revocation.as_ref()
-    }
-
-    pub fn blocked_by(&self) -> Option<&ManagedResourceUpdateBlocker> {
-        self.blocked_by.as_ref()
-    }
-
-    pub fn reason(&self) -> Option<&str> {
-        self.reason.as_deref()
-    }
-}
-
-impl ManagedResourceUpdateRevocation {
-    pub fn artifact_version(&self) -> &ArtifactVersion {
-        &self.artifact_version
-    }
-
-    pub fn reason(&self) -> &str {
-        &self.reason
-    }
-}
-
-impl ManagedResourceUpdateBlocker {
-    pub fn minimum_pv_version(&self) -> &str {
-        &self.minimum_pv_version
-    }
-
-    pub fn current_pv_version(&self) -> &str {
-        &self.current_pv_version
-    }
-}
-
-impl std::fmt::Display for ManagedResourceUpdateBlocker {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "requires PV {}, current PV {}",
-            self.minimum_pv_version, self.current_pv_version
-        )
-    }
-}
-
-impl PhpPairInstall {
-    pub fn php(&self) -> &ManagedResourceInstall {
-        &self.php
-    }
-
-    pub fn frankenphp(&self) -> &ManagedResourceInstall {
-        &self.frankenphp
-    }
-}
-
-impl ComposerWithPhpPairInstall {
-    pub fn php_pair(&self) -> &PhpPairInstall {
-        &self.php_pair
-    }
-
-    pub fn composer(&self) -> &ManagedResourceInstall {
-        &self.composer
-    }
-}
-
-impl PhpPairUpdate {
-    pub fn installs(&self) -> &[ManagedResourceInstall] {
-        &self.installs
-    }
-}
-
-impl PhpPairRemovalIntent {
-    pub fn php(&self) -> &ManagedResourceRemovalIntent {
-        &self.php
-    }
-
-    pub fn frankenphp(&self) -> &ManagedResourceRemovalIntent {
-        &self.frankenphp
-    }
-}
-
-impl ManagedResourceRemovalIntent {
-    pub fn resource_name(&self) -> &ResourceName {
-        &self.resource_name
-    }
-
-    pub fn track(&self) -> &TrackName {
-        &self.track
-    }
-
-    pub fn prune(&self) -> bool {
-        self.prune
-    }
-
-    pub fn force(&self) -> bool {
-        self.force
-    }
-}
-
-impl ManagedResourceUninstallOptions {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn prune(mut self, prune: bool) -> Self {
-        self.prune = prune;
-        self
-    }
-
-    pub fn force(mut self, force: bool) -> Self {
-        self.force = force;
-        self
-    }
-
-    pub fn should_prune(self) -> bool {
-        self.prune
-    }
-
-    pub fn should_force(self) -> bool {
-        self.force
     }
 }
 
@@ -2091,29 +1657,6 @@ fn validate_uninstall_eligibility(
     Ok(())
 }
 
-fn record_removal_intent(
-    database: &mut Database,
-    resource_name: &ResourceName,
-    track: &TrackName,
-    options: ManagedResourceUninstallOptions,
-) -> ManagedResourceCommandResult<ManagedResourceRemovalIntent> {
-    // Uninstall records intent. Daemon reconciliation owns runtime stops,
-    // artifact removal, mutable data pruning, and installed metadata cleanup.
-    database.record_managed_resource_track_removal_intent(
-        resource_name.as_str(),
-        track.as_str(),
-        options.prune,
-        options.force,
-    )?;
-
-    Ok(ManagedResourceRemovalIntent {
-        resource_name: resource_name.clone(),
-        track: track.clone(),
-        prune: options.prune,
-        force: options.force,
-    })
-}
-
 fn metadata_blocks_update(error: &ResourcesError) -> bool {
     matches!(
         error,
@@ -2218,16 +1761,11 @@ fn check_installed_track_update(
         Err(error) => {
             if current_revocation.is_some() {
                 return ManagedResourceUpdateCheckTrack {
-                    status: ManagedResourceUpdateStatus::Revoked,
-                    resource_name: track.resource_name,
-                    track: track.track,
-                    current_artifact_version: track.installed_version,
-                    current_artifact_path: track.current_artifact_path,
-                    latest_artifact_version: None,
                     current_revocation,
-                    latest_revocation: None,
-                    blocked_by: None,
-                    reason: None,
+                    ..ManagedResourceUpdateCheckTrack::new(
+                        track,
+                        ManagedResourceUpdateStatus::Revoked,
+                    )
                 };
             }
             return ManagedResourceUpdateCheckTrack::without_candidate(
@@ -2251,54 +1789,27 @@ fn check_installed_track_update(
     };
 
     ManagedResourceUpdateCheckTrack {
-        status,
-        resource_name: track.resource_name,
-        track: track.track,
-        current_artifact_version: track.installed_version,
-        current_artifact_path: track.current_artifact_path,
-        latest_artifact_version: Some(latest_artifact.artifact_version().clone()),
+        latest_artifact_version: Some(latest_artifact.artifact_version().to_string()),
         current_revocation,
         latest_revocation,
-        blocked_by: None,
-        reason: None,
+        ..ManagedResourceUpdateCheckTrack::new(track, status)
     }
 }
 
 fn update_revocation_from_current_artifact(
     artifact: &ManifestArtifactMetadata,
 ) -> Option<ManagedResourceUpdateRevocation> {
-    if !artifact.revocation_state().is_revoked() {
-        return None;
-    }
-
-    Some(ManagedResourceUpdateRevocation {
-        artifact_version: artifact.artifact_version().clone(),
-        reason: artifact
-            .revocation_state()
-            .reason()
-            .unwrap_or_default()
-            .to_string(),
-    })
+    artifact
+        .revocation_state()
+        .is_revoked()
+        .then(|| update_revocation_from_artifact(artifact))
 }
 
 fn update_revocation_from_artifact(
     artifact: &ManifestArtifactMetadata,
 ) -> ManagedResourceUpdateRevocation {
     ManagedResourceUpdateRevocation {
-        artifact_version: artifact.artifact_version().clone(),
-        reason: artifact
-            .revocation_state()
-            .reason()
-            .unwrap_or_default()
-            .to_string(),
-    }
-}
-
-fn revoked_fallback_from_artifact(
-    artifact: &ManifestArtifactMetadata,
-) -> ManagedResourceRevokedLatest {
-    ManagedResourceRevokedLatest {
-        artifact_version: artifact.artifact_version().clone(),
+        artifact_version: artifact.artifact_version().to_string(),
         reason: artifact
             .revocation_state()
             .reason()
@@ -2332,6 +1843,13 @@ fn validate_resolved_install_artifact(
     Ok(())
 }
 
+fn missing_download(artifact: &ManifestArtifact) -> ResourcesError {
+    ResourcesError::MissingArtifactDownload {
+        resource: artifact.resource_name().to_string(),
+        artifact_version: artifact.artifact_version().to_string(),
+    }
+}
+
 fn validate_prefetched_install(
     commands: &ManagedResourceCommands,
     adapter: &(impl ResourceAdapter + ?Sized),
@@ -2342,10 +1860,7 @@ fn validate_prefetched_install(
     if !resolved.download_required() {
         return Ok(());
     }
-    let download = download.ok_or_else(|| ResourcesError::MissingArtifactDownload {
-        resource: resolved.artifact.resource_name().as_str().to_string(),
-        artifact_version: resolved.artifact.artifact_version().as_str().to_string(),
-    })?;
+    let download = download.ok_or_else(|| missing_download(&resolved.artifact))?;
     download.validate_for(&resolved.artifact)?;
 
     Ok(())
@@ -2463,6 +1978,8 @@ fn format_update_failures(failures: &[ManagedResourceUpdateFailure]) -> String {
         .join("; ")
 }
 
+pub const COMPOSER_TRACK: &str = "2";
+
 fn composer_track() -> ManagedResourceCommandResult<TrackName> {
-    Ok(TrackName::new("2")?)
+    Ok(TrackName::new(COMPOSER_TRACK)?)
 }

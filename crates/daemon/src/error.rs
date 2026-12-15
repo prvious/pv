@@ -502,7 +502,7 @@ fn runtime_reconciliation_failures(failures: &[RuntimeReconciliationFailure]) ->
 
 fn managed_resource_partial_update_summary(update: &ManagedResourceUpdate) -> String {
     let installs = update
-        .installs()
+        .installs
         .iter()
         .map(|install| {
             format!(

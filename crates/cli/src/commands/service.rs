@@ -138,23 +138,23 @@ impl Service {
         drop(jobs_lock);
         let output = &mut streams.out;
 
-        super::write_revoked_latest_warnings(updated.installs(), &mut streams.err);
-        if output.surface().decorated() && updated.installs().is_empty() {
+        super::write_revoked_latest_warnings(&updated.installs, &mut streams.err);
+        if output.surface().decorated() && updated.installs.is_empty() {
             output.success(format!("{} is up to date.", self.display_name))?;
-        } else if output.surface().decorated() && updated.installs().len() == 1 {
+        } else if output.surface().decorated() && updated.installs.len() == 1 {
             output.success(
                 Line::from(format!("{} updated · ", self.display_name))
-                    .value(updated.installs()[0].artifact_version().as_str()),
+                    .value(updated.installs[0].artifact_version().as_str()),
             )?;
         } else {
             super::write_updated(
                 output,
-                updated.installs().len(),
+                updated.installs.len(),
                 &format!("{} track(s)", self.display_name),
             )?;
         }
-        if !output.surface().decorated() || updated.installs().len() > 1 {
-            for install in updated.installs() {
+        if !output.surface().decorated() || updated.installs.len() > 1 {
+            for install in &updated.installs {
                 output.detail(
                     Line::from(format!("{}  ", install.track()))
                         .value(install.artifact_version().as_str()),
@@ -193,10 +193,8 @@ impl Service {
                 return Ok(ExitCode::SUCCESS);
             }
         }
-        let options = ManagedResourceUninstallOptions::new()
-            .prune(prune)
-            .force(force);
-        let removal = commands.uninstall(&resource_name, &track, options)?;
+        let options = ManagedResourceUninstallOptions { prune, force };
+        commands.uninstall(&resource_name, &track, options)?;
         let output = &mut streams.out;
 
         let summary = if output.surface().decorated() {
@@ -205,7 +203,7 @@ impl Service {
             format!("Queued removal for {} track ", self.display_name)
         };
         let displayed = (|| -> io::Result<()> {
-            output.success(Line::field(&summary, removal.track()))?;
+            output.success(Line::field(&summary, &track))?;
             let prefix = if output.surface().decorated() {
                 "·  "
             } else {
@@ -214,8 +212,7 @@ impl Service {
             if prune {
                 output.detail(format!("{prefix}data will be pruned"))?;
             } else {
-                let data_path =
-                    paths.resource_data_dir(self.resource_name, removal.track().as_str());
+                let data_path = paths.resource_data_dir(self.resource_name, track.as_str());
                 if data_path.exists() {
                     output.detail(Line::field(
                         &format!("{prefix}data preserved under "),

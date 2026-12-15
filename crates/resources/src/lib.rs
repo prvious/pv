@@ -21,12 +21,12 @@ pub mod testing;
 pub use allocation::{ResourceAllocationKind, generated_allocation_name};
 pub use cache::{ArtifactManifestCache, ArtifactManifestRefresh, ArtifactManifestSource};
 pub use command::{
-    ManagedResourceCommandError, ManagedResourceCommandResult, ManagedResourceCommands,
-    ManagedResourceInstall, ManagedResourceInstallArtifact, ManagedResourceRemovalIntent,
-    ManagedResourceRevokedLatest, ManagedResourceTrack, ManagedResourceUninstallOptions,
-    ManagedResourceUpdate, ManagedResourceUpdateBlocker, ManagedResourceUpdateCheck,
-    ManagedResourceUpdateCheckTrack, ManagedResourceUpdateFailure, ManagedResourceUpdateRevocation,
-    ManagedResourceUpdateStatus, PhpPairInstall, PhpPairRemovalIntent, PhpPairUpdate,
+    COMPOSER_TRACK, ManagedResourceCommandError, ManagedResourceCommandResult,
+    ManagedResourceCommands, ManagedResourceInstall, ManagedResourceInstallArtifact,
+    ManagedResourceTrack, ManagedResourceUninstallOptions, ManagedResourceUpdate,
+    ManagedResourceUpdateBlocker, ManagedResourceUpdateCheck, ManagedResourceUpdateCheckTrack,
+    ManagedResourceUpdateFailure, ManagedResourceUpdateRevocation, ManagedResourceUpdateStatus,
+    PhpPairInstall,
 };
 pub use download::{
     ArtifactDownload, ArtifactDownloader, DOWNLOAD_RETRY_BACKOFF, DownloadProgress,

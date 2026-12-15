@@ -23,10 +23,7 @@ use camino::Utf8Path;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use platform::clock::{self, Deadline, Limit};
 use platform::loopback_tcp_port_available;
-use protocol::{
-    ManagedResourceUpdateCheck as ProtocolUpdateCheck,
-    ManagedResourceUpdateCheckTrack as ProtocolUpdateCheckTrack,
-};
+use protocol::ManagedResourceUpdateCheck as ProtocolUpdateCheck;
 use resources::{ManagedResourceCommandError, ManagedResourceCommands, ResourceAdapter, TrackName};
 use state::{
     Database, EnvContextValues, JobDiagnosticSubject, ManagedResourceDesiredState,
@@ -205,7 +202,7 @@ pub(crate) struct ManagedResourceUpdateReport {
 
 impl ManagedResourceUpdateReport {
     pub(crate) fn blocked_tracks(&self) -> &[String] {
-        self.update.blocked_tracks()
+        &self.update.blocked_tracks
     }
 
     pub(crate) fn rollback_caddy(&self, paths: &PvPaths) -> Result<bool, DaemonError> {
@@ -711,16 +708,12 @@ pub(crate) fn update_check(
     let check = catalog
         .commands(paths.clone())
         .check_updates(catalog.http_client.as_ref())?;
-    for warning in check.manifest_warnings() {
+    for warning in &check.manifest_warnings {
         crate::structured_log::artifact_manifest_warning(&paths, warning);
     }
-    let managed_resources = check
-        .tracks()
-        .iter()
-        .map(protocol_update_check_track)
-        .collect();
-
-    Ok(ProtocolUpdateCheck { managed_resources })
+    Ok(ProtocolUpdateCheck {
+        managed_resources: check.tracks,
+    })
 }
 
 pub(crate) async fn update_installed_with_progress(
@@ -755,7 +748,7 @@ pub(crate) async fn update_installed_with_progress(
 
         Ok(ManagedResourceUpdateReport {
             installed_count,
-            updated_count: update.installs().len(),
+            updated_count: update.installs.len(),
             update,
             failure,
         })
@@ -770,12 +763,6 @@ fn update_artifact_adapters(
     artifact_adapters.push(resources::caddy_adapter()?);
 
     Ok(artifact_adapters)
-}
-
-fn protocol_update_check_track(
-    track: &resources::ManagedResourceUpdateCheckTrack,
-) -> ProtocolUpdateCheckTrack {
-    track.clone().into()
 }
 
 #[cfg(test)]

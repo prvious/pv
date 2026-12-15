@@ -3,7 +3,9 @@ use std::process::ExitCode;
 
 use camino::Utf8PathBuf;
 use platform::hooks::composer_env_overlay;
-use resources::{ManagedResourceUninstallOptions, ResourceAdapter, TrackName, TrackSelector};
+use resources::{
+    COMPOSER_TRACK, ManagedResourceUninstallOptions, ResourceAdapter, TrackName, TrackSelector,
+};
 use state::{Database, ManagedResourceDesiredState, RuntimeLifecycleLock};
 
 use super::{pv_paths, resource_commands, with_resource_http_client};
@@ -13,8 +15,6 @@ use crate::error::{CliError, ExecuteError};
 use crate::output::{Line, Streams};
 use crate::progress::DownloadProgressRenderer;
 use crate::prompt;
-
-const COMPOSER_TRACK: &str = "2";
 
 pub(crate) fn install(
     environment: &impl Environment,
@@ -31,14 +31,14 @@ pub(crate) fn install(
     })?;
     drop(progress);
     drop(jobs_lock);
-    let php_pair = installed.php_pair();
-    let composer = installed.composer();
+    let php_pair = &installed.php_pair;
+    let composer = &installed.composer;
     if streams.out.surface().decorated() {
-        super::write_revoked_latest_warning(php_pair.php(), &mut streams.err);
-        super::write_revoked_latest_warning(php_pair.frankenphp(), &mut streams.err);
+        super::write_revoked_latest_warning(&php_pair.php, &mut streams.err);
+        super::write_revoked_latest_warning(&php_pair.frankenphp, &mut streams.err);
         streams.out.success(
             Line::from("PHP ")
-                .value(php_pair.php().track().as_str())
+                .value(php_pair.php.track().as_str())
                 .text(" installed · includes FrankenPHP"),
         )?;
     } else {
@@ -78,17 +78,17 @@ pub(crate) fn update(
     drop(jobs_lock);
     let output = &mut streams.out;
 
-    super::write_revoked_latest_warnings(updated.installs(), &mut streams.err);
-    if output.surface().decorated() && updated.installs().len() == 1 {
+    super::write_revoked_latest_warnings(&updated.installs, &mut streams.err);
+    if output.surface().decorated() && updated.installs.len() == 1 {
         output.success(
             Line::from("Composer updated · ")
-                .value(updated.installs()[0].artifact_version().as_str()),
+                .value(updated.installs[0].artifact_version().as_str()),
         )?;
     } else {
-        super::write_updated(output, updated.installs().len(), "Composer track(s)")?;
+        super::write_updated(output, updated.installs.len(), "Composer track(s)")?;
     }
-    if !output.surface().decorated() || updated.installs().len() > 1 {
-        for install in updated.installs() {
+    if !output.surface().decorated() || updated.installs.len() > 1 {
+        for install in &updated.installs {
             output.detail(
                 Line::from(format!("{}  ", install.track()))
                     .value(install.artifact_version().as_str()),
@@ -120,10 +120,11 @@ pub(crate) fn uninstall(
         super::write_prune_cancelled(&mut streams.out)?;
         return Ok(ExitCode::SUCCESS);
     }
-    let options = ManagedResourceUninstallOptions::new()
-        .prune(args.prune)
-        .force(args.force);
-    let removal = commands.uninstall_composer(options)?;
+    let options = ManagedResourceUninstallOptions {
+        prune: args.prune,
+        force: args.force,
+    };
+    commands.uninstall_composer(options)?;
     let output = &mut streams.out;
 
     let summary = if output.surface().decorated() {
@@ -132,7 +133,7 @@ pub(crate) fn uninstall(
         "Queued removal for Composer track "
     };
     let displayed = (|| -> io::Result<()> {
-        output.success(Line::field(summary, removal.track()))?;
+        output.success(Line::field(summary, COMPOSER_TRACK))?;
         if !args.prune {
             output.detail(if output.surface().decorated() {
                 "·  home and cache preserved"

@@ -1,6 +1,6 @@
 ---
 source: crates/resources/tests/it/managed_resource_commands.rs
-expression: "(install_summary(&installed, tempdir.path())?,\nupdate_summary(&updated, tempdir.path())?,\ntrack_records_summary(&listed_after_update, tempdir.path())?,\nremoval_intent_summary(&removal_intent),\ntrack_records_summary(&listed_after_uninstall, tempdir.path())?,\nstate_after_uninstall,)"
+expression: "(install_summary(&installed, tempdir.path())?,\nupdate_summary(&updated, tempdir.path())?,\ntrack_records_summary(&listed_after_update, tempdir.path())?,\ntrack_records_summary(&listed_after_uninstall, tempdir.path())?,\nstate_after_uninstall,)"
 ---
 (
     InstallSnapshot {
@@ -32,12 +32,6 @@ expression: "(install_summary(&installed, tempdir.path())?,\nupdate_summary(&upd
             usage_count: 0,
         },
     ],
-    RemovalIntentSnapshot {
-        resource_name: "redis",
-        track: "7.2",
-        prune: false,
-        force: false,
-    },
     [],
     [
         RawTrackRecordSnapshot {

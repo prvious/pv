@@ -1,6 +1,6 @@
 ---
 source: crates/resources/tests/it/managed_resource_commands.rs
-expression: "(install_summary(&installed, tempdir.path())?,\nupdate_summary(&updated, tempdir.path())?, removal_intent_summary(&intent),\nstate_after_uninstall,)"
+expression: "(install_summary(&installed, tempdir.path())?,\nupdate_summary(&updated, tempdir.path())?, state_after_uninstall,)"
 ---
 (
     InstallSnapshot {
@@ -23,12 +23,6 @@ expression: "(install_summary(&installed, tempdir.path())?,\nupdate_summary(&upd
             downloaded_from_cache: false,
         },
     ],
-    RemovalIntentSnapshot {
-        resource_name: "composer",
-        track: "2",
-        prune: true,
-        force: false,
-    },
     [
         RawTrackRecordSnapshot {
             resource_name: "composer",

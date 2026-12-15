@@ -234,7 +234,7 @@ impl DaemonDownloadProgress {
     pub(crate) fn manifest_snapshot(
         &self,
         commands: &resources::ManagedResourceCommands,
-        client: &(impl resources::ResourceHttpClient + ?Sized),
+        client: &dyn resources::ResourceHttpClient,
     ) -> Result<Arc<resources::ArtifactManifestRefresh>, DaemonError> {
         self.initialize_manifest_snapshot(commands, client, false)
     }
@@ -242,7 +242,7 @@ impl DaemonDownloadProgress {
     pub(crate) fn latest_manifest_snapshot(
         &self,
         commands: &resources::ManagedResourceCommands,
-        client: &(impl resources::ResourceHttpClient + ?Sized),
+        client: &dyn resources::ResourceHttpClient,
     ) -> Result<Arc<resources::ArtifactManifestRefresh>, DaemonError> {
         self.initialize_manifest_snapshot(commands, client, true)
     }
@@ -250,7 +250,7 @@ impl DaemonDownloadProgress {
     fn initialize_manifest_snapshot(
         &self,
         commands: &resources::ManagedResourceCommands,
-        client: &(impl resources::ResourceHttpClient + ?Sized),
+        client: &dyn resources::ResourceHttpClient,
         latest_only: bool,
     ) -> Result<Arc<resources::ArtifactManifestRefresh>, DaemonError> {
         self.manifest_snapshot

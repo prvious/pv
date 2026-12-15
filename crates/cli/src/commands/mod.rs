@@ -379,32 +379,32 @@ fn write_php_pair_install_lines(
     installed: &resources::PhpPairInstall,
     streams: &mut Streams<'_>,
 ) -> Result<(), ExecuteError> {
-    write_revoked_latest_warning(installed.php(), &mut streams.err);
-    write_revoked_latest_warning(installed.frankenphp(), &mut streams.err);
+    write_revoked_latest_warning(&installed.php, &mut streams.err);
+    write_revoked_latest_warning(&installed.frankenphp, &mut streams.err);
     let label = if streams.out.surface().decorated() {
         "Installed PHP and FrankenPHP track "
     } else {
         "Installed PHP track "
     };
     let track = if streams.out.surface().decorated() {
-        installed.php().track().to_string()
+        installed.php.track().to_string()
     } else {
         format!(
             "{} ({})",
-            installed.php().track(),
-            installed.php().artifact_version().as_str()
+            installed.php.track(),
+            installed.php.artifact_version().as_str()
         )
     };
     streams.out.success(Line::field(label, track))?;
     if streams.out.surface().decorated() {
         streams
             .out
-            .detail(Line::from("·  ").value(installed.php().artifact_version().as_str()))?;
+            .detail(Line::from("·  ").value(installed.php.artifact_version().as_str()))?;
         return Ok(());
     }
     streams.out.success(Line::field(
         "Installed FrankenPHP track ",
-        installed.frankenphp().track(),
+        installed.frankenphp.track(),
     ))?;
 
     Ok(())
@@ -518,16 +518,16 @@ fn write_revoked_latest_warning(
     install: &resources::ManagedResourceInstall,
     stderr: &mut Output<'_>,
 ) {
-    let Some(revoked_latest) = install.revoked_latest() else {
+    let Some(revoked_latest) = install.revoked_latest.as_ref() else {
         return;
     };
 
     let _ = stderr.warning(&format!(
         "newest {} artifact {} for track {} was revoked ({}); installed fallback {}",
         install.resource_name(),
-        revoked_latest.artifact_version(),
+        revoked_latest.artifact_version,
         install.track(),
-        revoked_latest.reason(),
+        revoked_latest.reason,
         install.artifact_version(),
     ));
 }
