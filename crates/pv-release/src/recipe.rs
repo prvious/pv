@@ -1,10 +1,10 @@
+use crate::validation::{relative_path_is_valid, validate_https_url};
 use camino::{Utf8Path, Utf8PathBuf};
 use resources::{
     ArtifactPlatform, PvVersion, ResourceName, ResourcesError, Sha256Digest, TrackName,
 };
 use serde::Deserialize;
 use std::collections::BTreeSet;
-use url::Url;
 
 const REQUIRED_PHP_EXTENSIONS: &[&str] = &[
     "bcmath",
@@ -1612,23 +1612,7 @@ fn validate_extension_lists_do_not_overlap(
 }
 
 fn parse_https_url(path: &Utf8Path, field: &str, value: String) -> crate::Result<String> {
-    let value = require_non_empty(path, field, &value)?.to_string();
-    if value.contains('\\') {
-        return Err(invalid(
-            path,
-            format!("{field} must be an https URL with a host"),
-        ));
-    }
-
-    let parsed = Url::parse(&value)
-        .map_err(|_error| invalid(path, format!("{field} must be an https URL with a host")))?;
-    if parsed.scheme() != "https" || parsed.host_str().is_none() {
-        return Err(invalid(
-            path,
-            format!("{field} must be an https URL with a host"),
-        ));
-    }
-
+    validate_https_url(field, &value).map_err(|reason| invalid(path, reason))?;
     Ok(value)
 }
 
@@ -1687,17 +1671,6 @@ fn validate_required_file(
     }
 
     Err(invalid(path, format!("{field} must include `{required}`")))
-}
-
-fn relative_path_is_valid(value: &str) -> bool {
-    let candidate = Utf8Path::new(value);
-    !candidate.is_absolute()
-        && !value.is_empty()
-        && !value.contains('\\')
-        && !value.split('/').any(str::is_empty)
-        && !candidate
-            .components()
-            .any(|component| matches!(component.as_str(), "." | ".."))
 }
 
 fn require_non_empty<'a>(path: &Utf8Path, field: &str, value: &'a str) -> crate::Result<&'a str> {

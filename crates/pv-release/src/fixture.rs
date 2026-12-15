@@ -1,8 +1,9 @@
+use crate::files::{create_dir_all, filesystem_error, write};
+use crate::record::{Provenance, ReleaseRecordJson, SourceInput};
 use camino::{Utf8Path, Utf8PathBuf};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use resources::ArtifactPlatform;
-use serde::Serialize;
 use std::io::Write;
 use tar::{Builder, Header};
 
@@ -98,7 +99,7 @@ fn write_php_fixture(
         build_run_id,
     };
 
-    write_fixture_artifact(archives, records, &artifact)
+    write_fixture_artifact(archives, records, artifact)
 }
 
 fn write_frankenphp_fixture(
@@ -127,15 +128,15 @@ fn write_frankenphp_fixture(
         source_url: recipe.frankenphp_source_url(),
         source_sha256: recipe.frankenphp_source_sha256().as_str(),
         source_inputs: vec![
-            SourceInputJson {
-                name: "frankenphp",
-                source_url: recipe.frankenphp_source_url(),
-                source_sha256: recipe.frankenphp_source_sha256().as_str(),
+            SourceInput {
+                name: "frankenphp".to_string(),
+                source_url: recipe.frankenphp_source_url().to_string(),
+                source_sha256: recipe.frankenphp_source_sha256().as_str().to_string(),
             },
-            SourceInputJson {
-                name: "php",
-                source_url: track.php_source_url(),
-                source_sha256: track.php_source_sha256().as_str(),
+            SourceInput {
+                name: "php".to_string(),
+                source_url: track.php_source_url().to_string(),
+                source_sha256: track.php_source_sha256().as_str().to_string(),
             },
         ],
         recipe: &recipe_path,
@@ -146,7 +147,7 @@ fn write_frankenphp_fixture(
         build_run_id,
     };
 
-    write_fixture_artifact(archives, records, &artifact)
+    write_fixture_artifact(archives, records, artifact)
 }
 
 fn write_composer_fixture(
@@ -177,7 +178,7 @@ fn write_composer_fixture(
         build_run_id,
     };
 
-    write_fixture_artifact(archives, records, &artifact)
+    write_fixture_artifact(archives, records, artifact)
 }
 
 fn write_backing_fixture(
@@ -216,7 +217,7 @@ fn write_backing_fixture(
         build_run_id,
     };
 
-    write_fixture_artifact(archives, records, &artifact)
+    write_fixture_artifact(archives, records, artifact)
 }
 
 struct FixtureArtifact<'a> {
@@ -228,55 +229,19 @@ struct FixtureArtifact<'a> {
     payload_paths: Vec<&'a str>,
     source_url: &'a str,
     source_sha256: &'a str,
-    source_inputs: Vec<SourceInputJson<'a>>,
+    source_inputs: Vec<SourceInput>,
     recipe: &'a str,
     minimum_pv_version: &'a str,
     license_files: &'a [String],
     notice_files: &'a [String],
     pv_commit: &'a str,
     build_run_id: &'a str,
-}
-
-#[derive(Serialize)]
-struct ReleaseRecordJson<'a> {
-    resource: &'a str,
-    track: &'a str,
-    upstream_version: &'a str,
-    pv_build_revision: &'a str,
-    artifact_version: &'a str,
-    platform: &'a str,
-    object_key: &'a str,
-    sha256: &'a str,
-    size: u64,
-    published_at: &'a str,
-    minimum_pv_version: &'a str,
-    license_files: &'a [String],
-    notice_files: &'a [String],
-    provenance: ProvenanceJson<'a>,
-}
-
-#[derive(Serialize)]
-struct ProvenanceJson<'a> {
-    source_url: &'a str,
-    source_sha256: &'a str,
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    source_inputs: &'a [SourceInputJson<'a>],
-    recipe: &'a str,
-    pv_commit: &'a str,
-    build_run_id: &'a str,
-}
-
-#[derive(Serialize)]
-struct SourceInputJson<'a> {
-    name: &'a str,
-    source_url: &'a str,
-    source_sha256: &'a str,
 }
 
 fn write_fixture_artifact(
     archives: &Utf8Path,
     records: &Utf8Path,
-    artifact: &FixtureArtifact<'_>,
+    artifact: FixtureArtifact<'_>,
 ) -> crate::Result<()> {
     let artifact_version = format!(
         "{}-{}",
@@ -292,7 +257,7 @@ fn write_fixture_artifact(
         &artifact_basename,
     );
     let archive = archives.join(&object_key);
-    write_fixture_archive(&archive, artifact, &artifact_basename)?;
+    write_fixture_archive(&archive, &artifact, &artifact_basename)?;
 
     let license_files = artifact
         .license_files
@@ -306,26 +271,27 @@ fn write_fixture_artifact(
         .collect::<Vec<_>>();
     let validation = crate::archive::validate_archive(&archive, &license_files, &notice_files)?;
     let record = ReleaseRecordJson {
-        resource: artifact.resource,
-        track: artifact.track,
-        upstream_version: artifact.upstream_version,
-        pv_build_revision: artifact.pv_build_revision,
-        artifact_version: &artifact_version,
-        platform,
-        object_key: &object_key,
-        sha256: validation.sha256(),
+        resource: artifact.resource.to_string(),
+        track: artifact.track.to_string(),
+        upstream_version: artifact.upstream_version.to_string(),
+        pv_build_revision: artifact.pv_build_revision.to_string(),
+        artifact_version: artifact_version.clone(),
+        platform: platform.to_string(),
+        object_key,
+        sha256: validation.sha256().to_string(),
         size: validation.size(),
-        published_at: PUBLISHED_AT,
-        minimum_pv_version: artifact.minimum_pv_version,
-        license_files: artifact.license_files,
-        notice_files: artifact.notice_files,
-        provenance: ProvenanceJson {
-            source_url: artifact.source_url,
-            source_sha256: artifact.source_sha256,
-            source_inputs: &artifact.source_inputs,
-            recipe: artifact.recipe,
-            pv_commit: artifact.pv_commit,
-            build_run_id: artifact.build_run_id,
+        published_at: PUBLISHED_AT.to_string(),
+        minimum_pv_version: artifact.minimum_pv_version.to_string(),
+        license_files: artifact.license_files.to_vec(),
+        notice_files: artifact.notice_files.to_vec(),
+        php_extensions: Vec::new(),
+        provenance: Provenance {
+            source_url: artifact.source_url.to_string(),
+            source_sha256: artifact.source_sha256.to_string(),
+            source_inputs: artifact.source_inputs,
+            recipe: artifact.recipe.to_string(),
+            pv_commit: artifact.pv_commit.to_string(),
+            build_run_id: artifact.build_run_id.to_string(),
         },
     };
     let record_path = records.join(record_key(
@@ -335,7 +301,7 @@ fn write_fixture_artifact(
         platform,
         &artifact_basename,
     ));
-    write_record(&record_path, &record)?;
+    write(&record_path, &record.to_json(&record_path)?)?;
     crate::archive::validate_archive_for_record_file(&archive, &record_path)
 }
 
@@ -435,20 +401,6 @@ fn append_archive_file<W: Write>(
         .map_err(|error| filesystem_error(archive, error))
 }
 
-fn write_record(path: &Utf8Path, record: &ReleaseRecordJson<'_>) -> crate::Result<()> {
-    if let Some(parent) = path.parent() {
-        create_dir_all(parent)?;
-    }
-    let mut json = serde_json::to_string_pretty(record).map_err(|error| {
-        crate::ReleaseError::InvalidReleaseRecord {
-            path: path.to_string(),
-            reason: error.to_string(),
-        }
-    })?;
-    json.push('\n');
-    write(path, json.as_bytes())
-}
-
 fn recipe_provenance_path(path: &Utf8Path) -> String {
     let release_root = Utf8Path::new("release").join("artifacts");
     if let Ok(path) = path.strip_prefix(&release_root) {
@@ -481,27 +433,4 @@ fn recipe_provenance_path(path: &Utf8Path) -> String {
 )]
 fn create_file(path: &Utf8Path) -> crate::Result<std::fs::File> {
     std::fs::File::create(path).map_err(|error| filesystem_error(path, error))
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV release tooling creates generated fixture directories"
-)]
-fn create_dir_all(path: &Utf8Path) -> crate::Result<()> {
-    std::fs::create_dir_all(path).map_err(|error| filesystem_error(path, error))
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV release tooling writes generated fixture records"
-)]
-fn write(path: &Utf8Path, content: &[u8]) -> crate::Result<()> {
-    std::fs::write(path, content).map_err(|error| filesystem_error(path, error))
-}
-
-fn filesystem_error(path: &Utf8Path, error: impl ToString) -> crate::ReleaseError {
-    crate::ReleaseError::Filesystem {
-        path: path.to_string(),
-        reason: error.to_string(),
-    }
 }

@@ -1,10 +1,8 @@
+use crate::run_pv_release;
 use anyhow::Result;
 use camino_tempfile::tempdir;
 use insta::assert_snapshot;
 use pv_release::record::ReleaseRecord;
-use pv_release::record_writer::{
-    PhpExtensionRecordRequest, SourceInputRequest, WriteReleaseRecordRequest, write_release_record,
-};
 
 #[test]
 fn release_record_writer_serializes_record_metadata() -> Result<()> {
@@ -15,48 +13,58 @@ fn release_record_writer_serializes_record_metadata() -> Result<()> {
         .join("records/php/8.4/8.4.20-pv1/darwin-arm64/php-8.4.20-pv1-darwin-arm64.json");
     fs_err::write(&archive, b"artifact bytes")?;
 
-    write_release_record(&WriteReleaseRecordRequest {
-        record: record.clone(),
-        archive,
-        resource: "php".to_string(),
-        track: "8.4".to_string(),
-        upstream_version: "8.4.20".to_string(),
-        pv_build_revision: "pv1".to_string(),
-        platform: "darwin-arm64".to_string(),
-        object_key: "resources/php/8.4/8.4.20-pv1/darwin-arm64/php-8.4.20-pv1-darwin-arm64.tar.gz"
-            .to_string(),
-        source_url: "https://www.php.net/distributions/php-8.4.20.tar.gz?mirror=primary&fallback=1"
-            .to_string(),
-        source_sha256: "a2def5d534d57c6a0236f2265de7537608af871900a4f7955eff463e9e38247d"
-            .to_string(),
-        recipe: "release/artifacts/recipes/php/build.sh".to_string(),
-        pv_commit: "0123456789abcdef0123456789abcdef01234567".to_string(),
-        build_run_id: "run\"with\\escaping".to_string(),
-        minimum_pv_version: "0.1.0".to_string(),
-        published_at: "2026-06-08T12:00:00Z".to_string(),
-        license_files: vec!["LICENSE".to_string()],
-        notice_files: vec!["NOTICE".to_string()],
-        php_extensions: vec![
-            PhpExtensionRecordRequest {
-                name: "redis".to_string(),
-                load_kind: "extension".to_string(),
-                path: "lib/php/extensions/redis.so".to_string(),
-            },
-            PhpExtensionRecordRequest {
-                name: "xdebug".to_string(),
-                load_kind: "zend_extension".to_string(),
-                path: "lib/php/extensions/xdebug.so".to_string(),
-            },
-        ],
-        source_inputs: vec![SourceInputRequest {
-            name: "php".to_string(),
-            source_url:
-                "https://www.php.net/distributions/php-8.4.20.tar.gz?mirror=primary&fallback=1"
-                    .to_string(),
-            source_sha256: "a2def5d534d57c6a0236f2265de7537608af871900a4f7955eff463e9e38247d"
-                .to_string(),
-        }],
-    })?;
+    let url = "https://www.php.net/distributions/php-8.4.20.tar.gz?mirror=primary&fallback=1";
+    let digest = "a2def5d534d57c6a0236f2265de7537608af871900a4f7955eff463e9e38247d";
+    let output = run_pv_release(&[
+        "write-release-record",
+        "--record",
+        record.as_str(),
+        "--archive",
+        archive.as_str(),
+        "--resource",
+        "php",
+        "--track",
+        "8.4",
+        "--upstream-version",
+        "8.4.20",
+        "--pv-build-revision",
+        "pv1",
+        "--platform",
+        "darwin-arm64",
+        "--object-key",
+        "resources/php/8.4/8.4.20-pv1/darwin-arm64/php-8.4.20-pv1-darwin-arm64.tar.gz",
+        "--source-url",
+        url,
+        "--source-sha256",
+        digest,
+        "--recipe",
+        "release/artifacts/recipes/php/build.sh",
+        "--pv-commit",
+        "0123456789abcdef0123456789abcdef01234567",
+        "--build-run-id",
+        "run\"with\\escaping",
+        "--minimum-pv-version",
+        "0.1.0",
+        "--published-at",
+        "2026-06-08T12:00:00Z",
+        "--license-file",
+        "LICENSE",
+        "--notice-file",
+        "NOTICE",
+        "--php-extension",
+        "redis",
+        "extension",
+        "lib/php/extensions/redis.so",
+        "--php-extension",
+        "xdebug",
+        "zend_extension",
+        "lib/php/extensions/xdebug.so",
+        "--source-input",
+        "php",
+        url,
+        digest,
+    ])?;
+    assert!(output.status.success(), "{output:?}");
 
     let json = fs_err::read_to_string(&record)?;
     let parsed = ReleaseRecord::from_json(&record, &json)?;

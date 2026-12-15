@@ -1,3 +1,4 @@
+use crate::files::write;
 use camino::Utf8Path;
 use resources::{ArtifactManifest, PvVersion, ResourceName, TrackName};
 use serde::Serialize;
@@ -5,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::defaults::ManifestDefaults;
 use crate::record::{
-    PhpExtensionRecord, Provenance, ReleaseRecord, RevocationRecord, SourceInput,
-    load_release_records, load_revocation_records,
+    PhpExtensionRecord, Provenance, ReleaseRecord, RevocationRecord, load_release_records,
+    load_revocation_records,
 };
 
 const FIRST_VERSION_WITH_PER_ARTIFACT_MINIMUMS: &str = "0.3.2";
@@ -27,22 +28,10 @@ pub fn generate_manifest_file_with_defaults(
     let manifest =
         generate_manifest_json_with_defaults(&records, &revocations, &defaults, base_url)?;
 
-    if let Some(parent) = output.parent() {
-        create_dir_all(parent)?;
-    }
     write(output, &manifest)
 }
 
 pub fn generate_manifest_json_with_defaults(
-    records: &[ReleaseRecord],
-    revocations: &[RevocationRecord],
-    defaults: &ManifestDefaults,
-    base_url: &str,
-) -> crate::Result<String> {
-    generate_manifest_json_inner(records, revocations, defaults, base_url)
-}
-
-fn generate_manifest_json_inner(
     records: &[ReleaseRecord],
     revocations: &[RevocationRecord],
     defaults: &ManifestDefaults,
@@ -153,8 +142,8 @@ struct ManifestArtifactJson {
     size: u64,
     published_at: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    php_extensions: Vec<ManifestPhpExtensionJson>,
-    provenance: ManifestProvenanceJson,
+    php_extensions: Vec<PhpExtensionRecord>,
+    provenance: Provenance,
     #[serde(skip_serializing_if = "is_false")]
     revoked: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -163,31 +152,6 @@ struct ManifestArtifactJson {
     revoked_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     replacement_artifact_version: Option<String>,
-}
-
-#[derive(Serialize)]
-struct ManifestProvenanceJson {
-    source_url: String,
-    source_sha256: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    source_inputs: Vec<ManifestSourceInputJson>,
-    recipe: String,
-    pv_commit: String,
-    build_run_id: String,
-}
-
-#[derive(Serialize)]
-struct ManifestPhpExtensionJson {
-    name: String,
-    load_kind: String,
-    path: String,
-}
-
-#[derive(Serialize)]
-struct ManifestSourceInputJson {
-    name: String,
-    source_url: String,
-    source_sha256: String,
 }
 
 impl ManifestResourceJson {
@@ -230,55 +194,14 @@ impl ManifestArtifactJson {
             sha256: record.sha256().as_str().to_string(),
             size: record.size(),
             published_at: record.published_at_raw().to_string(),
-            php_extensions: record
-                .php_extensions()
-                .iter()
-                .map(ManifestPhpExtensionJson::from_record)
-                .collect(),
-            provenance: ManifestProvenanceJson::from_provenance(record.provenance()),
+            php_extensions: record.php_extensions().to_vec(),
+            provenance: record.provenance().clone(),
             revoked: revocation.is_some(),
             revocation_reason: revocation.map(|revocation| revocation.reason().to_string()),
             revoked_at: revocation.map(|revocation| revocation.revoked_at().to_string()),
             replacement_artifact_version: revocation
                 .and_then(RevocationRecord::replacement_artifact_version)
                 .map(|artifact_version| artifact_version.as_str().to_string()),
-        }
-    }
-}
-
-impl ManifestProvenanceJson {
-    fn from_provenance(provenance: &Provenance) -> Self {
-        Self {
-            source_url: provenance.source_url().to_string(),
-            source_sha256: provenance.source_sha256().to_string(),
-            source_inputs: provenance
-                .source_inputs()
-                .iter()
-                .map(ManifestSourceInputJson::from_source_input)
-                .collect(),
-            recipe: provenance.recipe().to_string(),
-            pv_commit: provenance.pv_commit().to_string(),
-            build_run_id: provenance.build_run_id().to_string(),
-        }
-    }
-}
-
-impl ManifestPhpExtensionJson {
-    fn from_record(record: &PhpExtensionRecord) -> Self {
-        Self {
-            name: record.name().to_string(),
-            load_kind: record.load_kind().to_string(),
-            path: record.path().to_string(),
-        }
-    }
-}
-
-impl ManifestSourceInputJson {
-    fn from_source_input(source_input: &SourceInput) -> Self {
-        Self {
-            name: source_input.name().to_string(),
-            source_url: source_input.source_url().to_string(),
-            source_sha256: source_input.source_sha256().to_string(),
         }
     }
 }
@@ -404,27 +327,4 @@ fn track_names(tracks: &BTreeMap<TrackName, Vec<ManifestArtifactJson>>) -> Strin
 
 fn is_false(value: &bool) -> bool {
     !*value
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV release tooling writes generated artifact manifest files"
-)]
-fn create_dir_all(path: &Utf8Path) -> crate::Result<()> {
-    std::fs::create_dir_all(path).map_err(|error| filesystem_error(path, error))
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV release tooling writes generated artifact manifest files"
-)]
-fn write(path: &Utf8Path, content: &str) -> crate::Result<()> {
-    std::fs::write(path, content).map_err(|error| filesystem_error(path, error))
-}
-
-fn filesystem_error(path: &Utf8Path, error: impl ToString) -> crate::ReleaseError {
-    crate::ReleaseError::Filesystem {
-        path: path.to_string(),
-        reason: error.to_string(),
-    }
 }

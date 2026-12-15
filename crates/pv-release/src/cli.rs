@@ -2,16 +2,14 @@ use anyhow::Context;
 use camino::{Utf8Path, Utf8PathBuf};
 use clap::{Parser, Subcommand};
 use resources::ArtifactPlatform;
-use self_update::AppUpdatePlatform;
 use std::io::{self, Write};
 
 use crate::app::WriteAppReleaseRecordRequest;
 use crate::app_publication::AppPublicationRequest;
+use crate::files::digest_and_size;
 use crate::publication::PublicationRequest;
 use crate::recipe::BackingRecipeKind;
-use crate::record_writer::{
-    PhpExtensionRecordRequest, SourceInputRequest, WriteReleaseRecordRequest,
-};
+use crate::record::{PhpExtensionRecord, Provenance, ReleaseRecordJson, SourceInput};
 
 #[derive(Debug, Parser)]
 #[command(name = "pv-release")]
@@ -73,25 +71,7 @@ enum Command {
         #[arg(long = "required-native-platform")]
         required_native_platforms: Vec<String>,
     },
-    StageAppPublication {
-        #[arg(long)]
-        source_binaries: Utf8PathBuf,
-        #[arg(long)]
-        candidate_records: Utf8PathBuf,
-        #[arg(long)]
-        stage: Utf8PathBuf,
-        #[arg(long)]
-        source_run_id: String,
-        #[arg(long)]
-        base_url: String,
-        #[arg(long)]
-        current_app_manifest: Option<Utf8PathBuf>,
-        #[arg(long)]
-        current_app_installer: Option<Utf8PathBuf>,
-        /// Allow omitting a previously published platform. Repeat for each platform to drop.
-        #[arg(long = "drop-platform", value_name = "PLATFORM", value_parser = AppUpdatePlatform::parse)]
-        drop_platforms: Vec<AppUpdatePlatform>,
-    },
+    StageAppPublication(AppPublicationRequest),
     GenerateRecipeFixtures {
         #[arg(long)]
         php: Utf8PathBuf,
@@ -166,40 +146,7 @@ enum Command {
         #[arg(long = "source-input", num_args = 3, value_names = ["NAME", "URL", "SHA256"])]
         source_inputs: Vec<String>,
     },
-    WriteAppReleaseRecord {
-        #[arg(long)]
-        record: Utf8PathBuf,
-        #[arg(long)]
-        binary: Utf8PathBuf,
-        #[arg(long)]
-        helper_binary: Utf8PathBuf,
-        #[arg(long)]
-        version: String,
-        #[arg(long)]
-        minimum_pv_version: String,
-        #[arg(long)]
-        published_at: String,
-        #[arg(long)]
-        platform: String,
-        #[arg(long)]
-        object_key: String,
-        #[arg(long)]
-        helper_version: String,
-        #[arg(long)]
-        helper_protocol_version: u32,
-        #[arg(long)]
-        helper_object_key: String,
-        #[arg(long)]
-        source_url: String,
-        #[arg(long)]
-        source_sha256: String,
-        #[arg(long)]
-        recipe: String,
-        #[arg(long)]
-        pv_commit: String,
-        #[arg(long)]
-        build_run_id: String,
-    },
+    WriteAppReleaseRecord(WriteAppReleaseRecordRequest),
     PrintRecipeEnv {
         #[arg(long)]
         php: Option<Utf8PathBuf>,
@@ -279,26 +226,10 @@ pub fn run() -> anyhow::Result<()> {
             required_native_platforms: parse_required_native_platforms(required_native_platforms)?,
         })
         .context("failed to stage publication"),
-        Command::StageAppPublication {
-            source_binaries,
-            candidate_records,
-            stage,
-            source_run_id,
-            base_url,
-            current_app_manifest,
-            current_app_installer,
-            drop_platforms,
-        } => crate::app_publication::stage_app_publication(&AppPublicationRequest {
-            source_binaries,
-            candidate_records,
-            stage,
-            source_run_id,
-            base_url,
-            current_app_manifest,
-            current_app_installer,
-            drop_platforms,
-        })
-        .context("failed to stage app publication"),
+        Command::StageAppPublication(request) => {
+            crate::app_publication::stage_app_publication(&request)
+                .context("failed to stage app publication")
+        }
         Command::GenerateRecipeFixtures {
             php,
             composer,
@@ -358,65 +289,36 @@ pub fn run() -> anyhow::Result<()> {
             let source_inputs = parse_source_inputs(&source_inputs)?;
             let license_files = default_legal_files(license_files, "LICENSE");
             let notice_files = default_legal_files(notice_files, "NOTICE");
-            crate::record_writer::write_release_record(&WriteReleaseRecordRequest {
-                record,
-                archive,
+            let (sha256, size) = digest_and_size(&archive).with_context(|| context.clone())?;
+            let metadata = ReleaseRecordJson {
                 resource,
                 track,
+                artifact_version: format!("{upstream_version}-{pv_build_revision}"),
                 upstream_version,
                 pv_build_revision,
                 platform,
                 object_key,
-                source_url,
-                source_sha256,
-                recipe,
-                pv_commit,
-                build_run_id,
-                minimum_pv_version,
+                sha256,
+                size,
                 published_at,
+                minimum_pv_version,
                 license_files,
                 notice_files,
                 php_extensions,
-                source_inputs,
-            })
-            .context(context)
+                provenance: Provenance {
+                    source_url,
+                    source_sha256,
+                    source_inputs,
+                    recipe,
+                    pv_commit,
+                    build_run_id,
+                },
+            };
+            metadata.write(&record).context(context)
         }
-        Command::WriteAppReleaseRecord {
-            record,
-            binary,
-            helper_binary,
-            version,
-            minimum_pv_version,
-            published_at,
-            platform,
-            object_key,
-            helper_version,
-            helper_protocol_version,
-            helper_object_key,
-            source_url,
-            source_sha256,
-            recipe,
-            pv_commit,
-            build_run_id,
-        } => crate::app::write_app_release_record(&WriteAppReleaseRecordRequest {
-            record,
-            binary,
-            helper_binary,
-            version,
-            minimum_pv_version,
-            published_at,
-            platform,
-            object_key,
-            helper_version,
-            helper_protocol_version,
-            helper_object_key,
-            source_url,
-            source_sha256,
-            recipe,
-            pv_commit,
-            build_run_id,
-        })
-        .map_err(anyhow::Error::from),
+        Command::WriteAppReleaseRecord(request) => {
+            crate::app::write_app_release_record(request).map_err(anyhow::Error::from)
+        }
         Command::PrintRecipeEnv {
             php,
             composer,
@@ -487,11 +389,11 @@ impl RecipeEnvKind {
     }
 }
 
-fn parse_source_inputs(values: &[String]) -> anyhow::Result<Vec<SourceInputRequest>> {
+fn parse_source_inputs(values: &[String]) -> anyhow::Result<Vec<SourceInput>> {
     let (chunks, remainder) = values.as_chunks::<3>();
     let source_inputs = chunks
         .iter()
-        .map(|[name, source_url, source_sha256]| SourceInputRequest {
+        .map(|[name, source_url, source_sha256]| SourceInput {
             name: name.clone(),
             source_url: source_url.clone(),
             source_sha256: source_sha256.clone(),
@@ -505,11 +407,11 @@ fn parse_source_inputs(values: &[String]) -> anyhow::Result<Vec<SourceInputReque
     Ok(source_inputs)
 }
 
-fn parse_php_extensions(values: &[String]) -> anyhow::Result<Vec<PhpExtensionRecordRequest>> {
+fn parse_php_extensions(values: &[String]) -> anyhow::Result<Vec<PhpExtensionRecord>> {
     let (chunks, remainder) = values.as_chunks::<3>();
     let php_extensions = chunks
         .iter()
-        .map(|[name, load_kind, path]| PhpExtensionRecordRequest {
+        .map(|[name, load_kind, path]| PhpExtensionRecord {
             name: name.clone(),
             load_kind: load_kind.clone(),
             path: path.clone(),

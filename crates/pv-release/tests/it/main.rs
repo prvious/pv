@@ -15,3 +15,19 @@ mod record_writer;
 mod release_records;
 mod smoke;
 mod workflow_defaults;
+
+use anyhow::{Context, Result};
+use std::process::Output;
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "release tooling CLI tests execute the pv-release binary"
+)]
+type StdCommand = std::process::Command;
+
+fn run_pv_release(args: &[&str]) -> Result<Output> {
+    StdCommand::new(env!("CARGO_BIN_EXE_pv-release"))
+        .args(args)
+        .output()
+        .context("failed to execute pv-release")
+}

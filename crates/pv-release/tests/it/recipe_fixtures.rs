@@ -7,11 +7,7 @@ use pv_release::archive::validate_archive;
 use pv_release::record::load_release_records;
 use resources::ArtifactManifest;
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "release tooling CLI tests execute the pv-release binary"
-)]
-type StdCommand = std::process::Command;
+use crate::run_pv_release;
 
 #[test]
 fn recipe_fixture_generation_validates_archives_records_and_manifest() -> Result<()> {
@@ -98,13 +94,6 @@ fn recipe_fixture_generation_validates_archives_records_and_manifest() -> Result
     ArtifactManifest::parse(&fs_err::read_to_string(&manifest)?)?;
 
     Ok(())
-}
-
-fn run_pv_release(args: &[&str]) -> Result<Output> {
-    StdCommand::new(env!("CARGO_BIN_EXE_pv-release"))
-        .args(args)
-        .output()
-        .context("failed to execute pv-release")
 }
 
 fn assert_command_success(output: &Output, label: &str) -> Result<()> {

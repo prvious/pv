@@ -1,37 +1,27 @@
+use crate::files::{json_files, read_to_string, write};
+use crate::validation::{relative_path_is_valid, validate_commit, validate_https_url};
 use camino::{Utf8Path, Utf8PathBuf};
 use resources::{
     ArtifactPlatform, ArtifactVersion, PHP_EXTENSION_METADATA_PATH, PublishedAt, PvVersion,
     ResourceName, ResourcesError, Sha256Digest, TrackName,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use url::Url;
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ArtifactIdentity {
+#[derive(Clone, Debug)]
+pub struct ReleaseRecord {
     resource: ResourceName,
     track: TrackName,
     upstream_version: String,
     pv_build_revision: String,
     platform: ArtifactPlatform,
-}
-
-#[derive(Clone, Debug)]
-#[expect(
-    dead_code,
-    reason = "release records expose narrow getters only when later tasks need fields"
-)]
-pub struct ReleaseRecord {
-    path: Utf8PathBuf,
-    identity: ArtifactIdentity,
     artifact_version: ArtifactVersion,
     object_key: String,
     sha256: Sha256Digest,
     size: u64,
     published_at_raw: String,
-    published_at: PublishedAt,
     minimum_pv_version: PvVersion,
     license_files: Vec<String>,
     notice_files: Vec<String>,
@@ -39,12 +29,12 @@ pub struct ReleaseRecord {
     provenance: Provenance,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PhpExtensionRecord {
-    name: String,
-    load_kind: String,
-    path: String,
+    pub(crate) name: String,
+    pub(crate) load_kind: String,
+    pub(crate) path: String,
 }
 
 #[derive(Clone)]
@@ -67,46 +57,46 @@ struct RevocationMetadata {
     replacement_artifact_version: Option<ArtifactVersion>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct RawReleaseRecord {
-    resource: String,
-    track: String,
-    upstream_version: String,
-    pv_build_revision: String,
-    artifact_version: String,
-    platform: String,
-    object_key: String,
-    sha256: String,
-    size: u64,
-    published_at: String,
-    minimum_pv_version: String,
-    license_files: Vec<String>,
+pub(crate) struct ReleaseRecordJson {
+    pub(crate) resource: String,
+    pub(crate) track: String,
+    pub(crate) upstream_version: String,
+    pub(crate) pv_build_revision: String,
+    pub(crate) artifact_version: String,
+    pub(crate) platform: String,
+    pub(crate) object_key: String,
+    pub(crate) sha256: String,
+    pub(crate) size: u64,
+    pub(crate) published_at: String,
+    pub(crate) minimum_pv_version: String,
+    pub(crate) license_files: Vec<String>,
     #[serde(default)]
-    notice_files: Vec<String>,
-    #[serde(default)]
-    php_extensions: Vec<PhpExtensionRecord>,
-    provenance: Provenance,
+    pub(crate) notice_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) php_extensions: Vec<PhpExtensionRecord>,
+    pub(crate) provenance: Provenance,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Provenance {
-    source_url: String,
-    source_sha256: String,
-    #[serde(default)]
-    source_inputs: Vec<SourceInput>,
-    recipe: String,
-    pv_commit: String,
-    build_run_id: String,
+    pub(crate) source_url: String,
+    pub(crate) source_sha256: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) source_inputs: Vec<SourceInput>,
+    pub(crate) recipe: String,
+    pub(crate) pv_commit: String,
+    pub(crate) build_run_id: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceInput {
-    name: String,
-    source_url: String,
-    source_sha256: String,
+    pub(crate) name: String,
+    pub(crate) source_url: String,
+    pub(crate) source_sha256: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -121,49 +111,30 @@ struct RawRevocationRecord {
     replacement_artifact_version: Option<String>,
 }
 
-impl ArtifactIdentity {
-    pub fn new(
-        resource: &str,
-        track: &str,
-        upstream_version: &str,
-        pv_build_revision: &str,
-        platform: &str,
-    ) -> crate::Result<Self> {
-        Ok(Self {
-            resource: ResourceName::new(resource)
-                .map_err(|error| invalid_release_identity("<identity>", "resource", error))?,
-            track: TrackName::new(track)
-                .map_err(|error| invalid_release_identity("<identity>", "track", error))?,
-            upstream_version: require_non_empty_release(
-                Utf8Path::new("<identity>"),
-                "upstream_version",
-                upstream_version,
-            )?
-            .to_string(),
-            pv_build_revision: require_non_empty_release(
-                Utf8Path::new("<identity>"),
-                "pv_build_revision",
-                pv_build_revision,
-            )?
-            .to_string(),
-            platform: ArtifactPlatform::new(platform)
-                .map_err(|error| invalid_release_identity("<identity>", "platform", error))?,
-        })
+impl ReleaseRecordJson {
+    pub(crate) fn write(self, path: &Utf8Path) -> crate::Result<()> {
+        let json = self.to_json(path)?;
+        ReleaseRecord::validate(path, self)?;
+        write(path, &json)
     }
 
-    pub fn manifest_key(&self) -> String {
-        format!(
-            "{}:{}:{}:{}:{}",
-            self.resource, self.track, self.upstream_version, self.pv_build_revision, self.platform
-        )
+    pub(crate) fn to_json(&self, path: &Utf8Path) -> crate::Result<String> {
+        let mut json = serde_json::to_string_pretty(self)
+            .map_err(|error| invalid_release(path, error.to_string()))?;
+        json.push('\n');
+        Ok(json)
     }
 }
 
 impl ReleaseRecord {
     pub fn from_json(path: &Utf8Path, json: &str) -> crate::Result<Self> {
-        let raw: RawReleaseRecord =
+        let raw: ReleaseRecordJson =
             serde_json::from_str(json).map_err(|error| invalid_release(path, error.to_string()))?;
 
+        Self::validate(path, raw)
+    }
+
+    fn validate(path: &Utf8Path, raw: ReleaseRecordJson) -> crate::Result<Self> {
         let expected_artifact_version =
             format!("{}-{}", raw.upstream_version, raw.pv_build_revision);
         if raw.artifact_version != expected_artifact_version {
@@ -188,7 +159,7 @@ impl ReleaseRecord {
         validate_php_extensions(path, &resource, &raw.php_extensions)?;
         raw.provenance.validate(path)?;
 
-        let identity = ArtifactIdentity {
+        Ok(Self {
             resource,
             track: TrackName::new(raw.track)
                 .map_err(|error| invalid_release_identity(path, "track", error))?,
@@ -206,20 +177,17 @@ impl ReleaseRecord {
             .to_string(),
             platform: ArtifactPlatform::new(&raw.platform)
                 .map_err(|error| invalid_release_identity(path, "platform", error))?,
-        };
-
-        Ok(Self {
-            path: path.to_path_buf(),
-            identity,
             artifact_version: ArtifactVersion::new(raw.artifact_version)
                 .map_err(|error| invalid_release_identity(path, "artifact_version", error))?,
             object_key: require_non_empty_release(path, "object_key", &raw.object_key)?.to_string(),
             sha256: Sha256Digest::new(raw.sha256)
                 .map_err(|error| invalid_release_identity(path, "sha256", error))?,
             size: raw.size,
-            published_at_raw: raw.published_at.clone(),
-            published_at: PublishedAt::parse(raw.published_at)
-                .map_err(|error| invalid_release_identity(path, "published_at", error))?,
+            published_at_raw: {
+                PublishedAt::parse(&raw.published_at)
+                    .map_err(|error| invalid_release_identity(path, "published_at", error))?;
+                raw.published_at
+            },
             minimum_pv_version: PvVersion::parse(raw.minimum_pv_version)
                 .map_err(|error| invalid_release_identity(path, "minimum_pv_version", error))?,
             license_files: raw.license_files,
@@ -229,16 +197,19 @@ impl ReleaseRecord {
         })
     }
 
-    pub fn identity(&self) -> ArtifactIdentity {
-        self.identity.clone()
+    fn manifest_key(&self) -> String {
+        format!(
+            "{}:{}:{}:{}:{}",
+            self.resource, self.track, self.upstream_version, self.pv_build_revision, self.platform
+        )
     }
 
     pub fn resource(&self) -> &ResourceName {
-        &self.identity.resource
+        &self.resource
     }
 
     pub fn track(&self) -> &TrackName {
-        &self.identity.track
+        &self.track
     }
 
     pub fn artifact_version(&self) -> &ArtifactVersion {
@@ -246,7 +217,7 @@ impl ReleaseRecord {
     }
 
     pub fn platform(&self) -> ArtifactPlatform {
-        self.identity.platform
+        self.platform
     }
 
     pub fn object_key(&self) -> &str {
@@ -270,11 +241,11 @@ impl ReleaseRecord {
     }
 
     pub fn upstream_version(&self) -> &str {
-        &self.identity.upstream_version
+        &self.upstream_version
     }
 
     pub fn pv_build_revision(&self) -> &str {
-        &self.identity.pv_build_revision
+        &self.pv_build_revision
     }
 
     pub fn provenance(&self) -> &Provenance {
@@ -370,20 +341,6 @@ impl ReleaseRecord {
     }
 }
 
-impl PhpExtensionRecord {
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    pub fn load_kind(&self) -> &str {
-        &self.load_kind
-    }
-
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-}
-
 impl RevocationRecord {
     pub fn from_json(path: &Utf8Path, json: &str) -> crate::Result<Self> {
         let raw: RawRevocationRecord = serde_json::from_str(json)
@@ -455,44 +412,29 @@ impl RevocationRecord {
 
 impl Provenance {
     fn validate(&self, path: &Utf8Path) -> crate::Result<()> {
-        validate_https_url(path, "source_url", &self.source_url)?;
+        validate_https_url("source_url", &self.source_url)
+            .map_err(|reason| invalid_release(path, reason))?;
         Sha256Digest::new(self.source_sha256.clone())
             .map_err(|error| invalid_release_identity(path, "source_sha256", error))?;
         let mut source_input_names = BTreeSet::new();
         for source_input in &self.source_inputs {
             source_input.validate(path)?;
-            if !source_input_names.insert(source_input.name()) {
+            if !source_input_names.insert(&source_input.name) {
                 return Err(invalid_release(
                     path,
-                    format!("duplicate source input `{}`", source_input.name()),
+                    format!("duplicate source input `{}`", source_input.name),
                 ));
             }
         }
         validate_relative_path(path, "recipe", &self.recipe)?;
-        validate_commit(path, &self.pv_commit)?;
+        validate_commit(&self.pv_commit).map_err(|reason| invalid_release(path, reason))?;
         require_non_empty_release(path, "build_run_id", &self.build_run_id)?;
 
         Ok(())
     }
 
-    pub fn source_url(&self) -> &str {
-        &self.source_url
-    }
-
-    pub fn source_sha256(&self) -> &str {
-        &self.source_sha256
-    }
-
     pub fn source_inputs(&self) -> &[SourceInput] {
         &self.source_inputs
-    }
-
-    pub fn recipe(&self) -> &str {
-        &self.recipe
-    }
-
-    pub fn pv_commit(&self) -> &str {
-        &self.pv_commit
     }
 
     pub fn build_run_id(&self) -> &str {
@@ -503,24 +445,13 @@ impl Provenance {
 impl SourceInput {
     fn validate(&self, path: &Utf8Path) -> crate::Result<()> {
         validate_source_input_name(path, &self.name)?;
-        validate_https_url(path, "source_inputs.source_url", &self.source_url)?;
+        validate_https_url("source_inputs.source_url", &self.source_url)
+            .map_err(|reason| invalid_release(path, reason))?;
         Sha256Digest::new(self.source_sha256.clone()).map_err(|error| {
             invalid_release_identity(path, "source_inputs.source_sha256", error)
         })?;
 
         Ok(())
-    }
-
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    pub fn source_url(&self) -> &str {
-        &self.source_url
-    }
-
-    pub fn source_sha256(&self) -> &str {
-        &self.source_sha256
     }
 }
 
@@ -544,17 +475,24 @@ impl fmt::Debug for RevocationRecord {
 }
 
 pub fn load_release_records(root: &Utf8Path) -> crate::Result<Vec<ReleaseRecord>> {
+    map_release_records(root, |_, record, _| record)
+}
+
+pub(crate) fn map_release_records<T>(
+    root: &Utf8Path,
+    map: impl Fn(Utf8PathBuf, ReleaseRecord, String) -> T,
+) -> crate::Result<Vec<T>> {
     let mut records = Vec::new();
     let mut seen = BTreeSet::new();
 
     for path in json_files(root)? {
         let json = read_to_string(&path)?;
         let record = ReleaseRecord::from_json(&path, &json)?;
-        let identity = record.identity.manifest_key();
+        let identity = record.manifest_key();
         if !seen.insert(identity.clone()) {
             return Err(crate::ReleaseError::DuplicateArtifactIdentity { identity });
         }
-        records.push(record);
+        records.push(map(path, record, json));
     }
 
     Ok(records)
@@ -588,38 +526,6 @@ pub fn load_revocation_records(root: &Utf8Path) -> crate::Result<Vec<RevocationR
     }
 
     Ok(records)
-}
-
-fn json_files(root: &Utf8Path) -> crate::Result<Vec<Utf8PathBuf>> {
-    let mut paths = Vec::new();
-    collect_json_files(root, &mut paths)?;
-    paths.sort();
-    Ok(paths)
-}
-
-fn collect_json_files(root: &Utf8Path, paths: &mut Vec<Utf8PathBuf>) -> crate::Result<()> {
-    for entry in root
-        .read_dir_utf8()
-        .map_err(|error| filesystem_error(root, error))?
-    {
-        let entry = entry.map_err(|error| filesystem_error(root, error))?;
-        let path = entry.path();
-        if path.is_dir() {
-            collect_json_files(path, paths)?;
-        } else if path.extension() == Some("json") {
-            paths.push(path.to_path_buf());
-        }
-    }
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV release tooling reads repository-local release metadata records"
-)]
-fn read_to_string(path: &Utf8Path) -> crate::Result<String> {
-    std::fs::read_to_string(path).map_err(|error| filesystem_error(path, error))
 }
 
 fn validate_relative_file_list(
@@ -726,7 +632,7 @@ fn validate_php_extension_load_kind(path: &Utf8Path, load_kind: &str) -> crate::
     ))
 }
 
-fn validate_object_key_layout(path: &Utf8Path, raw: &RawReleaseRecord) -> crate::Result<()> {
+fn validate_object_key_layout(path: &Utf8Path, raw: &ReleaseRecordJson) -> crate::Result<()> {
     let expected = format!(
         "resources/{}/{}/{}/{}/{}-{}-{}.tar.gz",
         raw.resource,
@@ -744,50 +650,6 @@ fn validate_object_key_layout(path: &Utf8Path, raw: &RawReleaseRecord) -> crate:
         Err(invalid_release(
             path,
             format!("object_key must be `{expected}`"),
-        ))
-    }
-}
-
-fn relative_path_is_valid(value: &str) -> bool {
-    let candidate = Utf8Path::new(value);
-    !candidate.is_absolute()
-        && !value.is_empty()
-        && !value.contains('\\')
-        && !value.split('/').any(str::is_empty)
-        && !candidate
-            .components()
-            .any(|component| matches!(component.as_str(), "." | ".."))
-}
-
-fn validate_https_url(path: &Utf8Path, field: &str, value: &str) -> crate::Result<()> {
-    let value = require_non_empty_release(path, field, value)?;
-    if value.contains('\\') {
-        return Err(invalid_release(
-            path,
-            format!("{field} must be an https URL with a host"),
-        ));
-    }
-
-    let parsed = Url::parse(value).map_err(|_error| {
-        invalid_release(path, format!("{field} must be an https URL with a host"))
-    })?;
-    if parsed.scheme() != "https" || parsed.host_str().is_none() {
-        return Err(invalid_release(
-            path,
-            format!("{field} must be an https URL with a host"),
-        ));
-    }
-
-    Ok(())
-}
-
-fn validate_commit(path: &Utf8Path, value: &str) -> crate::Result<()> {
-    if value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        Ok(())
-    } else {
-        Err(invalid_release(
-            path,
-            "pv_commit must be a 40-character hex commit",
         ))
     }
 }
@@ -867,12 +729,5 @@ fn invalid_revocation_identity(
     crate::ReleaseError::InvalidRevocationRecord {
         path: path.to_string(),
         reason: format!("invalid {field}: {error}"),
-    }
-}
-
-fn filesystem_error(path: &Utf8Path, error: impl ToString) -> crate::ReleaseError {
-    crate::ReleaseError::Filesystem {
-        path: path.to_string(),
-        reason: error.to_string(),
     }
 }

@@ -1,10 +1,10 @@
+use crate::files::{
+    copy_file, digest_and_size, ensure_immutable_target_absent, read_to_string, write,
+};
 use camino::{Utf8Path, Utf8PathBuf};
-use data_encoding::HEXLOWER;
 use self_update::{AppUpdateManifest, AppUpdatePlatform, AppUpdateVersion};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::Read;
 
 use crate::app::AppReleaseRecord;
 
@@ -13,15 +13,24 @@ const VERSIONED_INSTALLER_NAME: &str = "install.sh";
 const STABLE_APP_MANIFEST_KEY: &str = "pv-app-manifest.json";
 const STABLE_INSTALLER_KEY: &str = "install.sh";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, clap::Args)]
 pub struct AppPublicationRequest {
+    #[arg(long)]
     pub source_binaries: Utf8PathBuf,
+    #[arg(long)]
     pub candidate_records: Utf8PathBuf,
+    #[arg(long)]
     pub stage: Utf8PathBuf,
+    #[arg(long)]
     pub source_run_id: String,
+    #[arg(long)]
     pub base_url: String,
+    #[arg(long)]
     pub current_app_manifest: Option<Utf8PathBuf>,
+    #[arg(long)]
     pub current_app_installer: Option<Utf8PathBuf>,
+    /// Allow omitting a previously published platform. Repeat for each platform to drop.
+    #[arg(long = "drop-platform", value_name = "PLATFORM", value_parser = AppUpdatePlatform::parse)]
     pub drop_platforms: Vec<AppUpdatePlatform>,
 }
 
@@ -718,92 +727,4 @@ fn verify_artifact(
     }
 
     Ok(())
-}
-
-fn digest_and_size(path: &Utf8Path) -> crate::Result<(String, u64)> {
-    let mut file = open_file(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0; 8192];
-    let mut size = 0;
-
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|error| filesystem_error(path, error))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-        size += read as u64;
-    }
-
-    Ok((HEXLOWER.encode(&hasher.finalize()), size))
-}
-
-fn ensure_immutable_target_absent(key: &str, path: &Utf8Path) -> crate::Result<()> {
-    if path_exists(path) {
-        Err(crate::ReleaseError::ImmutablePublicationObjectExists {
-            key: key.to_string(),
-        })
-    } else {
-        Ok(())
-    }
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV release tooling stages local app publication files"
-)]
-fn copy_file(source: &Utf8Path, output: &Utf8Path) -> crate::Result<()> {
-    if let Some(parent) = output.parent() {
-        create_dir_all(parent)?;
-    }
-    std::fs::copy(source, output).map_err(|error| filesystem_error(output, error))?;
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV release tooling writes generated app publication plans"
-)]
-fn write(path: &Utf8Path, content: &str) -> crate::Result<()> {
-    if let Some(parent) = path.parent() {
-        create_dir_all(parent)?;
-    }
-    std::fs::write(path, content).map_err(|error| filesystem_error(path, error))
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV release tooling creates local app publication directories"
-)]
-fn create_dir_all(path: &Utf8Path) -> crate::Result<()> {
-    std::fs::create_dir_all(path).map_err(|error| filesystem_error(path, error))
-}
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "PV release tooling reads local app publication binary files"
-)]
-fn open_file(path: &Utf8Path) -> crate::Result<std::fs::File> {
-    std::fs::File::open(path).map_err(|error| filesystem_error(path, error))
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV release tooling reads current stable app publication metadata"
-)]
-fn read_to_string(path: &Utf8Path) -> crate::Result<String> {
-    std::fs::read_to_string(path).map_err(|error| filesystem_error(path, error))
-}
-
-fn path_exists(path: &Utf8Path) -> bool {
-    path.exists()
-}
-
-fn filesystem_error(path: &Utf8Path, error: impl ToString) -> crate::ReleaseError {
-    crate::ReleaseError::Filesystem {
-        path: path.to_string(),
-        reason: error.to_string(),
-    }
 }

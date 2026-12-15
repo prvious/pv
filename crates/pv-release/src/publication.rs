@@ -1,3 +1,7 @@
+use crate::files::{
+    copy_file, create_dir_all, ensure_immutable_target_absent, filesystem_error, matching_files,
+    read_to_string, write,
+};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::Utf8TempDir;
 use resources::{
@@ -7,7 +11,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::defaults::ManifestDefaults;
-use crate::record::ReleaseRecord;
+use crate::record::{ReleaseRecord, map_release_records};
 
 #[derive(Clone, Debug)]
 pub struct PublicationRequest {
@@ -513,29 +517,15 @@ fn publication_plan(
 }
 
 fn load_release_record_files(root: &Utf8Path) -> crate::Result<Vec<ReleaseRecordFile>> {
-    let mut paths = Vec::new();
-    collect_json_files(root, &mut paths)?;
-    paths.sort();
-
-    let mut records = Vec::new();
-    let mut seen = BTreeSet::new();
-    for path in paths {
-        let json = read_to_string(&path)?;
-        let record = ReleaseRecord::from_json(&path, &json)?;
-        let identity = record.identity().manifest_key();
-        if !seen.insert(identity.clone()) {
-            return Err(crate::ReleaseError::DuplicateArtifactIdentity { identity });
-        }
-        records.push(ReleaseRecordFile { path, record, json });
-    }
-
-    Ok(records)
+    map_release_records(root, |path, record, json| ReleaseRecordFile {
+        path,
+        record,
+        json,
+    })
 }
 
 fn copy_json_tree(source_root: &Utf8Path, output_root: &Utf8Path) -> crate::Result<()> {
-    let mut paths = Vec::new();
-    collect_json_files(source_root, &mut paths)?;
-    for source in paths {
+    for source in matching_files(source_root, |path| path.extension() == Some("json"))? {
         let relative = source
             .strip_prefix(source_root)
             .map_err(|error| filesystem_error(&source, error))?;
@@ -545,67 +535,20 @@ fn copy_json_tree(source_root: &Utf8Path, output_root: &Utf8Path) -> crate::Resu
     Ok(())
 }
 
-fn collect_json_files(root: &Utf8Path, paths: &mut Vec<Utf8PathBuf>) -> crate::Result<()> {
-    for entry in root
-        .read_dir_utf8()
-        .map_err(|error| filesystem_error(root, error))?
-    {
-        let entry = entry.map_err(|error| filesystem_error(root, error))?;
-        let path = entry.path();
-        if path.is_dir() {
-            collect_json_files(path, paths)?;
-        } else if path.extension() == Some("json") {
-            paths.push(path.to_path_buf());
-        }
-    }
-
-    Ok(())
-}
-
 fn find_source_archive(source_root: &Utf8Path, archive_name: &str) -> crate::Result<Utf8PathBuf> {
-    let mut matches = Vec::new();
-    collect_named_files(source_root, archive_name, &mut matches)?;
-
-    match matches.len() {
-        0 => Err(crate::ReleaseError::InvalidPublicationInput {
-            path: source_root.to_string(),
-            reason: format!("missing source archive `{archive_name}`"),
-        }),
-        1 => {
-            matches
-                .into_iter()
-                .next()
-                .ok_or_else(|| crate::ReleaseError::InvalidPublicationInput {
-                    path: source_root.to_string(),
-                    reason: format!("missing source archive `{archive_name}`"),
-                })
-        }
-        count => Err(crate::ReleaseError::InvalidPublicationInput {
-            path: source_root.to_string(),
-            reason: format!("found {count} source archives named `{archive_name}`"),
-        }),
-    }
-}
-
-fn collect_named_files(
-    root: &Utf8Path,
-    file_name: &str,
-    matches: &mut Vec<Utf8PathBuf>,
-) -> crate::Result<()> {
-    for entry in root
-        .read_dir_utf8()
-        .map_err(|error| filesystem_error(root, error))?
-    {
-        let entry = entry.map_err(|error| filesystem_error(root, error))?;
-        let path = entry.path();
-        if path.is_dir() {
-            collect_named_files(path, file_name, matches)?;
-        } else if path.file_name() == Some(file_name) {
-            matches.push(path.to_path_buf());
-        }
-    }
-
-    Ok(())
+    let matches = matching_files(source_root, |path| path.file_name() == Some(archive_name))?;
+    let reason = match matches.as_slice() {
+        [] => format!("missing source archive `{archive_name}`"),
+        [path] => return Ok(path.clone()),
+        paths => format!(
+            "found {} source archives named `{archive_name}`",
+            paths.len()
+        ),
+    };
+    Err(crate::ReleaseError::InvalidPublicationInput {
+        path: source_root.to_string(),
+        reason,
+    })
 }
 
 fn archive_name(object_key: &str) -> crate::Result<&str> {
@@ -655,65 +598,5 @@ fn validate_stable_manifest_key(value: &str) -> crate::Result<()> {
             path: value.to_string(),
             reason: "stable manifest key must be `manifest.json`".to_string(),
         })
-    }
-}
-
-fn ensure_immutable_target_absent(key: &str, path: &Utf8Path) -> crate::Result<()> {
-    if path_exists(path) {
-        Err(crate::ReleaseError::ImmutablePublicationObjectExists {
-            key: key.to_string(),
-        })
-    } else {
-        Ok(())
-    }
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV release tooling stages local publication files"
-)]
-fn copy_file(source: &Utf8Path, output: &Utf8Path) -> crate::Result<()> {
-    if let Some(parent) = output.parent() {
-        create_dir_all(parent)?;
-    }
-    std::fs::copy(source, output).map_err(|error| filesystem_error(output, error))?;
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV release tooling writes generated publication files"
-)]
-fn write(path: &Utf8Path, content: &str) -> crate::Result<()> {
-    if let Some(parent) = path.parent() {
-        create_dir_all(parent)?;
-    }
-    std::fs::write(path, content).map_err(|error| filesystem_error(path, error))
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV release tooling creates local publication directories"
-)]
-fn create_dir_all(path: &Utf8Path) -> crate::Result<()> {
-    std::fs::create_dir_all(path).map_err(|error| filesystem_error(path, error))
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV release tooling reads generated publication files"
-)]
-fn read_to_string(path: &Utf8Path) -> crate::Result<String> {
-    std::fs::read_to_string(path).map_err(|error| filesystem_error(path, error))
-}
-
-fn path_exists(path: &Utf8Path) -> bool {
-    path.exists()
-}
-
-fn filesystem_error(path: &Utf8Path, error: impl ToString) -> crate::ReleaseError {
-    crate::ReleaseError::Filesystem {
-        path: path.to_string(),
-        reason: error.to_string(),
     }
 }

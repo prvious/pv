@@ -1,9 +1,8 @@
+use crate::files::{create_dir_all, digest_and_size, filesystem_error, open_file, read_to_string};
 use camino::Utf8Path;
 use camino::Utf8PathBuf;
 use camino_tempfile::Utf8TempDir;
-use data_encoding::HEXLOWER;
 use flate2::read::GzDecoder;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::Read;
 use tar::{Archive, EntryType};
@@ -263,27 +262,6 @@ fn extract_archive_for_smoke(
     })
 }
 
-fn digest_and_size(path: &Utf8Path) -> crate::Result<(String, u64)> {
-    let mut file = open_file(path)?;
-    let mut hasher = Sha256::new();
-    let mut size = 0;
-    let mut buffer = [0_u8; 8192];
-
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|error| filesystem_error(path, error))?;
-        if read == 0 {
-            break;
-        }
-        size += read as u64;
-        hasher.update(&buffer[..read]);
-    }
-
-    let digest = hasher.finalize();
-    Ok((HEXLOWER.encode(&digest), size))
-}
-
 fn archive_entry_path<R: Read>(
     archive_path: &Utf8Path,
     entry: &tar::Entry<'_, R>,
@@ -334,40 +312,9 @@ fn archive_path_components<'a>(
     Ok(components)
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "PV release tooling owns direct archive file reads for local artifact validation"
-)]
-fn open_file(path: &Utf8Path) -> crate::Result<std::fs::File> {
-    std::fs::File::open(path).map_err(|error| filesystem_error(path, error))
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV release tooling reads repository-local release metadata records"
-)]
-fn read_to_string(path: &Utf8Path) -> crate::Result<String> {
-    std::fs::read_to_string(path).map_err(|error| filesystem_error(path, error))
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV release tooling creates temporary archive extraction directories for smoke hooks"
-)]
-fn create_dir_all(path: &Utf8Path) -> crate::Result<()> {
-    std::fs::create_dir_all(path).map_err(|error| filesystem_error(path, error))
-}
-
 fn invalid_archive(path: &Utf8Path, reason: impl ToString) -> crate::ReleaseError {
     crate::ReleaseError::InvalidArchive {
         path: path.to_string(),
         reason: reason.to_string(),
-    }
-}
-
-fn filesystem_error(path: &Utf8Path, error: impl ToString) -> crate::ReleaseError {
-    crate::ReleaseError::Filesystem {
-        path: path.to_string(),
-        reason: error.to_string(),
     }
 }

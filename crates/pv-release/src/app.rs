@@ -1,14 +1,12 @@
+use crate::files::{digest_and_size, json_files, read_to_string, write};
+use crate::validation::{relative_path_is_valid, validate_commit, validate_https_url};
 use camino::{Utf8Path, Utf8PathBuf};
-use data_encoding::HEXLOWER;
 use self_update::{
     AppUpdateManifest, AppUpdateManifestError, AppUpdatePlatform, AppUpdatePublishedAt,
     AppUpdateVersion, Sha256Digest,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::io::Read;
-use url::Url;
 
 const SUPPORTED_SCHEMA_VERSION: u64 = 2;
 const STABLE_CHANNEL: &str = "stable";
@@ -356,23 +354,39 @@ run_setup
 info "PV ${PV_VERSION} installed at ${PV_ACTIVE_BIN}"
 "##;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, clap::Args)]
 pub struct WriteAppReleaseRecordRequest {
+    #[arg(long)]
     pub record: Utf8PathBuf,
+    #[arg(long)]
     pub binary: Utf8PathBuf,
+    #[arg(long)]
     pub helper_binary: Utf8PathBuf,
+    #[arg(long)]
     pub version: String,
+    #[arg(long)]
     pub minimum_pv_version: String,
+    #[arg(long)]
     pub published_at: String,
+    #[arg(long)]
     pub platform: String,
+    #[arg(long)]
     pub object_key: String,
+    #[arg(long)]
     pub helper_version: String,
+    #[arg(long)]
     pub helper_protocol_version: u32,
+    #[arg(long)]
     pub helper_object_key: String,
+    #[arg(long)]
     pub source_url: String,
+    #[arg(long)]
     pub source_sha256: String,
+    #[arg(long)]
     pub recipe: String,
+    #[arg(long)]
     pub pv_commit: String,
+    #[arg(long)]
     pub build_run_id: String,
 }
 
@@ -392,7 +406,8 @@ pub struct AppReleaseRecord {
     provenance: AppReleaseProvenance,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct AppReleaseHelper {
     version: String,
     protocol_version: u32,
@@ -401,7 +416,7 @@ pub struct AppReleaseHelper {
     size: u64,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppReleaseProvenance {
     source_url: String,
@@ -411,9 +426,9 @@ pub struct AppReleaseProvenance {
     build_run_id: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct RawAppReleaseRecord {
+struct AppReleaseRecordJson {
     schema_version: u64,
     channel: String,
     version: String,
@@ -423,51 +438,8 @@ struct RawAppReleaseRecord {
     object_key: String,
     sha256: String,
     size: u64,
-    helper: RawAppReleaseHelper,
+    helper: AppReleaseHelper,
     provenance: AppReleaseProvenance,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawAppReleaseHelper {
-    version: String,
-    protocol_version: u32,
-    object_key: String,
-    sha256: String,
-    size: u64,
-}
-
-#[derive(Serialize)]
-struct AppReleaseRecordJson<'a> {
-    schema_version: u64,
-    channel: &'a str,
-    version: &'a str,
-    minimum_pv_version: &'a str,
-    published_at: &'a str,
-    platform: &'a str,
-    object_key: &'a str,
-    sha256: String,
-    size: u64,
-    helper: AppReleaseHelperJson<'a>,
-    provenance: AppReleaseProvenanceJson<'a>,
-}
-
-#[derive(Serialize)]
-struct AppReleaseHelperJson<'a> {
-    version: &'a str,
-    protocol_version: u32,
-    object_key: &'a str,
-    sha256: String,
-    size: u64,
-}
-
-#[derive(Serialize)]
-struct AppReleaseProvenanceJson<'a> {
-    source_url: &'a str,
-    source_sha256: &'a str,
-    recipe: &'a str,
-    pv_commit: &'a str,
-    build_run_id: &'a str,
 }
 
 #[derive(Serialize)]
@@ -509,9 +481,13 @@ struct InstallerAsset {
 
 impl AppReleaseRecord {
     pub fn from_json(path: &Utf8Path, json: &str) -> crate::Result<Self> {
-        let raw: RawAppReleaseRecord =
+        let raw: AppReleaseRecordJson =
             serde_json::from_str(json).map_err(|error| invalid_app(path, error.to_string()))?;
 
+        Self::validate(path, raw)
+    }
+
+    fn validate(path: &Utf8Path, raw: AppReleaseRecordJson) -> crate::Result<Self> {
         if raw.schema_version != SUPPORTED_SCHEMA_VERSION {
             return Err(invalid_app(
                 path,
@@ -596,11 +572,8 @@ impl AppReleaseRecord {
             sha256: raw.sha256.to_ascii_lowercase(),
             size: raw.size,
             helper: AppReleaseHelper {
-                version: raw.helper.version,
-                protocol_version: raw.helper.protocol_version,
-                object_key: raw.helper.object_key,
                 sha256: raw.helper.sha256.to_ascii_lowercase(),
-                size: raw.helper.size,
+                ..raw.helper
             },
             provenance: raw.provenance,
         })
@@ -679,12 +652,13 @@ impl AppReleaseHelper {
 
 impl AppReleaseProvenance {
     fn validate(&self, path: &Utf8Path) -> crate::Result<()> {
-        validate_https_url(path, "source_url", &self.source_url)?;
+        validate_https_url("source_url", &self.source_url)
+            .map_err(|reason| invalid_app(path, reason))?;
         Sha256Digest::parse(self.source_sha256.clone()).map_err(|error| {
             invalid_app(path, format!("invalid provenance source_sha256: {error}"))
         })?;
         validate_relative_path(path, "recipe", &self.recipe)?;
-        validate_commit(path, &self.pv_commit)?;
+        validate_commit(&self.pv_commit).map_err(|reason| invalid_app(path, reason))?;
         require_non_empty(path, "build_run_id", &self.build_run_id)?;
 
         Ok(())
@@ -711,48 +685,41 @@ impl AppReleaseProvenance {
     }
 }
 
-pub fn write_app_release_record(request: &WriteAppReleaseRecordRequest) -> crate::Result<()> {
+pub fn write_app_release_record(request: WriteAppReleaseRecordRequest) -> crate::Result<()> {
     let (sha256, size) = digest_and_size(&request.binary)?;
     let (helper_sha256, helper_size) = digest_and_size(&request.helper_binary)?;
     let record = AppReleaseRecordJson {
         schema_version: SUPPORTED_SCHEMA_VERSION,
-        channel: STABLE_CHANNEL,
-        version: &request.version,
-        minimum_pv_version: &request.minimum_pv_version,
-        published_at: &request.published_at,
-        platform: &request.platform,
-        object_key: &request.object_key,
+        channel: STABLE_CHANNEL.to_string(),
+        version: request.version,
+        minimum_pv_version: request.minimum_pv_version,
+        published_at: request.published_at,
+        platform: request.platform,
+        object_key: request.object_key,
         sha256,
         size,
-        helper: AppReleaseHelperJson {
-            version: &request.helper_version,
+        helper: AppReleaseHelper {
+            version: request.helper_version,
             protocol_version: request.helper_protocol_version,
-            object_key: &request.helper_object_key,
+            object_key: request.helper_object_key,
             sha256: helper_sha256,
             size: helper_size,
         },
-        provenance: AppReleaseProvenanceJson {
-            source_url: &request.source_url,
-            source_sha256: &request.source_sha256,
-            recipe: &request.recipe,
-            pv_commit: &request.pv_commit,
-            build_run_id: &request.build_run_id,
+        provenance: AppReleaseProvenance {
+            source_url: request.source_url,
+            source_sha256: request.source_sha256,
+            recipe: request.recipe,
+            pv_commit: request.pv_commit,
+            build_run_id: request.build_run_id,
         },
     };
 
     let mut json = serde_json::to_string_pretty(&record)
         .map_err(|error| invalid_app(&request.record, error))?;
     json.push('\n');
-    AppReleaseRecord::from_json(&request.record, &json)?;
+    AppReleaseRecord::validate(&request.record, record)?;
 
-    if let Some(parent) = request
-        .record
-        .parent()
-        .filter(|parent| !parent.as_str().is_empty())
-    {
-        create_dir_all(parent)?;
-    }
-    write_bytes(&request.record, json.as_bytes())
+    write(&request.record, &json)
 }
 
 pub fn generate_app_manifest_file(
@@ -763,10 +730,7 @@ pub fn generate_app_manifest_file(
     let records = load_app_release_records(records)?;
     let manifest = generate_app_manifest_json(&records, base_url)?;
 
-    if let Some(parent) = output.parent().filter(|parent| !parent.as_str().is_empty()) {
-        create_dir_all(parent)?;
-    }
-    write_string(output, &manifest)
+    write(output, &manifest)
 }
 
 pub fn generate_app_installer_file(
@@ -777,10 +741,7 @@ pub fn generate_app_installer_file(
     let records = load_app_release_records(records)?;
     let installer = generate_app_installer_script(&records, base_url)?;
 
-    if let Some(parent) = output.parent().filter(|parent| !parent.as_str().is_empty()) {
-        create_dir_all(parent)?;
-    }
-    write_string(output, &installer)
+    write(output, &installer)
 }
 
 pub fn generate_app_manifest_json(
@@ -988,50 +949,6 @@ fn require_same_metadata(
     }
 }
 
-fn json_files(root: &Utf8Path) -> crate::Result<Vec<Utf8PathBuf>> {
-    let mut paths = Vec::new();
-    collect_json_files(root, &mut paths)?;
-    paths.sort();
-    Ok(paths)
-}
-
-fn collect_json_files(root: &Utf8Path, paths: &mut Vec<Utf8PathBuf>) -> crate::Result<()> {
-    for entry in root
-        .read_dir_utf8()
-        .map_err(|error| filesystem_error(root, error))?
-    {
-        let entry = entry.map_err(|error| filesystem_error(root, error))?;
-        let path = entry.path();
-        if path.is_dir() {
-            collect_json_files(path, paths)?;
-        } else if path.extension() == Some("json") {
-            paths.push(path.to_path_buf());
-        }
-    }
-
-    Ok(())
-}
-
-fn digest_and_size(path: &Utf8Path) -> crate::Result<(String, u64)> {
-    let mut file = open_file(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0; 8192];
-    let mut size = 0;
-
-    loop {
-        let bytes_read = file
-            .read(&mut buffer)
-            .map_err(|error| filesystem_error(path, error))?;
-        if bytes_read == 0 {
-            break;
-        }
-        size += bytes_read as u64;
-        hasher.update(&buffer[..bytes_read]);
-    }
-
-    Ok((HEXLOWER.encode(&hasher.finalize()), size))
-}
-
 pub(crate) fn artifact_url(base_url: &str, object_key: &str) -> String {
     format!(
         "{}/{}",
@@ -1064,49 +981,6 @@ fn validate_relative_path(path: &Utf8Path, field: &str, value: &str) -> crate::R
     }
 }
 
-fn relative_path_is_valid(value: &str) -> bool {
-    let candidate = Utf8Path::new(value);
-    !candidate.is_absolute()
-        && !value.is_empty()
-        && !value.contains('\\')
-        && !value.split('/').any(str::is_empty)
-        && !candidate
-            .components()
-            .any(|component| matches!(component.as_str(), "." | ".."))
-}
-
-fn validate_https_url(path: &Utf8Path, field: &str, value: &str) -> crate::Result<()> {
-    let value = require_non_empty(path, field, value)?;
-    if value.contains('\\') {
-        return Err(invalid_app(
-            path,
-            format!("{field} must be an https URL with a host"),
-        ));
-    }
-
-    let parsed = Url::parse(value)
-        .map_err(|_error| invalid_app(path, format!("{field} must be an https URL with a host")))?;
-    if parsed.scheme() != "https" || parsed.host_str().is_none() {
-        return Err(invalid_app(
-            path,
-            format!("{field} must be an https URL with a host"),
-        ));
-    }
-
-    Ok(())
-}
-
-fn validate_commit(path: &Utf8Path, value: &str) -> crate::Result<()> {
-    if value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        Ok(())
-    } else {
-        Err(invalid_app(
-            path,
-            "pv_commit must be a 40-character hex commit",
-        ))
-    }
-}
-
 fn require_non_empty<'a>(path: &Utf8Path, field: &str, value: &'a str) -> crate::Result<&'a str> {
     if value.trim().is_empty() {
         Err(invalid_app(path, format!("{field} must not be empty")))
@@ -1115,56 +989,9 @@ fn require_non_empty<'a>(path: &Utf8Path, field: &str, value: &'a str) -> crate:
     }
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "PV release tooling owns direct app binary reads for release records"
-)]
-fn open_file(path: &Utf8Path) -> crate::Result<std::fs::File> {
-    std::fs::File::open(path).map_err(|error| filesystem_error(path, error))
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV release tooling reads repository-local app release records"
-)]
-fn read_to_string(path: &Utf8Path) -> crate::Result<String> {
-    std::fs::read_to_string(path).map_err(|error| filesystem_error(path, error))
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV release tooling creates generated app release directories"
-)]
-fn create_dir_all(path: &Utf8Path) -> crate::Result<()> {
-    std::fs::create_dir_all(path).map_err(|error| filesystem_error(path, error))
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV release tooling writes generated app release records"
-)]
-fn write_bytes(path: &Utf8Path, content: &[u8]) -> crate::Result<()> {
-    std::fs::write(path, content).map_err(|error| filesystem_error(path, error))
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV release tooling writes generated app manifests"
-)]
-fn write_string(path: &Utf8Path, content: &str) -> crate::Result<()> {
-    std::fs::write(path, content).map_err(|error| filesystem_error(path, error))
-}
-
 fn invalid_app(path: &Utf8Path, reason: impl ToString) -> crate::ReleaseError {
     crate::ReleaseError::InvalidAppReleaseRecord {
         path: path.to_string(),
         reason: reason.to_string(),
-    }
-}
-
-fn filesystem_error(path: &Utf8Path, error: impl ToString) -> crate::ReleaseError {
-    crate::ReleaseError::Filesystem {
-        path: path.to_string(),
-        reason: error.to_string(),
     }
 }
