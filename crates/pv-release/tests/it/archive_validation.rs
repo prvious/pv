@@ -1,13 +1,13 @@
 use crate::{
     PHP_8_4_RECORD, REDIS_RECORD, digest_and_size, snapshot_settings, write_archive,
-    write_archive_with_directories, write_executable,
+    write_archive_with_directories, write_executable, write_tar,
 };
 use anyhow::Result;
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use insta::assert_debug_snapshot;
 use pv_release::archive::{validate_archive, validate_archive_for_record_file};
-use resources::testing::{TarEntry, archive_bytes};
+use resources::testing::TarEntry;
 use serde_json::{Value, json};
 use tar::EntryType;
 
@@ -74,10 +74,7 @@ fn archive_validation_rejects_empty_multi_root_rootless_and_escape_entries() -> 
         ("empty-component", "root//LICENSE"),
     ] {
         let path = tempdir.path().join(format!("{name}.tar.gz"));
-        fs_err::write(
-            &path,
-            archive_bytes([TarEntry::UncheckedPath(entry, 0o644, b"license")])?,
-        )?;
+        write_tar(&path, [TarEntry::UncheckedPath(entry, 0o644, b"license")])?;
         errors.push(validate_archive(&path, &["LICENSE"], &[]).unwrap_err());
     }
     assert_debug_snapshot!(errors);
@@ -102,7 +99,7 @@ fn archive_validation_rejects_special_entries_and_missing_license_files() -> Res
         ("fifo", TarEntry::Fifo("root/fifo")),
     ] {
         let path = tempdir.path().join(format!("{name}.tar.gz"));
-        fs_err::write(&path, archive_bytes([entry])?)?;
+        write_tar(&path, [entry])?;
         errors.push(validate_archive(&path, &["LICENSE"], &[]).unwrap_err());
     }
     for (name, files, directories) in [

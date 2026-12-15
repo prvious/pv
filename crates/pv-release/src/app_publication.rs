@@ -2,7 +2,7 @@ use crate::app::{AppBinary, AppReleaseRecord};
 use crate::files::{
     copy_file, digest_and_size, ensure_immutable_target_absent, read_to_string, write,
 };
-use crate::publication::{PublicationPlanObject, write_publication_plan};
+use crate::publication::{PublicationPlanObject, invalid_publication, write_publication_plan};
 use crate::validation::artifact_url;
 use camino::{Utf8Path, Utf8PathBuf};
 use resources::app_update::{self, AppUpdateManifest};
@@ -108,13 +108,13 @@ fn validate_records_match_source_run(
 ) -> crate::Result<()> {
     for record in records {
         if record.build_run_id != source_run_id {
-            return Err(crate::ReleaseError::InvalidPublicationInput {
-                path: record.path.to_string(),
-                reason: format!(
+            return Err(invalid_publication(
+                &record.path,
+                format!(
                     "app release record build_run_id `{}` does not match source_run_id `{source_run_id}`",
                     record.build_run_id
                 ),
-            });
+            ));
         }
     }
 
@@ -130,22 +130,21 @@ fn validate_candidate_against_current(
     if current_app_manifest.is_none()
         && let Some(platform) = request.drop_platforms.first()
     {
-        return Err(crate::ReleaseError::InvalidPublicationInput {
-            path: request.candidate_records.to_string(),
-            reason: format!(
+        return Err(invalid_publication(
+            &request.candidate_records,
+            format!(
                 "`--drop-platform {platform}` does not match a platform being dropped because there is no current app manifest"
             ),
-        });
+        ));
     }
     let Some(path) = current_app_manifest.or(current_app_installer) else {
         return Ok(());
     };
     let Some(first_record) = records.first() else {
-        return Err(crate::ReleaseError::InvalidPublicationInput {
-            path: path.to_string(),
-            reason: "current stable app metadata was provided but no candidate records were found"
-                .to_string(),
-        });
+        return Err(invalid_publication(
+            path,
+            "current stable app metadata was provided but no candidate records were found",
+        ));
     };
 
     let manifest = current_app_manifest
@@ -164,12 +163,12 @@ fn validate_candidate_against_current(
 
     let candidate_version = &first_record.version;
     if candidate_version < current_version {
-        return Err(crate::ReleaseError::InvalidPublicationInput {
-            path: first_record.path.to_string(),
-            reason: format!(
+        return Err(invalid_publication(
+            &first_record.path,
+            format!(
                 "candidate app version `{candidate_version}` must not be older than current stable {source} `{current_version}`"
             ),
-        });
+        ));
     }
     if let Some(ref manifest) = manifest {
         validate_app_release_continuity(records, path, manifest, &request.drop_platforms)?;
@@ -197,10 +196,10 @@ fn validate_app_release_continuity(
         .iter()
         .find(|platform| !dropped_platforms.contains(platform))
     {
-        return Err(crate::ReleaseError::InvalidPublicationInput {
-            path: current_app_manifest.to_string(),
-            reason: format!("`--drop-platform {platform}` does not match a platform being dropped"),
-        });
+        return Err(invalid_publication(
+            current_app_manifest,
+            format!("`--drop-platform {platform}` does not match a platform being dropped"),
+        ));
     }
     let missing_platforms = dropped_platforms
         .into_iter()
@@ -208,13 +207,13 @@ fn validate_app_release_continuity(
         .map(TargetPlatform::as_str)
         .collect::<Vec<_>>();
     if !missing_platforms.is_empty() {
-        return Err(crate::ReleaseError::InvalidPublicationInput {
-            path: current_app_manifest.to_string(),
-            reason: format!(
+        return Err(invalid_publication(
+            current_app_manifest,
+            format!(
                 "candidate app release omits {} from the current app manifest. Pass `--drop-platform <platform>` for each intentional removal",
                 missing_platforms.join(", ")
             ),
-        });
+        ));
     }
 
     for record in records {
@@ -227,25 +226,24 @@ fn validate_app_release_continuity(
         };
         let current_helper = current_asset.helper();
         if record.helper_version < *current_helper.version() {
-            return Err(crate::ReleaseError::InvalidPublicationInput {
-                path: record.path.to_string(),
-                reason: format!(
+            return Err(invalid_publication(
+                &record.path,
+                format!(
                     "candidate helper version `{}` must not be older than current stable `{}`",
                     record.helper_version,
                     current_helper.version()
                 ),
-            });
+            ));
         }
         if record.helper_version == *current_helper.version()
             && (record.helper_protocol_version != current_helper.protocol_version()
                 || record.helper.sha256.as_str() != current_helper.download.sha256.as_str()
                 || record.helper.size != current_helper.download.size)
         {
-            return Err(crate::ReleaseError::InvalidPublicationInput {
-                path: record.path.to_string(),
-                reason: "an existing helper version must keep its published protocol, checksum, and size"
-                    .to_string(),
-            });
+            return Err(invalid_publication(
+                &record.path,
+                "an existing helper version must keep its published protocol, checksum, and size",
+            ));
         }
     }
 
@@ -261,47 +259,49 @@ fn validate_equal_version_helper_update(
     if records.first().is_some_and(|record| {
         record.minimum_pv_version.as_str() != current_manifest.minimum_pv_version().as_str()
     }) {
-        return Err(crate::ReleaseError::InvalidPublicationInput {
-            path: current_app_manifest.to_string(),
-            reason: "equal-version app publication must preserve minimum_pv_version".to_string(),
-        });
+        return Err(invalid_publication(
+            current_app_manifest,
+            "equal-version app publication must preserve minimum_pv_version",
+        ));
     }
     for record in records {
         let current_asset = current_manifest
             .select_platform(record.platform)
-            .map_err(|error| crate::ReleaseError::InvalidPublicationInput {
-                path: current_app_manifest.to_string(),
-                reason: format!(
-                    "current stable app manifest has no matching {} asset: {error}",
-                    record.platform.as_str()
-                ),
+            .map_err(|error| {
+                invalid_publication(
+                    current_app_manifest,
+                    format!(
+                        "current stable app manifest has no matching {} asset: {error}",
+                        record.platform.as_str()
+                    ),
+                )
             })?;
         if record.binary.sha256.as_str() != current_asset.download.sha256.as_str()
             || record.binary.size != current_asset.download.size
             || current_asset.download.url != artifact_url(base_url, &record.binary.object_key)
         {
-            return Err(crate::ReleaseError::InvalidPublicationInput {
-                path: record.path.to_string(),
-                reason: format!(
+            return Err(invalid_publication(
+                &record.path,
+                format!(
                     "equal-version app publication must preserve the current {} app asset",
                     record.platform.as_str()
                 ),
-            });
+            ));
         }
         let current_helper = current_asset.helper();
         if record.helper_protocol_version != current_helper.protocol_version() {
-            return Err(crate::ReleaseError::InvalidPublicationInput {
-                path: record.path.to_string(),
-                reason: "a helper protocol change requires a newer app version".to_string(),
-            });
+            return Err(invalid_publication(
+                &record.path,
+                "a helper protocol change requires a newer app version",
+            ));
         }
         if record.helper_version == *current_helper.version()
             && current_helper.download.url != artifact_url(base_url, &record.helper.object_key)
         {
-            return Err(crate::ReleaseError::InvalidPublicationInput {
-                path: record.path.to_string(),
-                reason: "an existing helper version must keep its published object key".to_string(),
-            });
+            return Err(invalid_publication(
+                &record.path,
+                "an existing helper version must keep its published object key",
+            ));
         }
     }
 
@@ -313,10 +313,10 @@ fn current_stable_app_manifest(
 ) -> crate::Result<AppUpdateManifest> {
     let current_json = read_to_string(current_app_manifest)?;
     AppUpdateManifest::parse_strict(&current_json).map_err(|error| {
-        crate::ReleaseError::InvalidPublicationInput {
-            path: current_app_manifest.to_string(),
-            reason: format!("failed to parse current stable app manifest: {error}"),
-        }
+        invalid_publication(
+            current_app_manifest,
+            format!("failed to parse current stable app manifest: {error}"),
+        )
     })
 }
 
@@ -325,17 +325,17 @@ fn current_stable_app_installer_version(
 ) -> crate::Result<PvVersion> {
     let installer = read_to_string(current_app_installer)?;
     let Some(version) = installer.lines().find_map(installer_version_line) else {
-        return Err(crate::ReleaseError::InvalidPublicationInput {
-            path: current_app_installer.to_string(),
-            reason: "current stable installer does not define PV_VERSION".to_string(),
-        });
+        return Err(invalid_publication(
+            current_app_installer,
+            "current stable installer does not define PV_VERSION",
+        ));
     };
 
     app_update::parse_version(version).map_err(|error| {
-        crate::ReleaseError::InvalidPublicationInput {
-            path: current_app_installer.to_string(),
-            reason: format!("failed to parse current stable installer version: {error}"),
-        }
+        invalid_publication(
+            current_app_installer,
+            format!("failed to parse current stable installer version: {error}"),
+        )
     })
 }
 
@@ -354,11 +354,10 @@ fn validate_source_run_id(source_run_id: &str) -> crate::Result<()> {
             character.is_ascii_alphanumeric() || character == '-' || character == '_'
         })
     {
-        return Err(crate::ReleaseError::InvalidPublicationInput {
-            path: "source-run-id".to_string(),
-            reason: "source run id must be non-empty ASCII alphanumeric, dash, or underscore"
-                .to_string(),
-        });
+        return Err(invalid_publication(
+            "source-run-id",
+            "source run id must be non-empty ASCII alphanumeric, dash, or underscore",
+        ));
     }
 
     Ok(())

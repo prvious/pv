@@ -503,18 +503,38 @@ impl RecipeHeader {
 
 impl PhpSettings {
     fn from_raw(path: &Utf8Path, raw: RawPhpSettings) -> crate::Result<Self> {
-        validate_deployment_target(path, &raw.deployment_target)?;
+        if raw.deployment_target != PHP_DEPLOYMENT_TARGET {
+            return Err(invalid(
+                path,
+                format!("deployment_target must be `{PHP_DEPLOYMENT_TARGET}`"),
+            ));
+        }
         validate_expected_extensions(path, &raw.expected_extensions)?;
-        validate_extension_list(path, "php.default_extensions", &raw.default_extensions)?;
-        validate_build_extensions(path, &raw.default_extensions, &raw.expected_extensions)?;
-        validate_extension_list(path, "php.optional_extensions", &raw.optional_extensions)?;
-        validate_extension_lists_do_not_overlap(
-            path,
-            "php.default_extensions",
-            &raw.default_extensions,
-            "php.optional_extensions",
-            &raw.optional_extensions,
-        )?;
+        let defaults = extension_names(path, "php.default_extensions", &raw.default_extensions)?;
+        if defaults.is_empty() {
+            return Err(invalid(path, "php.default_extensions must not be empty"));
+        }
+        for extension in &raw.default_extensions {
+            if !BUILT_IN_PHP_EXTENSIONS.contains(&extension.as_str()) {
+                return Err(invalid(
+                    path,
+                    format!(
+                        "php.default_extensions contains extension `{extension}` outside expected_extensions"
+                    ),
+                ));
+            }
+        }
+        extension_names(path, "php.optional_extensions", &raw.optional_extensions)?;
+        for extension in &raw.optional_extensions {
+            if defaults.contains(extension.as_str()) {
+                return Err(invalid(
+                    path,
+                    format!(
+                        "php.default_extensions and php.optional_extensions both contain extension `{extension}`"
+                    ),
+                ));
+            }
+        }
         let rar_source_revision =
             require_non_empty(path, "php.rar_source_revision", raw.rar_source_revision)?;
         let rar = RecipeSource::parse(path, "php.rar_", raw.rar_source_url, raw.rar_source_sha256)?;
@@ -923,30 +943,21 @@ fn validate_php_track_version(
     track: &TrackName,
     php_version: &str,
 ) -> crate::Result<()> {
-    let parts = php_version.split('.').collect::<Vec<_>>();
-    let [major, minor, patch] = parts.as_slice() else {
-        return Err(invalid(
-            path,
-            format!(
-                "php_version `{php_version}` must be major.minor.patch with numeric components"
-            ),
-        ));
+    let components = php_version.split('.').collect::<Vec<_>>();
+    let numeric = components
+        .iter()
+        .all(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()));
+    let expected_track = match components.as_slice() {
+        [major, minor, _] if numeric => format!("{major}.{minor}"),
+        _ => {
+            return Err(invalid(
+                path,
+                format!(
+                    "php_version `{php_version}` must be major.minor.patch with numeric components"
+                ),
+            ));
+        }
     };
-    if [major, minor, patch].iter().any(|component| {
-        component.is_empty()
-            || !component
-                .chars()
-                .all(|character| character.is_ascii_digit())
-    }) {
-        return Err(invalid(
-            path,
-            format!(
-                "php_version `{php_version}` must be major.minor.patch with numeric components"
-            ),
-        ));
-    }
-
-    let expected_track = format!("{major}.{minor}");
     if track.as_str() == expected_track {
         Ok(())
     } else {
@@ -957,23 +968,12 @@ fn validate_php_track_version(
     }
 }
 
-fn validate_deployment_target(path: &Utf8Path, value: &str) -> crate::Result<()> {
-    if value == PHP_DEPLOYMENT_TARGET {
-        Ok(())
-    } else {
-        Err(invalid(
-            path,
-            format!("deployment_target must be `{PHP_DEPLOYMENT_TARGET}`"),
-        ))
-    }
-}
-
 fn validate_expected_extensions(path: &Utf8Path, values: &[String]) -> crate::Result<()> {
-    let actual: BTreeSet<&str> = values.iter().map(String::as_str).collect();
+    let mut unexpected: BTreeSet<_> = values.iter().map(String::as_str).collect();
     let missing = BUILT_IN_PHP_EXTENSIONS
         .iter()
         .copied()
-        .filter(|extension| !actual.contains(extension))
+        .filter(|extension| !unexpected.remove(extension))
         .collect::<Vec<_>>();
 
     if !missing.is_empty() {
@@ -986,15 +986,6 @@ fn validate_expected_extensions(path: &Utf8Path, values: &[String]) -> crate::Re
         ));
     }
 
-    let required = BUILT_IN_PHP_EXTENSIONS
-        .iter()
-        .copied()
-        .collect::<BTreeSet<_>>();
-    let unexpected = actual
-        .iter()
-        .copied()
-        .filter(|extension| !required.contains(extension))
-        .collect::<Vec<_>>();
     if unexpected.is_empty() {
         Ok(())
     } else {
@@ -1002,41 +993,17 @@ fn validate_expected_extensions(path: &Utf8Path, values: &[String]) -> crate::Re
             path,
             format!(
                 "expected_extensions contains unexpected extensions: {}",
-                unexpected.join(", ")
+                unexpected.into_iter().collect::<Vec<_>>().join(", ")
             ),
         ))
     }
 }
 
-fn validate_build_extensions(
-    path: &Utf8Path,
-    build_extensions: &[String],
-    expected_extensions: &[String],
-) -> crate::Result<()> {
-    if build_extensions.is_empty() {
-        return Err(invalid(path, "php.default_extensions must not be empty"));
-    }
-
-    let expected: BTreeSet<&str> = expected_extensions.iter().map(String::as_str).collect();
-    for extension in build_extensions {
-        if !expected.contains(extension.as_str()) {
-            return Err(invalid(
-                path,
-                format!(
-                    "php.default_extensions contains extension `{extension}` outside expected_extensions"
-                ),
-            ));
-        }
-    }
-
-    Ok(())
-}
-
-fn validate_extension_list(
+fn extension_names<'a>(
     path: &Utf8Path,
     field: &str,
-    extensions: &[String],
-) -> crate::Result<()> {
+    extensions: &'a [String],
+) -> crate::Result<BTreeSet<&'a str>> {
     let mut seen = BTreeSet::new();
     for extension in extensions {
         let valid = !extension.is_empty()
@@ -1057,27 +1024,7 @@ fn validate_extension_list(
         }
     }
 
-    Ok(())
-}
-
-fn validate_extension_lists_do_not_overlap(
-    path: &Utf8Path,
-    left_field: &str,
-    left: &[String],
-    right_field: &str,
-    right: &[String],
-) -> crate::Result<()> {
-    let left = left.iter().map(String::as_str).collect::<BTreeSet<_>>();
-    for extension in right {
-        if left.contains(extension.as_str()) {
-            return Err(invalid(
-                path,
-                format!("{left_field} and {right_field} both contain extension `{extension}`"),
-            ));
-        }
-    }
-
-    Ok(())
+    Ok(seen)
 }
 
 fn validate_relative_file_list(
@@ -1125,8 +1072,5 @@ fn invalid(path: &Utf8Path, reason: impl ToString) -> crate::ReleaseError {
 }
 
 fn invalid_identity(path: &Utf8Path, field: &str, error: ResourcesError) -> crate::ReleaseError {
-    crate::ReleaseError::InvalidRecipeMetadata {
-        path: path.to_string(),
-        reason: format!("invalid {field}: {error}"),
-    }
+    invalid(path, format!("invalid {field}: {error}"))
 }

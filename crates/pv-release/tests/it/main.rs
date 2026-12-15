@@ -67,7 +67,11 @@ fn write_archive_with_directories(
     let files = entries
         .iter()
         .map(|&(path, content)| TarEntry::File(path, 0o644, content));
-    Ok(fs_err::write(path, archive_bytes(dirs.chain(files))?)?)
+    write_tar(path, dirs.chain(files))
+}
+
+fn write_tar<'a>(path: &Utf8Path, entries: impl IntoIterator<Item = TarEntry<'a>>) -> Result<()> {
+    Ok(fs_err::write(path, archive_bytes(entries)?)?)
 }
 
 fn snapshot_settings(root: &Utf8Path) -> Settings {
