@@ -1170,14 +1170,18 @@ fn managed_resource_commands_install_update_and_uninstall_composer_track_two() -
     let original_v1 = database.managed_resource_track("composer", "1")?;
     let installed = install(COMPOSER_TRACK)?;
     let byte_downloads_before_update = client.byte_request_count();
-    let updated = commands.update_composer(&client, &NoDownloadProgress)?;
+    let updated = commands.update(&composer, &client, &NoDownloadProgress)?;
     let listed_after_update = commands.list(Some(composer.resource_name()))?;
     let byte_downloads_during_update = client.byte_request_count() - byte_downloads_before_update;
 
-    commands.uninstall_composer(ManagedResourceUninstallOptions {
-        prune: true,
-        ..Default::default()
-    })?;
+    commands.uninstall(
+        composer.resource_name(),
+        &TrackName::new(COMPOSER_TRACK)?,
+        ManagedResourceUninstallOptions {
+            prune: true,
+            ..Default::default()
+        },
+    )?;
     let records = database.managed_resource_tracks()?;
     let (unchanged, state_after_uninstall) = records.split_first().unwrap();
     assert_eq!(unchanged, &original_v1);

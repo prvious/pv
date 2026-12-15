@@ -33,7 +33,6 @@ pub enum PromptKind<'a> {
     },
     Select {
         choices: &'a [Choice<'a>],
-        initial: usize,
     },
     MultiSelect {
         choices: &'a [Choice<'a>],
@@ -41,7 +40,7 @@ pub enum PromptKind<'a> {
     },
     Text {
         default: &'a str,
-        validator: Option<Validator>,
+        validator: Validator,
     },
 }
 
@@ -73,12 +72,8 @@ pub(crate) fn confirm(
     message: &str,
     default: bool,
 ) -> Result<bool, ExecuteError> {
-    match ask(
-        environment,
-        output,
-        message,
-        PromptKind::Confirm { default },
-    )? {
+    let kind = PromptKind::Confirm { default };
+    match ask(environment, output, message, kind)? {
         Answer::Confirmed(confirmed) => Ok(confirmed),
         answer => Err(unexpected(&answer)),
     }
@@ -89,14 +84,9 @@ pub(crate) fn select(
     output: &Output<'_>,
     message: &str,
     choices: &[Choice<'_>],
-    initial: usize,
 ) -> Result<usize, ExecuteError> {
-    match ask(
-        environment,
-        output,
-        message,
-        PromptKind::Select { choices, initial },
-    )? {
+    let kind = PromptKind::Select { choices };
+    match ask(environment, output, message, kind)? {
         Answer::Selected(index) if index < choices.len() => Ok(index),
         answer => Err(unexpected(&answer)),
     }
@@ -109,12 +99,8 @@ pub(crate) fn multiselect(
     choices: &[Choice<'_>],
     selected: &[usize],
 ) -> Result<Vec<usize>, ExecuteError> {
-    match ask(
-        environment,
-        output,
-        message,
-        PromptKind::MultiSelect { choices, selected },
-    )? {
+    let kind = PromptKind::MultiSelect { choices, selected };
+    match ask(environment, output, message, kind)? {
         Answer::SelectedMany(indexes) if indexes.iter().all(|index| *index < choices.len()) => {
             Ok(indexes)
         }
@@ -128,19 +114,25 @@ pub(crate) fn text(
     output: &Output<'_>,
     message: &str,
     default: &str,
-    validator: Option<Validator>,
+    validate: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
 ) -> Result<String, ExecuteError> {
-    match ask(
-        environment,
-        output,
-        message,
-        PromptKind::Text { default, validator },
-    )? {
-        // Cliclack fills in the default only for an empty answer, not a
-        // blank one.
-        Answer::Text(text) if text.trim().is_empty() => Ok(default.to_string()),
-        Answer::Text(text) => Ok(text.trim().to_string()),
+    let fallback = default.to_owned();
+    let kind = PromptKind::Text {
+        default,
+        validator: Arc::new(move |answer| validate(text_value(answer, &fallback))),
+    };
+    match ask(environment, output, message, kind)? {
+        Answer::Text(text) => Ok(text_value(&text, default).to_owned()),
         answer => Err(unexpected(&answer)),
+    }
+}
+
+// Cliclack fills in the default for an empty answer only. Whitespace-only
+// answers must use that same default for validation and for the returned value.
+fn text_value<'a>(text: &'a str, default: &'a str) -> &'a str {
+    match text.trim() {
+        "" => default,
+        value => value,
     }
 }
 
@@ -194,8 +186,8 @@ pub(crate) fn interact(prompt: &Prompt<'_>) -> io::Result<Answer> {
             .initial_value(*default)
             .interact()
             .map(Answer::Confirmed),
-        PromptKind::Select { choices, initial } => {
-            let mut select = cliclack::select(message).initial_value(*initial);
+        PromptKind::Select { choices } => {
+            let mut select = cliclack::select(message).initial_value(0);
             for (index, choice) in choices.iter().enumerate() {
                 select = select.item(index, choice.label, choice.hint);
             }
@@ -211,25 +203,17 @@ pub(crate) fn interact(prompt: &Prompt<'_>) -> io::Result<Answer> {
             multiselect.interact().map(Answer::SelectedMany)
         }
         PromptKind::Text { default, validator } => {
-            let mut input = cliclack::input(message);
-            input = if default.is_empty() {
+            let input = cliclack::input(message);
+            let input = if default.is_empty() {
                 input.required(false)
             } else {
                 input.default_input(default)
             };
-            if let Some(validator) = validator {
-                // The answer is trimmed, so validate what will be used.
-                let validator = Arc::clone(validator);
-                let default = default.to_string();
-                input = input.validate(move |value: &String| {
-                    validator(if value.trim().is_empty() {
-                        &default
-                    } else {
-                        value.trim()
-                    })
-                });
-            }
-            input.interact::<String>().map(Answer::Text)
+            let validator = Arc::clone(validator);
+            input
+                .validate(move |value: &String| validator(value))
+                .interact()
+                .map(Answer::Text)
         }
     };
 

@@ -14,8 +14,8 @@ use std::process::ExitCode;
 
 use anyhow::Result;
 use args::Cli;
+use clap::Parser;
 use clap::error::ErrorKind;
-use clap::{CommandFactory, FromArgMatches};
 pub use environment::{Environment, ProcessEnvironment};
 pub use error::CliError;
 use error::ExecuteError;
@@ -47,21 +47,12 @@ where
 {
     let args = args.into_iter().map(Into::into).collect::<Vec<_>>();
     let presentation = Presentation::detect(&args, environment);
-    let mut clap_command = Cli::command();
-    let matches = match clap_command.try_get_matches_from_mut(&args) {
-        Ok(matches) => matches,
-        Err(error) => {
-            let status_code = error.exit_code();
-            write_clap_error(error, presentation, stdout, stderr)?;
-            return Ok(exit_code(status_code));
-        }
-    };
-    let cli = match Cli::from_arg_matches(&matches) {
+    let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(error) => {
             let status_code = error.exit_code();
             write_clap_error(error, presentation, stdout, stderr)?;
-            return Ok(exit_code(status_code));
+            return Ok(ExitCode::from(u8::try_from(status_code).unwrap_or(1)));
         }
     };
 
@@ -111,17 +102,6 @@ fn finish_execution(
     closed?;
 
     Ok(ExitCode::FAILURE)
-}
-
-fn exit_code(code: i32) -> ExitCode {
-    if code == 0 {
-        return ExitCode::SUCCESS;
-    }
-
-    match u8::try_from(code) {
-        Ok(code) => ExitCode::from(code),
-        Err(_) => ExitCode::FAILURE,
-    }
 }
 
 /// Writes help and version to stdout and usage errors to stderr, in clap's

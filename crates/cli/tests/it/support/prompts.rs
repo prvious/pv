@@ -43,14 +43,9 @@ impl ScriptedPrompts {
                 Step::Accept => default_answer(prompt),
                 Step::Answer(answer) => answer,
             };
-            if let (PromptKind::Text { default, validator }, Answer::Text(text)) =
+            if let (PromptKind::Text { validator, .. }, Answer::Text(text)) =
                 (&prompt.kind, &answer)
-                && let Some(validator) = validator
-                && let Err(error) = validator(if text.trim().is_empty() {
-                    default
-                } else {
-                    text.trim()
-                })
+                && let Err(error) = validator(text)
             {
                 self.record(prompt, &format!("rejected {text:?}: {error}"));
                 continue;
@@ -76,7 +71,7 @@ impl ScriptedPrompts {
 fn default_answer(prompt: &Prompt<'_>) -> Answer {
     match prompt.kind {
         PromptKind::Confirm { default } => Answer::Confirmed(default),
-        PromptKind::Select { initial, .. } => Answer::Selected(initial),
+        PromptKind::Select { .. } => Answer::Selected(0),
         PromptKind::MultiSelect { selected, .. } => Answer::SelectedMany(selected.to_vec()),
         PromptKind::Text { default, .. } => Answer::Text(default.to_string()),
     }

@@ -601,17 +601,8 @@ impl ManagedResourceCommands {
         client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<ManagedResourceUpdate> {
-        let installed_tracks = self.list(Some(adapter.resource_name()))?;
-        self.update_tracks(adapter, installed_tracks, client, progress)
-    }
-
-    fn update_tracks(
-        &self,
-        adapter: &ResourceAdapter,
-        installed_tracks: Vec<ManagedResourceTrack>,
-        client: &dyn ResourceHttpClient,
-        progress: &impl DownloadProgress,
-    ) -> ManagedResourceCommandResult<ManagedResourceUpdate> {
+        let mut installed_tracks = self.list(Some(adapter.resource_name()))?;
+        installed_tracks.retain(ManagedResourceTrack::supports_update);
         if installed_tracks.is_empty() {
             return Ok(ManagedResourceUpdate::default());
         }
@@ -687,7 +678,7 @@ impl ManagedResourceCommands {
         let context = self.direct_install(ManifestPolicy::AllowCached, client, progress)?;
         let manifest = &context.manifest;
         let php_track = manifest.resolve_track(php.resource_name(), php_selector)?;
-        let composer_track = composer_track()?;
+        let composer_track = TrackName::new(COMPOSER_TRACK)?;
         let php_selections = manifest.select_php_pair(php_track, self.target_platform)?;
         let composer_selection = manifest.select_latest(
             composer.resource_name(),
@@ -703,18 +694,6 @@ impl ManagedResourceCommands {
             })?;
         let php_pair = self.commit_php_pair(php_pair, Some(&mut composer))?;
         Ok(ComposerWithPhpPairInstall { php_pair, composer })
-    }
-
-    pub fn update_composer(
-        &self,
-        client: &dyn ResourceHttpClient,
-        progress: &impl DownloadProgress,
-    ) -> ManagedResourceCommandResult<ManagedResourceUpdate> {
-        let composer = composer_adapter()?;
-        let track = composer_track()?;
-        let mut installed = self.list(Some(composer.resource_name()))?;
-        installed.retain(|record| record.track == track);
-        self.update_tracks(&composer, installed, client, progress)
     }
 
     pub fn prefetch_installs<'a: 'plan, 'plan>(
@@ -782,18 +761,13 @@ impl ManagedResourceCommands {
         });
 
         let composer = composer_adapter()?;
-        let composer_track = composer_track()?;
-        let composer_track = &composer_track;
-        let composer_name = composer.resource_name();
         let artifact_updates = std::iter::once(&composer)
             .chain(resource_adapters)
             .flat_map(|adapter| {
                 installed_tracks.iter().filter_map(move |installed| {
-                    let resource = &installed.resource_name;
-                    let track = &installed.track;
-                    (resource == adapter.resource_name()
-                        && (resource != composer_name || track == composer_track))
-                        .then_some((adapter, installed))
+                    (&installed.resource_name == adapter.resource_name()
+                        && installed.supports_update())
+                    .then_some((adapter, installed))
                 })
             })
             .map(|(adapter, installed)| {
@@ -1061,16 +1035,6 @@ impl ManagedResourceCommands {
         Ok(())
     }
 
-    pub fn uninstall_composer(
-        &self,
-        options: ManagedResourceUninstallOptions,
-    ) -> ManagedResourceCommandResult<()> {
-        let composer = composer_adapter()?;
-        let track = composer_track()?;
-
-        self.uninstall(composer.resource_name(), &track, options)
-    }
-
     pub fn list(
         &self,
         resource_name: Option<&ResourceName>,
@@ -1326,6 +1290,11 @@ impl ManagedResourceUpdateCheckTrack {
 }
 
 impl ManagedResourceTrack {
+    // Composer commands only manage track 2, even if another track is present.
+    fn supports_update(&self) -> bool {
+        self.resource_name.as_str() != "composer" || self.track.as_str() == COMPOSER_TRACK
+    }
+
     fn metadata<'a>(
         &self,
         manifest: &'a ArtifactManifest,
@@ -1559,7 +1528,3 @@ fn format_update_failures(failures: &[ManagedResourceUpdateFailure]) -> String {
 }
 
 pub const COMPOSER_TRACK: &str = "2";
-
-fn composer_track() -> ManagedResourceCommandResult<TrackName> {
-    Ok(TrackName::new(COMPOSER_TRACK)?)
-}

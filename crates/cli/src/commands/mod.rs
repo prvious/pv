@@ -5,11 +5,12 @@ use std::time::Duration;
 use ::daemon::DaemonError;
 use camino::{Utf8Path, Utf8PathBuf};
 use resources::{
-    ArtifactManifestCache, ManagedResourceCommands, ManagedResourceInstall, PhpPairInstall,
-    ResourceHttpClient, ResourceName, TrackSelector, UreqResourceHttpClient,
+    ArtifactManifestCache, COMPOSER_TRACK, ManagedResourceCommands, ManagedResourceInstall,
+    PhpPairInstall, ResourceHttpClient, ResourceName, TrackSelector, UreqResourceHttpClient,
 };
 use state::{Database, PvPaths, RuntimeObservedStatus, RuntimeSubject, StateError};
 
+use self::service::Service;
 use crate::args::{Cli, Command};
 use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError};
@@ -18,7 +19,6 @@ use crate::progress::DownloadProgressRenderer;
 
 mod ca;
 mod completions;
-mod composer;
 mod daemon;
 mod dns;
 mod doctor;
@@ -45,8 +45,7 @@ pub(crate) fn execute(
     if matches!(cli.command, Command::Setup(_)) {
         environment.check_linux_setup_host()?;
     }
-    let runtime_lifecycle_lock = acquire_runtime_lifecycle(&cli.command, environment)?;
-    require_no_update_in_progress(&cli.command, environment)?;
+    let runtime_lifecycle_lock = admit_command(&cli.command, environment)?;
 
     match cli.command {
         Command::Env(args) => env::run(args, environment, streams),
@@ -60,7 +59,9 @@ pub(crate) fn execute(
         Command::MonitorRun => daemon::run_monitor(),
         Command::MonitorGate => daemon::run_monitor_gate(),
         Command::ShimPhp(args) => php::shim(args, environment, runtime_lifecycle_lock),
-        Command::ShimComposer(args) => composer::shim(args, environment, runtime_lifecycle_lock),
+        Command::ShimComposer(args) => {
+            php::composer_shim(args, environment, runtime_lifecycle_lock)
+        }
         Command::DnsStatus => dns::status(environment, streams),
         Command::CaStatus => ca::status(environment, streams),
         Command::CaTrust => ca::trust(environment, streams),
@@ -81,10 +82,16 @@ pub(crate) fn execute(
         }
         Command::List(args) => project::list(args, environment, streams),
         Command::PhpUse(args) => php::use_track(args, environment, streams),
-        Command::Php(args) => service::Service::Php.run(args.into(), environment, streams),
-        Command::ComposerInstall => composer::install(environment, streams),
-        Command::ComposerUpdate => composer::update(environment, streams),
-        Command::ComposerUninstall(args) => composer::uninstall(args, environment, streams),
+        Command::Php(args) => Service::Php.run(args.into(), environment, streams),
+        Command::ComposerInstall => Service::Composer.install(None, environment, streams),
+        Command::ComposerUpdate => Service::Composer.update(environment, streams),
+        Command::ComposerUninstall(args) => Service::Composer.uninstall(
+            COMPOSER_TRACK,
+            args.prune,
+            args.force,
+            environment,
+            streams,
+        ),
         Command::Mailpit(args) => service::MAILPIT.run(args.into(), environment, streams),
         Command::Mail(args) => service::MAILPIT.run(args.into(), environment, streams),
         Command::Redis(args) => service::REDIS.run(args.into(), environment, streams),
@@ -98,53 +105,34 @@ pub(crate) fn execute(
     }
 }
 
-fn acquire_runtime_lifecycle(
+fn admit_command(
     command: &Command,
     environment: &impl Environment,
 ) -> Result<Option<state::RuntimeLifecycleLock>, ExecuteError> {
-    // A monitor and its runtime outlive any command, so holding admission for their whole life
-    // would block `daemon:disable`; their controller holds it while starting them.
-    if matches!(
-        command,
+    let check_update = match command {
+        // The controller holds admission during startup. A monitor outlives its command
+        // and holding admission for that long would block daemon:disable.
         Command::DaemonRun
-            | Command::MonitorRun
-            | Command::MonitorGate
-            | Command::Uninstall(_)
-            | Command::Env(_)
-            | Command::Completions(_)
-            | Command::Init(_)
-            | Command::Logs(_)
-            | Command::Status(_)
-            | Command::Doctor(_)
-            | Command::Jobs(_)
-            | Command::DnsStatus
-            | Command::CaStatus
-    ) {
-        return Ok(None);
-    }
-    let paths = pv_paths(environment)?;
-    let guard = if matches!(command, Command::DaemonDisable) {
-        state::RuntimeLifecycleLock::acquire_exclusive(&paths)
-    } else {
-        state::RuntimeLifecycleLock::acquire_shared(&paths)
-    };
-    guard.map(Some).map_err(coordination_lock_error)
-}
-
-fn require_no_update_in_progress(
-    command: &Command,
-    environment: &impl Environment,
-) -> Result<(), ExecuteError> {
-    if !command_blocked_during_update(command) {
-        return Ok(());
-    }
-
-    let paths = pv_paths(environment)?;
-    state::UpdateLock::require_no_update_in_progress(&paths).map_err(coordination_lock_error)
-}
-
-fn command_blocked_during_update(command: &Command) -> bool {
-    match command {
+        | Command::MonitorRun
+        | Command::MonitorGate
+        | Command::Env(_)
+        | Command::Completions(_)
+        | Command::Init(_)
+        | Command::Logs(_)
+        | Command::Status(_)
+        | Command::Doctor(_)
+        | Command::Jobs(_)
+        | Command::DnsStatus
+        | Command::CaStatus => return Ok(None),
+        Command::ShimPhp(_)
+        | Command::ShimComposer(_)
+        | Command::Open(_)
+        | Command::ProjectEnv(_)
+        | Command::List(_)
+        | Command::MailpitOpen
+        | Command::MailOpen
+        | Command::RustfsOpen
+        | Command::S3Open => false,
         Command::Update(args) => args.check,
         Command::Php(args) => args.blocks_update(),
         Command::Mailpit(args) => args.blocks_update(),
@@ -155,25 +143,35 @@ fn command_blocked_during_update(command: &Command) -> bool {
         Command::Mysql(args) => args.blocks_update(),
         Command::Postgres(args) => args.blocks_update(),
         Command::Pg(args) => args.blocks_update(),
-        command => matches!(
-            command,
-            Command::Setup(_)
-                | Command::Uninstall(_)
-                | Command::InternalUpdateManagedResources
-                | Command::DaemonEnable
-                | Command::DaemonDisable
-                | Command::DaemonRestart
-                | Command::CaTrust
-                | Command::CaUntrust
-                | Command::Link(_)
-                | Command::HooksTrust
-                | Command::Unlink(_)
-                | Command::PhpUse(_)
-                | Command::ComposerInstall
-                | Command::ComposerUpdate
-                | Command::ComposerUninstall(_)
-        ),
+        Command::Setup(_)
+        | Command::Uninstall(_)
+        | Command::InternalUpdateManagedResources
+        | Command::DaemonEnable
+        | Command::DaemonDisable
+        | Command::DaemonRestart
+        | Command::CaTrust
+        | Command::CaUntrust
+        | Command::Link(_)
+        | Command::HooksTrust
+        | Command::Unlink(_)
+        | Command::PhpUse(_)
+        | Command::ComposerInstall
+        | Command::ComposerUpdate
+        | Command::ComposerUninstall(_) => true,
+    };
+    let paths = pv_paths(environment)?;
+    let guard = match command {
+        // Uninstall takes exclusive admission only after prune confirmation.
+        Command::Uninstall(_) => Ok(None),
+        Command::DaemonDisable => state::RuntimeLifecycleLock::acquire_exclusive(&paths).map(Some),
+        _ => state::RuntimeLifecycleLock::acquire_shared(&paths).map(Some),
     }
+    .map_err(coordination_lock_error)?;
+    if check_update {
+        state::UpdateLock::require_no_update_in_progress(&paths)
+            .map_err(coordination_lock_error)?;
+    }
+    Ok(guard)
 }
 
 const RECONCILE_KIND: &str = "reconcile";

@@ -600,7 +600,7 @@ fn select_project(
         .iter()
         .map(|project| Choice::new(super::project_display_name(project), project.path.as_str()))
         .collect::<Vec<_>>();
-    let index = prompt::select(environment, &streams.out, "Select a Project", &choices, 0)?;
+    let index = prompt::select(environment, &streams.out, "Select a Project", &choices)?;
 
     Ok(projects.swap_remove(index))
 }

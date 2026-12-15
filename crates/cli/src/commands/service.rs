@@ -23,6 +23,7 @@ use crate::prompt;
 #[derive(Clone, Copy)]
 pub(super) enum Service {
     Php,
+    Composer,
     Backing(&'static str),
 }
 
@@ -36,6 +37,7 @@ impl Service {
     fn name(self) -> &'static str {
         match self {
             Self::Php => "php",
+            Self::Composer => "composer",
             Self::Backing(name) => name,
         }
     }
@@ -57,7 +59,7 @@ impl Service {
                 self.name(),
                 match self {
                     Self::Php => "PHP worker",
-                    Self::Backing(..) => self.display_name(),
+                    Self::Composer | Self::Backing(..) => self.display_name(),
                 },
                 track,
                 environment,
@@ -72,7 +74,7 @@ impl Service {
         }
     }
 
-    fn install(
+    pub(super) fn install(
         self,
         track: Option<String>,
         environment: &impl Environment,
@@ -83,37 +85,46 @@ impl Service {
             Some(track) => TrackSelector::parse(track)?,
             None => TrackSelector::Latest,
         };
-        match self {
-            Self::Php => {
-                let pair = download_resource(
-                    &paths,
-                    environment,
-                    &mut streams.err,
-                    |commands, client, progress| {
-                        Ok(commands.install_php_pair(selector, client, progress)?)
-                    },
-                )?;
-                super::write_php_install(&pair, PhpAction::Install, streams)?;
-            }
-            Self::Backing(name) => {
-                let installed = download_resource(
-                    &paths,
-                    environment,
-                    &mut streams.err,
-                    |commands, client, progress| {
+        let (php_pair, resource) = download_resource(
+            &paths,
+            environment,
+            &mut streams.err,
+            |commands, client, progress| {
+                Ok(match self {
+                    Self::Php => (
+                        Some(commands.install_php_pair(selector, client, progress)?),
+                        None,
+                    ),
+                    Self::Composer => {
+                        let php = match Database::open(&paths)?.global_php_default_track()? {
+                            Some(track) => TrackSelector::Track(TrackName::new(track)?),
+                            None => TrackSelector::Latest,
+                        };
+                        let installed =
+                            commands.install_composer_with_php_pair(php, client, progress)?;
+                        (Some(installed.php_pair), Some(installed.composer))
+                    }
+                    Self::Backing(name) => {
                         let adapter = ResourceAdapter::for_target(name, commands.target_platform)?;
-                        Ok(commands.install_with_progress(&adapter, selector, client, progress)?)
-                    },
-                )?;
-                super::write_track_install(self.display_name(), &installed, streams)?;
-            }
+                        let installed =
+                            commands.install_with_progress(&adapter, selector, client, progress)?;
+                        (None, Some(installed))
+                    }
+                })
+            },
+        )?;
+        if let Some(pair) = php_pair {
+            super::write_php_install(&pair, PhpAction::Install, streams)?;
+        }
+        if let Some(installed) = resource {
+            super::write_track_install(self.display_name(), &installed, streams)?;
         }
         super::request_system_reconciliation(&paths, streams)?;
 
         Ok(ExitCode::SUCCESS)
     }
 
-    fn update(
+    pub(super) fn update(
         self,
         environment: &impl Environment,
         streams: &mut Streams<'_>,
@@ -126,8 +137,8 @@ impl Service {
             |commands, client, progress| {
                 Ok(match self {
                     Self::Php => commands.update_php_pairs(client, progress)?,
-                    Self::Backing(name) => commands.update(
-                        &ResourceAdapter::for_target(name, commands.target_platform)?,
+                    Self::Composer | Self::Backing(..) => commands.update(
+                        &ResourceAdapter::for_target(self.name(), commands.target_platform)?,
                         client,
                         progress,
                     )?,
@@ -141,7 +152,7 @@ impl Service {
                     .out
                     .success(format!("{} is up to date.", self.display_name()))?;
             }
-            Self::Backing(..) => {
+            Self::Composer | Self::Backing(..) => {
                 super::write_track_update(self.display_name(), &updated.installs, streams)?
             }
         }
@@ -150,7 +161,7 @@ impl Service {
         Ok(ExitCode::SUCCESS)
     }
 
-    fn uninstall(
+    pub(super) fn uninstall(
         self,
         track: &str,
         prune: bool,
@@ -169,15 +180,23 @@ impl Service {
                 }
                 "PHP/FrankenPHP"
             }
-            Self::Backing(..) => self.display_name(),
+            Self::Composer | Self::Backing(..) => self.display_name(),
         };
         if prune && !force {
-            let refusal = CliError::ResourcePruneRequiresTerminal {
-                display_name: self.display_name(),
-                resource_name: self.name(),
-                track: track.to_string(),
+            let (refusal, message) = match self {
+                Self::Composer => (
+                    CliError::ComposerPruneRequiresTerminal,
+                    "Prune PV-owned Composer home and cache?".to_owned(),
+                ),
+                _ => (
+                    CliError::ResourcePruneRequiresTerminal {
+                        display_name: self.display_name(),
+                        resource_name: self.name(),
+                        track: track.to_string(),
+                    },
+                    format!("Prune PV-owned data for {label} track {track}?"),
+                ),
             };
-            let message = format!("Prune PV-owned data for {label} track {track}?");
             if !prompt::confirm_or(environment, streams, refusal, &message, false)? {
                 super::write_prune_cancelled(&mut streams.out)?;
                 return Ok(ExitCode::SUCCESS);
@@ -200,21 +219,28 @@ impl Service {
                 }
                 Ok(())
             }
-            Self::Backing(..) => {
+            Self::Composer | Self::Backing(..) => {
                 commands.uninstall(&resource_name, &track, options)?;
                 output
                     .success(Line::field(&summary, &track))
                     .and_then(|()| {
                         let prefix = if decorated { "·  " } else { "" };
-                        if prune {
-                            return output.detail(format!("{prefix}data will be pruned"));
+                        match (self, prune) {
+                            (Self::Composer, true) => return Ok(()),
+                            (Self::Composer, false) => {
+                                return output.detail(format!("{prefix}home and cache preserved"));
+                            }
+                            (_, true) => {
+                                return output.detail(format!("{prefix}data will be pruned"));
+                            }
+                            (_, false) => {}
                         }
                         let data_path = paths.resource_data_dir(self.name(), track.as_str());
                         if data_path.exists() {
-                            return output.detail(Line::field(
+                            output.detail(Line::field(
                                 &format!("{prefix}data preserved under "),
                                 data_path,
-                            ));
+                            ))?;
                         }
                         Ok(())
                     })

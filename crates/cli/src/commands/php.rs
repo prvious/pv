@@ -3,8 +3,10 @@ use std::ffi::OsString;
 use std::io;
 use std::process::ExitCode;
 
+use platform::hooks::composer_env_overlay;
 use resources::{
-    ArtifactManifestCache, ManagedResourceInstall, ManagedResourceTrack, TrackName, TrackSelector,
+    ArtifactManifestCache, COMPOSER_TRACK, ManagedResourceInstall, ManagedResourceTrack, TrackName,
+    TrackSelector,
 };
 use serde::Serialize;
 use state::{
@@ -205,6 +207,27 @@ struct PhpListTrack<'a> {
     path: &'a str,
 }
 
+pub(crate) fn composer_shim(
+    args: ShimArgs,
+    environment: &impl Environment,
+    runtime_lifecycle_lock: Option<RuntimeLifecycleLock>,
+) -> Result<ExitCode, ExecuteError> {
+    let paths = pv_paths(environment)?;
+    let database = super::open_database_for_reading(&paths)?;
+    let tracks = database.managed_resource_tracks()?;
+    let release =
+        installed_release(&tracks, "composer", COMPOSER_TRACK).ok_or(CliError::MissingComposer)?;
+    let adapter = resources::composer_adapter()?;
+    adapter.validate_installation(release)?;
+    let phar = adapter.executable_path(release);
+    let mut shim_args = Vec::with_capacity(args.args.len() + 1);
+    shim_args.push(phar.to_string());
+    shim_args.extend(args.args);
+    let env = composer_env_overlay(&paths, environment.var_os("PATH").as_deref())?;
+
+    shim_with_args_and_env(shim_args, env, environment, runtime_lifecycle_lock)
+}
+
 pub(crate) fn shim(
     args: ShimArgs,
     environment: &impl Environment,
@@ -213,7 +236,7 @@ pub(crate) fn shim(
     shim_with_args_and_env(args.args, Vec::new(), environment, runtime_lifecycle_lock)
 }
 
-pub(crate) fn shim_with_args_and_env(
+fn shim_with_args_and_env(
     args: Vec<String>,
     mut env: Vec<(OsString, OsString)>,
     environment: &impl Environment,
