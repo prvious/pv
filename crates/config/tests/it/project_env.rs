@@ -1,3 +1,4 @@
+use state::PvPaths;
 use state::testing::env_context;
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
@@ -8,7 +9,7 @@ use camino_tempfile::tempdir;
 use config::{
     AllocationEnvContext, ConfigError, ProjectConfig, ProjectEnvContext, RenderedProjectEnv,
     ResourceEnvContext, format_project_env, render_project_env, transform_managed_env_block,
-    write_project_env_file,
+    validate_project_env_shape, write_project_env_file,
 };
 use insta::assert_debug_snapshot;
 
@@ -55,36 +56,8 @@ rustfs:
         AWS_SECRET_ACCESS_KEY: "${secret_key}"
 "#,
     )?;
-    let context = project_context(&[
-        (
-            "mysql",
-            ResourceEnvContext {
-                track: "8.4".to_string(),
-                // TLS paths always come from the Project, never a resource or allocation.
-                values: env_context(&[
-                    ("host", "127.0.0.1"),
-                    ("password", "secret"),
-                    ("port", "3306"),
-                    ("url", "mysql://root:secret@127.0.0.1:3306"),
-                    ("username", "root"),
-                    ("tls.key", "/unexpected/resource.key"),
-                    ("tls.cert", "/unexpected/resource.crt"),
-                    ("tls.ca", "/unexpected/resource-ca.pem"),
-                ]),
-                allocations: allocations(&[(
-                    "app",
-                    AllocationEnvContext {
-                        generated_name: "acme_test_app".to_string(),
-                        values: env_context(&[
-                            ("database", "acme_test_app"),
-                            ("tls.key", "/unexpected/allocation.key"),
-                            ("tls.cert", "/unexpected/allocation.crt"),
-                            ("tls.ca", "/unexpected/allocation-ca.pem"),
-                        ]),
-                    },
-                )]),
-            },
-        ),
+    let context = project_context([
+        ("mysql", mysql()),
         (
             "rustfs",
             ResourceEnvContext {
@@ -95,8 +68,8 @@ rustfs:
                     ("secret_key", "pv-secret"),
                     ("url", "http://127.0.0.1:9001"),
                 ]),
-                allocations: allocations(&[(
-                    "uploads",
+                allocations: BTreeMap::from([(
+                    "uploads".into(),
                     AllocationEnvContext {
                         generated_name: "acme-test-uploads".to_string(),
                         values: env_context(&[("bucket", "acme-test-uploads")]),
@@ -136,10 +109,6 @@ mysql:
 "#,
     )?;
     let context = ProjectEnvContext {
-        primary_hostname: String::new(),
-        tls_ca_path: String::new(),
-        tls_cert_path: String::new(),
-        tls_key_path: String::new(),
         resources: BTreeMap::from([(
             "mysql".to_string(),
             ResourceEnvContext {
@@ -148,8 +117,8 @@ mysql:
                     ("host", "127.0.0.1"),
                     ("url", "mysql://root@127.0.0.1:3306"),
                 ]),
-                allocations: allocations(&[(
-                    "app",
+                allocations: BTreeMap::from([(
+                    "app".into(),
                     AllocationEnvContext {
                         generated_name: "acme_app".to_string(),
                         values: env_context(&[
@@ -160,8 +129,9 @@ mysql:
                 )]),
             },
         )]),
+        ..ProjectEnvContext::default()
     };
-
+    validate_project_env_shape(&config)?;
     let rendered = render_project_env(&config, &context)?;
 
     assert_debug_snapshot!((&rendered, format_project_env(&rendered)));
@@ -178,47 +148,37 @@ mysql:
     app:
       env:
         DATABASE_URL: "mysql://app/${database}"
+        USERNAME: "${username}"
     analytics:
       env:
         DATABASE_URL: "mysql://analytics/${database}"
 "#,
     )?;
-    let context = project_context(&[(
-        "mysql",
-        ResourceEnvContext {
-            track: "8.4".to_string(),
-            values: env_context(&[
-                ("host", "127.0.0.1"),
-                ("password", "secret"),
-                ("port", "3306"),
-                ("username", "root"),
-            ]),
-            allocations: allocations(&[
-                (
-                    "analytics",
-                    AllocationEnvContext {
-                        generated_name: "acme_test_analytics".to_string(),
-                        values: env_context(&[("database", "acme_test_analytics")]),
-                    },
-                ),
-                (
-                    "app",
-                    AllocationEnvContext {
-                        generated_name: "acme_test_app".to_string(),
-                        values: env_context(&[("database", "acme_test_app")]),
-                    },
-                ),
-            ]),
-        },
-    )]);
-
-    let duplicate = render_project_env(&config, &context);
-
-    assert_debug_snapshot!(&duplicate);
+    let mut mysql = ResourceEnvContext::default();
+    for name in ["analytics", "app"] {
+        let database = format!("acme_test_{name}");
+        mysql.allocations.insert(
+            name.into(),
+            AllocationEnvContext {
+                values: env_context(&[("database", &database)]),
+                generated_name: database,
+            },
+        );
+    }
+    let mut context = project_context([("mysql", mysql)]);
+    // Rendering resolves a mapping before reporting its sibling collisions.
     assert!(matches!(
-        duplicate,
-        Err(ConfigError::DuplicateRenderedEnvKey { key, .. }) if key == "DATABASE_URL"
+        render_project_env(&config, &context),
+        Err(ConfigError::MissingEnvContext { field, placeholder })
+            if field == "mysql.allocations.app.env.USERNAME" && placeholder == "username"
     ));
+    context.resources.get_mut("mysql").unwrap().values = env_context(&[("username", "root")]);
+    let duplicate = render_project_env(&config, &context);
+    assert_debug_snapshot!(&duplicate);
+    assert_eq!(
+        validate_project_env_shape(&config).unwrap_err().to_string(),
+        duplicate.unwrap_err().to_string()
+    );
 
     Ok(())
 }
@@ -249,45 +209,21 @@ fn managed_env_block_transformer_replaces_appends_and_folds() -> Result<()> {
             ("DB_PASSWORD", "pa$$ word"),
         ]),
     };
-    let cases = vec![
-        (
-            "missing-file",
-            transform_managed_env_block(None, &rendered)?,
-        ),
-        (
-            "empty-file",
-            transform_managed_env_block(Some(""), &rendered)?,
-        ),
+    let inputs = [
+        ("missing-file", None),
+        ("empty-file", Some("")),
         (
             "append-comments-out-conflict",
-            transform_managed_env_block(
-                Some(
-                    r#"APP_URL=https://user.test
-USER_ONLY=1
-"#,
-                ),
-                &rendered,
-            )?,
+            Some("APP_URL=https://user.test\nUSER_ONLY=1\n"),
         ),
         (
             "replace-one-block",
-            transform_managed_env_block(
-                Some(
-                    r#"USER_ONLY=1
-# >>> PV MANAGED
-OLD_VALUE=stale
-# <<< PV MANAGED
-TAIL=1
-"#,
-                ),
-                &rendered,
-            )?,
+            Some("USER_ONLY=1\n# >>> PV MANAGED\nOLD_VALUE=stale\n# <<< PV MANAGED\nTAIL=1\n"),
         ),
         (
             "fold-multiple-blocks",
-            transform_managed_env_block(
-                Some(
-                    r#"BEFORE=1
+            Some(
+                r#"BEFORE=1
 # >>> PV MANAGED
 OLD_ONE=stale
 # <<< PV MANAGED
@@ -297,12 +233,13 @@ OLD_TWO=stale
 # <<< PV MANAGED
 AFTER=1
 "#,
-                ),
-                &rendered,
-            )?,
+            ),
         ),
     ];
-
+    let mut cases = Vec::new();
+    for (name, existing) in inputs {
+        cases.push((name, transform_managed_env_block(existing, &rendered)?));
+    }
     assert_debug_snapshot!(cases);
 
     Ok(())
@@ -388,24 +325,15 @@ fn managed_env_block_transformer_rejects_malformed_markers() {
     let rendered = RenderedProjectEnv {
         values: env_context(&[("APP_URL", "https://acme.test")]),
     };
-    let malformed = vec![
-        (
-            "start-without-end",
-            transform_managed_env_block(Some("# >>> PV MANAGED\nAPP_URL=old\n"), &rendered),
-        ),
-        (
-            "end-without-start",
-            transform_managed_env_block(Some("APP_URL=old\n# <<< PV MANAGED\n"), &rendered),
-        ),
+    let malformed = [
+        ("start-without-end", "# >>> PV MANAGED\nAPP_URL=old\n"),
+        ("end-without-start", "APP_URL=old\n# <<< PV MANAGED\n"),
         (
             "nested-start",
-            transform_managed_env_block(
-                Some("# >>> PV MANAGED\n# >>> PV MANAGED\n# <<< PV MANAGED\n"),
-                &rendered,
-            ),
+            "# >>> PV MANAGED\n# >>> PV MANAGED\n# <<< PV MANAGED\n",
         ),
-    ];
-
+    ]
+    .map(|(name, source)| (name, transform_managed_env_block(Some(source), &rendered)));
     assert_debug_snapshot!(malformed);
 }
 
@@ -436,33 +364,44 @@ fn project_env_writer_updates_existing_env_preserving_permissions_and_normalizin
     Ok(())
 }
 
-fn project_context(resources: &[(&str, ResourceEnvContext)]) -> ProjectEnvContext {
-    project_context_with_primary("acme.test", resources)
-}
-
-fn project_context_with_primary(
-    primary_hostname: &str,
-    resources: &[(&str, ResourceEnvContext)],
-) -> ProjectEnvContext {
-    ProjectEnvContext {
-        primary_hostname: primary_hostname.to_string(),
-        tls_ca_path: "/Users/alice/.pv/certificates/ca.pem".to_string(),
-        tls_cert_path: "/Users/alice/.pv/certificates/projects/project123/tls.crt".to_string(),
-        tls_key_path: "/Users/alice/.pv/certificates/projects/project123/tls.key".to_string(),
-        resources: resources
-            .iter()
-            .map(|(resource, context)| ((*resource).to_string(), context.clone()))
-            .collect(),
+pub(super) fn mysql() -> ResourceEnvContext {
+    ResourceEnvContext {
+        track: "8.4".to_string(),
+        // TLS paths always come from the Project, never a resource or allocation.
+        values: env_context(&[
+            ("host", "127.0.0.1"),
+            ("password", "secret"),
+            ("port", "3306"),
+            ("url", "mysql://root:secret@127.0.0.1:3306"),
+            ("username", "root"),
+            ("tls.key", "/unexpected/resource.key"),
+            ("tls.cert", "/unexpected/resource.crt"),
+            ("tls.ca", "/unexpected/resource-ca.pem"),
+        ]),
+        allocations: BTreeMap::from([(
+            "app".into(),
+            AllocationEnvContext {
+                generated_name: "acme_test_app".to_string(),
+                values: env_context(&[
+                    ("database", "acme_test_app"),
+                    ("tls.key", "/unexpected/allocation.key"),
+                    ("tls.cert", "/unexpected/allocation.crt"),
+                    ("tls.ca", "/unexpected/allocation-ca.pem"),
+                ]),
+            },
+        )]),
     }
 }
 
-fn allocations(
-    allocations: &[(&str, AllocationEnvContext)],
-) -> BTreeMap<String, AllocationEnvContext> {
-    allocations
-        .iter()
-        .map(|(allocation, context)| ((*allocation).to_string(), context.clone()))
-        .collect()
+pub(super) fn project_context<const N: usize>(
+    resources: [(&str, ResourceEnvContext); N],
+) -> ProjectEnvContext {
+    ProjectEnvContext::for_project(
+        &PvPaths::for_home("/Users/alice"),
+        "project123",
+        Some("acme.test"),
+        BTreeMap::from(resources.map(|(name, resource)| (name.to_owned(), resource))),
+    )
 }
 
 fn set_file_mode(path: &Utf8Path, mode: u32) -> Result<()> {

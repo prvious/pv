@@ -44,6 +44,53 @@ impl ProjectEnvContext {
             resources,
         }
     }
+
+    fn tls_path(&self, name: &str) -> Option<&str> {
+        let path = match name {
+            "tls.ca" => &self.tls_ca_path,
+            "tls.cert" => &self.tls_cert_path,
+            "tls.key" => &self.tls_key_path,
+            _ => return None,
+        };
+        (!path.is_empty()).then_some(path)
+    }
+
+    fn resource_placeholders<'a>(
+        &'a self,
+        resource: &str,
+        allocation: Option<&str>,
+    ) -> Result<impl Fn(&str) -> Option<&'a str>, ConfigError> {
+        let service =
+            self.resources
+                .get(resource)
+                .ok_or_else(|| ConfigError::MissingResourceEnvContext {
+                    resource: resource.to_owned(),
+                })?;
+        let allocation = allocation
+            .map(|name| {
+                service.allocations.get(name).ok_or_else(|| {
+                    ConfigError::MissingAllocationEnvContext {
+                        resource: resource.to_owned(),
+                        allocation: name.to_owned(),
+                    }
+                })
+            })
+            .transpose()?;
+        Ok(move |name: &str| {
+            if let Some(path) = self.tls_path(name) {
+                return Some(path);
+            }
+            if let Some(allocation) = allocation {
+                if let Some(value) = allocation.values.get(name) {
+                    return Some(value.as_str());
+                }
+                if name == "generated_name" && !allocation.generated_name.is_empty() {
+                    return Some(allocation.generated_name.as_str());
+                }
+            }
+            service.values.get(name).map(String::as_str)
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -57,134 +104,108 @@ pub struct ManagedEnvBlockTransform {
     pub changed: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct RenderedEnvEntry {
-    source: String,
-    value: String,
-}
-
 pub fn render_project_env(
     config: &ProjectConfig,
     context: &ProjectEnvContext,
 ) -> Result<RenderedProjectEnv, ConfigError> {
-    let mut project_values = project_context_values(context, config.serve)?;
-    let mut values = render_mapping("env", &config.env, &project_values, config.serve, true)?
-        .into_iter()
-        .map(|(key, entry)| (key, entry.value))
-        .collect::<BTreeMap<_, _>>();
-    project_values.remove("url");
-
-    let mut resource_values = BTreeMap::new();
-    for (resource, resource_config) in &config.resources {
-        if resource_config.env.is_empty() {
+    if config.serve && context.primary_hostname.is_empty() {
+        return Err(ConfigError::MissingEnvContext {
+            field: "project.primary_hostname".to_owned(),
+            placeholder: "url".to_owned(),
+        });
+    }
+    let url = format!("https://{}", context.primary_hostname);
+    let mut rendered = RenderedProjectEnv::default();
+    for (key, value) in &config.env {
+        if !config.serve && value_uses_serving_placeholder(value, true) {
             continue;
         }
-
-        let resource_context = context.resources.get(resource).ok_or_else(|| {
-            ConfigError::MissingResourceEnvContext {
-                resource: resource.clone(),
-            }
+        let value = render_env_value(&format!("env.{key}"), value, |name| match name {
+            "url" => Some(url.as_str()),
+            _ => context.tls_path(name),
         })?;
-        let context_values = resource_context_values(&project_values, resource_context);
-        let rendered = render_mapping(
-            &format!("{resource}.env"),
-            &resource_config.env,
-            &context_values,
-            config.serve,
-            false,
-        )?;
-        insert_same_depth_entries(&mut resource_values, rendered)?;
+        rendered.values.insert(key.clone(), value);
     }
-    values.extend(
-        resource_values
-            .into_iter()
-            .map(|(key, entry)| (key, entry.value)),
-    );
-
-    let mut allocation_values = BTreeMap::new();
-    for (resource, resource_config) in &config.resources {
-        for (allocation, allocation_config) in &resource_config.allocations {
-            if allocation_config.env.is_empty() {
-                continue;
-            }
-
-            let resource_context = context.resources.get(resource).ok_or_else(|| {
-                ConfigError::MissingResourceEnvContext {
-                    resource: resource.clone(),
-                }
-            })?;
-            let allocation_context =
-                resource_context
-                    .allocations
-                    .get(allocation)
-                    .ok_or_else(|| ConfigError::MissingAllocationEnvContext {
-                        resource: resource.clone(),
-                        allocation: allocation.clone(),
-                    })?;
-            let context_values =
-                allocation_context_values(&project_values, resource_context, allocation_context);
-            let rendered = render_mapping(
-                &format!("{resource}.allocations.{allocation}.env"),
-                &allocation_config.env,
-                &context_values,
-                config.serve,
-                false,
-            )?;
-            insert_same_depth_entries(&mut allocation_values, rendered)?;
-        }
-    }
-    values.extend(
-        allocation_values
-            .into_iter()
-            .map(|(key, entry)| (key, entry.value)),
-    );
-
-    Ok(RenderedProjectEnv { values })
+    apply_resource_env(config, Some(context), &mut rendered)?;
+    Ok(rendered)
 }
 
 pub fn validate_project_env_shape(config: &ProjectConfig) -> Result<(), ConfigError> {
-    let mut resource_values = BTreeMap::new();
-    for (resource, resource_config) in &config.resources {
-        for (key, value) in &resource_config.env {
+    apply_resource_env(config, None, &mut RenderedProjectEnv::default())
+}
+
+/// Process each depth in order so allocations override resources and both override
+/// the project. Before resources exist we check the same keys without rendering.
+fn apply_resource_env(
+    config: &ProjectConfig,
+    context: Option<&ProjectEnvContext>,
+    rendered: &mut RenderedProjectEnv,
+) -> Result<(), ConfigError> {
+    let resources = config
+        .resources
+        .iter()
+        .map(|(name, resource)| (name, None, &resource.env));
+    let allocations = config.resources.iter().flat_map(|(resource, config)| {
+        config
+            .allocations
+            .iter()
+            .map(move |(name, allocation)| (resource, Some(name.as_str()), &allocation.env))
+    });
+
+    let mut resource_keys = BTreeMap::new();
+    let mut allocation_keys = BTreeMap::new();
+    for (resource, allocation, env) in resources.chain(allocations) {
+        if env.is_empty() {
+            continue;
+        }
+        let keys = if allocation.is_some() {
+            &mut allocation_keys
+        } else {
+            &mut resource_keys
+        };
+        let lookup = context
+            .map(|project| project.resource_placeholders(resource, allocation))
+            .transpose()?;
+        let mut duplicate = None;
+        for (key, value) in env {
             if !config.serve && value_uses_serving_placeholder(value, false) {
                 continue;
             }
-            insert_same_depth_key(&mut resource_values, key, format!("{resource}.env.{key}"))?;
-        }
-    }
-
-    let mut allocation_values = BTreeMap::new();
-    for (resource, resource_config) in &config.resources {
-        for (allocation, allocation_config) in &resource_config.allocations {
-            for (key, value) in &allocation_config.env {
-                if !config.serve && value_uses_serving_placeholder(value, false) {
-                    continue;
-                }
-                insert_same_depth_key(
-                    &mut allocation_values,
-                    key,
-                    format!("{resource}.allocations.{allocation}.env.{key}"),
-                )?;
+            let field = |resource: &str, allocation: Option<&str>| match allocation {
+                Some(name) => format!("{resource}.allocations.{name}.env.{key}"),
+                None => format!("{resource}.env.{key}"),
+            };
+            if let Some(lookup) = &lookup {
+                let value = render_env_value(&field(resource, allocation), value, lookup)?;
+                rendered.values.insert(key.clone(), value);
+            }
+            // Missing values within this mapping take precedence over sibling collisions.
+            if duplicate.is_none()
+                && let Some((first, name)) = keys.insert(key, (resource, allocation))
+            {
+                duplicate = Some(ConfigError::DuplicateRenderedEnvKey {
+                    key: key.clone(),
+                    first: field(first, name),
+                    second: field(resource, allocation),
+                });
             }
         }
+        if let Some(error) = duplicate {
+            return Err(error);
+        }
     }
-
     Ok(())
 }
 
 pub fn format_project_env(rendered: &RenderedProjectEnv) -> String {
-    if rendered.values.is_empty() {
-        return String::new();
+    let mut output = String::new();
+    for (key, value) in &rendered.values {
+        output.push_str(key);
+        output.push('=');
+        output.push_str(&format_env_value(value));
+        output.push('\n');
     }
-
-    let mut lines = rendered
-        .values
-        .iter()
-        .map(|(key, value)| format!("{key}={}", format_env_value(value)))
-        .collect::<Vec<_>>()
-        .join("\n");
-    lines.push('\n');
-    lines
+    output
 }
 
 pub fn format_env_value(value: &str) -> String {
@@ -213,29 +234,29 @@ pub fn transform_managed_env_block(
     rendered: &RenderedProjectEnv,
 ) -> Result<ManagedEnvBlockTransform, ConfigError> {
     let existing_content = existing_content.unwrap_or_default();
-    let lines = split_env_lines(existing_content);
-    let blocks = managed_blocks(&lines)?;
-    let overridden_lines = comment_overridden_assignments(&lines, &blocks, rendered);
-    if rendered.values.is_empty() && blocks.is_empty() && overridden_lines == lines {
-        return Ok(ManagedEnvBlockTransform {
-            content: existing_content.to_string(),
-            changed: false,
-        });
-    }
-    let lines = overridden_lines;
-    let block_lines = managed_block_lines(rendered);
-
-    let transformed_lines = if blocks.is_empty() && rendered.values.is_empty() {
-        lines
-    } else if blocks.is_empty() {
-        append_managed_block(lines, block_lines)
-    } else if let [(start, end)] = blocks.as_slice() {
-        replace_managed_block(lines, *start, *end, block_lines)
+    let (lines, placement) = user_env_lines(existing_content)?;
+    let mut updated = comment_overridden_assignments(&lines, rendered);
+    if matches!(placement, ManagedBlock::Absent) && rendered.values.is_empty() {
+        if updated == lines {
+            // Leave line endings alone when there is no managed work to do.
+            return Ok(ManagedEnvBlockTransform {
+                content: existing_content.to_string(),
+                changed: false,
+            });
+        }
     } else {
-        fold_managed_blocks(lines, &blocks, block_lines)
-    };
-    let content = join_env_lines(&transformed_lines);
-
+        let index = match placement {
+            ManagedBlock::Single(index) => index,
+            ManagedBlock::Absent | ManagedBlock::Multiple => updated.len(),
+        };
+        let assignments = format_project_env(rendered);
+        updated.insert(
+            index,
+            format!("{MANAGED_ENV_START_MARKER}\n{assignments}{MANAGED_ENV_END_MARKER}"),
+        );
+    }
+    let mut content = updated.join("\n");
+    content.push('\n');
     Ok(ManagedEnvBlockTransform {
         changed: content != existing_content,
         content,
@@ -243,11 +264,7 @@ pub fn transform_managed_env_block(
 }
 
 pub fn validate_managed_env_block(existing_content: Option<&str>) -> Result<(), ConfigError> {
-    let existing_content = existing_content.unwrap_or_default();
-    let lines = split_env_lines(existing_content);
-    managed_blocks(&lines)?;
-
-    Ok(())
+    user_env_lines(existing_content.unwrap_or_default()).map(drop)
 }
 
 pub fn write_project_env_file(
@@ -268,90 +285,6 @@ pub fn write_project_env_file(
     }
 
     Ok(transform)
-}
-
-fn project_context_values(
-    context: &ProjectEnvContext,
-    serve: bool,
-) -> Result<BTreeMap<String, String>, ConfigError> {
-    if serve && context.primary_hostname.is_empty() {
-        return Err(ConfigError::MissingEnvContext {
-            field: "project.primary_hostname".to_string(),
-            placeholder: "url".to_string(),
-        });
-    }
-
-    let mut values = BTreeMap::new();
-    if !context.primary_hostname.is_empty() {
-        values.insert(
-            "url".to_string(),
-            format!("https://{}", context.primary_hostname),
-        );
-    }
-    if !context.tls_ca_path.is_empty() {
-        values.insert("tls.ca".to_string(), context.tls_ca_path.clone());
-    }
-    if !context.tls_cert_path.is_empty() {
-        values.insert("tls.cert".to_string(), context.tls_cert_path.clone());
-    }
-    if !context.tls_key_path.is_empty() {
-        values.insert("tls.key".to_string(), context.tls_key_path.clone());
-    }
-
-    Ok(values)
-}
-
-fn resource_context_values(
-    project_values: &BTreeMap<String, String>,
-    resource_context: &ResourceEnvContext,
-) -> BTreeMap<String, String> {
-    let mut values = resource_context.values.clone();
-    values.extend(project_values.clone());
-    values
-}
-
-fn allocation_context_values(
-    project_values: &BTreeMap<String, String>,
-    resource_context: &ResourceEnvContext,
-    allocation_context: &AllocationEnvContext,
-) -> BTreeMap<String, String> {
-    let mut values = resource_context.values.clone();
-    if !allocation_context.generated_name.is_empty() {
-        values.insert(
-            "generated_name".to_string(),
-            allocation_context.generated_name.clone(),
-        );
-    }
-    values.extend(allocation_context.values.clone());
-    values.extend(project_values.clone());
-    values
-}
-
-fn render_mapping(
-    field: &str,
-    mapping: &BTreeMap<String, String>,
-    context_values: &BTreeMap<String, String>,
-    serve: bool,
-    project_scope: bool,
-) -> Result<BTreeMap<String, RenderedEnvEntry>, ConfigError> {
-    let mut rendered = BTreeMap::new();
-
-    for (key, value) in mapping {
-        if !serve && value_uses_serving_placeholder(value, project_scope) {
-            continue;
-        }
-        let field = format!("{field}.{key}");
-        let value = render_env_value(&field, value, context_values)?;
-        rendered.insert(
-            key.clone(),
-            RenderedEnvEntry {
-                source: field,
-                value,
-            },
-        );
-    }
-
-    Ok(rendered)
 }
 
 pub(crate) const TLS_PLACEHOLDERS: &[&str] = &["tls.ca", "tls.cert", "tls.key"];
@@ -408,61 +341,24 @@ pub(crate) fn value_uses_serving_placeholder(value: &str, project_scope: bool) -
     })
 }
 
-fn render_env_value(
+fn render_env_value<'a>(
     field: &str,
     value: &str,
-    context_values: &BTreeMap<String, String>,
+    lookup: impl Fn(&str) -> Option<&'a str>,
 ) -> Result<String, ConfigError> {
     let mut rendered = String::new();
     for part in env_parts(field, value) {
         rendered.push_str(match part? {
             EnvPart::Text(text) => text,
             EnvPart::Placeholder(name) => {
-                context_values
-                    .get(name)
-                    .ok_or_else(|| ConfigError::MissingEnvContext {
-                        field: field.to_string(),
-                        placeholder: name.to_string(),
-                    })?
+                lookup(name).ok_or_else(|| ConfigError::MissingEnvContext {
+                    field: field.to_string(),
+                    placeholder: name.to_string(),
+                })?
             }
         });
     }
     Ok(rendered)
-}
-
-fn insert_same_depth_entries(
-    entries: &mut BTreeMap<String, RenderedEnvEntry>,
-    new_entries: BTreeMap<String, RenderedEnvEntry>,
-) -> Result<(), ConfigError> {
-    for (key, entry) in new_entries {
-        if let Some(existing) = entries.get(&key) {
-            return Err(ConfigError::DuplicateRenderedEnvKey {
-                key,
-                first: existing.source.clone(),
-                second: entry.source,
-            });
-        }
-        entries.insert(key, entry);
-    }
-
-    Ok(())
-}
-
-fn insert_same_depth_key(
-    entries: &mut BTreeMap<String, String>,
-    key: &str,
-    source: String,
-) -> Result<(), ConfigError> {
-    if let Some(existing) = entries.get(key) {
-        return Err(ConfigError::DuplicateRenderedEnvKey {
-            key: key.to_string(),
-            first: existing.clone(),
-            second: source,
-        });
-    }
-    entries.insert(key.to_string(), source);
-
-    Ok(())
 }
 
 fn is_safe_unquoted_value(value: &str) -> bool {
@@ -472,142 +368,60 @@ fn is_safe_unquoted_value(value: &str) -> bool {
         })
 }
 
-fn split_env_lines(content: &str) -> Vec<String> {
-    if content.is_empty() {
-        return Vec::new();
-    }
-
-    let mut lines = content
-        .split('\n')
-        .map(|line| line.trim_end_matches('\r').to_string())
-        .collect::<Vec<_>>();
-    if content.ends_with('\n') {
-        lines.pop();
-    }
-    lines
+enum ManagedBlock {
+    Absent,
+    Single(usize),
+    Multiple,
 }
 
-fn join_env_lines(lines: &[String]) -> String {
-    if lines.is_empty() {
-        return String::new();
-    }
-
-    let mut content = lines.join("\n");
-    content.push('\n');
-    content
-}
-
-fn managed_blocks(lines: &[String]) -> Result<Vec<(usize, usize)>, ConfigError> {
-    let mut blocks = Vec::new();
-    let mut current_start = None;
-
-    for (index, line) in lines.iter().enumerate() {
-        if line == MANAGED_ENV_START_MARKER {
-            if current_start.is_some() {
+/// Strip complete blocks, remembering where to put a single one back.
+/// Multiple blocks are folded into one at the end of the file.
+fn user_env_lines(content: &str) -> Result<(Vec<&str>, ManagedBlock), ConfigError> {
+    let mut lines = Vec::new();
+    let mut placement = ManagedBlock::Absent;
+    let mut inside = false;
+    for line in content.split_terminator('\n') {
+        match line.trim_end_matches('\r') {
+            MANAGED_ENV_START_MARKER if inside => {
                 return Err(ConfigError::MalformedManagedEnvBlock {
                     reason: "nested start marker",
                 });
             }
-            current_start = Some(index);
-            continue;
-        }
-
-        if line == MANAGED_ENV_END_MARKER {
-            let Some(start) = current_start.take() else {
+            MANAGED_ENV_START_MARKER => {
+                inside = true;
+                placement = match placement {
+                    ManagedBlock::Absent => ManagedBlock::Single(lines.len()),
+                    _ => ManagedBlock::Multiple,
+                };
+            }
+            MANAGED_ENV_END_MARKER if !inside => {
                 return Err(ConfigError::MalformedManagedEnvBlock {
                     reason: "end marker without start marker",
                 });
-            };
-            blocks.push((start, index));
+            }
+            MANAGED_ENV_END_MARKER => inside = false,
+            line if !inside => lines.push(line),
+            _ => {}
         }
     }
-
-    if current_start.is_some() {
+    if inside {
         return Err(ConfigError::MalformedManagedEnvBlock {
             reason: "start marker without end marker",
         });
     }
-
-    Ok(blocks)
-}
-
-fn managed_block_lines(rendered: &RenderedProjectEnv) -> Vec<String> {
-    let mut lines = Vec::with_capacity(rendered.values.len() + 2);
-    lines.push(MANAGED_ENV_START_MARKER.to_string());
-    lines.extend(
-        rendered
-            .values
-            .iter()
-            .map(|(key, value)| format!("{key}={}", format_env_value(value))),
-    );
-    lines.push(MANAGED_ENV_END_MARKER.to_string());
-    lines
-}
-
-fn append_managed_block(mut lines: Vec<String>, block_lines: Vec<String>) -> Vec<String> {
-    lines.extend(block_lines);
-    lines
-}
-
-fn replace_managed_block(
-    lines: Vec<String>,
-    start: usize,
-    end: usize,
-    block_lines: Vec<String>,
-) -> Vec<String> {
-    let mut transformed = Vec::new();
-
-    transformed.extend(lines[..start].iter().cloned());
-    transformed.extend(block_lines);
-    transformed.extend(lines[end + 1..].iter().cloned());
-
-    transformed
-}
-
-fn fold_managed_blocks(
-    lines: Vec<String>,
-    blocks: &[(usize, usize)],
-    block_lines: Vec<String>,
-) -> Vec<String> {
-    let mut transformed = Vec::new();
-
-    for (index, line) in lines.iter().enumerate() {
-        if blocks
-            .iter()
-            .any(|(start, end)| (*start..=*end).contains(&index))
-        {
-            continue;
-        }
-        transformed.push(line.clone());
-    }
-    transformed.extend(block_lines);
-
-    transformed
+    Ok((lines, placement))
 }
 
 /// Comments out user-owned assignments of rendered keys and restores PV-commented lines whose
 /// keys are no longer rendered. A multiline double-quoted value moves with its assignment, and its
-/// continuation lines are never read as assignments. Lines map one-to-one, so managed block
-/// indices stay valid.
-fn comment_overridden_assignments(
-    lines: &[String],
-    blocks: &[(usize, usize)],
-    rendered: &RenderedProjectEnv,
-) -> Vec<String> {
+/// continuation lines are never read as assignments. The line count stays unchanged.
+fn comment_overridden_assignments(lines: &[&str], rendered: &RenderedProjectEnv) -> Vec<String> {
     let mut transformed = Vec::with_capacity(lines.len());
     // While a multiline value is open: whether its lines carry the PV prefix, and whether to
     // toggle it.
     let mut multiline_value = None;
 
-    for (index, line) in lines.iter().enumerate() {
-        if blocks
-            .iter()
-            .any(|(start, end)| (*start..=*end).contains(&index))
-        {
-            transformed.push(line.clone());
-            continue;
-        }
-
+    for &line in lines {
         let (tagged, toggle, content) = if let Some((tagged, toggle)) = multiline_value {
             let content = if tagged {
                 line.strip_prefix(OVERRIDDEN_ENV_PREFIX).unwrap_or(line)
@@ -620,13 +434,13 @@ fn comment_overridden_assignments(
             (tagged, toggle, content)
         } else {
             let (tagged, toggle, content) = if let Some(key) = assignment_key(line) {
-                (false, rendered.values.contains_key(key), line.as_str())
+                (false, rendered.values.contains_key(key), line)
             } else if let Some(original) = line.strip_prefix(OVERRIDDEN_ENV_PREFIX)
                 && let Some(key) = assignment_key(original)
             {
                 (true, !rendered.values.contains_key(key), original)
             } else {
-                transformed.push(line.clone());
+                transformed.push(line.to_owned());
                 continue;
             };
             if opens_multiline_value(content) {
@@ -636,7 +450,7 @@ fn comment_overridden_assignments(
         };
 
         transformed.push(match (toggle, tagged) {
-            (false, _) => line.clone(),
+            (false, _) => line.to_owned(),
             (true, false) => format!("{OVERRIDDEN_ENV_PREFIX}{line}"),
             (true, true) => content.to_string(),
         });

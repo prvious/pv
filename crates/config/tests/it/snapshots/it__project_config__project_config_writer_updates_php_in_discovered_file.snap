@@ -1,64 +1,12 @@
 ---
 source: crates/config/tests/it/project_config.rs
-expression: "(updated.path.file_name(), updated.exists, updated.config, reloaded.config,)"
+expression: "(updated.path.file_name(), updated.exists, updated.config,)"
 ---
 (
     Some(
         "pv.yml",
     ),
     true,
-    ProjectConfig {
-        serve: false,
-        proxy_port: None,
-        env_file: ".env.local",
-        php: Some(
-            PhpConfig {
-                version: Some(
-                    "8.4",
-                ),
-                extensions: [
-                    "redis",
-                    "xdebug",
-                ],
-            },
-        ),
-        root: Some(
-            "public",
-        ),
-        env: {
-            "APP_URL": "${url}",
-        },
-        hooks: ProjectHooks {
-            prepare: [],
-            setup: [
-                "php artisan migrate",
-            ],
-        },
-        resources: {
-            "mysql": ResourceConfig {
-                track: Some(
-                    "8.0",
-                ),
-                env: {
-                    "DB_HOST": "${host}",
-                },
-                allocations: {
-                    "app-db": AllocationConfig {
-                        env: {
-                            "DB_DATABASE": "${database}",
-                        },
-                    },
-                },
-            },
-            "postgres": ResourceConfig {
-                track: Some(
-                    "latest",
-                ),
-                env: {},
-                allocations: {},
-            },
-        },
-    },
     ProjectConfig {
         serve: false,
         proxy_port: None,
