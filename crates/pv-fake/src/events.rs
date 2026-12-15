@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use anyhow::Result;
 use camino::{Utf8Path, Utf8PathBuf};
 use rustix::process::{getpgrp, getpid, getppid};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -74,22 +74,22 @@ impl EventLog {
             parent_pid: getppid().map(|pid| pid.as_raw_nonzero().get()),
             kind,
         };
-        let mut line = serde_json::to_string(&event)?;
-        line.push('\n');
-        // A single append-mode write keeps each event on one whole line.
-        state::fs::open_private_append_file(&self.path)?.write_all(line.as_bytes())?;
-
-        Ok(())
+        append_record(&self.path, &event)
     }
 }
 
-/// Reads complete events, ignoring a trailing line the fake is still writing.
-pub(crate) fn read_events(path: &Utf8Path) -> Result<Vec<Event>> {
-    if !state::fs::path_entry_exists(path)? {
-        return Ok(Vec::new());
-    }
+pub(crate) fn append_record(path: &Utf8Path, record: &impl Serialize) -> Result<()> {
+    let mut line = serde_json::to_string(record)?;
+    line.push('\n');
+    // A single append-mode write keeps each record on one whole line.
+    state::fs::open_private_append_file(path)?.write_all(line.as_bytes())?;
+    Ok(())
+}
 
-    state::fs::read_to_string(path)?
+/// Ignore a trailing line the fake is still writing.
+pub(crate) fn read_records<T: DeserializeOwned>(path: &Utf8Path) -> Result<Vec<T>> {
+    state::fs::read_optional_to_string(path)?
+        .unwrap_or_default()
         .split_inclusive('\n')
         .filter(|line| line.ends_with('\n'))
         .map(|line| Ok(serde_json::from_str(line)?))

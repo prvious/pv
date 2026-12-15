@@ -90,6 +90,12 @@ pub(super) fn seed_foundation_caddy_with(
     Ok(caddy)
 }
 
+pub(super) async fn start_daemon(paths: &PvPaths) -> Result<RunningDaemon> {
+    pv_fake::seed_dns_port(paths)?;
+    crate::file_events::wait_for_file_events_before_now().await?;
+    Ok(RunningDaemon::start(paths.clone(), crate::host::test_host()?).await?)
+}
+
 pub(super) async fn start_without_adapters(
     paths: &PvPaths,
     host: HostIntegration,
@@ -100,6 +106,17 @@ pub(super) async fn start_without_adapters(
         RunningDaemon::start_with_catalog(paths.clone(), host, RuntimeCatalog::without_adapters()?)
             .await?,
     )
+}
+
+/// A scheduled scan means startup or the preceding scan has finished.
+pub(super) async fn wait_for_health_scan(clock: &clock::FakeClock) -> Result<()> {
+    real::timeout(JOB_STATUS_WAIT_TIMEOUT, async {
+        while !clock.is_waiting(&daemon::RUNTIME_HEALTH_SCAN) {
+            clock::poll(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("waiting for the next runtime health scan")
 }
 
 pub(super) async fn advance_to_health_recovery(clock: &clock::FakeClock) -> Result<()> {

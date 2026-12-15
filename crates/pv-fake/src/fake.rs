@@ -13,8 +13,8 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use crate::events::{EventKind, EventLog};
 use crate::{
-    BUILD_ID, DESCENDANT_FLAG, Pause, Persona, Scenario, ScenarioFile, events_path, gateway,
-    lifeline, mailpit, mysql, postgres, redis, rustfs, scenario_path, tcp_holder,
+    BUILD_ID, DESCENDANT_FLAG, Persona, Scenario, ScenarioFile, events_path, gateway, lifeline,
+    mailpit, mysql, postgres, redis, rustfs, scenario_path, tcp_holder,
 };
 
 pub(crate) fn run() -> Result<ExitCode> {
@@ -168,12 +168,16 @@ pub(crate) enum Started {
     ServingUntilSigterm,
 }
 
-pub(crate) async fn hold(pause: &Pause, events: &EventLog) -> Result<()> {
-    events.record(EventKind::Held {
-        until: pause.until.clone(),
-    })?;
-    while !state::fs::path_entry_exists(&pause.until)? {
-        clock::poll(Duration::from_millis(10)).await;
+pub(crate) async fn hold(until: Option<&Utf8Path>, events: &EventLog) -> Result<()> {
+    if let Some(until) = until
+        && !state::fs::path_entry_exists(until)?
+    {
+        events.record(EventKind::Held {
+            until: until.to_owned(),
+        })?;
+        while !state::fs::path_entry_exists(until)? {
+            clock::poll(Duration::from_millis(10)).await;
+        }
     }
     Ok(())
 }
@@ -184,10 +188,8 @@ async fn start_persona(
     events: &EventLog,
     inherited: gateway::InheritedListeners,
 ) -> Result<Started> {
-    if let Some(pause) = &scenario.settings.start_pause {
-        hold(pause, events).await?;
-    }
     let settings = &scenario.settings;
+    hold(settings.start_hold_until.as_deref(), events).await?;
     match scenario.persona {
         Persona::LongRunning => Ok(Started::Serving),
         Persona::TcpHolder => tcp_holder::start(settings, events).await,

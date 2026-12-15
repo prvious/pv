@@ -2,14 +2,17 @@ use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
-use crate::daemon_fixture::{seed_foundation_caddy, start_without_adapters, wait_for_finished_job};
+use crate::daemon_fixture::{
+    seed_foundation_caddy, start_daemon, start_without_adapters, wait_for_finished_job,
+    wait_for_health_scan,
+};
 use crate::host::{install_postgres_fakes, link_project, process_is_alive, test_host};
 use anyhow::{Context, Result, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
 use insta::assert_debug_snapshot;
 use platform::clock::{self, real};
-use pv_fake::{EventKind, FakeSettings, InstalledFake, Pause, Persona, register_worktree};
+use pv_fake::{FakeSettings, InstalledFake, Persona, register_worktree};
 use state::testing::{resource_only_input, worktree_input};
 use state::{
     Database, JobRecord, JobStatus, ProjectEnvObservedStatus, ProjectMode, ProjectRecord, PvPaths,
@@ -101,6 +104,14 @@ impl Fixture {
         Ok(Database::open(&self.paths)?.discovered_projects(&self.source.id)?)
     }
 
+    fn hook_failure_count(&self) -> Result<usize> {
+        Ok(Database::open(&self.paths)?
+            .unresolved_job_failures()?
+            .into_iter()
+            .filter(|failure| failure.job.kind == "hooks")
+            .count())
+    }
+
     fn hook_jobs(&self) -> Result<Vec<JobRecord>> {
         Ok(Database::open(&self.paths)?
             .recent_jobs()?
@@ -187,10 +198,7 @@ async fn health_scan_reconciles_only_when_worktree_discovery_findings_change() -
     let clock = clock::install_fake_for_test();
     with_daemon(&fixture.paths, async {
         let database = Database::open_read_only(&fixture.paths)?.context("missing database")?;
-        let wait_for_scan = || async {
-            eventually(|| Ok(clock.is_waiting(&daemon::RUNTIME_HEALTH_SCAN).then_some(()))).await
-        };
-        wait_for_scan().await?;
+        wait_for_health_scan(clock).await?;
         let startup = database.recent_jobs()?;
         assert_eq!(startup.len(), 1);
         assert_eq!(
@@ -242,7 +250,7 @@ async fn health_scan_reconciles_only_when_worktree_discovery_findings_change() -
                 .advance_when_waiting(&daemon::RUNTIME_HEALTH_SCAN)
                 .await?;
         }
-        wait_for_scan().await?;
+        wait_for_health_scan(clock).await?;
         assert_eq!(
             state::testing::query_i64(&database, "PRAGMA data_version")?,
             data_version
@@ -414,12 +422,7 @@ async fn unapproved_hooks_are_skipped_and_the_worktree_is_still_provisioned() ->
             .collect::<Vec<_>>();
         phases.sort_unstable();
         assert_eq!(phases, ["prepare", "setup"]);
-        assert!(
-            Database::open(&fixture.paths)?
-                .unresolved_job_failures()?
-                .iter()
-                .all(|failure| failure.job.kind != "hooks")
-        );
+        assert_eq!(fixture.hook_failure_count()?, 0);
         Ok(())
     })
     .await
@@ -452,11 +455,7 @@ async fn failed_prepare_waits_for_restart_and_a_success_clears_its_failure() -> 
                 .then_some(()))
         })
         .await?;
-        let failures = Database::open(&fixture.paths)?
-            .unresolved_job_failures()?
-            .into_iter()
-            .filter(|failure| failure.job.kind == "hooks")
-            .count();
+        let failures = fixture.hook_failure_count()?;
         assert_debug_snapshot!((
             state::fs::read_to_string(&path.join("attempts"))?,
             fixture.hook_jobs()?.len(),
@@ -582,7 +581,7 @@ async fn requested_first_reconciliation_runs_daemon_setup_once() -> Result<()> {
     with_daemon(&fixture.paths, async {
         reconcile(&fixture.paths, "system").await?;
         // Insert a discovered Project whose first reconciliation is explicitly requested.
-        let project = Database::open(&fixture.paths)?.link_discovered_project(input)?;
+        let project = database.link_discovered_project(input)?;
         reconcile(&fixture.paths, &format!("project:{}", project.id)).await?;
         reconcile(&fixture.paths, &format!("project:{}", project.id)).await?;
         file_exists(&path.join("setup-count")).await?;
@@ -605,16 +604,12 @@ async fn unlinking_a_source_stops_running_and_queued_hooks_for_its_children() ->
         .collect::<Result<Vec<_>>>()?;
     with_daemon(&fixture.paths, async {
         fixture.wait_for_full_pool(&paths).await?;
-        Database::open(&fixture.paths)?.unlink_project(&fixture.source.id)?;
+        let mut database = Database::open(&fixture.paths)?;
+        database.unlink_project(&fixture.source.id)?;
         reconcile(&fixture.paths, "system").await?;
         fixture.wait_for_hooks(6, JobStatus::Failed).await?;
-        assert!(Database::open(&fixture.paths)?.projects()?.is_empty());
-        assert!(
-            Database::open(&fixture.paths)?
-                .unresolved_job_failures()?
-                .iter()
-                .all(|failure| failure.job.kind != "hooks")
-        );
+        assert!(database.projects()?.is_empty());
+        assert_eq!(fixture.hook_failure_count()?, 0);
         assert_eq!(started_count(&paths), 4);
         Ok(())
     })
@@ -648,34 +643,50 @@ async fn allocation_cleanup_observes_a_stopped_hook_before_dropping_its_database
             "{config}postgres:\n  version: '18'\n  allocations:\n    app-db:\n      env:\n        DATABASE_URL: '${{url}}'\n"
         ),
     )?;
-    pv_fake::seed_dns_port(&fixture.paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon =
-        daemon::RunningDaemon::start(fixture.paths.clone(), crate::host::test_host()?).await?;
+    let daemon = start_daemon(&fixture.paths).await?;
     shutdown_after(daemon, &fixture.paths, async {
         file_exists(&path.join("started")).await?;
-        let project = Database::open(&fixture.paths)?.project_by_path(&path)?.context("worktree Project missing")?;
-        let allocation = Database::open(&fixture.paths)?.resource_allocations(&project.id, "postgres")?.remove(0);
-        let database_file = fixture.paths.resource_data_dir("postgres", "18").join("databases").join(allocation.generated_name);
+        let project = database
+            .project_by_path(&path)?
+            .context("worktree Project missing")?;
+        let allocation = database
+            .resource_allocations(&project.id, "postgres")?
+            .remove(0);
+        let database_file = fixture
+            .paths
+            .resource_data_dir("postgres", "18")
+            .join("databases")
+            .join(allocation.generated_name);
         assert!(database_file.exists());
-        let pid = state::fs::read_to_string(&path.join("pid"))?.trim().parse()?;
+        let pid = state::fs::read_to_string(&path.join("pid"))?
+            .trim()
+            .parse()?;
         let release_validation = fixture.root.join("release-cleanup-gateway");
-        let caddy = pv_fake::install_with_settings(fixture.caddy.executable(), Persona::Caddy, FakeSettings {
-            validate_pause: Some(Pause { until: release_validation.clone() }), ..FakeSettings::default()
-        })?;
+        let caddy = pv_fake::install_with_settings(
+            fixture.caddy.executable(),
+            Persona::Caddy,
+            FakeSettings {
+                validate_hold_until: Some(release_validation.clone()),
+                ..FakeSettings::default()
+            },
+        )?;
         state::fs::delete_dir_all(&fixture.source.path.join(".git/worktrees/database"))?;
-        eventually(|| Ok(caddy.events()?.iter().any(|event| matches!(&event.kind, EventKind::Held { until } if until == &release_validation)).then_some(()))).await?;
+        caddy.wait_for_hold(&release_validation).await?;
         // Gateway validation holds the job before allocation cleanup. The backing database
         // still exists, and its migration's process must already be gone.
         assert!(database_file.exists());
         assert!(!process_is_alive(pid)?);
-        assert_eq!(Database::open(&fixture.paths)?.pending_cleanups()?.len(), 1);
+        assert_eq!(database.pending_cleanups()?.len(), 1);
         // Stopping the undemanded track released its assignment. Give cleanup its own port.
-        pv_fake::seed_resource_port(&mut Database::open(&fixture.paths)?, "postgres", "18", "postgres")?;
+        pv_fake::seed_resource_port(&mut database, "postgres", "18", "postgres")?;
         state::fs::write_sensitive_file(&release_validation, "")?;
-        eventually(|| Ok((!database_file.exists() && Database::open(&fixture.paths)?.pending_cleanups()?.is_empty()).then_some(()))).await?;
+        eventually(|| {
+            Ok((!database_file.exists() && database.pending_cleanups()?.is_empty()).then_some(()))
+        })
+        .await?;
         Ok(())
-    }).await
+    })
+    .await
 }
 
 #[tokio::test]

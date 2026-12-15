@@ -1,11 +1,9 @@
-#[cfg(target_os = "macos")]
-use crate::daemon_fixture::JOB_STATUS_WAIT_TIMEOUT;
 use crate::daemon_fixture::{
     JOB_STATUS_POLL_INTERVAL, REQUEST_LINES_TIMEOUT, advance_to_health_recovery, job_request,
     open_request, request_lines, request_lines_from_bytes, seed_foundation_caddy,
-    seed_foundation_caddy_with, seed_php_pair, seed_worker_port, start_without_adapters,
-    wait_for_finished_job, wait_for_job_scope_status, wait_for_jobs, wait_for_succeeded_job_count,
-    wait_for_succeeded_job_scope,
+    seed_foundation_caddy_with, seed_php_pair, seed_worker_port, start_daemon,
+    start_without_adapters, wait_for_finished_job, wait_for_health_scan, wait_for_job_scope_status,
+    wait_for_jobs, wait_for_succeeded_job_count, wait_for_succeeded_job_scope,
 };
 use crate::host::{
     assert_phase_time_within_execution, daemon_log_events, link_named_project,
@@ -26,7 +24,7 @@ use platform::clock::{self, real};
 use platform::{KeychainCertificate, KeychainTrustResult, PlatformError};
 use protocol::DaemonResponse;
 use pv_fake::{
-    EventKind, FakeSettings, InstalledFake, Pause, Persona, propagate_after_cleanup, write_fixture,
+    EventKind, FakeSettings, InstalledFake, Persona, propagate_after_cleanup, write_fixture,
 };
 use resources::ResourceHttpClient;
 use resources::testing::{
@@ -320,7 +318,7 @@ async fn daemon_shutdown_drains_active_startup_reconciliation() -> Result<()> {
 
     let result = async {
         gateway_guard.start(host).await?;
-        wait_for_fake_hold(&caddy).await?;
+        caddy.wait_for_hold(&release_validation).await?;
         wait_for_job_scope_status(&paths, "system", JobStatus::Running).await?;
 
         shutdown_waits_for_release(gateway_guard.shutdown_daemon(), || {
@@ -416,13 +414,7 @@ async fn openssl_ca_health_caches_hash_and_reports_repair_transitions() -> Resul
             clock
                 .advance_when_waiting(&daemon::RUNTIME_HEALTH_SCAN)
                 .await?;
-            // The next scheduled wait proves this observation has finished.
-            real::timeout(JOB_STATUS_WAIT_TIMEOUT, async {
-                while !clock.is_waiting(&daemon::RUNTIME_HEALTH_SCAN) {
-                    clock::poll(JOB_STATUS_POLL_INTERVAL).await;
-                }
-            })
-            .await?;
+            wait_for_health_scan(clock).await?;
             if tick == 2 {
                 let hash = platform::openssl_ca_subject_hash(&paths.ca_certificate())?;
                 write_fixture(
@@ -491,7 +483,7 @@ async fn runtime_health_scanning_waits_for_startup_completion() -> Result<()> {
 
     let operation_result = async {
         wait_for_succeeded_job_scope(&paths, "system").await?;
-        clock::poll(Duration::from_millis(100)).await;
+        wait_for_health_scan(clock).await?;
         let gateway =
             daemon::supervisor::adopt_recorded(&paths, &paths.gateway_runtime_metadata())?
                 .context("Gateway was not running after startup")?;
@@ -537,15 +529,24 @@ async fn daemon_shutdown_joins_health_triggered_worker_recovery() -> Result<()> 
     let daemon = start_without_adapters(&paths, host).await?;
     wait_for_succeeded_job_scope(&paths, "system").await?;
     wait_for_seeded_worker(&paths, "8.4", project.worker_port).await?;
-    let (worker_fake, release_validation) =
-        install_worker_validation_barrier(&paths, &project.worker)?;
+    let release_validation = paths.run().join("release-worker-validation");
+    let worker_fake = pv_fake::install_with_settings(
+        project.worker.executable(),
+        Persona::FrankenPhp,
+        FakeSettings {
+            validate_hold_until: Some(release_validation.clone()),
+            validate_exit_code: Some(7),
+            descendant: true,
+            ..FakeSettings::default()
+        },
+    )?;
     let worker = daemon::supervisor::adopt_recorded(&paths, &paths.worker_runtime_metadata("8.4"))?
         .context("worker was not running before health recovery")?;
     worker.stop(Duration::from_secs(1)).await?;
     state::fs::remove_file_if_exists(&paths.worker_runtime_metadata("8.4"))?;
 
     advance_to_health_recovery(clock).await?;
-    wait_for_fake_hold(&worker_fake).await?;
+    worker_fake.wait_for_hold(&release_validation).await?;
     let job = wait_for_job_scope_status(
         &paths,
         &format!("project:{}", project.id),
@@ -865,7 +866,7 @@ async fn repeated_system_requests_during_startup_create_one_trailing_job() -> Re
 
     let result = async {
         gateway_guard.start(host).await?;
-        wait_for_fake_hold(&caddy).await?;
+        caddy.wait_for_hold(&release_validation).await?;
 
         let request = serde_json::to_string(&job_request("reconcile", "system"))?;
         let mut responses = Vec::new();
@@ -1103,57 +1104,12 @@ fn seed_barrier_foundation_caddy(paths: &PvPaths) -> Result<(InstalledFake, Utf8
     let caddy = seed_foundation_caddy_with(
         paths,
         FakeSettings {
-            validate_pause: Some(Pause {
-                until: release_validation.clone(),
-            }),
+            validate_hold_until: Some(release_validation.clone()),
             ..FakeSettings::default()
         },
     )?;
 
     Ok((caddy, release_validation))
-}
-
-/// Pauses the worker's `validate` with a descendant in its process group, then fails it with exit
-/// 7. Returns the fake and the file that releases it.
-fn install_worker_validation_barrier(
-    paths: &PvPaths,
-    worker: &InstalledFake,
-) -> Result<(InstalledFake, Utf8PathBuf)> {
-    let release_validation = paths.run().join("release-worker-validation");
-    let worker = pv_fake::install_with_settings(
-        worker.executable(),
-        Persona::FrankenPhp,
-        FakeSettings {
-            validate_pause: Some(Pause {
-                until: release_validation.clone(),
-            }),
-            validate_exit_code: Some(7),
-            descendant: true,
-            ..FakeSettings::default()
-        },
-    )?;
-
-    Ok((worker, release_validation))
-}
-
-async fn wait_for_fake_hold(fake: &InstalledFake) -> Result<()> {
-    real::timeout(TARGETED_SCENARIO_TIMEOUT, async {
-        loop {
-            if fake_held(fake)? {
-                return Ok::<(), anyhow::Error>(());
-            }
-            clock::poll(JOB_STATUS_POLL_INTERVAL).await;
-        }
-    })
-    .await
-    .map_err(|_elapsed| anyhow!("fake {} never paused", fake.executable()))?
-}
-
-fn fake_held(fake: &InstalledFake) -> Result<bool> {
-    Ok(fake
-        .events()?
-        .iter()
-        .any(|event| matches!(event.kind, EventKind::Held { .. })))
 }
 
 /// Whether the fake started `run` after it paused, i.e. PV went on to start the runtime.
@@ -1900,12 +1856,6 @@ async fn start_with_manifest(
     crate::file_events::wait_for_file_events_before_now().await?;
     let catalog = RuntimeCatalog::new(MANIFEST_URL, client)?;
     Ok(RunningDaemon::start_with_catalog(paths.clone(), host, catalog).await?)
-}
-
-async fn start_daemon(paths: &PvPaths) -> Result<RunningDaemon> {
-    pv_fake::seed_dns_port(paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    Ok(RunningDaemon::start(paths.clone(), crate::host::test_host()?).await?)
 }
 
 async fn send_raw_request(paths: &PvPaths, request: &str) -> Result<()> {

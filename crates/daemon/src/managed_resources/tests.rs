@@ -38,7 +38,7 @@ use insta::{Settings, assert_debug_snapshot};
 use platform::clock::{self, real};
 use protocol::{DaemonResponse, ResponseStatus};
 use pv_fake::{
-    EventKind, FakeSettings, InstalledFake, MailpitAfterResponse, Pause, Persona, write_fixture,
+    EventKind, FakeSettings, InstalledFake, MailpitAfterResponse, Persona, write_fixture,
 };
 use regex::escape;
 use resources::testing::{
@@ -640,11 +640,7 @@ async fn postgres_restart_warns_on_lookup_failure_and_refuses_a_duplicate() -> R
         postgres_job_events(&queue, "restart", POSTGRES_TRACK),
         async {
             let duplicate = real::timeout(Duration::from_secs(5), async {
-                while !fake.events()?.iter().any(|event| {
-                    matches!(&event.kind, EventKind::Signal { signal } if signal == "SIGINT")
-                }) {
-                    clock::poll(Duration::from_millis(10)).await;
-                }
+                fake.wait_for_signal("SIGINT").await?;
                 postgres_job_events(&queue, "restart", POSTGRES_TRACK).await
             })
             .await;
@@ -737,9 +733,7 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
                 &release.join(executable),
                 persona,
                 FakeSettings {
-                    start_pause: Some(Pause {
-                        until: gate.clone(),
-                    }),
+                    start_hold_until: Some(gate.clone()),
                     ..FakeSettings::default()
                 },
             )
@@ -767,26 +761,14 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
         .await?;
         assert!(failures.is_empty());
         let original_pid = runtime_pid(&paths.resource_runtime_metadata(name, track))?;
-        let held_events = fake
-            .events()?
-            .iter()
-            .filter(|event| matches!(event.kind, EventKind::Held { .. }))
-            .count();
         state::fs::remove_file(&gate)?;
 
         let (completed, duplicate) =
             tokio::join!(job_events(&queue, "restart", &scope, &catalog), async {
                 let duplicate = real::timeout(Duration::from_secs(10), async {
-                    while fake
-                        .events()?
-                        .iter()
-                        .filter(|event| matches!(event.kind, EventKind::Held { .. }))
-                        .count()
-                        == held_events
-                    {
-                        clock::poll(Duration::from_millis(10)).await;
-                    }
-                    job_events(&queue, "restart", &scope, &catalog).await
+                    let held_pid = fake.wait_for_hold(&gate).await?;
+                    let duplicate = job_events(&queue, "restart", &scope, &catalog).await?;
+                    Ok::<_, anyhow::Error>((held_pid, duplicate))
                 })
                 .await;
                 write_fixture(&gate, "")?;
@@ -800,7 +782,9 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
         assert!(database.unresolved_job_failures()?.is_empty());
         runtimes.cleanup().await?;
 
-        outputs.push((name, uninstalled, stopped, completed?, duplicate?));
+        let (held_pid, duplicate) = duplicate?;
+        assert_eq!(held_pid, replacement_pid, "{name}");
+        outputs.push((name, uninstalled, stopped, completed?, duplicate));
     }
     assert_debug_snapshot!(outputs);
     Ok(())
@@ -2502,13 +2486,7 @@ async fn reconcile_project_env_with_unready_postgres_runtime_catalog(
         reconcile_project_env(paths, project_id, &catalog),
         real::timeout(Duration::from_secs(5), async {
             // The fake logs startup only after installing its graceful signal handlers.
-            while !fake
-                .events()?
-                .iter()
-                .any(|event| matches!(event.kind, EventKind::Started { .. }))
-            {
-                clock::poll(Duration::from_millis(10)).await;
-            }
+            fake.wait_for_start().await?;
             fake_clock
                 .advance_when_waiting(&RESOURCE_STARTUP_TIMEOUT)
                 .await?;

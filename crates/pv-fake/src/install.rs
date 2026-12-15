@@ -1,13 +1,15 @@
 use std::io::Write;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{NamedUtf8TempFile, Utf8TempDir};
 use platform::GeneratedLocalCa;
+use platform::clock::{self, real};
 use state::PvPaths;
 use state::testing::test_home;
 
-use crate::events::{Event, read_events};
+use crate::events::{Event, EventKind, read_records};
 use crate::{
     BUILD_ID, FakeSettings, Persona, Scenario, ScenarioFile, events_path, lifeline, scenario_path,
 };
@@ -108,7 +110,54 @@ impl InstalledFake {
 
     /// Events the fake has recorded so far; empty until it first runs.
     pub fn events(&self) -> Result<Vec<Event>> {
-        read_events(&events_path(&self.executable))
+        read_records(&events_path(&self.executable))
+    }
+
+    pub async fn wait_for_event<T>(
+        &self,
+        timeout: Duration,
+        select: impl Fn(&Event) -> Option<T>,
+    ) -> Result<T> {
+        let deadline = real::now() + timeout;
+        loop {
+            let events = self.events()?;
+            if let Some(value) = events.iter().find_map(&select) {
+                return Ok(value);
+            }
+            if real::now() >= deadline {
+                bail!(
+                    "fake {} never recorded the expected event: {events:?}",
+                    self.executable
+                );
+            }
+            clock::poll(Duration::from_millis(10)).await;
+        }
+    }
+
+    pub async fn wait_for_start(&self) -> Result<u32> {
+        let pid = self
+            .wait_for_event(Duration::from_secs(10), |event| {
+                matches!(event.kind, EventKind::Started { .. }).then_some(event.pid)
+            })
+            .await?;
+        Ok(pid.try_into()?)
+    }
+
+    pub async fn wait_for_signal(&self, expected: &str) -> Result<()> {
+        self.wait_for_event(Duration::from_secs(10), |event| {
+            matches!(&event.kind, EventKind::Signal { signal } if signal == expected).then_some(())
+        })
+        .await
+    }
+
+    pub async fn wait_for_hold(&self, gate: &Utf8Path) -> Result<u32> {
+        let pid = self
+            .wait_for_event(Duration::from_secs(60), |event| {
+                matches!(&event.kind, EventKind::Held { until } if until == gate)
+                    .then_some(event.pid)
+            })
+            .await?;
+        Ok(pid.try_into()?)
     }
 }
 

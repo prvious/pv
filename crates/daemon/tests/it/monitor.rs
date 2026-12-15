@@ -23,7 +23,7 @@ use daemon::{
 use futures_util::poll;
 use insta::{Settings, assert_snapshot};
 use platform::clock;
-use pv_fake::{ChildGuard, Event, EventKind, FakeSettings, InstalledFake, Persona, Scenario};
+use pv_fake::{ChildGuard, EventKind, FakeSettings, InstalledFake, Persona, Scenario};
 use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::process::{Signal, kill_process, kill_process_group};
 use sqlx::{Connection, PgConnection};
@@ -57,7 +57,7 @@ async fn monitor_runs_a_runtime_through_stop_and_release() -> Result<()> {
     let started = harness
         .start(harness.start_for(fake.executable(), &[])?)
         .await?;
-    let fake_pid = wait_for_fake_start(&fake).await?;
+    let fake_pid = fake.wait_for_start().await?;
     let record = harness.record()?;
     let instance = harness.instance()?;
     let runtime_birth = platform::inspect_process_start_identity(started.runtime_pid)?;
@@ -275,7 +275,7 @@ async fn monitor_stop_outlives_its_client_and_keeps_its_first_deadline() -> Resu
             )
         },
         async {
-            wait_for_fake_signal(&fake, "SIGTERM").await?;
+            fake.wait_for_signal("SIGTERM").await?;
             advance_monitor_clock(&clock, "stop-grace", 10_000).await
         },
     )?;
@@ -320,11 +320,11 @@ async fn monitor_escalates_postgres_shutdown_only_after_each_grace_period() -> R
             },
             async {
                 if ignore_sigint {
-                    wait_for_fake_signal(&fake, "SIGINT").await?;
+                    fake.wait_for_signal("SIGINT").await?;
                     advance_monitor_clock(&clock, "stop-grace", 60_000).await?;
                 }
                 if ignore_sigquit {
-                    wait_for_fake_signal(&fake, "SIGQUIT").await?;
+                    fake.wait_for_signal("SIGQUIT").await?;
                     advance_monitor_clock(&clock, "immediate-shutdown", 10_000).await?;
                 }
                 Ok(())
@@ -404,7 +404,7 @@ async fn monitor_cleans_up_a_killed_group_whose_member_is_still_exiting() -> Res
     let started = harness
         .start(harness.start_for(fake.executable(), &[])?)
         .await?;
-    wait_for_event(&fake, |event| {
+    fake.wait_for_event(Duration::from_secs(10), |event| {
         matches!(event.kind, EventKind::DescendantResident).then_some(())
     })
     .await?;
@@ -431,7 +431,7 @@ async fn monitor_keeps_its_records_when_group_cleanup_is_unproven() -> Result<()
     let started = harness
         .start(harness.start_for(fake.executable(), &[])?)
         .await?;
-    wait_for_fake_start(&fake).await?;
+    fake.wait_for_start().await?;
 
     let stopped = daemon::stop_monitor(&harness.paths, SUBJECT, STOP).await?;
     let release = daemon::release_monitor(&harness.paths, SUBJECT).await;
@@ -484,7 +484,7 @@ async fn recovery_refuses_a_live_monitor_and_stops_a_killed_monitors_runtime() -
     let started = harness
         .start(harness.start_for(fake.executable(), &[])?)
         .await?;
-    wait_for_fake_start(&fake).await?;
+    fake.wait_for_start().await?;
 
     kill(started.monitor_pid, Signal::STOP)?;
     let refused = daemon::recover_monitor(&harness.paths, SUBJECT).await;
@@ -555,7 +555,7 @@ async fn recovery_never_signals_a_changed_foreign_or_previous_boot_runtime() -> 
     harness
         .start(harness.start_for(fake.executable(), &[])?)
         .await?;
-    wait_for_fake_start(&fake).await?;
+    fake.wait_for_start().await?;
     daemon::stop_monitor(&harness.paths, SUBJECT, STOP).await?;
     daemon::release_monitor(&harness.paths, SUBJECT).await?;
     harness.write_record(1, pid, &changed_birth, &current_boot)?;
@@ -628,7 +628,7 @@ async fn closed_lifeline_stops_the_runtime_and_releases_the_monitor() -> Result<
     start.lifeline_fd = None;
     let started = harness.start(start).await?;
     drop(read);
-    wait_for_fake_start(&fake).await?;
+    fake.wait_for_start().await?;
 
     // The controller dies.
     drop::<OwnedFd>(write);
@@ -910,28 +910,6 @@ fn signals(fake: &InstalledFake) -> Result<Vec<String>> {
         .collect())
 }
 
-async fn wait_for_event<T>(fake: &InstalledFake, select: impl Fn(Event) -> Option<T>) -> Result<T> {
-    for _attempt in 0..WAIT_ATTEMPTS {
-        if let Some(value) = fake.events()?.into_iter().find_map(&select) {
-            return Ok(value);
-        }
-        clock::poll(POLL_INTERVAL).await;
-    }
-    bail!(
-        "fake {} never recorded the expected event: {:?}",
-        fake.executable(),
-        fake.events()?
-    )
-}
-
-async fn wait_for_fake_start(fake: &InstalledFake) -> Result<u32> {
-    let pid = wait_for_event(fake, |event| {
-        matches!(event.kind, EventKind::Started { .. }).then_some(event.pid)
-    })
-    .await?;
-    Ok(pid.try_into()?)
-}
-
 pub(super) fn postgres_stop_fixture(
     paths: &PvPaths,
     ignore_sigint: bool,
@@ -991,16 +969,9 @@ pub(super) fn monitor_clock(paths: &PvPaths) -> Result<Utf8PathBuf> {
 }
 
 pub(super) async fn wait_for_postgres_to_serve(fake: &InstalledFake) -> Result<SocketAddr> {
-    wait_for_event(fake, |event| match event.kind {
+    fake.wait_for_event(Duration::from_secs(10), |event| match event.kind {
         EventKind::TcpReady { address } => Some(address),
         _ => None,
-    })
-    .await
-}
-
-pub(super) async fn wait_for_fake_signal(fake: &InstalledFake, expected: &str) -> Result<()> {
-    wait_for_event(fake, |event| {
-        matches!(event.kind, EventKind::Signal { signal } if signal == expected).then_some(())
     })
     .await
 }

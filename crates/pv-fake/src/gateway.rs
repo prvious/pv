@@ -43,8 +43,8 @@ use crate::{FakeSettings, GatewayListeners, write_fixture};
 
 mod control;
 
-pub use control::write_gateway_control;
-use control::{LoadControl, Records, record_validation};
+pub use control::{GatewayRequest, gateway_requests, write_gateway_control};
+use control::{Records, record_validation};
 
 const GATE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(10);
@@ -70,9 +70,7 @@ pub(crate) async fn start(
 
     match subcommand {
         Some("validate") => {
-            if let Some(pause) = &settings.validate_pause {
-                hold(pause, events).await?;
-            }
+            hold(settings.validate_hold_until.as_deref(), events).await?;
             match settings.validate_exit_code {
                 Some(code) => Ok(Started::Exited(code)),
                 None => Ok(Started::Exited(validate(&config_path)?)),
@@ -243,10 +241,6 @@ async fn serve(
         .apply(plan, config.health_body, &source)
         .await
         .map_err(|error| anyhow!("loading initial config: {error}"))?;
-    // HTTP and HTTPS serve while paused; the admin socket isn't open yet.
-    if let Some(pause) = &settings.run_pause {
-        hold(pause, events).await?;
-    }
     // As with Caddy, `admin off` runs without an admin endpoint.
     if let Admin::Socket(admin_socket) = admin {
         let admin = UnixListener::bind(admin_socket.as_std_path())
@@ -568,7 +562,7 @@ impl Runtime {
                 if self
                     .records
                     .read_control()
-                    .is_ok_and(|control| control.stop_service == Some(true))
+                    .is_ok_and(|control| control.stop_service)
                 {
                     return;
                 }
@@ -644,13 +638,13 @@ impl Runtime {
             (Endpoint::Service, &Method::GET, "/__pv/health") => self.health(),
             _ => self
                 .records
-                .request(method, path, 404, 0)
+                .request(method, path, 404, "")
                 .map(|()| response(StatusCode::NOT_FOUND, "text/plain; charset=utf-8", "")),
         }
     }
 
     async fn admin_config(&self) -> Result<Response<Full<Bytes>>> {
-        self.records.request(&Method::GET, "/config/", 200, 0)?;
+        self.records.request(&Method::GET, "/config/", 200, "")?;
         self.hold_readiness().await;
 
         Ok(response(StatusCode::OK, "application/json", "{}\n"))
@@ -667,7 +661,7 @@ impl Runtime {
             None => (StatusCode::NOT_FOUND, String::new()),
         };
         self.records
-            .request(&Method::GET, "/__pv/health", status.as_u16(), 0)?;
+            .request(&Method::GET, "/__pv/health", status.as_u16(), "")?;
 
         Ok(response(status, "text/plain; charset=utf-8", body))
     }
@@ -678,47 +672,27 @@ impl Runtime {
         let source = String::from_utf8_lossy(&body).into_owned();
         // Caddy adapts the config, reading its imports, as soon as it arrives.
         let adapted = adapt(&source);
-        let control = self
-            .records
-            .take_control(|control| LoadControl::take(control, adapted.is_ok()))?;
+        let (status, apply) = self.records.take_load(adapted.is_ok())?;
         self.records
-            .request(&Method::POST, "/load", control.status, body.len())?;
-        self.records.load(&source)?;
+            .request(&Method::POST, "/load", status.as_u16(), &source)?;
 
-        tokio::spawn(async move { self.finish_load(control, adapted, &source).await }).await?
-    }
-
-    async fn finish_load(
-        self: &Arc<Self>,
-        control: LoadControl,
-        adapted: Result<(GatewayConfig, ListenerPlan), String>,
-        source: &str,
-    ) -> Result<Response<Full<Bytes>>> {
-        let (applied, adapt_error) = match adapted {
-            Ok((config, plan)) if control.apply => {
-                (self.apply(plan, config.health_body, source).await, None)
-            }
-            Ok(_adapted) => (Ok(()), None),
-            Err(error) => (Ok(()), Some(error)),
-        };
-        let body = match (adapt_error, applied) {
-            (Some(error), _) => {
-                error_body(&format!("adapting config using caddyfile adapter: {error}"))
-            }
-            (None, _) if !control.accepted() => error_body(&format!(
+        let body = match adapted {
+            Err(error) => error_body(&format!("adapting config using caddyfile adapter: {error}")),
+            Ok(_) if !status.is_success() => error_body(&format!(
                 "pv-fake: fake-admin-control.json rejected this load with status {}",
-                control.status
+                status.as_u16()
             )),
-            (None, Ok(())) => UNFORMATTED_WARNING.to_owned(),
-            // Caddy has already sent its adapter warnings with a 200 when applying fails.
-            (None, Err(error)) => format!("{UNFORMATTED_WARNING}{}", error_body(&error)),
+            Ok((config, plan)) => {
+                let mut body = UNFORMATTED_WARNING.to_owned();
+                // Caddy has already sent its adapter warnings with a 200 when applying fails.
+                let load = async move { self.apply(plan, config.health_body, &source).await };
+                if apply && let Err(error) = tokio::spawn(load).await? {
+                    body.push_str(&error_body(&error));
+                }
+                body
+            }
         };
-
-        Ok(response(
-            StatusCode::from_u16(control.status)?,
-            "application/json",
-            body,
-        ))
+        Ok(response(status, "application/json", body))
     }
 
     /// Test controls next to the runtime config: `.readiness-fail` makes the runtime exit during

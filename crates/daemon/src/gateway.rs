@@ -617,10 +617,7 @@ pub(crate) fn require_php_restart_eligible(
 
     let mut running = Vec::new();
     for runtime_key in runtime_worker_tracks(paths)? {
-        let worker_track = runtime_key
-            .split_once('+')
-            .map_or(runtime_key.as_str(), |(track, _)| track);
-        if worker_track == track
+        if runtime_key.split('+').next() == Some(track)
             && let Some(worker) =
                 supervisor::adopt_recorded(paths, &paths.worker_runtime_metadata(&runtime_key))?
         {
@@ -1528,22 +1525,25 @@ fn active_worker_plan(
     database: &Database,
     runtime_key: &str,
 ) -> Result<Option<PhpWorkerRuntimePlan>, DaemonError> {
-    let mut components = runtime_key.split('+');
-    let track = components.next().unwrap_or_default();
-    let loaded_extensions = components.map(str::to_owned).collect::<Vec<_>>();
-    if state::php_runtime_key(track, &loaded_extensions)? != runtime_key {
+    let Some(php_track) = canonical_worker_track(runtime_key)? else {
         return Ok(None);
-    }
-
+    };
     let Some(port) = PortAssignment::worker_port(&database.assigned_ports()?, runtime_key) else {
         return Ok(None);
     };
     Ok(Some(PhpWorkerRuntimePlan {
-        php_track: track.to_owned(),
+        php_track,
         runtime_key: runtime_key.to_owned(),
         port,
         projects: Vec::new(),
     }))
+}
+
+fn canonical_worker_track(runtime_key: &str) -> Result<Option<String>, DaemonError> {
+    let mut components = runtime_key.split('+');
+    let track = components.next().unwrap_or_default();
+    let extensions = components.map(str::to_owned).collect::<Vec<_>>();
+    Ok((state::php_runtime_key(track, &extensions)? == runtime_key).then(|| track.to_owned()))
 }
 
 fn verified_active_worker_config(
@@ -1698,15 +1698,15 @@ fn append_persisted_runtime_project(
     // A failed switch can leave the previous proxy route active.
     let (track, runtime_key) = if let Some(fragment) = gateway_fragment {
         match saved_project_upstream(paths, database, &project, &file_name, &fragment)? {
-            Some(SavedProjectUpstream::Proxy(port)) => {
+            Some(GatewayUpstream::Proxy(port)) => {
                 proxy_routes.push((RuntimeProject::from_record(project, false)?, port));
                 return Ok(());
             }
-            Some(SavedProjectUpstream::Php(runtime_key)) => {
-                let Some(worker) = active_worker_plan(database, &runtime_key)? else {
+            Some(GatewayUpstream::Php(runtime_key)) => {
+                let Some(track) = canonical_worker_track(&runtime_key)? else {
                     return Ok(());
                 };
-                (worker.php_track, runtime_key)
+                (track, runtime_key)
             }
             None => return Ok(()),
         }
@@ -1746,18 +1746,13 @@ fn append_persisted_runtime_project(
     )
 }
 
-enum SavedProjectUpstream {
-    Proxy(u16),
-    Php(String),
-}
-
 fn saved_project_upstream(
     paths: &PvPaths,
     database: &Database,
     project: &ProjectRecord,
     file_name: &str,
     gateway_fragment: &str,
-) -> Result<Option<SavedProjectUpstream>, DaemonError> {
+) -> Result<Option<GatewayUpstream<String>>, DaemonError> {
     let (Some(upstream), Some(hostname)) = (
         generated_gateway_upstream(gateway_fragment),
         project.primary_hostname.as_deref(),
@@ -1773,7 +1768,7 @@ fn saved_project_upstream(
                 return Ok(None);
             }
             match database.validate_project_proxy_port(&project.id, port) {
-                Ok(()) => Ok(Some(SavedProjectUpstream::Proxy(port))),
+                Ok(()) => Ok(Some(GatewayUpstream::Proxy(port))),
                 Err(
                     StateError::ProjectProxyPortCollision { .. }
                     | StateError::ProjectProxyPortReserved { .. },
@@ -1790,7 +1785,7 @@ fn saved_project_upstream(
                 {
                     return Ok(
                         saved_worker_matches(paths, &key, file_name, hostname, port)?
-                            .then_some(SavedProjectUpstream::Php(key)),
+                            .then_some(GatewayUpstream::Php(key)),
                     );
                 }
             }

@@ -181,7 +181,7 @@ and how depends on the kind of failure:
    immediately, for example with `validate_exit_code` or a Gateway control
    response. No limit is involved.
 2. **A freeze, or a failure PV retries until a limit passes.** Hold pv-fake
-   (`Pause { until }`, a load gate, `TcpHolder`) and move PV's clock past the
+   (`start_hold_until`, a load gate, `TcpHolder`) and move PV's clock past the
    limit.
 
 To move the clock, call `platform::clock::install_fake_for_test()`, then

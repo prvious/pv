@@ -23,9 +23,10 @@ pub(crate) fn worker_health_response(port: u16) -> String {
     format!("pv-worker-health-v1:{port}")
 }
 
+/// PHP routes use a port on the wire and a worker key when recovering a saved route.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum GatewayUpstream {
-    Php(u16),
+pub enum GatewayUpstream<Worker = u16> {
+    Php(Worker),
     Proxy(u16),
 }
 

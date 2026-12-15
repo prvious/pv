@@ -30,7 +30,7 @@ mod rustfs;
 mod tcp_holder;
 
 pub use events::{Event, EventKind};
-pub use gateway::write_gateway_control;
+pub use gateway::{GatewayRequest, gateway_requests, write_gateway_control};
 pub use install::{
     InstalledFake, acme_project, binary, example_binary, install, install_monitor, install_with,
     install_with_settings, laravel_project, lifeline_fd, real_artifact_manifest_url,
@@ -182,16 +182,13 @@ pub enum MailpitAfterResponse {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct FakeSettings {
     /// Pauses the fake before starting its persona, including before it binds any ports.
-    pub start_pause: Option<Pause>,
+    pub start_hold_until: Option<Utf8PathBuf>,
     /// Which listeners a Gateway persona's `run` opens.
     pub gateway_listeners: GatewayListeners,
     /// Pauses a Gateway persona's `validate` before it checks the config.
-    pub validate_pause: Option<Pause>,
+    pub validate_hold_until: Option<Utf8PathBuf>,
     /// Makes a Gateway persona's `validate` exit with this code instead of checking the config.
     pub validate_exit_code: Option<u8>,
-    /// Pauses a Gateway persona's `run` after its HTTP and HTTPS ports open and before its admin
-    /// socket does.
-    pub run_pause: Option<Pause>,
     /// Starts one child process in the fake's process group, as runtimes start workers. It exits
     /// when the fake does.
     pub descendant: bool,
@@ -211,12 +208,6 @@ pub struct FakeSettings {
     pub postgres_ignore_sigquit: bool,
     /// Socket options and address for the TCP holder persona.
     pub tcp_holder: Option<TcpHolderConfig>,
-}
-
-/// Holds a fake at a known point, recording a `held` event, until a test creates `until`.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct Pause {
-    pub until: Utf8PathBuf,
 }
 
 /// The listeners a Gateway persona opens, for tests of runtimes that never become ready.

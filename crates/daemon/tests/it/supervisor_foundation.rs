@@ -21,9 +21,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
-use crate::monitor::{
-    monitor_clock, postgres_stop_fixture, wait_for_fake_signal, wait_for_postgres_to_serve,
-};
+use crate::monitor::{monitor_clock, postgres_stop_fixture, wait_for_postgres_to_serve};
 
 const READINESS: Limit = Limit::new("test readiness", Duration::from_secs(5));
 
@@ -479,7 +477,7 @@ async fn supervisor_requests_postgres_fast_shutdown_for_replacement_and_disable(
                 Ok::<_, anyhow::Error>(())
             },
             async {
-                wait_for_fake_signal(&fake, "SIGINT").await?;
+                fake.wait_for_signal("SIGINT").await?;
                 let state = daemon::monitor_state(&paths, "resources/postgres/18").await?;
                 assert_eq!(
                     state.stop,
@@ -490,7 +488,7 @@ async fn supervisor_requests_postgres_fast_shutdown_for_replacement_and_disable(
                 );
                 assert_eq!(state.exit, None);
                 state::fs::write_sensitive_file(&clock.join("stop-grace"), "")?;
-                wait_for_fake_signal(&fake, "SIGQUIT").await
+                fake.wait_for_signal("SIGQUIT").await
             },
         )?;
         assert!(daemon::recorded_monitor_subjects(&paths)?.is_empty());

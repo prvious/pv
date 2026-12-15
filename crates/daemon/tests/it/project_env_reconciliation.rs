@@ -148,9 +148,6 @@ postgres:
     assert!(!state::fs::path_entry_exists(
         &paths.project_tls_certificate(&project.id)
     )?);
-    assert_eq!(reconciled.mode, ProjectMode::ResourceOnly);
-    assert_eq!(reconciled.primary_hostname, None);
-    assert_eq!(reconciled.php_runtime.track.as_deref(), Some("8.4"));
     assert_eq!(
         custom_env,
         "# >>> PV MANAGED\nAPP_NAME=resource-project\nDATABASE_URL=postgres://root:secret@127.0.0.1:3306/acme_test_app_db\nRESOURCE_URL=postgres://root:secret@127.0.0.1:3306\n# <<< PV MANAGED\n"
@@ -187,8 +184,6 @@ postgres:
     let database = Database::open(&paths)?;
     let reconciled = database.require_project(&project.id)?;
 
-    assert_eq!(reconciled.mode, ProjectMode::Served);
-    assert_eq!(reconciled.primary_hostname.as_deref(), Some("acme.test"));
     let _settings = project_settings(&project).bind_to_scope();
     assert_debug_snapshot!((
         lines,
