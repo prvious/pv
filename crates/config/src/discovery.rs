@@ -38,7 +38,7 @@ impl ProjectConfigFile {
             validate_config_path(&canonical_root, &path)?;
             let source = read_to_string(&path)?;
             let config = ProjectConfig::parse(&source)?;
-            let config = validate_project_paths(&canonical_root, config)?;
+            let config = validate_config_for_root(&canonical_root, config)?;
 
             return Ok(Self {
                 path,
@@ -59,26 +59,15 @@ pub(crate) fn validate_config_for_root(
     project_root: &Utf8Path,
     config: ProjectConfig,
 ) -> Result<ProjectConfig, ConfigError> {
-    validate_project_paths(project_root, config)
-}
-
-fn validate_project_paths(
-    project_root: &Utf8Path,
-    config: ProjectConfig,
-) -> Result<ProjectConfig, ConfigError> {
     resolve_project_env_file_path(project_root, &config)?;
-
-    if let Some(root) = &config.root {
-        validate_root_shape(root)?;
-    }
-    if !config.serve {
-        return Ok(config);
-    }
 
     let Some(root) = &config.root else {
         return Ok(config);
     };
 
+    if !config.serve {
+        return Ok(config);
+    }
     let absolute_root = project_root.join(root);
     let canonical_root = match canonicalize_utf8(&absolute_root) {
         Ok(path) => path,
@@ -97,35 +86,6 @@ fn validate_project_paths(
     }
 
     Ok(config)
-}
-
-pub(crate) fn validate_root_shape(root: &Utf8Path) -> Result<(), ConfigError> {
-    if root.is_absolute() {
-        return Err(ConfigError::AbsoluteRoot {
-            root: root.to_path_buf(),
-        });
-    }
-
-    let mut depth = 0_u32;
-    for component in root.components() {
-        match component {
-            camino::Utf8Component::Normal(_) => depth += 1,
-            camino::Utf8Component::ParentDir if depth == 0 => {
-                return Err(ConfigError::RootEscapesProject {
-                    root: root.to_path_buf(),
-                });
-            }
-            camino::Utf8Component::ParentDir => depth -= 1,
-            camino::Utf8Component::CurDir => {}
-            camino::Utf8Component::RootDir | camino::Utf8Component::Prefix(_) => {
-                return Err(ConfigError::AbsoluteRoot {
-                    root: root.to_path_buf(),
-                });
-            }
-        }
-    }
-
-    Ok(())
 }
 
 pub fn resolve_project_env_file_path(

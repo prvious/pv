@@ -31,7 +31,6 @@ state = { path = "../state" }
 textwrap = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-yaml_serde = { workspace = true }
 
 [dev-dependencies]
 camino-tempfile = { workspace = true }

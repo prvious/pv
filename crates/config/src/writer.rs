@@ -18,7 +18,7 @@ pub fn write_project_config(
         .ok_or_else(|| ConfigError::ProjectRootNotDirectory {
             path: project_root.to_path_buf(),
         })?;
-    let content = yaml_serde::to_string(config).map_err(|source| ConfigError::Parse { source })?;
+    let content = config.to_yaml()?;
     let parsed = ProjectConfig::parse(&content)?;
     let parsed = validate_config_for_root(&canonical_root, parsed)?;
 

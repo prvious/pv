@@ -167,6 +167,12 @@ pub enum ConfigError {
     MalformedManagedEnvBlock { reason: &'static str },
 }
 
+impl From<yaml_serde::Error> for ConfigError {
+    fn from(source: yaml_serde::Error) -> Self {
+        Self::Parse { source }
+    }
+}
+
 impl From<pv_fs::Error> for ConfigError {
     fn from(error: pv_fs::Error) -> Self {
         Self::Filesystem {

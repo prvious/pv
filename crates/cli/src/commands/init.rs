@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use config::{
-    ProjectInitDetection, ProjectInitResourceName, ProjectInitSelection,
+    ProjectConfig, ProjectInitDetection, ProjectInitResourceName, ProjectInitSelection,
     default_project_init_selection, detect_project_init, render_project_init_config,
     write_project_config,
 };
@@ -27,48 +27,24 @@ pub(crate) fn run(
     let detection = detect_project_init(&project_root)?;
     let selection = default_project_init_selection(&detection);
     let config = render_project_init_config(&detection, &selection)?;
-    let content =
-        yaml_serde::to_string(&config).map_err(|source| config::ConfigError::Parse { source })?;
-
+    let output = &mut streams.out;
     if args.print {
-        write!(streams.out.writer(), "{content}")?;
+        write!(output.writer(), "{}", config.to_yaml()?)?;
         return Ok(ExitCode::SUCCESS);
     }
-
     if args.yes {
-        let output = &mut streams.out;
+        let written = write_project_config(&project_root, &config)?;
         if output.surface().decorated() {
-            let written = write_project_config(&project_root, &config)?;
             output.success(Line::from("Wrote Project config: ").value(written.path.as_str()))?;
             output.hint("Link this Project:", "pv link")?;
-            for signal in &detection.signals {
-                output.detail(format!("{}: {}", signal.label, signal.detail))?;
-            }
-            let selected_resources = detection
-                .resources
-                .iter()
-                .filter(|(name, resource)| {
-                    resource.selected
-                        && selection
-                            .resources
-                            .get(name)
-                            .is_some_and(|selected| selected.selected)
-                })
-                .collect::<Vec<_>>();
-            if !selected_resources.is_empty() {
-                output.detail("Selected Project resources:")?;
-            }
-            for (name, resource) in selected_resources {
-                output.detail(format!("{}: {}", resource_name(*name), resource.reason))?;
-            }
+            write_detection_summary(output, &detection, &selection, true)?;
             if selection.include_vite_tls {
                 output.follow_up(VITE_NOTE)?;
             }
             return Ok(ExitCode::SUCCESS);
         }
-        let written = write_project_config(&project_root, &config)?;
         output.flow_start("init", "PV init", project_root.file_name())?;
-        write_detection_summary(output, &detection, &selection)?;
+        write_detection_summary(output, &detection, &selection, false)?;
         finish_written(output, &written.path, selection.include_vite_tls)?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -77,26 +53,8 @@ pub(crate) fn run(
         return Err(CliError::InitRequiresTerminal.into());
     }
 
-    run_interactive(
-        project_root,
-        detection,
-        selection,
-        content,
-        environment,
-        &mut streams.out,
-    )
-}
-
-fn run_interactive(
-    project_root: Utf8PathBuf,
-    detection: ProjectInitDetection,
-    selection: ProjectInitSelection,
-    content: String,
-    environment: &impl Environment,
-    output: &mut Output<'_>,
-) -> Result<ExitCode, ExecuteError> {
     output.flow_start("init", "PV init", project_root.file_name())?;
-    write_detection_summary(output, &detection, &selection)?;
+    write_detection_summary(output, &detection, &selection, false)?;
     write_resource_checklist(output, &selection)?;
 
     let choices = [
@@ -107,7 +65,7 @@ fn run_interactive(
     match prompt::select(environment, output, "Use these selections?", &choices, 0)? {
         0 => preview_and_confirm_write(
             &project_root,
-            &content,
+            &config,
             selection.include_vite_tls,
             environment,
             output,
@@ -119,21 +77,20 @@ fn run_interactive(
 
 fn preview_and_confirm_write(
     project_root: &Utf8Path,
-    content: &str,
+    config: &ProjectConfig,
     include_vite_tls: bool,
     environment: &impl Environment,
     output: &mut Output<'_>,
 ) -> Result<ExitCode, ExecuteError> {
     output.flow_step(Mark::Done, "Project config preview:")?;
-    for line in content.lines() {
+    for line in config.to_yaml()?.lines() {
         output.quote(line)?;
     }
     if !prompt::confirm(environment, output, "Write Project config?", true)? {
         return cancelled(output);
     }
 
-    let config = config::ProjectConfig::parse(content)?;
-    let written = write_project_config(project_root, &config)?;
+    let written = write_project_config(project_root, config)?;
     finish_written(output, &written.path, include_vite_tls)?;
 
     Ok(ExitCode::SUCCESS)
@@ -184,11 +141,11 @@ fn write_resource_checklist(
         },
     )?;
     for name in available_resources(selection) {
-        let selected = selection
-            .resources
-            .get(&name)
-            .is_some_and(|resource| resource.selected);
-        let marker = if selected { "[x]" } else { "[ ]" };
+        let marker = if selection.resources[&name].selected {
+            "[x]"
+        } else {
+            "[ ]"
+        };
         output.detail(format!("{marker} {}", resource_label(name)))?;
     }
 
@@ -239,24 +196,14 @@ fn run_structured_edit(
 
     select_resources(&mut selection, environment, output)?;
 
-    let mut explicitly_edited_allocation_resources = Vec::new();
     for name in resource_names() {
-        if prompt_resource_details(name, &mut selection, environment, output)? {
-            explicitly_edited_allocation_resources.push(name);
-        }
+        prompt_resource_details(name, &mut detection, &mut selection, environment, output)?;
     }
-    prune_explicitly_edited_allocations(
-        &mut detection,
-        &selection,
-        &explicitly_edited_allocation_resources,
-    );
 
     let config = render_project_init_config(&detection, &selection)?;
-    let content =
-        yaml_serde::to_string(&config).map_err(|source| config::ConfigError::Parse { source })?;
     preview_and_confirm_write(
         project_root,
-        &content,
+        &config,
         selection.include_vite_tls,
         environment,
         output,
@@ -276,12 +223,7 @@ fn select_resources(
     let selected = available
         .iter()
         .enumerate()
-        .filter(|(_index, name)| {
-            selection
-                .resources
-                .get(name)
-                .is_some_and(|resource| resource.selected)
-        })
+        .filter(|(_, name)| selection.resources[*name].selected)
         .map(|(index, _name)| index)
         .collect::<Vec<_>>();
     let chosen = prompt::multiselect(
@@ -300,21 +242,20 @@ fn select_resources(
     Ok(())
 }
 
-/// Asks for a selected resource's track and allocations. Returns whether the
-/// allocations were explicitly changed.
 fn prompt_resource_details(
     name: ProjectInitResourceName,
+    detection: &mut ProjectInitDetection,
     selection: &mut ProjectInitSelection,
     environment: &impl Environment,
     output: &Output<'_>,
-) -> Result<bool, ExecuteError> {
-    let Some(resource) = selection.resources.get_mut(&name) else {
-        return Ok(false);
+) -> Result<(), ExecuteError> {
+    let Some(resource) = selection
+        .resources
+        .get_mut(&name)
+        .filter(|resource| resource.selected)
+    else {
+        return Ok(());
     };
-    if !resource.selected {
-        return Ok(false);
-    }
-
     let label = resource_label(name);
     resource.track = prompt::text(
         environment,
@@ -325,7 +266,7 @@ fn prompt_resource_details(
     )?;
 
     if name == ProjectInitResourceName::Mailpit {
-        return Ok(false);
+        return Ok(());
     }
     let answer = prompt::text(
         environment,
@@ -335,12 +276,20 @@ fn prompt_resource_details(
         Some(Arc::new(validate_allocations)),
     )?;
     let allocations = parse_csv(&answer);
-    if allocations == resource.allocations {
-        return Ok(false);
+    if allocations != resource.allocations {
+        if let Some(existing) = detection
+            .config_file
+            .config
+            .resources
+            .get_mut(name.config_key())
+        {
+            existing
+                .allocations
+                .retain(|key, _| allocations.contains(key));
+        }
+        resource.allocations = allocations;
     }
-    resource.allocations = allocations;
-
-    Ok(true)
+    Ok(())
 }
 
 fn validate_allocations(value: &str) -> Result<(), String> {
@@ -356,32 +305,6 @@ fn validate_track(value: &str) -> Result<(), String> {
     TrackSelector::parse(value.to_string())
         .map(|_| ())
         .map_err(|error| error.to_string())
-}
-
-fn prune_explicitly_edited_allocations(
-    detection: &mut ProjectInitDetection,
-    selection: &ProjectInitSelection,
-    resources: &[ProjectInitResourceName],
-) {
-    for name in resources {
-        let Some(selected_allocations) = selection
-            .resources
-            .get(name)
-            .map(|resource| &resource.allocations)
-        else {
-            continue;
-        };
-        if let Some(existing_resource) = detection
-            .config_file
-            .config
-            .resources
-            .get_mut(resource_name(*name))
-        {
-            existing_resource
-                .allocations
-                .retain(|allocation, _config| selected_allocations.contains(allocation));
-        }
-    }
 }
 
 fn parse_csv(value: &str) -> Vec<String> {
@@ -424,56 +347,43 @@ fn write_detection_summary(
     output: &mut Output<'_>,
     detection: &ProjectInitDetection,
     selection: &ProjectInitSelection,
+    brief: bool,
 ) -> Result<(), ExecuteError> {
-    if detection.signals.is_empty() {
-        output.flow_step(
-            Mark::Done,
-            "No framework-specific Project signals detected.",
-        )?;
-    } else {
-        if output.surface().decorated() {
+    if !brief {
+        let summary = if detection.signals.is_empty() {
+            "No framework-specific Project signals detected.".to_owned()
+        } else if output.surface().decorated() {
             let detected = detection
                 .signals
                 .iter()
                 .map(|signal| signal.label.as_str())
                 .collect::<Vec<_>>()
                 .join(" · ");
-            output.flow_step(Mark::Done, format!("Detected {detected}"))?;
+            format!("Detected {detected}")
         } else {
-            output.flow_step(Mark::Done, "Detected Project signals:")?;
-        }
-        for signal in &detection.signals {
-            output.detail(format!("{}: {}", signal.label, signal.detail))?;
-        }
+            "Detected Project signals:".to_owned()
+        };
+        output.flow_step(Mark::Done, summary)?;
     }
-
-    let selected_resources = detection
-        .resources
-        .iter()
-        .filter(|(name, resource)| {
-            resource.selected
-                && selection
-                    .resources
-                    .get(name)
-                    .is_some_and(|selection| selection.selected)
-        })
-        .collect::<Vec<_>>();
-    if !selected_resources.is_empty() {
-        output.flow_step(Mark::Done, "Selected Project resources:")?;
-        for (name, resource) in selected_resources {
-            output.detail(format!("{}: {}", resource_name(*name), resource.reason))?;
-        }
+    for signal in &detection.signals {
+        output.detail(format!("{}: {}", signal.label, signal.detail))?;
     }
-
+    let selected_resources = detection.resources.iter().filter(|(name, resource)| {
+        resource.selected
+            && selection
+                .resources
+                .get(name)
+                .is_some_and(|selected| selected.selected)
+    });
+    for (index, (name, resource)) in selected_resources.enumerate() {
+        if index == 0 {
+            if brief {
+                output.detail("Selected Project resources:")?;
+            } else {
+                output.flow_step(Mark::Done, "Selected Project resources:")?;
+            }
+        }
+        output.detail(format!("{}: {}", name.config_key(), resource.reason))?;
+    }
     Ok(())
-}
-
-fn resource_name(name: ProjectInitResourceName) -> &'static str {
-    match name {
-        ProjectInitResourceName::Mailpit => "mailpit",
-        ProjectInitResourceName::Mysql => "mysql",
-        ProjectInitResourceName::Postgres => "postgres",
-        ProjectInitResourceName::Redis => "redis",
-        ProjectInitResourceName::Rustfs => "rustfs",
-    }
 }

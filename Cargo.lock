@@ -988,7 +988,6 @@ dependencies = [
  "textwrap",
  "thiserror 2.0.18",
  "tokio",
- "yaml_serde",
 ]
 
 [[package]]

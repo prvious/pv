@@ -680,10 +680,10 @@ fn assignment_key(line: &str) -> Option<&str> {
         .map_or(line, str::trim_start);
     let (key, _) = assignment.split_once('=')?;
     let key = key.trim();
-    if is_env_key(key) { Some(key) } else { None }
+    is_env_key(key).then_some(key)
 }
 
-fn is_env_key(key: &str) -> bool {
+pub(crate) fn is_env_key(key: &str) -> bool {
     let mut bytes = key.bytes();
     let Some(first) = bytes.next() else {
         return false;
