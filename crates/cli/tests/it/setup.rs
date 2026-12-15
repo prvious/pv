@@ -16,7 +16,7 @@ use crate::support::{
 };
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
-use cli::{Answer, Environment, Prompt, run_with_environment};
+use cli::{Answer, Environment, HelperReleaseMetadata, Prompt, run_with_environment};
 use insta::{assert_debug_snapshot, assert_snapshot};
 use platform::{
     DAEMON_REGISTRATION_LABEL, DaemonRegistrationConfig, HELPER_PROTOCOL_VERSION,
@@ -374,21 +374,22 @@ impl Environment for Fixture {
         &self,
         candidate_path: &Utf8Path,
         prepared_directory: &Utf8Path,
-        expected_sha256: &str,
-        helper_version: &str,
-        protocol_version: u32,
+        release: &HelperReleaseMetadata,
     ) -> Result<platform::PrivilegedHelperInstallOutcome, platform::PlatformError> {
         let status = PrivilegedHelperStatus {
-            version: helper_version.to_string(),
-            protocol_version,
+            version: release.version.clone(),
+            protocol_version: release.protocol_version,
             owner_uid: 501,
         };
         *self.helper_status.borrow_mut() = Some(status.clone());
         self.record(format!(
-            "install helper {candidate_path} prepared {prepared_directory} version {helper_version} protocol {protocol_version} sha256 {expected_sha256}"
+            "install helper {candidate_path} prepared {prepared_directory} version {} protocol {} sha256 {}",release.version,release.protocol_version,release.sha256
         ));
 
-        Ok(platform::PrivilegedHelperInstallOutcome::successful(status))
+        Ok(platform::PrivilegedHelperInstallOutcome {
+            status,
+            cleanup_warning: None,
+        })
     }
 
     fn remove_privileged_helper(&self) -> Result<(), platform::PlatformError> {

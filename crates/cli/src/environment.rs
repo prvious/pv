@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use camino::{Utf8Path, Utf8PathBuf};
 use console::Term;
 
+use crate::HelperReleaseMetadata;
 use crate::prompt::{Answer, Prompt};
 
 pub trait Environment {
@@ -177,16 +178,14 @@ pub trait Environment {
         &self,
         candidate_path: &Utf8Path,
         prepared_directory: &Utf8Path,
-        expected_sha256: &str,
-        helper_version: &str,
-        protocol_version: u32,
+        release: &HelperReleaseMetadata,
     ) -> Result<platform::PrivilegedHelperInstallOutcome, platform::PlatformError> {
         platform::install_privileged_helper(
             candidate_path,
             prepared_directory,
-            expected_sha256,
-            helper_version,
-            protocol_version,
+            &release.sha256,
+            &release.version,
+            release.protocol_version,
         )
     }
 

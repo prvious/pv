@@ -19,6 +19,7 @@ use clap::{CommandFactory, FromArgMatches};
 pub use environment::{Environment, ProcessEnvironment};
 pub use error::CliError;
 use error::ExecuteError;
+pub use helper_release::HelperReleaseMetadata;
 use output::{Presentation, Streams, Surface};
 pub use prompt::{Answer, Choice, Prompt, PromptKind, Validator};
 

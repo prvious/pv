@@ -265,10 +265,10 @@ impl HelperFixture {
             PRIVILEGED_HELPER_VERSION,
             HELPER_PROTOCOL_VERSION,
         )?;
-        assert_eq!(outcome.status().owner_uid, self.owner_uid);
-        assert_eq!(outcome.status().version, "5.0.0");
-        assert_eq!(outcome.status().protocol_version, HELPER_PROTOCOL_VERSION);
-        ensure!(outcome.cleanup_warning().is_none(), "{outcome:?}");
+        assert_eq!(outcome.status.owner_uid, self.owner_uid);
+        assert_eq!(outcome.status.version, "5.0.0");
+        assert_eq!(outcome.status.protocol_version, HELPER_PROTOCOL_VERSION);
+        ensure!(outcome.cleanup_warning.is_none(), "{outcome:?}");
         Ok(())
     }
 

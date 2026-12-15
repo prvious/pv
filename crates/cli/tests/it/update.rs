@@ -15,8 +15,8 @@ mod update_tests {
     use crate::support::{RunOutput, run_pv, test_host};
     use anyhow::Context;
     use camino::{Utf8Path, Utf8PathBuf};
-    use camino_tempfile::{Utf8TempDir, tempdir};
-    use cli::Environment;
+    use camino_tempfile::Utf8TempDir;
+    use cli::{Environment, HelperReleaseMetadata};
     use fs_err::File;
     use insta::{Settings, assert_debug_snapshot};
     use platform::{
@@ -74,11 +74,7 @@ mod update_tests {
                 launch_agent_unloaded: false,
                 first_kickstart: Cell::new(None),
                 probe_locks: false,
-                helper_status: RefCell::new(Some(PrivilegedHelperStatus {
-                    version: PRIVILEGED_HELPER_VERSION.to_string(),
-                    protocol_version: platform::HELPER_PROTOCOL_VERSION,
-                    owner_uid: 501,
-                })),
+                helper_status: RefCell::new(Some(current_helper())),
                 helper_protocol_mismatch: false,
                 helper_installs: RefCell::default(),
                 terminal_width: Cell::new(None),
@@ -110,6 +106,34 @@ mod update_tests {
                     Ok(((), response))
                 },
             )?;
+            Ok(output)
+        }
+
+        fn run_successful_update(
+            &self,
+            exchange: Exchange,
+            terminal: bool,
+            stale_registration: bool,
+        ) -> anyhow::Result<RunOutput> {
+            let paths = &self.paths;
+            if stale_registration {
+                write_launch_agent(paths, &paths.home().join("old-pv"))?;
+            }
+            let mut arguments = vec!["update"];
+            if terminal {
+                self.terminal_width.set(Some(100));
+                arguments.push("--no-color");
+            }
+            let output = self.run_with_daemon(&arguments, [exchange])?;
+            let plist = state::fs::read_to_string(&daemon_registration_path(paths))?;
+            assert_eq!(
+                DaemonRegistrationConfig::parse(&plist),
+                Some(DaemonRegistrationConfig::new(
+                    paths.active_pv_binary(),
+                    paths.logs().join("launchd.out.log"),
+                    paths.logs().join("launchd.err.log"),
+                ))
+            );
             Ok(output)
         }
 
@@ -287,9 +311,7 @@ mod update_tests {
             &self,
             candidate_path: &Utf8Path,
             _prepared_directory: &Utf8Path,
-            expected_sha256: &str,
-            helper_version: &str,
-            protocol_version: u32,
+            release: &HelperReleaseMetadata,
         ) -> Result<platform::PrivilegedHelperInstallOutcome, platform::PlatformError> {
             let install = self
                 .helper_installs
@@ -302,22 +324,22 @@ mod update_tests {
                 ));
             }
             let status = PrivilegedHelperStatus {
-                version: helper_version.to_string(),
-                protocol_version,
+                version: release.version.clone(),
+                protocol_version: release.protocol_version,
                 owner_uid: 501,
             };
             self.helper_status.replace(Some(status.clone()));
             self.operations.borrow_mut().push(format!(
                 "install helper {candidate_path} sha256 {}",
-                expected_sha256
+                release.sha256
             ));
-            let outcome = platform::PrivilegedHelperInstallOutcome::successful(status);
+            let mut cleanup_warning = None;
             let metadata = self
                 .paths
                 .app_release_helper(CURRENT_APP_VERSION)
                 .with_file_name("pv-helper.json");
             match install {
-                HelperInstall::Warn(message) => return Ok(outcome.with_cleanup_warning(message)),
+                HelperInstall::Warn(message) => cleanup_warning = Some(message.into()),
                 HelperInstall::BlockPromotion => {
                     state::fs::remove_file_if_exists(&metadata).unwrap();
                     state::fs::ensure_user_dir(&metadata).unwrap();
@@ -325,7 +347,10 @@ mod update_tests {
                 HelperInstall::UnblockPromotion => state::fs::delete_dir_all(&metadata).unwrap(),
                 _ => {}
             }
-            Ok(outcome)
+            Ok(platform::PrivilegedHelperInstallOutcome {
+                status,
+                cleanup_warning,
+            })
         }
 
         fn remove_privileged_helper(&self) -> Result<(), platform::PlatformError> {
@@ -349,191 +374,137 @@ mod update_tests {
         let older_app = check_manifest("0.1.0", "5.0.0", HELPER_PROTOCOL_VERSION);
         let helper_protocol_change =
             check_manifest(CURRENT_APP_VERSION, "5.1.0", HELPER_PROTOCOL_VERSION + 1);
-        let update_available = || {
-            (
-                "update_available",
-                json!({"latest_artifact_version": "8.8.1-pv1"}),
-            )
-        };
-        // (snapshot, app manifest, redis status from the daemon, terminal)
-        let cases = [
+        let plain = &["update", "--check"][..];
+        let terminal = &["update", "--check", "--no-color"][..];
+        let check =
+            |name, manifest: &str, arguments: &[&str], status: &str, extra| -> anyhow::Result<()> {
+                let (_tempdir, paths) = update_home()?;
+                let environment =
+                    TestEnvironment::new(&paths, ScriptedClient::default().with_text(manifest));
+                if arguments == terminal {
+                    environment.terminal_width.set(Some(100));
+                }
+                let output = environment.run_with_daemon(
+                    arguments,
+                    [
+                        health_response(),
+                        managed_resource_status_response(&paths, status, extra),
+                    ],
+                )?;
+                assert_update_snapshot(name, output);
+                Ok(())
+            };
+
+        for (name, manifest, arguments) in [
             (
                 "update_check_reports_app_and_managed_resource_updates",
-                available_app.as_str(),
-                update_available(),
-                false,
+                &available_app,
+                plain,
+            ),
+            (
+                "update_check_json_reports_app_and_managed_resource_updates",
+                &available_app,
+                &["update", "--check", "--json"],
             ),
             (
                 "update_check_on_a_terminal_renders_status_rows",
-                available_app.as_str(),
-                update_available(),
-                true,
+                &available_app,
+                terminal,
             ),
             (
                 "update_check_reports_unavailable_app_version_plain",
-                unavailable_app.as_str(),
-                update_available(),
-                false,
+                &unavailable_app,
+                plain,
             ),
             (
                 "update_check_on_a_terminal_reports_unavailable_app_version",
-                unavailable_app.as_str(),
-                update_available(),
-                true,
+                &unavailable_app,
+                terminal,
             ),
             (
                 "update_check_on_a_terminal_reports_retained_helper_protocol",
-                older_app.as_str(),
-                update_available(),
-                true,
+                &older_app,
+                terminal,
             ),
             (
                 "update_check_marks_helper_only_protocol_change_unavailable",
-                helper_protocol_change.as_str(),
-                update_available(),
-                false,
+                &helper_protocol_change,
+                plain,
             ),
             (
                 "update_check_marks_helper_only_protocol_change_unavailable_terminal",
-                helper_protocol_change.as_str(),
-                update_available(),
-                true,
+                &helper_protocol_change,
+                terminal,
             ),
+        ] {
+            check(
+                name,
+                manifest,
+                arguments,
+                "update_available",
+                json!({"latest_artifact_version": "8.8.1-pv1"}),
+            )?;
+        }
+
+        for (name, status, extra) in [
             (
                 "update_check_reports_current_managed_resource",
-                available_app.as_str(),
-                ("current", json!({"latest_artifact_version": "8.8.0-pv1"})),
-                false,
+                "current",
+                json!({"latest_artifact_version": "8.8.0-pv1"}),
             ),
             (
                 "update_check_reports_revoked_managed_resource",
-                available_app.as_str(),
-                (
-                    "revoked",
-                    json!({
-                        "current_revocation": {
-                            "artifact_version": "8.8.0-pv1",
-                            "reason": "security vulnerability"
-                        },
-                        "latest_artifact_version": "8.8.1-pv1"
-                    }),
-                ),
-                false,
+                "revoked",
+                json!({
+                    "current_revocation": {
+                        "artifact_version": "8.8.0-pv1",
+                        "reason": "security vulnerability"
+                    },
+                    "latest_artifact_version": "8.8.1-pv1"
+                }),
             ),
             (
                 "update_check_reports_revoked_without_replacement",
-                available_app.as_str(),
-                (
-                    "revoked",
-                    json!({
-                        "resource": "frankenphp",
-                        "track": "8.4",
-                        "current_artifact_version": "8.4.8-pv1",
-                        "current_revocation": {
-                            "artifact_version": "8.4.8-pv1",
-                            "reason": "bad build"
-                        },
-                        "reason": "no replacement PHP pair"
-                    }),
-                ),
-                false,
+                "revoked",
+                json!({
+                    "resource": "frankenphp",
+                    "track": "8.4",
+                    "current_artifact_version": "8.4.8-pv1",
+                    "current_revocation": {
+                        "artifact_version": "8.4.8-pv1",
+                        "reason": "bad build"
+                    },
+                    "reason": "no replacement PHP pair"
+                }),
             ),
             (
                 "update_check_reports_blocked_managed_resource",
-                available_app.as_str(),
-                (
-                    "blocked",
-                    json!({
-                        "blocked_by": {
-                            "minimum_pv_version": "0.5.0",
-                            "current_pv_version": "0.1.0"
-                        }
-                    }),
-                ),
-                false,
+                "blocked",
+                json!({
+                    "blocked_by": {
+                        "minimum_pv_version": "0.5.0",
+                        "current_pv_version": "0.1.0"
+                    }
+                }),
             ),
             (
                 "update_check_reports_metadata_blocked_managed_resource",
-                available_app.as_str(),
-                ("blocked", json!({"reason": "no installable artifact"})),
-                false,
+                "blocked",
+                json!({"reason": "no installable artifact"}),
             ),
             (
                 "update_check_reports_failed_managed_resource",
-                available_app.as_str(),
-                ("failed", json!({"reason": "current pointer is missing"})),
-                false,
+                "failed",
+                json!({"reason": "current pointer is missing"}),
             ),
             (
                 "update_check_reports_unavailable_managed_resource",
-                available_app.as_str(),
-                (
-                    "unavailable",
-                    json!({"reason": "ambiguous artifact selection"}),
-                ),
-                false,
+                "unavailable",
+                json!({"reason": "ambiguous artifact selection"}),
             ),
-        ];
-
-        for (name, manifest, (status, extra), terminal) in cases {
-            let tempdir = tempdir()?;
-            let paths = test_paths(tempdir.path())?;
-            let environment =
-                TestEnvironment::new(&paths, ScriptedClient::default().with_text(manifest));
-            let mut arguments = vec!["update", "--check"];
-            if terminal {
-                environment.terminal_width.set(Some(100));
-                arguments.push("--no-color");
-            }
-
-            let output = environment.run_with_daemon(
-                &arguments,
-                [
-                    health_response(),
-                    managed_resource_status_response(
-                        status,
-                        paths.resources().join("redis/8.8/releases/8.8.0-pv1"),
-                        extra,
-                    ),
-                ],
-            )?;
-            assert_eq!(output.exit_code, ExitCode::SUCCESS, "{name}");
-            assert!(output.stderr.is_empty(), "{name}");
-            assert_update_snapshot(name, output);
+        ] {
+            check(name, &available_app, plain, status, extra)?;
         }
-
-        Ok(())
-    }
-
-    #[test]
-    fn update_check_json_reports_app_and_managed_resource_updates() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = test_paths(tempdir.path())?;
-        let environment = TestEnvironment::new(
-            &paths,
-            ScriptedClient::default().with_text(&check_manifest(
-                "99.0.0",
-                "5.0.0",
-                HELPER_PROTOCOL_VERSION,
-            )),
-        );
-
-        let output = environment.run_with_daemon(
-            &["update", "--check", "--json"],
-            [
-                health_response(),
-                managed_resource_update_check_response(
-                    paths.resources().join("redis/8.8/releases/8.8.0-pv1"),
-                ),
-            ],
-        )?;
-        assert_eq!(output.exit_code, ExitCode::SUCCESS);
-        assert!(output.stderr.is_empty());
-        assert_update_snapshot(
-            "update_check_json_reports_app_and_managed_resource_updates",
-            output,
-        );
-
         Ok(())
     }
 
@@ -544,8 +515,6 @@ mod update_tests {
 
         let output = run_pv(&["update", "--check"], &environment)?;
 
-        assert_eq!(output.exit_code, ExitCode::FAILURE);
-        assert!(output.stdout.is_empty());
         assert_debug_snapshot!(output);
 
         Ok(())
@@ -586,8 +555,7 @@ mod update_tests {
         ];
 
         for (name, daemon_responses, client) in cases {
-            let tempdir = tempdir()?;
-            let paths = test_paths(tempdir.path())?;
+            let (_tempdir, paths) = update_home()?;
             let environment = TestEnvironment::new(&paths, client.clone());
 
             let output = environment.run_with_daemon(&["update", "--check"], daemon_responses)?;
@@ -595,8 +563,6 @@ mod update_tests {
                 client.text_requests(),
                 [resources::app_update::default_app_update_manifest_url()]
             );
-            assert_eq!(output.exit_code, ExitCode::FAILURE, "{name}");
-            assert!(output.stdout.is_empty(), "{name}");
             assert_debug_snapshot!(name, output);
         }
 
@@ -605,44 +571,41 @@ mod update_tests {
 
     #[test]
     fn update_reports_current_app_without_restarting_daemon() -> anyhow::Result<()> {
-        for (name, terminal, job_summary) in [
-            (
-                "update_reports_current_app_without_restarting_daemon",
-                false,
-                "current",
-            ),
-            (
-                "update_on_a_terminal_renders_a_flow",
-                true,
-                "updated 2 artifact(s); reconciled: system ok",
-            ),
-        ] {
-            let (_tempdir, paths, layout) = installed_app()?;
-            let environment = TestEnvironment::new(
-                &paths,
-                ScriptedClient::default().with_text(&check_manifest(
-                    CURRENT_APP_VERSION,
-                    "5.0.0",
-                    HELPER_PROTOCOL_VERSION,
-                )),
-            );
-            let mut arguments = vec!["update"];
-            if terminal {
-                environment.terminal_width.set(Some(100));
-                arguments.push("--no-color");
+        for terminal in [false, true] {
+            for stale_registration in [false, true] {
+                let (name, job_summary) = if terminal {
+                    (
+                        "update_on_a_terminal_renders_a_flow",
+                        "updated 2 artifact(s); reconciled: system ok",
+                    )
+                } else {
+                    (
+                        "update_reports_current_app_without_restarting_daemon",
+                        "current",
+                    )
+                };
+                let (_tempdir, paths, layout) = installed_app()?;
+                let environment = TestEnvironment::new(
+                    &paths,
+                    ScriptedClient::default().with_text(&check_manifest(
+                        CURRENT_APP_VERSION,
+                        "5.0.0",
+                        HELPER_PROTOCOL_VERSION,
+                    )),
+                );
+                let output = environment.run_successful_update(
+                    job_response(job_summary),
+                    terminal,
+                    stale_registration,
+                )?;
+                assert_eq!(
+                    layout.active_release()?.as_deref(),
+                    Some(CURRENT_APP_VERSION)
+                );
+                assert!(environment.operations().is_empty(), "{name}");
+                assert!(environment.execs().is_empty(), "{name}");
+                assert_update_snapshot(name, output);
             }
-
-            let output = environment.run_with_daemon(&arguments, [job_response(job_summary)])?;
-
-            assert_eq!(output.exit_code, ExitCode::SUCCESS, "{name}");
-            assert!(!output.stderr.contains("error:"), "{name}");
-            assert_eq!(
-                layout.active_release()?,
-                Some(CURRENT_APP_VERSION.to_string())
-            );
-            assert!(environment.operations().is_empty(), "{name}");
-            assert!(environment.execs().is_empty(), "{name}");
-            assert_update_snapshot(name, output);
         }
 
         Ok(())
@@ -659,8 +622,8 @@ mod update_tests {
 
         assert_eq!(output.exit_code, ExitCode::SUCCESS);
         assert_eq!(
-            layout.active_release()?,
-            Some(CURRENT_APP_VERSION.to_string())
+            layout.active_release()?.as_deref(),
+            Some(CURRENT_APP_VERSION)
         );
         assert!(state::fs::path_is_file(
             &paths.app_release_helper(CURRENT_APP_VERSION)
@@ -703,8 +666,8 @@ mod update_tests {
                 .contains("requires a matching PV application update")
         );
         assert_eq!(
-            layout.active_release()?,
-            Some(CURRENT_APP_VERSION.to_string())
+            layout.active_release()?.as_deref(),
+            Some(CURRENT_APP_VERSION)
         );
         assert!(environment.operations().is_empty());
 
@@ -747,7 +710,6 @@ mod update_tests {
 
             let output = run_pv(&["update"], &environment)?;
 
-            assert_eq!(output.exit_code, ExitCode::FAILURE, "{name}");
             assert!(environment.operations().is_empty(), "{name}");
             assert!(update_temporary_files(&paths)?.is_empty(), "{name}");
             assert_update_snapshot(name, output);
@@ -757,72 +719,39 @@ mod update_tests {
     }
 
     #[test]
-    fn failed_helper_only_update_preserves_current_release_candidate() -> anyhow::Result<()> {
-        let (_tempdir, paths, _) = installed_app()?;
-        let manifest = helper_only_update_manifest();
-        let environment = TestEnvironment::new(&paths, helper_update_client(&manifest))
-            .with_installs([HelperInstall::Reject("authentication cancelled")]);
-
-        let output = run_pv(&["update"], &environment)?;
-
-        assert_eq!(output.exit_code, ExitCode::FAILURE);
-        assert_eq!(
-            state::fs::read_to_string(&paths.app_release_helper(CURRENT_APP_VERSION))?,
-            String::from_utf8(HELPER_BINARY.to_vec())?
-        );
-        let metadata = state::fs::read_to_string(
-            &paths
-                .app_release_helper(CURRENT_APP_VERSION)
-                .with_file_name("pv-helper.json"),
-        )?;
-        assert!(metadata.contains("\"version\": \"5.0.0\""));
-        assert_eq!(environment.operations().len(), 1);
-
-        Ok(())
-    }
-
-    #[test]
-    fn helper_only_promotion_failure_restores_registered_and_release_helpers() -> anyhow::Result<()>
-    {
-        let (_tempdir, paths, _) = installed_app()?;
-        let manifest = helper_only_update_manifest();
-        let release_helper = paths.app_release_helper(CURRENT_APP_VERSION);
-        let environment = TestEnvironment::new(&paths, helper_update_client(&manifest))
-            .with_installs([
+    fn failed_helper_only_update_preserves_registered_and_release_helpers() -> anyhow::Result<()> {
+        for installs in [
+            vec![HelperInstall::Reject("authentication cancelled")],
+            vec![
                 HelperInstall::BlockPromotion,
                 HelperInstall::UnblockPromotion,
-            ]);
+            ],
+        ] {
+            let (_tempdir, paths, _) = installed_app()?;
+            let attempts = installs.len();
+            let environment =
+                TestEnvironment::new(&paths, helper_update_client(&helper_only_update_manifest()))
+                    .with_installs(installs);
 
-        let output = run_pv(&["update"], &environment)?;
+            let output = run_pv(&["update"], &environment)?;
 
-        assert_eq!(output.exit_code, ExitCode::FAILURE);
-        let operations = environment.operations();
-        assert_eq!(
-            environment.helper_status.borrow().as_ref(),
-            Some(&PrivilegedHelperStatus {
-                version: PRIVILEGED_HELPER_VERSION.to_string(),
-                protocol_version: platform::HELPER_PROTOCOL_VERSION,
-                owner_uid: 501,
-            }),
-            "output: {output:?}; operations: {operations:?}"
-        );
-        assert_eq!(
-            state::fs::read_to_string(&release_helper)?,
-            String::from_utf8(HELPER_BINARY.to_vec())?
-        );
-        let metadata_path = release_helper.with_file_name("pv-helper.json");
-        assert!(
-            state::fs::path_is_file(&metadata_path)?,
-            "output: {output:?}; operations: {operations:?}"
-        );
-        assert!(state::fs::read_to_string(&metadata_path)?.contains("\"version\": \"5.0.0\""));
-        assert_eq!(operations.len(), 2);
-        assert!(
-            state::fs::read_dir_paths(paths.downloads())?
-                .iter()
-                .all(|path| !path.file_name().unwrap_or("").contains("helper-rollback"))
-        );
-
+            assert_eq!(output.exit_code, ExitCode::FAILURE);
+            assert_eq!(environment.operations().len(), attempts, "{output:?}");
+            assert_eq!(
+                environment.helper_status.borrow().as_ref(),
+                Some(&current_helper())
+            );
+            let release_helper = paths.app_release_helper(CURRENT_APP_VERSION);
+            assert_eq!(fs_err::read(&release_helper)?, HELPER_BINARY);
+            let metadata =
+                state::fs::read_to_string(&release_helper.with_file_name("pv-helper.json"))?;
+            assert!(metadata.contains("\"version\": \"5.0.0\""));
+            assert!(
+                state::fs::read_dir_paths(paths.downloads())?
+                    .iter()
+                    .all(|path| !path.file_name().unwrap_or("").contains("helper-rollback"))
+            );
+        }
         Ok(())
     }
 
@@ -858,8 +787,8 @@ mod update_tests {
 
         assert_eq!(output.exit_code, ExitCode::SUCCESS);
         assert_eq!(
-            layout.active_release()?,
-            Some(CURRENT_APP_VERSION.to_string())
+            layout.active_release()?.as_deref(),
+            Some(CURRENT_APP_VERSION)
         );
         let operations = environment.operations();
         assert_eq!(operations.len(), 1);
@@ -888,13 +817,7 @@ mod update_tests {
         let output = run_pv(&["update"], &environment)?;
 
         assert_eq!(output.exit_code, ExitCode::FAILURE);
-        assert_eq!(
-            layout.active_release()?,
-            Some(CURRENT_APP_VERSION.to_string())
-        );
-        assert!(!state::fs::path_entry_exists(
-            &paths.app_release_binary("99.0.0")
-        )?);
+        assert_original_app(&paths, &layout)?;
         assert_eq!(environment.operations(), ["remove helper"]);
         assert!(output.stderr.contains("authentication cancelled"));
 
@@ -904,72 +827,48 @@ mod update_tests {
     #[test]
     fn update_downloads_and_activates_new_app_then_reexecs_managed_resource_continuation()
     -> anyhow::Result<()> {
-        // (snapshot, terminal, LaunchAgent still names an old binary)
-        for (name, terminal, stale_launch_agent) in [
-            (
-                "update_downloads_and_activates_new_app_then_reexecs_managed_resource_continuation",
-                false,
-                false,
-            ),
-            (
-                "update_on_a_terminal_forwards_no_color_to_the_continuation",
-                true,
-                false,
-            ),
-            (
-                "update_reloads_stale_launch_agent_before_restarting_updated_app",
-                false,
-                true,
-            ),
-        ] {
-            let tempdir = tempdir()?;
-            let paths = test_paths(tempdir.path())?;
-            let layout = install_current_release(&paths)?;
-            let launch_agent_program = if stale_launch_agent {
-                tempdir.path().join("old-pv")
-            } else {
-                paths.active_pv_binary()
-            };
-            write_launch_agent(&paths, &launch_agent_program)?;
-            let environment = TestEnvironment::new(&paths, new_app_client());
-            let mut arguments = vec!["update"];
-            let mut continuation = vec!["internal:update-managed-resources".to_string()];
-            if terminal {
-                environment.terminal_width.set(Some(100));
-                arguments.push("--no-color");
-                continuation.push("--no-color".to_string());
+        for terminal in [false, true] {
+            for stale_registration in [false, true] {
+                let (_tempdir, paths, layout) = installed_app()?;
+                // Activation prunes the older release and retains the one it replaced.
+                let old_source = paths.downloads().join("pv-0.0.9");
+                write_bytes(&old_source, b"pv 0.0.9\n")?;
+                layout.install_release_binary("0.0.9", &old_source)?;
+                let environment = TestEnvironment::new(&paths, new_app_client());
+                let mut continuation = vec!["internal:update-managed-resources".to_string()];
+                let name = if terminal {
+                    continuation.push("--no-color".to_string());
+                    "update_on_a_terminal_forwards_no_color_to_the_continuation"
+                } else {
+                    "update_downloads_and_activates_new_app_then_reexecs_managed_resource_continuation"
+                };
+                let output = environment.run_successful_update(
+                    health_response(),
+                    terminal,
+                    stale_registration,
+                )?;
+                let mut releases = state::fs::read_dir_paths(&paths.app_releases_dir())?
+                    .into_iter()
+                    .map(|path| path.file_name().unwrap_or("").to_string())
+                    .collect::<Vec<_>>();
+                releases.sort();
+                assert_eq!(releases, [CURRENT_APP_VERSION, "99.0.0"]);
+
+                assert_eq!(layout.active_release()?.as_deref(), Some("99.0.0"));
+                assert_eq!(
+                    state::fs::read_to_string(&paths.app_release_binary("99.0.0"))?,
+                    "pv 99.0.0\n"
+                );
+                assert_eq!(environment.operations(), restart_operations(&paths));
+                assert_eq!(
+                    environment.execs(),
+                    vec![(
+                        paths.active_pv_binary().as_std_path().to_path_buf(),
+                        continuation
+                    )]
+                );
+                assert_update_snapshot(name, (output, releases));
             }
-
-            let output = environment.run_with_daemon(&arguments, [health_response()])?;
-            let mut releases = state::fs::read_dir_paths(&paths.app_releases_dir())?
-                .into_iter()
-                .map(|path| path.file_name().unwrap_or("").to_string())
-                .collect::<Vec<_>>();
-            releases.sort();
-
-            assert_eq!(output.exit_code, ExitCode::SUCCESS, "{name}");
-            assert!(output.stderr.is_empty(), "{name}");
-            assert_eq!(layout.active_release()?, Some("99.0.0".to_string()));
-            assert_eq!(
-                state::fs::read_to_string(&paths.app_release_binary("99.0.0"))?,
-                "pv 99.0.0\n"
-            );
-            assert_eq!(
-                environment.operations(),
-                vec![
-                    format!("bootout {DAEMON_REGISTRATION_LABEL}"),
-                    format!("bootstrap {}", daemon_registration_path(&paths)),
-                    format!("kickstart {DAEMON_REGISTRATION_LABEL}"),
-                ]
-            );
-            assert_eq!(
-                environment.execs(),
-                vec![(
-                    paths.active_pv_binary().as_std_path().to_path_buf(),
-                    continuation
-                )]
-            );
-            assert_update_snapshot(name, (output, releases));
         }
 
         Ok(())
@@ -986,10 +885,10 @@ mod update_tests {
         let output = environment.run_with_daemon(&["update"], [health_response()])?;
 
         assert_eq!(output.exit_code, ExitCode::SUCCESS);
-        assert_eq!(layout.active_release()?, Some("99.0.0".to_string()));
+        assert_eq!(layout.active_release()?.as_deref(), Some("99.0.0"));
         assert_eq!(
-            state::fs::read_to_string(&paths.app_release_helper("99.0.0"))?,
-            String::from_utf8(HELPER_BINARY.to_vec())?
+            fs_err::read(paths.app_release_helper("99.0.0"))?,
+            HELPER_BINARY
         );
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&state::fs::read_to_string(
@@ -1051,8 +950,6 @@ mod update_tests {
                 )],
             )?;
 
-            assert_eq!(output.exit_code, ExitCode::SUCCESS, "{name}");
-            assert!(!output.stderr.contains("error:"), "{name}");
             assert!(environment.operations().is_empty(), "{name}");
             assert_update_snapshot(name, output);
         }
@@ -1069,15 +966,8 @@ mod update_tests {
         let output = environment.run_with_daemon(&["update"], [health_response()])?;
 
         assert_eq!(output.exit_code, ExitCode::SUCCESS);
-        assert_eq!(layout.active_release()?, Some("99.0.0".to_string()));
-        assert_eq!(
-            environment.operations(),
-            vec![
-                format!("bootout {DAEMON_REGISTRATION_LABEL}"),
-                format!("bootstrap {}", daemon_registration_path(&paths)),
-                format!("kickstart {DAEMON_REGISTRATION_LABEL}"),
-            ]
-        );
+        assert_eq!(layout.active_release()?.as_deref(), Some("99.0.0"));
+        assert_eq!(environment.operations(), restart_operations(&paths));
 
         Ok(())
     }
@@ -1094,7 +984,7 @@ mod update_tests {
         let jobs_lock = state::JobsLock::acquire(&paths);
 
         assert_eq!(output.exit_code, ExitCode::SUCCESS);
-        assert_eq!(layout.active_release()?, Some("99.0.0".to_string()));
+        assert_eq!(layout.active_release()?.as_deref(), Some("99.0.0"));
         assert_eq!(
             environment.operations(),
             vec![
@@ -1114,72 +1004,22 @@ mod update_tests {
     }
 
     #[test]
-    fn update_normalizes_stale_launch_agent_without_restarting_when_current() -> anyhow::Result<()>
-    {
-        let tempdir = tempdir()?;
-        let paths = test_paths(tempdir.path())?;
-        let layout = install_current_release(&paths)?;
-        write_launch_agent(&paths, &tempdir.path().join("old-pv"))?;
-        let environment = TestEnvironment::new(
-            &paths,
-            ScriptedClient::default().with_text(&check_manifest(
-                CURRENT_APP_VERSION,
-                "5.0.0",
-                HELPER_PROTOCOL_VERSION,
-            )),
-        );
-
-        let output = environment.run_with_daemon(&["update"], [job_response("current")])?;
-        let plist = state::fs::read_to_string(&daemon_registration_path(&paths))?;
-        let parsed = DaemonRegistrationConfig::parse(&plist);
-
-        assert_eq!(output.exit_code, ExitCode::SUCCESS);
-        assert!(!output.stderr.contains("error:"));
-        assert_eq!(
-            layout.active_release()?,
-            Some(CURRENT_APP_VERSION.to_string())
-        );
-        assert!(environment.operations().is_empty());
-        assert_eq!(
-            parsed,
-            Some(DaemonRegistrationConfig::new(
-                paths.active_pv_binary(),
-                paths.logs().join("launchd.out.log"),
-                paths.logs().join("launchd.err.log"),
-            ))
-        );
-        assert_update_snapshot(
-            "update_normalizes_stale_launch_agent_without_restarting_when_current",
-            output,
-        );
-
-        Ok(())
-    }
-
-    #[test]
     fn update_commands_reject_held_locks_before_any_work() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = test_paths(tempdir.path())?;
+        let (_tempdir, paths) = update_home()?;
         let environment = TestEnvironment::new(&paths, PanickingClient);
 
         let update_lock = state::UpdateLock::acquire(&paths)?;
+        let blocked = "update_lock_blocks_check_and_continuation";
         for (name, arguments) in [
             (
                 "update_rejects_concurrent_update_lock_before_fetching_manifest",
                 &["update"][..],
             ),
-            (
-                "update_check_rejects_update_lock_before_daemon_or_manifest",
-                &["update", "--check"][..],
-            ),
-            (
-                "internal_managed_resource_continuation_rejects_update_lock_before_daemon",
-                &["internal:update-managed-resources"][..],
-            ),
+            (blocked, &["update", "--check"][..]),
+            (blocked, &["internal:update-managed-resources"][..]),
         ] {
             let output = run_pv(arguments, &environment)?;
 
-            assert_eq!(output.exit_code, ExitCode::FAILURE, "{name}");
             assert!(
                 output.stderr.contains(paths.update_lock().as_str()),
                 "{name}"
@@ -1203,7 +1043,6 @@ mod update_tests {
         drop(state::UpdateLock::acquire(&paths)?);
         drop(jobs_lock);
 
-        assert_eq!(output.exit_code, ExitCode::FAILURE);
         assert!(output.stderr.contains(paths.jobs_lock().as_str()));
         assert_update_snapshot(
             "update_rejects_concurrent_jobs_lock_before_fetching_manifest",
@@ -1251,15 +1090,7 @@ mod update_tests {
             let output = run_pv(&["update"], &environment)?;
             let temporary_downloads = update_temporary_files(&paths)?;
 
-            assert_eq!(output.exit_code, ExitCode::FAILURE, "{name}");
-            assert_eq!(output.stdout, "PV update\n", "{name}");
-            assert_eq!(
-                layout.active_release()?,
-                Some(CURRENT_APP_VERSION.to_string())
-            );
-            assert!(!state::fs::path_entry_exists(
-                &paths.app_release_binary("99.0.0")
-            )?);
+            assert_original_app(&paths, &layout)?;
             assert!(temporary_downloads.is_empty(), "{name}");
             assert_update_snapshot(name, output);
         }
@@ -1269,19 +1100,42 @@ mod update_tests {
 
     #[test]
     fn update_rolls_back_when_daemon_health_fails_after_activation() -> anyhow::Result<()> {
-        for (name, version) in [
-            (
-                "update_rolls_back_when_daemon_health_fails_after_activation",
-                daemon::PROTOCOL_VERSION,
-            ),
-            (
-                "update_rolls_back_protocol_mismatch_health_error_after_activation",
-                daemon::PROTOCOL_VERSION + 1,
-            ),
+        enum Marker {
+            Missing,
+            Stale,
+            Fresh,
+        }
+        let current = daemon::PROTOCOL_VERSION;
+        for (version, marker) in [
+            (current, Marker::Missing),
+            (current + 1, Marker::Missing),
+            (current, Marker::Stale),
+            (current, Marker::Fresh),
         ] {
             let (_tempdir, paths, layout) = installed_app()?;
-            let environment = TestEnvironment::new(&paths, new_app_client());
-
+            let mut environment = TestEnvironment::new(&paths, new_app_client());
+            let mut name = "update_rolls_back_when_daemon_health_fails_after_activation";
+            match marker {
+                Marker::Missing => {}
+                Marker::Stale => state::fs::write_sensitive_file(
+                    &paths.daemon_startup_error(),
+                    r#"{"kind":"migration_failed","message":"stale migration failure"}"#,
+                )?,
+                Marker::Fresh => {
+                    name = "update_reports_migration_failure_marker_after_health_failure";
+                    environment = environment.on_first_kickstart(|paths| {
+                        let failure = json!({
+                            "kind": "migration_failed",
+                            "message": "migration 7 (resource_port_roles) failed"
+                        });
+                        state::fs::write_sensitive_file(
+                            &paths.daemon_startup_error(),
+                            &failure.to_string(),
+                        )?;
+                        Ok(())
+                    });
+                }
+            }
             let output = environment.run_with_daemon(
                 &["update"],
                 [
@@ -1290,25 +1144,12 @@ mod update_tests {
                 ],
             )?;
 
-            assert_eq!(output.exit_code, ExitCode::FAILURE);
-            assert_eq!(
-                layout.active_release()?,
-                Some(CURRENT_APP_VERSION.to_string())
-            );
-            assert!(!state::fs::path_entry_exists(
-                &paths.app_release_binary("99.0.0")
-            )?);
+            assert_original_app(&paths, &layout)?;
             assert_eq!(
                 environment.operations(),
-                vec![
-                    format!("bootout {DAEMON_REGISTRATION_LABEL}"),
-                    format!("bootstrap {}", daemon_registration_path(&paths)),
-                    format!("kickstart {DAEMON_REGISTRATION_LABEL}"),
-                    format!("bootout {DAEMON_REGISTRATION_LABEL}"),
-                    format!("bootstrap {}", daemon_registration_path(&paths)),
-                    format!("kickstart {DAEMON_REGISTRATION_LABEL}"),
-                ]
+                [restart_operations(&paths), restart_operations(&paths)].concat()
             );
+            assert!(!output.stderr.contains("stale migration failure"), "{name}");
             assert_update_snapshot(name, output);
         }
 
@@ -1355,16 +1196,8 @@ mod update_tests {
         daemon.shutdown().await?;
         let (output, daemon_requests, operations) = update??;
 
-        assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
-        assert_eq!(layout.active_release()?, Some("99.0.0".to_string()));
-        assert_eq!(
-            operations,
-            vec![
-                format!("bootout {DAEMON_REGISTRATION_LABEL}"),
-                format!("bootstrap {}", daemon_registration_path(&paths)),
-                format!("kickstart {DAEMON_REGISTRATION_LABEL}"),
-            ]
-        );
+        assert_eq!(layout.active_release()?.as_deref(), Some("99.0.0"));
+        assert_eq!(operations, restart_operations(&paths));
         assert_eq!(
             daemon_requests,
             vec![json!({
@@ -1394,18 +1227,13 @@ mod update_tests {
             ],
         )?;
 
-        assert_eq!(output.exit_code, ExitCode::FAILURE);
         assert_eq!(
-            layout.active_release()?,
-            Some(CURRENT_APP_VERSION.to_string())
+            layout.active_release()?.as_deref(),
+            Some(CURRENT_APP_VERSION)
         );
         assert_eq!(
             environment.helper_status.borrow().as_ref(),
-            Some(&PrivilegedHelperStatus {
-                version: PRIVILEGED_HELPER_VERSION.to_string(),
-                protocol_version: platform::HELPER_PROTOCOL_VERSION,
-                owner_uid: 501,
-            })
+            Some(&current_helper())
         );
         let operations = environment.operations();
         assert!(operations.iter().any(|operation| {
@@ -1445,18 +1273,13 @@ mod update_tests {
             .map_err(|error| anyhow::anyhow!("failed to restore bin permissions: {error}"))?;
         let output = result?;
 
-        assert_eq!(output.exit_code, ExitCode::FAILURE);
         assert_eq!(
-            layout.active_release()?,
-            Some(CURRENT_APP_VERSION.to_string())
+            layout.active_release()?.as_deref(),
+            Some(CURRENT_APP_VERSION)
         );
         assert_eq!(
             environment.helper_status.borrow().as_ref(),
-            Some(&PrivilegedHelperStatus {
-                version: PRIVILEGED_HELPER_VERSION.to_string(),
-                protocol_version: platform::HELPER_PROTOCOL_VERSION,
-                owner_uid: 501,
-            })
+            Some(&current_helper())
         );
         assert!(state::fs::path_entry_exists(
             &paths.app_release_binary("99.0.0")
@@ -1484,8 +1307,7 @@ mod update_tests {
             [daemon_error_response("updated daemon boot failed")],
         )?;
 
-        assert_eq!(output.exit_code, ExitCode::FAILURE);
-        assert_eq!(layout.active_release()?, Some("99.0.0".to_string()));
+        assert_eq!(layout.active_release()?.as_deref(), Some("99.0.0"));
         assert_eq!(
             environment.helper_status.borrow().as_ref(),
             Some(&PrivilegedHelperStatus {
@@ -1528,10 +1350,9 @@ mod update_tests {
             [daemon_error_response("updated daemon boot failed")],
         )?;
 
-        assert_eq!(output.exit_code, ExitCode::FAILURE);
         assert_eq!(
-            layout.active_release()?,
-            Some(CURRENT_APP_VERSION.to_string())
+            layout.active_release()?.as_deref(),
+            Some(CURRENT_APP_VERSION)
         );
         assert_rollback_helper_retained(&paths)?;
         assert_update_snapshot(
@@ -1551,8 +1372,7 @@ mod update_tests {
         let output = environment
             .run_with_daemon(&["update"], [daemon_error_response("daemon boot failed")])?;
 
-        assert_eq!(output.exit_code, ExitCode::FAILURE);
-        assert_eq!(layout.active_release()?, Some("99.0.0".to_string()));
+        assert_eq!(layout.active_release()?.as_deref(), Some("99.0.0"));
         assert_update_snapshot("update_reports_rollback_symlink_restore_failure", output);
 
         Ok(())
@@ -1571,66 +1391,11 @@ mod update_tests {
             ],
         )?;
 
-        assert_eq!(output.exit_code, ExitCode::FAILURE);
-        assert_eq!(
-            layout.active_release()?,
-            Some(CURRENT_APP_VERSION.to_string())
-        );
-        assert!(!state::fs::path_entry_exists(
-            &paths.app_release_binary("99.0.0")
-        )?);
+        assert_original_app(&paths, &layout)?;
         assert_update_snapshot(
             "update_reports_rollback_daemon_restart_failure_after_restore",
             output,
         );
-
-        Ok(())
-    }
-
-    #[test]
-    fn update_reports_only_a_fresh_startup_failure_marker_after_health_failure()
-    -> anyhow::Result<()> {
-        for (name, stale_marker) in [
-            (
-                "update_reports_migration_failure_marker_after_health_failure",
-                false,
-            ),
-            (
-                "update_ignores_stale_startup_failure_marker_after_health_failure",
-                true,
-            ),
-        ] {
-            let (_tempdir, paths, layout) = installed_app()?;
-            if stale_marker {
-                state::fs::write_sensitive_file(
-                    &paths.daemon_startup_error(),
-                    r#"{"kind":"migration_failed","message":"stale migration failure"}"#,
-                )?;
-            }
-            let mut environment = TestEnvironment::new(&paths, new_app_client());
-            if !stale_marker {
-                environment = environment.on_first_kickstart(|paths|{state::fs::write_sensitive_file(&paths.daemon_startup_error(),r#"{"kind":"migration_failed","message":"migration 7 (resource_port_roles) failed"}"#)?; Ok(())});
-            }
-
-            let output = environment.run_with_daemon(
-                &["update"],
-                [
-                    daemon_error_response("daemon boot failed"),
-                    health_response(),
-                ],
-            )?;
-
-            assert_eq!(output.exit_code, ExitCode::FAILURE, "{name}");
-            assert_eq!(
-                layout.active_release()?,
-                Some(CURRENT_APP_VERSION.to_string())
-            );
-            assert!(!state::fs::path_entry_exists(
-                &paths.app_release_binary("99.0.0")
-            )?);
-            assert!(!output.stderr.contains("stale migration failure"), "{name}");
-            assert_update_snapshot(name, output);
-        }
 
         Ok(())
     }
@@ -1665,46 +1430,19 @@ mod update_tests {
         ];
 
         for (name, active_version, prepare) in cases {
-            let tempdir = tempdir()?;
-            let paths = test_paths(tempdir.path())?;
+            let (_tempdir, paths) = update_home()?;
             let layout = prepare(&paths)?;
             let environment = TestEnvironment::new(&paths, PanickingClient);
 
             let output = run_pv(&["update"], &environment)?;
 
-            assert_eq!(output.exit_code, ExitCode::FAILURE, "{name}");
             assert_eq!(
-                layout.active_release()?,
-                Some(active_version.to_string()),
+                layout.active_release()?.as_deref(),
+                Some(active_version),
                 "{name}"
             );
             assert_update_snapshot(name, output);
         }
-
-        Ok(())
-    }
-
-    #[test]
-    fn update_prunes_older_app_releases_after_success() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = test_paths(tempdir.path())?;
-        let layout = install_current_release(&paths)?;
-        let old_source = paths.downloads().join("pv-0.0.9");
-        write_bytes(&old_source, b"pv 0.0.9\n")?;
-        layout.install_release_binary("0.0.9", &old_source)?;
-        write_launch_agent(&paths, &paths.active_pv_binary())?;
-        let environment = TestEnvironment::new(&paths, new_app_client());
-
-        let output = environment.run_with_daemon(&["update"], [health_response()])?;
-        let mut releases = state::fs::read_dir_paths(&paths.app_releases_dir())?
-            .into_iter()
-            .map(|path| path.file_name().unwrap_or("").to_string())
-            .collect::<Vec<_>>();
-        releases.sort();
-
-        assert_eq!(output.exit_code, ExitCode::SUCCESS);
-        assert_eq!(layout.active_release()?, Some("99.0.0".to_string()));
-        assert_eq!(releases, vec![CURRENT_APP_VERSION, "99.0.0"]);
 
         Ok(())
     }
@@ -1729,17 +1467,9 @@ mod update_tests {
 
     type Exchange = (DaemonCommand, String);
 
-    fn managed_resource_update_check_response(current_artifact_path: impl AsRef<Path>) -> Exchange {
-        managed_resource_status_response(
-            "update_available",
-            current_artifact_path,
-            json!({"latest_artifact_version": "8.8.1-pv1"}),
-        )
-    }
-
     fn managed_resource_status_response(
+        paths: &PvPaths,
         status: &str,
-        current_artifact_path: impl AsRef<Path>,
         extra: serde_json::Value,
     ) -> Exchange {
         let mut resource = json!({
@@ -1747,7 +1477,7 @@ mod update_tests {
             "resource": "redis",
             "track": "8.8",
             "current_artifact_version": "8.8.0-pv1",
-            "current_artifact_path": current_artifact_path.as_ref().to_string_lossy(),
+            "current_artifact_path": paths.resources().join("redis/8.8/releases/8.8.0-pv1"),
             "latest_artifact_version": null,
             "current_revocation": null,
             "latest_revocation": null,
@@ -1840,15 +1570,14 @@ mod update_tests {
         Ok(layout)
     }
 
-    fn test_paths(root: &Utf8Path) -> anyhow::Result<PvPaths> {
-        let paths = PvPaths::for_home(root.join("home"));
+    fn update_home() -> anyhow::Result<(Utf8TempDir, PvPaths)> {
+        let (directory, paths) = test_home()?;
         state::fs::ensure_layout(&paths)?;
-        Ok(paths)
+        Ok((directory, paths))
     }
 
     fn installed_app() -> anyhow::Result<(Utf8TempDir, PvPaths, AppReleaseLayout)> {
-        let directory = tempdir()?;
-        let paths = test_paths(directory.path())?;
+        let (directory, paths) = update_home()?;
         let layout = install_current_release(&paths)?;
         write_launch_agent(&paths, &paths.active_pv_binary())?;
         Ok((directory, paths, layout))
@@ -1887,11 +1616,7 @@ mod update_tests {
     }
 
     fn write_conflicting_launch_agent(paths: &PvPaths) -> anyhow::Result<()> {
-        let config = DaemonRegistrationConfig::new(
-            paths.active_pv_binary(),
-            paths.logs().join("launchd.out.log"),
-            paths.logs().join("launchd.err.log"),
-        );
+        let config = DaemonRegistrationConfig::for_paths(paths);
         let content = config.render()?.replace("<!-- Managed by PV -->\n", "");
         state::fs::write_sensitive_file(&daemon_registration_path(paths), &content)?;
 
@@ -1902,6 +1627,33 @@ mod update_tests {
         paths
             .home()
             .join("Library/LaunchAgents/com.prvious.pv.daemon.plist")
+    }
+
+    fn restart_operations(paths: &PvPaths) -> [String; 3] {
+        [
+            format!("bootout {DAEMON_REGISTRATION_LABEL}"),
+            format!("bootstrap {}", daemon_registration_path(paths)),
+            format!("kickstart {DAEMON_REGISTRATION_LABEL}"),
+        ]
+    }
+
+    fn assert_original_app(paths: &PvPaths, layout: &AppReleaseLayout) -> anyhow::Result<()> {
+        assert_eq!(
+            layout.active_release()?.as_deref(),
+            Some(CURRENT_APP_VERSION)
+        );
+        assert!(!state::fs::path_entry_exists(
+            &paths.app_release_binary("99.0.0")
+        )?);
+        Ok(())
+    }
+
+    fn current_helper() -> PrivilegedHelperStatus {
+        PrivilegedHelperStatus {
+            version: PRIVILEGED_HELPER_VERSION.to_string(),
+            protocol_version: HELPER_PROTOCOL_VERSION,
+            owner_uid: 501,
+        }
     }
 
     fn assert_rollback_helper_retained(paths: &PvPaths) -> anyhow::Result<()> {

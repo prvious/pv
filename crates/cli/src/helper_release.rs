@@ -9,28 +9,13 @@ const HELPER_METADATA_FILE_NAME: &str = "pv-helper.json";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct HelperReleaseMetadata {
-    version: String,
-    protocol_version: u32,
-    sha256: String,
+pub struct HelperReleaseMetadata {
+    pub version: String,
+    pub protocol_version: u32,
+    pub sha256: String,
 }
 
 impl HelperReleaseMetadata {
-    pub(crate) fn new(
-        version: impl Into<String>,
-        protocol_version: u32,
-        sha256: impl Into<String>,
-    ) -> Result<Self, CliError> {
-        let metadata = Self {
-            version: version.into(),
-            protocol_version,
-            sha256: sha256.into(),
-        };
-        metadata.validate(Utf8Path::new(HELPER_METADATA_FILE_NAME))?;
-
-        Ok(metadata)
-    }
-
     pub(crate) fn read(helper_path: &Utf8Path) -> Result<Self, ExecuteError> {
         let metadata_path = metadata_path(helper_path);
         let content = state::fs::read_to_string(&metadata_path)?;
@@ -49,18 +34,6 @@ impl HelperReleaseMetadata {
         state::fs::write_sensitive_file(&metadata_path, &content)?;
 
         Ok(())
-    }
-
-    pub(crate) fn version(&self) -> &str {
-        &self.version
-    }
-
-    pub(crate) const fn protocol_version(&self) -> u32 {
-        self.protocol_version
-    }
-
-    pub(crate) fn sha256(&self) -> &str {
-        &self.sha256
     }
 
     pub(crate) fn matches_status(&self, status: &PrivilegedHelperStatus) -> bool {

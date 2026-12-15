@@ -43,11 +43,6 @@ struct SetupPlan {
     failures: Vec<String>,
 }
 
-struct PrivilegedHelperCandidate {
-    path: Utf8PathBuf,
-    metadata: HelperReleaseMetadata,
-}
-
 pub(crate) fn setup(
     args: SetupArgs,
     environment: &impl Environment,
@@ -68,9 +63,7 @@ pub(crate) fn setup(
     install_command_shims(environment, &paths)?;
     let plan = refresh_setup_artifact_manifest(environment, &paths, streams)?;
 
-    let helper_candidate = privileged_helper_candidate(environment, &paths)?;
-    let helper_installation_required =
-        privileged_helper_installation_required(environment, &helper_candidate)?;
+    let helper_installation_required = helper_to_install(environment, &paths)?.is_some();
     if args.non_interactive && helper_installation_required {
         return Err(CliError::SetupHelperRequiresAuthentication.into());
     }
@@ -90,11 +83,7 @@ pub(crate) fn setup(
     }
 
     let _helper_lifecycle_lock = state::HelperLifecycleLock::acquire(&paths)?;
-    if ensure_privileged_helper(environment, &paths, helper_installation_required, streams)?
-        != ExitCode::SUCCESS
-    {
-        return Ok(ExitCode::FAILURE);
-    }
+    ensure_privileged_helper(environment, &paths, helper_installation_required, streams)?;
     let mut replay = Ok(());
     if edit_shell_integration(Some(&args), environment, &paths, streams)? != ExitCode::SUCCESS {
         return Ok(ExitCode::FAILURE);
@@ -474,17 +463,6 @@ fn run_required_step(
     Ok(false)
 }
 
-fn privileged_helper_installation_required(
-    environment: &impl Environment,
-    candidate: &PrivilegedHelperCandidate,
-) -> Result<bool, ExecuteError> {
-    match environment.privileged_helper_status() {
-        Ok(status) => Ok(!candidate.metadata.matches_status(&status)),
-        Err(error) if helper_status_error_is_repairable(&error) => Ok(true),
-        Err(error) => Err(error.into()),
-    }
-}
-
 fn helper_status_error_is_repairable(error: &platform::PlatformError) -> bool {
     matches!(
         error,
@@ -501,86 +479,65 @@ fn helper_status_error_is_repairable(error: &platform::PlatformError) -> bool {
 fn ensure_privileged_helper(
     environment: &impl Environment,
     paths: &PvPaths,
-    installation_required: bool,
+    installation_authorized: bool,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
-    let candidate = privileged_helper_candidate(environment, paths)?;
-    let current_installation_required =
-        privileged_helper_installation_required(environment, &candidate)?;
-    if !current_installation_required {
-        let status = environment.privileged_helper_status()?;
-        if streams.out.surface.decorated {
-            streams
-                .out
-                .flow_step(Mark::Success, "Administrator helper installed")?;
-            streams.out.detail(format!(
-                "{} (protocol {})",
-                status.version, status.protocol_version
-            ))?;
-        } else {
-            streams.out.flow_step(
-                Mark::Done,
+) -> Result<(), ExecuteError> {
+    // Check again under the lifecycle lock. A new need for authentication must
+    // go back through setup's confirmation and non-interactive checks.
+    let (status, label, warning) =
+        if let Some((path, metadata)) = helper_to_install(environment, paths)? {
+            if !installation_authorized {
+                return Err(platform::PlatformError::PrivilegedHelperInstallation(
+                    "privileged-helper state changed during setup; rerun `pv setup`".to_string(),
+                )
+                .into());
+            }
+            super::write_administrator_step(
+                &mut streams.err,
+                streams.out.surface.decorated,
                 format!(
-                    "Privileged helper: current {} (protocol {})",
-                    status.version, status.protocol_version
+                    "Installing administrator helper {} (protocol {})",
+                    metadata.version, metadata.protocol_version
                 ),
+            );
+            let outcome = environment.install_privileged_helper(
+                &path,
+                &paths.config().join("helper"),
+                &metadata,
             )?;
-        }
-
-        return Ok(ExitCode::SUCCESS);
-    }
-    if !installation_required {
-        return Err(platform::PlatformError::PrivilegedHelperInstallation(
-            "privileged-helper state changed during setup; rerun `pv setup`".to_string(),
-        )
-        .into());
-    }
-    super::write_administrator_step(
-        &mut streams.err,
-        streams.out.surface.decorated,
-        format!(
-            "Installing administrator helper {} (protocol {})",
-            candidate.metadata.version(),
-            candidate.metadata.protocol_version()
-        ),
-    );
-    let prepared_directory = paths.config().join("helper");
-    let install_outcome = environment.install_privileged_helper(
-        &candidate.path,
-        &prepared_directory,
-        candidate.metadata.sha256(),
-        candidate.metadata.version(),
-        candidate.metadata.protocol_version(),
-    )?;
-    let status = install_outcome.status();
+            (
+                outcome.status,
+                "Installed privileged helper",
+                outcome.cleanup_warning,
+            )
+        } else {
+            (
+                environment.privileged_helper_status()?,
+                "Privileged helper: current",
+                None,
+            )
+        };
+    let version = format!("{} (protocol {})", status.version, status.protocol_version);
     if streams.out.surface.decorated {
         streams
             .out
             .flow_step(Mark::Success, "Administrator helper installed")?;
-        streams.out.detail(format!(
-            "{} (protocol {})",
-            status.version, status.protocol_version
-        ))?;
+        streams.out.detail(version)?;
     } else {
-        streams.out.flow_step(
-            Mark::Done,
-            format!(
-                "Installed privileged helper {} (protocol {})",
-                status.version, status.protocol_version,
-            ),
-        )?;
+        streams
+            .out
+            .flow_step(Mark::Done, format!("{label} {version}"))?;
     }
-    if let Some(warning) = install_outcome.cleanup_warning() {
-        let _ = streams.err.warning(warning);
+    if let Some(warning) = warning {
+        let _ = streams.err.warning(&warning);
     }
-
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
-fn privileged_helper_candidate(
+fn helper_to_install(
     environment: &impl Environment,
     paths: &PvPaths,
-) -> Result<PrivilegedHelperCandidate, ExecuteError> {
+) -> Result<Option<(Utf8PathBuf, HelperReleaseMetadata)>, ExecuteError> {
     let layout = state::AppReleaseLayout::new(paths.clone());
     let path = if let Some(active_version) = layout.active_release()? {
         paths.app_release_helper(&active_version)
@@ -598,7 +555,13 @@ fn privileged_helper_candidate(
     }
     let metadata = HelperReleaseMetadata::read(&path)?;
 
-    Ok(PrivilegedHelperCandidate { path, metadata })
+    match environment.privileged_helper_status() {
+        Ok(status) if metadata.matches_status(&status) => return Ok(None),
+        Ok(_) => {}
+        Err(error) if helper_status_error_is_repairable(&error) => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(Some((path, metadata)))
 }
 
 fn record_setup_defaults(paths: &PvPaths, plan: &SetupPlan) -> Result<bool, StateError> {

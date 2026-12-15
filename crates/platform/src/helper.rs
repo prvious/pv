@@ -90,30 +90,8 @@ pub struct PrivilegedHelperStatus {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PrivilegedHelperInstallOutcome {
-    status: PrivilegedHelperStatus,
-    cleanup_warning: Option<String>,
-}
-
-impl PrivilegedHelperInstallOutcome {
-    pub fn successful(status: PrivilegedHelperStatus) -> Self {
-        Self {
-            status,
-            cleanup_warning: None,
-        }
-    }
-
-    pub fn with_cleanup_warning(mut self, warning: impl Into<String>) -> Self {
-        self.cleanup_warning = Some(warning.into());
-        self
-    }
-
-    pub const fn status(&self) -> &PrivilegedHelperStatus {
-        &self.status
-    }
-
-    pub fn cleanup_warning(&self) -> Option<&str> {
-        self.cleanup_warning.as_deref()
-    }
+    pub status: PrivilegedHelperStatus,
+    pub cleanup_warning: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
