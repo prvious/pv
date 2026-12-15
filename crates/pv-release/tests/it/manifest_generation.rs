@@ -1,152 +1,103 @@
+use crate::{PHP_8_4_RECORD, REDIS_RECORD};
 use anyhow::Result;
+use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use insta::{assert_debug_snapshot, assert_snapshot};
-use pv_release::ReleaseError;
 use pv_release::manifest::generate_manifest_file_with_defaults;
 use resources::ArtifactManifest;
-use serde_json::Value;
+use serde_json::{Value, json};
+
+/// Write fixture inputs separately from the generator, so only its errors reach error snapshots.
+pub(super) fn generate_manifest(
+    root: &Utf8Path,
+    releases: &[&str],
+    revocations: &[&str],
+    defaults: Option<&str>,
+) -> pv_release::Result<String> {
+    let records = root.join("records");
+    let revoked = root.join("revocations");
+    for (directory, inputs) in [(&records, releases), (&revoked, revocations)] {
+        fs_err::create_dir_all(directory).unwrap();
+        for (index, record) in inputs.iter().enumerate() {
+            fs_err::write(directory.join(format!("{index}.json")), record).unwrap();
+        }
+    }
+    let defaults = defaults.map(|contents| {
+        let path = root.join("default-tracks.toml");
+        fs_err::write(&path, contents).unwrap();
+        path
+    });
+    let output = root.join("dist/manifest.json");
+    generate_manifest_file_with_defaults(
+        &records,
+        &revoked,
+        defaults.as_deref(),
+        &output,
+        "https://artifacts.example.test",
+    )
+    .inspect_err(|_| assert!(!output.exists()))?;
+    Ok(fs_err::read_to_string(output).unwrap())
+}
 
 #[test]
 fn manifest_generator_merges_release_and_revocation_records() -> Result<()> {
-    let tempdir = tempdir()?;
-    let records_dir = tempdir.path().join("records");
-    let revocations_dir = tempdir.path().join("revocations");
-    let output = tempdir.path().join("dist/manifest.json");
-
-    fs_err::create_dir_all(&records_dir)?;
-    fs_err::create_dir_all(&revocations_dir)?;
-    fs_err::write(
-        records_dir.join("redis-7.2.5-pv1-darwin-arm64.json"),
-        REDIS_7_2_5_ARM64,
-    )?;
-    fs_err::write(
-        revocations_dir.join("redis-7.2.5-pv1-darwin-arm64.json"),
-        REDIS_7_2_5_REVOCATION,
-    )?;
-
-    for (artifact_minimum, expected_floor) in [("0.3.1", "0.3.1"), ("999.0.0", "0.3.2")] {
-        fs_err::write(
-            records_dir.join("redis-7.2.6-pv1-darwin-arm64.json"),
-            REDIS_7_2_6_ARM64.replacen(
-                r#""minimum_pv_version": "0.1.0""#,
-                &format!(r#""minimum_pv_version": "{artifact_minimum}""#),
-                1,
-            ),
-        )?;
-        generate_manifest_file_with_defaults(
-            &records_dir,
-            &revocations_dir,
+    let directory = tempdir()?;
+    let generate = |minimum: &str, floor: &str| -> Result<String> {
+        let mut replacement: Value = serde_json::from_str(REDIS_7_2_6_ARM64)?;
+        replacement["minimum_pv_version"] = json!(minimum);
+        let output = generate_manifest(
+            directory.path(),
+            &[REDIS_RECORD, &replacement.to_string()],
+            &[REDIS_7_2_5_REVOCATION],
             None,
-            &output,
-            "https://artifacts.example.test",
         )?;
-        let manifest: Value = serde_json::from_str(&fs_err::read_to_string(&output)?)?;
-        assert_eq!(
-            string_field(&manifest, "minimum_pv_version")?,
-            expected_floor
-        );
-        assert_eq!(
-            string_field(
-                artifact_by_version(&manifest, "7.2.6-pv1")?,
-                "minimum_pv_version"
-            )?,
-            artifact_minimum
-        );
-    }
-
-    let manifest_json = fs_err::read_to_string(&output)?;
-    assert_manifest_includes_release_operation_metadata(&manifest_json)?;
-
+        let manifest: Value = serde_json::from_str(&output)?;
+        let active = &manifest["resources"][0]["tracks"][0]["artifacts"][1];
+        assert_eq!(manifest["minimum_pv_version"], floor);
+        assert_eq!(active["artifact_version"], "7.2.6-pv1");
+        assert_eq!(active["minimum_pv_version"], minimum);
+        Ok(output)
+    };
+    generate("0.3.1", "0.3.1")?;
+    let manifest_json = generate("999.0.0", "0.3.2")?;
     assert_snapshot!(manifest_json);
-
     Ok(())
 }
 
 #[test]
 fn manifest_generator_includes_php_extension_metadata() -> Result<()> {
-    let tempdir = tempdir()?;
-    let records_dir = tempdir.path().join("records");
-    let revocations_dir = tempdir.path().join("revocations");
-    let output = tempdir.path().join("dist/manifest.json");
-    let php_with_extensions = PHP_8_4_20_ARM64.replacen(
-        "\"provenance\": {",
-        "\"php_extensions\": [\n    {\n      \"name\": \"redis\",\n      \"load_kind\": \"extension\",\n      \"path\": \"lib/php/extensions/redis.so\"\n    },\n    {\n      \"name\": \"xdebug\",\n      \"load_kind\": \"zend_extension\",\n      \"path\": \"lib/php/extensions/xdebug.so\"\n    }\n  ],\n  \"provenance\": {",
-        1,
-    );
-
-    fs_err::create_dir_all(&records_dir)?;
-    fs_err::create_dir_all(&revocations_dir)?;
-    fs_err::write(
-        records_dir.join("php-8.4.20-pv1-darwin-arm64.json"),
-        &php_with_extensions,
-    )?;
-
-    generate_manifest_file_with_defaults(
-        &records_dir,
-        &revocations_dir,
-        None,
-        &output,
-        "https://artifacts.example.test",
-    )?;
-    let manifest_json = fs_err::read_to_string(&output)?;
-    ArtifactManifest::parse(&manifest_json)?;
-    let manifest: Value = serde_json::from_str(&manifest_json)?;
-    let artifact = artifact_by_version(&manifest, "8.4.20-pv1")?;
-
-    assert_eq!(
-        artifact.get("php_extensions"),
-        Some(&serde_json::json!([
-            {
-                "name": "redis",
-                "load_kind": "extension",
-                "path": "lib/php/extensions/redis.so"
-            },
-            {
-                "name": "xdebug",
-                "load_kind": "zend_extension",
-                "path": "lib/php/extensions/xdebug.so"
-            }
-        ]))
-    );
-
+    let mut php: Value = serde_json::from_str(PHP_8_4_RECORD)?;
+    php["php_extensions"] = json!([
+        {"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"},
+        {"name":"xdebug","load_kind":"zend_extension","path":"lib/php/extensions/xdebug.so"}
+    ]);
+    let output = generate_manifest(tempdir()?.path(), &[&php.to_string()], &[], None)?;
+    ArtifactManifest::parse(&output)?;
+    let manifest: Value = serde_json::from_str(&output)?;
+    let artifact = &manifest["resources"][0]["tracks"][0]["artifacts"][0];
+    assert_eq!(artifact["artifact_version"], "8.4.20-pv1");
+    assert_eq!(artifact["php_extensions"], php["php_extensions"]);
     Ok(())
 }
 
 #[test]
-fn manifest_generator_rejects_invalid_revocation_replacements() -> Result<()> {
-    let missing_target = generate_manifest_error_with(
-        &[("redis-7.2.6-pv1-darwin-arm64.json", REDIS_7_2_6_ARM64)],
-        &[("redis-7.2.5-pv1-darwin-arm64.json", REDIS_7_2_5_REVOCATION)],
-    )?;
-    let missing_replacement = generate_manifest_error_with(
-        &[("redis-7.2.5-pv1-darwin-arm64.json", REDIS_7_2_5_ARM64)],
-        &[("redis-7.2.5-pv1-darwin-arm64.json", REDIS_7_2_5_REVOCATION)],
-    )?;
-    let self_replacement = generate_manifest_error_with(
-        &[("redis-7.2.5-pv1-darwin-arm64.json", REDIS_7_2_5_ARM64)],
-        &[(
-            "redis-7.2.5-pv1-darwin-arm64.json",
-            &REDIS_7_2_5_REVOCATION.replace("7.2.6-pv1", "7.2.5-pv1"),
-        )],
-    )?;
-    let wrong_platform_replacement = generate_manifest_error_with(
-        &[
-            ("redis-7.2.5-pv1-darwin-arm64.json", REDIS_7_2_5_ARM64),
-            ("redis-7.2.6-pv1-darwin-amd64.json", REDIS_7_2_6_AMD64),
-        ],
-        &[("redis-7.2.5-pv1-darwin-arm64.json", REDIS_7_2_5_REVOCATION)],
-    )?;
-    let revoked_replacement = generate_manifest_error_with(
-        &[
-            ("redis-7.2.5-pv1-darwin-arm64.json", REDIS_7_2_5_ARM64),
-            ("redis-7.2.6-pv1-darwin-arm64.json", REDIS_7_2_6_ARM64),
-        ],
-        &[
-            ("redis-7.2.5-pv1-darwin-arm64.json", REDIS_7_2_5_REVOCATION),
-            ("redis-7.2.6-pv1-darwin-arm64.json", REDIS_7_2_6_REVOCATION),
-        ],
-    )?;
-
+fn manifest_generator_rejects_invalid_revocation_replacements() {
+    let reject = |records: &[&str], revocations: &[&str]| {
+        generate_manifest(tempdir().unwrap().path(), records, revocations, None).unwrap_err()
+    };
+    let revocations = [REDIS_7_2_5_REVOCATION];
+    let missing_target = reject(&[REDIS_7_2_6_ARM64], &revocations);
+    let missing_replacement = reject(&[REDIS_RECORD], &revocations);
+    let self_replacement = reject(
+        &[REDIS_RECORD],
+        &[&REDIS_7_2_5_REVOCATION.replace("7.2.6-pv1", "7.2.5-pv1")],
+    );
+    let amd64 = REDIS_7_2_6_ARM64.replace("darwin-arm64", "darwin-amd64");
+    let wrong_platform_replacement = reject(&[REDIS_RECORD, &amd64], &revocations);
+    let revoked_replacement = reject(
+        &[REDIS_RECORD, REDIS_7_2_6_ARM64],
+        &[REDIS_7_2_5_REVOCATION, REDIS_7_2_6_REVOCATION],
+    );
     assert_debug_snapshot!((
         missing_target,
         missing_replacement,
@@ -154,166 +105,7 @@ fn manifest_generator_rejects_invalid_revocation_replacements() -> Result<()> {
         wrong_platform_replacement,
         revoked_replacement,
     ));
-
-    Ok(())
 }
-
-fn generate_manifest_error_with(
-    releases: &[(&str, &str)],
-    revocations: &[(&str, &str)],
-) -> Result<ReleaseError> {
-    let tempdir = tempdir()?;
-    let records_dir = tempdir.path().join("records");
-    let revocations_dir = tempdir.path().join("revocations");
-    let output = tempdir.path().join("dist/manifest.json");
-
-    fs_err::create_dir_all(&records_dir)?;
-    fs_err::create_dir_all(&revocations_dir)?;
-    for (name, content) in releases {
-        fs_err::write(records_dir.join(name), content)?;
-    }
-    for (name, content) in revocations {
-        fs_err::write(revocations_dir.join(name), content)?;
-    }
-
-    manifest_error(generate_manifest_file_with_defaults(
-        &records_dir,
-        &revocations_dir,
-        None,
-        &output,
-        "https://artifacts.example.test",
-    ))
-}
-
-fn manifest_error(result: pv_release::Result<()>) -> Result<ReleaseError> {
-    match result {
-        Ok(()) => Err(anyhow::anyhow!(
-            "manifest generation succeeded unexpectedly"
-        )),
-        Err(error) => Ok(error),
-    }
-}
-
-fn assert_manifest_includes_release_operation_metadata(manifest_json: &str) -> Result<()> {
-    let manifest: Value = serde_json::from_str(manifest_json)?;
-    let revoked = artifact_by_version(&manifest, "7.2.5-pv1")?;
-    let active = artifact_by_version(&manifest, "7.2.6-pv1")?;
-
-    assert_eq!(
-        string_field(provenance(revoked)?, "source_url")?,
-        "https://download.redis.io/releases/redis-7.2.5.tar.gz"
-    );
-    assert_eq!(
-        string_field(provenance(revoked)?, "source_sha256")?,
-        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-    );
-    assert_eq!(
-        string_field(provenance(revoked)?, "recipe")?,
-        "release/artifacts/recipes/redis/build.sh"
-    );
-    assert_eq!(
-        string_field(provenance(revoked)?, "pv_commit")?,
-        "0123456789abcdef0123456789abcdef01234567"
-    );
-    assert_eq!(
-        string_field(provenance(revoked)?, "build_run_id")?,
-        "local-test"
-    );
-    assert_eq!(string_field(revoked, "revoked_at")?, "2026-06-06T14:00:00Z");
-    assert_eq!(
-        string_field(revoked, "replacement_artifact_version")?,
-        "7.2.6-pv1"
-    );
-    assert_eq!(
-        string_field(provenance(active)?, "source_url")?,
-        "https://download.redis.io/releases/redis-7.2.6.tar.gz"
-    );
-
-    Ok(())
-}
-
-fn artifact_by_version<'a>(manifest: &'a Value, version: &str) -> Result<&'a Value> {
-    let Some(resources) = manifest.get("resources").and_then(Value::as_array) else {
-        return Err(anyhow::anyhow!("manifest resources must be an array"));
-    };
-
-    for resource in resources {
-        let Some(tracks) = resource.get("tracks").and_then(Value::as_array) else {
-            return Err(anyhow::anyhow!("manifest tracks must be an array"));
-        };
-        for track in tracks {
-            let Some(artifacts) = track.get("artifacts").and_then(Value::as_array) else {
-                return Err(anyhow::anyhow!("manifest artifacts must be an array"));
-            };
-            for artifact in artifacts {
-                if string_field(artifact, "artifact_version")? == version {
-                    return Ok(artifact);
-                }
-            }
-        }
-    }
-
-    Err(anyhow::anyhow!("artifact version `{version}` not found"))
-}
-
-fn provenance(artifact: &Value) -> Result<&Value> {
-    artifact
-        .get("provenance")
-        .ok_or_else(|| anyhow::anyhow!("artifact must include provenance"))
-}
-
-fn string_field<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
-    value
-        .get(field)
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow::anyhow!("field `{field}` must be a string"))
-}
-
-const REDIS_7_2_5_ARM64: &str = r#"{
-  "resource": "redis",
-  "track": "7.2",
-  "upstream_version": "7.2.5",
-  "pv_build_revision": "pv1",
-  "artifact_version": "7.2.5-pv1",
-  "platform": "darwin-arm64",
-  "object_key": "resources/redis/7.2/7.2.5-pv1/darwin-arm64/redis-7.2.5-pv1-darwin-arm64.tar.gz",
-  "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "size": 42,
-  "published_at": "2026-06-06T12:00:00Z",
-  "minimum_pv_version": "0.1.0",
-  "license_files": ["LICENSE"],
-  "notice_files": ["NOTICE"],
-  "provenance": {
-    "source_url": "https://download.redis.io/releases/redis-7.2.5.tar.gz",
-    "source_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-    "recipe": "release/artifacts/recipes/redis/build.sh",
-    "pv_commit": "0123456789abcdef0123456789abcdef01234567",
-    "build_run_id": "local-test"
-  }
-}"#;
-
-const PHP_8_4_20_ARM64: &str = r#"{
-  "resource": "php",
-  "track": "8.4",
-  "upstream_version": "8.4.20",
-  "pv_build_revision": "pv1",
-  "artifact_version": "8.4.20-pv1",
-  "platform": "darwin-arm64",
-  "object_key": "resources/php/8.4/8.4.20-pv1/darwin-arm64/php-8.4.20-pv1-darwin-arm64.tar.gz",
-  "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "size": 42,
-  "published_at": "2026-06-06T12:00:00Z",
-  "minimum_pv_version": "0.1.0",
-  "license_files": ["LICENSE"],
-  "notice_files": ["NOTICE"],
-  "provenance": {
-    "source_url": "https://www.php.net/distributions/php-8.4.20.tar.gz",
-    "source_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-    "recipe": "release/artifacts/recipes/php/build.sh",
-    "pv_commit": "0123456789abcdef0123456789abcdef01234567",
-    "build_run_id": "local-test"
-  }
-}"#;
 
 const REDIS_7_2_6_ARM64: &str = r#"{
   "resource": "redis",
@@ -323,29 +115,6 @@ const REDIS_7_2_6_ARM64: &str = r#"{
   "artifact_version": "7.2.6-pv1",
   "platform": "darwin-arm64",
   "object_key": "resources/redis/7.2/7.2.6-pv1/darwin-arm64/redis-7.2.6-pv1-darwin-arm64.tar.gz",
-  "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-  "size": 84,
-  "published_at": "2026-06-06T13:00:00Z",
-  "minimum_pv_version": "0.1.0",
-  "license_files": ["LICENSE"],
-  "notice_files": ["NOTICE"],
-  "provenance": {
-    "source_url": "https://download.redis.io/releases/redis-7.2.6.tar.gz",
-    "source_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-    "recipe": "release/artifacts/recipes/redis/build.sh",
-    "pv_commit": "0123456789abcdef0123456789abcdef01234567",
-    "build_run_id": "local-test"
-  }
-}"#;
-
-const REDIS_7_2_6_AMD64: &str = r#"{
-  "resource": "redis",
-  "track": "7.2",
-  "upstream_version": "7.2.6",
-  "pv_build_revision": "pv1",
-  "artifact_version": "7.2.6-pv1",
-  "platform": "darwin-amd64",
-  "object_key": "resources/redis/7.2/7.2.6-pv1/darwin-amd64/redis-7.2.6-pv1-darwin-amd64.tar.gz",
   "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
   "size": 84,
   "published_at": "2026-06-06T13:00:00Z",

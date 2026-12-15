@@ -3,159 +3,128 @@ use anyhow::Result;
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use insta::assert_debug_snapshot;
+use pv_release::Result as ReleaseResult;
 use pv_release::record::{
     ReleaseRecord, RevocationRecord, load_release_records, load_revocation_records,
 };
-use pv_release::{ReleaseError, Result as ReleaseResult};
+use serde_json::{Value, json};
 
 #[test]
 fn release_records_reject_invalid_object_key_and_provenance_metadata() -> Result<()> {
-    let absolute_object_key = REDIS_RECORD.replace(
-        "\"object_key\": \"resources/redis/7.2/7.2.5-pv1/darwin-arm64/redis-7.2.5-pv1-darwin-arm64.tar.gz\"",
-        "\"object_key\": \"/resources/redis.tar.gz\"",
+    let redis: Value = serde_json::from_str(REDIS_RECORD)?;
+    let php: Value = serde_json::from_str(FRANKENPHP_RELEASE_RECORD_WITH_SOURCE_INPUTS)?;
+    let mut errors = Vec::new();
+    let mut reject = |name, original: &Value, field: &str, replacement: Value| {
+        let mut record = original.clone();
+        *record.pointer_mut(field).expect(field) = replacement;
+        let error = ReleaseRecord::from_json(Utf8Path::new("invalid.json"), &record.to_string())
+            .expect_err(name);
+        errors.push((name, error));
+    };
+    reject(
+        "absolute_object_key",
+        &redis,
+        "/object_key",
+        json!("/resources/redis.tar.gz"),
     );
-    let parent_object_key = REDIS_RECORD.replace(
-        "\"object_key\": \"resources/redis/7.2/7.2.5-pv1/darwin-arm64/redis-7.2.5-pv1-darwin-arm64.tar.gz\"",
-        "\"object_key\": \"resources/../redis.tar.gz\"",
+    reject(
+        "parent_object_key",
+        &redis,
+        "/object_key",
+        json!("resources/../redis.tar.gz"),
     );
-    let mismatched_object_key = REDIS_RECORD.replace(
-        "\"object_key\": \"resources/redis/7.2/7.2.5-pv1/darwin-arm64/redis-7.2.5-pv1-darwin-arm64.tar.gz\"",
-        "\"object_key\": \"resources/mysql/8.0/7.2.5-pv1/darwin-arm64/redis-7.2.5-pv1-darwin-arm64.tar.gz\"",
+    reject(
+        "mismatched_object_key",
+        &redis,
+        "/object_key",
+        json!("resources/mysql/8.0/7.2.5-pv1/darwin-arm64/redis-7.2.5-pv1-darwin-arm64.tar.gz"),
     );
-    let invalid_source_url = REDIS_RECORD.replace(
-        "https://download.redis.io/releases/redis-7.2.5.tar.gz",
-        "not a url",
+    reject(
+        "invalid_source_url",
+        &redis,
+        "/provenance/source_url",
+        json!("not a url"),
     );
-    let invalid_source_sha256 = REDIS_RECORD.replace(
-        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        "bad",
+    reject(
+        "invalid_source_sha256",
+        &redis,
+        "/provenance/source_sha256",
+        json!("bad"),
     );
-    let invalid_recipe =
-        REDIS_RECORD.replace("release/artifacts/recipes/redis/build.sh", "../build.sh");
-    let invalid_commit =
-        REDIS_RECORD.replace("0123456789abcdef0123456789abcdef01234567", "not-a-commit");
-    let empty_build_run =
-        REDIS_RECORD.replace("\"build_run_id\": \"local-test\"", "\"build_run_id\": \"\"");
-    let mismatched_artifact_version = REDIS_RECORD.replace(
-        "\"artifact_version\": \"7.2.5-pv1\"",
-        "\"artifact_version\": \"7.2.5-pv2\"",
+    reject(
+        "invalid_recipe",
+        &redis,
+        "/provenance/recipe",
+        json!("../build.sh"),
     );
-    let missing_license = REDIS_RECORD.replace(
-        "\"license_files\": [\"LICENSE\"],",
-        "\"license_files\": [],",
+    reject(
+        "invalid_commit",
+        &redis,
+        "/provenance/pv_commit",
+        json!("not-a-commit"),
     );
-    let invalid_source_input_name = FRANKENPHP_RELEASE_RECORD_WITH_SOURCE_INPUTS
-        .replace("\"name\": \"php\"", "\"name\": \"PHP source\"");
-    let invalid_source_input_url = FRANKENPHP_RELEASE_RECORD_WITH_SOURCE_INPUTS.replace(
-        "https://www.php.net/distributions/php-8.4.20.tar.gz",
-        "not a url",
+    reject(
+        "empty_build_run",
+        &redis,
+        "/provenance/build_run_id",
+        json!(""),
     );
-    let invalid_source_input_sha256 = FRANKENPHP_RELEASE_RECORD_WITH_SOURCE_INPUTS.replace(
-        "a2def5d534d57c6a0236f2265de7537608af871900a4f7955eff463e9e38247d",
-        "bad",
+    reject(
+        "mismatched_artifact_version",
+        &redis,
+        "/artifact_version",
+        json!("7.2.5-pv2"),
     );
-
-    let errors = [
-        ("absolute_object_key", absolute_object_key),
-        ("parent_object_key", parent_object_key),
-        ("mismatched_object_key", mismatched_object_key),
-        ("invalid_source_url", invalid_source_url),
-        ("invalid_source_sha256", invalid_source_sha256),
-        ("invalid_recipe", invalid_recipe),
-        ("invalid_commit", invalid_commit),
-        ("empty_build_run", empty_build_run),
-        ("mismatched_artifact_version", mismatched_artifact_version),
-        ("missing_license", missing_license),
-        ("invalid_source_input_name", invalid_source_input_name),
-        ("invalid_source_input_url", invalid_source_input_url),
-        ("invalid_source_input_sha256", invalid_source_input_sha256),
-    ]
-    .into_iter()
-    .map(|(name, json)| {
-        Ok((
+    reject("missing_license", &redis, "/license_files", json!([]));
+    for (name, field, value) in [
+        ("invalid_source_input_name", "name", "PHP source"),
+        ("invalid_source_input_url", "source_url", "not a url"),
+        ("invalid_source_input_sha256", "source_sha256", "bad"),
+    ] {
+        reject(
             name,
-            release_record_error(ReleaseRecord::from_json(
-                Utf8Path::new("invalid.json"),
-                &json,
-            ))?,
-        ))
-    })
-    .collect::<Result<Vec<_>>>()?;
-
+            &php,
+            &format!("/provenance/source_inputs/1/{field}"),
+            json!(value),
+        );
+    }
     assert_debug_snapshot!(errors);
-
     Ok(())
 }
 
 #[test]
 fn release_records_reject_invalid_php_extension_metadata() -> Result<()> {
-    let valid = release_record_with_php_extensions();
-    let cases = [
-        (
-            "empty_name",
-            valid.replace("\"name\": \"redis\"", "\"name\": \"\""),
-        ),
-        (
-            "invalid_load_kind",
-            valid.replace("\"load_kind\": \"extension\"", "\"load_kind\": \"module\""),
-        ),
-        (
-            "empty_path",
-            valid.replace(
-                "\"path\": \"lib/php/extensions/redis.so\"",
-                "\"path\": \"\"",
-            ),
-        ),
-        (
-            "current_dir_path",
-            valid.replace(
-                "\"path\": \"lib/php/extensions/redis.so\"",
-                "\"path\": \".\"",
-            ),
-        ),
-        (
-            "parent_path",
-            valid.replace(
-                "\"path\": \"lib/php/extensions/redis.so\"",
-                "\"path\": \"../redis.so\"",
-            ),
-        ),
-        (
-            "duplicate_name",
-            valid.replace("\"name\": \"xdebug\"", "\"name\": \"redis\""),
-        ),
-        (
-            "non_php_resource",
-            REDIS_RECORD.replacen(
-                "\"provenance\": {",
-                "\"php_extensions\": [\n    {\n      \"name\": \"redis\",\n      \"load_kind\": \"extension\",\n      \"path\": \"lib/php/extensions/redis.so\"\n    }\n  ],\n  \"provenance\": {",
-                1,
-            ),
-        ),
-    ]
-    .into_iter()
-    .map(|(name, json)| {
-        Ok((
+    let mut valid: Value = serde_json::from_str(FRANKENPHP_RELEASE_RECORD_WITH_SOURCE_INPUTS)?;
+    valid["php_extensions"] = json!([
+        {"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"},
+        {"name":"xdebug","load_kind":"zend_extension","path":"lib/php/extensions/xdebug.so"}
+    ]);
+    let path = Utf8Path::new("invalid-php-extension.json");
+    ReleaseRecord::from_json(path, &valid.to_string())?;
+    let mut cases = Vec::new();
+    for (name, index, field, value) in [
+        ("empty_name", 0, "name", ""),
+        ("invalid_load_kind", 0, "load_kind", "module"),
+        ("empty_path", 0, "path", ""),
+        ("current_dir_path", 0, "path", "."),
+        ("parent_path", 0, "path", "../redis.so"),
+        ("duplicate_name", 1, "name", "redis"),
+    ] {
+        let mut record = valid.clone();
+        record["php_extensions"][index][field] = json!(value);
+        cases.push((
             name,
-            release_record_error(ReleaseRecord::from_json(
-                Utf8Path::new("invalid-php-extension.json"),
-                &json,
-            ))?,
-        ))
-    })
-    .collect::<Result<Vec<_>>>()?;
-
+            ReleaseRecord::from_json(path, &record.to_string()).expect_err(name),
+        ));
+    }
+    let mut redis: Value = serde_json::from_str(REDIS_RECORD)?;
+    redis["php_extensions"] = json!([valid["php_extensions"][0]]);
+    cases.push((
+        "non_php_resource",
+        ReleaseRecord::from_json(path, &redis.to_string()).unwrap_err(),
+    ));
     assert_debug_snapshot!(cases);
-
     Ok(())
-}
-
-fn release_record_with_php_extensions() -> String {
-    FRANKENPHP_RELEASE_RECORD_WITH_SOURCE_INPUTS.replacen(
-        "\"provenance\": {",
-        "\"php_extensions\": [\n    {\n      \"name\": \"redis\",\n      \"load_kind\": \"extension\",\n      \"path\": \"lib/php/extensions/redis.so\"\n    },\n    {\n      \"name\": \"xdebug\",\n      \"load_kind\": \"zend_extension\",\n      \"path\": \"lib/php/extensions/xdebug.so\"\n    }\n  ],\n  \"provenance\": {",
-        1,
-    )
 }
 
 #[test]
@@ -167,15 +136,6 @@ fn release_record_loader_rejects_duplicate_artifact_identity() -> Result<()> {
     assert_debug_snapshot!(load_release_records(tempdir.path()));
 
     Ok(())
-}
-
-fn release_record_error(result: ReleaseResult<ReleaseRecord>) -> Result<ReleaseError> {
-    match result {
-        Ok(record) => Err(anyhow::anyhow!(
-            "release record parsed successfully: {record:#?}"
-        )),
-        Err(error) => Ok(error),
-    }
 }
 
 #[test]

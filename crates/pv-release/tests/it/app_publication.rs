@@ -1,5 +1,6 @@
-use crate::{run_pv_release, sha256, write_file};
-use anyhow::{Context, Result, bail};
+use crate::app_installer::assert_staged_installer;
+use crate::{assert_command_success, run_pv_release, sha256, write_file};
+use anyhow::{Context, Result};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use insta::{assert_debug_snapshot, assert_snapshot};
@@ -22,8 +23,7 @@ struct CommandFailure {
 
 #[test]
 fn stage_app_publication_writes_app_layout_and_upload_plan() -> Result<()> {
-    let fixture = AppPublicationFixture::new()?;
-    fixture.write_valid_inputs()?;
+    let fixture = AppPublicationFixture::valid()?;
     fixture.write_managed_resource_sentinels()?;
     // A duplicate basename elsewhere must never win over the exact object key.
     write_file(
@@ -33,34 +33,20 @@ fn stage_app_publication_writes_app_layout_and_upload_plan() -> Result<()> {
         b"wrong duplicate arm64",
     )?;
 
-    let expected_plan = expected_publication_plan()?;
-    assert_snapshot!(expected_plan);
-
-    let output = run_stage_app_publication(&fixture)?;
-    if !output.status.success() {
-        assert_debug_snapshot!(command_failure(&output, fixture.root()));
-        bail!("stage-app-publication failed before writing the app publication plan");
+    let output = fixture.run(None, &[])?;
+    assert_command_success(&output, "stage-app-publication")?;
+    let stage = &fixture.stage;
+    for platform in ["darwin-arm64", "darwin-amd64"] {
+        let file = format!("pv-{platform}.json");
+        assert_eq!(
+            fs_err::read(stage.join("pv/records/0.2.0/1.0.0").join(&file))?,
+            fs_err::read(fixture.candidate_records.join(file))?,
+        );
     }
-
-    let stage = fixture.stage();
-    for expected_path in [
-        "pv/0.2.0/pv-darwin-arm64",
-        "pv/0.2.0/pv-darwin-amd64",
-        "pv/0.2.0/pv-helper-1.0.0-darwin-arm64",
-        "pv/0.2.0/pv-helper-1.0.0-darwin-amd64",
-        "pv/records/0.2.0/1.0.0/pv-darwin-arm64.json",
-        "pv/records/0.2.0/1.0.0/pv-darwin-amd64.json",
-        "pv/manifests/runs/987654321/pv-app-manifest.json",
-        "pv/manifests/runs/987654321/install.sh",
-        "pv-app-manifest.json",
-        "install.sh",
-    ] {
-        assert!(stage.join(expected_path).exists());
-    }
-
-    assert_eq!(
-        fs_err::read_to_string(stage.join("pv/0.2.0/pv-darwin-arm64"))?,
-        "pv arm64"
+    assert!(
+        stage
+            .join("pv/manifests/runs/987654321/install.sh")
+            .is_file()
     );
     for (managed_resource_key, expected_content) in managed_resource_sentinels() {
         assert_eq!(
@@ -69,74 +55,53 @@ fn stage_app_publication_writes_app_layout_and_upload_plan() -> Result<()> {
         );
     }
 
-    assert_eq!(
-        fs_err::read_to_string(stage.join("publication-plan.json"))?,
-        format!("{expected_plan}\n")
-    );
+    let plan = fs_err::read_to_string(stage.join("publication-plan.json"))?;
+    assert_snapshot!(plan.strip_suffix('\n').unwrap());
     assert_eq!(
         fs_err::read_to_string(stage.join("pv-app-manifest.json"))?,
-        app_manifest_json()?
+        app_manifest_json("0.2.0")
     );
     assert_eq!(
         fs_err::read_to_string(stage.join("pv/manifests/runs/987654321/pv-app-manifest.json"))?,
-        app_manifest_json()?
+        app_manifest_json("0.2.0")
     );
-    assert_snapshot!(installer_entrypoint_summary(&fs_err::read_to_string(stage.join("install.sh"))?), @r#"
-    version_present=true
-    base_url_present=true
-    arm64_url_present=true
-    amd64_url_present=true
-    example_invalid_absent=true
-    "#);
-
-    Ok(())
+    assert_staged_installer(stage, APP_PUBLICATION_BASE_URL, "1.0.0")
 }
 
 #[test]
 fn stage_app_publication_rejects_bad_app_object_keys_before_write() -> Result<()> {
-    let cases: [(&str, WriteInputs); 3] = [
-        ("managed resource object key", |fixture| {
-            fixture.write_valid_inputs()?;
-            fixture.write_app_record(
-                "darwin-amd64",
-                "resources/pv/0.2.0/pv-darwin-amd64",
-                b"pv amd64",
-                "987654321",
-            )
-        }),
-        ("duplicate object key", |fixture| {
-            fixture.write_valid_inputs()?;
-            fixture.write_app_record(
-                "darwin-amd64",
-                "pv/0.2.0/pv-darwin-arm64",
-                b"pv amd64",
-                "987654321",
-            )
-        }),
-        ("non-canonical object key", |fixture| {
-            fixture.write_app_record(
-                "darwin-arm64",
-                "pv/0.2.0/not-the-darwin-arm64-binary",
-                b"pv arm64",
-                "987654321",
-            )?;
-            fixture.write_app_record(
-                "darwin-amd64",
-                "pv/0.2.0/pv-darwin-amd64",
-                b"pv amd64",
-                "987654321",
-            )
-        }),
-    ];
     let mut failures = Vec::new();
-
-    for (case, write_inputs) in cases {
+    for (case, platform, object_key) in [
+        (
+            "managed resource object key",
+            "darwin-amd64",
+            "resources/pv/0.2.0/pv-darwin-amd64",
+        ),
+        (
+            "duplicate object key",
+            "darwin-amd64",
+            "pv/0.2.0/pv-darwin-arm64",
+        ),
+        (
+            "non-canonical object key",
+            "darwin-arm64",
+            "pv/0.2.0/not-the-darwin-arm64-binary",
+        ),
+    ] {
         let fixture = AppPublicationFixture::new()?;
-        write_inputs(&fixture)?;
-        let output = run_stage_app_publication(&fixture)?;
-        failures.push((case, rejection_before_write(&fixture, &output)?));
+        if platform == "darwin-amd64" {
+            fixture.write_valid_inputs()?;
+        } else {
+            fixture.write_platform("amd64", DEFAULT_HELPER)?;
+        }
+        let binary = if platform == "darwin-amd64" {
+            b"pv amd64"
+        } else {
+            b"pv arm64"
+        };
+        fixture.write_app_record(platform, object_key, binary, DEFAULT_HELPER)?;
+        failures.push((case, fixture.rejection(None, &[])?));
     }
-
     assert_debug_snapshot!(failures);
 
     Ok(())
@@ -144,18 +109,10 @@ fn stage_app_publication_rejects_bad_app_object_keys_before_write() -> Result<()
 
 #[test]
 fn stage_app_publication_rejects_record_from_different_source_run() -> Result<()> {
-    let fixture = AppPublicationFixture::new()?;
-    fixture.write_valid_inputs()?;
+    let fixture = AppPublicationFixture::valid()?;
     fixture.rewrite_record_build_run_id("pv-darwin-amd64.json", "123456789")?;
 
-    let output = run_stage_app_publication(&fixture)?;
-    if output.status.success() {
-        bail!("stage-app-publication accepted records from a different source run");
-    }
-
-    assert_debug_snapshot!(command_failure(&output, fixture.root()));
-    assert!(!fixture.stage().exists());
-
+    assert_debug_snapshot!(fixture.rejection(None, &[])?);
     Ok(())
 }
 
@@ -167,11 +124,9 @@ fn stage_app_publication_rejects_corrupt_source_files_before_write() -> Result<(
         "pv/0.2.0/pv-darwin-amd64",
         "pv/0.2.0/pv-helper-1.0.0-darwin-amd64",
     ] {
-        let fixture = AppPublicationFixture::new()?;
-        fixture.write_valid_inputs()?;
+        let fixture = AppPublicationFixture::valid()?;
         write_file(&fixture.source_binaries.join(corrupted), b"corrupt")?;
-        let output = run_stage_app_publication(&fixture)?;
-        failures.push((corrupted, rejection_before_write(&fixture, &output)?));
+        failures.push((corrupted, fixture.rejection(None, &[])?));
     }
 
     assert_debug_snapshot!(failures);
@@ -181,102 +136,49 @@ fn stage_app_publication_rejects_corrupt_source_files_before_write() -> Result<(
 
 #[test]
 fn stage_app_publication_rejects_non_newer_stable_manifest_candidate() -> Result<()> {
-    let fixture = AppPublicationFixture::new()?;
-    fixture.write_valid_inputs()?;
-    let current_manifest = fixture.root().join("current-pv-app-manifest.json");
-    write_file(&current_manifest, &app_manifest_json_with_version("0.3.0")?)?;
-
-    let output = run_stage_app_publication_with_current_manifest(&fixture, &current_manifest)?;
-    if output.status.success() {
-        bail!("stage-app-publication accepted a candidate older than current stable");
-    }
-
-    assert_debug_snapshot!(command_failure(&output, fixture.root()));
-    assert!(!fixture.stage().exists());
-
+    let fixture = AppPublicationFixture::valid()?;
+    assert_debug_snapshot!(fixture.rejection(Some(&app_manifest_json("0.3.0")), &[])?);
     Ok(())
 }
 
 #[test]
 fn stage_app_publication_rejects_candidate_older_than_current_stable_installer() -> Result<()> {
-    let fixture = AppPublicationFixture::new()?;
-    fixture.write_valid_inputs()?;
+    let fixture = AppPublicationFixture::valid()?;
     let current_installer = fixture.root().join("current-install.sh");
     write_file(
         &current_installer,
         app_installer_script_with_version("0.3.0"),
     )?;
 
-    let output = run_stage_app_publication_with_current_installer(&fixture, &current_installer)?;
-    if output.status.success() {
-        bail!("stage-app-publication accepted a candidate older than the current stable installer");
-    }
-
-    assert_debug_snapshot!(command_failure(&output, fixture.root()));
-    assert!(!fixture.stage().exists());
-
+    assert_debug_snapshot!(fixture.rejection(
+        None,
+        &["--current-app-installer", current_installer.as_str()]
+    )?);
     Ok(())
 }
 
 #[test]
 fn stage_app_publication_rejects_existing_helper_version_with_changed_bytes() -> Result<()> {
-    let fixture = AppPublicationFixture::new()?;
-    fixture.write_valid_inputs()?;
-    let current_manifest = fixture.root().join("current-pv-app-manifest.json");
-    write_file(
-        &current_manifest,
-        app_manifest_json_with_version("0.1.0")?.replace(
-            &sha256(b"pv helper"),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        ),
-    )?;
-
-    let output = run_stage_app_publication_with_current_manifest(&fixture, &current_manifest)?;
-    if output.status.success() {
-        bail!("stage-app-publication changed bytes for an existing helper version");
-    }
-
-    assert_debug_snapshot!(command_failure(&output, fixture.root()));
-    assert!(!fixture.stage().exists());
-
+    let fixture = AppPublicationFixture::valid()?;
+    let current = app_manifest_json("0.1.0").replace(&sha256(b"pv helper"), &"a".repeat(64));
+    assert_debug_snapshot!(fixture.rejection(Some(&current), &[])?);
     Ok(())
 }
 
 #[test]
 fn stage_app_publication_rejects_helper_version_regression() -> Result<()> {
-    let fixture = AppPublicationFixture::new()?;
-    fixture.write_valid_inputs()?;
-    let current_manifest = fixture.root().join("current-pv-app-manifest.json");
-    write_file(
-        &current_manifest,
-        app_manifest_json_with_version("0.1.0")?
-            .replace("\"version\": \"1.0.0\"", "\"version\": \"1.1.0\""),
-    )?;
-
-    let output = run_stage_app_publication_with_current_manifest(&fixture, &current_manifest)?;
-    if output.status.success() {
-        bail!("stage-app-publication regressed the helper version");
-    }
-
-    assert_debug_snapshot!(command_failure(&output, fixture.root()));
-    assert!(!fixture.stage().exists());
-
+    let fixture = AppPublicationFixture::valid()?;
+    let current =
+        app_manifest_json("0.1.0").replace("\"version\": \"1.0.0\"", "\"version\": \"1.1.0\"");
+    assert_debug_snapshot!(fixture.rejection(Some(&current), &[])?);
     Ok(())
 }
 
 #[test]
 fn stage_app_publication_allows_same_version_current_stable_for_retry() -> Result<()> {
-    let fixture = AppPublicationFixture::new()?;
-    fixture.write_valid_inputs()?;
-    let current_manifest = fixture.root().join("current-pv-app-manifest.json");
-    write_file(&current_manifest, &app_manifest_json()?)?;
-
-    let output = run_stage_app_publication_with_current_manifest(&fixture, &current_manifest)?;
-    if !output.status.success() {
-        assert_debug_snapshot!(command_failure(&output, fixture.root()));
-        bail!("stage-app-publication should allow same-version stable reruns");
-    }
-
+    let fixture = AppPublicationFixture::valid()?;
+    let output = fixture.run(Some(&app_manifest_json("0.2.0")), &[])?;
+    assert_command_success(&output, "same-version stable rerun")?;
     assert!(fixture.stage.join("publication-plan.json").exists());
 
     Ok(())
@@ -285,42 +187,13 @@ fn stage_app_publication_allows_same_version_current_stable_for_retry() -> Resul
 #[test]
 fn stage_app_publication_publishes_new_helper_for_current_app() -> Result<()> {
     let fixture = AppPublicationFixture::new()?;
-    fixture.write_app_record_with_helper(
-        "darwin-arm64",
-        "pv/0.2.0/pv-darwin-arm64",
-        b"pv arm64",
-        "987654321",
-        "1.1.0",
-        1,
-        b"pv helper 1.1.0",
-    )?;
-    fixture.write_app_record_with_helper(
-        "darwin-amd64",
-        "pv/0.2.0/pv-darwin-amd64",
-        b"pv amd64",
-        "987654321",
-        "1.1.0",
-        1,
-        b"pv helper 1.1.0",
-    )?;
-    let current_manifest = fixture.root().join("current-pv-app-manifest.json");
-    write_file(&current_manifest, &app_manifest_json()?)?;
-
-    let output = run_stage_app_publication_with_current_manifest(&fixture, &current_manifest)?;
-    if !output.status.success() {
-        assert_debug_snapshot!(command_failure(&output, fixture.root()));
-        bail!("stage-app-publication rejected a valid helper-only release");
-    }
-
+    fixture.write_pair(("1.1.0", 1, b"pv helper 1.1.0"))?;
+    let output = fixture.run(Some(&app_manifest_json("0.2.0")), &[])?;
+    assert_command_success(&output, "helper-only release")?;
     let manifest = fs_err::read_to_string(fixture.stage.join("pv-app-manifest.json"))?;
     let plan = fs_err::read_to_string(fixture.stage.join("publication-plan.json"))?;
-    let installer = fs_err::read_to_string(fixture.stage.join("install.sh"))?;
-    assert_snapshot!(format!(
-        "manifest:\n{manifest}plan:\n{plan}installer:\n{}",
-        helper_only_installer_summary(&installer)
-    ));
-
-    Ok(())
+    assert_snapshot!(format!("manifest:\n{manifest}plan:\n{plan}"));
+    assert_staged_installer(&fixture.stage, APP_PUBLICATION_BASE_URL, "1.1.0")
 }
 
 #[test]
@@ -333,21 +206,14 @@ fn stage_app_publication_validates_stable_manifest_continuity() -> Result<()> {
         retry_drop: Option<&'a str>,
     }
 
-    let current = app_manifest_json()?;
-    let older_current = app_manifest_json_with_version("0.1.0")?;
+    let current = app_manifest_json("0.2.0");
+    let older_current = app_manifest_json("0.1.0");
     let minimum_pv_changed = current.replace(
         "\"minimum_pv_version\": \"0.1.0\"",
         "\"minimum_pv_version\": \"0.1.1\"",
     );
     let base_url_changed = current.replace(APP_PUBLICATION_BASE_URL, "https://old.prvious.test");
-    let arm64_only: WriteInputs = |fixture| {
-        fixture.write_app_record(
-            "darwin-arm64",
-            "pv/0.2.0/pv-darwin-arm64",
-            b"pv arm64",
-            "987654321",
-        )
-    };
+    let arm64_only: WriteInputs = |fixture| fixture.write_platform("arm64", DEFAULT_HELPER);
     let cases = [
         Case {
             name: "drop flag for a platform absent from both manifests",
@@ -411,7 +277,7 @@ fn stage_app_publication_validates_stable_manifest_continuity() -> Result<()> {
                     "darwin-arm64",
                     "pv/0.2.0/pv-darwin-arm64",
                     b"changed pv arm64",
-                    "987654321",
+                    DEFAULT_HELPER,
                 )
             },
             current_manifest: Some(&current),
@@ -422,14 +288,13 @@ fn stage_app_publication_validates_stable_manifest_continuity() -> Result<()> {
             name: "helper protocol changed",
             write_inputs: |fixture| {
                 for architecture in ["arm64", "amd64"] {
-                    fixture.write_app_record_with_helper(
-                        &format!("darwin-{architecture}"),
-                        &format!("pv/0.2.0/pv-darwin-{architecture}"),
-                        format!("pv {architecture}").as_bytes(),
-                        "987654321",
-                        "1.1.0",
-                        2,
-                        format!("pv helper 1.1.0 {architecture}").as_bytes(),
+                    fixture.write_platform(
+                        architecture,
+                        (
+                            "1.1.0",
+                            2,
+                            format!("pv helper 1.1.0 {architecture}").as_bytes(),
+                        ),
                     )?;
                 }
                 Ok(())
@@ -444,27 +309,15 @@ fn stage_app_publication_validates_stable_manifest_continuity() -> Result<()> {
     for case in cases {
         let fixture = AppPublicationFixture::new()?;
         (case.write_inputs)(&fixture)?;
-        let current_manifest = fixture.root().join("current-pv-app-manifest.json");
-        let mut args = Vec::new();
-        if let Some(current_manifest_json) = case.current_manifest {
-            write_file(&current_manifest, current_manifest_json)?;
-            args.extend(["--current-app-manifest", current_manifest.as_str()]);
-        }
-        args.extend_from_slice(case.extra_args);
-        let output = run_stage_app_publication_with_extra_args(&fixture, args.iter().copied())?;
-        let failure = rejection_before_write(&fixture, &output)
+        let failure = fixture
+            .rejection(case.current_manifest, case.extra_args)
             .with_context(|| format!("case {}", case.name))?;
         failures.push((case.name, failure));
         if let Some(platform) = case.retry_drop {
+            let mut args = case.extra_args.to_vec();
             args.extend(["--drop-platform", platform]);
-            let output = run_stage_app_publication_with_extra_args(&fixture, args)?;
-            if !output.status.success() {
-                bail!(
-                    "stage-app-publication rejected {} with explicit drop of {platform}: {}",
-                    case.name,
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
+            let output = fixture.run(case.current_manifest, &args)?;
+            assert_command_success(&output, case.name)?;
             let manifest = AppUpdateManifest::parse(&fs_err::read_to_string(
                 fixture.stage.join("pv-app-manifest.json"),
             )?)?;
@@ -485,22 +338,14 @@ fn stage_app_publication_validates_stable_manifest_continuity() -> Result<()> {
 #[test]
 fn stage_app_publication_rejects_empty_candidates_when_current_stable_is_provided() -> Result<()> {
     let fixture = AppPublicationFixture::new()?;
-    let current_manifest = fixture.root().join("current-pv-app-manifest.json");
-    write_file(&current_manifest, &app_manifest_json()?)?;
-
-    let output = run_stage_app_publication_with_current_manifest(&fixture, &current_manifest)?;
-    if output.status.success() {
-        bail!("stage-app-publication accepted empty candidates with current stable metadata");
-    }
-
-    assert_debug_snapshot!(command_failure(&output, fixture.root()));
-    assert!(!fixture.stage().exists());
-
+    assert_debug_snapshot!(fixture.rejection(Some(&app_manifest_json("0.2.0")), &[])?);
     Ok(())
 }
 
 /// Writes one test case's candidate records and binaries.
 type WriteInputs = fn(&AppPublicationFixture) -> Result<()>;
+type Helper<'a> = (&'a str, u32, &'a [u8]);
+const DEFAULT_HELPER: Helper<'static> = ("1.0.0", 1, b"pv helper");
 
 struct AppPublicationFixture {
     tempdir: camino_tempfile::Utf8TempDir,
@@ -527,29 +372,35 @@ impl AppPublicationFixture {
         })
     }
 
+    fn valid() -> Result<Self> {
+        let fixture = Self::new()?;
+        fixture.write_valid_inputs()?;
+        Ok(fixture)
+    }
+
     fn root(&self) -> &Utf8Path {
         self.tempdir.path()
     }
 
-    fn stage(&self) -> &Utf8Path {
-        &self.stage
+    fn write_valid_inputs(&self) -> Result<()> {
+        self.write_pair(DEFAULT_HELPER)
     }
 
-    fn write_valid_inputs(&self) -> Result<()> {
-        self.write_app_record(
-            "darwin-arm64",
-            "pv/0.2.0/pv-darwin-arm64",
-            b"pv arm64",
-            "987654321",
-        )?;
-        self.write_app_record(
-            "darwin-amd64",
-            "pv/0.2.0/pv-darwin-amd64",
-            b"pv amd64",
-            "987654321",
-        )?;
-
+    fn write_pair(&self, helper: Helper<'_>) -> Result<()> {
+        for architecture in ["arm64", "amd64"] {
+            self.write_platform(architecture, helper)?;
+        }
         Ok(())
+    }
+
+    fn write_platform(&self, architecture: &str, helper: Helper<'_>) -> Result<()> {
+        let platform = format!("darwin-{architecture}");
+        self.write_app_record(
+            &platform,
+            &format!("pv/0.2.0/pv-{platform}"),
+            format!("pv {architecture}").as_bytes(),
+            helper,
+        )
     }
 
     fn write_app_record(
@@ -557,32 +408,7 @@ impl AppPublicationFixture {
         platform: &str,
         object_key: &str,
         binary: &[u8],
-        build_run_id: &str,
-    ) -> Result<()> {
-        self.write_app_record_with_helper(
-            platform,
-            object_key,
-            binary,
-            build_run_id,
-            "1.0.0",
-            1,
-            b"pv helper",
-        )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "publication fixtures keep app and helper release identities explicit"
-    )]
-    fn write_app_record_with_helper(
-        &self,
-        platform: &str,
-        object_key: &str,
-        binary: &[u8],
-        build_run_id: &str,
-        helper_version: &str,
-        helper_protocol_version: u32,
-        helper_binary: &[u8],
+        (helper_version, helper_protocol_version, helper_binary): Helper<'_>,
     ) -> Result<()> {
         let binary_path = self.source_binaries.join(object_key);
         write_file(&binary_path, binary)?;
@@ -593,10 +419,7 @@ impl AppPublicationFixture {
             &self.source_binaries.join(&helper_object_key),
             helper_binary,
         )?;
-        let record_name = object_key
-            .rsplit('/')
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("object key must include a file name"))?;
+        let record_name = object_key.rsplit('/').next().unwrap();
         let record = json!({
             "schema_version": 2,
             "channel": "stable",
@@ -619,7 +442,7 @@ impl AppPublicationFixture {
                 "source_sha256": binary_sha256,
                 "recipe": ".github/workflows/app-release.yml",
                 "pv_commit": "0123456789abcdef0123456789abcdef01234567",
-                "build_run_id": build_run_id
+                "build_run_id": "987654321"
             }
         });
         let record_json = serde_json::to_string_pretty(&record)
@@ -649,75 +472,41 @@ impl AppPublicationFixture {
 
         Ok(())
     }
-}
-
-fn run_stage_app_publication(fixture: &AppPublicationFixture) -> Result<Output> {
-    run_stage_app_publication_with_extra_args(fixture, [])
-}
-
-fn run_stage_app_publication_with_current_manifest(
-    fixture: &AppPublicationFixture,
-    current_manifest: &Utf8Path,
-) -> Result<Output> {
-    run_stage_app_publication_with_extra_args(
-        fixture,
-        ["--current-app-manifest", current_manifest.as_str()],
-    )
-}
-
-fn run_stage_app_publication_with_current_installer(
-    fixture: &AppPublicationFixture,
-    current_installer: &Utf8Path,
-) -> Result<Output> {
-    run_stage_app_publication_with_extra_args(
-        fixture,
-        ["--current-app-installer", current_installer.as_str()],
-    )
-}
-
-fn run_stage_app_publication_with_extra_args<'a>(
-    fixture: &'a AppPublicationFixture,
-    extra_args: impl IntoIterator<Item = &'a str>,
-) -> Result<Output> {
-    run_pv_release(
-        [
+    fn run(&self, manifest: Option<&str>, extra_args: &[&str]) -> Result<Output> {
+        let mut args = vec![
             "stage-app-publication",
             "--source-binaries",
-            fixture.source_binaries.as_str(),
+            self.source_binaries.as_str(),
             "--candidate-records",
-            fixture.candidate_records.as_str(),
+            self.candidate_records.as_str(),
             "--stage",
-            fixture.stage.as_str(),
+            self.stage.as_str(),
             "--source-run-id",
             "987654321",
             "--base-url",
             APP_PUBLICATION_BASE_URL,
-        ]
-        .into_iter()
-        .chain(extra_args),
-    )
-}
-
-/// The failure of a run that must reject its inputs before writing the stage.
-fn rejection_before_write(
-    fixture: &AppPublicationFixture,
-    output: &Output,
-) -> Result<CommandFailure> {
-    if output.status.success() {
-        bail!("stage-app-publication accepted inputs it should reject");
-    }
-    if fixture.stage().exists() {
-        bail!("stage-app-publication wrote the stage before rejecting its inputs");
+        ];
+        let current = self.root().join("current-pv-app-manifest.json");
+        if let Some(contents) = manifest {
+            write_file(&current, contents)?;
+            args.extend(["--current-app-manifest", current.as_str()]);
+        }
+        args.extend_from_slice(extra_args);
+        run_pv_release(args)
     }
 
-    Ok(command_failure(output, fixture.root()))
-}
-
-fn command_failure(output: &Output, root: &Utf8Path) -> CommandFailure {
-    CommandFailure {
-        status_code: output.status.code(),
-        stdout: normalize_output(&String::from_utf8_lossy(&output.stdout), root),
-        stderr: normalize_output(&String::from_utf8_lossy(&output.stderr), root),
+    fn rejection(&self, manifest: Option<&str>, extra_args: &[&str]) -> Result<CommandFailure> {
+        let output = self.run(manifest, extra_args)?;
+        assert!(!output.status.success(), "unexpected success: {output:?}");
+        assert!(
+            !self.stage.exists(),
+            "wrote the stage before rejecting inputs"
+        );
+        Ok(CommandFailure {
+            status_code: output.status.code(),
+            stdout: normalize_output(&String::from_utf8_lossy(&output.stdout), self.root()),
+            stderr: normalize_output(&String::from_utf8_lossy(&output.stderr), self.root()),
+        })
     }
 }
 
@@ -725,60 +514,8 @@ fn normalize_output(output: &str, root: &Utf8Path) -> String {
     output.replace(root.as_str(), "<tempdir>")
 }
 
-fn expected_publication_plan() -> Result<String> {
-    serde_json::to_string_pretty(&json!({
-        "immutable_uploads": [
-            {
-                "local_path": "pv/0.2.0/pv-darwin-amd64",
-                "object_key": "pv/0.2.0/pv-darwin-amd64"
-            },
-            {
-                "local_path": "pv/0.2.0/pv-helper-1.0.0-darwin-amd64",
-                "object_key": "pv/0.2.0/pv-helper-1.0.0-darwin-amd64"
-            },
-            {
-                "local_path": "pv/records/0.2.0/1.0.0/pv-darwin-amd64.json",
-                "object_key": "pv/records/0.2.0/1.0.0/pv-darwin-amd64.json"
-            },
-            {
-                "local_path": "pv/0.2.0/pv-darwin-arm64",
-                "object_key": "pv/0.2.0/pv-darwin-arm64"
-            },
-            {
-                "local_path": "pv/0.2.0/pv-helper-1.0.0-darwin-arm64",
-                "object_key": "pv/0.2.0/pv-helper-1.0.0-darwin-arm64"
-            },
-            {
-                "local_path": "pv/records/0.2.0/1.0.0/pv-darwin-arm64.json",
-                "object_key": "pv/records/0.2.0/1.0.0/pv-darwin-arm64.json"
-            },
-            {
-                "local_path": "pv/manifests/runs/987654321/pv-app-manifest.json",
-                "object_key": "pv/manifests/runs/987654321/pv-app-manifest.json"
-            },
-            {
-                "local_path": "pv/manifests/runs/987654321/install.sh",
-                "object_key": "pv/manifests/runs/987654321/install.sh"
-            }
-        ],
-        "stable_app_manifest": {
-            "local_path": "pv-app-manifest.json",
-            "object_key": "pv-app-manifest.json"
-        },
-        "stable_installer": {
-            "local_path": "install.sh",
-            "object_key": "install.sh"
-        }
-    }))
-    .context("failed to serialize expected app publication plan")
-}
-
-fn app_manifest_json() -> Result<String> {
-    app_manifest_json_with_version("0.2.0")
-}
-
-fn app_manifest_json_with_version(version: &str) -> Result<String> {
-    Ok(format!(
+fn app_manifest_json(version: &str) -> String {
+    format!(
         r#"{{
   "schema_version": 2,
   "channel": "stable",
@@ -818,51 +555,11 @@ fn app_manifest_json_with_version(version: &str) -> Result<String> {
         sha256(b"pv helper"),
         sha256(b"pv arm64"),
         sha256(b"pv helper"),
-    ))
+    )
 }
 
 fn app_installer_script_with_version(version: &str) -> String {
     format!("#!/usr/bin/env bash\nPV_VERSION='{version}'\n")
-}
-
-fn installer_entrypoint_summary(installer: &str) -> String {
-    format!(
-        "\
-version_present={}
-base_url_present={}
-arm64_url_present={}
-amd64_url_present={}
-example_invalid_absent={}",
-        installer.contains("PV_VERSION='0.2.0'"),
-        installer.contains(APP_PUBLICATION_BASE_URL),
-        installer.contains(&format!(
-            "{APP_PUBLICATION_BASE_URL}/pv/0.2.0/pv-darwin-arm64"
-        )),
-        installer.contains(&format!(
-            "{APP_PUBLICATION_BASE_URL}/pv/0.2.0/pv-darwin-amd64"
-        )),
-        !installer.contains("example.invalid"),
-    )
-}
-
-fn helper_only_installer_summary(installer: &str) -> String {
-    format!(
-        "version_present={}\nhelper_version_present={}\nhelper_protocol_version_present={}\narm64_helper_url_present={}\namd64_helper_url_present={}\nold_helper_url_absent={}",
-        installer.contains("PV_VERSION='0.2.0'"),
-        installer
-            .lines()
-            .any(|line| line == "HELPER_VERSION='1.1.0'"),
-        installer
-            .lines()
-            .any(|line| line == "HELPER_PROTOCOL_VERSION='1'"),
-        installer.contains(&format!(
-            "{APP_PUBLICATION_BASE_URL}/pv/0.2.0/pv-helper-1.1.0-darwin-arm64"
-        )),
-        installer.contains(&format!(
-            "{APP_PUBLICATION_BASE_URL}/pv/0.2.0/pv-helper-1.1.0-darwin-amd64"
-        )),
-        !installer.contains("pv-helper-1.0.0"),
-    )
 }
 
 fn managed_resource_sentinels() -> [(&'static str, &'static str); 4] {

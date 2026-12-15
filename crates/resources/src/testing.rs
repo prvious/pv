@@ -200,12 +200,15 @@ impl FixtureArtifact {
 }
 
 pub fn manifest_with_resources(resources: &[Value]) -> String {
+    manifest_document(resources).to_string()
+}
+
+pub fn manifest_document(resources: &[Value]) -> Value {
     json!({
         "schema_version": 1,
         "minimum_pv_version": "0.1.0",
         "resources": resources,
     })
-    .to_string()
 }
 
 pub fn single_track(name: &str, track: &str, artifacts: &[&FixtureArtifact]) -> Value {

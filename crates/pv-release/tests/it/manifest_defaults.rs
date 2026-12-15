@@ -1,136 +1,43 @@
 use crate::PHP_8_4_RECORD;
+use crate::manifest_generation::generate_manifest;
 use anyhow::Result;
 use camino_tempfile::tempdir;
 use insta::{assert_debug_snapshot, assert_snapshot};
-use pv_release::manifest::generate_manifest_file_with_defaults;
-use pv_release::{ReleaseError, Result as ReleaseResult};
-use resources::ArtifactManifest;
-use serde_json::Value;
+use resources::{ArtifactManifest, ResourceName, TrackSelector};
+
+const PHP_TRACKS: &[&str] = &[PHP_8_3_RECORD, PHP_8_4_RECORD];
 
 #[test]
 fn manifest_generator_uses_default_track_metadata_for_multi_track_resources() -> Result<()> {
-    let tempdir = tempdir()?;
-    let records_dir = tempdir.path().join("records");
-    let revocations_dir = tempdir.path().join("revocations");
-    let defaults = tempdir.path().join("default-tracks.toml");
-    let output = tempdir.path().join("manifests/manifest.json");
-
-    fs_err::create_dir_all(&records_dir)?;
-    fs_err::create_dir_all(&revocations_dir)?;
-    fs_err::write(
-        records_dir.join("php-8.3.31-pv1-darwin-arm64.json"),
-        PHP_8_3_RECORD,
+    let manifest_json = generate_manifest(
+        tempdir()?.path(),
+        PHP_TRACKS,
+        &[],
+        Some("[[resource]]\nname = 'php'\ndefault_track = '8.4'\n"),
     )?;
-    fs_err::write(
-        records_dir.join("php-8.4.20-pv1-darwin-arm64.json"),
-        PHP_8_4_RECORD,
-    )?;
-    fs_err::write(
-        &defaults,
-        r#"
-[[resource]]
-name = "php"
-default_track = "8.4"
-"#,
-    )?;
-
-    generate_manifest_file_with_defaults(
-        &records_dir,
-        &revocations_dir,
-        Some(&defaults),
-        &output,
-        "https://artifacts.example.test",
-    )?;
-    let manifest_json = fs_err::read_to_string(&output)?;
-    ArtifactManifest::parse(&manifest_json)?;
-    let manifest: Value = serde_json::from_str(&manifest_json)?;
-    let default_track = manifest["resources"]
-        .as_array()
-        .and_then(|resources| {
-            resources
-                .iter()
-                .find(|resource| resource["name"].as_str() == Some("php"))
-        })
-        .and_then(|resource| resource["default_track"].as_str())
-        .unwrap_or("");
-    assert_eq!(default_track, "8.4");
+    let manifest = ArtifactManifest::parse(&manifest_json)?;
+    let default_track =
+        manifest.resolve_track(&ResourceName::new("php")?, TrackSelector::Latest)?;
+    assert_eq!(default_track.as_str(), "8.4");
     assert_snapshot!(manifest_json);
-
     Ok(())
 }
 
 #[test]
-fn manifest_generator_rejects_default_track_metadata_that_does_not_match_the_records() -> Result<()>
-{
-    let php_tracks = [
-        ("php-8.3.31-pv1-darwin-arm64.json", PHP_8_3_RECORD),
-        ("php-8.4.20-pv1-darwin-arm64.json", PHP_8_4_RECORD),
-    ];
-    let missing_default = generate_manifest_error_with_defaults(&php_tracks, None)?;
-    let missing_track = generate_manifest_error_with_defaults(
-        &php_tracks,
-        Some(
-            r#"
-[[resource]]
-name = "php"
-default_track = "8.5"
-"#,
-        ),
-    )?;
-    let missing_resource = generate_manifest_error_with_defaults(
-        &[("php-8.4.20-pv1-darwin-arm64.json", PHP_8_4_RECORD)],
-        Some(
-            r#"
-[[resource]]
-name = "mysql"
-default_track = "8.0"
-"#,
-        ),
-    )?;
-
+fn manifest_generator_rejects_default_track_metadata_that_does_not_match_the_records() {
+    let reject = |records: &[&str], defaults| {
+        generate_manifest(tempdir().unwrap().path(), records, &[], defaults).unwrap_err()
+    };
+    let missing_default = reject(PHP_TRACKS, None);
+    let missing_track = reject(
+        PHP_TRACKS,
+        Some("[[resource]]\nname = 'php'\ndefault_track = '8.5'\n"),
+    );
+    let missing_resource = reject(
+        &[PHP_8_4_RECORD],
+        Some("[[resource]]\nname = 'mysql'\ndefault_track = '8.0'\n"),
+    );
     assert_debug_snapshot!((missing_default, missing_track, missing_resource));
-
-    Ok(())
-}
-
-fn generate_manifest_error_with_defaults(
-    releases: &[(&str, &str)],
-    defaults: Option<&str>,
-) -> Result<ReleaseError> {
-    let tempdir = tempdir()?;
-    let records_dir = tempdir.path().join("records");
-    let revocations_dir = tempdir.path().join("revocations");
-    let defaults_path = tempdir.path().join("default-tracks.toml");
-    let output = tempdir.path().join("manifests/manifest.json");
-
-    fs_err::create_dir_all(&records_dir)?;
-    fs_err::create_dir_all(&revocations_dir)?;
-    for (name, content) in releases {
-        fs_err::write(records_dir.join(name), content)?;
-    }
-    if let Some(defaults) = defaults {
-        fs_err::write(&defaults_path, defaults)?;
-    }
-
-    let error = manifest_error(generate_manifest_file_with_defaults(
-        &records_dir,
-        &revocations_dir,
-        defaults.map(|_| defaults_path.as_path()),
-        &output,
-        "https://artifacts.example.test",
-    ))?;
-    assert!(!output.exists());
-
-    Ok(error)
-}
-
-fn manifest_error(result: ReleaseResult<()>) -> Result<ReleaseError> {
-    match result {
-        Ok(()) => Err(anyhow::anyhow!(
-            "manifest generation succeeded unexpectedly"
-        )),
-        Err(error) => Ok(error),
-    }
 }
 
 const PHP_8_3_RECORD: &str = r#"{

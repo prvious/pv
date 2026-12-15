@@ -434,6 +434,64 @@ fn helper_sha256() -> String {
     sha256(fake_helper_binary().as_bytes())
 }
 
+/// Exercise the exact staged installer against the local artifacts it advertises.
+pub(super) fn assert_staged_installer(
+    stage: &Utf8Path,
+    base_url: &str,
+    helper: &str,
+) -> Result<()> {
+    let tempdir = tempdir()?;
+    let tools = tempdir.path();
+    write_fake_curl(&tools.join("curl"))?;
+    write_fake_uname(&tools.join("uname"))?;
+    write_fake_sysctl(&tools.join("sysctl"))?;
+    for (machine, platform) in [("arm64", "darwin-arm64"), ("x86_64", "darwin-amd64")] {
+        let home = tools.join(platform);
+        let curl_log = home.join("curl.log");
+        let app_key = format!("pv/0.2.0/pv-{platform}");
+        let helper_key = format!("pv/0.2.0/pv-helper-{helper}-{platform}");
+        let output = StdCommand::new("/bin/bash")
+            .arg(stage.join("install.sh"))
+            .arg("--no-setup")
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", format!("{tools}:/usr/bin:/bin"))
+            .env("PV_TEST_UNAME_MACHINE", machine)
+            .env("PV_TEST_CURL_LOG", &curl_log)
+            .env("PV_TEST_DOWNLOAD_SOURCE", stage.join(&app_key))
+            .env("PV_TEST_AMD64_DOWNLOAD_SOURCE", stage.join(&app_key))
+            .env("PV_TEST_HELPER_DOWNLOAD_SOURCE", stage.join(&helper_key))
+            .output()?;
+        assert_command_success(&output, platform)?;
+        let downloads = fs_err::read_to_string(curl_log)?;
+        let urls: Vec<_> = downloads
+            .lines()
+            .filter_map(|line| line.strip_prefix("url="))
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                format!("{base_url}/{app_key}"),
+                format!("{base_url}/{helper_key}")
+            ]
+        );
+        let release = home.join(".pv/bin/releases/0.2.0");
+        let helper_bytes = fs_err::read(stage.join(helper_key))?;
+        assert_eq!(
+            fs_err::read(home.join(".pv/bin/pv"))?,
+            fs_err::read(stage.join(app_key))?
+        );
+        assert_eq!(fs_err::read(release.join("pv-helper"))?, helper_bytes);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs_err::read(
+                release.join("pv-helper.json")
+            )?)?,
+            json!({"version":helper, "protocol_version":1, "sha256":sha256(&helper_bytes)})
+        );
+    }
+    Ok(())
+}
+
 fn write_fake_curl(path: &Utf8Path) -> Result<()> {
     write_executable(
         path,
