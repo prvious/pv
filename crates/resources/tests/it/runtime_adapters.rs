@@ -1,5 +1,8 @@
-use anyhow::{Result, bail};
+use std::iter;
+
+use anyhow::Result;
 use camino_tempfile::tempdir;
+use resources::testing::postgres_support_files;
 use resources::{ResourceAdapter, ResourcesError, TargetPlatform};
 use state::fs::write_sensitive_file;
 
@@ -37,75 +40,29 @@ fn runtime_adapters_validate_expected_executable_layouts() -> Result<()> {
 
 #[test]
 fn postgres_adapter_validates_pv2_runtime_layout() -> Result<()> {
-    for (target, libraries) in [
-        (
-            TargetPlatform::DarwinArm64,
-            [
-                "lib/libcrypto.3.dylib",
-                "lib/libssl.3.dylib",
-                "lib/postgresql/pg_trgm.dylib",
-                "lib/postgresql/pgcrypto.dylib",
-                "lib/postgresql/sslinfo.dylib",
-            ],
-        ),
-        (
-            TargetPlatform::LinuxAmd64,
-            [
-                "lib/libcrypto.so.3",
-                "lib/libssl.so.3",
-                "lib/postgresql/pg_trgm.so",
-                "lib/postgresql/pgcrypto.so",
-                "lib/postgresql/sslinfo.so",
-            ],
-        ),
+    for target in [
+        TargetPlatform::DarwinArm64,
+        TargetPlatform::DarwinAmd64,
+        TargetPlatform::LinuxAmd64,
+        TargetPlatform::LinuxArm64,
     ] {
         let tempdir = tempdir()?;
         let release = tempdir.path();
         let adapter = ResourceAdapter::for_target("postgres", target)?;
         let executable_path = release.join("bin/postgres");
-        write_sensitive_file(&executable_path, "postgres executable")?;
-        write_sensitive_file(&release.join("bin/initdb"), "postgres initdb")?;
-        write_sensitive_file(&release.join("share/postgres.bki"), "postgres catalog")?;
-        for relative_path in libraries.into_iter().chain([
-            "share/extension/pg_trgm.control",
-            "share/extension/pgcrypto.control",
-            "share/extension/sslinfo.control",
-        ]) {
-            write_sensitive_file(&release.join(relative_path), "postgres pv2 support file")?;
-        }
-
-        adapter.validate_installation(release)?;
-
         assert_eq!(adapter.executable_path(release), executable_path);
+        write_sensitive_file(&executable_path, "postgres executable")?;
+
+        for relative in iter::once("bin/initdb").chain(postgres_support_files(target)) {
+            assert!(
+                matches!(adapter.validate_installation(release),
+                Err(ResourcesError::InvalidArtifactLayout { resource, reason })
+                    if resource == "postgres" && reason == format!("missing required file `{relative}`")),
+                "{target:?} should require {relative}"
+            );
+            write_sensitive_file(&release.join(relative), "postgres support file")?;
+        }
+        adapter.validate_installation(release)?;
     }
-
-    Ok(())
-}
-
-#[test]
-fn postgres_adapter_rejects_missing_initdb_and_support_files() -> Result<()> {
-    let tempdir = tempdir()?;
-    let release = tempdir.path();
-    let adapter = ResourceAdapter::for_target("postgres", TargetPlatform::DarwinArm64)?;
-    write_sensitive_file(&release.join("bin/postgres"), "postgres executable")?;
-    let missing_initdb = adapter.validate_installation(release);
-    write_sensitive_file(&release.join("bin/initdb"), "postgres initdb")?;
-    let missing_support_files = adapter.validate_installation(release);
-
-    for (result, expected_reason) in [
-        (missing_initdb, "missing required file `bin/initdb`"),
-        (
-            missing_support_files,
-            "missing required file `share/postgres.bki`",
-        ),
-    ] {
-        let Err(ResourcesError::InvalidArtifactLayout { resource, reason }) = result else {
-            bail!("expected InvalidArtifactLayout, got {result:?}");
-        };
-
-        assert_eq!(resource, "postgres");
-        assert_eq!(reason, expected_reason);
-    }
-
     Ok(())
 }

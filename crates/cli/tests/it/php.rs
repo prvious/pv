@@ -34,10 +34,10 @@ fn php_exec_env(home: &Utf8Path, track: &str) -> anyhow::Result<Vec<(String, Str
     let defaults = resources::php_track_defaults(&PvPaths::for_home(home), track)?;
 
     Ok(vec![
-        ("PHPRC".to_string(), defaults.etc_dir().to_string()),
+        ("PHPRC".to_string(), defaults.etc_dir.into_string()),
         (
             "PHP_INI_SCAN_DIR".to_string(),
-            defaults.conf_dir().to_string(),
+            defaults.conf_dir.into_string(),
         ),
     ])
 }

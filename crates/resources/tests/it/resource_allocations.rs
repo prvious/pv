@@ -1,33 +1,9 @@
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use insta::assert_debug_snapshot;
-use resources::registry;
-use resources::{ResourcesError, generated_allocation_name};
-
-#[derive(Debug)]
-#[expect(
-    dead_code,
-    reason = "snapshot-only structure is read through derived Debug"
-)]
-struct AllocationNameSnapshot {
-    resource_name: String,
-    allocation_name: String,
-    generated_name: String,
-}
-
-#[derive(Debug)]
-#[expect(
-    dead_code,
-    reason = "snapshot-only structure is read through derived Debug"
-)]
-struct PlaceholderContractSnapshot {
-    resource: &'static str,
-    allocation_kind: Option<String>,
-    resource_placeholders: Vec<&'static str>,
-    allocation_placeholders: Vec<&'static str>,
-}
+use resources::{generated_allocation_name, registry};
 
 #[test]
-fn resource_allocations_generate_resource_specific_names() -> Result<()> {
+fn resource_allocations_generate_resource_specific_names() {
     let allocations = [
         ("mysql", "acme", "app-db"),
         ("postgres", "api", "analytics"),
@@ -39,19 +15,16 @@ fn resource_allocations_generate_resource_specific_names() -> Result<()> {
         ("pg", "acme", "app-db"),
         ("s3", "acme", "uploads_bucket"),
     ]
-    .into_iter()
     .map(|(resource, project_slug, allocation)| {
-        Ok(AllocationNameSnapshot {
-            resource_name: registry::resolve(resource)?.name.to_string(),
-            allocation_name: allocation.to_string(),
-            generated_name: generated_allocation_name(resource, project_slug, allocation)?,
-        })
-    })
-    .collect::<Result<Vec<_>>>()?;
+        let generated = generated_allocation_name(resource, project_slug, allocation).unwrap();
+        (
+            registry::resolve(resource).unwrap().name,
+            allocation,
+            generated,
+        )
+    });
 
     assert_debug_snapshot!(allocations);
-
-    Ok(())
 }
 
 #[test]
@@ -68,7 +41,8 @@ fn generated_allocation_names_enforce_resource_limits() -> Result<()> {
             generated_allocation_name(resource, "a", &allocation)?.len(),
             limit
         );
-        errors.push(allocation_error(resource, "a", &format!("{allocation}a"))?);
+        errors
+            .push(generated_allocation_name(resource, "a", &format!("{allocation}a")).unwrap_err());
     }
 
     assert_debug_snapshot!(errors);
@@ -77,19 +51,28 @@ fn generated_allocation_names_enforce_resource_limits() -> Result<()> {
 }
 
 #[test]
-fn unsupported_resource_allocations_report_canonical_resource_names() -> Result<()> {
+fn unsupported_resource_allocations_report_canonical_resource_names() {
     let errors = ["mailpit", "mail", "php", "frankenphp", "composer"]
-        .into_iter()
-        .map(|resource| allocation_error(resource, "acme", "app"))
-        .collect::<Result<Vec<_>>>()?;
-
+        .map(|resource| generated_allocation_name(resource, "acme", "app").unwrap_err());
     assert_debug_snapshot!(errors);
-
-    Ok(())
 }
 
 #[test]
 fn placeholder_contracts_are_resource_specific_and_alias_aware() -> Result<()> {
+    for (alias, name) in [
+        ("postgresql", "postgres"),
+        ("pg", "postgres"),
+        ("mail", "mailpit"),
+        ("s3", "rustfs"),
+    ] {
+        assert_eq!(
+            registry::resolve(alias)?,
+            registry::resolve_canonical(name)?
+        );
+        assert!(registry::resolve_canonical(alias).is_err());
+    }
+    assert_eq!(registry::resolve_canonical("mysql")?.name, "mysql");
+
     let contracts = [
         "php",
         "frankenphp",
@@ -100,44 +83,15 @@ fn placeholder_contracts_are_resource_specific_and_alias_aware() -> Result<()> {
         "mailpit",
         "rustfs",
     ]
-    .into_iter()
-    .map(placeholder_contract_summary)
-    .collect::<Result<Vec<_>>>()?;
-
-    assert_eq!(
-        registry::resolve("pg")?.resource_placeholders,
-        registry::resolve("postgres")?.resource_placeholders
-    );
-    assert_eq!(
-        registry::resolve("s3")?.allocation_placeholders,
-        registry::resolve("rustfs")?.allocation_placeholders
-    );
-
+    .map(|name| {
+        let descriptor = registry::resolve(name).unwrap();
+        (
+            descriptor.name,
+            descriptor.allocation_kind,
+            descriptor.resource_placeholders,
+            descriptor.allocation_placeholders,
+        )
+    });
     assert_debug_snapshot!(contracts);
-
     Ok(())
-}
-
-fn allocation_error(
-    resource: &str,
-    project_slug: &str,
-    allocation: &str,
-) -> Result<ResourcesError> {
-    match generated_allocation_name(resource, project_slug, allocation) {
-        Ok(name) => Err(anyhow!("expected allocation error, got {name:?}")),
-        Err(error) => Ok(error),
-    }
-}
-
-fn placeholder_contract_summary(resource: &'static str) -> Result<PlaceholderContractSnapshot> {
-    let descriptor = registry::resolve(resource)?;
-
-    Ok(PlaceholderContractSnapshot {
-        resource: descriptor.name,
-        allocation_kind: descriptor
-            .allocation_kind
-            .map(|allocation_kind| format!("{allocation_kind:?}")),
-        resource_placeholders: descriptor.resource_placeholders.to_vec(),
-        allocation_placeholders: descriptor.allocation_placeholders.to_vec(),
-    })
 }

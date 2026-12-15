@@ -244,9 +244,9 @@ async fn php_restart_replaces_only_workers_on_the_requested_track() -> Result<()
         );
 
         let defaults = php_track_defaults(paths, "8.4")?;
-        write_fixture(defaults.php_ini(), "memory_limit = 768M\n")?;
+        write_fixture(&defaults.php_ini, "memory_limit = 768M\n")?;
         write_fixture(
-            &defaults.conf_dir().join("extra.ini"),
+            &defaults.conf_dir.join("extra.ini"),
             "display_errors = On\n",
         )?;
         let completed = restart("8.4").await??;
@@ -1147,18 +1147,18 @@ env:
         write_fixture(path, "# externally edited generated file\n")?;
     }
     let defaults = php_track_defaults(&paths, "8.4")?;
-    fs::remove_file(defaults.php_ini())?;
-    fs::delete_dir_all(defaults.conf_dir())?;
+    fs::remove_file(&defaults.php_ini)?;
+    fs::delete_dir_all(&defaults.conf_dir)?;
 
     gateway.reconcile().await?;
     assert_eq!(pids()?, initial_pids);
     assert_eq!(
-        fs::read_to_string(defaults.php_ini())?,
+        fs::read_to_string(&defaults.php_ini)?,
         PHP_TRACK_DEFAULT_INI
     );
-    assert!(fs::path_is_directory(defaults.conf_dir())?);
-    fs::remove_file_if_exists(defaults.php_ini())?;
-    fs::ensure_user_dir(defaults.php_ini())?;
+    assert!(fs::path_is_directory(&defaults.conf_dir)?);
+    fs::remove_file_if_exists(&defaults.php_ini)?;
+    fs::ensure_user_dir(&defaults.php_ini)?;
     let invalid_defaults_result = gateway.reconcile().await;
     let runtime_states = Database::open(&paths)?.runtime_observed_states()?;
 
@@ -1173,7 +1173,7 @@ env:
     else {
         bail!("expected invalid PHP defaults path, got {invalid_defaults_result:?}");
     };
-    assert_eq!(path, defaults.php_ini());
+    assert_eq!(path, defaults.php_ini);
     let worker_status = runtime_states
         .iter()
         .find(|record| matches!(&record.subject, RuntimeSubject::PhpWorker { php_track } if php_track == "8.4"))
@@ -2168,7 +2168,7 @@ async fn gateway_runtime_plan_preserves_a_stale_extension_key_without_saved_frag
         spec.private_environment
             .get("PHP_INI_SCAN_DIR")
             .map(String::as_str),
-        Some(php_track_defaults(&paths, "8.4")?.conf_dir().as_str()),
+        Some(php_track_defaults(&paths, "8.4")?.conf_dir.as_str()),
     );
 
     write_fixture(

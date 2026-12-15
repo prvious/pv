@@ -1,13 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use resources::php_defaults::SUPPORTED_PHP_TRACKS;
 use serde_json::Value as JsonValue;
 
 use crate::discovery::validate_config_for_root;
 use crate::{ConfigError, PhpConfig, ProjectConfig, ProjectConfigFile, validate_project_env_shape};
 use pv_fs::{metadata, path_entry_exists, read_optional_to_string, read_to_string};
 
-const SUPPORTED_PHP_TRACKS: &[&str] = &["8.3", "8.4", "8.5"];
 /// Client settings rather than connection keys. An inherited value, such as a project-wide AWS
 /// region, is kept and must not move an allocation's connection keys to a prefix.
 const PREFIX_NEUTRAL_ENV_KEYS: &[&str] = &["AWS_DEFAULT_REGION", "AWS_USE_PATH_STYLE_ENDPOINT"];

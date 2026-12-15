@@ -1,41 +1,20 @@
-use state::testing::test_home;
+use std::iter;
 use std::process::ExitCode;
 
-use camino::Utf8Path;
-use insta::assert_debug_snapshot;
-use protocol::{DaemonCommand, DaemonEvent, DaemonResponse};
-use resources::testing::FixtureArtifact;
-use state::{Database, PvPaths};
-use support::resource_cli::{
+use crate::support::resource_cli::{
     ResourceCliSpec, ScriptedClient, outside_project, prepare_existing_release, release_path,
     resource_manifest, resource_records,
 };
+use camino::Utf8Path;
+use insta::assert_debug_snapshot;
+use protocol::{DaemonCommand, DaemonEvent, DaemonResponse};
+use resources::{TargetPlatform, testing::postgres_support_files};
+use state::testing::test_home;
+use state::{Database, PvPaths};
 
-use crate::support;
 use crate::support::daemon_fixture::scripted;
 use crate::support::{TestEnvironment, run_pv, tempdir_settings};
 
-const POSTGRES_SUPPORT_FILES: &[(&str, &str)] = &[
-    ("bin/initdb", "fixture initdb\n"),
-    ("share/postgres.bki", "fixture bki\n"),
-    ("lib/libcrypto.3.dylib", "fixture libcrypto\n"),
-    ("lib/libssl.3.dylib", "fixture libssl\n"),
-    ("lib/postgresql/pg_trgm.dylib", "fixture pg_trgm\n"),
-    ("lib/postgresql/pgcrypto.dylib", "fixture pgcrypto\n"),
-    ("lib/postgresql/sslinfo.dylib", "fixture sslinfo\n"),
-    (
-        "share/extension/pg_trgm.control",
-        "fixture pg_trgm control\n",
-    ),
-    (
-        "share/extension/pgcrypto.control",
-        "fixture pgcrypto control\n",
-    ),
-    (
-        "share/extension/sslinfo.control",
-        "fixture sslinfo control\n",
-    ),
-];
 const RESOURCE: ResourceCliSpec = ResourceCliSpec {
     resource_name: "postgres",
     executable_path: "bin/postgres",
@@ -43,30 +22,30 @@ const RESOURCE: ResourceCliSpec = ResourceCliSpec {
 const DEFAULT_TRACK: &str = "16";
 const NEW_VERSION: &str = "16.4-pv1";
 
-fn prepare_postgres(home: &Utf8Path, artifact: &FixtureArtifact) -> anyhow::Result<()> {
-    prepare_existing_release(home, DEFAULT_TRACK, artifact)?;
-    let release = release_path(home, DEFAULT_TRACK, artifact);
-    for (path, contents) in POSTGRES_SUPPORT_FILES {
-        pv_fake::write_fixture(&release.join(path), contents)?;
+fn prepare_postgres(
+    home: &Utf8Path,
+    current_dir: &Utf8Path,
+    version: &str,
+) -> anyhow::Result<TestEnvironment> {
+    let artifact = RESOURCE.artifact(version);
+    prepare_existing_release(home, DEFAULT_TRACK, &artifact)?;
+    let release = release_path(home, DEFAULT_TRACK, &artifact);
+    for file in iter::once("bin/initdb").chain(postgres_support_files(TargetPlatform::DarwinArm64))
+    {
+        pv_fake::write_fixture(&release.join(file), "postgres support file")?;
     }
-    Ok(())
+    let manifest = resource_manifest(DEFAULT_TRACK, &[&artifact], RESOURCE);
+    Ok(TestEnvironment::for_resources(
+        home,
+        current_dir,
+        ScriptedClient::default().with_text(&manifest),
+    ))
 }
 
 #[test]
 fn pg_alias_install_records_canonical_postgres_resource() -> anyhow::Result<()> {
     let (tempdir, home, current_dir) = outside_project()?;
-    let artifact = RESOURCE.artifact(NEW_VERSION);
-    prepare_postgres(&home, &artifact)?;
-    let environment = TestEnvironment::for_resources(
-        &home,
-        &current_dir,
-        ScriptedClient::default().with_text(&resource_manifest(
-            DEFAULT_TRACK,
-            &[&artifact],
-            RESOURCE,
-        )),
-    );
-
+    let environment = prepare_postgres(&home, &current_dir, NEW_VERSION)?;
     let output = run_pv(&["pg:install", DEFAULT_TRACK], &environment)?;
     let database = Database::open(&PvPaths::for_home(&home))?;
     let records = resource_records(&database, tempdir.path())?;
@@ -79,17 +58,9 @@ fn pg_alias_install_records_canonical_postgres_resource() -> anyhow::Result<()> 
 
 #[test]
 fn postgres_update_preserves_user_config_seeded_by_install() -> anyhow::Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let current_dir = tempdir.path().join("outside");
-    fs_err::create_dir_all(&current_dir)?;
-    let first = RESOURCE.artifact(NEW_VERSION);
-    let second = RESOURCE.artifact("16.5-pv1");
-    prepare_postgres(paths.home(), &first)?;
-    let install_environment = TestEnvironment::for_resources(
-        paths.home(),
-        &current_dir,
-        ScriptedClient::default().with_text(&resource_manifest(DEFAULT_TRACK, &[&first], RESOURCE)),
-    );
+    let (_tempdir, home, current_dir) = outside_project()?;
+    let paths = PvPaths::for_home(&home);
+    let install_environment = prepare_postgres(&home, &current_dir, NEW_VERSION)?;
     let result = run_pv(&["postgres:install", DEFAULT_TRACK], &install_environment)?;
     assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
     let config = resources::postgres_user_config(&paths, DEFAULT_TRACK);
@@ -97,16 +68,7 @@ fn postgres_update_preserves_user_config_seeded_by_install() -> anyhow::Result<(
     let settings = "max_locks_per_transaction = 8192\n";
     state::fs::write_sensitive_file(&config, settings)?;
 
-    prepare_postgres(paths.home(), &second)?;
-    let update_environment = TestEnvironment::for_resources(
-        paths.home(),
-        &current_dir,
-        ScriptedClient::default().with_text(&resource_manifest(
-            DEFAULT_TRACK,
-            &[&second],
-            RESOURCE,
-        )),
-    );
+    let update_environment = prepare_postgres(&home, &current_dir, "16.5-pv1")?;
     let result = run_pv(&["postgres:update"], &update_environment)?;
     assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
     assert_eq!(

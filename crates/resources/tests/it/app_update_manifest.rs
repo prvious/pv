@@ -2,10 +2,11 @@ use anyhow::Result;
 use insta::{Settings, assert_debug_snapshot};
 use resources::TargetPlatform;
 use resources::app_update::{AppUpdateManifest, AppUpdateManifestError, parse_version};
+use serde_json::{Value, json};
 
 #[test]
 fn app_update_manifest_parses_stable_release_and_selects_platform() -> Result<()> {
-    let manifest = AppUpdateManifest::parse(VALID_MANIFEST)?;
+    let manifest = AppUpdateManifest::parse(&valid_manifest("darwin").to_string())?;
     let selected = manifest.select_platform(TargetPlatform::DarwinArm64)?;
 
     assert_eq!(selected.platform(), TargetPlatform::DarwinArm64);
@@ -16,7 +17,7 @@ fn app_update_manifest_parses_stable_release_and_selects_platform() -> Result<()
 
 #[test]
 fn app_update_manifest_selects_linux_platforms() -> Result<()> {
-    let manifest = AppUpdateManifest::parse(&VALID_MANIFEST.replace("darwin", "linux"))?;
+    let manifest = AppUpdateManifest::parse(&valid_manifest("linux").to_string())?;
 
     for platform in [TargetPlatform::LinuxArm64, TargetPlatform::LinuxAmd64] {
         assert_eq!(manifest.select_platform(platform)?.platform(), platform);
@@ -26,28 +27,13 @@ fn app_update_manifest_selects_linux_platforms() -> Result<()> {
 }
 
 #[test]
-fn app_update_manifest_rejects_schema_channel_version_and_compatibility_errors() -> Result<()> {
-    let unsupported_schema =
-        VALID_MANIFEST.replacen("\"schema_version\": 2", "\"schema_version\": 3", 1);
-    let preview_channel =
-        VALID_MANIFEST.replacen("\"channel\": \"stable\"", "\"channel\": \"preview\"", 1);
-    let invalid_version =
-        VALID_MANIFEST.replacen("\"version\": \"0.2.0\"", "\"version\": \"0.02.0\"", 1);
-    let newer_minimum = VALID_MANIFEST.replacen(
-        "\"minimum_pv_version\": \"0.1.0\"",
-        "\"minimum_pv_version\": \"999.0.0\"",
-        1,
-    );
-
-    let errors = [
-        ("unsupported_schema", unsupported_schema),
-        ("preview_channel", preview_channel),
-        ("invalid_version", invalid_version),
-        ("newer_minimum", newer_minimum),
-    ]
-    .into_iter()
-    .map(|(name, manifest)| Ok((name, parse_manifest_error(&manifest)?)))
-    .collect::<Result<Vec<_>>>()?;
+fn app_update_manifest_rejects_schema_channel_version_and_compatibility_errors() {
+    let errors = invalid_fields([
+        ("unsupported_schema", "/schema_version", json!(3)),
+        ("preview_channel", "/channel", json!("preview")),
+        ("invalid_version", "/version", json!("0.02.0")),
+        ("newer_minimum", "/minimum_pv_version", json!("999.0.0")),
+    ]);
 
     let mut settings = Settings::clone_current();
     settings.add_filter(
@@ -55,100 +41,68 @@ fn app_update_manifest_rejects_schema_channel_version_and_compatibility_errors()
         r#"current_pv_version: "<current-pv-version>""#,
     );
     settings.bind(|| assert_debug_snapshot!(errors));
-
-    Ok(())
 }
 
 #[test]
-fn app_update_manifest_rejects_invalid_asset_fields() -> Result<()> {
-    let invalid_url = VALID_MANIFEST.replacen(
-        "https://downloads.example.test/pv/0.2.0/pv-darwin-arm64",
-        "http://downloads.example.test/pv/0.2.0/pv-darwin-arm64",
-        1,
-    );
-    let invalid_checksum = VALID_MANIFEST.replacen(
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "not-a-sha",
-        1,
-    );
-    let invalid_timestamp = VALID_MANIFEST.replacen(
-        "\"published_at\": \"2026-06-11T12:00:00Z\"",
-        "\"published_at\": \"not-a-date\"",
-        1,
-    );
-    let zero_size = VALID_MANIFEST.replacen("\"size\": 12345678", "\"size\": 0", 1);
-    let duplicate_platform = VALID_MANIFEST.replacen(
-        "\"platform\": \"darwin-amd64\"",
-        "\"platform\": \"darwin-arm64\"",
-        1,
-    );
-
-    let errors = [
-        ("invalid_url", invalid_url),
-        ("invalid_checksum", invalid_checksum),
-        ("invalid_timestamp", invalid_timestamp),
-        ("zero_size", zero_size),
-        ("duplicate_platform", duplicate_platform),
-    ]
-    .into_iter()
-    .map(|(name, manifest)| Ok((name, parse_manifest_error(&manifest)?)))
-    .collect::<Result<Vec<_>>>()?;
-
+fn app_update_manifest_rejects_invalid_asset_fields() {
+    let errors = invalid_fields([
+        (
+            "invalid_url",
+            "/assets/0/url",
+            json!("http://downloads.example.test/pv/0.2.0/pv-darwin-arm64"),
+        ),
+        ("invalid_checksum", "/assets/0/sha256", json!("not-a-sha")),
+        ("invalid_timestamp", "/published_at", json!("not-a-date")),
+        ("zero_size", "/assets/0/size", json!(0)),
+        (
+            "duplicate_platform",
+            "/assets/1/platform",
+            json!("darwin-arm64"),
+        ),
+    ]);
     assert_debug_snapshot!(errors);
-
-    Ok(())
 }
 
 #[test]
-fn app_update_manifest_rejects_invalid_helper_fields() -> Result<()> {
-    let invalid_version =
-        VALID_MANIFEST.replacen("\"version\": \"1.0.0\"", "\"version\": \"01.0.0\"", 1);
-    let invalid_protocol =
-        VALID_MANIFEST.replacen("\"protocol_version\": 1", "\"protocol_version\": 0", 1);
-    let invalid_url = VALID_MANIFEST.replacen(
-        "https://downloads.example.test/pv/0.2.0/pv-helper-1.0.0-darwin-arm64",
-        "http://downloads.example.test/pv/0.2.0/pv-helper-1.0.0-darwin-arm64",
-        1,
-    );
-    let invalid_checksum = VALID_MANIFEST.replacen(
-        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-        "not-a-helper-sha",
-        1,
-    );
-    let zero_size = VALID_MANIFEST.replacen("\"size\": 2345678", "\"size\": 0", 1);
-
-    let errors = [
-        ("invalid_helper_version", invalid_version),
-        ("invalid_helper_protocol", invalid_protocol),
-        ("invalid_helper_url", invalid_url),
-        ("invalid_helper_checksum", invalid_checksum),
-        ("zero_helper_size", zero_size),
-    ]
-    .into_iter()
-    .map(|(name, manifest)| Ok((name, parse_manifest_error(&manifest)?)))
-    .collect::<Result<Vec<_>>>()?;
-
+fn app_update_manifest_rejects_invalid_helper_fields() {
+    let errors = invalid_fields([
+        (
+            "invalid_helper_version",
+            "/assets/0/helper/version",
+            json!("01.0.0"),
+        ),
+        (
+            "invalid_helper_protocol",
+            "/assets/0/helper/protocol_version",
+            json!(0),
+        ),
+        (
+            "invalid_helper_url",
+            "/assets/0/helper/url",
+            json!("http://downloads.example.test/pv/0.2.0/pv-helper-1.0.0-darwin-arm64"),
+        ),
+        (
+            "invalid_helper_checksum",
+            "/assets/0/helper/sha256",
+            json!("not-a-helper-sha"),
+        ),
+        ("zero_helper_size", "/assets/0/helper/size", json!(0)),
+    ]);
     assert_debug_snapshot!(errors);
-
-    Ok(())
 }
 
 #[test]
 fn app_manifest_reader_skips_metadata_that_publication_rejects() -> Result<()> {
-    let cases = [
-        VALID_MANIFEST.replacen(
-            r#""assets": ["#,
-            r#""assets": [{"platform": "windows-amd64"},"#,
-            1,
-        ),
-        VALID_MANIFEST.replacen(
-            r#""protocol_version": 1,"#,
-            r#""protocol_version": 1, "extra_metadata": true,"#,
-            1,
-        ),
-    ];
+    let mut unknown = valid_manifest("darwin");
+    unknown["assets"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({"platform":"windows-amd64"}));
+    let mut extra = valid_manifest("darwin");
+    extra["assets"][0]["helper"]["extra_metadata"] = json!(true);
     let mut warnings = Vec::new();
-    for json in cases {
+    for document in [unknown, extra] {
+        let json = document.to_string();
         let manifest = AppUpdateManifest::parse(&json)?;
         manifest.select_platform(TargetPlatform::DarwinArm64)?;
         assert!(matches!(
@@ -164,25 +118,12 @@ fn app_manifest_reader_skips_metadata_that_publication_rejects() -> Result<()> {
 
 #[test]
 fn app_update_manifest_selection_reports_missing_platform() -> Result<()> {
-    let arm64_only = VALID_MANIFEST.replace(
-        r#",
-    {
-      "platform": "darwin-amd64",
-      "url": "https://downloads.example.test/pv/0.2.0/pv-darwin-amd64",
-      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      "size": 12345678,
-      "helper": {
-        "version": "1.0.0",
-        "protocol_version": 1,
-        "url": "https://downloads.example.test/pv/0.2.0/pv-helper-1.0.0-darwin-amd64",
-        "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-        "size": 2345678
-      }
-    }"#,
-        "",
-    );
-    let manifest = AppUpdateManifest::parse(&arm64_only)?;
-    let error = select_platform_error(&manifest, TargetPlatform::DarwinAmd64)?;
+    let mut arm64_only = valid_manifest("darwin");
+    arm64_only["assets"].as_array_mut().unwrap().truncate(1);
+    let manifest = AppUpdateManifest::parse(&arm64_only.to_string())?;
+    let error = manifest
+        .select_platform(TargetPlatform::DarwinAmd64)
+        .unwrap_err();
 
     assert_debug_snapshot!(error);
 
@@ -198,57 +139,46 @@ fn app_update_versions_reject_path_unsafe_values() {
     assert!(parse_version("0.2.0").is_ok());
 }
 
-fn parse_manifest_error(json: &str) -> Result<AppUpdateManifestError> {
-    match AppUpdateManifest::parse(json) {
-        Ok(manifest) => anyhow::bail!("manifest parsed successfully: {manifest:#?}"),
-        Err(error) => Ok(error),
-    }
+fn invalid_fields(
+    cases: impl IntoIterator<Item = (&'static str, &'static str, Value)>,
+) -> Vec<(&'static str, AppUpdateManifestError)> {
+    cases
+        .into_iter()
+        .map(|(name, path, value)| {
+            let mut manifest = valid_manifest("darwin");
+            *manifest.pointer_mut(path).unwrap() = value;
+            (
+                name,
+                AppUpdateManifest::parse(&manifest.to_string()).unwrap_err(),
+            )
+        })
+        .collect()
 }
 
-fn select_platform_error(
-    manifest: &AppUpdateManifest,
-    platform: TargetPlatform,
-) -> Result<AppUpdateManifestError> {
-    match manifest.select_platform(platform) {
-        Ok(asset) => anyhow::bail!("asset selected successfully: {asset:#?}"),
-        Err(error) => Ok(error),
-    }
+fn valid_manifest(os: &str) -> Value {
+    let asset = |arch: &str, checksum: &str, helper_checksum: &str| {
+        let platform = format!("{os}-{arch}");
+        let base = "https://downloads.example.test/pv/0.2.0";
+        json!({
+            "platform": platform,
+            "url": format!("{base}/pv-{platform}"),
+            "sha256": checksum.repeat(64),
+            "size": 12345678,
+            "helper": {
+                "version": "1.0.0",
+                "protocol_version": 1,
+                "url": format!("{base}/pv-helper-1.0.0-{platform}"),
+                "sha256": helper_checksum.repeat(64),
+                "size": 2345678
+            }
+        })
+    };
+    json!({
+        "schema_version": 2,
+        "channel": "stable",
+        "version": "0.2.0",
+        "minimum_pv_version": "0.1.0",
+        "published_at": "2026-06-11T12:00:00Z",
+        "assets": [asset("arm64", "a", "c"), asset("amd64", "b", "d")]
+    })
 }
-
-const VALID_MANIFEST: &str = r#"
-{
-  "schema_version": 2,
-  "channel": "stable",
-  "version": "0.2.0",
-  "minimum_pv_version": "0.1.0",
-  "published_at": "2026-06-11T12:00:00Z",
-  "assets": [
-    {
-      "platform": "darwin-arm64",
-      "url": "https://downloads.example.test/pv/0.2.0/pv-darwin-arm64",
-      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "size": 12345678,
-      "helper": {
-        "version": "1.0.0",
-        "protocol_version": 1,
-        "url": "https://downloads.example.test/pv/0.2.0/pv-helper-1.0.0-darwin-arm64",
-        "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-        "size": 2345678
-      }
-    },
-    {
-      "platform": "darwin-amd64",
-      "url": "https://downloads.example.test/pv/0.2.0/pv-darwin-amd64",
-      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      "size": 12345678,
-      "helper": {
-        "version": "1.0.0",
-        "protocol_version": 1,
-        "url": "https://downloads.example.test/pv/0.2.0/pv-helper-1.0.0-darwin-amd64",
-        "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-        "size": 2345678
-      }
-    }
-  ]
-}
-"#;

@@ -3,121 +3,121 @@ source: crates/resources/tests/it/manifest_foundation.rs
 expression: errors
 ---
 [
-    InvalidManifestSnapshot {
-        name: "mixed_any_and_exact_platforms",
-        error: InvalidManifest {
+    (
+        "mixed_any_and_exact_platforms",
+        InvalidManifest {
             reason: "artifact version `7.2.5-pv1` in resource `redis` track `7` mixes `any` with exact platforms",
         },
-    },
-    InvalidManifestSnapshot {
-        name: "unsupported_schema_version",
-        error: UnsupportedManifestSchema {
+    ),
+    (
+        "unsupported_schema_version",
+        UnsupportedManifestSchema {
             schema_version: 2,
             supported_schema_version: 1,
         },
-    },
-    InvalidManifestSnapshot {
-        name: "default_track_latest",
-        error: ReservedTrackName {
+    ),
+    (
+        "default_track_latest",
+        ReservedTrackName {
             name: "latest",
         },
-    },
-    InvalidManifestSnapshot {
-        name: "track_named_latest",
-        error: ReservedTrackName {
+    ),
+    (
+        "track_named_latest",
+        ReservedTrackName {
             name: "latest",
         },
-    },
-    InvalidManifestSnapshot {
-        name: "missing_default_track",
-        error: InvalidManifest {
+    ),
+    (
+        "missing_default_track",
+        InvalidManifest {
             reason: "default track `8` does not exist for resource `redis`",
         },
-    },
-    InvalidManifestSnapshot {
-        name: "resource_alias",
-        error: ManifestUsesAlias {
+    ),
+    (
+        "resource_alias",
+        ManifestUsesAlias {
             alias: "pg",
             canonical: "postgres",
         },
-    },
-    InvalidManifestSnapshot {
-        name: "revoked_without_reason",
-        error: InvalidRevocationState {
+    ),
+    (
+        "revoked_without_reason",
+        InvalidRevocationState {
             reason: "revoked artifacts require a non-empty revocation_reason",
         },
-    },
-    InvalidManifestSnapshot {
-        name: "reason_without_revoked",
-        error: InvalidRevocationState {
+    ),
+    (
+        "reason_without_revoked",
+        InvalidRevocationState {
             reason: "revocation_reason requires revoked=true",
         },
-    },
-    InvalidManifestSnapshot {
-        name: "duplicate_resource",
-        error: InvalidManifest {
+    ),
+    (
+        "duplicate_resource",
+        InvalidManifest {
             reason: "duplicate resource `redis`",
         },
-    },
-    InvalidManifestSnapshot {
-        name: "duplicate_track",
-        error: InvalidManifest {
+    ),
+    (
+        "duplicate_track",
+        InvalidManifest {
             reason: "duplicate track `7` for resource `redis`",
         },
-    },
-    InvalidManifestSnapshot {
-        name: "duplicate_artifact",
-        error: InvalidManifest {
+    ),
+    (
+        "duplicate_artifact",
+        InvalidManifest {
             reason: "duplicate artifact identity in resource `redis` track `7`",
         },
-    },
-    InvalidManifestSnapshot {
-        name: "empty_artifacts",
-        error: InvalidManifest {
+    ),
+    (
+        "empty_artifacts",
+        InvalidManifest {
             reason: "resource `redis` track `7` has no artifacts",
         },
-    },
-    InvalidManifestSnapshot {
-        name: "ambiguous_published_at",
-        error: InvalidManifest {
+    ),
+    (
+        "ambiguous_published_at",
+        InvalidManifest {
             reason: "duplicate published_at candidate in resource `redis` track `7`",
         },
-    },
-    InvalidManifestSnapshot {
-        name: "invalid_checksum",
-        error: InvalidIdentity {
+    ),
+    (
+        "invalid_checksum",
+        InvalidIdentity {
             kind: "sha256",
             value: "bad",
         },
-    },
-    InvalidManifestSnapshot {
-        name: "invalid_published_at",
-        error: InvalidPublishedAt {
+    ),
+    (
+        "invalid_published_at",
+        InvalidPublishedAt {
             value: "not-a-date",
         },
-    },
-    InvalidManifestSnapshot {
-        name: "php_extension_empty_path",
-        error: InvalidManifest {
+    ),
+    (
+        "php_extension_empty_path",
+        InvalidManifest {
             reason: "invalid PHP extension path ``",
         },
-    },
-    InvalidManifestSnapshot {
-        name: "php_extension_current_dir",
-        error: InvalidManifest {
+    ),
+    (
+        "php_extension_current_dir",
+        InvalidManifest {
             reason: "invalid PHP extension path `.`",
         },
-    },
-    InvalidManifestSnapshot {
-        name: "php_extension_duplicate_name",
-        error: InvalidManifest {
+    ),
+    (
+        "php_extension_duplicate_name",
+        InvalidManifest {
             reason: "duplicate PHP extension `redis`",
         },
-    },
-    InvalidManifestSnapshot {
-        name: "php_extensions_on_non_php_artifact",
-        error: InvalidManifest {
+    ),
+    (
+        "php_extensions_on_non_php_artifact",
+        InvalidManifest {
             reason: "php_extensions are only supported on php or frankenphp artifacts",
         },
-    },
+    ),
 ]

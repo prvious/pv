@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Write};
+use std::iter;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use camino::Utf8Path;
@@ -11,7 +12,35 @@ use sha2::{Digest, Sha256};
 use state::{StateError, fs};
 use tar::{Builder, EntryType, Header};
 
-use crate::{PHP_EXTENSION_METADATA_PATH, ResourceHttpClient, ResourcesError, Result};
+use crate::{
+    PHP_EXTENSION_METADATA_PATH, ResourceHttpClient, ResourcesError, Result, TargetPlatform,
+};
+
+/// Files expected alongside the Postgres and initdb executables, in validation order.
+/// Keep the fixture independent of the runtime adapter's platform mapping.
+pub fn postgres_support_files(target: TargetPlatform) -> impl Iterator<Item = &'static str> {
+    let libraries = match target {
+        TargetPlatform::DarwinArm64 | TargetPlatform::DarwinAmd64 => [
+            "lib/libcrypto.3.dylib",
+            "lib/libssl.3.dylib",
+            "lib/postgresql/pg_trgm.dylib",
+            "lib/postgresql/pgcrypto.dylib",
+            "lib/postgresql/sslinfo.dylib",
+        ],
+        TargetPlatform::LinuxAmd64 | TargetPlatform::LinuxArm64 => [
+            "lib/libcrypto.so.3",
+            "lib/libssl.so.3",
+            "lib/postgresql/pg_trgm.so",
+            "lib/postgresql/pgcrypto.so",
+            "lib/postgresql/sslinfo.so",
+        ],
+    };
+    iter::once("share/postgres.bki").chain(libraries).chain([
+        "share/extension/pg_trgm.control",
+        "share/extension/pgcrypto.control",
+        "share/extension/sslinfo.control",
+    ])
+}
 
 /// Write PHP modules in artifact order, which can differ from the project's request.
 pub fn write_php_extensions(

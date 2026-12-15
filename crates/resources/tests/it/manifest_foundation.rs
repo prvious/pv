@@ -3,41 +3,9 @@ use insta::assert_debug_snapshot;
 use resources::testing::{FixtureArtifact, manifest_document, single_track};
 use resources::{
     ArtifactManifest, ArtifactPlatform, ArtifactVersion, PhpExtensionLoadKind, ResourceName,
-    ResourcesError, Sha256Digest, TargetPlatform, TrackName, TrackSelector, registry,
+    ResourcesError, Sha256Digest, TargetPlatform, TrackName, TrackSelector,
 };
 use serde_json::{Value, json};
-
-#[derive(Debug)]
-#[expect(
-    dead_code,
-    reason = "snapshot-only structure is read through derived Debug"
-)]
-struct InvalidUrlSnapshot {
-    name: &'static str,
-    error: ResourcesError,
-}
-
-#[derive(Debug)]
-#[expect(
-    dead_code,
-    reason = "snapshot-only structure is read through derived Debug"
-)]
-struct InvalidManifestSnapshot {
-    name: &'static str,
-    error: ResourcesError,
-}
-
-#[test]
-fn registry_normalizes_compiled_in_aliases() -> Result<()> {
-    assert_eq!(registry::resolve("postgresql")?.name, "postgres");
-    assert_eq!(registry::resolve("pg")?.name, "postgres");
-    assert_eq!(registry::resolve("mail")?.name, "mailpit");
-    assert_eq!(registry::resolve("s3")?.name, "rustfs");
-    assert_eq!(registry::resolve_canonical("mysql")?.name, "mysql");
-    assert!(registry::resolve_canonical("postgresql").is_err());
-
-    Ok(())
-}
 
 #[test]
 fn identity_types_reject_empty_values_and_bad_checksums() {
@@ -189,10 +157,7 @@ fn manifest_rejects_invalid_artifact_urls() {
     .map(|(name, url)| {
         let mut manifest = valid_manifest();
         artifacts(&mut manifest)[0]["url"] = json!(url);
-        InvalidUrlSnapshot {
-            name,
-            error: parse_error(&manifest),
-        }
+        (name, parse_error(&manifest))
     })
     .collect::<Vec<_>>();
     assert_debug_snapshot!(invalid_urls);
@@ -231,10 +196,7 @@ fn manifest_rejects_invalid_manifests() -> Result<()> {
     let mut errors = Vec::new();
     let mut check = |name, mut document: Value, change: fn(&mut Value)| {
         change(&mut document);
-        errors.push(InvalidManifestSnapshot {
-            name,
-            error: parse_error(&document),
-        });
+        errors.push((name, parse_error(&document)));
     };
 
     check(
@@ -300,10 +262,7 @@ fn manifest_rejects_invalid_manifests() -> Result<()> {
     });
     let mut redis = valid_manifest();
     artifacts(&mut redis)[0]["php_extensions"] = extensions;
-    errors.push(InvalidManifestSnapshot {
-        name: "php_extensions_on_non_php_artifact",
-        error: parse_error(&redis),
-    });
+    errors.push(("php_extensions_on_non_php_artifact", parse_error(&redis)));
 
     assert_debug_snapshot!(errors);
 

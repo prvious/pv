@@ -788,10 +788,10 @@ fn managed_resource_commands_install_php_pair_resolves_latest_once_for_both_reso
 fn checked_php_defaults(paths: &PvPaths, track: &str) -> Result<PhpTrackDefaults> {
     let defaults = php_track_defaults(paths, track)?;
     assert_eq!(
-        fs::read_to_string(defaults.php_ini())?,
+        fs::read_to_string(&defaults.php_ini)?,
         PHP_TRACK_DEFAULT_INI
     );
-    assert!(fs::path_is_directory(defaults.conf_dir())?);
+    assert!(fs::path_is_directory(&defaults.conf_dir)?);
     Ok(defaults)
 }
 
@@ -997,13 +997,13 @@ fn managed_resource_commands_update_php_pairs_preserves_existing_php_ini() -> Re
         .with_bytes(&new_frankenphp.bytes);
 
     commands.install_php_pair(TrackSelector::Latest, &client, &NoDownloadProgress)?;
-    let defaults = php_track_defaults(&paths, "8.4")?;
-    fs::write_sensitive_file(defaults.php_ini(), "memory_limit = 768M\n")?;
+    let defaults = checked_php_defaults(&paths, "8.4")?;
+    fs::write_sensitive_file(&defaults.php_ini, "memory_limit = 768M\n")?;
 
     let updated = commands.update_php_pairs(&client, &NoDownloadProgress)?;
 
     assert_eq!(
-        fs::read_to_string(defaults.php_ini())?,
+        fs::read_to_string(&defaults.php_ini)?,
         "memory_limit = 768M\n"
     );
     assert_debug_snapshot!(updated.installs);
