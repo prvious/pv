@@ -41,7 +41,7 @@ use crate::jobs::{JobSuccess, ResourceRestartProgress};
 use crate::project_env::{
     resolve_project_php_runtime, served_project_hostname, validate_project_config_for_gateway,
 };
-use crate::structured_log;
+use crate::structured_log::{self, PhaseOutcome, ReconciliationPhase, ReconciliationPhaseLog};
 use crate::supervisor::{
     ManagedProcess, READINESS_PROBE_TIMEOUT, RecordedConfigFingerprint, bounded_runtime_readiness,
     probe_readiness_once, runtime_exited_before_readiness_error, wait_for_readiness_while,
@@ -184,7 +184,8 @@ struct TargetedRuntimePlan {
     current_runtime_key: Option<String>,
 }
 
-pub(crate) enum ProjectGatewayReconciliationOutcome {
+#[derive(Debug)]
+pub enum ProjectGatewayReconciliationOutcome {
     Reconciled {
         summary: String,
         gateway_evaluated: bool,
@@ -210,85 +211,36 @@ struct InstalledFrankenphpRuntime {
     artifact_root: Utf8PathBuf,
 }
 
-pub async fn reconcile_gateway_runtimes(
-    paths: &PvPaths,
-    listeners: &GatewayListenerHolder,
-) -> Result<String, DaemonError> {
-    reconcile_all_gateway_runtimes(paths, listeners, None)
-        .await
-        .map(|completed| completed.summary)
-}
-
-pub(crate) async fn reconcile_gateway_runtimes_with_phase_log(
-    paths: &PvPaths,
-    listeners: &GatewayListenerHolder,
-    phase_log: &structured_log::ReconciliationPhaseLog,
-) -> Result<JobSuccess, DaemonError> {
-    reconcile_all_gateway_runtimes(paths, listeners, Some(phase_log)).await
-}
-
-#[doc(hidden)]
-pub async fn reconcile_project_gateway_runtimes_for_test(
+pub async fn reconcile_project_gateway_runtimes(
     paths: &PvPaths,
     listeners: &GatewayListenerHolder,
     project_id: &str,
-) -> Result<String, DaemonError> {
-    let phase_log = structured_log::ReconciliationPhaseLog::new(
-        paths,
-        "targeted-gateway-test",
-        "reconcile",
-        &format!("project:{project_id}"),
-    );
-    match reconcile_project_gateway_runtimes_with_phase_log(
-        paths, listeners, project_id, &phase_log,
-    )
-    .await?
-    {
-        ProjectGatewayReconciliationOutcome::Reconciled { summary, .. } => Ok(summary),
-        ProjectGatewayReconciliationOutcome::PromoteSystem => {
-            reconcile_all_gateway_runtimes(paths, listeners, Some(&phase_log))
-                .await
-                .map(|completed| completed.summary)
-        }
-    }
-}
-
-pub(crate) async fn reconcile_project_gateway_runtimes_with_phase_log(
-    paths: &PvPaths,
-    listeners: &GatewayListenerHolder,
-    project_id: &str,
-    phase_log: &structured_log::ReconciliationPhaseLog,
+    phase_log: &ReconciliationPhaseLog,
 ) -> Result<ProjectGatewayReconciliationOutcome, DaemonError> {
     let Some(gateway_command) = first_installed_caddy_command(paths)? else {
         let JobSuccess { summary, .. } =
-            reconcile_all_gateway_runtimes(paths, listeners, Some(phase_log)).await?;
+            reconcile_gateway_runtimes(paths, listeners, phase_log).await?;
 
         return Ok(ProjectGatewayReconciliationOutcome::Reconciled {
             summary,
             gateway_evaluated: true,
         });
     };
-    let mut targeted = match build_target_runtime_plan(paths, project_id) {
-        Ok(Some(targeted)) => targeted,
-        Ok(None) => {
-            return Ok(ProjectGatewayReconciliationOutcome::PromoteSystem);
-        }
-        Err(error) => {
-            return Err(record_primary_error(paths, RuntimeSubject::Gateway, error));
-        }
+    let Some(mut targeted) = build_target_runtime_plan(paths, project_id)
+        .map_err(|error| record_primary_error(paths, RuntimeSubject::Gateway, error))?
+    else {
+        return Ok(ProjectGatewayReconciliationOutcome::PromoteSystem);
     };
     let supervisor = ProcessSupervisor::new(paths.clone());
-    let target_active_impact = match verified_active_project_gateway_impact(
+    let Some(target_active_impact) = verified_active_project_gateway_impact(
         paths,
         &supervisor,
         &gateway_command,
         &targeted,
         project_id,
-    )? {
-        Some(active_impact) => active_impact,
-        None => {
-            return Ok(ProjectGatewayReconciliationOutcome::PromoteSystem);
-        }
+    )?
+    else {
+        return Ok(ProjectGatewayReconciliationOutcome::PromoteSystem);
     };
     if failed_worker_outside_target(paths, &targeted, &target_active_impact)? {
         return Ok(ProjectGatewayReconciliationOutcome::PromoteSystem);
@@ -317,22 +269,17 @@ pub(crate) async fn reconcile_project_gateway_runtimes_with_phase_log(
     if !complete_targeted_runtime_plan(paths, project_id, &mut targeted)? {
         return Ok(ProjectGatewayReconciliationOutcome::PromoteSystem);
     }
-    let active_impact = match verified_active_project_gateway_impact(
+    let Some(active_impact) = verified_active_project_gateway_impact(
         paths,
         &supervisor,
         &gateway_command,
         &targeted,
         project_id,
-    )? {
-        Some(active_impact) => active_impact,
-        None => {
-            return Ok(ProjectGatewayReconciliationOutcome::PromoteSystem);
-        }
+    )?
+    else {
+        return Ok(ProjectGatewayReconciliationOutcome::PromoteSystem);
     };
-    let worker_timer = phase_log.start(
-        structured_log::ReconciliationPhase::Workers,
-        "target_project",
-    );
+    let worker_timer = phase_log.start(ReconciliationPhase::Workers, "target_project");
 
     if let Some(runtime_key) = targeted.current_runtime_key.as_deref() {
         let worker = targeted
@@ -357,7 +304,7 @@ pub(crate) async fn reconcile_project_gateway_runtimes_with_phase_log(
     }
 
     worker_timer.finish(
-        structured_log::PhaseOutcome::Succeeded,
+        PhaseOutcome::Succeeded,
         &[
             (
                 "worker_count",
@@ -372,10 +319,7 @@ pub(crate) async fn reconcile_project_gateway_runtimes_with_phase_log(
 
     let gateway_required =
         active_impact.served || has_target_route || !active_impact.runtime_keys.is_empty();
-    let gateway_timer = phase_log.start(
-        structured_log::ReconciliationPhase::Gateway,
-        "target_project",
-    );
+    let gateway_timer = phase_log.start(ReconciliationPhase::Gateway, "target_project");
     if gateway_required {
         reconcile_planned_gateway(
             paths,
@@ -388,17 +332,14 @@ pub(crate) async fn reconcile_project_gateway_runtimes_with_phase_log(
     }
     gateway_timer.finish(
         if gateway_required {
-            structured_log::PhaseOutcome::Succeeded
+            PhaseOutcome::Succeeded
         } else {
-            structured_log::PhaseOutcome::Skipped
+            PhaseOutcome::Skipped
         },
         &[("project_count", usize_as_u64(usize::from(gateway_required)))],
     );
 
-    let stale_workers_timer = phase_log.start(
-        structured_log::ReconciliationPhase::Workers,
-        "stale_workers",
-    );
+    let stale_workers_timer = phase_log.start(ReconciliationPhase::Workers, "stale_workers");
     let mut stale_worker_count = 0;
 
     for previous_runtime_key in active_impact
@@ -435,7 +376,7 @@ pub(crate) async fn reconcile_project_gateway_runtimes_with_phase_log(
         stale_worker_count += 1;
     }
     stale_workers_timer.finish(
-        structured_log::PhaseOutcome::Succeeded,
+        PhaseOutcome::Succeeded,
         &[
             ("worker_count", usize_as_u64(stale_worker_count)),
             ("project_count", 1),
@@ -454,36 +395,29 @@ pub(crate) async fn reconcile_project_gateway_runtimes_with_phase_log(
     })
 }
 
-async fn reconcile_all_gateway_runtimes(
+pub async fn reconcile_gateway_runtimes(
     paths: &PvPaths,
     listeners: &GatewayListenerHolder,
-    phase_log: Option<&structured_log::ReconciliationPhaseLog>,
+    phase_log: &ReconciliationPhaseLog,
 ) -> Result<JobSuccess, DaemonError> {
     let lookup_started_at = clock::now();
     let gateway_command = first_installed_caddy_command(paths).inspect_err(|_| {
-        if let Some(phase_log) = phase_log {
-            phase_log.report_progress(structured_log::ReconciliationPhase::Gateway);
-            phase_log.completed(
-                structured_log::ReconciliationPhase::Gateway,
-                "gateway",
-                structured_log::PhaseOutcome::Failed,
-                clock::elapsed(lookup_started_at),
-                &[],
-            );
-        }
+        phase_log.report_progress(ReconciliationPhase::Gateway);
+        phase_log.completed(
+            ReconciliationPhase::Gateway,
+            "gateway",
+            PhaseOutcome::Failed,
+            clock::elapsed(lookup_started_at),
+            &[],
+        );
     })?;
     let Some(gateway_command) = gateway_command else {
-        if let Some(phase_log) = phase_log {
-            phase_log.report_progress(structured_log::ReconciliationPhase::Workers);
-            phase_log.completed(
-                structured_log::ReconciliationPhase::Workers,
-                "php_workers",
-                structured_log::PhaseOutcome::Skipped,
-                Duration::ZERO,
-                &[("worker_count", 0), ("project_count", 0)],
-            );
-            phase_log.report_progress(structured_log::ReconciliationPhase::Gateway);
-        }
+        phase_log.skipped(
+            ReconciliationPhase::Workers,
+            "php_workers",
+            &[("worker_count", 0), ("project_count", 0)],
+        );
+        phase_log.report_progress(ReconciliationPhase::Gateway);
 
         let observation_started_at = clock::now();
         record_runtime_observed(
@@ -493,25 +427,21 @@ async fn reconcile_all_gateway_runtimes(
             Some(CADDY_NOT_INSTALLED),
         )
         .inspect_err(|_| {
-            if let Some(phase_log) = phase_log {
-                phase_log.completed(
-                    structured_log::ReconciliationPhase::Gateway,
-                    "gateway",
-                    structured_log::PhaseOutcome::Failed,
-                    clock::elapsed(observation_started_at),
-                    &[],
-                );
-            }
-        })?;
-        if let Some(phase_log) = phase_log {
             phase_log.completed(
-                structured_log::ReconciliationPhase::Gateway,
+                ReconciliationPhase::Gateway,
                 "gateway",
-                structured_log::PhaseOutcome::Skipped,
-                Duration::ZERO,
-                &[("project_count", 0)],
+                PhaseOutcome::Failed,
+                clock::elapsed(observation_started_at),
+                &[],
             );
-        }
+        })?;
+        phase_log.completed(
+            ReconciliationPhase::Gateway,
+            "gateway",
+            PhaseOutcome::Skipped,
+            Duration::ZERO,
+            &[("project_count", 0)],
+        );
 
         return Ok(JobSuccess {
             summary: CADDY_NOT_INSTALLED.to_owned(),
@@ -519,9 +449,7 @@ async fn reconcile_all_gateway_runtimes(
         });
     };
 
-    let worker_timer = phase_log.map(|phase_log| {
-        phase_log.start(structured_log::ReconciliationPhase::Workers, "php_workers")
-    });
+    let worker_timer = phase_log.start(ReconciliationPhase::Workers, "php_workers");
     let supervisor = ProcessSupervisor::new(paths.clone());
     let previous_gateway = match verified_recorded_applied_runtime_config(
         &supervisor,
@@ -651,35 +579,25 @@ async fn reconcile_all_gateway_runtimes(
         .iter()
         .map(|worker| worker.projects.len())
         .sum::<usize>();
-    if let Some(worker_timer) = worker_timer {
-        worker_timer.finish(
-            structured_log::PhaseOutcome::Succeeded,
-            &[
-                ("worker_count", usize_as_u64(worker_count)),
-                ("project_count", usize_as_u64(project_count)),
-            ],
-        );
-    }
+    worker_timer.finish(
+        PhaseOutcome::Succeeded,
+        &[
+            ("worker_count", usize_as_u64(worker_count)),
+            ("project_count", usize_as_u64(project_count)),
+        ],
+    );
 
-    let gateway_timer = phase_log
-        .map(|phase_log| phase_log.start(structured_log::ReconciliationPhase::Gateway, "gateway"));
+    let gateway_timer = phase_log.start(ReconciliationPhase::Gateway, "gateway");
     reconcile_planned_gateway(paths, listeners, &plan, &gateway_command, None).await?;
-    if let Some(gateway_timer) = gateway_timer {
-        gateway_timer.finish(
-            structured_log::PhaseOutcome::Succeeded,
-            &[(
-                "project_count",
-                usize_as_u64(project_count + plan.proxy_routes.len()),
-            )],
-        );
-    }
+    gateway_timer.finish(
+        PhaseOutcome::Succeeded,
+        &[(
+            "project_count",
+            usize_as_u64(project_count + plan.proxy_routes.len()),
+        )],
+    );
 
-    let cleanup_timer = phase_log.map(|phase_log| {
-        phase_log.start(
-            structured_log::ReconciliationPhase::Workers,
-            "stale_workers",
-        )
-    });
+    let cleanup_timer = phase_log.start(ReconciliationPhase::Workers, "stale_workers");
     let mut cleanup_failures: Vec<(String, DaemonError)> = Vec::new();
     for worker in &plan.workers {
         if moved_worker_fragments.contains_key(&worker.runtime_key) {
@@ -694,26 +612,11 @@ async fn reconcile_all_gateway_runtimes(
             }
         }
     }
-    let mut cleanup_timer = cleanup_timer;
-    if let Err(error) = stop_stale_worker_runtimes(paths, &supervisor, &plan)
-        .await
-        .map(|failures| cleanup_failures.extend(failures))
-    {
-        if let Some(timer) = cleanup_timer.take() {
-            timer.finish(structured_log::PhaseOutcome::Failed, &[]);
-        }
-        return Err(error);
-    }
-    if let Some(timer) = cleanup_timer.take() {
-        timer.finish(
-            if cleanup_failures.is_empty() {
-                structured_log::PhaseOutcome::Succeeded
-            } else {
-                structured_log::PhaseOutcome::Failed
-            },
-            &[],
-        );
-    }
+    cleanup_failures.extend(stop_stale_worker_runtimes(paths, &supervisor, &plan).await?);
+    cleanup_timer.finish(
+        PhaseOutcome::from_succeeded(cleanup_failures.is_empty()),
+        &[],
+    );
     if !cleanup_failures.is_empty() {
         return Err(combined_runtime_reconciliation_error(cleanup_failures));
     }
@@ -1673,25 +1576,18 @@ fn complete_targeted_runtime_plan(
 }
 
 fn skipped_project_gateway_outcome(
-    phase_log: &structured_log::ReconciliationPhaseLog,
+    phase_log: &ReconciliationPhaseLog,
 ) -> ProjectGatewayReconciliationOutcome {
-    phase_log.report_progress(structured_log::ReconciliationPhase::Workers);
-    phase_log.completed(
-        structured_log::ReconciliationPhase::Workers,
+    phase_log.skipped(
+        ReconciliationPhase::Workers,
         "target_project",
-        structured_log::PhaseOutcome::Skipped,
-        Duration::ZERO,
         &[("worker_count", 0), ("project_count", 0)],
     );
-    phase_log.report_progress(structured_log::ReconciliationPhase::Gateway);
-    phase_log.completed(
-        structured_log::ReconciliationPhase::Gateway,
+    phase_log.skipped(
+        ReconciliationPhase::Gateway,
         "target_project",
-        structured_log::PhaseOutcome::Skipped,
-        Duration::ZERO,
         &[("project_count", 0)],
     );
-
     ProjectGatewayReconciliationOutcome::Reconciled {
         summary: "Gateway runtime unchanged; Project has no route changes".to_owned(),
         gateway_evaluated: false,

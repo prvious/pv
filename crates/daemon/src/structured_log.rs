@@ -40,7 +40,7 @@ impl DaemonLog {
 static DAEMON_LOG: Mutex<Option<DaemonLog>> = Mutex::new(None);
 
 #[derive(Clone, Debug)]
-pub(crate) struct ReconciliationPhaseLog {
+pub struct ReconciliationPhaseLog {
     paths: PvPaths,
     job_id: String,
     kind: String,
@@ -79,7 +79,7 @@ pub(crate) struct PhaseTimer {
 }
 
 impl ReconciliationPhaseLog {
-    pub(crate) fn new(paths: &PvPaths, job_id: &str, kind: &str, scope: &str) -> Self {
+    pub fn new(paths: &PvPaths, job_id: &str, kind: &str, scope: &str) -> Self {
         Self {
             paths: paths.clone(),
             job_id: job_id.to_owned(),
@@ -133,6 +133,22 @@ impl ReconciliationPhaseLog {
 
     pub(crate) fn artifact_manifest_warning(&self, warning: &str) {
         artifact_manifest_warning(&self.paths, warning);
+    }
+
+    pub(crate) fn skipped(
+        &self,
+        phase: ReconciliationPhase,
+        subject: &str,
+        counts: &[(&str, u64)],
+    ) {
+        self.report_progress(phase);
+        self.completed(
+            phase,
+            subject,
+            PhaseOutcome::Skipped,
+            Duration::ZERO,
+            counts,
+        );
     }
 
     pub(crate) fn completed(

@@ -5,9 +5,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use crate::gateway::{
-    CADDY_NOT_INSTALLED, ProjectGatewayReconciliationOutcome,
-    reconcile_gateway_runtimes_with_phase_log, reconcile_project_gateway_runtimes_with_phase_log,
-    require_php_restart_eligible, restart_running_php_workers,
+    CADDY_NOT_INSTALLED, ProjectGatewayReconciliationOutcome, reconcile_gateway_runtimes,
+    reconcile_project_gateway_runtimes, require_php_restart_eligible, restart_running_php_workers,
 };
 use crate::hooks::DaemonHooks;
 use crate::ipc::LocalStream;
@@ -84,8 +83,8 @@ impl ResourceRestartProgress {
     }
 }
 
-pub(crate) struct JobSuccess {
-    pub(crate) summary: String,
+pub struct JobSuccess {
+    pub summary: String,
     pub(crate) coverage: Vec<JobDiagnosticSubject>,
 }
 
@@ -1471,24 +1470,20 @@ async fn compensate_caddy_update_failure(
     phase_log: &ReconciliationPhaseLog,
 ) -> FailedUpdateJob {
     match report.rollback_caddy(paths) {
-        Ok(true) => {
-            match reconcile_gateway_runtimes_with_phase_log(paths, gateway_listeners, phase_log)
-                .await
-            {
-                Ok(_summary) => FailedUpdateJob::new(
-                    original_error,
-                    if subject == JobDiagnosticSubject::GatewayRuntime {
-                        JobDiagnosticSubject::UpdateAssessment
-                    } else {
-                        subject
-                    },
-                ),
-                Err(recovery_error) => FailedUpdateJob::new(
-                    caddy_compensation_error(original_error, recovery_error),
-                    subject,
-                ),
-            }
-        }
+        Ok(true) => match reconcile_gateway_runtimes(paths, gateway_listeners, phase_log).await {
+            Ok(_summary) => FailedUpdateJob::new(
+                original_error,
+                if subject == JobDiagnosticSubject::GatewayRuntime {
+                    JobDiagnosticSubject::UpdateAssessment
+                } else {
+                    subject
+                },
+            ),
+            Err(recovery_error) => FailedUpdateJob::new(
+                caddy_compensation_error(original_error, recovery_error),
+                subject,
+            ),
+        },
         Ok(false) => FailedUpdateJob::new(original_error, subject),
         Err(rollback_error) => FailedUpdateJob::new(
             caddy_compensation_error(original_error, rollback_error),
@@ -1767,29 +1762,6 @@ async fn complete_managed_resource_reconciliation_with_options(
     Ok(JobSuccess { summary, coverage })
 }
 
-#[cfg(test)]
-async fn complete_reconciliation_job_with_progress(
-    paths: &PvPaths,
-    gateway_listeners: &GatewayListenerHolder,
-    job_id: &str,
-    scope: &ReconciliationScope,
-    runtime_catalog: &RuntimeCatalog,
-    progress: DaemonDownloadProgress,
-    timing: ReconciliationJobTiming,
-) -> Result<String, DaemonError> {
-    complete_reconciliation_job_with_progress_outcome(
-        paths,
-        job_id,
-        scope,
-        runtime_catalog,
-        progress,
-        timing,
-        ReconciliationJobOptions::new(gateway_listeners),
-    )
-    .await
-    .into_result()
-}
-
 enum ReconciliationJobCompletion {
     Succeeded(String),
     Failed {
@@ -1867,14 +1839,7 @@ async fn complete_reconciliation_job_with_progress_outcome(
         Err(error) => Err(error),
         Ok(true) => {
             if let ReconciliationScope::Project { id } = scope {
-                phase_log.report_progress(ReconciliationPhase::ProjectApply);
-                phase_log.completed(
-                    ReconciliationPhase::ProjectApply,
-                    id.as_str(),
-                    PhaseOutcome::Skipped,
-                    Duration::ZERO,
-                    &[],
-                );
+                phase_log.skipped(ReconciliationPhase::ProjectApply, id.as_str(), &[]);
             }
             Ok(JobSuccess {
                 summary: "Project was removed before background reconciliation; skipped".to_owned(),
@@ -1896,8 +1861,7 @@ async fn complete_reconciliation_job_with_progress_outcome(
             ReconciliationScope::Resource { name, .. }
                 if gateway_runtime_resource(name.as_str()) =>
             {
-                reconcile_gateway_runtimes_with_phase_log(paths, gateway_listeners, &phase_log)
-                    .await
+                reconcile_gateway_runtimes(paths, gateway_listeners, &phase_log).await
             }
             ReconciliationScope::Resource { name, track } => {
                 complete_managed_resource_reconciliation_with_options(
@@ -2014,16 +1978,20 @@ async fn complete_system_reconciliation_with_progress(
     finish_demand_discovery_phase(discovery_timer, &discovery_result);
     let mut demand = discovery_result?;
 
-    let resources_timer = phase_log.start(ReconciliationPhase::Resources, "desired_resources");
-    let mut resources_progress = progress.clone().suppressing_operation_phases();
-    let mut resources_result = reconcile_system_resources_with_runtime_catalog_and_progress(
-        paths,
-        runtime_catalog,
-        &demand.resource_tracks,
-        resources_progress.clone(),
-    )
-    .await;
-    resources_timer.finish(PhaseOutcome::from_succeeded(resources_result.is_ok()), &[]);
+    let install = async |demand: &SystemProjectDemandReport, progress: &DaemonDownloadProgress| {
+        let timer = phase_log.start(ReconciliationPhase::Resources, "desired_resources");
+        let result = reconcile_system_resources(
+            paths,
+            runtime_catalog,
+            &demand.resource_tracks,
+            progress.clone().suppressing_operation_phases(),
+        )
+        .await;
+        timer.finish(PhaseOutcome::from_succeeded(result.is_ok()), &[]);
+        result
+    };
+    let mut resources_progress = progress.clone();
+    let mut resources_result = install(&demand, &resources_progress).await;
     // Retry the install once before applying the Projects. No Project Apply downloads, so a
     // retry after one could never recover the apply that needed the artifact. The retry is its
     // own timed phase and suppresses nested operation records, so the log stays coherent. If it
@@ -2032,29 +2000,11 @@ async fn complete_system_reconciliation_with_progress(
     // hold the shutdown drain with no one left to consume its result.
     let shutdown_requested = options.shutdown.is_some_and(|shutdown| *shutdown.borrow());
     if resources_result.is_err() && !shutdown_requested {
-        let retry_timer = phase_log.start(ReconciliationPhase::Resources, "desired_resources");
-        resources_progress = progress
-            .retrying_manifest_snapshot()
-            .suppressing_operation_phases();
-        resources_result = reconcile_system_resources_with_runtime_catalog_and_progress(
-            paths,
-            runtime_catalog,
-            &demand.resource_tracks,
-            resources_progress.clone(),
-        )
-        .await;
-        retry_timer.finish(PhaseOutcome::from_succeeded(resources_result.is_ok()), &[]);
+        resources_progress = progress.retrying_manifest_snapshot();
+        resources_result = install(&demand, &resources_progress).await;
     }
     if demand.discover_new_projects(paths)? {
-        let late_timer = phase_log.start(ReconciliationPhase::Resources, "desired_resources");
-        resources_result = reconcile_system_resources_with_runtime_catalog_and_progress(
-            paths,
-            runtime_catalog,
-            &demand.resource_tracks,
-            resources_progress,
-        )
-        .await;
-        late_timer.finish(PhaseOutcome::from_succeeded(resources_result.is_ok()), &[]);
+        resources_result = install(&demand, &resources_progress).await;
     }
     let projects = linked_projects(paths)?;
     let project_timer = phase_log.start(ReconciliationPhase::ProjectApply, "linked_projects");
@@ -2089,8 +2039,7 @@ async fn complete_system_reconciliation_with_progress(
     if let Some(subject) = failure_subject.as_deref_mut() {
         *subject = JobDiagnosticSubject::GatewayRuntime;
     }
-    let gateway_result =
-        reconcile_gateway_runtimes_with_phase_log(paths, gateway_listeners, phase_log).await;
+    let gateway_result = reconcile_gateway_runtimes(paths, gateway_listeners, phase_log).await;
     // The Gateway now runs without removed worktrees' routes, so their data can go. Cleanup keeps
     // its failures on the cleanup list instead of failing this job.
     if gateway_result.is_ok() {
@@ -2163,13 +2112,7 @@ async fn complete_project_reconciliation_with_options(
     let project_env_summary = match project_result {
         Ok(summary) => summary,
         Err(project_error) => {
-            return match reconcile_gateway_runtimes_with_phase_log(
-                paths,
-                gateway_listeners,
-                phase_log,
-            )
-            .await
-            {
+            return match reconcile_gateway_runtimes(paths, gateway_listeners, phase_log).await {
                 Ok(_summary) => Err(project_error),
                 Err(gateway_error) => Err(combined_system_reconciliation_error(vec![
                     project_error,
@@ -2179,8 +2122,7 @@ async fn complete_project_reconciliation_with_options(
         }
     };
     let gateway_outcome =
-        reconcile_project_gateway_runtimes_with_phase_log(paths, gateway_listeners, id, phase_log)
-            .await?;
+        reconcile_project_gateway_runtimes(paths, gateway_listeners, id, phase_log).await?;
     let (gateway_summary, gateway_evaluated) = match gateway_outcome {
         ProjectGatewayReconciliationOutcome::Reconciled {
             summary,
@@ -2293,22 +2235,24 @@ async fn reconcile_project_env_and_missing_resources_with_progress(
     phase_log: &ReconciliationPhaseLog,
     hooks: Option<&DaemonHooks>,
 ) -> Result<ProjectEnvReconciliationSummary, DaemonError> {
-    let record_timer = phase_log.start(ReconciliationPhase::ProjectApply, project_id);
-    let record_result = reconcile_project_env_with_runtime_catalog(
-        paths,
-        project_id,
-        runtime_catalog,
-        None,
-        &BTreeSet::new(),
-        ProjectApplyStage::RecordRequirements,
-    )
-    .await;
-    record_timer.finish(
-        PhaseOutcome::from_succeeded(record_result.is_ok()),
-        &[("project_count", 1)],
-    );
-    let recorded = record_result?;
-
+    let apply = async |stage| {
+        let timer = phase_log.start(ReconciliationPhase::ProjectApply, project_id);
+        let result = reconcile_project_env_with_runtime_catalog(
+            paths,
+            project_id,
+            runtime_catalog,
+            None,
+            &BTreeSet::new(),
+            stage,
+        )
+        .await;
+        timer.finish(
+            PhaseOutcome::from_succeeded(result.is_ok()),
+            &[("project_count", 1)],
+        );
+        result
+    };
+    let recorded = apply(ProjectApplyStage::RecordRequirements).await?;
     let resources_timer = phase_log.start(ReconciliationPhase::Resources, "desired_resources");
     let resources_result =
         install_project_resources(paths, &recorded, runtime_catalog, progress).await;
@@ -2323,25 +2267,10 @@ async fn reconcile_project_env_and_missing_resources_with_progress(
     );
     let deferred_resources_error = resources_result?.deferred_error;
 
-    let apply_timer = phase_log.start(ReconciliationPhase::ProjectApply, project_id);
-    let apply_result = reconcile_project_env_with_runtime_catalog(
-        paths,
-        project_id,
-        runtime_catalog,
-        None,
-        &BTreeSet::new(),
-        ProjectApplyStage::CompleteStagedApply(hooks),
-    )
-    .await;
-    apply_timer.finish(
-        PhaseOutcome::from_succeeded(apply_result.is_ok()),
-        &[("project_count", 1)],
-    );
-
+    let apply_result = apply(ProjectApplyStage::CompleteStagedApply(hooks)).await;
     match (apply_result, deferred_resources_error) {
-        (Ok(summary), None) => Ok(summary),
+        (result, None) => result,
         (Ok(_), Some(repair_error)) => Err(repair_error),
-        (Err(apply_error), None) => Err(apply_error),
         // Both stages failed. The apply is reported as primary because it is the later,
         // Project-scoped failure, and the earlier repair failure is retained rather than
         // dropped.
@@ -2389,7 +2318,7 @@ async fn install_project_resources(
         });
     }
 
-    let repair_result = reconcile_system_resources_with_runtime_catalog_and_progress(
+    let repair_result = reconcile_system_resources(
         paths,
         runtime_catalog,
         &BTreeSet::new(),
@@ -2533,23 +2462,6 @@ fn combined_system_reconciliation_error(mut failures: Vec<DaemonError>) -> Daemo
     }
 }
 
-async fn reconcile_system_resources_with_runtime_catalog_and_progress(
-    paths: &PvPaths,
-    runtime_catalog: &RuntimeCatalog,
-    demanded_tracks: &BTreeSet<ResourceTrack>,
-    progress: DaemonDownloadProgress,
-) -> Result<(), DaemonError> {
-    let mut database = Database::open(paths)?;
-    reconcile_system_resources(
-        paths,
-        &mut database,
-        runtime_catalog,
-        demanded_tracks,
-        progress,
-    )
-    .await
-}
-
 fn discover_system_project_demand(
     paths: &PvPaths,
 ) -> Result<SystemProjectDemandReport, DaemonError> {
@@ -2691,7 +2603,6 @@ pub(crate) fn record_background_reconciliation_error(
 
 #[cfg(test)]
 mod tests {
-    use crate::test_host::{RuntimeGuard, link_project, read_dotenv, test_gateway_listeners};
 
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
@@ -2734,8 +2645,12 @@ mod tests {
     use crate::artifact_fixture::{
         TestArtifact, manifest_artifact, seed_mailpit_ports, seed_release, write_stub,
     };
-    use crate::gateway::reconcile_gateway_runtimes;
+    use crate::gateway::{ProjectGatewayReconciliationOutcome, reconcile_project_gateway_runtimes};
     use crate::managed_resources::MailpitRuntimeAdapter;
+    use crate::test_host::{
+        RuntimeGuard, link_project, read_dotenv, reconcile_installed_gateway,
+        test_gateway_listeners,
+    };
 
     use super::{
         BackgroundReconciliationError, DaemonDownloadProgress, FOREGROUND_JOB_HEARTBEAT_INTERVAL,
@@ -2745,7 +2660,8 @@ mod tests {
         SystemProjectReconciliationReport, abandon_reconciliation_job,
         complete_managed_resource_reconciliation_with_options,
         complete_project_reconciliation_with_options,
-        complete_queued_background_reconciliation_job, complete_reconciliation_job_with_progress,
+        complete_queued_background_reconciliation_job,
+        complete_reconciliation_job_with_progress_outcome,
         complete_system_reconciliation_with_progress, complete_update_job,
         completed_system_reconciliation_coverage, discover_system_project_demand,
         enqueue_background_reconciliation_job, enqueue_foreground_reconciliation_job,
@@ -2802,7 +2718,7 @@ mod tests {
             |_port| true,
         )?;
         drop(database);
-        reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+        reconcile_installed_gateway(&paths, &gateway_listeners).await?;
         let supervisor = ProcessSupervisor::new(paths.clone());
         let worker = supervisor
             .adopt_recorded(&paths.worker_runtime_metadata("8.4"))?
@@ -2885,226 +2801,132 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn resource_only_project_without_active_route_excludes_gateway_coverage()
-    -> anyhow::Result<()> {
-        let gateway_listeners = test_gateway_listeners()?;
-        let (tempdir, paths) = test_home()?;
-        let project_path = tempdir.path().join("resource-only");
-        let config_path = project_path.join("pv.yml");
-        let uncertain_path = tempdir.path().join("uncertain");
-        let uncertain_config_path = uncertain_path.join("pv.yml");
-        write_fixture(&config_path, "serve: false\n")?;
-        write_fixture(&uncertain_config_path, "serve: false\n")?;
-        let mut database = Database::open(&paths)?;
-        let project = database
+    fn resource_only_target(paths: &PvPaths, root: &Utf8Path) -> anyhow::Result<ProjectRecord> {
+        let path = root.join("target");
+        write_fixture(&path.join("pv.yml"), "serve: false\n")?;
+        seed_installed_caddy(paths)?;
+        Ok(Database::open(paths)?
             .link_project_with_mode(
-                project_input(&project_path, "ignored.test", None),
+                project_input(&path, "ignored.test", None),
                 ProjectMode::ResourceOnly,
             )?
-            .project;
-        drop(database);
-        seed_installed_caddy(&paths)?;
-        let mut caddy_guard = RuntimeGuard::new(&paths)?;
-        crate::gateway::reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
-        let mut database = Database::open(&paths)?;
-        let uncertain = database
-            .link_project(project_input(&uncertain_path, "uncertain.test", None))?
-            .project;
-        drop(database);
-        let completed = reconcile_linked_project(
-            &paths,
-            &gateway_listeners,
-            &project.id,
-            "resource-only-project-test",
-        )
-        .await?;
+            .project)
+    }
 
-        assert_eq!(
-            completed.coverage,
-            [JobDiagnosticSubject::Project { id: project.id }]
-        );
-        assert!(paths.gateway_runtime_metadata().exists());
-        assert_eq!(
-            Database::open(&paths)?
-                .project_by_id(&uncertain.id)?
-                .ok_or_else(|| anyhow::anyhow!("expected uncertain Project"))?
-                .mode,
-            ProjectMode::Served
-        );
-        let phase_events = reconciliation_phase_events(&paths, "resource-only-project-test")?;
-        for phase in ["workers", "gateway"] {
-            let event = phase_events
-                .iter()
-                .find(|event| event["phase"] == phase)
-                .ok_or_else(|| anyhow::anyhow!("missing skipped {phase} phase"))?;
-            assert_eq!(event["outcome"], "skipped");
-            assert_eq!(event["elapsed_ms"], 0);
-            assert_eq!(event["subject"], "target_project");
+    #[tokio::test]
+    async fn resource_only_target_promotes_uncertain_gateway_plan_only_with_active_route()
+    -> anyhow::Result<()> {
+        let listeners = test_gateway_listeners()?;
+        for active_route in [false, true] {
+            let (directory, paths, mut runtimes) = RuntimeGuard::home()?;
+            let target = resource_only_target(&paths, directory.path())?;
+            if active_route {
+                write_fixture(
+                    &paths
+                        .gateway_projects_config_dir()
+                        .join(format!("{}.Caddyfile", target.id)),
+                    "# stale active target route\n",
+                )?;
+            } else {
+                reconcile_installed_gateway(&paths, &listeners).await?;
+            }
+            // Its persisted serving mode disagrees with its configuration.
+            let uncertain = link_project(
+                &paths,
+                &directory.path().join("uncertain"),
+                "uncertain.test",
+                "serve: false\n",
+            )?;
+            let job = "resource-only-project-test";
+            let completed = reconcile_linked_project(&paths, &listeners, &target.id, job).await?;
+            let mode = Database::open(&paths)?.require_project(&uncertain.id)?.mode;
+            let project = JobDiagnosticSubject::Project { id: target.id };
+            assert!(paths.gateway_runtime_metadata().exists());
+            if active_route {
+                assert_eq!(mode, ProjectMode::ResourceOnly);
+                assert_eq!(completed.coverage.len(), 4);
+                for subject in [
+                    JobDiagnosticSubject::SystemReconciliation,
+                    JobDiagnosticSubject::GatewayRuntime,
+                    project,
+                    JobDiagnosticSubject::Project { id: uncertain.id },
+                ] {
+                    assert!(
+                        completed.coverage.contains(&subject),
+                        "{:?}",
+                        completed.coverage
+                    );
+                }
+            } else {
+                assert_eq!(mode, ProjectMode::Served);
+                assert_eq!(completed.coverage, [project]);
+                let events = reconciliation_phase_events(&paths, job)?;
+                for phase in ["workers", "gateway"] {
+                    let event = events.iter().find(|event| event["phase"] == phase).unwrap();
+                    assert_eq!(event["outcome"], "skipped");
+                    assert_eq!(event["elapsed_ms"], 0);
+                    assert_eq!(event["subject"], "target_project");
+                }
+            }
+            runtimes.cleanup().await?;
         }
-
-        caddy_guard.cleanup().await?;
         Ok(())
     }
 
     #[tokio::test]
     async fn targeted_skip_refreshes_failed_gateway_observation() -> anyhow::Result<()> {
-        let gateway_listeners = test_gateway_listeners()?;
-        let (tempdir, paths) = test_home()?;
-        let project_path = tempdir.path().join("resource-only");
-        let config_path = project_path.join("pv.yml");
-        write_fixture(&config_path, "serve: false\n")?;
-        let mut database = Database::open(&paths)?;
-        let project = database
-            .link_project_with_mode(
-                project_input(&project_path, "ignored.test", None),
-                ProjectMode::ResourceOnly,
-            )?
-            .project;
-        drop(database);
-        seed_installed_caddy(&paths)?;
-        let mut caddy_guard = RuntimeGuard::new(&paths)?;
-        crate::gateway::reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
-        let mut database = Database::open(&paths)?;
-        database.record_runtime_observed_snapshot(
-            RuntimeSubject::Gateway,
-            RuntimeObservedStatus::Failed,
-            Some("previous gateway failure"),
-        )?;
-        drop(database);
+        let listeners = test_gateway_listeners()?;
+        let (directory, paths, mut runtimes) = RuntimeGuard::home()?;
+        let target = resource_only_target(&paths, directory.path())?;
+        reconcile_installed_gateway(&paths, &listeners).await?;
+        let record_failure = || {
+            Database::open(&paths)?.record_runtime_observed_snapshot(
+                RuntimeSubject::Gateway,
+                RuntimeObservedStatus::Failed,
+                Some("previous gateway failure"),
+            )
+        };
+        let observation = || -> anyhow::Result<_> {
+            Ok(Database::open(&paths)?
+                .runtime_observed_states()?
+                .into_iter()
+                .find(|state| state.subject == RuntimeSubject::Gateway)
+                .unwrap())
+        };
 
-        let completed = reconcile_linked_project(
-            &paths,
-            &gateway_listeners,
-            &project.id,
-            "targeted-skip-gateway-test",
-        )
-        .await?;
-
+        record_failure()?;
+        let completed =
+            reconcile_linked_project(&paths, &listeners, &target.id, "targeted-skip-gateway")
+                .await?;
         assert_eq!(
             completed.coverage,
             [JobDiagnosticSubject::Project {
-                id: project.id.clone()
+                id: target.id.clone()
             }]
         );
-        let gateway_observation = Database::open(&paths)?
-            .runtime_observed_states()?
-            .into_iter()
-            .find(|state| state.subject == RuntimeSubject::Gateway)
-            .ok_or_else(|| anyhow::anyhow!("missing Gateway observation"))?;
-        assert_eq!(gateway_observation.status, RuntimeObservedStatus::Running);
+        let refreshed = observation()?;
+        assert_eq!(refreshed.status, RuntimeObservedStatus::Running);
         assert_eq!(
-            gateway_observation.message.as_deref(),
+            refreshed.message.as_deref(),
             Some("Gateway runtime reconciled")
         );
 
         stop_seeded_caddy(&paths).await?;
-        let mut database = Database::open(&paths)?;
-        database.record_runtime_observed_snapshot(
-            RuntimeSubject::Gateway,
-            RuntimeObservedStatus::Failed,
-            Some("previous gateway failure"),
-        )?;
-        drop(database);
-        let failed_probe_phase_log = ReconciliationPhaseLog::new(
+        let failed = record_failure()?;
+        let log = ReconciliationPhaseLog::new(
             &paths,
-            "targeted-skip-gateway-failed-probe",
+            "failed-probe",
             "reconcile",
-            &format!("project:{}", project.id),
+            &format!("project:{}", target.id),
         );
-        let outcome = crate::gateway::reconcile_project_gateway_runtimes_with_phase_log(
-            &paths,
-            &gateway_listeners,
-            &project.id,
-            &failed_probe_phase_log,
-        )
-        .await?;
-        assert!(
-            matches!(
-                outcome,
-                crate::gateway::ProjectGatewayReconciliationOutcome::PromoteSystem
-            ),
-            "expected failed probe to promote to System reconciliation"
-        );
-        let gateway_observation = Database::open(&paths)?
-            .runtime_observed_states()?
-            .into_iter()
-            .find(|state| state.subject == RuntimeSubject::Gateway)
-            .ok_or_else(|| anyhow::anyhow!("missing Gateway observation"))?;
-        assert_eq!(gateway_observation.status, RuntimeObservedStatus::Failed);
-        assert_eq!(
-            gateway_observation.message.as_deref(),
-            Some("previous gateway failure")
-        );
-        caddy_guard.cleanup().await?;
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn uncertain_project_gateway_plan_promotes_to_system_reconciliation() -> anyhow::Result<()>
-    {
-        let gateway_listeners = test_gateway_listeners()?;
-        let (tempdir, paths) = test_home()?;
-        let target_path = tempdir.path().join("target");
-        let target_config_path = target_path.join("pv.yml");
-        let uncertain_path = tempdir.path().join("uncertain");
-        let uncertain_config_path = uncertain_path.join("pv.yml");
-        write_fixture(&target_config_path, "serve: false\n")?;
-        write_fixture(&uncertain_config_path, "serve: false\n")?;
-        let mut database = Database::open(&paths)?;
-        let target = database
-            .link_project_with_mode(
-                project_input(&target_path, "ignored.test", None),
-                ProjectMode::ResourceOnly,
-            )?
-            .project;
-        let uncertain = database
-            .link_project(project_input(&uncertain_path, "uncertain.test", None))?
-            .project;
-        drop(database);
-        write_fixture(
-            &paths
-                .gateway_projects_config_dir()
-                .join(format!("{}.Caddyfile", target.id)),
-            "# stale active target route\n",
-        )?;
-        seed_installed_caddy(&paths)?;
-        let mut caddy_guard = RuntimeGuard::new(&paths)?;
-        let completed = reconcile_linked_project(
-            &paths,
-            &gateway_listeners,
-            &target.id,
-            "project-system-promotion-test",
-        )
-        .await?;
-        let database = Database::open(&paths)?;
-        let uncertain = database
-            .project_by_id(&uncertain.id)?
-            .ok_or_else(|| anyhow::anyhow!("expected uncertain Project"))?;
-
-        assert_eq!(uncertain.mode, ProjectMode::ResourceOnly);
-        assert!(
-            completed
-                .coverage
-                .contains(&JobDiagnosticSubject::SystemReconciliation)
-        );
-        assert!(
-            completed
-                .coverage
-                .contains(&JobDiagnosticSubject::GatewayRuntime)
-        );
-        assert_eq!(
-            completed
-                .coverage
-                .iter()
-                .filter(|subject| matches!(subject, JobDiagnosticSubject::Project { .. }))
-                .count(),
-            2
-        );
-
-        caddy_guard.cleanup().await?;
-        Ok(())
+        let outcome =
+            reconcile_project_gateway_runtimes(&paths, &listeners, &target.id, &log).await?;
+        assert!(matches!(
+            outcome,
+            ProjectGatewayReconciliationOutcome::PromoteSystem
+        ));
+        assert_eq!(observation()?, failed);
+        runtimes.cleanup().await
     }
 
     #[tokio::test]
@@ -6855,17 +6677,17 @@ mod tests {
     ) -> anyhow::Result<(Vec<serde_json::Value>, bool)> {
         let gateway_listeners = test_gateway_listeners()?;
         let job_id = start_job(paths, "reconcile", &scope.to_string())?;
-        let succeeded = complete_reconciliation_job_with_progress(
+        let succeeded = complete_reconciliation_job_with_progress_outcome(
             paths,
-            &gateway_listeners,
             &job_id,
             &scope,
             catalog,
             DaemonDownloadProgress::default(),
             ReconciliationJobTiming::immediate(),
+            ReconciliationJobOptions::new(&gateway_listeners),
         )
         .await
-        .is_ok();
+        .is_succeeded();
 
         Ok((reconciliation_phase_events(paths, &job_id)?, succeeded))
     }

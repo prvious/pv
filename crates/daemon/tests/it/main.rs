@@ -3,7 +3,10 @@
 #![cfg(test)]
 
 // The shared host imports these from the crate root.
-use daemon::{DnsRepair, GatewayListenerHolder, HostIntegration, stop_recorded_runtimes};
+use daemon::{
+    DaemonError, DnsRepair, GatewayListenerHolder, HostIntegration, ReconciliationPhaseLog,
+    gateway, stop_recorded_runtimes,
+};
 use pv_fake::file_events;
 use resources::testing::{FixtureArtifact, manifest_resource, manifest_track};
 use serde_json::Value;

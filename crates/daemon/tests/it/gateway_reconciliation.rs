@@ -1,19 +1,21 @@
 use crate::catalog_resource;
-use crate::host::RuntimeGuard;
+use crate::host::{RuntimeGuard, reconcile_installed_gateway};
 use anyhow::{Context, Error, Result, bail, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
-use camino_tempfile::tempdir;
+use camino_tempfile::{Utf8TempDir, tempdir};
 use config::{ConfigError, ProjectConfigFile};
 use daemon::gateway::{
-    CONFIG_VALIDATION_TIMEOUT, CaddyCliCommand, RUNTIME_ADMIN_READINESS_TIMEOUT,
-    RUNTIME_RELOAD_READINESS_TIMEOUT, RUNTIME_START_READINESS_TIMEOUT, build_runtime_plan,
-    gateway_process_spec, reconcile_project_gateway_runtimes_for_test, validate_config,
-    worker_process_spec,
+    CONFIG_VALIDATION_TIMEOUT, CaddyCliCommand, ProjectGatewayReconciliationOutcome,
+    RUNTIME_ADMIN_READINESS_TIMEOUT, RUNTIME_RELOAD_READINESS_TIMEOUT,
+    RUNTIME_START_READINESS_TIMEOUT, build_runtime_plan, gateway_process_spec,
+    reconcile_project_gateway_runtimes, validate_config, worker_process_spec,
 };
 use daemon::gateway_config::{
     GatewayUpstream, render_gateway_project_config, render_php_worker_project_config,
 };
-use daemon::{CaddyAdminError, DaemonError, GatewayListenerHolder, ProcessSupervisor};
+use daemon::{
+    CaddyAdminError, DaemonError, GatewayListenerHolder, ProcessSupervisor, ReconciliationPhaseLog,
+};
 use insta::{Settings, allow_duplicates, assert_debug_snapshot};
 use platform::clock::{self, Limit, real};
 use pv_fake::{FakeSettings, GatewayListeners, Persona, write_fixture};
@@ -36,14 +38,85 @@ use tokio::net::TcpStream;
 
 const GATEWAY_RECONCILIATION_SUMMARY: &str = "Gateway runtime reconciled";
 
-async fn reconcile_gateway_runtimes(
-    paths: &PvPaths,
-    gateway_listeners: &GatewayListenerHolder,
-) -> Result<String, DaemonError> {
-    ensure_fake_caddy(paths).map_err(|error| DaemonError::UnexpectedProtocolResponse {
-        reason: error.to_string(),
-    })?;
-    daemon::gateway::reconcile_gateway_runtimes(paths, gateway_listeners).await
+struct TestGateway {
+    paths: PvPaths,
+    listeners: GatewayListenerHolder,
+    caddy: Utf8PathBuf,
+    guard: RuntimeGuard,
+}
+
+impl TestGateway {
+    fn home() -> Result<(Utf8TempDir, PvPaths, Self)> {
+        let listeners = crate::host::test_gateway_listeners()?;
+        let (directory, paths, guard) = RuntimeGuard::home()?;
+        let caddy = seed_caddy(&paths, directory.path())?;
+        pv_fake::seed_local_ca(&paths)?;
+        Ok((
+            directory,
+            paths.clone(),
+            Self {
+                paths,
+                listeners,
+                caddy,
+                guard,
+            },
+        ))
+    }
+
+    async fn reconcile(&self) -> Result<String, DaemonError> {
+        reconcile_installed_gateway(&self.paths, &self.listeners).await
+    }
+
+    async fn target_project(
+        &self,
+        id: &str,
+    ) -> Result<ProjectGatewayReconciliationOutcome, DaemonError> {
+        let log = ReconciliationPhaseLog::new(
+            &self.paths,
+            "targeted-gateway-test",
+            "reconcile",
+            &format!("project:{id}"),
+        );
+        reconcile_project_gateway_runtimes(&self.paths, &self.listeners, id, &log).await
+    }
+
+    async fn reconcile_project(&self, id: &str) -> Result<(), DaemonError> {
+        assert!(
+            matches!(
+                self.target_project(id).await?,
+                ProjectGatewayReconciliationOutcome::Reconciled { .. }
+            ),
+            "unexpected promotion for {id}"
+        );
+        Ok(())
+    }
+
+    async fn reconcile_promoted_project(&self, id: &str) -> Result<String, DaemonError> {
+        assert!(
+            matches!(
+                self.target_project(id).await?,
+                ProjectGatewayReconciliationOutcome::PromoteSystem
+            ),
+            "expected system reconciliation for {id}"
+        );
+        reconcile_installed_gateway(&self.paths, &self.listeners).await
+    }
+
+    fn pid(&self) -> Result<u32> {
+        required_runtime_metadata_pid(&self.paths.gateway_runtime_metadata())
+    }
+
+    fn worker_pid(&self, track: &str) -> Result<u32> {
+        required_runtime_metadata_pid(&self.paths.worker_runtime_metadata(track))
+    }
+
+    fn load_count(&self) -> Result<usize> {
+        Ok(fake_admin_load_bodies(&self.paths.gateway_root_config())?.len())
+    }
+
+    fn worker_load_count(&self, track: &str) -> Result<usize> {
+        Ok(fake_admin_load_bodies(&self.paths.worker_root_config(track))?.len())
+    }
 }
 
 /// Runs `reconciliation` on the fake clock, moving the clock past `limit` once PV waits on it.
@@ -85,13 +158,14 @@ fn seed_php_restart_projects(
             Some(track),
         ))?;
     }
-    seed_runtime_ports(paths, &mut database, &worker_ports)?;
+    pv_fake::seed_local_ca(paths)?;
+    assign_worker_ports(&mut database, &worker_ports)?;
     Ok(worker_ports)
 }
 
 async fn start_php_restart_daemon(paths: &PvPaths) -> Result<daemon::RunningDaemon> {
     let host = crate::host::test_host()?;
-    ensure_fake_caddy(paths)?;
+    seed_caddy(paths, paths.home())?;
     crate::daemon_fixture::start_without_adapters(paths, host).await
 }
 
@@ -401,7 +475,7 @@ async fn gateway_reconciliation_stops_before_workers_when_caddy_is_missing() -> 
     )?;
     pv_fake::seed_local_ca(&paths)?;
 
-    let summary = daemon::gateway::reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+    let summary = reconcile_installed_gateway(&paths, &gateway_listeners).await?;
 
     assert_eq!(summary, "Gateway runtime skipped; Caddy is not installed");
     assert!(!paths.gateway_runtime_metadata().exists());
@@ -438,7 +512,7 @@ async fn gateway_reconciliation_rejects_invalid_caddy_two_without_fallback() -> 
     pv_fake::seed_local_ca(&paths)?;
     drop(database);
 
-    let result = daemon::gateway::reconcile_gateway_runtimes(&paths, &gateway_listeners).await;
+    let result = reconcile_installed_gateway(&paths, &gateway_listeners).await;
 
     assert!(matches!(
         result,
@@ -508,7 +582,7 @@ async fn gateway_reconciliation_rolls_back_after_fresh_startup_failure() -> Resu
 
         let result = reconcile_past(
             limit,
-            daemon::gateway::reconcile_gateway_runtimes(&paths, &gateway_listeners),
+            reconcile_installed_gateway(&paths, &gateway_listeners),
         )
         .await?;
 
@@ -528,8 +602,7 @@ async fn gateway_reconciliation_rolls_back_after_fresh_startup_failure() -> Resu
 
 #[tokio::test]
 async fn gateway_reconciliation_starts_gateway_and_one_worker_per_php_track() -> Result<()> {
-    let gateway_listeners = crate::host::test_gateway_listeners()?;
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
+    let (tempdir, paths, mut gateway) = TestGateway::home()?;
     let project_root = tempdir.path().join("acme");
 
     create_project(
@@ -549,10 +622,10 @@ root: public
     )?;
     let fake_frankenphp =
         install_worker(&mut database, tempdir.path(), "8.4", "fake-frankenphp-pv1")?;
-    seed_runtime_ports(&paths, &mut database, &[("8.4", pv_fake::port()?)])?;
+    seed_worker_port(&mut database, "8.4")?;
     drop(database);
 
-    let summary = reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+    let summary = gateway.reconcile().await?;
 
     assert_eq!(summary, GATEWAY_RECONCILIATION_SUMMARY);
     assert!(paths.gateway_runtime_metadata().exists());
@@ -565,7 +638,7 @@ root: public
     )?;
     assert_worker_command(&paths, "8.4", &fake_frankenphp)?;
 
-    runtime_guard.cleanup().await?;
+    gateway.guard.cleanup().await?;
 
     Ok(())
 }
@@ -620,7 +693,7 @@ async fn gateway_reconciliation_recovers_after_bounded_worker_wave_is_cancelled(
         seed_worker_port(&mut database, key)?;
     }
     drop(database);
-    ensure_fake_caddy(&paths)?;
+    seed_caddy(&paths, paths.home())?;
 
     let gates = runtime_keys
         .iter()
@@ -647,7 +720,7 @@ async fn gateway_reconciliation_recovers_after_bounded_worker_wave_is_cancelled(
     let reconciliation_paths = paths.clone();
     let reconciliation_gateway_listeners = std::sync::Arc::clone(&gateway_listeners);
     let mut reconciliation = tokio::spawn(async move {
-        reconcile_gateway_runtimes(&reconciliation_paths, &reconciliation_gateway_listeners).await
+        reconcile_installed_gateway(&reconciliation_paths, &reconciliation_gateway_listeners).await
     });
     let mut reconciliation_completed = false;
     let inspection = async {
@@ -720,7 +793,7 @@ async fn gateway_reconciliation_recovers_after_bounded_worker_wave_is_cancelled(
 
     let summary = real::timeout(
         Duration::from_secs(10),
-        reconcile_gateway_runtimes(&paths, &gateway_listeners),
+        reconcile_installed_gateway(&paths, &gateway_listeners),
     )
     .await
     .context("cancelled worker readiness reconciliation did not recover")??;
@@ -758,21 +831,15 @@ fn seed_project_move(
     let peer = database
         .link_project(project_input(&peer, "api.acme.test", Some("8.4")))?
         .project;
-    seed_caddy(paths, root)?;
     install_worker(&mut database, root, "8.4", "fake-84-pv1")?;
-    let source_port = pv_fake::port()?;
-    seed_runtime_ports(
-        paths,
-        &mut database,
-        &[("8.4", source_port), ("8.5", pv_fake::port()?)],
-    )?;
+    let source_port = seed_worker_port(&mut database, "8.4")?;
+    seed_worker_port(&mut database, "8.5")?;
     Ok((moving, peer, source_port))
 }
 
 #[tokio::test]
 async fn runtime_move_accepts_prior_proof_after_artifact_change() -> Result<()> {
-    let gateway_listeners = crate::host::test_gateway_listeners()?;
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
+    let (tempdir, paths, mut gateway) = TestGateway::home()?;
     let (moving, _, _) = seed_project_move(&paths, tempdir.path())?;
     install_worker(
         &mut Database::open(&paths)?,
@@ -780,7 +847,7 @@ async fn runtime_move_accepts_prior_proof_after_artifact_change() -> Result<()> 
         "8.5",
         "fake-85-pv1",
     )?;
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+    gateway.reconcile().await?;
     let file_name = format!("{}.Caddyfile", moving.id);
     let source_fragment = paths.worker_projects_config_dir("8.4").join(&file_name);
     let gateway_fragment = paths.gateway_projects_config_dir().join(&file_name);
@@ -794,8 +861,8 @@ async fn runtime_move_accepts_prior_proof_after_artifact_change() -> Result<()> 
     )?;
     write_fixture(&moving.config_path, "php: \"8.5\"\n")?;
 
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
-    let moved_worker_pid = required_runtime_metadata_pid(&paths.worker_runtime_metadata("8.4"))?;
+    gateway.reconcile().await?;
+    let moved_worker_pid = gateway.worker_pid("8.4")?;
     assert!(process_is_alive(moved_worker_pid)?);
     assert!(!source_fragment.exists());
     let destination_fragment = paths.worker_projects_config_dir("8.5").join(&file_name);
@@ -805,18 +872,17 @@ async fn runtime_move_accepts_prior_proof_after_artifact_change() -> Result<()> 
         &paths.gateway_runtime_metadata()
     )?)?);
 
-    runtime_guard.cleanup().await?;
+    gateway.guard.cleanup().await?;
 
     Ok(())
 }
 
 #[tokio::test]
 async fn gateway_runtime_move_to_a_missing_track_keeps_the_source() -> Result<()> {
-    let gateway_listeners = crate::host::test_gateway_listeners()?;
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
+    let (tempdir, paths, mut gateway) = TestGateway::home()?;
     let (moving, peer, source_port) = seed_project_move(&paths, tempdir.path())?;
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
-    let source_pid = required_runtime_metadata_pid(&paths.worker_runtime_metadata("8.4"))?;
+    gateway.reconcile().await?;
+    let source_pid = gateway.worker_pid("8.4")?;
     let file_name = format!("{}.Caddyfile", moving.id);
     let source_fragment = paths.worker_projects_config_dir("8.4").join(&file_name);
     let gateway_fragment = paths.gateway_projects_config_dir().join(&file_name);
@@ -827,13 +893,13 @@ async fn gateway_runtime_move_to_a_missing_track_keeps_the_source() -> Result<()
     write_fixture(&source_fragment, &previous_source)?;
     write_fixture(&moving.config_path, "php: [\n")?;
     let validation_error = project_config_error(&moving.path)?;
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+    gateway.reconcile().await?;
     assert_eq!(fs::read_to_string(&source_fragment)?, previous_source);
     assert_project_error(&paths, &moving.id, &validation_error)?;
     let previous_gateway = fs::read_to_string(&gateway_fragment)?;
     write_fixture(&moving.config_path, "php: \"8.5\"\n")?;
 
-    let missing_destination = reconcile_gateway_runtimes(&paths, &gateway_listeners).await;
+    let missing_destination = gateway.reconcile().await;
     assert!(matches!(
         missing_destination,
         Err(DaemonError::UnexpectedProtocolResponse { .. })
@@ -856,15 +922,14 @@ async fn gateway_runtime_move_to_a_missing_track_keeps_the_source() -> Result<()
             .exists()
     );
 
-    runtime_guard.cleanup().await?;
+    gateway.guard.cleanup().await?;
 
     Ok(())
 }
 
 #[tokio::test]
 async fn failed_worker_readiness_does_not_cancel_siblings_or_reload_gateway() -> Result<()> {
-    let gateway_listeners = crate::host::test_gateway_listeners()?;
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
+    let (tempdir, paths, mut gateway) = TestGateway::home()?;
     let track = "8.4";
     let base_project =
         create_project_with_config(tempdir.path(), "base", "php:\n  version: \"8.4\"\n")?;
@@ -879,43 +944,24 @@ async fn failed_worker_readiness_does_not_cancel_siblings_or_reload_gateway() ->
         "xdebug",
         "php:\n  version: \"8.4\"\n  extensions: [xdebug]\n",
     )?;
-    link_project_record(&paths, &base_project, "acme.test", Some(track))?;
-    link_project_record(&paths, &peer_project, "old.acme.test", Some(track))?;
-    let base_record = Database::open(&paths)?
-        .projects()?
-        .into_iter()
-        .find(|project| project.path == base_project)
-        .ok_or_else(|| anyhow::anyhow!("missing base Project"))?;
-    let peer_record = Database::open(&paths)?
-        .projects()?
-        .into_iter()
-        .find(|project| project.path == peer_project)
-        .ok_or_else(|| anyhow::anyhow!("missing peer Project"))?;
-
+    let base_record = link_project_record(&paths, &base_project, "acme.test", Some(track))?;
+    let peer_record = link_project_record(&paths, &peer_project, "old.acme.test", Some(track))?;
     seed_php_pair(&paths, track, &["redis", "xdebug"])?;
-    ensure_fake_caddy(&paths)?;
 
     let base_runtime_key = state::php_runtime_key(track, &[])?;
     let redis_runtime_key = state::php_runtime_key(track, &["redis".to_owned()])?;
     let xdebug_runtime_key = state::php_runtime_key(track, &["xdebug".to_owned()])?;
     let mut database = Database::open(&paths)?;
-    seed_runtime_ports(
-        &paths,
-        &mut database,
-        &[
-            (&base_runtime_key, pv_fake::port()?),
-            (&redis_runtime_key, pv_fake::port()?),
-            (&xdebug_runtime_key, pv_fake::port()?),
-        ],
-    )?;
+    for key in [&base_runtime_key, &redis_runtime_key, &xdebug_runtime_key] {
+        seed_worker_port(&mut database, key)?;
+    }
     drop(database);
 
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
-    let gateway_pid = required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?;
-    let base_worker_pid =
-        required_runtime_metadata_pid(&paths.worker_runtime_metadata(&base_runtime_key))?;
+    gateway.reconcile().await?;
+    let gateway_pid = gateway.pid()?;
+    let base_worker_pid = gateway.worker_pid(&base_runtime_key)?;
     let gateway_root = fs_err::read(paths.gateway_root_config())?;
-    let gateway_load_count = fake_admin_load_bodies(&paths.gateway_root_config())?.len();
+    let gateway_load_count = gateway.load_count()?;
 
     let source_fragment = paths
         .worker_projects_config_dir(&base_runtime_key)
@@ -969,13 +1015,10 @@ async fn failed_worker_readiness_does_not_cancel_siblings_or_reload_gateway() ->
         .await
         .context("failing sibling did not finish while xdebug was gated")?
     };
-    let (result, release_result) = tokio::join!(
-        reconcile_gateway_runtimes(&paths, &gateway_listeners),
-        release_sibling_after_failure,
-    );
+    let (result, release_result) =
+        tokio::join!(gateway.reconcile(), release_sibling_after_failure,);
     release_result?;
-    let xdebug_worker_pid =
-        required_runtime_metadata_pid(&paths.worker_runtime_metadata(&xdebug_runtime_key))?;
+    let xdebug_worker_pid = gateway.worker_pid(&xdebug_runtime_key)?;
     let gateway_still_running = process_is_alive(gateway_pid)?;
     let base_worker_still_running = process_is_alive(base_worker_pid)?;
     let xdebug_worker_running = process_is_alive(xdebug_worker_pid)?;
@@ -992,9 +1035,9 @@ async fn failed_worker_readiness_does_not_cancel_siblings_or_reload_gateway() ->
                 }
         })
         .map(|record| record.status);
-    let gateway_pid_after = required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?;
+    let gateway_pid_after = gateway.pid()?;
     let gateway_root_after = fs_err::read(paths.gateway_root_config())?;
-    let gateway_load_count_after = fake_admin_load_bodies(&paths.gateway_root_config())?.len();
+    let gateway_load_count_after = gateway.load_count()?;
     let redis_runtime_removed = !paths.worker_runtime_metadata(&redis_runtime_key).exists()
         && !paths.worker_runtime_metadata(&redis_runtime_key).exists();
 
@@ -1010,7 +1053,7 @@ async fn failed_worker_readiness_does_not_cancel_siblings_or_reload_gateway() ->
         &paths.gateway_root_config(),
         &format!("{verified_gateway_root}# unverified change\n"),
     )?;
-    let unverified_failure = reconcile_gateway_runtimes(&paths, &gateway_listeners).await;
+    let unverified_failure = gateway.reconcile().await;
     assert!(matches!(
         unverified_failure,
         Err(DaemonError::UnexpectedProtocolResponse { .. })
@@ -1018,19 +1061,19 @@ async fn failed_worker_readiness_does_not_cancel_siblings_or_reload_gateway() ->
     wait_for_process_exit(gateway_pid).await?;
     // A failed worker with unprovable prior bytes and no live Gateway restarts the Gateway
     // from the desired plan instead of leaving it dead; the tampered bytes are never loaded.
-    let restarted_gateway_pid = required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?;
+    let restarted_gateway_pid = gateway.pid()?;
     assert_ne!(restarted_gateway_pid, gateway_pid);
     assert!(process_is_alive(restarted_gateway_pid)?);
     assert!(!fs::read_to_string(&paths.gateway_root_config())?.contains("# unverified change"));
     assert_eq!(fs::read_to_string(&source_fragment)?, old_source_content);
 
     write_fixture(&paths.gateway_root_config(), &verified_gateway_root)?;
-    let recovery_failure = reconcile_gateway_runtimes(&paths, &gateway_listeners).await;
+    let recovery_failure = gateway.reconcile().await;
     assert!(matches!(
         recovery_failure,
         Err(DaemonError::UnexpectedProtocolResponse { .. })
     ));
-    let recovered_gateway_pid = required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?;
+    let recovered_gateway_pid = gateway.pid()?;
     assert_ne!(recovered_gateway_pid, gateway_pid);
     assert!(process_is_alive(recovered_gateway_pid)?);
     assert_eq!(
@@ -1040,10 +1083,7 @@ async fn failed_worker_readiness_does_not_cancel_siblings_or_reload_gateway() ->
     // The restarted Gateway is verifiably running the desired config, so normal hygiene
     // applies: the stale fragment of the moved project is collected instead of retained.
     assert!(!source_fragment.exists());
-    assert_eq!(
-        required_runtime_metadata_pid(&paths.worker_runtime_metadata(&xdebug_runtime_key))?,
-        xdebug_worker_pid
-    );
+    assert_eq!(gateway.worker_pid(&xdebug_runtime_key)?, xdebug_worker_pid);
     assert!(
         Database::open(&paths)?
             .runtime_observed_states()?
@@ -1055,14 +1095,11 @@ async fn failed_worker_readiness_does_not_cancel_siblings_or_reload_gateway() ->
     );
 
     fs::remove_file(&redis_failure_marker)?;
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+    gateway.reconcile().await?;
     assert!(!source_fragment.exists());
     let committed_peer_content = fs::read_to_string(&peer_fragment)?;
     assert!(process_is_alive(base_worker_pid)?);
-    assert_eq!(
-        required_runtime_metadata_pid(&paths.worker_runtime_metadata(&xdebug_runtime_key))?,
-        xdebug_worker_pid
-    );
+    assert_eq!(gateway.worker_pid(&xdebug_runtime_key)?, xdebug_worker_pid);
 
     assert!(
         matches!(
@@ -1091,30 +1128,28 @@ async fn failed_worker_readiness_does_not_cancel_siblings_or_reload_gateway() ->
     assert!(!committed_peer_content.contains("old.acme.test"));
     assert!(committed_peer_content.contains("new.acme.test"));
 
-    runtime_guard.cleanup().await?;
+    gateway.guard.cleanup().await?;
 
     Ok(())
 }
 
 #[tokio::test]
 async fn gateway_reconciliation_starts_gateway_without_linked_projects() -> Result<()> {
-    let gateway_listeners = crate::host::test_gateway_listeners()?;
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
+    let (tempdir, paths, mut gateway) = TestGateway::home()?;
     install_worker(
         &mut Database::open(&paths)?,
         tempdir.path(),
         "8.4",
         "fake-frankenphp-pv1",
     )?;
-    pv_fake::seed_local_ca(&paths)?;
 
-    let summary = reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+    let summary = gateway.reconcile().await?;
 
     assert_eq!(summary, GATEWAY_RECONCILIATION_SUMMARY);
     assert!(paths.gateway_runtime_metadata().exists());
     assert!(!paths.worker_runtime_metadata("8.4").exists());
 
-    runtime_guard.cleanup().await?;
+    gateway.guard.cleanup().await?;
 
     Ok(())
 }
@@ -1148,7 +1183,9 @@ async fn fresh_runtime_exit_is_reported_before_the_readiness_timeout() -> Result
                 "fast-exit-frankenphp-pv1",
                 &release,
             )?;
-            seed_runtime_ports(&paths, &mut database, &[("8.4", pv_fake::port()?)])?;
+            seed_caddy(&paths, paths.home())?;
+            pv_fake::seed_local_ca(&paths)?;
+            seed_worker_port(&mut database, "8.4")?;
             paths.worker_runtime_metadata("8.4")
         };
         drop(database);
@@ -1156,7 +1193,7 @@ async fn fresh_runtime_exit_is_reported_before_the_readiness_timeout() -> Result
         let (result, ()) = real::timeout(Duration::from_secs(5), async {
             tokio::try_join!(
                 async {
-                    Ok::<_, Error>(reconcile_gateway_runtimes(&paths, &gateway_listeners).await)
+                    Ok::<_, Error>(reconcile_installed_gateway(&paths, &gateway_listeners).await)
                 },
                 release_fast_exit_runtime(&metadata_path, &go),
             )
@@ -1185,14 +1222,12 @@ async fn fresh_runtime_exit_is_reported_before_the_readiness_timeout() -> Result
 
 #[tokio::test]
 async fn gateway_reconciliation_restores_generated_files_after_env_only_edit() -> Result<()> {
-    let gateway_listeners = crate::host::test_gateway_listeners()?;
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
-    seed_caddy(&paths, tempdir.path())?;
+    let (tempdir, paths, mut gateway) = TestGateway::home()?;
     let (project, _) = seed_php_project(&paths, tempdir.path(), Some("8.4"))?;
 
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
-    let first_gateway_pid = required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?;
-    let first_worker_pid = required_runtime_metadata_pid(&paths.worker_runtime_metadata("8.4"))?;
+    gateway.reconcile().await?;
+    let first_gateway_pid = gateway.pid()?;
+    let first_worker_pid = gateway.worker_pid("8.4")?;
     let gateway_validations = fake_validator_spawns(&paths.gateway_root_config())?;
     let worker_validations = fake_validator_spawns(&paths.worker_root_config("8.4"))?;
 
@@ -1205,9 +1240,9 @@ env:
 "#,
     )?;
 
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
-    let second_gateway_pid = required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?;
-    let second_worker_pid = required_runtime_metadata_pid(&paths.worker_runtime_metadata("8.4"))?;
+    gateway.reconcile().await?;
+    let second_gateway_pid = gateway.pid()?;
+    let second_worker_pid = gateway.worker_pid("8.4")?;
     let gateway_metadata: Value =
         serde_json::from_str(&fs::read_to_string(&paths.gateway_runtime_metadata())?)?;
     let worker_metadata: Value =
@@ -1230,15 +1265,15 @@ env:
     fs::remove_file(defaults.php_ini())?;
     fs::delete_dir_all(defaults.conf_dir())?;
 
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
-    let third_gateway_pid = required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?;
-    let third_worker_pid = required_runtime_metadata_pid(&paths.worker_runtime_metadata("8.4"))?;
+    gateway.reconcile().await?;
+    let third_gateway_pid = gateway.pid()?;
+    let third_worker_pid = gateway.worker_pid("8.4")?;
 
     let restored_php_ini = fs::read_to_string(defaults.php_ini());
     let restored_conf_dir = fs::path_is_directory(defaults.conf_dir());
     fs::remove_file_if_exists(defaults.php_ini())?;
     fs::ensure_user_dir(defaults.php_ini())?;
-    let invalid_defaults_result = reconcile_gateway_runtimes(&paths, &gateway_listeners).await;
+    let invalid_defaults_result = gateway.reconcile().await;
     let runtime_states = Database::open(&paths)?.runtime_observed_states()?;
 
     assert_eq!(second_gateway_pid, first_gateway_pid);
@@ -1288,20 +1323,19 @@ env:
         .map(|record| record.status);
     assert_eq!(worker_status, Some(RuntimeObservedStatus::Failed));
 
-    runtime_guard.cleanup().await?;
+    gateway.guard.cleanup().await?;
 
     Ok(())
 }
 
 #[tokio::test]
 async fn unchanged_gateway_config_is_rehardened() -> Result<()> {
-    let gateway_listeners = crate::host::test_gateway_listeners()?;
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
-    let caddy_executable = seed_caddy(&paths, tempdir.path())?;
+    let (tempdir, paths, mut gateway) = TestGateway::home()?;
+    let caddy_executable = gateway.caddy.clone();
     let (project, _) = seed_php_project(&paths, tempdir.path(), Some("8.4"))?;
 
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
-    let first_gateway_pid = required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?;
+    gateway.reconcile().await?;
+    let first_gateway_pid = gateway.pid()?;
     let root_config = paths.gateway_root_config();
     let fragments_dir = paths.gateway_projects_config_dir();
     let fragment = fragments_dir.join(format!("{}.Caddyfile", project.id));
@@ -1321,8 +1355,8 @@ async fn unchanged_gateway_config_is_rehardened() -> Result<()> {
     set_test_mode(&fragments_dir, 0o755)?;
     write_failing_validator(&caddy_executable)?;
 
-    let result = reconcile_gateway_runtimes(&paths, &gateway_listeners).await;
-    let second_gateway_pid = required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?;
+    let result = gateway.reconcile().await;
+    let second_gateway_pid = gateway.pid()?;
     let root_after = fs_err::read(root_config.clone())?;
     let fragment_after = fs_err::read(fragment.clone())?;
     let validations_after = fake_validator_spawns(&root_config)?;
@@ -1345,19 +1379,18 @@ async fn unchanged_gateway_config_is_rehardened() -> Result<()> {
     assert_eq!(validations_after, validation_count);
     assert!(admin_loads.is_empty());
 
-    runtime_guard.cleanup().await?;
+    gateway.guard.cleanup().await?;
 
     Ok(())
 }
 
 #[tokio::test]
 async fn targeted_project_reconciliation_touches_only_old_and_new_workers() -> Result<()> {
-    let gateway_listeners = crate::host::test_gateway_listeners()?;
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
+    let (tempdir, paths, mut gateway) = TestGateway::home()?;
     let acme = create_project_with_config(tempdir.path(), "acme", "php: \"8.4\"\nroot: public\n")?;
     let other = create_project_with_config(tempdir.path(), "other", "php: \"8.4\"\n")?;
     let unrelated = create_project_with_config(tempdir.path(), "api", "php: \"8.3\"\n")?;
-    let caddy = seed_caddy(&paths, tempdir.path())?;
+    let caddy = gateway.caddy.clone();
     let mut database = Database::open(&paths)?;
     let acme = database
         .link_project(project_input(&acme, "acme.test", Some("8.4")))?
@@ -1378,45 +1411,71 @@ async fn targeted_project_reconciliation_touches_only_old_and_new_workers() -> R
             &format!("fake-frankenphp-{track}-pv1"),
         )?;
     }
-    seed_runtime_ports(
-        &paths,
-        &mut database,
-        &[("8.3", pv_fake::port()?), ("8.4", pv_fake::port()?)],
-    )?;
+    seed_worker_port(&mut database, "8.3")?;
+    seed_worker_port(&mut database, "8.4")?;
     drop(database);
 
-    reconcile_gateway_runtimes(&paths, &gateway_listeners)
+    gateway
+        .reconcile()
         .await
         .context("start initial targeted-reconciliation runtimes")?;
-    let gateway_pid = required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?;
-    let worker_83_pid = required_runtime_metadata_pid(&paths.worker_runtime_metadata("8.3"))?;
-    let worker_84_pid = required_runtime_metadata_pid(&paths.worker_runtime_metadata("8.4"))?;
-    let gateway_loads = fake_admin_load_bodies(&paths.gateway_root_config())?.len();
+    let gateway_pid = gateway.pid()?;
+    let worker_83_pid = gateway.worker_pid("8.3")?;
+    let worker_84_pid = gateway.worker_pid("8.4")?;
+    let gateway_loads = gateway.load_count()?;
     let worker_83_requests = fake_admin_requests(&paths.worker_root_config("8.3"))?.len();
-    let worker_84_loads = fake_admin_load_bodies(&paths.worker_root_config("8.4"))?.len();
-    let unrelated_gateway_fragment_path = paths
-        .gateway_projects_config_dir()
-        .join(format!("{unrelated_project_id}.Caddyfile"));
-    let unrelated_worker_fragment_path = paths
-        .worker_projects_config_dir("8.3")
-        .join(format!("{unrelated_project_id}.Caddyfile"));
-    let other_worker_fragment_path = paths
-        .worker_projects_config_dir("8.4")
-        .join(format!("{other_project_id}.Caddyfile"));
-    let unrelated_gateway_fragment = fs::read_to_string(&unrelated_gateway_fragment_path)?;
-    let unrelated_worker_fragment = fs::read_to_string(&unrelated_worker_fragment_path)?;
-    let other_worker_fragment = fs::read_to_string(&other_worker_fragment_path)?;
+    let worker_84_loads = gateway.worker_load_count("8.4")?;
+    let peer_state = || -> Result<_> {
+        let unrelated = format!("{unrelated_project_id}.Caddyfile");
+        let other = format!("{other_project_id}.Caddyfile");
+        Ok((
+            fs::read_to_string(&paths.gateway_projects_config_dir().join(&unrelated))?,
+            fs::read_to_string(&paths.worker_projects_config_dir("8.3").join(&unrelated))?,
+            fs::read_to_string(&paths.worker_projects_config_dir("8.4").join(other))?,
+        ))
+    };
+    let peers = peer_state()?;
+    let assert_reloads = |gateway_delta: usize, worker_delta: usize| -> Result<()> {
+        assert_eq!(gateway.pid()?, gateway_pid);
+        assert_eq!(gateway.worker_pid("8.3")?, worker_83_pid);
+        assert_eq!(gateway.worker_pid("8.4")?, worker_84_pid);
+        assert_eq!(gateway.load_count()?, gateway_loads + gateway_delta);
+        assert_eq!(
+            gateway.worker_load_count("8.4")?,
+            worker_84_loads + worker_delta
+        );
+        assert_eq!(
+            fake_admin_requests(&paths.worker_root_config("8.3"))?.len(),
+            worker_83_requests
+        );
+        assert_eq!(peer_state()?, peers);
+        Ok(())
+    };
 
-    let initial_observations = Database::open(&paths)?.runtime_observed_states()?;
-    let mut database = Database::open(&paths)?;
-    for subject in [
+    let subjects = [
         RuntimeSubject::Gateway,
         RuntimeSubject::PhpWorker {
             php_track: "8.4".to_owned(),
         },
-    ] {
+    ];
+    let observations = || -> Result<_> {
+        let states = Database::open(&paths)?.runtime_observed_states()?;
+        subjects
+            .iter()
+            .map(|subject| {
+                let state = states
+                    .iter()
+                    .find(|state| &state.subject == subject)
+                    .context("missing runtime observation")?;
+                Ok((state.status, state.message.clone()))
+            })
+            .collect::<Result<Vec<_>>>()
+    };
+    let initial_observations = observations()?;
+    let mut database = Database::open(&paths)?;
+    for subject in &subjects {
         database.record_runtime_observed_snapshot(
-            subject,
+            subject.clone(),
             RuntimeObservedStatus::Failed,
             Some("previous readiness failure"),
         )?;
@@ -1432,155 +1491,41 @@ env:
   APP_URL: "${url}"
 "#,
     )?;
-    reconcile_project_gateway_runtimes_for_test(&paths, &gateway_listeners, &acme.id).await?;
+    gateway.reconcile_project(&acme.id).await?;
 
-    assert_eq!(
-        required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?,
-        gateway_pid
-    );
-    assert_eq!(
-        required_runtime_metadata_pid(&paths.worker_runtime_metadata("8.4"))?,
-        worker_84_pid
-    );
-    assert_eq!(
-        fake_admin_load_bodies(&paths.gateway_root_config())?.len(),
-        gateway_loads
-    );
-    assert_eq!(
-        fake_admin_load_bodies(&paths.worker_root_config("8.4"))?.len(),
-        worker_84_loads
-    );
-    assert_eq!(
-        fake_admin_requests(&paths.worker_root_config("8.3"))?.len(),
-        worker_83_requests
-    );
-    assert_eq!(
-        fs::read_to_string(&other_worker_fragment_path)?,
-        other_worker_fragment
-    );
-    assert_eq!(
-        fs::read_to_string(&unrelated_gateway_fragment_path)?,
-        unrelated_gateway_fragment
-    );
-    assert_eq!(
-        fs::read_to_string(&unrelated_worker_fragment_path)?,
-        unrelated_worker_fragment
-    );
-
-    for subject in [
-        RuntimeSubject::Gateway,
-        RuntimeSubject::PhpWorker {
-            php_track: "8.4".to_owned(),
-        },
-    ] {
-        let observed = Database::open(&paths)?
-            .runtime_observed_states()?
-            .into_iter()
-            .find(|record| record.subject == subject)
-            .ok_or_else(|| anyhow::anyhow!("missing runtime observation"))?;
-        let initial = initial_observations
-            .iter()
-            .find(|record| record.subject == subject)
-            .ok_or_else(|| anyhow::anyhow!("missing initial runtime observation"))?;
-        assert_eq!(observed.status, initial.status);
-        assert_eq!(observed.message, initial.message);
-    }
+    assert_reloads(0, 0)?;
+    assert_eq!(observations()?, initial_observations);
 
     write_fixture(&acme.path.join("web/index.php"), "<?php\n")?;
     write_fixture(&acme.config_path, "php: \"8.4\"\nroot: web\n")?;
-    reconcile_project_gateway_runtimes_for_test(&paths, &gateway_listeners, &acme.id).await?;
+    gateway.reconcile_project(&acme.id).await?;
 
-    assert_eq!(
-        fake_admin_load_bodies(&paths.worker_root_config("8.4"))?.len(),
-        worker_84_loads + 1
-    );
-    assert_eq!(
-        fake_admin_load_bodies(&paths.gateway_root_config())?.len(),
-        gateway_loads
-    );
-    assert_eq!(
-        fake_admin_requests(&paths.worker_root_config("8.3"))?.len(),
-        worker_83_requests
-    );
-    assert_eq!(
-        fs::read_to_string(&other_worker_fragment_path)?,
-        other_worker_fragment
-    );
+    assert_reloads(0, 1)?;
 
     link_project_record(&paths, &acme.path, "www.acme.test", Some("8.4"))?;
-    reconcile_project_gateway_runtimes_for_test(&paths, &gateway_listeners, &acme.id).await?;
+    gateway.reconcile_project(&acme.id).await?;
 
-    assert_eq!(
-        fake_admin_load_bodies(&paths.gateway_root_config())?.len(),
-        gateway_loads + 1
-    );
-    assert_eq!(
-        fake_admin_load_bodies(&paths.worker_root_config("8.4"))?.len(),
-        worker_84_loads + 2
-    );
-    assert_eq!(
-        fake_admin_requests(&paths.worker_root_config("8.3"))?.len(),
-        worker_83_requests
-    );
+    assert_reloads(1, 2)?;
 
     write_fixture(&acme.config_path, "php: \"8.5\"\nroot: web\n")?;
     // System reconciliation releases undesired workers' assignments. Seed the new
     // worker's test port at the transition, rather than racing other tests for 45000.
-    let worker_85_port = pv_fake::port()?;
     let mut database = Database::open(&paths)?;
-    database.assign_port(
-        PortRequest::php_worker("8.5", worker_85_port, worker_85_port, worker_85_port),
-        |_port| true,
-    )?;
+    seed_worker_port(&mut database, "8.5")?;
     database.replace_project_php_runtime(&acme.id, Some(&php_runtime_input("8.5", &[])))?;
     drop(database);
-    reconcile_project_gateway_runtimes_for_test(&paths, &gateway_listeners, &acme.id)
+    gateway
+        .reconcile_project(&acme.id)
         .await
         .context("switch the target Project to PHP 8.5")?;
 
-    assert_eq!(
-        required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?,
-        gateway_pid
-    );
-    assert_eq!(
-        required_runtime_metadata_pid(&paths.worker_runtime_metadata("8.3"))?,
-        worker_83_pid
-    );
-    assert_eq!(
-        required_runtime_metadata_pid(&paths.worker_runtime_metadata("8.4"))?,
-        worker_84_pid
-    );
+    assert_reloads(2, 3)?;
     assert!(paths.worker_runtime_metadata("8.5").exists());
-    assert_eq!(
-        fake_admin_load_bodies(&paths.gateway_root_config())?.len(),
-        gateway_loads + 2
-    );
-    assert_eq!(
-        fake_admin_load_bodies(&paths.worker_root_config("8.4"))?.len(),
-        worker_84_loads + 3
-    );
-    assert_eq!(
-        fake_admin_requests(&paths.worker_root_config("8.3"))?.len(),
-        worker_83_requests
-    );
-    assert_eq!(
-        fs::read_to_string(&unrelated_gateway_fragment_path)?,
-        unrelated_gateway_fragment
-    );
-    assert_eq!(
-        fs::read_to_string(&unrelated_worker_fragment_path)?,
-        unrelated_worker_fragment
-    );
-    assert_eq!(
-        fs::read_to_string(&other_worker_fragment_path)?,
-        other_worker_fragment
-    );
 
     let original_key = fs::read_to_string(&paths.ca_private_key())?;
     write_fixture(&paths.ca_private_key(), "invalid replacement key\n")?;
     write_failing_validator(&caddy)?;
-    let changed_root =
-        reconcile_project_gateway_runtimes_for_test(&paths, &gateway_listeners, &acme.id).await;
+    let changed_root = gateway.reconcile_project(&acme.id).await;
     assert!(
         matches!(
             changed_root,
@@ -1593,8 +1538,7 @@ env:
     write_fixture(&unrelated.join("pv.yml"), "php: \"8.3\"\n")?;
 
     for (delete_gateway, delete_worker) in [(true, false), (false, true), (true, true)] {
-        let gateway_loads_before_removal =
-            fake_admin_load_bodies(&paths.gateway_root_config())?.len();
+        let gateway_loads_before_removal = gateway.load_count()?;
         let gateway_fragment = paths
             .gateway_projects_config_dir()
             .join(format!("{}.Caddyfile", acme.id));
@@ -1614,29 +1558,23 @@ env:
         if delete_worker {
             fs::remove_file(&worker_fragment)?;
         }
-        reconcile_project_gateway_runtimes_for_test(&paths, &gateway_listeners, &acme.id).await?;
-        assert_eq!(
-            fake_admin_load_bodies(&paths.gateway_root_config())?.len(),
-            gateway_loads_before_removal + 1,
-        );
+        gateway.reconcile_promoted_project(&acme.id).await?;
+        assert_eq!(gateway.load_count()?, gateway_loads_before_removal + 1,);
         assert!(!paths.worker_runtime_metadata("8.5").exists());
         assert!(!gateway_fragment.exists());
         assert!(!worker_fragment.exists());
         write_fixture(&acme.config_path, "php: \"8.5\"\n")?;
         // Stopping the undemanded worker releases its seeded port. Seed a
         // fresh one for each restart instead of racing parallel tests on defaults.
-        let worker_port = pv_fake::port()?;
         let mut database = Database::open(&paths)?;
-        database.assign_port(
-            PortRequest::php_worker("8.5", worker_port, worker_port, worker_port),
-            |_port| true,
-        )?;
+        seed_worker_port(&mut database, "8.5")?;
         database.link_project_with_mode(
             relink_input(&acme, "acme.test", Some("8.5")),
             ProjectMode::Served,
         )?;
         drop(database);
-        reconcile_gateway_runtimes(&paths, &gateway_listeners)
+        gateway
+            .reconcile()
             .await
             .context("restore the served Project after stopping its PHP 8.5 worker")?;
         assert!(gateway_fragment.exists());
@@ -1652,7 +1590,7 @@ env:
         Some("stale worker cleanup failed"),
     )?;
     drop(database);
-    reconcile_project_gateway_runtimes_for_test(&paths, &gateway_listeners, &acme.id).await?;
+    gateway.reconcile_promoted_project(&acme.id).await?;
     let worker_83_status = Database::open(&paths)?
         .runtime_observed_states()?
         .into_iter()
@@ -1665,7 +1603,7 @@ env:
         .map(|state| state.status);
     assert_eq!(worker_83_status, Some(RuntimeObservedStatus::Running));
 
-    runtime_guard.cleanup().await?;
+    gateway.guard.cleanup().await?;
 
     Ok(())
 }
@@ -1673,9 +1611,7 @@ env:
 #[tokio::test]
 async fn targeted_project_reconciliation_preserves_old_route_until_new_worker_is_ready()
 -> Result<()> {
-    let gateway_listeners = crate::host::test_gateway_listeners()?;
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
-    seed_caddy(&paths, tempdir.path())?;
+    let (tempdir, paths, mut gateway) = TestGateway::home()?;
     let (project, _) = seed_php_project(&paths, tempdir.path(), Some("8.4"))?;
     let frankenphp_85_release = tempdir.path().join("fake-frankenphp-85-release");
     write_fixture(
@@ -1694,19 +1630,18 @@ async fn targeted_project_reconciliation_preserves_old_route_until_new_worker_is
     seed_worker_port(&mut database, "8.5")?;
     drop(database);
 
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
-    let gateway_pid = required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?;
-    let old_worker_pid = required_runtime_metadata_pid(&paths.worker_runtime_metadata("8.4"))?;
+    gateway.reconcile().await?;
+    let gateway_pid = gateway.pid()?;
+    let old_worker_pid = gateway.worker_pid("8.4")?;
     let gateway_root = fs::read_to_string(&paths.gateway_root_config())?;
     let old_worker_root = fs::read_to_string(&paths.worker_root_config("8.4"))?;
-    let gateway_loads = fake_admin_load_bodies(&paths.gateway_root_config())?.len();
+    let gateway_loads = gateway.load_count()?;
 
     write_fixture(&project.config_path, "php: \"8.5\"\nroot: public\n")?;
     let mut database = Database::open(&paths)?;
     database.replace_project_php_runtime(&project.id, Some(&php_runtime_input("8.5", &[])))?;
     drop(database);
-    let failed =
-        reconcile_project_gateway_runtimes_for_test(&paths, &gateway_listeners, &project.id).await;
+    let failed = gateway.reconcile_project(&project.id).await;
 
     assert!(
         matches!(
@@ -1726,29 +1661,24 @@ async fn targeted_project_reconciliation_preserves_old_route_until_new_worker_is
         fs::read_to_string(&paths.worker_root_config("8.4"))?,
         old_worker_root
     );
-    assert_eq!(
-        fake_admin_load_bodies(&paths.gateway_root_config())?.len(),
-        gateway_loads
-    );
+    assert_eq!(gateway.load_count()?, gateway_loads);
     assert!(!paths.worker_runtime_metadata("8.5").exists());
 
     pv_fake::install(
         &frankenphp_85_release.join("bin/frankenphp"),
         Persona::FrankenPhp,
     )?;
-    reconcile_project_gateway_runtimes_for_test(&paths, &gateway_listeners, &project.id)
+    gateway
+        .reconcile_promoted_project(&project.id)
         .await
         .context("retrying PHP runtime transition")?;
 
-    assert_eq!(
-        required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?,
-        gateway_pid
-    );
+    assert_eq!(gateway.pid()?, gateway_pid);
     assert!(paths.worker_runtime_metadata("8.5").exists());
     wait_for_process_exit(old_worker_pid).await?;
     assert!(!paths.worker_runtime_metadata("8.4").exists());
 
-    let new_worker_pid = required_runtime_metadata_pid(&paths.worker_runtime_metadata("8.5"))?;
+    let new_worker_pid = gateway.worker_pid("8.5")?;
     let gateway_fragment_path = paths
         .gateway_projects_config_dir()
         .join(format!("{}.Caddyfile", project.id));
@@ -1767,8 +1697,7 @@ async fn targeted_project_reconciliation_preserves_old_route_until_new_worker_is
         json!({"load_statuses": [422]}),
     )?;
 
-    let failed =
-        reconcile_project_gateway_runtimes_for_test(&paths, &gateway_listeners, &project.id).await;
+    let failed = gateway.reconcile_project(&project.id).await;
 
     assert!(matches!(
         failed,
@@ -1785,7 +1714,8 @@ async fn targeted_project_reconciliation_preserves_old_route_until_new_worker_is
         &paths.gateway_root_config(),
         json!({"load_statuses": [200]}),
     )?;
-    reconcile_project_gateway_runtimes_for_test(&paths, &gateway_listeners, &project.id)
+    gateway
+        .reconcile_project(&project.id)
         .await
         .context("retrying resource-only transition")?;
 
@@ -1794,7 +1724,7 @@ async fn targeted_project_reconciliation_preserves_old_route_until_new_worker_is
     wait_for_process_exit(new_worker_pid).await?;
     assert!(!paths.worker_runtime_metadata("8.5").exists());
 
-    runtime_guard.cleanup().await?;
+    gateway.guard.cleanup().await?;
 
     Ok(())
 }
@@ -1802,13 +1732,10 @@ async fn targeted_project_reconciliation_preserves_old_route_until_new_worker_is
 #[tokio::test]
 async fn gateway_reconciliation_takes_full_path_when_applied_fingerprint_is_missing() -> Result<()>
 {
-    let gateway_listeners = crate::host::test_gateway_listeners()?;
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
-    seed_caddy(&paths, tempdir.path())?;
-    pv_fake::seed_local_ca(&paths)?;
+    let (_tempdir, paths, mut gateway) = TestGateway::home()?;
 
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
-    let first_gateway_pid = required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?;
+    gateway.reconcile().await?;
+    let first_gateway_pid = gateway.pid()?;
     let mut metadata: Value =
         serde_json::from_str(&fs::read_to_string(&paths.gateway_runtime_metadata())?)?;
     let Some(metadata) = metadata.as_object_mut() else {
@@ -1821,8 +1748,8 @@ async fn gateway_reconciliation_takes_full_path_when_applied_fingerprint_is_miss
     )?;
     let validation_count = fake_validator_spawns(&paths.gateway_root_config())?;
 
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
-    let second_gateway_pid = required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?;
+    gateway.reconcile().await?;
+    let second_gateway_pid = gateway.pid()?;
     let metadata: Value =
         serde_json::from_str(&fs::read_to_string(&paths.gateway_runtime_metadata())?)?;
 
@@ -1831,26 +1758,21 @@ async fn gateway_reconciliation_takes_full_path_when_applied_fingerprint_is_miss
         fake_validator_spawns(&paths.gateway_root_config())?,
         validation_count + 1
     );
-    assert_eq!(
-        fake_admin_load_bodies(&paths.gateway_root_config())?.len(),
-        1
-    );
+    assert_eq!(gateway.load_count()?, 1);
     assert!(metadata["applied_config_fingerprint"].is_string());
     assert_ne!(metadata["replacement_required"], true);
 
-    runtime_guard.cleanup().await?;
+    gateway.guard.cleanup().await?;
 
     Ok(())
 }
 
 #[tokio::test]
 async fn gateway_reconciliation_validates_changed_or_missing_ca_key() -> Result<()> {
-    let gateway_listeners = crate::host::test_gateway_listeners()?;
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
-    let executable = seed_caddy(&paths, tempdir.path())?;
-    pv_fake::seed_local_ca(&paths)?;
+    let (tempdir, paths, mut gateway) = TestGateway::home()?;
+    let executable = gateway.caddy.clone();
 
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+    gateway.reconcile().await?;
     let initial_metadata: Value =
         serde_json::from_str(&fs::read_to_string(&paths.gateway_runtime_metadata())?)?;
     let initial_root = fs_err::read(paths.gateway_root_config())?;
@@ -1858,7 +1780,7 @@ async fn gateway_reconciliation_validates_changed_or_missing_ca_key() -> Result<
     let initial_certificate = fs_err::read(paths.ca_certificate())?;
 
     write_failing_validator(&executable)?;
-    let unchanged_result = reconcile_gateway_runtimes(&paths, &gateway_listeners).await;
+    let unchanged_result = gateway.reconcile().await;
     let unchanged_metadata: Value =
         serde_json::from_str(&fs::read_to_string(&paths.gateway_runtime_metadata())?)?;
     let unchanged_loads = fake_admin_load_bodies(&paths.gateway_root_config())?;
@@ -1870,7 +1792,7 @@ async fn gateway_reconciliation_validates_changed_or_missing_ca_key() -> Result<
         } else {
             fs::remove_file(&paths.ca_private_key())?;
         }
-        let result = reconcile_gateway_runtimes(&paths, &gateway_listeners).await;
+        let result = gateway.reconcile().await;
         let metadata: Value =
             serde_json::from_str(&fs::read_to_string(&paths.gateway_runtime_metadata())?)?;
         outcomes.push((
@@ -1922,7 +1844,7 @@ async fn gateway_reconciliation_validates_changed_or_missing_ca_key() -> Result<
         assert!(loads.is_empty());
     }
 
-    runtime_guard.cleanup().await?;
+    gateway.guard.cleanup().await?;
 
     Ok(())
 }
@@ -1957,7 +1879,7 @@ async fn gateway_reconciliation_replaces_legacy_admin_off_process_before_admin_c
         "legacy fixture must be adoptable before reconciliation"
     );
 
-    let summary = daemon::gateway::reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+    let summary = reconcile_installed_gateway(&paths, &gateway_listeners).await?;
     assert_eq!(summary, GATEWAY_RECONCILIATION_SUMMARY);
     real::timeout(Duration::from_secs(1), async {
         loop {
@@ -1978,7 +1900,7 @@ async fn gateway_reconciliation_replaces_legacy_admin_off_process_before_admin_c
     )));
     assert!(!root_config.contains("admin off"));
 
-    daemon::gateway::reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+    reconcile_installed_gateway(&paths, &gateway_listeners).await?;
     let stable_pid = required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?;
     assert_eq!(stable_pid, replacement_pid);
 
@@ -1989,11 +1911,10 @@ async fn gateway_reconciliation_replaces_legacy_admin_off_process_before_admin_c
 
 #[tokio::test]
 async fn gateway_reconciliation_replaces_dead_gateway_process() -> Result<()> {
-    let gateway_listeners = crate::host::test_gateway_listeners()?;
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
+    let (tempdir, paths, mut gateway) = TestGateway::home()?;
     seed_php_project(&paths, tempdir.path(), None)?;
 
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+    gateway.reconcile().await?;
     let first_metadata = state::fs::read_to_string(&paths.gateway_runtime_metadata())?;
     let first_metadata_json: serde_json::Value = serde_json::from_str(&first_metadata)?;
     let first_gateway_pid = metadata_pid(&first_metadata_json)?;
@@ -2003,23 +1924,22 @@ async fn gateway_reconciliation_replaces_dead_gateway_process() -> Result<()> {
     assert_eq!(first_gateway.pid(), first_gateway_pid);
     first_gateway.stop(Duration::from_secs(1)).await?;
 
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+    gateway.reconcile().await?;
     let second_metadata = state::fs::read_to_string(&paths.gateway_runtime_metadata())?;
 
     assert_ne!(first_metadata, second_metadata);
 
-    runtime_guard.cleanup().await?;
+    gateway.guard.cleanup().await?;
 
     Ok(())
 }
 
 #[tokio::test]
 async fn gateway_reconciliation_replaces_a_gateway_whose_record_was_lost() -> Result<()> {
-    let gateway_listeners = crate::host::test_gateway_listeners()?;
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
+    let (tempdir, paths, mut gateway) = TestGateway::home()?;
     seed_php_project(&paths, tempdir.path(), None)?;
 
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+    gateway.reconcile().await?;
     let first_metadata = state::fs::read_to_string(&paths.gateway_runtime_metadata())?;
     let first_metadata_json: serde_json::Value = serde_json::from_str(&first_metadata)?;
     let first_gateway_pid = metadata_pid(&first_metadata_json)?;
@@ -2034,10 +1954,10 @@ async fn gateway_reconciliation_replaces_a_gateway_whose_record_was_lost() -> Re
     // listener is not foreign.
     fs::remove_file(&paths.gateway_runtime_metadata())?;
 
-    let result = reconcile_gateway_runtimes(&paths, &gateway_listeners).await;
-    let replacement_pid = required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?;
+    let result = gateway.reconcile().await;
+    let replacement_pid = gateway.pid()?;
     let first_gateway_exited = !process_is_alive(first_gateway_pid)?;
-    runtime_guard.cleanup().await?;
+    gateway.guard.cleanup().await?;
 
     assert_eq!(result?, GATEWAY_RECONCILIATION_SUMMARY);
     assert_ne!(replacement_pid, first_gateway_pid);
@@ -2121,53 +2041,12 @@ mv {temporary} {published}
 
 #[tokio::test]
 async fn retired_worker_cleanup_removes_runtime_identity() -> Result<()> {
-    let gateway_listeners = crate::host::test_gateway_listeners()?;
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
-    let project_root = tempdir.path().join("acme");
-    let surviving_project_root = tempdir.path().join("other");
-
-    create_project(
-        &project_root,
-        r#"php: "8.4"
-root: public
-"#,
-    )?;
-    create_project(
-        &surviving_project_root,
-        r#"php: "8.3"
-root: public
-"#,
-    )?;
-
-    let mut database = Database::open(&paths)?;
-    let project = database.link_project(project_input(&project_root, "acme.test", Some("8.4")))?;
-    let surviving_project = database.link_project(project_input(
-        &surviving_project_root,
-        "other.test",
-        Some("8.3"),
-    ))?;
-    install_worker(&mut database, tempdir.path(), "8.4", "fake-frankenphp-pv1")?;
-    install_worker(
-        &mut database,
-        tempdir.path(),
-        "8.3",
-        "fake-frankenphp-83-pv1",
-    )?;
-    seed_runtime_ports(
-        &paths,
-        &mut database,
-        &[("8.3", pv_fake::port()?), ("8.4", pv_fake::port()?)],
-    )?;
-    drop(database);
-
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
-    let retiring_worker_metadata =
-        state::fs::read_to_string(&paths.worker_runtime_metadata("8.4"))?;
-    let retiring_worker_metadata_json: serde_json::Value =
-        serde_json::from_str(&retiring_worker_metadata)?;
-    let retiring_worker_pid = metadata_pid(&retiring_worker_metadata_json)?;
-    let surviving_worker_pid =
-        required_runtime_metadata_pid(&paths.worker_runtime_metadata("8.3"))?;
+    let (tempdir, paths, mut gateway) = TestGateway::home()?;
+    let (project, surviving_project) =
+        seed_php_projects_on_separate_tracks(&paths, tempdir.path())?;
+    gateway.reconcile().await?;
+    let retiring_worker_pid = gateway.worker_pid("8.4")?;
+    let surviving_worker_pid = gateway.worker_pid("8.3")?;
     assert!(process_is_alive(surviving_worker_pid)?);
     let retiring_worker_config_dir = paths.worker_config_dir("8.4");
 
@@ -2180,18 +2059,13 @@ root: public
             )
             .map(|_deleted| ())
     })?;
-    database.unlink_project(&project.project.id)?;
+    database.unlink_project(&project.id)?;
     drop(database);
 
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+    gateway.reconcile().await?;
 
     wait_for_process_exit(retiring_worker_pid).await?;
-    reconcile_project_gateway_runtimes_for_test(
-        &paths,
-        &gateway_listeners,
-        &surviving_project.project.id,
-    )
-    .await?;
+    gateway.reconcile_project(&surviving_project.id).await?;
     let daemon_log = fs::read_to_string(&paths.daemon_log())?;
 
     let targeted_phase_events = daemon_log
@@ -2231,7 +2105,7 @@ root: public
         PortOwner::PhpWorker { php_runtime_key } if php_runtime_key == "8.4"
     )));
 
-    runtime_guard.cleanup().await?;
+    gateway.guard.cleanup().await?;
 
     Ok(())
 }
@@ -2239,12 +2113,10 @@ root: public
 #[tokio::test]
 async fn gateway_reconciliation_preserves_project_fragments_for_invalid_project_config()
 -> Result<()> {
-    let gateway_listeners = crate::host::test_gateway_listeners()?;
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
-    seed_caddy(&paths, tempdir.path())?;
+    let (tempdir, paths, mut gateway) = TestGateway::home()?;
     let (project, worker_port) = seed_php_project(&paths, tempdir.path(), Some("8.4"))?;
 
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+    gateway.reconcile().await?;
     let gateway_fragment_path = paths
         .gateway_projects_config_dir()
         .join(format!("{}.Caddyfile", project.id));
@@ -2257,7 +2129,7 @@ async fn gateway_reconciliation_preserves_project_fragments_for_invalid_project_
     write_fixture(&project.path.join("pv.yml"), "php: [\n")?;
     let validation_error = project_config_error(&project.path)?;
 
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+    gateway.reconcile().await?;
     let database = Database::open(&paths)?;
     let observed = database
         .project_env_observed_state(&project.id)?
@@ -2289,19 +2161,13 @@ async fn gateway_reconciliation_preserves_project_fragments_for_invalid_project_
         &worker_fragment_path,
         &edited_worker_fragment.replace("bind 127.0.0.1", "bind 127.0.0.1 ::1"),
     )?;
-    let gateway_load_count = fake_admin_load_bodies(&paths.gateway_root_config())?.len();
-    let worker_load_count = fake_admin_load_bodies(&paths.worker_root_config("8.4"))?.len();
+    let gateway_load_count = gateway.load_count()?;
+    let worker_load_count = gateway.worker_load_count("8.4")?;
 
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+    gateway.reconcile().await?;
 
-    assert_eq!(
-        fake_admin_load_bodies(&paths.gateway_root_config())?.len(),
-        gateway_load_count + 1
-    );
-    assert_eq!(
-        fake_admin_load_bodies(&paths.worker_root_config("8.4"))?.len(),
-        worker_load_count + 1
-    );
+    assert_eq!(gateway.load_count()?, gateway_load_count + 1);
+    assert_eq!(gateway.worker_load_count("8.4")?, worker_load_count + 1);
     assert_eq!(
         fs::read_to_string(&gateway_fragment_path)?,
         edited_gateway_fragment
@@ -2314,15 +2180,9 @@ async fn gateway_reconciliation_preserves_project_fragments_for_invalid_project_
     // An unreadable config uses the same last-valid route without another load.
     fs::remove_file_if_exists(&project.path.join("pv.yml"))?;
     fs::ensure_user_dir(&project.path.join("pv.yml"))?;
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
-    assert_eq!(
-        fake_admin_load_bodies(&paths.gateway_root_config())?.len(),
-        gateway_load_count + 1
-    );
-    assert_eq!(
-        fake_admin_load_bodies(&paths.worker_root_config("8.4"))?.len(),
-        worker_load_count + 1
-    );
+    gateway.reconcile().await?;
+    assert_eq!(gateway.load_count()?, gateway_load_count + 1);
+    assert_eq!(gateway.worker_load_count("8.4")?, worker_load_count + 1);
     assert_eq!(
         fs::read_to_string(&gateway_fragment_path)?,
         edited_gateway_fragment
@@ -2369,7 +2229,7 @@ async fn gateway_reconciliation_preserves_project_fragments_for_invalid_project_
         drop(database);
         write_fixture(&gateway_fragment_path, &unrecognised)?;
         write_fixture(&worker_fragment_path, &worker_fragment)?;
-        reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+        gateway.reconcile().await?;
 
         if gateway_fragment_path.exists() || worker_fragment_path.exists() {
             retained.push(case);
@@ -2381,38 +2241,22 @@ async fn gateway_reconciliation_preserves_project_fragments_for_invalid_project_
         "retained unrecognised site groups: {retained:?}"
     );
 
-    runtime_guard.cleanup().await?;
+    gateway.guard.cleanup().await?;
 
     Ok(())
 }
 
 #[tokio::test]
 async fn gateway_reconciliation_skips_invalid_project_without_preserved_fragments() -> Result<()> {
-    let gateway_listeners = crate::host::test_gateway_listeners()?;
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
-    let acme_root = tempdir.path().join("acme");
-    let broken_root = tempdir.path().join("broken");
-
-    create_project(
-        &acme_root,
-        r#"php: "8.4"
-root: public
-"#,
-    )?;
-    create_project(&broken_root, "php: [\n")?;
-
-    let mut database = Database::open(&paths)?;
-    let acme = database.link_project(project_input(&acme_root, "acme.test", Some("8.4")))?;
-    let broken = database.link_project(project_input(&broken_root, "broken.test", Some("8.4")))?;
-    install_worker(&mut database, tempdir.path(), "8.4", "fake-frankenphp-pv1")?;
-    seed_runtime_ports(&paths, &mut database, &[("8.4", pv_fake::port()?)])?;
-    drop(database);
-
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+    let (tempdir, paths, mut gateway) = TestGateway::home()?;
+    let (acme, _) = seed_php_project(&paths, tempdir.path(), Some("8.4"))?;
+    let broken_root = create_project_with_config(tempdir.path(), "broken", "php: [\n")?;
+    let broken = link_project_record(&paths, &broken_root, "broken.test", Some("8.4"))?;
+    gateway.reconcile().await?;
 
     let database = Database::open(&paths)?;
     let observed = database
-        .project_env_observed_state(&broken.project.id)?
+        .project_env_observed_state(&broken.id)?
         .ok_or_else(|| anyhow::anyhow!("expected Project env observed failure"))?;
     assert!(matches!(
         observed.status,
@@ -2421,75 +2265,55 @@ root: public
     assert!(
         paths
             .gateway_projects_config_dir()
-            .join(format!("{}.Caddyfile", acme.project.id))
+            .join(format!("{}.Caddyfile", acme.id))
             .exists()
     );
     assert!(
         !paths
             .gateway_projects_config_dir()
-            .join(format!("{}.Caddyfile", broken.project.id))
+            .join(format!("{}.Caddyfile", broken.id))
             .exists()
     );
 
-    runtime_guard.cleanup().await?;
+    gateway.guard.cleanup().await?;
 
     Ok(())
 }
 
 #[tokio::test]
 async fn gateway_reconciliation_uses_persisted_track_after_config_becomes_invalid() -> Result<()> {
-    let gateway_listeners = crate::host::test_gateway_listeners()?;
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
-    let project_root = tempdir.path().join("acme");
-
-    create_project(
-        &project_root,
-        r#"php: "8.4"
-root: public
-"#,
-    )?;
-
+    let (tempdir, paths, mut gateway) = TestGateway::home()?;
+    let (project, _) = seed_php_project(&paths, tempdir.path(), Some("8.4"))?;
     let mut database = Database::open(&paths)?;
-    let project = database.link_project(project_input(&project_root, "acme.test", Some("8.4")))?;
-    install_worker(
-        &mut database,
-        tempdir.path(),
-        "8.4",
-        "fake-frankenphp-84-pv1",
-    )?;
     install_worker(
         &mut database,
         tempdir.path(),
         "8.3",
         "fake-frankenphp-83-pv1",
     )?;
-    seed_runtime_ports(
-        &paths,
-        &mut database,
-        &[("8.4", pv_fake::port()?), ("8.3", pv_fake::port()?)],
-    )?;
+    seed_worker_port(&mut database, "8.3")?;
     drop(database);
 
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
-    let worker_84_pid = required_runtime_metadata_pid(&paths.worker_runtime_metadata("8.4"))?;
+    gateway.reconcile().await?;
+    let worker_84_pid = gateway.worker_pid("8.4")?;
 
     write_fixture(
-        &project_root.join("pv.yml"),
+        &project.config_path,
         r#"php: "8.3"
 root: public
 "#,
     )?;
     let mut database = Database::open(&paths)?;
-    database.replace_project_desired_php_track(&project.project.id, Some("8.3"))?;
+    database.replace_project_desired_php_track(&project.id, Some("8.3"))?;
     drop(database);
 
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+    gateway.reconcile().await?;
     wait_for_process_exit(worker_84_pid).await?;
 
-    write_fixture(&project_root.join("pv.yml"), "php: [\n")?;
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+    write_fixture(&project.config_path, "php: [\n")?;
+    gateway.reconcile().await?;
 
-    let worker_83_pid = required_runtime_metadata_pid(&paths.worker_runtime_metadata("8.3"))?;
+    let worker_83_pid = gateway.worker_pid("8.3")?;
     let worker_83_alive = process_is_alive(worker_83_pid)?;
     let worker_84_alive = match runtime_metadata_pid(&paths.worker_runtime_metadata("8.4"))? {
         Some(pid) => process_is_alive(pid)?,
@@ -2499,23 +2323,22 @@ root: public
     assert!(worker_83_alive);
     assert!(!worker_84_alive);
 
-    runtime_guard.cleanup().await?;
+    gateway.guard.cleanup().await?;
 
     Ok(())
 }
 
 #[tokio::test]
 async fn gateway_reconciliation_recovers_peer_with_a_stale_persisted_extension() -> Result<()> {
-    let gateway_listeners = crate::host::test_gateway_listeners()?;
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
+    let (tempdir, paths, mut gateway) = TestGateway::home()?;
     let sql = create_project_with_config(
         tempdir.path(),
         "sql",
         "php:\n  version: 8.4\n  extensions: [redis, pdo_sqlsrv]\n",
     )?;
     let peer = create_project_with_config(tempdir.path(), "peer", "php: 8.3\n")?;
-    link_project_record(&paths, &sql, "sql.test", Some("8.4"))?;
-    link_project_record(&paths, &peer, "peer.test", Some("8.3"))?;
+    let sql_project = link_project_record(&paths, &sql, "sql.test", Some("8.4"))?;
+    let peer_project = link_project_record(&paths, &peer, "peer.test", Some("8.3"))?;
     seed_installed_php_with_extensions(&paths, "8.4", &["redis", "pdo_sqlsrv"])?;
     let sql_release = tempdir.path().join("old-frankenphp-84-release");
     seed_installed_frankenphp_with_extensions(
@@ -2529,25 +2352,18 @@ async fn gateway_reconciliation_recovers_peer_with_a_stale_persisted_extension()
 
     let sql_runtime_key = "8.4+pdo_sqlsrv+redis";
     let mut database = Database::open(&paths)?;
-    let sql_project = database
-        .project_by_path(&sql)?
-        .context("expected the SQL Project")?;
-    let peer_project = database
-        .project_by_path(&peer)?
-        .context("expected the peer Project")?;
     database.replace_project_php_runtime(
         &sql_project.id,
         Some(&php_runtime_input("8.4", &["redis", "pdo_sqlsrv"])),
     )?;
     let [sql_port, peer_port] = pv_fake::ports()?;
-    seed_runtime_ports(
-        &paths,
+    assign_worker_ports(
         &mut database,
         &[(sql_runtime_key, sql_port), ("8.3", peer_port)],
     )?;
     drop(database);
 
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+    gateway.reconcile().await?;
     let sql_metadata = paths.worker_runtime_metadata(sql_runtime_key);
     let peer_metadata = paths.worker_runtime_metadata("8.3");
     assert!(process_is_alive(required_runtime_metadata_pid(
@@ -2564,8 +2380,7 @@ async fn gateway_reconciliation_recovers_peer_with_a_stale_persisted_extension()
     seed_installed_frankenphp_with_extensions(&paths, "8.4", &new_release, &["redis"])?;
     stop_recorded_runtime_preserving_files(&paths, &peer_metadata).await?;
 
-    reconcile_project_gateway_runtimes_for_test(&paths, &gateway_listeners, &peer_project.id)
-        .await?;
+    gateway.reconcile_promoted_project(&peer_project.id).await?;
 
     let restarted_peer = required_runtime_metadata_pid(&peer_metadata)?;
     assert_ne!(restarted_peer, peer_pid);
@@ -2581,9 +2396,7 @@ async fn gateway_reconciliation_recovers_peer_with_a_stale_persisted_extension()
         true,
     )?;
     stop_recorded_runtime_preserving_files(&paths, &peer_metadata).await?;
-    let result =
-        reconcile_project_gateway_runtimes_for_test(&paths, &gateway_listeners, &peer_project.id)
-            .await;
+    let result = gateway.reconcile_promoted_project(&peer_project.id).await;
     assert!(matches!(
         result,
         Err(DaemonError::UnexpectedProtocolResponse { reason })
@@ -2593,7 +2406,7 @@ async fn gateway_reconciliation_recovers_peer_with_a_stale_persisted_extension()
     assert_ne!(peer_after_removal, restarted_peer);
     assert!(process_is_alive(peer_after_removal)?);
     assert_eq!(fs::read_to_string(&sql_route)?, saved_route);
-    runtime_guard.cleanup().await?;
+    gateway.guard.cleanup().await?;
 
     Ok(())
 }
@@ -2664,7 +2477,8 @@ async fn gateway_runtime_plan_recovers_preserved_worker_tree_without_metadata() 
         .link_project(project_input(&project_root, "acme.test", Some("8.4")))?
         .project;
     let port = pv_fake::port()?;
-    seed_runtime_ports(&paths, &mut database, &[("8.4", port)])?;
+    pv_fake::seed_local_ca(&paths)?;
+    assign_worker_ports(&mut database, &[("8.4", port)])?;
     drop(database);
     write_saved_php_fragments(&paths, &project, "8.4", port)?;
 
@@ -2689,12 +2503,11 @@ async fn gateway_runtime_plan_recovers_preserved_worker_tree_without_metadata() 
 
 #[tokio::test]
 async fn gateway_reconciliation_preserves_active_fragments_when_validation_fails() -> Result<()> {
-    let gateway_listeners = crate::host::test_gateway_listeners()?;
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
+    let (tempdir, paths, mut gateway) = TestGateway::home()?;
     let (project, _) = seed_php_project(&paths, tempdir.path(), Some("8.4"))?;
     let fake_frankenphp = tempdir.path().join("fake-frankenphp-pv1/bin/frankenphp");
 
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+    gateway.reconcile().await?;
     let gateway_fragment_path = paths
         .gateway_projects_config_dir()
         .join(format!("{}.Caddyfile", project.id));
@@ -2720,7 +2533,7 @@ root: .
 "#,
     )?;
 
-    let result = reconcile_gateway_runtimes(&paths, &gateway_listeners).await;
+    let result = gateway.reconcile().await;
 
     assert!(matches!(
         result,
@@ -2738,7 +2551,7 @@ root: .
     );
     assert_eq!(fs::read_to_string(&worker_fragment_path)?, worker_fragment);
 
-    runtime_guard.cleanup().await?;
+    gateway.guard.cleanup().await?;
 
     Ok(())
 }
@@ -2746,53 +2559,12 @@ root: .
 #[tokio::test]
 async fn gateway_reconciliation_loads_exact_gateway_and_worker_roots_without_restarting()
 -> Result<()> {
-    let gateway_listeners = crate::host::test_gateway_listeners()?;
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
-    let project_root = tempdir.path().join("acme");
-    let other_project_root = tempdir.path().join("other");
-    seed_caddy(&paths, tempdir.path())?;
-    create_project(
-        &project_root,
-        r#"php: "8.4"
-root: public
-"#,
-    )?;
-    create_project(
-        &other_project_root,
-        r#"php: "8.3"
-root: public
-"#,
-    )?;
-
-    let mut database = Database::open(&paths)?;
-    let project = database
-        .link_project(project_input(&project_root, "acme.test", Some("8.4")))?
-        .project;
-    database.link_project(project_input(
-        &other_project_root,
-        "other.test",
-        Some("8.3"),
-    ))?;
-    for track in ["8.4", "8.3"] {
-        install_worker(
-            &mut database,
-            tempdir.path(),
-            track,
-            &format!("fake-frankenphp-{track}-pv1"),
-        )?;
-    }
-    seed_runtime_ports(
-        &paths,
-        &mut database,
-        &[("8.4", pv_fake::port()?), ("8.3", pv_fake::port()?)],
-    )?;
-    drop(database);
-
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
-    let first_gateway_pid = required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?;
-    let first_worker_pid = required_runtime_metadata_pid(&paths.worker_runtime_metadata("8.4"))?;
-    let first_unaffected_worker_pid =
-        required_runtime_metadata_pid(&paths.worker_runtime_metadata("8.3"))?;
+    let (tempdir, paths, mut gateway) = TestGateway::home()?;
+    let (project, _) = seed_php_projects_on_separate_tracks(&paths, tempdir.path())?;
+    gateway.reconcile().await?;
+    let first_gateway_pid = gateway.pid()?;
+    let first_worker_pid = gateway.worker_pid("8.4")?;
+    let first_unaffected_worker_pid = gateway.worker_pid("8.3")?;
     let gateway_fragment_path = paths
         .gateway_projects_config_dir()
         .join(format!("{}.Caddyfile", project.id));
@@ -2802,13 +2574,12 @@ root: public
     let previous_gateway_fragment = fs::read_to_string(&gateway_fragment_path)?;
     let previous_worker_fragment = fs::read_to_string(&worker_fragment_path)?;
 
-    link_project_record(&paths, &project_root, "changed.acme.test", Some("8.4"))?;
+    link_project_record(&paths, &project.path, "changed.acme.test", Some("8.4"))?;
 
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
-    let second_gateway_pid = required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?;
-    let second_worker_pid = required_runtime_metadata_pid(&paths.worker_runtime_metadata("8.4"))?;
-    let second_unaffected_worker_pid =
-        required_runtime_metadata_pid(&paths.worker_runtime_metadata("8.3"))?;
+    gateway.reconcile().await?;
+    let second_gateway_pid = gateway.pid()?;
+    let second_worker_pid = gateway.worker_pid("8.4")?;
+    let second_unaffected_worker_pid = gateway.worker_pid("8.3")?;
     let gateway_load_bodies = fake_admin_load_bodies(&paths.gateway_root_config())?;
     let worker_load_bodies = fake_admin_load_bodies(&paths.worker_root_config("8.4"))?;
     let gateway_requests = fake_admin_requests(&paths.gateway_root_config())?;
@@ -2857,7 +2628,7 @@ root: public
             .any(|request| { request["method"] == "GET" && request["path"] == "/config/" })
     );
 
-    runtime_guard.cleanup().await?;
+    gateway.guard.cleanup().await?;
 
     Ok(())
 }
@@ -2879,40 +2650,31 @@ async fn hostname_takeover_between_projects_on_one_worker_reconciles() -> Result
             &["child/public: http://laravel.test, http://*.laravel.test"][..],
         ),
     ] {
-        let gateway_listeners = crate::host::test_gateway_listeners()?;
-        let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
+        let (tempdir, paths, mut gateway) = TestGateway::home()?;
         let parent =
             create_project_with_config(tempdir.path(), "parent", "php: \"8.4\"\nroot: public\n")?;
         let child =
             create_project_with_config(tempdir.path(), "child", "php: \"8.4\"\nroot: public\n")?;
-        link_project_record(&paths, &parent, "laravel.test", Some("8.4"))?;
+        let parent_record = link_project_record(&paths, &parent, "laravel.test", Some("8.4"))?;
         link_project_record(&paths, &child, "api.laravel.test", Some("8.4"))?;
         let port = pv_fake::port()?;
         let mut database = Database::open(&paths)?;
         install_worker(&mut database, tempdir.path(), "8.4", "fake-frankenphp-pv1")?;
-        seed_runtime_ports(&paths, &mut database, &[("8.4", port)])?;
+        assign_worker_ports(&mut database, &[("8.4", port)])?;
         drop(database);
-        reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+        gateway.reconcile().await?;
 
         if takeover == "swap" {
             link_project_record(&paths, &parent, "swap.test", Some("8.4"))?;
             link_project_record(&paths, &child, "laravel.test", Some("8.4"))?;
             link_project_record(&paths, &parent, "api.laravel.test", Some("8.4"))?;
         } else {
-            let mut database = Database::open(&paths)?;
-            let parent_id = database
-                .projects()?
-                .into_iter()
-                .find(|project| project.path == parent)
-                .context("parent Project is linked")?
-                .id;
-            database.unlink_project(&parent_id)?;
-            drop(database);
+            Database::open(&paths)?.unlink_project(&parent_record.id)?;
             link_project_record(&paths, &child, "laravel.test", Some("8.4"))?;
         }
-        let reconciled = reconcile_gateway_runtimes(&paths, &gateway_listeners).await;
+        let reconciled = gateway.reconcile().await;
         let sites = worker_sites(&paths, "8.4", port, tempdir.path())?;
-        let cleanup = runtime_guard.cleanup().await;
+        let cleanup = gateway.guard.cleanup().await;
 
         reconciled.with_context(|| format!("{takeover} reconciliation"))?;
         cleanup?;
@@ -2925,8 +2687,7 @@ async fn hostname_takeover_between_projects_on_one_worker_reconciles() -> Result
 #[tokio::test]
 async fn hostname_takeover_retires_an_invalid_projects_saved_route() -> Result<()> {
     for peer_track in ["8.4", "8.5"] {
-        let listeners = crate::host::test_gateway_listeners()?;
-        let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
+        let (tempdir, paths, mut gateway) = TestGateway::home()?;
         let parent_config = "php: 8.4\nroot: public\n";
         let parent = create_project_with_config(tempdir.path(), "parent", parent_config)?;
         let peer = create_project_with_config(
@@ -2935,9 +2696,9 @@ async fn hostname_takeover_retires_an_invalid_projects_saved_route() -> Result<(
             &format!("php: {peer_track}\nroot: public\n"),
         )?;
         let other = create_project_with_config(tempdir.path(), "other", parent_config)?;
-        link_project_record(&paths, &parent, "old.test", Some("8.4"))?;
-        link_project_record(&paths, &peer, "peer.test", Some(peer_track))?;
-        link_project_record(&paths, &other, "other.test", Some("8.4"))?;
+        let parent_record = link_project_record(&paths, &parent, "old.test", Some("8.4"))?;
+        let peer_record = link_project_record(&paths, &peer, "peer.test", Some(peer_track))?;
+        let other_record = link_project_record(&paths, &other, "other.test", Some("8.4"))?;
         let parent_worker = ("8.4", pv_fake::port()?);
         let peer_worker = if peer_track == "8.4" {
             parent_worker
@@ -2945,15 +2706,8 @@ async fn hostname_takeover_retires_an_invalid_projects_saved_route() -> Result<(
             (peer_track, pv_fake::port()?)
         };
         install_route_test_workers(&paths, &BTreeSet::from([parent_worker, peer_worker]))?;
-        reconcile_gateway_runtimes(&paths, &listeners).await?;
+        gateway.reconcile().await?;
 
-        let database = Database::open(&paths)?;
-        let parent_record = database
-            .project_by_path(&parent)?
-            .context("parent Project")?;
-        let peer_record = database.project_by_path(&peer)?.context("peer Project")?;
-        let other_record = database.project_by_path(&other)?.context("other Project")?;
-        drop(database);
         let assert_routes = |parent_hostname, peer_hostname, other_hostname| -> Result<()> {
             for (project, worker, hostname) in [
                 (&parent_record, parent_worker, parent_hostname),
@@ -2972,20 +2726,20 @@ async fn hostname_takeover_retires_an_invalid_projects_saved_route() -> Result<(
             write_malformed_project_env(&parent)?
         };
         link_project_record(&paths, &peer, "child.old.test", Some(peer_track))?;
-        reconcile_gateway_runtimes(&paths, &listeners).await?;
+        gateway.reconcile().await?;
         assert_routes(Some("old.test"), Some("child.old.test"), Some("other.test"))?;
         assert_project_error(&paths, &parent_record.id, &validation_error)?;
 
         link_project_record(&paths, &parent, "new.test", Some("8.4"))?;
         link_project_record(&paths, &peer, "old.test", Some(peer_track))?;
         link_project_record(&paths, &other, "next.test", Some("8.4"))?;
-        reconcile_gateway_runtimes(&paths, &listeners).await?;
+        gateway.reconcile().await?;
         assert_routes(None, Some("old.test"), Some("next.test"))?;
         assert_project_error(&paths, &parent_record.id, &validation_error)?;
 
         fs::remove_file_if_exists(&parent.join(".env"))?;
         write_fixture(&parent_record.config_path, parent_config)?;
-        reconcile_gateway_runtimes(&paths, &listeners).await?;
+        gateway.reconcile().await?;
         assert_routes(Some("new.test"), Some("old.test"), Some("next.test"))?;
 
         let load_history = || {
@@ -2999,18 +2753,18 @@ async fn hostname_takeover_retires_an_invalid_projects_saved_route() -> Result<(
             .collect::<Result<Vec<_>>>()
         };
         let loads = load_history()?;
-        reconcile_gateway_runtimes(&paths, &listeners).await?;
+        gateway.reconcile().await?;
         assert_eq!(load_history()?, loads);
 
         // Retire a stale route even when no Project claims the released hostname.
         link_project_record(&paths, &parent, "unclaimed.test", Some("8.4"))?;
         write_fixture(&parent_record.config_path, "php: [\n")?;
         let validation_error = project_config_error(&parent)?;
-        reconcile_gateway_runtimes(&paths, &listeners).await?;
+        gateway.reconcile().await?;
         assert_routes(None, Some("old.test"), Some("next.test"))?;
         assert_project_error(&paths, &parent_record.id, &validation_error)?;
 
-        runtime_guard.cleanup().await?;
+        gateway.guard.cleanup().await?;
     }
 
     Ok(())
@@ -3026,8 +2780,7 @@ async fn hostname_takeover_recovers_worker_sites_after_gateway_rejection() -> Re
         (false, Some("serve: false\nphp: 8.4\n"), true),
         (false, Some("serve: false\nphp: 8.4\n"), false),
     ] {
-        let listeners = crate::host::test_gateway_listeners()?;
-        let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
+        let (tempdir, paths, mut gateway) = TestGateway::home()?;
         let config = "php: 8.4\nroot: public\n";
         let peer = create_project_with_config(tempdir.path(), "peer", config)?;
         let claimant = create_project_with_config(tempdir.path(), "claimant", config)?;
@@ -3037,26 +2790,24 @@ async fn hostname_takeover_recovers_worker_sites_after_gateway_rejection() -> Re
             link_project_record(&paths, &peer, "old.test", Some("8.4"))?;
         }
         let previous_gateway_hostname = (!pending_disable).then_some("old.test");
-        link_project_record(&paths, &claimant, "claimant.test", Some("8.4"))?;
+        let claimant_record = link_project_record(&paths, &claimant, "claimant.test", Some("8.4"))?;
         let worker = ("8.4", pv_fake::port()?);
         install_route_test_workers(&paths, &BTreeSet::from([worker]))?;
-        reconcile_gateway_runtimes(&paths, &listeners).await?;
+        gateway.reconcile().await?;
         if pending_disable {
             link_project_record(&paths, &peer, "worker-only.test", Some("8.4"))?;
         }
-        let database = Database::open(&paths)?;
-        let peer_record = database.project_by_path(&peer)?.context("peer Project")?;
-        let claimant_record = database
-            .project_by_path(&claimant)?
-            .context("claimant Project")?;
-        drop(database);
+        let peer_record = Database::open(&paths)?
+            .project_by_path(&peer)?
+            .context("peer Project")?;
 
         let reconcile = || async {
             if targeted {
-                reconcile_project_gateway_runtimes_for_test(&paths, &listeners, &claimant_record.id)
+                gateway
+                    .reconcile_promoted_project(&claimant_record.id)
                     .await
             } else {
-                reconcile_gateway_runtimes(&paths, &listeners).await
+                gateway.reconcile().await
             }
         };
         let reject_gateway = || {
@@ -3082,7 +2833,7 @@ async fn hostname_takeover_recovers_worker_sites_after_gateway_rejection() -> Re
             link_project_record(&paths, &peer, "worker-only.test", Some("8.4"))?;
         }
         reject_gateway()?;
-        assert_rejected(reconcile_gateway_runtimes(&paths, &listeners).await);
+        assert_rejected(gateway.reconcile().await);
         assert_active_php_route(
             &paths,
             &peer_record,
@@ -3140,7 +2891,7 @@ async fn hostname_takeover_recovers_worker_sites_after_gateway_rejection() -> Re
             assert_project_error(&paths, &peer_record.id, &validation_error)?;
         }
 
-        runtime_guard.cleanup().await?;
+        gateway.guard.cleanup().await?;
     }
 
     Ok(())
@@ -3148,8 +2899,7 @@ async fn hostname_takeover_recovers_worker_sites_after_gateway_rejection() -> Re
 
 #[tokio::test]
 async fn invalid_proxy_projects_keep_only_an_owned_saved_hostname() -> Result<()> {
-    let listeners = crate::host::test_gateway_listeners()?;
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
+    let (tempdir, paths, mut gateway) = TestGateway::home()?;
     let port = pv_fake::port()?;
     let proxy = create_project_with_config(tempdir.path(), "proxy", &format!("proxy: {port}\n"))?;
     let link = project_input(&proxy, "proxy.test", None);
@@ -3160,9 +2910,8 @@ async fn invalid_proxy_projects_keep_only_an_owned_saved_hostname() -> Result<()
         proxy_port: Some(port),
         ..rendered_project(&project, "proxy.test", ProjectMode::Served)
     })?;
-    pv_fake::seed_local_ca(&paths)?;
     drop(database);
-    reconcile_gateway_runtimes(&paths, &listeners).await?;
+    gateway.reconcile().await?;
     let fragment_path = paths
         .gateway_projects_config_dir()
         .join(format!("{project_id}.Caddyfile"));
@@ -3171,17 +2920,17 @@ async fn invalid_proxy_projects_keep_only_an_owned_saved_hostname() -> Result<()
 
     write_fixture(&proxy.join("pv.yml"), "proxy: 0\n")?;
     let validation_error = project_config_error(&proxy)?;
-    reconcile_gateway_runtimes(&paths, &listeners).await?;
+    gateway.reconcile().await?;
     assert_eq!(fs::read_to_string(&fragment_path)?, original);
     assert_project_error(&paths, project_id, &validation_error)?;
 
     link_project_record(&paths, &proxy, "new-proxy.test", None)?;
-    reconcile_gateway_runtimes(&paths, &listeners).await?;
+    gateway.reconcile().await?;
     assert!(!fragment_path.exists());
     assert_project_error(&paths, project_id, &validation_error)?;
 
     write_fixture(&proxy.join("pv.yml"), &format!("proxy: {port}\n"))?;
-    reconcile_gateway_runtimes(&paths, &listeners).await?;
+    gateway.reconcile().await?;
     assert_eq!(
         fs::read_to_string(&fragment_path)?.lines().next(),
         Some("new-proxy.test {")
@@ -3193,26 +2942,25 @@ async fn invalid_proxy_projects_keep_only_an_owned_saved_hostname() -> Result<()
     let validation_error = write_malformed_project_env(&proxy)?;
     link_project_record(&paths, &proxy, "pending-proxy.test", None)?;
     for _ in 0..2 {
-        reconcile_gateway_runtimes(&paths, &listeners).await?;
+        gateway.reconcile().await?;
         assert!(!fragment_path.exists());
     }
     assert_project_error(&paths, project_id, &validation_error)?;
 
-    runtime_guard.cleanup().await?;
+    gateway.guard.cleanup().await?;
 
     Ok(())
 }
 
 #[tokio::test]
 async fn hostname_takeover_recovery_does_not_restart_a_retired_gateway_site() -> Result<()> {
-    let listeners = crate::host::test_gateway_listeners()?;
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
+    let (tempdir, paths, mut gateway) = TestGateway::home()?;
     let config = "php: 8.4\nroot: public\n";
     let previous = create_project_with_config(tempdir.path(), "previous", config)?;
     let claimant = create_project_with_config(tempdir.path(), "claimant", "php: 8.5\n")?;
     let peer = create_project_with_config(tempdir.path(), "peer", config)?;
-    link_project_record(&paths, &previous, "old.test", Some("8.4"))?;
-    link_project_record(&paths, &peer, "peer.test", Some("8.4"))?;
+    let previous_record = link_project_record(&paths, &previous, "old.test", Some("8.4"))?;
+    let peer_record = link_project_record(&paths, &peer, "peer.test", Some("8.4"))?;
     let worker = ("8.4", pv_fake::port()?);
     let missing_worker = ("8.5", pv_fake::port()?);
     install_route_test_workers(&paths, &BTreeSet::from([worker]))?;
@@ -3220,14 +2968,8 @@ async fn hostname_takeover_recovery_does_not_restart_a_retired_gateway_site() ->
         PortRequest::php_worker("8.5", missing_worker.1, missing_worker.1, missing_worker.1),
         |_| true,
     )?;
-    reconcile_gateway_runtimes(&paths, &listeners).await?;
-    let gateway_pid = required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?;
-    let database = Database::open(&paths)?;
-    let previous_record = database
-        .project_by_path(&previous)?
-        .context("previous Project")?;
-    let peer_record = database.project_by_path(&peer)?.context("peer Project")?;
-    drop(database);
+    gateway.reconcile().await?;
+    let gateway_pid = gateway.pid()?;
     assert_active_php_route(
         &paths,
         &previous_record,
@@ -3241,19 +2983,16 @@ async fn hostname_takeover_recovery_does_not_restart_a_retired_gateway_site() ->
     write_fixture(&previous_record.config_path, "php: [\n")?;
     let validation_error = project_config_error(&previous)?;
     let peer_error = write_malformed_project_env(&peer)?;
-    link_project_record(&paths, &claimant, "old.test", Some("8.5"))?;
-    let failure = reconcile_gateway_runtimes(&paths, &listeners).await;
+    let claimant_record = link_project_record(&paths, &claimant, "old.test", Some("8.5"))?;
+    let failure = gateway.reconcile().await;
     assert!(
         matches!(failure, Err(DaemonError::UnexpectedProtocolResponse { .. })),
         "{failure:?}"
     );
-    let restarted_pid = required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?;
+    let restarted_pid = gateway.pid()?;
     assert_ne!(gateway_pid, restarted_pid);
     assert!(process_is_alive(restarted_pid)?);
 
-    let claimant_record = Database::open(&paths)?
-        .project_by_path(&claimant)?
-        .context("claimant Project")?;
     assert_active_php_route(&paths, &previous_record, worker, None, None)?;
     assert_active_php_route(&paths, &claimant_record, missing_worker, None, None)?;
     assert_active_php_route(
@@ -3272,7 +3011,7 @@ async fn hostname_takeover_recovery_does_not_restart_a_retired_gateway_site() ->
         "8.5",
         "fake-frankenphp-pv1",
     )?;
-    reconcile_gateway_runtimes(&paths, &listeners).await?;
+    gateway.reconcile().await?;
     assert_active_php_route(&paths, &previous_record, worker, None, None)?;
     assert_active_php_route(
         &paths,
@@ -3290,7 +3029,7 @@ async fn hostname_takeover_recovery_does_not_restart_a_retired_gateway_site() ->
     )?;
     assert_project_error(&paths, &previous_record.id, &validation_error)?;
     assert_project_error(&paths, &peer_record.id, &peer_error)?;
-    runtime_guard.cleanup().await?;
+    gateway.guard.cleanup().await?;
 
     Ok(())
 }
@@ -3313,11 +3052,7 @@ fn install_route_test_workers(paths: &PvPaths, workers: &BTreeSet<(&str, u16)>) 
             "fake-frankenphp-pv1",
         )?;
     }
-    seed_runtime_ports(
-        paths,
-        &mut database,
-        &workers.iter().copied().collect::<Vec<_>>(),
-    )
+    assign_worker_ports(&mut database, workers)
 }
 
 fn assert_active_php_route(
@@ -3427,12 +3162,11 @@ fn worker_sites(
 
 #[tokio::test]
 async fn worker_reconciliation_keeps_accepted_config_and_replaces_unready_worker() -> Result<()> {
-    let gateway_listeners = crate::host::test_gateway_listeners()?;
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
+    let (tempdir, paths, mut gateway) = TestGateway::home()?;
     let (project, _) = seed_php_project(&paths, tempdir.path(), Some("8.4"))?;
     let new_worker_port = pv_fake::port()?;
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
-    let first_worker_pid = required_runtime_metadata_pid(&paths.worker_runtime_metadata("8.4"))?;
+    gateway.reconcile().await?;
+    let first_worker_pid = gateway.worker_pid("8.4")?;
     let fragment_path = paths
         .worker_projects_config_dir("8.4")
         .join(format!("{}.Caddyfile", project.id));
@@ -3453,20 +3187,15 @@ async fn worker_reconciliation_keeps_accepted_config_and_replaces_unready_worker
         json!({"apply_load": [false]}),
     )?;
 
-    let result = reconcile_past(
-        &RUNTIME_RELOAD_READINESS_TIMEOUT,
-        daemon::gateway::reconcile_gateway_runtimes(&paths, &gateway_listeners),
-    )
-    .await?;
-    let unready_worker_pid = required_runtime_metadata_pid(&paths.worker_runtime_metadata("8.4"))?;
+    let result = reconcile_past(&RUNTIME_RELOAD_READINESS_TIMEOUT, gateway.reconcile()).await?;
+    let unready_worker_pid = gateway.worker_pid("8.4")?;
     let desired_fragment = fs::read_to_string(&fragment_path)?;
-    let load_count = fake_admin_load_bodies(&paths.worker_root_config("8.4"))?.len();
+    let load_count = gateway.worker_load_count("8.4")?;
     let pending_metadata: Value =
         serde_json::from_str(&fs::read_to_string(&paths.worker_runtime_metadata("8.4"))?)?;
 
-    let retry = reconcile_gateway_runtimes(&paths, &gateway_listeners).await;
-    let replacement_worker_pid =
-        required_runtime_metadata_pid(&paths.worker_runtime_metadata("8.4"))?;
+    let retry = gateway.reconcile().await;
+    let replacement_worker_pid = gateway.worker_pid("8.4")?;
     let replacement_metadata: Value =
         serde_json::from_str(&fs::read_to_string(&paths.worker_runtime_metadata("8.4"))?)?;
     let first_worker_exit = wait_for_process_exit(first_worker_pid).await;
@@ -3491,20 +3220,17 @@ async fn worker_reconciliation_keeps_accepted_config_and_replaces_unready_worker
     );
     assert_eq!(fs::read_to_string(&fragment_path)?, desired_fragment);
 
-    runtime_guard.cleanup().await?;
+    gateway.guard.cleanup().await?;
 
     Ok(())
 }
 
 #[tokio::test]
 async fn gateway_reconciliation_confirms_reverted_desired_config_without_reload() -> Result<()> {
-    let gateway_listeners = crate::host::test_gateway_listeners()?;
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
-    seed_caddy(&paths, tempdir.path())?;
-    pv_fake::seed_local_ca(&paths)?;
+    let (_tempdir, paths, mut gateway) = TestGateway::home()?;
 
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
-    let initial_gateway_pid = required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?;
+    gateway.reconcile().await?;
+    let initial_gateway_pid = gateway.pid()?;
     let mut metadata: Value =
         serde_json::from_str(&fs::read_to_string(&paths.gateway_runtime_metadata())?)?;
     metadata["desired_config_fingerprint"] = json!("sha256:v1:unapplied");
@@ -3514,8 +3240,8 @@ async fn gateway_reconciliation_confirms_reverted_desired_config_without_reload(
     )?;
     let initial_loads = fake_admin_load_bodies(&paths.gateway_root_config())?;
 
-    let result = reconcile_gateway_runtimes(&paths, &gateway_listeners).await;
-    let final_gateway_pid = required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?;
+    let result = gateway.reconcile().await;
+    let final_gateway_pid = gateway.pid()?;
     let final_metadata: Value =
         serde_json::from_str(&fs::read_to_string(&paths.gateway_runtime_metadata())?)?;
     let final_loads = fake_admin_load_bodies(&paths.gateway_root_config())?;
@@ -3529,7 +3255,7 @@ async fn gateway_reconciliation_confirms_reverted_desired_config_without_reload(
         final_metadata["applied_config_fingerprint"]
     );
 
-    runtime_guard.cleanup().await?;
+    gateway.guard.cleanup().await?;
 
     Ok(())
 }
@@ -3649,8 +3375,7 @@ fn runtime_plan_holds_a_discovered_worktree_until_its_first_reconciliation() -> 
 
 #[tokio::test]
 async fn gateway_runtime_plan_groups_projects_by_php_track_and_extensions() -> Result<()> {
-    let gateway_listeners = crate::host::test_gateway_listeners()?;
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
+    let (tempdir, paths, mut gateway) = TestGateway::home()?;
     for (name, extensions) in [
         ("acme", "redis"),
         ("api", "xdebug, redis, imagick"),
@@ -3672,15 +3397,14 @@ async fn gateway_runtime_plan_groups_projects_by_php_track_and_extensions() -> R
         &["redis", "xdebug", "imagick"],
     )?;
 
-    seed_runtime_ports(
-        &paths,
+    assign_worker_ports(
         &mut Database::open(&paths)?,
         &[
             ("8.4+redis", pv_fake::port()?),
             ("8.4+redis+xdebug", pv_fake::port()?),
         ],
     )?;
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+    gateway.reconcile().await?;
 
     let plan = build_runtime_plan(&paths)?;
     let workers = plan
@@ -3734,7 +3458,7 @@ async fn gateway_runtime_plan_groups_projects_by_php_track_and_extensions() -> R
         format!("extension={release}/lib/frankenphp/extensions/redis.so\n"),
     );
 
-    runtime_guard.cleanup().await?;
+    gateway.guard.cleanup().await?;
 
     Ok(())
 }
@@ -3954,17 +3678,6 @@ fn write_failing_validator(path: &Utf8Path) -> Result<camino::Utf8PathBuf> {
     Ok(path.to_path_buf())
 }
 
-fn ensure_fake_caddy(paths: &PvPaths) -> Result<()> {
-    if !Database::open(paths)?
-        .managed_resource_tracks()?
-        .iter()
-        .any(|record| record.resource_name == "caddy" && record.track == "2")
-    {
-        seed_caddy(paths, paths.home())?;
-    }
-    Ok(())
-}
-
 fn seed_caddy(paths: &PvPaths, root: &Utf8Path) -> Result<Utf8PathBuf> {
     let release = root.join("fake-caddy-release");
     let executable = release.join("bin/caddy");
@@ -3991,6 +3704,19 @@ fn install_worker(
     Ok(executable)
 }
 
+fn seed_php_projects_on_separate_tracks(
+    paths: &PvPaths,
+    root: &Utf8Path,
+) -> Result<(ProjectRecord, ProjectRecord)> {
+    let (acme, _) = seed_php_project(paths, root, Some("8.4"))?;
+    let other = create_project_with_config(root, "other", "php: \"8.3\"\nroot: public\n")?;
+    let other = link_project_record(paths, &other, "other.test", Some("8.3"))?;
+    let mut database = Database::open(paths)?;
+    install_worker(&mut database, root, "8.3", "fake-frankenphp-83-pv1")?;
+    seed_worker_port(&mut database, "8.3")?;
+    Ok((acme, other))
+}
+
 fn seed_php_project(
     paths: &PvPaths,
     root: &Utf8Path,
@@ -4000,8 +3726,7 @@ fn seed_php_project(
     let mut database = Database::open(paths)?;
     let linked = database.link_project(project_input(&project, "acme.test", desired_track))?;
     install_worker(&mut database, root, "8.4", "fake-frankenphp-pv1")?;
-    let port = pv_fake::port()?;
-    seed_runtime_ports(paths, &mut database, &[("8.4", port)])?;
+    let port = seed_worker_port(&mut database, "8.4")?;
     Ok((linked.project, port))
 }
 
@@ -4121,16 +3846,14 @@ fn link_project_record(
     project_root: &Utf8Path,
     primary_hostname: &str,
     desired_php_track: Option<&str>,
-) -> Result<()> {
-    let mut database = Database::open(paths)?;
-
-    database.link_project(project_input(
-        project_root,
-        primary_hostname,
-        desired_php_track,
-    ))?;
-
-    Ok(())
+) -> Result<ProjectRecord> {
+    Ok(Database::open(paths)?
+        .link_project(project_input(
+            project_root,
+            primary_hostname,
+            desired_php_track,
+        ))?
+        .project)
 }
 
 fn seed_php_pair(paths: &PvPaths, track: &str, extensions: &[&str]) -> Result<()> {
@@ -4196,12 +3919,10 @@ fn extension_metadata(extensions: &[&str], directory: &str) -> Result<String> {
     Ok(serde_json::to_string(&modules)?)
 }
 
-fn seed_runtime_ports(
-    paths: &PvPaths,
+fn assign_worker_ports<'a>(
     database: &mut Database,
-    php_workers: &[(&str, u16)],
+    php_workers: impl IntoIterator<Item = &'a (&'a str, u16)>,
 ) -> Result<()> {
-    pv_fake::seed_local_ca(paths)?;
     for (php_track, port) in php_workers {
         database.assign_port(
             PortRequest::php_worker(*php_track, *port, *port, *port),
@@ -4361,96 +4082,58 @@ fn assert_process_spec_snapshot(
 
 #[tokio::test]
 async fn targeted_inspection_promotes_only_recoverable_uncertainty() -> Result<()> {
-    let gateway_listeners = crate::host::test_gateway_listeners()?;
-    // Allowed: an unprovable active Gateway state promotes once, and System
-    // reconciliation repairs it by starting the Gateway.
-    {
-        let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
-        seed_caddy(&paths, tempdir.path())?;
-        let (project, _) = seed_php_project(&paths, tempdir.path(), Some("8.4"))?;
+    let (tempdir, paths, mut gateway) = TestGateway::home()?;
+    let (project, _) = seed_php_project(&paths, tempdir.path(), Some("8.4"))?;
+    // An unprovable active Gateway requires a System pass.
+    assert_eq!(
+        gateway.reconcile_promoted_project(&project.id).await?,
+        GATEWAY_RECONCILIATION_SUMMARY
+    );
+    let pid = gateway.pid()?;
+    let loads = (gateway.load_count()?, gateway.worker_load_count("8.4")?);
 
-        let summary =
-            reconcile_project_gateway_runtimes_for_test(&paths, &gateway_listeners, &project.id)
-                .await?;
-        assert_eq!(summary, GATEWAY_RECONCILIATION_SUMMARY);
-        assert!(paths.gateway_runtime_metadata().exists());
+    // Invalid and deleted projects keep their typed errors without reloading.
+    write_fixture(&project.config_path, "php: [\n")?;
+    let invalid = gateway.reconcile_project(&project.id).await;
+    assert!(
+        matches!(invalid, Err(DaemonError::Config(_))),
+        "{invalid:?}"
+    );
+    assert_eq!(
+        (gateway.load_count()?, gateway.worker_load_count("8.4")?),
+        loads
+    );
 
-        runtime_guard.cleanup().await?;
-    }
-
-    // Denied: invalid target config and a deleted target keep their original
-    // typed errors and trigger no System work.
-    {
-        let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
-        seed_caddy(&paths, tempdir.path())?;
-        let (project, _) = seed_php_project(&paths, tempdir.path(), Some("8.4"))?;
-        reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
-        let gateway_pid = required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?;
-        let gateway_loads = fake_admin_load_bodies(&paths.gateway_root_config())?.len();
-        let worker_loads = fake_admin_load_bodies(&paths.worker_root_config("8.4"))?.len();
-
-        write_fixture(&project.config_path, "php: [\n")?;
-        let invalid =
-            reconcile_project_gateway_runtimes_for_test(&paths, &gateway_listeners, &project.id)
-                .await;
-        assert!(
-            matches!(invalid, Err(DaemonError::Config(_))),
-            "expected the original config error, got {invalid:?}"
-        );
-        assert_eq!(
-            fake_admin_load_bodies(&paths.gateway_root_config())?.len(),
-            gateway_loads
-        );
-        assert_eq!(
-            fake_admin_load_bodies(&paths.worker_root_config("8.4"))?.len(),
-            worker_loads
-        );
-
-        let mut database = Database::open(&paths)?;
-        database.unlink_project(&project.id)?;
-        let deleted =
-            reconcile_project_gateway_runtimes_for_test(&paths, &gateway_listeners, &project.id)
-                .await;
-        assert!(
-            matches!(
-                deleted,
-                Err(DaemonError::State(StateError::ProjectNotFound { .. }))
-            ),
-            "expected the original not-found error, got {deleted:?}"
-        );
-        assert_eq!(
-            fake_admin_load_bodies(&paths.gateway_root_config())?.len(),
-            gateway_loads
-        );
-        assert_eq!(
-            fake_admin_load_bodies(&paths.worker_root_config("8.4"))?.len(),
-            worker_loads
-        );
-        assert_eq!(
-            required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?,
-            gateway_pid
-        );
-
-        runtime_guard.cleanup().await?;
-    }
-
+    Database::open(&paths)?.unlink_project(&project.id)?;
+    let deleted = gateway.reconcile_project(&project.id).await;
+    assert!(
+        matches!(
+            deleted,
+            Err(DaemonError::State(StateError::ProjectNotFound { .. }))
+        ),
+        "{deleted:?}"
+    );
+    assert_eq!(
+        (gateway.load_count()?, gateway.worker_load_count("8.4")?),
+        loads
+    );
+    assert_eq!(gateway.pid()?, pid);
+    gateway.guard.cleanup().await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn targeted_reconciliation_reports_alive_unready_worker() -> Result<()> {
-    let gateway_listeners = crate::host::test_gateway_listeners()?;
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
-    seed_caddy(&paths, tempdir.path())?;
+    let (tempdir, paths, mut gateway) = TestGateway::home()?;
     let (project, worker_port) = seed_php_project(&paths, tempdir.path(), Some("8.4"))?;
     let frankenphp_release = tempdir.path().join("fake-frankenphp-pv1");
-    reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
+    gateway.reconcile().await?;
     let plan = build_runtime_plan(&paths)?;
     let worker = plan.workers.first().context("expected worker")?;
     let command = CaddyCliCommand::frankenphp(frankenphp_release.join("bin/frankenphp"));
     let spec = worker_process_spec(&paths, worker, &command, &frankenphp_release)?;
     let supervisor = ProcessSupervisor::new(paths.clone());
-    let original_pid = required_runtime_metadata_pid(&paths.worker_runtime_metadata("8.4"))?;
+    let original_pid = gateway.worker_pid("8.4")?;
     pv_fake::write_gateway_control(
         &paths.worker_root_config("8.4"),
         json!({"stop_service": true}),
@@ -4471,14 +4154,14 @@ async fn targeted_reconciliation_reports_alive_unready_worker() -> Result<()> {
     assert!(supervisor.verify_ownership(&spec)?.is_some());
     let result = reconcile_past(
         &RUNTIME_RELOAD_READINESS_TIMEOUT,
-        reconcile_project_gateway_runtimes_for_test(&paths, &gateway_listeners, &project.id),
+        gateway.reconcile_project(&project.id),
     )
     .await?;
     let still_owned = supervisor.verify_ownership(&spec)?.is_some();
     let still_unready = TcpStream::connect(("127.0.0.1", worker_port))
         .await
         .is_err();
-    let final_pid = required_runtime_metadata_pid(&paths.worker_runtime_metadata("8.4"))?;
+    let final_pid = gateway.worker_pid("8.4")?;
     let worker_status = Database::open(&paths)?
         .runtime_observed_states()?
         .into_iter()
@@ -4498,7 +4181,7 @@ async fn targeted_reconciliation_reports_alive_unready_worker() -> Result<()> {
         ),
     )
     ");
-    runtime_guard.cleanup().await?;
+    gateway.guard.cleanup().await?;
 
     Ok(())
 }

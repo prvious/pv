@@ -5,6 +5,26 @@ expression: snapshot
 (
     "Err(\n    UnexpectedProtocolResponse {\n        reason: \"runtime `mailpit-1.0` exited before readiness was verified\",\n    },\n)",
     None,
+    ManagedResourceTrackRecord {
+        resource_name: "mailpit",
+        track: "1.0",
+        desired_state: Installed,
+        installed_version: Some(
+            "1.0.0-pv1",
+        ),
+        current_artifact_path: Some(
+            "<tempdir>/home/.pv/resources/mailpit/1.0/releases/1.0.0-pv1",
+        ),
+        env: {
+            "dashboard_url": "http://127.0.0.1:<dashboard_port>",
+            "smtp_host": "127.0.0.1",
+            "smtp_port": "<smtp_port>",
+        },
+        usage_count: 1,
+        removal_prune: false,
+        removal_force: false,
+        updated_at: "<timestamp>",
+    },
     [
         PortAssignment {
             owner: Resource {

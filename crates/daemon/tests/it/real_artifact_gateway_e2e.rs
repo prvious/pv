@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use crate::host::reconcile_installed_gateway;
 use anyhow::{Context, Result, bail, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 use platform::clock::real;
@@ -197,7 +198,7 @@ async fn verify_worker_routing(
     gateway_listeners: &daemon::GatewayListenerHolder,
     admin_runtime_key: &str,
 ) -> Result<()> {
-    daemon::gateway::reconcile_gateway_runtimes(paths, gateway_listeners).await?;
+    reconcile_installed_gateway(paths, gateway_listeners).await?;
     let (_, https_port) = gateway_listeners.source().ports();
     ensure!(
         paths.worker_runtime_metadata(admin_runtime_key).exists(),

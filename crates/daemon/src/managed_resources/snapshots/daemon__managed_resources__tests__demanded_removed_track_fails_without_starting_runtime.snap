@@ -42,5 +42,9 @@ expression: snapshot
         },
     ],
     [],
+    RuntimeFilePresence {
+        metadata: false,
+        config: false,
+    },
     None,
 )

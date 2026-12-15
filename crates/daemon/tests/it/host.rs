@@ -10,7 +10,10 @@ use state::testing::{project_input, test_home};
 use state::{Database, ProjectRecord, PvPaths, fs};
 use time::{Duration, OffsetDateTime};
 
-use crate::{DnsRepair, GatewayListenerHolder, HostIntegration, stop_recorded_runtimes};
+use crate::{
+    DaemonError, DnsRepair, GatewayListenerHolder, HostIntegration, ReconciliationPhaseLog,
+    gateway, stop_recorded_runtimes,
+};
 
 /// The daemon's host for a test: two test ports for the Gateway instead of ports 80 and 443, and
 /// no DNS repair, which would reach the machine's own helper.
@@ -33,6 +36,16 @@ pub(crate) fn test_host() -> Result<HostIntegration> {
 /// The Gateway's listeners for a test that reconciles without a daemon.
 pub(crate) fn test_gateway_listeners() -> Result<GatewayListenerHolder> {
     Ok(GatewayListenerHolder::new(test_host()?.gateway_listeners))
+}
+
+pub(crate) async fn reconcile_installed_gateway(
+    paths: &PvPaths,
+    listeners: &GatewayListenerHolder,
+) -> Result<String, DaemonError> {
+    let log = ReconciliationPhaseLog::new(paths, "gateway-test", "reconcile", "system");
+    Ok(gateway::reconcile_gateway_runtimes(paths, listeners, &log)
+        .await?
+        .summary)
 }
 
 /// Stop the test home's runtimes through their monitors. An early return or panic

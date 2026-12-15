@@ -779,11 +779,11 @@ fn update_artifact_adapters(
 
 pub(crate) async fn reconcile_system_resources(
     paths: &PvPaths,
-    database: &mut Database,
     catalog: &RuntimeCatalog,
     demanded_tracks: &BTreeSet<ResourceTrack>,
     progress: DaemonDownloadProgress,
 ) -> Result<(), DaemonError> {
+    let mut database = Database::open(paths)?;
     database.record_managed_resource_track_desired(
         "caddy",
         "2",
@@ -791,10 +791,10 @@ pub(crate) async fn reconcile_system_resources(
     )?;
     let supervisor = ProcessSupervisor::new(paths.clone());
 
-    stop_undemanded_catalog_runtimes(paths, database, catalog, &supervisor, demanded_tracks)
+    stop_undemanded_catalog_runtimes(paths, &mut database, catalog, &supervisor, demanded_tracks)
         .await?;
 
-    let installs = missing_desired_resource_installs(database, catalog, demanded_tracks)?;
+    let installs = missing_desired_resource_installs(&database, catalog, demanded_tracks)?;
     install_missing_desired_resource_tracks(paths, catalog, installs, progress).await?;
     Ok(())
 }

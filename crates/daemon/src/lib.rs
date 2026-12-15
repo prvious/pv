@@ -56,6 +56,7 @@ pub use host::OpenSslCaHost;
 pub use host::{
     DnsRepair, GatewayListenerHolder, HostIntegration, gateway_failure_is_port_conflict,
 };
+pub use jobs::JobSuccess;
 pub use monitor::{
     LiveRuntime, MONITOR_GATE_COMMAND, MONITOR_RUN_COMMAND, MonitorCleanup, MonitorErrorKind,
     MonitorExit, MonitorHooks, MonitorPause, MonitorStart, MonitorState, MonitorStop, live_runtime,
@@ -72,6 +73,7 @@ pub use runtime_stop::{
     DAEMON_EXIT_GRACE, DaemonProcess, daemon_process_for_stop, require_runtimes_stopped,
     stop_recorded_gateway_blocking, stop_recorded_runtimes, stop_recorded_runtimes_blocking,
 };
+pub use structured_log::ReconciliationPhaseLog;
 pub use supervisor::{
     AdoptedProcess, ManagedProcess, OwnedRuntime, ProcessSpec, ProcessSupervisor,
     READINESS_PROBE_TIMEOUT, ReadinessCheck, StopSignal, wait_for_readiness,

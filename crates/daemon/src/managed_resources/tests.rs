@@ -207,7 +207,7 @@ impl resources::ResourceHttpClient for GatedArtifactClient {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Default, Eq, PartialEq)]
 struct RuntimeFilePresence {
     metadata: bool,
     config: bool,
@@ -1086,10 +1086,7 @@ async fn postgres_replacement_and_stop_do_not_wait_for_an_open_client() -> Resul
     );
     assert_eq!(
         runtime_files,
-        RuntimeFilePresence {
-            metadata: false,
-            config: false,
-        },
+        RuntimeFilePresence::default(),
         "expected the final stop to remove the Postgres runtime records"
     );
     assert!(
@@ -1163,7 +1160,10 @@ fn mailpit_process_spec_uses_persistent_database_and_disables_version_check() ->
     assert_runtime_snapshot(
         tempdir.path(),
         "mailpit_process_spec_uses_persistent_database_and_disables_version_check",
-        (spec.arguments, path_exists(&context.data_dir)?),
+        (
+            spec.arguments,
+            state::fs::path_entry_exists(&context.data_dir)?,
+        ),
     );
 
     Ok(())
@@ -1185,10 +1185,9 @@ async fn demanded_resource_starts_fake_multi_port_runtime_before_env_rendering()
             database.runtime_observed_states()?,
         ))
     };
-    mailpit_fixture_result(
-        &paths,
-        reconcile_project_env(&paths, &project.id, &catalog).await,
-    )?;
+    reconcile_project_env(&paths, &project.id, &catalog)
+        .await
+        .map_err(|error| mailpit_fixture_error(&paths, &error))?;
     let started = snapshot()?;
     assert_runtime_status(
         &started.3,
@@ -1307,10 +1306,7 @@ async fn targeted_resource_reconciliation_preserves_other_tracks_and_stops_final
     .await?;
     assert_eq!(
         runtime_files_exist(&paths, FAKE_MAILPIT_TRACK)?,
-        RuntimeFilePresence {
-            metadata: false,
-            config: false,
-        }
+        RuntimeFilePresence::default()
     );
     assert_eq!(
         resource_runtime_metadata_pid(&paths, "mailpit", FAKE_MAILPIT_NEXT_TRACK)?,
@@ -1554,7 +1550,6 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
 
         super::reconcile_system_resources(
             &paths,
-            &mut database,
             &catalog,
             &demanded_tracks,
             DaemonDownloadProgress::default(),
@@ -1569,7 +1564,7 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
             "discovered demand should preserve the running runtime"
         );
 
-        reconcile_system_resources(&paths, &mut database, &catalog).await?;
+        reconcile_system_resources(&paths, &catalog).await?;
 
         (
             database.managed_resource_track("mailpit", FAKE_MAILPIT_TRACK)?,
@@ -1586,10 +1581,7 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
     );
     assert_eq!(
         cleanup_snapshot.3,
-        RuntimeFilePresence {
-            metadata: false,
-            config: false,
-        },
+        RuntimeFilePresence::default(),
         "expected system cleanup to remove runtime files"
     );
     assert_runtime_snapshot(
@@ -1613,7 +1605,7 @@ async fn system_reconciliation_installs_desired_setup_defaults_without_starting_
     record_desired_setup_tracks(&mut database, &setup_default_tracks)?;
     let catalog = offline_catalog()?;
 
-    reconcile_system_resources(&paths, &mut database, &catalog).await?;
+    reconcile_system_resources(&paths, &catalog).await?;
 
     for fixture in SETUP_DEFAULTS {
         assert_default_install(&database, fixture.key(), Some(fixture.artifact_version))?;
@@ -1818,10 +1810,10 @@ async fn system_reconciliation_upserts_and_installs_caddy_for_existing_state() -
     let (tempdir, paths) = test_home()?;
 
     seed_setup_default_cached_fixture(&paths, tempdir.path(), &[DEFAULT_CADDY])?;
-    let mut database = Database::open(&paths)?;
+    let database = Database::open(&paths)?;
     let catalog = offline_catalog()?;
 
-    reconcile_system_resources(&paths, &mut database, &catalog).await?;
+    reconcile_system_resources(&paths, &catalog).await?;
 
     assert_default_install(
         &database,
@@ -1902,7 +1894,7 @@ async fn system_reconciliation_rejects_incomplete_php_default_pair_without_parti
     record_desired_setup_tracks(&mut database, &pair)?;
     let catalog = offline_catalog()?;
 
-    let result = reconcile_system_resources(&paths, &mut database, &catalog).await;
+    let result = reconcile_system_resources(&paths, &catalog).await;
     let Err(DaemonError::ManagedResourceCommand(ManagedResourceCommandError::Resources(
         ResourcesError::ResourceNotInManifest { resource },
     ))) = result
@@ -1989,7 +1981,7 @@ async fn system_reconciliation_continues_independent_setup_defaults_after_failur
     record_desired_setup_tracks(&mut database, &tracks)?;
     let catalog = offline_catalog()?;
 
-    let result = reconcile_system_resources(&paths, &mut database, &catalog).await;
+    let result = reconcile_system_resources(&paths, &catalog).await;
     let Err(DaemonError::ManagedResourceDefaultInstallFailures { failures }) = result else {
         bail!("expected multiple setup default install failures to be aggregated");
     };
@@ -2607,48 +2599,87 @@ async fn adopted_resource_keeps_the_short_readiness_timeout() -> Result<()> {
 }
 
 #[tokio::test]
-async fn demanded_resource_records_failed_runtime_when_readiness_fails_before_env_rendering()
--> Result<()> {
-    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-    let project = link_mailpit_project(&paths, tempdir.path())?;
-    seed_unready_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
-
-    let result = reconcile_with_unready_mailpit(&paths, &project.id).await;
-    let failure_snapshot = {
-        let database = Database::open(&paths)?;
-        let runtime_states = database.runtime_observed_states()?;
-        let runtime_files = runtime_files_exist(&paths, FAKE_MAILPIT_TRACK)?;
-
+async fn failed_mailpit_start_leaves_no_runtime_or_rendered_environment() -> Result<()> {
+    enum Failure {
+        NotReady,
+        ExitAfterProbe,
+        Removed,
+    }
+    for (name, failure) in [
         (
-            format!("{result:#?}"),
-            read_optional_dotenv(&project)?,
-            database.managed_resource_track("mailpit", FAKE_MAILPIT_TRACK)?,
-            database.assigned_ports()?,
-            runtime_states.clone(),
-            runtime_files.clone(),
-            database.project_env_observed_state(&project.id)?,
-        )
-    };
-
-    assert!(
-        result.is_err(),
-        "expected readiness failure, got {result:#?}"
-    );
-    assert_eq!(
-        failure_snapshot.5,
-        RuntimeFilePresence {
-            metadata: false,
-            config: false,
-        },
-        "expected readiness failure cleanup to remove runtime files"
-    );
-    assert_runtime_snapshot(
-        tempdir.path(),
-        "demanded_resource_records_failed_runtime_when_readiness_fails_before_env_rendering",
-        failure_snapshot,
-    );
-    runtimes.cleanup().await?;
-
+            "demanded_resource_records_failed_runtime_when_readiness_fails_before_env_rendering",
+            Failure::NotReady,
+        ),
+        (
+            "demanded_resource_cleans_runtime_files_when_process_exits_after_readiness",
+            Failure::ExitAfterProbe,
+        ),
+        (
+            "demanded_removed_track_fails_without_starting_runtime",
+            Failure::Removed,
+        ),
+    ] {
+        let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
+        let project = link_mailpit_project(&paths, tempdir.path())?;
+        let track = FAKE_MAILPIT_TRACK;
+        let result = match failure {
+            Failure::NotReady => {
+                seed_unready_fake_mailpit_artifact(&paths, track)?;
+                reconcile_with_unready_mailpit(&paths, &project.id).await
+            }
+            Failure::ExitAfterProbe => {
+                seed_fake_mailpit_artifact_with(
+                    &paths,
+                    track,
+                    Persona::Mailpit,
+                    FakeSettings {
+                        mailpit_after_response: MailpitAfterResponse::Exit,
+                        ..FakeSettings::default()
+                    },
+                )?;
+                reconcile_with_mailpit(&paths, &project.id).await
+            }
+            Failure::Removed => {
+                seed_fake_mailpit_artifact(&paths, track)?;
+                Database::open(&paths)?.record_managed_resource_tracks_removal_intent(
+                    &[ResourceTrack::new("mailpit", track)],
+                    false,
+                    true,
+                )?;
+                reconcile_with_mailpit(&paths, &project.id).await
+            }
+        };
+        let database = Database::open(&paths)?;
+        let states = database.runtime_observed_states()?;
+        let files = runtime_files_exist(&paths, track)?;
+        assert!(result.is_err(), "{name}: {result:?}");
+        if matches!(failure, Failure::Removed) {
+            assert!(states.is_empty(), "{name}: {states:?}");
+        } else {
+            assert_runtime_status(&states, track, RuntimeObservedStatus::Failed);
+        }
+        assert_eq!(files, RuntimeFilePresence::default(), "{name}");
+        assert!(
+            !state::fs::path_entry_exists(
+                &paths.monitor_dir(&format!("resources/mailpit/{track}"))
+            )?,
+            "{name}"
+        );
+        assert_runtime_snapshot(
+            tempdir.path(),
+            name,
+            (
+                format!("{result:#?}"),
+                read_optional_dotenv(&project)?,
+                database.managed_resource_track("mailpit", track)?,
+                database.assigned_ports()?,
+                states,
+                files,
+                database.project_env_observed_state(&project.id)?,
+            ),
+        );
+        runtimes.cleanup().await?;
+    }
     Ok(())
 }
 
@@ -2704,64 +2735,6 @@ mailpit:
 }
 
 #[tokio::test]
-async fn demanded_resource_cleans_runtime_files_when_process_exits_after_readiness() -> Result<()> {
-    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-    let project = link_mailpit_project(&paths, tempdir.path())?;
-    seed_fast_exit_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
-
-    let result = reconcile_with_mailpit(&paths, &project.id).await;
-    if let Err(error) = &result
-        && !matches!(
-            error.downcast_ref::<DaemonError>(),
-            Some(DaemonError::UnexpectedProtocolResponse { .. })
-        )
-    {
-        return Err(mailpit_fixture_error(&paths, error));
-    }
-    let failure_snapshot = {
-        let database = Database::open(&paths)?;
-        let runtime_states = database.runtime_observed_states()?;
-
-        (
-            format!("{result:#?}"),
-            read_optional_dotenv(&project)?,
-            database.assigned_ports()?,
-            runtime_states.clone(),
-            runtime_files_exist(&paths, FAKE_MAILPIT_TRACK)?,
-            database.project_env_observed_state(&project.id)?,
-        )
-    };
-
-    assert!(
-        result.is_err(),
-        "expected fast-exit runtime failure, got {result:#?}"
-    );
-    assert_failed_mailpit_runtime(&failure_snapshot.3);
-    assert_eq!(
-        failure_snapshot.4,
-        RuntimeFilePresence {
-            metadata: false,
-            config: false,
-        },
-        "expected fast-exit failure cleanup to remove runtime files"
-    );
-    assert!(
-        !state::fs::path_exists(
-            &paths.monitor_dir(&format!("resources/mailpit/{FAKE_MAILPIT_TRACK}"))
-        ),
-        "expected fast-exit failure cleanup to release the runtime's monitor"
-    );
-    assert_runtime_snapshot(
-        tempdir.path(),
-        "demanded_resource_cleans_runtime_files_when_process_exits_after_readiness",
-        failure_snapshot,
-    );
-    runtimes.cleanup().await?;
-
-    Ok(())
-}
-
-#[tokio::test]
 async fn system_reconciliation_preserves_removed_demanded_tracks() -> Result<()> {
     for (resource_name, demanded_resource) in [
         ("mailpit", "mailpit"),
@@ -2785,7 +2758,6 @@ async fn system_reconciliation_preserves_removed_demanded_tracks() -> Result<()>
 
         let result = super::reconcile_system_resources(
             &paths,
-            &mut database,
             &catalog,
             &demands,
             DaemonDownloadProgress::default(),
@@ -2806,53 +2778,6 @@ async fn system_reconciliation_preserves_removed_demanded_tracks() -> Result<()>
         let caddy = database.managed_resource_track("caddy", "2")?;
         assert!(caddy.installed_version.is_some());
     }
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn demanded_removed_track_fails_without_starting_runtime() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = link_mailpit_project(&paths, tempdir.path())?;
-    seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
-    {
-        let mut database = Database::open(&paths)?;
-        database.record_managed_resource_tracks_removal_intent(
-            &[ResourceTrack::new("mailpit", FAKE_MAILPIT_TRACK)],
-            false,
-            true,
-        )?;
-    }
-
-    let result = reconcile_with_mailpit(&paths, &project.id).await;
-    let failure_snapshot = {
-        let database = Database::open(&paths)?;
-        let runtime_states = database.runtime_observed_states()?;
-
-        (
-            format!("{result:#?}"),
-            read_optional_dotenv(&project)?,
-            database.managed_resource_track("mailpit", FAKE_MAILPIT_TRACK)?,
-            database.assigned_ports()?,
-            runtime_states.clone(),
-            database.project_env_observed_state(&project.id)?,
-        )
-    };
-
-    if result.is_ok() {
-        write_project_config(&project, NO_RESOURCES)?;
-        let _cleanup = reconcile_with_mailpit(&paths, &project.id).await;
-    }
-
-    assert!(
-        result.is_err(),
-        "expected removed track to fail before runtime start, got {result:#?}"
-    );
-    assert_runtime_snapshot(
-        tempdir.path(),
-        "demanded_removed_track_fails_without_starting_runtime",
-        failure_snapshot,
-    );
 
     Ok(())
 }
@@ -2888,7 +2813,7 @@ async fn demand_change_stops_previous_runtime_when_new_runtime_readiness_fails()
             database.managed_resource_track("mailpit", FAKE_MAILPIT_TRACK)?,
             database.managed_resource_track("mailpit", FAKE_MAILPIT_NEXT_TRACK)?,
             database.assigned_ports()?,
-            runtime_states.clone(),
+            runtime_states,
         )
     };
     assert!(
@@ -3286,7 +3211,7 @@ fn link_mailpit_project(paths: &PvPaths, root: &Utf8Path) -> Result<ProjectRecor
     link_project(paths, &root.join("project"), "acme.test", MAILPIT_ENV)
 }
 
-async fn reconcile_with_mailpit(paths: &PvPaths, project_id: &str) -> Result<()> {
+async fn reconcile_with_mailpit(paths: &PvPaths, project_id: &str) -> Result<(), DaemonError> {
     let catalog = RuntimeCatalog::for_manifest(resources::default_artifact_manifest_url())?
         .with_adapter(super::MailpitRuntimeAdapter);
     reconcile_project_env(paths, project_id, &catalog).await?;
@@ -3303,13 +3228,8 @@ async fn reconcile_with_unready_mailpit(
     paths: &PvPaths,
     project_id: &str,
 ) -> Result<(), DaemonError> {
-    let catalog = RuntimeCatalog::for_manifest(resources::default_artifact_manifest_url())?
-        .with_adapter(super::MailpitRuntimeAdapter);
     clock::install_fake_for_test().advance_when_waiting_in_background(&RESOURCE_STARTUP_TIMEOUT);
-
-    reconcile_project_env(paths, project_id, &catalog).await?;
-
-    Ok(())
+    reconcile_with_mailpit(paths, project_id).await
 }
 
 async fn reconcile_project_env_with_unready_postgres_runtime_catalog(
@@ -3510,12 +3430,10 @@ fn seed_fake_mailpit_artifact(paths: &PvPaths, track: &str) -> Result<[u16; 2]> 
 
 async fn reconcile_system_resources(
     paths: &PvPaths,
-    database: &mut Database,
     catalog: &RuntimeCatalog,
 ) -> Result<(), DaemonError> {
     super::reconcile_system_resources(
         paths,
-        database,
         catalog,
         &BTreeSet::new(),
         DaemonDownloadProgress::default(),
@@ -3564,7 +3482,7 @@ fn assert_default_install(
     );
     if let Some(path) = record.current_artifact_path {
         assert!(
-            path_exists(&path)?,
+            state::fs::path_entry_exists(&path)?,
             "missing installed {resource} {track} at {path}"
         );
     }
@@ -3583,10 +3501,7 @@ fn assert_no_default_runtimes(
     for (resource, track) in tracks {
         assert_eq!(
             runtime_files_exist_for_resource(paths, resource, track)?,
-            RuntimeFilePresence {
-                metadata: false,
-                config: false
-            },
+            RuntimeFilePresence::default(),
             "{resource} {track}"
         );
     }
@@ -3660,19 +3575,6 @@ fn seed_fake_mailpit_artifact_with(
 /// A runtime that stays alive and never serves its dashboard.
 fn seed_unready_fake_mailpit_artifact(paths: &PvPaths, track: &str) -> Result<[u16; 2]> {
     seed_fake_mailpit_artifact_with(paths, track, Persona::LongRunning, FakeSettings::default())
-}
-
-/// A runtime that exits right after answering its readiness check.
-fn seed_fast_exit_fake_mailpit_artifact(paths: &PvPaths, track: &str) -> Result<[u16; 2]> {
-    seed_fake_mailpit_artifact_with(
-        paths,
-        track,
-        Persona::Mailpit,
-        FakeSettings {
-            mailpit_after_response: MailpitAfterResponse::Exit,
-            ..FakeSettings::default()
-        },
-    )
 }
 
 fn seed_fake_mysql(paths: &PvPaths, track: &str) -> Result<()> {
@@ -4066,10 +3968,6 @@ fn assert_runtime_snapshot(tempdir: &Utf8Path, name: &'static str, snapshot: imp
     settings.bind(|| assert_debug_snapshot!(name, snapshot));
 }
 
-fn assert_failed_mailpit_runtime(states: &[state::RuntimeObservedStateRecord]) {
-    assert_runtime_status(states, FAKE_MAILPIT_TRACK, RuntimeObservedStatus::Failed);
-}
-
 fn assert_runtime_status(
     states: &[state::RuntimeObservedStateRecord],
     track: &str,
@@ -4108,16 +4006,6 @@ fn runtime_files_exist(paths: &PvPaths, track: &str) -> Result<RuntimeFilePresen
     runtime_files_exist_for_resource(paths, "mailpit", track)
 }
 
-fn mailpit_fixture_result<T, E>(paths: &PvPaths, result: Result<T, E>) -> Result<T>
-where
-    E: Debug,
-{
-    match result {
-        Ok(value) => Ok(value),
-        Err(error) => Err(mailpit_fixture_error(paths, &error)),
-    }
-}
-
 fn mailpit_fixture_error(paths: &PvPaths, error: &impl Debug) -> anyhow::Error {
     let log_path = paths.resource_log("mailpit", FAKE_MAILPIT_TRACK);
     match state::fs::read_to_string(&log_path) {
@@ -4134,17 +4022,11 @@ fn runtime_files_exist_for_resource(
     track: &str,
 ) -> Result<RuntimeFilePresence> {
     Ok(RuntimeFilePresence {
-        metadata: path_exists(&paths.resource_runtime_metadata(resource_name, track))?,
-        config: path_exists(&paths.resource_runtime_config(resource_name, track))?,
+        metadata: state::fs::path_entry_exists(
+            &paths.resource_runtime_metadata(resource_name, track),
+        )?,
+        config: state::fs::path_entry_exists(&paths.resource_runtime_config(resource_name, track))?,
     })
-}
-
-fn path_exists(path: &Utf8Path) -> Result<bool> {
-    match fs_err::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
 }
 
 #[expect(
