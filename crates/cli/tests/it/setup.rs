@@ -12,7 +12,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::support::prompts::{ScriptedPrompts, Step};
-use crate::support::{run_pv, seed_rotated_openssl_ca};
+use crate::support::{run_pv, seed_rotated_openssl_ca, tempdir_settings};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use cli::{Answer, Environment, Prompt, run_with_environment};
@@ -326,10 +326,6 @@ impl Environment for TestEnvironment {
             .as_ref()
             .ok_or_else(|| io::Error::other("prompts are not scripted"))?
             .ask(prompt)
-    }
-
-    fn open_url(&self, _url: &str) -> io::Result<()> {
-        Ok(())
     }
 
     fn exec(&self, program: &Path, _args: &[String]) -> io::Result<ExitCode> {
@@ -1995,9 +1991,7 @@ fn shell_quote(value: &str) -> String {
 }
 
 fn with_normalized_tempdir(tempdir: &Utf8Path, assertion: impl FnOnce()) {
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
+    let mut settings = tempdir_settings(tempdir);
     settings.add_filter(r"[a-f0-9]{64}", "<fingerprint>");
     settings.add_filter(
         r"DNS resolver port: [0-9]+",

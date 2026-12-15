@@ -1,65 +1,15 @@
-use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::ffi::OsString;
-use std::io;
-use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::support::run_pv;
+use crate::support::{TestEnvironment, run_pv, tempdir_settings};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
-use cli::Environment;
 use config::ProjectConfigFile;
-use insta::{Settings, assert_debug_snapshot};
+use insta::assert_debug_snapshot;
 use state::{
     Database, EnvContextValues, LinkProjectInput, ProjectManagedResourceInput, ProjectMode,
     ProjectRecord, PvPaths, ResourceAllocationInput,
 };
-
-#[derive(Debug)]
-struct TestEnvironment {
-    home: PathBuf,
-    current_dir: RefCell<PathBuf>,
-}
-
-impl TestEnvironment {
-    fn new(home: &Utf8Path, current_dir: &Utf8Path) -> Self {
-        Self {
-            home: home.as_std_path().to_path_buf(),
-            current_dir: RefCell::new(current_dir.as_std_path().to_path_buf()),
-        }
-    }
-}
-
-impl Environment for TestEnvironment {
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, platform::PlatformError> {
-        Err(platform::PlatformError::PrivilegedHelperUnavailable)
-    }
-
-    fn var_os(&self, _key: &str) -> Option<OsString> {
-        None
-    }
-
-    fn home_dir(&self) -> Option<PathBuf> {
-        Some(self.home.clone())
-    }
-
-    fn current_dir(&self) -> io::Result<PathBuf> {
-        Ok(self.current_dir.borrow().clone())
-    }
-
-    fn current_exe(&self) -> io::Result<PathBuf> {
-        Ok(PathBuf::from("/bin/pv"))
-    }
-
-    fn stdin_is_terminal(&self) -> bool {
-        false
-    }
-
-    fn open_url(&self, _url: &str) -> io::Result<()> {
-        Ok(())
-    }
-}
 
 #[test]
 fn project_env_renders_current_project_values_to_stdout() -> anyhow::Result<()> {
@@ -85,9 +35,7 @@ fn project_env_renders_current_project_values_to_stdout() -> anyhow::Result<()> 
 
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
     assert!(output.stderr.is_empty());
-    let mut settings = Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
+    let mut settings = tempdir_settings(tempdir.path());
     settings.add_filter(project_record.id.as_str(), "<project-id>");
     settings.bind(|| {
         assert_debug_snapshot!(output);

@@ -14,8 +14,6 @@ use camino::Utf8Path;
 use camino_tempfile::tempdir;
 #[cfg(target_os = "macos")]
 use cli::run_with_environment;
-#[cfg(target_os = "macos")]
-use insta::Settings;
 use insta::assert_debug_snapshot;
 use state::{Database, JobsLock};
 #[cfg(target_os = "macos")]
@@ -29,6 +27,8 @@ use crate::support;
 #[cfg(target_os = "macos")]
 use crate::support::daemon_fixture::run_with_daemon_fixture;
 use crate::support::run_pv;
+#[cfg(target_os = "macos")]
+use crate::support::tempdir_settings;
 
 #[cfg(target_os = "macos")]
 const RESOURCE: ResourceCliSpec = ResourceCliSpec {
@@ -263,10 +263,5 @@ fn assert_resource_snapshot(
     tempdir: &Utf8Path,
     snapshot: &impl std::fmt::Debug,
 ) {
-    let mut settings = Settings::clone_current();
-    settings.add_filter(tempdir.as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!(name, snapshot);
-    });
+    tempdir_settings(tempdir).bind(|| assert_debug_snapshot!(name, snapshot));
 }

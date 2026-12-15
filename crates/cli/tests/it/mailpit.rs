@@ -1,71 +1,13 @@
-use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::ffi::OsString;
-use std::io;
-use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::support::run_pv;
+use crate::support::{TestEnvironment, run_pv};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
-use cli::Environment;
 use state::testing::project_input;
 use state::{
     Database, ProjectManagedResourceInput, PvPaths, RuntimeObservedStatus, RuntimeSubject,
 };
-
-#[derive(Debug)]
-struct TestEnvironment {
-    home: PathBuf,
-    current_dir: PathBuf,
-    opened_urls: RefCell<Vec<String>>,
-}
-
-impl TestEnvironment {
-    fn new(home: &Utf8Path, current_dir: &Utf8Path) -> Self {
-        Self {
-            home: home.as_std_path().to_path_buf(),
-            current_dir: current_dir.as_std_path().to_path_buf(),
-            opened_urls: RefCell::new(Vec::new()),
-        }
-    }
-
-    fn opened_urls(&self) -> Vec<String> {
-        self.opened_urls.borrow().clone()
-    }
-}
-
-impl Environment for TestEnvironment {
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, platform::PlatformError> {
-        Err(platform::PlatformError::PrivilegedHelperUnavailable)
-    }
-
-    fn var_os(&self, _key: &str) -> Option<OsString> {
-        None
-    }
-
-    fn home_dir(&self) -> Option<PathBuf> {
-        Some(self.home.clone())
-    }
-
-    fn current_dir(&self) -> io::Result<PathBuf> {
-        Ok(self.current_dir.clone())
-    }
-
-    fn current_exe(&self) -> io::Result<PathBuf> {
-        Ok(PathBuf::from("/bin/pv"))
-    }
-
-    fn stdin_is_terminal(&self) -> bool {
-        false
-    }
-
-    fn open_url(&self, url: &str) -> io::Result<()> {
-        self.opened_urls.borrow_mut().push(url.to_string());
-
-        Ok(())
-    }
-}
 
 #[test]
 fn mailpit_open_opens_running_dashboard_without_mutating_state() -> anyhow::Result<()> {

@@ -155,10 +155,7 @@ fn hooks_trust_without_a_terminal_never_approves_or_links() -> Result<()> {
     assert!(database.recent_jobs()?.is_empty());
     assert!(!project.join("prepared").exists());
     assert!(!project.join("set-up").exists());
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(directory.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| assert_debug_snapshot!(output));
+    with_tempdir(directory.path(), || assert_debug_snapshot!(output));
     Ok(())
 }
 
@@ -179,10 +176,9 @@ fn hooks_trust_validates_config_and_handles_empty_hooks() -> Result<()> {
     assert_eq!(empty.code, Some(0));
     assert_eq!(automatic.code, Some(2));
     assert!(!PvPaths::for_home(&home).db().exists());
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(directory.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| assert_debug_snapshot!((missing, invalid, empty, automatic)));
+    with_tempdir(directory.path(), || {
+        assert_debug_snapshot!((missing, invalid, empty, automatic))
+    });
     Ok(())
 }
 
@@ -196,10 +192,7 @@ fn hooks_trust_refuses_an_active_update() -> Result<()> {
     let _lock = UpdateLock::acquire(&PvPaths::for_home(&home))?;
     let output = run_pv_in_dir_with_home(&["hooks:trust"], &project, &home)?;
     assert_eq!(output.code, Some(1));
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(directory.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| assert_debug_snapshot!(output));
+    with_tempdir(directory.path(), || assert_debug_snapshot!(output));
     Ok(())
 }
 
@@ -313,11 +306,8 @@ fn project_link_list_and_unlink_use_injected_home() -> Result<()> {
     let unlink = run_pv_in_dir_with_home(&["unlink", "acme-store.test"], &project, &home)?;
     let list_after_unlink = run_pv_in_dir_with_home(&["list"], &project, &home)?;
 
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!((link, list_after_link, unlink, list_after_unlink));
+    with_tempdir(tempdir.path(), || {
+        assert_debug_snapshot!((link, list_after_link, unlink, list_after_unlink))
     });
 
     Ok(())
@@ -344,7 +334,7 @@ fn project_link_runs_prepare_and_warns_about_setup_without_a_daemon() -> Result<
         .into_iter()
         .map(|job| (job.kind, job.status, job.summary))
         .collect::<Vec<_>>();
-    hook_snapshot(directory.path(), || assert_debug_snapshot!((output, jobs)));
+    with_tempdir(directory.path(), || assert_debug_snapshot!((output, jobs)));
     Ok(())
 }
 
@@ -374,7 +364,7 @@ fn project_link_prepare_failure_preserves_existing_state_and_skip_hooks_bypasses
         .into_iter()
         .map(|job| (job.kind, job.status, job.error))
         .collect::<Vec<_>>();
-    hook_snapshot(directory.path(), || {
+    with_tempdir(directory.path(), || {
         assert_debug_snapshot!((first, skipped, relink, jobs))
     });
     Ok(())
@@ -407,7 +397,7 @@ fn project_link_refuses_queued_daemon_hooks_unless_skipped() -> Result<()> {
         Some(JobStatus::Running)
     );
     assert_eq!(database.recent_jobs()?.len(), 1);
-    hook_snapshot(directory.path(), || {
+    with_tempdir(directory.path(), || {
         assert_debug_snapshot!((refused, without_hooks, skipped))
     });
     Ok(())
@@ -531,7 +521,7 @@ async fn project_link_during_daemon_prepare_stays_ordinary_after_prepare_finishe
         let mut settings = insta::Settings::clone_current();
         settings.add_filter(r"job_[0-9]+", "<reconciliation-job>");
         settings.bind(|| {
-            hook_snapshot(&root, || {
+            with_tempdir(&root, || {
                 assert_debug_snapshot!((
                     output,
                     discovered,
@@ -575,7 +565,7 @@ fn project_link_waits_on_the_accepted_coalesced_job_then_runs_setup() -> Result<
         .into_iter()
         .map(|job| (job.kind, job.status))
         .collect::<Vec<_>>();
-    hook_snapshot(directory.path(), || assert_debug_snapshot!((output, jobs)));
+    with_tempdir(directory.path(), || assert_debug_snapshot!((output, jobs)));
     Ok(())
 }
 
@@ -608,7 +598,7 @@ fn project_link_setup_failure_keeps_the_link_and_env_and_records_failure() -> Re
         .into_iter()
         .map(|job| (job.kind, job.status, job.error))
         .collect::<Vec<_>>();
-    hook_snapshot(directory.path(), || assert_debug_snapshot!((output, jobs)));
+    with_tempdir(directory.path(), || assert_debug_snapshot!((output, jobs)));
     Ok(())
 }
 
@@ -641,7 +631,7 @@ fn project_link_skipped_setup_does_not_clear_an_earlier_hook_failure() -> Result
         .into_iter()
         .map(|job| (job.kind, job.status, job.summary))
         .collect::<Vec<_>>();
-    hook_snapshot(directory.path(), || {
+    with_tempdir(directory.path(), || {
         assert_debug_snapshot!((output, jobs, &failure.error))
     });
     Ok(())
@@ -707,7 +697,7 @@ fn project_link_records_ctrl_c_during_prepare_and_reconciliation_retries() -> Re
             .collect::<Vec<_>>();
         outputs.push((phase, output, jobs));
     }
-    hook_snapshot(directory.path(), || assert_debug_snapshot!(outputs));
+    with_tempdir(directory.path(), || assert_debug_snapshot!(outputs));
     Ok(())
 }
 
@@ -838,7 +828,7 @@ fn project_link_runs_setup_after_successful_job_without_fresh_env_observation() 
         assert!(state::fs::path_entry_exists(&project.join("setup"))?);
         outputs.push(output);
     }
-    hook_snapshot(directory.path(), || assert_debug_snapshot!(outputs));
+    with_tempdir(directory.path(), || assert_debug_snapshot!(outputs));
     Ok(())
 }
 
@@ -863,7 +853,7 @@ fn project_link_without_setup_returns_while_the_accepted_job_is_running() -> Res
             .map(|job| job.status),
         Some(JobStatus::Running)
     );
-    hook_snapshot(directory.path(), || assert_debug_snapshot!(output));
+    with_tempdir(directory.path(), || assert_debug_snapshot!(output));
     Ok(())
 }
 
@@ -906,7 +896,7 @@ fn project_link_refuses_a_discovered_project_until_its_first_apply_without_readi
     assert_eq!(skipped.code, Some(0));
     assert!(!project.join("unexpected-prepare").exists());
     assert!(!project.join("unexpected-setup").exists());
-    hook_snapshot(directory.path(), || {
+    with_tempdir(directory.path(), || {
         assert_debug_snapshot!((refused, edited, skipped))
     });
     Ok(())
@@ -951,7 +941,7 @@ fn project_link_keeps_a_worktree_that_discovery_links_during_prepare() -> Result
     assert_ne!(refused.code, Some(0));
     assert_eq!(database.project_by_id(&linked.id)?, Some(linked));
     assert!(!project.join("unexpected-setup").exists());
-    hook_snapshot(directory.path(), || assert_debug_snapshot!(refused));
+    with_tempdir(directory.path(), || assert_debug_snapshot!(refused));
     Ok(())
 }
 
@@ -1025,7 +1015,7 @@ fn project_link_shows_hidden_characters_in_unapproved_commands() -> Result<()> {
     )?;
     let output = run_unapproved_hook_pv(&["link"], &project, &home)?;
     assert!(!project.join("hidden").exists());
-    hook_snapshot(directory.path(), || assert_debug_snapshot!(output));
+    with_tempdir(directory.path(), || assert_debug_snapshot!(output));
     Ok(())
 }
 
@@ -1056,7 +1046,7 @@ fn project_link_skips_hooks_until_every_command_is_approved() -> Result<()> {
     let changed = run_unapproved_hook_pv(&["link"], &project, &home)?;
     assert_eq!(changed.code, Some(0));
     assert!(!project.join("prepared").exists());
-    hook_snapshot(directory.path(), || {
+    with_tempdir(directory.path(), || {
         assert_debug_snapshot!((unapproved, changed))
     });
     Ok(())
@@ -1106,7 +1096,7 @@ fn project_link_skips_setup_after_failed_job_even_with_successful_env_observatio
             .collect::<Vec<_>>();
         outputs.push((output, jobs));
     }
-    hook_snapshot(directory.path(), || assert_debug_snapshot!(outputs));
+    with_tempdir(directory.path(), || assert_debug_snapshot!(outputs));
     Ok(())
 }
 
@@ -1215,7 +1205,7 @@ async fn project_link_skip_hooks_still_runs_discovered_first_setup_in_the_daemon
         let mut settings = insta::Settings::clone_current();
         settings.add_filter(r"job_[0-9]+", "<reconciliation-job>");
         settings.bind(|| {
-            hook_snapshot(&root, || {
+            with_tempdir(&root, || {
                 assert_debug_snapshot!((refused, skipped, setup_count))
             })
         });
@@ -1286,7 +1276,7 @@ fn run_unapproved_hook_pv(
     })
 }
 
-fn hook_snapshot(directory: &Utf8Path, assert: impl FnOnce()) {
+fn with_tempdir(directory: &Utf8Path, assert: impl FnOnce()) {
     let mut settings = insta::Settings::clone_current();
     settings.add_filter(directory.as_str(), "<tempdir>");
     settings.add_filter("/private<tempdir>", "<tempdir>");
@@ -1385,12 +1375,7 @@ fn project_link_accepts_relative_path_arguments() -> Result<()> {
     let link = run_pv_in_dir_with_home(&["link", "../Acme Store"], &work, &home)?;
     let list = run_pv_in_dir_with_home(&["list"], &work, &home)?;
 
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!((link, list));
-    });
+    with_tempdir(tempdir.path(), || assert_debug_snapshot!((link, list)));
 
     Ok(())
 }
@@ -1409,13 +1394,7 @@ fn project_init_prints_detected_laravel_config_without_writing() -> Result<()> {
     assert!(!path_exists(&project.join("pv.yml"))?);
     assert!(!path_exists(&project.join("pv.yaml"))?);
     assert!(!output.stdout.contains("Vite config"));
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!(output);
-        Ok::<(), anyhow::Error>(())
-    })?;
+    with_tempdir(tempdir.path(), || assert_debug_snapshot!(output));
 
     Ok(())
 }
@@ -1432,12 +1411,7 @@ fn project_init_yes_writes_detected_laravel_config() -> Result<()> {
 
     assert_eq!(output.code, Some(0));
     assert!(output.stderr.is_empty());
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!((output, config));
-    });
+    with_tempdir(tempdir.path(), || assert_debug_snapshot!((output, config)));
 
     Ok(())
 }
@@ -1471,12 +1445,7 @@ fn project_init_accepts_relative_target_path_arguments() -> Result<()> {
     let output = run_pv_in_dir_with_home(&["init", "../Acme Store", "--yes"], &work, &home)?;
     let config = fs_err::read_to_string(project.join("pv.yml"))?;
 
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!((output, config));
-    });
+    with_tempdir(tempdir.path(), || assert_debug_snapshot!((output, config)));
 
     Ok(())
 }
@@ -1496,12 +1465,7 @@ fn project_init_updates_existing_pv_yaml_without_creating_pv_yml() -> Result<()>
     let config = fs_err::read_to_string(project.join("pv.yaml"))?;
 
     assert!(!path_exists(&project.join("pv.yml"))?);
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!((output, config));
-    });
+    with_tempdir(tempdir.path(), || assert_debug_snapshot!((output, config)));
 
     Ok(())
 }
@@ -1521,12 +1485,7 @@ fn project_init_rejects_conflicting_config_files_without_writing() -> Result<()>
 
     assert_eq!(fs_err::read_to_string(project.join("pv.yml"))?, preferred);
     assert_eq!(fs_err::read_to_string(project.join("pv.yaml"))?, alternate);
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!(output);
-    });
+    with_tempdir(tempdir.path(), || assert_debug_snapshot!(output));
 
     Ok(())
 }
@@ -1543,12 +1502,7 @@ fn project_init_rejects_invalid_existing_config_without_writing() -> Result<()> 
     let output = run_pv_in_dir_with_home(&["init", "--yes"], &project, &home)?;
 
     assert_eq!(fs_err::read_to_string(project.join("pv.yml"))?, config);
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!(output);
-    });
+    with_tempdir(tempdir.path(), || assert_debug_snapshot!(output));
 
     Ok(())
 }
@@ -1567,11 +1521,8 @@ fn project_list_shows_project_and_mode_for_served_and_resource_only_projects() -
     let link_resource_only = run_pv_in_dir_with_home(&["link"], &resource_only, &home)?;
     let list = run_pv_in_dir_with_home(&["list"], &resource_only, &home)?;
 
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!((link_served, link_resource_only, list));
+    with_tempdir(tempdir.path(), || {
+        assert_debug_snapshot!((link_served, link_resource_only, list))
     });
 
     Ok(())
@@ -1589,37 +1540,7 @@ fn project_list_reports_invalid_linked_config() -> Result<()> {
     fs_err::write(project.join("pv.yml"), "unexpected: true\n")?;
     let list = run_pv_in_dir_with_home(&["list"], &project, &home)?;
 
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!((link, list));
-    });
-
-    Ok(())
-}
-
-#[test]
-fn project_list_reports_removed_hostnames_config_key() -> Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("Acme Store");
-    fs_err::create_dir_all(&project)?;
-    fs_err::write(project.join("pv.yml"), "php: 8.4\n")?;
-
-    let link = run_pv_in_dir_with_home(&["link"], &project, &home)?;
-    fs_err::write(
-        project.join("pv.yml"),
-        "php: 8.4\nhostnames:\n  - api.acme-store.test\n",
-    )?;
-    let list = run_pv_in_dir_with_home(&["list"], &project, &home)?;
-
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!((link, list));
-    });
+    with_tempdir(tempdir.path(), || assert_debug_snapshot!((link, list)));
 
     Ok(())
 }
@@ -1666,11 +1587,8 @@ fn project_list_reports_env_observed_status() -> Result<()> {
     )?;
     let list_failed = run_pv_in_dir_with_home(&["list"], &project, &home)?;
 
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!((link, list_pending, list_rendered, list_warning, list_failed));
+    with_tempdir(tempdir.path(), || {
+        assert_debug_snapshot!((link, list_pending, list_rendered, list_warning, list_failed))
     });
 
     Ok(())
@@ -1713,12 +1631,7 @@ fn project_list_reports_ignored_php_extensions() -> Result<()> {
 
     let list = run_pv_in_dir_with_home(&["list"], &project, &home)?;
 
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!((link, list));
-    });
+    with_tempdir(tempdir.path(), || assert_debug_snapshot!((link, list)));
 
     Ok(())
 }
@@ -1767,10 +1680,7 @@ fn project_list_clears_stale_env_status_without_mappings() -> Result<()> {
     )?;
     let list_stale_failed = run_pv_in_dir_with_home(&["list"], &project, &home)?;
 
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
+    with_tempdir(tempdir.path(), || {
         assert_debug_snapshot!((
             link,
             list_initial,
@@ -1804,12 +1714,7 @@ redis:
     )?;
     let list = run_pv_in_dir_with_home(&["list"], &project, &home)?;
 
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!((link, list));
-    });
+    with_tempdir(tempdir.path(), || assert_debug_snapshot!((link, list)));
 
     Ok(())
 }

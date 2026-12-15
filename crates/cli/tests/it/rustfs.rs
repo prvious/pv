@@ -1,75 +1,16 @@
-use std::cell::RefCell;
-use std::ffi::OsString;
-use std::io;
 use std::net::TcpListener;
-use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::support::run_pv;
-use camino::Utf8Path;
+use crate::support::{TestEnvironment, run_pv};
 use camino_tempfile::tempdir;
-use cli::Environment;
 use insta::assert_debug_snapshot;
 use state::{Database, PortRequest, PvPaths, RuntimeObservedStatus, RuntimeSubject};
-
-#[derive(Debug)]
-struct TestEnvironment {
-    home: PathBuf,
-    current_dir: PathBuf,
-    opened_urls: RefCell<Vec<String>>,
-}
-
-impl TestEnvironment {
-    fn new(home: &Utf8Path) -> Self {
-        Self {
-            home: home.as_std_path().to_path_buf(),
-            current_dir: home.as_std_path().to_path_buf(),
-            opened_urls: RefCell::new(Vec::new()),
-        }
-    }
-
-    fn opened_urls(&self) -> Vec<String> {
-        self.opened_urls.borrow().clone()
-    }
-}
-
-impl Environment for TestEnvironment {
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, platform::PlatformError> {
-        Err(platform::PlatformError::PrivilegedHelperUnavailable)
-    }
-
-    fn var_os(&self, _key: &str) -> Option<OsString> {
-        None
-    }
-
-    fn home_dir(&self) -> Option<PathBuf> {
-        Some(self.home.clone())
-    }
-
-    fn current_dir(&self) -> io::Result<PathBuf> {
-        Ok(self.current_dir.clone())
-    }
-
-    fn current_exe(&self) -> io::Result<PathBuf> {
-        Ok(PathBuf::from("/bin/pv"))
-    }
-
-    fn stdin_is_terminal(&self) -> bool {
-        false
-    }
-
-    fn open_url(&self, url: &str) -> io::Result<()> {
-        self.opened_urls.borrow_mut().push(url.to_string());
-
-        Ok(())
-    }
-}
 
 #[test]
 fn rustfs_open_reports_not_running_without_observed_runtime() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
-    let environment = TestEnvironment::new(&home);
+    let environment = TestEnvironment::at(&home);
 
     let output = run_pv(&["rustfs:open"], &environment)?;
 
@@ -89,7 +30,7 @@ fn rustfs_open_does_not_open_stale_observed_runtime() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::new(&home);
+    let environment = TestEnvironment::at(&home);
     let stale_console_port = pv_fake::port()?;
     seed_running_rustfs_console(&paths, stale_console_port)?;
 
@@ -108,7 +49,7 @@ fn rustfs_open_aliases_open_live_console_port() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::new(&home);
+    let environment = TestEnvironment::at(&home);
     let console_port = pv_fake::port()?;
     let _console = TcpListener::bind(("127.0.0.1", console_port))?;
     let console_url = format!("http://127.0.0.1:{console_port}");

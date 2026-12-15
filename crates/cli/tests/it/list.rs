@@ -1,76 +1,16 @@
-use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::ffi::OsString;
-use std::io;
-use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::support::{RunOutput, run_pv};
+use crate::support::{RunOutput, TestEnvironment, run_pv, tempdir_settings};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
-use cli::Environment;
-use insta::{Settings, assert_debug_snapshot, assert_snapshot};
+use insta::{assert_debug_snapshot, assert_snapshot};
 use state::testing::project_input;
 use state::{
     Database, ManagedResourceTrackInstallInput, PortRequest, ProjectEnvObservedStatus,
     ProjectEnvObservedWarningInput, ProjectManagedResourceInput, ProjectMode, PvPaths,
     RuntimeObservedStatus, RuntimeSubject,
 };
-
-#[derive(Debug)]
-struct TestEnvironment {
-    home: PathBuf,
-    current_dir: PathBuf,
-    terminal_width: Cell<Option<usize>>,
-}
-
-impl TestEnvironment {
-    fn new(home: &Utf8Path, current_dir: &Utf8Path) -> Self {
-        Self {
-            home: home.as_std_path().to_path_buf(),
-            current_dir: current_dir.as_std_path().to_path_buf(),
-            terminal_width: Cell::new(None),
-        }
-    }
-}
-
-impl Environment for TestEnvironment {
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, platform::PlatformError> {
-        Err(platform::PlatformError::PrivilegedHelperUnavailable)
-    }
-
-    fn var_os(&self, _key: &str) -> Option<OsString> {
-        None
-    }
-
-    fn home_dir(&self) -> Option<PathBuf> {
-        Some(self.home.clone())
-    }
-
-    fn current_dir(&self) -> io::Result<PathBuf> {
-        Ok(self.current_dir.clone())
-    }
-
-    fn current_exe(&self) -> io::Result<PathBuf> {
-        Ok(PathBuf::from("/bin/pv"))
-    }
-
-    fn stdout_is_terminal(&self) -> bool {
-        self.terminal_width.get().is_some()
-    }
-
-    fn terminal_width(&self) -> Option<usize> {
-        self.terminal_width.get()
-    }
-
-    fn stdin_is_terminal(&self) -> bool {
-        false
-    }
-
-    fn open_url(&self, _url: &str) -> io::Result<()> {
-        Ok(())
-    }
-}
 
 #[test]
 fn list_json_outputs_linked_projects() -> anyhow::Result<()> {
@@ -297,7 +237,7 @@ fn resource_list_json_outputs_installed_tracks_and_aliases() -> anyhow::Result<(
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::new(&home, &home);
+    let environment = TestEnvironment::at(&home);
     seed_resource_tracks(&paths)?;
     let commands = [
         "php:list",
@@ -403,13 +343,6 @@ fn seed_resource_tracks(paths: &PvPaths) -> anyhow::Result<()> {
     )?;
 
     Ok(())
-}
-
-fn tempdir_settings(tempdir: &Utf8Path) -> Settings {
-    let mut settings = Settings::clone_current();
-    settings.add_filter(tempdir.as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings
 }
 
 fn assert_list_json_snapshot(

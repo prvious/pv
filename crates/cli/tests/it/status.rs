@@ -1,12 +1,11 @@
 #![cfg(target_os = "macos")]
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::support::{run_pv, seed_worktree_discovery};
+use crate::support::{run_pv, seed_worktree_discovery, tempdir_settings};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use cli::Environment;
@@ -56,14 +55,6 @@ impl TestEnvironment {
 }
 
 impl Environment for TestEnvironment {
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, platform::PlatformError> {
-        Err(platform::PlatformError::PrivilegedHelperUnavailable)
-    }
-
-    fn var_os(&self, _key: &str) -> Option<OsString> {
-        None
-    }
-
     fn home_dir(&self) -> Option<PathBuf> {
         Some(self.home.clone())
     }
@@ -82,14 +73,6 @@ impl Environment for TestEnvironment {
 
     fn terminal_width(&self) -> Option<usize> {
         self.terminal_width
-    }
-
-    fn stdin_is_terminal(&self) -> bool {
-        false
-    }
-
-    fn open_url(&self, _url: &str) -> io::Result<()> {
-        Ok(())
     }
 
     fn daemon_registration_path(&self) -> PathBuf {
@@ -600,9 +583,7 @@ fn assert_status_snapshot(name: &'static str, tempdir: &Utf8Path, snapshot: impl
 }
 
 fn status_settings(tempdir: &Utf8Path) -> Settings {
-    let mut settings = Settings::clone_current();
-    settings.add_filter(tempdir.as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
+    let mut settings = tempdir_settings(tempdir);
     settings.add_filter(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", "<timestamp>");
     settings
 }

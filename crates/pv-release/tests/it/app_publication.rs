@@ -32,6 +32,13 @@ fn stage_app_publication_writes_app_layout_and_upload_plan() -> Result<()> {
     let fixture = AppPublicationFixture::new()?;
     fixture.write_valid_inputs()?;
     fixture.write_managed_resource_sentinels()?;
+    // A duplicate basename elsewhere must never win over the exact object key.
+    write_bytes(
+        &fixture
+            .source_binaries
+            .join("unrelated/pv/0.2.0/pv-darwin-arm64"),
+        b"wrong duplicate arm64",
+    )?;
 
     let expected_plan = expected_publication_plan()?;
     assert_snapshot!(expected_plan);
@@ -58,6 +65,10 @@ fn stage_app_publication_writes_app_layout_and_upload_plan() -> Result<()> {
         assert!(path_exists(&stage.join(expected_path)));
     }
 
+    assert_eq!(
+        fs_err::read_to_string(stage.join("pv/0.2.0/pv-darwin-arm64"))?,
+        "pv arm64"
+    );
     for (managed_resource_key, expected_content) in managed_resource_sentinels() {
         assert_eq!(
             fs_err::read_to_string(stage.join(managed_resource_key))?,
@@ -151,31 +162,6 @@ fn stage_app_publication_rejects_record_from_different_source_run() -> Result<()
 
     assert_debug_snapshot!(command_failure(&output, fixture.root()));
     assert!(!path_exists(fixture.stage()));
-
-    Ok(())
-}
-
-#[test]
-fn stage_app_publication_uses_exact_object_key_paths_for_binaries() -> Result<()> {
-    let fixture = AppPublicationFixture::new()?;
-    fixture.write_valid_inputs()?;
-    write_bytes(
-        &fixture
-            .source_binaries
-            .join("unrelated/pv/0.2.0/pv-darwin-arm64"),
-        b"wrong duplicate arm64",
-    )?;
-
-    let output = run_stage_app_publication(&fixture)?;
-    if !output.status.success() {
-        assert_debug_snapshot!(command_failure(&output, fixture.root()));
-        bail!("stage-app-publication should ignore unrelated duplicate basenames");
-    }
-
-    assert_eq!(
-        fs_err::read_to_string(fixture.stage.join("pv/0.2.0/pv-darwin-arm64"))?,
-        "pv arm64"
-    );
 
     Ok(())
 }

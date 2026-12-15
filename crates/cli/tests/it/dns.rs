@@ -1,7 +1,6 @@
 #![cfg(target_os = "macos")]
 
 use std::cell::{Cell, RefCell};
-use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -35,14 +34,6 @@ impl TestEnvironment {
 }
 
 impl Environment for TestEnvironment {
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, platform::PlatformError> {
-        Err(platform::PlatformError::PrivilegedHelperUnavailable)
-    }
-
-    fn var_os(&self, _key: &str) -> Option<OsString> {
-        None
-    }
-
     fn home_dir(&self) -> Option<PathBuf> {
         Some(self.home.clone())
     }
@@ -61,14 +52,6 @@ impl Environment for TestEnvironment {
 
     fn terminal_width(&self) -> Option<usize> {
         self.terminal_width.get()
-    }
-
-    fn stdin_is_terminal(&self) -> bool {
-        false
-    }
-
-    fn open_url(&self, _url: &str) -> io::Result<()> {
-        Ok(())
     }
 
     fn inspect_system_resolver(

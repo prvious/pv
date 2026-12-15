@@ -1,81 +1,16 @@
-use std::ffi::OsString;
-use std::io;
-use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::support::run_pv;
-use camino::Utf8Path;
+use crate::support::{TestEnvironment, run_pv};
 use camino_tempfile::tempdir;
-use cli::Environment;
 use insta::{Settings, assert_debug_snapshot, assert_snapshot};
 use state::{Database, PvPaths};
-
-#[derive(Debug)]
-struct TestEnvironment {
-    home: PathBuf,
-    current_dir: PathBuf,
-    terminal_width: Option<usize>,
-}
-
-impl TestEnvironment {
-    fn new(home: &Utf8Path) -> Self {
-        Self {
-            home: home.as_std_path().to_path_buf(),
-            current_dir: home.as_std_path().to_path_buf(),
-            terminal_width: None,
-        }
-    }
-
-    fn on_terminal(mut self, width: usize) -> Self {
-        self.terminal_width = Some(width);
-        self
-    }
-}
-
-impl Environment for TestEnvironment {
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, platform::PlatformError> {
-        Err(platform::PlatformError::PrivilegedHelperUnavailable)
-    }
-
-    fn var_os(&self, _key: &str) -> Option<OsString> {
-        None
-    }
-
-    fn home_dir(&self) -> Option<PathBuf> {
-        Some(self.home.clone())
-    }
-
-    fn current_dir(&self) -> io::Result<PathBuf> {
-        Ok(self.current_dir.clone())
-    }
-
-    fn current_exe(&self) -> io::Result<PathBuf> {
-        Ok(PathBuf::from("/bin/pv"))
-    }
-
-    fn stdout_is_terminal(&self) -> bool {
-        self.terminal_width.is_some()
-    }
-
-    fn terminal_width(&self) -> Option<usize> {
-        self.terminal_width
-    }
-
-    fn stdin_is_terminal(&self) -> bool {
-        false
-    }
-
-    fn open_url(&self, _url: &str) -> io::Result<()> {
-        Ok(())
-    }
-}
 
 #[test]
 fn jobs_lists_empty_history() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::new(&home);
+    let environment = TestEnvironment::at(&home);
 
     let output = run_pv(&["jobs"], &environment)?;
 
@@ -92,7 +27,7 @@ fn jobs_lists_recent_history() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::new(&home);
+    let environment = TestEnvironment::at(&home);
     seed_jobs(&paths)?;
 
     let output = run_pv(&["jobs"], &environment)?;
@@ -111,17 +46,17 @@ fn jobs_on_a_terminal_render_a_report_table() -> anyhow::Result<()> {
     let paths = PvPaths::for_home(home.clone());
     let empty = run_pv(
         &["jobs", "--no-color"],
-        &TestEnvironment::new(&home).on_terminal(80),
+        &TestEnvironment::at(&home).on_terminal(80),
     )?;
     seed_jobs(&paths)?;
 
     let wide = run_pv(
         &["jobs", "--no-color"],
-        &TestEnvironment::new(&home).on_terminal(140),
+        &TestEnvironment::at(&home).on_terminal(140),
     )?;
     let narrow = run_pv(
         &["jobs", "--no-color"],
-        &TestEnvironment::new(&home).on_terminal(80),
+        &TestEnvironment::at(&home).on_terminal(80),
     )?;
 
     for output in [&empty, &wide, &narrow] {
@@ -144,7 +79,7 @@ fn jobs_json_lists_recent_history() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::new(&home);
+    let environment = TestEnvironment::at(&home);
     seed_jobs(&paths)?;
 
     let output = run_pv(&["jobs", "--json"], &environment)?;

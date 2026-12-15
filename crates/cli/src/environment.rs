@@ -10,7 +10,9 @@ use console::Term;
 use crate::prompt::{Answer, Prompt};
 
 pub trait Environment {
-    fn var_os(&self, key: &str) -> Option<OsString>;
+    fn var_os(&self, _key: &str) -> Option<OsString> {
+        None
+    }
 
     fn home_dir(&self) -> Option<PathBuf>;
 
@@ -18,7 +20,9 @@ pub trait Environment {
 
     fn current_exe(&self) -> io::Result<PathBuf>;
 
-    fn stdin_is_terminal(&self) -> bool;
+    fn stdin_is_terminal(&self) -> bool {
+        false
+    }
 
     fn stdout_is_terminal(&self) -> bool {
         false
@@ -47,7 +51,12 @@ pub trait Environment {
         let _enabled = enabled;
     }
 
-    fn open_url(&self, url: &str) -> io::Result<()>;
+    fn open_url(&self, _url: &str) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "opening URLs is not available in this environment",
+        ))
+    }
 
     fn exec(&self, program: &Path, args: &[String]) -> io::Result<ExitCode> {
         let _program = program;
@@ -128,7 +137,9 @@ pub trait Environment {
         Ok(())
     }
 
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, platform::PlatformError>;
+    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, platform::PlatformError> {
+        Err(platform::PlatformError::PrivilegedHelperUnavailable)
+    }
 
     /// Linux: PV's kernel setting for ports 80 and 443.
     #[cfg(target_os = "linux")]
@@ -456,12 +467,6 @@ mod tests {
     }
 
     impl Environment for TestEnvironment {
-        fn inspect_low_ports(
-            &self,
-        ) -> Result<platform::LowPortInspection, platform::PlatformError> {
-            Err(platform::PlatformError::PrivilegedHelperUnavailable)
-        }
-
         fn var_os(&self, key: &str) -> Option<OsString> {
             self.vars.get(key).cloned()
         }
@@ -476,14 +481,6 @@ mod tests {
 
         fn current_exe(&self) -> io::Result<PathBuf> {
             Ok(PathBuf::new())
-        }
-
-        fn stdin_is_terminal(&self) -> bool {
-            false
-        }
-
-        fn open_url(&self, _url: &str) -> io::Result<()> {
-            Ok(())
         }
     }
 

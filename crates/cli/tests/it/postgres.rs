@@ -1,10 +1,11 @@
+use crate::support::tempdir_settings;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::Context;
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
-use insta::{Settings, assert_debug_snapshot};
+use insta::assert_debug_snapshot;
 use protocol::{DaemonCommand, DaemonEvent, DaemonRequest, DaemonResponse, write_line};
 use state::Database;
 use support::resource_cli::{
@@ -292,10 +293,5 @@ fn assert_resource_snapshot(
     tempdir: &Utf8Path,
     snapshot: &impl std::fmt::Debug,
 ) {
-    let mut settings = Settings::clone_current();
-    settings.add_filter(tempdir.as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!(name, snapshot);
-    });
+    tempdir_settings(tempdir).bind(|| assert_debug_snapshot!(name, snapshot));
 }

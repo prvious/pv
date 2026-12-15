@@ -1,4 +1,5 @@
 //! PHP and Composer launch the same PHP installations and share the same lock contract.
+use crate::support::tempdir_settings;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -84,10 +85,6 @@ fn exec_env_snapshot(env: &[(OsString, OsString)]) -> Vec<(String, String)> {
 }
 
 impl Environment for TestEnvironment {
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, platform::PlatformError> {
-        Err(platform::PlatformError::PrivilegedHelperUnavailable)
-    }
-
     fn var_os(&self, key: &str) -> Option<OsString> {
         self.vars.get(key).cloned()
     }
@@ -140,10 +137,6 @@ impl Environment for TestEnvironment {
         };
 
         Ok(Answer::Confirmed(default))
-    }
-
-    fn open_url(&self, _url: &str) -> io::Result<()> {
-        Ok(())
     }
 
     fn exec(&self, program: &Path, args: &[String]) -> io::Result<ExitCode> {
@@ -480,8 +473,5 @@ pub(crate) fn with_tempdir_filters(
     root: &Utf8Path,
     assertions: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(root.as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(assertions)
+    tempdir_settings(root).bind(assertions)
 }

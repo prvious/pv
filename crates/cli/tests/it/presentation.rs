@@ -3,6 +3,7 @@
 //! follows `NO_COLOR` and `--no-color`, and stdout and stderr keep their
 //! roles, each rendered for its own destination.
 
+use crate::support::tempdir_settings;
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::io;
@@ -13,7 +14,7 @@ use crate::support::run_pv;
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use cli::{Answer, Environment, Prompt, PromptKind};
-use insta::{Settings, assert_debug_snapshot};
+use insta::assert_debug_snapshot;
 
 const ESCAPE: char = '\u{1b}';
 
@@ -60,10 +61,6 @@ impl TestEnvironment {
 }
 
 impl Environment for TestEnvironment {
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, platform::PlatformError> {
-        Err(platform::PlatformError::PrivilegedHelperUnavailable)
-    }
-
     fn var_os(&self, key: &str) -> Option<OsString> {
         (key == "NO_COLOR" && self.terminals.no_color_env).then(|| OsString::from("1"))
     }
@@ -106,10 +103,6 @@ impl Environment for TestEnvironment {
             .push((prompt.message.to_string(), default));
 
         Ok(Answer::Confirmed(default))
-    }
-
-    fn open_url(&self, _url: &str) -> io::Result<()> {
-        Ok(())
     }
 }
 
@@ -273,12 +266,7 @@ fn stdout_carries_results_and_stderr_carries_diagnostics_on_a_terminal() -> anyh
         &TestEnvironment::new(&home, tempdir.path(), uncolored),
     )?;
 
-    let mut settings = Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!((link, unlink));
-    });
+    tempdir_settings(tempdir.path()).bind(|| assert_debug_snapshot!((link, unlink)));
 
     Ok(())
 }

@@ -1,7 +1,6 @@
 #![cfg(target_os = "linux")]
 
 use std::cell::{Cell, RefCell};
-use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -43,10 +42,6 @@ impl TestEnvironment {
 }
 
 impl Environment for TestEnvironment {
-    fn var_os(&self, _key: &str) -> Option<OsString> {
-        None
-    }
-
     fn home_dir(&self) -> Option<PathBuf> {
         Some(self.home.as_std_path().to_owned())
     }
@@ -59,14 +54,6 @@ impl Environment for TestEnvironment {
         Ok(PvPaths::for_home(&self.home)
             .active_pv_binary()
             .into_std_path_buf())
-    }
-
-    fn stdin_is_terminal(&self) -> bool {
-        false
-    }
-
-    fn open_url(&self, _url: &str) -> io::Result<()> {
-        Ok(())
     }
 
     fn enable_daemon_registration(&self, _path: &Utf8Path) -> Result<(), PlatformError> {
@@ -111,10 +98,6 @@ impl Environment for TestEnvironment {
 
     fn os_release_path(&self) -> PathBuf {
         self.home.join("etc/os-release").into_std_path_buf()
-    }
-
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, PlatformError> {
-        Err(PlatformError::PrivilegedHelperUnavailable)
     }
 
     fn privileged_helper_status(&self) -> Result<platform::PrivilegedHelperStatus, PlatformError> {

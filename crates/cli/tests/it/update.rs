@@ -2,7 +2,6 @@
 mod update_tests {
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
-    use std::ffi::OsString;
 
     use fs_err::File;
     use std::fs::Permissions;
@@ -207,16 +206,6 @@ mod update_tests {
             Ok(None)
         }
 
-        fn inspect_low_ports(
-            &self,
-        ) -> Result<platform::LowPortInspection, platform::PlatformError> {
-            Err(platform::PlatformError::PrivilegedHelperUnavailable)
-        }
-
-        fn var_os(&self, _key: &str) -> Option<OsString> {
-            None
-        }
-
         fn home_dir(&self) -> Option<PathBuf> {
             Some(self.home.clone())
         }
@@ -235,14 +224,6 @@ mod update_tests {
 
         fn terminal_width(&self) -> Option<usize> {
             self.terminal_width.get()
-        }
-
-        fn stdin_is_terminal(&self) -> bool {
-            false
-        }
-
-        fn open_url(&self, _url: &str) -> io::Result<()> {
-            Ok(())
         }
 
         fn exec(&self, program: &Path, args: &[String]) -> io::Result<ExitCode> {

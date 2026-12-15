@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 
+use crate::support::tempdir_settings;
 use std::cell::RefCell;
-use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 
@@ -11,8 +11,8 @@ use camino_tempfile::tempdir;
 use cli::Environment;
 use insta::{Settings, assert_debug_snapshot};
 use platform::{
-    KeychainCertificate, LowPortInspection, PlatformError, PrivilegedHelperStatus, ResolverConfig,
-    ResolverFileState, SYSTEM_RESOLVER_TEST_PATH,
+    KeychainCertificate, PlatformError, PrivilegedHelperStatus, ResolverConfig, ResolverFileState,
+    SYSTEM_RESOLVER_TEST_PATH,
 };
 use serde_json::{Value, json};
 use state::{Database, PortOwner, PvPaths};
@@ -48,9 +48,6 @@ impl TestEnvironment {
 }
 
 impl Environment for TestEnvironment {
-    fn var_os(&self, _key: &str) -> Option<OsString> {
-        None
-    }
     fn home_dir(&self) -> Option<PathBuf> {
         Some(self.home.as_std_path().to_owned())
     }
@@ -59,12 +56,6 @@ impl Environment for TestEnvironment {
     }
     fn current_exe(&self) -> io::Result<PathBuf> {
         Ok(self.paths().active_pv_binary().into_std_path_buf())
-    }
-    fn stdin_is_terminal(&self) -> bool {
-        false
-    }
-    fn open_url(&self, _url: &str) -> io::Result<()> {
-        Ok(())
     }
 
     fn inspect_system_resolver(&self, _expected: Option<&ResolverConfig>) -> ResolverFileState {
@@ -88,9 +79,6 @@ impl Environment for TestEnvironment {
         Ok(())
     }
 
-    fn inspect_low_ports(&self) -> Result<LowPortInspection, PlatformError> {
-        Err(PlatformError::PrivilegedHelperUnavailable)
-    }
     fn privileged_helper_status(&self) -> Result<PrivilegedHelperStatus, PlatformError> {
         Err(PlatformError::PrivilegedHelperUnavailable)
     }
@@ -152,9 +140,7 @@ fn dns_port(paths: &PvPaths) -> Result<Option<u16>> {
 }
 
 fn snapshot_settings(directory: &Utf8Path, ports: &[u16]) -> Settings {
-    let mut settings = Settings::clone_current();
-    settings.add_filter(directory.as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
+    let mut settings = tempdir_settings(directory);
     for (index, port) in ports.iter().enumerate() {
         let replacement = if index == 0 {
             "<dns-port>"

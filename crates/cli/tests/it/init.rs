@@ -1,83 +1,19 @@
-use std::ffi::OsString;
-use std::io::{self};
+use crate::support::tempdir_settings;
+use std::io;
 use std::iter::repeat_n;
-use std::path::PathBuf;
 use std::process::ExitCode;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
-use cli::{Answer, Environment, Prompt, run_with_environment};
+use cli::{Answer, run_with_environment};
 use config::ProjectConfig;
 use insta::{assert_debug_snapshot, assert_snapshot};
 
-use crate::support::prompts;
-
-use prompts::{ScriptedPrompts, Step};
+use crate::support::TestEnvironment;
+use crate::support::prompts::Step;
 
 /// Chooses Edit at "Use these selections?".
 const EDIT: Step = Step::Answer(Answer::Selected(2));
-
-/// Prompts on a terminal while stdout stays plain.
-#[derive(Debug)]
-struct TestEnvironment {
-    current_dir: PathBuf,
-    prompts: ScriptedPrompts,
-}
-
-impl TestEnvironment {
-    fn interactive(current_dir: &Utf8Path, steps: impl IntoIterator<Item = Step>) -> Self {
-        Self {
-            current_dir: current_dir.as_std_path().to_path_buf(),
-            prompts: ScriptedPrompts::new(steps),
-        }
-    }
-}
-
-impl Environment for TestEnvironment {
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, platform::PlatformError> {
-        Err(platform::PlatformError::PrivilegedHelperUnavailable)
-    }
-
-    fn var_os(&self, _key: &str) -> Option<OsString> {
-        None
-    }
-
-    fn home_dir(&self) -> Option<PathBuf> {
-        Some(self.current_dir.clone())
-    }
-
-    fn current_dir(&self) -> io::Result<PathBuf> {
-        Ok(self.current_dir.clone())
-    }
-
-    fn current_exe(&self) -> io::Result<PathBuf> {
-        Ok(PathBuf::from("/bin/pv"))
-    }
-
-    fn stdin_is_terminal(&self) -> bool {
-        true
-    }
-
-    fn stdout_is_terminal(&self) -> bool {
-        false
-    }
-
-    fn stderr_is_terminal(&self) -> bool {
-        true
-    }
-
-    fn terminal_width(&self) -> Option<usize> {
-        Some(80)
-    }
-
-    fn prompt(&self, prompt: &Prompt<'_>) -> io::Result<Answer> {
-        self.prompts.ask(prompt)
-    }
-
-    fn open_url(&self, _url: &str) -> io::Result<()> {
-        Ok(())
-    }
-}
 
 #[derive(Debug)]
 #[expect(
@@ -98,7 +34,7 @@ fn init_yes_preserves_proxy_config_without_suggesting_vite_https() -> anyhow::Re
     let config_path = project.join("pv.yml");
     let original = "serve: false\nproxy: 3000\n";
     fs_err::write(&config_path, original)?;
-    let environment = TestEnvironment::interactive(&project, []);
+    let environment = TestEnvironment::at(&project).interactive([]);
 
     let session = run_init(&["--yes"], &environment)?;
 
@@ -119,7 +55,7 @@ fn init_yes_preserves_proxy_config_without_suggesting_vite_https() -> anyhow::Re
 fn init_interactive_accepts_defaults_and_writes_config() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let project = laravel_project(tempdir.path())?;
-    let environment = TestEnvironment::interactive(&project, [Step::Accept, Step::Accept]);
+    let environment = TestEnvironment::at(&project).interactive([Step::Accept, Step::Accept]);
 
     let session = run_init(&[], &environment)?;
 
@@ -141,7 +77,8 @@ fn init_interactive_accepts_defaults_and_writes_config() -> anyhow::Result<()> {
 fn init_interactive_initial_cancel_leaves_new_project_unchanged() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let project = laravel_project(tempdir.path())?;
-    let environment = TestEnvironment::interactive(&project, [Step::Answer(Answer::Selected(1))]);
+    let environment =
+        TestEnvironment::at(&project).interactive([Step::Answer(Answer::Selected(1))]);
 
     let session = run_init(&[], &environment)?;
 
@@ -162,10 +99,8 @@ fn init_interactive_final_cancel_leaves_existing_config_unchanged() -> anyhow::R
     let project = laravel_project(tempdir.path())?;
     let original = "php: 8.3\nroot: public\nenv:\n  USER_VALUE: preserved\n";
     fs_err::write(project.join("pv.yml"), original)?;
-    let environment = TestEnvironment::interactive(
-        &project,
-        [Step::Accept, Step::Answer(Answer::Confirmed(false))],
-    );
+    let environment = TestEnvironment::at(&project)
+        .interactive([Step::Accept, Step::Answer(Answer::Confirmed(false))]);
 
     let session = run_init(&[], &environment)?;
 
@@ -184,23 +119,20 @@ fn init_interactive_final_cancel_leaves_existing_config_unchanged() -> anyhow::R
 fn init_interactive_edits_php_resources_and_allocations() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let project = laravel_project(tempdir.path())?;
-    let environment = TestEnvironment::interactive(
-        &project,
-        [
-            EDIT,
-            text("8.5"),
-            text("public"),
-            Step::Answer(Answer::SelectedMany(vec![0, 2, 3, 4])),
-            text("latest"),
-            text("app,analytics"),
-            text("latest"),
-            text("cache"),
-            text("latest"),
-            text("latest"),
-            text("uploads"),
-            Step::Accept,
-        ],
-    );
+    let environment = TestEnvironment::at(&project).interactive([
+        EDIT,
+        text("8.5"),
+        text("public"),
+        Step::Answer(Answer::SelectedMany(vec![0, 2, 3, 4])),
+        text("latest"),
+        text("app,analytics"),
+        text("latest"),
+        text("cache"),
+        text("latest"),
+        text("latest"),
+        text("uploads"),
+        Step::Accept,
+    ]);
 
     let session = run_init(&[], &environment)?;
 
@@ -225,7 +157,7 @@ fn init_interactive_edits_proxy_without_php_prompts_and_preserves_tls() -> anyho
     let config_path = project.join("pv.yml");
     let original = "proxy: 3000\nenv:\n  VITE_DEV_SERVER_CERT: custom.crt\n  VITE_DEV_SERVER_KEY: ${tls.key}\n";
     fs_err::write(&config_path, original)?;
-    let environment = TestEnvironment::interactive(&project, [EDIT, Step::Accept, Step::Accept]);
+    let environment = TestEnvironment::at(&project).interactive([EDIT, Step::Accept, Step::Accept]);
 
     let session = run_init(&[], &environment)?;
 
@@ -252,7 +184,7 @@ fn init_interactive_blank_edits_preserve_existing_defaults() -> anyhow::Result<(
         "php: 8.3\nroot: public\nmysql:\n  version: 8.4\n  allocations:\n    primary: {}\nredis:\n  version: 7.2\n  allocations:\n    sessions: {}\nmailpit:\n  version: 1.0\nrustfs:\n  version: 1.1\n  allocations:\n    media: {}\n",
     )?;
     let steps = [EDIT].into_iter().chain(repeat_n(Step::Accept, 11));
-    let environment = TestEnvironment::interactive(&project, steps);
+    let environment = TestEnvironment::at(&project).interactive(steps);
 
     let session = run_init(&[], &environment)?;
 
@@ -290,7 +222,7 @@ fn init_interactive_explicit_allocation_edits_rewrite_allocations() -> anyhow::R
         let project = laravel_project(tempdir.path())?;
         fs_err::write(project.join("pv.yml"), existing_config)?;
         let environment =
-            TestEnvironment::interactive(&project, edit_mysql_allocations(&[allocations]));
+            TestEnvironment::at(&project).interactive(edit_mysql_allocations(&[allocations]));
 
         let session = run_init(&[], &environment)?;
 
@@ -305,10 +237,8 @@ fn init_interactive_explicit_allocation_edits_rewrite_allocations() -> anyhow::R
 fn init_interactive_rejects_invalid_allocation_names_and_asks_again() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let project = laravel_project(tempdir.path())?;
-    let environment = TestEnvironment::interactive(
-        &project,
-        edit_mysql_allocations(&["App Db", "app,analytics"]),
-    );
+    let environment = TestEnvironment::at(&project)
+        .interactive(edit_mysql_allocations(&["App Db", "app,analytics"]));
 
     let session = run_init(&[], &environment)?;
 
@@ -339,7 +269,7 @@ fn init_interactive_retries_invalid_tracks_and_document_roots() -> anyhow::Resul
     .into_iter()
     .chain([text("  ")])
     .chain(repeat_n(Step::Accept, 5));
-    let environment = TestEnvironment::interactive(&project, steps);
+    let environment = TestEnvironment::at(&project).interactive(steps);
 
     let session = run_init(&[], &environment)?;
 
@@ -383,10 +313,7 @@ fn run_init(args: &[&str], environment: &TestEnvironment) -> anyhow::Result<Sess
 }
 
 fn assert_session_snapshot(name: &str, tempdir: &Utf8Path, session: &Session) {
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| assert_debug_snapshot!(name, session));
+    tempdir_settings(tempdir).bind(|| assert_debug_snapshot!(name, session));
 }
 
 fn vite_project(tempdir: &Utf8Path) -> anyhow::Result<Utf8PathBuf> {

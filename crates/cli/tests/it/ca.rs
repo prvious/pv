@@ -1,11 +1,10 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
-use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::support::run_pv;
+use crate::support::{run_pv, tempdir_settings};
 #[cfg(target_os = "macos")]
 use crate::support::{seed_openssl_ca, seed_rotated_openssl_ca};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -120,14 +119,6 @@ impl Environment for TestEnvironment {
         Ok(())
     }
 
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, platform::PlatformError> {
-        Err(platform::PlatformError::PrivilegedHelperUnavailable)
-    }
-
-    fn var_os(&self, _key: &str) -> Option<OsString> {
-        None
-    }
-
     fn home_dir(&self) -> Option<PathBuf> {
         Some(self.home.clone())
     }
@@ -140,20 +131,12 @@ impl Environment for TestEnvironment {
         Ok(PathBuf::from("/bin/pv"))
     }
 
-    fn stdin_is_terminal(&self) -> bool {
-        false
-    }
-
     fn stdout_is_terminal(&self) -> bool {
         self.terminal_width.is_some()
     }
 
     fn terminal_width(&self) -> Option<usize> {
         self.terminal_width
-    }
-
-    fn open_url(&self, _url: &str) -> io::Result<()> {
-        Ok(())
     }
 
     #[cfg(target_os = "macos")]
@@ -564,9 +547,7 @@ fn assert_no_privileged_guidance(output: &str) {
 }
 
 fn with_normalized_tempdir(tempdir: &Utf8Path, assertion: impl FnOnce()) {
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
+    let mut settings = tempdir_settings(tempdir);
     settings.add_filter(r"[a-f0-9]{64}", "<fingerprint>");
     // Each system names its trust store; the CA flow is the same on both.
     settings.add_filter("System CA", "System keychain");

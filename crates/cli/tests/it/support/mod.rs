@@ -1,5 +1,6 @@
 #[cfg(target_os = "macos")]
 pub(crate) mod daemon_fixture;
+mod environment;
 pub(crate) mod php_cli;
 pub(crate) mod prompts;
 pub(crate) mod resource_cli;
@@ -8,7 +9,10 @@ pub(crate) mod runtime;
 
 use std::process::ExitCode;
 
+use camino::Utf8Path;
 use cli::{Environment, run_with_environment};
+pub(crate) use environment::TestEnvironment;
+use insta::Settings;
 #[cfg(target_os = "macos")]
 use state::{
     Database, ProjectRecord, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind,
@@ -159,4 +163,11 @@ pub(crate) fn seed_rotated_openssl_ca(
     state::fs::write_sensitive_file(&old_entry, &old.certificate_pem)?;
     state::fs::symlink_file(&paths.ca_certificate(), &symlink)?;
     Ok([current_entry, old_entry, collision, symlink])
+}
+
+pub(crate) fn tempdir_settings(tempdir: &Utf8Path) -> Settings {
+    let mut settings = Settings::clone_current();
+    settings.add_filter(tempdir.as_str(), "<tempdir>");
+    settings.add_filter("/private<tempdir>", "<tempdir>");
+    settings
 }

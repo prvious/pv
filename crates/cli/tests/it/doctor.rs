@@ -1,6 +1,5 @@
 #![cfg(target_os = "macos")]
 
-use std::ffi::OsString;
 use std::io::{self, BufRead as _, Write as _};
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
@@ -8,7 +7,7 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::support::{run_pv, seed_openssl_ca, seed_worktree_discovery};
+use crate::support::{run_pv, seed_openssl_ca, seed_worktree_discovery, tempdir_settings};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use cli::Environment;
@@ -109,10 +108,6 @@ impl Environment for TestEnvironment {
         })
     }
 
-    fn var_os(&self, _key: &str) -> Option<OsString> {
-        None
-    }
-
     fn home_dir(&self) -> Option<PathBuf> {
         Some(self.home.clone())
     }
@@ -131,14 +126,6 @@ impl Environment for TestEnvironment {
 
     fn terminal_width(&self) -> Option<usize> {
         self.terminal_width.get()
-    }
-
-    fn stdin_is_terminal(&self) -> bool {
-        false
-    }
-
-    fn open_url(&self, _url: &str) -> io::Result<()> {
-        Ok(())
     }
 
     fn daemon_registration_path(&self) -> PathBuf {
@@ -632,9 +619,7 @@ fn assert_doctor_snapshot(name: &'static str, tempdir: &Utf8Path, snapshot: impl
 }
 
 fn doctor_settings(tempdir: &Utf8Path) -> Settings {
-    let mut settings = Settings::clone_current();
-    settings.add_filter(tempdir.as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
+    let mut settings = tempdir_settings(tempdir);
     settings.add_filter(r"job_[0-9]+", "<job-id>");
     settings.add_filter(r"[0-9a-f]{64}", "<fingerprint>");
     settings.add_filter(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", "<timestamp>");

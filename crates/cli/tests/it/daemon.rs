@@ -1,7 +1,6 @@
 #![cfg(target_os = "macos")]
 
 use std::cell::RefCell;
-use std::ffi::OsString;
 use std::io;
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt as _;
@@ -23,7 +22,7 @@ use state::PvPaths;
 
 use crate::support::daemon_fixture::run_with_daemon_fixture;
 use crate::support::runtime::{ForeignMonitorRecord, RuntimeFixture, gateway_spec};
-use crate::support::{RunOutput, run_pv};
+use crate::support::{RunOutput, run_pv, tempdir_settings};
 
 #[expect(
     clippy::disallowed_types,
@@ -102,14 +101,6 @@ impl Environment for TestEnvironment {
         }
     }
 
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, platform::PlatformError> {
-        Err(platform::PlatformError::PrivilegedHelperUnavailable)
-    }
-
-    fn var_os(&self, _key: &str) -> Option<OsString> {
-        None
-    }
-
     fn home_dir(&self) -> Option<PathBuf> {
         Some(self.home.clone())
     }
@@ -120,14 +111,6 @@ impl Environment for TestEnvironment {
 
     fn current_exe(&self) -> io::Result<PathBuf> {
         Ok(self.current_exe.clone())
-    }
-
-    fn stdin_is_terminal(&self) -> bool {
-        false
-    }
-
-    fn open_url(&self, _url: &str) -> io::Result<()> {
-        Ok(())
     }
 
     fn daemon_registration_path(&self) -> PathBuf {
@@ -228,9 +211,8 @@ fn daemon_enable_installs_pv_launch_agent_and_starts_it() -> anyhow::Result<()> 
         ))
     );
 
-    with_normalized_tempdir(tempdir.path(), || {
-        assert_debug_snapshot!((output, environment.operations(), plist));
-    });
+    tempdir_settings(tempdir.path())
+        .bind(|| assert_debug_snapshot!((output, environment.operations(), plist)));
 
     Ok(())
 }
@@ -277,9 +259,8 @@ fn daemon_restart_replaces_stale_pv_owned_launch_agent() -> anyhow::Result<()> {
         ]
     );
 
-    with_normalized_tempdir(tempdir.path(), || {
-        assert_debug_snapshot!((output, environment.operations(), plist_after_restart));
-    });
+    tempdir_settings(tempdir.path())
+        .bind(|| assert_debug_snapshot!((output, environment.operations(), plist_after_restart)));
 
     Ok(())
 }
@@ -374,7 +355,7 @@ fn daemon_disable_removes_only_pv_owned_launch_agent() -> anyhow::Result<()> {
         assert!(output.stderr.is_empty(), "{name}");
         assert!(plist_after_disable.is_none(), "{name}");
 
-        with_normalized_tempdir(tempdir.path(), || {
+        tempdir_settings(tempdir.path()).bind(|| {
             assert_debug_snapshot!(
                 name,
                 (output, environment.operations(), plist_after_disable)
@@ -848,9 +829,8 @@ fn daemon_disable_refuses_non_pv_owned_launch_agent() -> anyhow::Result<()> {
     assert!(output.stderr.contains("not PV-owned"));
     assert_eq!(plist_after_disable, conflict);
 
-    with_normalized_tempdir(tempdir.path(), || {
-        assert_debug_snapshot!((output, environment.operations(), plist_after_disable));
-    });
+    tempdir_settings(tempdir.path())
+        .bind(|| assert_debug_snapshot!((output, environment.operations(), plist_after_disable)));
 
     Ok(())
 }
@@ -894,11 +874,4 @@ fn run_with_daemon(
             Ok((request.to_owned(), response.to_string()))
         },
     )
-}
-
-fn with_normalized_tempdir(tempdir: &Utf8Path, assertion: impl FnOnce()) {
-    let mut settings = insta::Settings::clone_current();
-    settings.add_filter(tempdir.as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(assertion);
 }

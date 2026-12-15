@@ -1,60 +1,11 @@
-use std::ffi::OsString;
-use std::io;
-use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::support::run_pv;
+use crate::support::{TestEnvironment, run_pv, tempdir_settings};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
-use cli::Environment;
-use insta::{Settings, assert_debug_snapshot};
+use insta::assert_debug_snapshot;
 use state::testing::project_input;
 use state::{Database, LinkDiscoveredProjectInput, ProjectMode, ProjectRecord, PvPaths};
-
-#[derive(Debug)]
-struct TestEnvironment {
-    home: PathBuf,
-    current_dir: PathBuf,
-}
-
-impl TestEnvironment {
-    fn new(home: &Utf8Path, current_dir: &Utf8Path) -> Self {
-        Self {
-            home: home.as_std_path().to_path_buf(),
-            current_dir: current_dir.as_std_path().to_path_buf(),
-        }
-    }
-}
-
-impl Environment for TestEnvironment {
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, platform::PlatformError> {
-        Err(platform::PlatformError::PrivilegedHelperUnavailable)
-    }
-
-    fn var_os(&self, _key: &str) -> Option<OsString> {
-        None
-    }
-
-    fn home_dir(&self) -> Option<PathBuf> {
-        Some(self.home.clone())
-    }
-
-    fn current_dir(&self) -> io::Result<PathBuf> {
-        Ok(self.current_dir.clone())
-    }
-
-    fn current_exe(&self) -> io::Result<PathBuf> {
-        Ok(PathBuf::from("/bin/pv"))
-    }
-
-    fn stdin_is_terminal(&self) -> bool {
-        false
-    }
-
-    fn open_url(&self, _url: &str) -> io::Result<()> {
-        Ok(())
-    }
-}
 
 #[test]
 fn unlink_removes_project_tls_directory() -> anyhow::Result<()> {
@@ -80,12 +31,8 @@ fn unlink_removes_project_tls_directory() -> anyhow::Result<()> {
     assert!(!path_exists(&project_tls_dir));
     assert!(path_exists(&project.path));
 
-    let mut settings = Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!((&output.exit_code, &output.stdout, &output.stderr));
-    });
+    tempdir_settings(tempdir.path())
+        .bind(|| assert_debug_snapshot!((&output.exit_code, &output.stdout, &output.stderr)));
 
     Ok(())
 }
@@ -110,12 +57,7 @@ fn unlink_resolves_resource_only_slug_and_leaves_managed_env_block() -> anyhow::
     assert_eq!(unlink.exit_code, ExitCode::SUCCESS);
     assert!(database.projects()?.is_empty());
     assert_eq!(state::fs::read_to_string(&env_path)?, env_before);
-    let mut settings = Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!((link, unlink, env_before));
-    });
+    tempdir_settings(tempdir.path()).bind(|| assert_debug_snapshot!((link, unlink, env_before)));
 
     Ok(())
 }
@@ -148,12 +90,8 @@ fn unlinking_a_source_unlinks_its_discovered_worktrees() -> anyhow::Result<()> {
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
     assert!(database.projects()?.is_empty());
     assert!(!path_exists(&paths.project_tls_dir(&worktree.id)));
-    let mut settings = Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!((&output.stdout, &output.stderr));
-    });
+    tempdir_settings(tempdir.path())
+        .bind(|| assert_debug_snapshot!((&output.stdout, &output.stderr)));
 
     Ok(())
 }
@@ -206,12 +144,8 @@ fn commands_in_an_unlinked_worktree_inside_a_project_do_not_resolve_that_project
             .all(|output| output.exit_code == ExitCode::FAILURE)
     );
     assert_eq!(Database::open(&paths)?.projects()?.len(), 1);
-    let mut settings = Settings::clone_current();
-    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!(outputs.map(|output| output.stderr));
-    });
+    tempdir_settings(tempdir.path())
+        .bind(|| assert_debug_snapshot!(outputs.map(|output| output.stderr)));
 
     Ok(())
 }
