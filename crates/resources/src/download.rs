@@ -70,10 +70,28 @@ pub enum ResourceOperationOutcome<'reason> {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct ResourceOperationEvent<'artifact, 'reason> {
-    pub operation: ResourceOperation<'artifact>,
+pub struct ResourceOperationEvent<'a> {
+    pub operation: ResourceOperation<'a>,
     pub elapsed: Duration,
-    pub outcome: ResourceOperationOutcome<'reason>,
+    pub outcome: ResourceOperationOutcome<'a>,
+}
+
+impl<'a> ResourceOperation<'a> {
+    /// Start timing after notifying the observer. The returned callback closes this operation.
+    pub(crate) fn start(
+        self,
+        progress: &'a (impl DownloadProgress + ?Sized),
+    ) -> impl FnOnce(ResourceOperationOutcome<'_>) + 'a {
+        progress.operation_started(self);
+        let start = clock::now();
+        move |outcome| {
+            progress.operation_finished(ResourceOperationEvent {
+                operation: self,
+                elapsed: clock::elapsed(start),
+                outcome,
+            });
+        }
+    }
 }
 
 pub trait DownloadProgress {
@@ -89,7 +107,7 @@ pub trait DownloadProgress {
 
     /// Receives one synchronous completion event for each started operation, including cache hits,
     /// skipped existing-release attempts, and after all download retries.
-    fn operation_finished(&self, _event: ResourceOperationEvent<'_, '_>) {}
+    fn operation_finished(&self, _event: ResourceOperationEvent<'_>) {}
 
     /// Reports metadata the manifest reader could not interpret.
     fn manifest_warning(&self, _warning: &str) {}
@@ -133,8 +151,7 @@ impl ArtifactDownloader {
         client: &(impl ResourceHttpClient + ?Sized),
         progress: &(impl DownloadProgress + ?Sized),
     ) -> Result<ArtifactDownload> {
-        progress.operation_started(ResourceOperation::Download(artifact));
-        let started_at = clock::now();
+        let finish = ResourceOperation::Download(artifact).start(progress);
         let result = (|| {
             let path = self.cache_path(artifact)?;
 
@@ -152,12 +169,7 @@ impl ArtifactDownloader {
                 verified_file,
             })
         })();
-        progress.operation_finished(ResourceOperationEvent {
-            operation: ResourceOperation::Download(artifact),
-            elapsed: clock::elapsed(started_at),
-            outcome: ResourceOperationOutcome::from_succeeded(result.is_ok()),
-        });
-
+        finish(ResourceOperationOutcome::from_succeeded(result.is_ok()));
         result
     }
 

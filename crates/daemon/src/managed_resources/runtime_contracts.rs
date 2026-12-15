@@ -8,19 +8,16 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, ensure};
 use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use camino::{Utf8Path, Utf8PathBuf};
-use camino_tempfile::Utf8TempDir;
-use pv_fake::{Persona, real_artifact_manifest_url};
-use resources::{
-    ManagedResourceCommands, ManagedResourceInstall, ResourceAdapter, TargetPlatform, TrackSelector,
-};
+use pv_fake::Persona;
 use sqlx::mysql::{MySqlDatabaseError, MySqlPool};
 use sqlx::postgres::PgPool;
-use state::testing::test_home;
 use state::{Database, PvPaths};
 
 use super::sql::{self, DatabaseAction, SqlEngine};
 use super::{ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, start_or_adopt_runtime};
-use crate::test_host::RuntimeGuard;
+use crate::test_host::{
+    RuntimeGuard, install_latest, real_artifact_home, runtime_home, runtime_log,
+};
 use crate::{DaemonError, supervisor};
 
 enum Artifact {
@@ -30,7 +27,7 @@ enum Artifact {
 
 #[tokio::test]
 async fn fake_redis_satisfies_the_runtime_contract() -> Result<()> {
-    let (_tempdir, paths) = contract_paths()?;
+    let (_tempdir, paths) = runtime_home()?;
     let artifact_path = fake_artifact(
         &paths,
         "redis",
@@ -45,11 +42,10 @@ async fn fake_redis_satisfies_the_runtime_contract() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
 async fn real_redis_satisfies_the_runtime_contract() -> Result<()> {
-    let Some(manifest_url) = real_artifact_manifest_url()? else {
+    let Some((_tempdir, paths, commands)) = real_artifact_home()? else {
         return Ok(());
     };
-    let (_tempdir, paths) = contract_paths()?;
-    let redis = install_real_artifact(&paths, manifest_url, "redis")?;
+    let redis = install_latest(&commands, "redis")?;
 
     redis_contract(
         &paths,
@@ -62,7 +58,7 @@ async fn real_redis_satisfies_the_runtime_contract() -> Result<()> {
 
 #[tokio::test]
 async fn fake_rustfs_satisfies_the_runtime_contract() -> Result<()> {
-    let (_tempdir, paths) = contract_paths()?;
+    let (_tempdir, paths) = runtime_home()?;
     let artifact_path = fake_artifact(&paths, "rustfs", "1", "bin/rustfs", Persona::Rustfs)?;
 
     let adapter = super::rustfs::RustfsRuntimeAdapter::DEFAULT;
@@ -80,7 +76,7 @@ fn fake_postgres_artifact(paths: &PvPaths) -> Result<Utf8PathBuf> {
 
 #[tokio::test]
 async fn fake_postgres_satisfies_the_runtime_contract() -> Result<()> {
-    let (_tempdir, paths) = contract_paths()?;
+    let (_tempdir, paths) = runtime_home()?;
     let artifact_path = fake_postgres_artifact(&paths)?;
 
     postgres_contract(&paths, &artifact_path, "18", Artifact::Fake).await
@@ -89,11 +85,10 @@ async fn fake_postgres_satisfies_the_runtime_contract() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
 async fn real_postgres_satisfies_the_runtime_contract() -> Result<()> {
-    let Some(manifest_url) = real_artifact_manifest_url()? else {
+    let Some((_tempdir, paths, commands)) = real_artifact_home()? else {
         return Ok(());
     };
-    let (_tempdir, paths) = contract_paths()?;
-    let postgres = install_real_artifact(&paths, manifest_url, "postgres")?;
+    let postgres = install_latest(&commands, "postgres")?;
 
     postgres_contract(
         &paths,
@@ -106,7 +101,7 @@ async fn real_postgres_satisfies_the_runtime_contract() -> Result<()> {
 
 #[tokio::test]
 async fn postgres_forced_exit_keeps_recovery_records() -> Result<()> {
-    let (_tempdir, paths) = contract_paths()?;
+    let (_tempdir, paths) = runtime_home()?;
     let artifact_path = fake_postgres_artifact(&paths)?;
     let adapter = super::postgres::PostgresRuntimeAdapter;
     run_contract(&paths, &adapter, &artifact_path, "18", async |_| {
@@ -139,11 +134,10 @@ async fn postgres_forced_exit_keeps_recovery_records() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
 async fn real_mysql_satisfies_the_runtime_contract() -> Result<()> {
-    let Some(manifest_url) = real_artifact_manifest_url()? else {
+    let Some((_tempdir, paths, commands)) = real_artifact_home()? else {
         return Ok(());
     };
-    let (_tempdir, paths) = contract_paths()?;
-    let mysql = install_real_artifact(&paths, manifest_url, "mysql")?;
+    let mysql = install_latest(&commands, "mysql")?;
 
     real_mysql_deletes_allocations(
         &paths,
@@ -449,31 +443,4 @@ fn fake_artifact(
     pv_fake::install(&artifact_path.join(executable), persona)?;
 
     Ok(artifact_path)
-}
-
-fn install_real_artifact(
-    paths: &PvPaths,
-    manifest_url: String,
-    name: &str,
-) -> Result<ManagedResourceInstall> {
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), manifest_url, TargetPlatform::current()?);
-
-    Ok(commands.install(
-        &ResourceAdapter::for_target(name, commands.target_platform)?,
-        TrackSelector::Latest,
-        &resources::UreqResourceHttpClient::new(),
-    )?)
-}
-
-fn contract_paths() -> Result<(Utf8TempDir, PvPaths)> {
-    let (tempdir, paths) = test_home()?;
-    state::fs::ensure_layout(&paths)?;
-
-    Ok((tempdir, paths))
-}
-
-pub(super) fn runtime_log(path: &Utf8Path) -> String {
-    let log = state::fs::read_to_string(path).unwrap_or_else(|error| error.to_string());
-    format!("runtime log {path}:\n{log}")
 }

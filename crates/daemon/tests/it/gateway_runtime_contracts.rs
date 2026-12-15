@@ -6,9 +6,9 @@
 use std::net::{Ipv4Addr, TcpStream};
 use std::time::Duration;
 
+use crate::host::{install_latest, real_artifact_home, runtime_home, runtime_log};
 use anyhow::{Context, Result, bail, ensure};
 use camino::Utf8Path;
-use camino_tempfile::Utf8TempDir;
 use daemon::gateway::{
     PhpWorkerRuntimePlan, RuntimeProject, gateway_process_spec, gateway_readiness_check,
     validate_config, worker_process_spec,
@@ -20,13 +20,9 @@ use daemon::gateway_config::{
 use daemon::{ReadinessCheck, load_caddyfile, supervisor, wait_for_readiness, wait_until_ready};
 use platform::GatewayListenerSource;
 use platform::clock::Limit;
-use pv_fake::{Persona, real_artifact_manifest_url};
-use resources::{
-    ManagedResourceCommands, TargetPlatform, TrackSelector, caddy_adapter, frankenphp_adapter,
-    php_adapter,
-};
+use pv_fake::Persona;
+use resources::caddy_adapter;
 use state::PvPaths;
-use state::testing::test_home;
 
 const READINESS: Limit = Limit::new("contract readiness", Duration::from_secs(30));
 const RELOAD: Limit = Limit::new("contract reload readiness", Duration::from_secs(5));
@@ -35,7 +31,7 @@ const WORKER_PHP_TRACK: &str = "8.4";
 
 #[tokio::test]
 async fn fake_caddy_satisfies_the_gateway_contract() -> Result<()> {
-    let (_tempdir, paths) = contract_paths()?;
+    let (_tempdir, paths) = runtime_home()?;
     let executable = paths.home().join("caddy-release/bin/caddy");
     pv_fake::install(&executable, Persona::Caddy)?;
 
@@ -45,14 +41,10 @@ async fn fake_caddy_satisfies_the_gateway_contract() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
 async fn real_caddy_satisfies_the_gateway_contract() -> Result<()> {
-    let Some(manifest_url) = real_artifact_manifest_url()? else {
+    let Some((_tempdir, paths, commands)) = real_artifact_home()? else {
         return Ok(());
     };
-    let (_tempdir, paths) = contract_paths()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), manifest_url, TargetPlatform::current()?);
-    let client = resources::UreqResourceHttpClient::new();
-    let caddy = commands.install(&caddy_adapter()?, TrackSelector::Latest, &client)?;
+    let caddy = install_latest(&commands, "caddy")?;
     let executable = caddy_adapter()?.executable_path(caddy.current_artifact_path());
 
     gateway_contract(&paths, &executable).await
@@ -60,7 +52,7 @@ async fn real_caddy_satisfies_the_gateway_contract() -> Result<()> {
 
 #[tokio::test]
 async fn fake_frankenphp_satisfies_the_worker_contract() -> Result<()> {
-    let (_tempdir, paths) = contract_paths()?;
+    let (_tempdir, paths) = runtime_home()?;
     let artifact_root = paths.home().join("frankenphp-release");
     pv_fake::install(&artifact_root.join("bin/frankenphp"), Persona::FrankenPhp)?;
 
@@ -70,19 +62,10 @@ async fn fake_frankenphp_satisfies_the_worker_contract() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
 async fn real_frankenphp_satisfies_the_worker_contract() -> Result<()> {
-    let Some(manifest_url) = real_artifact_manifest_url()? else {
+    let Some((_tempdir, paths, commands)) = real_artifact_home()? else {
         return Ok(());
     };
-    let (_tempdir, paths) = contract_paths()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), manifest_url, TargetPlatform::current()?);
-    let client = resources::UreqResourceHttpClient::new();
-    let php = commands.install(&php_adapter()?, TrackSelector::Latest, &client)?;
-    let frankenphp = commands.install(
-        &frankenphp_adapter()?,
-        TrackSelector::Track(php.track().clone()),
-        &client,
-    )?;
+    let frankenphp = crate::install_php_pair(&commands)?.frankenphp;
 
     worker_contract(
         &paths,
@@ -95,6 +78,7 @@ async fn real_frankenphp_satisfies_the_worker_contract() -> Result<()> {
 /// Start PV's rendered config with inherited listeners, then load a Project and check that
 /// the Gateway still serves its identity routes without opening Caddy's default ports.
 async fn gateway_contract(paths: &PvPaths, executable: &Utf8Path) -> Result<()> {
+    pv_fake::install_monitor(paths)?;
     pv_fake::seed_local_ca(paths)?;
     let [
         http_port,
@@ -144,6 +128,7 @@ async fn gateway_contract(paths: &PvPaths, executable: &Utf8Path) -> Result<()> 
 
 /// Validate and start PV's rendered worker config, then reload it with a new health port.
 async fn worker_contract(paths: &PvPaths, artifact_root: &Utf8Path, php_track: &str) -> Result<()> {
+    pv_fake::install_monitor(paths)?;
     let [port, moved_port] = pv_fake::ports()?;
     let runtime_key = php_track.to_owned();
     let project_root = paths.home().join("contract-project");
@@ -239,14 +224,6 @@ fn ensure_ports_closed(ports: &[u16]) -> Result<()> {
     Ok(())
 }
 
-fn contract_paths() -> Result<(Utf8TempDir, PvPaths)> {
-    let (tempdir, paths) = test_home()?;
-    state::fs::ensure_layout(&paths)?;
-    pv_fake::install_monitor(&paths)?;
-
-    Ok((tempdir, paths))
-}
-
 /// Adds `options` to the rendered global options block.
 fn with_test_global_options(config: &str, options: &[String]) -> Result<String> {
     let Some(global_options) = config.strip_prefix("{\n") else {
@@ -258,9 +235,4 @@ fn with_test_global_options(config: &str, options: &[String]) -> Result<String> 
         .collect::<String>();
 
     Ok(format!("{{\n{options}{global_options}"))
-}
-
-fn runtime_log(path: &Utf8Path) -> String {
-    let log = state::fs::read_to_string(path).unwrap_or_default();
-    format!("runtime log {path}:\n{log}")
 }

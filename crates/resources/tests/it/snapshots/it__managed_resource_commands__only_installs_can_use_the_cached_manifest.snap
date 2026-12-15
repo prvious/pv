@@ -1,0 +1,77 @@
+---
+source: crates/resources/tests/it/managed_resource_commands.rs
+expression: "(installed, reinstalled, progress.events(), update, check)"
+---
+(
+    ManagedResourceInstall {
+        manifest_source: Cached {
+            reason: "HTTP status 503 for `https://artifacts.example.test/manifest.json`",
+        },
+        revoked_latest: None,
+        downloaded_from_cache: false,
+        download_path: None,
+        artifact_install: ArtifactInstall {
+            resource_name: ResourceName("redis"),
+            track: TrackName("7.2"),
+            artifact_version: ArtifactVersion("7.2.5-pv1"),
+            release_path: "<tempdir>/home/.pv/resources/redis/7.2/releases/7.2.5-pv1",
+            track_dir: "<tempdir>/home/.pv/resources/redis/7.2",
+            previous_release: None,
+            release_existed_before: false,
+        },
+    },
+    ManagedResourceInstall {
+        manifest_source: Cached {
+            reason: "HTTP request failed for `https://artifacts.example.test/manifest.json`: offline",
+        },
+        revoked_latest: None,
+        downloaded_from_cache: false,
+        download_path: None,
+        artifact_install: ArtifactInstall {
+            resource_name: ResourceName("redis"),
+            track: TrackName("7.2"),
+            artifact_version: ArtifactVersion("7.2.5-pv1"),
+            release_path: "<tempdir>/home/.pv/resources/redis/7.2/releases/7.2.5-pv1",
+            track_dir: "<tempdir>/home/.pv/resources/redis/7.2",
+            previous_release: Some(
+                ArtifactVersion("7.2.5-pv1"),
+            ),
+            release_existed_before: true,
+        },
+    },
+    [
+        "manifest Started",
+        "manifest Succeeded",
+        "manifest Started",
+        "manifest Fallback { reason: \"HTTP status 503 for `https://artifacts.example.test/manifest.json`\" }",
+        "install redis:7.2:7.2.5-pv1 Started",
+        "install redis:7.2:7.2.5-pv1 Skipped",
+        "download redis:7.2:7.2.5-pv1 Started",
+        "Started redis 7.2 7.2.5-pv1 total=125",
+        "Advanced(125) redis 7.2 7.2.5-pv1 total=125",
+        "Finished(125) redis 7.2 7.2.5-pv1 total=125",
+        "download redis:7.2:7.2.5-pv1 Succeeded",
+        "install redis:7.2:7.2.5-pv1 Started",
+        "install redis:7.2:7.2.5-pv1 Succeeded",
+        "manifest Started",
+        "manifest Fallback { reason: \"HTTP request failed for `https://artifacts.example.test/manifest.json`: offline\" }",
+        "install redis:7.2:7.2.5-pv1 Started",
+        "install redis:7.2:7.2.5-pv1 Succeeded",
+    ],
+    Err(
+        Resources(
+            HttpRequestFailed {
+                url: "https://artifacts.example.test/manifest.json",
+                reason: "offline",
+            },
+        ),
+    ),
+    Err(
+        Resources(
+            HttpStatusFailed {
+                url: "https://artifacts.example.test/manifest.json",
+                status_code: 503,
+            },
+        ),
+    ),
+)

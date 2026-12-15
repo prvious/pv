@@ -27,7 +27,10 @@ use platform::{KeychainCertificate, KeychainTrustResult, PlatformError};
 use protocol::DaemonResponse;
 use pv_fake::{EventKind, FakeSettings, InstalledFake, Pause, Persona, write_fixture};
 use resources::ResourceHttpClient;
-use resources::testing::{ObservedClient, Request, ScriptedClient};
+use resources::testing::{
+    FixtureArtifact, MANIFEST_URL, ObservedClient, Request, ScriptedClient,
+    manifest_with_resources, single_track,
+};
 use rusqlite::{Connection, params};
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::{Value, json};
@@ -57,43 +60,14 @@ const EXPECTED_DNS_TTL_SECONDS: u32 = 5;
 const RUNTIME_READINESS: clock::Limit =
     clock::Limit::new("test runtime readiness", Duration::from_secs(5));
 const TARGETED_SCENARIO_TIMEOUT: Duration = Duration::from_secs(60);
-const TEST_ARTIFACT_MANIFEST_URL: &str = "https://artifacts.example.test/manifest.json";
-const EMPTY_ARTIFACT_MANIFEST: &str = r#"
-{
-  "schema_version": 1,
-  "minimum_pv_version": "0.1.0",
-  "resources": []
+
+fn caddy_manifest() -> String {
+    let mut caddy = FixtureArtifact::new("caddy", "2.11.4-pv1", "any");
+    caddy.entry["sha256"] = "a".repeat(64).into();
+    caddy.entry["size"] = 1.into();
+    caddy.entry["published_at"] = "2026-06-08T00:00:00Z".into();
+    manifest_with_resources(&[single_track("caddy", "2", &[&caddy])])
 }
-"#;
-const CADDY_ARTIFACT_MANIFEST: &str = r#"
-{
-  "schema_version": 1,
-  "minimum_pv_version": "0.1.0",
-  "resources": [
-    {
-      "name": "caddy",
-      "default_track": "2",
-      "tracks": [
-        {
-          "name": "2",
-          "artifacts": [
-            {
-              "artifact_version": "2.11.4-pv1",
-              "upstream_version": "2.11.4",
-              "pv_build_revision": "1",
-              "platform": "any",
-              "url": "https://artifacts.example.test/caddy-2.11.4-pv1-any.tar.gz",
-              "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-              "size": 1,
-              "published_at": "2026-06-08T00:00:00Z"
-            }
-          ]
-        }
-      ]
-    }
-  ]
-}
-"#;
 
 #[tokio::test]
 async fn socket_protocol_streams_job_progress_and_persists_final_status() -> Result<()> {
@@ -599,8 +573,7 @@ async fn daemon_shutdown_keeps_jobs_lock_until_blocking_install_finishes() -> Re
     let (_tempdir, paths) = test_home()?;
     let (started, mut downloads) = unbounded_channel();
     let client = ObservedClient {
-        client: ScriptedClient::serving(CADDY_ARTIFACT_MANIFEST.to_owned(), [])
-            .with_download_status(404),
+        client: ScriptedClient::serving(caddy_manifest(), []).with_download_status(404),
         before: move |request: Request<'_>| {
             if let Request::Download(_) = request {
                 let (release, blocked) = mpsc::channel();
@@ -998,7 +971,7 @@ async fn jobs_lock_blocks_updates_but_allows_manifest_checks() -> Result<()> {
     let host = crate::host::test_host()?;
     let (_tempdir, paths) = test_home()?;
     let jobs_lock = JobsLock::acquire(&paths)?;
-    let manifest_client = ScriptedClient::serving(EMPTY_ARTIFACT_MANIFEST.to_owned(), []);
+    let manifest_client = ScriptedClient::serving(manifest_with_resources(&[]), []);
     let daemon = start_with_manifest(&paths, host, manifest_client.clone()).await?;
 
     let lines = request_lines(&paths, job_request("update", "system")).await?;
@@ -1051,7 +1024,7 @@ async fn update_job_refreshes_the_manifest_and_persists_a_current_install() -> R
     database.record_managed_resource_track_installed("caddy", "2", "2.11.4-pv1", &caddy_path)?;
     drop(database);
 
-    let manifest_client = ScriptedClient::default().with_text(CADDY_ARTIFACT_MANIFEST);
+    let manifest_client = ScriptedClient::default().with_text(&caddy_manifest());
     let daemon = start_with_manifest(&paths, host, manifest_client.clone()).await?;
     let completed = daemon::run_job(&paths, "update", "system", &mut ()).await?;
     if let Some(gateway) =
@@ -1107,7 +1080,7 @@ fn seed_worker(paths: &PvPaths, database: &mut Database) -> Result<u16> {
         &frankenphp_release.join("share/pv/php-extensions.json"),
         "[]",
     )?;
-    write_fixture(manifest_cache.path(), CADDY_ARTIFACT_MANIFEST)?;
+    write_fixture(manifest_cache.path(), &caddy_manifest())?;
 
     database.record_managed_resource_track_installed(
         "php",
@@ -1950,7 +1923,7 @@ async fn start_with_manifest(
 ) -> Result<RunningDaemon> {
     pv_fake::seed_dns_port(paths)?;
     crate::file_events::wait_for_file_events_before_now().await?;
-    let catalog = RuntimeCatalog::new(TEST_ARTIFACT_MANIFEST_URL, client)?;
+    let catalog = RuntimeCatalog::new(MANIFEST_URL, client)?;
     Ok(RunningDaemon::start_with_catalog(paths.clone(), host, catalog).await?)
 }
 

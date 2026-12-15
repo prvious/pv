@@ -9,6 +9,10 @@ use daemon::{
 };
 use pv_fake::file_events;
 use resources::testing::{FixtureArtifact, manifest_resource, manifest_track};
+use resources::{
+    ManagedResourceCommands, NoDownloadProgress, PhpPairInstall, TrackSelector,
+    UreqResourceHttpClient,
+};
 use serde_json::Value;
 
 mod caddy_admin;
@@ -24,6 +28,14 @@ mod project_env_reconciliation;
 mod project_hooks;
 mod real_artifact_gateway_e2e;
 mod supervisor_foundation;
+
+fn install_php_pair(commands: &ManagedResourceCommands) -> anyhow::Result<PhpPairInstall> {
+    Ok(commands.install_php_pair(
+        TrackSelector::Latest,
+        &UreqResourceHttpClient::new(),
+        &NoDownloadProgress,
+    )?)
+}
 
 fn run_with_parent_php_ini_env(test_name: &str) -> anyhow::Result<()> {
     host::run_test_with_env(

@@ -5,14 +5,13 @@ use std::cell::RefCell;
 pub(crate) use resources::testing::ScriptedClient;
 use resources::{
     DownloadProgress, DownloadProgressEvent, ManifestArtifact, ResourceOperation,
-    ResourceOperationEvent, ResourceOperationOutcome,
+    ResourceOperationEvent,
 };
 
 #[derive(Default)]
 pub(crate) struct RecordingDownloadProgress {
     events: RefCell<Vec<String>>,
     watch_executable: Option<Utf8PathBuf>,
-    operations: RefCell<Vec<String>>,
 }
 
 impl RecordingDownloadProgress {
@@ -24,10 +23,7 @@ impl RecordingDownloadProgress {
     }
 
     fn record_operation(&self, operation: ResourceOperation<'_>, outcome: &str) {
-        let name = resource_operation_name(operation);
-        self.operations
-            .borrow_mut()
-            .push(format!("{name} {outcome}"));
+        let mut event = format!("{} {outcome}", resource_operation_name(operation));
         if let ResourceOperation::Install(_) = operation
             && let Some(path) = &self.watch_executable
         {
@@ -38,53 +34,37 @@ impl RecordingDownloadProgress {
             } else {
                 "absent"
             };
-            self.events
-                .borrow_mut()
-                .push(format!("{name} {outcome}, executable: {state}"));
+            event.push_str(&format!(", executable: {state}"));
         }
+        self.events.borrow_mut().push(event);
+    }
+
+    pub(crate) fn request(&self, url: &str) {
+        self.events.borrow_mut().push(format!("GET {url}"));
     }
 
     pub(crate) fn events(&self) -> Vec<String> {
         self.events.borrow().clone()
     }
-
-    pub(crate) fn operations(&self) -> Vec<String> {
-        self.operations.borrow().clone()
-    }
 }
 
 impl DownloadProgress for RecordingDownloadProgress {
     fn report(&self, artifact: &ManifestArtifact, event: DownloadProgressEvent) {
-        let name = format!(
-            "{} {} {}",
+        self.events.borrow_mut().push(format!(
+            "{event:?} {} {} {} total={}",
             artifact.resource_name(),
             artifact.track(),
-            artifact.artifact_version()
-        );
-        let size = artifact.size();
-        self.events.borrow_mut().push(match event {
-            DownloadProgressEvent::Started => format!("started {name} total={size}"),
-            DownloadProgressEvent::Advanced(bytes) => {
-                format!("advanced {name} downloaded={bytes}/{size}")
-            }
-            DownloadProgressEvent::Finished(bytes) => {
-                format!("finished {name} downloaded={bytes}/{size}")
-            }
-        });
+            artifact.artifact_version(),
+            artifact.size()
+        ));
     }
 
     fn operation_started(&self, operation: ResourceOperation<'_>) {
-        self.record_operation(operation, "started");
+        self.record_operation(operation, "Started");
     }
 
-    fn operation_finished(&self, event: ResourceOperationEvent<'_, '_>) {
-        let outcome = match event.outcome {
-            ResourceOperationOutcome::Succeeded => "succeeded".to_owned(),
-            ResourceOperationOutcome::Failed => "failed".to_owned(),
-            ResourceOperationOutcome::Skipped => "skipped".to_owned(),
-            ResourceOperationOutcome::Fallback { reason } => format!("fallback: {reason}"),
-        };
-        self.record_operation(event.operation, &outcome);
+    fn operation_finished(&self, event: ResourceOperationEvent<'_>) {
+        self.record_operation(event.operation, &format!("{:?}", event.outcome));
     }
 }
 

@@ -1,8 +1,7 @@
 use camino::{Utf8Path, Utf8PathBuf};
-use url::Url;
 
 use crate::fs::write_atomically_with;
-use crate::http::ResourceHttpClient;
+use crate::http::{ResourceHttpClient, parse_https_url};
 use crate::{ArtifactManifest, ResourcesError, Result};
 
 const MANIFEST_CACHE_FILE: &str = "manifest.json";
@@ -43,7 +42,11 @@ impl ArtifactManifestCache {
         manifest_url: &str,
         client: &(impl ResourceHttpClient + ?Sized),
     ) -> Result<ArtifactManifestRefresh> {
-        validate_manifest_url(manifest_url)?;
+        if parse_https_url(manifest_url).is_none() {
+            return Err(ResourcesError::InvalidManifestUrl {
+                url: manifest_url.to_owned(),
+            });
+        }
 
         let json = match client.get_text(manifest_url) {
             Ok(json) => json,
@@ -107,29 +110,4 @@ impl ArtifactManifestCache {
     pub fn path(&self) -> &Utf8Path {
         &self.cache_path
     }
-}
-
-fn validate_manifest_url(url: &str) -> Result<()> {
-    if url.contains('\\') {
-        return Err(ResourcesError::InvalidManifestUrl {
-            url: url.to_string(),
-        });
-    }
-
-    let parsed = match Url::parse(url) {
-        Ok(parsed) => parsed,
-        Err(_error) => {
-            return Err(ResourcesError::InvalidManifestUrl {
-                url: url.to_string(),
-            });
-        }
-    };
-
-    if parsed.scheme() != "https" || parsed.host_str().is_none() {
-        return Err(ResourcesError::InvalidManifestUrl {
-            url: url.to_string(),
-        });
-    }
-
-    Ok(())
 }

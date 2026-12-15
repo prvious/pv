@@ -25,7 +25,7 @@ tar = "0.4.45"
 thiserror = { workspace = true }
 time = { workspace = true, features = ["parsing"] }
 ureq = { workspace = true }
-url = "2"
+url = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }

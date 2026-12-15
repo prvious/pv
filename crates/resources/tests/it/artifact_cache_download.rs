@@ -6,6 +6,7 @@ use anyhow::Result;
 use camino_tempfile::tempdir;
 use insta::assert_debug_snapshot;
 use platform::clock;
+use resources::testing::{FixtureArtifact, MANIFEST_URL, manifest_document, single_track};
 use resources::{
     ArtifactDownloader, ArtifactManifest, ArtifactManifestCache, ArtifactManifestSource,
     DOWNLOAD_RETRY_BACKOFF, ManifestArtifact,
@@ -13,6 +14,7 @@ use resources::{
     ResourceHttpClient, ResourceName, ResourcesError, TargetPlatform, TrackName,
     UreqResourceHttpClient,
 };
+use serde_json::Value;
 use state::fs::read_dir_paths;
 
 use crate::download::{RecordingDownloadProgress, ScriptedClient};
@@ -21,18 +23,24 @@ use crate::download::{RecordingDownloadProgress, ScriptedClient};
 fn manifest_cache_fetches_latest_and_falls_back_to_cached_manifest() -> Result<()> {
     let tempdir = tempdir()?;
     let cache = ArtifactManifestCache::new(tempdir.path().join("downloads"));
-    let client = ScriptedClient::default().with_text(VALID_MANIFEST);
-
+    let client = ScriptedClient::default().with_text(&redis_manifest().to_string());
+    let invalid_url = "http://artifacts.example.test/manifest.json";
+    let without_cache = cache.refresh(AllowCached, invalid_url, &client);
     let manifest = cache.refresh(AllowCached, MANIFEST_URL, &client)?;
     assert_eq!(manifest.source, ArtifactManifestSource::Latest);
+    let with_cache = cache.refresh(AllowCached, invalid_url, &client);
+    assert_eq!(client.text_requests(), [MANIFEST_URL]);
+    assert_debug_snapshot!(
+        "manifest_cache_rejects_invalid_manifest_url_with_or_without_cached_manifest",
+        [without_cache, with_cache]
+    );
 
     let offline = ResourcesError::HttpRequestFailed {
         url: MANIFEST_URL.to_owned(),
         reason: "offline".to_owned(),
     };
-    let client = ScriptedClient::default()
-        .with_text_error(offline.clone())
-        .with_text_error(offline.clone());
+    client.queue_text(Err(offline.clone()));
+    client.queue_text(Err(offline.clone()));
     assert_eq!(
         cache
             .refresh(LatestOnly, MANIFEST_URL, &client)
@@ -48,67 +56,42 @@ fn manifest_cache_fetches_latest_and_falls_back_to_cached_manifest() -> Result<(
 }
 
 #[test]
-fn manifest_cache_rejects_invalid_manifest_url_with_or_without_cached_manifest() -> Result<()> {
-    let tempdir = tempdir()?;
-    let cache = ArtifactManifestCache::new(tempdir.path().join("downloads"));
-    let invalid_url = "http://artifacts.example.test/manifest.json";
-
-    let refresh = || cache.refresh(AllowCached, invalid_url, &ScriptedClient::default());
-    let without_cache = refresh();
-    cache.refresh(
-        AllowCached,
-        MANIFEST_URL,
-        &ScriptedClient::default().with_text(VALID_MANIFEST),
-    )?;
-    let with_cache = refresh();
-
-    assert_debug_snapshot!([without_cache, with_cache]);
-
-    Ok(())
-}
-
-#[test]
 fn manifest_cache_falls_back_only_when_latest_manifest_is_unavailable_or_unreadable() -> Result<()>
 {
     let tempdir = tempdir()?;
     let cache = ArtifactManifestCache::new(tempdir.path().join("downloads"));
-    cache.refresh(
-        AllowCached,
-        MANIFEST_URL,
-        &ScriptedClient::default().with_text(VALID_MANIFEST),
-    )?;
+    let manifest = redis_manifest();
+    let original = manifest.to_string();
+    let client = ScriptedClient::default().with_text(&original);
+    cache.refresh(AllowCached, MANIFEST_URL, &client)?;
 
-    let status_client = |status_code| {
-        ScriptedClient::default().with_text_error(ResourcesError::HttpStatusFailed {
-            url: MANIFEST_URL.to_string(),
+    let status = |status_code| {
+        Err(ResourcesError::HttpStatusFailed {
+            url: MANIFEST_URL.to_owned(),
             status_code,
         })
     };
+    let mut newer = manifest.clone();
+    newer["minimum_pv_version"] = "999.0.0".into();
+    let mut unsupported = manifest;
+    unsupported["schema_version"] = 2.into();
     let cases = [
-        ("status_403", status_client(403)),
-        ("status_404", status_client(404)),
-        ("status_500", status_client(500)),
-        ("invalid_payload", ScriptedClient::default().with_text("{")),
-        (
-            "newer_minimum_pv_version",
-            ScriptedClient::default().with_text(&VALID_MANIFEST.replacen(
-                "\"minimum_pv_version\": \"0.1.0\"",
-                "\"minimum_pv_version\": \"999.0.0\"",
-                1,
-            )),
-        ),
-        (
-            "unsupported_schema_version",
-            ScriptedClient::default().with_text(&VALID_MANIFEST.replacen(
-                "\"schema_version\": 1",
-                "\"schema_version\": 2",
-                1,
-            )),
-        ),
+        ("status_403", status(403)),
+        ("status_404", status(404)),
+        ("status_500", status(500)),
+        ("invalid_payload", Ok("{".to_owned())),
+        ("newer_minimum_pv_version", Ok(newer.to_string())),
+        ("unsupported_schema_version", Ok(unsupported.to_string())),
     ];
     let results = cases
         .into_iter()
-        .map(|(name, client)| {
+        .map(|(name, response)| {
+            client.queue_text(response.clone());
+            client.queue_text(response);
+            assert!(
+                cache.refresh(LatestOnly, MANIFEST_URL, &client).is_err(),
+                "{name}"
+            );
             (
                 name,
                 cache
@@ -119,7 +102,7 @@ fn manifest_cache_falls_back_only_when_latest_manifest_is_unavailable_or_unreada
         .collect::<Vec<_>>();
 
     assert_debug_snapshot!(results);
-    assert_eq!(state::fs::read_to_string(cache.path())?, VALID_MANIFEST);
+    assert_eq!(state::fs::read_to_string(cache.path())?, original);
 
     Ok(())
 }
@@ -326,8 +309,14 @@ fn artifact_downloader_retries_transient_failures_only() -> Result<()> {
     Ok(())
 }
 
+fn redis_manifest() -> Value {
+    let redis = FixtureArtifact::new("redis", "7.2.5-pv1", "darwin-arm64")
+        .with_archive(ARTIFACT_BYTES.to_vec());
+    manifest_document(&[single_track("redis", "7.2", &[&redis])])
+}
+
 fn redis_artifact() -> Result<ManifestArtifact> {
-    let manifest = ArtifactManifest::parse(VALID_MANIFEST)?;
+    let manifest = ArtifactManifest::parse(&redis_manifest().to_string())?;
     let resource = ResourceName::new("redis")?;
     let track = TrackName::new("7.2")?;
     let selected =
@@ -369,35 +358,4 @@ fn serve_once(status: &str, request: impl FnOnce(String)) -> Result<()> {
     })
 }
 
-const MANIFEST_URL: &str = "https://artifacts.example.test/manifest.json";
 const ARTIFACT_BYTES: &[u8] = b"redis artifact fixture";
-
-const VALID_MANIFEST: &str = r#"
-{
-  "schema_version": 1,
-  "minimum_pv_version": "0.1.0",
-  "resources": [
-    {
-      "name": "redis",
-      "default_track": "7.2",
-      "tracks": [
-        {
-          "name": "7.2",
-          "artifacts": [
-            {
-              "artifact_version": "7.2.5-pv1",
-              "upstream_version": "7.2.5",
-              "pv_build_revision": "1",
-              "platform": "darwin-arm64",
-              "url": "https://artifacts.example.test/redis-7.2.5-pv1-darwin-arm64.tar.gz",
-              "sha256": "87698b18df0047a6404165a79250f5728ecc25b65fed27077ed9dff23e1232a9",
-              "size": 22,
-              "published_at": "2026-05-26T14:30:00Z"
-            }
-          ]
-        }
-      ]
-    }
-  ]
-}
-"#;

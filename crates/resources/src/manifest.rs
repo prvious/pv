@@ -1,4 +1,5 @@
 use crate::error::{ResourcesError, Result};
+use crate::http::parse_https_url;
 use crate::identity::{
     ArtifactVersion, PublishedAt, PvVersion, ResourceName, Sha256Digest, TrackName, TrackSelector,
 };
@@ -9,7 +10,6 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, BTreeSet};
-use url::Url;
 
 const SUPPORTED_SCHEMA_VERSION: u64 = 1;
 
@@ -253,7 +253,7 @@ impl ArtifactManifest {
         &self,
         track: &TrackName,
         target: TargetPlatform,
-    ) -> Result<(ManifestSelection<'_>, ManifestSelection<'_>)> {
+    ) -> Result<[ManifestSelection<'_>; 2]> {
         let php = self
             .resource(&ResourceName::new("php")?)?
             .track(track.as_str())?;
@@ -273,10 +273,10 @@ impl ArtifactManifest {
             });
         };
 
-        Ok((
+        Ok([
             php.selection_for(php_artifact, target),
             frankenphp.selection_for(frankenphp_artifact, target),
-        ))
+        ])
     }
 
     pub fn select_artifact(
@@ -849,10 +849,7 @@ impl ManifestArtifact {
 
 /// Preserve the original URL spelling, including its query, after validating the download path.
 pub(super) fn download_url(url: String) -> std::result::Result<String, String> {
-    if !url.contains('\\')
-        && let Ok(parsed) = Url::parse(&url)
-        && parsed.scheme() == "https"
-        && parsed.host_str().is_some()
+    if let Some(parsed) = parse_https_url(&url)
         && let Some(name) = parsed
             .path_segments()
             .and_then(|mut segments| segments.next_back())

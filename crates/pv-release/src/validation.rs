@@ -1,5 +1,5 @@
+use resources::http::parse_https_url;
 use resources::identity::valid_artifact_path;
-use url::Url;
 
 pub(crate) fn non_empty<T: AsRef<str>>(field: &str, value: T) -> Result<T, String> {
     if value.as_ref().trim().is_empty() {
@@ -11,11 +11,7 @@ pub(crate) fn non_empty<T: AsRef<str>>(field: &str, value: T) -> Result<T, Strin
 
 pub(crate) fn validate_https_url(field: &str, value: &str) -> Result<(), String> {
     non_empty(field, value)?;
-    if !value.contains('\\')
-        && let Ok(parsed) = Url::parse(value)
-        && parsed.scheme() == "https"
-        && parsed.host_str().is_some()
-    {
+    if parse_https_url(value).is_some() {
         return Ok(());
     }
     Err(format!("{field} must be an https URL with a host"))

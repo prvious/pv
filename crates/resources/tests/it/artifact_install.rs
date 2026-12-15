@@ -7,7 +7,7 @@ use camino_tempfile::tempdir;
 use insta::assert_debug_snapshot;
 use resources::testing::{
     FixtureArtifact,
-    TarEntry::{self, Fifo, File, Link, UncheckedPath},
+    TarEntry::{self, Directory, Fifo, File, Link, UncheckedPath},
     archive_bytes, manifest_with_resources, single_track,
 };
 use resources::{
@@ -167,6 +167,7 @@ fn artifact_installer_rejects_unsafe_entries_and_invalid_roots() -> Result<()> {
         reject(path, vec![UncheckedPath(path, 0o755, b"redis executable")])?;
     }
     reject("empty", vec![])?;
+    reject("empty entry path", vec![Directory("."), executable(server)])?;
     reject("single-top-level-file", vec![executable("redis-server")])?;
     reject(
         "multi-root",

@@ -1,6 +1,6 @@
 use crate::test_host::{
     RuntimeGuard, install_postgres_fakes, link_named_project, link_project, read_dotenv,
-    read_optional_dotenv, runtime_metadata, runtime_pid, test_gateway_listeners,
+    read_optional_dotenv, runtime_log, runtime_metadata, runtime_pid, test_gateway_listeners,
     write_postgres_support_files, write_project_certificate, write_project_config,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,7 +21,6 @@ use crate::{
         postgres::PostgresRuntimeAdapter,
         reconcile_persisted_resource_track,
         redis::RedisRuntimeAdapter,
-        runtime_contracts::runtime_log,
         rustfs::RustfsRuntimeAdapter,
         sql::{SqlEngine, sql_env},
     },
@@ -41,7 +40,7 @@ use pv_fake::{
     EventKind, FakeSettings, InstalledFake, MailpitAfterResponse, Pause, Persona, write_fixture,
 };
 use regex::escape;
-use resources::testing::{ScriptedClient, manifest_with_resources as manifest};
+use resources::testing::{MANIFEST_URL, ScriptedClient, manifest_with_resources as manifest};
 use resources::{ManagedResourceCommandError, ResourcesError};
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::Value;
@@ -94,15 +93,6 @@ const REDIS_ARTIFACT_VERSION: &str = "7.2.0-pv1";
 const RUSTFS_TRACK: &str = "1.0";
 const RUSTFS_ARTIFACT_VERSION: &str = "1.0.0-pv1";
 const POSTGRES_TRACK: &str = "16";
-const TEST_ARTIFACT_MANIFEST_URL: &str = "https://artifacts.example.test/manifest.json";
-const EMPTY_ARTIFACT_MANIFEST: &str = r#"
-{
-  "schema_version": 1,
-  "minimum_pv_version": "0.1.0",
-  "resources": []
-}
-"#;
-
 const DEFAULT_CADDY: SetupDefault = setup_default("caddy", "2", "2.11.4-pv1", "bin/caddy");
 const DEFAULT_FRANKENPHP: SetupDefault =
     setup_default("frankenphp", "8.5", "8.5.0-pv1", "bin/frankenphp");
@@ -166,12 +156,12 @@ fn caddy_updates_after_other_managed_resources() -> Result<()> {
 #[test]
 fn update_check_refreshes_manifest_when_no_resources_are_installed() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
-    let client = ScriptedClient::default().with_text(EMPTY_ARTIFACT_MANIFEST);
-    let catalog = RuntimeCatalog::new(TEST_ARTIFACT_MANIFEST_URL, client.clone())?;
+    let client = ScriptedClient::default().with_text(&manifest(&[]));
+    let catalog = RuntimeCatalog::new(MANIFEST_URL, client.clone())?;
     let check = super::update_check(paths, &catalog)?;
 
     assert!(check.managed_resources.is_empty());
-    assert_eq!(client.text_requests(), [TEST_ARTIFACT_MANIFEST_URL]);
+    assert_eq!(client.text_requests(), [MANIFEST_URL]);
     assert_eq!(client.byte_request_count(), 0);
     Ok(())
 }
@@ -1377,7 +1367,7 @@ async fn system_setup_adds_caddy_and_limits_default_downloads_to_four() -> Resul
         started,
     });
     let mut catalog = RuntimeCatalog::production()?;
-    catalog.manifest_url = TEST_ARTIFACT_MANIFEST_URL.to_owned();
+    catalog.manifest_url = MANIFEST_URL.to_owned();
     catalog.http_client = client.clone();
 
     let check_wave = async {
@@ -2779,7 +2769,7 @@ fn setup_plan(
 ) -> Result<(RuntimeCatalog, super::DesiredResourceInstallPlan)> {
     let database = desired_setup_tracks(paths, tracks)?;
     let mut catalog = RuntimeCatalog::production()?;
-    catalog.manifest_url = TEST_ARTIFACT_MANIFEST_URL.to_owned();
+    catalog.manifest_url = MANIFEST_URL.to_owned();
     let installs = super::missing_desired_resource_installs(&database, &catalog, &BTreeSet::new())?;
     Ok((catalog, installs))
 }

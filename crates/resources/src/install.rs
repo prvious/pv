@@ -266,9 +266,7 @@ fn unpack_single_root_archive(
     archive_path: &Utf8Path,
     staging_dir: &Utf8Path,
 ) -> Result<Utf8PathBuf> {
-    let file = fs::open_file(archive_path)?;
-    let decoder = GzDecoder::new(file);
-    let mut archive = Archive::new(decoder);
+    let mut archive = Archive::new(GzDecoder::new(fs::open_file(archive_path)?));
     let mut root_name: Option<String> = None;
     let entries = archive
         .entries()
@@ -276,27 +274,41 @@ fn unpack_single_root_archive(
 
     for entry in entries {
         let mut entry = entry.map_err(|source| invalid_archive(archive_path, source))?;
-        if should_skip_archive_entry(entry.header().entry_type()) {
-            continue;
+        let unsupported = match entry.header().entry_type() {
+            EntryType::Regular | EntryType::Directory => None,
+            EntryType::XGlobalHeader
+            | EntryType::XHeader
+            | EntryType::GNULongName
+            | EntryType::GNULongLink => continue,
+            EntryType::Link => Some("hard link"),
+            EntryType::Symlink => Some("symlink"),
+            EntryType::Char => Some("character special"),
+            EntryType::Block => Some("block special"),
+            EntryType::Fifo => Some("fifo"),
+            EntryType::Continuous => Some("contiguous file"),
+            EntryType::GNUSparse => Some("sparse file"),
+            _ => Some("unknown"),
+        };
+        if let Some(kind) = unsupported {
+            return Err(invalid_archive(
+                archive_path,
+                format!("unsupported archive entry type `{kind}`"),
+            ));
         }
-        validate_archive_entry_type(archive_path, entry.header().entry_type())?;
         let entry_path = entry
             .path()
             .map_err(|source| invalid_archive(archive_path, source))?;
         let relative_path = clean_archive_path(archive_path, &entry_path)?;
-        let Some(first_component) = relative_path.components().next() else {
-            continue;
-        };
-
-        match root_name.as_deref() {
-            Some(root) if root != first_component.as_str() => {
-                return Err(ResourcesError::InvalidArtifactArchive {
-                    path: archive_path.to_string(),
-                    reason: "archive must contain exactly one top-level directory".to_string(),
-                });
-            }
-            None => root_name = Some(first_component.to_string()),
-            _ => {}
+        let first = relative_path
+            .components()
+            .next()
+            .ok_or_else(|| invalid_archive(archive_path, "archive entry path is empty"))?;
+        let root = root_name.get_or_insert_with(|| first.to_string());
+        if root != first.as_str() {
+            return Err(invalid_archive(
+                archive_path,
+                "archive must contain exactly one top-level directory",
+            ));
         }
 
         let output_path = staging_dir.join(&relative_path);
@@ -309,63 +321,15 @@ fn unpack_single_root_archive(
             .map_err(|source| invalid_archive(archive_path, source))?;
     }
 
-    let Some(root_name) = root_name else {
-        return Err(ResourcesError::InvalidArtifactArchive {
-            path: archive_path.to_string(),
-            reason: "archive is empty".to_string(),
-        });
-    };
-
-    let root_path = staging_dir.join(root_name);
+    let root = root_name.ok_or_else(|| invalid_archive(archive_path, "archive is empty"))?;
+    let root_path = staging_dir.join(root);
     if !fs::symlink_metadata(&root_path)?.is_dir() {
-        return Err(ResourcesError::InvalidArtifactArchive {
-            path: archive_path.to_string(),
-            reason: "archive root is not a directory".to_string(),
-        });
+        return Err(invalid_archive(
+            archive_path,
+            "archive root is not a directory",
+        ));
     }
-
     Ok(root_path)
-}
-
-fn should_skip_archive_entry(entry_type: EntryType) -> bool {
-    entry_type.is_pax_global_extensions()
-        || entry_type.is_pax_local_extensions()
-        || entry_type.is_gnu_longname()
-        || entry_type.is_gnu_longlink()
-}
-
-fn validate_archive_entry_type(archive_path: &Utf8Path, entry_type: EntryType) -> Result<()> {
-    if entry_type.is_file() || entry_type.is_dir() {
-        return Ok(());
-    }
-
-    Err(ResourcesError::InvalidArtifactArchive {
-        path: archive_path.to_string(),
-        reason: format!(
-            "unsupported archive entry type `{}`",
-            archive_entry_type_name(entry_type)
-        ),
-    })
-}
-
-fn archive_entry_type_name(entry_type: EntryType) -> &'static str {
-    if entry_type.is_hard_link() {
-        "hard link"
-    } else if entry_type.is_symlink() {
-        "symlink"
-    } else if entry_type.is_character_special() {
-        "character special"
-    } else if entry_type.is_block_special() {
-        "block special"
-    } else if entry_type.is_fifo() {
-        "fifo"
-    } else if entry_type.is_contiguous() {
-        "contiguous file"
-    } else if entry_type.is_gnu_sparse() {
-        "sparse file"
-    } else {
-        "unknown"
-    }
 }
 
 fn clean_archive_path(archive_path: &Utf8Path, path: &Path) -> Result<Utf8PathBuf> {
@@ -373,32 +337,18 @@ fn clean_archive_path(archive_path: &Utf8Path, path: &Path) -> Result<Utf8PathBu
 
     for component in path.components() {
         match component {
-            Component::Normal(value) => {
-                let Some(value) = value.to_str() else {
-                    return Err(ResourcesError::InvalidArtifactArchive {
-                        path: archive_path.to_string(),
-                        reason: "archive entry path is not valid UTF-8".to_string(),
-                    });
-                };
-                clean.push(value);
-            }
+            Component::Normal(value) => clean.push(value.to_str().ok_or_else(|| {
+                invalid_archive(archive_path, "archive entry path is not valid UTF-8")
+            })?),
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(ResourcesError::InvalidArtifactArchive {
-                    path: archive_path.to_string(),
-                    reason: format!("archive entry `{}` is not relative", path.display()),
-                });
+                return Err(invalid_archive(
+                    archive_path,
+                    format!("archive entry `{}` is not relative", path.display()),
+                ));
             }
         }
     }
-
-    if clean.as_str().is_empty() {
-        return Err(ResourcesError::InvalidArtifactArchive {
-            path: archive_path.to_string(),
-            reason: "archive entry path is empty".to_string(),
-        });
-    }
-
     Ok(clean)
 }
 
@@ -486,9 +436,9 @@ fn release_entries(path: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
     Ok(entries)
 }
 
-fn invalid_archive(path: &Utf8Path, source: std::io::Error) -> ResourcesError {
+fn invalid_archive(path: &Utf8Path, reason: impl ToString) -> ResourcesError {
     ResourcesError::InvalidArtifactArchive {
         path: path.to_string(),
-        reason: source.to_string(),
+        reason: reason.to_string(),
     }
 }

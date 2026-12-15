@@ -15,15 +15,18 @@ use state::{
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(600);
-const SETUP_DEFAULTS: &[(&str, &str)] = &[
-    ("composer", "2"),
-    ("frankenphp", "8.5"),
-    ("mailpit", "1"),
-    ("mysql", "8.4"),
-    ("php", "8.5"),
-    ("postgres", "18"),
-    ("redis", "8.8"),
-    ("rustfs", "1"),
+const PHP_TRACK: &str = "8.5";
+const MYSQL_TRACK: &str = "8.4";
+const POSTGRES_TRACK: &str = "18";
+const REDIS_TRACK: &str = "8.8";
+const MAILPIT_TRACK: &str = "1";
+const RUSTFS_TRACK: &str = "1";
+const BACKING_SERVICES: [(&str, &str); 5] = [
+    ("mysql", MYSQL_TRACK),
+    ("postgres", POSTGRES_TRACK),
+    ("redis", REDIS_TRACK),
+    ("mailpit", MAILPIT_TRACK),
+    ("rustfs", RUSTFS_TRACK),
 ];
 
 #[tokio::test]
@@ -41,7 +44,12 @@ async fn real_artifact_manifest_contains_setup_defaults_for_current_platform() -
     )?;
     let target = TargetPlatform::current()?;
 
-    for &(name, version) in SETUP_DEFAULTS {
+    let tools = [
+        ("composer", "2"),
+        ("php", PHP_TRACK),
+        ("frankenphp", PHP_TRACK),
+    ];
+    for (name, version) in BACKING_SERVICES.into_iter().chain(tools) {
         if target == TargetPlatform::DarwinAmd64 && matches!(name, "php" | "frankenphp") {
             continue;
         }
@@ -70,15 +78,16 @@ async fn real_artifact_resource_matrix_smokes_backing_services_and_composer() ->
     let client = resources::UreqResourceHttpClient::new();
     let target = TargetPlatform::current()?;
     let commands = ManagedResourceCommands::new(paths.clone(), manifest_url, target);
-    for name in ["mysql", "postgres", "redis", "mailpit", "rustfs"] {
+    for (name, version) in BACKING_SERVICES {
         let adapter = ResourceAdapter::for_target(name, target)?;
-        let installed = commands.install(&adapter, setup_track_selector(name)?, &client)?;
-        assert_eq!(installed.track().as_str(), setup_track(name)?);
+        let selector = TrackSelector::Track(TrackName::new(version)?);
+        let installed = commands.install(&adapter, selector, &client)?;
+        assert_eq!(installed.track().as_str(), version);
     }
     let with_composer = target != TargetPlatform::DarwinAmd64;
     if with_composer {
         commands.install_composer_with_php_pair(
-            setup_track_selector("php")?,
+            TrackSelector::Track(TrackName::new(PHP_TRACK)?),
             &client,
             &NoDownloadProgress,
         )?;
@@ -94,8 +103,9 @@ async fn real_artifact_resource_matrix_smokes_backing_services_and_composer() ->
         daemon::HostIntegration::isolated(pv_fake::ports()?),
     )
     .await?;
+    let reconcile = async || daemon::run_job(&paths, "reconcile", &scope, &mut ()).await;
     let result = real::timeout(TEST_TIMEOUT, async {
-        run_reconciliation_job(&paths, &scope).await?;
+        reconcile().await?;
         assert_resource_matrix_evidence(&paths, &project)?;
         if with_composer {
             run_composer_shim(&paths).await?;
@@ -113,7 +123,7 @@ async fn real_artifact_resource_matrix_smokes_backing_services_and_composer() ->
   APP_URL: "${url}"
 "#,
         )?;
-        real::timeout(TEST_TIMEOUT, run_reconciliation_job(&paths, &scope))
+        real::timeout(TEST_TIMEOUT, reconcile())
             .await
             .context("cleanup reconciliation timed out")??;
         Ok::<(), anyhow::Error>(())
@@ -142,7 +152,7 @@ fn link_resource_matrix_project(paths: &PvPaths, project_path: &Utf8Path) -> Res
         r#"env:
   APP_URL: "${{url}}"
 mysql:
-  version: "{mysql_track}"
+  version: "{MYSQL_TRACK}"
   env:
     MYSQL_HOST: "${{host}}"
     MYSQL_PORT: "${{port}}"
@@ -154,7 +164,7 @@ mysql:
         MYSQL_DATABASE: "${{database}}"
         MYSQL_URL: "${{url}}"
 postgres:
-  version: "{postgres_track}"
+  version: "{POSTGRES_TRACK}"
   env:
     POSTGRES_HOST: "${{host}}"
     POSTGRES_PORT: "${{port}}"
@@ -166,7 +176,7 @@ postgres:
         POSTGRES_DATABASE: "${{database}}"
         POSTGRES_URL: "${{url}}"
 redis:
-  version: "{redis_track}"
+  version: "{REDIS_TRACK}"
   env:
     REDIS_HOST: "${{host}}"
     REDIS_PORT: "${{port}}"
@@ -176,13 +186,13 @@ redis:
       env:
         REDIS_PREFIX: "${{prefix}}"
 mailpit:
-  version: "{mailpit_track}"
+  version: "{MAILPIT_TRACK}"
   env:
     MAIL_HOST: "${{smtp_host}}"
     MAIL_PORT: "${{smtp_port}}"
     MAILPIT_DASHBOARD: "${{dashboard_url}}"
 rustfs:
-  version: "{rustfs_track}"
+  version: "{RUSTFS_TRACK}"
   env:
     S3_ENDPOINT: "${{endpoint}}"
     S3_ACCESS_KEY: "${{access_key}}"
@@ -196,11 +206,6 @@ rustfs:
         AWS_SECRET_ACCESS_KEY: "${{secret_key}}"
         AWS_URL: "${{url}}"
 "#,
-        mysql_track = setup_track("mysql")?,
-        postgres_track = setup_track("postgres")?,
-        redis_track = setup_track("redis")?,
-        mailpit_track = setup_track("mailpit")?,
-        rustfs_track = setup_track("rustfs")?,
     );
 
     state::fs::write_sensitive_file(&project_path.join("pv.yml"), &config)?;
@@ -241,13 +246,12 @@ fn assert_resource_matrix_evidence(paths: &PvPaths, project: &ProjectRecord) -> 
             .count();
         ensure!(
             ready == 1,
-            "expected one ready `{name}` allocation, got {ready}: {allocations:#?}"
+            "expected one ready `{name}` allocation, got {ready}"
         );
     }
 
     let runtime_states = database.runtime_observed_states()?;
-    for resource in ["mailpit", "mysql", "postgres", "redis", "rustfs"] {
-        let track = setup_track(resource)?;
+    for (resource, track) in BACKING_SERVICES {
         if !runtime_states.iter().any(|state| {
             state.subject == RuntimeSubject::resource(resource, track)
                 && state.status == RuntimeObservedStatus::Running
@@ -263,24 +267,6 @@ fn assert_resource_matrix_evidence(paths: &PvPaths, project: &ProjectRecord) -> 
         }
     }
 
-    Ok(())
-}
-
-fn setup_track(resource: &str) -> Result<&'static str> {
-    SETUP_DEFAULTS
-        .iter()
-        .find_map(|&(name, track)| (name == resource).then_some(track))
-        .with_context(|| format!("unknown setup resource `{resource}`"))
-}
-
-fn setup_track_selector(resource: &str) -> Result<TrackSelector> {
-    Ok(TrackSelector::Track(TrackName::new(setup_track(
-        resource,
-    )?)?))
-}
-
-async fn run_reconciliation_job(paths: &PvPaths, scope: &str) -> Result<()> {
-    daemon::run_job(paths, "reconcile", scope, &mut ()).await?;
     Ok(())
 }
 

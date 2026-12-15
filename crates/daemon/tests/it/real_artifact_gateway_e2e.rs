@@ -1,16 +1,13 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use crate::host::reconcile_installed_gateway;
-use anyhow::{Context, Result, bail, ensure};
-use camino::{Utf8Path, Utf8PathBuf};
-use platform::clock::real;
-use pv_fake::real_artifact_manifest_url;
-use resources::{
-    ManagedResourceCommands, TargetPlatform, TrackSelector, caddy_adapter, frankenphp_adapter,
-    php_adapter,
+use crate::host::{
+    install_latest, link_project, real_artifact_home, reconcile_installed_gateway,
+    reconciliation_phase_events,
 };
-use state::testing::{project_input, test_home};
+use anyhow::{Context, Result, bail, ensure};
+use camino::Utf8Path;
+use platform::clock::real;
 use state::{Database, PortOwner, PvPaths};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -18,35 +15,30 @@ use tokio::net::TcpListener;
 #[tokio::test]
 #[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
 async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
-    let Some(manifest_url) = real_artifact_manifest_url()? else {
+    let Some((tempdir, paths, commands)) = real_artifact_home()? else {
         return Ok(());
     };
-    let (tempdir, paths) = test_home()?;
     pv_fake::install_monitor(&paths)?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), manifest_url, TargetPlatform::current()?);
-    let client = resources::UreqResourceHttpClient::new();
-
-    commands.install(&caddy_adapter()?, TrackSelector::Latest, &client)?;
-    let php_install = commands.install(&php_adapter()?, TrackSelector::Latest, &client)?;
-    commands.install(
-        &frankenphp_adapter()?,
-        TrackSelector::Track(php_install.track().clone()),
-        &client,
-    )?;
+    install_latest(&commands, "caddy")?;
+    let php_install = crate::install_php_pair(&commands)?.php;
     pv_fake::seed_local_ca(&paths)?;
 
-    let parent = create_php_project(tempdir.path(), "parent", "root: public\n")?;
-    // The extension gives this Project its own worker, so only the Gateway can pick it.
-    let admin = create_php_project(
-        tempdir.path(),
-        "admin",
-        "root: public\nphp:\n  extensions: [apcu]\n",
-    )?;
-    let mut database = Database::open(&paths)?;
-    link_project(&mut database, &parent, "laravel.test")?;
-    link_project(&mut database, &admin, "admin.laravel.test")?;
-    drop(database);
+    // The extension gives the admin Project its own worker, so only the Gateway can pick it.
+    for (name, hostname, config) in [
+        ("parent", "laravel.test", "root: public\n"),
+        (
+            "admin",
+            "admin.laravel.test",
+            "root: public\nphp:\n  extensions: [apcu]\n",
+        ),
+    ] {
+        let root = tempdir.path().join(name);
+        state::fs::write_sensitive_file(
+            &root.join("public/index.php"),
+            &format!("<?php echo '{name}';"),
+        )?;
+        link_project(&paths, &root, hostname, config)?;
+    }
 
     let php_track = php_install.track().as_str();
     let worker_runtime_keys = [
@@ -66,32 +58,22 @@ async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
 async fn real_artifact_gateway_e2e_proxies_local_project() -> Result<()> {
-    let Some(manifest_url) = real_artifact_manifest_url()? else {
+    let Some((tempdir, paths, commands)) = real_artifact_home()? else {
         return Ok(());
     };
-    let (tempdir, paths) = test_home()?;
     pv_fake::install_monitor(&paths)?;
     pv_fake::seed_dns_port(&paths)?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), manifest_url, TargetPlatform::current()?);
-    commands.install(
-        &caddy_adapter()?,
-        TrackSelector::Latest,
-        &resources::UreqResourceHttpClient::new(),
-    )?;
+    install_latest(&commands, "caddy")?;
     pv_fake::seed_local_ca(&paths)?;
 
     let upstream_port = pv_fake::port()?;
-    let project_root = tempdir.path().join("api");
-    state::fs::write_sensitive_file(
-        &project_root.join("pv.yml"),
+    let hostname = "api.laravel.test";
+    let project = link_project(
+        &paths,
+        &tempdir.path().join("api"),
+        hostname,
         &format!("proxy: {upstream_port}\n"),
     )?;
-    let hostname = "api.laravel.test";
-    link_project(&mut Database::open(&paths)?, &project_root, hostname)?;
-    let project = Database::open(&paths)?
-        .project_by_path(&project_root)?
-        .context("proxy Project was not linked")?;
     let scope = format!("project:{}", project.id);
 
     let host = crate::host::test_host()?;
@@ -145,11 +127,9 @@ async fn real_artifact_gateway_e2e_proxies_local_project() -> Result<()> {
         let removed = request_gateway_https_with_curl(&paths, https_port, hostname, &["--no-fail"]);
         ensure!(removed.is_err(), "{hostname} still answered after serving was disabled: {removed:?}");
         ensure!(!paths.gateway_projects_config_dir().join(format!("{}.Caddyfile", project.id)).exists());
-        let targeted_gateway = state::fs::read_to_string(&paths.daemon_log())?
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .any(|record| record["job_id"] == stopped.id && record["phase"] == "gateway"
-                && record["subject"] == "target_project");
+        let targeted_gateway = reconciliation_phase_events(&paths, &stopped.id)?
+            .iter()
+            .any(|record| record["phase"] == "gateway" && record["subject"] == "target_project");
         ensure!(targeted_gateway, "proxy removal should reconcile only the target Project");
         Ok(())
     }.await;
@@ -217,23 +197,6 @@ async fn verify_worker_routing(
         )?;
         ensure!(response == project, "{hostname} returned {response:?}");
     }
-
-    Ok(())
-}
-
-fn create_php_project(root: &Utf8Path, name: &str, config: &str) -> Result<Utf8PathBuf> {
-    let project_root = root.join(name);
-    state::fs::write_sensitive_file(
-        &project_root.join("public/index.php"),
-        &format!("<?php echo '{name}';"),
-    )?;
-    state::fs::write_sensitive_file(&project_root.join("pv.yml"), config)?;
-
-    Ok(project_root)
-}
-
-fn link_project(database: &mut Database, project_root: &Utf8Path, hostname: &str) -> Result<()> {
-    database.link_project(project_input(project_root, hostname, None))?;
 
     Ok(())
 }

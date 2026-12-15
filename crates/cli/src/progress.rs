@@ -147,7 +147,7 @@ impl DownloadProgress for DownloadProgressRenderer<'_> {
         }
     }
 
-    fn operation_finished(&self, event: ResourceOperationEvent<'_, '_>) {
+    fn operation_finished(&self, event: ResourceOperationEvent<'_>) {
         if let ResourceOperation::Manifest = event.operation
             && let ResourceOperationOutcome::Fallback { reason } = event.outcome
         {

@@ -16,6 +16,8 @@ use crate::{
     PHP_EXTENSION_METADATA_PATH, ResourceHttpClient, ResourcesError, Result, TargetPlatform,
 };
 
+pub const MANIFEST_URL: &str = "https://artifacts.example.test/manifest.json";
+
 /// Files expected alongside the Postgres and initdb executables, in validation order.
 /// Keep the fixture independent of the runtime adapter's platform mapping.
 pub fn postgres_support_files(target: TargetPlatform) -> impl Iterator<Item = &'static str> {

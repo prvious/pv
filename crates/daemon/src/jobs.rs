@@ -253,7 +253,7 @@ impl resources::DownloadProgress for DaemonDownloadProgress {
         }
     }
 
-    fn operation_finished(&self, event: resources::ResourceOperationEvent<'_, '_>) {
+    fn operation_finished(&self, event: resources::ResourceOperationEvent<'_>) {
         let Some(phase_log) = &self.phase_log else {
             return;
         };

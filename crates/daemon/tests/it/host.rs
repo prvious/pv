@@ -7,7 +7,10 @@ use camino_tempfile::Utf8TempDir;
 use platform::clock;
 use platform::{GeneratedLocalCa, sign_project_certificate};
 use pv_fake::{InstalledFake, Persona, write_fixture};
-use resources::{TargetPlatform, testing::postgres_support_files};
+use resources::{
+    ManagedResourceCommands, ManagedResourceInstall, ResourceAdapter, TargetPlatform,
+    TrackSelector, UreqResourceHttpClient, testing::postgres_support_files,
+};
 use rustix::process::{Pid, test_kill_process};
 use serde_json::{Value, json};
 use state::testing::{project_input, test_home};
@@ -40,6 +43,38 @@ pub(crate) async fn reconcile_installed_gateway(
     Ok(gateway::reconcile_gateway_runtimes(paths, listeners, &log)
         .await?
         .summary)
+}
+
+pub(crate) fn runtime_home() -> Result<(Utf8TempDir, PvPaths)> {
+    let (directory, paths) = test_home()?;
+    fs::ensure_layout(&paths)?;
+    Ok((directory, paths))
+}
+
+pub(crate) fn real_artifact_home() -> Result<Option<(Utf8TempDir, PvPaths, ManagedResourceCommands)>>
+{
+    let Some(url) = pv_fake::real_artifact_manifest_url()? else {
+        return Ok(None);
+    };
+    let (directory, paths) = runtime_home()?;
+    let commands = ManagedResourceCommands::new(paths.clone(), url, TargetPlatform::current()?);
+    Ok(Some((directory, paths, commands)))
+}
+
+pub(crate) fn install_latest(
+    commands: &ManagedResourceCommands,
+    name: &str,
+) -> Result<ManagedResourceInstall> {
+    Ok(commands.install(
+        &ResourceAdapter::for_target(name, commands.target_platform)?,
+        TrackSelector::Latest,
+        &UreqResourceHttpClient::new(),
+    )?)
+}
+
+pub(crate) fn runtime_log(path: &Utf8Path) -> String {
+    let log = fs::read_to_string(path).unwrap_or_else(|error| error.to_string());
+    format!("runtime log {path}:\n{log}")
 }
 
 /// Stop the test home's runtimes through their monitors. An early return or panic

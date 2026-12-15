@@ -1,6 +1,8 @@
 use std::io::{Read, Write};
 use std::time::Duration;
 
+use url::Url;
+
 use crate::{ResourcesError, Result};
 
 const DOWNLOAD_BUFFER_SIZE: usize = 8192;
@@ -8,6 +10,16 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const MANIFEST_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 const ARTIFACT_BODY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Reject backslashes before parsing, since URL parsing can treat them as slashes.
+pub fn parse_https_url(value: &str) -> Option<Url> {
+    if value.contains('\\') {
+        return None;
+    }
+    Url::parse(value)
+        .ok()
+        .filter(|url| url.scheme() == "https" && url.host_str().is_some())
+}
 
 pub trait ResourceHttpClient {
     /// Fetches UTF-8 text from `url`.

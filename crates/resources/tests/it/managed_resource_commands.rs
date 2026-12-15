@@ -6,13 +6,12 @@ use camino_tempfile::{Utf8TempDir, tempdir};
 
 use insta::{Settings, assert_debug_snapshot};
 use resources::testing::{
-    FixtureArtifact, ObservedClient, Request, TarEntry, archive_bytes, manifest_resource,
-    manifest_track, manifest_with_resources, single_track,
+    FixtureArtifact, MANIFEST_URL, ObservedClient, Request, TarEntry, archive_bytes,
+    manifest_resource, manifest_track, manifest_with_resources, single_track,
 };
 use resources::{
-    ArtifactManifest, ArtifactManifestCache, COMPOSER_TRACK, ManagedResourceCommandError,
-    ManagedResourceCommands, ManagedResourceUninstallOptions, ManagedResourceUpdateFailure,
-    ManagedResourceUpdateStatus,
+    ArtifactManifest, COMPOSER_TRACK, ManagedResourceCommandError, ManagedResourceCommands,
+    ManagedResourceUninstallOptions, ManagedResourceUpdateFailure, ManagedResourceUpdateStatus,
     ManifestPolicy::{AllowCached, LatestOnly},
     NoDownloadProgress, PHP_TRACK_DEFAULT_INI, PhpTrackDefaults, ResourceAdapter, ResourceName,
     ResourcesError, TargetPlatform, TrackName, TrackSelector, caddy_adapter, composer_adapter,
@@ -74,13 +73,10 @@ fn redis_repairs_reuses_and_updates_the_installed_release() -> Result<()> {
     let install_client = ObservedClient {
         client: redis_client(&first),
         before: |request: Request<'_>| {
-            assert_eq!(
-                install_progress.operations().last().unwrap(),
-                match request {
-                    Request::Text => "manifest started",
-                    Request::Download(_) => "download redis:7.2:7.2.5-pv1 started",
-                },
-            )
+            install_progress.request(match request {
+                Request::Text => MANIFEST_URL,
+                Request::Download(url) => url,
+            })
         },
     };
     let installed = commands.install_with_progress(
@@ -1152,83 +1148,35 @@ fn managed_resource_commands_install_update_and_uninstall_composer_track_two() -
 }
 
 #[test]
-fn managed_resource_commands_install_from_saved_manifest_but_cannot_check_after_server_error()
--> Result<()> {
-    let (tempdir, paths, commands) = test_commands()?;
-    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
-    let adapter = ResourceAdapter::for_target("redis", TARGET)?;
-    let artifact = fixture_artifact("7.2.5-pv1", "first")?;
-    let manifest = manifest_with_artifacts(&[&artifact]);
-    let server_error = ResourcesError::HttpStatusFailed {
-        url: MANIFEST_URL.to_string(),
-        status_code: 503,
-    };
-    let client = ScriptedClient::default()
-        .with_text(&manifest)
-        .with_text_error(server_error.clone())
-        .with_bytes(&artifact.bytes)
-        .with_text_error(server_error);
-    ArtifactManifestCache::new(paths.downloads()).refresh(AllowCached, MANIFEST_URL, &client)?;
-
-    let installed = commands.install(&adapter, TrackSelector::Latest, &client)?;
-    assert_debug_snapshot!(installed);
-    assert!(matches!(
-        commands.check_updates(&client),
-        Err(ManagedResourceCommandError::Resources(
-            ResourcesError::HttpStatusFailed {
-                status_code: 503,
-                ..
-            }
-        ))
-    ));
-    assert_eq!(client.byte_request_count(), 1);
-
-    Ok(())
-}
-
-#[test]
-fn managed_resource_commands_install_reports_cached_manifest_fallback() -> Result<()> {
+fn only_installs_can_use_the_cached_manifest() -> Result<()> {
     let (tempdir, _paths, commands) = test_commands()?;
     let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let adapter = ResourceAdapter::for_target("redis", TARGET)?;
+    let unavailable = ResourcesError::HttpStatusFailed {
+        url: MANIFEST_URL.to_owned(),
+        status_code: 503,
+    };
     let offline = ResourcesError::HttpRequestFailed {
-        url: MANIFEST_URL.to_string(),
-        reason: "offline".to_string(),
+        url: MANIFEST_URL.to_owned(),
+        reason: "offline".to_owned(),
     };
     let client = redis_client(&fixture_artifact("7.2.5-pv1", "first")?)
+        .with_text_error(unavailable.clone())
         .with_text_error(offline.clone())
-        .with_text_error(offline);
+        .with_text_error(offline)
+        .with_text_error(unavailable);
     let progress = RecordingDownloadProgress::default();
-    commands.install_with_progress(&adapter, TrackSelector::Latest, &client, &progress)?;
-    let reinstalled =
-        commands.install_with_progress(&adapter, TrackSelector::Latest, &client, &progress)?;
+    commands.manifest_snapshot(AllowCached, &client, &progress)?;
 
-    assert_debug_snapshot!(reinstalled);
+    let install =
+        || commands.install_with_progress(&adapter, TrackSelector::Latest, &client, &progress);
+    let installed = install()?;
+    let reinstalled = install()?;
     let update = commands.update(&adapter, &client, &NoDownloadProgress);
-    assert_debug_snapshot!(
-        "managed_resource_commands_update_requires_fresh_manifest_after_cache_exists",
-        update
-    );
+    let check = commands.check_updates(&client);
     assert_eq!(client.byte_request_count(), 1);
-    assert_eq!(client.text_request_count(), 3);
-    assert_eq!(
-        progress.operations(),
-        [
-            "manifest started",
-            "manifest succeeded",
-            "install redis:7.2:7.2.5-pv1 started",
-            "install redis:7.2:7.2.5-pv1 skipped",
-            "download redis:7.2:7.2.5-pv1 started",
-            "download redis:7.2:7.2.5-pv1 succeeded",
-            "install redis:7.2:7.2.5-pv1 started",
-            "install redis:7.2:7.2.5-pv1 succeeded",
-            "manifest started",
-            "manifest fallback: HTTP request failed for `https://artifacts.example.test/manifest.json`: offline",
-            "install redis:7.2:7.2.5-pv1 started",
-            "install redis:7.2:7.2.5-pv1 succeeded",
-        ]
-    );
-
+    assert_eq!(client.text_request_count(), 5);
+    assert_debug_snapshot!((installed, reinstalled, progress.events(), update, check));
     Ok(())
 }
 
@@ -1393,8 +1341,6 @@ fn manifest_with_tracks(tracks: &[(&str, &[&FixtureArtifact])]) -> String {
 
     manifest_with_resources(&[manifest_resource("redis", "7.2", tracks)])
 }
-
-const MANIFEST_URL: &str = "https://artifacts.example.test/manifest.json";
 
 fn release_exists(paths: &PvPaths, track: &str, artifact: &FixtureArtifact) -> Result<bool> {
     let release = paths
