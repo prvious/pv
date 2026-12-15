@@ -536,20 +536,27 @@ pub fn remove_file(path: &Utf8Path) -> Result<(), StateError> {
     std::fs::remove_file(path).map_err(|source| StateError::filesystem(path.to_path_buf(), source))
 }
 
-pub fn remove_file_if_exists(path: &Utf8Path) -> Result<(), StateError> {
-    match remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(StateError::Filesystem { source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound =>
-        {
-            Ok(())
+fn optional<T>(result: Result<T, StateError>) -> Result<Option<T>, StateError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            Ok(None)
         }
         Err(error) => Err(error),
     }
 }
 
-pub fn delete_file(path: &Utf8Path) -> Result<(), StateError> {
-    remove_file(path)
+pub fn read_optional_to_string(path: &Utf8Path) -> Result<Option<String>, StateError> {
+    optional(read_to_string(path))
+}
+
+pub fn remove_file_if_exists(path: &Utf8Path) -> Result<(), StateError> {
+    optional(remove_file(path)).map(drop)
+}
+
+/// Returns whether the directory was present.
+pub fn remove_dir_all_if_exists(path: &Utf8Path) -> Result<bool, StateError> {
+    Ok(optional(delete_dir_all(path))?.is_some())
 }
 
 #[expect(

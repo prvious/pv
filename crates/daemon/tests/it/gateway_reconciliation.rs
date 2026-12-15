@@ -2398,7 +2398,7 @@ root: public
     drop(database);
 
     reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
-    let first_metadata = state::testing::read_to_string(&paths.gateway_runtime_metadata())?;
+    let first_metadata = state::fs::read_to_string(&paths.gateway_runtime_metadata())?;
     let first_metadata_json: serde_json::Value = serde_json::from_str(&first_metadata)?;
     let first_gateway_pid = metadata_pid(&first_metadata_json)?;
     let first_gateway = ProcessSupervisor::new(paths.clone())
@@ -2408,7 +2408,7 @@ root: public
     first_gateway.stop(Duration::from_secs(1)).await?;
 
     reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
-    let second_metadata = state::testing::read_to_string(&paths.gateway_runtime_metadata())?;
+    let second_metadata = state::fs::read_to_string(&paths.gateway_runtime_metadata())?;
 
     stop_runtime(&paths.gateway_runtime_metadata()).await?;
     stop_runtime(&paths.worker_runtime_metadata("8.4")).await?;
@@ -2451,7 +2451,7 @@ root: public
     drop(database);
 
     reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
-    let first_metadata = state::testing::read_to_string(&paths.gateway_runtime_metadata())?;
+    let first_metadata = state::fs::read_to_string(&paths.gateway_runtime_metadata())?;
     let first_metadata_json: serde_json::Value = serde_json::from_str(&first_metadata)?;
     let first_gateway_pid = metadata_pid(&first_metadata_json)?;
     assert_eq!(
@@ -2460,7 +2460,7 @@ root: public
     );
     // As a start cancelled after its monitor began: the runtime's monitor is PV's own, so its
     // listener is not foreign.
-    fs::delete_file(&paths.gateway_runtime_metadata())?;
+    fs::remove_file(&paths.gateway_runtime_metadata())?;
 
     let result = reconcile_gateway_runtimes(&paths, &gateway_listeners).await;
     let replacement_pid = required_runtime_metadata_pid(&paths.gateway_runtime_metadata())?;
@@ -2505,7 +2505,7 @@ async fn frankenphp_config_validation_timeout_stops_validator_process_group() ->
         })
     ));
 
-    let sleep_pid = state::testing::read_to_string(&validator_child_pid)?
+    let sleep_pid = state::fs::read_to_string(&validator_child_pid)?
         .trim()
         .parse::<u32>()?;
     wait_for_process_exit(sleep_pid).await?;
@@ -2550,7 +2550,7 @@ exit 2
     )
     .await??;
 
-    let child_pid = state::testing::read_to_string(&validator_child_pid)?
+    let child_pid = state::fs::read_to_string(&validator_child_pid)?
         .trim()
         .parse::<u32>()?;
     wait_for_process_exit(child_pid).await?;
@@ -2615,7 +2615,7 @@ root: public
 
     reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
     let retiring_worker_metadata =
-        state::testing::read_to_string(&paths.worker_runtime_metadata("8.4"))?;
+        state::fs::read_to_string(&paths.worker_runtime_metadata("8.4"))?;
     let retiring_worker_metadata_json: serde_json::Value =
         serde_json::from_str(&retiring_worker_metadata)?;
     let retiring_worker_pid = metadata_pid(&retiring_worker_metadata_json)?;
@@ -4806,19 +4806,19 @@ exit 0
     .await?;
 
     assert_eq!(
-        state::testing::read_to_string(&observed_config_home)?,
+        state::fs::read_to_string(&observed_config_home)?,
         xdg_config_home.as_str()
     );
     assert_eq!(
-        state::testing::read_to_string(&observed_data_home)?,
+        state::fs::read_to_string(&observed_data_home)?,
         xdg_data_home.as_str()
     );
     assert_eq!(
-        state::testing::read_to_string(&observed_phprc)?,
+        state::fs::read_to_string(&observed_phprc)?,
         tempdir.path().join("php/etc").to_string()
     );
     assert_eq!(
-        state::testing::read_to_string(&observed_scan_dir)?,
+        state::fs::read_to_string(&observed_scan_dir)?,
         tempdir.path().join("php/etc/conf.d").to_string()
     );
 
@@ -4867,8 +4867,8 @@ exit 0
 
     validate_config(&command, &config_path, &private_environment).await?;
 
-    assert_eq!(state::testing::read_to_string(&observed_phprc)?, "");
-    assert_eq!(state::testing::read_to_string(&observed_scan_dir)?, "");
+    assert_eq!(state::fs::read_to_string(&observed_phprc)?, "");
+    assert_eq!(state::fs::read_to_string(&observed_scan_dir)?, "");
 
     runtime_guard.cleanup().await?;
 
@@ -4921,12 +4921,9 @@ exit 0
 
     validate_config(&command, &config_path, &private_environment).await?;
 
+    assert_eq!(state::fs::read_to_string(&observed_phprc)?, expected_phprc);
     assert_eq!(
-        state::testing::read_to_string(&observed_phprc)?,
-        expected_phprc
-    );
-    assert_eq!(
-        state::testing::read_to_string(&observed_scan_dir)?,
+        state::fs::read_to_string(&observed_scan_dir)?,
         expected_scan_dir
     );
 

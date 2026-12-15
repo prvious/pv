@@ -15,7 +15,6 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
-use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,7 +32,7 @@ use state::{
     Database, EnvContextValues, JobDiagnosticSubject, ManagedResourceDesiredState,
     ManagedResourceTrackRecord, PendingCleanupRecord, PortOwner, PortRequest, ProjectRecord,
     PvPaths, RUNTIME_PORT_FALLBACK_END, RUNTIME_PORT_FALLBACK_START, ResourceAllocationRecord,
-    RuntimeObservedStatus, RuntimeSubject, StateError,
+    RuntimeObservedStatus, RuntimeSubject,
 };
 
 use crate::jobs::{CompletedReconciliationJob, DaemonDownloadProgress, ResourceRestartProgress};
@@ -2285,7 +2284,7 @@ async fn start_or_adopt_runtime(
         .stop_subject(&spec.metadata_path, stop_signal, RESOURCE_STOP_GRACE_PERIOD)
         .await?
     {
-        delete_optional_file(&spec.metadata_path)?;
+        state::fs::remove_file_if_exists(&spec.metadata_path)?;
     } else if let ManagedResourceReadiness::TcpHttp(check) = &readiness
         && crate::supervisor::probe_readiness_once(check).await.is_ok()
     {
@@ -2386,8 +2385,8 @@ async fn wait_for_async_readiness(
 }
 
 fn cleanup_started_runtime_files(spec: &ProcessSpec) -> Result<(), DaemonError> {
-    delete_optional_file(&spec.metadata_path)?;
-    delete_optional_file(&spec.config_path)?;
+    state::fs::remove_file_if_exists(&spec.metadata_path)?;
+    state::fs::remove_file_if_exists(&spec.config_path)?;
 
     Ok(())
 }
@@ -2512,8 +2511,8 @@ fn cleanup_resource_runtime_files_for_track(
     resource_name: &str,
     track: &str,
 ) -> Result<(), DaemonError> {
-    delete_optional_file(&paths.resource_runtime_metadata(resource_name, track))?;
-    delete_optional_file(&paths.resource_runtime_config(resource_name, track))?;
+    state::fs::remove_file_if_exists(&paths.resource_runtime_metadata(resource_name, track))?;
+    state::fs::remove_file_if_exists(&paths.resource_runtime_config(resource_name, track))?;
 
     Ok(())
 }
@@ -2545,16 +2544,6 @@ fn release_resource_track_ports(
     }
 
     Ok(())
-}
-
-fn delete_optional_file(path: &Utf8Path) -> Result<(), DaemonError> {
-    match state::fs::delete_file(path) {
-        Ok(()) => Ok(()),
-        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(())
-        }
-        Err(error) => Err(error.into()),
-    }
 }
 
 #[cfg(test)]

@@ -32,7 +32,7 @@ use tokio::task::JoinHandle;
 use crate::gateway_config::{
     GATEWAY_HEALTH_HOSTNAME, GATEWAY_HEALTH_RESPONSE, GATEWAY_HTTPS_LISTENER, GatewayConfigInput,
     GatewayProjectRoute, GatewayUpstream, HEALTH_PATH, PhpWorkerConfigInput, PhpWorkerProject,
-    PromotedConfigTree, WORKER_HEALTH_HOSTNAME, gateway_project_sites_match, promote_config_dir,
+    PromotedConfigTree, WORKER_HEALTH_HOSTNAME, gateway_project_sites_match,
     promote_validated_config_tree_async, render_gateway_config, render_gateway_project_config,
     render_php_worker_config, render_php_worker_project_config, worker_health_response,
     worker_project_sites_match,
@@ -3106,6 +3106,8 @@ async fn promote_runtime_config_tree(
                 &config_path,
                 &desired.candidate_content,
                 &desired.active_content,
+                &desired.active_dir,
+                &desired.candidate_dir,
                 |candidate_path| async move {
                     validate_config_with_cleanup(
                         command,
@@ -3115,7 +3117,6 @@ async fn promote_runtime_config_tree(
                     )
                     .await
                 },
-                || promote_config_dir(&desired.active_dir, &desired.candidate_dir),
             )
             .await
         }
@@ -3155,11 +3156,12 @@ impl CandidateConfigDirGuard {
     }
 
     fn delete_current(&self) -> Result<(), DaemonError> {
-        delete_optional_dir(&self.path)
+        fs::remove_dir_all_if_exists(&self.path)?;
+        Ok(())
     }
 
     fn cleanup(&mut self) -> Result<(), DaemonError> {
-        delete_optional_dir(&self.path)?;
+        fs::remove_dir_all_if_exists(&self.path)?;
         self.disarm();
 
         Ok(())
@@ -3175,7 +3177,7 @@ impl Drop for CandidateConfigDirGuard {
         if !self.armed {
             return;
         }
-        if let Err(error) = delete_optional_dir(&self.path) {
+        if let Err(error) = self.delete_current() {
             structured_log::runtime_config_cleanup_failed(
                 &self.paths,
                 &format!("candidate config directory `{}`", self.path),
@@ -3577,7 +3579,8 @@ async fn begin_runtime_transaction(
         ));
     }
 
-    delete_optional_file(readiness.admin_endpoint.path()).map_err(RuntimeTransactionError::new)?;
+    fs::remove_file_if_exists(readiness.admin_endpoint.path())
+        .map_err(|error| RuntimeTransactionError::new(error.into()))?;
     let mut process = match gateway_listeners {
         // Bound only now, once the previous Gateway has released the ports.
         Some(holder) => {
@@ -3747,18 +3750,14 @@ async fn cleanup_fresh_runtime(
         }
     }
 
-    match cleanup_fresh_runtime_files(spec) {
+    match fs::remove_file_if_exists(&spec.metadata_path) {
         Ok(()) => RuntimeTransactionError::new(readiness_error),
         Err(cleanup_error) => RuntimeTransactionError::new(runtime_cleanup_failed_error(
             &spec.name,
             readiness_error,
-            cleanup_error,
+            cleanup_error.into(),
         )),
     }
-}
-
-fn cleanup_fresh_runtime_files(spec: &ProcessSpec) -> Result<(), DaemonError> {
-    delete_optional_file(&spec.metadata_path)
 }
 
 #[derive(Debug)]
@@ -4151,7 +4150,7 @@ fn restore_generated_runtime_config(
     config_path: &Utf8Path,
     desired: &DesiredRuntimeConfigTree,
 ) -> Result<(), DaemonError> {
-    delete_optional_dir(&desired.active_dir)?;
+    fs::remove_dir_all_if_exists(&desired.active_dir)?;
     write_project_config_fragments(&desired.active_dir, &desired.fragments)?;
     fs::write_sensitive_file(config_path, &desired.active_content)?;
 
@@ -4185,7 +4184,7 @@ fn write_project_config_fragments(
     if fragments.is_empty() {
         let marker_path = directory.join(".pv-empty");
         fs::write_sensitive_file(&marker_path, "")?;
-        delete_optional_file(&marker_path)?;
+        fs::remove_file_if_exists(&marker_path)?;
 
         return Ok(());
     }
@@ -4276,9 +4275,9 @@ fn cleanup_stale_worker_runtime(paths: &PvPaths, runtime_key: &str) -> Result<()
         php_runtime_key: runtime_key.to_owned(),
     })?;
 
-    delete_optional_file(&paths.worker_admin_socket(runtime_key))?;
-    delete_optional_dir(&paths.worker_config_dir(runtime_key))?;
-    delete_optional_file(&paths.worker_runtime_metadata(runtime_key))?;
+    fs::remove_file_if_exists(&paths.worker_admin_socket(runtime_key))?;
+    fs::remove_dir_all_if_exists(&paths.worker_config_dir(runtime_key))?;
+    fs::remove_file_if_exists(&paths.worker_runtime_metadata(runtime_key))?;
 
     Ok(())
 }
@@ -4400,16 +4399,6 @@ fn read_directory_paths(
     Ok(paths)
 }
 
-fn delete_optional_file(path: &Utf8Path) -> Result<(), DaemonError> {
-    match fs::delete_file(path) {
-        Ok(()) => Ok(()),
-        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(())
-        }
-        Err(error) => Err(error.into()),
-    }
-}
-
 fn runtime_config_rollback_failed_error(
     original: DaemonError,
     rollback: DaemonError,
@@ -4438,16 +4427,6 @@ fn runtime_cleanup_failed_error(
 )]
 fn read_config_bytes(path: &Utf8Path) -> Result<Vec<u8>, DaemonError> {
     Ok(std::fs::read(path)?)
-}
-
-fn delete_optional_dir(path: &Utf8Path) -> Result<(), DaemonError> {
-    match fs::delete_dir_all(path) {
-        Ok(()) => Ok(()),
-        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(())
-        }
-        Err(error) => Err(error.into()),
-    }
 }
 
 fn first_installed_caddy_command(paths: &PvPaths) -> Result<Option<CaddyCliCommand>, DaemonError> {
@@ -4666,7 +4645,7 @@ mod tests {
         RuntimeProcessCommand, spawn_validation_process_group_anchor,
         start_validation_process_reaper, wait_for_validation_process_group_exit,
     };
-    use crate::gateway_config::{promote_config_dir, promote_validated_config_tree_async};
+    use crate::gateway_config::promote_validated_config_tree_async;
 
     #[test]
     fn runtime_reconciliation_failures_are_sorted_by_runtime_key() -> Result<()> {
@@ -4844,8 +4823,9 @@ mod tests {
             &root,
             "candidate root\n",
             "desired root\n",
+            &active_dir,
+            &candidate_dir,
             |_path| async { Ok(()) },
-            || promote_config_dir(&active_dir, &candidate_dir),
         )
         .await?;
         promoted.rollback()?;

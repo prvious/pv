@@ -218,17 +218,17 @@ pub fn render_php_worker_project_config(
     Ok(output)
 }
 
-pub(crate) async fn promote_validated_config_tree_async<Validate, Validation, Promote>(
+pub(crate) async fn promote_validated_config_tree_async<Validate, Validation>(
     path: &Utf8Path,
     candidate_content: &str,
     active_content: &str,
+    active_dir: &Utf8Path,
+    candidate_dir: &Utf8Path,
     validate: Validate,
-    promote_fragments: Promote,
 ) -> Result<PromotedConfigTree, DaemonError>
 where
     Validate: FnOnce(Utf8PathBuf) -> Validation,
     Validation: Future<Output = Result<(), DaemonError>>,
-    Promote: FnOnce() -> Result<PromotedConfigDir, DaemonError>,
 {
     let candidate_path = candidate_path_for(path);
     let mut candidate = CandidateConfigGuard::new(candidate_path.clone());
@@ -255,14 +255,15 @@ where
     if let Err(error) = write_candidate_config(&candidate_path, active_content) {
         return Err(candidate.preserve_error(error));
     }
-    let root = match promote_config_file(path, &candidate_path) {
+    let root = match PromotedConfig::replace(ConfigEntry::Root, path, &candidate_path) {
         Ok(root) => {
             candidate.disarm();
             root
         }
         Err(error) => return Err(candidate.preserve_error(error)),
     };
-    let fragments = match promote_fragments() {
+    let fragments = match PromotedConfig::replace(ConfigEntry::Fragments, active_dir, candidate_dir)
+    {
         Ok(fragments) => fragments,
         Err(error) => {
             if let Err(restore_error) = root.rollback() {
@@ -282,8 +283,8 @@ where
 
 #[derive(Debug)]
 pub(crate) struct PromotedConfigTree {
-    root: PromotedConfigFile,
-    fragments: PromotedConfigDir,
+    root: PromotedConfig,
+    fragments: PromotedConfig,
     previous_root_content: Option<String>,
 }
 
@@ -297,7 +298,7 @@ impl PromotedConfigTree {
     }
 
     pub(crate) fn cleanup(self) -> Result<(), ConfigBackupCleanupError> {
-        let fragment_backup_path = self.fragments.backup_dir.clone();
+        let fragment_backup_path = self.fragments.backup_path.clone();
         let root_backup_path = self.root.backup_path.clone();
         let fragment_cleanup = self.fragments.cleanup();
         let root_cleanup = self.root.cleanup();
@@ -353,55 +354,86 @@ pub(crate) enum ConfigBackupCleanupError {
     },
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ConfigEntry {
+    Root,
+    Fragments,
+}
+
+impl ConfigEntry {
+    fn remove(self, path: &Utf8Path) -> Result<(), StateError> {
+        match self {
+            Self::Root => fs::remove_file_if_exists(path),
+            Self::Fragments => fs::remove_dir_all_if_exists(path).map(drop),
+        }
+    }
+}
+
 #[derive(Debug)]
-struct PromotedConfigFile {
+struct PromotedConfig {
+    kind: ConfigEntry,
     active_path: Utf8PathBuf,
     backup_path: Utf8PathBuf,
-    active_existed: bool,
-}
-
-impl PromotedConfigFile {
-    fn cleanup(self) -> Result<(), DaemonError> {
-        if self.active_existed {
-            delete_optional_config(&self.backup_path)?;
-        }
-
-        Ok(())
-    }
-
-    fn rollback(self) -> Result<(), DaemonError> {
-        delete_optional_config(&self.active_path)?;
-        if self.active_existed {
-            rename_candidate_config(&self.backup_path, &self.active_path)?;
-        }
-
-        Ok(())
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct PromotedConfigDir {
-    active_dir: Utf8PathBuf,
-    backup_dir: Utf8PathBuf,
     active_existed: bool,
     previous_contents_readable: bool,
 }
 
-impl PromotedConfigDir {
+impl PromotedConfig {
+    fn replace(
+        kind: ConfigEntry,
+        active_path: &Utf8Path,
+        candidate_path: &Utf8Path,
+    ) -> Result<Self, DaemonError> {
+        let backup_path = backup_path_for(active_path);
+        let active_existed = active_path.exists();
+        let mut previous_contents_readable = true;
+        if active_existed && matches!(kind, ConfigEntry::Fragments) {
+            for path in fs::read_dir_paths(active_path)? {
+                if !path.as_str().ends_with(".Caddyfile") {
+                    continue;
+                }
+                match fs::read_to_string(&path) {
+                    Ok(_) => {}
+                    Err(StateError::Filesystem { source, .. })
+                        if source.kind() == io::ErrorKind::InvalidData =>
+                    {
+                        previous_contents_readable = false;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        kind.remove(&backup_path)?;
+        if active_existed {
+            rename_config(active_path, &backup_path)?;
+        }
+        if let Err(error) = rename_config(candidate_path, active_path) {
+            if active_existed && let Err(restore_error) = rename_config(&backup_path, active_path) {
+                return Err(rollback_failed_error(error, restore_error));
+            }
+            return Err(error);
+        }
+        Ok(Self {
+            kind,
+            active_path: active_path.to_owned(),
+            backup_path,
+            active_existed,
+            previous_contents_readable,
+        })
+    }
+
     fn cleanup(self) -> Result<(), DaemonError> {
         if self.active_existed {
-            delete_optional_dir(&self.backup_dir)?;
+            self.kind.remove(&self.backup_path)?;
         }
-
         Ok(())
     }
 
     fn rollback(self) -> Result<(), DaemonError> {
-        delete_optional_dir(&self.active_dir)?;
+        self.kind.remove(&self.active_path)?;
         if self.active_existed {
-            rename_config_dir(&self.backup_dir, &self.active_dir)?;
+            rename_config(&self.backup_path, &self.active_path)?;
         }
-
         Ok(())
     }
 }
@@ -421,7 +453,7 @@ pub(crate) fn promote_validated_config(
         return Err(candidate.preserve_error(error));
     }
 
-    if let Err(error) = rename_candidate_config(&candidate_path, path) {
+    if let Err(error) = rename_config(&candidate_path, path) {
         return Err(candidate.preserve_error(error));
     }
     candidate.disarm();
@@ -598,7 +630,7 @@ impl CandidateConfigGuard {
     }
 
     fn preserve_error(mut self, error: DaemonError) -> DaemonError {
-        match delete_optional_config(&self.path) {
+        match fs::remove_file_if_exists(&self.path) {
             Ok(()) => {
                 self.disarm();
                 error
@@ -606,7 +638,7 @@ impl CandidateConfigGuard {
             Err(cleanup) => DaemonError::RuntimeCleanupFailed {
                 runtime: format!("candidate config `{}`", self.path),
                 source: Box::new(error),
-                cleanup: Box::new(cleanup),
+                cleanup: Box::new(cleanup.into()),
             },
         }
     }
@@ -615,7 +647,7 @@ impl CandidateConfigGuard {
 impl Drop for CandidateConfigGuard {
     fn drop(&mut self) {
         if self.armed {
-            let _cleanup_result = delete_optional_config(&self.path);
+            let _cleanup_result = fs::remove_file_if_exists(&self.path);
         }
     }
 }
@@ -634,120 +666,12 @@ fn write_candidate_config(path: &Utf8Path, content: &str) -> Result<(), DaemonEr
     Ok(())
 }
 
-fn promote_config_file(
-    active_path: &Utf8Path,
-    candidate_path: &Utf8Path,
-) -> Result<PromotedConfigFile, DaemonError> {
-    let backup_path = backup_path_for(active_path);
-    let active_existed = active_path.exists();
-    delete_optional_config(&backup_path)?;
-    if active_existed {
-        rename_candidate_config(active_path, &backup_path)?;
-    }
-
-    if let Err(error) = rename_candidate_config(candidate_path, active_path) {
-        if active_existed
-            && let Err(restore_error) = rename_candidate_config(&backup_path, active_path)
-        {
-            return Err(rollback_failed_error(error, restore_error));
-        }
-
-        return Err(error);
-    }
-
-    Ok(PromotedConfigFile {
-        active_path: active_path.to_path_buf(),
-        backup_path,
-        active_existed,
-    })
-}
-
-pub(crate) fn promote_config_dir(
-    active_dir: &Utf8Path,
-    candidate_dir: &Utf8Path,
-) -> Result<PromotedConfigDir, DaemonError> {
-    let backup_dir = backup_path_for(active_dir);
-    let active_existed = active_dir.exists();
-    let mut previous_contents_readable = true;
-    if active_existed {
-        for path in fs::read_dir_paths(active_dir)? {
-            if !path.as_str().ends_with(".Caddyfile") {
-                continue;
-            }
-            match fs::read_to_string(&path) {
-                Ok(_content) => {}
-                Err(StateError::Filesystem { source, .. })
-                    if source.kind() == io::ErrorKind::InvalidData =>
-                {
-                    previous_contents_readable = false;
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-    }
-    delete_optional_dir(&backup_dir)?;
-    if active_existed {
-        rename_config_dir(active_dir, &backup_dir)?;
-    }
-
-    if let Err(error) = rename_config_dir(candidate_dir, active_dir) {
-        if active_existed && let Err(restore_error) = rename_config_dir(&backup_dir, active_dir) {
-            return Err(rollback_failed_error(error, restore_error));
-        }
-
-        return Err(error);
-    }
-
-    Ok(PromotedConfigDir {
-        active_dir: active_dir.to_path_buf(),
-        backup_dir,
-        active_existed,
-        previous_contents_readable,
-    })
-}
-
 #[expect(
     clippy::disallowed_methods,
-    reason = "daemon gateway config promotion owns direct candidate file replacement"
+    reason = "gateway config promotion reports the original I/O error for replacement and rollback"
 )]
-fn rename_candidate_config(from: &Utf8Path, to: &Utf8Path) -> Result<(), DaemonError> {
-    std::fs::rename(from, to)?;
-
-    Ok(())
-}
-
-fn delete_optional_config(path: &Utf8Path) -> Result<(), DaemonError> {
-    match fs::delete_file(path) {
-        Ok(()) => Ok(()),
-        Err(state::StateError::Filesystem { source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(error.into()),
-    }
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "daemon gateway config promotion owns direct candidate directory replacement"
-)]
-fn rename_config_dir(from: &Utf8Path, to: &Utf8Path) -> Result<(), DaemonError> {
-    std::fs::rename(from, to)?;
-
-    Ok(())
-}
-
-fn delete_optional_dir(path: &Utf8Path) -> Result<(), DaemonError> {
-    match fs::delete_dir_all(path) {
-        Ok(()) => Ok(()),
-        Err(state::StateError::Filesystem { source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(error.into()),
-    }
+fn rename_config(from: &Utf8Path, to: &Utf8Path) -> Result<(), DaemonError> {
+    Ok(std::fs::rename(from, to)?)
 }
 
 fn rollback_failed_error(original: DaemonError, rollback: DaemonError) -> DaemonError {
@@ -794,14 +718,15 @@ mod tests {
                 &root_config,
                 "candidate\n",
                 "candidate\n",
+                &active_dir,
+                &candidate_dir,
                 |_candidate_path| async { Ok(()) },
-                || promote_config_dir(&active_dir, &candidate_dir),
             )
             .await?;
             let root_backup_path = promoted.root.backup_path.clone();
-            let fragment_backup_path = promoted.fragments.backup_dir.clone();
+            let fragment_backup_path = promoted.fragments.backup_path.clone();
             let (failed_path, cleaned_path) = if root_delete_fails {
-                state::fs::delete_file(&root_backup_path)?;
+                state::fs::remove_file(&root_backup_path)?;
                 fs_err::create_dir(&root_backup_path)?;
                 (&root_backup_path, &fragment_backup_path)
             } else {

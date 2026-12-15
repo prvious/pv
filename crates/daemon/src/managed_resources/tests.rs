@@ -1010,7 +1010,7 @@ async fn postgres_restart_refuses_a_config_check_that_does_not_finish() -> Resul
     let original_pid = resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?;
     // Reading a named pipe nobody writes to never finishes.
     let config = resources::postgres_user_config(&paths, POSTGRES_TRACK);
-    state::fs::delete_file(&config)?;
+    state::fs::remove_file(&config)?;
     make_fifo(&config)?;
     let clock = clock::install_fake_for_test();
     let queue = ReconciliationQueue::new();
@@ -4693,15 +4693,9 @@ fn read_dotenv(project: &ProjectRecord) -> Result<String> {
 }
 
 fn read_optional_dotenv(project: &ProjectRecord) -> Result<Option<String>> {
-    match state::fs::read_to_string(&project.path.join(".env")) {
-        Ok(content) => Ok(Some(content)),
-        Err(StateError::Filesystem { source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound =>
-        {
-            Ok(None)
-        }
-        Err(error) => Err(error.into()),
-    }
+    Ok(state::fs::read_optional_to_string(
+        &project.path.join(".env"),
+    )?)
 }
 
 fn reserve_rustfs_ports(paths: &PvPaths, api_port: u16, console_port: u16) -> Result<()> {

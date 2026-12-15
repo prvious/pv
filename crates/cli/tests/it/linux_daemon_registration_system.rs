@@ -83,7 +83,7 @@ fn exercise_registration(fixture: &mut RegistrationFixture, binary: &Utf8Path) -
         "{result:?}"
     );
     assert_eq!(fs::read_to_string(&fixture.unit)?, foreign);
-    fs::delete_file(&fixture.unit)?;
+    fs::remove_file(&fixture.unit)?;
     platform::write_daemon_registration_file(&fixture.unit, &config)?;
 
     environment.enable_daemon_registration(&fixture.unit)?;
@@ -95,7 +95,7 @@ fn exercise_registration(fixture: &mut RegistrationFixture, binary: &Utf8Path) -
     assert_eq!(fs::read_link(&enabled_link)?, fixture.unit);
 
     // A current file must restore persistent enablement after an external disable.
-    fs::delete_file(&enabled_link)?;
+    fs::remove_file(&enabled_link)?;
     environment.enable_daemon_registration(&fixture.unit)?;
     assert_eq!(fs::read_link(&enabled_link)?, fixture.unit);
     environment.restart_daemon_registration()?;

@@ -428,7 +428,7 @@ async fn supervisor_captures_logs_and_runtime_metadata_then_stops_child() -> Res
 
     let log = wait_for_file_contains(process.log_path(), "runtime ready").await?;
     let mut metadata: serde_json::Value =
-        serde_json::from_str(&state::testing::read_to_string(process.metadata_path())?)?;
+        serde_json::from_str(&state::fs::read_to_string(process.metadata_path())?)?;
     let pid = process.pid();
     assert!(pid > 0);
     metadata["pid"] = json!("<pid>");
@@ -684,7 +684,7 @@ printf '%s' "${{PHP_INI_SCAN_DIR-}}" > {}
     .and_then(|result| result)
     .with_context(|| {
         let log_path = process.log_path();
-        let log = state::testing::read_to_string(log_path)
+        let log = state::fs::read_to_string(log_path)
             .unwrap_or_else(|error| format!("could not read fixture log: {error}"));
         format!("PHP environment fixture did not write {ready}\n{log_path}:\n{log}")
     });
@@ -692,8 +692,8 @@ printf '%s' "${{PHP_INI_SCAN_DIR-}}" > {}
     readiness?;
     cleanup?;
 
-    let phprc = state::testing::read_to_string(&observed_phprc)?;
-    let scan_dir = state::testing::read_to_string(&observed_scan_dir)?;
+    let phprc = state::fs::read_to_string(&observed_phprc)?;
+    let scan_dir = state::fs::read_to_string(&observed_scan_dir)?;
 
     assert_eq!(phprc, "");
     assert_eq!(scan_dir, "");
@@ -820,7 +820,7 @@ async fn supervisor_requests_postgres_fast_shutdown_for_replacement_and_disable(
 
 async fn wait_for_file_contains(path: &camino::Utf8Path, needle: &str) -> Result<String> {
     for _attempt in 0..50 {
-        let content = state::testing::read_to_string(path)?;
+        let content = state::fs::read_to_string(path)?;
 
         if content.contains(needle) {
             return Ok(content);
@@ -870,9 +870,7 @@ async fn wait_for_path(path: &camino::Utf8Path) -> Result<()> {
 }
 
 fn runtime_metadata(path: &Utf8Path) -> Result<serde_json::Value> {
-    Ok(serde_json::from_str(&state::testing::read_to_string(
-        path,
-    )?)?)
+    Ok(serde_json::from_str(&state::fs::read_to_string(path)?)?)
 }
 
 fn with_normalized_process_values(assertion: impl FnOnce() -> Result<()>) -> Result<()> {

@@ -13,7 +13,7 @@ use crate::managed_resources::sql::{self, SqlAllocationRequest, SqlEngine};
 use crate::managed_resources::{
     ManagedResourcePortSpec, ManagedResourcePreparationFuture, ManagedResourceReadiness,
     ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_HOST,
-    RESOURCE_READINESS_TIMEOUT, delete_optional_file,
+    RESOURCE_READINESS_TIMEOUT,
 };
 use crate::{DaemonError, ProcessSpec, StopSignal};
 
@@ -329,7 +329,8 @@ fn initialize_data_dir_if_missing(
         context.track
     ));
     state::fs::write_sensitive_file(&password_file, sql::PASSWORD)?;
-    run_initdb(context, &password_file).and(delete_optional_file(&password_file))
+    run_initdb(context, &password_file)
+        .and(state::fs::remove_file_if_exists(&password_file).map_err(DaemonError::from))
 }
 
 fn data_dir_is_initialized(context: &ManagedResourceRuntimeContext) -> Result<bool, DaemonError> {

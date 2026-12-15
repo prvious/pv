@@ -191,7 +191,7 @@ fn doctor_passes_when_required_checks_pass() -> anyhow::Result<()> {
 
     let output = run_pv(&["doctor"], &environment)?;
     join_health_server(health_server)?;
-    state::fs::delete_file(&paths.daemon_socket())?;
+    state::fs::remove_file(&paths.daemon_socket())?;
     let json_health_server = spawn_health_server(&paths.daemon_socket())?;
     let json = run_pv(&["doctor", "--json"], &environment)?;
     join_health_server(json_health_server)?;
@@ -465,7 +465,7 @@ fn doctor_warnings_do_not_fail() -> anyhow::Result<()> {
             let health_server = spawn_health_server(&paths.daemon_socket())?;
             let output = run_pv(args, &environment);
             join_health_server(health_server)?;
-            state::fs::delete_file(&paths.daemon_socket())?;
+            state::fs::remove_file(&paths.daemon_socket())?;
             output
         };
         environment.terminal_width.set(None);

@@ -39,7 +39,6 @@ pub mod testing {
     use camino::Utf8Path;
     use rusqlite::Transaction;
 
-    use crate::fs::read_to_string as read_file_to_string;
     pub use crate::migrations::Migration;
     use crate::{Database, LinkProjectInput, PvPaths, StateError};
 
@@ -67,10 +66,6 @@ pub mod testing {
 
     pub fn query_i64(database: &Database, sql: &str) -> Result<i64, StateError> {
         database.query_i64(sql)
-    }
-
-    pub fn read_to_string(path: &Utf8Path) -> Result<String, StateError> {
-        read_file_to_string(path)
     }
 
     #[cfg(any(test, feature = "test-support"))]

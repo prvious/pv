@@ -412,7 +412,7 @@ mod tests {
         let identity = verify_daemon_process(&paths, child.0.id())?;
         assert_eq!(identity.arguments, ["daemon:run"]);
 
-        fs::delete_file(fake.executable())?;
+        fs::remove_file(fake.executable())?;
         let mut expected_identity = identity;
         expected_identity.executable = format!("{} (deleted)", expected_identity.executable).into();
         assert_eq!(

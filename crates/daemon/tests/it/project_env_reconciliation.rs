@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::time::{Duration as StdDuration, Instant};
 
@@ -2179,13 +2178,9 @@ fn certificate_pem_block_count(content: &str) -> usize {
 }
 
 fn read_optional_dotenv(project: &ProjectRecord) -> Result<Option<String>> {
-    match state::fs::read_to_string(&project.path.join(".env")) {
-        Ok(content) => Ok(Some(content)),
-        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(None)
-        }
-        Err(error) => Err(error.into()),
-    }
+    Ok(state::fs::read_optional_to_string(
+        &project.path.join(".env"),
+    )?)
 }
 
 fn set_file_mode(path: &Utf8Path, mode: u32) -> Result<()> {

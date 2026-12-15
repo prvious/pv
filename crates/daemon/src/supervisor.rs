@@ -10,7 +10,7 @@ use rustix::process::{Pid, Signal, WaitOptions, kill_process, kill_process_group
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use state::{MonitorReservation, PvPaths, StateError, fs};
+use state::{MonitorReservation, PvPaths, fs};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -411,7 +411,7 @@ impl ProcessSupervisor {
         if fs::path_entry_exists(&pid_path)? {
             return Err(DaemonError::UnprovenUnmonitoredRuntime { path: pid_path });
         }
-        let Some(content) = read_optional_file(metadata_path)? else {
+        let Some(content) = fs::read_optional_to_string(metadata_path)? else {
             return Ok(());
         };
         let unproven = || DaemonError::UnprovenUnmonitoredRuntime {
@@ -1358,7 +1358,7 @@ fn write_runtime_metadata(
 }
 
 fn read_runtime_metadata(path: &Utf8Path) -> Result<Option<RuntimeMetadata>, DaemonError> {
-    let Some(content) = read_optional_file(path)? else {
+    let Some(content) = fs::read_optional_to_string(path)? else {
         return Ok(None);
     };
 
@@ -1380,7 +1380,7 @@ pub(crate) enum PostgresLock {
 
 pub(crate) fn read_postgres_lock(data: &Utf8Path) -> Result<Option<PostgresLock>, DaemonError> {
     let path = data.join("postmaster.pid");
-    let Some(content) = read_optional_file(&path)? else {
+    let Some(content) = fs::read_optional_to_string(&path)? else {
         return Ok(None);
     };
     let mut lines = content.lines();
@@ -1404,16 +1404,6 @@ pub(crate) fn read_postgres_lock(data: &Utf8Path) -> Result<Option<PostgresLock>
         return Ok(Some(PostgresLock::Live(path)));
     }
     Ok(Some(PostgresLock::Stale))
-}
-
-fn read_optional_file(path: &Utf8Path) -> Result<Option<String>, DaemonError> {
-    match fs::read_to_string(path) {
-        Ok(content) => Ok(Some(content)),
-        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(None)
-        }
-        Err(error) => Err(error.into()),
-    }
 }
 
 fn process_group_has_exited(pid: u32) -> Result<bool, DaemonError> {

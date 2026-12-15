@@ -384,7 +384,7 @@ pub(crate) fn unlink(
         }
     }
     for project in &unlinked {
-        delete_optional_project_tls_dir(&paths, project)?;
+        state::fs::remove_dir_all_if_exists(&paths.project_tls_dir(&project.id))?;
     }
     database.unlink_project(&project_id)?;
     for project in &unlinked {
@@ -406,19 +406,6 @@ pub(crate) fn unlink(
     super::request_system_reconciliation(&paths, streams)?;
 
     Ok(ExitCode::SUCCESS)
-}
-
-fn delete_optional_project_tls_dir(
-    paths: &PvPaths,
-    project: &ProjectRecord,
-) -> Result<(), ExecuteError> {
-    match state::fs::delete_dir_all(&paths.project_tls_dir(&project.id)) {
-        Ok(()) => Ok(()),
-        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(())
-        }
-        Err(error) => Err(error.into()),
-    }
 }
 
 pub(crate) fn open(

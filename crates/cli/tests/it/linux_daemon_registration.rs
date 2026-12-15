@@ -93,7 +93,7 @@ impl Environment for TestEnvironment {
 
     fn remove_daemon_registration(&self, path: &Utf8Path) -> Result<(), PlatformError> {
         self.operations.borrow_mut().push("remove");
-        fs::delete_file(path).map_err(PlatformError::DaemonRegistrationFile)
+        fs::remove_file(path).map_err(PlatformError::DaemonRegistrationFile)
     }
 
     fn daemon_process_for_stop(

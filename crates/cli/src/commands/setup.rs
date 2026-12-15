@@ -1005,7 +1005,7 @@ fn remove_default_state(paths: &PvPaths, streams: &mut Streams<'_>) -> Result<()
         ("generated configs", paths.config()),
         ("download cache", paths.downloads()),
     ] {
-        if delete_optional_dir(path)? {
+        if state::fs::remove_dir_all_if_exists(path)? {
             output.success(Line::field(&format!("Removed {label}: "), path))?;
         } else {
             output.note(Line::field(&format!("{label} already absent: "), path))?;
@@ -1021,23 +1021,13 @@ fn prune_state(paths: &PvPaths, streams: &mut Streams<'_>) -> Result<(), Execute
     state::fs::remove_daemon_socket(paths)?;
     let output = &mut streams.out;
 
-    if delete_optional_dir(paths.root())? {
+    if state::fs::remove_dir_all_if_exists(paths.root())? {
         output.success(Line::field("Removed PV state: ", paths.root()))?;
     } else {
         output.note(Line::field("PV state already absent: ", paths.root()))?;
     }
 
     Ok(())
-}
-
-fn delete_optional_dir(path: &Utf8Path) -> Result<bool, ExecuteError> {
-    match state::fs::delete_dir_all(path) {
-        Ok(()) => Ok(true),
-        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(false)
-        }
-        Err(error) => Err(error.into()),
-    }
 }
 
 fn shell_profile_path(home: &Utf8Path, shell: Shell) -> Utf8PathBuf {

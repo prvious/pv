@@ -700,7 +700,7 @@ mod tests {
                 .with_hooks(Some(&hooks)),
         )
         .await?;
-        state::fs::delete_file(&config_path)?;
+        state::fs::remove_file(&config_path)?;
         let queued = database
             .active_hook_job(&format!("project:{}", project.id))?
             .ok_or_else(|| anyhow!("setup was not queued"))?;

@@ -394,7 +394,7 @@ fn managed_resource_commands_reject_update_when_current_pointer_is_missing() -> 
         .and_then(Utf8Path::parent)
         .ok_or_else(|| anyhow::anyhow!("missing installed track directory"))?
         .join("current");
-    fs::delete_file(&current_path)?;
+    fs::remove_file(&current_path)?;
 
     let checked = commands.check_updates(&client)?;
     assert_debug_snapshot!(managed_resource_update_check_summary(

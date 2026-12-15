@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
 
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::Utf8Path;
 use config::{
     AllocationEnvContext, ProjectConfig, ProjectConfigFile, ProjectEnvContext, RenderedProjectEnv,
     ResourceEnvContext,
@@ -763,8 +762,10 @@ pub(crate) fn project_tls_files_are_current(
     ca_certificate_pem: &str,
 ) -> Result<bool, DaemonError> {
     let primary_hostname = served_project_hostname(project)?;
-    let certificate_pem = read_optional_file(&paths.project_tls_certificate(&project.id))?;
-    let private_key_pem = read_optional_file(&paths.project_tls_private_key(&project.id))?;
+    let certificate_pem =
+        state::fs::read_optional_to_string(&paths.project_tls_certificate(&project.id))?;
+    let private_key_pem =
+        state::fs::read_optional_to_string(&paths.project_tls_private_key(&project.id))?;
 
     Ok(match (certificate_pem, private_key_pem) {
         (Some(certificate_pem), Some(private_key_pem)) => platform::project_certificate_matches(
@@ -785,16 +786,6 @@ pub(crate) fn project_tls_artifact_exists(
         state::fs::path_entry_exists(&paths.project_tls_certificate(&project.id))?
             || state::fs::path_entry_exists(&paths.project_tls_private_key(&project.id))?,
     )
-}
-
-fn read_optional_file(path: &Utf8PathBuf) -> Result<Option<String>, DaemonError> {
-    match state::fs::read_to_string(path) {
-        Ok(content) => Ok(Some(content)),
-        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(None)
-        }
-        Err(error) => Err(error.into()),
-    }
 }
 
 fn maybe_resolve_project_php_track(
@@ -1786,13 +1777,7 @@ fn read_optional_project_env_file(
     config: &ProjectConfig,
 ) -> Result<Option<String>, DaemonError> {
     let path = config::resolve_project_env_file_path(&project.path, config)?;
-    match state::fs::read_to_string(&path) {
-        Ok(content) => Ok(Some(content)),
-        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(None)
-        }
-        Err(error) => Err(error.into()),
-    }
+    Ok(state::fs::read_optional_to_string(&path)?)
 }
 
 fn served_project_hostname(project: &ProjectRecord) -> Result<&str, DaemonError> {

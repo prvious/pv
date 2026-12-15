@@ -18,7 +18,7 @@ use platform::{
     KeychainCertificate, KeychainTrustResult, LocalCaMetadata, PlatformError, TrustDomainState,
     generate_local_ca,
 };
-use state::{PvPaths, StateError};
+use state::PvPaths;
 
 #[derive(Debug)]
 struct TestEnvironment {
@@ -232,8 +232,8 @@ fn ca_trust_generates_local_ca_and_trusts_system_keychain() -> anyhow::Result<()
     let paths = pv_paths(&home);
 
     let output = run_pv(&["ca:trust"], &environment)?;
-    let certificate = read_required_file(&paths.ca_certificate())?;
-    let private_key = read_required_file(&paths.ca_private_key())?;
+    let certificate = state::fs::read_to_string(&paths.ca_certificate())?;
+    let private_key = state::fs::read_to_string(&paths.ca_private_key())?;
 
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
     assert!(output.stderr.is_empty());
@@ -266,8 +266,8 @@ fn ca_trust_reuses_existing_current_local_ca() -> anyhow::Result<()> {
     write_file(&paths.ca_private_key(), &generated.private_key_pem)?;
 
     let output = run_pv(&["ca:trust"], &environment)?;
-    let certificate_after = read_required_file(&paths.ca_certificate())?;
-    let private_key_after = read_required_file(&paths.ca_private_key())?;
+    let certificate_after = state::fs::read_to_string(&paths.ca_certificate())?;
+    let private_key_after = state::fs::read_to_string(&paths.ca_private_key())?;
 
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
     assert_eq!(certificate_after, generated.certificate_pem);
@@ -345,8 +345,8 @@ fn ca_trust_repairs_malformed_local_ca_files() -> anyhow::Result<()> {
     write_file(&paths.ca_private_key(), "not a private key\n")?;
 
     let output = run_pv(&["ca:trust"], &environment)?;
-    let certificate_after = read_required_file(&paths.ca_certificate())?;
-    let private_key_after = read_required_file(&paths.ca_private_key())?;
+    let certificate_after = state::fs::read_to_string(&paths.ca_certificate())?;
+    let private_key_after = state::fs::read_to_string(&paths.ca_private_key())?;
 
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
     assert!(certificate_after.contains("BEGIN CERTIFICATE"));
@@ -408,8 +408,8 @@ fn ca_status_reports_local_and_system_trust_without_creating_files() -> anyhow::
     let missing_environment = TestEnvironment::new(&home, &current_dir);
 
     let missing = run_pv(&["ca:status"], &missing_environment)?;
-    let certificate_after_missing = read_optional_file(&paths.ca_certificate())?;
-    let key_after_missing = read_optional_file(&paths.ca_private_key())?;
+    let certificate_after_missing = state::fs::read_optional_to_string(&paths.ca_certificate())?;
+    let key_after_missing = state::fs::read_optional_to_string(&paths.ca_private_key())?;
 
     let generated = generate_local_ca()?;
     write_file(&paths.ca_certificate(), &generated.certificate_pem)?;
@@ -472,11 +472,11 @@ fn ca_untrust_removes_system_trust_and_keeps_local_ca_files() -> anyhow::Result<
         assert_no_privileged_guidance(&output.stdout);
     }
     assert_eq!(
-        read_required_file(&paths.ca_certificate())?,
+        state::fs::read_to_string(&paths.ca_certificate())?,
         generated.certificate_pem
     );
     assert_eq!(
-        read_required_file(&paths.ca_private_key())?,
+        state::fs::read_to_string(&paths.ca_private_key())?,
         generated.private_key_pem
     );
     assert!(trusted.certificates.borrow().is_empty());
@@ -546,21 +546,6 @@ fn ca_untrust_skips_old_helper_when_ca_trust_is_absent() -> anyhow::Result<()> {
 
 fn pv_paths(home: &Utf8Path) -> PvPaths {
     PvPaths::for_home(home.to_path_buf())
-}
-
-fn read_required_file(path: &Utf8Path) -> anyhow::Result<String> {
-    read_optional_file(path)?
-        .ok_or_else(|| anyhow::anyhow!("expected fixture file to exist: {path}"))
-}
-
-fn read_optional_file(path: &Utf8Path) -> anyhow::Result<Option<String>> {
-    match state::fs::read_to_string(path) {
-        Ok(content) => Ok(Some(content)),
-        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(None)
-        }
-        Err(error) => Err(error.into()),
-    }
 }
 
 fn write_file(path: &Utf8Path, content: &str) -> anyhow::Result<()> {

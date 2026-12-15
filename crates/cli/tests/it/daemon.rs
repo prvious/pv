@@ -19,7 +19,7 @@ use insta::assert_debug_snapshot;
 use platform::clock::{self, real};
 use platform::{DAEMON_REGISTRATION_LABEL, DaemonRegistrationConfig};
 use serde_json::json;
-use state::{PvPaths, StateError};
+use state::PvPaths;
 
 use crate::support::daemon_fixture::run_with_daemon_fixture;
 use crate::support::runtime::{ForeignMonitorRecord, RuntimeFixture, gateway_spec};
@@ -200,7 +200,7 @@ fn daemon_enable_installs_pv_launch_agent_and_starts_it() -> anyhow::Result<()> 
         TestEnvironment::new(&home, &current_dir, &current_exe, &daemon_registration_path);
     let paths = PvPaths::for_home(&home);
     let (output, daemon_requests) = run_with_daemon(&paths, "daemon:enable", &environment, 2)?;
-    let plist = read_required_file(&daemon_registration_path)?;
+    let plist = state::fs::read_to_string(&daemon_registration_path)?;
     let parsed = DaemonRegistrationConfig::parse(&plist);
 
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
@@ -254,7 +254,7 @@ fn daemon_restart_replaces_stale_pv_owned_launch_agent() -> anyhow::Result<()> {
     );
     write_file(&daemon_registration_path, &stale.render()?)?;
     let (output, _daemon_requests) = run_with_daemon(&paths, "daemon:restart", &environment, 2)?;
-    let plist_after_restart = read_required_file(&daemon_registration_path)?;
+    let plist_after_restart = state::fs::read_to_string(&daemon_registration_path)?;
     let parsed = DaemonRegistrationConfig::parse(&plist_after_restart);
 
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
@@ -367,7 +367,7 @@ fn daemon_disable_removes_only_pv_owned_launch_agent() -> anyhow::Result<()> {
         write_file(&daemon_registration_path, &config.render()?)?;
 
         let output = run_pv(&["daemon:disable"], &environment)?;
-        let plist_after_disable = read_optional_file(&daemon_registration_path)?;
+        let plist_after_disable = state::fs::read_optional_to_string(&daemon_registration_path)?;
 
         assert_eq!(output.exit_code, ExitCode::SUCCESS, "{name}");
         assert!(output.stdout.contains("LaunchAgent removed"), "{name}");
@@ -811,7 +811,7 @@ fn daemon_disable_attempts_bootout_when_launch_agent_plist_is_missing() -> anyho
         TestEnvironment::new(&home, &current_dir, &current_exe, &daemon_registration_path);
 
     let output = run_pv(&["daemon:disable"], &environment)?;
-    let plist_after_disable = read_optional_file(&daemon_registration_path)?;
+    let plist_after_disable = state::fs::read_optional_to_string(&daemon_registration_path)?;
 
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
     assert!(output.stdout.contains("LaunchAgent already absent"));
@@ -841,7 +841,7 @@ fn daemon_disable_refuses_non_pv_owned_launch_agent() -> anyhow::Result<()> {
     write_file(&daemon_registration_path, conflict)?;
 
     let output = run_pv(&["daemon:disable"], &environment)?;
-    let plist_after_disable = read_required_file(&daemon_registration_path)?;
+    let plist_after_disable = state::fs::read_to_string(&daemon_registration_path)?;
 
     assert_eq!(output.exit_code, ExitCode::FAILURE);
     assert!(output.stdout.is_empty());
@@ -853,21 +853,6 @@ fn daemon_disable_refuses_non_pv_owned_launch_agent() -> anyhow::Result<()> {
     });
 
     Ok(())
-}
-
-fn read_required_file(path: &Utf8Path) -> anyhow::Result<String> {
-    read_optional_file(path)?
-        .ok_or_else(|| anyhow::anyhow!("expected fixture file to exist: {path}"))
-}
-
-fn read_optional_file(path: &Utf8Path) -> anyhow::Result<Option<String>> {
-    match state::fs::read_to_string(path) {
-        Ok(content) => Ok(Some(content)),
-        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(None)
-        }
-        Err(error) => Err(error.into()),
-    }
 }
 
 fn write_file(path: &Utf8Path, content: &str) -> anyhow::Result<()> {
@@ -883,7 +868,7 @@ fn run_with_daemon(
     expected_requests: usize,
 ) -> anyhow::Result<(RunOutput, Vec<String>)> {
     state::fs::ensure_layout(paths)?;
-    delete_optional_file(&paths.daemon_socket())?;
+    state::fs::remove_file_if_exists(&paths.daemon_socket())?;
     let listener = UnixListener::bind(paths.daemon_socket())?;
     run_with_daemon_fixture(
         listener,
@@ -909,16 +894,6 @@ fn run_with_daemon(
             Ok((request.to_owned(), response.to_string()))
         },
     )
-}
-
-fn delete_optional_file(path: &Utf8Path) -> anyhow::Result<()> {
-    match state::fs::delete_file(path) {
-        Ok(()) => Ok(()),
-        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(())
-        }
-        Err(error) => Err(error.into()),
-    }
 }
 
 fn with_normalized_tempdir(tempdir: &Utf8Path, assertion: impl FnOnce()) {

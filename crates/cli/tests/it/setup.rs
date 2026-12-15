@@ -371,7 +371,7 @@ impl Environment for TestEnvironment {
             };
         };
         let path = path.to_path_buf();
-        let content = match read_optional_file(&path) {
+        let content = match state::fs::read_optional_to_string(&path) {
             Ok(Some(content)) => content,
             Ok(None) => return ResolverFileState::Missing { path },
             Err(error) => {
@@ -417,7 +417,7 @@ impl Environment for TestEnvironment {
         let path = Utf8Path::from_path(&self.resolver_path).ok_or_else(|| {
             platform::PlatformError::SystemIntegration("resolver path is not UTF-8".to_owned())
         })?;
-        delete_optional_file(path)
+        state::fs::remove_file_if_exists(path)
             .map_err(|error| platform::PlatformError::SystemIntegration(error.to_string()))?;
         lock(&self.operations).push("remove resolver".to_owned());
 
@@ -555,13 +555,13 @@ fn setup_no_path_configures_system_integrations_and_waits_for_reconciliation() -
             )
         })
         .collect::<Vec<_>>();
-    let system_resolver = read_required_file(&fixture.system_resolver_path)?;
+    let system_resolver = state::fs::read_to_string(&fixture.system_resolver_path)?;
     let dns_port = Database::open(&fixture.paths)?
         .assigned_ports()?
         .into_iter()
         .find(|assignment| assignment.owner == PortOwner::Dns)
         .map(|assignment| assignment.port);
-    let launch_agent = read_required_file(&fixture.daemon_registration_path)?;
+    let launch_agent = state::fs::read_to_string(&fixture.daemon_registration_path)?;
     let parsed_resolver = ResolverConfig::parse(&system_resolver);
     let parsed_launch_agent = DaemonRegistrationConfig::parse(&launch_agent);
 
@@ -576,12 +576,15 @@ fn setup_no_path_configures_system_integrations_and_waits_for_reconciliation() -
     assert_eq!(reconciliation_request_count(&daemon_requests), 1);
     // The manifest is fetched and the default tracks are recorded before reconciliation.
     assert_eq!(fixture.environment.text_request_count(), 1);
-    assert!(read_optional_file(&fixture.paths.downloads().join("manifest.json"))?.is_some());
+    assert!(
+        state::fs::read_optional_to_string(&fixture.paths.downloads().join("manifest.json"))?
+            .is_some()
+    );
     assert_eq!(observed_tracks, expected_setup_tracks());
     for shim in ["php", "composer"] {
         let path = fixture.paths.bin().join(shim);
         assert_eq!(
-            read_required_file(&path)?,
+            state::fs::read_to_string(&path)?,
             format!(
                 "#!/bin/sh\nexec {} shim:{shim} \"$@\"\n",
                 shell_quote(&fixture.environment.current_exe.to_string_lossy())
@@ -868,7 +871,7 @@ fn setup_manifest_fetch_failure_without_cache_stops_before_system_mutation() -> 
     assert_eq!(fixture.environment.text_request_count(), 1);
     assert!(output.stderr.contains("artifact manifest is unavailable"));
     assert!(fixture.environment.operations().is_empty());
-    assert!(read_optional_file(&fixture.system_resolver_path)?.is_none());
+    assert!(state::fs::read_optional_to_string(&fixture.system_resolver_path)?.is_none());
     assert!(fixture.environment.certificates().is_empty());
     assert_no_managed_resource_tracks(&fixture.paths)?;
 
@@ -912,7 +915,7 @@ fn setup_manifest_missing_default_continues_core_setup_and_records_remaining_def
                 .contains("artifact manifest does not include Managed Resource `mysql`"),
             "{name}"
         );
-        assert!(read_optional_file(&fixture.system_resolver_path)?.is_some());
+        assert!(state::fs::read_optional_to_string(&fixture.system_resolver_path)?.is_some());
         assert_eq!(fixture.environment.certificates().len(), 1, "{name}");
         assert_eq!(observed, expected_setup_tracks_except(&["mysql"]), "{name}");
         assert_eq!(reconciliation_request_count(&daemon_requests), 1, "{name}");
@@ -945,7 +948,7 @@ fn setup_non_interactive_fails_before_privileged_system_changes() -> anyhow::Res
     assert_eq!(unconfirmed.exit_code, ExitCode::FAILURE);
     assert!(unconfirmed.stderr.contains("requires confirmation"));
     assert!(fixture.environment.operations().is_empty());
-    assert!(read_optional_file(&fixture.system_resolver_path)?.is_none());
+    assert!(state::fs::read_optional_to_string(&fixture.system_resolver_path)?.is_none());
     assert!(fixture.environment.certificates().is_empty());
 
     with_normalized_tempdir(tempdir.path(), || {
@@ -991,7 +994,7 @@ fn setup_requires_bundled_helper_release_metadata() -> anyhow::Result<()> {
     let metadata_path = Utf8Path::from_path(&fixture.environment.current_exe)
         .ok_or_else(|| anyhow::anyhow!("test executable path is not UTF-8"))?
         .with_file_name("pv-helper.json");
-    state::fs::delete_file(&metadata_path)?;
+    state::fs::remove_file(&metadata_path)?;
     fixture.environment.set_helper_missing();
 
     let output = run_pv(
@@ -1076,7 +1079,7 @@ fn setup_non_interactive_fails_before_shell_profile_mutation() -> anyhow::Result
         &["setup", "--non-interactive"],
         fixture.environment.as_ref(),
     )?;
-    let profile_after_setup = read_required_file(&profile_path)?;
+    let profile_after_setup = state::fs::read_to_string(&profile_path)?;
 
     assert_eq!(output.exit_code, ExitCode::FAILURE);
     assert!(
@@ -1128,21 +1131,36 @@ fn uninstall_preserves_user_data_by_default() -> anyhow::Result<()> {
     assert_eq!(uninstall.exit_code, ExitCode::SUCCESS);
     assert!(dns_port_assigned_after_setup);
     assert!(!dns_port_assigned(&fixture.paths)?);
-    assert!(read_optional_file(&fixture.system_resolver_path)?.is_none());
-    assert!(read_optional_file(&fixture.daemon_registration_path)?.is_none());
+    assert!(state::fs::read_optional_to_string(&fixture.system_resolver_path)?.is_none());
+    assert!(state::fs::read_optional_to_string(&fixture.daemon_registration_path)?.is_none());
     assert!(fixture.environment.certificates().is_empty());
     assert!(path_exists(fixture.paths.root()));
     assert!(path_exists(fixture.paths.db()));
-    assert!(read_optional_file(&fixture.paths.logs().join("daemon.log"))?.is_some());
-    assert!(read_optional_file(&fixture.paths.ca_certificate())?.is_some());
-    assert!(read_optional_file(&fixture.paths.composer().join("cache.txt"))?.is_some());
-    assert!(read_optional_file(&fixture.paths.resources().join("mysql/data.txt"))?.is_some());
-    assert!(read_optional_file(&fixture.paths.bin().join("pv"))?.is_none());
-    assert!(read_optional_file(&fixture.paths.run().join("runtime.json"))?.is_none());
-    assert!(read_optional_file(&fixture.paths.config().join("generated.txt"))?.is_none());
-    assert!(read_optional_file(&fixture.paths.downloads().join("artifact.tar"))?.is_none());
+    assert!(
+        state::fs::read_optional_to_string(&fixture.paths.logs().join("daemon.log"))?.is_some()
+    );
+    assert!(state::fs::read_optional_to_string(&fixture.paths.ca_certificate())?.is_some());
+    assert!(
+        state::fs::read_optional_to_string(&fixture.paths.composer().join("cache.txt"))?.is_some()
+    );
+    assert!(
+        state::fs::read_optional_to_string(&fixture.paths.resources().join("mysql/data.txt"))?
+            .is_some()
+    );
+    assert!(state::fs::read_optional_to_string(&fixture.paths.bin().join("pv"))?.is_none());
+    assert!(
+        state::fs::read_optional_to_string(&fixture.paths.run().join("runtime.json"))?.is_none()
+    );
+    assert!(
+        state::fs::read_optional_to_string(&fixture.paths.config().join("generated.txt"))?
+            .is_none()
+    );
+    assert!(
+        state::fs::read_optional_to_string(&fixture.paths.downloads().join("artifact.tar"))?
+            .is_none()
+    );
     assert_eq!(
-        read_required_file(&project_env_path)?,
+        state::fs::read_to_string(&project_env_path)?,
         "APP_NAME=user-project\n# >>> PV MANAGED\nAPP_URL=https://project.test\n# <<< PV MANAGED\n"
     );
 
@@ -1217,8 +1235,8 @@ fn uninstall_removes_stale_ca_trust_when_local_ca_files_are_missing() -> anyhow:
         .fingerprint
         .clone();
 
-    delete_optional_file(&fixture.paths.ca_certificate())?;
-    delete_optional_file(&fixture.paths.ca_private_key())?;
+    state::fs::remove_file_if_exists(&fixture.paths.ca_certificate())?;
+    state::fs::remove_file_if_exists(&fixture.paths.ca_private_key())?;
 
     let uninstall = run_pv(&["uninstall"], fixture.environment.as_ref())?;
 
@@ -1313,7 +1331,9 @@ fn uninstall_prune_requires_confirmation_without_force() -> anyhow::Result<()> {
 
     assert_eq!(output.exit_code, ExitCode::FAILURE);
     assert!(path_exists(fixture.paths.root()));
-    assert!(read_optional_file(&fixture.paths.logs().join("daemon.log"))?.is_some());
+    assert!(
+        state::fs::read_optional_to_string(&fixture.paths.logs().join("daemon.log"))?.is_some()
+    );
     assert!(fixture.environment.operations().is_empty());
     assert!(!state::fs::path_entry_exists(
         &fixture.paths.runtime_lifecycle_lock()
@@ -1345,8 +1365,8 @@ fn uninstall_prune_force_removes_all_pv_state() -> anyhow::Result<()> {
     assert_eq!(setup.exit_code, ExitCode::SUCCESS);
     assert_eq!(uninstall.exit_code, ExitCode::SUCCESS);
     assert!(!path_exists(fixture.paths.root()));
-    assert!(read_optional_file(&fixture.system_resolver_path)?.is_none());
-    assert!(read_optional_file(&fixture.daemon_registration_path)?.is_none());
+    assert!(state::fs::read_optional_to_string(&fixture.system_resolver_path)?.is_none());
+    assert!(state::fs::read_optional_to_string(&fixture.daemon_registration_path)?.is_none());
     assert!(fixture.environment.certificates().is_empty());
 
     with_normalized_tempdir(tempdir.path(), || {
@@ -1368,7 +1388,7 @@ fn setup_yes_creates_and_uninstall_removes_shell_profile_block() -> anyhow::Resu
 
     let setup = run_pv(&["setup", "--yes"], fixture.environment.as_ref())?;
     let _daemon_requests = daemon.finish()?;
-    let profile_after_setup = read_required_file(&profile_path)?;
+    let profile_after_setup = state::fs::read_to_string(&profile_path)?;
 
     let second_daemon = DaemonFixture::start(&fixture.paths)?;
     script_setup_manifest(&fixture)?;
@@ -1377,10 +1397,10 @@ fn setup_yes_creates_and_uninstall_removes_shell_profile_block() -> anyhow::Resu
         fixture.environment.as_ref(),
     )?;
     let _second_daemon_requests = second_daemon.finish()?;
-    let profile_after_second_setup = read_required_file(&profile_path)?;
+    let profile_after_second_setup = state::fs::read_to_string(&profile_path)?;
 
     let uninstall = run_pv(&["uninstall"], fixture.environment.as_ref())?;
-    let profile_after_uninstall = read_required_file(&profile_path)?;
+    let profile_after_uninstall = state::fs::read_to_string(&profile_path)?;
     let backups = shell_profile_backups(&fixture.paths.home().join(".zprofile"))?;
 
     assert_eq!(setup.exit_code, ExitCode::SUCCESS);
@@ -1433,7 +1453,7 @@ fn setup_continues_after_declining_shell_profile_edit() -> anyhow::Result<()> {
 
     assert_eq!(setup.exit_code, ExitCode::SUCCESS, "{setup:?}");
     assert_eq!(reconciliation_request_count(&daemon.finish()?), 1);
-    assert_eq!(read_required_file(&profile_path)?, original_profile);
+    assert_eq!(state::fs::read_to_string(&profile_path)?, original_profile);
     assert!(shell_profile_backups(&profile_path)?.is_empty());
     with_normalized_tempdir(tempdir.path(), || {
         assert_snapshot!(setup.stdout);
@@ -1578,7 +1598,7 @@ impl DaemonFixture {
         job: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
     ) -> anyhow::Result<Self> {
         state::fs::ensure_layout(paths)?;
-        delete_optional_file(&paths.daemon_socket())?;
+        state::fs::remove_file_if_exists(&paths.daemon_socket())?;
         let listener = UnixListener::bind(paths.daemon_socket().as_std_path())?;
 
         listener.set_nonblocking(true)?;
@@ -1916,35 +1936,10 @@ fn write_daemon_line(stream: &mut UnixStream, value: serde_json::Value) -> io::R
     writeln!(stream, "{value}")
 }
 
-fn read_required_file(path: &Utf8Path) -> anyhow::Result<String> {
-    read_optional_file(path)?
-        .ok_or_else(|| anyhow::anyhow!("expected fixture file to exist: {path}"))
-}
-
-fn read_optional_file(path: &Utf8Path) -> anyhow::Result<Option<String>> {
-    match state::fs::read_to_string(path) {
-        Ok(content) => Ok(Some(content)),
-        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(None)
-        }
-        Err(error) => Err(error.into()),
-    }
-}
-
 fn write_file(path: &Utf8Path, content: &str) -> anyhow::Result<()> {
     state::fs::write_sensitive_file(path, content)?;
 
     Ok(())
-}
-
-fn delete_optional_file(path: &Utf8Path) -> anyhow::Result<()> {
-    match state::fs::delete_file(path) {
-        Ok(()) => Ok(()),
-        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(())
-        }
-        Err(error) => Err(error.into()),
-    }
 }
 
 fn assert_no_managed_resource_tracks(paths: &PvPaths) -> anyhow::Result<()> {
@@ -1983,7 +1978,7 @@ fn shell_profile_backups(profile_path: &Utf8Path) -> anyhow::Result<Vec<String>>
         if entry_file_name.starts_with(&format!("{file_name}."))
             && entry_file_name.ends_with(".pv.bak")
         {
-            backups.push(read_required_file(entry.path())?);
+            backups.push(state::fs::read_to_string(entry.path())?);
         }
     }
     backups.sort();

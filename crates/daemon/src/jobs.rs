@@ -6919,7 +6919,7 @@ mod tests {
                 )?;
             }
             if missing_frankenphp_pointer {
-                state::fs::delete_file(
+                state::fs::remove_file(
                     &paths
                         .resources()
                         .join("frankenphp")
