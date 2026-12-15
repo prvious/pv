@@ -7,13 +7,15 @@ expression: "(summary, coverage, statuses, rendered)"
     [
         SystemReconciliation,
         GatewayRuntime,
-        Project {
-            id: "<successful>",
-        },
-        Resource {
-            name: "redis",
-            track: "8.0",
-        },
+        Project(
+            "<successful>",
+        ),
+        Resource(
+            ResourceTrack {
+                resource_name: "redis",
+                track: "8.0",
+            },
+        ),
     ],
     (
         Some(

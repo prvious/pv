@@ -23,7 +23,7 @@ use rustix::process::test_kill_process_group;
 use sha2::{Digest, Sha256};
 use state::{
     Database, JobDiagnosticSubject, PortAssignment, PortOwner, ProjectMode, ProjectRecord, PvPaths,
-    RuntimeObservedStatus, RuntimeSubject, StateError, fs, installed_release,
+    ResourceTrack, RuntimeObservedStatus, RuntimeSubject, StateError, fs, installed_release,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Child;
@@ -497,10 +497,7 @@ pub async fn reconcile_gateway_runtimes(
     coverage.extend(
         verified_php_tracks
             .into_iter()
-            .map(|track| JobDiagnosticSubject::Resource {
-                name: "php".to_owned(),
-                track: track.to_owned(),
-            }),
+            .map(|track| JobDiagnosticSubject::Resource(ResourceTrack::new("php", track))),
     );
     Ok(JobSuccess {
         summary: GATEWAY_RUNTIME_RECONCILED.to_owned(),
@@ -700,10 +697,9 @@ pub(crate) async fn restart_running_php_workers(
     }
     Ok(JobSuccess {
         summary: format!("Restarted PHP workers for track {track}"),
-        coverage: vec![JobDiagnosticSubject::Resource {
-            name: "php".to_owned(),
-            track: track.to_owned(),
-        }],
+        coverage: vec![JobDiagnosticSubject::Resource(ResourceTrack::new(
+            "php", track,
+        ))],
     })
 }
 

@@ -8,7 +8,7 @@ use camino::Utf8Path;
 use insta::assert_debug_snapshot;
 use pv_fake::Persona;
 use state::testing::test_home;
-use state::{Database, ProjectRecord, PvPaths, ResourceAllocationInput, ResourceTrack};
+use state::{Database, ProjectRecord, PvPaths, ResourceTrack};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
@@ -66,13 +66,10 @@ async fn mysql_refreshes_ready_allocation_env_when_the_port_changes() -> Result<
         &project.id,
         "mysql",
         MYSQL_TRACK,
-        &[ResourceAllocationInput::new("app-db", name)],
+        &[("app-db", name)],
     )?;
     let ready = database.mark_resource_allocation_ready(
-        &project.id,
-        "mysql",
-        MYSQL_TRACK,
-        "app-db",
+        &database.resource_allocation(&project.id, "mysql", "app-db")?,
         &sql_env(SqlEngine::Mysql, 19_001, Some(name)),
     )?;
     let admin = Arc::new(RecordingMysqlAdmin::default());

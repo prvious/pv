@@ -32,14 +32,13 @@ use resources::testing::{manifest_with_resources, write_php_extensions};
 use resources::{PHP_TRACK_DEFAULT_INI, ResourcesError, php_track_defaults};
 use serde_json::{Value, json};
 use state::testing::{
-    php_runtime_input, project_input, relink_input, rendered_project, test_database, test_home,
-    worktree_input,
+    project_input, relink_input, rendered_project, test_database, test_home, worktree_input,
 };
 use state::{
     Database, JobDiagnosticSubject, JobStatus, LinkProjectInput, PortAssignment, PortOwner,
     PortRequest, ProjectEnvObservedStatus, ProjectMode, ProjectReconciliationStateInput,
     ProjectRecord, PvPaths, RUNTIME_PORTS, ResourceTrack, RuntimeObservedStatus, RuntimeSubject,
-    StateError, fs,
+    StateError, fs, php_runtime_input,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
@@ -385,10 +384,7 @@ async fn php_restart_replaces_only_workers_on_the_requested_track() -> Result<()
         assert_eq!(unresolved.len(), 1);
         assert_eq!(
             unresolved[0].subject,
-            JobDiagnosticSubject::Resource {
-                name: "php".to_owned(),
-                track: "8.4".to_owned(),
-            }
+            JobDiagnosticSubject::Resource(ResourceTrack::new("php", "8.4"))
         );
 
         fs::remove_file(&readiness_failure)?;
@@ -1207,7 +1203,7 @@ env:
     // System reconciliation releases undesired workers' assignments. Seed the new
     // worker's test port at the transition, rather than racing other tests for 45000.
     seed_worker_port(&mut database, "8.5")?;
-    database.replace_project_php_runtime(&acme.id, Some(&php_runtime_input("8.5", &[])))?;
+    database.replace_project_php_runtime(&acme.id, &php_runtime_input("8.5", &[]))?;
     gateway
         .reconcile_project(&acme.id)
         .await
@@ -1298,7 +1294,7 @@ async fn targeted_project_reconciliation_preserves_old_route_until_new_worker_is
 
     write_fixture(&project.config_path, "php: \"8.5\"\nroot: public\n")?;
     let new_port = seed_worker_port(&mut database, "8.5")?;
-    database.replace_project_php_runtime(&project.id, Some(&php_runtime_input("8.5", &[])))?;
+    database.replace_project_php_runtime(&project.id, &php_runtime_input("8.5", &[]))?;
     let failed = gateway.reconcile_project(&project.id).await;
 
     assert!(
@@ -1825,7 +1821,7 @@ async fn gateway_reconciliation_recovers_peer_with_a_stale_persisted_extension()
     let mut database = Database::open(&paths)?;
     database.replace_project_php_runtime(
         &sql_project.id,
-        Some(&php_runtime_input("8.4", &["redis", "pdo_sqlsrv"])),
+        &php_runtime_input("8.4", &["redis", "pdo_sqlsrv"]),
     )?;
     seed_worker_port(&mut database, sql_runtime_key)?;
     seed_worker_port(&mut database, "8.3")?;
@@ -1882,10 +1878,8 @@ async fn gateway_runtime_plan_preserves_a_stale_extension_key_without_saved_frag
     create_project(&project_root, "php: [\n")?;
     let mut database = Database::open(&paths)?;
     let project = database.link_project(project_input(&project_root, "acme.test", Some("8.4")))?;
-    database.replace_project_php_runtime(
-        &project.project.id,
-        Some(&php_runtime_input("8.4", &["redis"])),
-    )?;
+    database
+        .replace_project_php_runtime(&project.project.id, &php_runtime_input("8.4", &["redis"]))?;
     drop(database);
     seed_installed_php_with_extensions(&paths, "8.4", &["redis"])?;
     let release = tempdir.path().join("frankenphp-release");

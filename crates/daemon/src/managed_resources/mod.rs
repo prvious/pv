@@ -31,12 +31,12 @@ use resources::{
 use state::{
     Database, EnvContextValues, JobDiagnosticSubject, ManagedResourceDesiredState,
     ManagedResourceTrackRecord, PendingCleanupRecord, PortAssignment, PortRequest, ProjectRecord,
-    PvPaths, RUNTIME_PORTS, ResourceAllocationInput, ResourceAllocationRecord,
-    ResourceAllocationStatus, ResourceTrack, RuntimeObservedStatus, RuntimeSubject,
+    PvPaths, RUNTIME_PORTS, ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack,
+    RuntimeObservedStatus, RuntimeSubject,
 };
 
 use crate::jobs::{DaemonDownloadProgress, JobSuccess, ResourceRestartProgress};
-use crate::project_env::{PlannedResource, record_project_env_failure};
+use crate::project_env::{PlannedResource, planned_allocations, record_project_env_failure};
 use crate::supervisor::{
     RUNTIME_READINESS_CONCURRENCY_LIMIT, runtime_exited_before_readiness_error,
     wait_for_started_runtime_readiness,
@@ -583,10 +583,7 @@ pub(crate) async fn restart_running_resource(
     }
     Ok(JobSuccess {
         summary,
-        coverage: vec![JobDiagnosticSubject::Resource {
-            name: resource.resource_name,
-            track: resource.track,
-        }],
+        coverage: vec![JobDiagnosticSubject::Resource(resource)],
     })
 }
 
@@ -1081,13 +1078,13 @@ async fn reconcile_resource_tracks(
     let mut pending = FuturesUnordered::new();
     let mut ready = VecDeque::new();
     let mut failures = Vec::new();
-    for (resource, requested) in plan {
+    for entry @ (resource, _) in plan {
         if pending.len() == RUNTIME_READINESS_CONCURRENCY_LIMIT
             && let Some(runtime) = pending.next().await
         {
             ready.push_back(runtime);
         }
-        let allocations = match desired_allocations(database, project, resource, requested) {
+        let allocations = match planned_allocations(database, project, entry) {
             Ok(allocations) => allocations,
             Err(error) => {
                 failures.push((resource.clone(), error));
@@ -1437,28 +1434,6 @@ async fn start_or_adopt_runtime(
         state::fs::remove_file_if_exists(&spec.config_path)?;
         Err(error)
     })
-}
-
-fn desired_allocations(
-    database: &Database,
-    project: &ProjectRecord,
-    resource: &ResourceTrack,
-    allocation_plan: &[ResourceAllocationInput],
-) -> Result<Vec<ResourceAllocationRecord>, DaemonError> {
-    let desired_names = allocation_plan
-        .iter()
-        .map(|allocation| allocation.allocation_name.as_str())
-        .collect::<BTreeSet<_>>();
-    let allocations = database
-        .resource_allocations(&project.id, &resource.resource_name)?
-        .into_iter()
-        .filter(|allocation| {
-            allocation.track == resource.track
-                && desired_names.contains(allocation.allocation_name.as_str())
-        })
-        .collect();
-
-    Ok(allocations)
 }
 
 async fn stop_undemanded_catalog_runtimes(

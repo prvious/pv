@@ -10,7 +10,7 @@ use resources::{
 use serde::Serialize;
 use state::{
     Database, ManagedResourceDesiredState, ProjectRecord, PvPaths, RuntimeLifecycleLock,
-    installed_release,
+    installed_release, php_runtime_input,
 };
 
 use super::{PhpAction, current_dir, pv_paths, resource_commands, with_resource_http_client};
@@ -80,7 +80,8 @@ pub(crate) fn use_track(
     let output = &mut streams.out;
     let track = installed.php.track().as_str();
     let config_file = config::write_project_php_track(&project.path, &requested_track)?;
-    let project = database.replace_project_desired_php_track(&project.id, Some(track))?;
+    let project =
+        database.replace_project_php_runtime(&project.id, &php_runtime_input(track, &[]))?;
     drop(jobs_lock);
 
     let name = super::project_display_name(&project);

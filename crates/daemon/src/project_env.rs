@@ -12,8 +12,8 @@ use resources::{
 use state::{
     Database, ManagedResourceTrackRecord, ProjectEnvObservedStatus, ProjectEnvObservedWarningInput,
     ProjectMode, ProjectPhpRuntimeInput, ProjectReconciliationStateInput, ProjectRecord, PvPaths,
-    ResourceAllocationInput, ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack,
-    StateError, installed_release,
+    ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack, StateError,
+    installed_release,
 };
 
 use crate::DaemonError;
@@ -64,7 +64,8 @@ pub(crate) enum ProjectApplyStage<'a> {
     CompleteStagedApply(Option<&'a DaemonHooks>),
 }
 
-pub(crate) type PlannedResource = (ResourceTrack, Vec<ResourceAllocationInput>);
+// Allocation names from pv.yml map to the generated names reserved for this Project.
+pub(crate) type PlannedResource = (ResourceTrack, BTreeMap<String, String>);
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct ProjectSelections {
@@ -812,13 +813,13 @@ fn project_resource_plan(
             .into_iter()
             .map(|record| (record.allocation_name, record.generated_name))
             .collect::<BTreeMap<_, _>>();
-        let mut allocations = Vec::new();
+        let mut allocations = BTreeMap::new();
         for name in resource_config.allocations.keys() {
             let generated = match existing_names.remove(name) {
                 Some(existing) => existing,
                 None => generated_allocation_name(resource, &project.slug, name)?,
             };
-            allocations.push(ResourceAllocationInput::new(name.clone(), generated));
+            allocations.insert(name.clone(), generated);
         }
         resources.push((ResourceTrack::new(resource, track), allocations));
     }
@@ -858,24 +859,24 @@ fn apply_project_resource_plan(
 ) -> Result<(), DaemonError> {
     let removed = database
         .replace_project_managed_resources(project_id, plan.iter().map(|(resource, _)| resource))?;
-    for (resource, allocation_plan) in plan {
+    let mut replace = |resource: &ResourceTrack, allocations: &[(&str, &str)]| {
         database.replace_project_resource_allocations(
             project_id,
             &resource.resource_name,
             &resource.track,
-            allocation_plan,
-        )?;
+            allocations,
+        )
+    };
+    for (resource, names) in plan {
+        let allocations = names
+            .iter()
+            .map(|(name, generated)| (name.as_str(), generated.as_str()))
+            .collect::<Vec<_>>();
+        replace(resource, &allocations)?;
     }
-
-    for existing in removed {
-        database.replace_project_resource_allocations(
-            project_id,
-            &existing.resource_name,
-            &existing.track,
-            &[],
-        )?;
+    for resource in &removed {
+        replace(resource, &[])?;
     }
-
     Ok(())
 }
 
@@ -945,6 +946,18 @@ fn render_project_env(
     })
 }
 
+pub(crate) fn planned_allocations(
+    database: &Database,
+    project: &ProjectRecord,
+    (resource, names): &PlannedResource,
+) -> Result<Vec<ResourceAllocationRecord>, DaemonError> {
+    let mut allocations = database.resource_allocations(&project.id, &resource.resource_name)?;
+    allocations.retain(|record| {
+        record.track == resource.track && names.contains_key(&record.allocation_name)
+    });
+    Ok(allocations)
+}
+
 fn project_env_context_for_plan(
     paths: &PvPaths,
     database: &Database,
@@ -954,26 +967,18 @@ fn project_env_context_for_plan(
 ) -> Result<ProjectEnvContext, DaemonError> {
     let mut resources = BTreeMap::new();
 
-    for (resource, allocation_plan) in plan {
-        let mut ready = database
-            .resource_allocations(&project.id, &resource.resource_name)?
+    for entry @ (resource, names) in plan {
+        let allocations = planned_allocations(database, project, entry)?
             .into_iter()
-            .filter(|record| {
-                record.track == resource.track && record.status == ResourceAllocationStatus::Ready
-            })
+            .filter(|record| record.status == ResourceAllocationStatus::Ready)
             .map(ResourceAllocationRecord::into_env_context)
             .collect::<BTreeMap<_, _>>();
-        let mut allocations = BTreeMap::new();
-        for allocation in allocation_plan {
-            let name = &allocation.allocation_name;
-            let Some((name, context)) = ready.remove_entry(name) else {
-                return Err(config::ConfigError::MissingAllocationEnvContext {
-                    resource: resource.resource_name.clone(),
-                    allocation: name.clone(),
-                }
-                .into());
-            };
-            allocations.insert(name, context);
+        if let Some(missing) = names.keys().find(|name| !allocations.contains_key(*name)) {
+            return Err(config::ConfigError::MissingAllocationEnvContext {
+                resource: resource.resource_name.clone(),
+                allocation: missing.clone(),
+            }
+            .into());
         }
         let track = database.managed_resource_track(&resource.resource_name, &resource.track)?;
         if track.env.is_empty() {

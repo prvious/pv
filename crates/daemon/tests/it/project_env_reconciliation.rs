@@ -25,7 +25,7 @@ use state::fs::{open_read_file, read_dir_paths, read_to_string};
 use state::testing::{env_context, project_input, relink_input, test_home};
 use state::{
     Database, JobRecord, JobStatus, LinkProjectInput, PortRequest, ProjectEnvObservedStatus,
-    ProjectMode, ProjectRecord, PvPaths, ResourceAllocationInput, ResourceTrack, StateError,
+    ProjectMode, ProjectRecord, PvPaths, ResourceTrack, StateError,
 };
 
 #[tokio::test]
@@ -1230,13 +1230,10 @@ fn seed_postgres_context(paths: &PvPaths, project: &ProjectRecord) -> Result<()>
         &project.id,
         "postgres",
         "8.0",
-        &[ResourceAllocationInput::new("app-db", "acme_test_app_db")],
+        &[("app-db", "acme_test_app_db")],
     )?;
     database.mark_resource_allocation_ready(
-        &project.id,
-        "postgres",
-        "8.0",
-        "app-db",
+        &database.resource_allocation(&project.id, "postgres", "app-db")?,
         &env_context(&[("database", "acme_test_app_db")]),
     )?;
 

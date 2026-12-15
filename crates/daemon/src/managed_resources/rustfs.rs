@@ -108,18 +108,9 @@ impl ManagedResourceRuntimeAdapter for RustfsRuntimeAdapter {
         for allocation in allocations {
             let bucket = allocation.generated_name.as_str();
             ensure_bucket(&client, bucket).await?;
-            if allocation.status == ResourceAllocationStatus::Ready {
-                continue;
+            if allocation.status != ResourceAllocationStatus::Ready {
+                database.mark_resource_allocation_ready(allocation, &allocation_env(bucket))?;
             }
-
-            let allocation_env = allocation_env(bucket);
-            database.mark_resource_allocation_ready(
-                &allocation.project_id,
-                &context.resource_name,
-                &context.track,
-                &allocation.allocation_name,
-                &allocation_env,
-            )?;
         }
 
         Ok(())

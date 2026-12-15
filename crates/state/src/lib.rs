@@ -18,11 +18,11 @@ pub use database::{
     ProjectEnvObservedStateRecord, ProjectEnvObservedStatus, ProjectEnvObservedWarningInput,
     ProjectEnvObservedWarningRecord, ProjectEnvResourceContext, ProjectEnvStateContext,
     ProjectMode, ProjectPhpRuntimeInput, ProjectPhpRuntimeRecord, ProjectReconciliationStateInput,
-    ProjectRecord, RUNTIME_PORTS, ResourceAllocationInput, ResourceAllocationRecord,
-    ResourceAllocationStatus, ResourceTrack, RuntimeObservedStateRecord, RuntimeObservedStatus,
-    RuntimeSubject, UnresolvedJobFailure, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind,
-    WorktreeDiscoveryObservation, WorktreeDiscoveryStatus, installed_release, php_runtime_key,
-    validate_worktree_id,
+    ProjectRecord, RUNTIME_PORTS, ResourceAllocationRecord, ResourceAllocationStatus,
+    ResourceTrack, RuntimeObservedStateRecord, RuntimeObservedStatus, RuntimeSubject,
+    UnresolvedJobFailure, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind,
+    WorktreeDiscoveryObservation, WorktreeDiscoveryStatus, installed_release, php_runtime_input,
+    php_runtime_key, validate_worktree_id,
 };
 pub use error::StateError;
 pub use paths::PvPaths;
@@ -47,8 +47,8 @@ pub mod testing {
     pub use crate::migrations::{DEFAULT_MIGRATIONS, Migration};
     use crate::{
         Database, EnvContextValues, LinkDiscoveredProjectInput, LinkProjectInput,
-        ProjectEnvObservedStatus, ProjectMode, ProjectPhpRuntimeInput,
-        ProjectReconciliationStateInput, ProjectRecord, PvPaths, StateError,
+        ProjectEnvObservedStatus, ProjectMode, ProjectReconciliationStateInput, ProjectRecord,
+        PvPaths, StateError,
     };
 
     /// Keep the temporary directory alive while using the isolated PV home inside it.
@@ -135,17 +135,6 @@ pub mod testing {
             env_status: ProjectEnvObservedStatus::Rendered,
             env_message: None,
             env_warnings: Vec::new(),
-        }
-    }
-
-    /// An applied runtime where every requested extension loaded successfully.
-    pub fn php_runtime_input(track: &str, extensions: &[&str]) -> ProjectPhpRuntimeInput {
-        let loaded_extensions: Vec<_> = extensions.iter().map(|name| (*name).to_owned()).collect();
-        ProjectPhpRuntimeInput {
-            track: track.to_owned(),
-            requested_extensions: loaded_extensions.clone(),
-            loaded_extensions,
-            ignored_extensions: Vec::new(),
         }
     }
 

@@ -51,9 +51,8 @@ use state::testing::test_home;
 use state::{
     Database, EnvContextValues, JobDiagnosticSubject, JobRecord, JobStatus,
     ManagedResourceDesiredState, PortOwner, ProjectEnvObservedStateRecord,
-    ProjectEnvObservedStatus, ProjectRecord, PvPaths, ResourceAllocationInput,
-    ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack, RuntimeObservedStatus,
-    RuntimeSubject, StateError,
+    ProjectEnvObservedStatus, ProjectRecord, PvPaths, ResourceAllocationRecord,
+    ResourceAllocationStatus, ResourceTrack, RuntimeObservedStatus, RuntimeSubject, StateError,
 };
 
 use tokio::net::UnixStream;
@@ -479,7 +478,7 @@ async fn cleanup_waits_for_an_uninstalled_track_unless_its_data_is_gone() -> Res
         &project.id,
         "postgres",
         "17",
-        &[ResourceAllocationInput::new("app-db", "project_app_db")],
+        &[("app-db", "project_app_db")],
     )?;
     database.remove_discovered_project(&project.id)?;
     let data_dir = paths.resource_data_dir("postgres", "17");
@@ -1197,17 +1196,15 @@ async fn targeted_resource_reconciliation_isolates_project_allocation_failures()
         write_fixture(&project.path.join(".env"), &format!("EXISTING={name}\n"))?;
         let mysql = ResourceTrack::new("mysql", FAKE_SQL_TRACK);
         database.replace_project_managed_resources(&project.id, &[mysql])?;
-        let allocation = |key: &str| -> Result<_> {
-            let generated = resources::generated_allocation_name("mysql", &project.slug, key)?;
-            Ok(ResourceAllocationInput::new(key, generated))
-        };
-        let desired = allocation(name)?;
+        let generate = |key| resources::generated_allocation_name("mysql", &project.slug, key);
+        let generated = generate(name)?;
+        let desired = (name, generated.as_str());
         if let Some(previous) = retired {
             database.replace_project_resource_allocations(
                 &project.id,
                 "mysql",
                 FAKE_SQL_TRACK,
-                &[allocation(previous)?, desired.clone()],
+                &[(previous, &generate(previous)?), desired],
             )?;
         }
         database.replace_project_resource_allocations(
@@ -2317,7 +2314,7 @@ async fn resource_readiness_slots_include_start_and_poll_during_preparation() ->
     }
     let gate = ReadinessWaveGate::new(Some("8.4"), tracks.len());
     let catalog = RuntimeCatalog::without_adapters()?.with_adapter(Arc::clone(&gate));
-    let plan = tracks.map(|track| (ResourceTrack::new("mysql", track), Vec::new()));
+    let plan = tracks.map(|track| (ResourceTrack::new("mysql", track), BTreeMap::new()));
     let mut database = Database::open(&paths)?;
     let reconciliation =
         super::reconcile_resource_tracks(&paths, &mut database, &catalog, &project, &plan);
@@ -2363,10 +2360,11 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
     let cancelled_catalog =
         RuntimeCatalog::without_adapters()?.with_adapter(Arc::clone(&cancelled_gate));
     let plan = [
-        (ResourceTrack::new("unsupported", "1"), Vec::new()),
-        (ResourceTrack::new("mysql", ready_tracks[0]), Vec::new()),
-        (ResourceTrack::new("mysql", ready_tracks[1]), Vec::new()),
-    ];
+        ResourceTrack::new("unsupported", "1"),
+        ResourceTrack::new("mysql", ready_tracks[0]),
+        ResourceTrack::new("mysql", ready_tracks[1]),
+    ]
+    .map(|resource| (resource, BTreeMap::new()));
     let mut database = Database::open(&paths)?;
     {
         let reconciliation = super::reconcile_resource_tracks(

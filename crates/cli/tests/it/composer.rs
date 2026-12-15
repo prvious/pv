@@ -5,8 +5,7 @@ use insta::{assert_debug_snapshot, assert_snapshot};
 use resources::testing::{
     FixtureArtifact, manifest_resource, manifest_track, manifest_with_resources, single_track,
 };
-use state::testing::php_runtime_input;
-use state::{Database, PvPaths};
+use state::{Database, PvPaths, php_runtime_input};
 
 use crate::support::php_cli::{php83, php84};
 use crate::support::resource_cli::{
@@ -189,10 +188,8 @@ fn composer_shim_inherits_project_php_extension_runtime_overlay() -> anyhow::Res
     php84().record_with_extensions(paths.home(), &["redis"])?;
     let composer_release = record_installed_artifact(paths.home(), "2", &composer_artifact())?;
     let composer_phar = composer_release.join("composer.phar");
-    Database::open(&paths)?.replace_project_php_runtime(
-        &project_record.id,
-        Some(&php_runtime_input("8.4", &["redis"])),
-    )?;
+    Database::open(&paths)?
+        .replace_project_php_runtime(&project_record.id, &php_runtime_input("8.4", &["redis"]))?;
     let environment = TestEnvironment::offline(paths.home(), &project_record.path);
 
     let output = run_pv(&["shim:composer", "about"], &environment)?;

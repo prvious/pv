@@ -8,7 +8,7 @@ use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 
 use rusqlite::{
     Connection, MAIN_DB, OpenFlags, OptionalExtension, Params, Row, Transaction,
-    TransactionBehavior, ffi, params,
+    TransactionBehavior, ffi, params, types::FromSql,
 };
 use serde::{Deserialize, Serialize};
 
@@ -186,8 +186,8 @@ pub struct JobRecord {
 pub enum JobDiagnosticSubject {
     SystemReconciliation,
     GatewayRuntime,
-    Project { id: String },
-    Resource { name: String, track: String },
+    Project(String),
+    Resource(ResourceTrack),
     UpdateAssessment,
     Other { kind: String, scope: String },
 }
@@ -211,18 +211,13 @@ impl JobDiagnosticSubject {
         match (kind, components.as_slice()) {
             ("update", ["system"]) => Self::UpdateAssessment,
             ("reconcile", ["system"]) => Self::SystemReconciliation,
-            ("reconcile", ["project", id]) if !id.is_empty() => Self::Project {
-                id: (*id).to_owned(),
-            },
+            ("reconcile", ["project", id]) if !id.is_empty() => Self::Project((*id).to_owned()),
             ("reconcile", ["resource", "caddy", _]) => Self::GatewayRuntime,
             ("reconcile", ["resource", "php" | "frankenphp", _]) => Self::SystemReconciliation,
             ("reconcile" | "restart", ["resource", name, track])
                 if !name.is_empty() && !track.is_empty() =>
             {
-                Self::Resource {
-                    name: (*name).to_owned(),
-                    track: (*track).to_owned(),
-                }
+                Self::Resource(ResourceTrack::new(*name, *track))
             }
             _ => Self::Other {
                 kind: kind.to_owned(),
@@ -235,31 +230,31 @@ impl JobDiagnosticSubject {
         match self {
             Self::SystemReconciliation => ("system_reconciliation".to_owned(), String::new()),
             Self::GatewayRuntime => ("gateway_runtime".to_owned(), String::new()),
-            Self::Project { id } => ("project".to_owned(), id.clone()),
-            Self::Resource { name, track } => ("resource".to_owned(), format!("{name}:{track}")),
+            Self::Project(id) => ("project".to_owned(), id.clone()),
+            Self::Resource(resource) => (
+                "resource".to_owned(),
+                format!("{}:{}", resource.resource_name, resource.track),
+            ),
             Self::UpdateAssessment => ("update_assessment".to_owned(), String::new()),
             Self::Other { kind, scope } => (format!("other:{kind}"), scope.clone()),
         }
     }
 
-    fn from_database(subject_kind: &str, subject_id: &str) -> Self {
-        match subject_kind {
+    fn from_database(subject_kind: String, subject_id: String) -> Self {
+        match subject_kind.as_str() {
             "system_reconciliation" => Self::SystemReconciliation,
             "gateway_runtime" => Self::GatewayRuntime,
-            "project" => Self::Project {
-                id: subject_id.to_owned(),
-            },
+            "project" => Self::Project(subject_id),
             "update_assessment" => Self::UpdateAssessment,
-            "resource" if let Some((name, track)) = subject_id.split_once(':') => Self::Resource {
-                name: name.to_owned(),
-                track: track.to_owned(),
-            },
+            "resource" if let Some((name, track)) = subject_id.split_once(':') => {
+                Self::Resource(ResourceTrack::new(name, track))
+            }
             _ => Self::Other {
                 kind: subject_kind
                     .strip_prefix("other:")
-                    .unwrap_or(subject_kind)
+                    .unwrap_or(&subject_kind)
                     .to_owned(),
-                scope: subject_id.to_owned(),
+                scope: subject_id,
             },
         }
     }
@@ -492,6 +487,17 @@ pub struct ProjectPhpRuntimeInput {
     pub ignored_extensions: Vec<String>,
 }
 
+/// A PHP runtime with no ignored extensions, including a plain track selection.
+pub fn php_runtime_input(track: &str, extensions: &[&str]) -> ProjectPhpRuntimeInput {
+    let loaded_extensions: Vec<_> = extensions.iter().map(|name| (*name).to_owned()).collect();
+    ProjectPhpRuntimeInput {
+        track: track.to_owned(),
+        requested_extensions: loaded_extensions.clone(),
+        loaded_extensions,
+        ignored_extensions: Vec::new(),
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectReconciliationStateInput {
     /// Requests a queued setup job on a discovered Project's first apply, retaining its log path.
@@ -524,21 +530,6 @@ impl ResourceTrack {
         Self {
             resource_name: resource_name.into(),
             track: track.into(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ResourceAllocationInput {
-    pub allocation_name: String,
-    pub generated_name: String,
-}
-
-impl ResourceAllocationInput {
-    pub fn new(allocation_name: impl Into<String>, generated_name: impl Into<String>) -> Self {
-        Self {
-            allocation_name: allocation_name.into(),
-            generated_name: generated_name.into(),
         }
     }
 }
@@ -667,13 +658,6 @@ pub fn php_runtime_key(track: &str, loaded_extensions: &[String]) -> Result<Stri
     Ok(key)
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct JobDiagnosticOutcome {
-    job_id: String,
-    subject: JobDiagnosticSubject,
-    outcome: String,
-}
-
 enum ExistingPort {
     Reuse,
     Replace,
@@ -699,6 +683,19 @@ macro_rules! select_projects {
                 projects.desired_php_ignored_extensions_json,
                 projects.source_project_id, projects.worktree_id, projects.first_reconciled_at IS NULL
              FROM projects ",
+            $clause
+        )
+    };
+}
+
+// All three reads decode the same columns in resource_allocation_from_row.
+// Filter by track and readiness before decoding env_json for an env render.
+macro_rules! select_allocations {
+    ($clause:literal) => {
+        concat!(
+            "SELECT id, project_id, resource_name, track, allocation_name, generated_name,
+                    env_json, status, created_at, updated_at
+             FROM resource_allocations WHERE project_id = ?1 AND resource_name = ?2 ",
             $clause
         )
     };
@@ -752,11 +749,17 @@ impl Database {
 
     pub fn inspect(&self) -> Result<DatabaseInspection, StateError> {
         Ok(DatabaseInspection {
-            busy_timeout_ms: self.pragma_i64("busy_timeout")?,
-            foreign_keys_enabled: self.pragma_bool("foreign_keys")?,
-            journal_mode: self.pragma_string("journal_mode")?,
-            migrations: self.applied_migration_names()?,
-            tables: self.table_names()?,
+            busy_timeout_ms: self.pragma("busy_timeout")?,
+            foreign_keys_enabled: self.pragma("foreign_keys")?,
+            journal_mode: self.pragma("journal_mode")?,
+            migrations: self.query_all(
+                "SELECT printf('%03d:%s', version, name) FROM pv_migrations ORDER BY version",
+                |row| Ok(row.get(0)?),
+            )?,
+            tables: self.query_all(
+                "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                |row| Ok(row.get(0)?),
+            )?,
         })
     }
 
@@ -917,40 +920,50 @@ impl Database {
 
     pub fn unresolved_job_failures(&self) -> Result<Vec<UnresolvedJobFailure>, StateError> {
         let jobs = self.recent_jobs()?;
-        let mut outcomes = self.job_diagnostic_outcomes()?;
-        let runtime_states = self.runtime_observed_states()?;
         let jobs_by_id = jobs
             .iter()
             .map(|job| (job.id.as_str(), job))
             .collect::<BTreeMap<_, _>>();
+        let mut seen = BTreeSet::new();
+        let mut recorded = BTreeSet::new();
+        let mut failures = Vec::new();
 
-        // Failures without an explicit subject follow all sequenced outcomes.
-        let recorded = outcomes
-            .iter()
-            .filter(|outcome| outcome.outcome == "failure")
-            .map(|outcome| outcome.job_id.clone())
-            .collect::<BTreeSet<_>>();
-        for job in &jobs {
-            if job.status == JobStatus::Failed && !recorded.contains(&job.id) {
-                outcomes.push(JobDiagnosticOutcome {
-                    job_id: job.id.clone(),
-                    subject: JobDiagnosticSubject::from_job_identity(&job.kind, &job.scope),
-                    outcome: "failure".to_owned(),
-                });
+        // Newest first: the first success or retained failure settles this subject.
+        let mut statement = self.connection.prepare(
+            "SELECT job_id, subject_kind, subject_id, outcome
+             FROM job_diagnostic_outcomes ORDER BY sequence DESC",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let subject = JobDiagnosticSubject::from_database(row.get(1)?, row.get(2)?);
+            let outcome: String = row.get(3)?;
+            if outcome == "success" {
+                seen.insert(subject);
+            } else if outcome == "failure"
+                && let Some(&job) = jobs_by_id.get(id.as_str())
+            {
+                recorded.insert(job.id.as_str());
+                if seen.insert(subject.clone()) {
+                    failures.push((job, subject));
+                }
             }
         }
 
-        // Newest first: either a success or an already considered failure settles this subject.
-        let mut seen = BTreeSet::new();
+        // Failures without an explicit subject follow all sequenced outcomes.
+        for job in &jobs {
+            if job.status == JobStatus::Failed && !recorded.contains(job.id.as_str()) {
+                let subject = JobDiagnosticSubject::from_job_identity(&job.kind, &job.scope);
+                if seen.insert(subject.clone()) {
+                    failures.push((job, subject));
+                }
+            }
+        }
+
+        let runtime_states = self.runtime_observed_states()?;
         let mut unresolved = Vec::new();
-        for outcome in outcomes {
-            let subject = outcome.subject;
-            if outcome.outcome == "success" {
-                seen.insert(subject);
-            } else if outcome.outcome == "failure"
-                && let Some(&job) = jobs_by_id.get(outcome.job_id.as_str())
-                && seen.insert(subject.clone())
-                && !self.has_newer_healthy_observation(job, &subject, &runtime_states)?
+        for (job, subject) in failures {
+            if !self.has_newer_healthy_observation(job, &subject, &runtime_states)?
                 && self.hook_failure_is_linked(&subject)?
             {
                 unresolved.push(UnresolvedJobFailure {
@@ -982,24 +995,6 @@ impl Database {
         Ok(true)
     }
 
-    fn job_diagnostic_outcomes(&self) -> Result<Vec<JobDiagnosticOutcome>, StateError> {
-        self.query_all(
-            "SELECT job_id, subject_kind, subject_id, outcome
-            FROM job_diagnostic_outcomes
-            ORDER BY sequence DESC",
-            |row| {
-                let job_id = row.get(0)?;
-                let kind: String = row.get(1)?;
-                let id: String = row.get(2)?;
-                Ok(JobDiagnosticOutcome {
-                    job_id,
-                    subject: JobDiagnosticSubject::from_database(&kind, &id),
-                    outcome: row.get(3)?,
-                })
-            },
-        )
-    }
-
     fn has_newer_healthy_observation(
         &self,
         job: &JobRecord,
@@ -1020,10 +1015,11 @@ impl Database {
         };
         Ok(match subject {
             JobDiagnosticSubject::GatewayRuntime => healthy_runtime(RuntimeSubject::Gateway),
-            JobDiagnosticSubject::Resource { name, track } => {
-                healthy_runtime(RuntimeSubject::resource(name, track))
-            }
-            JobDiagnosticSubject::Project { id } => {
+            JobDiagnosticSubject::Resource(resource) => healthy_runtime(RuntimeSubject::resource(
+                &resource.resource_name,
+                &resource.track,
+            )),
+            JobDiagnosticSubject::Project(id) => {
                 self.project_env_observed_state(id)?.is_some_and(|state| {
                     matches!(
                         state.status,
@@ -1053,7 +1049,7 @@ impl Database {
         let transaction = self.begin_write()?;
         let existing = project_by_path_in_connection(&transaction, &input.path)?;
         let (project_id, status) = if let Some(project) = existing {
-            let status = update_project_link(&transaction, &project, input, mode)?;
+            let status = update_project_link(&transaction, &project, input, mode, None)?;
             (project.id, status)
         } else {
             let id = generate_project_id(&transaction)?;
@@ -1366,28 +1362,12 @@ impl Database {
         validate_project_proxy_port_owner(&self.connection, project_id, port)
     }
 
-    pub fn replace_project_desired_php_track(
-        &mut self,
-        project_id: &str,
-        desired_php_track: Option<&str>,
-    ) -> Result<ProjectRecord, StateError> {
-        let runtime = desired_php_track.map(|track| ProjectPhpRuntimeInput {
-            track: track.to_string(),
-            requested_extensions: Vec::new(),
-            loaded_extensions: Vec::new(),
-            ignored_extensions: Vec::new(),
-        });
-
-        self.replace_project_php_runtime(project_id, runtime.as_ref())
-    }
-
     pub fn replace_project_php_runtime(
         &mut self,
         project_id: &str,
-        runtime: Option<&ProjectPhpRuntimeInput>,
+        runtime: &ProjectPhpRuntimeInput,
     ) -> Result<ProjectRecord, StateError> {
-        let runtime = encode_php_runtime(runtime)?;
-        write_php_runtime(&self.connection, project_id, runtime)?;
+        EncodedPhpRuntime::encode(Some(runtime))?.write(&self.connection, project_id)?;
 
         self.require_project(project_id)
     }
@@ -1421,10 +1401,9 @@ impl Database {
         };
         validate_link_project_input(&link, input.mode)?;
         validate_project_env_observed_warnings(&input.env_warnings)?;
-        let runtime = encode_php_runtime(input.php_runtime.as_ref())?;
+        let runtime = EncodedPhpRuntime::encode(input.php_runtime.as_ref())?;
 
-        update_project_link(&transaction, &project, link, input.mode)?;
-        write_php_runtime(&transaction, &project.id, runtime)?;
+        update_project_link(&transaction, &project, link, input.mode, Some(runtime))?;
         if let Some(port) = proxy_port {
             validate_project_proxy_port_owner(&transaction, &project.id, port)?;
         }
@@ -1845,12 +1824,13 @@ impl Database {
         )
     }
 
+    /// Each pair maps the allocation name in pv.yml to its generated name on the service.
     pub fn replace_project_resource_allocations(
         &mut self,
         project_id: &str,
         resource_name: &str,
         track: &str,
-        allocations: &[ResourceAllocationInput],
+        allocations: &[(&str, &str)],
     ) -> Result<(), StateError> {
         validate_resource_allocation_group(resource_name, track, allocations)?;
         let transaction = self.begin_write()?;
@@ -1864,8 +1844,8 @@ impl Database {
             .map(|record| (record.allocation_name.as_str(), record))
             .collect::<BTreeMap<_, _>>();
 
-        for allocation in allocations {
-            if let Some(existing) = remaining.remove(allocation.allocation_name.as_str()) {
+        for &(name, generated) in allocations {
+            if let Some(existing) = remaining.remove(name) {
                 if existing.track != track {
                     // Moving back to a track reconnects to this Project's own object there. Any
                     // other owner of the name on the new track, active or retired, is a collision:
@@ -1909,7 +1889,7 @@ impl Database {
                     params![track, status.as_str(), updated_at, existing.id],
                 )?;
             } else {
-                check_name(&allocation.generated_name)?;
+                check_name(generated)?;
 
                 let id = next_resource_allocation_id(&transaction)?;
                 transaction.execute(
@@ -1922,8 +1902,8 @@ impl Database {
                         project_id,
                         resource_name,
                         track,
-                        allocation.allocation_name,
-                        allocation.generated_name,
+                        name,
+                        generated,
                         ResourceAllocationStatus::Desired.as_str(),
                         updated_at,
                     ],
@@ -1975,20 +1955,10 @@ impl Database {
 
     pub fn mark_resource_allocation_ready(
         &mut self,
-        project_id: &str,
-        resource_name: &str,
-        track: &str,
-        allocation_name: &str,
+        allocation: &ResourceAllocationRecord,
         env: &EnvContextValues,
     ) -> Result<ResourceAllocationRecord, StateError> {
-        self.write_ready_allocation(
-            project_id,
-            resource_name,
-            track,
-            allocation_name,
-            ResourceAllocationStatus::Desired,
-            env,
-        )
+        self.write_ready_allocation(allocation, ResourceAllocationStatus::Desired, env)
     }
 
     /// Publish a newly provisioned allocation or refresh an existing one's connection details.
@@ -2003,26 +1973,23 @@ impl Database {
             ResourceAllocationStatus::Ready if allocation.env != *env => {}
             _ => return Ok(()),
         }
-        self.write_ready_allocation(
-            &allocation.project_id,
-            &allocation.resource_name,
-            &allocation.track,
-            &allocation.allocation_name,
-            allocation.status,
-            env,
-        )?;
+        self.write_ready_allocation(allocation, allocation.status, env)?;
         Ok(())
     }
 
     fn write_ready_allocation(
         &mut self,
-        project_id: &str,
-        resource_name: &str,
-        track: &str,
-        allocation_name: &str,
+        allocation: &ResourceAllocationRecord,
         expected: ResourceAllocationStatus,
         env: &EnvContextValues,
     ) -> Result<ResourceAllocationRecord, StateError> {
+        let ResourceAllocationRecord {
+            project_id,
+            resource_name,
+            track,
+            allocation_name,
+            ..
+        } = allocation;
         validate_resource_allocation_identity("resource", resource_name)?;
         validate_concrete_track(track)?;
         validate_resource_allocation_name(allocation_name)?;
@@ -2052,22 +2019,36 @@ impl Database {
                 expected.as_str(),
             ],
         )?;
-        let record = resource_allocation_by_key(
-            &self.connection,
-            project_id,
-            resource_name,
-            allocation_name,
-        )?;
+        let record = self.resource_allocation(project_id, resource_name, allocation_name)?;
         if updated == 0 {
             return Err(StateError::ResourceAllocationNotDesired {
-                project_id: project_id.to_string(),
-                resource: resource_name.to_string(),
-                track: track.to_string(),
-                allocation: allocation_name.to_string(),
+                project_id: project_id.clone(),
+                resource: resource_name.clone(),
+                track: track.clone(),
+                allocation: allocation_name.clone(),
             });
         }
 
         Ok(record)
+    }
+
+    pub fn resource_allocation(
+        &self,
+        project_id: &str,
+        resource_name: &str,
+        allocation_name: &str,
+    ) -> Result<ResourceAllocationRecord, StateError> {
+        query_optional(
+            &self.connection,
+            select_allocations!("AND allocation_name = ?3"),
+            [project_id, resource_name, allocation_name],
+            resource_allocation_from_row,
+        )?
+        .ok_or_else(|| StateError::ResourceAllocationNotFound {
+            project_id: project_id.to_string(),
+            resource: resource_name.to_string(),
+            allocation: allocation_name.to_string(),
+        })
     }
 
     pub fn resource_allocations(
@@ -2454,34 +2435,9 @@ impl Database {
         Ok(self.connection.query_row(sql, [], |row| row.get(0))?)
     }
 
-    fn pragma_bool(&self, pragma: &str) -> Result<bool, StateError> {
-        Ok(self.pragma_i64(pragma)? == 1)
-    }
-
-    fn pragma_i64(&self, pragma: &str) -> Result<i64, StateError> {
-        Ok(self
-            .connection
-            .pragma_query_value(None, pragma, |row| row.get(0))?)
-    }
-
-    fn pragma_string(&self, pragma: &str) -> Result<String, StateError> {
-        Ok(self
-            .connection
-            .pragma_query_value(None, pragma, |row| row.get(0))?)
-    }
-
-    fn applied_migration_names(&self) -> Result<Vec<String>, StateError> {
-        self.query_all(
-            "SELECT printf('%03d:%s', version, name) FROM pv_migrations ORDER BY version",
-            |row| Ok(row.get(0)?),
-        )
-    }
-
-    fn table_names(&self) -> Result<Vec<String>, StateError> {
-        self.query_all(
-            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
-            |row| Ok(row.get(0)?),
-        )
+    fn pragma<T: FromSql>(&self, name: &str) -> rusqlite::Result<T> {
+        self.connection
+            .pragma_query_value(None, name, |row| row.get(0))
     }
 
     pub fn managed_resource_track(
@@ -2512,50 +2468,49 @@ struct EncodedPhpRuntime<'a> {
     ignored: String,
 }
 
-fn encode_php_runtime(
-    runtime: Option<&ProjectPhpRuntimeInput>,
-) -> Result<EncodedPhpRuntime<'_>, StateError> {
-    let Some(runtime) = runtime else {
-        return Ok(EncodedPhpRuntime {
-            track: None,
+impl<'a> EncodedPhpRuntime<'a> {
+    fn scalar(track: Option<&'a str>) -> Self {
+        Self {
+            track,
             requested: "[]".into(),
             loaded: "[]".into(),
             ignored: "[]".into(),
-        });
-    };
-    validate_project_php_track(&runtime.track)?;
-    Ok(EncodedPhpRuntime {
-        track: Some(&runtime.track),
-        requested: PhpExtensions::Requested.encode(&runtime.requested_extensions)?,
-        loaded: PhpExtensions::Loaded.encode(&runtime.loaded_extensions)?,
-        ignored: PhpExtensions::Ignored.encode(&runtime.ignored_extensions)?,
-    })
-}
+        }
+    }
 
-fn write_php_runtime(
-    connection: &Connection,
-    project_id: &str,
-    runtime: EncodedPhpRuntime<'_>,
-) -> Result<(), StateError> {
-    let updated_at = timestamp()?;
-    let updated = connection.execute(
-        "UPDATE projects
-        SET desired_php_track = ?2,
-            desired_php_requested_extensions_json = ?3,
-            desired_php_loaded_extensions_json = ?4,
-            desired_php_ignored_extensions_json = ?5,
-            updated_at = ?6
-        WHERE id = ?1",
-        params![
-            project_id,
-            runtime.track,
-            runtime.requested,
-            runtime.loaded,
-            runtime.ignored,
-            updated_at,
-        ],
-    )?;
-    require_project_match(project_id, updated != 0)
+    fn encode(runtime: Option<&'a ProjectPhpRuntimeInput>) -> Result<Self, StateError> {
+        let Some(runtime) = runtime else {
+            return Ok(Self::scalar(None));
+        };
+        validate_project_php_track(&runtime.track)?;
+        Ok(Self {
+            track: Some(&runtime.track),
+            requested: PhpExtensions::Requested.encode(&runtime.requested_extensions)?,
+            loaded: PhpExtensions::Loaded.encode(&runtime.loaded_extensions)?,
+            ignored: PhpExtensions::Ignored.encode(&runtime.ignored_extensions)?,
+        })
+    }
+
+    fn write(self, connection: &Connection, project_id: &str) -> Result<(), StateError> {
+        let updated = connection.execute(
+            "UPDATE projects
+            SET desired_php_track = ?2,
+                desired_php_requested_extensions_json = ?3,
+                desired_php_loaded_extensions_json = ?4,
+                desired_php_ignored_extensions_json = ?5,
+                updated_at = ?6
+            WHERE id = ?1",
+            params![
+                project_id,
+                self.track,
+                self.requested,
+                self.loaded,
+                self.ignored,
+                timestamp()?,
+            ],
+        )?;
+        require_project_match(project_id, updated != 0)
+    }
 }
 
 fn write_observation(
@@ -3097,44 +3052,30 @@ fn recalculate_managed_resource_usage_counts_in_transaction(
 fn validate_resource_allocation_group(
     resource_name: &str,
     track: &str,
-    allocations: &[ResourceAllocationInput],
+    allocations: &[(&str, &str)],
 ) -> Result<(), StateError> {
     validate_resource_allocation_identity("resource", resource_name)?;
     validate_concrete_track(track)?;
     let mut allocation_names = BTreeSet::new();
     let mut generated_names = BTreeSet::new();
 
-    for allocation in allocations {
-        validate_resource_allocation_name(&allocation.allocation_name)?;
-        validate_resource_allocation_identity("generated name", &allocation.generated_name)?;
-        if !allocation_names.insert(allocation.allocation_name.as_str()) {
-            return Err(StateError::InvalidResourceAllocationIdentity {
-                kind: "allocation",
-                value: allocation.allocation_name.clone(),
-            });
-        }
-        if !generated_names.insert(allocation.generated_name.as_str()) {
-            return Err(StateError::InvalidResourceAllocationIdentity {
-                kind: "generated name",
-                value: allocation.generated_name.clone(),
-            });
+    for &(name, generated) in allocations {
+        validate_resource_allocation_name(name)?;
+        validate_resource_allocation_identity("generated name", generated)?;
+        for (kind, value, seen) in [
+            ("allocation", name, &mut allocation_names),
+            ("generated name", generated, &mut generated_names),
+        ] {
+            if !seen.insert(value) {
+                return Err(StateError::InvalidResourceAllocationIdentity {
+                    kind,
+                    value: value.to_owned(),
+                });
+            }
         }
     }
 
     Ok(())
-}
-
-// All three reads decode the same columns in resource_allocation_from_row.
-// Filter by track and readiness before decoding env_json for an env render.
-macro_rules! select_allocations {
-    ($clause:literal) => {
-        concat!(
-            "SELECT id, project_id, resource_name, track, allocation_name, generated_name,
-                    env_json, status, created_at, updated_at
-             FROM resource_allocations WHERE project_id = ?1 AND resource_name = ?2 ",
-            $clause
-        )
-    };
 }
 
 fn project_allocations(
@@ -3198,25 +3139,6 @@ fn ensure_name_available(
         });
     }
     Ok(())
-}
-
-fn resource_allocation_by_key(
-    connection: &Connection,
-    project_id: &str,
-    resource_name: &str,
-    allocation_name: &str,
-) -> Result<ResourceAllocationRecord, StateError> {
-    query_optional(
-        connection,
-        select_allocations!("AND allocation_name = ?3"),
-        [project_id, resource_name, allocation_name],
-        resource_allocation_from_row,
-    )?
-    .ok_or_else(|| StateError::ResourceAllocationNotFound {
-        project_id: project_id.to_string(),
-        resource: resource_name.to_string(),
-        allocation: allocation_name.to_string(),
-    })
 }
 
 fn validate_project_env_observed_warnings(
@@ -3379,6 +3301,7 @@ fn update_project_link(
     project: &ProjectRecord,
     mut input: LinkProjectInput,
     mode: ProjectMode,
+    applied: Option<EncodedPhpRuntime<'_>>,
 ) -> Result<LinkProjectStatus, StateError> {
     if mode == ProjectMode::ResourceOnly {
         input.primary_hostname = project
@@ -3395,29 +3318,24 @@ fn update_project_link(
             serves_http = ?2,
             original_path = ?3,
             config_path = ?4,
-            desired_php_track = ?5,
-            updated_at = ?6
-        WHERE id = ?7",
+            updated_at = ?5
+        WHERE id = ?6",
         params![
             input.primary_hostname.as_str(),
             mode == ProjectMode::Served,
             input.original_path.as_str(),
             input.config_path.as_str(),
-            input.desired_php_track.as_deref(),
             updated_at,
             project.id,
         ],
     )?;
 
-    if project.php_runtime.track != input.desired_php_track {
-        transaction.execute(
-            "UPDATE projects
-            SET desired_php_requested_extensions_json = '[]',
-                desired_php_loaded_extensions_json = '[]',
-                desired_php_ignored_extensions_json = '[]'
-            WHERE id = ?1",
-            params![project.id],
-        )?;
+    // A relink preserves extensions on the same track. A full apply always replaces them.
+    if let Some(runtime) = applied {
+        runtime.write(transaction, &project.id)?;
+    } else if project.php_runtime.track != input.desired_php_track {
+        EncodedPhpRuntime::scalar(input.desired_php_track.as_deref())
+            .write(transaction, &project.id)?;
     }
 
     if mode == ProjectMode::Served || project.primary_hostname.is_some() {

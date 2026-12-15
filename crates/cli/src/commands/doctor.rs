@@ -620,21 +620,21 @@ fn recent_jobs_check(database: Option<&Database>) -> Result<DoctorCheck, Execute
 fn repair_for_job_subject(subject: &JobDiagnosticSubject) -> String {
     match subject {
         JobDiagnosticSubject::UpdateAssessment => "pv update".to_owned(),
-        JobDiagnosticSubject::Resource { name, track: _ } if name == "composer" => {
+        JobDiagnosticSubject::Resource(resource) if resource.resource_name == "composer" => {
             "pv composer:install".to_owned()
         }
-        JobDiagnosticSubject::Resource { name, track }
+        JobDiagnosticSubject::Resource(resource)
             if matches!(
-                name.as_str(),
+                resource.resource_name.as_str(),
                 "mailpit" | "mysql" | "postgres" | "redis" | "rustfs"
             ) =>
         {
-            format!("pv {name}:install {track}")
+            format!("pv {}:install {}", resource.resource_name, resource.track)
         }
         JobDiagnosticSubject::SystemReconciliation
         | JobDiagnosticSubject::GatewayRuntime
-        | JobDiagnosticSubject::Project { .. }
-        | JobDiagnosticSubject::Resource { .. }
+        | JobDiagnosticSubject::Project(_)
+        | JobDiagnosticSubject::Resource(_)
         | JobDiagnosticSubject::Other { .. } => "pv daemon:restart".to_owned(),
     }
 }

@@ -8,9 +8,7 @@ use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use insta::assert_debug_snapshot;
 use state::testing::env_context;
-use state::{
-    Database, ProjectMode, ProjectRecord, PvPaths, ResourceAllocationInput, ResourceTrack,
-};
+use state::{Database, ProjectMode, ProjectRecord, PvPaths, ResourceTrack};
 
 #[test]
 fn project_env_renders_current_project_values_to_stdout() -> anyhow::Result<()> {
@@ -225,13 +223,10 @@ fn record_mysql_context(home: &Utf8Path, project: &ProjectRecord) -> anyhow::Res
         &project.id,
         "mysql",
         "8.0",
-        &[ResourceAllocationInput::new("app", "acme_test_app")],
+        &[("app", "acme_test_app")],
     )?;
     database.mark_resource_allocation_ready(
-        &project.id,
-        "mysql",
-        "8.0",
-        "app",
+        &database.resource_allocation(&project.id, "mysql", "app")?,
         &env_context(&[
             ("database", "acme_test_app"),
             ("password", "app-secret"),

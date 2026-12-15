@@ -100,9 +100,7 @@ fn status_tracks_failure_repair_and_identical_recurrence() -> anyhow::Result<()>
         Ok("System reconciled"),
         &[
             JobDiagnosticSubject::SystemReconciliation,
-            JobDiagnosticSubject::Project {
-                id: "acme".to_owned(),
-            },
+            JobDiagnosticSubject::Project("acme".to_owned()),
         ],
     )?;
     let healthy = run_pv(&["status"], &environment)?;

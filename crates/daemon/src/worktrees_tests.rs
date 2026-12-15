@@ -4,8 +4,8 @@ use camino_tempfile::{Utf8TempDir, tempdir};
 use pv_fake::register_worktree;
 use state::testing::project_input;
 use state::{
-    Database, ProjectRecord, PvPaths, ResourceAllocationInput, WorktreeDiscoveryIssue,
-    WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus,
+    Database, ProjectRecord, PvPaths, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind,
+    WorktreeDiscoveryStatus,
 };
 
 #[cfg(target_os = "macos")]
@@ -263,7 +263,7 @@ fn discovery_removes_nothing_but_still_links_while_an_entry_is_unreadable() -> R
         &removed_project.id,
         "mysql",
         "8.4",
-        &[ResourceAllocationInput::new("app", "repo_removed_app")],
+        &[("app", "repo_removed_app")],
     )?;
     let opted_out_project = database
         .project_by_path(&fixture.root.join("worktrees/opted-out"))?

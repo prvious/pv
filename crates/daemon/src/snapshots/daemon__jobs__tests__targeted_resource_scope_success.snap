@@ -3,7 +3,7 @@ source: crates/daemon/src/jobs.rs
 expression: success_snapshot
 ---
 Managed Resource mailpit track 1.0 reconciled; Project env reconciled for 2 Projects
-Coverage: [Resource { name: "mailpit", track: "1.0" }, Project { id: "<acme>" }, Project { id: "<beta>" }]
+Coverage: [Resource(ResourceTrack { resource_name: "mailpit", track: "1.0" }), Project("<acme>"), Project("<beta>")]
 acme: [ResourceTrack { resource_name: "mailpit", track: "1.0" }], env=Some("# >>> PV MANAGED\nMAIL_HOST=127.0.0.1\n# <<< PV MANAGED\n")
   Rendered: Some("rendered Project env")
 beta: [ResourceTrack { resource_name: "mailpit", track: "1.0" }], env=Some("EXISTING=beta\n# >>> PV MANAGED\nMAIL_HOST=127.0.0.1\n# <<< PV MANAGED\n")

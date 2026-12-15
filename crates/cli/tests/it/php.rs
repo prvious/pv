@@ -13,12 +13,11 @@ use resources::TargetPlatform;
 use resources::testing::{
     manifest_resource, manifest_track, manifest_with_resources, single_track,
 };
-use state::testing::php_runtime_input;
 #[cfg(target_os = "macos")]
 use state::testing::test_home;
 use state::{
     Database, JobRecord, JobStatus, JobsLock, ProjectMode, ProjectRecord, PvPaths,
-    RuntimeLifecycleLock, StateError, fs,
+    RuntimeLifecycleLock, StateError, fs, php_runtime_input,
 };
 
 use crate::support::php_cli::{PhpPair, php83, php84, write_extension_catalog};
@@ -112,7 +111,7 @@ fn php_shim_runtime_follows_project_config_extensions() -> anyhow::Result<()> {
             .iter()
             .cloned()
             .partition(|extension| loaded.contains(&extension.as_str()));
-        Database::open(&paths)?.replace_project_php_runtime(&project.id, Some(&runtime))?;
+        Database::open(&paths)?.replace_project_php_runtime(&project.id, &runtime)?;
         assert_php_shim_runtime(paths.home(), &project, &release, runtime_key)?;
         if ProjectConfigFile::read_from_root(&project.path)?
             .config
@@ -175,7 +174,7 @@ fn php_shim_uses_persisted_runtime_when_project_config_is_invalid() -> anyhow::R
     let release = php84().record_cli_only(paths.home())?;
     write_extension_catalog(&release, &["redis"])?;
     Database::open(&paths)?
-        .replace_project_php_runtime(&project.id, Some(&php_runtime_input("8.4", &["redis"])))?;
+        .replace_project_php_runtime(&project.id, &php_runtime_input("8.4", &["redis"]))?;
     write_fixture(&project.path.join("pv.yml"), "php:\n  version: [\n")?;
     assert_php_shim_runtime(paths.home(), &project, &release, "8.4+redis")
 }
@@ -196,10 +195,7 @@ fn php_shim_resolves_explicit_or_global_track_when_recomputing_extensions() -> a
         let release = php84().record_with_extensions(paths.home(), &[extension])?;
         let mut database = Database::open(&paths)?;
         database.record_global_php_default_track(global)?;
-        database.replace_project_php_runtime(
-            &project.id,
-            Some(&php_runtime_input("8.3", &["redis"])),
-        )?;
+        database.replace_project_php_runtime(&project.id, &php_runtime_input("8.3", &["redis"]))?;
         assert_php_shim_runtime(
             paths.home(),
             &project,
@@ -231,7 +227,7 @@ fn php_shim_recomputes_latest_extensions_against_persisted_track() -> anyhow::Re
         )]),
     )?;
     Database::open(&paths)?
-        .replace_project_php_runtime(&project.id, Some(&php_runtime_input("8.4", &[])))?;
+        .replace_project_php_runtime(&project.id, &php_runtime_input("8.4", &[]))?;
     assert_php_shim_runtime(paths.home(), &project, &old_release, "8.4+redis")
 }
 
@@ -769,7 +765,7 @@ fn select_project_php_track(
     track: &str,
 ) -> anyhow::Result<()> {
     let mut database = Database::open(&PvPaths::for_home(home))?;
-    database.replace_project_desired_php_track(&project.id, Some(track))?;
+    database.replace_project_php_runtime(&project.id, &php_runtime_input(track, &[]))?;
 
     Ok(())
 }

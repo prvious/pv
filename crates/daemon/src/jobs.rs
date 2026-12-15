@@ -31,7 +31,7 @@ use protocol::{DaemonEvent, DaemonResponse, DaemonTransport, JobDownloadProgress
 use resources::{ManagedResourceCommandError, ManagedResourceUpdate};
 use state::{
     Database, JobDiagnosticSubject, ManagedResourceDesiredState, ManagedResourceTrackRecord,
-    ProjectEnvObservedStatus, ProjectRecord, PvPaths, ResourceAllocationStatus,
+    ProjectEnvObservedStatus, ProjectRecord, PvPaths, ResourceAllocationStatus, ResourceTrack,
     RuntimeObservedStatus, RuntimeSubject, StateError,
 };
 use tokio::io::AsyncWrite;
@@ -1228,10 +1228,9 @@ async fn complete_managed_resource_reconciliation_with_options(
         Some(projects) => format!("{resource}; {projects}"),
         None => resource,
     };
-    let mut coverage = vec![JobDiagnosticSubject::Resource {
-        name: name.to_owned(),
-        track: track.to_owned(),
-    }];
+    let mut coverage = vec![JobDiagnosticSubject::Resource(ResourceTrack::new(
+        name, track,
+    ))];
     coverage.extend(project_report.into_project_coverage());
 
     Ok(JobSuccess { summary, coverage })
@@ -1597,7 +1596,7 @@ async fn complete_project_reconciliation_with_options(
     } else {
         format!("{}; {gateway_summary}", project_env_summary.message)
     };
-    let mut coverage = vec![JobDiagnosticSubject::Project { id: id.to_owned() }];
+    let mut coverage = vec![JobDiagnosticSubject::Project(id.to_owned())];
     if gateway_evaluated {
         coverage.push(JobDiagnosticSubject::GatewayRuntime);
     }
@@ -1776,7 +1775,7 @@ impl SystemProjectReconciliationReport {
     fn into_project_coverage(self) -> impl Iterator<Item = JobDiagnosticSubject> {
         self.successes
             .into_iter()
-            .map(|(id, _)| JobDiagnosticSubject::Project { id })
+            .map(|(id, _)| JobDiagnosticSubject::Project(id))
     }
 
     fn summary(&self) -> Option<String> {
@@ -1820,14 +1819,7 @@ impl SystemProjectReconciliationReport {
         let mut coverage = vec![JobDiagnosticSubject::SystemReconciliation];
         coverage.extend(gateway.coverage);
         coverage.extend(self.into_project_coverage());
-        coverage.extend(
-            resources
-                .into_iter()
-                .map(|resource| JobDiagnosticSubject::Resource {
-                    name: resource.resource_name,
-                    track: resource.track,
-                }),
-        );
+        coverage.extend(resources.into_iter().map(JobDiagnosticSubject::Resource));
         Ok(JobSuccess { summary, coverage })
     }
 }
@@ -1963,15 +1955,13 @@ pub(crate) mod tests {
     use resources::{ManagedResourceCommandError, ResourcesError};
     use rusqlite::{Connection, Error as SqliteError};
     use serde_json::json;
-    use state::testing::{
-        env_context, php_runtime_input, project_input, rendered_project, test_database, test_home,
-    };
+    use state::testing::{env_context, project_input, rendered_project, test_database, test_home};
     use state::{
         Database, JobDiagnosticSubject, JobRecord, JobStatus, JobsLock,
         ManagedResourceDesiredState, PortRequest, ProjectEnvObservedStatus,
         ProjectEnvObservedWarningInput, ProjectMode, ProjectPhpRuntimeInput,
-        ProjectReconciliationStateInput, ProjectRecord, PvPaths, ResourceAllocationInput,
-        ResourceTrack, RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock,
+        ProjectReconciliationStateInput, ProjectRecord, PvPaths, ResourceTrack,
+        RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock, php_runtime_input,
     };
     use tokio::io::{AsyncRead, AsyncReadExt, DuplexStream, duplex};
     use tokio::net::UnixStream;
@@ -2157,8 +2147,8 @@ pub(crate) mod tests {
             [
                 JobDiagnosticSubject::SystemReconciliation,
                 JobDiagnosticSubject::GatewayRuntime,
-                JobDiagnosticSubject::Project { id: target.id },
-                JobDiagnosticSubject::Project { id: peer.id },
+                JobDiagnosticSubject::Project(target.id),
+                JobDiagnosticSubject::Project(peer.id),
             ]
         );
         runtimes.cleanup().await
@@ -2190,9 +2180,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             result.coverage,
-            [JobDiagnosticSubject::Project {
-                id: target.id.clone()
-            }]
+            [JobDiagnosticSubject::Project(target.id.clone())]
         );
         let events = reconciliation_phase_events(&paths, job)?;
         for phase in ["workers", "gateway"] {
@@ -2256,12 +2244,12 @@ pub(crate) mod tests {
         record_installed_php(&paths, &mut database)?;
         database.replace_project_php_runtime(
             &beta.id,
-            Some(&ProjectPhpRuntimeInput {
+            &ProjectPhpRuntimeInput {
                 track: PHP_TEST_TRACK.to_owned(),
                 requested_extensions: vec!["unsupported_fixture".to_owned()],
                 loaded_extensions: Vec::new(),
                 ignored_extensions: vec!["unsupported_fixture".to_owned()],
-            }),
+            },
         )?;
         let persisted_php_runtime = database.require_project(&beta.id)?.php_runtime;
         database.record_project_env_observed_snapshot(
@@ -2514,7 +2502,7 @@ pub(crate) mod tests {
             if mode == served {
                 database.replace_project_php_runtime(
                     &project.id,
-                    Some(&php_runtime_input(PHP_TEST_TRACK, &[])),
+                    &php_runtime_input(PHP_TEST_TRACK, &[]),
                 )?;
                 if installed {
                     record_installed_php(&paths, &mut database)?;
@@ -2581,7 +2569,7 @@ pub(crate) mod tests {
                     &project.id,
                     "mysql",
                     "8.0",
-                    &[ResourceAllocationInput::new(name, generated)],
+                    &[(name, &generated)],
                 )?;
                 Ok(())
             };
@@ -2614,10 +2602,7 @@ pub(crate) mod tests {
             ] {
                 if with_mappings && status == Some(RuntimeObservedStatus::Failed) {
                     database.mark_resource_allocation_ready(
-                        &project.id,
-                        "mysql",
-                        "8.0",
-                        "app",
+                        &database.resource_allocation(&project.id, "mysql", "app")?,
                         &BTreeMap::new(),
                     )?;
                 }
@@ -3290,10 +3275,7 @@ pub(crate) mod tests {
             &invalid.id,
             &[ResourceTrack::new("redis", "8.0")],
         )?;
-        database.replace_project_php_runtime(
-            &invalid.id,
-            Some(&php_runtime_input("8.5", &["redis"])),
-        )?;
+        database.replace_project_php_runtime(&invalid.id, &php_runtime_input("8.5", &["redis"]))?;
 
         let projects = database.projects()?;
         let tracks = database.managed_resource_tracks()?;
@@ -4302,9 +4284,7 @@ pub(crate) mod tests {
         database.finish_job(
             &success.id,
             Ok("Project reconciled"),
-            &[JobDiagnosticSubject::Project {
-                id: "project_1".to_owned(),
-            }],
+            &[JobDiagnosticSubject::Project("project_1".to_owned())],
         )?;
         drop(database);
 
@@ -4742,14 +4722,12 @@ pub(crate) mod tests {
     ) -> anyhow::Result<String> {
         let catalog = RuntimeCatalog::without_adapters()?;
         let completion = reconcile_mailpit(paths, &catalog, "dependency-readiness").await?;
-        let mut coverage = vec![JobDiagnosticSubject::Resource {
-            name: "mailpit".to_owned(),
-            track: MAILPIT_TEST_TRACK.to_owned(),
-        }];
+        let mut coverage = vec![JobDiagnosticSubject::Resource(ResourceTrack::new(
+            "mailpit",
+            MAILPIT_TEST_TRACK,
+        ))];
         let status = if ready {
-            coverage.push(JobDiagnosticSubject::Project {
-                id: project.id.clone(),
-            });
+            coverage.push(JobDiagnosticSubject::Project(project.id.clone()));
             ProjectEnvObservedStatus::Rendered
         } else {
             ProjectEnvObservedStatus::Failed
