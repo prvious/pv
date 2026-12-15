@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use camino::{Utf8Path, Utf8PathBuf};
 use config::ProjectHooks;
 use platform::hooks::{self, HookCommandContext, HookError, HookOutput};
-use state::{Database, JobDiagnosticSubject, PvPaths};
+use state::{Database, JobDiagnosticSubject, ProjectRecord, PvPaths};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 
@@ -193,13 +193,9 @@ impl DaemonHooks {
         let scope = format!("project:{project_id}");
         let log = self.paths.project_hook_log(project_id);
         let (Some(discovered), Some(project), Some(source)) = (discovered, project, source) else {
-            database.fail_job_with_subject(
+            database.fail_job(
                 &job_id,
                 &format!("setup interrupted before execution (log: {log})"),
-                &JobDiagnosticSubject::Other {
-                    kind: "hooks".to_string(),
-                    scope: scope.clone(),
-                },
             )?;
             return Ok(());
         };
@@ -251,11 +247,8 @@ impl DaemonHooks {
             let source = database.project_by_id(&prepare.source_project_id)?;
             let summary = if database.project_by_path(&prepare.path)?.is_some() {
                 Some("prepare skipped: linked as an ordinary Project")
-            } else if source
-                .as_ref()
-                .and_then(|source| {
-                    self.registered_path(&source.path, &prepare.path, &prepare.worktree_id, scope)
-                })
+            } else if self
+                .registered_path(source, &prepare.path, &prepare.worktree_id, scope)
                 .is_none()
             {
                 Some("prepare skipped: worktree removed")
@@ -279,16 +272,8 @@ impl DaemonHooks {
             if let Some(project_id) = &run.project_id {
                 let source = database.project_by_id(&run.source_project_id)?;
                 if database.project_by_id(project_id)?.is_none()
-                    || source
-                        .as_ref()
-                        .and_then(|source| {
-                            self.registered_path(
-                                &source.path,
-                                &run.project_path,
-                                &run.worktree_id,
-                                &run.scope,
-                            )
-                        })
+                    || self
+                        .registered_path(source, &run.project_path, &run.worktree_id, &run.scope)
                         .is_none()
                 {
                     obsolete.push(run.scope.clone());
@@ -321,12 +306,9 @@ impl DaemonHooks {
         if let Some(active) = active {
             active.cancel.send_replace(true);
         }
-        let subject = JobDiagnosticSubject::Other {
-            kind: "hooks".to_owned(),
-            scope: scope.to_owned(),
-        };
+        let subject = hook_subject(scope);
         if let Some(job) = database.active_hook_job(scope)? {
-            database.complete_job_with_coverage(&job.id, summary, &[subject])?;
+            database.finish_job(&job.id, Ok(summary), &[subject])?;
         } else if prepare.outcome == PrepareOutcome::Failed {
             database.record_finished_job("hooks", scope, Ok(summary), &[subject])?;
         }
@@ -347,16 +329,12 @@ impl DaemonHooks {
                 .project_by_id(project_id)?
                 .map(|project| project.path)
         } else {
-            database
-                .project_by_id(&run.source_project_id)?
-                .and_then(|source| {
-                    self.registered_path(
-                        &source.path,
-                        &run.project_path,
-                        &run.worktree_id,
-                        &run.scope,
-                    )
-                })
+            self.registered_path(
+                database.project_by_id(&run.source_project_id)?,
+                &run.project_path,
+                &run.worktree_id,
+                &run.scope,
+            )
         };
         let summary = if let Some(path) = current {
             run.project_path = path;
@@ -390,12 +368,12 @@ impl DaemonHooks {
 
     fn registered_path(
         &self,
-        source: &Utf8Path,
+        source: Option<ProjectRecord>,
         path: &Utf8Path,
         worktree_id: &str,
         scope: &str,
     ) -> Option<Utf8PathBuf> {
-        match worktrees::registered_worktree_path(source, path, worktree_id) {
+        match worktrees::registered_worktree_path(&source?.path, path, worktree_id) {
             Ok(registered) => registered,
             Err(error) => {
                 // An unreadable Git entry is not evidence of removal. Discovery skips new
@@ -514,10 +492,6 @@ impl DaemonHooks {
     }
 
     fn record_outcome(&self, run: &HookRun, outcome: &Result<(), HookError>) {
-        let subject = JobDiagnosticSubject::Other {
-            kind: "hooks".to_owned(),
-            scope: run.scope.clone(),
-        };
         let message = match outcome {
             Ok(()) => format!("{} hooks completed (log: {})", run.phase(), run.log),
             Err(error) => {
@@ -529,35 +503,30 @@ impl DaemonHooks {
                 format!("{}: {error} (log: {}){retry}", run.phase(), run.log)
             }
         };
-        if outcome.is_err() {
+        let result = if outcome.is_ok() {
+            Ok(message.as_str())
+        } else {
             // Retain the command failure even if the database cannot persist its outcome.
             structured_log::job_failed(&self.paths, &run.job_id, "hooks", &run.scope, &message);
-        }
+            Err(message.as_str())
+        };
         let recording = Database::open(&self.paths).and_then(|mut database| {
-            if outcome.is_ok() {
-                database.complete_job_with_coverage(&run.job_id, &message, &[subject])
-            } else {
-                database.fail_job_with_subject(&run.job_id, &message, &subject)
-            }
+            database.finish_job(&run.job_id, result, &[hook_subject(&run.scope)])
         });
-        match (outcome, recording) {
-            (Ok(()), Ok(())) => structured_log::job_completed(
+        match (result, recording) {
+            (Ok(summary), Ok(())) => structured_log::job_completed(
                 &self.paths,
                 &run.job_id,
                 "hooks",
                 &run.scope,
-                &message,
+                summary,
             ),
             (_, Err(error)) => structured_log::job_recording_failed(
                 &self.paths,
                 &run.job_id,
                 "hooks",
                 &run.scope,
-                if outcome.is_ok() {
-                    Ok(&message)
-                } else {
-                    Err(&message)
-                },
+                result,
                 &error.to_string(),
             ),
             (Err(_), Ok(())) => {}
@@ -576,6 +545,13 @@ pub(crate) fn hooks_approved(
     Ok(database
         .unapproved_hook_commands(&folder, hooks.commands())?
         .is_empty())
+}
+
+fn hook_subject(scope: &str) -> JobDiagnosticSubject {
+    JobDiagnosticSubject::Other {
+        kind: "hooks".to_owned(),
+        scope: scope.to_owned(),
+    }
 }
 
 fn worktree_scope(source: &str, worktree: &str) -> String {

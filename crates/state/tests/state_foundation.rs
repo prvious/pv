@@ -172,14 +172,7 @@ fn worktree_prepare_failures_stop_counting_once_the_worktree_is_linked() -> Resu
     let source = link_test_project(&mut database, temporary.path(), "source", "source.test")?;
     let scope = format!("worktree:{}:tree", source.id);
     let prepare = database.start_job("hooks", &scope)?;
-    database.fail_job_with_subject(
-        &prepare.id,
-        "prepare: `exit 1` exited with status 1",
-        &JobDiagnosticSubject::Other {
-            kind: "hooks".to_owned(),
-            scope,
-        },
-    )?;
+    database.fail_job(&prepare.id, "prepare: `exit 1` exited with status 1")?;
     assert_eq!(database.unresolved_job_failures()?.len(), 1);
     database.link_discovered_project(discovered_input(
         &source,
@@ -253,9 +246,9 @@ fn hook_failures_keep_queued_log_paths_and_ignore_unlinked_subjects() -> Result<
         .map(|failure| (failure.job.kind, failure.job.error))
         .collect::<Vec<_>>();
     let success = database.start_job("hooks", &project_scope)?;
-    database.complete_job_with_coverage(
+    database.finish_job(
         &success.id,
-        "hooks completed",
+        Ok("hooks completed"),
         &[JobDiagnosticSubject::Other {
             kind: "hooks".to_owned(),
             scope: project_scope,
@@ -986,12 +979,13 @@ fn migrated_project_resource_state_round_trips_through_public_apis() -> Result<(
         "7.2",
         &env_context(&[("host", "127.0.0.1"), ("port", "6379")]),
     )?;
-    let desired_allocations = database.replace_project_resource_allocations(
+    database.replace_project_resource_allocations(
         &project_id,
         "mysql",
         "8.0",
         &[ResourceAllocationInput::new("app-db", "acme_test_app_db")],
     )?;
+    let desired_allocations = database.resource_allocations(&project_id, "mysql")?;
     let ready_allocation = database.mark_resource_allocation_ready(
         &project_id,
         "mysql",
@@ -1135,12 +1129,13 @@ fn resource_allocations_preserve_generated_names_and_env_context() -> Result<()>
             ("username", "root"),
         ]),
     )?;
-    let created = database.replace_project_resource_allocations(
+    database.replace_project_resource_allocations(
         &project.id,
         "mysql",
         "8.0",
         &[ResourceAllocationInput::new("app-db", "acme_test_app_db")],
     )?;
+    let created = database.resource_allocations(&project.id, "mysql")?;
     let ready = database.mark_resource_allocation_ready(
         &project.id,
         "mysql",
@@ -1150,10 +1145,9 @@ fn resource_allocations_preserve_generated_names_and_env_context() -> Result<()>
     )?;
     let context = database.project_env_context(&project.id)?;
 
-    let removed =
-        database.replace_project_resource_allocations(&project.id, "mysql", "8.0", &[])?;
+    database.replace_project_resource_allocations(&project.id, "mysql", "8.0", &[])?;
     let after_removal = database.resource_allocations(&project.id, "mysql")?;
-    let readded = database.replace_project_resource_allocations(
+    database.replace_project_resource_allocations(
         &project.id,
         "mysql",
         "8.0",
@@ -1162,9 +1156,10 @@ fn resource_allocations_preserve_generated_names_and_env_context() -> Result<()>
             "renamed_test_app_db",
         )],
     )?;
+    let readded = database.resource_allocations(&project.id, "mysql")?;
 
     let _settings = state_snapshot_settings().bind_to_scope();
-    assert_debug_snapshot!((created, ready, context, removed, after_removal, readded));
+    assert_debug_snapshot!((created, ready, context, after_removal, readded));
 
     Ok(())
 }
@@ -1181,8 +1176,7 @@ fn resource_allocations_reject_generated_name_collision_with_inactive_allocation
         "8.0",
         &[ResourceAllocationInput::new("app-db", "acme_test_app_db")],
     )?;
-    let removed =
-        database.replace_project_resource_allocations(&project.id, "mysql", "8.0", &[])?;
+    database.replace_project_resource_allocations(&project.id, "mysql", "8.0", &[])?;
     let after_removal = database.resource_allocations(&project.id, "mysql")?;
     let collision = database.replace_project_resource_allocations(
         &project.id,
@@ -1202,7 +1196,7 @@ fn resource_allocations_reject_generated_name_collision_with_inactive_allocation
 
     assert_eq!(after_removal, after_collision);
     let _settings = state_snapshot_settings().bind_to_scope();
-    assert_debug_snapshot!((removed, after_collision, collision_summary));
+    assert_debug_snapshot!((after_collision, collision_summary));
 
     Ok(())
 }
@@ -1223,18 +1217,18 @@ fn resource_allocation_ready_requires_desired_track() -> Result<()> {
             &env_context(&[("database", "acme_test_app_db")]),
         )
     };
-    let desired =
-        database.replace_project_resource_allocations(&project.id, "mysql", "8.0", &allocation)?;
+    database.replace_project_resource_allocations(&project.id, "mysql", "8.0", &allocation)?;
+    let desired = database.resource_allocations(&project.id, "mysql")?;
     let wrong_track = mark_ready(&mut database, "8.4");
     let ready = mark_ready(&mut database, "8.0")?;
     let already_ready = mark_ready(&mut database, "8.0");
-    let switched =
-        database.replace_project_resource_allocations(&project.id, "mysql", "8.4", &allocation)?;
+    database.replace_project_resource_allocations(&project.id, "mysql", "8.4", &allocation)?;
+    let switched = database.resource_allocations(&project.id, "mysql")?;
     let stale_track = mark_ready(&mut database, "8.0");
     let stale_refresh =
         database.reconcile_allocation_env(&ready, &env_context(&[("port", "3307")]));
-    let removed =
-        database.replace_project_resource_allocations(&project.id, "mysql", "8.4", &[])?;
+    database.replace_project_resource_allocations(&project.id, "mysql", "8.4", &[])?;
+    let removed = database.resource_allocations(&project.id, "mysql")?;
     let inactive = mark_ready(&mut database, "8.4");
 
     for (error, expected_track) in [
@@ -2684,33 +2678,29 @@ fn reconcile(
     subjects: &[JobDiagnosticSubject],
 ) -> Result<()> {
     let job = database.start_job("reconcile", scope)?;
-    Ok(database.complete_job_with_coverage(&job.id, "ready", subjects)?)
+    Ok(database.finish_job(&job.id, Ok("ready"), subjects)?)
 }
 
 #[test]
 fn only_matching_coverage_resolves_failures_and_preserves_history() -> Result<()> {
-    let mysql = Resource {
-        name: "mysql".into(),
+    let resource = |name: &str| Resource {
+        name: name.into(),
         track: "8.4".into(),
     };
-    for (scope, subject) in [
-        ("resource:caddy:2", GatewayRuntime),
-        ("resource:php:8.4", SystemReconciliation),
-        ("resource:frankenphp:8.4", SystemReconciliation),
-        ("resource:mysql:8.4", mysql),
-        ("system", SystemReconciliation),
-        ("system", UpdateAssessment),
+    for (kind, scope, subject) in [
+        ("reconcile", "resource:caddy:2", GatewayRuntime),
+        ("reconcile", "resource:php:8.4", SystemReconciliation),
+        ("reconcile", "resource:frankenphp:8.4", SystemReconciliation),
+        ("reconcile", "resource:mysql:8.4", resource("mysql")),
+        ("restart", "resource:php:8.4", resource("php")),
+        ("update", "system", SystemReconciliation),
+        ("update", "system", UpdateAssessment),
     ] {
         let (_tempdir, paths) = test_home()?;
         let mut database = Database::open(&paths)?;
-        let kind = if scope == "system" {
-            "update"
-        } else {
-            "reconcile"
-        };
         let failure = database.start_job(kind, scope)?;
         if kind == "update" && subject == SystemReconciliation {
-            database.fail_job_with_subject(&failure.id, "failed", &subject)?;
+            database.finish_job(&failure.id, Err("failed"), std::slice::from_ref(&subject))?;
         } else {
             database.fail_job(&failure.id, "failed")?;
         }
@@ -2730,7 +2720,7 @@ fn only_matching_coverage_resolves_failures_and_preserves_history() -> Result<()
         }
         assert_eq!(database.unresolved_job_failures()?, unresolved);
         let update = database.start_job("update", "system")?;
-        database.complete_job_with_coverage(&update.id, "current", &[UpdateAssessment])?;
+        database.finish_job(&update.id, Ok("current"), &[UpdateAssessment])?;
         if subject != UpdateAssessment {
             assert_eq!(database.unresolved_job_failures()?, unresolved);
             reconcile(&mut database, "system", &[subject])?;

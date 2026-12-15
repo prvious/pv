@@ -749,9 +749,9 @@ mod tests {
         let failed = database.start_job("reconcile", "system")?;
         database.fail_job(&failed.id, &error.to_string())?;
         let repaired = database.start_job("reconcile", "system")?;
-        database.complete_job_with_coverage(
+        database.finish_job(
             &repaired.id,
-            "System reconciled",
+            Ok("System reconciled"),
             &[JobDiagnosticSubject::SystemReconciliation],
         )?;
         drop(database);

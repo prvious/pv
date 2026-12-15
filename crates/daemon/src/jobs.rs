@@ -90,7 +90,7 @@ impl JobSuccess {
         kind: &str,
         scope: &str,
     ) -> Result<(), DaemonError> {
-        Database::open(paths)?.complete_job_with_coverage(job_id, &self.summary, &self.coverage)?;
+        Database::open(paths)?.finish_job(job_id, Ok(&self.summary), &self.coverage)?;
         structured_log::job_completed(paths, job_id, kind, scope, &self.summary);
         Ok(())
     }
@@ -354,36 +354,19 @@ pub(crate) async fn run_job(
     scope: &str,
     runtime_catalog: &RuntimeCatalog,
 ) -> Result<(), DaemonError> {
-    let message = match (kind, scope) {
-        ("reconcile", _) => match scope.parse::<ReconciliationScope>() {
-            Ok(parsed_scope) => {
-                return run_foreground_job(
-                    paths,
-                    gateway_listeners,
-                    queue,
-                    transport,
-                    ForegroundJob::Reconcile(parsed_scope),
-                    runtime_catalog,
-                )
-                .await;
-            }
-            Err(error) => error.to_string(),
-        },
-        ("update", "system") => {
-            return run_foreground_job(
-                paths,
-                gateway_listeners,
-                queue,
-                transport,
-                ForegroundJob::Update,
-                runtime_catalog,
-            )
-            .await;
-        }
-        ("update", _) => format!("invalid update scope `{scope:.256}`; expected `system`"),
+    let job = match (kind, scope) {
+        ("reconcile", _) => scope
+            .parse()
+            .map(ForegroundJob::Reconcile)
+            .map_err(|error| error.to_string()),
+        ("update", "system") => Ok(ForegroundJob::Update),
+        ("update", _) => Err(format!(
+            "invalid update scope `{scope:.256}`; expected `system`"
+        )),
         ("restart", _) => {
             if let Ok(resource_scope) = scope.parse::<ReconciliationScope>()
-                && matches!(&resource_scope, ReconciliationScope::Resource { name, .. } if matches!(name.as_str(), "postgres" | "mysql" | "redis" | "mailpit" | "rustfs" | "php"))
+                && matches!(&resource_scope, ReconciliationScope::Resource { name, .. }
+                    if matches!(name.as_str(), "postgres" | "mysql" | "redis" | "mailpit" | "rustfs" | "php"))
             {
                 return run_resource_restart_job(
                     paths,
@@ -394,16 +377,72 @@ pub(crate) async fn run_job(
                 )
                 .await;
             }
-            format!("unsupported daemon job `{kind}` with scope `{scope:.256}`")
+            Err(format!(
+                "unsupported daemon job `{kind}` with scope `{scope:.256}`"
+            ))
         }
-        _ => format!(
+        _ => Err(format!(
             "unsupported daemon job `{kind:.256}`; if PV was updated, run `pv daemon:restart`"
-        ),
+        )),
+    };
+    let job = match job {
+        Ok(job) => job,
+        Err(message) => {
+            return Ok(write_line(&mut transport, &DaemonResponse::error(message)).await?);
+        }
+    };
+    let admission = match &job {
+        ForegroundJob::Reconcile(scope) => {
+            enqueue_foreground_reconciliation_job(&paths, &queue, scope.clone())
+        }
+        ForegroundJob::Update => enqueue_update_job(&paths, &queue),
+    };
+    let queued = match admission {
+        Ok(EnqueueResult::Queued(queued)) => queued,
+        Ok(EnqueueResult::Coalesced(existing)) => {
+            let response = match job {
+                ForegroundJob::Reconcile(_) => DaemonResponse::accepted(
+                    "reconciliation already queued or running",
+                    existing.job_id(),
+                ),
+                ForegroundJob::Update => DaemonResponse::error("update already queued or running"),
+            };
+            return Ok(write_line(&mut transport, &response).await?);
+        }
+        Err(DaemonError::State(error))
+            if matches!(error, StateError::CoordinationLockHeld { .. })
+                || (kind == "reconcile" && matches!(error, StateError::ProjectNotFound { .. })) =>
+        {
+            write_line(&mut transport, &DaemonResponse::error(error.to_string())).await?;
+            return Ok(());
+        }
+        Err(error) => return Err(error),
     };
 
-    write_line(&mut transport, &DaemonResponse::error(message)).await?;
-
-    Ok(())
+    let accepted = write_line(
+        &mut transport,
+        &DaemonResponse::accepted("job accepted", queued.job_id()),
+    )
+    .await
+    .map_err(DaemonError::from);
+    let (running, stream_is_open) =
+        wait_for_foreground_turn(queued, &mut transport, accepted.is_ok()).await;
+    let result = stream_foreground_job(
+        paths,
+        transport,
+        stream_is_open,
+        running.job_id(),
+        job,
+        runtime_catalog,
+        ForegroundOptions {
+            gateway_listeners,
+            timing: running.timing(),
+            hooks: running.hooks(),
+        },
+    )
+    .await;
+    running.finish();
+    result.and(accepted)
 }
 
 async fn run_resource_restart_job(
@@ -520,17 +559,13 @@ async fn run_resource_restart_job(
     };
     let result = match result {
         Ok(JobSuccess { summary, coverage }) => {
-            database.complete_job_with_coverage(job_id, &summary, &coverage)?;
+            database.finish_job(job_id, Ok(&summary), &coverage)?;
             structured_log::job_completed(&paths, job_id, "restart", &scope, &summary);
             Ok(summary)
         }
         Err(error) => {
-            let subject = JobDiagnosticSubject::Resource {
-                name: name.as_str().to_owned(),
-                track: track.as_str().to_owned(),
-            };
             let error = error.to_string();
-            database.fail_job_with_subject(job_id, &error, &subject)?;
+            database.fail_job(job_id, &error)?;
             structured_log::job_failed(&paths, job_id, "restart", &scope, &error);
             Err(error)
         }
@@ -752,77 +787,6 @@ async fn complete_running_background_reconciliation_job(
     }
 }
 
-async fn run_foreground_job(
-    paths: PvPaths,
-    gateway_listeners: &GatewayListenerHolder,
-    queue: ReconciliationQueue,
-    mut transport: DaemonTransport<LocalStream>,
-    job: ForegroundJob,
-    runtime_catalog: &RuntimeCatalog,
-) -> Result<(), DaemonError> {
-    let admission = match &job {
-        ForegroundJob::Reconcile(scope) => {
-            enqueue_foreground_reconciliation_job(&paths, &queue, scope.clone())
-        }
-        ForegroundJob::Update => enqueue_update_job(&paths, &queue),
-    };
-    let queued = match admission {
-        Ok(EnqueueResult::Queued(queued)) => queued,
-        Ok(EnqueueResult::Coalesced(existing)) => {
-            match job {
-                ForegroundJob::Reconcile(_) => {
-                    write_line(
-                        &mut transport,
-                        &DaemonResponse::accepted(
-                            "reconciliation already queued or running",
-                            existing.job_id(),
-                        ),
-                    )
-                    .await?
-                }
-                ForegroundJob::Update => write_coalesced_update_response(&mut transport).await?,
-            }
-            return Ok(());
-        }
-        Err(DaemonError::State(error @ StateError::CoordinationLockHeld { .. })) => {
-            write_line(&mut transport, &DaemonResponse::error(error.to_string())).await?;
-            return Ok(());
-        }
-        Err(DaemonError::State(error @ StateError::ProjectNotFound { .. }))
-            if matches!(job, ForegroundJob::Reconcile(_)) =>
-        {
-            write_line(&mut transport, &DaemonResponse::error(error.to_string())).await?;
-            return Ok(());
-        }
-        Err(error) => return Err(error),
-    };
-
-    let accepted = write_line(
-        &mut transport,
-        &DaemonResponse::accepted("job accepted", queued.job_id()),
-    )
-    .await
-    .map_err(DaemonError::from);
-    let (running, stream_is_open) =
-        wait_for_foreground_turn(queued, &mut transport, accepted.is_ok()).await;
-    let result = stream_foreground_job(
-        paths,
-        transport,
-        stream_is_open,
-        running.job_id(),
-        job,
-        runtime_catalog,
-        ForegroundOptions {
-            gateway_listeners,
-            timing: running.timing(),
-            hooks: running.hooks(),
-        },
-    )
-    .await;
-    running.finish();
-    result.and(accepted)
-}
-
 fn enqueue_foreground_reconciliation_job(
     paths: &PvPaths,
     queue: &ReconciliationQueue,
@@ -870,21 +834,6 @@ pub(crate) fn enqueue_startup_reconciliation_job(
     queue.enqueue(paths, QueueRequest::StartupSystem, |kind, scope| {
         start_job(paths, kind, scope)
     })
-}
-
-async fn write_coalesced_update_response<Stream>(
-    transport: &mut DaemonTransport<Stream>,
-) -> Result<(), DaemonError>
-where
-    Stream: AsyncWrite + Unpin,
-{
-    write_line(
-        transport,
-        &DaemonResponse::error("update already queued or running"),
-    )
-    .await?;
-
-    Ok(())
 }
 
 pub(crate) fn enqueue_update_job(
@@ -1261,7 +1210,7 @@ async fn complete_update_job_with_progress(
             "update",
             "system",
             failure.error,
-            Some(&failure.subject),
+            Some(failure.subject),
         ),
     };
     finalization_timer.finish(PhaseOutcome::from_succeeded(completion.is_succeeded()), &[]);
@@ -1807,7 +1756,7 @@ async fn complete_reconciliation_job_with_progress_outcome(
             "reconcile",
             &scope_text,
             Box::new(error),
-            failure_subject.as_ref(),
+            failure_subject,
         ),
     };
     finalization_timer.finish(
@@ -1830,13 +1779,11 @@ fn record_job_failure(
     kind: &str,
     scope: &str,
     error: Box<DaemonError>,
-    subject: Option<&JobDiagnosticSubject>,
+    subject: Option<JobDiagnosticSubject>,
 ) -> ReconciliationJobCompletion {
     let message = error.to_string();
-    let recorded = Database::open(paths).and_then(|mut database| match subject {
-        Some(subject) => database.fail_job_with_subject(job_id, &message, subject),
-        None => database.fail_job(job_id, &message),
-    });
+    let recorded = Database::open(paths)
+        .and_then(|mut database| database.finish_job(job_id, Err(&message), subject.as_slice()));
     let recording_error = recorded.err().map(DaemonError::from).map(Box::new);
     if let Some(recording_error) = &recording_error {
         if kind == "update" {
@@ -2507,9 +2454,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::io;
     use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-    use std::pin::Pin;
     use std::sync::{Mutex, mpsc};
-    use std::task::{Context, Poll};
     use std::time::Duration;
 
     use camino::{Utf8Path, Utf8PathBuf};
@@ -2518,6 +2463,7 @@ mod tests {
     use futures_util::StreamExt;
     use insta::{Settings, assert_debug_snapshot, assert_snapshot};
     use platform::clock::{self, real};
+    use protocol::DaemonTransport;
     use pv_fake::{Persona, write_fixture};
     use resources::testing::{
         ObservedClient, Request, ScriptedClient, manifest_with_resources as manifest,
@@ -2534,7 +2480,7 @@ mod tests {
         ProjectReconciliationStateInput, ProjectRecord, PvPaths, ResourceAllocationInput,
         ResourceTrack, RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock,
     };
-    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, ReadBuf, duplex};
+    use tokio::io::{AsyncRead, AsyncReadExt, DuplexStream, duplex};
     use tokio::net::UnixStream;
     use tokio::sync::{
         mpsc::{Sender, channel},
@@ -2556,7 +2502,7 @@ mod tests {
         BackgroundReconciliationError, DaemonDownloadProgress, FOREGROUND_JOB_HEARTBEAT_INTERVAL,
         FOREGROUND_JOB_PROGRESS_BUFFER, FOREGROUND_JOB_STREAM_WRITE_TIMEOUT, ForegroundJob,
         ForegroundJobEvent, ForegroundOptions, JobDownloadProgress, JobSuccess,
-        ReconciliationJobOptions, RuntimeCatalog, ScheduledReconciliation, StreamedJobCompletion,
+        ReconciliationJobOptions, RuntimeCatalog, ScheduledReconciliation,
         SystemProjectReconciliationReport, complete_managed_resource_reconciliation_with_options,
         complete_project_reconciliation_with_options,
         complete_queued_background_reconciliation_job,
@@ -2567,10 +2513,10 @@ mod tests {
         enqueue_reconciliation_job, enqueue_startup_reconciliation_job, enqueue_update_job,
         linked_projects, reconcile_project_env, reconcile_project_env_with_runtime_catalog,
         reconcile_system_projects, record_background_reconciliation_error,
-        run_background_reconciliation_job, run_foreground_job, start_job,
+        run_background_reconciliation_job, run_job, start_job,
         stop_undemanded_system_resource_runtimes, stream_foreground_job, stream_progress,
         unready_established_resource_projects, wait_for_background_turn, wait_for_foreground_turn,
-        write_coalesced_update_response, write_foreground_event,
+        write_job_result,
     };
     use crate::project_env::ProjectApplyStage;
     use crate::reconciliation::{
@@ -3476,16 +3422,15 @@ mod tests {
 
             let job_id;
             if let Some(env_project) = env_project {
-                job_id = start_job(&paths, "reconcile", "system")?;
-                let events = foreground_events(
-                    paths.clone(),
-                    &job_id,
+                let (job, _) = foreground_events(
+                    &paths,
                     ForegroundJob::Reconcile(ReconciliationScope::System),
                     &catalog,
                     None,
                 )
                 .await?;
-                let job = failed_job(&paths, &job_id, &events)?;
+                assert_eq!(job.status, JobStatus::Failed);
+                job_id = job.id;
                 assert_snapshot!(job.error.unwrap(), @r#"System reconciliation failed: Managed Resource default installs failed: php/frankenphp 8.5: php 8.5: Managed Resource command failed: HTTP request failed for `https://artifacts.example.test/php-8.5.0-pv1-any.tar.gz`: missing scripted archive; invalid-env: Project config error: malformed PV-managed .env block: start marker without end marker; late.test: Project application stopped after resource installation failed"#);
                 assert_eq!(read_dotenv(&env_project)?, malformed_env);
                 assert_eq!(
@@ -3514,40 +3459,8 @@ mod tests {
             let project = database
                 .project_by_path(&project_path)?
                 .expect("late Project");
-            let phases = reconciliation_phase_events(&paths, &job_id)?;
-            let outcome = if fail_install { "failed" } else { "succeeded" };
-            let expected = [
-                "resources/desired_resources/succeeded".to_owned(),
-                format!("resources/desired_resources/{outcome}"),
-                format!("project_apply/linked_projects/{outcome}"),
-            ];
-            assert_eq!(
-                project_resource_phases(&phases, &project.id),
-                expected,
-                "phases were {:?}",
-                job_phase_outcomes(&phases)
-            );
-            let status = database
-                .project_env_observed_state(&project.id)?
-                .unwrap()
-                .status;
-            if fail_install {
-                assert!(database.managed_resource_tracks()?.iter().all(|track| {
-                    track.resource_name != "php" || track.current_artifact_path.is_none()
-                }));
-                assert_eq!(status, ProjectEnvObservedStatus::Failed);
-                assert!(!state::fs::path_exists(&project_path.join(".env")));
-            } else {
-                assert_eq!(status, ProjectEnvObservedStatus::Rendered);
-                for resource in ["php", "frankenphp"] {
-                    assert!(
-                        database
-                            .managed_resource_track(resource, PHP_TEST_TRACK)?
-                            .current_artifact_path
-                            .is_some(),
-                        "late Project must install {resource}"
-                    );
-                }
+            assert_php_application(&paths, &project, &job_id, "succeeded", fail_install)?;
+            if !fail_install {
                 assert_snapshot!(read_dotenv(&project)?, @r"
                 # >>> PV MANAGED
                 APP_NAME=late
@@ -3834,95 +3747,95 @@ mod tests {
         Ok(())
     }
 
+    fn assert_php_application(
+        paths: &PvPaths,
+        project: &ProjectRecord,
+        job_id: &str,
+        initial_outcome: &str,
+        failed: bool,
+    ) -> anyhow::Result<()> {
+        // The second Resources pass handles late links or retries the first pass.
+        // Nested install operations must not be counted as separate timed phases.
+        let events = reconciliation_phase_events(paths, job_id)?;
+        let outcome = if failed { "failed" } else { "succeeded" };
+        assert_eq!(
+            project_resource_phases(&events, &project.id),
+            [
+                format!("resources/desired_resources/{initial_outcome}"),
+                format!("resources/desired_resources/{outcome}"),
+                format!("project_apply/linked_projects/{outcome}"),
+            ],
+            "phases were {events:?}"
+        );
+        let database = Database::open(paths)?;
+        let status = database
+            .project_env_observed_state(&project.id)?
+            .unwrap()
+            .status;
+        if failed {
+            assert_eq!(status, ProjectEnvObservedStatus::Failed);
+            assert!(!state::fs::path_exists(&project.path.join(".env")));
+            assert!(database.managed_resource_tracks()?.iter().all(|track| {
+                !matches!(track.resource_name.as_str(), "php" | "frankenphp")
+                    || track.current_artifact_path.is_none()
+            }));
+        } else {
+            assert_eq!(status, ProjectEnvObservedStatus::Rendered);
+            for name in ["php", "frankenphp"] {
+                assert!(
+                    database
+                        .managed_resource_track(name, PHP_TEST_TRACK)?
+                        .is_installed(),
+                    "{name}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn system_reconciliation_recovers_initial_artifact_download_failure() -> anyhow::Result<()>
     {
         let gateway_listeners = test_gateway_listeners()?;
-        for download_failures in [1, 2] {
-            let (tempdir, paths) = test_home()?;
+        for retry_fails in [false, true] {
+            let (tempdir, paths, mut caddy_guard) = RuntimeGuard::home()?;
             let php_cache = seed_cached_php_pair(&paths)?;
             seed_installed_caddy(&paths)?;
-            let mut caddy_guard = RuntimeGuard::new(&paths)?;
             let archive = state::fs::read_bytes(&php_cache)?;
             state::fs::remove_file(&php_cache)?;
             let manifest = state::fs::read_to_string(&paths.downloads().join("manifest.json"))?;
-            let project_path = tempdir.path().join("project");
-            let config_path = project_path.join("pv.yml");
-            write_fixture(
-                &config_path,
+            let project = link_project(
+                &paths,
+                &tempdir.path().join("project"),
+                "project.test",
                 "serve: false\nphp:\n  version: \"8.5\"\nenv:\n  APP_NAME: recovered\n",
             )?;
-            let linked = Database::open(&paths)?.link_project(project_input(
-                &project_path,
-                "project.test",
-                None,
-            ))?;
-            let mut client = ScriptedClient::default()
+            let client = ScriptedClient::default()
                 .with_text(&manifest)
                 .with_download_status(404);
-            if download_failures == 2 {
-                client = client.with_download_status(410);
+            let client = if retry_fails {
+                client.with_download_status(410)
+            } else {
+                client
             }
-            let client = client.with_bytes(&archive);
+            .with_bytes(&archive);
             let catalog = RuntimeCatalog::new(OFFLINE_TEST_MANIFEST_URL, client.clone())?;
             let job_id = "system-recovered-download-test";
-            let result = reconcile_system(&paths, &gateway_listeners, &catalog, job_id)
-                .await
-                .map(|_| ());
-            if download_failures == 1 {
-                // The retry is a second timed Resources phase that runs before Project Apply,
-                // and it suppresses nested operation records so artifact work is counted only
-                // by its owning phase.
-                let events = reconciliation_phase_events(&paths, job_id)?;
-                assert_eq!(
-                    project_resource_phases(&events, &linked.project.id),
-                    [
-                        "resources/desired_resources/failed",
-                        "resources/desired_resources/succeeded",
-                        "project_apply/linked_projects/succeeded",
-                    ],
-                    "phases were {:?}",
-                    job_phase_outcomes(&events)
-                );
-            }
+            let result = reconcile_system(&paths, &gateway_listeners, &catalog, job_id).await;
             assert_eq!(client.byte_request_count(), 2);
             assert_eq!(client.text_request_count(), 1);
-            let database = Database::open(&paths)?;
-            if download_failures == 2 {
+            assert_php_application(&paths, &project, job_id, "failed", retry_fails)?;
+            if retry_fails {
                 let message = installation_failure(result, "project.test", "php", PHP_TEST_TRACK);
                 assert_snapshot!(message, @r#"System reconciliation failed: Managed Resource default installs failed: php/frankenphp 8.5: php 8.5: Managed Resource command failed: HTTP status 410 for `https://artifacts.example.test/php-8.5.0-pv1-any.tar.gz`; project.test: Project application stopped after resource installation failed"#);
-                assert!(database.managed_resource_tracks()?.iter().all(|track| {
-                    track.resource_name != "php" || track.current_artifact_path.is_none()
-                }));
-                assert_eq!(
-                    database
-                        .project_env_observed_state(&linked.project.id)?
-                        .map(|state| state.status),
-                    Some(ProjectEnvObservedStatus::Failed)
-                );
-                assert!(!state::fs::path_exists(&linked.project.path.join(".env")));
-                caddy_guard.cleanup().await?;
-                continue;
+            } else {
+                result?;
+                assert_snapshot!(read_dotenv(&project)?, @r"
+                # >>> PV MANAGED
+                APP_NAME=recovered
+                # <<< PV MANAGED
+                ");
             }
-            result?;
-            assert!(
-                database
-                    .managed_resource_track("php", PHP_TEST_TRACK)?
-                    .current_artifact_path
-                    .is_some()
-            );
-            assert_eq!(
-                database
-                    .project_env_observed_state(&linked.project.id)?
-                    .map(|state| state.status),
-                Some(ProjectEnvObservedStatus::Rendered)
-            );
-            let env = state::fs::read_to_string(&linked.project.path.join(".env"))?;
-            assert_snapshot!(env, @r"
-            # >>> PV MANAGED
-            APP_NAME=recovered
-            # <<< PV MANAGED
-            ");
             caddy_guard.cleanup().await?;
         }
         Ok(())
@@ -4098,100 +4011,61 @@ mod tests {
     }
 
     #[test]
-    fn demand_discovery_is_read_only_and_deduplicates_resource_only_projects() -> anyhow::Result<()>
-    {
+    fn discovery_is_read_only_and_combines_shared_and_last_valid_demand() -> anyhow::Result<()> {
         let (tempdir, paths) = test_home()?;
         let mut database = Database::open(&paths)?;
-        let mut project_ids = Vec::new();
-
         for name in ["first", "second"] {
-            let project_path = tempdir.path().join(name);
-            let config_path = project_path.join("pv.yml");
-            write_fixture(&config_path, "serve: false\nmailpit:\n  version: \"1.0\"\n")?;
-            let linked = database.link_project(project_input(
-                &project_path,
+            link_project(
+                &paths,
+                &tempdir.path().join(name),
                 &format!("{name}.test"),
-                None,
-            ))?;
-            project_ids.push(linked.project.id);
+                "serve: false\nmailpit:\n  version: \"1.0\"\n",
+            )?;
         }
-        let projects_before = database.projects()?;
-        let tracks_before = database.managed_resource_tracks()?;
-        drop(database);
-
-        let demand = discover_system_project_demand(&paths)?;
-
-        assert_eq!(demand.project_demands.len(), 2);
-        assert_eq!(demand.fallback_count, 0);
-        assert_eq!(
-            demand.resource_tracks,
-            BTreeSet::from([ResourceTrack::new("mailpit", MAILPIT_TEST_TRACK,)])
-        );
-        for project_id in &project_ids {
-            let project_demand = demand
-                .project_demands
-                .get(project_id)
-                .ok_or_else(|| anyhow::anyhow!("expected discovered project demand"))?;
-            assert_eq!(project_demand.resource_tracks, demand.resource_tracks);
-            assert!(project_demand.php_track.is_none());
-            assert!(!project_demand.used_persisted_state);
-        }
-        let database = Database::open(&paths)?;
-        assert_eq!(database.projects()?, projects_before);
-        assert_eq!(database.managed_resource_tracks()?, tracks_before);
-        for project_id in project_ids {
-            assert!(database.project_managed_resources(&project_id)?.is_empty());
-            assert!(database.project_env_observed_state(&project_id)?.is_none());
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn invalid_config_discovery_uses_persisted_last_valid_demand() -> anyhow::Result<()> {
-        let (tempdir, paths) = test_home()?;
-        let project_path = tempdir.path().join("project");
-        let config_path = project_path.join("pv.yml");
-        write_fixture(&config_path, "php: [\n")?;
-        let mut database = Database::open(&paths)?;
-        let linked = database.link_project(project_input(&project_path, "project.test", None))?;
+        let invalid = link_project(
+            &paths,
+            &tempdir.path().join("invalid"),
+            "invalid.test",
+            "php: [\n",
+        )?;
         database.replace_project_managed_resources(
-            &linked.project.id,
+            &invalid.id,
             &[ResourceTrack::new("redis", "8.0")],
         )?;
         database.replace_project_php_runtime(
-            &linked.project.id,
+            &invalid.id,
             Some(&php_runtime_input("8.5", &["redis"])),
         )?;
-        let projects_before = database.projects()?;
-        let tracks_before = database.managed_resource_tracks()?;
-        let resources_before = database.project_managed_resources(&linked.project.id)?;
-        drop(database);
 
+        let projects = database.projects()?;
+        let tracks = database.managed_resource_tracks()?;
+        let previous = database.project_managed_resources(&invalid.id)?;
         let demand = discover_system_project_demand(&paths)?;
-
-        assert_eq!(
-            demand.resource_tracks,
-            BTreeSet::from([
-                ResourceTrack::new("frankenphp", "8.5"),
-                ResourceTrack::new("php", "8.5"),
-                ResourceTrack::new("redis", "8.0"),
-            ])
-        );
+        let shared = BTreeSet::from([ResourceTrack::new("mailpit", MAILPIT_TEST_TRACK)]);
+        let persisted = BTreeSet::from([
+            ResourceTrack::new("frankenphp", "8.5"),
+            ResourceTrack::new("php", "8.5"),
+            ResourceTrack::new("redis", "8.0"),
+        ]);
         assert_eq!(demand.fallback_count, 1);
-        let database = Database::open(&paths)?;
-        assert_eq!(database.projects()?, projects_before);
-        assert_eq!(database.managed_resource_tracks()?, tracks_before);
-        assert_eq!(
-            database.project_managed_resources(&linked.project.id)?,
-            resources_before
-        );
-        assert!(
-            database
-                .project_env_observed_state(&linked.project.id)?
-                .is_none()
-        );
-
+        assert_eq!(demand.project_demands.len(), 3);
+        assert_eq!(demand.resource_tracks, &shared | &persisted);
+        assert_eq!(database.projects()?, projects);
+        assert_eq!(database.managed_resource_tracks()?, tracks);
+        for project in projects {
+            let discovered = &demand.project_demands[&project.id];
+            let resources = database.project_managed_resources(&project.id)?;
+            assert!(database.project_env_observed_state(&project.id)?.is_none());
+            assert!(discovered.php_track.is_none());
+            assert_eq!(discovered.used_persisted_state, project.id == invalid.id);
+            if project.id == invalid.id {
+                assert_eq!(discovered.resource_tracks, persisted);
+                assert_eq!(resources, previous);
+            } else {
+                assert_eq!(discovered.resource_tracks, shared);
+                assert!(resources.is_empty());
+            }
+        }
         Ok(())
     }
 
@@ -4342,8 +4216,7 @@ mod tests {
 
         assert!(
             succeeded,
-            "expected the resource scoped job to succeed; phases were {:?}",
-            job_phase_outcomes(&events)
+            "expected the resource scoped job to succeed; phases were {events:?}"
         );
         assert_eq!(
             project_resource_phases(&events, &linked.project.id),
@@ -4403,8 +4276,7 @@ mod tests {
                 "gateway/gateway",
                 "finalization/job",
             ],
-            "only the Gateway may end the job; phases were {:?}",
-            job_phase_outcomes(&events)
+            "only the Gateway may end the job; phases were {events:?}"
         );
         assert!(!succeeded, "the stub Gateway must fail the job");
         for event in events
@@ -4535,16 +4407,12 @@ mod tests {
         let (prior_system_failure_id, prior_gateway_failure_id) = {
             let mut database = Database::open(&paths)?;
             let system_failure = database.start_job("reconcile", "system")?;
-            database.fail_job_with_subject(
-                &system_failure.id,
-                "prior system reconciliation failure",
-                &state::JobDiagnosticSubject::SystemReconciliation,
-            )?;
+            database.fail_job(&system_failure.id, "prior system reconciliation failure")?;
             let gateway_failure = database.start_job("reconcile", "gateway")?;
-            database.fail_job_with_subject(
+            database.finish_job(
                 &gateway_failure.id,
-                "prior gateway reconciliation failure",
-                &state::JobDiagnosticSubject::GatewayRuntime,
+                Err("prior gateway reconciliation failure"),
+                &[state::JobDiagnosticSubject::GatewayRuntime],
             )?;
             database.record_managed_resource_track_desired(
                 "php",
@@ -4732,29 +4600,12 @@ mod tests {
                     }
                 }
             }
-            let job_id = start_job(&paths, "update", "system")?;
-            let events = foreground_events(
-                paths.clone(),
-                &job_id,
-                ForegroundJob::Update,
-                &catalog,
-                None,
-            )
-            .await;
+            let result = foreground_events(&paths, ForegroundJob::Update, &catalog, None).await;
             let cleanup = runtime_guard.cleanup().await;
-            let events = events?;
+            let (job, events) = result?;
             cleanup?;
-
-            let database = Database::open(&paths)?;
-            let job = database
-                .job(&job_id)?
-                .ok_or_else(|| anyhow::anyhow!("missing update job {job_id}"))?;
-            let completion = events
-                .last()
-                .ok_or_else(|| anyhow::anyhow!("missing update completion event"))?;
             if missing_frankenphp_pointer {
-                assert_eq!(completion["type"], "job_failed", "{completion}");
-                assert_eq!(job.status, state::JobStatus::Failed);
+                assert_eq!(job.status, JobStatus::Failed);
                 assert!(
                     job.error.as_deref().is_some_and(
                         |error| error.contains("invalid artifact layout for `frankenphp`")
@@ -4768,9 +4619,8 @@ mod tests {
                 );
                 continue;
             }
-            assert_eq!(completion["type"], "job_completed", "{completion}");
-            assert_eq!(job.status, state::JobStatus::Succeeded);
-            assert_eq!(completion["summary"].as_str(), job.summary.as_deref());
+            assert_eq!(job.status, JobStatus::Succeeded);
+            let database = Database::open(&paths)?;
             let composer = database.managed_resource_track("composer", COMPOSER_TEST_TRACK)?;
             let php = database.managed_resource_track("php", PHP_TEST_TRACK)?;
             let frankenphp = database.managed_resource_track("frankenphp", PHP_TEST_TRACK)?;
@@ -4834,16 +4684,9 @@ mod tests {
             "3",
             ManagedResourceDesiredState::Installed,
         )?;
-        let job_id = start_job(&paths, "update", "system")?;
-        let events = foreground_events(
-            paths.clone(),
-            &job_id,
-            ForegroundJob::Update,
-            &catalog,
-            None,
-        )
-        .await?;
-        let job = failed_job(&paths, &job_id, &events)?;
+        let (job, _) = foreground_events(&paths, ForegroundJob::Update, &catalog, None).await?;
+        assert_eq!(job.status, JobStatus::Failed);
+        let job_id = job.id;
         let streamed_error = job.error.unwrap();
         let database = Database::open(&paths)?;
         let failure = database
@@ -4961,65 +4804,26 @@ mod tests {
     -> anyhow::Result<()> {
         let (_tempdir, paths) = test_home()?;
         record_composer_demand(&paths)?;
-        let job_id = start_job(&paths, "reconcile", "system")?;
         let composer = TestArtifact::stub(
             "composer",
             COMPOSER_TEST_TRACK,
             COMPOSER_TEST_ARTIFACT_VERSION,
             "bin/composer",
         )?;
-        let events = held_download_events(
+        let (job, events) = held_download_events(
             &paths,
-            &job_id,
             ForegroundJob::Reconcile(ReconciliationScope::System),
             None,
             composer,
         )
         .await?;
 
-        // Downloading still streams progress to the foreground command, but the artifact work
-        // is timed once by the Resources phase that owns it rather than by records nested
-        // inside that phase.
-        let phases = reconciliation_phase_events(&paths, &job_id)?;
-        let resources = phases
-            .iter()
-            .find(|event| event["phase"] == "resources")
-            .ok_or_else(|| anyhow::anyhow!("missing resources phase event"))?;
-        // This fixture seeds only the Composer artifact, so the pass fails after downloading
-        // it. What matters here is that Resources owns and times that work.
-        assert_eq!(
-            resources["outcome"],
-            "failed",
-            "phases were {:?}",
-            job_phase_outcomes(&phases)
-        );
-        assert!(resources["elapsed_ms"].as_u64().is_some());
-        for phase in ["manifest", "download", "install"] {
-            assert!(
-                !phases.iter().any(|event| event["phase"] == phase),
-                "{phase} must not be timed inside the Resources phase"
-            );
-        }
-        let live_phases = live_phase_names(&events);
-        assert_eq!(
-            live_phases,
-            [
-                "demand_discovery",
-                "resources",
-                "manifest",
-                "download",
-                "install",
-                "resources",
-                "download",
-                "install",
-                "project_apply",
-                "workers",
-                "gateway",
-                "finalization",
-            ]
+        assert_live_phases(
+            &events,
+            "demand_discovery resources manifest download install resources download install project_apply workers gateway finalization",
         );
 
-        Ok(())
+        assert_failed_system_install(&paths, &job)
     }
 
     #[tokio::test]
@@ -5027,53 +4831,53 @@ mod tests {
     {
         let (tempdir, paths) = test_home()?;
         record_composer_demand(&paths)?;
-        let job_id = start_job(&paths, "reconcile", "system")?;
         let catalog = RuntimeCatalog::new(
             OFFLINE_TEST_MANIFEST_URL,
             ScriptedClient::serving("not valid manifest JSON".to_owned(), []),
         )?;
-        let events = foreground_events(
-            paths.clone(),
-            &job_id,
+        let (job, events) = foreground_events(
+            &paths,
             ForegroundJob::Reconcile(ReconciliationScope::System),
             &catalog,
             None,
         )
         .await?;
-        let live_phases = live_phase_names(&events);
-        assert_eq!(
-            live_phases,
-            [
-                "demand_discovery",
-                "resources",
-                "manifest",
-                "resources",
-                "manifest",
-                "project_apply",
-                "workers",
-                "gateway",
-                "finalization",
-            ]
+        assert_live_phases(
+            &events,
+            "demand_discovery resources manifest resources manifest project_apply workers gateway finalization",
         );
-        let job = failed_job(&paths, &job_id, &events)?;
+        assert_failed_system_install(&paths, &job)?;
         let persisted_error = job.error.unwrap();
         let normalized_error = persisted_error.replace(tempdir.path().as_str(), "<tempdir>");
         assert_snapshot!(normalized_error, @r#"Managed Resource default installs failed: caddy 2: Managed Resource command failed: artifact manifest is unavailable from `https://127.0.0.1:9/manifest.json` and cache `<tempdir>/home/.pv/downloads/manifest.json`: invalid artifact manifest: expected ident at line 1 column 2; cache fallback failed: filesystem error at "<tempdir>/home/.pv/downloads/manifest.json": No such file or directory (os error 2); composer 2: Managed Resource command failed: artifact manifest is unavailable from `https://127.0.0.1:9/manifest.json` and cache `<tempdir>/home/.pv/downloads/manifest.json`: invalid artifact manifest: expected ident at line 1 column 2; cache fallback failed: filesystem error at "<tempdir>/home/.pv/downloads/manifest.json": No such file or directory (os error 2)"#);
-        let phases = reconciliation_phase_events(&paths, &job_id)?;
-        // The manifest failure is reported by the Resources phase that owns it; timing it
-        // separately inside that phase would nest one timer inside another. A persistent failure
-        // is retried once before Project Apply, so two Resources phases own it.
-        for (phase, expected_count) in [("manifest", 0), ("resources", 2), ("finalization", 1)] {
-            let matching = phases
-                .iter()
-                .filter(|event| event["phase"] == phase && event["outcome"] == "failed")
-                .count();
-            assert_eq!(
-                matching, expected_count,
-                "unexpected {phase} failure phase count"
-            );
-        }
+        Ok(())
+    }
 
+    fn assert_failed_system_install(paths: &PvPaths, job: &JobRecord) -> anyhow::Result<()> {
+        assert_eq!(job.status, JobStatus::Failed);
+        let phases = reconciliation_phase_events(paths, &job.id)?;
+        // The first attempt and its retry own the operation timers. Live manifest,
+        // download and install events must never become nested phase records.
+        assert_eq!(
+            failed_phases(&phases),
+            [
+                "resources/desired_resources",
+                "resources/desired_resources",
+                "finalization/job",
+            ]
+        );
+        for event in &phases {
+            assert!(
+                !matches!(
+                    event["phase"].as_str(),
+                    Some("manifest" | "download" | "install")
+                ),
+                "{event}"
+            );
+            if event["phase"] == "resources" {
+                assert!(event["elapsed_ms"].is_u64());
+            }
+        }
         Ok(())
     }
 
@@ -5093,30 +4897,12 @@ mod tests {
             "bin/mailpit",
         )?;
         let scope = ReconciliationScope::project(project.id)?;
-        let job_id = start_job(&paths, "reconcile", &scope.to_string())?;
-        let events = held_download_events(
-            &paths,
-            &job_id,
-            ForegroundJob::Reconcile(scope),
-            None,
-            mailpit,
-        )
-        .await?;
+        let (_job, events) =
+            held_download_events(&paths, ForegroundJob::Reconcile(scope), None, mailpit).await?;
 
-        let live_phases = live_phase_names(&events);
-        assert_eq!(
-            live_phases,
-            [
-                "project_apply",
-                "resources",
-                "manifest",
-                "download",
-                "install",
-                "project_apply",
-                "workers",
-                "gateway",
-                "finalization",
-            ]
+        assert_live_phases(
+            &events,
+            "project_apply resources manifest download install project_apply workers gateway finalization",
         );
 
         Ok(())
@@ -5130,58 +4916,24 @@ mod tests {
         let composer = composer_update()?;
         seed_installed_mailpit(&paths)?;
         record_composer_demand(&paths)?;
-        let job_id = start_job(&paths, "update", "system")?;
-        let events = held_download_events(
-            &paths,
-            &job_id,
-            ForegroundJob::Update,
-            Some(mailpit),
-            composer,
-        )
-        .await?;
-        assert_eq!(
-            events.first(),
-            Some(&json!({
-                "type": "job_started",
-                "job_id": job_id,
-                "kind": "update",
-                "scope": "system",
-            }))
-        );
-        assert_eq!(
-            events.get(1).and_then(|event| event["type"].as_str()),
-            Some("log")
-        );
-        assert_eq!(
-            live_phase_names(&events),
-            [
-                "manifest",
-                "download",
-                "install",
-                "demand_discovery",
-                "resources",
-                "download",
-                "install",
-                "resources",
-                "project_apply",
-                "workers",
-                "gateway",
-                "finalization",
-            ],
-            "{events:#?}"
-        );
-        assert_eq!(
-            events.last().and_then(|event| event["type"].as_str()),
-            Some("job_failed")
+        let (job, events) =
+            held_download_events(&paths, ForegroundJob::Update, Some(mailpit), composer).await?;
+        assert_eq!(job.status, JobStatus::Failed);
+        assert_live_phases(
+            &events,
+            "manifest download install demand_discovery resources download install resources project_apply workers gateway finalization",
         );
         Ok(())
     }
 
-    async fn held_completion(finish: oneshot::Receiver<()>) -> Result<String, crate::DaemonError> {
-        finish
-            .await
-            .map_err(|_| io::Error::other("completion cancelled"))?;
-        Ok("job done".to_owned())
+    async fn next_event<Stream: AsyncRead + Unpin>(
+        reader: &mut DaemonTransport<Stream>,
+    ) -> anyhow::Result<serde_json::Value> {
+        // Admission and writes can take hundreds of milliseconds on a busy runner.
+        let line = real::timeout(Duration::from_secs(10), reader.next())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("job stream ended early"))??;
+        Ok(serde_json::from_str(&line)?)
     }
 
     fn download_progress_event(downloaded_bytes: u64, total_bytes: u64) -> ForegroundJobEvent {
@@ -5198,7 +4950,7 @@ mod tests {
         events: Sender<ForegroundJobEvent>,
         phases: watch::Sender<Vec<ReconciliationPhase>>,
         finish: oneshot::Sender<()>,
-        task: JoinHandle<StreamedJobCompletion<Result<String, DaemonError>>>,
+        task: JoinHandle<anyhow::Result<Option<DaemonTransport<DuplexStream>>>>,
     }
 
     impl StreamingJob {
@@ -5207,15 +4959,18 @@ mod tests {
             let (phases, phase_receiver) = watch::channel(Vec::new());
             let (finish, finish_receiver) = oneshot::channel();
             let task = tokio::spawn(async move {
-                stream_progress(
-                    &mut protocol::transport(server),
+                let mut writer = protocol::transport(server);
+                let completion = stream_progress(
+                    &mut writer,
                     "job_1",
                     "job still running",
-                    held_completion(finish_receiver),
+                    finish_receiver,
                     event_receiver,
                     phase_receiver,
                 )
-                .await
+                .await;
+                completion.result?;
+                Ok(completion.transport_is_open.then_some(writer))
             });
             Self {
                 events,
@@ -5229,214 +4984,103 @@ mod tests {
             self.phases.send_modify(|phases| phases.push(phase));
         }
 
-        async fn complete(mut self) -> anyhow::Result<bool> {
+        async fn complete(mut self) -> anyhow::Result<Option<DaemonTransport<DuplexStream>>> {
             self.finish.send(()).expect("completion task dropped");
             let outcome = real::timeout(Duration::from_millis(300), &mut self.task).await;
             if outcome.is_err() {
                 self.task.abort();
             }
-            let completion = outcome??;
-            assert_eq!(completion.result?, "job done");
-            Ok(completion.transport_is_open)
+            outcome??
         }
     }
 
     #[tokio::test]
-    async fn streamed_job_writes_download_progress_events() -> anyhow::Result<()> {
-        let (client, server) = duplex(1024);
-        let job = StreamingJob::start(server);
-        job.events.send(download_progress_event(42, 100)).await?;
-        let mut reader = protocol::transport(client);
-        let line = real::timeout(Duration::from_millis(100), reader.next())
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("missing download progress line"))??;
-        let event = serde_json::from_str::<serde_json::Value>(&line)?;
-
-        assert_eq!(
-            event,
-            json!({
-                "type": "download_progress",
-                "job_id": "job_1",
-                "resource": "redis",
-                "track": "8.8",
-                "artifact_version": "8.8.1-pv1",
-                "downloaded_bytes": 42,
-                "total_bytes": 100,
-            })
-        );
-
-        assert!(job.complete().await?);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn streamed_job_writes_ordered_phases_and_heartbeat() -> anyhow::Result<()> {
+    async fn streamed_job_writes_ordered_phases_downloads_and_heartbeats() -> anyhow::Result<()> {
         let clock = clock::install_fake_for_test();
         let (client, server) = duplex(1024);
         let job = StreamingJob::start(server);
         let mut reader = protocol::transport(client);
 
-        job.phase(ReconciliationPhase::DemandDiscovery);
-        let discovery = real::timeout(Duration::from_millis(100), reader.next())
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("missing demand discovery phase"))??;
-        job.phase(ReconciliationPhase::Resources);
-        let resources = real::timeout(Duration::from_millis(100), reader.next())
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("missing resources phase"))??;
+        for (phase, message) in [
+            (ReconciliationPhase::DemandDiscovery, "demand_discovery"),
+            (ReconciliationPhase::Resources, "resources"),
+        ] {
+            job.phase(phase);
+            assert_eq!(
+                next_event(&mut reader).await?,
+                json!({"type":"progress","job_id":"job_1","message":message})
+            );
+        }
+        job.events.send(download_progress_event(42, 100)).await?;
+        assert_eq!(
+            next_event(&mut reader).await?,
+            json!({
+                "type":"download_progress","job_id":"job_1","resource":"redis","track":"8.8",
+                "artifact_version":"8.8.1-pv1","downloaded_bytes":42,"total_bytes":100,
+            })
+        );
         clock
             .advance_when_waiting(&FOREGROUND_JOB_HEARTBEAT_INTERVAL)
             .await?;
-        let heartbeat = real::timeout(Duration::from_millis(100), reader.next())
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("missing heartbeat"))??;
-
         assert_eq!(
-            [discovery, resources, heartbeat]
-                .map(|line| serde_json::from_str::<serde_json::Value>(&line))
-                .into_iter()
-                .collect::<Result<Vec<_>, _>>()?,
-            vec![
-                json!({
-                    "type": "progress",
-                    "job_id": "job_1",
-                    "message": "demand_discovery",
-                }),
-                json!({
-                    "type": "progress",
-                    "job_id": "job_1",
-                    "message": "resources",
-                }),
-                json!({
-                    "type": "log",
-                    "job_id": "job_1",
-                    "message": "job still running",
-                }),
-            ]
+            next_event(&mut reader).await?,
+            json!({"type":"log","job_id":"job_1","message":"job still running"})
         );
-
-        assert!(job.complete().await?);
+        assert!(job.complete().await?.is_some());
         Ok(())
     }
 
     #[tokio::test]
     async fn streamed_job_flushes_batched_phases_before_completion() -> anyhow::Result<()> {
         let (client, server) = duplex(1024);
-        let mut writer = protocol::transport(server);
-        let (_event_sender, event_receiver) = channel(FOREGROUND_JOB_PROGRESS_BUFFER);
-        let (phase_sender, phase_receiver) = watch::channel(Vec::new());
-        phase_sender.send_modify(|phases| {
+        let job = StreamingJob::start(server);
+        // Queue the batch and signal completion before yielding to the writer.
+        job.phases.send_modify(|phases| {
             phases.extend([
                 ReconciliationPhase::DemandDiscovery,
                 ReconciliationPhase::Resources,
                 ReconciliationPhase::Finalization,
-            ]);
+            ])
         });
+        assert!(job.complete().await?.is_some());
 
-        let completion = stream_progress(
-            &mut writer,
-            "job_1",
-            "job still running",
-            async { Ok::<_, crate::DaemonError>("job done".to_string()) },
-            event_receiver,
-            phase_receiver,
-        )
-        .await;
         let mut reader = protocol::transport(client);
-        let mut events = Vec::new();
-        for _phase in 0..3 {
-            let line = real::timeout(Duration::from_millis(100), reader.next())
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("missing batched phase"))??;
-            events.push(serde_json::from_str::<serde_json::Value>(&line)?);
+        for message in ["demand_discovery", "resources", "finalization"] {
+            assert_eq!(
+                next_event(&mut reader).await?,
+                json!({"type":"progress","job_id":"job_1","message":message})
+            );
         }
-
-        assert_eq!(completion.result?, "job done");
-        assert!(completion.transport_is_open);
-        assert_eq!(
-            events,
-            vec![
-                json!({
-                    "type": "progress",
-                    "job_id": "job_1",
-                    "message": "demand_discovery",
-                }),
-                json!({
-                    "type": "progress",
-                    "job_id": "job_1",
-                    "message": "resources",
-                }),
-                json!({
-                    "type": "progress",
-                    "job_id": "job_1",
-                    "message": "finalization",
-                }),
-            ]
-        );
-
+        assert!(reader.next().await.is_none());
         Ok(())
     }
 
     #[tokio::test]
     async fn download_progress_flood_does_not_hide_phase() -> anyhow::Result<()> {
         let (client, server) = duplex(8192);
-        let mut writer = protocol::transport(server);
-        let (event_sender, event_receiver) = channel(FOREGROUND_JOB_PROGRESS_BUFFER);
+        let job = StreamingJob::start(server);
         let total_bytes = u64::try_from(FOREGROUND_JOB_PROGRESS_BUFFER)?;
-        for downloaded_bytes in 0..FOREGROUND_JOB_PROGRESS_BUFFER {
-            event_sender.try_send(download_progress_event(
-                u64::try_from(downloaded_bytes)?,
-                total_bytes,
-            ))?;
+        for downloaded in 0..total_bytes {
+            job.events
+                .try_send(download_progress_event(downloaded, total_bytes))?;
         }
-        let (phase_sender, phase_receiver) = watch::channel(Vec::new());
-        phase_sender.send_modify(|phases| {
-            phases.push(ReconciliationPhase::Install);
-        });
-        let (finish_sender, finish_receiver) = oneshot::channel::<()>();
-        let task = tokio::spawn(async move {
-            stream_progress(
-                &mut writer,
-                "job_1",
-                "job still running",
-                held_completion(finish_receiver),
-                event_receiver,
-                phase_receiver,
-            )
-            .await
-        });
+        job.phase(ReconciliationPhase::Install);
         let mut reader = protocol::transport(client);
-        let mut phase = None;
-
-        for _event in 0..=FOREGROUND_JOB_PROGRESS_BUFFER {
-            let line = real::timeout(Duration::from_millis(100), reader.next())
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("job stream ended before phase"))??;
-            let event = serde_json::from_str::<serde_json::Value>(&line)?;
+        for _ in 0..=FOREGROUND_JOB_PROGRESS_BUFFER {
+            let event = next_event(&mut reader).await?;
             if event["type"] == "progress" {
-                phase = Some(event);
-                break;
+                assert_eq!(
+                    event,
+                    json!({"type":"progress","job_id":"job_1","message":"install"})
+                );
+                assert!(job.complete().await?.is_some());
+                return Ok(());
             }
         }
-
-        assert_eq!(
-            phase,
-            Some(json!({
-                "type": "progress",
-                "job_id": "job_1",
-                "message": "install",
-            }))
-        );
-        finish_sender
-            .send(())
-            .map_err(|_error| anyhow::anyhow!("completion task dropped"))?;
-        assert_eq!(task.await?.result?, "job done");
-
-        Ok(())
+        anyhow::bail!("install phase lost while download progress was queued")
     }
 
-    // A one-byte pipe cannot hold a full event. Seeing its first byte proves that
-    // the writer reached the pipe, and leaving the rest unread keeps it blocked.
+    // One byte proves the write has begun and leaves the rest blocked.
     async fn wait_for_blocked_write(client: &mut DuplexStream) -> anyhow::Result<()> {
         real::timeout(Duration::from_secs(1), client.read_u8()).await??;
         Ok(())
@@ -5451,7 +5095,7 @@ mod tests {
             .advance_when_waiting(&FOREGROUND_JOB_HEARTBEAT_INTERVAL)
             .await?;
         wait_for_blocked_write(&mut client).await?;
-        assert!(job.complete().await?);
+        assert!(job.complete().await?.is_some());
         Ok(())
     }
 
@@ -5463,7 +5107,7 @@ mod tests {
         job.events.send(download_progress_event(42, 100)).await?;
         wait_for_blocked_write(&mut client).await?;
         job.phase(ReconciliationPhase::Install);
-        assert!(job.complete().await?);
+        assert!(job.complete().await?.is_some());
         Ok(())
     }
 
@@ -5473,71 +5117,44 @@ mod tests {
         let job = StreamingJob::start(server);
         job.phase(ReconciliationPhase::Resources);
         wait_for_blocked_write(&mut client).await?;
-        assert!(job.complete().await?);
+        assert!(job.complete().await?.is_some());
         Ok(())
     }
 
     #[tokio::test]
     async fn stalled_phase_progress_does_not_close_job_stream() -> anyhow::Result<()> {
         let clock = clock::install_fake_for_test();
-        let (client, server) = duplex(1024);
-        let (stalled_sender, stalled_receiver) = oneshot::channel();
-        let writer = protocol::transport(StalledFirstWriteStream::new(server, stalled_sender));
-        let (_event_sender, event_receiver) = channel(FOREGROUND_JOB_PROGRESS_BUFFER);
-        let (phase_sender, phase_receiver) = watch::channel(Vec::new());
-        let (finish_sender, finish_receiver) = oneshot::channel::<()>();
-        let mut task = tokio::spawn(async move {
-            let mut writer = writer;
-            let completion = stream_progress(
-                &mut writer,
-                "job_1",
-                "job still running",
-                held_completion(finish_receiver),
-                event_receiver,
-                phase_receiver,
-            )
-            .await;
-            if completion.transport_is_open {
-                let _terminal_result = write_foreground_event(
-                    &mut writer,
-                    &protocol::DaemonEvent::JobCompleted {
-                        job_id: "job_1",
-                        summary: "job done",
-                    },
-                )
-                .await;
-            }
-
-            completion
-        });
-
-        phase_sender.send_modify(|phases| {
-            phases.push(ReconciliationPhase::Install);
-        });
-        real::timeout(Duration::from_millis(100), stalled_receiver)
-            .await
-            .map_err(|_error| anyhow::anyhow!("phase write did not stall"))?
-            .map_err(|_error| anyhow::anyhow!("phase write stream dropped"))?;
+        let (client, server) = duplex(1);
+        let job = StreamingJob::start(server);
+        job.phase(ReconciliationPhase::Install);
         clock
             .advance_when_waiting(&FOREGROUND_JOB_STREAM_WRITE_TIMEOUT)
             .await?;
-        finish_sender
-            .send(())
-            .map_err(|_error| anyhow::anyhow!("completion task dropped"))?;
-        let completion = real::timeout(Duration::from_millis(300), &mut task).await??;
-
-        assert_eq!(completion.result?, "job done");
-        assert!(completion.transport_is_open);
-
-        let mut reader = protocol::transport(client);
-        let line = real::timeout(Duration::from_millis(100), reader.next())
+        let mut writer = job
+            .complete()
             .await?
-            .ok_or_else(|| anyhow::anyhow!("missing terminal event"))??;
-        let event = serde_json::from_str::<serde_json::Value>(&line)?;
-        assert_eq!(event["type"], "job_completed");
-        assert!(reader.next().await.is_none());
+            .expect("phase timeout closed the transport");
 
-        Ok(())
+        // A real framed write keeps its unsent bytes. Once the subscriber reads
+        // again it must see the intact phase followed by the terminal event.
+        let mut reader = protocol::transport(client);
+        let send =
+            async move { write_job_result(&mut writer, "job_1", Ok("job done".to_string())).await };
+        let receive = async {
+            assert_eq!(
+                next_event(&mut reader).await?,
+                json!({"type":"progress","job_id":"job_1","message":"install"})
+            );
+            assert_eq!(
+                next_event(&mut reader).await?,
+                json!({"type":"job_completed","job_id":"job_1","summary":"job done"})
+            );
+            assert!(reader.next().await.is_none());
+            anyhow::Ok(())
+        };
+        let (sent, received) = tokio::join!(send, receive);
+        sent?;
+        received
     }
 
     #[tokio::test]
@@ -5548,95 +5165,52 @@ mod tests {
         job.events.send(download_progress_event(42, 100)).await?;
         // Only the failed write can close the receiver before completion.
         real::timeout(Duration::from_secs(1), job.events.closed()).await?;
-        assert!(!job.complete().await?);
+        assert!(job.complete().await?.is_none());
         Ok(())
     }
 
-    /// Stalls the first write, as a client that stopped reading would: its bytes are dropped and
-    /// its flush never finishes. Later writes go through, as once the client reads again.
-    struct StalledFirstWriteStream {
-        inner: DuplexStream,
-        stalled_write_sender: Option<oneshot::Sender<()>>,
-        flush_stalled: bool,
-    }
-
-    impl StalledFirstWriteStream {
-        fn new(inner: DuplexStream, stalled_write_sender: oneshot::Sender<()>) -> Self {
-            Self {
-                inner,
-                stalled_write_sender: Some(stalled_write_sender),
-                flush_stalled: false,
-            }
-        }
-    }
-
-    impl AsyncRead for StalledFirstWriteStream {
-        fn poll_read(
-            self: Pin<&mut Self>,
-            _context: &mut Context<'_>,
-            _buffer: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            Poll::Pending
-        }
-    }
-
-    impl AsyncWrite for StalledFirstWriteStream {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            context: &mut Context<'_>,
-            buffer: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            if let Some(sender) = self.stalled_write_sender.take() {
-                let _send_result = sender.send(());
-                self.flush_stalled = true;
-
-                // The stalled write is dropped instead of being buffered for a later flush.
-                return Poll::Ready(Ok(buffer.len()));
-            }
-            self.flush_stalled = false;
-
-            Pin::new(&mut self.inner).poll_write(context, buffer)
-        }
-
-        fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-            if self.flush_stalled {
-                return Poll::Pending;
-            }
-
-            Pin::new(&mut self.inner).poll_flush(context)
-        }
-
-        fn poll_shutdown(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-    }
-
     #[tokio::test]
-    async fn coalesced_update_response_is_error_without_job_id() -> anyhow::Result<()> {
-        let (client, server) = duplex(1024);
-        let mut writer = protocol::transport(server);
-
-        write_coalesced_update_response(&mut writer).await?;
-        drop(writer);
-
-        let mut reader = protocol::transport(client);
-        let line = reader
-            .next()
-            .await
-            .ok_or_else(|| anyhow::anyhow!("missing response line"))??;
-        let response = serde_json::from_str::<serde_json::Value>(&line)?;
-
-        assert_eq!(
-            response,
-            json!({
-                "type": "response",
-                "protocol_version": protocol::PROTOCOL_VERSION,
-                "status": "error",
-                "message": "update already queued or running",
-            })
-        );
-        assert!(reader.next().await.is_none());
-
+    async fn duplicate_foreground_requests_only_share_reconciliation_job_ids() -> anyhow::Result<()>
+    {
+        let (_tempdir, paths) = test_home()?;
+        let queue = ReconciliationQueue::new();
+        let _update = queued(enqueue_update_job(&paths, &queue)?)?;
+        let reconcile = queue_system(&paths, &queue)?;
+        let listeners = test_gateway_listeners()?;
+        let catalog = RuntimeCatalog::production()?;
+        for (kind, expected) in [
+            (
+                "update",
+                json!({
+                    "type":"response","protocol_version":protocol::PROTOCOL_VERSION,
+                    "status":"error", "message":"update already queued or running",
+                }),
+            ),
+            (
+                "reconcile",
+                json!({
+                    "type":"response","protocol_version":protocol::PROTOCOL_VERSION,
+                    "status":"accepted","message":"reconciliation already queued or running",
+                    "job_id":reconcile.job_id(),
+                }),
+            ),
+        ] {
+            let (client, server) = UnixStream::pair()?;
+            let duplicate = run_job(
+                paths.clone(),
+                &listeners,
+                queue.clone(),
+                protocol::transport(server),
+                kind,
+                "system",
+                &catalog,
+            );
+            real::timeout(Duration::from_secs(10), duplicate).await??;
+            let mut reader = protocol::transport(client);
+            assert_eq!(next_event(&mut reader).await?, expected);
+            assert!(reader.next().await.is_none());
+        }
+        assert_eq!(Database::open(&paths)?.recent_jobs()?.len(), 2);
         Ok(())
     }
 
@@ -5650,9 +5224,9 @@ mod tests {
         let mut database = Database::open(&paths)?;
         assert_eq!(database.recent_jobs()?.len(), 1);
         let success = database.start_job("reconcile", "project:project_1")?;
-        database.complete_job_with_coverage(
+        database.finish_job(
             &success.id,
-            "Project reconciled",
+            Ok("Project reconciled"),
             &[state::JobDiagnosticSubject::Project {
                 id: "project_1".to_owned(),
             }],
@@ -5949,9 +5523,6 @@ mod tests {
 
     #[tokio::test]
     async fn queued_foreground_reconciliation_streams_only_after_its_turn() -> anyhow::Result<()> {
-        /// Admitting the job and writing each line can take hundreds of milliseconds on a busy
-        /// runner; only a hang reaches this.
-        const LINE_TIMEOUT: Duration = Duration::from_secs(10);
         let clock = clock::install_fake_for_test();
         let gateway_listeners = test_gateway_listeners()?;
         let (_tempdir, paths) = test_home()?;
@@ -5963,22 +5534,19 @@ mod tests {
         let task_queue = queue.clone();
         let scope = ReconciliationScope::resource("caddy", "2")?;
         let task = tokio::spawn(async move {
-            run_foreground_job(
+            run_job(
                 task_paths,
                 &gateway_listeners,
                 task_queue,
                 protocol::transport(server),
-                ForegroundJob::Reconcile(scope),
+                "reconcile",
+                &scope.to_string(),
                 &RuntimeCatalog::production()?,
             )
             .await
         });
         let mut reader = protocol::transport(client);
-        let accepted = real::timeout(LINE_TIMEOUT, reader.next())
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("missing accepted response"))??;
-        let accepted = serde_json::from_str::<serde_json::Value>(&accepted)?;
-
+        let accepted = next_event(&mut reader).await?;
         assert_eq!(accepted["type"], "response");
         assert_eq!(accepted["status"], "accepted");
         // The job waits for the slot the first job holds, so its next line is the queued
@@ -5986,11 +5554,8 @@ mod tests {
         clock
             .advance_when_waiting(&FOREGROUND_JOB_HEARTBEAT_INTERVAL)
             .await?;
-        let heartbeat = real::timeout(LINE_TIMEOUT, reader.next())
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("missing queued heartbeat"))??;
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&heartbeat)?,
+            next_event(&mut reader).await?,
             json!({
                 "type": "log",
                 "job_id": accepted["job_id"],
@@ -6001,10 +5566,7 @@ mod tests {
         running.finish();
         let mut events = Vec::new();
         loop {
-            let line = real::timeout(LINE_TIMEOUT, reader.next())
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("job stream ended before completion"))??;
-            let event = serde_json::from_str::<serde_json::Value>(&line)?;
+            let event = next_event(&mut reader).await?;
             let completed = event["type"] == "job_completed";
             events.push(event);
             if completed {
@@ -6014,16 +5576,7 @@ mod tests {
 
         assert_eq!(events[0]["type"], "job_started");
         assert_eq!(events[1]["type"], "log");
-        let phases = live_phase_names(&events);
-        assert_eq!(
-            phases,
-            ["workers", "gateway", "finalization"],
-            "{events:#?}"
-        );
-        assert_eq!(
-            events.last().and_then(|event| event["type"].as_str()),
-            Some("job_completed")
-        );
+        assert_live_phases(&events, "workers gateway finalization");
         task.await??;
 
         Ok(())
@@ -6034,15 +5587,16 @@ mod tests {
         let listeners = test_gateway_listeners()?;
         let (tempdir, paths) = test_home()?;
         let catalog = RuntimeCatalog::production()?;
-        let disconnected = async |scope| {
+        let disconnected = async |scope: ReconciliationScope| {
             let (client, server) = UnixStream::pair()?;
             drop(client);
-            run_foreground_job(
+            run_job(
                 paths.clone(),
                 &listeners,
                 ReconciliationQueue::new(),
                 protocol::transport(server),
-                ForegroundJob::Reconcile(scope),
+                "reconcile",
+                &scope.to_string(),
                 &catalog,
             )
             .await
@@ -6305,40 +5859,28 @@ mod tests {
         error.to_string()
     }
 
-    fn failed_job(
-        paths: &PvPaths,
-        job_id: &str,
-        events: &[serde_json::Value],
-    ) -> anyhow::Result<JobRecord> {
-        let job = Database::open(paths)?
-            .job(job_id)?
-            .expect("expected persisted job");
-        let event = events
-            .iter()
-            .find(|event| event["type"] == "job_failed")
-            .expect("expected streamed failure");
-        assert_eq!(event["job_id"], job_id);
-        assert_eq!(job.status, JobStatus::Failed);
-        assert!(job.error.is_some());
-        assert_eq!(event["error"].as_str(), job.error.as_deref());
-        Ok(job)
-    }
-
     async fn foreground_events(
-        paths: PvPaths,
-        job_id: &str,
+        paths: &PvPaths,
         job: ForegroundJob,
         catalog: &RuntimeCatalog,
-        download: Option<HeldDownloadProgress>,
-    ) -> anyhow::Result<Vec<serde_json::Value>> {
+        mut download: Option<HeldDownloadProgress>,
+    ) -> anyhow::Result<(JobRecord, Vec<serde_json::Value>)> {
+        let (kind, scope) = match &job {
+            ForegroundJob::Reconcile(scope) => ("reconcile", scope.to_string()),
+            ForegroundJob::Update => ("update", "system".to_owned()),
+        };
+        let job_id = start_job(paths, kind, &scope)?;
+        if let Some(held) = &mut download {
+            held.expected["job_id"] = json!(job_id);
+        }
         let gateway_listeners = test_gateway_listeners()?;
         let (client, daemon) = duplex(64 * 1024);
 
         let stream = stream_foreground_job(
-            paths,
+            paths.clone(),
             protocol::transport(daemon),
             true,
-            job_id,
+            &job_id,
             job,
             catalog,
             ForegroundOptions {
@@ -6355,7 +5897,30 @@ mod tests {
         let events = read?;
         written?;
 
-        Ok(events)
+        let job = Database::open(paths)?
+            .job(&job_id)?
+            .expect("expected persisted job");
+        assert_eq!(
+            events[0],
+            json!({"type": "job_started", "job_id": job_id, "kind": kind, "scope": scope})
+        );
+        assert_eq!(events[1]["type"], "log");
+        for event in &events {
+            assert_eq!(event["job_id"], job_id, "{event}");
+        }
+        let completion = events.last().unwrap();
+        match job.status {
+            JobStatus::Succeeded => {
+                assert_eq!(completion["type"], "job_completed");
+                assert_eq!(completion["summary"], *job.summary.as_ref().unwrap());
+            }
+            JobStatus::Failed => {
+                assert_eq!(completion["type"], "job_failed");
+                assert_eq!(completion["error"], *job.error.as_ref().unwrap());
+            }
+            _ => panic!("job was not finished: {job:?}"),
+        }
+        Ok((job, events))
     }
 
     struct HeldDownloadProgress {
@@ -6405,12 +5970,17 @@ mod tests {
         Ok(events)
     }
 
-    fn live_phase_names(events: &[serde_json::Value]) -> Vec<&str> {
-        events
+    fn assert_live_phases(events: &[serde_json::Value], expected: &str) {
+        let phases = events
             .iter()
             .filter(|event| event["type"] == "progress")
-            .filter_map(|event| event["message"].as_str())
-            .collect()
+            .map(|event| event["message"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            phases,
+            expected.split_whitespace().collect::<Vec<_>>(),
+            "{events:#?}"
+        );
     }
 
     fn reconciliation_phase_events(
@@ -6506,21 +6076,6 @@ mod tests {
                     "{}/{}",
                     event["phase"].as_str().unwrap_or_default(),
                     event["subject"].as_str().unwrap_or_default()
-                )
-            })
-            .collect()
-    }
-
-    /// Every `phase/subject/outcome` the job recorded, for diagnosing an unexpected outcome.
-    fn job_phase_outcomes(events: &[serde_json::Value]) -> Vec<String> {
-        events
-            .iter()
-            .map(|event| {
-                format!(
-                    "{}/{}/{}",
-                    event["phase"].as_str().unwrap_or_default(),
-                    event["subject"].as_str().unwrap_or_default(),
-                    event["outcome"].as_str().unwrap_or_default()
                 )
             })
             .collect()
@@ -6677,11 +6232,10 @@ mod tests {
     /// stream exposes the corresponding progress event.
     async fn held_download_events(
         paths: &PvPaths,
-        job_id: &str,
         job: ForegroundJob,
         earlier: Option<TestArtifact>,
         held: TestArtifact,
-    ) -> anyhow::Result<Vec<serde_json::Value>> {
+    ) -> anyhow::Result<(JobRecord, Vec<serde_json::Value>)> {
         let (sender, receiver) = mpsc::channel();
         let progress = HeldDownloadProgress {
             release: sender,
@@ -6689,7 +6243,6 @@ mod tests {
             first_download: earlier.is_none(),
             expected: json!({
                 "type": "download_progress",
-                "job_id": job_id,
                 "resource": held.resource["name"],
                 "track": held.resource["default_track"],
                 "artifact_version": held.resource["tracks"][0]["artifacts"][0]["artifact_version"],
@@ -6733,8 +6286,7 @@ mod tests {
         {
             catalog = catalog.with_adapter(MailpitRuntimeAdapter);
         }
-        let events =
-            foreground_events(paths.clone(), job_id, job, &catalog, Some(progress)).await?;
+        let events = foreground_events(paths, job, &catalog, Some(progress)).await?;
         assert_eq!(client.text_request_count(), 1);
         assert_eq!(client.byte_request_count(), resources.len());
         Ok(events)

@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_int;
 use std::iter;
 use std::ops::RangeInclusive;
-use std::slice;
 use std::time::Duration;
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
@@ -771,10 +770,7 @@ impl Database {
         subjects: &[JobDiagnosticSubject],
     ) -> Result<String, StateError> {
         let finished_at = timestamp()?;
-        let (status, summary, error, outcome) = match result {
-            Ok(summary) => (JobStatus::Succeeded, Some(summary), None, "success"),
-            Err(error) => (JobStatus::Failed, None, Some(error), "failure"),
-        };
+        let (status, outcome) = terminal_job_status(result);
         let transaction = self.begin_write()?;
         let id = next_job_id(&transaction)?;
         transaction.execute(
@@ -786,54 +782,31 @@ impl Database {
                 scope,
                 status.as_str(),
                 finished_at,
-                summary,
-                error
+                result.ok(),
+                result.err()
             ],
         )?;
-        for subject in subjects {
-            insert_job_diagnostic_outcome(&transaction, &id, subject, outcome)?;
-        }
-        prune_old_jobs(&transaction)?;
-        transaction.commit()?;
+        commit_job(transaction, &id, subjects, outcome)?;
         Ok(id)
     }
 
     pub fn complete_job(&mut self, id: &str, summary: &str) -> Result<(), StateError> {
-        self.complete_job_with_coverage(id, summary, &[])
-    }
-
-    pub fn complete_job_with_coverage(
-        &mut self,
-        id: &str,
-        summary: &str,
-        coverage: &[JobDiagnosticSubject],
-    ) -> Result<(), StateError> {
-        self.finish_job(id, Ok(summary), coverage)
+        self.finish_job(id, Ok(summary), &[])
     }
 
     pub fn fail_job(&mut self, id: &str, error: &str) -> Result<(), StateError> {
         self.finish_job(id, Err(error), &[])
     }
 
-    pub fn fail_job_with_subject(
-        &mut self,
-        id: &str,
-        error: &str,
-        subject: &JobDiagnosticSubject,
-    ) -> Result<(), StateError> {
-        self.finish_job(id, Err(error), slice::from_ref(subject))
-    }
-
-    fn finish_job(
+    /// A failure without an explicit subject uses the job's kind and scope.
+    /// Only successful work on the supplied subjects resolves prior failures.
+    pub fn finish_job(
         &mut self,
         id: &str,
         result: Result<&str, &str>,
         subjects: &[JobDiagnosticSubject],
     ) -> Result<(), StateError> {
-        let (status, summary, error, outcome) = match result {
-            Ok(summary) => (JobStatus::Succeeded, Some(summary), None, "success"),
-            Err(error) => (JobStatus::Failed, None, Some(error), "failure"),
-        };
+        let (status, outcome) = terminal_job_status(result);
         let finished_at = timestamp()?;
         let transaction = self.connection.transaction()?;
         let inferred = if result.is_err() {
@@ -851,7 +824,7 @@ impl Database {
         let updated = transaction.execute(
             "UPDATE jobs SET status = ?1, finished_at = ?2,
              summary = COALESCE(?3, summary), error = ?4 WHERE id = ?5",
-            params![status.as_str(), finished_at, summary, error, id],
+            params![status.as_str(), finished_at, result.ok(), result.err(), id],
         )?;
         if updated == 0 {
             return Err(StateError::JobNotFound { id: id.to_owned() });
@@ -861,12 +834,7 @@ impl Database {
         } else {
             subjects
         };
-        for subject in subjects {
-            insert_job_diagnostic_outcome(&transaction, id, subject, outcome)?;
-        }
-        prune_old_jobs(&transaction)?;
-        transaction.commit()?;
-        Ok(())
+        commit_job(transaction, id, subjects, outcome)
     }
 
     pub fn fail_running_jobs(&mut self, error: &str) -> Result<usize, StateError> {
@@ -1684,6 +1652,8 @@ impl Database {
         Ok(())
     }
 
+    /// Returns the requirements withdrawn by this change, so the caller can
+    /// deactivate their allocations using the old tracks.
     pub fn replace_project_managed_resources<'a>(
         &mut self,
         project_id: &str,
@@ -1705,6 +1675,8 @@ impl Database {
         ensure_project_exists_in_transaction(&transaction, project_id)?;
         let updated_at = timestamp()?;
 
+        let mut removed = project_managed_resources_in_connection(&transaction, project_id)?;
+        removed.retain(|record| !desired_resources.contains(record.resource_name.as_str()));
         for requirement in requirements {
             require_track(&transaction, requirement, &updated_at)?;
             transaction.execute(
@@ -1721,31 +1693,21 @@ impl Database {
                     updated_at = excluded.updated_at",
                 params![
                     project_id,
-                    requirement.resource_name.as_str(),
-                    requirement.track.as_str(),
-                    updated_at.as_str(),
+                    requirement.resource_name,
+                    requirement.track,
+                    updated_at
                 ],
             )?;
         }
-
-        let existing_resources =
-            project_managed_resource_names_in_transaction(&transaction, project_id)?;
-        for resource_name in existing_resources {
-            if !desired_resources.contains(resource_name.as_str()) {
-                transaction.execute(
-                    "DELETE FROM project_managed_resources
-                    WHERE project_id = ?1
-                    AND resource_name = ?2",
-                    params![project_id, resource_name.as_str()],
-                )?;
-            }
+        for record in &removed {
+            transaction.execute(
+                "DELETE FROM project_managed_resources WHERE project_id = ?1 AND resource_name = ?2",
+                params![project_id, record.resource_name],
+            )?;
         }
-
         recalculate_managed_resource_usage_counts_in_transaction(&transaction)?;
-        let records = project_managed_resources_in_connection(&transaction, project_id)?;
         transaction.commit()?;
-
-        Ok(records)
+        Ok(removed)
     }
 
     pub fn project_managed_resources(
@@ -1990,27 +1952,19 @@ impl Database {
         resource_name: &str,
         track: &str,
         allocations: &[ResourceAllocationInput],
-    ) -> Result<Vec<ResourceAllocationRecord>, StateError> {
+    ) -> Result<(), StateError> {
         validate_resource_allocation_group(resource_name, track, allocations)?;
         let transaction = self.begin_write()?;
         ensure_project_exists_in_transaction(&transaction, project_id)?;
         let updated_at = timestamp()?;
-        let existing_allocations = resource_allocations_for_project_resource_in_connection(
-            &transaction,
-            project_id,
-            resource_name,
-        )?;
-        let existing_by_name = existing_allocations
-            .into_iter()
-            .map(|allocation| (allocation.allocation_name.clone(), allocation))
-            .collect::<BTreeMap<_, _>>();
-        let desired_allocation_names = allocations
+        let existing = project_allocations(&transaction, project_id, resource_name)?;
+        let mut remaining = existing
             .iter()
-            .map(|allocation| allocation.allocation_name.as_str())
-            .collect::<BTreeSet<_>>();
+            .map(|record| (record.allocation_name.as_str(), record))
+            .collect::<BTreeMap<_, _>>();
 
         for allocation in allocations {
-            if let Some(existing) = existing_by_name.get(&allocation.allocation_name) {
+            if let Some(existing) = remaining.remove(allocation.allocation_name.as_str()) {
                 if existing.track != track {
                     // Moving back to a track reconnects to this Project's own object there. Any
                     // other owner of the name on the new track, active or retired, is a collision:
@@ -2021,42 +1975,26 @@ impl Database {
                         AND resource_name = ?2
                         AND track = ?3
                         AND generated_name = ?4",
-                        params![
-                            project_id,
-                            resource_name,
-                            track,
-                            existing.generated_name.as_str(),
-                        ],
+                        params![project_id, resource_name, track, existing.generated_name],
                     )?;
-                    if resource_allocation_generated_name_exists_in_transaction(
+                    ensure_name_available(
                         &transaction,
                         resource_name,
                         track,
                         &existing.generated_name,
-                    )? {
-                        return Err(StateError::ResourceAllocationGeneratedNameCollision {
-                            resource: resource_name.to_string(),
-                            track: track.to_string(),
-                            generated: existing.generated_name.clone(),
-                        });
-                    }
+                    )?;
                     // The object on the previous track stays in place, so keep a record of it
                     // for cleanup.
                     transaction.execute(
-                        "INSERT INTO retired_resource_allocations (
-                            project_id,
-                            resource_name,
-                            track,
-                            generated_name,
-                            retired_at
-                        )
-                        VALUES (?1, ?2, ?3, ?4, ?5)",
+                        "INSERT INTO retired_resource_allocations
+                         (project_id, resource_name, track, generated_name, retired_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
                         params![
                             project_id,
                             resource_name,
-                            existing.track.as_str(),
-                            existing.generated_name.as_str(),
-                            updated_at.as_str(),
+                            existing.track,
+                            existing.generated_name,
+                            updated_at,
                         ],
                     )?;
                 }
@@ -2073,85 +2011,50 @@ impl Database {
                         status = ?2,
                         updated_at = ?3
                     WHERE id = ?4",
-                    params![
-                        track,
-                        status.as_str(),
-                        updated_at.as_str(),
-                        existing.id.as_str()
-                    ],
+                    params![track, status.as_str(), updated_at, existing.id],
                 )?;
             } else {
-                if resource_allocation_generated_name_exists_in_transaction(
+                ensure_name_available(
                     &transaction,
                     resource_name,
                     track,
                     &allocation.generated_name,
-                )? {
-                    return Err(StateError::ResourceAllocationGeneratedNameCollision {
-                        resource: resource_name.to_string(),
-                        track: track.to_string(),
-                        generated: allocation.generated_name.clone(),
-                    });
-                }
+                )?;
 
                 let id = next_resource_allocation_id(&transaction)?;
                 transaction.execute(
                     "INSERT INTO resource_allocations (
-                        id,
-                        project_id,
-                        resource_name,
-                        track,
-                        allocation_name,
-                        generated_name,
-                        env_json,
-                        status,
-                        created_at,
-                        updated_at
-                    )
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, '{}', ?7, ?8, ?8)",
+                        id, project_id, resource_name, track, allocation_name, generated_name,
+                        env_json, status, created_at, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '{}', ?7, ?8, ?8)",
                     params![
                         id,
                         project_id,
                         resource_name,
                         track,
-                        allocation.allocation_name.as_str(),
-                        allocation.generated_name.as_str(),
+                        allocation.allocation_name,
+                        allocation.generated_name,
                         ResourceAllocationStatus::Desired.as_str(),
-                        updated_at.as_str(),
+                        updated_at,
                     ],
                 )?;
             }
         }
 
-        for existing in existing_by_name.values() {
-            if !desired_allocation_names.contains(existing.allocation_name.as_str())
-                && existing.status != ResourceAllocationStatus::Inactive
-            {
+        for existing in remaining.into_values() {
+            if existing.status != ResourceAllocationStatus::Inactive {
                 transaction.execute(
-                    "UPDATE resource_allocations
-                    SET status = ?1,
-                        updated_at = ?2
-                    WHERE id = ?3",
+                    "UPDATE resource_allocations SET status = ?1, updated_at = ?2 WHERE id = ?3",
                     params![
                         ResourceAllocationStatus::Inactive.as_str(),
-                        updated_at.as_str(),
-                        existing.id.as_str(),
+                        updated_at,
+                        existing.id
                     ],
                 )?;
             }
         }
-
-        let records = resource_allocations_for_project_resource_in_connection(
-            &transaction,
-            project_id,
-            resource_name,
-        )?
-        .into_iter()
-        .filter(|allocation| desired_allocation_names.contains(allocation.allocation_name.as_str()))
-        .collect::<Vec<_>>();
         transaction.commit()?;
-
-        Ok(records)
+        Ok(())
     }
 
     pub fn invalidate_project_resource_allocation_readiness(
@@ -2282,11 +2185,7 @@ impl Database {
         project_id: &str,
         resource_name: &str,
     ) -> Result<Vec<ResourceAllocationRecord>, StateError> {
-        resource_allocations_for_project_resource_in_connection(
-            &self.connection,
-            project_id,
-            resource_name,
-        )
+        project_allocations(&self.connection, project_id, resource_name)
     }
 
     pub fn retired_resource_allocations(
@@ -3285,21 +3184,6 @@ fn write_track_install(
     Ok(())
 }
 
-fn project_managed_resource_names_in_transaction(
-    transaction: &Transaction<'_>,
-    project_id: &str,
-) -> Result<Vec<String>, StateError> {
-    let mut statement = transaction.prepare(
-        "SELECT resource_name
-        FROM project_managed_resources
-        WHERE project_id = ?1
-        ORDER BY resource_name",
-    )?;
-    let rows = statement.query_map(params![project_id], |row| row.get::<_, String>(0))?;
-    rows.collect::<rusqlite::Result<_>>()
-        .map_err(StateError::from)
-}
-
 fn project_managed_resources_in_connection(
     connection: &Connection,
     project_id: &str,
@@ -3362,7 +3246,7 @@ fn validate_resource_allocation_group(
     Ok(())
 }
 
-fn resource_allocations_for_project_resource_in_connection(
+fn project_allocations(
     connection: &Connection,
     project_id: &str,
     resource_name: &str,
@@ -3410,12 +3294,12 @@ fn ready_allocation_env_contexts(
         .collect()
 }
 
-fn resource_allocation_generated_name_exists_in_transaction(
+fn ensure_name_available(
     transaction: &Transaction<'_>,
     resource_name: &str,
     track: &str,
     generated_name: &str,
-) -> Result<bool, StateError> {
+) -> Result<(), StateError> {
     let exists = transaction.query_row(
         "SELECT EXISTS(
             SELECT 1
@@ -3440,7 +3324,14 @@ fn resource_allocation_generated_name_exists_in_transaction(
         |row| row.get::<_, bool>(0),
     )?;
 
-    Ok(exists)
+    if exists {
+        return Err(StateError::ResourceAllocationGeneratedNameCollision {
+            resource: resource_name.to_owned(),
+            track: track.to_owned(),
+            generated: generated_name.to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn resource_allocation_by_key(
@@ -4302,6 +4193,26 @@ fn prune_old_jobs(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     )?;
 
     Ok(())
+}
+
+fn terminal_job_status(result: Result<&str, &str>) -> (JobStatus, &'static str) {
+    match result {
+        Ok(_) => (JobStatus::Succeeded, "success"),
+        Err(_) => (JobStatus::Failed, "failure"),
+    }
+}
+
+fn commit_job(
+    transaction: Transaction<'_>,
+    id: &str,
+    subjects: &[JobDiagnosticSubject],
+    outcome: &str,
+) -> Result<(), StateError> {
+    for subject in subjects {
+        insert_job_diagnostic_outcome(&transaction, id, subject, outcome)?;
+    }
+    prune_old_jobs(&transaction)?;
+    Ok(transaction.commit()?)
 }
 
 fn insert_job_diagnostic_outcome(

@@ -1,9 +1,8 @@
 ---
 source: crates/state/tests/state_foundation.rs
-expression: "(removed, after_collision, collision_summary)"
+expression: "(after_collision, collision_summary)"
 ---
 (
-    [],
     [
         ResourceAllocationRecord {
             id: "allocation_000001",

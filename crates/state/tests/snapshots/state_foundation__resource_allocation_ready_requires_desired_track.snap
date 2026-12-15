@@ -47,5 +47,20 @@ expression: "(desired, ready, switched, removed)"
             updated_at: "<timestamp>",
         },
     ],
-    [],
+    [
+        ResourceAllocationRecord {
+            id: "allocation_000001",
+            project_id: "<project_id>",
+            resource_name: "mysql",
+            track: "8.4",
+            allocation_name: "app-db",
+            generated_name: "acme_test_app_db",
+            env: {
+                "database": "acme_test_app_db",
+            },
+            status: Inactive,
+            created_at: "<timestamp>",
+            updated_at: "<timestamp>",
+        },
+    ],
 )

@@ -48,11 +48,8 @@ expression: snapshot
             "type": String("job_failed"),
         },
     ],
-    "USER_VALUE=kept\n# >>> PV MANAGED\nAPP_URL=https://old.test\n",
     Some(
-        Some(
-            "acme.test",
-        ),
+        "USER_VALUE=kept\n# >>> PV MANAGED\nAPP_URL=https://old.test\n",
     ),
     [],
     [],

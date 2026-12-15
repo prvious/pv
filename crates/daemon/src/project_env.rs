@@ -935,9 +935,7 @@ fn apply_project_resource_plan(
     project_id: &str,
     plan: &[PlannedResource],
 ) -> Result<(), DaemonError> {
-    let existing_resources = database.project_managed_resources(project_id)?;
-
-    database
+    let removed = database
         .replace_project_managed_resources(project_id, plan.iter().map(|(resource, _)| resource))?;
     for (resource, allocation_plan) in plan {
         database.replace_project_resource_allocations(
@@ -948,14 +946,7 @@ fn apply_project_resource_plan(
         )?;
     }
 
-    for existing in existing_resources {
-        if plan
-            .iter()
-            .any(|(resource, _)| resource.resource_name == existing.resource_name)
-        {
-            continue;
-        }
-
+    for existing in removed {
         database.replace_project_resource_allocations(
             project_id,
             &existing.resource_name,

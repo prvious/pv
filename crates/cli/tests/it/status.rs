@@ -95,9 +95,9 @@ fn status_tracks_failure_repair_and_identical_recurrence() -> anyhow::Result<()>
     let failed = run_pv(&["status"], &environment)?;
 
     let repair = database.start_job("reconcile", "system")?;
-    database.complete_job_with_coverage(
+    database.finish_job(
         &repair.id,
-        "System reconciled",
+        Ok("System reconciled"),
         &[
             JobDiagnosticSubject::SystemReconciliation,
             JobDiagnosticSubject::Project {

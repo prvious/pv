@@ -62,6 +62,15 @@ expression: snapshot
         "# >>> PV MANAGED\nDB_DATABASE=acme_test_app_db\n# <<< PV MANAGED\n",
     ),
     [
+        ProjectManagedResourceRecord {
+            project_id: "<project_id>",
+            resource_name: "postgres",
+            track: "8.0",
+            created_at: "<timestamp>",
+            updated_at: "<timestamp>",
+        },
+    ],
+    [
         ResourceAllocationRecord {
             id: "allocation_000001",
             project_id: "<project_id>",

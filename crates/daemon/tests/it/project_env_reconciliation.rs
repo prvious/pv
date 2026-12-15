@@ -128,17 +128,6 @@ postgres:
     seed_postgres_context(&paths, &project)?;
     {
         let mut database = Database::open(&paths)?;
-        database.record_managed_resource_track_env_context(
-            "postgres",
-            "8.0",
-            &env_context(&[
-                ("host", "127.0.0.1"),
-                ("password", "secret"),
-                ("port", "3306"),
-                ("url", "postgres://root:secret@127.0.0.1:3306"),
-                ("username", "root"),
-            ]),
-        )?;
         database.reconcile_allocation_env(
             &database.resource_allocations(&project.id, "postgres")?[0],
             &env_context(&[
@@ -170,20 +159,20 @@ postgres:
         "# >>> PV MANAGED\nAPP_NAME=resource-project\nDATABASE_URL=postgres://root:secret@127.0.0.1:3306/acme_test_app_db\nRESOURCE_URL=postgres://root:secret@127.0.0.1:3306\n# <<< PV MANAGED\n"
     );
 
-    assert_with_normalized_timestamps_and_tempdir(
+    assert_project_snapshot(
+        &project,
         "resource_only_project_uses_custom_env_file_and_no_php_worker",
         (
             lines,
             reconciled,
             database.project_env_observed_state(&project.id)?,
         ),
-        tempdir.path(),
     )
 }
 
 #[tokio::test]
 async fn invalid_resource_only_transition_preserves_served_mode() -> Result<()> {
-    let (tempdir, paths, project) = linked_project("env:\n  APP_NAME: acme\n")?;
+    let (_tempdir, paths, project) = linked_project("env:\n  APP_NAME: acme\n")?;
     write_project_config(
         &project,
         r#"serve: false
@@ -205,7 +194,8 @@ postgres:
 
     assert_eq!(reconciled.mode, ProjectMode::Served);
     assert_eq!(reconciled.primary_hostname.as_deref(), Some("acme.test"));
-    assert_with_normalized_timestamps_and_tempdir(
+    assert_project_snapshot(
+        &project,
         "invalid_resource_only_transition_preserves_served_mode",
         (
             lines,
@@ -213,7 +203,6 @@ postgres:
             database.project_env_observed_state(&project.id)?,
             latest_job(&database, &project)?,
         ),
-        tempdir.path(),
     )
 }
 
@@ -296,7 +285,7 @@ env:
 
 #[tokio::test]
 async fn root_only_env_rendering_writes_dotenv_and_records_rendered_state() -> Result<()> {
-    let (tempdir, paths, project) = linked_project(
+    let (_tempdir, paths, project) = linked_project(
         r#"env:
   APP_URL: "${url}"
   APP_NAME: acme
@@ -322,7 +311,8 @@ async fn root_only_env_rendering_writes_dotenv_and_records_rendered_state() -> R
     // A new `.env` holds secrets, so only its owner may read it.
     assert_eq!(file_mode(&project.path.join(".env"))?, 0o600);
 
-    assert_with_normalized_timestamps_and_tempdir(
+    assert_project_snapshot(
+        &project,
         "root_only_env_rendering_writes_dotenv_and_records_rendered_state",
         (
             lines,
@@ -330,7 +320,6 @@ async fn root_only_env_rendering_writes_dotenv_and_records_rendered_state() -> R
             database.project_env_observed_state(&project.id)?,
             project_jobs,
         ),
-        tempdir.path(),
     )
 }
 
@@ -577,7 +566,8 @@ async fn project_env_reconciliation_uses_project_root_not_config_path_for_dotenv
     let lines = run_project_reconciliation(&paths, &project.project).await?;
     let database = Database::open(&paths)?;
 
-    assert_with_normalized_timestamps(
+    assert_project_snapshot(
+        &project.project,
         "project_env_reconciliation_uses_project_root_not_config_path_for_dotenv",
         (
             lines,
@@ -853,19 +843,12 @@ async fn existing_allocation_name_survives_primary_hostname_change() -> Result<(
         "renamed-primary-hostname-that-would-exceed-db-name-limit.test",
     )?;
 
-    let lines = run_project_reconciliation(&paths, &project).await?;
-    let database = Database::open(&paths)?;
-
-    assert_with_normalized_timestamps(
+    assert_postgres_reconciliation(
+        &paths,
+        &project,
         "existing_allocation_name_survives_primary_hostname_change",
-        (
-            lines,
-            read_optional_dotenv(&project)?,
-            database.resource_allocations(&project.id, "postgres")?,
-            database.project_env_observed_state(&project.id)?,
-            latest_job(&database, &project)?,
-        ),
     )
+    .await
 }
 
 #[tokio::test]
@@ -874,18 +857,12 @@ async fn missing_context_leaves_dotenv_unchanged_and_records_failure() -> Result
         linked_project("postgres:\n  version: \"8.0\"\n  env:\n    DB_HOST: \"${host}\"\n")?;
     write_fixture(&project.path.join(".env"), "USER_VALUE=kept\n")?;
 
-    let lines = run_project_reconciliation(&paths, &project).await?;
-    let database = Database::open(&paths)?;
-
-    assert_with_normalized_timestamps(
+    assert_postgres_reconciliation(
+        &paths,
+        &project,
         "missing_context_leaves_dotenv_unchanged_and_records_failure",
-        (
-            lines,
-            read_dotenv(&project)?,
-            database.project_env_observed_state(&project.id)?,
-            latest_job(&database, &project)?,
-        ),
     )
+    .await
 }
 
 #[tokio::test]
@@ -894,19 +871,12 @@ async fn root_env_with_resource_waits_for_resource_context_before_dotenv() -> Re
         linked_project("env:\n  APP_URL: \"${url}\"\npostgres:\n  version: \"8.0\"\n")?;
     write_fixture(&project.path.join(".env"), "USER_VALUE=kept\n")?;
 
-    let lines = run_project_reconciliation(&paths, &project).await?;
-    let database = Database::open(&paths)?;
-
-    assert_with_normalized_timestamps(
+    assert_postgres_reconciliation(
+        &paths,
+        &project,
         "root_env_with_resource_waits_for_resource_context_before_dotenv",
-        (
-            lines,
-            read_dotenv(&project)?,
-            database.project_managed_resources(&project.id)?,
-            database.project_env_observed_state(&project.id)?,
-            latest_job(&database, &project)?,
-        ),
     )
+    .await
 }
 
 #[tokio::test]
@@ -944,24 +914,20 @@ async fn malformed_pv_block_preflight_preserves_resource_and_hostname_state() ->
         "USER_VALUE=kept\n# >>> PV MANAGED\nAPP_URL=https://old.test\n",
     )?;
 
-    let lines = run_project_reconciliation(&paths, &project).await?;
-    let database = Database::open(&paths)?;
-    let hostnames = database
-        .project_by_id(&project.id)?
-        .map(|project| project.primary_hostname);
-
-    assert_with_normalized_timestamps(
+    assert_postgres_reconciliation(
+        &paths,
+        &project,
         "malformed_pv_block_preflight_preserves_resource_and_hostname_state",
-        (
-            lines,
-            read_dotenv(&project)?,
-            hostnames,
-            database.project_managed_resources(&project.id)?,
-            database.resource_allocations(&project.id, "postgres")?,
-            database.project_env_observed_state(&project.id)?,
-            latest_job(&database, &project)?,
-        ),
     )
+    .await?;
+    assert_eq!(
+        Database::open(&paths)?
+            .require_project(&project.id)?
+            .primary_hostname
+            .as_deref(),
+        Some("acme.test")
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -993,7 +959,8 @@ async fn removing_env_mappings_restores_commented_assignments() -> Result<()> {
         ));
     }
 
-    assert_with_normalized_timestamps(
+    assert_project_snapshot(
+        &project,
         "removing_env_mappings_restores_commented_assignments",
         stages,
     )
@@ -1095,7 +1062,8 @@ async fn invalid_config_failure_rolls_back_resource_state_mutations() -> Result<
         "invalid Project config must preserve the last rendered .env block"
     );
 
-    assert_with_normalized_timestamps(
+    assert_project_snapshot(
+        &project,
         "invalid_config_failure_rolls_back_resource_state_mutations",
         (
             initial_lines,
@@ -1211,7 +1179,8 @@ async fn unmapped_project_keeps_existing_dotenv() -> Result<()> {
         let lines = run_project_reconciliation(&paths, &project).await?;
         let database = Database::open(&paths)?;
 
-        assert_with_normalized_timestamps(
+        assert_project_snapshot(
+            &project,
             snapshot,
             (
                 lines,
@@ -1274,26 +1243,19 @@ async fn project_env_reconciliation_uses_global_php_default_for_extension_only_c
 #[tokio::test]
 async fn latest_resource_track_resolves_default_track_before_state_and_dotenv_writes() -> Result<()>
 {
-    let (_tempdir, paths, project) =
-        linked_project("postgres:\n  version: latest\n  env:\n    DB_HOST: \"${host}\"\n")?;
+    let config = "postgres:\n  version: latest\n  env:\n    DB_HOST: \"${host}\"\n";
+    let (_tempdir, paths, project) = linked_project(config)?;
     seed_manifest(&paths, "8.0")?;
-    seed_postgres_resource_context(&paths)?;
+    seed_postgres_track(&mut Database::open(&paths)?, "8.0", "3306")?;
 
-    let lines = run_project_reconciliation(&paths, &project).await?;
-    let database = Database::open(&paths)?;
-
-    assert_with_normalized_timestamps(
+    assert_postgres_reconciliation(
+        &paths,
+        &project,
         "latest_resource_track_resolves_default_track_before_state_and_dotenv_writes",
-        (
-            lines,
-            read_project_config(&project)?,
-            read_optional_dotenv(&project)?,
-            database.project_managed_resources(&project.id)?,
-            database.resource_allocations(&project.id, "postgres")?,
-            database.project_env_observed_state(&project.id)?,
-            latest_job(&database, &project)?,
-        ),
     )
+    .await?;
+    assert_eq!(read_project_config(&project)?, config);
+    Ok(())
 }
 
 #[tokio::test]
@@ -1310,15 +1272,16 @@ async fn stored_resource_track_survives_a_manifest_default_change() -> Result<()
     ] {
         let (_tempdir, paths, project) = linked_project(config)?;
         seed_manifest(&paths, "8.0")?;
-        seed_postgres_resource_context(&paths)?;
+        seed_postgres_track(&mut Database::open(&paths)?, "8.0", "3306")?;
         let initial_lines = run_project_reconciliation(&paths, &project).await?;
 
         seed_manifest(&paths, "8.4")?;
-        seed_postgres_resource_context_for_track(&paths, "8.4", "3406")?;
+        seed_postgres_track(&mut Database::open(&paths)?, "8.4", "3406")?;
         let rerun_lines = run_project_reconciliation(&paths, &project).await?;
         let database = Database::open(&paths)?;
 
-        assert_with_normalized_timestamps(
+        assert_project_snapshot(
+            &project,
             snapshot,
             (
                 initial_lines,
@@ -1361,7 +1324,8 @@ async fn assert_postgres_reconciliation(
     let lines = run_project_reconciliation(paths, project).await?;
     let database = Database::open(paths)?;
 
-    assert_with_normalized_timestamps(
+    assert_project_snapshot(
+        project,
         snapshot,
         (
             lines,
@@ -1459,7 +1423,7 @@ fn update_project_primary_hostname(
 fn seed_postgres_context(paths: &PvPaths, project: &ProjectRecord) -> Result<()> {
     let mut database = Database::open(paths)?;
 
-    seed_postgres_resource_context_for_track_in_database(&mut database, "8.0", "3306")?;
+    seed_postgres_track(&mut database, "8.0", "3306")?;
     database
         .replace_project_managed_resources(&project.id, &[ResourceTrack::new("postgres", "8.0")])?;
     database.replace_project_resource_allocations(
@@ -1479,24 +1443,7 @@ fn seed_postgres_context(paths: &PvPaths, project: &ProjectRecord) -> Result<()>
     Ok(())
 }
 
-fn seed_postgres_resource_context(paths: &PvPaths) -> Result<()> {
-    seed_postgres_resource_context_for_track(paths, "8.0", "3306")
-}
-
-fn seed_postgres_resource_context_for_track(
-    paths: &PvPaths,
-    track: &str,
-    port: &str,
-) -> Result<()> {
-    let mut database = Database::open(paths)?;
-    seed_postgres_resource_context_for_track_in_database(&mut database, track, port)
-}
-
-fn seed_postgres_resource_context_for_track_in_database(
-    database: &mut Database,
-    track: &str,
-    port: &str,
-) -> Result<()> {
+fn seed_postgres_track(database: &mut Database, track: &str, port: &str) -> Result<()> {
     database.record_managed_resource_track_env_context(
         "postgres",
         track,
@@ -1504,6 +1451,7 @@ fn seed_postgres_resource_context_for_track_in_database(
             ("host", "127.0.0.1"),
             ("password", "secret"),
             ("port", port),
+            ("url", &format!("postgres://root:secret@127.0.0.1:{port}")),
             ("username", "root"),
         ]),
     )?;
@@ -1572,36 +1520,17 @@ fn latest_job(database: &Database, project: &ProjectRecord) -> Result<JobRecord>
         .ok_or_else(|| anyhow!("missing job for scope {scope}"))
 }
 
-fn assert_with_normalized_timestamps(
+fn assert_project_snapshot(
+    project: &ProjectRecord,
     name: &'static str,
     snapshot: impl std::fmt::Debug,
 ) -> Result<()> {
     let mut settings = Settings::clone_current();
     settings.add_filter(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", "<timestamp>");
-    settings.add_filter(r"project:[a-z0-9]{10}", "project:<project_id>");
-    settings.add_filter(r"projects/[a-z0-9]{10}/", "projects/<project_id>/");
-    settings.add_filter(
-        r#"project_id: "[a-z0-9]{10}""#,
-        r#"project_id: "<project_id>""#,
-    );
-    settings.add_filter(
-        "id: \"[a-z0-9]{10}\",\n        slug:",
-        "id: \"<project_id>\",\n        slug:",
-    );
-    settings.add_filter(r"Project `[a-z0-9]{10}`", "Project `<project_id>`");
-    settings.bind(|| {
-        assert_debug_snapshot!(name, snapshot);
-        Ok::<(), anyhow::Error>(())
-    })
-}
-
-fn assert_with_normalized_timestamps_and_tempdir(
-    name: &'static str,
-    snapshot: impl std::fmt::Debug,
-    tempdir: &Utf8Path,
-) -> Result<()> {
-    let mut settings = Settings::clone_current();
-    settings.add_filter(tempdir.as_str(), "<tempdir>");
+    settings.add_filter(&project.id, "<project_id>");
+    let root = project.path.parent().unwrap();
+    settings.add_filter(&regex::escape(root.as_str()), "<tempdir>");
     settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| assert_with_normalized_timestamps(name, snapshot))
+    settings.bind(|| assert_debug_snapshot!(name, snapshot));
+    Ok(())
 }

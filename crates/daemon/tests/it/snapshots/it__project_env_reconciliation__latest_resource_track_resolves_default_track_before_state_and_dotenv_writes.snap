@@ -58,7 +58,6 @@ expression: snapshot
             "type": String("job_completed"),
         },
     ],
-    "postgres:\n  version: latest\n  env:\n    DB_HOST: \"${host}\"\n",
     Some(
         "# >>> PV MANAGED\nDB_HOST=127.0.0.1\n# <<< PV MANAGED\n",
     ),
