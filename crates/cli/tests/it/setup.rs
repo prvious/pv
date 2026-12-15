@@ -340,7 +340,9 @@ impl Environment for Fixture {
     }
 
     fn openssl_ca_directory(&self) -> Option<&Utf8Path> {
-        state::fs::path_exists(&self.openssl_ca_directory).then_some(&self.openssl_ca_directory)
+        self.openssl_ca_directory
+            .exists()
+            .then_some(&self.openssl_ca_directory)
     }
 
     fn remove_openssl_ca(&self) -> Result<(), platform::PlatformError> {

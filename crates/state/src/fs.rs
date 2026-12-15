@@ -1,8 +1,15 @@
 use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::PathBuf;
 use std::time::SystemTime;
 
 use camino::{Utf8Path, Utf8PathBuf};
+pub(crate) use pv_fs::create_dir_all;
+pub use pv_fs::{
+    delete_dir_all, path_entry_exists, path_is_file, read_bytes, read_optional_to_string,
+    read_to_string, remove_dir_all_if_exists, remove_file, remove_file_if_exists, rename,
+    symlink as symlink_file,
+};
 use pv_fs::{file_mode, metadata, optional, set_mode};
 
 use crate::{PvPaths, StateError, backup};
@@ -44,17 +51,17 @@ pub fn inspect_layout(paths: &PvPaths) -> Result<Vec<LayoutInspection>, StateErr
 }
 
 pub fn migration_backups(paths: &PvPaths) -> Result<Vec<String>, StateError> {
-    backup::migration_backups(paths)
+    Ok(backup::migration_backups(paths)?.into_values().collect())
 }
 
 pub fn remove_daemon_socket(paths: &PvPaths) -> Result<(), StateError> {
     let path = paths.daemon_socket();
 
-    if !path_exists(&path) {
+    if !path.exists() {
         return Ok(());
     }
 
-    remove_file(&path)
+    Ok(remove_file(&path)?)
 }
 
 pub fn write_sensitive_file(path: &Utf8Path, content: &str) -> Result<(), StateError> {
@@ -193,14 +200,6 @@ pub fn write_new_file(path: &Utf8Path, content: &str) -> Result<(), StateError> 
         .map_err(|source| StateError::filesystem(temporary, source))
 }
 
-pub fn read_to_string(path: &Utf8Path) -> Result<String, StateError> {
-    Ok(pv_fs::read_to_string(path)?)
-}
-
-pub fn read_bytes(path: &Utf8Path) -> Result<Vec<u8>, StateError> {
-    Ok(pv_fs::read_bytes(path)?)
-}
-
 #[expect(
     clippy::disallowed_methods,
     reason = "PV filesystem helper owns path canonicalization"
@@ -209,10 +208,14 @@ pub fn canonicalize(path: &Utf8Path) -> Result<Utf8PathBuf, StateError> {
     let canonical =
         std::fs::canonicalize(path).map_err(|source| StateError::filesystem(path, source))?;
 
-    Utf8PathBuf::from_path_buf(canonical).map_err(|canonical| {
+    utf8_path(canonical, "path is not valid UTF-8")
+}
+
+fn utf8_path(path: PathBuf, message: &'static str) -> Result<Utf8PathBuf, StateError> {
+    Utf8PathBuf::from_path_buf(path).map_err(|path| {
         StateError::filesystem(
-            canonical.to_string_lossy().as_ref(),
-            io::Error::new(io::ErrorKind::InvalidData, "path is not valid UTF-8"),
+            path.to_string_lossy().as_ref(),
+            io::Error::new(io::ErrorKind::InvalidData, message),
         )
     })
 }
@@ -229,10 +232,6 @@ pub fn modified_at(path: &Utf8Path) -> Result<Option<SystemTime>, StateError> {
             .map_err(|source| pv_fs::Error::new(path, source))
     });
     Ok(optional(modified)?)
-}
-
-pub(crate) fn database_exists(paths: &PvPaths) -> bool {
-    path_exists(paths.db())
 }
 
 pub(crate) fn secure_database_files(paths: &PvPaths) -> Result<(), StateError> {
@@ -276,35 +275,6 @@ fn ensure_parent_dir(path: &Utf8Path) -> Result<(), StateError> {
     Ok(())
 }
 
-pub(crate) fn create_dir_all(path: &Utf8Path) -> Result<(), StateError> {
-    Ok(pv_fs::create_dir_all(path)?)
-}
-
-pub fn rename(from: &Utf8Path, to: &Utf8Path) -> Result<(), StateError> {
-    Ok(pv_fs::rename(from, to)?)
-}
-
-pub fn remove_file(path: &Utf8Path) -> Result<(), StateError> {
-    Ok(pv_fs::remove_file(path)?)
-}
-
-pub fn read_optional_to_string(path: &Utf8Path) -> Result<Option<String>, StateError> {
-    Ok(pv_fs::read_optional_to_string(path)?)
-}
-
-pub fn remove_file_if_exists(path: &Utf8Path) -> Result<(), StateError> {
-    Ok(pv_fs::remove_file_if_exists(path)?)
-}
-
-/// Returns whether the directory was present.
-pub fn remove_dir_all_if_exists(path: &Utf8Path) -> Result<bool, StateError> {
-    Ok(pv_fs::remove_dir_all_if_exists(path)?)
-}
-
-pub fn delete_dir_all(path: &Utf8Path) -> Result<(), StateError> {
-    Ok(pv_fs::delete_dir_all(path)?)
-}
-
 fn ensure_mode(path: &Utf8Path, expected: u32) -> Result<(), StateError> {
     if file_mode(path)? != expected {
         set_mode(path, expected)?;
@@ -337,14 +307,6 @@ fn validate_owner(path: &Utf8Path) -> Result<(), StateError> {
     })
 }
 
-pub fn path_exists(path: &Utf8Path) -> bool {
-    path.exists()
-}
-
-pub fn path_entry_exists(path: &Utf8Path) -> Result<bool, StateError> {
-    Ok(pv_fs::path_entry_exists(path)?)
-}
-
 /// The root of the Git checkout holding `path`: the nearest directory, `path` included, with a
 /// `.git` entry. A main checkout's `.git` is a directory; a linked worktree's or a submodule's is a
 /// file.
@@ -358,61 +320,21 @@ pub fn git_checkout_root(path: &Utf8Path) -> Result<Option<&Utf8Path>, StateErro
     Ok(None)
 }
 
-pub fn path_is_file(path: &Utf8Path) -> Result<bool, StateError> {
-    Ok(pv_fs::path_is_file(path)?)
-}
-
 pub fn path_is_directory(path: &Utf8Path) -> Result<bool, StateError> {
     Ok(optional(pv_fs::symlink_metadata(path))?.is_some_and(|entry| entry.is_dir()))
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV filesystem helper owns direct filesystem access"
-)]
 pub fn read_link(path: &Utf8Path) -> Result<Utf8PathBuf, StateError> {
-    let target = std::fs::read_link(path).map_err(|source| StateError::filesystem(path, source))?;
-
-    Utf8PathBuf::from_path_buf(target).map_err(|path| {
-        StateError::filesystem(
-            path.to_string_lossy().as_ref(),
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "symlink target is not valid UTF-8",
-            ),
-        )
-    })
+    utf8_path(pv_fs::read_link(path)?, "symlink target is not valid UTF-8")
 }
 
-pub fn symlink_file(target: &Utf8Path, link: &Utf8Path) -> Result<(), StateError> {
-    Ok(pv_fs::symlink(target, link)?)
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV filesystem helper owns direct directory reads"
-)]
 pub fn read_dir_paths(path: &Utf8Path) -> Result<Vec<Utf8PathBuf>, StateError> {
-    let entries = match std::fs::read_dir(path) {
-        Ok(entries) => entries,
-        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(source) => return Err(StateError::filesystem(path, source)),
+    let Some(entries) = optional(pv_fs::read_dir(path))? else {
+        return Ok(Vec::new());
     };
-    let mut paths = Vec::new();
-
-    for entry in entries {
-        let entry = entry.map_err(|source| StateError::filesystem(path, source))?;
-        let path = entry.path();
-        let path = Utf8PathBuf::from_path_buf(path).map_err(|path| {
-            StateError::filesystem(
-                path.to_string_lossy().as_ref(),
-                io::Error::new(io::ErrorKind::InvalidData, "path is not valid UTF-8"),
-            )
-        })?;
-        paths.push(path);
-    }
-
-    Ok(paths)
+    entries
+        .map(|entry| utf8_path(entry?.path(), "path is not valid UTF-8"))
+        .collect()
 }
 
 fn display_path(paths: &PvPaths, path: &Utf8Path) -> String {

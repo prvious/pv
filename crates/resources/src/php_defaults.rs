@@ -73,5 +73,6 @@ fn ensure_php_ini_path(path: &Utf8Path) -> Result<(), StateError> {
         });
     }
 
-    fs::read_to_string(path).map(drop)
+    fs::read_to_string(path)?;
+    Ok(())
 }

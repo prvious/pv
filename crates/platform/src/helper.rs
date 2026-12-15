@@ -1382,8 +1382,7 @@ fn publish_staged_ca(
 ) -> Result<(), PlatformError> {
     validate_fingerprint(fingerprint)?;
     let certificate_path = owner_ca_certificate_path(owner_uid)?;
-    let pem = state::fs::read_to_string(&certificate_path)
-        .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?;
+    let pem = state::fs::read_to_string(&certificate_path)?;
     let der = certificate_der_from_pem(&pem).map_err(|_| PlatformError::X509)?;
     let local = LocalCaMetadata::from_certificate_der(&der)?;
     if local.fingerprint != fingerprint || !is_pv_ca_metadata(&local) {
@@ -1395,8 +1394,7 @@ fn publish_staged_ca(
     let root_candidate = Utf8Path::new(HELPER_CA_CANDIDATE_PATH);
     write_root_work_file(root_candidate, &certificate_pem(der))?;
     let result = (|| {
-        let staged_pem = state::fs::read_to_string(root_candidate)
-            .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?;
+        let staged_pem = state::fs::read_to_string(root_candidate)?;
         let staged = LocalCaMetadata::from_certificate_pem(&staged_pem)?;
         if staged != local {
             return Err(PlatformError::SystemIntegration(

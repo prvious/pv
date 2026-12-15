@@ -1244,7 +1244,7 @@ async fn pause(hooks: &MonitorHooks, point: MonitorPause) {
     if let Some((reached, resume)) = pause_files(hooks, point) {
         announce(&reached);
         for _poll in 0..PAUSE_POLLS {
-            if fs::path_exists(&resume) {
+            if resume.exists() {
                 return;
             }
             clock::poll(POLL_INTERVAL).await;
@@ -1257,7 +1257,7 @@ fn pause_blocking(hooks: &MonitorHooks, point: MonitorPause) {
     if let Some((reached, resume)) = pause_files(hooks, point) {
         announce(&reached);
         for _poll in 0..PAUSE_POLLS {
-            if fs::path_exists(&resume) {
+            if resume.exists() {
                 return;
             }
             clock::poll_blocking(POLL_INTERVAL);
@@ -1328,35 +1328,26 @@ fn read_record(paths: &PvPaths, subject: &str) -> Result<Option<MonitorRecord>, 
 /// The monitor record at `path`, refusing one written under another protocol version: its
 /// identities and stop policy may not mean what this version reads them as.
 fn read_record_at(path: Utf8PathBuf) -> Result<Option<MonitorRecord>, DaemonError> {
-    match fs::read_bytes(&path) {
-        Ok(content) => {
-            let corrupt = |source| DaemonError::CorruptMonitorRecord {
-                path: path.clone(),
-                source,
-            };
-            let record: serde_json::Value = serde_json::from_slice(&content).map_err(corrupt)?;
-            if let Some(version) = record["version"].as_u64()
-                && version != u64::from(PROTOCOL_VERSION)
-            {
-                return Err(DaemonError::IncompatibleMonitorRecord { path, version });
-            }
-
-            Ok(Some(serde_json::from_value(record).map_err(corrupt)?))
-        }
-        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(None)
-        }
-        Err(error) => Err(error.into()),
+    let Some(content) = pv_fs::optional(fs::read_bytes(&path))? else {
+        return Ok(None);
+    };
+    let corrupt = |source| DaemonError::CorruptMonitorRecord {
+        path: path.clone(),
+        source,
+    };
+    let record: serde_json::Value = serde_json::from_slice(&content).map_err(corrupt)?;
+    if let Some(version) = record["version"].as_u64()
+        && version != u64::from(PROTOCOL_VERSION)
+    {
+        return Err(DaemonError::IncompatibleMonitorRecord { path, version });
     }
+
+    Ok(Some(serde_json::from_value(record).map_err(corrupt)?))
 }
 
 fn remove_monitor_dir(paths: &PvPaths, subject: &str) -> Result<(), DaemonError> {
-    match fs::delete_dir_all(&paths.monitor_dir(subject)) {
-        Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(())
-        }
-        result => Ok(result?),
-    }
+    fs::remove_dir_all_if_exists(&paths.monitor_dir(subject))?;
+    Ok(())
 }
 
 fn reservation_error(subject: &str, error: StateError) -> DaemonError {

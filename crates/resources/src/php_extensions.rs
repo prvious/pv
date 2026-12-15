@@ -88,12 +88,10 @@ pub fn read_php_extension_metadata(
     resource: &str,
 ) -> Result<Vec<PhpExtensionModule>> {
     let path = artifact_root.join(PHP_EXTENSION_METADATA_PATH);
-    if !fs::path_entry_exists(&path).map_err(|error| resources_error_from_state(error, resource))? {
+    if !fs::path_entry_exists(&path)? {
         return Ok(Vec::new());
     }
-
-    let source =
-        fs::read_to_string(&path).map_err(|error| resources_error_from_state(error, resource))?;
+    let source = fs::read_to_string(&path)?;
     let raw_modules =
         serde_json::from_str::<Vec<RawPhpExtensionModule>>(&source).map_err(|error| {
             ResourcesError::InvalidArtifactLayout {
@@ -113,9 +111,7 @@ pub fn read_php_extension_metadata(
             });
         }
         let module_path = artifact_root.join(&module.relative_path);
-        if !fs::path_is_file(&module_path)
-            .map_err(|error| resources_error_from_state(error, resource))?
-        {
+        if !fs::path_is_file(&module_path)? {
             return Err(ResourcesError::InvalidArtifactLayout {
                 resource: resource.to_string(),
                 reason: format!("PHP extension module `{module_path}` is missing"),

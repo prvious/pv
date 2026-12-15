@@ -209,7 +209,7 @@ pub fn install_monitor(paths: &PvPaths) -> Result<()> {
     state::fs::rename(&temporary, &active)?;
     // A test that set its own hooks keeps them.
     let hooks_path = paths.home().join("pv-monitor-hooks.json");
-    if !state::fs::path_exists(&hooks_path) {
+    if !hooks_path.exists() {
         let hooks = serde_json::json!({ "lifeline_fd": lifeline::test_process_read_fd()? });
         write_fixture(&hooks_path, &hooks.to_string())?;
     }

@@ -280,7 +280,7 @@ fn doctor_is_read_only() -> anyhow::Result<()> {
 
     let output = run_pv(&["doctor"], &environment)?;
 
-    assert!(!state::fs::path_exists(paths.root()));
+    assert!(!paths.root().exists());
     assert_doctor_snapshot("doctor_is_read_only", tempdir.path(), output);
 
     Ok(())

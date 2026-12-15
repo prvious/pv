@@ -122,6 +122,16 @@ pub enum PlatformError {
     },
 }
 
+pub(crate) fn integration_error(error: impl std::fmt::Display) -> PlatformError {
+    PlatformError::SystemIntegration(error.to_string())
+}
+
+impl From<pv_fs::Error> for PlatformError {
+    fn from(error: pv_fs::Error) -> Self {
+        integration_error(error)
+    }
+}
+
 #[cfg(target_os = "linux")]
 impl From<zbus::Error> for PlatformError {
     fn from(error: zbus::Error) -> Self {

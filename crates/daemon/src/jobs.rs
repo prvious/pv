@@ -3057,7 +3057,7 @@ pub(crate) mod tests {
         let status = env_status(&database, project)?.unwrap();
         if failed {
             assert_eq!(status, ProjectEnvObservedStatus::Failed);
-            assert!(!state::fs::path_exists(&project.path.join(".env")));
+            assert!(!project.path.join(".env").exists());
             assert!(database.managed_resource_tracks()?.iter().all(|track| {
                 !matches!(track.resource_name.as_str(), "php" | "frankenphp")
                     || track.current_artifact_path.is_none()
@@ -3168,7 +3168,7 @@ pub(crate) mod tests {
                     env_status(&database, &project)?,
                     Some(ProjectEnvObservedStatus::Failed)
                 );
-                assert!(!state::fs::path_exists(&project.path.join(".env")));
+                assert!(!project.path.join(".env").exists());
             } else {
                 result?;
                 assert_eq!(
@@ -3204,9 +3204,7 @@ pub(crate) mod tests {
         assert!(
             matches!(result, Err(DaemonError::ManagedResourceCommand(ManagedResourceCommandError::Resources(ResourcesError::InvalidArtifactLayout { resource, .. }))) if resource == "caddy")
         );
-        assert!(!state::fs::path_exists(
-            &paths.resources().join("caddy/2/current")
-        ));
+        assert!(!paths.resources().join("caddy/2/current").exists());
         Ok(())
     }
 
@@ -3586,7 +3584,11 @@ pub(crate) mod tests {
             "staged apply must retain the missing-artifact cause, got {source:?}"
         );
         assert!(
-            !state::fs::path_exists(&paths.resources().join("mailpit").join(MAILPIT_TEST_TRACK)),
+            !paths
+                .resources()
+                .join("mailpit")
+                .join(MAILPIT_TEST_TRACK)
+                .exists(),
             "staged apply must not install the missing artifact"
         );
 

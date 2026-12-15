@@ -596,7 +596,7 @@ const SECOND: Migration = Migration::new(
 );
 
 #[test]
-fn migration_backups_are_created_only_when_pending_migrations_exist() -> Result<()> {
+fn migration_backup_includes_committed_wal_pages_only_when_migrations_are_pending() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
     let mut settings = Settings::clone_current();
     settings.add_filter(
@@ -605,43 +605,29 @@ fn migration_backups_are_created_only_when_pending_migrations_exist() -> Result<
     );
     let _settings = settings.bind_to_scope();
 
-    open_with_migrations(&paths, &[FIRST])?;
-    assert_debug_snapshot!("after_first_open", state::fs::migration_backups(&paths)?);
-    open_with_migrations(&paths, &[FIRST, SECOND])?;
-    assert_debug_snapshot!("after_second_open", state::fs::migration_backups(&paths)?);
-
-    let existing = state::fs::migration_backups(&paths)?;
-    open_with_migrations(&paths, &[FIRST, SECOND])?;
-    assert_eq!(state::fs::migration_backups(&paths)?, existing);
-    Ok(())
-}
-
-#[test]
-fn migration_backup_includes_committed_wal_pages() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
     let mut database = open_with_migrations(&paths, &[FIRST])?;
+    assert_debug_snapshot!("after_first_open", state::fs::migration_backups(&paths)?);
+    // Keep the writer open so the committed row is still in the WAL at backup time.
     state::testing::transaction(&mut database, |transaction| {
-        transaction.execute(
-            "INSERT INTO first_table (id, value) VALUES (?1, ?2)",
-            params!["row_1", "from_wal"],
-        )?;
-
-        Ok(())
+        transaction.execute_batch("INSERT INTO first_table (id, value) VALUES ('row_1','from_wal')")
     })?;
-
     open_with_migrations(&paths, &[FIRST, SECOND])?;
-
-    let backup_names = state::fs::migration_backups(&paths)?;
-    let backup_name = backup_names.first().context("missing migration backup")?;
-    let backup_connection = Connection::open(paths.root().join(backup_name))?;
-    let backed_up_rows = backup_connection.query_row(
-        "SELECT COUNT(*) FROM first_table WHERE value = ?1",
-        params!["from_wal"],
+    let existing = state::fs::migration_backups(&paths)?;
+    assert_debug_snapshot!("after_second_open", existing);
+    let backup = Connection::open(paths.root().join(&existing[0]))?;
+    let backed_up_rows = backup.query_row(
+        "SELECT COUNT(*) FROM first_table WHERE value = 'from_wal'",
+        [],
         |row| row.get::<_, i64>(0),
     )?;
+    assert_debug_snapshot!(
+        "migration_backup_includes_committed_wal_pages",
+        backed_up_rows
+    );
 
-    assert_debug_snapshot!(backed_up_rows);
-
+    drop(database);
+    open_with_migrations(&paths, &[FIRST, SECOND])?;
+    assert_eq!(state::fs::migration_backups(&paths)?, existing);
     Ok(())
 }
 
@@ -653,10 +639,21 @@ fn migration_backup_retention_keeps_the_latest_five_backups() -> Result<()> {
         "pv.db.manual.bak",
         "pv.db.00000000-manual.bak",
         "pv.db.not-a-timestamp.bak",
+        "pv.db.20000101-120000-0.bak",
+        "pv.db.20000101-120000-01.bak",
+        "pv.db.20000101-120000-+1.bak",
     ];
-    for manual_backup_name in manual_backup_names {
-        Connection::open(paths.root().join(manual_backup_name))?;
+    let same_second =
+        ["", "-1", "-2", "-3", "-10"].map(|suffix| format!("pv.db.20000101-120000{suffix}.bak"));
+    for name in same_second
+        .iter()
+        .rev()
+        .map(String::as_str)
+        .chain(manual_backup_names)
+    {
+        Connection::open(paths.root().join(name))?;
     }
+    assert_eq!(state::fs::migration_backups(&paths)?, same_second);
 
     let migrations = [
         Migration::new(1, "m1", "CREATE TABLE m1 (id TEXT PRIMARY KEY);"),

@@ -255,10 +255,10 @@ fn assert_resource_matrix_evidence(paths: &PvPaths, project: &ProjectRecord) -> 
             bail!("expected running runtime status for `{resource}`; states: {runtime_states:#?}");
         }
 
-        if !state::fs::path_exists(&paths.resource_runtime_metadata(resource, track)) {
+        if !paths.resource_runtime_metadata(resource, track).exists() {
             bail!("expected runtime metadata for `{resource}`");
         }
-        if !state::fs::path_exists(&paths.resource_log(resource, track)) {
+        if !paths.resource_log(resource, track).exists() {
             bail!("expected runtime log for `{resource}`");
         }
     }

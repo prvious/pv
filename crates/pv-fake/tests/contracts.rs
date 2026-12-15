@@ -486,7 +486,7 @@ fn mysqld_fake_requires_no_defaults_as_its_first_argument() -> Result<()> {
     let misordered_code = wait_for_exit(&mut process)?.code();
 
     assert_eq!(misordered_code, Some(1));
-    assert!(!state::fs::path_exists(&misordered.join("data")));
+    assert!(!misordered.join("data").exists());
 
     Ok(())
 }

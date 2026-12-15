@@ -445,7 +445,7 @@ impl DaemonStatus {
         let daemon_registration_path = super::daemon::daemon_registration_path(environment)?;
         let registration =
             platform::inspect_daemon_registration_file(&daemon_registration_path, None);
-        let socket = if !state::fs::path_exists(&paths.daemon_socket()) {
+        let socket = if !paths.daemon_socket().exists() {
             "missing"
         } else {
             match block_on(health(paths)) {

@@ -22,6 +22,7 @@ use super::{
 };
 use crate::PlatformError;
 use crate::clock::{self, Limit};
+use crate::error::integration_error;
 use crate::systemd::{
     self, is_method_error, read_owned_unit, remove_leftover_candidate, system_manager, unit_job,
     within, write_owned_unit,
@@ -309,8 +310,7 @@ async fn observe(
     let resolved = resolved_manager(&connection, allow_resolved_activation).await?;
     observation.routing_domains = resolved.get_property("Domains").await.map_err(bus_error)?;
     if let Some(link) = pv_link(&observation.links) {
-        let index = i32::try_from(link.header.index)
-            .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?;
+        let index = i32::try_from(link.header.index).map_err(integration_error)?;
         if let Some((settings, scopes_mask)) = read_link_settings(&resolved, index).await? {
             observation.link_settings = Some(settings);
             observation.scopes_mask = scopes_mask;
@@ -320,8 +320,8 @@ async fn observe(
 }
 
 async fn observe_owned() -> Result<(Connection, Observation), PlatformError> {
-    let unit_content = state::fs::read_optional_to_string(Utf8Path::new(SYSTEM_RESOLVER_TEST_PATH))
-        .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?;
+    let unit_content =
+        state::fs::read_optional_to_string(Utf8Path::new(SYSTEM_RESOLVER_TEST_PATH))?;
     let mut observation =
         with_netlink(|handle| async move { query_network(&handle).await }).await?;
     let systemd = system_manager().await.map_err(bus_error)?;
@@ -544,8 +544,7 @@ pub fn start_resolver_link(port: u16) -> Result<(), PlatformError> {
                 .execute()
                 .await
                 .map_err(netlink_error)?;
-            let resolved_index = i32::try_from(index)
-                .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?;
+            let resolved_index = i32::try_from(index).map_err(integration_error)?;
             // Older resolved treats networkd's temporary initialized state as managed,
             // then clears bus settings when the link becomes unmanaged.
             wait_for_networkd_initialization(resolved.connection(), resolved_index).await?;
@@ -627,8 +626,7 @@ async fn stop_link(connection: &Connection) -> Result<(), PlatformError> {
             return Ok(());
         };
         let index = link.header.index;
-        let resolved_index = i32::try_from(index)
-            .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?;
+        let resolved_index = i32::try_from(index).map_err(integration_error)?;
         let bus = DBusProxy::new(connection).await.map_err(bus_error)?;
         if bus
             .name_has_owner(
@@ -701,8 +699,7 @@ pub(crate) fn remove_resolver_config_privileged() -> Result<(), PlatformError> {
         // Stopping an inactive or missing unit does not execute ExecStop. Clean up
         // a retained owned link through the same native path as dns-link down.
         stop_link(&connection).await?;
-        state::fs::remove_file_if_exists(path)
-            .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?;
+        state::fs::remove_file_if_exists(path)?;
         reload_units(&manager).await
     })
 }

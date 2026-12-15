@@ -15,6 +15,7 @@ use super::macos::{
 };
 use crate::ca::{certificate_der_from_pem, certificate_pem, is_pv_ca_metadata};
 use crate::command::run_system_command_output_with_timeout;
+use crate::error::integration_error;
 use crate::{LocalCaMetadata, PlatformError};
 
 pub const OPENSSL_CA_DIRECTORY: &str = "/etc/ssl/certs";
@@ -54,7 +55,7 @@ pub(crate) fn publish(
     publication: Publication,
     keychain: &impl SystemCaTrust,
 ) -> Result<(), PlatformError> {
-    let pem = state::fs::read_to_string(certificate).map_err(integration_error)?;
+    let pem = state::fs::read_to_string(certificate)?;
     let der = certificate_der_from_pem(&pem).map_err(|_| PlatformError::X509)?;
     let metadata = LocalCaMetadata::from_certificate_der(&der)?;
     if metadata.fingerprint != fingerprint || !is_pv_ca_metadata(&metadata) {
@@ -188,7 +189,7 @@ fn find_slot(directory: &Utf8Path, hash: &str, fingerprint: &str) -> Result<Slot
     // OpenSSL stops at the first gap, so an otherwise matching entry after a gap is ineffective.
     for suffix in 0..=i32::MAX {
         let path = directory.join(format!("{hash}.{suffix}"));
-        if !state::fs::path_entry_exists(&path).map_err(integration_error)? {
+        if !state::fs::path_entry_exists(&path)? {
             return Ok(Slot::Free(path));
         }
         if matches_fingerprint(&path, fingerprint)? {
@@ -200,7 +201,7 @@ fn find_slot(directory: &Utf8Path, hash: &str, fingerprint: &str) -> Result<Slot
 
 fn matches_fingerprint(path: &Utf8Path, fingerprint: &str) -> Result<bool, PlatformError> {
     // PV publishes a regular PEM file. Symlinks and other directories' formats belong to others.
-    if !state::fs::path_is_file(path).map_err(integration_error)? {
+    if !state::fs::path_is_file(path)? {
         return Ok(false);
     }
     Ok(pv_ca_fingerprint_at(CWD, path.as_str())
@@ -285,10 +286,6 @@ fn path_error(path: &Utf8Path, error: impl std::fmt::Display) -> PlatformError {
     integration_error(format!("{path}: {error}"))
 }
 
-fn integration_error(error: impl std::fmt::Display) -> PlatformError {
-    PlatformError::SystemIntegration(error.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use camino_tempfile::tempdir;
@@ -370,7 +367,7 @@ mod tests {
                     "admin trust settings were not cleared before applying trust".to_owned(),
                 ));
             }
-            let pem = state::fs::read_to_string(certificate).map_err(super::integration_error)?;
+            let pem = state::fs::read_to_string(certificate)?;
             let der = super::certificate_der_from_pem(&pem).map_err(super::integration_error)?;
             self.certificate.replace(Some(certificate_from_der(&der)?));
             self.settings

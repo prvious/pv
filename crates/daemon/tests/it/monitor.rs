@@ -94,7 +94,7 @@ async fn monitor_runs_a_runtime_through_stop_and_release() -> Result<()> {
     assert_eq!(stopped.stop, Some(STOP));
     assert_eq!(stopped.exit, Some(MonitorExit::Code(0)));
     assert_eq!(stopped.cleanup, MonitorCleanup::Complete);
-    assert!(!state::fs::path_exists(&harness.monitor_dir()));
+    assert!(!harness.monitor_dir().exists());
     assert!(harness.reservation_is_free()?);
     let record = serde_json::to_string_pretty(&record)?;
     harness.snapshot(|| assert_snapshot!(record));
@@ -163,7 +163,7 @@ async fn monitor_start_reports_a_missing_command_and_leaves_no_instance() -> Res
         bail!("expected a startup failure, got {started:?}");
     };
     harness.snapshot(|| assert_snapshot!(message));
-    assert!(!state::fs::path_exists(&harness.monitor_dir()));
+    assert!(!harness.monitor_dir().exists());
     assert!(harness.reservation_is_free()?);
 
     Ok(())
@@ -189,7 +189,7 @@ async fn gate_death_before_exec_is_a_startup_failure() -> Result<()> {
     };
     harness.snapshot(|| assert_snapshot!(message));
     assert!(fake.events()?.is_empty());
-    assert!(!state::fs::path_exists(&harness.monitor_dir()));
+    assert!(!harness.monitor_dir().exists());
     assert!(harness.reservation_is_free()?);
     Ok(())
 }
@@ -247,7 +247,7 @@ async fn monitor_retains_an_exit_nobody_was_connected_for() -> Result<()> {
     assert_eq!(exited.exit, Some(MonitorExit::Code(7)));
     assert_eq!(exited.stop, None);
     assert_eq!(exited.cleanup, MonitorCleanup::Complete);
-    assert!(!state::fs::path_exists(&harness.monitor_dir()));
+    assert!(!harness.monitor_dir().exists());
 
     Ok(())
 }
@@ -440,7 +440,7 @@ async fn monitor_keeps_its_records_when_group_cleanup_is_unproven() -> Result<()
 
     let stopped = daemon::stop_monitor(&harness.paths, SUBJECT, STOP).await?;
     let release = daemon::release_monitor(&harness.paths, SUBJECT).await;
-    let records_kept = state::fs::path_exists(&harness.monitor_dir().join("monitor.json"));
+    let records_kept = harness.monitor_dir().join("monitor.json").exists();
     let leader_held = platform::process_is_zombie(started.runtime_pid)?;
     kill(started.monitor_pid, Signal::KILL)?;
     wait_until(|| harness.reservation_is_free()).await?;
@@ -457,7 +457,7 @@ async fn monitor_keeps_its_records_when_group_cleanup_is_unproven() -> Result<()
     ));
     assert!(records_kept);
     assert!(leader_held);
-    assert!(!state::fs::path_exists(&harness.monitor_dir()));
+    assert!(!harness.monitor_dir().exists());
 
     Ok(())
 }
@@ -475,7 +475,7 @@ async fn monitor_death_during_startup_starts_nothing_and_is_recovered() -> Resul
             matches!(started, Err(DaemonError::MonitorStartupFailed { .. })),
             "{point:?}: {started:?}"
         );
-        assert!(!state::fs::path_exists(&harness.monitor_dir()), "{point:?}");
+        assert!(!harness.monitor_dir().exists(), "{point:?}");
         assert!(fake.events()?.is_empty(), "{point:?}");
     }
 
@@ -505,7 +505,7 @@ async fn recovery_refuses_a_live_monitor_and_stops_a_killed_monitors_runtime() -
     wait_until(|| Ok(!process_is_alive(started.runtime_pid)?)).await?;
 
     assert_eq!(signals(&fake)?, ["SIGTERM"]);
-    assert!(!state::fs::path_exists(&harness.monitor_dir()));
+    assert!(!harness.monitor_dir().exists());
 
     Ok(())
 }
@@ -536,11 +536,11 @@ async fn recovery_never_signals_a_changed_foreign_or_previous_boot_runtime() -> 
         "00000000-0000-0000-0000-000000000001",
     )?;
     let previous_boot_recovery = daemon::recover_monitor(&harness.paths, SUBJECT).await;
-    let previous_boot_records = state::fs::path_exists(&harness.monitor_dir());
+    let previous_boot_records = harness.monitor_dir().exists();
     // The exact runtime identity from this boot, but written by another protocol version.
     harness.write_record(2, pid, &serde_json::json!(birth), &current_boot)?;
     let foreign_recovery = daemon::recover_monitor(&harness.paths, SUBJECT).await;
-    let foreign_records = state::fs::path_exists(&harness.monitor_dir().join("monitor.json"));
+    let foreign_records = harness.monitor_dir().join("monitor.json").exists();
     let record_path = harness.monitor_dir().join("monitor.json");
     for corrupt_record in [
         br#"{"version":1,"boot_session_id":"#.as_slice(),
@@ -642,7 +642,7 @@ async fn closed_lifeline_stops_the_runtime_and_releases_the_monitor() -> Result<
 
     // The controller dies.
     drop::<OwnedFd>(write);
-    wait_until(|| Ok(!state::fs::path_exists(&harness.monitor_dir()))).await?;
+    wait_until(|| Ok(!harness.monitor_dir().exists())).await?;
     wait_until(|| harness.reservation_is_free()).await?;
 
     assert_eq!(signals(&fake)?, ["SIGTERM"]);
@@ -663,7 +663,7 @@ async fn overlong_socket_paths_are_rejected_before_anything_starts() -> Result<(
         started,
         Err(DaemonError::MonitorSocketPathTooLong { limit: 103, .. })
     ));
-    assert!(!state::fs::path_exists(&paths.monitors()));
+    assert!(!paths.monitors().exists());
 
     Ok(())
 }
@@ -685,7 +685,7 @@ async fn symlinked_logs_are_rejected_before_the_runtime_starts() -> Result<()> {
     ));
     assert_eq!(state::fs::read_to_string(&target)?, "");
     assert!(fake.events()?.is_empty());
-    assert!(!state::fs::path_exists(&harness.monitor_dir()));
+    assert!(!harness.monitor_dir().exists());
 
     Ok(())
 }
@@ -708,7 +708,7 @@ async fn held_rotation_still_lets_the_monitor_exit() -> Result<()> {
     daemon::release_monitor(&harness.paths, SUBJECT).await?;
 
     assert!(harness.reservation_is_free()?);
-    assert!(!state::fs::path_exists(&harness.monitor_dir()));
+    assert!(!harness.monitor_dir().exists());
 
     Ok(())
 }
@@ -864,7 +864,7 @@ impl Harness {
     /// Waits for the monitor or gate to pause at `point`, and returns the paused pid.
     async fn reached(&self, point: MonitorPause) -> Result<u32> {
         let reached = self.pause_file(point, "reached")?;
-        wait_until(|| Ok(state::fs::path_exists(&reached))).await?;
+        wait_until(|| Ok(reached.exists())).await?;
 
         Ok(state::fs::read_to_string(&reached)?.trim().parse()?)
     }
@@ -1019,7 +1019,7 @@ async fn advance_monitor_clock(directory: &Utf8Path, stage: &str, expected_ms: u
     let request = directory.join(stage);
     state::fs::write_sensitive_file(&request, "")?;
     let elapsed = request.with_extension("elapsed");
-    wait_until(|| Ok(state::fs::path_exists(&elapsed))).await?;
+    wait_until(|| Ok(elapsed.exists())).await?;
     assert_eq!(
         state::fs::read_to_string(&elapsed)?.parse::<u64>()?,
         expected_ms

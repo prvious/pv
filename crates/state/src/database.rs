@@ -13,7 +13,7 @@ use rusqlite::{
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{self, MAX_DNS_LABEL_LENGTH, slugify};
-use crate::{PvPaths, StateError, fs, migrations};
+use crate::{PvPaths, StateError, fs, migrations, timestamp};
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 const RECENT_JOB_LIMIT: i64 = 100;
@@ -420,13 +420,6 @@ impl ProjectMode {
         }
     }
 
-    const fn as_database(self) -> i64 {
-        match self {
-            Self::Served => 1,
-            Self::ResourceOnly => 0,
-        }
-    }
-
     fn from_database(serves_http: i64) -> Result<Self, StateError> {
         match serves_http {
             1 => Ok(Self::Served),
@@ -717,7 +710,7 @@ impl Database {
     }
 
     pub fn open_read_only(paths: &PvPaths) -> Result<Option<Self>, StateError> {
-        if !fs::database_exists(paths) {
+        if !paths.db().exists() {
             return Ok(None);
         }
 
@@ -747,7 +740,7 @@ impl Database {
     ) -> Result<Self, StateError> {
         fs::ensure_layout(paths)?;
 
-        let database_existed = fs::database_exists(paths);
+        let database_existed = paths.db().exists();
         let mut connection = Connection::open(paths.db())?;
         fs::secure_database_files(paths)?;
         configure_connection(&connection)?;
@@ -3250,7 +3243,7 @@ fn validate_link_project_input(
     mode: ProjectMode,
 ) -> Result<(), StateError> {
     validate_project_path("path", &input.path)?;
-    validate_original_project_path(&input.original_path)?;
+    validate_absolute_project_path("original path", &input.original_path)?;
     validate_project_path("config path", &input.config_path)?;
     if mode == ProjectMode::Served {
         validate_project_hostname(&input.primary_hostname)?;
@@ -3289,10 +3282,10 @@ fn invalid_php_runtime(php_runtime: &str) -> StateError {
     }
 }
 
-fn validate_original_project_path(path: &Utf8Path) -> Result<(), StateError> {
+fn validate_absolute_project_path(kind: &'static str, path: &Utf8Path) -> Result<(), StateError> {
     if !path.is_absolute() {
         return Err(StateError::InvalidProjectPath {
-            kind: "original path",
+            kind,
             path: path.to_path_buf(),
             reason: "path must be absolute",
         });
@@ -3302,14 +3295,7 @@ fn validate_original_project_path(path: &Utf8Path) -> Result<(), StateError> {
 }
 
 fn validate_project_path(kind: &'static str, path: &Utf8Path) -> Result<(), StateError> {
-    if !path.is_absolute() {
-        return Err(StateError::InvalidProjectPath {
-            kind,
-            path: path.to_path_buf(),
-            reason: "path must be absolute",
-        });
-    }
-
+    validate_absolute_project_path(kind, path)?;
     if path
         .components()
         .any(|component| matches!(component, Utf8Component::CurDir | Utf8Component::ParentDir))
@@ -3366,7 +3352,7 @@ fn insert_project(
         params![
             project_id,
             project_slug,
-            mode.as_database(),
+            mode == ProjectMode::Served,
             input.path.as_str(),
             input.original_path.as_str(),
             input.primary_hostname.as_str(),
@@ -3414,7 +3400,7 @@ fn update_project_link(
         WHERE id = ?7",
         params![
             input.primary_hostname.as_str(),
-            mode.as_database(),
+            mode == ProjectMode::Served,
             input.original_path.as_str(),
             input.config_path.as_str(),
             input.desired_php_track.as_deref(),
@@ -4153,11 +4139,4 @@ fn start_job_in_transaction(
         summary: summary.map(str::to_string),
         error: None,
     })
-}
-
-fn timestamp() -> Result<String, StateError> {
-    let format =
-        time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]Z");
-
-    Ok(time::OffsetDateTime::now_utc().format(format)?)
 }

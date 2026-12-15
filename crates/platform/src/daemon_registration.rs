@@ -81,7 +81,7 @@ pub fn remove_daemon_registration(path: &Utf8Path) -> Result<(), PlatformError> 
 }
 
 fn delete_registration_file(path: &Utf8Path) -> Result<(), PlatformError> {
-    state::fs::remove_file_if_exists(path).map_err(registration_file_error)
+    state::fs::remove_file_if_exists(path).map_err(|error| registration_file_error(error.into()))
 }
 
 fn registration_file_error(error: state::StateError) -> PlatformError {

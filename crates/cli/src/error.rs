@@ -297,3 +297,9 @@ pub(crate) enum ExecuteError {
     #[error("file watcher error: {0}")]
     Watch(#[from] notify::Error),
 }
+
+impl From<pv_fs::Error> for ExecuteError {
+    fn from(error: pv_fs::Error) -> Self {
+        Self::State(error.into())
+    }
+}

@@ -69,10 +69,7 @@ pub(crate) fn run(
     }
 
     if database_existed {
-        backup::database(paths, |backup_path| {
-            connection.execute("VACUUM main INTO ?1", params![backup_path.as_str()])?;
-            Ok(())
-        })?;
+        backup::database(paths, connection)?;
     }
 
     let transaction = connection.transaction()?;

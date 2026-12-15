@@ -7,6 +7,7 @@ use state::fs;
 use super::{KeychainCertificate, KeychainTrustResult, TrustDomainState};
 use crate::ca::{certificate_der_from_pem, is_pv_ca_metadata};
 use crate::command::run_system_command_output_with_timeout;
+use crate::error::integration_error;
 use crate::helper::linux as root_files;
 use crate::helper::{owner_ca_certificate_path, validate_fingerprint};
 use crate::{LocalCaMetadata, PlatformError};
@@ -43,7 +44,7 @@ impl SystemStore {
                 bundle: "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
             },
         ] {
-            if fs::path_is_file(Utf8Path::new(store.tool)).map_err(integration_error)? {
+            if fs::path_is_file(Utf8Path::new(store.tool))? {
                 return Ok(store);
             }
         }
@@ -88,7 +89,7 @@ impl SystemStore {
         if anchors.is_empty() {
             return Ok(Vec::new());
         }
-        let bundle = fs::read_to_string(Utf8Path::new(self.bundle)).map_err(integration_error)?;
+        let bundle = fs::read_to_string(Utf8Path::new(self.bundle))?;
         let certificates = rustls_pemfile::certs(&mut Cursor::new(bundle))
             .collect::<Result<Vec<_>, _>>()
             .map_err(integration_error)?;
@@ -119,17 +120,16 @@ pub(crate) fn apply_system_ca_privileged(
 ) -> Result<(), PlatformError> {
     validate_fingerprint(fingerprint)?;
     let store = SystemStore::detect()?;
-    let pem =
-        fs::read_to_string(&owner_ca_certificate_path(owner_uid)?).map_err(integration_error)?;
+    let pem = fs::read_to_string(&owner_ca_certificate_path(owner_uid)?)?;
     checked_metadata(&pem, Some(fingerprint))?;
     let staged = Utf8Path::new(STAGED_CA);
-    fs::remove_file_if_exists(staged).map_err(integration_error)?;
+    fs::remove_file_if_exists(staged)?;
     root_files::write_root_file(staged, pem.as_bytes(), 0o644)?;
     let result = (|| {
         let staged_pem = read_anchor(staged)?;
         checked_metadata(&staged_pem, Some(fingerprint))?;
         let anchor = store.anchor(fingerprint);
-        if fs::path_entry_exists(&anchor).map_err(integration_error)? {
+        if fs::path_entry_exists(&anchor)? {
             checked_metadata(&read_anchor(&anchor)?, Some(fingerprint))?;
         } else {
             root_files::write_root_file(&anchor, staged_pem.as_bytes(), 0o644)?;
@@ -150,9 +150,9 @@ pub(crate) fn untrust_system_ca_privileged(fingerprint: &str) -> Result<(), Plat
     validate_fingerprint(fingerprint)?;
     let store = SystemStore::detect()?;
     let anchor = store.anchor(fingerprint);
-    if fs::path_entry_exists(&anchor).map_err(integration_error)? {
+    if fs::path_entry_exists(&anchor)? {
         checked_metadata(&read_anchor(&anchor)?, Some(fingerprint))?;
-        fs::remove_file(&anchor).map_err(integration_error)?;
+        fs::remove_file(&anchor)?;
     }
     store.update()
 }
@@ -180,10 +180,6 @@ fn checked_metadata(
     Ok(metadata)
 }
 
-fn integration_error(error: impl std::fmt::Display) -> PlatformError {
-    PlatformError::SystemIntegration(error.to_string())
-}
-
 /// Browser certificate databases prescribed by the Linux integration.
 pub fn browser_ca_databases(
     home: &Utf8Path,
@@ -208,7 +204,7 @@ pub fn browser_ca_databases(
         }
         for profile in fs::read_dir_paths(&root).map_err(integration_error)? {
             if fs::path_is_directory(&profile).map_err(integration_error)?
-                && fs::path_is_file(&profile.join("cert9.db")).map_err(integration_error)?
+                && fs::path_is_file(&profile.join("cert9.db"))?
             {
                 databases.push(profile);
             }
@@ -269,7 +265,7 @@ pub fn inspect_browser_ca_trust(
 ) -> TrustDomainState {
     let inspect = || -> Result<TrustDomainState, PlatformError> {
         let fingerprint = metadata.fingerprint.clone();
-        if !fs::path_is_file(&database.join("cert9.db")).map_err(integration_error)? {
+        if !fs::path_is_file(&database.join("cert9.db"))? {
             return Ok(TrustDomainState::NotTrusted { fingerprint });
         }
         let name = nickname(&fingerprint)?;
@@ -305,10 +301,10 @@ pub fn trust_browser_ca(
     database: &Utf8Path,
     certificate_path: &Utf8Path,
 ) -> Result<(), PlatformError> {
-    let pem = fs::read_to_string(certificate_path).map_err(integration_error)?;
+    let pem = fs::read_to_string(certificate_path)?;
     let metadata = checked_metadata(&pem, None)?;
     let name = nickname(&metadata.fingerprint)?;
-    if !fs::path_is_file(&database.join("cert9.db")).map_err(integration_error)? {
+    if !fs::path_is_file(&database.join("cert9.db"))? {
         fs::ensure_user_dir(database).map_err(integration_error)?;
         certutil(database, &["-N", "--empty-password"])?;
     }
@@ -341,7 +337,7 @@ pub fn trust_browser_ca(
 }
 
 pub fn untrust_browser_ca(database: &Utf8Path) -> Result<(), PlatformError> {
-    if !fs::path_is_file(&database.join("cert9.db")).map_err(integration_error)? {
+    if !fs::path_is_file(&database.join("cert9.db"))? {
         return Ok(());
     }
     let names: Vec<String> = certutil(database, &["-L"])?

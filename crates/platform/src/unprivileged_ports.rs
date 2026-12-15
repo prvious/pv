@@ -6,6 +6,7 @@ use std::io::Read as _;
 use camino::{Utf8Path, Utf8PathBuf};
 
 use crate::PlatformError;
+use crate::error::integration_error;
 use crate::systemd::{read_owned_unit, remove_leftover_candidate, write_owned_unit};
 
 pub const UNPRIVILEGED_PORTS_PATH: &str = "/etc/sysctl.d/99-pv-ports.conf";
@@ -40,10 +41,8 @@ pub enum UnprivilegedPortsState {
 /// Reads PV's file and the live value, unprivileged.
 pub fn inspect_unprivileged_ports() -> UnprivilegedPortsState {
     let inspected = || -> Result<UnprivilegedPortsState, PlatformError> {
-        let present = state::fs::path_is_file(Utf8Path::new(UNPRIVILEGED_PORTS_PATH))
-            .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?
-            && state::fs::read_to_string(Utf8Path::new(UNPRIVILEGED_PORTS_PATH))
-                .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?
+        let present = state::fs::path_is_file(Utf8Path::new(UNPRIVILEGED_PORTS_PATH))?
+            && state::fs::read_to_string(Utf8Path::new(UNPRIVILEGED_PORTS_PATH))?
                 .lines()
                 .any(|line| line.trim() == "# Managed by PV");
         if !present {
@@ -94,13 +93,11 @@ pub(crate) fn remove_unprivileged_ports_privileged() -> Result<(), PlatformError
         write_live_value(KERNEL_DEFAULT_PORT_START)?;
     }
 
-    state::fs::remove_file_if_exists(path)
-        .map_err(|error| PlatformError::SystemIntegration(error.to_string()))
+    state::fs::remove_file_if_exists(path).map_err(Into::into)
 }
 
 fn live_value() -> Result<u32, PlatformError> {
-    let value = state::fs::read_to_string(Utf8Path::new(LIVE_PATH))
-        .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?;
+    let value = state::fs::read_to_string(Utf8Path::new(LIVE_PATH))?;
     value.trim().parse().map_err(|error| {
         PlatformError::SystemIntegration(format!("{LIVE_PATH} holds {value:?}: {error}"))
     })
@@ -120,12 +117,10 @@ fn write_live_value(value: u32) -> Result<(), PlatformError> {
 fn other_files_setting_ports() -> Result<Vec<Utf8PathBuf>, PlatformError> {
     let mut candidates = vec![Utf8PathBuf::from("/etc/sysctl.conf")];
     for directory in SYSCTL_DIRECTORIES.map(Utf8Path::new) {
-        if state::fs::path_is_directory(directory)
-            .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?
-        {
+        if state::fs::path_is_directory(directory).map_err(integration_error)? {
             candidates.extend(
                 state::fs::read_dir_paths(directory)
-                    .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?
+                    .map_err(integration_error)?
                     .into_iter()
                     .filter(|path| path.extension() == Some("conf")),
             );

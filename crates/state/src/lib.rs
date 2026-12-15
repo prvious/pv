@@ -30,6 +30,13 @@ pub use update_lock::{
     HelperLifecycleLock, JobsLock, MonitorReservation, RuntimeLifecycleLock, UpdateLock,
 };
 
+/// UTC to the second, shared by database rows, runtime metadata and daemon logs.
+pub fn timestamp() -> Result<String, time::error::Format> {
+    time::OffsetDateTime::now_utc().format(time::macros::format_description!(
+        "[year]-[month]-[day]T[hour]:[minute]:[second]Z"
+    ))
+}
+
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod testing {

@@ -70,7 +70,7 @@ async fn advance_clock(clock: &'static FakeClock, directory: Utf8PathBuf) -> any
         ("immediate-shutdown", "PostgreSQL immediate shutdown"),
     ] {
         let request = directory.join(file);
-        while !state::fs::path_exists(&request) {
+        while !request.exists() {
             clock::poll(Duration::from_millis(10)).await;
         }
         let before = clock::now();

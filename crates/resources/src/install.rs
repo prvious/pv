@@ -429,7 +429,7 @@ fn current_release_name(
         return Ok(None);
     }
 
-    let target = read_link(&current_path)?;
+    let target = fs::read_link(&current_path)?.to_string_lossy().into_owned();
     let invalid = || ResourcesError::InvalidArtifactLayout {
         resource: resource_name.to_string(),
         reason: format!("current pointer `{current_path}` targets invalid release `{target}`"),
@@ -461,15 +461,11 @@ fn prune_old_releases(
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "resource installer owns release directory pruning"
-)]
 fn release_entries(path: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
     let mut entries = Vec::new();
 
-    for entry in std::fs::read_dir(path).map_err(|source| fs::Error::new(path, source))? {
-        let entry = entry.map_err(|source| fs::Error::new(path, source))?;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
         if !entry
             .file_type()
             .map_err(|source| fs::Error::new(path, source))?
@@ -495,17 +491,4 @@ fn invalid_archive(path: &Utf8Path, source: std::io::Error) -> ResourcesError {
         path: path.to_string(),
         reason: source.to_string(),
     }
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "resource installer owns current symlink inspection"
-)]
-fn read_link(path: &Utf8Path) -> Result<String> {
-    std::fs::read_link(path)
-        .map(|path| path.to_string_lossy().into_owned())
-        .map_err(|source| ResourcesError::Filesystem {
-            path: path.to_string(),
-            reason: source.to_string(),
-        })
 }

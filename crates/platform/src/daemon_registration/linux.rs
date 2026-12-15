@@ -9,6 +9,7 @@ use super::{
 };
 use crate::PlatformError;
 use crate::clock::{self, Limit};
+use crate::error::integration_error;
 use crate::systemd;
 
 pub const DAEMON_REGISTRATION_LABEL: &str = "pv-daemon.service";
@@ -181,7 +182,7 @@ fn run_operation<T>(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?;
+        .map_err(integration_error)?;
     runtime
         .block_on(clock::timeout(limit, async {
             work(&manager().await?).await

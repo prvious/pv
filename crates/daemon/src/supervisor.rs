@@ -9,7 +9,7 @@ use rustix::process::{Pid, Signal, WaitOptions, kill_process, kill_process_group
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use state::{MonitorReservation, PvPaths, fs};
+use state::{MonitorReservation, PvPaths, fs, timestamp};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -1291,13 +1291,6 @@ fn private_environment_fingerprint(environment: &BTreeMap<String, String>) -> Op
         "{PRIVATE_ENVIRONMENT_FINGERPRINT_PREFIX}{:x}",
         hasher.finalize()
     ))
-}
-
-fn timestamp() -> Result<String, DaemonError> {
-    let format =
-        time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]Z");
-
-    Ok(time::OffsetDateTime::now_utc().format(format)?)
 }
 
 #[cfg(test)]

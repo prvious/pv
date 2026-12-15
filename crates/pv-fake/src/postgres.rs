@@ -279,15 +279,14 @@ impl Cluster {
     }
 
     fn database_exists(&self, name: &str) -> bool {
-        self.database(name)
-            .is_some_and(|path| state::fs::path_exists(&path))
+        self.database(name).is_some_and(|path| path.exists())
     }
 
     fn create_database(&self, name: &str) -> PgWireResult<Response> {
         let Some(path) = self.database(name) else {
             return Err(unsupported(&format!("CREATE DATABASE \"{name}\"")));
         };
-        if state::fs::path_exists(&path) {
+        if path.exists() {
             return Err(error(
                 "ERROR",
                 "42P04",

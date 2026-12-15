@@ -16,7 +16,7 @@ use resources::{PvVersion, TargetPlatform};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use state::fs::remove_file_if_exists;
-use state::{PvPaths, StateError, app_release};
+use state::{PvPaths, app_release};
 
 use super::{acquire_jobs_lock, coordination_lock_error, pv_paths, with_resource_http_client};
 use crate::args::UpdateArgs;
@@ -879,7 +879,7 @@ fn activate_app_update(
     .into())
 }
 
-fn download_warning(error: StateError) -> String {
+fn download_warning(error: pv_fs::Error) -> String {
     format!("failed to remove temporary PV app download: {error}")
 }
 

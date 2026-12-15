@@ -69,7 +69,7 @@ impl Environment for LinuxEnvironment {
 
     fn remove_daemon_registration(&self, path: &Utf8Path) -> Result<(), PlatformError> {
         self.operations.borrow_mut().push("remove");
-        fs::remove_file(path).map_err(PlatformError::DaemonRegistrationFile)
+        fs::remove_file(path).map_err(|error| PlatformError::DaemonRegistrationFile(error.into()))
     }
 
     fn daemon_process_for_stop(

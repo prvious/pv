@@ -8,7 +8,7 @@ use state::{Database, PvPaths};
 fn jobs_lists_empty_history() -> anyhow::Result<()> {
     let (_tempdir, paths, environment) = cli_home()?;
     let output = run_pv(&["jobs"], &environment)?;
-    assert!(!state::fs::path_exists(paths.root()));
+    assert!(!paths.root().exists());
     assert_debug_snapshot!(output);
     Ok(())
 }

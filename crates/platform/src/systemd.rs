@@ -30,8 +30,7 @@ pub(crate) fn read_owned_unit(path: &Utf8Path) -> Result<Option<Vec<u8>>, Platfo
 /// Deletes a candidate file an interrupted write left beside `path`.
 pub(crate) fn remove_leftover_candidate(path: &Utf8Path) -> Result<(), PlatformError> {
     let candidate = Utf8PathBuf::from(format!("{path}.candidate"));
-    state::fs::remove_file_if_exists(&candidate)
-        .map_err(|error| PlatformError::SystemIntegration(error.to_string()))
+    state::fs::remove_file_if_exists(&candidate).map_err(Into::into)
 }
 
 pub(crate) fn write_owned_unit(path: &Utf8Path, content: &str) -> Result<(), PlatformError> {

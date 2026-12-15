@@ -54,7 +54,7 @@ fn php_track_defaults_reject_blocking_paths() -> Result<()> {
     check("php_ini_is_a_symlink", |defaults| {
         let target = defaults.etc_dir.join("linked-php.ini");
         fs::write_sensitive_file(&target, "memory_limit = 768M\n")?;
-        fs::symlink_file(&target, &defaults.php_ini)
+        Ok(fs::symlink_file(&target, &defaults.php_ini)?)
     })?;
     assert_debug_snapshot!(errors);
     Ok(())

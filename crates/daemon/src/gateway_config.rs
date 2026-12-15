@@ -2,7 +2,7 @@ use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use state::{PvPaths, StateError, fs};
+use state::{PvPaths, fs};
 
 use crate::{CaddyAdminError, CaddyAdminOperation, DaemonError, structured_log};
 
@@ -170,24 +170,13 @@ pub fn render_php_worker_project_config(
 
 // Corrupt text cannot be used for rollback. Missing fragments after a directory
 // listing still signal an I/O error, while an absent root is normal on first use.
-pub(super) fn read_active_root(path: &Utf8Path) -> Result<Option<String>, StateError> {
-    match fs::read_optional_to_string(path) {
-        Err(StateError::Filesystem { source, .. })
-            if source.kind() == io::ErrorKind::InvalidData =>
-        {
-            Ok(None)
-        }
-        result => result,
-    }
+pub(super) fn read_active_root(path: &Utf8Path) -> Result<Option<String>, pv_fs::Error> {
+    Ok(pv_fs::optional(read_active_fragment(path))?.flatten())
 }
 
-pub(super) fn read_active_fragment(path: &Utf8Path) -> Result<Option<String>, StateError> {
+pub(super) fn read_active_fragment(path: &Utf8Path) -> Result<Option<String>, pv_fs::Error> {
     match fs::read_to_string(path) {
-        Err(StateError::Filesystem { source, .. })
-            if source.kind() == io::ErrorKind::InvalidData =>
-        {
-            Ok(None)
-        }
+        Err(error) if error.source.kind() == io::ErrorKind::InvalidData => Ok(None),
         result => result.map(Some),
     }
 }

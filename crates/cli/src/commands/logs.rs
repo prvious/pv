@@ -160,10 +160,7 @@ fn gateway_sources(paths: &PvPaths) -> Vec<LogSource> {
         LogSource::new("gateway:error", paths.gateway_error_log()),
         LogSource::new("gateway:supervisor", paths.gateway_supervisor_log()),
     ];
-    if split
-        .iter()
-        .any(|source| state::fs::path_exists(&source.active_path))
-    {
+    if split.iter().any(|source| source.active_path.exists()) {
         split
     } else {
         vec![LogSource::new("gateway", paths.gateway_log())]
@@ -214,7 +211,7 @@ fn write_initial_tail(
     let mut tails = Vec::new();
     for source in &selection.sources {
         let mut paths = rotated_log_paths(&source.active_path)?;
-        if state::fs::path_exists(&source.active_path) {
+        if source.active_path.exists() {
             paths.push(source.active_path.clone());
         }
         if !paths.is_empty() {

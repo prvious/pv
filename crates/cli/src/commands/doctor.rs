@@ -356,7 +356,7 @@ impl DoctorCheck {
 }
 
 fn layout_check(paths: &PvPaths) -> DoctorCheck {
-    if !state::fs::path_exists(paths.root()) {
+    if !paths.root().exists() {
         return DoctorCheck::fail("State layout", "missing ~/.pv state directory", "pv setup")
             .with_detail(format!("path: {}", paths.root()));
     }
@@ -442,7 +442,7 @@ fn daemon_socket_check(paths: &PvPaths, registration: &DaemonRegistrationFileSta
     };
 
     let socket = paths.daemon_socket();
-    if !state::fs::path_exists(&socket) {
+    if !socket.exists() {
         return DoctorCheck::fail("Daemon socket", "daemon socket is missing", repair)
             .with_detail(format!("path: {socket}"));
     }
@@ -767,7 +767,7 @@ fn runtime_states_check(database: Option<&Database>) -> Result<DoctorCheck, Exec
 
 fn manifest_cache_check(paths: &PvPaths) -> DoctorCheck {
     let manifest_path = paths.downloads().join("manifest.json");
-    if state::fs::path_exists(&manifest_path) {
+    if manifest_path.exists() {
         return DoctorCheck::pass("Artifact manifest cache", "cached manifest is present")
             .with_detail(format!("path: {manifest_path}"));
     }

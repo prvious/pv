@@ -4,6 +4,7 @@
 use std::fs::{Metadata, Permissions};
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Builder, NamedUtf8TempFile};
@@ -82,6 +83,26 @@ pub fn metadata(path: &Utf8Path) -> Result<Metadata, Error> {
 
 pub fn file_mode(path: &Utf8Path) -> Result<u32, Error> {
     Ok(metadata(path)?.permissions().mode() & 0o777)
+}
+
+/// Keep the native target so callers can decide how to report a non-UTF-8 link.
+pub fn read_link(path: &Utf8Path) -> Result<PathBuf, Error> {
+    path.read_link().map_err(|source| Error::new(path, source))
+}
+
+/// Preserve native entry names until the caller has filtered by name or file type.
+#[expect(
+    clippy::disallowed_types,
+    reason = "PV filesystem helper exposes native directory entries"
+)]
+pub fn read_dir(
+    path: &Utf8Path,
+) -> Result<impl Iterator<Item = Result<std::fs::DirEntry, Error>>, Error> {
+    let with_path = |source| Error::new(path, source);
+    Ok(path
+        .read_dir()
+        .map_err(with_path)?
+        .map(move |entry| entry.map_err(with_path)))
 }
 
 /// Inspects the directory entry itself, including a dangling symlink.

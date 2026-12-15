@@ -404,6 +404,12 @@ pub enum DaemonError {
     TimeFormat(#[from] time::error::Format),
 }
 
+impl From<pv_fs::Error> for DaemonError {
+    fn from(error: pv_fs::Error) -> Self {
+        Self::State(error.into())
+    }
+}
+
 impl DaemonError {
     pub(crate) fn unexpected(reason: impl Into<String>) -> Self {
         Self::UnexpectedProtocolResponse {

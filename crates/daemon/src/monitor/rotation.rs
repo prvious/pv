@@ -211,7 +211,7 @@ mod tests {
             ]
         );
         assert_eq!(fs::read_to_string(&path)?, "after rotation\n");
-        assert!(fs::path_exists(&unrelated));
+        assert!(unrelated.exists());
 
         Ok(())
     }

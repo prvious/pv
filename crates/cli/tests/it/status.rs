@@ -23,7 +23,7 @@ fn status_reports_disabled_daemon_without_setup() -> anyhow::Result<()> {
 
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
     assert!(output.stderr.is_empty());
-    assert!(!state::fs::path_exists(paths.root()));
+    assert!(!paths.root().exists());
     assert_status_snapshot(
         "status_reports_disabled_daemon_without_setup",
         tempdir.path(),

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use camino::Utf8PathBuf;
 use platform::clock;
 use serde_json::{Map, Value};
-use state::{PvPaths, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind};
+use state::{PvPaths, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, timestamp};
 use tokio::sync::watch;
 
 use crate::DaemonError;
@@ -689,13 +689,6 @@ fn append_unrotated_line(paths: &PvPaths, line: &str) -> Result<(), DaemonError>
 
 fn elapsed_milliseconds(elapsed: Duration) -> u64 {
     u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-}
-
-fn timestamp() -> Result<String, DaemonError> {
-    let format =
-        time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]Z");
-
-    Ok(time::OffsetDateTime::now_utc().format(format)?)
 }
 
 #[cfg(test)]
