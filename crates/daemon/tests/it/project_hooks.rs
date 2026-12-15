@@ -2,7 +2,7 @@ use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
-use crate::daemon_fixture::{seed_foundation_caddy, start_without_adapters};
+use crate::daemon_fixture::{seed_foundation_caddy, start_without_adapters, wait_for_finished_job};
 use crate::host::{install_postgres_fakes, link_project, process_is_alive, test_host};
 use anyhow::{Context, Result, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -139,7 +139,7 @@ async fn file_exists(path: &Utf8Path) -> Result<()> {
 
 async fn reconcile(paths: &PvPaths, scope: &str) -> Result<()> {
     let job = daemon::submit_job(paths.clone(), "reconcile", scope).await?;
-    let completed = completed_job(paths, &job.id).await?;
+    let completed = wait_for_finished_job(paths, &job.id).await?;
     anyhow::ensure!(
         completed.status == JobStatus::Succeeded,
         "reconciliation failed: {:?}",
@@ -151,15 +151,6 @@ async fn reconcile(paths: &PvPaths, scope: &str) -> Result<()> {
 async fn with_daemon(paths: &PvPaths, checks: impl Future<Output = Result<()>>) -> Result<()> {
     let daemon = start_without_adapters(paths, test_host()?).await?;
     shutdown_after(daemon, paths, checks).await
-}
-
-async fn completed_job(paths: &PvPaths, id: &str) -> Result<JobRecord> {
-    eventually(|| {
-        Ok(Database::open(paths)?
-            .job(id)?
-            .filter(|job| job.status != JobStatus::Running))
-    })
-    .await
 }
 
 async fn shutdown_after(
@@ -313,7 +304,7 @@ async fn setup_runs_after_own_apply_when_an_unrelated_project_fails() -> Result<
     state::fs::write_sensitive_file(&fixture.source.config_path, "unknown: invalid\n")?;
     with_daemon(&fixture.paths, async {
         file_exists(&path.join("setup-ran")).await?;
-        let job = completed_job(&fixture.paths, "job_000001").await?;
+        let job = wait_for_finished_job(&fixture.paths, "job_000001").await?;
         assert_eq!(job.status, JobStatus::Failed);
         let project = Database::open(&fixture.paths)?
             .project_by_path(&path)?

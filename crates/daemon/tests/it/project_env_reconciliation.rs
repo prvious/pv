@@ -677,15 +677,13 @@ async fn project_env_reconciliation_persists_php_extension_runtime() -> Result<(
             );
         }
         let plan = daemon::gateway::build_runtime_plan(&paths)?;
-        let [worker] = plan.workers.as_slice() else {
-            anyhow::bail!("expected one worker for the served Project");
-        };
+        assert_eq!(plan.workers.len(), 1);
         let expected = if version == "8.4.8-pv1" {
             "8.4+redis"
         } else {
             "8.4+pdo_sqlsrv+redis"
         };
-        assert_eq!(worker.runtime_key, expected);
+        assert_eq!(plan.workers[expected].runtime_key, expected);
     }
     let mut overlays = read_dir_paths(&paths.config().join("php-runtimes/8.4+redis"))?
         .iter()

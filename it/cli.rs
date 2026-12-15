@@ -1649,9 +1649,8 @@ async fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_th
     let composer = sandboxed(&["shim:composer", "--version"])?;
     assert_eq!(composer.code, Some(0), "{composer:?}");
     let plan = build_runtime_plan(&paths)?;
-    let [worker] = plan.workers.as_slice() else {
-        anyhow::bail!("expected one planned FrankenPHP worker");
-    };
+    assert_eq!(plan.workers.len(), 1);
+    let worker = &plan.workers["8.4+redis"];
     assert_eq!(worker.runtime_key, "8.4+redis");
     let command = CaddyCliCommand::frankenphp(frankenphp_release.join("bin/frankenphp"));
     let Some((_, scan_directories)) = shim.stdout.rsplit_once(" with ") else {

@@ -1,6 +1,6 @@
 use crate::test_host::{
     RuntimeGuard, install_postgres_fakes, link_project, read_dotenv, read_optional_dotenv,
-    test_gateway_listeners, write_postgres_support_files, write_project_certificate,
+    runtime_pid, test_gateway_listeners, write_postgres_support_files, write_project_certificate,
     write_project_config,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -270,11 +270,7 @@ async fn postgres_takeover_restarts_only_after_a_proven_stop() -> Result<()> {
 
         reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
         let metadata = paths.resource_runtime_metadata("postgres", POSTGRES_TRACK);
-        let original_pid = u32::try_from(resource_runtime_metadata_pid(
-            &paths,
-            "postgres",
-            POSTGRES_TRACK,
-        )?)?;
+        let original_pid = runtime_pid(&metadata)?;
         let data_config = paths
             .resource_data_dir("postgres", POSTGRES_TRACK)
             .join("postgresql.conf");
@@ -381,11 +377,8 @@ async fn postgres_reconciliation_starts_with_a_stale_cluster_lock() -> Result<()
         let fake = seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
         reserve_postgres_port(&paths)?;
         reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
-        let original_pid = u32::try_from(resource_runtime_metadata_pid(
-            &paths,
-            "postgres",
-            POSTGRES_TRACK,
-        )?)?;
+        let original_pid =
+            runtime_pid(&paths.resource_runtime_metadata("postgres", POSTGRES_TRACK))?;
         runtimes.cleanup().await?;
 
         let boot_time = platform::current_boot_time_secs()?;
@@ -553,7 +546,7 @@ async fn postgres_restart_checks_edits_and_replaces_only_the_running_track() -> 
         .resource_data_dir("postgres", POSTGRES_TRACK)
         .join("postgresql.auto.conf");
     reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
-    let original_pid = resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?;
+    let original_pid = runtime_pid(&paths.resource_runtime_metadata("postgres", POSTGRES_TRACK))?;
     let seeded = state::fs::read_to_string(&config)?;
     database.record_managed_resource_track_desired(
         "postgres",
@@ -585,7 +578,7 @@ async fn postgres_restart_checks_edits_and_replaces_only_the_running_track() -> 
     reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
     assert_eq!(state::fs::read_to_string(&config)?, edits);
     assert_eq!(
-        resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?,
+        runtime_pid(&paths.resource_runtime_metadata("postgres", POSTGRES_TRACK))?,
         original_pid
     );
     write_fixture(&auto_config, "max_locks_per_transaction = '9000'\n")?;
@@ -598,7 +591,8 @@ async fn postgres_restart_checks_edits_and_replaces_only_the_running_track() -> 
 
     let completed = postgres_job_events(&paths, &queue, "restart", POSTGRES_TRACK).await?;
     assert!(database.unresolved_job_failures()?.is_empty());
-    let replacement_pid = resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?;
+    let replacement_pid =
+        runtime_pid(&paths.resource_runtime_metadata("postgres", POSTGRES_TRACK))?;
     assert_ne!(original_pid, replacement_pid);
     connect_postgres_admin(port).await?.close().await;
     assert_eq!(state::fs::read_to_string(&config)?, edits);
@@ -617,7 +611,7 @@ async fn postgres_restart_checks_edits_and_replaces_only_the_running_track() -> 
     assert!(database.unresolved_job_failures()?.is_empty());
     assert_eq!(state::fs::read_to_string(&config)?, invalid_config);
     assert_eq!(
-        resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?,
+        runtime_pid(&paths.resource_runtime_metadata("postgres", POSTGRES_TRACK))?,
         replacement_pid
     );
     connect_postgres_admin(port).await?.close().await;
@@ -732,7 +726,7 @@ async fn postgres_restart_warns_on_lookup_failure_and_refuses_a_duplicate() -> R
     state::fs::ensure_user_dir(&monitor_clock)?;
     let port = reserve_postgres_port(&paths)?;
     reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
-    let original_pid = resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?;
+    let original_pid = runtime_pid(&paths.resource_runtime_metadata("postgres", POSTGRES_TRACK))?;
     let queue = ReconciliationQueue::new();
 
     let (completed, duplicate) = tokio::join!(
@@ -753,7 +747,7 @@ async fn postgres_restart_warns_on_lookup_failure_and_refuses_a_duplicate() -> R
     );
     let (completed, duplicate) = (completed?, duplicate?);
     assert_ne!(
-        resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?,
+        runtime_pid(&paths.resource_runtime_metadata("postgres", POSTGRES_TRACK))?,
         original_pid
     );
     connect_postgres_admin(port).await?.close().await;
@@ -778,7 +772,7 @@ async fn postgres_restart_refuses_a_config_check_that_does_not_finish() -> Resul
     seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
     let port = reserve_postgres_port(&paths)?;
     reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
-    let original_pid = resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?;
+    let original_pid = runtime_pid(&paths.resource_runtime_metadata("postgres", POSTGRES_TRACK))?;
     // Reading a named pipe nobody writes to never finishes.
     let config = resources::postgres_user_config(&paths, POSTGRES_TRACK);
     state::fs::remove_file(&config)?;
@@ -792,7 +786,7 @@ async fn postgres_restart_refuses_a_config_check_that_does_not_finish() -> Resul
     );
     let (failed, ()) = (failed?, advanced?);
     assert_eq!(
-        resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?,
+        runtime_pid(&paths.resource_runtime_metadata("postgres", POSTGRES_TRACK))?,
         original_pid
     );
     connect_postgres_admin(port).await?.close().await;
@@ -875,7 +869,7 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
         )
         .await?;
         assert!(failures.is_empty());
-        let original_pid = resource_runtime_metadata_pid(&paths, name, track)?;
+        let original_pid = runtime_pid(&paths.resource_runtime_metadata(name, track))?;
         let held_events = fake
             .events()?
             .iter()
@@ -903,7 +897,7 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
                 duplicate?
             },
         );
-        let replacement_pid = resource_runtime_metadata_pid(&paths, name, track)?;
+        let replacement_pid = runtime_pid(&paths.resource_runtime_metadata(name, track))?;
         assert_ne!(replacement_pid, original_pid, "{name}");
         let jobs = database.recent_jobs()?;
         assert_eq!(jobs.len(), 1, "{name}");
@@ -1040,7 +1034,7 @@ async fn postgres_replacement_and_stop_do_not_wait_for_an_open_client() -> Resul
     seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
     let postgres_port = reserve_postgres_port(&paths)?;
     reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
-    let original_pid = resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?;
+    let original_pid = runtime_pid(&paths.resource_runtime_metadata("postgres", POSTGRES_TRACK))?;
 
     let first_client = connect_postgres_admin(postgres_port).await?;
     super::release_resource_track_ports(&mut Database::open(&paths)?, "postgres", POSTGRES_TRACK)?;
@@ -1048,7 +1042,8 @@ async fn postgres_replacement_and_stop_do_not_wait_for_an_open_client() -> Resul
     let replacement_started = real::now();
     reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
     let replaced_within = real::elapsed(replacement_started);
-    let replacement_pid = resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?;
+    let replacement_pid =
+        runtime_pid(&paths.resource_runtime_metadata("postgres", POSTGRES_TRACK))?;
 
     let second_client = connect_postgres_admin(replacement_port).await?;
     Database::open(&paths)?.replace_project_managed_resources(&project.id, &[])?;
@@ -1215,7 +1210,7 @@ async fn targeted_resource_reconciliation_preserves_other_tracks_and_stops_final
     for project in [&first, &second, &other] {
         reconcile_with_mailpit(&paths, &project.id).await?;
     }
-    let pid = |track| resource_runtime_metadata_pid(&paths, "mailpit", track);
+    let pid = |track| runtime_pid(&paths.resource_runtime_metadata("mailpit", track));
     let current_pid = pid(current)?;
     let other_pid = pid(next)?;
     let catalog = RuntimeCatalog::without_adapters()?.with_adapter(super::MailpitRuntimeAdapter);
@@ -2661,11 +2656,11 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
             ),
             committed_events.contains(&format!("allocation:{track}"))
         );
-        let pid = resource_runtime_metadata_pid(&paths, "mysql", track)?;
+        let pid = runtime_pid(&paths.resource_runtime_metadata("mysql", track))?;
         let adopted =
             supervisor::adopt_recorded(&paths, &paths.resource_runtime_metadata("mysql", track))?
                 .ok_or_else(|| anyhow!("cancelled mysql {track} runtime was not live"))?;
-        assert_eq!(u64::from(adopted.pid()), pid);
+        assert_eq!(adopted.pid(), pid);
         cancelled_pids.insert(track, pid);
     }
 
@@ -2719,7 +2714,7 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
 
     for track in ready_tracks {
         assert_eq!(
-            resource_runtime_metadata_pid(&paths, "mysql", track)?,
+            runtime_pid(&paths.resource_runtime_metadata("mysql", track))?,
             cancelled_pids[track]
         );
     }
@@ -3304,16 +3299,6 @@ fn postgres_runtime_arguments(paths: &PvPaths, track: &str) -> Result<Vec<String
     let metadata = state::fs::read_to_string(&paths.resource_runtime_metadata("postgres", track))?;
     let metadata: serde_json::Value = serde_json::from_str(&metadata)?;
     Ok(serde_json::from_value(metadata["arguments"].clone())?)
-}
-
-fn resource_runtime_metadata_pid(paths: &PvPaths, resource_name: &str, track: &str) -> Result<u64> {
-    let metadata =
-        state::fs::read_to_string(&paths.resource_runtime_metadata(resource_name, track))?;
-    let metadata: serde_json::Value = serde_json::from_str(&metadata)?;
-
-    metadata["pid"]
-        .as_u64()
-        .ok_or_else(|| anyhow!("runtime metadata is missing numeric pid"))
 }
 
 fn seed_redis_fixture_artifact(paths: &PvPaths, track: &str) -> Result<()> {

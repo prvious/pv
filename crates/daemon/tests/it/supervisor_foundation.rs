@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use crate::host::{IDLE_SHELL_LOOP, process_spec, wait_for_process_exit};
+use crate::host::{IDLE_SHELL_LOOP, process_spec, runtime_metadata, wait_for_process_exit};
 use crate::shell_single_quoted;
 use anyhow::{Context, Result, anyhow, ensure};
 use camino::Utf8Path;
@@ -727,8 +727,4 @@ async fn wait_for_path(path: &camino::Utf8Path) -> Result<()> {
     }
 
     Err(anyhow!("file {path} did not exist"))
-}
-
-fn runtime_metadata(path: &Utf8Path) -> Result<serde_json::Value> {
-    Ok(serde_json::from_str(&state::fs::read_to_string(path)?)?)
 }

@@ -5,8 +5,8 @@ expression: plan
 RuntimePlan {
     gateway_storage_path: "<tempdir>/home/.pv/certificates/caddy-96a296d224f285c67bee93c30f8a309157f0daa35dc5b87e410b78630a09cfc7",
     proxy_routes: [],
-    workers: [
-        PhpWorkerRuntimePlan {
+    workers: {
+        "8.4": PhpWorkerRuntimePlan {
             php_track: "8.4",
             runtime_key: "8.4",
             port: <port>,
@@ -31,5 +31,5 @@ RuntimePlan {
                 },
             ],
         },
-    ],
+    },
 }

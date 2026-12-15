@@ -9,7 +9,7 @@ use platform::{GatewayListenerSource, GeneratedLocalCa, sign_project_certificate
 use pv_fake::{InstalledFake, Persona, write_fixture};
 use resources::TargetPlatform;
 use rustix::process::{Pid, test_kill_process};
-use serde_json::json;
+use serde_json::{Value, json};
 use state::testing::{project_input, test_home};
 use state::{Database, ProjectRecord, PvPaths, fs};
 use time::OffsetDateTime;
@@ -255,6 +255,16 @@ pub(crate) fn process_spec(
 
 pub(crate) fn pid_of(pid: u32) -> Result<Pid> {
     Pid::from_raw(i32::try_from(pid)?).ok_or_else(|| anyhow!("invalid pid {pid}"))
+}
+
+pub(crate) fn runtime_metadata(path: &Utf8Path) -> Result<Value> {
+    Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
+}
+
+pub(crate) fn runtime_pid(path: &Utf8Path) -> Result<u32> {
+    Ok(serde_json::from_value(
+        runtime_metadata(path)?["pid"].clone(),
+    )?)
 }
 
 pub(crate) fn process_is_alive(pid: u32) -> Result<bool> {

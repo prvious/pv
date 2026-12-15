@@ -404,13 +404,7 @@ fn assert_job_has_no_coverage(paths: &PvPaths, job_id: &str) -> Result<()> {
 }
 
 fn recorded_runtime_pid(metadata_path: &Utf8Path) -> Result<Pid> {
-    let record: serde_json::Value =
-        serde_json::from_str(&state::fs::read_to_string(metadata_path)?)?;
-    let raw_pid = record["pid"]
-        .as_i64()
-        .ok_or_else(|| anyhow!("runtime record {metadata_path} has no pid"))?;
-    let raw_pid = i32::try_from(raw_pid)?;
-    Pid::from_raw(raw_pid).ok_or_else(|| anyhow!("invalid recorded runtime pid {raw_pid}"))
+    crate::host::pid_of(crate::host::runtime_pid(metadata_path)?)
 }
 
 #[cfg(target_os = "macos")]

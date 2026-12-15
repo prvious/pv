@@ -46,6 +46,14 @@ pub(super) async fn start_without_adapters(
     Ok(RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?)
 }
 
+pub(super) async fn wait_for_finished_job(paths: &PvPaths, id: &str) -> Result<JobRecord> {
+    wait_for_jobs(paths, 1, |job| {
+        job.id == id && job.status != JobStatus::Running
+    })
+    .await
+    .with_context(|| format!("expected job {id:?} to finish"))
+}
+
 pub(super) async fn wait_for_succeeded_job_scope(
     paths: &PvPaths,
     scope: &str,

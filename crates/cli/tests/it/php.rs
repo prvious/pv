@@ -127,9 +127,8 @@ fn php_shim_runtime_follows_project_config_extensions() -> anyhow::Result<()> {
             .serves_php()
         {
             let plan = daemon::gateway::build_runtime_plan(&paths)?;
-            let [worker] = plan.workers.as_slice() else {
-                anyhow::bail!("expected a single worker for {config}");
-            };
+            assert_eq!(plan.workers.len(), 1, "{config}");
+            let worker = &plan.workers[runtime_key];
             assert_eq!(worker.runtime_key, runtime_key, "{config}");
         }
     }
