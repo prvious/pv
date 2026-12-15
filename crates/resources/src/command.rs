@@ -1043,13 +1043,7 @@ impl ManagedResourceCommands {
             registry::resolve_canonical(resource_name.as_str())?;
         }
 
-        let database = Database::open(&self.paths)?;
-        database
-            .managed_resource_tracks()?
-            .into_iter()
-            .filter(|record| resource_name.is_none_or(|name| record.resource_name == name.as_str()))
-            .filter_map(|record| ManagedResourceTrack::from_state_record(record).transpose())
-            .collect()
+        ManagedResourceTrack::load(&Database::open(&self.paths)?, resource_name)
     }
 }
 
@@ -1308,25 +1302,30 @@ impl ManagedResourceTrack {
         )
     }
 
-    fn from_state_record(
-        record: ManagedResourceTrackRecord,
-    ) -> ManagedResourceCommandResult<Option<Self>> {
-        if record.desired_state != ManagedResourceDesiredState::Installed {
-            return Ok(None);
+    pub fn load(
+        database: &Database,
+        resource_name: Option<&ResourceName>,
+    ) -> ManagedResourceCommandResult<Vec<Self>> {
+        let mut tracks = Vec::new();
+        for record in database.managed_resource_tracks()? {
+            if resource_name.is_some_and(|name| record.resource_name != name.as_str())
+                || record.desired_state != ManagedResourceDesiredState::Installed
+            {
+                continue;
+            }
+            if let (Some(version), Some(path)) =
+                (record.installed_version, record.current_artifact_path)
+            {
+                tracks.push(Self {
+                    resource_name: ResourceName::new(record.resource_name)?,
+                    track: TrackName::new(record.track)?,
+                    installed_version: ArtifactVersion::new(version)?,
+                    current_artifact_path: path,
+                    usage_count: record.usage_count,
+                });
+            }
         }
-        let (Some(installed_version), Some(current_artifact_path)) =
-            (record.installed_version, record.current_artifact_path)
-        else {
-            return Ok(None);
-        };
-
-        Ok(Some(Self {
-            resource_name: ResourceName::new(record.resource_name)?,
-            track: TrackName::new(record.track)?,
-            installed_version: ArtifactVersion::new(installed_version)?,
-            current_artifact_path,
-            usage_count: record.usage_count,
-        }))
+        Ok(tracks)
     }
 }
 

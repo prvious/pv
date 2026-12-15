@@ -149,7 +149,7 @@ pub(super) fn list(
 ) -> Result<ExitCode, ExecuteError> {
     if tracks.is_empty() {
         if args.json {
-            output.json(&PhpListOutput { tracks: Vec::new() })?;
+            output.json_list("tracks", Vec::<PhpListTrack>::new())?;
         } else {
             output.note("No PHP tracks installed")?;
         }
@@ -169,9 +169,7 @@ pub(super) fn list(
         }
     });
     if args.json {
-        output.json(&PhpListOutput {
-            tracks: rows.collect(),
-        })?;
+        output.json_list("tracks", rows.collect())?;
     } else {
         let mut table = Table::new(&["Track", "Default", "Projects", "Version", "Path"]);
         for row in rows {
@@ -188,14 +186,9 @@ pub(super) fn list(
                 Line::from(row.path),
             ]);
         }
-        output.table(&table)?;
+        output.table(table)?;
     }
     Ok(ExitCode::SUCCESS)
-}
-
-#[derive(Serialize)]
-struct PhpListOutput<'a> {
-    tracks: Vec<PhpListTrack<'a>>,
 }
 
 #[derive(Serialize)]

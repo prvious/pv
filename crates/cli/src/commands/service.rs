@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use daemon::{DaemonError, block_on};
 use resources::{
-    ManagedResourceUninstallOptions, ResourceAdapter, ResourceName, TrackName, TrackSelector,
+    ManagedResourceCommandError, ManagedResourceTrack, ManagedResourceUninstallOptions,
+    ResourceAdapter, ResourceName, TrackName, TrackSelector,
 };
 use serde::Serialize;
 use state::{Database, PortAssignment, RuntimeObservedStatus, RuntimeSubject};
@@ -258,21 +259,17 @@ impl Service {
         streams: &mut Streams<'_>,
     ) -> Result<ExitCode, ExecuteError> {
         let paths = pv_paths(environment)?;
-        let resource_name = ResourceName::new(self.name())?;
-        let commands = resource_commands(&paths, environment)?;
-        if let Self::Php = self {
-            let database = Database::open(&paths)?;
-            return php::list(
-                &database,
-                &paths,
-                commands.list(Some(&resource_name))?,
-                args,
-                &mut streams.out,
-            );
-        }
-        let tracks = commands.list(Some(&resource_name))?;
-
+        let adapter = ResourceAdapter::for_target(self.name(), environment.target_platform()?)?;
+        // PHP reports the full state error chain when opening its project database.
+        let database = match self {
+            Self::Php => Database::open(&paths)?,
+            _ => Database::open(&paths).map_err(ManagedResourceCommandError::from)?,
+        };
+        let tracks = ManagedResourceTrack::load(&database, Some(adapter.resource_name()))?;
         let output = &mut streams.out;
+        if let Self::Php = self {
+            return php::list(&database, &paths, tracks, args, output);
+        }
         if !args.json && tracks.is_empty() {
             output.note(format!("No {} tracks installed", self.display_name()))?;
             if output.surface.decorated {
@@ -281,7 +278,6 @@ impl Service {
             return Ok(ExitCode::SUCCESS);
         }
 
-        let database = Database::open(&paths)?;
         let statuses = track_statuses(&database, self.name())?;
         let assignments = database.assigned_ports()?;
         let rows = tracks.iter().map(|track| {
@@ -304,9 +300,7 @@ impl Service {
             }
         });
         if args.json {
-            output.json(&ResourceListOutput {
-                tracks: rows.collect(),
-            })?;
+            output.json_list("tracks", rows.collect())?;
             return Ok(ExitCode::SUCCESS);
         }
 
@@ -332,14 +326,9 @@ impl Service {
                 table.detail(Line::default().value(row.path));
             }
         }
-        output.table(&table)?;
+        output.table(table)?;
         Ok(ExitCode::SUCCESS)
     }
-}
-
-#[derive(Serialize)]
-struct ResourceListOutput<'a> {
-    tracks: Vec<ResourceListTrack<'a>>,
 }
 
 #[derive(Serialize)]

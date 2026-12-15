@@ -1,13 +1,12 @@
 use std::process::ExitCode;
 
-use serde::Serialize;
-use state::{Database, JobRecord, JobStatus};
+use state::{Database, JobStatus};
 
 use super::pv_paths;
 use crate::args::JobsArgs;
 use crate::environment::Environment;
 use crate::error::ExecuteError;
-use crate::output::{Line, Mark, Output, Streams, Table};
+use crate::output::{Line, Mark, Streams, Table};
 
 pub(crate) fn run(
     args: JobsArgs,
@@ -20,24 +19,17 @@ pub(crate) fn run(
         None => Vec::new(),
     };
 
+    let output = &mut streams.out;
     if args.json {
-        streams.out.json(&JobsJson { jobs })?;
-
+        output.json_list("jobs", jobs)?;
         return Ok(ExitCode::SUCCESS);
     }
-
-    write_jobs(&jobs, &mut streams.out)?;
-
-    Ok(ExitCode::SUCCESS)
-}
-
-fn write_jobs(jobs: &[JobRecord], output: &mut Output<'_>) -> Result<(), ExecuteError> {
     if jobs.is_empty() {
         output.note("No recent daemon jobs")?;
         if output.surface.decorated {
             output.hint("start", "pv daemon:enable")?;
         }
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     output.report_heading("jobs", None)?;
@@ -47,32 +39,29 @@ fn write_jobs(jobs: &[JobRecord], output: &mut Output<'_>) -> Result<(), Execute
     let mut table = Table::new(&[
         "ID", "Kind", "Scope", "Status", "Started", "Finished", "Summary",
     ]);
+    let total = jobs.len();
+    let mut running = 0;
+    let mut failed = 0;
     for job in jobs {
         let mark = match job.status {
             JobStatus::Running => Mark::Running,
             JobStatus::Succeeded => Mark::Success,
             JobStatus::Failed => Mark::Failure,
         };
+        running += usize::from(job.status == JobStatus::Running);
+        failed += usize::from(job.status == JobStatus::Failed);
         table.row(vec![
-            Line::default().value(job.id.as_str()),
-            Line::from(job.kind.as_str()),
-            Line::from(job.scope.as_str()),
+            Line::default().value(job.id),
+            Line::from(job.kind),
+            Line::from(job.scope),
             Line::marked(mark, job.status.as_str()),
-            Line::from(job.started_at.as_str()),
-            Line::from(job.finished_at.as_deref().unwrap_or("-")),
-            Line::from(job_summary(job)),
+            Line::from(job.started_at),
+            Line::from(job.finished_at.unwrap_or_else(|| "-".into())),
+            Line::from(job.error.or(job.summary).unwrap_or_else(|| "-".into())),
         ]);
     }
-    output.table(&table)?;
+    output.table(table)?;
     if output.surface.decorated {
-        let running = jobs
-            .iter()
-            .filter(|job| job.status == JobStatus::Running)
-            .count();
-        let failed = jobs
-            .iter()
-            .filter(|job| job.status == JobStatus::Failed)
-            .count();
         output.line("")?;
         output.status(
             if running > 0 {
@@ -82,22 +71,10 @@ fn write_jobs(jobs: &[JobRecord], output: &mut Output<'_>) -> Result<(), Execute
             } else {
                 Mark::Success
             },
-            format!("{} jobs · {running} running · {failed} failed", jobs.len()),
+            format!("{total} jobs · {running} running · {failed} failed"),
         )?;
         output.hint("json", "pv jobs --json")?;
     }
 
-    Ok(())
-}
-
-fn job_summary(job: &JobRecord) -> &str {
-    job.error
-        .as_deref()
-        .or(job.summary.as_deref())
-        .unwrap_or("-")
-}
-
-#[derive(Serialize)]
-struct JobsJson {
-    jobs: Vec<JobRecord>,
+    Ok(ExitCode::SUCCESS)
 }

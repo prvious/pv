@@ -6,8 +6,7 @@ use std::process::ExitCode;
 use std::sync::mpsc;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use notify::event::Flag;
-use notify::{Event, EventKind, RecursiveMode, Watcher};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use resources::TrackSelector;
 use state::{Database, PvPaths};
 
@@ -27,18 +26,13 @@ pub(crate) fn run(
     let line_count = line_count(args.lines)?;
     let paths = pv_paths(environment)?;
     let selection = select_sources(&args, &paths)?;
-    let color_enabled = streams.out.surface.color;
-
-    write_initial_tail(
-        &selection.sources,
-        line_count,
-        &selection.empty_message,
-        color_enabled,
-        &mut streams.out,
-    )?;
+    write_initial_tail(&selection, line_count, &mut streams.out)?;
 
     if args.follow {
-        follow_sources(&selection.sources, color_enabled, streams.out.writer())?;
+        let color_enabled = streams.out.surface.color;
+        let stdout = streams.out.writer();
+        let mut follower = LogFollower::start(&selection.sources, color_enabled, stdout)?;
+        while follower.write_next(stdout)? {}
     }
 
     Ok(ExitCode::SUCCESS)
@@ -49,33 +43,61 @@ fn line_count(lines: i64) -> Result<usize, ExecuteError> {
         return Err(CliError::InvalidLogLineCount.into());
     }
 
-    let lines = match usize::try_from(lines) {
-        Ok(lines) => lines,
-        Err(_) => MAX_LINE_COUNT,
-    };
-
-    Ok(lines.min(MAX_LINE_COUNT))
+    Ok(usize::try_from(lines)
+        .unwrap_or(MAX_LINE_COUNT)
+        .min(MAX_LINE_COUNT))
 }
 
-#[derive(Clone, Debug)]
 struct LogSelection {
     sources: Vec<LogSource>,
     empty_message: String,
 }
 
-#[derive(Clone, Debug)]
 struct LogSource {
     label: String,
     active_path: Utf8PathBuf,
+}
+
+impl LogSource {
+    fn new(label: impl Into<String>, active_path: Utf8PathBuf) -> Self {
+        Self {
+            label: label.into(),
+            active_path,
+        }
+    }
+
+    fn worker(paths: &PvPaths, track: &str) -> Self {
+        Self::new(format!("worker:{track}"), paths.worker_log(track))
+    }
+
+    fn resource(paths: &PvPaths, name: &str, track: &str) -> Self {
+        Self::new(format!("{name}:{track}"), paths.resource_log(name, track))
+    }
 }
 
 fn select_sources(args: &LogsArgs, paths: &PvPaths) -> Result<LogSelection, ExecuteError> {
     if args.all {
         let mut sources = default_sources(paths);
         sources.extend(gateway_sources(paths));
-        sources.extend(installed_worker_sources(paths)?);
-        sources.extend(installed_resource_sources(paths)?);
-
+        if let Some(database) = Database::open_read_only(paths)? {
+            let workers = database
+                .runtime_observed_states()?
+                .into_iter()
+                .filter_map(|state| state.subject.into_worker_key())
+                .collect::<BTreeSet<_>>();
+            sources.extend(
+                workers
+                    .into_iter()
+                    .map(|track| LogSource::worker(paths, &track)),
+            );
+            for track in database.managed_resource_tracks()? {
+                sources.push(LogSource::resource(
+                    paths,
+                    &track.resource_name,
+                    &track.track,
+                ));
+            }
+        }
         return Ok(LogSelection {
             sources,
             empty_message: "No PV log files found".to_string(),
@@ -93,24 +115,17 @@ fn select_sources(args: &LogsArgs, paths: &PvPaths) -> Result<LogSelection, Exec
         let worker = resolve_resource_track(paths, "php", Some(worker))?;
 
         return Ok(LogSelection {
-            sources: vec![LogSource {
-                label: format!("worker:{worker}"),
-                active_path: paths.worker_log(&worker),
-            }],
+            sources: vec![LogSource::worker(paths, &worker)],
             empty_message: format!("No logs exist for PHP worker track {worker}"),
         });
     }
 
     if let Some(resource) = &args.resource {
-        let descriptor = resources::registry::resolve(resource)?;
-        let resource_name = descriptor.name;
+        let resource_name = resources::registry::resolve(resource)?.name;
         let track = resolve_resource_track(paths, resource_name, args.track.as_deref())?;
 
         return Ok(LogSelection {
-            sources: vec![LogSource {
-                label: format!("{resource_name}:{track}"),
-                active_path: paths.resource_log(resource_name, &track),
-            }],
+            sources: vec![LogSource::resource(paths, resource_name, &track)],
             empty_message: format!("No logs exist for {resource_name} track {track}"),
         });
     }
@@ -128,83 +143,32 @@ fn default_sources(paths: &PvPaths) -> Vec<LogSource> {
         "launchd"
     };
     vec![
-        LogSource {
-            label: "daemon".to_string(),
-            active_path: paths.daemon_log(),
-        },
-        LogSource {
-            label: format!("{registration}:stdout"),
-            active_path: paths.daemon_registration_stdout_log(),
-        },
-        LogSource {
-            label: format!("{registration}:stderr"),
-            active_path: paths.daemon_registration_stderr_log(),
-        },
+        LogSource::new("daemon", paths.daemon_log()),
+        LogSource::new(
+            format!("{registration}:stdout"),
+            paths.daemon_registration_stdout_log(),
+        ),
+        LogSource::new(
+            format!("{registration}:stderr"),
+            paths.daemon_registration_stderr_log(),
+        ),
     ]
 }
 
 fn gateway_sources(paths: &PvPaths) -> Vec<LogSource> {
-    let access = paths.gateway_access_log();
-    let error = paths.gateway_error_log();
-    let supervisor = paths.gateway_supervisor_log();
-
-    if state::fs::path_exists(&access)
-        || state::fs::path_exists(&error)
-        || state::fs::path_exists(&supervisor)
+    let split = vec![
+        LogSource::new("gateway:access", paths.gateway_access_log()),
+        LogSource::new("gateway:error", paths.gateway_error_log()),
+        LogSource::new("gateway:supervisor", paths.gateway_supervisor_log()),
+    ];
+    if split
+        .iter()
+        .any(|source| state::fs::path_exists(&source.active_path))
     {
-        return vec![
-            LogSource {
-                label: "gateway:access".to_string(),
-                active_path: access,
-            },
-            LogSource {
-                label: "gateway:error".to_string(),
-                active_path: error,
-            },
-            LogSource {
-                label: "gateway:supervisor".to_string(),
-                active_path: supervisor,
-            },
-        ];
+        split
+    } else {
+        vec![LogSource::new("gateway", paths.gateway_log())]
     }
-
-    vec![LogSource {
-        label: "gateway".to_string(),
-        active_path: paths.gateway_log(),
-    }]
-}
-
-fn installed_worker_sources(paths: &PvPaths) -> Result<Vec<LogSource>, ExecuteError> {
-    let Some(database) = Database::open_read_only(paths)? else {
-        return Ok(Vec::new());
-    };
-    let tracks = database
-        .runtime_observed_states()?
-        .into_iter()
-        .filter_map(|state| state.subject.into_worker_key())
-        .collect::<BTreeSet<_>>();
-    Ok(tracks
-        .into_iter()
-        .map(|track| LogSource {
-            label: format!("worker:{track}"),
-            active_path: paths.worker_log(&track),
-        })
-        .collect())
-}
-
-fn installed_resource_sources(paths: &PvPaths) -> Result<Vec<LogSource>, ExecuteError> {
-    let Some(database) = Database::open_read_only(paths)? else {
-        return Ok(Vec::new());
-    };
-
-    Ok(database
-        .managed_resource_tracks()?
-        .into_iter()
-        .map(|track| LogSource {
-            label: format!("{}:{}", track.resource_name, track.track),
-            active_path: paths.resource_log(&track.resource_name, &track.track),
-        })
-        .collect())
 }
 
 fn resolve_resource_track(
@@ -220,12 +184,10 @@ fn resolve_resource_track(
         return Ok(track.to_string());
     }
 
-    let Some(database) = Database::open_read_only(paths)? else {
-        return Err(CliError::MissingLogResourceTrack {
-            resource: resource_name.to_string(),
-        }
-        .into());
+    let missing_track = || CliError::MissingLogResourceTrack {
+        resource: resource_name.to_string(),
     };
+    let database = Database::open_read_only(paths)?.ok_or_else(missing_track)?;
     let tracks = database
         .managed_resource_tracks()?
         .into_iter()
@@ -235,10 +197,7 @@ fn resolve_resource_track(
 
     match tracks.as_slice() {
         [track] => Ok(track.clone()),
-        [] => Err(CliError::MissingLogResourceTrack {
-            resource: resource_name.to_string(),
-        }
-        .into()),
+        [] => Err(missing_track().into()),
         tracks => Err(CliError::AmbiguousLogResourceTrack {
             resource: resource_name.to_string(),
             tracks: tracks.join(", "),
@@ -248,19 +207,23 @@ fn resolve_resource_track(
 }
 
 fn write_initial_tail(
-    sources: &[LogSource],
+    selection: &LogSelection,
     line_count: usize,
-    empty_message: &str,
-    color_enabled: bool,
     output: &mut Output<'_>,
 ) -> Result<(), ExecuteError> {
-    let tails = sources
-        .iter()
-        .map(|source| source_tail(source, line_count))
-        .collect::<Result<Vec<_>, _>>()?;
-    let available_count = tails.iter().filter(|tail| tail.available).count();
-
-    if available_count == 0 {
+    // Read all sources before printing so a later error never leaves a partial report.
+    let mut tails = Vec::new();
+    for source in &selection.sources {
+        let mut paths = rotated_log_paths(&source.active_path)?;
+        if state::fs::path_exists(&source.active_path) {
+            paths.push(source.active_path.clone());
+        }
+        if !paths.is_empty() {
+            tails.push((&source.label, tail_lines(paths, line_count)?));
+        }
+    }
+    if tails.is_empty() {
+        let empty_message = selection.empty_message.as_str();
         output.note(empty_message)?;
         if output.surface.decorated
             && matches!(
@@ -273,10 +236,9 @@ fn write_initial_tail(
         return Ok(());
     }
 
-    let prefixed = sources.len() > 1;
-    for tail in tails {
-        let prefix = log_prefix(&tail.source.label, prefixed, color_enabled);
-        for line in tail.lines {
+    for (label, lines) in tails {
+        let prefix = log_prefix(label, selection.sources.len() > 1, output.surface.color);
+        for line in lines {
             writeln!(output.writer(), "{prefix}{line}")?;
         }
     }
@@ -284,56 +246,26 @@ fn write_initial_tail(
     Ok(())
 }
 
-#[derive(Debug)]
-struct SourceTail<'source> {
-    source: &'source LogSource,
-    available: bool,
-    lines: Vec<String>,
-}
-
-fn source_tail(source: &LogSource, line_count: usize) -> Result<SourceTail<'_>, ExecuteError> {
-    let paths = log_paths_for_initial_tail(&source.active_path)?;
-    let available = !paths.is_empty();
+fn tail_lines(paths: Vec<Utf8PathBuf>, count: usize) -> Result<Vec<String>, ExecuteError> {
     let mut lines = Vec::new();
-
-    if line_count == 0 {
-        return Ok(SourceTail {
-            source,
-            available,
-            lines,
-        });
+    if count == 0 {
+        return Ok(lines);
     }
 
+    // Read archives oldest first, retaining only the requested tail across files.
     for path in paths {
-        lines.extend(read_log_lines(&path)?);
+        let Some(text) = state::fs::read_optional_to_string(&path)? else {
+            continue;
+        };
+        let newest = text.lines().rev().take(count).collect::<Vec<_>>();
+        lines.drain(..(lines.len() + newest.len()).saturating_sub(count));
+        lines.extend(newest.into_iter().rev().map(str::to_owned));
     }
-
-    if lines.len() > line_count {
-        lines = lines.split_off(lines.len() - line_count);
-    }
-
-    Ok(SourceTail {
-        source,
-        available,
-        lines,
-    })
-}
-
-fn log_paths_for_initial_tail(active_path: &Utf8Path) -> Result<Vec<Utf8PathBuf>, ExecuteError> {
-    let mut paths = rotated_log_paths(active_path)?;
-
-    if state::fs::path_exists(active_path) {
-        paths.push(active_path.to_path_buf());
-    }
-
-    Ok(paths)
+    Ok(lines)
 }
 
 fn rotated_log_paths(active_path: &Utf8Path) -> Result<Vec<Utf8PathBuf>, ExecuteError> {
-    let Some(parent) = active_path.parent() else {
-        return Ok(Vec::new());
-    };
-    let Some(file_name) = active_path.file_name() else {
+    let (Some(parent), Some(file_name)) = (active_path.parent(), active_path.file_name()) else {
         return Ok(Vec::new());
     };
     let rotated_prefix = format!("{file_name}.");
@@ -343,28 +275,18 @@ fn rotated_log_paths(active_path: &Utf8Path) -> Result<Vec<Utf8PathBuf>, Execute
     let mut paths = state::fs::read_dir_paths(parent)?
         .into_iter()
         .filter(|path| {
-            path.file_name()
-                .map(|candidate| {
-                    candidate.starts_with(&rotated_prefix)
-                        || plain_rotated_prefix.as_deref().is_some_and(|prefix| {
-                            candidate.starts_with(prefix) && candidate.ends_with(".log")
-                        })
-                })
-                .unwrap_or(false)
+            path.file_name().is_some_and(|candidate| {
+                candidate.starts_with(&rotated_prefix)
+                    || plain_rotated_prefix.as_deref().is_some_and(|prefix| {
+                        candidate.starts_with(prefix) && candidate.ends_with(".log")
+                    })
+            })
         })
         .collect::<Vec<_>>();
 
     paths.sort();
 
     Ok(paths)
-}
-
-fn read_log_lines(path: &Utf8Path) -> Result<Vec<String>, ExecuteError> {
-    Ok(state::fs::read_optional_to_string(path)?
-        .unwrap_or_default()
-        .lines()
-        .map(ToOwned::to_owned)
-        .collect())
 }
 
 /// The source prefix PV adds before each stored log line when streams are
@@ -394,71 +316,65 @@ fn source_tone(label: &str) -> Tone {
     }
 }
 
-fn follow_sources(
-    sources: &[LogSource],
-    color_enabled: bool,
-    stdout: &mut dyn Write,
-) -> Result<(), ExecuteError> {
-    follow_sources_until(sources, color_enabled, stdout, None)
+struct LogFollower {
+    _watcher: RecommendedWatcher,
+    events: mpsc::Receiver<notify::Result<Event>>,
+    logs: Vec<FollowedLog>,
 }
 
-/// Prints the lines appended to each source's active log, as file events report them, until
-/// `max_lines` have been printed or forever.
-fn follow_sources_until(
-    sources: &[LogSource],
-    color_enabled: bool,
-    stdout: &mut dyn Write,
-    max_lines: Option<usize>,
-) -> Result<(), ExecuteError> {
-    let (sender, events) = mpsc::channel();
-    let mut watcher = notify::recommended_watcher(sender)?;
-    let prefixed = sources.len() > 1;
-    let mut logs = Vec::new();
-    let mut directories = BTreeSet::new();
-
-    for source in sources {
-        let log = FollowedLog::new(source, log_prefix(&source.label, prefixed, color_enabled))?;
-        if let Some(directory) = log.path.parent() {
-            directories.insert(directory.to_path_buf());
+impl LogFollower {
+    fn start(
+        sources: &[LogSource],
+        color_enabled: bool,
+        stdout: &mut dyn Write,
+    ) -> Result<Self, ExecuteError> {
+        let (sender, events) = mpsc::channel();
+        let mut watcher = notify::recommended_watcher(sender)?;
+        let mut logs = Vec::new();
+        for source in sources {
+            let prefix = log_prefix(&source.label, sources.len() > 1, color_enabled);
+            logs.push(FollowedLog::new(source, prefix)?);
         }
-        logs.push(log);
-    }
-    // Watching the directory follows a log that doesn't exist yet.
-    for directory in directories {
-        watcher.watch(directory.as_std_path(), RecursiveMode::NonRecursive)?;
-    }
-
-    let mut emitted_lines = 0usize;
-    // Lines written while the watch started have no event, so every log is read once first.
-    let rescan = Event::new(EventKind::Other).set_flag(Flag::Rescan);
-    for event in std::iter::once(Ok(rescan)).chain(events) {
-        let event = event?;
-        // Reading a log doesn't change it, and this loop reads them.
-        if matches!(event.kind, EventKind::Access(_)) {
-            continue;
+        // Watching the directory follows a log that doesn't exist yet.
+        let directories = logs
+            .iter()
+            .filter_map(|log| log.path.parent())
+            .collect::<BTreeSet<_>>();
+        for directory in directories {
+            watcher.watch(directory.as_std_path(), RecursiveMode::NonRecursive)?;
         }
+        // Lines appended between opening the log and watching it may have no event.
         for log in &mut logs {
-            if !event.need_rescan()
-                && !event
-                    .paths
-                    .iter()
-                    .any(|path| path == log.path.as_std_path())
-            {
-                continue;
-            }
-            for line in log.read_new_lines()? {
-                stdout.write_all(log.prefix.as_bytes())?;
-                stdout.write_all(&line)?;
-                stdout.flush()?;
-                emitted_lines += 1;
-                if max_lines.is_some_and(|max_lines| emitted_lines >= max_lines) {
-                    return Ok(());
+            log.write_new_lines(stdout)?;
+        }
+        Ok(Self {
+            _watcher: watcher,
+            events,
+            logs,
+        })
+    }
+
+    /// Wait for one file event. A closed watcher ends the stream.
+    fn write_next(&mut self, stdout: &mut dyn Write) -> Result<bool, ExecuteError> {
+        let Ok(event) = self.events.recv() else {
+            return Ok(false);
+        };
+        let event = event?;
+        // Reading a log can itself generate access events.
+        if !matches!(event.kind, EventKind::Access(_)) {
+            for log in &mut self.logs {
+                if event.need_rescan()
+                    || event
+                        .paths
+                        .iter()
+                        .any(|path| path == log.path.as_std_path())
+                {
+                    log.write_new_lines(stdout)?;
                 }
             }
         }
+        Ok(true)
     }
-
-    Ok(())
 }
 
 #[expect(
@@ -503,8 +419,20 @@ impl FollowedLog {
         })
     }
 
+    fn write_new_lines(&mut self, stdout: &mut dyn Write) -> Result<(), ExecuteError> {
+        for line in self
+            .read_new_lines()?
+            .split_inclusive(|byte| *byte == b'\n')
+        {
+            stdout.write_all(self.prefix.as_bytes())?;
+            stdout.write_all(line)?;
+            stdout.flush()?;
+        }
+        Ok(())
+    }
+
     /// Drains complete lines from the open log before switching to its replacement.
-    fn read_new_lines(&mut self) -> Result<Vec<Vec<u8>>, ExecuteError> {
+    fn read_new_lines(&mut self) -> Result<Vec<u8>, ExecuteError> {
         if let Some(file) = &self.file {
             let metadata = file.metadata()?;
             if state::fs::file_identity(&self.path)?
@@ -528,46 +456,30 @@ impl FollowedLog {
     }
 
     /// Returns complete lines with their newlines as stored. Service monitors truncate in place.
-    fn read_open_file(&mut self) -> Result<Vec<Vec<u8>>, ExecuteError> {
-        let length = match &self.file {
-            Some(file) => file.metadata()?.len(),
-            None => 0,
-        };
-        if length < self.offset {
-            self.offset = 0;
-            self.partial.clear();
-        }
+    fn read_open_file(&mut self) -> Result<Vec<u8>, ExecuteError> {
         let Some(file) = &mut self.file else {
             return Ok(Vec::new());
         };
+        if file.metadata()?.len() < self.offset {
+            self.offset = 0;
+            self.partial.clear();
+        }
         file.seek(SeekFrom::Start(self.offset))?;
         let read = file.read_to_end(&mut self.partial)?;
         self.offset += u64::try_from(read).map_err(io::Error::other)?;
         let Some(end) = self.partial.iter().rposition(|byte| *byte == b'\n') else {
             return Ok(Vec::new());
         };
-        let complete = self.partial.drain(..=end).collect::<Vec<_>>();
-
-        Ok(complete
-            .split_inclusive(|byte| *byte == b'\n')
-            .map(<[u8]>::to_vec)
-            .collect())
+        Ok(self.partial.drain(..=end).collect())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use camino_tempfile::tempdir;
     use insta::assert_snapshot;
-    use platform::clock::real;
 
     use super::*;
-
-    /// How long a writer waits for the follower to catch up: to record where each log ends, or to
-    /// read what was written so far. Nothing signals that moment, so this is a real wait.
-    const FOLLOWER_START: Duration = Duration::from_millis(250);
 
     const BODIES: [&str; 4] = [
         "error: upstream worker:8.3 refused for legacy-shop.test",
@@ -617,29 +529,17 @@ mod tests {
         fs_err::write(&daemon_log, "before follow\n")?;
         fs_err::write(&gateway_log, "")?;
         let sources = vec![
-            LogSource {
-                label: "daemon".to_string(),
-                active_path: daemon_log.clone(),
-            },
-            LogSource {
-                label: "gateway".to_string(),
-                active_path: gateway_log.clone(),
-            },
+            LogSource::new("daemon", daemon_log.clone()),
+            LogSource::new("gateway", gateway_log.clone()),
         ];
         let mut stdout = Vec::new();
 
-        std::thread::scope(|scope| {
-            let writer = scope.spawn(|| {
-                real::sleep_blocking(FOLLOWER_START);
-                append_test_file(&daemon_log, "daemon follow\n")?;
-                append_test_file(&gateway_log, "gateway follow\n")
-            });
-            follow_sources_until(&sources, false, &mut stdout, Some(2))?;
-            writer
-                .join()
-                .map_err(|_panic| anyhow::anyhow!("log writer panicked"))?
-        })?;
-
+        let mut follower = LogFollower::start(&sources, false, &mut stdout)?;
+        append_test_file(&daemon_log, "daemon follow\n")?;
+        append_test_file(&gateway_log, "gateway follow\n")?;
+        while stdout.iter().filter(|byte| **byte == b'\n').count() < 2 {
+            assert!(follower.write_next(&mut stdout)?);
+        }
         let output = String::from_utf8(stdout)?;
         let mut lines = output.lines().collect::<Vec<_>>();
         lines.sort();
@@ -656,18 +556,15 @@ mod tests {
         let tempdir = tempdir()?;
         let gateway_log = tempdir.path().join("gateway.log");
         fs_err::write(&gateway_log, "")?;
-        let source = LogSource {
-            label: "gateway".to_string(),
-            active_path: gateway_log.clone(),
-        };
+        let source = LogSource::new("gateway", gateway_log.clone());
         let mut log = FollowedLog::new(&source, String::new())?;
         append_test_file(&gateway_log, "before rotation\n")?;
-        let mut stdout = log.read_new_lines()?.concat();
+        let mut stdout = log.read_new_lines()?;
         // Consume the first line before rotation: filesystem events may coalesce, and a
         // follower cannot recover a line already truncated before it was read.
         truncate_test_file(&gateway_log)?;
         append_test_file(&gateway_log, "after\n")?;
-        stdout.extend(log.read_new_lines()?.concat());
+        stdout.extend(log.read_new_lines()?);
 
         assert_eq!(String::from_utf8(stdout)?, "before rotation\nafter\n");
 
@@ -679,10 +576,7 @@ mod tests {
         let tempdir = tempdir()?;
         let daemon_log = tempdir.path().join("daemon.log");
         fs_err::write(&daemon_log, "before follow\n")?;
-        let source = LogSource {
-            label: "daemon".to_string(),
-            active_path: daemon_log.clone(),
-        };
+        let source = LogSource::new("daemon", daemon_log.clone());
         let mut log = FollowedLog::new(&source, String::new())?;
         append_test_file(&daemon_log, "last ")?;
         assert!(log.read_new_lines()?.is_empty());
@@ -694,9 +588,9 @@ mod tests {
         )?;
         fs_err::write(&daemon_log, "first active line\n")?;
 
-        let mut stdout = log.read_new_lines()?.concat();
+        let mut stdout = log.read_new_lines()?;
         append_test_file(&daemon_log, "next active line\n")?;
-        stdout.extend(log.read_new_lines()?.concat());
+        stdout.extend(log.read_new_lines()?);
         assert_eq!(
             String::from_utf8(stdout)?,
             "last archived line\nfirst active line\nnext active line\n"
@@ -706,58 +600,24 @@ mod tests {
     }
 
     #[test]
-    fn follow_sources_reads_a_log_created_later_and_holds_partial_lines() -> anyhow::Result<()> {
+    fn follow_sources_waits_for_complete_lines_and_preserves_bytes_in_new_logs()
+    -> anyhow::Result<()> {
         let tempdir = tempdir()?;
-        let worker_log = tempdir.path().join("worker.log");
-        let sources = vec![LogSource {
-            label: "worker:8.4".to_string(),
-            active_path: worker_log.clone(),
-        }];
+        let worker = LogSource::new("worker:8.4", tempdir.path().join("worker.log"));
         let mut stdout = Vec::new();
+        let mut follower = LogFollower::start(std::slice::from_ref(&worker), false, &mut stdout)?;
+        fs_err::write(&worker.active_path, b"first line\nsecond ")?;
+        while stdout.is_empty() {
+            assert!(follower.write_next(&mut stdout)?);
+        }
+        assert_eq!(stdout, b"first line\n");
 
-        std::thread::scope(|scope| {
-            let writer = scope.spawn(|| {
-                real::sleep_blocking(FOLLOWER_START);
-                fs_err::write(&worker_log, "first line\nsecond ")?;
-                real::sleep_blocking(FOLLOWER_START);
-                append_test_file(&worker_log, "line\n")
-            });
-            follow_sources_until(&sources, false, &mut stdout, Some(2))?;
-            writer
-                .join()
-                .map_err(|_panic| anyhow::anyhow!("log writer panicked"))?
-        })?;
-
-        assert_eq!(String::from_utf8(stdout)?, "first line\nsecond line\n");
-
-        Ok(())
-    }
-
-    #[test]
-    fn follow_sources_writes_stored_bytes_unchanged() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let mysql_log = tempdir.path().join("mysql.log");
-        fs_err::write(&mysql_log, "")?;
-        let sources = vec![LogSource {
-            label: "mysql:8.4".to_string(),
-            active_path: mysql_log.clone(),
-        }];
-        let mut stdout = Vec::new();
-
-        std::thread::scope(|scope| {
-            let writer = scope.spawn(|| {
-                real::sleep_blocking(FOLLOWER_START);
-                // Not UTF-8, and a Windows line ending.
-                append_test_file(&mysql_log, b"caf\xe9\r\n")
-            });
-            follow_sources_until(&sources, false, &mut stdout, Some(1))?;
-            writer
-                .join()
-                .map_err(|_panic| anyhow::anyhow!("log writer panicked"))?
-        })?;
-
-        assert_eq!(stdout, b"caf\xe9\r\n");
-
+        // Not UTF-8, and a Windows line ending.
+        append_test_file(&worker.active_path, b"caf\xe9\r\n")?;
+        while stdout == b"first line\n" {
+            assert!(follower.write_next(&mut stdout)?);
+        }
+        assert_eq!(stdout, b"first line\nsecond caf\xe9\r\n");
         Ok(())
     }
 

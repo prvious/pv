@@ -332,7 +332,7 @@ impl StatusSnapshot {
                     Line::default().value(resource.version.as_deref().unwrap_or("-")),
                 ]);
             }
-            output.table(&table)?;
+            output.table(table)?;
             for resource in &self.managed_resources {
                 if let Some(message) = &resource.message {
                     output.detail(format!("{} {}: {message}", resource.name, resource.track))?;

@@ -455,7 +455,7 @@ pub(crate) fn list(
             .into_iter()
             .map(|project| project_list_item(&database, project))
             .collect::<Result<Vec<_>, _>>()?;
-        output.json(&ProjectListOutput { projects })?;
+        output.json_list("projects", projects)?;
 
         return Ok(ExitCode::SUCCESS);
     }
@@ -469,7 +469,7 @@ pub(crate) fn list(
     }
 
     output.report_heading("list", None)?;
-    let headers = [
+    let headers = &[
         "Project",
         "Mode",
         "PHP",
@@ -478,7 +478,7 @@ pub(crate) fn list(
         "Env",
         "Path",
     ];
-    let mut table = (!output.surface.decorated).then(|| Table::new(&headers));
+    let mut table = (!output.surface.decorated).then(|| Table::new(headers));
     if output.surface.decorated {
         output.line("")?;
         let header = headers.join("  ").to_ascii_uppercase();
@@ -554,7 +554,7 @@ pub(crate) fn list(
         }
     }
     if let Some(table) = table {
-        output.table(&table)?;
+        output.table(table)?;
     } else {
         output.line("")?;
         output.status(
@@ -680,11 +680,6 @@ struct ProjectListStatus {
     config: Option<ProjectConfig>,
     config_error: Option<String>,
     env_detail: Option<String>,
-}
-
-#[derive(Serialize)]
-struct ProjectListOutput {
-    projects: Vec<ProjectListItem>,
 }
 
 #[derive(Serialize)]

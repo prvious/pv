@@ -90,35 +90,6 @@ fn list_reports_a_recorded_env_failure_without_mappings() -> anyhow::Result<()> 
 }
 
 #[test]
-fn list_json_exposes_resource_only_mode_slug_and_env_file_without_sentinel() -> anyhow::Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = tempdir.path().join("Resource Project");
-    fs_err::create_dir_all(project.join("config"))?;
-    fs_err::write(
-        project.join("pv.yml"),
-        "serve: false\nenv_file: config/development.env\n",
-    )?;
-    let environment = TestEnvironment::new(paths.home(), &project);
-    let mut database = Database::open(&paths)?;
-    database.link_project_with_mode(
-        project_input(&project, "ignored.test", None),
-        ProjectMode::ResourceOnly,
-    )?;
-    drop(database);
-
-    let output = run_pv(&["list", "--json"], &environment)?;
-    assert!(!output.stdout.contains(".invalid"));
-    let json = parse_json_output(output)?;
-    assert_list_json_snapshot(
-        "list_json_exposes_resource_only_mode_slug_and_env_file_without_sentinel",
-        tempdir.path(),
-        &json,
-    );
-
-    Ok(())
-}
-
-#[test]
 fn list_on_a_terminal_aligns_columns_or_stacks_records_by_width() -> anyhow::Result<()> {
     let (tempdir, paths) = test_home()?;
     let served = tempdir.path().join("acme");
@@ -127,10 +98,28 @@ fn list_on_a_terminal_aligns_columns_or_stacks_records_by_width() -> anyhow::Res
         &served.join("pv.yml"),
         "env:\n  APP_URL: \"${url}\"\nmysql:\n  version: \"8.0\"\nredis:\n  version: \"7.4\"\n",
     )?;
-    write_fixture(&resource_only.join("pv.yml"), "unexpected: true\n")?;
+    fs_err::create_dir_all(resource_only.join("config"))?;
+    fs_err::write(
+        resource_only.join("pv.yml"),
+        "serve: false\nenv_file: config/development.env\n",
+    )?;
     let environment = TestEnvironment::new(paths.home(), &served);
     let empty = render_list_on_terminal(&environment, 80)?;
     let mut database = Database::open(&paths)?;
+    database.link_project_with_mode(
+        project_input(&resource_only, "ignored.test", None),
+        ProjectMode::ResourceOnly,
+    )?;
+    let output = run_pv(&["list", "--json"], &environment)?;
+    assert!(!output.stdout.contains(".invalid"));
+    let json = parse_json_output(output)?;
+    assert_list_json_snapshot(
+        "list_json_exposes_resource_only_mode_slug_and_env_file_without_sentinel",
+        tempdir.path(),
+        &json,
+    );
+    fs_err::write(resource_only.join("pv.yml"), "unexpected: true\n")?;
+
     let project = database
         .link_project(project_input(&served, "acme.test", Some("8.4")))?
         .project;
@@ -142,10 +131,6 @@ fn list_on_a_terminal_aligns_columns_or_stacks_records_by_width() -> anyhow::Res
             kind: "duplicate_key".to_string(),
             message: "APP_URL already exists outside the PV block".to_string(),
         }],
-    )?;
-    database.link_project_with_mode(
-        project_input(&resource_only, "ignored.test", None),
-        ProjectMode::ResourceOnly,
     )?;
     drop(database);
 

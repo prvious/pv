@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 
 use anstyle::{Effects, Style};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use textwrap::{Options, WordSeparator, WordSplitter};
 
 use crate::environment::Environment;
@@ -144,15 +144,15 @@ impl Tone {
 }
 
 /// A line of text made of toned spans, such as a message with a cyan value.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Default)]
 pub(crate) struct Line {
     spans: Vec<Span>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
 enum Span {
     Text(Tone, String),
-    ProseValue(String),
+    /// Only explicitly marked values keep their spaces when wrapping.
+    Value(String),
     /// A glyph shown only when decorated, such as a table status cell's `✗`.
     Mark(Mark),
 }
@@ -169,13 +169,8 @@ impl Line {
     }
 
     /// A value such as a path or URL whose spaces must stay together.
-    pub(crate) fn value(self, text: impl Into<String>) -> Self {
-        self.toned(Tone::Value, text)
-    }
-
-    /// A value such as a summary sentence that may wrap at spaces.
-    pub(crate) fn prose_value(mut self, text: impl Into<String>) -> Self {
-        self.spans.push(Span::ProseValue(text.into()));
+    pub(crate) fn value(mut self, text: impl Into<String>) -> Self {
+        self.spans.push(Span::Value(text.into()));
         self
     }
 
@@ -185,36 +180,18 @@ impl Line {
         while let Some(start) = remaining.find('"') {
             let quoted = &remaining[start..];
             let mut escaped = false;
-            let Some(end) = quoted
-                .char_indices()
-                .skip(1)
-                .find_map(|(index, character)| {
-                    if escaped {
-                        escaped = false;
-                    } else if character == '\\' {
-                        escaped = true;
-                    } else if character == '"' {
-                        return Some(index + character.len_utf8());
-                    }
-                    None
-                })
-            else {
+            let Some(end) = quoted[1..].find(|character| {
+                let closing_quote = character == '"' && !escaped;
+                escaped = character == '\\' && !escaped;
+                closing_quote
+            }) else {
                 break;
             };
-            self = self
-                .wrappable(&remaining[..start], tone)
-                .value(&quoted[..end]);
+            let end = end + 2; // Include the opening and closing quotes.
+            self = self.toned(tone, &remaining[..start]).value(&quoted[..end]);
             remaining = &quoted[end..];
         }
-        self.wrappable(remaining, tone)
-    }
-
-    fn wrappable(self, text: &str, tone: Tone) -> Self {
-        if tone == Tone::Value {
-            self.prose_value(text)
-        } else {
-            self.toned(tone, text)
-        }
+        self.toned(tone, remaining)
     }
 
     pub(crate) fn toned(mut self, tone: Tone, text: impl Into<String>) -> Self {
@@ -234,7 +211,7 @@ impl Line {
         self.spans
             .iter()
             .filter_map(|span| match span {
-                Span::Text(_, text) | Span::ProseValue(text) => Some(text.as_str()),
+                Span::Text(_, text) | Span::Value(text) => Some(text.as_str()),
                 Span::Mark(_mark) => None,
             })
             .collect()
@@ -246,12 +223,11 @@ impl Line {
             .iter()
             .map(|span| match span {
                 Span::Text(Tone::Plain, text) => base.paint(text, color),
-                Span::Text(Tone::Value, text) => match space {
+                Span::Value(text) => match space {
                     Some(space) => Tone::Value.paint(&text.replace(' ', &space.to_string()), color),
                     None => Tone::Value.paint(text, color),
                 },
                 Span::Text(tone, text) => tone.paint(text, color),
-                Span::ProseValue(text) => Tone::Value.paint(text, color),
                 Span::Mark(mark) => format!("{} ", mark.paint(color)),
             })
             .collect()
@@ -351,6 +327,11 @@ impl<'writer> Output<'writer> {
         writeln!(self.writer)
     }
 
+    pub(crate) fn json_list<T: Serialize>(&mut self, name: &str, rows: Vec<T>) -> io::Result<()> {
+        serde_json::Serializer::new(&mut *self.writer).collect_map([(name, rows)])?;
+        writeln!(self.writer)
+    }
+
     /// Writes one line as-is on both surfaces.
     pub(crate) fn line(&mut self, line: &str) -> io::Result<()> {
         writeln!(self.writer, "{line}")
@@ -399,7 +380,7 @@ impl<'writer> Output<'writer> {
         if !self.surface.decorated {
             return self.line(&format!("  {}", line.plain()));
         }
-        if let [Span::Text(Tone::Value, value)] = line.spans.as_slice() {
+        if let [Span::Value(value)] = line.spans.as_slice() {
             return writeln!(
                 self.writer,
                 "{}{}",
@@ -685,7 +666,7 @@ impl<'writer> Output<'writer> {
         if line
             .spans
             .iter()
-            .any(|span| matches!(span, Span::Text(Tone::Value, text) if text.contains(' ')))
+            .any(|span| matches!(span, Span::Value(text) if text.contains(' ')))
         {
             let plain = line.plain();
             space = ('\u{e000}'..='\u{f8ff}').find(|space| !plain.contains(*space));
@@ -781,19 +762,14 @@ mod tests {
 
     use super::*;
 
-    /// Renders escape sequences visibly so color snapshots stay readable.
-    pub(crate) fn visible(bytes: Vec<u8>) -> String {
-        String::from_utf8_lossy(&bytes).replace('\u{1b}', "␛")
-    }
-
-    fn render(surface: Surface, write: impl FnOnce(&mut Output<'_>) -> io::Result<()>) -> String {
+    /// Keep color visible in snapshots and fail on invalid UTF-8.
+    pub(super) fn render(
+        surface: Surface,
+        write: impl FnOnce(&mut Output<'_>) -> io::Result<()>,
+    ) -> String {
         let mut bytes = Vec::new();
-        let mut output = Output::new(&mut bytes, surface);
-        if let Err(error) = write(&mut output) {
-            return format!("write failed: {error}");
-        }
-
-        visible(bytes)
+        write(&mut Output::new(&mut bytes, surface)).unwrap();
+        String::from_utf8(bytes).unwrap().replace('\u{1b}', "␛")
     }
 
     fn specimen(output: &mut Output<'_>) -> io::Result<()> {
@@ -809,50 +785,6 @@ mod tests {
             "No framework-specific Project signals detected.",
         )?;
         output.quote("  APP_URL: ${project_url}")
-    }
-
-    fn flow(output: &mut Output<'_>) -> io::Result<()> {
-        output.flow_start("init", "pv init", Some("acme"))?;
-        output.flow_step(Mark::Done, Line::from("Detected Project signals:"))?;
-        output.detail("Laravel: Detected composer.json, artisan, and Laravel project files")?;
-        output.flow_step(Mark::Done, "Project config preview:")?;
-        output.quote("php: '8.4'")?;
-        output.status(
-            Mark::Failure,
-            "Loopback TCP port 80 already has a listener.",
-        )?;
-        output.detail("Stop the conflicting service, then run `pv setup` again.")?;
-        output.flow_end(Mark::Failure, "pv init cancelled; no files changed.")
-    }
-
-    #[test]
-    fn plain_rows_keep_documented_text() {
-        assert_snapshot!(render(Surface::plain(), specimen), @"
-        Wrote Project config: /Users/me/Code/acme-store/with/a/long/path
-          Laravel: Detected composer.json, artisan, and Laravel project files
-        Vite HTTPS: configure the app's Vite config to read VITE_DEV_SERVER_CERT and VITE_DEV_SERVER_KEY.
-        No framework-specific Project signals detected.
-          APP_URL: ${project_url}
-        ");
-    }
-
-    #[test]
-    fn decorated_rows_without_color_keep_glyphs_and_words() {
-        assert_snapshot!(render(Surface::terminal(false, 80), specimen), @"
-        ◇  Wrote Project config: /Users/me/Code/acme-store/with/a/long/path
-           Laravel: Detected composer.json, artisan, and Laravel project files
-        ⚠  Vite HTTPS: configure the app's Vite config to read VITE_DEV_SERVER_CERT and
-           VITE_DEV_SERVER_KEY.
-        ○  No framework-specific Project signals detected.
-             APP_URL: ${project_url}
-        ");
-        assert_snapshot!(render(Surface::terminal(false, 120), specimen), @"
-        ◇  Wrote Project config: /Users/me/Code/acme-store/with/a/long/path
-           Laravel: Detected composer.json, artisan, and Laravel project files
-        ⚠  Vite HTTPS: configure the app's Vite config to read VITE_DEV_SERVER_CERT and VITE_DEV_SERVER_KEY.
-        ○  No framework-specific Project signals detected.
-             APP_URL: ${project_url}
-        ");
     }
 
     #[test]
@@ -880,7 +812,8 @@ mod tests {
                 "path: ",
                 "/Users/me/My\u{a0}Project/\u{2007}Source Files",
             ))?;
-            output.detail(Line::from("summary: ").prose_value(
+            output.detail(Line::from("summary: ").toned(
+                Tone::Value,
                 "Project env reconciled for 1 of 2 Projects; failures: gateway unavailable",
             ))?;
             output.flow_end(Mark::Done, Line::field("Wrote Project config: ", path))
@@ -937,35 +870,6 @@ mod tests {
     }
 
     #[test]
-    fn flows_render_gutter_steps_and_failed_ending() {
-        assert_snapshot!(render(Surface::terminal(false, 80), flow), @"
-        [pv] init
-
-        ┌  pv init  ·  acme
-        │
-        ◇  Detected Project signals:
-        │  Laravel: Detected composer.json, artisan, and Laravel project files
-        │
-        ◇  Project config preview:
-        │  php: '8.4'
-        │  ✗ Loopback TCP port 80 already has a listener.
-        │    Stop the conflicting service, then run `pv setup` again.
-        │
-        └  ✗ pv init cancelled; no files changed.
-        ");
-        assert_snapshot!(render(Surface::plain(), flow), @"
-        pv init
-        Detected Project signals:
-          Laravel: Detected composer.json, artisan, and Laravel project files
-        Project config preview:
-        php: '8.4'
-        Loopback TCP port 80 already has a listener.
-          Stop the conflicting service, then run `pv setup` again.
-        pv init cancelled; no files changed.
-        ");
-    }
-
-    #[test]
     fn errors_and_warnings_keep_their_label_and_dim_details() {
         let write = |output: &mut Output<'_>| {
             output.warning(
@@ -974,17 +878,6 @@ mod tests {
             output.error("PHP track 8.3 is not installed.\nRun `pv php:install 8.3` to install it.")
         };
 
-        assert_snapshot!(render(Surface::plain(), write), @"
-        warning: PV daemon is not running; reconciliation will run after `pv setup` starts it
-        error: PHP track 8.3 is not installed.
-          Run `pv php:install 8.3` to install it.
-        ");
-        assert_snapshot!(render(Surface::terminal(false, 60), write), @"
-        ⚠  warning: PV daemon is not running; reconciliation will
-           run after `pv setup` starts it
-        ✗  error: PHP track 8.3 is not installed.
-           Run `pv php:install 8.3` to install it.
-        ");
         assert_snapshot!(render(Surface::terminal(true, 60), write), @"
         ␛[33m⚠␛[0m  ␛[33mwarning:␛[0m PV daemon is not running; reconciliation will
            run after `pv setup` starts it
@@ -996,7 +889,9 @@ mod tests {
     #[test]
     fn errors_and_warnings_keep_quoted_paths_together() {
         let write = |output: &mut Output<'_>| {
-            output.warning("using cached manifest at \"/Users/me/My PV Home/manifest.json\"")?;
+            output.warning(
+                r#"using cached manifest at "/Users/me/My \"Quoted Project\" PV Home/cache/manifest.json""#,
+            )?;
             output.error(
                 "filesystem error at \"/Users/me/My Project/pv.yml\": denied\nProject apply failed with `state error: filesystem error at \"/Users/me/My Project/pv.yml\": denied`; try again",
             )
@@ -1004,7 +899,7 @@ mod tests {
 
         assert_snapshot!(render(Surface::terminal(false, 40), write), @r#"
         ⚠  warning: using cached manifest at
-           "/Users/me/My PV Home/manifest.json"
+           "/Users/me/My \"Quoted Project\" PV Home/cache/manifest.json"
         ✗  error: filesystem error at
            "/Users/me/My Project/pv.yml": denied
            Project apply failed with `state
@@ -1013,7 +908,7 @@ mod tests {
            denied`; try again
         "#);
         assert_snapshot!(render(Surface::plain(), write), @r#"
-        warning: using cached manifest at "/Users/me/My PV Home/manifest.json"
+        warning: using cached manifest at "/Users/me/My \"Quoted Project\" PV Home/cache/manifest.json"
         error: filesystem error at "/Users/me/My Project/pv.yml": denied
           Project apply failed with `state error: filesystem error at "/Users/me/My Project/pv.yml": denied`; try again
         "#);

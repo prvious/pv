@@ -1397,55 +1397,76 @@ redis:
 
 #[test]
 fn project_list_reports_env_observed_status() -> Result<()> {
-    for has_mappings in [true, false] {
+    let extensions = "php:\n  extensions: [redis, missing]\n";
+    for config in [
+        None,
+        Some("env:\n  APP_URL: \"${url}\"\n"),
+        Some(extensions),
+    ] {
         let (tempdir, paths) = test_home()?;
         let project = tempdir.path().join("Acme Store");
         fs_err::create_dir_all(&project)?;
-        if has_mappings {
-            fs_err::write(project.join("pv.yml"), "env:\n  APP_URL: \"${url}\"\n")?;
+        if let Some(config) = config {
+            fs_err::write(project.join("pv.yml"), config)?;
         }
         let run = |command| run_pv_in_dir_with_home(&[command], &project, paths.home());
         let link = run("link")?;
-        let initial = run("list")?;
         let mut database = Database::open(&paths)?;
         let [linked_project] = database
             .projects()?
             .try_into()
             .expect("expected one linked Project");
-        database.record_project_env_observed_snapshot(
-            &linked_project.id,
+        let mut observe = |status, message: &str, warnings: &[ProjectEnvObservedWarningInput]| {
+            database.record_project_env_observed_snapshot(
+                &linked_project.id,
+                status,
+                Some(message),
+                warnings,
+            )?;
+            run("list")
+        };
+        if config == Some(extensions) {
+            let warnings = ["missing", "typo"].map(|name| ProjectEnvObservedWarningInput {
+                kind: "ignored_php_extension".to_string(),
+                message: format!("ignored unsupported PHP extension `{name}`"),
+            });
+            let list = observe(
+                ProjectEnvObservedStatus::Warning,
+                "Project runtime has warnings",
+                &warnings,
+            )?;
+            with_tempdir(tempdir.path(), || {
+                assert_debug_snapshot!("project_list_reports_ignored_php_extensions", (link, list))
+            });
+            continue;
+        }
+        let initial = run("list")?;
+        let list_pending = observe(
             ProjectEnvObservedStatus::Pending,
-            Some("Project env reconciliation pending"),
+            "Project env reconciliation pending",
             &[],
         )?;
-        let list_pending = run("list")?;
-        database.record_project_env_observed_snapshot(
-            &linked_project.id,
+        let list_rendered = observe(
             ProjectEnvObservedStatus::Rendered,
-            Some("rendered Project env"),
+            "rendered Project env",
             &[],
         )?;
-        let list_rendered = run("list")?;
-        database.record_project_env_observed_snapshot(
-            &linked_project.id,
+        let list_warning = observe(
             ProjectEnvObservedStatus::Warning,
-            Some("rendered with warnings"),
+            "rendered with warnings",
             &[ProjectEnvObservedWarningInput {
                 kind: "duplicate_key".to_string(),
                 message: "APP_URL already exists outside the PV block".to_string(),
             }],
         )?;
-        let list_warning = run("list")?;
-        database.record_project_env_observed_snapshot(
-            &linked_project.id,
+        let list_failed = observe(
             ProjectEnvObservedStatus::Failed,
-            Some("Project config error: duplicate rendered Project env key `DATABASE_URL`"),
+            "Project config error: duplicate rendered Project env key `DATABASE_URL`",
             &[],
         )?;
-        let list_failed = run("list")?;
 
         with_tempdir(tempdir.path(), || {
-            if has_mappings {
+            if config.is_some() {
                 assert_eq!(initial, list_pending);
                 assert_debug_snapshot!((
                     link,
@@ -1465,47 +1486,6 @@ fn project_list_reports_env_observed_status() -> Result<()> {
             }
         });
     }
-    Ok(())
-}
-
-#[test]
-fn project_list_reports_ignored_php_extensions() -> Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("Acme Store");
-    fs_err::create_dir_all(&project)?;
-    fs_err::write(
-        project.join("pv.yml"),
-        "php:\n  extensions: [redis, missing]\n",
-    )?;
-
-    let link = run_pv_in_dir_with_home(&["link"], &project, &home)?;
-    let paths = PvPaths::for_home(home.clone());
-    let mut database = Database::open(&paths)?;
-    let [linked_project] = database
-        .projects()?
-        .try_into()
-        .expect("expected one linked Project");
-    database.record_project_env_observed_snapshot(
-        &linked_project.id,
-        ProjectEnvObservedStatus::Warning,
-        Some("Project runtime has warnings"),
-        &[
-            ProjectEnvObservedWarningInput {
-                kind: "ignored_php_extension".to_string(),
-                message: "ignored unsupported PHP extension `missing`".to_string(),
-            },
-            ProjectEnvObservedWarningInput {
-                kind: "ignored_php_extension".to_string(),
-                message: "ignored unsupported PHP extension `typo`".to_string(),
-            },
-        ],
-    )?;
-
-    let list = run_pv_in_dir_with_home(&["list"], &project, &home)?;
-
-    with_tempdir(tempdir.path(), || assert_debug_snapshot!((link, list)));
-
     Ok(())
 }
 
