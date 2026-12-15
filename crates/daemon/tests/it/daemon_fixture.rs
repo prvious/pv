@@ -1,0 +1,119 @@
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use daemon::{HostIntegration, RunningDaemon};
+use platform::clock::{self, real};
+use serde_json::Value;
+use state::{Database, JobRecord, JobStatus, PvPaths};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::net::UnixStream;
+
+pub(super) const JOB_STATUS_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const JOB_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(50);
+pub(super) const REQUEST_LINES_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(super) async fn start_without_adapters(
+    paths: &PvPaths,
+    host: HostIntegration,
+) -> Result<RunningDaemon> {
+    pv_fake::seed_dns_port(paths)?;
+    crate::file_events::wait_for_file_events_before_now().await?;
+    Ok(RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?)
+}
+
+pub(super) async fn wait_for_succeeded_job_scope(
+    paths: &PvPaths,
+    scope: &str,
+) -> Result<JobRecord> {
+    wait_for_job_scope_status(paths, scope, JobStatus::Succeeded).await
+}
+
+pub(super) async fn wait_for_job_scope_status(
+    paths: &PvPaths,
+    scope: &str,
+    status: JobStatus,
+) -> Result<JobRecord> {
+    wait_for_jobs(paths, 1, |job| job.scope == scope && job.status == status)
+        .await
+        .with_context(|| format!("expected {status:?} job with scope {scope:?}"))
+}
+
+pub(super) async fn wait_for_succeeded_job_count(
+    paths: &PvPaths,
+    scope: &str,
+    count: usize,
+) -> Result<()> {
+    wait_for_jobs(paths, count, |job| {
+        job.scope == scope && job.status == JobStatus::Succeeded
+    })
+    .await
+    .with_context(|| format!("expected {count} succeeded jobs with scope {scope:?}"))?;
+    Ok(())
+}
+
+/// Returns the most recent match once at least `count` jobs match.
+pub(super) async fn wait_for_jobs(
+    paths: &PvPaths,
+    count: usize,
+    matches: impl Fn(&JobRecord) -> bool,
+) -> Result<JobRecord> {
+    let deadline = real::now() + JOB_STATUS_WAIT_TIMEOUT;
+    loop {
+        let jobs = Database::open(paths)?.recent_jobs()?;
+        let mut matching = jobs.iter().filter(|job| matches(job));
+        if let Some(job) = matching.next()
+            && 1 + matching.count() >= count
+        {
+            return Ok(job.clone());
+        }
+        if real::now() >= deadline {
+            bail!(
+                "timed out after {JOB_STATUS_WAIT_TIMEOUT:?} waiting for {count} jobs; recent jobs: {jobs:#?}"
+            );
+        }
+        clock::poll(JOB_STATUS_POLL_INTERVAL).await;
+    }
+}
+
+pub(super) async fn request_lines(paths: &PvPaths, request: Value) -> Result<Vec<Value>> {
+    request_lines_from_bytes(paths, &serde_json::to_vec(&request)?).await
+}
+
+pub(super) async fn request_lines_from_bytes(
+    paths: &PvPaths,
+    request: &[u8],
+) -> Result<Vec<Value>> {
+    let mut responses = Vec::new();
+    let mut stage = "connect and write";
+    real::timeout(REQUEST_LINES_TIMEOUT, async {
+        let mut lines = open_request(paths, request).await?;
+        stage = "response read";
+        while let Some(line) = lines.next_line().await? {
+            responses.push(serde_json::from_str(&line)?);
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("daemon request timed out")
+    .and_then(|result| result)
+    .with_context(|| {
+        format!(
+            "daemon request {} failed during {stage} at {}; partial responses: {responses:?}",
+            String::from_utf8_lossy(request),
+            paths.daemon_socket()
+        )
+    })?;
+    Ok(responses)
+}
+
+pub(super) async fn open_request(
+    paths: &PvPaths,
+    request: &[u8],
+) -> Result<Lines<BufReader<UnixStream>>> {
+    let mut stream = UnixStream::connect(paths.daemon_socket())
+        .await
+        .context("connect")?;
+    stream.write_all(request).await.context("request write")?;
+    stream.write_all(b"\n").await.context("newline write")?;
+    Ok(BufReader::new(stream).lines())
+}

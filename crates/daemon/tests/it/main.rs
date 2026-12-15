@@ -11,6 +11,7 @@ use resources::testing::{FixtureArtifact, manifest_resource, manifest_track};
 use serde_json::Value;
 
 mod caddy_admin;
+mod daemon_fixture;
 mod daemon_foundation;
 mod gateway_config;
 mod gateway_reconciliation;

@@ -95,9 +95,7 @@ fn seed_php_restart_projects(
 async fn start_php_restart_daemon(paths: &PvPaths) -> Result<daemon::RunningDaemon> {
     let host = crate::host::test_host()?;
     ensure_fake_caddy(paths)?;
-    pv_fake::seed_dns_port(paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    Ok(daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?)
+    crate::daemon_fixture::start_without_adapters(paths, host).await
 }
 
 async fn wait_for_job(

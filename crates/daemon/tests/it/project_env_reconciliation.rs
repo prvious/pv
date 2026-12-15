@@ -1,14 +1,15 @@
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::time::{Duration as StdDuration, Instant};
 
 use crate::catalog_resource;
+use crate::daemon_fixture::{
+    request_lines, start_without_adapters, wait_for_jobs, wait_for_succeeded_job_scope,
+};
 use anyhow::{Context, Result, anyhow};
 use camino::Utf8Path;
 use insta::{Settings, assert_debug_snapshot, assert_snapshot};
 use platform::GeneratedLocalCa;
-use platform::clock::{self, real};
+use platform::clock;
 use pv_fake::{Persona, write_fixture};
 use rcgen::{
     CertificateParams, DnType, ExtendedKeyUsagePurpose, Issuer, KeyPair, KeyUsagePurpose,
@@ -23,11 +24,6 @@ use state::{
     ProjectMode, ProjectRecord, PvPaths, ResourceAllocationInput, ResourceTrack, StateError,
 };
 use time::{Duration, OffsetDateTime};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
-
-const REQUEST_LINES_TIMEOUT: StdDuration = StdDuration::from_secs(30);
-
 #[tokio::test]
 async fn proxy_project_persists_last_valid_port_and_releases_it_when_disabled() -> Result<()> {
     let (tempdir, paths) = test_home()?;
@@ -579,10 +575,7 @@ async fn daemon_health_tick_replaces_expiring_tls_certificate_without_explicit_r
     let config_modified_at = state::fs::modified_at(&project.config_path)?;
 
     let finished_system_jobs = finished_system_job_count(&paths)?;
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?;
+    let daemon = start_without_adapters(&paths, host).await?;
     wait_for_new_finished_system_job(&paths, finished_system_jobs).await?;
     let jobs_before_health_tick = Database::open(&paths)?.recent_jobs()?;
     assert_eq!(jobs_before_health_tick.len(), 1);
@@ -593,7 +586,7 @@ async fn daemon_health_tick_replaces_expiring_tls_certificate_without_explicit_r
     clock
         .advance_when_waiting(&daemon::RUNTIME_HEALTH_SCAN)
         .await?;
-    let job = wait_for_succeeded_project_job(&paths, &project.id).await?;
+    let job = wait_for_succeeded_job_scope(&paths, &format!("project:{}", project.id)).await?;
     let (certificate_pem, private_key_pem) = read_project_tls_files(&paths, &project)?;
     daemon.shutdown().await?;
 
@@ -1357,10 +1350,7 @@ async fn malformed_config_with_existing_tls_is_renewed_by_daemon_health() -> Res
     };
 
     let finished_system_jobs = finished_system_job_count(&paths)?;
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?;
+    let daemon = start_without_adapters(&paths, host).await?;
     wait_for_new_finished_system_job(&paths, finished_system_jobs).await?;
     write_project_certificate_with_remaining_days(&paths, &project, &local_ca, 7)?;
     state::fs::remove_file(&paths.project_tls_private_key(&project.id))?;
@@ -1672,12 +1662,8 @@ async fn run_project_reconciliation(
     project: &ProjectRecord,
 ) -> Result<Vec<Value>> {
     let host = crate::host::test_host()?;
-    pv_fake::seed_dns_port(paths)?;
-
     let finished_system_jobs = finished_system_job_count(paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?;
+    let daemon = start_without_adapters(paths, host).await?;
     let result = async {
         wait_for_new_finished_system_job(paths, finished_system_jobs).await?;
         request_lines(
@@ -1703,140 +1689,27 @@ async fn run_project_reconciliation(
     }
 }
 
-async fn wait_for_succeeded_project_job(paths: &PvPaths, project_id: &str) -> Result<JobRecord> {
-    let scope = format!("project:{project_id}");
-    for _attempt in 0..50 {
-        let database = Database::open(paths)?;
-        if let Some(job) = database
-            .recent_jobs()?
-            .into_iter()
-            .find(|job| job.scope == scope && job.status == state::JobStatus::Succeeded)
-        {
-            return Ok(job);
-        }
-
-        clock::poll(std::time::Duration::from_millis(50)).await;
-    }
-
-    Err(anyhow!(
-        "succeeded job with scope {scope:?} was not recorded"
-    ))
+fn finished_system_job(job: &JobRecord) -> bool {
+    job.scope == "system"
+        && matches!(
+            job.status,
+            state::JobStatus::Succeeded | state::JobStatus::Failed
+        )
 }
 
 fn finished_system_job_count(paths: &PvPaths) -> Result<usize> {
-    let database = Database::open(paths)?;
-
-    Ok(database
+    Ok(Database::open(paths)?
         .recent_jobs()?
         .into_iter()
-        .filter(|job| {
-            job.scope == "system"
-                && matches!(
-                    job.status,
-                    state::JobStatus::Succeeded | state::JobStatus::Failed
-                )
-        })
+        .filter(finished_system_job)
         .count())
 }
 
 async fn wait_for_new_finished_system_job(paths: &PvPaths, existing_count: usize) -> Result<()> {
-    for _attempt in 0..100 {
-        if finished_system_job_count(paths)? > existing_count {
-            return Ok(());
-        }
-
-        clock::poll(std::time::Duration::from_millis(20)).await;
-    }
-
-    Err(anyhow!("new finished startup System job was not recorded"))
-}
-
-async fn request_lines(paths: &PvPaths, request: Value) -> Result<Vec<Value>> {
-    let limit = REQUEST_LINES_TIMEOUT;
-    let deadline = real::now() + limit;
-    let request_payload = serde_json::to_string(&request)?;
-    let mut lines = Vec::new();
-    let mut stream = request_step(
-        deadline,
-        UnixStream::connect(paths.daemon_socket()),
-        &paths.daemon_socket(),
-        &request_payload,
-        "connect",
-        limit,
-        &lines,
-    )
-    .await?;
-    request_step(
-        deadline,
-        stream.write_all(request_payload.as_bytes()),
-        &paths.daemon_socket(),
-        &request_payload,
-        "request write",
-        limit,
-        &lines,
-    )
-    .await?;
-    request_step(
-        deadline,
-        stream.write_all(b"\n"),
-        &paths.daemon_socket(),
-        &request_payload,
-        "newline write",
-        limit,
-        &lines,
-    )
-    .await?;
-
-    let mut reader = BufReader::new(stream);
-
-    loop {
-        let mut line = String::new();
-        let bytes = request_step(
-            deadline,
-            reader.read_line(&mut line),
-            &paths.daemon_socket(),
-            &request_payload,
-            "response read",
-            limit,
-            &lines,
-        )
-        .await?;
-
-        if bytes == 0 {
-            break;
-        }
-
-        lines.push(serde_json::from_str(line.trim_end())?);
-    }
-
-    Ok(lines)
-}
-
-async fn request_step<T, E>(
-    deadline: Instant,
-    operation: impl Future<Output = std::result::Result<T, E>>,
-    endpoint: &Utf8Path,
-    request_payload: &str,
-    stage: &str,
-    limit: StdDuration,
-    partial_responses: &[Value],
-) -> Result<T>
-where
-    E: Into<anyhow::Error>,
-{
-    match real::timeout(deadline.saturating_duration_since(real::now()), operation).await {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(error)) => Err(error.into()).with_context(|| {
-            format!(
-                "daemon request {request_payload} failed during {stage} at {endpoint}; partial responses: {}",
-                Value::Array(partial_responses.to_vec())
-            )
-        }),
-        Err(_elapsed) => Err(anyhow!(
-            "daemon request {request_payload} exceeded its {limit:?} deadline during {stage}; partial responses: {}",
-            Value::Array(partial_responses.to_vec())
-        )),
-    }
+    wait_for_jobs(paths, existing_count + 1, finished_system_job)
+        .await
+        .context("new finished startup System job was not recorded")?;
+    Ok(())
 }
 
 fn link_project(

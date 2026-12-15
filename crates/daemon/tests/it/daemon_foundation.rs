@@ -1,7 +1,14 @@
+#[cfg(target_os = "macos")]
+use crate::daemon_fixture::JOB_STATUS_WAIT_TIMEOUT;
+use crate::daemon_fixture::{
+    JOB_STATUS_POLL_INTERVAL, REQUEST_LINES_TIMEOUT, open_request, request_lines,
+    request_lines_from_bytes, start_without_adapters, wait_for_job_scope_status, wait_for_jobs,
+    wait_for_succeeded_job_count, wait_for_succeeded_job_scope,
+};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
-use daemon::DaemonError;
+use daemon::{DaemonError, HostIntegration, RunningDaemon};
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{DNSClass, Name, RData, RecordType};
@@ -13,7 +20,6 @@ use platform::{KeychainCertificate, KeychainTrustResult, PlatformError, SystemTr
 use pv_fake::{EventKind, FakeSettings, InstalledFake, Pause, Persona, write_fixture};
 use resources::testing::ScriptedClient;
 use rusqlite::{Connection, params};
-use rustix::process::getpgid;
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::{Value, json};
 use state::testing::{project_input, test_home};
@@ -22,7 +28,6 @@ use state::{
     RUNTIME_PORT_FALLBACK_END, RUNTIME_PORT_FALLBACK_START, RuntimeObservedStatus, RuntimeSubject,
     StateError, UpdateLock,
 };
-use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket};
 use std::process::Stdio;
@@ -31,18 +36,15 @@ use std::str::FromStr;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UdpSocket, UnixListener, UnixStream};
 #[cfg(target_os = "linux")]
 use tokio::task::spawn_blocking;
 
 const EXPECTED_DNS_TTL_SECONDS: u32 = 5;
-const JOB_STATUS_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const RUNTIME_READINESS: clock::Limit =
     clock::Limit::new("test runtime readiness", Duration::from_secs(5));
-const JOB_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const REQUEST_LINES_TIMEOUT: Duration = Duration::from_secs(30);
 const TARGETED_SCENARIO_TIMEOUT: Duration = Duration::from_secs(60);
 const TEST_ARTIFACT_MANIFEST_URL: &str = "https://artifacts.example.test/manifest.json";
 const EMPTY_ARTIFACT_MANIFEST: &str = r#"
@@ -82,19 +84,13 @@ const CADDY_ARTIFACT_MANIFEST: &str = r#"
 }
 "#;
 
-const FALLBACK_SUBPROCESS_HOME: &str = "PV_DAEMON_FALLBACK_SUBPROCESS_HOME";
-const FALLBACK_SUBPROCESS_RELEASE: &str = "PV_DAEMON_FALLBACK_SUBPROCESS_RELEASE";
 #[tokio::test]
 async fn socket_protocol_streams_job_progress_and_persists_final_status() -> Result<()> {
     let host = crate::host::test_host()?;
     let (_tempdir, paths) = test_home()?;
     seed_foundation_caddy(&paths)?;
-    let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?;
-    gateway_guard.attach_daemon(daemon);
+    let mut gateway_guard = SeededGatewayGuard::new(&paths)?;
+    gateway_guard.start(host).await?;
 
     let lines_result = async {
         wait_for_succeeded_job_id(&paths, "job_000001").await?;
@@ -111,8 +107,7 @@ async fn socket_protocol_streams_job_progress_and_persists_final_status() -> Res
     }
     .await;
 
-    let cleanup_result = gateway_guard.shutdown_and_cleanup().await;
-    let lines = propagate_after_cleanup(lines_result, cleanup_result)?;
+    let lines = gateway_guard.finish(lines_result).await?;
 
     let database = Database::open(&paths)?;
     let jobs = database.recent_jobs()?;
@@ -163,10 +158,7 @@ async fn gateway_lookup_failure_streams_and_records_failed_gateway_phase() -> Re
         "2.11.4-pv1",
         &paths.resources().join("caddy/2/releases/missing"),
     )?;
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?;
+    let daemon = start_without_adapters(&paths, host).await?;
     wait_for_job_scope_status(&paths, "system", JobStatus::Failed).await?;
     let response = request_lines(
         &paths,
@@ -247,9 +239,7 @@ async fn gateway_lookup_failure_streams_and_records_failed_gateway_phase() -> Re
 async fn invalid_job_requests_return_errors_without_recording_jobs() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
     let jobs_lock = JobsLock::acquire(&paths)?;
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon = daemon::RunningDaemon::start(paths.clone(), crate::host::test_host()?).await?;
+    let daemon = start_daemon(&paths).await?;
 
     let mut replies = Vec::new();
     let long_scope = format!("project:{}:", "x".repeat(256));
@@ -305,16 +295,13 @@ async fn update_locks_delay_startup_reconciliation_but_keep_health_available() -
     let _helper = state::HelperLifecycleLock::acquire(&paths)
         .context("acquiring the fixture helper lifecycle lock")?;
     seed_foundation_caddy(&paths)?;
-    let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
+    let mut gateway_guard = SeededGatewayGuard::new(&paths)?;
     let update_lock = UpdateLock::acquire(&paths).context("acquiring the initial update lock")?;
     let jobs_lock = JobsLock::acquire(&paths).context("acquiring the initial jobs lock")?;
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host)
-            .await
-            .context("starting the fixture daemon")?;
-    gateway_guard.attach_daemon(daemon);
+    gateway_guard
+        .start(host)
+        .await
+        .context("starting the fixture daemon")?;
 
     let result = async {
         let run_job_lines = request_lines(
@@ -327,14 +314,7 @@ async fn update_locks_delay_startup_reconciliation_but_keep_health_available() -
             }),
         )
         .await?;
-        let health_lines = request_lines(
-            &paths,
-            json!({
-                "protocol_version": daemon::PROTOCOL_VERSION,
-                "command": "health",
-            }),
-        )
-        .await?;
+        let health_lines = health_request(&paths).await?;
         let update_check_lines = request_lines(
             &paths,
             json!({
@@ -367,8 +347,7 @@ async fn update_locks_delay_startup_reconciliation_but_keep_health_available() -
         ))
     }
     .await;
-    let cleanup_result = gateway_guard.shutdown_and_cleanup().await;
-    let snapshot = propagate_after_cleanup(result, cleanup_result)?;
+    let snapshot = gateway_guard.finish(result).await?;
 
     assert_with_normalized_timestamps(
         "update_locks_delay_startup_reconciliation_but_keep_health_available",
@@ -382,7 +361,7 @@ async fn exclusive_lifecycle_admission_blocks_daemon_before_layout_creation() ->
     let _admission = state::RuntimeLifecycleLock::acquire_exclusive(&paths)?;
     crate::file_events::wait_for_file_events_before_now().await?;
     assert!(
-        matches!(daemon::RunningDaemon::start(paths.clone(), crate::host::test_host()?).await,
+        matches!(RunningDaemon::start(paths.clone(), crate::host::test_host()?).await,
         Err(daemon::DaemonError::State(state::StateError::CoordinationLockHeld { path }))
             if path == paths.runtime_lifecycle_lock())
     );
@@ -395,10 +374,7 @@ async fn daemon_shutdown_cancels_startup_reconciliation_waiting_for_jobs_lock() 
     let host = crate::host::test_host()?;
     let (_tempdir, paths) = test_home()?;
     let jobs_lock = JobsLock::acquire(&paths)?;
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?;
+    let daemon = start_without_adapters(&paths, host).await?;
 
     real::timeout(Duration::from_secs(1), daemon.shutdown()).await??;
     drop(jobs_lock);
@@ -415,15 +391,10 @@ async fn daemon_shutdown_drains_active_startup_reconciliation() -> Result<()> {
     let host = crate::host::test_host()?;
     let (_tempdir, paths) = test_home()?;
     let (caddy, release_validation) = seed_barrier_foundation_caddy(&paths)?;
-    let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
+    let mut gateway_guard = SeededGatewayGuard::new(&paths)?;
 
     let result = async {
-        pv_fake::seed_dns_port(&paths)?;
-        crate::file_events::wait_for_file_events_before_now().await?;
-        let daemon =
-            daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host)
-                .await?;
-        gateway_guard.attach_daemon(daemon);
+        gateway_guard.start(host).await?;
         wait_for_fake_hold(&caddy).await?;
         wait_for_job_scope_status(&paths, "system", JobStatus::Running).await?;
 
@@ -455,97 +426,7 @@ async fn daemon_shutdown_drains_active_startup_reconciliation() -> Result<()> {
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    let cleanup_result = gateway_guard.shutdown_and_cleanup().await;
-    propagate_after_cleanup(result, cleanup_result)
-}
-
-#[tokio::test(flavor = "current_thread")]
-#[ignore = "run by seeded_gateway_drop_does_not_block_current_thread_runtime"]
-async fn seeded_gateway_drop_current_thread_inner() -> Result<()> {
-    let host = crate::host::test_host()?;
-    let home = std::env::vars_os()
-        .find_map(|(key, value)| (key == FALLBACK_SUBPROCESS_HOME).then_some(value))
-        .ok_or_else(|| anyhow!("nested fallback subprocess home was missing"))?;
-    let home = Utf8PathBuf::from_path_buf(home.into())
-        .map_err(|path| anyhow!("nested fallback subprocess home is not UTF-8: {path:?}"))?;
-    let release = std::env::vars_os()
-        .find_map(|(key, value)| (key == FALLBACK_SUBPROCESS_RELEASE).then_some(value))
-        .ok_or_else(|| anyhow!("nested fallback subprocess release path was missing"))?;
-    let release = Utf8PathBuf::from_path_buf(release.into()).map_err(|path| {
-        anyhow!("nested fallback subprocess release path is not UTF-8: {path:?}")
-    })?;
-    wait_for_path(&release).await?;
-    let paths = PvPaths::for_home(home);
-    let caddy = seed_foundation_caddy_with(
-        &paths,
-        FakeSettings {
-            descendant: true,
-            ..FakeSettings::default()
-        },
-    )?;
-    let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?;
-    gateway_guard.attach_daemon(daemon);
-    wait_for_succeeded_job_scope(&paths, "system").await?;
-    write_fixture(
-        &paths.run().join("captured-gateway-leader.pid"),
-        &recorded_runtime_pid(&paths.gateway_runtime_metadata())?
-            .as_raw_pid()
-            .to_string(),
-    )?;
-    // The outer test reads these records after this process is gone.
-    let gateway_descendant = wait_for_runtime_descendant(&caddy).await?;
-    write_fixture(
-        &paths.run().join("gateway-descendant.pid"),
-        &gateway_descendant.as_raw_pid().to_string(),
-    )?;
-
-    let project_path = paths.home().join("validator-project");
-    let (project_id, _worker_port) =
-        seed_foundation_php_project_after_caddy(&paths, &project_path, "php: \"8.4\"\n")?;
-    let (worker, _release_validation) = install_worker_validation_barrier(&paths, false)?;
-    let request_paths = paths.clone();
-    let _request_task = tokio::spawn(async move {
-        request_lines(
-            &request_paths,
-            json!({
-                "protocol_version": daemon::PROTOCOL_VERSION,
-                "command": "run_job",
-                "kind": "reconcile",
-                "scope": format!("project:{project_id}"),
-            }),
-        )
-        .await
-    });
-    let validation = wait_for_held_validation(&worker).await?;
-    let validation_group = captured_validation_process_group(validation.leader)?;
-    for (record, value) in [
-        (
-            "worker-validation-group.pid",
-            validation_group.as_raw_pid().to_string(),
-        ),
-        (
-            "worker-validation-descendant.pid",
-            validation.descendant.as_raw_pid().to_string(),
-        ),
-        (
-            "worker-validation-root-candidate.path",
-            validation.root_candidate.to_string(),
-        ),
-        (
-            "worker-validation-fragment-candidate.path",
-            validation.fragment_candidate.to_string(),
-        ),
-    ] {
-        write_fixture(&paths.run().join(record), &value)?;
-    }
-    write_fixture(&paths.run().join("nested-fallback-ready"), "ready\n")?;
-    wait_for_path(&paths.run().join("nested-fallback-release")).await?;
-
-    Err(anyhow!("seeded gateway fallback sentinel"))
+    gateway_guard.finish(result).await
 }
 
 fn assert_job_has_no_coverage(paths: &PvPaths, job_id: &str) -> Result<()> {
@@ -567,10 +448,6 @@ fn recorded_runtime_pid(metadata_path: &Utf8Path) -> Result<Pid> {
         .ok_or_else(|| anyhow!("runtime record {metadata_path} has no pid"))?;
     let raw_pid = i32::try_from(raw_pid)?;
     Pid::from_raw(raw_pid).ok_or_else(|| anyhow!("invalid recorded runtime pid {raw_pid}"))
-}
-
-fn captured_validation_process_group(leader: Pid) -> Result<Pid> {
-    Ok(getpgid(Some(leader))?)
 }
 
 #[cfg(target_os = "macos")]
@@ -633,12 +510,8 @@ async fn openssl_ca_health_caches_hash_and_reports_repair_transitions() -> Resul
     });
     let mut host = crate::host::test_host()?;
     host.openssl_ca = Some(openssl.clone());
-    let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?;
-    gateway_guard.attach_daemon(daemon);
+    let mut gateway_guard = SeededGatewayGuard::new(&paths)?;
+    gateway_guard.start(host).await?;
 
     let result = async {
         for tick in 0..5 {
@@ -678,8 +551,7 @@ async fn openssl_ca_health_caches_hash_and_reports_repair_transitions() -> Resul
         Ok::<_, anyhow::Error>(events)
     }
     .await;
-    let cleanup = gateway_guard.shutdown_and_cleanup().await;
-    let events = propagate_after_cleanup(result, cleanup)?;
+    let events = gateway_guard.finish(result).await?;
 
     assert_eq!(openssl.repairs.load(Ordering::Relaxed), 3);
     assert_eq!(
@@ -713,21 +585,9 @@ async fn runtime_health_scanning_waits_for_startup_completion() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
     seed_foundation_caddy(&paths)?;
     let jobs_lock = JobsLock::acquire(&paths)?;
-    let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host.clone())
-            .await?;
-    gateway_guard.attach_daemon(daemon);
-    let health_lines = request_lines(
-        &paths,
-        json!({
-            "protocol_version": daemon::PROTOCOL_VERSION,
-            "command": "health",
-        }),
-    )
-    .await?;
+    let mut gateway_guard = SeededGatewayGuard::new(&paths)?;
+    gateway_guard.start(host.clone()).await?;
+    let health_lines = health_request(&paths).await?;
     assert_eq!(health_lines[0]["status"], json!("ok"));
 
     // Startup can't finish while the test holds the jobs lock, so no scan may be scheduled yet.
@@ -776,9 +636,8 @@ async fn runtime_health_scanning_waits_for_startup_completion() -> Result<()> {
         ))
     }
     .await;
-    let cleanup_result = gateway_guard.shutdown_and_cleanup().await;
     let (jobs_during_startup, jobs_before_first_scan, gateway_pid, recovered_gateway_pid) =
-        propagate_after_cleanup(operation_result, cleanup_result)?;
+        gateway_guard.finish(operation_result).await?;
 
     assert!(!scan_scheduled_during_startup);
     assert!(jobs_during_startup.is_empty());
@@ -797,15 +656,11 @@ async fn daemon_shutdown_joins_health_triggered_worker_recovery() -> Result<()> 
     let project_path = tempdir.path().join("project");
     let (project_id, worker_port) =
         seed_foundation_php_project(&paths, &project_path, "php: \"8.4\"\n")?;
-    let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?;
-    gateway_guard.attach_daemon(daemon);
+    pv_fake::install_monitor(&paths)?;
+    let daemon = start_without_adapters(&paths, host).await?;
     wait_for_succeeded_job_scope(&paths, "system").await?;
     wait_for_seeded_worker(&paths, "8.4", worker_port).await?;
-    let (worker_fake, release_validation) = install_worker_validation_barrier(&paths, true)?;
+    let (worker_fake, release_validation) = install_worker_validation_barrier(&paths)?;
     let supervisor = daemon::ProcessSupervisor::new(paths.clone());
     let worker = supervisor
         .adopt_recorded(&paths.worker_runtime_metadata("8.4"))?
@@ -825,10 +680,6 @@ async fn daemon_shutdown_joins_health_triggered_worker_recovery() -> Result<()> 
         wait_for_job_scope_status(&paths, &format!("project:{project_id}"), JobStatus::Running)
             .await?;
 
-    let daemon = gateway_guard
-        .daemon
-        .take()
-        .ok_or_else(|| anyhow!("daemon was not attached before health recovery shutdown"))?;
     let mut shutdown_task = tokio::spawn(daemon.shutdown());
     let early_shutdown = real::timeout(Duration::from_millis(100), &mut shutdown_task).await;
     let shutdown_completed_before_recovery = early_shutdown.is_ok();
@@ -847,7 +698,7 @@ async fn daemon_shutdown_joins_health_triggered_worker_recovery() -> Result<()> 
     clock::poll(Duration::from_millis(100)).await;
     assert!(!fake_ran_after_hold(&worker_fake)?);
     assert!(!paths.worker_runtime_metadata("8.4").exists());
-    gateway_guard.shutdown_and_cleanup().await?;
+    daemon::stop_recorded_runtimes(paths.clone()).await?;
     assert!(!shutdown_completed_before_recovery);
 
     Ok(())
@@ -896,14 +747,13 @@ async fn daemon_shutdown_keeps_jobs_lock_until_blocking_install_finishes() -> Re
     };
     pv_fake::seed_dns_port(&paths)?;
     crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters_with_manifest_client(
-            paths.clone(),
-            host,
-            TEST_ARTIFACT_MANIFEST_URL,
-            client,
-        )
-        .await?;
+    let daemon = RunningDaemon::start_without_managed_resource_adapters_with_manifest_client(
+        paths.clone(),
+        host,
+        TEST_ARTIFACT_MANIFEST_URL,
+        client,
+    )
+    .await?;
     real::timeout(Duration::from_secs(5), async {
         while !started.load(Ordering::SeqCst) {
             clock::poll(Duration::from_millis(10)).await;
@@ -947,17 +797,10 @@ async fn startup_reconciliation_starts_then_adopts_gateway_across_daemon_restart
     let host = crate::host::test_host()?;
     let (_tempdir, paths) = test_home()?;
     seed_foundation_caddy(&paths)?;
-    pv_fake::seed_dns_port(&paths)?;
-    let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
+    let mut gateway_guard = SeededGatewayGuard::new(&paths)?;
 
     let result = async {
-        crate::file_events::wait_for_file_events_before_now().await?;
-        let daemon = daemon::RunningDaemon::start_without_managed_resource_adapters(
-            paths.clone(),
-            host.clone(),
-        )
-        .await?;
-        gateway_guard.attach_daemon(daemon);
+        gateway_guard.start(host.clone()).await?;
         wait_for_succeeded_job_id(&paths, "job_000001").await?;
         let initial_pid = recorded_runtime_pid(&paths.gateway_runtime_metadata())?
             .as_raw_pid()
@@ -965,11 +808,7 @@ async fn startup_reconciliation_starts_then_adopts_gateway_across_daemon_restart
 
         gateway_guard.shutdown_daemon().await?;
 
-        crate::file_events::wait_for_file_events_before_now().await?;
-        let daemon =
-            daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host)
-                .await?;
-        gateway_guard.attach_daemon(daemon);
+        gateway_guard.start(host).await?;
         wait_for_succeeded_job_id(&paths, "job_000002").await?;
         let adopted_pid = recorded_runtime_pid(&paths.gateway_runtime_metadata())?
             .as_raw_pid()
@@ -979,8 +818,7 @@ async fn startup_reconciliation_starts_then_adopts_gateway_across_daemon_restart
         Ok::<_, anyhow::Error>((initial_pid, adopted_pid, jobs))
     }
     .await;
-    let cleanup_result = gateway_guard.shutdown_and_cleanup().await;
-    let (initial_pid, adopted_pid, jobs) = propagate_after_cleanup(result, cleanup_result)?;
+    let (initial_pid, adopted_pid, jobs) = gateway_guard.finish(result).await?;
 
     assert_eq!(adopted_pid, initial_pid);
     assert_eq!(jobs.len(), 2);
@@ -1008,17 +846,10 @@ async fn only_the_gateway_inherits_the_listeners_and_serves_them_through_reloads
     let worker = pv_fake::install(&foundation_worker_executable(&paths), Persona::FrankenPhp)?;
     let second_project = tempdir.path().join("second");
     write_fixture(&second_project.join("pv.yml"), "php: \"8.4\"\n")?;
-    pv_fake::seed_dns_port(&paths)?;
-    let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
+    let mut gateway_guard = SeededGatewayGuard::new(&paths)?;
 
     let result = async {
-        crate::file_events::wait_for_file_events_before_now().await?;
-        let daemon = daemon::RunningDaemon::start_without_managed_resource_adapters(
-            paths.clone(),
-            host.clone(),
-        )
-        .await?;
-        gateway_guard.attach_daemon(daemon);
+        gateway_guard.start(host.clone()).await?;
         wait_for_succeeded_job_id(&paths, "job_000001").await?;
         let started_pid = recorded_runtime_pid(&paths.gateway_runtime_metadata())?;
 
@@ -1027,21 +858,11 @@ async fn only_the_gateway_inherits_the_listeners_and_serves_them_through_reloads
         let second = Database::open(&paths)?
             .link_project(project_input(&second_project, "second.test", None))?
             .project;
-        crate::file_events::wait_for_file_events_before_now().await?;
-        let daemon = daemon::RunningDaemon::start_without_managed_resource_adapters(
-            paths.clone(),
-            host.clone(),
-        )
-        .await?;
-        gateway_guard.attach_daemon(daemon);
+        gateway_guard.start(host.clone()).await?;
         wait_for_succeeded_job_id(&paths, "job_000002").await?;
         gateway_guard.shutdown_daemon().await?;
         Database::open(&paths)?.unlink_project(&second.id)?;
-        crate::file_events::wait_for_file_events_before_now().await?;
-        let daemon =
-            daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host)
-                .await?;
-        gateway_guard.attach_daemon(daemon);
+        gateway_guard.start(host).await?;
         wait_for_succeeded_job_id(&paths, "job_000003").await?;
         daemon::wait_for_readiness(
             daemon::gateway::gateway_readiness_check(
@@ -1057,8 +878,7 @@ async fn only_the_gateway_inherits_the_listeners_and_serves_them_through_reloads
         Ok::<_, anyhow::Error>((started_pid, reloaded_pid))
     }
     .await;
-    let cleanup_result = gateway_guard.shutdown_and_cleanup().await;
-    let (started_pid, reloaded_pid) = propagate_after_cleanup(result, cleanup_result)?;
+    let (started_pid, reloaded_pid) = gateway_guard.finish(result).await?;
     let caddy = inherited_sockets(&caddy)?;
     let worker = inherited_sockets(&worker)?;
     let baseline = caddy.baseline()?;
@@ -1083,7 +903,6 @@ async fn startup_replaces_a_gateway_started_without_inherited_listeners() -> Res
     let host = crate::host::test_host()?;
     let (_tempdir, paths) = test_home()?;
     let caddy = seed_foundation_caddy(&paths)?;
-    pv_fake::seed_dns_port(&paths)?;
     let [old_port] = pv_fake::ports()?;
     write_fixture(
         &paths.gateway_root_config(),
@@ -1098,23 +917,18 @@ async fn startup_replaces_a_gateway_started_without_inherited_listeners() -> Res
         &daemon::gateway::CaddyCliCommand::caddy(caddy.executable()),
     );
     old_spec.private_environment.remove("PV_GATEWAY_LISTENERS");
-    let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
+    let mut gateway_guard = SeededGatewayGuard::new(&paths)?;
 
     let result = async {
         daemon::ProcessSupervisor::new(paths.clone())
             .start(old_spec)
             .await?;
-        crate::file_events::wait_for_file_events_before_now().await?;
-        let daemon =
-            daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host)
-                .await?;
-        gateway_guard.attach_daemon(daemon);
+        gateway_guard.start(host).await?;
         wait_for_succeeded_job_id(&paths, "job_000001").await?;
         Ok::<_, anyhow::Error>(())
     }
     .await;
-    let cleanup_result = gateway_guard.shutdown_and_cleanup().await;
-    propagate_after_cleanup(result, cleanup_result)?;
+    gateway_guard.finish(result).await?;
     let caddy = inherited_sockets(&caddy)?;
 
     assert_eq!(beyond(&caddy.runs, caddy.baseline()?), [vec![], vec![3, 4]]);
@@ -1131,22 +945,16 @@ async fn a_held_gateway_port_fails_the_gateway_and_still_starts_the_worker() -> 
     let (tempdir, paths) = test_home()?;
     let (_project_id, worker_port) =
         seed_foundation_php_project(&paths, &tempdir.path().join("project"), "php: \"8.4\"\n")?;
-    pv_fake::seed_dns_port(&paths)?;
-    let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
+    let mut gateway_guard = SeededGatewayGuard::new(&paths)?;
 
     let result = async {
-        crate::file_events::wait_for_file_events_before_now().await?;
-        let daemon =
-            daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host)
-                .await?;
-        gateway_guard.attach_daemon(daemon);
+        gateway_guard.start(host).await?;
         wait_for_job_scope_status(&paths, "system", JobStatus::Failed).await?;
         wait_for_seeded_worker(&paths, "8.4", worker_port).await?;
         Ok::<_, anyhow::Error>(Database::open(&paths)?.runtime_observed_states()?)
     }
     .await;
-    let cleanup_result = gateway_guard.shutdown_and_cleanup().await;
-    let states = propagate_after_cleanup(result, cleanup_result)?;
+    let states = gateway_guard.finish(result).await?;
     let gateway = states
         .iter()
         .find(|state| state.subject == RuntimeSubject::Gateway)
@@ -1239,36 +1047,24 @@ async fn startup_reconciliation_logs_and_replaces_a_gateway_killed_while_the_dae
     let host = crate::host::test_host()?;
     let (_tempdir, paths) = test_home()?;
     seed_foundation_caddy(&paths)?;
-    pv_fake::seed_dns_port(&paths)?;
-    let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
+    let mut gateway_guard = SeededGatewayGuard::new(&paths)?;
 
     let result = async {
-        crate::file_events::wait_for_file_events_before_now().await?;
-        let daemon = daemon::RunningDaemon::start_without_managed_resource_adapters(
-            paths.clone(),
-            host.clone(),
-        )
-        .await?;
-        gateway_guard.attach_daemon(daemon);
+        gateway_guard.start(host.clone()).await?;
         wait_for_succeeded_job_id(&paths, "job_000001").await?;
         let killed_pid = recorded_runtime_pid(&paths.gateway_runtime_metadata())?;
         gateway_guard.shutdown_daemon().await?;
         // The Gateway's monitor outlives the daemon and holds the exit for the next one.
         kill_process_group(killed_pid, Signal::KILL)?;
 
-        crate::file_events::wait_for_file_events_before_now().await?;
-        let daemon =
-            daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host)
-                .await?;
-        gateway_guard.attach_daemon(daemon);
+        gateway_guard.start(host).await?;
         wait_for_succeeded_job_id(&paths, "job_000002").await?;
         let replacement_pid = recorded_runtime_pid(&paths.gateway_runtime_metadata())?;
 
         Ok::<_, anyhow::Error>((killed_pid, replacement_pid))
     }
     .await;
-    let cleanup_result = gateway_guard.shutdown_and_cleanup().await;
-    let (killed_pid, replacement_pid) = propagate_after_cleanup(result, cleanup_result)?;
+    let (killed_pid, replacement_pid) = gateway_guard.finish(result).await?;
 
     assert_ne!(replacement_pid, killed_pid);
     let log = state::fs::read_to_string(&paths.daemon_log())?;
@@ -1290,15 +1086,10 @@ async fn repeated_system_requests_during_startup_create_one_trailing_job() -> Re
     let host = crate::host::test_host()?;
     let (_tempdir, paths) = test_home()?;
     let (caddy, release_validation) = seed_barrier_foundation_caddy(&paths)?;
-    let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
+    let mut gateway_guard = SeededGatewayGuard::new(&paths)?;
 
     let result = async {
-        pv_fake::seed_dns_port(&paths)?;
-        crate::file_events::wait_for_file_events_before_now().await?;
-        let daemon =
-            daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host)
-                .await?;
-        gateway_guard.attach_daemon(daemon);
+        gateway_guard.start(host).await?;
         wait_for_fake_hold(&caddy).await?;
 
         let request = serde_json::to_string(&json!({
@@ -1307,82 +1098,35 @@ async fn repeated_system_requests_during_startup_create_one_trailing_job() -> Re
             "kind": "reconcile",
             "scope": "system",
         }))?;
-        let mut readers = Vec::new();
         let mut responses = Vec::new();
-        let exchange_deadline = real::now() + REQUEST_LINES_TIMEOUT;
-        for reader_index in 0..3 {
-            let mut stream = request_step(
-                exchange_deadline,
-                UnixStream::connect(paths.daemon_socket()),
-                &paths.daemon_socket(),
-                &request,
-                &format!("connect for reader {reader_index}"),
-                REQUEST_LINES_TIMEOUT,
-                &responses,
-            )
-            .await?;
-            request_step(
-                exchange_deadline,
-                stream.write_all(request.as_bytes()),
-                &paths.daemon_socket(),
-                &request,
-                &format!("request write for reader {reader_index}"),
-                REQUEST_LINES_TIMEOUT,
-                &responses,
-            )
-            .await?;
-            request_step(
-                exchange_deadline,
-                stream.write_all(b"\n"),
-                &paths.daemon_socket(),
-                &request,
-                &format!("newline write for reader {reader_index}"),
-                REQUEST_LINES_TIMEOUT,
-                &responses,
-            )
-            .await?;
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            request_step(
-                exchange_deadline,
-                reader.read_line(&mut line),
-                &paths.daemon_socket(),
-                &request,
-                &format!("initial response read for reader {reader_index}"),
-                REQUEST_LINES_TIMEOUT,
-                &responses,
-            )
-            .await?;
-            responses.push(serde_json::from_str::<Value>(line.trim_end())?);
-            readers.push(reader);
-        }
-
-        assert!(responses.iter().all(|response| {
-            response["job_id"] == "job_000002"
-                && response["status"]
-                    .as_str()
-                    .is_some_and(|status| status == "accepted" || status == "coalesced")
-        }));
-        write_fixture(&release_validation, "release\n")?;
-
-        for (reader_index, mut reader) in readers.into_iter().enumerate() {
-            loop {
-                let mut line = String::new();
-                let bytes = request_step(
-                    exchange_deadline,
-                    reader.read_line(&mut line),
-                    &paths.daemon_socket(),
-                    &request,
-                    &format!("response drain for reader {reader_index}"),
-                    REQUEST_LINES_TIMEOUT,
-                    &responses,
-                )
-                .await?;
-                if bytes == 0 {
-                    break;
-                }
+        real::timeout(REQUEST_LINES_TIMEOUT, async {
+            let mut readers = Vec::new();
+            for reader_index in 0..3 {
+                let mut lines = open_request(&paths, request.as_bytes())
+                    .await
+                    .with_context(|| format!("sending request for reader {reader_index}"))?;
+                let line = lines
+                    .next_line()
+                    .await?
+                    .context("missing initial response")?;
+                responses.push(serde_json::from_str::<Value>(&line)?);
+                readers.push(lines);
             }
-        }
+
+            assert!(responses.iter().all(|response| {
+                response["job_id"] == "job_000002"
+                    && matches!(response["status"].as_str(), Some("accepted" | "coalesced"))
+            }));
+            write_fixture(&release_validation, "release\n")?;
+            for mut lines in readers {
+                while lines.next_line().await?.is_some() {}
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .with_context(|| {
+            format!("timed out waiting for {request}; initial responses: {responses:?}")
+        })??;
         wait_for_succeeded_job_count(&paths, "system", 2).await?;
 
         let jobs = Database::open(&paths)?.recent_jobs()?;
@@ -1392,8 +1136,7 @@ async fn repeated_system_requests_during_startup_create_one_trailing_job() -> Re
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    let cleanup_result = gateway_guard.shutdown_and_cleanup().await;
-    propagate_after_cleanup(result, cleanup_result)
+    gateway_guard.finish(result).await
 }
 
 #[tokio::test]
@@ -1408,8 +1151,7 @@ async fn daemon_start_writes_migration_failed_startup_marker() -> Result<()> {
     )?;
 
     crate::file_events::wait_for_file_events_before_now().await?;
-    let result =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await;
+    let result = RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await;
 
     assert!(result.is_err());
     let marker = state::fs::read_to_string(&paths.daemon_startup_error())?;
@@ -1428,18 +1170,8 @@ async fn daemon_start_removes_stale_startup_marker_before_health() -> Result<()>
         r#"{"kind":"startup_failed","message":"stale"}"#,
     )?;
 
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?;
-    let health_lines = request_lines(
-        &paths,
-        json!({
-            "protocol_version": daemon::PROTOCOL_VERSION,
-            "command": "health",
-        }),
-    )
-    .await?;
+    let daemon = start_without_adapters(&paths, host).await?;
+    let health_lines = health_request(&paths).await?;
     daemon.shutdown().await?;
 
     assert_eq!(health_lines[0]["status"], json!("ok"));
@@ -1460,10 +1192,7 @@ async fn daemon_start_marks_abandoned_running_jobs_failed() -> Result<()> {
     drop(database);
     let jobs_lock = JobsLock::acquire(&paths)?;
 
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?;
+    let daemon = start_without_adapters(&paths, host).await?;
     daemon.shutdown().await?;
     drop(jobs_lock);
 
@@ -1488,8 +1217,7 @@ async fn duplicate_daemon_start_does_not_fail_live_running_jobs() -> Result<()> 
     let _listener = UnixListener::bind(paths.daemon_socket())?;
 
     crate::file_events::wait_for_file_events_before_now().await?;
-    let result =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await;
+    let result = RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await;
 
     assert!(matches!(
         result,
@@ -1517,14 +1245,13 @@ async fn managed_resource_update_check_returns_success_response() -> Result<()> 
         .with_text(EMPTY_ARTIFACT_MANIFEST);
     pv_fake::seed_dns_port(&paths)?;
     crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters_with_manifest_client(
-            paths.clone(),
-            host,
-            TEST_ARTIFACT_MANIFEST_URL,
-            manifest_client.clone(),
-        )
-        .await?;
+    let daemon = RunningDaemon::start_without_managed_resource_adapters_with_manifest_client(
+        paths.clone(),
+        host,
+        TEST_ARTIFACT_MANIFEST_URL,
+        manifest_client.clone(),
+    )
+    .await?;
 
     let lines = request_lines(
         &paths,
@@ -1574,14 +1301,13 @@ async fn update_job_refreshes_manifest_without_installed_tracks_and_persists_suc
     let manifest_client = ScriptedClient::default().with_text(CADDY_ARTIFACT_MANIFEST);
     pv_fake::seed_dns_port(&paths)?;
     crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters_with_manifest_client(
-            paths.clone(),
-            host,
-            TEST_ARTIFACT_MANIFEST_URL,
-            manifest_client.clone(),
-        )
-        .await?;
+    let daemon = RunningDaemon::start_without_managed_resource_adapters_with_manifest_client(
+        paths.clone(),
+        host,
+        TEST_ARTIFACT_MANIFEST_URL,
+        manifest_client.clone(),
+    )
+    .await?;
     let client_paths = paths.clone();
 
     let completed = tokio::task::spawn_blocking(move || {
@@ -1632,14 +1358,13 @@ async fn jobs_lock_rejects_update_jobs_before_manifest_refresh() -> Result<()> {
     let manifest_client = ScriptedClient::default().with_text(EMPTY_ARTIFACT_MANIFEST);
     pv_fake::seed_dns_port(&paths)?;
     crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters_with_manifest_client(
-            paths.clone(),
-            host,
-            TEST_ARTIFACT_MANIFEST_URL,
-            manifest_client.clone(),
-        )
-        .await?;
+    let daemon = RunningDaemon::start_without_managed_resource_adapters_with_manifest_client(
+        paths.clone(),
+        host,
+        TEST_ARTIFACT_MANIFEST_URL,
+        manifest_client.clone(),
+    )
+    .await?;
 
     let lines = request_lines(
         &paths,
@@ -1706,20 +1431,7 @@ fn seed_foundation_caddy_with(paths: &PvPaths, settings: FakeSettings) -> Result
     Ok(caddy)
 }
 
-fn seed_foundation_php_project(
-    paths: &PvPaths,
-    project_path: &Utf8Path,
-    config: &str,
-) -> Result<(String, u16)> {
-    seed_foundation_caddy(paths)?;
-    seed_foundation_php_project_after_caddy(paths, project_path, config)
-}
-
-fn seed_foundation_php_project_after_caddy(
-    paths: &PvPaths,
-    project_path: &Utf8Path,
-    config: &str,
-) -> Result<(String, u16)> {
+fn seed_worker(paths: &PvPaths, database: &mut Database) -> Result<u16> {
     let manifest_cache = resources::ArtifactManifestCache::new(paths.downloads());
     let php_track = "8.4";
     let php_release = paths.home().join("8.4-php-release");
@@ -1734,7 +1446,6 @@ fn seed_foundation_php_project_after_caddy(
     )?;
     write_fixture(manifest_cache.path(), CADDY_ARTIFACT_MANIFEST)?;
 
-    let mut database = Database::open(paths)?;
     database.record_managed_resource_track_installed(
         "php",
         php_track,
@@ -1757,6 +1468,25 @@ fn seed_foundation_php_project_after_caddy(
         ),
         |_port| true,
     )?;
+    Ok(worker_service_port)
+}
+
+fn seed_foundation_php_project(
+    paths: &PvPaths,
+    project_path: &Utf8Path,
+    config: &str,
+) -> Result<(String, u16)> {
+    seed_foundation_caddy(paths)?;
+    seed_foundation_php_project_after_caddy(paths, project_path, config)
+}
+
+fn seed_foundation_php_project_after_caddy(
+    paths: &PvPaths,
+    project_path: &Utf8Path,
+    config: &str,
+) -> Result<(String, u16)> {
+    let mut database = Database::open(paths)?;
+    let worker_service_port = seed_worker(paths, &mut database)?;
     let config_path = project_path.join("pv.yml");
     write_fixture(&config_path, config)?;
     let project = database
@@ -1787,11 +1517,8 @@ fn foundation_worker_executable(paths: &PvPaths) -> Utf8PathBuf {
 }
 
 /// Pauses the worker's `validate` with a descendant in its process group, then fails it with exit
-/// 7 or lets it pass. Returns the fake and the file that releases it.
-fn install_worker_validation_barrier(
-    paths: &PvPaths,
-    fail_validation: bool,
-) -> Result<(InstalledFake, Utf8PathBuf)> {
+/// 7. Returns the fake and the file that releases it.
+fn install_worker_validation_barrier(paths: &PvPaths) -> Result<(InstalledFake, Utf8PathBuf)> {
     let release_validation = paths.run().join("release-worker-validation");
     let worker = pv_fake::install_with_settings(
         &foundation_worker_executable(paths),
@@ -1800,85 +1527,13 @@ fn install_worker_validation_barrier(
             validate_pause: Some(Pause {
                 until: release_validation.clone(),
             }),
-            validate_exit_code: fail_validation.then_some(7),
+            validate_exit_code: Some(7),
             descendant: true,
             ..FakeSettings::default()
         },
     )?;
 
     Ok((worker, release_validation))
-}
-
-/// The `validate` a barrier paused, as its fake recorded it.
-struct HeldValidation {
-    leader: Pid,
-    descendant: Pid,
-    root_candidate: Utf8PathBuf,
-    fragment_candidate: Utf8PathBuf,
-}
-
-async fn wait_for_held_validation(fake: &InstalledFake) -> Result<HeldValidation> {
-    real::timeout(TARGETED_SCENARIO_TIMEOUT, async {
-        loop {
-            if let Some(validation) = held_validation(fake)? {
-                return Ok::<_, anyhow::Error>(validation);
-            }
-            clock::poll(JOB_STATUS_POLL_INTERVAL).await;
-        }
-    })
-    .await
-    .map_err(|_elapsed| anyhow!("fake {} never paused validate", fake.executable()))?
-}
-
-fn held_validation(fake: &InstalledFake) -> Result<Option<HeldValidation>> {
-    let events = fake.events()?;
-    let Some(leader) = events
-        .iter()
-        .find(|event| matches!(event.kind, EventKind::Held { .. }))
-        .map(|event| event.pid)
-    else {
-        return Ok(None);
-    };
-    let argv = events.iter().find_map(|event| match &event.kind {
-        EventKind::Started { argv, .. } if event.pid == leader => Some(argv),
-        _ => None,
-    });
-    let root_candidate = argv
-        .and_then(|argv| {
-            argv.iter()
-                .position(|argument| argument == "--config")
-                .and_then(|index| argv.get(index + 1))
-        })
-        .map(Utf8PathBuf::from)
-        .ok_or_else(|| anyhow!("held validate {leader} recorded no --config"))?;
-    let descendant = events
-        .iter()
-        .find_map(|event| match event.kind {
-            EventKind::DescendantSpawned { descendant_pid } if event.pid == leader => {
-                Some(descendant_pid)
-            }
-            _ => None,
-        })
-        .ok_or_else(|| anyhow!("held validate {leader} recorded no descendant"))?;
-    let fragment_candidate = state::fs::read_to_string(&root_candidate)?
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("import \"")?
-                .strip_suffix("/*.Caddyfile\"")
-                .map(Utf8PathBuf::from)
-        })
-        .ok_or_else(|| anyhow!("{root_candidate} imports no project fragments"))?;
-
-    Ok(Some(HeldValidation {
-        leader: event_pid(leader)?,
-        descendant: event_pid(descendant)?,
-        root_candidate,
-        fragment_candidate,
-    }))
-}
-
-fn event_pid(raw_pid: i32) -> Result<Pid> {
-    Pid::from_raw(raw_pid).ok_or_else(|| anyhow!("invalid recorded pid {raw_pid}"))
 }
 
 async fn wait_for_fake_hold(fake: &InstalledFake) -> Result<()> {
@@ -1916,40 +1571,6 @@ fn fake_ran_after_hold(fake: &InstalledFake) -> Result<bool> {
     }))
 }
 
-/// The descendant of the fake's `run`, once it has started one.
-async fn wait_for_runtime_descendant(fake: &InstalledFake) -> Result<Pid> {
-    real::timeout(TARGETED_SCENARIO_TIMEOUT, async {
-        loop {
-            let events = fake.events()?;
-            let runtime = events.iter().find_map(|event| match &event.kind {
-                EventKind::Started { argv, .. }
-                    if argv.get(1).is_some_and(|command| command == "run") =>
-                {
-                    Some(event.pid)
-                }
-                _ => None,
-            });
-            let descendant = events.iter().find_map(|event| match event.kind {
-                EventKind::DescendantSpawned { descendant_pid } if Some(event.pid) == runtime => {
-                    Some(descendant_pid)
-                }
-                _ => None,
-            });
-            if let Some(descendant) = descendant {
-                return event_pid(descendant);
-            }
-            clock::poll(JOB_STATUS_POLL_INTERVAL).await;
-        }
-    })
-    .await
-    .map_err(|_elapsed| {
-        anyhow!(
-            "fake {} never started a runtime descendant",
-            fake.executable()
-        )
-    })?
-}
-
 /// Waits until the seeded worker is adoptable and serving `port`, and returns its PID, which must
 /// not change while it becomes ready.
 async fn wait_for_seeded_worker(paths: &PvPaths, php_track: &str, port: u16) -> Result<u32> {
@@ -1983,59 +1604,53 @@ async fn wait_for_seeded_worker(paths: &PvPaths, php_track: &str, port: u16) -> 
 /// stops every runtime the test's PV home still runs, as `pv daemon:disable` does. A test that
 /// fails before cleanup leaves its runtimes to the test process's lifeline, which stops them once
 /// the process exits.
-struct SeededGatewayGuard {
-    paths: PvPaths,
-    daemon: Option<daemon::RunningDaemon>,
+struct SeededGatewayGuard<'a> {
+    paths: &'a PvPaths,
+    daemon: Option<RunningDaemon>,
 }
 
-impl SeededGatewayGuard {
-    fn new(paths: PvPaths) -> Result<Self> {
-        pv_fake::install_monitor(&paths)?;
-
+impl<'a> SeededGatewayGuard<'a> {
+    fn new(paths: &'a PvPaths) -> Result<Self> {
+        pv_fake::install_monitor(paths)?;
+        pv_fake::seed_dns_port(paths)?;
         Ok(Self {
             paths,
             daemon: None,
         })
     }
 
-    fn attach_daemon(&mut self, daemon: daemon::RunningDaemon) {
-        self.daemon = Some(daemon);
+    async fn start(&mut self, host: HostIntegration) -> Result<()> {
+        assert!(self.daemon.is_none());
+        crate::file_events::wait_for_file_events_before_now().await?;
+        self.daemon = Some(
+            RunningDaemon::start_without_managed_resource_adapters(self.paths.clone(), host)
+                .await?,
+        );
+        Ok(())
     }
 
     async fn shutdown_daemon(&mut self) -> Result<()> {
-        let Some(daemon) = self.daemon.take() else {
-            return Ok(());
-        };
-
-        daemon.shutdown().await.map_err(|error| anyhow!(error))
-    }
-
-    async fn shutdown_and_cleanup(&mut self) -> Result<()> {
-        shutdown_seeded_gateway(self.daemon.take(), &self.paths).await
-    }
-}
-
-async fn shutdown_seeded_gateway(
-    daemon: Option<daemon::RunningDaemon>,
-    paths: &PvPaths,
-) -> Result<()> {
-    let shutdown_result = match daemon {
-        Some(daemon) => daemon.shutdown().await.map_err(|error| anyhow!(error)),
-        None => Ok(()),
-    };
-    let cleanup_result = match daemon::stop_recorded_runtimes(paths.clone()).await {
-        Err(error) => {
-            if let DaemonError::State(StateError::CoordinationLockHeld { path }) = &error {
-                let diagnostics = cleanup_lock_diagnostics(paths, path).await;
-                Err(anyhow!(error).context(diagnostics))
-            } else {
-                Err(error.into())
-            }
+        if let Some(daemon) = self.daemon.take() {
+            daemon.shutdown().await.context("daemon shutdown failed")?;
         }
-        Ok(()) => Ok(()),
-    };
+        Ok(())
+    }
 
-    combine_cleanup_results(shutdown_result, cleanup_result)
+    async fn finish<T>(mut self, result: Result<T>) -> Result<T> {
+        let result = propagate_after_cleanup(result, self.shutdown_daemon().await);
+        let cleanup = match daemon::stop_recorded_runtimes(self.paths.clone()).await {
+            Err(error) => {
+                if let DaemonError::State(StateError::CoordinationLockHeld { path }) = &error {
+                    let diagnostics = cleanup_lock_diagnostics(self.paths, path).await;
+                    Err(anyhow!(error).context(diagnostics))
+                } else {
+                    Err(anyhow!(error).context("runtime cleanup failed"))
+                }
+            }
+            Ok(()) => Ok(()),
+        };
+        propagate_after_cleanup(result, cleanup)
+    }
 }
 
 async fn cleanup_lock_diagnostics(paths: &PvPaths, lock_path: &Utf8Path) -> String {
@@ -2096,20 +1711,6 @@ async fn inspect_open_lock_files(lock_path: &Utf8Path) -> Result<String> {
     ))
 }
 
-fn combine_cleanup_results(
-    shutdown_result: Result<()>,
-    runtime_cleanup_result: Result<()>,
-) -> Result<()> {
-    match (shutdown_result, runtime_cleanup_result) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(shutdown_error), Ok(())) => Err(shutdown_error.context("daemon shutdown failed")),
-        (Ok(()), Err(cleanup_error)) => Err(cleanup_error.context("runtime cleanup failed")),
-        (Err(shutdown_error), Err(cleanup_error)) => Err(anyhow!(
-            "daemon shutdown failed: {shutdown_error:#}; runtime cleanup failed: {cleanup_error:#}"
-        )),
-    }
-}
-
 fn propagate_after_cleanup<T>(
     operation_result: Result<T>,
     cleanup_result: Result<()>,
@@ -2135,13 +1736,9 @@ async fn system_reconciliation_reconciles_linked_project_env() -> Result<()> {
         "php: \"8.4\"\nenv:\n  APP_URL: \"${url}\"\n  APP_NAME: setup\n",
     )?;
     let php_track = "8.4";
-    let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
+    let mut gateway_guard = SeededGatewayGuard::new(&paths)?;
 
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?;
-    gateway_guard.attach_daemon(daemon);
+    gateway_guard.start(host).await?;
     let client_paths = paths.clone();
     let completed_result = async {
         let completed = tokio::task::spawn_blocking(move || {
@@ -2154,8 +1751,7 @@ async fn system_reconciliation_reconciles_linked_project_env() -> Result<()> {
         Ok(completed)
     }
     .await;
-    let cleanup_result = gateway_guard.shutdown_and_cleanup().await;
-    let completed = propagate_after_cleanup(completed_result, cleanup_result)?;
+    let completed = gateway_guard.finish(completed_result).await?;
 
     let database = Database::open(&paths)?;
     let job = wait_for_succeeded_job_id(&paths, &completed.id).await?;
@@ -2244,46 +1840,8 @@ async fn run_targeted_gateway_phase_scenario() -> Result<(JobStatus, Vec<Value>)
     let host = crate::host::test_host()?;
     let (tempdir, paths) = test_home()?;
     seed_foundation_caddy(&paths)?;
-    write_fixture(
-        resources::ArtifactManifestCache::new(paths.downloads()).path(),
-        CADDY_ARTIFACT_MANIFEST,
-    )?;
-
-    let php_track = "8.4";
-    let php_release = paths.home().join("8.4-php-release");
-    write_fixture(&php_release.join("bin/php"), "#!/bin/sh\n")?;
-    write_fixture(&php_release.join("share/pv/php-extensions.json"), "[]")?;
-    let frankenphp_release = paths.home().join("8.4-frankenphp-release");
-    let frankenphp_executable = foundation_worker_executable(&paths);
-    pv_fake::install(&frankenphp_executable, Persona::FrankenPhp)?;
-    write_fixture(
-        &frankenphp_release.join("share/pv/php-extensions.json"),
-        "[]",
-    )?;
-
     let mut database = Database::open(&paths)?;
-    database.record_managed_resource_track_installed(
-        "php",
-        php_track,
-        "8.4.8-pv1",
-        &php_release,
-    )?;
-    database.record_managed_resource_track_installed(
-        "frankenphp",
-        php_track,
-        "8.4.8-pv1",
-        &frankenphp_release,
-    )?;
-    let worker_service_port = pv_fake::port()?;
-    database.assign_port(
-        PortRequest::php_worker(
-            php_track,
-            worker_service_port,
-            worker_service_port,
-            worker_service_port,
-        ),
-        |_port| true,
-    )?;
+    seed_worker(&paths, &mut database)?;
 
     let target_path = tempdir.path().join("target-project");
     let target_config_path = target_path.join("pv.yml");
@@ -2297,12 +1855,8 @@ async fn run_targeted_gateway_phase_scenario() -> Result<(JobStatus, Vec<Value>)
     database.link_project(project_input(&retained_path, "retained.test", None))?;
     drop(database);
 
-    let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?;
-    gateway_guard.attach_daemon(daemon);
+    let mut gateway_guard = SeededGatewayGuard::new(&paths)?;
+    gateway_guard.start(host).await?;
     let operation_result = real::timeout(TARGETED_SCENARIO_TIMEOUT, async {
         let initial_lines = request_lines(
             &paths,
@@ -2336,8 +1890,7 @@ async fn run_targeted_gateway_phase_scenario() -> Result<(JobStatus, Vec<Value>)
         anyhow!("targeted gateway scenario timed out after {TARGETED_SCENARIO_TIMEOUT:?}")
     })
     .and_then(|result| result);
-    let cleanup_result = gateway_guard.shutdown_and_cleanup().await;
-    let job_id = propagate_after_cleanup(operation_result, cleanup_result)?;
+    let job_id = gateway_guard.finish(operation_result).await?;
 
     let database = Database::open(&paths)?;
     let job = database
@@ -2377,15 +1930,11 @@ async fn daemon_health_automatically_recovers_killed_worker_with_invalid_project
     let config_path = project_path.join("pv.yml");
     let (project_id, worker_port) =
         seed_foundation_php_project(&paths, &project_path, "php: \"8.4\"\n")?;
-    pv_fake::seed_dns_port(&paths)?;
-    let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
+    let mut gateway_guard = SeededGatewayGuard::new(&paths)?;
 
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let initial_daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host.clone())
-            .await?;
+    gateway_guard.start(host.clone()).await?;
     wait_for_succeeded_job_scope(&paths, "system").await?;
-    initial_daemon.shutdown().await?;
+    gateway_guard.shutdown_daemon().await?;
     let supervisor = daemon::ProcessSupervisor::new(paths.clone());
     let initial_worker = supervisor
         .adopt_recorded(&paths.worker_runtime_metadata("8.4"))?
@@ -2393,11 +1942,7 @@ async fn daemon_health_automatically_recovers_killed_worker_with_invalid_project
     let initial_worker_pid = initial_worker.pid();
     write_fixture(&config_path, "php: [\n")?;
 
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host.clone())
-            .await?;
-    gateway_guard.attach_daemon(daemon);
+    gateway_guard.start(host.clone()).await?;
     let operation_result = async {
         wait_for_job_scope_status(&paths, "system", JobStatus::Failed).await?;
         initial_worker.stop(Duration::from_secs(1)).await?;
@@ -2443,9 +1988,7 @@ async fn daemon_health_automatically_recovers_killed_worker_with_invalid_project
         Ok(())
     }
     .await;
-    let cleanup_result = gateway_guard.shutdown_and_cleanup().await;
-
-    propagate_after_cleanup(operation_result, cleanup_result)
+    gateway_guard.finish(operation_result).await
 }
 
 #[tokio::test]
@@ -2532,9 +2075,7 @@ async fn blocking_client_times_out_when_daemon_withholds_response() -> Result<()
 async fn protocol_mismatch_returns_restart_guidance_without_creating_a_job() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
     let _jobs_lock = JobsLock::acquire(&paths)?;
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon = daemon::RunningDaemon::start(paths.clone(), crate::host::test_host()?).await?;
+    let daemon = start_daemon(&paths).await?;
 
     let mut lines = request_lines(
         &paths,
@@ -2573,9 +2114,7 @@ async fn protocol_mismatch_returns_restart_guidance_without_creating_a_job() -> 
 async fn undecodable_requests_return_errors_and_daemon_stays_healthy() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
     let _jobs_lock = JobsLock::acquire(&paths)?;
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon = daemon::RunningDaemon::start(paths.clone(), crate::host::test_host()?).await?;
+    let daemon = start_daemon(&paths).await?;
 
     let invalid_json = request_lines_from_bytes(&paths, b"not-json").await?;
     let invalid_encoding = request_lines_from_bytes(&paths, b"\xff").await?;
@@ -2621,24 +2160,12 @@ async fn undecodable_requests_return_errors_and_daemon_stays_healthy() -> Result
 #[tokio::test]
 async fn idle_client_without_newline_does_not_block_health_requests() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon = daemon::RunningDaemon::start(paths.clone(), crate::host::test_host()?).await?;
+    let daemon = start_daemon(&paths).await?;
     let mut idle_stream = UnixStream::connect(paths.daemon_socket()).await?;
 
     idle_stream.write_all(b"{").await?;
 
-    let lines = real::timeout(
-        Duration::from_secs(2),
-        request_lines(
-            &paths,
-            json!({
-                "protocol_version": daemon::PROTOCOL_VERSION,
-                "command": "health",
-            }),
-        ),
-    )
-    .await??;
+    let lines = real::timeout(Duration::from_secs(2), health_request(&paths)).await??;
 
     daemon.shutdown().await?;
 
@@ -2700,7 +2227,7 @@ async fn daemon_process_identity_is_scoped_to_the_current_boot() -> Result<()> {
             Err(error) => return Err(error.into()),
         };
         crate::file_events::wait_for_file_events_before_now().await?;
-        let admitted = match daemon::RunningDaemon::start_without_managed_resource_adapters(
+        let admitted = match RunningDaemon::start_without_managed_resource_adapters(
             paths.clone(),
             host.clone(),
         )
@@ -2749,17 +2276,8 @@ async fn start_removes_stale_socket_before_binding() -> Result<()> {
     let stale_listener = tokio::net::UnixListener::bind(paths.daemon_socket())?;
     drop(stale_listener);
 
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon = daemon::RunningDaemon::start(paths.clone(), crate::host::test_host()?).await?;
-    let lines = request_lines(
-        &paths,
-        json!({
-            "protocol_version": daemon::PROTOCOL_VERSION,
-            "command": "health",
-        }),
-    )
-    .await?;
+    let daemon = start_daemon(&paths).await?;
+    let lines = health_request(&paths).await?;
 
     daemon.shutdown().await?;
 
@@ -2773,12 +2291,8 @@ async fn disconnected_job_stream_still_persists_final_status() -> Result<()> {
     let host = crate::host::test_host()?;
     let (_tempdir, paths) = test_home()?;
     seed_foundation_caddy(&paths)?;
-    let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?;
-    gateway_guard.attach_daemon(daemon);
+    let mut gateway_guard = SeededGatewayGuard::new(&paths)?;
+    gateway_guard.start(host).await?;
 
     let request_result = async {
         send_raw_request(
@@ -2794,14 +2308,7 @@ async fn disconnected_job_stream_still_persists_final_status() -> Result<()> {
             ),
         )
         .await?;
-        let health_lines = request_lines(
-            &paths,
-            json!({
-                "protocol_version": daemon::PROTOCOL_VERSION,
-                "command": "health",
-            }),
-        )
-        .await?;
+        let health_lines = health_request(&paths).await?;
         assert_eq!(health_lines.len(), 1);
         assert_eq!(health_lines[0]["type"], json!("response"));
         assert_eq!(
@@ -2816,8 +2323,7 @@ async fn disconnected_job_stream_still_persists_final_status() -> Result<()> {
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    let cleanup_result = gateway_guard.shutdown_and_cleanup().await;
-    propagate_after_cleanup(request_result, cleanup_result)?;
+    gateway_guard.finish(request_result).await?;
 
     let database = Database::open(&paths)?;
 
@@ -2835,26 +2341,11 @@ async fn project_config_watcher_enqueues_project_reconciliation() -> Result<()> 
     let project_path = tempdir.path().join("project");
     let config_path = project_path.join("pv.yml");
     write_fixture(&config_path, "php: '8.3'\n")?;
-    let mut database = Database::open(&paths)?;
-    state::testing::transaction(&mut database, |transaction| {
-        transaction.execute(
-            "INSERT INTO projects (id, project_slug, path, primary_hostname, config_path, created_at, updated_at)
-            VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                "project_1",
-                project_path.as_str(),
-                "project.test",
-                config_path.as_str(),
-                "2026-05-24T00:00:00Z",
-                "2026-05-24T00:00:00Z",
-            ],
-        )?;
-
-        Ok(())
-    })?;
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon = daemon::RunningDaemon::start(paths.clone(), crate::host::test_host()?).await?;
+    let project = Database::open(&paths)?
+        .link_project(project_input(&project_path, "project.test", None))?
+        .project;
+    let scope = format!("project:{}", project.id);
+    let daemon = start_daemon(&paths).await?;
 
     write_file_after_modified_time_tick(
         &config_path,
@@ -2862,12 +2353,12 @@ async fn project_config_watcher_enqueues_project_reconciliation() -> Result<()> 
     )
     .await?;
 
-    let job = wait_for_succeeded_job_scope(&paths, "project:project_1").await?;
+    let job = wait_for_succeeded_job_scope(&paths, &scope).await?;
 
     daemon.shutdown().await?;
 
     assert_eq!(job.kind, "reconcile");
-    assert_eq!(job.scope, "project:project_1");
+    assert_eq!(job.scope, scope);
     assert_eq!(job.status, JobStatus::Succeeded);
     assert_eq!(job.summary.as_deref(), Some("Project env rendered"));
     assert_eq!(
@@ -2885,33 +2376,17 @@ async fn project_config_watcher_follows_a_project_linked_after_startup() -> Resu
     let project_path = tempdir.path().join("project");
     let config_path = project_path.join("pv.yml");
     write_fixture(&config_path, "php: '8.3'\n")?;
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?;
+    let daemon = start_without_adapters(&paths, host).await?;
 
     // `pv link` commits the Project, then asks the daemon to reconcile it.
-    let mut database = Database::open(&paths)?;
-    state::testing::transaction(&mut database, |transaction| {
-        transaction.execute(
-            "INSERT INTO projects (id, project_slug, path, primary_hostname, config_path, created_at, updated_at)
-            VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                "project_1",
-                project_path.as_str(),
-                "project.test",
-                config_path.as_str(),
-                "2026-05-24T00:00:00Z",
-                "2026-05-24T00:00:00Z",
-            ],
-        )?;
-
-        Ok(())
-    })?;
-    drop(database);
+    let project = Database::open(&paths)?
+        .link_project(project_input(&project_path, "project.test", None))?
+        .project;
+    let scope = format!("project:{}", project.id);
     let client_paths = paths.clone();
+    let linked_scope = scope.clone();
     let linked = tokio::task::spawn_blocking(move || {
-        daemon::submit_job_blocking(client_paths, "reconcile", "project:project_1")
+        daemon::submit_job_blocking(client_paths, "reconcile", &linked_scope)
     })
     .await??;
     wait_for_succeeded_job_id(&paths, &linked.id).await?;
@@ -2919,7 +2394,7 @@ async fn project_config_watcher_follows_a_project_linked_after_startup() -> Resu
         &config_path,
         "env:\n  APP_URL: \"${url}\"\n  APP_NAME: watched\n",
     )?;
-    let watched = wait_for_succeeded_job_count(&paths, "project:project_1", 2).await;
+    let watched = wait_for_succeeded_job_count(&paths, &scope, 2).await;
 
     daemon.shutdown().await?;
     watched?;
@@ -2941,10 +2416,7 @@ async fn worktree_discovery_follows_git_worktree_events() -> Result<()> {
     state::fs::ensure_user_dir(&main_checkout.join(".git"))?;
     write_fixture(&main_checkout.join("pv.yml"), "serve: false\n")?;
     Database::open(&paths)?.link_project(project_input(&main_checkout, "acme.test", None))?;
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?;
+    let daemon = start_without_adapters(&paths, host).await?;
     // Startup reconciliation can't install the Gateway without an artifact manifest, so it fails
     // after discovery ran.
     let startup = wait_for_job_scope_status(&paths, "system", JobStatus::Failed).await;
@@ -2985,9 +2457,7 @@ async fn worktree_discovery_follows_git_worktree_events() -> Result<()> {
 #[tokio::test]
 async fn dns_resolver_answers_udp_and_tcp_queries_and_survives_malformed_udp() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon = daemon::RunningDaemon::start(paths.clone(), crate::host::test_host()?).await?;
+    let daemon = start_daemon(&paths).await?;
     let port = dns_port(&paths)?;
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     socket
@@ -3044,7 +2514,7 @@ async fn dns_resolver_falls_back_when_preferred_port_is_unavailable() -> Result<
     let (_tempdir, paths) = test_home()?;
     let preferred_dns_port_blockers = bind_preferred_dns_port_pair().await?;
     crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon = daemon::RunningDaemon::start(paths.clone(), crate::host::test_host()?).await?;
+    let daemon = RunningDaemon::start(paths.clone(), crate::host::test_host()?).await?;
     let port = dns_port(&paths)?;
 
     if preferred_dns_port_blockers.is_none() && port == DNS_PREFERRED_PORT {
@@ -3072,7 +2542,7 @@ async fn dns_resolver_start_does_not_reassign_persisted_port_on_bind_conflict() 
     drop(database);
 
     crate::file_events::wait_for_file_events_before_now().await?;
-    let result = daemon::RunningDaemon::start(paths.clone(), crate::host::test_host()?).await;
+    let result = RunningDaemon::start(paths.clone(), crate::host::test_host()?).await;
     if let Ok(daemon) = result {
         daemon.shutdown().await?;
         return Err(anyhow!(
@@ -3110,6 +2580,12 @@ fn assert_with_normalized_timestamps(
     })
 }
 
+async fn start_daemon(paths: &PvPaths) -> Result<RunningDaemon> {
+    pv_fake::seed_dns_port(paths)?;
+    crate::file_events::wait_for_file_events_before_now().await?;
+    Ok(RunningDaemon::start(paths.clone(), crate::host::test_host()?).await?)
+}
+
 async fn send_raw_request(paths: &PvPaths, request: &str) -> Result<()> {
     let mut stream = UnixStream::connect(paths.daemon_socket()).await?;
     stream.write_all(request.as_bytes()).await?;
@@ -3118,97 +2594,15 @@ async fn send_raw_request(paths: &PvPaths, request: &str) -> Result<()> {
     Ok(())
 }
 
-async fn request_lines(paths: &PvPaths, request: Value) -> Result<Vec<Value>> {
-    let request = serde_json::to_string(&request)?;
-    request_lines_from_bytes(paths, request.as_bytes()).await
-}
-
-async fn request_lines_from_bytes(paths: &PvPaths, request: &[u8]) -> Result<Vec<Value>> {
-    let limit = REQUEST_LINES_TIMEOUT;
-    let deadline = real::now() + limit;
-    let request_payload = String::from_utf8_lossy(request);
-    let mut lines = Vec::new();
-    let mut stream = request_step(
-        deadline,
-        UnixStream::connect(paths.daemon_socket()),
-        &paths.daemon_socket(),
-        &request_payload,
-        "connect",
-        limit,
-        &lines,
-    )
-    .await?;
-    request_step(
-        deadline,
-        stream.write_all(request),
-        &paths.daemon_socket(),
-        &request_payload,
-        "request write",
-        limit,
-        &lines,
-    )
-    .await?;
-    request_step(
-        deadline,
-        stream.write_all(b"\n"),
-        &paths.daemon_socket(),
-        &request_payload,
-        "newline write",
-        limit,
-        &lines,
-    )
-    .await?;
-
-    let mut reader = BufReader::new(stream);
-
-    loop {
-        let mut line = String::new();
-        let bytes = request_step(
-            deadline,
-            reader.read_line(&mut line),
-            &paths.daemon_socket(),
-            &request_payload,
-            "response read",
-            limit,
-            &lines,
-        )
-        .await?;
-
-        if bytes == 0 {
-            break;
-        }
-
-        lines.push(serde_json::from_str(line.trim_end())?);
-    }
-
-    Ok(lines)
-}
-
-async fn request_step<T, E>(
-    deadline: Instant,
-    operation: impl Future<Output = std::result::Result<T, E>>,
-    endpoint: &Utf8Path,
-    request_payload: &str,
-    stage: &str,
-    limit: Duration,
-    partial_responses: &[Value],
-) -> Result<T>
-where
-    E: Into<anyhow::Error>,
-{
-    match real::timeout(deadline.saturating_duration_since(real::now()), operation).await {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(error)) => Err(error.into()).with_context(|| {
-            format!(
-                "daemon request {request_payload} failed during {stage} at {endpoint}; partial responses: {}",
-                Value::Array(partial_responses.to_vec())
-            )
+async fn health_request(paths: &PvPaths) -> Result<Vec<Value>> {
+    request_lines(
+        paths,
+        json!({
+            "protocol_version": daemon::PROTOCOL_VERSION,
+            "command": "health",
         }),
-        Err(_elapsed) => Err(anyhow!(
-            "daemon request {request_payload} exceeded its {limit:?} deadline during {stage}; partial responses: {}",
-            Value::Array(partial_responses.to_vec())
-        )),
-    }
+    )
+    .await
 }
 
 async fn wait_for_succeeded_job_id(paths: &PvPaths, id: &str) -> Result<JobRecord> {
@@ -3216,99 +2610,9 @@ async fn wait_for_succeeded_job_id(paths: &PvPaths, id: &str) -> Result<JobRecor
 }
 
 async fn wait_for_job_id_status(paths: &PvPaths, id: &str, status: JobStatus) -> Result<JobRecord> {
-    let deadline = real::now() + JOB_STATUS_WAIT_TIMEOUT;
-
-    loop {
-        let database = Database::open(paths)?;
-        if let Some(job) = database
-            .recent_jobs()?
-            .into_iter()
-            .find(|job| job.id == id && job.status == status)
-        {
-            return Ok(job);
-        }
-
-        if real::now() >= deadline {
-            break;
-        }
-
-        clock::poll(JOB_STATUS_POLL_INTERVAL).await;
-    }
-
-    Err(anyhow!("{status:?} job with id {id:?} was not recorded"))
-}
-
-async fn wait_for_path(path: &Utf8Path) -> Result<()> {
-    real::timeout(TARGETED_SCENARIO_TIMEOUT, async {
-        loop {
-            if path.exists() {
-                return;
-            }
-            clock::poll(JOB_STATUS_POLL_INTERVAL).await;
-        }
-    })
-    .await
-    .map_err(|_elapsed| anyhow!("file {path} was not created"))
-}
-
-async fn wait_for_succeeded_job_scope(paths: &PvPaths, scope: &str) -> Result<JobRecord> {
-    wait_for_job_scope_status(paths, scope, JobStatus::Succeeded).await
-}
-
-async fn wait_for_job_scope_status(
-    paths: &PvPaths,
-    scope: &str,
-    status: JobStatus,
-) -> Result<JobRecord> {
-    let deadline = real::now() + JOB_STATUS_WAIT_TIMEOUT;
-
-    loop {
-        let jobs = Database::open(paths)?.recent_jobs()?;
-        if let Some(job) = jobs
-            .iter()
-            .find(|job| job.scope == scope && job.status == status)
-        {
-            return Ok(job.clone());
-        }
-
-        if real::now() >= deadline {
-            let last_job = jobs.iter().find(|job| job.scope == scope);
-            bail!(
-                "{status:?} job with scope {scope:?} was not recorded after {JOB_STATUS_WAIT_TIMEOUT:?}\nLast job seen: {last_job:#?}"
-            );
-        }
-
-        clock::poll(JOB_STATUS_POLL_INTERVAL).await;
-    }
-}
-
-async fn wait_for_succeeded_job_count(
-    paths: &PvPaths,
-    scope: &str,
-    expected_count: usize,
-) -> Result<()> {
-    let deadline = real::now() + JOB_STATUS_WAIT_TIMEOUT;
-
-    loop {
-        let succeeded_count = Database::open(paths)?
-            .recent_jobs()?
-            .into_iter()
-            .filter(|job| job.scope == scope && job.status == JobStatus::Succeeded)
-            .count();
-        if succeeded_count >= expected_count {
-            return Ok(());
-        }
-
-        if real::now() >= deadline {
-            break;
-        }
-
-        clock::poll(JOB_STATUS_POLL_INTERVAL).await;
-    }
-
-    Err(anyhow!(
-        "expected {expected_count} succeeded jobs with scope {scope:?}"
-    ))
+    wait_for_jobs(paths, 1, |job| job.id == id && job.status == status)
+        .await
+        .with_context(|| format!("expected {status:?} job with id {id:?}"))
 }
 
 async fn write_file_after_modified_time_tick(path: &camino::Utf8Path, content: &str) -> Result<()> {
