@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::io::{self, Write};
 
-use anstyle::{AnsiColor, Effects, Style};
+use anstyle::{Effects, Style};
 use serde::Serialize;
 use textwrap::{Options, WordSeparator, WordSplitter};
 
@@ -10,6 +10,21 @@ use crate::environment::Environment;
 mod table;
 
 pub(crate) use table::Table;
+
+pub(crate) fn display_resource(resource: &str) -> &str {
+    match resource {
+        "caddy" => "Caddy",
+        "composer" => "Composer",
+        "frankenphp" => "FrankenPHP",
+        "mailpit" => "Mailpit",
+        "mysql" => "MySQL",
+        "php" => "PHP",
+        "postgres" => "Postgres",
+        "redis" => "Redis",
+        "rustfs" => "RustFS",
+        other => other,
+    }
+}
 
 const DEFAULT_WIDTH: usize = 80;
 /// Wrapped text never gets narrower than this, even in a tiny terminal.
@@ -26,13 +41,13 @@ const GUTTER: &str = "│";
 /// documented plain text only.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Surface {
-    decorated: bool,
-    color: bool,
-    width: usize,
+    pub(crate) decorated: bool,
+    pub(crate) color: bool,
+    pub(crate) width: usize,
 }
 
+#[cfg(test)]
 impl Surface {
-    #[cfg(test)]
     pub(crate) fn plain() -> Self {
         Self {
             decorated: false,
@@ -41,25 +56,12 @@ impl Surface {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn terminal(color: bool, width: usize) -> Self {
         Self {
             decorated: true,
             color,
             width,
         }
-    }
-
-    pub(crate) fn decorated(self) -> bool {
-        self.decorated
-    }
-
-    pub(crate) fn color(self) -> bool {
-        self.color
-    }
-
-    pub(crate) fn width(self) -> usize {
-        self.width
     }
 }
 
@@ -115,21 +117,7 @@ pub(crate) enum Tone {
 }
 
 impl Tone {
-    fn style(self) -> Style {
-        match self {
-            Self::Plain => Style::new(),
-            Self::Value => Style::new().fg_color(Some(AnsiColor::Cyan.into())),
-            Self::Dim => Style::new().effects(Effects::DIMMED),
-            Self::Strong => Style::new().effects(Effects::BOLD),
-            Self::Success => Style::new().fg_color(Some(AnsiColor::Green.into())),
-            Self::Warning => Style::new().fg_color(Some(AnsiColor::Yellow.into())),
-            Self::Failure => Style::new().fg_color(Some(AnsiColor::Red.into())),
-            Self::Accent => Style::new().fg_color(Some(AnsiColor::Magenta.into())),
-        }
-    }
-
-    /// The same role as a `console` style, for libraries that draw with
-    /// `console` on stderr, such as the prompt theme.
+    /// Prompts honor console's stderr policy. Command output supplies its own color flag.
     pub(crate) fn console(self) -> console::Style {
         let style = console::Style::new().for_stderr();
         match self {
@@ -148,9 +136,10 @@ impl Tone {
         if !color || self == Self::Plain || text.is_empty() {
             return text.to_string();
         }
-        let style = self.style();
-
-        format!("{style}{text}{style:#}")
+        self.console()
+            .force_styling(true)
+            .apply_to(text)
+            .to_string()
     }
 }
 
@@ -245,61 +234,33 @@ impl Line {
         self.spans
             .iter()
             .filter_map(|span| match span {
-                Span::Text(_tone, text) => Some(text.as_str()),
-                Span::ProseValue(text) => Some(text.as_str()),
+                Span::Text(_, text) | Span::ProseValue(text) => Some(text.as_str()),
                 Span::Mark(_mark) => None,
             })
             .collect()
     }
 
     /// Paints every span, using `base` for spans without their own tone.
-    fn paint(&self, base: Tone, color: bool) -> String {
-        self.paint_with_value_space(base, color, None)
-    }
-
-    fn paint_with_value_space(&self, base: Tone, color: bool, space: Option<char>) -> String {
+    fn paint(&self, base: Tone, color: bool, space: Option<char>) -> String {
         self.spans
             .iter()
             .map(|span| match span {
-                Span::Text(tone, text) => {
-                    let is_value = *tone == Tone::Value;
-                    let tone = if *tone == Tone::Plain { base } else { *tone };
-                    if let Some(space) = space
-                        && is_value
-                    {
-                        tone.paint(&text.replace(' ', &space.to_string()), color)
-                    } else {
-                        tone.paint(text, color)
-                    }
-                }
+                Span::Text(Tone::Plain, text) => base.paint(text, color),
+                Span::Text(Tone::Value, text) => match space {
+                    Some(space) => Tone::Value.paint(&text.replace(' ', &space.to_string()), color),
+                    None => Tone::Value.paint(text, color),
+                },
+                Span::Text(tone, text) => tone.paint(text, color),
                 Span::ProseValue(text) => Tone::Value.paint(text, color),
                 Span::Mark(mark) => format!("{} ", mark.paint(color)),
             })
             .collect()
     }
-
-    fn has_spaced_value(&self) -> bool {
-        self.spans
-            .iter()
-            .any(|span| matches!(span, Span::Text(Tone::Value, text) if text.contains(' ')))
-    }
 }
 
-impl From<&str> for Line {
-    fn from(text: &str) -> Self {
+impl<T: Into<String>> From<T> for Line {
+    fn from(text: T) -> Self {
         Self::default().text(text)
-    }
-}
-
-impl From<String> for Line {
-    fn from(text: String) -> Self {
-        Self::default().text(text)
-    }
-}
-
-impl From<&String> for Line {
-    fn from(text: &String) -> Self {
-        Self::default().text(text.as_str())
     }
 }
 
@@ -356,7 +317,7 @@ impl Mark {
 /// decorated one.
 pub(crate) struct Output<'writer> {
     writer: &'writer mut dyn Write,
-    surface: Surface,
+    pub(crate) surface: Surface,
     /// The open `┌ │ └` flow's title. Rows inside a flow carry the gutter;
     /// only a decorated surface opens one.
     flow: Option<String>,
@@ -372,10 +333,6 @@ impl<'writer> Output<'writer> {
             flow: None,
             continuation: INDENT.to_string(),
         }
-    }
-
-    pub(crate) fn surface(&self) -> Surface {
-        self.surface
     }
 
     /// Whether a flow is open, so a prompt shown now joins its gutter.
@@ -701,10 +658,8 @@ impl<'writer> Output<'writer> {
     fn badge(&self, command: &str) -> String {
         let color = self.surface.color;
         let badge = if color {
-            let style = Tone::Accent
-                .style()
-                .effects(Effects::INVERT | Effects::BOLD);
-            format!("{style} pv {style:#}")
+            let effects = (Effects::INVERT | Effects::BOLD).render();
+            format!("{effects}{}", Tone::Accent.paint(" pv ", color))
         } else {
             "[pv]".to_string()
         };
@@ -715,14 +670,6 @@ impl<'writer> Output<'writer> {
         Tone::Dim.paint(GUTTER, self.surface.color)
     }
 
-    /// Writes `body` wrapped at word boundaries to the surface width, with
-    /// `first` before the first line and `rest` before later ones. Words,
-    /// including paths, URLs, and identifiers, are never split; a word longer
-    /// than the line overflows instead.
-    fn write_wrapped(&mut self, first: &str, rest: &str, body: &str) -> io::Result<()> {
-        self.write_wrapped_with_space(first, rest, body, None)
-    }
-
     fn write_wrapped_line(
         &mut self,
         first: &str,
@@ -731,29 +678,31 @@ impl<'writer> Output<'writer> {
         line: &Line,
         base: Tone,
     ) -> io::Result<()> {
-        if !line.has_spaced_value() {
-            return self.write_wrapped(
-                first,
-                rest,
-                &format!("{leading}{}", line.paint(base, self.surface.color)),
-            );
+        // Protect spaces inside indivisible values with a private-use character
+        // absent from the line. If all are taken, preserve the line as-is.
+        let color = self.surface.color;
+        let mut space = None;
+        if line
+            .spans
+            .iter()
+            .any(|span| matches!(span, Span::Text(Tone::Value, text) if text.contains(' ')))
+        {
+            let plain = line.plain();
+            space = ('\u{e000}'..='\u{f8ff}').find(|space| !plain.contains(*space));
+            if space.is_none() {
+                return writeln!(
+                    self.writer,
+                    "{first}{leading}{}",
+                    line.paint(base, color, None)
+                );
+            }
         }
-        let plain = line.plain();
-        let Some(space) = ('\u{e000}'..='\u{f8ff}').find(|space| !plain.contains(*space)) else {
-            return writeln!(
-                self.writer,
-                "{first}{leading}{}",
-                line.paint(base, self.surface.color)
-            );
-        };
-        let body = format!(
-            "{leading}{}",
-            line.paint_with_value_space(base, self.surface.color, Some(space))
-        );
-        self.write_wrapped_with_space(first, rest, &body, Some(space))
+        let body = format!("{leading}{}", line.paint(base, color, space));
+        self.write_wrapped(first, rest, &body, space)
     }
 
-    fn write_wrapped_with_space(
+    /// Wrap at word boundaries, never splitting a path, URL, or identifier.
+    fn write_wrapped(
         &mut self,
         first: &str,
         rest: &str,

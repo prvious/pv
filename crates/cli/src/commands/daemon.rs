@@ -68,7 +68,7 @@ pub(super) fn start(
         }
     }
 
-    output.success(match (restart, output.surface().decorated()) {
+    output.success(match (restart, output.surface.decorated) {
         (true, true) => "PV restarted",
         (true, false) => "Daemon restarted",
         (false, true) => "PV started · starts at login",
@@ -96,7 +96,7 @@ pub(crate) fn disable(
     match state {
         DaemonRegistrationFileState::Missing { .. } => {
             stop_daemon_and_runtimes(environment)?;
-            output.note(if output.surface().decorated() {
+            output.note(if output.surface.decorated {
                 "PV is already disabled".to_string()
             } else {
                 format!("{DAEMON_REGISTRATION_NAME} already absent")
@@ -107,7 +107,7 @@ pub(crate) fn disable(
         DaemonRegistrationFileState::Current { .. } | DaemonRegistrationFileState::Stale { .. } => {
             stop_daemon_and_runtimes(environment)?;
             environment.remove_daemon_registration(&path)?;
-            output.success(if output.surface().decorated() {
+            output.success(if output.surface.decorated {
                 "PV stopped · automatic startup disabled"
             } else {
                 "Daemon disabled"

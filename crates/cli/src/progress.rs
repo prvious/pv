@@ -10,7 +10,7 @@ use resources::{
     ResourceOperationEvent, ResourceOperationOutcome,
 };
 
-use crate::output::Output;
+use crate::output::{Output, display_resource};
 
 const WAITING_MESSAGE: &str = "Waiting for the reconciliation slot";
 
@@ -26,7 +26,7 @@ pub(crate) struct DownloadProgressRenderer<'output> {
 impl DownloadProgressRenderer<'static> {
     /// Live download bars when `stderr` is a terminal; nothing otherwise.
     pub(crate) fn new(stderr: &Output<'_>) -> Self {
-        let enabled = stderr.surface().decorated();
+        let enabled = stderr.surface.decorated;
         Self::with_progress(enabled, None, progress_target(enabled))
     }
 }
@@ -35,8 +35,8 @@ impl<'output> DownloadProgressRenderer<'output> {
     /// Live progress when `stderr` is a terminal, or sparse phase lines
     /// written to a non-terminal `stderr`.
     pub(crate) fn with_output(stderr: &'output mut Output<'_>) -> Self {
-        let surface = stderr.surface();
-        let enabled = surface.decorated();
+        let surface = stderr.surface;
+        let enabled = surface.decorated;
         let output = Output::new(stderr.writer(), surface);
         Self::with_progress(enabled, Some(output), progress_target(enabled))
     }
@@ -279,7 +279,7 @@ impl Drop for DownloadProgressRenderer<'_> {
 /// once they finish. It is hidden unless `stderr` is a terminal; the caller
 /// clears it with `finish_and_clear`.
 pub(crate) fn step_spinner(stderr: &Output<'_>, label: &str) -> ProgressBar {
-    if !stderr.surface().decorated() {
+    if !stderr.surface.decorated {
         return ProgressBar::hidden();
     }
     let spinner = ProgressBar::with_draw_target(None, ProgressDrawTarget::stderr());
@@ -362,21 +362,6 @@ fn progress_label(resource: &str, track: &str, artifact_version: &str) -> String
         "Downloading {} track {track} ({artifact_version})",
         display_resource(resource)
     )
-}
-
-fn display_resource(resource: &str) -> String {
-    match resource {
-        "caddy" => "Caddy".to_string(),
-        "composer" => "Composer".to_string(),
-        "frankenphp" => "FrankenPHP".to_string(),
-        "mailpit" => "Mailpit".to_string(),
-        "mysql" => "MySQL".to_string(),
-        "php" => "PHP".to_string(),
-        "postgres" => "Postgres".to_string(),
-        "redis" => "Redis".to_string(),
-        "rustfs" => "RustFS".to_string(),
-        other => other.to_string(),
-    }
 }
 
 #[cfg(test)]

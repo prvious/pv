@@ -66,7 +66,7 @@ pub(crate) fn configure(
 
                 return Err(error.into());
             }
-            if output.surface().decorated() {
+            if output.surface.decorated {
                 output.success(".test domain routing configured")?;
                 output.detail(Line::default().value(path.as_str()))?;
             } else {
@@ -133,7 +133,7 @@ pub(crate) fn remove(
         | ResolverFileState::Conflict { path }
         | ResolverFileState::Unreadable { path, .. } => {
             environment.remove_system_resolver()?;
-            if output.surface().decorated() {
+            if output.surface.decorated {
                 output.success(".test domain routing removed")?;
                 output.detail(Line::default().value(path.as_str()))?;
             } else {

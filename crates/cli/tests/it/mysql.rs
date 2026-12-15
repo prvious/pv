@@ -2,10 +2,10 @@ use std::os::unix::net::UnixListener;
 
 use crate::support::daemon_fixture::run_with_daemon_fixture;
 use crate::support::resource_cli::{
-    ClosedStderr, ResourceCliSpec, ScriptedClient, TestEnvironment, outside_project,
-    prepare_existing_release, resource_manifest, resource_records,
+    ClosedStderr, ResourceCliSpec, ScriptedClient, outside_project, prepare_existing_release,
+    resource_manifest, resource_records,
 };
-use crate::support::{run_pv, tempdir_settings};
+use crate::support::{TestEnvironment, run_pv, tempdir_settings};
 use camino_tempfile::Utf8TempDir;
 use cli::run_with_environment;
 use insta::assert_debug_snapshot;
@@ -36,7 +36,7 @@ fn direct_artifact_mutations_reject_active_daemon_jobs_lock() -> anyhow::Result<
         let (tempdir, home, current_dir) = outside_project()?;
         let paths = PvPaths::for_home(&home);
         let _jobs_lock = JobsLock::acquire(&paths)?;
-        let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::default());
+        let environment = TestEnvironment::offline(&home, &current_dir);
 
         let output = run_pv(command, &environment)?;
 
@@ -44,8 +44,8 @@ fn direct_artifact_mutations_reject_active_daemon_jobs_lock() -> anyhow::Result<
             command.join(" "),
             format!("{output:?}").replace(tempdir.path().as_str(), "<tempdir>"),
         ));
-        assert_eq!(environment.text_request_count(), 0, "{command:?}");
-        assert_eq!(environment.byte_request_count(), 0, "{command:?}");
+        assert_eq!(environment.client.text_request_count(), 0, "{command:?}");
+        assert_eq!(environment.client.byte_request_count(), 0, "{command:?}");
         let database = Database::open(&paths)?;
         assert!(
             database.managed_resource_tracks()?.is_empty(),
@@ -66,7 +66,7 @@ fn mysql_fixture() -> anyhow::Result<(Utf8TempDir, PvPaths, UnixListener, TestEn
     prepare_existing_release(&home, DEFAULT_TRACK, &artifact)?;
     state::fs::ensure_layout(&paths)?;
     let listener = UnixListener::bind(paths.daemon_socket())?;
-    let environment = TestEnvironment::new(
+    let environment = TestEnvironment::for_resources(
         &home,
         &current_dir,
         ScriptedClient::default().with_text(&resource_manifest(

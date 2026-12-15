@@ -140,7 +140,7 @@ pub(crate) fn setup(
     php_default_after_install?;
     let output = &mut streams.out;
 
-    if output.surface().decorated() {
+    if output.surface.decorated {
         output.flow_step(
             Mark::Success,
             "Local HTTPS, .test domains and startup configured",
@@ -333,11 +333,11 @@ pub(crate) fn uninstall(
     // and is titled once it finishes, like the captured steps.
     super::write_administrator_step(
         &mut streams.err,
-        streams.out.surface().decorated(),
+        streams.out.surface.decorated,
         "Removing privileged helper".to_string(),
     );
     environment.remove_privileged_helper()?;
-    if streams.out.surface().decorated() {
+    if streams.out.surface.decorated {
         streams
             .out
             .flow_step(Mark::Done, "privileged helper removal")?;
@@ -449,7 +449,7 @@ fn run_required_step(
         _ => label,
     };
     let spinner = step_spinner(&streams.err, active_label);
-    if !streams.out.surface().decorated() {
+    if !streams.out.surface.decorated {
         let result = command(streams);
         spinner.finish_and_clear();
         if matches!(&result, Ok(exit_code) if *exit_code == ExitCode::SUCCESS) {
@@ -541,7 +541,7 @@ fn ensure_privileged_helper(
         privileged_helper_installation_required(environment, &candidate)?;
     if !current_installation_required {
         let status = environment.privileged_helper_status()?;
-        if streams.out.surface().decorated() {
+        if streams.out.surface.decorated {
             streams
                 .out
                 .flow_step(Mark::Success, "Administrator helper installed")?;
@@ -569,7 +569,7 @@ fn ensure_privileged_helper(
     }
     super::write_administrator_step(
         &mut streams.err,
-        streams.out.surface().decorated(),
+        streams.out.surface.decorated,
         format!(
             "Installing administrator helper {} (protocol {})",
             candidate.metadata.version(),
@@ -585,7 +585,7 @@ fn ensure_privileged_helper(
         candidate.metadata.protocol_version(),
     )?;
     let status = install_outcome.status();
-    if streams.out.surface().decorated() {
+    if streams.out.surface.decorated {
         streams
             .out
             .flow_step(Mark::Success, "Administrator helper installed")?;
@@ -816,13 +816,13 @@ fn edit_shell_integration(
 
     let output = &mut streams.out;
     output.flow_step(
-        if output.surface().decorated() {
+        if output.surface.decorated {
             Mark::Success
         } else {
             Mark::Done
         },
         Line::field(
-            if output.surface().decorated() {
+            if output.surface.decorated {
                 "Shell profile updated: "
             } else {
                 "Updated shell profile integration: "
@@ -904,7 +904,7 @@ end
 }
 
 fn write_manual_shell_integration(output: &mut Output<'_>, shell: Option<Shell>) -> io::Result<()> {
-    if output.surface().decorated() {
+    if output.surface.decorated {
         return match shell {
             Some(Shell::Zsh) => output.hint("Activate now", "eval \"$(pv env --shell zsh)\""),
             Some(Shell::Bash) => output.hint("Activate now", "eval \"$(pv env --shell bash)\""),

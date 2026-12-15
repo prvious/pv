@@ -7,7 +7,7 @@ use resources::{TargetPlatform, testing::FixtureArtifact};
 use serde_json::json;
 
 pub(crate) use super::resource_cli::{
-    ExecCall, TestEnvironment, prepare_existing_release, record_installed_artifact, release_path,
+    prepare_existing_release, record_installed_artifact, release_path,
 };
 
 #[derive(Debug)]

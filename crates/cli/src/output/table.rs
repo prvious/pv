@@ -132,7 +132,7 @@ impl Output<'_> {
                 let first = format!("{INDENT}{}  ", Tone::Dim.paint(&label, color));
                 if header.eq_ignore_ascii_case("summary") {
                     let rest = format!("{INDENT}{:label_width$}  ", "");
-                    self.write_wrapped(&first, &rest, &value)?;
+                    self.write_wrapped(&first, &rest, &value, None)?;
                 } else {
                     writeln!(self.writer, "{first}{value}")?;
                 }
@@ -155,7 +155,7 @@ impl Output<'_> {
 /// A decorated cell on one line: comfy-table would split a multi-line cell
 /// across rows and shift every detail after it.
 fn cell_text(cell: &Line, base: Tone, color: bool) -> String {
-    cell.paint(base, color).replace('\n', " ")
+    cell.paint(base, color, None).replace('\n', " ")
 }
 
 #[cfg(test)]

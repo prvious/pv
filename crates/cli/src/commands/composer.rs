@@ -80,7 +80,7 @@ pub(crate) fn uninstall(
     commands.uninstall_composer(options)?;
     let output = &mut streams.out;
 
-    let summary = if output.surface().decorated() {
+    let summary = if output.surface.decorated {
         "Removal requested for Composer track "
     } else {
         "Queued removal for Composer track "
@@ -88,7 +88,7 @@ pub(crate) fn uninstall(
     let displayed = (|| -> io::Result<()> {
         output.success(Line::field(summary, COMPOSER_TRACK))?;
         if !args.prune {
-            output.detail(if output.surface().decorated() {
+            output.detail(if output.surface.decorated {
                 "·  home and cache preserved"
             } else {
                 "home and cache preserved"

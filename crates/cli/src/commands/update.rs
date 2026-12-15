@@ -97,9 +97,9 @@ fn run_update(
             let active_pv_binary = paths.active_pv_binary();
             // `--no-color` reaches the continuation only as an argument;
             // `NO_COLOR` is inherited with the environment.
-            let no_color = [streams.out.surface(), streams.err.surface()]
+            let no_color = [streams.out.surface, streams.err.surface]
                 .iter()
-                .any(|surface| surface.decorated() && !surface.color());
+                .any(|surface| surface.decorated && !surface.color);
 
             reexec_managed_resource_update(environment, &active_pv_binary, no_color)
         }
@@ -479,7 +479,7 @@ fn run_app_update_phase(
 
         super::write_administrator_step(
             stderr,
-            output.surface().decorated(),
+            output.surface.decorated,
             format!(
                 "Installing privileged helper {} (protocol {})",
                 helper.version(),
@@ -1107,7 +1107,7 @@ struct UpdateCheckOutput {
 
 impl UpdateCheckOutput {
     fn write(&self, output: &mut Output<'_>) -> Result<(), ExecuteError> {
-        let decorated = output.surface().decorated();
+        let decorated = output.surface.decorated;
         output.report_heading("update --check", None)?;
         self.app.write(output)?;
         output.section("Managed Resources")?;
@@ -1204,7 +1204,7 @@ struct AppUpdateStatus {
 
 impl AppUpdateStatus {
     fn write(&self, output: &mut Output<'_>) -> Result<(), ExecuteError> {
-        let decorated = output.surface().decorated();
+        let decorated = output.surface.decorated;
         let label = if decorated {
             "PV application  "
         } else {
@@ -1269,7 +1269,7 @@ struct PrivilegedHelperUpdateStatus {
 
 impl PrivilegedHelperUpdateStatus {
     fn write(&self, output: &mut Output<'_>) -> Result<(), ExecuteError> {
-        let decorated = output.surface().decorated();
+        let decorated = output.surface.decorated;
         let current = self.current_version.as_deref();
         let (summary, protocol) = match self.status {
             AppUpdateStatusValue::Current => (

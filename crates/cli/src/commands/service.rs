@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
 use std::net::{SocketAddr, TcpStream};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -9,51 +8,43 @@ use resources::{ManagedResourceUninstallOptions, ResourceName, TrackName, TrackS
 use serde::Serialize;
 use state::{Database, PortAssignment, PortOwner, RuntimeObservedStatus, RuntimeSubject};
 
-use super::{daemon_is_unavailable, download_resource, pv_paths, resource_commands};
+use super::{
+    PhpAction, daemon_is_unavailable, download_resource, php, pv_paths, resource_commands,
+};
 use crate::args::{ListArgs, ServiceAction};
 use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError};
-use crate::output::{Line, Mark, Streams, Table};
+use crate::output::{Line, Mark, Streams, Table, display_resource};
 use crate::progress::DownloadProgressRenderer;
 use crate::prompt;
 
-pub(super) struct Service {
-    resource_name: &'static str,
-    display_name: &'static str,
-    adapter: fn(resources::TargetPlatform) -> resources::Result<resources::RuntimeArtifactAdapter>,
+type Adapter =
+    fn(resources::TargetPlatform) -> resources::Result<resources::RuntimeArtifactAdapter>;
+
+#[derive(Clone, Copy)]
+pub(super) enum Service {
+    Php,
+    Backing(&'static str, Adapter),
 }
 
-pub(super) const MAILPIT: Service = Service {
-    resource_name: "mailpit",
-    display_name: "Mailpit",
-    adapter: |_| resources::mailpit_adapter(),
-};
-
-pub(super) const MYSQL: Service = Service {
-    resource_name: "mysql",
-    display_name: "MySQL",
-    adapter: |_| resources::mysql_adapter(),
-};
-
-pub(super) const POSTGRES: Service = Service {
-    resource_name: "postgres",
-    display_name: "Postgres",
-    adapter: resources::postgres_adapter,
-};
-
-pub(super) const REDIS: Service = Service {
-    resource_name: "redis",
-    display_name: "Redis",
-    adapter: |_| resources::redis_adapter(),
-};
-
-pub(super) const RUSTFS: Service = Service {
-    resource_name: "rustfs",
-    display_name: "RustFS",
-    adapter: |_| resources::rustfs_adapter(),
-};
+pub(super) const MAILPIT: Service = Service::Backing("mailpit", |_| resources::mailpit_adapter());
+pub(super) const MYSQL: Service = Service::Backing("mysql", |_| resources::mysql_adapter());
+pub(super) const POSTGRES: Service = Service::Backing("postgres", resources::postgres_adapter);
+pub(super) const REDIS: Service = Service::Backing("redis", |_| resources::redis_adapter());
+pub(super) const RUSTFS: Service = Service::Backing("rustfs", |_| resources::rustfs_adapter());
 
 impl Service {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Php => "php",
+            Self::Backing(name, _) => name,
+        }
+    }
+
+    fn display_name(self) -> &'static str {
+        display_resource(self.name())
+    }
+
     pub(super) fn run(
         self,
         action: ServiceAction,
@@ -61,11 +52,14 @@ impl Service {
         streams: &mut Streams<'_>,
     ) -> Result<ExitCode, ExecuteError> {
         match action {
-            ServiceAction::Install(track) => self.install(track.as_deref(), environment, streams),
+            ServiceAction::Install(track) => self.install(track, environment, streams),
             ServiceAction::Update => self.update(environment, streams),
             ServiceAction::Restart(track) => restart(
-                self.resource_name,
-                self.display_name,
+                self.name(),
+                match self {
+                    Self::Php => "PHP worker",
+                    Self::Backing(..) => self.display_name(),
+                },
                 track,
                 environment,
                 streams,
@@ -81,7 +75,7 @@ impl Service {
 
     fn install(
         self,
-        track: Option<&str>,
+        track: Option<String>,
         environment: &impl Environment,
         streams: &mut Streams<'_>,
     ) -> Result<ExitCode, ExecuteError> {
@@ -90,16 +84,31 @@ impl Service {
             Some(track) => TrackSelector::parse(track)?,
             None => TrackSelector::Latest,
         };
-        let adapter = (self.adapter)(environment.target_platform()?)?;
-        let installed = download_resource(
-            &paths,
-            environment,
-            &mut streams.err,
-            |commands, client, progress| {
-                Ok(commands.install_with_progress(&adapter, selector, client, progress)?)
-            },
-        )?;
-        super::write_track_install(self.display_name, &installed, streams)?;
+        match self {
+            Self::Php => {
+                let pair = download_resource(
+                    &paths,
+                    environment,
+                    &mut streams.err,
+                    |commands, client, progress| {
+                        Ok(commands.install_php_pair(selector, client, progress)?)
+                    },
+                )?;
+                super::write_php_install(&pair, PhpAction::Install, streams)?;
+            }
+            Self::Backing(_, adapter) => {
+                let installed = download_resource(
+                    &paths,
+                    environment,
+                    &mut streams.err,
+                    |commands, client, progress| {
+                        let adapter = adapter(commands.target_platform())?;
+                        Ok(commands.install_with_progress(&adapter, selector, client, progress)?)
+                    },
+                )?;
+                super::write_track_install(self.display_name(), &installed, streams)?;
+            }
+        }
         super::request_system_reconciliation(&paths, streams)?;
 
         Ok(ExitCode::SUCCESS)
@@ -111,19 +120,29 @@ impl Service {
         streams: &mut Streams<'_>,
     ) -> Result<ExitCode, ExecuteError> {
         let paths = pv_paths(environment)?;
-        let adapter = (self.adapter)(environment.target_platform()?)?;
         let updated = download_resource(
             &paths,
             environment,
             &mut streams.err,
-            |commands, client, progress| Ok(commands.update(&adapter, client, progress)?),
+            |commands, client, progress| {
+                Ok(match self {
+                    Self::Php => commands.update_php_pairs(client, progress)?,
+                    Self::Backing(_, adapter) => {
+                        commands.update(&adapter(commands.target_platform())?, client, progress)?
+                    }
+                })
+            },
         )?;
-        if streams.out.surface().decorated() && updated.installs.is_empty() {
-            streams
-                .out
-                .success(format!("{} is up to date.", self.display_name))?;
-        } else {
-            super::write_track_update(self.display_name, &updated.installs, streams)?;
+        match self {
+            Self::Php => php::write_update(&updated.installs, streams)?,
+            Self::Backing(..) if streams.out.surface.decorated && updated.installs.is_empty() => {
+                streams
+                    .out
+                    .success(format!("{} is up to date.", self.display_name()))?;
+            }
+            Self::Backing(..) => {
+                super::write_track_update(self.display_name(), &updated.installs, streams)?
+            }
         }
         super::request_system_reconciliation(&paths, streams)?;
 
@@ -139,56 +158,69 @@ impl Service {
         streams: &mut Streams<'_>,
     ) -> Result<ExitCode, ExecuteError> {
         let paths = pv_paths(environment)?;
-        let resource_name = ResourceName::new(self.resource_name)?;
+        let resource_name = ResourceName::new(self.name())?;
         let track = TrackName::new(track)?;
         let commands = resource_commands(&paths, environment)?;
+        let label = match self {
+            Self::Php => {
+                if !force {
+                    php::require_unused(&paths, &track)?;
+                }
+                "PHP/FrankenPHP"
+            }
+            Self::Backing(..) => self.display_name(),
+        };
         if prune && !force {
             let refusal = CliError::ResourcePruneRequiresTerminal {
-                display_name: self.display_name,
-                resource_name: self.resource_name,
+                display_name: self.display_name(),
+                resource_name: self.name(),
                 track: track.to_string(),
             };
-            let message = format!(
-                "Prune PV-owned data for {} track {track}?",
-                self.display_name
-            );
+            let message = format!("Prune PV-owned data for {label} track {track}?");
             if !prompt::confirm_or(environment, streams, refusal, &message, false)? {
                 super::write_prune_cancelled(&mut streams.out)?;
                 return Ok(ExitCode::SUCCESS);
             }
         }
         let options = ManagedResourceUninstallOptions { prune, force };
-        commands.uninstall(&resource_name, &track, options)?;
         let output = &mut streams.out;
-
-        let summary = if output.surface().decorated() {
-            format!("Removal requested for {} track ", self.display_name)
+        let decorated = output.surface.decorated;
+        let summary = if decorated {
+            format!("Removal requested for {label} track ")
         } else {
-            format!("Queued removal for {} track ", self.display_name)
+            format!("Queued removal for {} track ", self.display_name())
         };
-        let displayed = (|| -> io::Result<()> {
-            output.success(Line::field(&summary, &track))?;
-            let prefix = if output.surface().decorated() {
-                "·  "
-            } else {
-                ""
-            };
-            if prune {
-                output.detail(format!("{prefix}data will be pruned"))?;
-            } else {
-                let data_path = paths.resource_data_dir(self.resource_name, track.as_str());
-                if data_path.exists() {
-                    output.detail(Line::field(
-                        &format!("{prefix}data preserved under "),
-                        data_path,
-                    ))?;
+        let displayed = match self {
+            Self::Php => {
+                commands.uninstall_php_pair(&track, options)?;
+                output.success(Line::field(&summary, &track))?;
+                if !decorated {
+                    output.success(Line::field("Queued removal for FrankenPHP track ", &track))?;
                 }
+                Ok(())
             }
-            Ok(())
-        })();
+            Self::Backing(..) => {
+                commands.uninstall(&resource_name, &track, options)?;
+                output
+                    .success(Line::field(&summary, &track))
+                    .and_then(|()| {
+                        let prefix = if decorated { "·  " } else { "" };
+                        if prune {
+                            return output.detail(format!("{prefix}data will be pruned"));
+                        }
+                        let data_path = paths.resource_data_dir(self.name(), track.as_str());
+                        if data_path.exists() {
+                            return output.detail(Line::field(
+                                &format!("{prefix}data preserved under "),
+                                data_path,
+                            ));
+                        }
+                        Ok(())
+                    })
+            }
+        };
         super::request_system_reconciliation(&paths, streams)?;
         displayed?;
-
         Ok(ExitCode::SUCCESS)
     }
 
@@ -199,15 +231,25 @@ impl Service {
         streams: &mut Streams<'_>,
     ) -> Result<ExitCode, ExecuteError> {
         let paths = pv_paths(environment)?;
-        let resource_name = ResourceName::new(self.resource_name)?;
+        let resource_name = ResourceName::new(self.name())?;
         let commands = resource_commands(&paths, environment)?;
+        if let Self::Php = self {
+            let database = Database::open(&paths)?;
+            return php::list(
+                &database,
+                &paths,
+                commands.list(Some(&resource_name))?,
+                args,
+                &mut streams.out,
+            );
+        }
         let tracks = commands.list(Some(&resource_name))?;
 
         let output = &mut streams.out;
         if !args.json && tracks.is_empty() {
-            output.note(format!("No {} tracks installed", self.display_name))?;
-            if output.surface().decorated() {
-                output.hint("install one", &format!("pv {}:install", self.resource_name))?;
+            output.note(format!("No {} tracks installed", self.display_name()))?;
+            if output.surface.decorated {
+                output.hint("install one", &format!("pv {}:install", self.name()))?;
             }
             return Ok(ExitCode::SUCCESS);
         }
@@ -217,7 +259,7 @@ impl Service {
             .runtime_observed_states()?
             .into_iter()
             .filter_map(|state| match state.subject {
-                RuntimeSubject::Resource { name, track } if name == self.resource_name => {
+                RuntimeSubject::Resource { name, track } if name == self.name() => {
                     Some((track, state.status))
                 }
                 _ => None,
@@ -228,7 +270,7 @@ impl Service {
             let name = track.track().as_str();
             let status = statuses.get(name).copied();
             let ports = if status == Some(RuntimeObservedStatus::Running) {
-                backing_resource_ports(&assignments, self.resource_name, name)
+                backing_resource_ports(&assignments, self.name(), name)
             } else {
                 BTreeMap::new()
             };
@@ -250,7 +292,7 @@ impl Service {
             return Ok(ExitCode::SUCCESS);
         }
 
-        let decorated = output.surface().decorated();
+        let decorated = output.surface.decorated;
         let mut table = if decorated {
             Table::new(&["Track", "Status", "Ports", "Projects", "Version"])
         } else {
@@ -328,7 +370,7 @@ fn format_backing_resource_ports(ports: &BTreeMap<String, u16>) -> String {
         .join(",")
 }
 
-pub(super) fn restart(
+fn restart(
     resource: &'static str,
     display_name: &'static str,
     track: String,
@@ -400,7 +442,7 @@ fn open(
         output.success(Line::field(&format!("Opened {name} {page} at "), &url))?;
     } else {
         output.note(format!("{name} is not running for any linked Project"))?;
-        if output.surface().decorated() {
+        if output.surface.decorated {
             output.hint("inspect", "pv status")?;
         }
     }
@@ -413,7 +455,7 @@ fn running_dashboard_url(database: &Database) -> Result<Option<String>, ExecuteE
         .into_iter()
         .filter_map(|state| match (state.subject, state.status) {
             (RuntimeSubject::Resource { name, track }, RuntimeObservedStatus::Running)
-                if name == MAILPIT.resource_name =>
+                if name == MAILPIT.name() =>
             {
                 Some(track)
             }
@@ -422,7 +464,7 @@ fn running_dashboard_url(database: &Database) -> Result<Option<String>, ExecuteE
         .collect::<BTreeSet<_>>();
 
     for track in database.managed_resource_tracks()? {
-        if track.resource_name != MAILPIT.resource_name
+        if track.resource_name != MAILPIT.name()
             || track.usage_count == 0
             || !running_tracks.contains(&track.track)
         {
@@ -443,7 +485,7 @@ fn running_console_url(database: &Database) -> Result<Option<String>, ExecuteErr
         let RuntimeSubject::Resource { name, track } = state.subject else {
             continue;
         };
-        if name != RUSTFS.resource_name || state.status != RuntimeObservedStatus::Running {
+        if name != RUSTFS.name() || state.status != RuntimeObservedStatus::Running {
             continue;
         }
         if let Some(port) = console_port(database, &track)? {
@@ -460,7 +502,7 @@ fn running_console_url(database: &Database) -> Result<Option<String>, ExecuteErr
 
 fn console_port(database: &Database, track: &str) -> Result<Option<u16>, ExecuteError> {
     let owner = PortOwner::Resource {
-        name: RUSTFS.resource_name.to_string(),
+        name: RUSTFS.name().to_string(),
         track: track.to_string(),
         port: "console".to_string(),
     };

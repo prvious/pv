@@ -81,13 +81,7 @@ pub(crate) fn execute(
         }
         Command::List(args) => project::list(args, environment, streams),
         Command::PhpUse(args) => php::use_track(args, environment, streams),
-        Command::PhpInstall(args) => php::install(args, environment, streams),
-        Command::PhpUpdate => php::update(environment, streams),
-        Command::PhpRestart(args) => {
-            service::restart("php", "PHP worker", args.track, environment, streams)
-        }
-        Command::PhpUninstall(args) => php::uninstall(args, environment, streams),
-        Command::PhpList(args) => php::list(args, environment, streams),
+        Command::Php(args) => service::Service::Php.run(args.into(), environment, streams),
         Command::ComposerInstall => composer::install(environment, streams),
         Command::ComposerUpdate => composer::update(environment, streams),
         Command::ComposerUninstall(args) => composer::uninstall(args, environment, streams),
@@ -152,6 +146,7 @@ fn require_no_update_in_progress(
 fn command_blocked_during_update(command: &Command) -> bool {
     match command {
         Command::Update(args) => args.check,
+        Command::Php(args) => args.blocks_update(),
         Command::Mailpit(args) => args.blocks_update(),
         Command::Mail(args) => args.blocks_update(),
         Command::Redis(args) => args.blocks_update(),
@@ -174,10 +169,6 @@ fn command_blocked_during_update(command: &Command) -> bool {
                 | Command::HooksTrust
                 | Command::Unlink(_)
                 | Command::PhpUse(_)
-                | Command::PhpInstall(_)
-                | Command::PhpUpdate
-                | Command::PhpRestart(_)
-                | Command::PhpUninstall(_)
                 | Command::ComposerInstall
                 | Command::ComposerUpdate
                 | Command::ComposerUninstall(_)
@@ -214,7 +205,7 @@ async fn submit_reconciliation(
         match submitted {
             Ok(job) => return Ok(Some(job)),
             Err(::daemon::DaemonError::Io(error)) if daemon_is_unavailable(&error) => {
-                if stderr.surface().decorated() {
+                if stderr.surface.decorated {
                     let _ = stderr.warning("PV is not running. Start it with `pv setup`");
                 } else {
                     let _ = stderr.warning(DAEMON_UNAVAILABLE_WARNING);
@@ -367,7 +358,7 @@ fn write_left_in_place(
 /// Reports a declined `--prune` confirmation, which changes nothing.
 fn write_prune_cancelled(output: &mut Output<'_>) -> io::Result<()> {
     output.note("Prune cancelled.")?;
-    if output.surface().decorated() {
+    if output.surface.decorated {
         output.detail("·  nothing changed")?;
     }
 
@@ -394,7 +385,7 @@ fn write_php_install(
     let output = &mut streams.out;
     let track = installed.php.track();
     let version = installed.php.artifact_version().as_str();
-    if !output.surface().decorated() {
+    if !output.surface.decorated {
         output.success(Line::field(
             "Installed PHP track ",
             format!("{track} ({version})"),
@@ -424,7 +415,7 @@ fn write_track_install(
     let output = &mut streams.out;
     let summary = Line::field(&format!("Installed {name} track "), installed.track());
     let version = installed.artifact_version().as_str();
-    if output.surface().decorated() {
+    if output.surface.decorated {
         output.success(summary)?;
         output.detail(Line::field("·  ", version))
     } else {
@@ -439,7 +430,7 @@ fn write_track_update(
 ) -> io::Result<()> {
     write_revoked_latest_warnings(installs, &mut streams.err);
     let output = &mut streams.out;
-    if output.surface().decorated()
+    if output.surface.decorated
         && let [install] = installs
     {
         return output.success(Line::field(
@@ -482,7 +473,7 @@ fn runtime_mark(status: Option<RuntimeObservedStatus>) -> Mark {
 /// active stderr step like the prompt it introduces. The step must then run
 /// live, without a spinner or captured rows, so the prompt stays visible.
 fn write_administrator_step(stderr: &mut Output<'_>, stdout_decorated: bool, line: String) {
-    if !stderr.surface().decorated() {
+    if !stderr.surface.decorated {
         return;
     }
     let _ = if stdout_decorated {

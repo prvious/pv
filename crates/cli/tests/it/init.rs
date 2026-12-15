@@ -1,5 +1,5 @@
 use crate::support::tempdir_settings;
-use std::io;
+use pv_fake::laravel_project;
 use std::iter::repeat_n;
 use std::process::ExitCode;
 
@@ -54,7 +54,7 @@ fn init_yes_preserves_proxy_config_without_suggesting_vite_https() -> anyhow::Re
 #[test]
 fn init_interactive_accepts_defaults_and_writes_config() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
-    let project = laravel_project(tempdir.path())?;
+    let project = laravel_project(tempdir.path(), "acme")?;
     let environment = TestEnvironment::at(&project).interactive([Step::Accept, Step::Accept]);
 
     let session = run_init(&[], &environment)?;
@@ -76,14 +76,14 @@ fn init_interactive_accepts_defaults_and_writes_config() -> anyhow::Result<()> {
 #[test]
 fn init_interactive_initial_cancel_leaves_new_project_unchanged() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
-    let project = laravel_project(tempdir.path())?;
+    let project = laravel_project(tempdir.path(), "acme")?;
     let environment =
         TestEnvironment::at(&project).interactive([Step::Answer(Answer::Selected(1))]);
 
     let session = run_init(&[], &environment)?;
 
     assert_eq!(session.exit_code, ExitCode::FAILURE);
-    assert!(!path_exists(&project.join("pv.yml"))?);
+    assert!(!state::fs::path_entry_exists(&project.join("pv.yml"))?);
     assert_session_snapshot(
         "init_interactive_initial_cancel_leaves_new_project_unchanged",
         tempdir.path(),
@@ -96,7 +96,7 @@ fn init_interactive_initial_cancel_leaves_new_project_unchanged() -> anyhow::Res
 #[test]
 fn init_interactive_final_cancel_leaves_existing_config_unchanged() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
-    let project = laravel_project(tempdir.path())?;
+    let project = laravel_project(tempdir.path(), "acme")?;
     let original = "php: 8.3\nroot: public\nenv:\n  USER_VALUE: preserved\n";
     fs_err::write(project.join("pv.yml"), original)?;
     let environment = TestEnvironment::at(&project)
@@ -118,7 +118,7 @@ fn init_interactive_final_cancel_leaves_existing_config_unchanged() -> anyhow::R
 #[test]
 fn init_interactive_edits_php_resources_and_allocations() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
-    let project = laravel_project(tempdir.path())?;
+    let project = laravel_project(tempdir.path(), "acme")?;
     let environment = TestEnvironment::at(&project).interactive([
         EDIT,
         text("8.5"),
@@ -178,7 +178,7 @@ fn init_interactive_edits_proxy_without_php_prompts_and_preserves_tls() -> anyho
 #[test]
 fn init_interactive_blank_edits_preserve_existing_defaults() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
-    let project = laravel_project(tempdir.path())?;
+    let project = laravel_project(tempdir.path(), "acme")?;
     fs_err::write(
         project.join("pv.yml"),
         "php: 8.3\nroot: public\nmysql:\n  version: 8.4\n  allocations:\n    primary: {}\nredis:\n  version: 7.2\n  allocations:\n    sessions: {}\nmailpit:\n  version: 1.0\nrustfs:\n  version: 1.1\n  allocations:\n    media: {}\n",
@@ -219,7 +219,7 @@ fn init_interactive_explicit_allocation_edits_rewrite_allocations() -> anyhow::R
 
     for (name, existing_config, allocations) in cases {
         let tempdir = tempdir()?;
-        let project = laravel_project(tempdir.path())?;
+        let project = laravel_project(tempdir.path(), "acme")?;
         fs_err::write(project.join("pv.yml"), existing_config)?;
         let environment =
             TestEnvironment::at(&project).interactive(edit_mysql_allocations(&[allocations]));
@@ -236,7 +236,7 @@ fn init_interactive_explicit_allocation_edits_rewrite_allocations() -> anyhow::R
 #[test]
 fn init_interactive_rejects_invalid_allocation_names_and_asks_again() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
-    let project = laravel_project(tempdir.path())?;
+    let project = laravel_project(tempdir.path(), "acme")?;
     let environment = TestEnvironment::at(&project)
         .interactive(edit_mysql_allocations(&["App Db", "app,analytics"]));
 
@@ -251,7 +251,7 @@ fn init_interactive_rejects_invalid_allocation_names_and_asks_again() -> anyhow:
 #[test]
 fn init_interactive_retries_invalid_tracks_and_document_roots() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
-    let project = laravel_project(tempdir.path())?;
+    let project = laravel_project(tempdir.path(), "acme")?;
     fs_err::create_dir_all(project.join("web"))?;
     let steps = [
         EDIT,
@@ -325,37 +325,4 @@ fn vite_project(tempdir: &Utf8Path) -> anyhow::Result<Utf8PathBuf> {
     )?;
 
     Ok(project)
-}
-
-fn laravel_project(tempdir: &Utf8Path) -> anyhow::Result<Utf8PathBuf> {
-    let project = tempdir.join("acme");
-    fs_err::create_dir_all(project.join("bootstrap"))?;
-    fs_err::create_dir_all(project.join("config"))?;
-    fs_err::create_dir_all(project.join("public"))?;
-    fs_err::write(project.join("artisan"), "")?;
-    fs_err::write(project.join("bootstrap/app.php"), "<?php\n")?;
-    fs_err::write(project.join("config/app.php"), "<?php\n")?;
-    fs_err::write(project.join("public/index.php"), "<?php\n")?;
-    fs_err::write(
-        project.join("composer.json"),
-        r#"{"require":{"php":"^8.4","laravel/framework":"^12.0"}}"#,
-    )?;
-    fs_err::write(
-        project.join("package.json"),
-        r#"{"devDependencies":{"vite":"^7.0.0","laravel-vite-plugin":"^2.0.0"}}"#,
-    )?;
-    fs_err::write(
-        project.join(".env.example"),
-        "APP_URL=http://localhost\nDB_CONNECTION=mysql\nREDIS_HOST=127.0.0.1\nCACHE_STORE=redis\nMAIL_MAILER=smtp\nAWS_ACCESS_KEY_ID=\nAWS_SECRET_ACCESS_KEY=\n",
-    )?;
-
-    Ok(project)
-}
-
-fn path_exists(path: &Utf8Path) -> anyhow::Result<bool> {
-    match fs_err::symlink_metadata(path) {
-        Ok(_metadata) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
 }

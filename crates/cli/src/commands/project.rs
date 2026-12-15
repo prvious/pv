@@ -140,7 +140,7 @@ pub(crate) fn link(
         LinkProjectStatus::Updated => (Mark::Success, "Updated"),
         LinkProjectStatus::Unchanged => (Mark::Idle, "Already linked"),
     };
-    if output.surface().decorated() {
+    if output.surface.decorated {
         if let Some(hostname) = result.project.primary_hostname.as_deref() {
             let verb = if result.status == LinkProjectStatus::Updated {
                 "Link updated"
@@ -358,7 +358,7 @@ pub(crate) fn unlink(
     }
     database.unlink_project(&project_id)?;
     for project in &unlinked {
-        if streams.out.surface().decorated() {
+        if streams.out.surface.decorated {
             streams.out.success(Line::field(
                 "Unlinked ",
                 super::project_display_name(project),
@@ -397,7 +397,7 @@ pub(crate) fn open(
 
     environment.open_url(&url)?;
 
-    let displayed_hostname = if streams.out.surface().decorated() {
+    let displayed_hostname = if streams.out.surface.decorated {
         hostname.as_str()
     } else {
         super::project_display_name(&project)
@@ -484,7 +484,7 @@ pub(crate) fn list(
 
     if projects.is_empty() {
         streams.out.note("No linked Projects")?;
-        if streams.out.surface().decorated() {
+        if streams.out.surface.decorated {
             streams
                 .out
                 .hint("In your Project directory, run", "pv link")?;
@@ -493,12 +493,12 @@ pub(crate) fn list(
     }
 
     streams.out.report_heading("list", None)?;
-    if streams.out.surface().decorated() {
+    if streams.out.surface.decorated {
         streams.out.line("")?;
         const HEADER: &str = "PROJECT  MODE  PHP  STATUS  RESOURCES  ENV  PATH";
         streams
             .out
-            .line(if streams.out.surface().width() >= HEADER.len() {
+            .line(if streams.out.surface.width >= HEADER.len() {
                 HEADER
             } else {
                 "PROJECTS"

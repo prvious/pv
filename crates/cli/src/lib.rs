@@ -64,7 +64,7 @@ where
         }
     };
 
-    environment.set_terminal_colors(presentation.stderr.color());
+    environment.set_terminal_colors(presentation.stderr.color);
     let mut streams = Streams::new(stdout, stderr, presentation);
     let result = commands::execute(cli, environment, &mut streams);
 
@@ -103,7 +103,7 @@ fn finish_execution(
     };
     streams.err.error(&message)?;
     if let Some((label, command)) = terminal_hint
-        && streams.err.surface().decorated()
+        && streams.err.surface.decorated
     {
         streams.err.hint(label, command)?;
     }
@@ -139,7 +139,7 @@ fn write_clap_error(
     } else {
         (stderr, presentation.stderr)
     };
-    if surface.color() {
+    if surface.color {
         write!(writer, "{}", error.render().ansi())
     } else {
         write!(writer, "{error}")

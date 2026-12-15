@@ -257,6 +257,10 @@ impl ManagedResourceCommands {
         }
     }
 
+    pub fn target_platform(&self) -> TargetPlatform {
+        self.target_platform
+    }
+
     fn refresh_manifest(
         &self,
         client: &dyn ResourceHttpClient,

@@ -10,12 +10,14 @@ pub(crate) mod runtime;
 
 use std::process::ExitCode;
 
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
+use camino_tempfile::Utf8TempDir;
 use cli::{Environment, run_with_environment};
 use config::ProjectConfigFile;
-pub(crate) use environment::{TestEnvironment, cli_home};
+pub(crate) use environment::{ExecCall, TestEnvironment, cli_home};
 use insta::Settings;
 use platform::{KeychainCertificate, KeychainTrustResult, LocalCaMetadata, PlatformError};
+use state::testing::test_home;
 use state::{Database, LinkProjectInput, ProjectMode, ProjectRecord, PvPaths};
 #[cfg(target_os = "macos")]
 use state::{WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus};
@@ -26,6 +28,13 @@ use state::{WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscover
     reason = "CLI integration tests execute installed shims and spawn unrelated processes for stop checks"
 )]
 pub(crate) type TestCommand = std::process::Command;
+
+pub(crate) fn acme_project(config: &str) -> anyhow::Result<(Utf8TempDir, PvPaths, Utf8PathBuf)> {
+    let (directory, paths) = test_home()?;
+    let project = directory.path().join("acme");
+    pv_fake::write_fixture(&project.join("pv.yml"), config)?;
+    Ok((directory, paths, project))
+}
 
 pub(crate) fn register_project(
     home: &Utf8Path,

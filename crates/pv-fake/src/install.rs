@@ -23,6 +23,39 @@ pub fn write_fixture(path: &Utf8Path, content: &str) -> Result<()> {
     Ok(())
 }
 
+/// A minimal Laravel project with Vite and managed resource environment keys.
+pub fn laravel_project(parent: &Utf8Path, name: &str) -> Result<Utf8PathBuf> {
+    let project = parent.join(name);
+    for (file, content) in [
+        ("artisan", ""),
+        ("bootstrap/app.php", "<?php\n"),
+        ("config/app.php", "<?php\n"),
+        ("public/index.php", "<?php\n"),
+        (
+            "composer.json",
+            r#"{"require":{"php":"^8.4","laravel/framework":"^12.0"}}"#,
+        ),
+        (
+            "package.json",
+            r#"{"devDependencies":{"vite":"^7.0.0","laravel-vite-plugin":"^2.0.0"}}"#,
+        ),
+        (
+            ".env.example",
+            r#"APP_URL=http://localhost
+DB_CONNECTION=mysql
+REDIS_HOST=127.0.0.1
+CACHE_STORE=redis
+MAIL_MAILER=smtp
+AWS_ACCESS_KEY_ID=
+AWS_SECRET_ACCESS_KEY=
+"#,
+        ),
+    ] {
+        write_fixture(&project.join(file), content)?;
+    }
+    Ok(project)
+}
+
 /// Mirror `git worktree add`, with references in both the checkout and the common Git directory.
 pub fn register_worktree(repo: &Utf8Path, entry: &str, checkout: &Utf8Path) -> Result<Utf8PathBuf> {
     let directory = repo.join(".git/worktrees").join(entry);

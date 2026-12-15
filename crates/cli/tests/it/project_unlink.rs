@@ -2,17 +2,14 @@ use std::process::ExitCode;
 
 use crate::support::{TestEnvironment, run_pv, tempdir_settings};
 use camino::Utf8Path;
-use camino_tempfile::tempdir;
 use insta::assert_debug_snapshot;
-use state::testing::project_input;
+use state::testing::{project_input, test_home};
 use state::{Database, LinkDiscoveredProjectInput, ProjectMode, ProjectRecord, PvPaths};
 
 #[test]
 fn unlink_removes_project_tls_directory() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
+    let (tempdir, paths) = test_home()?;
     let project_path = tempdir.path().join("acme");
-    let paths = PvPaths::for_home(home.clone());
     let project = seed_project(&paths, &project_path)?;
     let project_tls_dir = paths.project_tls_dir(&project.id);
     state::fs::write_sensitive_file(
@@ -20,7 +17,7 @@ fn unlink_removes_project_tls_directory() -> anyhow::Result<()> {
         "test certificate\n",
     )?;
     state::fs::write_sensitive_file(&paths.project_tls_private_key(&project.id), "test key\n")?;
-    let environment = TestEnvironment::new(&home, &project_path);
+    let environment = TestEnvironment::new(paths.home(), &project_path);
 
     let output = run_pv(&["unlink", "acme.test"], &environment)?;
     let database = Database::open(&paths)?;
@@ -39,15 +36,13 @@ fn unlink_removes_project_tls_directory() -> anyhow::Result<()> {
 
 #[test]
 fn unlink_resolves_resource_only_slug_and_leaves_managed_env_block() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
+    let (tempdir, paths) = test_home()?;
     let project_path = tempdir.path().join("acme");
     state::fs::write_sensitive_file(&project_path.join("pv.yml"), "serve: false\n")?;
     let env_path = project_path.join(".env");
     let env_before = "USER_VALUE=kept\n# >>> PV MANAGED\nAPP_NAME=acme\n# <<< PV MANAGED\n";
     state::fs::write_sensitive_file(&env_path, env_before)?;
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::new(&home, &project_path);
+    let environment = TestEnvironment::new(paths.home(), &project_path);
 
     let link = run_pv(&["link"], &environment)?;
     let unlink = run_pv(&["unlink", "acme"], &environment)?;
@@ -64,11 +59,9 @@ fn unlink_resolves_resource_only_slug_and_leaves_managed_env_block() -> anyhow::
 
 #[test]
 fn unlinking_a_source_unlinks_its_discovered_worktrees() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
+    let (tempdir, paths) = test_home()?;
     let project_path = tempdir.path().join("acme");
     let worktree_path = tempdir.path().join("worktrees/feat");
-    let paths = PvPaths::for_home(home.clone());
     let source = seed_project(&paths, &project_path)?;
     let worktree = Database::open(&paths)?.link_discovered_project(LinkDiscoveredProjectInput {
         source_project_id: source.id.clone(),
@@ -82,7 +75,7 @@ fn unlinking_a_source_unlinks_its_discovered_worktrees() -> anyhow::Result<()> {
         &paths.project_tls_certificate(&worktree.id),
         "test certificate\n",
     )?;
-    let environment = TestEnvironment::new(&home, &project_path);
+    let environment = TestEnvironment::new(paths.home(), &project_path);
 
     let output = run_pv(&["unlink", "acme.test"], &environment)?;
     let database = Database::open(&paths)?;
@@ -98,12 +91,10 @@ fn unlinking_a_source_unlinks_its_discovered_worktrees() -> anyhow::Result<()> {
 
 #[test]
 fn unlink_names_an_unknown_selector_instead_of_the_directory() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
+    let (tempdir, paths) = test_home()?;
     let project_path = tempdir.path().join("acme");
-    let paths = PvPaths::for_home(home.clone());
     seed_project(&paths, &project_path)?;
-    let environment = TestEnvironment::new(&home, &project_path);
+    let environment = TestEnvironment::new(paths.home(), &project_path);
 
     let hostname = run_pv(&["unlink", "typo.test"], &environment)?;
     let slug = run_pv(&["unlink", "typo"], &environment)?;
@@ -119,18 +110,16 @@ fn unlink_names_an_unknown_selector_instead_of_the_directory() -> anyhow::Result
 #[test]
 fn commands_in_an_unlinked_worktree_inside_a_project_do_not_resolve_that_project()
 -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
+    let (tempdir, paths) = test_home()?;
     let project_path = tempdir.path().join("acme");
     let worktree_path = project_path.join(".claude/worktrees/happy-otter");
-    let paths = PvPaths::for_home(home.clone());
     seed_project(&paths, &project_path)?;
     state::fs::ensure_user_dir(&project_path.join(".git"))?;
     state::fs::write_sensitive_file(
         &worktree_path.join(".git"),
         "gitdir: ../../../.git/worktrees/happy-otter\n",
     )?;
-    let environment = TestEnvironment::new(&home, &worktree_path.join("app"));
+    let environment = TestEnvironment::new(paths.home(), &worktree_path.join("app"));
 
     let outputs = [
         run_pv(&["unlink"], &environment)?,

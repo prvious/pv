@@ -1,7 +1,8 @@
 use std::process::ExitCode;
 
 use crate::support::{
-    TestEnvironment, register_project, register_project_with_mode, run_pv, tempdir_settings,
+    TestEnvironment, acme_project, register_project, register_project_with_mode, run_pv,
+    tempdir_settings,
 };
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
@@ -46,12 +47,7 @@ fn project_env_renders_current_project_values_to_stdout() -> anyhow::Result<()> 
 
 #[test]
 fn project_env_resolves_hostname_and_resource_values() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    fs_err::create_dir_all(&project)?;
-    fs_err::write(
-        project.join("pv.yml"),
+    let (_tempdir, paths, project) = acme_project(
         r#"env:
   APP_URL: "${url}"
 mysql:
@@ -67,9 +63,9 @@ mysql:
         DB_DATABASE: "${database}"
 "#,
     )?;
-    let project_record = register_project(&home, &project, "acme.test")?;
-    record_mysql_context(&home, &project_record)?;
-    let environment = TestEnvironment::new(&home, &project);
+    let project_record = register_project(paths.home(), &project, "acme.test")?;
+    record_mysql_context(paths.home(), &project_record)?;
+    let environment = TestEnvironment::new(paths.home(), &project);
 
     let output = run_pv(&["project:env", "acme.test"], &environment)?;
     let json = run_pv(&["project:env", "--json", "acme.test"], &environment)?;
@@ -81,13 +77,9 @@ mysql:
 
 #[test]
 fn project_env_returns_empty_output_for_no_mappings() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    fs_err::create_dir_all(&project)?;
-    fs_err::write(project.join("pv.yml"), "php: 8.4\n")?;
-    let project_record = register_project(&home, &project, "acme.test")?;
-    let environment = TestEnvironment::new(&home, &project_record.path);
+    let (_tempdir, paths, project) = acme_project("php: 8.4\n")?;
+    let project_record = register_project(paths.home(), &project, "acme.test")?;
+    let environment = TestEnvironment::new(paths.home(), &project_record.path);
 
     let output = run_pv(&["project:env"], &environment)?;
     let json = run_pv(&["project:env", "--json"], &environment)?;
@@ -165,21 +157,17 @@ fn project_env_rejects_bare_slug_hostname_ambiguity() -> anyhow::Result<()> {
 
 #[test]
 fn project_env_previews_conflicting_keys_without_mutating_dotenv() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    fs_err::create_dir_all(&project)?;
-    fs_err::write(project.join("pv.yml"), "env:\n  APP_URL: \"${url}\"\n")?;
+    let (_tempdir, paths, project) = acme_project("env:\n  APP_URL: \"${url}\"\n")?;
     let env_path = project.join(".env");
     let existing_env = "APP_URL=https://user.test\nOTHER=value\n";
     fs_err::write(&env_path, existing_env)?;
-    let project_record = register_project(&home, &project, "acme.test")?;
-    let environment = TestEnvironment::new(&home, &project_record.path);
+    let project_record = register_project(paths.home(), &project, "acme.test")?;
+    let environment = TestEnvironment::new(paths.home(), &project_record.path);
 
     let output = run_pv(&["project:env"], &environment)?;
     let json = run_pv(&["project:env", "--json"], &environment)?;
     let env_after = fs_err::read_to_string(&env_path)?;
-    let database = Database::open(&PvPaths::for_home(&home))?;
+    let database = Database::open(&paths)?;
     let jobs = database.recent_jobs()?;
 
     assert_eq!(env_after, existing_env);
@@ -190,14 +178,10 @@ fn project_env_previews_conflicting_keys_without_mutating_dotenv() -> anyhow::Re
 
 #[test]
 fn project_env_reports_config_errors_to_stderr() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    fs_err::create_dir_all(&project)?;
-    fs_err::write(project.join("pv.yml"), "env:\n  APP_URL: \"${url}\"\n")?;
-    let project_record = register_project(&home, &project, "acme.test")?;
+    let (_tempdir, paths, project) = acme_project("env:\n  APP_URL: \"${url}\"\n")?;
+    let project_record = register_project(paths.home(), &project, "acme.test")?;
     fs_err::write(project.join("pv.yml"), "unexpected: true\n")?;
-    let environment = TestEnvironment::new(&home, &project_record.path);
+    let environment = TestEnvironment::new(paths.home(), &project_record.path);
 
     let output = run_pv(&["project:env"], &environment)?;
 
@@ -208,16 +192,12 @@ fn project_env_reports_config_errors_to_stderr() -> anyhow::Result<()> {
 
 #[test]
 fn project_env_reports_malformed_env_blocks_without_stdout() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    fs_err::create_dir_all(&project)?;
-    fs_err::write(project.join("pv.yml"), "env:\n  APP_URL: \"${url}\"\n")?;
+    let (_tempdir, paths, project) = acme_project("env:\n  APP_URL: \"${url}\"\n")?;
     let env_path = project.join(".env");
     let existing_env = "# >>> PV MANAGED\nAPP_URL=old\n";
     fs_err::write(&env_path, existing_env)?;
-    let project_record = register_project(&home, &project, "acme.test")?;
-    let environment = TestEnvironment::new(&home, &project_record.path);
+    let project_record = register_project(paths.home(), &project, "acme.test")?;
+    let environment = TestEnvironment::new(paths.home(), &project_record.path);
 
     let output = run_pv(&["project:env"], &environment)?;
     let env_after = fs_err::read_to_string(&env_path)?;

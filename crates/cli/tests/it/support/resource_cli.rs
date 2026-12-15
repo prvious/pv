@@ -1,19 +1,12 @@
-use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::process::ExitCode;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
-use cli::{Answer, Environment, Prompt, PromptKind};
 pub(crate) use resources::testing::ScriptedClient;
 use resources::testing::{FixtureArtifact, manifest_with_resources, single_track};
-use resources::{ResourceHttpClient, TargetPlatform};
 use state::{
     Database, ManagedResourceTrackInstallInput, ManagedResourceTrackRecord, PortRequest, PvPaths,
-    RuntimeLifecycleLock, RuntimeObservedStatus, RuntimeSubject, StateError, fs,
+    RuntimeObservedStatus, RuntimeSubject, fs,
 };
 
 pub(crate) const REPORT_TRACKS: [(&str, &str, &str); 6] = [
@@ -52,161 +45,6 @@ pub(crate) fn seed_installed_tracks<'a>(
 pub(crate) struct ResourceCliSpec {
     pub(crate) resource_name: &'static str,
     pub(crate) executable_path: &'static str,
-}
-
-#[derive(Debug)]
-pub(crate) struct TestEnvironment {
-    home: Utf8PathBuf,
-    current_dir: PathBuf,
-    vars: BTreeMap<String, OsString>,
-    client: ScriptedClient,
-    pub(crate) target_platform: TargetPlatform,
-    exec_calls: RefCell<Vec<ExecCall>>,
-    pub(crate) terminal_width: Option<usize>,
-    interactive: bool,
-}
-
-impl TestEnvironment {
-    pub(crate) fn new(home: &Utf8Path, current_dir: &Utf8Path, client: ScriptedClient) -> Self {
-        Self {
-            home: home.to_owned(),
-            current_dir: current_dir.as_std_path().to_path_buf(),
-            vars: BTreeMap::new(),
-            client,
-            target_platform: TargetPlatform::DarwinArm64,
-            exec_calls: RefCell::new(Vec::new()),
-            terminal_width: None,
-            interactive: false,
-        }
-    }
-
-    pub(crate) fn with_terminal(mut self, width: usize) -> Self {
-        self.terminal_width = Some(width);
-        self.interactive = true;
-        self
-    }
-
-    pub(crate) fn with_var(mut self, key: &str, value: impl Into<OsString>) -> Self {
-        self.vars.insert(key.to_string(), value.into());
-        self
-    }
-
-    pub(crate) fn text_request_count(&self) -> usize {
-        self.client.text_request_count()
-    }
-
-    pub(crate) fn byte_request_count(&self) -> usize {
-        self.client.byte_request_count()
-    }
-
-    pub(crate) fn assert_offline(&self) {
-        assert_eq!(self.text_request_count(), 0);
-        assert_eq!(self.byte_request_count(), 0);
-    }
-
-    pub(crate) fn exec_calls(&self) -> Vec<ExecCall> {
-        self.exec_calls.borrow().clone()
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ExecCall {
-    pub(crate) program: PathBuf,
-    pub(crate) args: Vec<String>,
-    pub(crate) env: Vec<(String, String)>,
-}
-
-fn exec_env_snapshot(env: &[(OsString, OsString)]) -> Vec<(String, String)> {
-    env.iter()
-        .map(|(key, value)| {
-            (
-                key.to_string_lossy().into_owned(),
-                value.to_string_lossy().into_owned(),
-            )
-        })
-        .collect()
-}
-
-impl Environment for TestEnvironment {
-    fn var_os(&self, key: &str) -> Option<OsString> {
-        self.vars.get(key).cloned()
-    }
-
-    fn home_dir(&self) -> Option<PathBuf> {
-        Some(self.home.clone().into_std_path_buf())
-    }
-
-    fn current_dir(&self) -> io::Result<PathBuf> {
-        if cfg!(target_os = "macos") {
-            let paths = PvPaths::for_home(&self.home);
-            if !matches!(
-                RuntimeLifecycleLock::acquire_exclusive(&paths),
-                Err(StateError::CoordinationLockHeld { .. })
-            ) {
-                return Err(io::Error::other(
-                    "initialization must hold lifecycle admission",
-                ));
-            }
-        }
-        Ok(self.current_dir.clone())
-    }
-
-    fn current_exe(&self) -> io::Result<PathBuf> {
-        Ok(PathBuf::from("/bin/pv"))
-    }
-
-    fn stdout_is_terminal(&self) -> bool {
-        self.terminal_width.is_some()
-    }
-
-    fn terminal_width(&self) -> Option<usize> {
-        self.terminal_width
-    }
-
-    fn stdin_is_terminal(&self) -> bool {
-        self.interactive
-    }
-
-    fn stderr_is_terminal(&self) -> bool {
-        self.interactive
-    }
-
-    fn prompt(&self, prompt: &Prompt<'_>) -> io::Result<Answer> {
-        let PromptKind::Confirm { default } = prompt.kind else {
-            return Err(io::Error::other("only confirmations are scripted"));
-        };
-
-        Ok(Answer::Confirmed(default))
-    }
-
-    fn exec(
-        &self,
-        program: &Path,
-        args: &[String],
-        env: &[(OsString, OsString)],
-    ) -> io::Result<ExitCode> {
-        if cfg!(target_os = "macos") {
-            // PHP must not inherit the initialization lock for its lifetime.
-            let paths = PvPaths::for_home(&self.home);
-            let _exclusive =
-                RuntimeLifecycleLock::acquire_exclusive(&paths).map_err(io::Error::other)?;
-        }
-        self.exec_calls.borrow_mut().push(ExecCall {
-            program: program.to_path_buf(),
-            args: args.to_vec(),
-            env: exec_env_snapshot(env),
-        });
-
-        Ok(ExitCode::SUCCESS)
-    }
-
-    fn resource_http_client(&self) -> Option<&dyn ResourceHttpClient> {
-        Some(&self.client)
-    }
-
-    fn target_platform(&self) -> resources::Result<TargetPlatform> {
-        Ok(self.target_platform)
-    }
 }
 
 pub(crate) fn resource_records(

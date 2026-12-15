@@ -27,7 +27,7 @@ pub(crate) fn run(
     let line_count = line_count(args.lines)?;
     let paths = pv_paths(environment)?;
     let selection = select_sources(&args, &paths)?;
-    let color_enabled = streams.out.surface().color();
+    let color_enabled = streams.out.surface.color;
 
     write_initial_tail(
         &selection.sources,
@@ -271,7 +271,7 @@ fn write_initial_tail(
 
     if available_count == 0 {
         output.note(empty_message)?;
-        if output.surface().decorated()
+        if output.surface.decorated
             && matches!(
                 empty_message,
                 "No PV log files found" | "No PV daemon logs found"

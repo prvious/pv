@@ -1,16 +1,13 @@
 use std::net::TcpListener;
 use std::process::ExitCode;
 
-use crate::support::{TestEnvironment, run_pv};
-use camino_tempfile::tempdir;
+use crate::support::{cli_home, run_pv};
 use insta::assert_debug_snapshot;
 use state::{Database, PortRequest, PvPaths, RuntimeObservedStatus, RuntimeSubject};
 
 #[test]
 fn rustfs_open_reports_not_running_without_observed_runtime() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let environment = TestEnvironment::at(&home);
+    let (_tempdir, _paths, environment) = cli_home()?;
 
     let output = run_pv(&["rustfs:open"], &environment)?;
 
@@ -27,10 +24,7 @@ fn rustfs_open_reports_not_running_without_observed_runtime() -> anyhow::Result<
 
 #[test]
 fn rustfs_open_does_not_open_stale_observed_runtime() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::at(&home);
+    let (_tempdir, paths, environment) = cli_home()?;
     let stale_console_port = pv_fake::port()?;
     seed_running_rustfs_console(&paths, stale_console_port)?;
 
@@ -46,10 +40,7 @@ fn rustfs_open_does_not_open_stale_observed_runtime() -> anyhow::Result<()> {
 
 #[test]
 fn rustfs_open_aliases_open_live_console_port() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::at(&home);
+    let (_tempdir, paths, environment) = cli_home()?;
     let console_port = pv_fake::port()?;
     let _console = TcpListener::bind(("127.0.0.1", console_port))?;
     let console_url = format!("http://127.0.0.1:{console_port}");

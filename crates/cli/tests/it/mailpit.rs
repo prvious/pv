@@ -1,22 +1,16 @@
 use std::collections::BTreeMap;
 use std::process::ExitCode;
 
-use crate::support::{TestEnvironment, run_pv};
+use crate::support::{TestEnvironment, acme_project, run_pv};
 use camino::Utf8Path;
-use camino_tempfile::tempdir;
 use state::testing::project_input;
 use state::{Database, PvPaths, ResourceTrack, RuntimeObservedStatus, RuntimeSubject};
 
 #[test]
 fn mailpit_open_opens_running_dashboard_without_mutating_state() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    fs_err::create_dir_all(&project)?;
-    fs_err::write(project.join("pv.yml"), "mailpit:\n  version: \"1.0\"\n")?;
-    let paths = PvPaths::for_home(home.clone());
+    let (_tempdir, paths, project) = acme_project("mailpit:\n  version: \"1.0\"\n")?;
     let project = record_linked_mailpit_project(&paths, &project)?;
-    let environment = TestEnvironment::new(&home, &project.path);
+    let environment = TestEnvironment::new(paths.home(), &project.path);
     let before = observed_mailpit_state(&paths)?;
 
     let output = run_pv(&["mailpit:open"], &environment)?;

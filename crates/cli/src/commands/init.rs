@@ -34,7 +34,7 @@ pub(crate) fn run(
     }
     if args.yes {
         let written = write_project_config(&project_root, &config)?;
-        if output.surface().decorated() {
+        if output.surface.decorated {
             output.success(Line::from("Wrote Project config: ").value(written.path.as_str()))?;
             output.hint("Link this Project:", "pv link")?;
             write_detection_summary(output, &detection, &selection, true)?;
@@ -101,7 +101,7 @@ fn finish_written(
     path: &Utf8Path,
     include_vite_tls: bool,
 ) -> Result<(), ExecuteError> {
-    if output.surface().decorated() {
+    if output.surface.decorated {
         output.flow_end(
             Mark::Done,
             format!("Wrote {}", path.file_name().unwrap_or("Project config")),
@@ -134,7 +134,7 @@ fn write_resource_checklist(
 ) -> Result<(), ExecuteError> {
     output.flow_step(
         Mark::Done,
-        if output.surface().decorated() {
+        if output.surface.decorated {
             "Suggested resources"
         } else {
             "Resource checklist:"
@@ -352,7 +352,7 @@ fn write_detection_summary(
     if !brief {
         let summary = if detection.signals.is_empty() {
             "No framework-specific Project signals detected.".to_owned()
-        } else if output.surface().decorated() {
+        } else if output.surface.decorated {
             let detected = detection
                 .signals
                 .iter()

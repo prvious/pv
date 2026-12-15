@@ -9,15 +9,15 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use insta::assert_snapshot;
 use platform::clock::{self, real};
 use portable_pty::{Child, CommandBuilder, PtySize, SlavePty, native_pty_system};
-use pv_fake::register_worktree;
+use pv_fake::{laravel_project, register_worktree};
 use state::testing::project_input;
 use state::{Database, ProjectMode, PvPaths};
-use support::{create_laravel_init_fixture, run_pv_in};
+use support::run_pv_in;
 
 mod support;
 
@@ -41,7 +41,7 @@ const CONFIRM_HINT: &str = "enter accepts the highlighted answer";
 #[test]
 fn init_prompts_accept_defaults_and_collapse_after_answers() -> Result<()> {
     let tempdir = tempdir()?;
-    let project = laravel_project(tempdir.path())?;
+    let project = laravel_project(tempdir.path(), "acme")?;
     let mut session = Session::spawn(&["init"], &project, tempdir.path())?;
 
     session.wait_for(SELECT_HINT)?;
@@ -64,7 +64,7 @@ fn init_prompts_accept_defaults_and_collapse_after_answers() -> Result<()> {
 #[test]
 fn init_edit_path_moves_toggles_validates_and_declines() -> Result<()> {
     let tempdir = tempdir()?;
-    let project = laravel_project(tempdir.path())?;
+    let project = laravel_project(tempdir.path(), "acme")?;
     let mut session = Session::spawn(&["init"], &project, tempdir.path())?;
 
     session.wait_for(SELECT_HINT)?;
@@ -126,7 +126,7 @@ fn init_escape_and_ctrl_c_cancel_restore_the_cursor_and_exit_130() -> Result<()>
         (CTRL_C, "init_ctrl_c_cancelled"),
     ] {
         let tempdir = tempdir()?;
-        let project = laravel_project(tempdir.path())?;
+        let project = laravel_project(tempdir.path(), "acme")?;
         let mut session = Session::spawn(&["init"], &project, tempdir.path())?;
 
         session.wait_for(SELECT_HINT)?;
@@ -448,7 +448,7 @@ fn linked_project_uses_full_https_url_and_grouped_list_report() -> Result<()> {
 #[test]
 fn init_yes_reports_written_config_before_detection_details() -> Result<()> {
     let tempdir = tempdir()?;
-    let project = laravel_project(tempdir.path())?;
+    let project = laravel_project(tempdir.path(), "acme")?;
     let mut session = Session::spawn(&["init", "--yes"], &project, tempdir.path())?;
 
     session.wait_for("VITE_DEV_SERVER_KEY.")?;
@@ -663,11 +663,4 @@ fn spawn_reader(mut reader: Box<dyn Read + Send>) -> Receiver<Vec<u8>> {
     });
 
     receiver
-}
-
-fn laravel_project(tempdir: &Utf8Path) -> Result<Utf8PathBuf> {
-    let project = tempdir.join("acme");
-    create_laravel_init_fixture(&project)?;
-
-    Ok(project)
 }

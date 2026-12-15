@@ -148,7 +148,7 @@ impl DoctorReport {
     }
 
     fn write(&self, output: &mut Output<'_>) -> Result<(), ExecuteError> {
-        let decorated = output.surface().decorated();
+        let decorated = output.surface.decorated;
         let name_width = self
             .checks()
             .map(|check| check.name.chars().count())

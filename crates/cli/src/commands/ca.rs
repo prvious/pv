@@ -45,7 +45,7 @@ pub(crate) fn trust(
     let (metadata, generated_fingerprint) = ensure_local_ca(&paths)?;
     let trust_state = trust_state(environment, Some(&metadata));
     let output = &mut streams.out;
-    let decorated = output.surface().decorated();
+    let decorated = output.surface.decorated;
 
     output.success("Prepared PV local CA")?;
     match generated_fingerprint {
@@ -157,7 +157,7 @@ fn untrust_ca(
     });
     let trust_state = trust_state(environment, local_metadata.as_ref());
     let output = &mut streams.out;
-    let decorated = output.surface().decorated();
+    let decorated = output.surface.decorated;
 
     output.success("Prepared PV local CA trust removal")?;
     write_local_ca_state(output, &local_state)?;

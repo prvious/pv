@@ -1,3 +1,4 @@
+use state::testing::test_home;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -9,15 +10,15 @@ use protocol::{DaemonCommand, DaemonEvent, DaemonRequest, DaemonResponse, write_
 use resources::testing::FixtureArtifact;
 use state::{Database, PvPaths};
 use support::resource_cli::{
-    ResourceCliSpec, ScriptedClient, TestEnvironment, outside_project, prepare_existing_release,
-    release_path, resource_manifest, resource_records,
+    ResourceCliSpec, ScriptedClient, outside_project, prepare_existing_release, release_path,
+    resource_manifest, resource_records,
 };
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::UnixListener;
 
 use crate::support;
-use crate::support::{run_pv, tempdir_settings};
+use crate::support::{TestEnvironment, run_pv, tempdir_settings};
 
 const POSTGRES_SUPPORT_FILES: &[(&str, &str)] = &[
     ("bin/initdb", "fixture initdb\n"),
@@ -61,7 +62,7 @@ fn pg_alias_install_records_canonical_postgres_resource() -> anyhow::Result<()> 
     let (tempdir, home, current_dir) = outside_project()?;
     let artifact = RESOURCE.artifact(NEW_VERSION);
     prepare_postgres(&home, &artifact)?;
-    let environment = TestEnvironment::new(
+    let environment = TestEnvironment::for_resources(
         &home,
         &current_dir,
         ScriptedClient::default().with_text(&resource_manifest(
@@ -83,16 +84,14 @@ fn pg_alias_install_records_canonical_postgres_resource() -> anyhow::Result<()> 
 
 #[test]
 fn postgres_update_preserves_user_config_seeded_by_install() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(&home);
+    let (tempdir, paths) = test_home()?;
     let current_dir = tempdir.path().join("outside");
     fs_err::create_dir_all(&current_dir)?;
     let first = RESOURCE.artifact(NEW_VERSION);
     let second = RESOURCE.artifact("16.5-pv1");
-    prepare_postgres(&home, &first)?;
-    let install_environment = TestEnvironment::new(
-        &home,
+    prepare_postgres(paths.home(), &first)?;
+    let install_environment = TestEnvironment::for_resources(
+        paths.home(),
         &current_dir,
         ScriptedClient::default().with_text(&resource_manifest(DEFAULT_TRACK, &[&first], RESOURCE)),
     );
@@ -103,9 +102,9 @@ fn postgres_update_preserves_user_config_seeded_by_install() -> anyhow::Result<(
     let settings = "max_locks_per_transaction = 8192\n";
     state::fs::write_sensitive_file(&config, settings)?;
 
-    prepare_postgres(&home, &second)?;
-    let update_environment = TestEnvironment::new(
-        &home,
+    prepare_postgres(paths.home(), &second)?;
+    let update_environment = TestEnvironment::for_resources(
+        paths.home(),
         &current_dir,
         ScriptedClient::default().with_text(&resource_manifest(
             DEFAULT_TRACK,
@@ -185,7 +184,7 @@ async fn resource_restart_commands_stream_daemon_results() -> anyhow::Result<()>
     ] {
         let home = home.clone();
         let output = tokio::task::spawn_blocking(move || {
-            let environment = TestEnvironment::new(&home, &home, ScriptedClient::default());
+            let environment = TestEnvironment::offline(&home, &home);
             run_pv(&[command, track], &environment)
         });
         let (mut stream, _) =

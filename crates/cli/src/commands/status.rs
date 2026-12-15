@@ -141,7 +141,7 @@ impl StatusSnapshot {
     }
 
     fn write(&self, output: &mut Output<'_>) -> Result<(), ExecuteError> {
-        let decorated = output.surface().decorated();
+        let decorated = output.surface.decorated;
         output.report_heading("status", Some("PV status"))?;
         let gateway = self.runtimes.iter().find(|runtime| {
             decorated && self.daemon.state == "running" && runtime.subject == "gateway"
@@ -280,7 +280,7 @@ impl StatusSnapshot {
     }
 
     fn write_integrations(&self, output: &mut Output<'_>) -> Result<(), ExecuteError> {
-        let decorated = output.surface().decorated();
+        let decorated = output.surface.decorated;
         output.section("Integrations")?;
         for (name, state, mark) in [
             ("DNS", self.integrations.dns, self.integrations.dns_mark),
@@ -325,7 +325,7 @@ impl StatusSnapshot {
         output.section("Managed Resources")?;
         if self.managed_resources.is_empty() {
             output.section_row(Mark::Idle, "none")?;
-        } else if output.surface().decorated() {
+        } else if output.surface.decorated {
             let mut table = Table::new(&["Resource", "Track", "State", "Projects", "Version"]);
             for resource in &self.managed_resources {
                 table.row(vec![
@@ -427,7 +427,7 @@ fn write_observation(
     message: Option<&str>,
     fallback: &str,
 ) -> Result<(), ExecuteError> {
-    if output.surface().decorated() {
+    if output.surface.decorated {
         output.status(mark, row)?;
         if let Some(message) = message {
             output.detail(message)?;

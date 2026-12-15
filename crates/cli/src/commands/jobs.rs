@@ -34,14 +34,14 @@ pub(crate) fn run(
 fn write_jobs(jobs: &[JobRecord], output: &mut Output<'_>) -> Result<(), ExecuteError> {
     if jobs.is_empty() {
         output.note("No recent daemon jobs")?;
-        if output.surface().decorated() {
+        if output.surface.decorated {
             output.hint("start", "pv daemon:enable")?;
         }
         return Ok(());
     }
 
     output.report_heading("jobs", None)?;
-    if output.surface().decorated() {
+    if output.surface.decorated {
         output.line("")?;
     }
     let mut table = Table::new(&[
@@ -64,7 +64,7 @@ fn write_jobs(jobs: &[JobRecord], output: &mut Output<'_>) -> Result<(), Execute
         ]);
     }
     output.table(&table)?;
-    if output.surface().decorated() {
+    if output.surface.decorated {
         let running = jobs
             .iter()
             .filter(|job| job.status == JobStatus::Running)

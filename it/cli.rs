@@ -23,7 +23,7 @@ use daemon::gateway::{CaddyCliCommand, build_runtime_plan, worker_process_spec};
 use daemon::{MonitorCleanup, MonitorExit, MonitorStart, MonitorStop, StopSignal};
 use insta::assert_debug_snapshot;
 use platform::clock::{self, real};
-use pv_fake::{register_worktree, write_fixture};
+use pv_fake::{laravel_project, register_worktree, write_fixture};
 use serde_json::{Value, json};
 use state::MonitorReservation;
 #[cfg(target_os = "macos")]
@@ -35,7 +35,7 @@ use state::{
 use state::{JobRecord, JobStatus, LinkDiscoveredProjectInput, ProjectMode};
 #[cfg(target_os = "macos")]
 use state::{WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus};
-use support::{create_laravel_init_fixture, run_pv_in};
+use support::run_pv_in;
 
 mod real_artifact_resource_matrix;
 mod support;
@@ -1283,8 +1283,7 @@ fn project_init_leaves_config_untouched_on_preview_or_error() -> Result<()> {
         ),
     ] {
         let (tempdir, paths) = test_home()?;
-        let project = tempdir.path().join("Acme Store");
-        create_laravel_init_fixture(&project)?;
+        let project = laravel_project(tempdir.path(), "Acme Store")?;
         let configs = [("pv.yml", preferred), ("pv.yaml", alternate)];
         for (file, content) in configs {
             if let Some(content) = content {
@@ -1333,8 +1332,7 @@ fn project_init_writes_to_the_selected_config() -> Result<()> {
         } else {
             tempdir.path().to_owned()
         };
-        let project = parent.join("Acme Store");
-        create_laravel_init_fixture(&project)?;
+        let project = laravel_project(&parent, "Acme Store")?;
         if file == "pv.yaml" {
             fs_err::write(
                 project.join(file),
