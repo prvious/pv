@@ -3,35 +3,32 @@ use std::io::{ErrorKind, Write};
 
 use anyhow::{Result, bail};
 use camino::{Utf8Path, Utf8PathBuf};
-use camino_tempfile::tempdir;
+use camino_tempfile::{Utf8TempDir, tempdir};
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use insta::assert_debug_snapshot;
+use insta::{Settings, assert_debug_snapshot};
 use resources::testing::{
     FixtureArtifact, manifest_resource, manifest_track, manifest_with_resources, single_track,
 };
 use resources::{
-    ArtifactDownloader, ArtifactManifest, ArtifactManifestCache, ArtifactManifestSource,
-    ManagedResourceCommandError, ManagedResourceCommands, ManagedResourceInstall,
-    ManagedResourceTrack, ManagedResourceUninstallOptions, ManagedResourceUpdate,
-    ManagedResourceUpdateCheck, ManagedResourceUpdateCheckTrack, ManagedResourceUpdateStatus,
-    NoDownloadProgress, PHP_TRACK_DEFAULT_INI, ResourceAdapter, ResourceHttpClient, ResourceName,
-    ResourcesError, RuntimeArtifactAdapter, TargetPlatform, TrackName, TrackSelector,
-    caddy_adapter, composer_adapter, frankenphp_adapter, mailpit_adapter, php_adapter,
-    php_track_defaults, redis_adapter, rustfs_adapter,
+    ArtifactDownloader, ArtifactManifest, ArtifactManifestCache, COMPOSER_TRACK,
+    ManagedResourceCommandError, ManagedResourceCommands, ManagedResourceUninstallOptions,
+    ManagedResourceUpdateStatus, NoDownloadProgress, PHP_TRACK_DEFAULT_INI, PhpTrackDefaults,
+    ResourceAdapter, ResourceHttpClient, ResourceName, ResourcesError, RuntimeArtifactAdapter,
+    TargetPlatform, TrackName, TrackSelector, caddy_adapter, composer_adapter, frankenphp_adapter,
+    mailpit_adapter, php_adapter, php_track_defaults, redis_adapter, rustfs_adapter,
 };
 use serde_json::json;
 use state::testing::test_home;
-use state::{Database, ManagedResourceTrackRecord, PvPaths, fs};
+use state::{Database, PvPaths, fs};
 use tar::{Builder, Header};
 
 use crate::download::{RecordingDownloadProgress, ScriptedClient};
 
 #[test]
 fn managed_resource_commands_install_update_list_and_uninstall_redis() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (tempdir, paths, commands) = test_commands()?;
+    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let adapter = redis_adapter()?;
     let first_artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let second_artifact = fixture_artifact("7.2.6-pv1", "second")?;
@@ -44,7 +41,7 @@ fn managed_resource_commands_install_update_list_and_uninstall_redis() -> Result
         .with_bytes(&second_artifact.bytes);
 
     let installed = commands.install(&adapter, TrackSelector::Latest, &client)?;
-    let updated = commands.update(&adapter, &client)?;
+    let updated = commands.update(&adapter, &client, &NoDownloadProgress)?;
     let listed_after_update = commands.list(Some(adapter.resource_name()))?;
     commands.uninstall(
         adapter.resource_name(),
@@ -52,13 +49,13 @@ fn managed_resource_commands_install_update_list_and_uninstall_redis() -> Result
         ManagedResourceUninstallOptions::default(),
     )?;
     let listed_after_uninstall = commands.list(Some(adapter.resource_name()))?;
-    let state_after_uninstall = raw_track_records_summary(&paths, tempdir.path())?;
+    let state_after_uninstall = Database::open(&paths)?.managed_resource_tracks()?;
 
     assert_debug_snapshot!((
-        install_summary(&installed, tempdir.path())?,
-        update_summary(&updated, tempdir.path())?,
-        track_records_summary(&listed_after_update, tempdir.path())?,
-        track_records_summary(&listed_after_uninstall, tempdir.path())?,
+        installed,
+        updated,
+        listed_after_update,
+        listed_after_uninstall,
         state_after_uninstall,
     ));
 
@@ -137,7 +134,7 @@ fn managed_resource_commands_report_download_progress() -> Result<()> {
         ]))
         .with_bytes(&second_artifact.bytes);
     update_commands.install(&adapter, TrackSelector::Latest, &update_client)?;
-    update_commands.update_with_progress(&adapter, &update_client, &update_progress)?;
+    update_commands.update(&adapter, &update_client, &update_progress)?;
 
     let php_pair_progress = RecordingDownloadProgress::default();
     let php_pair_client = ScriptedClient::default()
@@ -147,7 +144,7 @@ fn managed_resource_commands_report_download_progress() -> Result<()> {
         ]))
         .with_bytes(&php_artifact.bytes)
         .with_bytes(&frankenphp_artifact.bytes);
-    commands_in("php-pair").install_php_pair_with_progress(
+    commands_in("php-pair").install_php_pair(
         TrackSelector::Latest,
         &php_pair_client,
         &php_pair_progress,
@@ -182,7 +179,7 @@ fn managed_resource_commands_install_uses_prefetched_download_snapshot_without_r
         let client = ScriptedClient::default()
             .with_text(&manifest)
             .with_bytes(&artifact.bytes);
-        let snapshot = commands.manifest_snapshot_with_progress(&client, &NoDownloadProgress)?;
+        let snapshot = commands.manifest_snapshot(&client, &NoDownloadProgress)?;
         let resolved =
             commands.resolve_install_artifact(&adapter, TrackName::new("7.2")?, &snapshot)?;
         let downloader = ArtifactDownloader::new(paths.downloads());
@@ -191,14 +188,14 @@ fn managed_resource_commands_install_uses_prefetched_download_snapshot_without_r
             download = downloader.download(resolved.artifact(), &client)?;
         }
         assert_eq!(download.is_from_cache(), from_cache);
-        write_fixture_bytes(download.path(), &replacement.bytes)?;
+        fs_err::write(download.path(), &replacement.bytes)?;
         if symlinked {
             let target = tempdir.path().join("redirected");
             fs::rename(paths.downloads(), &target)?;
             fs::symlink_file(&target, paths.downloads())?;
         }
 
-        let install = commands.install_resolved_artifact_with_progress(
+        let install = commands.install_resolved_artifact(
             &adapter,
             resolved,
             Some(&download),
@@ -218,21 +215,19 @@ fn managed_resource_commands_install_uses_prefetched_download_snapshot_without_r
 
 #[test]
 fn failed_prefetched_install_does_not_record_desired_state() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (_tempdir, paths, commands) = test_commands()?;
     let adapter = redis_adapter()?;
     let artifact = fixture_artifact_with_entries("7.2.5-pv1", &[("README.md", "invalid")])?;
     let client = ScriptedClient::default()
         .with_text(&manifest_with_artifacts(&[&artifact]))
         .with_bytes(&artifact.bytes);
-    let snapshot = commands.manifest_snapshot_with_progress(&client, &NoDownloadProgress)?;
+    let snapshot = commands.manifest_snapshot(&client, &NoDownloadProgress)?;
     let resolved =
         commands.resolve_install_artifact(&adapter, TrackName::new("7.2")?, &snapshot)?;
     let download =
         ArtifactDownloader::new(paths.downloads()).download(resolved.artifact(), &client)?;
 
-    let result = commands.install_resolved_artifact_with_progress(
+    let result = commands.install_resolved_artifact(
         &adapter,
         resolved,
         Some(&download),
@@ -245,7 +240,11 @@ fn failed_prefetched_install_does_not_record_desired_state() -> Result<()> {
             ResourcesError::InvalidArtifactLayout { .. }
         ))
     ));
-    assert!(raw_track_records_summary(&paths, tempdir.path())?.is_empty());
+    assert!(
+        Database::open(&paths)?
+            .managed_resource_tracks()?
+            .is_empty()
+    );
     assert!(fs::path_entry_exists(download.path())?);
 
     Ok(())
@@ -254,9 +253,7 @@ fn failed_prefetched_install_does_not_record_desired_state() -> Result<()> {
 #[test]
 fn managed_resource_commands_install_rolls_back_artifact_when_installed_state_write_fails()
 -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (_tempdir, paths, commands) = test_commands()?;
     let adapter = caddy_adapter()?;
     let artifact = runtime_artifact("caddy", "2.10.2-pv1", "caddy")?;
     let manifest = manifest_with_resources(&[single_track("caddy", "2", &[&artifact])]);
@@ -289,7 +286,7 @@ fn managed_resource_commands_install_rolls_back_artifact_when_installed_state_wr
             state::StateError::Sqlite(_)
         ))
     ));
-    assert!(!path_exists(&release_path(
+    assert!(!fs::path_entry_exists(&release_path(
         &paths,
         "caddy",
         "2",
@@ -315,9 +312,8 @@ fn managed_resource_commands_install_rolls_back_artifact_when_installed_state_wr
 
 #[test]
 fn managed_resource_commands_keep_installed_state_when_update_validation_fails() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (tempdir, _paths, commands) = test_commands()?;
+    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let adapter = redis_adapter()?;
     let first_artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let broken_artifact = fixture_artifact_with_entries("7.2.6-pv1", &[("README.md", "broken")])?;
@@ -330,23 +326,18 @@ fn managed_resource_commands_keep_installed_state_when_update_validation_fails()
         .with_bytes(&broken_artifact.bytes);
 
     let installed = commands.install(&adapter, TrackSelector::Latest, &client)?;
-    let failed_update = commands.update(&adapter, &client);
+    let failed_update = commands.update(&adapter, &client, &NoDownloadProgress);
     let listed_after_failure = commands.list(Some(adapter.resource_name()))?;
 
-    assert_debug_snapshot!((
-        install_summary(&installed, tempdir.path())?,
-        failed_update,
-        track_records_summary(&listed_after_failure, tempdir.path())?,
-    ));
+    assert_debug_snapshot!((installed, failed_update, listed_after_failure,));
 
     Ok(())
 }
 
 #[test]
 fn managed_resource_commands_reject_update_when_current_pointer_is_missing() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (tempdir, _paths, commands) = test_commands()?;
+    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let adapter = redis_adapter()?;
     let first_artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let second_artifact = fixture_artifact("8.0.1-pv1", "8.0")?;
@@ -369,20 +360,16 @@ fn managed_resource_commands_reject_update_when_current_pointer_is_missing() -> 
     fs::remove_file(&current_path)?;
 
     let checked = commands.check_updates(&client)?;
-    assert_debug_snapshot!(managed_resource_update_check_summary(
-        &checked,
-        tempdir.path()
-    )?);
-    let failed_update = commands.update(&adapter, &client);
-    let snapshot = commands.manifest_snapshot_with_progress(&client, &NoDownloadProgress)?;
+    assert_debug_snapshot!(checked);
+    let failed_update = commands.update(&adapter, &client, &NoDownloadProgress);
+    let snapshot = commands.manifest_snapshot(&client, &NoDownloadProgress)?;
     let download_client = ScriptedClient::default().with_bytes(&second_artifact.bytes);
-    let failed_prefetched_update = commands
-        .update_all_installed_from_manifest_prefetched_with_progress(
-            &[&adapter],
-            &snapshot,
-            &download_client,
-            &NoDownloadProgress,
-        );
+    let failed_prefetched_update = commands.update_all_installed(
+        &[&adapter],
+        &snapshot,
+        &download_client,
+        &NoDownloadProgress,
+    );
     let listed_after_failure = commands.list(Some(adapter.resource_name()))?;
 
     for result in [failed_update, failed_prefetched_update] {
@@ -410,9 +397,8 @@ fn managed_resource_commands_reject_update_when_current_pointer_is_missing() -> 
 
 #[test]
 fn managed_resource_commands_report_revoked_latest_fallback() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (tempdir, paths, commands) = test_commands()?;
+    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let adapter = redis_adapter()?;
     let fallback_artifact = fixture_artifact("7.2.6-pv1", "fallback")?;
     let revoked_artifact = fixture_artifact("7.2.7-pv1", "revoked")?.revoked("bad package");
@@ -420,28 +406,27 @@ fn managed_resource_commands_report_revoked_latest_fallback() -> Result<()> {
     let client = ScriptedClient::default()
         .with_text(&manifest)
         .with_bytes(&fallback_artifact.bytes);
-    let snapshot = commands.manifest_snapshot_with_progress(&client, &NoDownloadProgress)?;
+    let snapshot = commands.manifest_snapshot(&client, &NoDownloadProgress)?;
     let resolved =
         commands.resolve_install_artifact(&adapter, TrackName::new("7.2")?, &snapshot)?;
     let download =
         ArtifactDownloader::new(paths.downloads()).download(resolved.artifact(), &client)?;
-    let installed = commands.install_resolved_artifact_with_progress(
+    let installed = commands.install_resolved_artifact(
         &adapter,
         resolved,
         Some(&download),
         &NoDownloadProgress,
     )?;
 
-    assert_debug_snapshot!(install_summary(&installed, tempdir.path())?);
+    assert_debug_snapshot!(installed);
 
     Ok(())
 }
 
 #[test]
 fn managed_resource_commands_update_all_installed_tracks_from_one_manifest_refresh() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (tempdir, _paths, commands) = test_commands()?;
+    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let adapter = redis_adapter()?;
     let first_72_artifact = fixture_artifact("7.2.5-pv1", "7.2 first")?;
     let second_72_artifact = fixture_artifact("7.2.6-pv1", "7.2 second")?;
@@ -470,15 +455,11 @@ fn managed_resource_commands_update_all_installed_tracks_from_one_manifest_refre
         TrackSelector::Track(TrackName::new("8.0")?),
         &client,
     )?;
-    let updated = commands.update(&adapter, &client)?;
+    let updated = commands.update(&adapter, &client, &NoDownloadProgress)?;
     let listed_after_update = commands.list(Some(adapter.resource_name()))?;
     let manifest_request_count = client.text_request_count();
 
-    assert_debug_snapshot!((
-        update_summary(&updated, tempdir.path())?,
-        track_records_summary(&listed_after_update, tempdir.path())?,
-        manifest_request_count,
-    ));
+    assert_debug_snapshot!((updated, listed_after_update, manifest_request_count,));
 
     Ok(())
 }
@@ -486,9 +467,7 @@ fn managed_resource_commands_update_all_installed_tracks_from_one_manifest_refre
 #[test]
 fn managed_resource_commands_prefetched_update_deduplicates_shared_artifacts_across_tracks()
 -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (_tempdir, _paths, commands) = test_commands()?;
     let adapter = redis_adapter()?;
     let first_72_artifact = fixture_artifact("7.2.5-pv1", "7.2 first")?;
     let first_80_artifact = fixture_artifact("8.0.1-pv1", "8.0 first")?;
@@ -514,10 +493,9 @@ fn managed_resource_commands_prefetched_update_deduplicates_shared_artifacts_acr
         ("8.0", &[&first_80_artifact, &shared_artifact]),
     ]);
     let manifest_client = ScriptedClient::default().with_text(&updated_manifest);
-    let snapshot =
-        commands.manifest_snapshot_with_progress(&manifest_client, &NoDownloadProgress)?;
+    let snapshot = commands.manifest_snapshot(&manifest_client, &NoDownloadProgress)?;
     let download_client = ScriptedClient::default().with_bytes(&shared_artifact.bytes);
-    let updated = commands.update_all_installed_from_manifest_prefetched_with_progress(
+    let updated = commands.update_all_installed(
         &[&adapter],
         &snapshot,
         &download_client,
@@ -545,9 +523,7 @@ fn managed_resource_commands_prefetched_update_deduplicates_shared_artifacts_acr
 #[test]
 fn managed_resource_commands_prefetched_update_reports_blocked_tracks_alongside_download_failures()
 -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (_tempdir, _paths, commands) = test_commands()?;
     let mailpit = mailpit_adapter()?;
     let redis = redis_adapter()?;
     let rustfs = rustfs_adapter()?;
@@ -616,12 +592,11 @@ fn managed_resource_commands_prefetched_update_reports_blocked_tracks_alongside_
         .reason
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("expected a RustFS blocker reason"))?;
-    let snapshot =
-        commands.manifest_snapshot_with_progress(&manifest_client, &NoDownloadProgress)?;
+    let snapshot = commands.manifest_snapshot(&manifest_client, &NoDownloadProgress)?;
     let download_client = ScriptedClient::default()
         .with_bytes(&second_mailpit.bytes)
         .with_bytes(&second_mailpit.bytes);
-    let result = commands.update_all_installed_from_manifest_prefetched_with_progress(
+    let result = commands.update_all_installed(
         &[&mailpit, &rustfs, &redis],
         &snapshot,
         &download_client,
@@ -729,18 +704,17 @@ fn managed_resource_commands_prefetched_update_reports_blocked_tracks_alongside_
 #[test]
 fn managed_resource_commands_update_without_installed_tracks_does_not_refresh_manifest()
 -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (tempdir, _paths, commands) = test_commands()?;
+    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let adapter = redis_adapter()?;
     let client = ScriptedClient::default();
 
-    let updated = commands.update(&adapter, &client)?;
-    let updated_php_pairs = commands.update_php_pairs(&client)?;
+    let updated = commands.update(&adapter, &client, &NoDownloadProgress)?;
+    let updated_php_pairs = commands.update_php_pairs(&client, &NoDownloadProgress)?;
 
     assert_debug_snapshot!((
-        update_summary(&updated, tempdir.path())?,
-        install_summaries(&updated_php_pairs.installs, tempdir.path())?,
+        updated,
+        updated_php_pairs.installs,
         client.text_request_count(),
     ));
 
@@ -749,9 +723,8 @@ fn managed_resource_commands_update_without_installed_tracks_does_not_refresh_ma
 
 #[test]
 fn managed_resource_commands_check_updates_is_read_only() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (tempdir, _paths, commands) = test_commands()?;
+    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let adapter = redis_adapter()?;
     let first_artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let second_artifact = fixture_artifact("7.2.6-pv1", "second")?;
@@ -780,45 +753,22 @@ fn managed_resource_commands_check_updates_is_read_only() -> Result<()> {
         .with_text(&revoked_manifest);
 
     commands.install(&adapter, TrackSelector::Latest, &client)?;
-    commands.install_php_pair(TrackSelector::Latest, &client)?;
+    commands.install_php_pair(TrackSelector::Latest, &client, &NoDownloadProgress)?;
     let listed_before_check = commands.list(None)?;
-    let installed_patch = "8.4.8-pv1";
-    for (case, statuses) in [
-        (
-            "managed_resource_commands_check_updates_is_read_only",
-            [ManagedResourceUpdateStatus::Current; 2],
-        ),
-        (
-            "managed_resource_commands_check_revoked_php_pair_without_replacement",
-            [
-                ManagedResourceUpdateStatus::Blocked,
-                ManagedResourceUpdateStatus::Revoked,
-            ],
-        ),
+    assert_debug_snapshot!(
+        "managed_resource_commands_before_update_checks",
+        listed_before_check
+    );
+    for case in [
+        "managed_resource_commands_check_updates_is_read_only",
+        "managed_resource_commands_check_revoked_php_pair_without_replacement",
     ] {
         let checked = commands.check_updates(&client)?;
-        let listed_after_check = commands.list(None)?;
-
-        assert_eq!(listed_after_check, listed_before_check);
-        for (resource_name, status) in ["php", "frankenphp"].into_iter().zip(statuses) {
-            let track = checked
-                .tracks
-                .iter()
-                .find(|track| track.resource == resource_name)
-                .ok_or_else(|| anyhow::anyhow!("expected update check for {resource_name}"))?;
-            assert_eq!(track.status, status, "{resource_name}");
-            assert_eq!(
-                track.latest_artifact_version.as_deref(),
-                (status == ManagedResourceUpdateStatus::Current).then_some(installed_patch),
-            );
-        }
-
-        assert_eq!(client.byte_request_count(), 3);
+        assert_eq!(commands.list(None)?, listed_before_check);
         assert_debug_snapshot!(
             case,
             (
-                managed_resource_update_check_summary(&checked, tempdir.path())?,
-                track_records_summary(&listed_after_check, tempdir.path())?,
+                checked,
                 client.text_request_count(),
                 client.byte_request_count(),
             )
@@ -830,9 +780,8 @@ fn managed_resource_commands_check_updates_is_read_only() -> Result<()> {
 
 #[test]
 fn managed_resource_commands_check_updates_reports_manifest_blockers() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (tempdir, _paths, commands) = test_commands()?;
+    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let adapter = redis_adapter()?;
     let installed = fixture_artifact("7.2.5-pv1", "installed")?;
     let install_client = ScriptedClient::default()
@@ -856,10 +805,7 @@ fn managed_resource_commands_check_updates_reports_manifest_blockers() -> Result
     ] {
         let client = ScriptedClient::default().with_text(&manifest);
         let checked = commands.check_updates(&client)?;
-        assert_debug_snapshot!(
-            case,
-            managed_resource_update_check_summary(&checked, tempdir.path())?
-        );
+        assert_debug_snapshot!(case, checked);
     }
 
     Ok(())
@@ -867,9 +813,8 @@ fn managed_resource_commands_check_updates_reports_manifest_blockers() -> Result
 
 #[test]
 fn managed_resource_commands_skip_artifacts_that_require_newer_pv() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (tempdir, _paths, commands) = test_commands()?;
+    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let redis = redis_adapter()?;
     let mailpit = mailpit_adapter()?;
     let redis_old = fixture_artifact("7.2.5-pv1", "compatible")?;
@@ -917,10 +862,7 @@ fn managed_resource_commands_skip_artifacts_that_require_newer_pv() -> Result<()
     assert_eq!(redis_install.artifact_version().as_str(), "7.2.5-pv1");
 
     let checked = commands.check_updates(&client)?;
-    assert_debug_snapshot!(managed_resource_update_check_summary(
-        &checked,
-        tempdir.path()
-    )?);
+    assert_debug_snapshot!(checked);
     assert_eq!(client.byte_request_count(), 2);
 
     Ok(())
@@ -930,6 +872,7 @@ fn managed_resource_commands_skip_artifacts_that_require_newer_pv() -> Result<()
 fn managed_resource_commands_install_php_pair_resolves_latest_once_for_both_resources() -> Result<()>
 {
     let tempdir = tempdir()?;
+    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let php_84_artifact = runtime_artifact("php", "8.4.8-pv1", "php 8.4")?;
     let frankenphp_83_artifact = runtime_artifact("frankenphp", "8.3.22-pv1", "frankenphp 8.3")?;
     let frankenphp_84_artifact = runtime_artifact("frankenphp", "8.4.8-pv1", "frankenphp 8.4")?;
@@ -952,7 +895,7 @@ fn managed_resource_commands_install_php_pair_resolves_latest_once_for_both_reso
         let root = tempdir.path().join(name);
         let paths = PvPaths::for_home(root.join("home"));
         let commands =
-            ManagedResourceCommands::new(paths, MANIFEST_URL, TargetPlatform::DarwinArm64);
+            ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
         let manifest = manifest_with_resources(&[
             single_track("php", "8.4", &php_artifacts),
             manifest_resource(
@@ -969,7 +912,8 @@ fn managed_resource_commands_install_php_pair_resolves_latest_once_for_both_reso
             .with_bytes(&php_84_artifact.bytes)
             .with_bytes(&frankenphp_84_artifact.bytes);
 
-        let installed = commands.install_php_pair(TrackSelector::Latest, &client)?;
+        let installed =
+            commands.install_php_pair(TrackSelector::Latest, &client, &NoDownloadProgress)?;
         assert_eq!(client.text_request_count(), 1);
         assert_eq!(
             installed.php.artifact_version().as_str(),
@@ -983,24 +927,20 @@ fn managed_resource_commands_install_php_pair_resolves_latest_once_for_both_reso
         );
 
         if name == "different_defaults" {
+            let defaults = checked_php_defaults(&paths, installed.php.track().as_str())?;
             assert_debug_snapshot!((
-                install_summary(&installed.php, &root)?,
-                install_summary(&installed.frankenphp, &root)?,
-                track_records_summary(&commands.list(None)?, &root)?,
+                defaults,
+                installed.php,
+                installed.frankenphp,
+                commands.list(None)?,
                 client.text_request_count(),
             ));
         }
 
         let manifest_client = ScriptedClient::default().with_text(&manifest);
-        let refresh = commands
-            .latest_manifest_snapshot_with_progress(&manifest_client, &NoDownloadProgress)?;
+        let refresh = commands.latest_manifest_snapshot(&manifest_client, &NoDownloadProgress)?;
         let client = ScriptedClient::default();
-        let update = commands.update_all_installed_from_manifest_prefetched_with_progress(
-            &[],
-            &refresh,
-            &client,
-            &NoDownloadProgress,
-        )?;
+        let update = commands.update_all_installed(&[], &refresh, &client, &NoDownloadProgress)?;
         assert!(update.installs.is_empty(), "{name}");
         assert_eq!(client.byte_request_count(), 0);
     }
@@ -1008,41 +948,14 @@ fn managed_resource_commands_install_php_pair_resolves_latest_once_for_both_reso
     Ok(())
 }
 
-#[test]
-fn managed_resource_commands_install_php_pair_seeds_track_defaults() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
-    let php_artifact = runtime_artifact("php", "8.4.8-pv1", "php 8.4")?;
-    let frankenphp_artifact = runtime_artifact("frankenphp", "8.4.8-pv1", "frankenphp 8.4")?;
-    let manifest = manifest_with_resources(&[
-        single_track("php", "8.4", &[&php_artifact]),
-        single_track("frankenphp", "8.4", &[&frankenphp_artifact]),
-    ]);
-    let client = ScriptedClient::default()
-        .with_text(&manifest)
-        .with_bytes(&php_artifact.bytes)
-        .with_bytes(&frankenphp_artifact.bytes);
-
-    let installed = commands.install_php_pair(TrackSelector::Latest, &client)?;
-    let defaults = php_track_defaults(&paths, installed.php.track().as_str())?;
-
+fn checked_php_defaults(paths: &PvPaths, track: &str) -> Result<PhpTrackDefaults> {
+    let defaults = php_track_defaults(paths, track)?;
     assert_eq!(
         fs::read_to_string(defaults.php_ini())?,
         PHP_TRACK_DEFAULT_INI
     );
     assert!(fs::path_is_directory(defaults.conf_dir())?);
-    assert_debug_snapshot!((
-        install_summary(&installed.php, tempdir.path())?,
-        install_summary(&installed.frankenphp, tempdir.path())?,
-        defaults.php_ini().strip_prefix(tempdir.path())?.to_string(),
-        defaults
-            .conf_dir()
-            .strip_prefix(tempdir.path())?
-            .to_string(),
-    ));
-
-    Ok(())
+    Ok(defaults)
 }
 
 #[test]
@@ -1075,14 +988,14 @@ fn managed_resource_commands_php_pair_second_artifact_failure_rolls_back_php() -
         .with_text(&pair_manifest(&invalid_frankenphp_artifact))
         .with_bytes(&php_artifact.bytes)
         .with_bytes(&invalid_frankenphp_artifact.bytes);
-    let snapshot = commands.manifest_snapshot_with_progress(&client, &NoDownloadProgress)?;
+    let snapshot = commands.manifest_snapshot(&client, &NoDownloadProgress)?;
     let track = TrackName::new("8.4")?;
     let php = commands.resolve_install_artifact(&php_adapter()?, track.clone(), &snapshot)?;
     let frankenphp = commands.resolve_install_artifact(&frankenphp_adapter()?, track, &snapshot)?;
     let downloader = ArtifactDownloader::new(prefetched_paths.downloads());
     let php_download = downloader.download(php.artifact(), &client)?;
     let frankenphp_download = downloader.download(frankenphp.artifact(), &client)?;
-    let prefetched_result = commands.install_resolved_php_pair_with_progress(
+    let prefetched_result = commands.install_resolved_php_pair(
         php,
         Some(&php_download),
         frankenphp,
@@ -1101,20 +1014,17 @@ fn managed_resource_commands_php_pair_second_artifact_failure_rolls_back_php() -
         MANIFEST_URL,
         TargetPlatform::DarwinArm64,
     )
-    .install_php_pair(TrackSelector::Latest, &direct_client);
+    .install_php_pair(TrackSelector::Latest, &direct_client, &NoDownloadProgress);
 
-    for (root, paths) in [
-        (&prefetched_root, &prefetched_paths),
-        (&direct_root, &direct_paths),
-    ] {
-        assert!(!path_exists(&release_path(
+    for paths in [&prefetched_paths, &direct_paths] {
+        assert!(!fs::path_entry_exists(&release_path(
             paths,
             "php",
             "8.4",
             php_artifact.version.as_str(),
         ))?);
         assert_eq!(symlink_target(&current_path(paths, "php", "8.4"))?, None);
-        assert!(raw_track_records_summary(paths, root)?.is_empty());
+        assert!(Database::open(paths)?.managed_resource_tracks()?.is_empty());
     }
     assert_debug_snapshot!((
         prefetched_result,
@@ -1128,9 +1038,8 @@ fn managed_resource_commands_php_pair_second_artifact_failure_rolls_back_php() -
 #[test]
 fn managed_resource_commands_install_php_pair_preflights_frankenphp_track_before_mutation()
 -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (tempdir, paths, commands) = test_commands()?;
+    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let php_artifact = runtime_artifact("php", "8.4.8-pv1", "php 8.4")?;
     let frankenphp_artifact = runtime_artifact("frankenphp", "8.3.22-pv1", "frankenphp 8.3")?;
     let manifest = manifest_with_resources(&[
@@ -1141,8 +1050,8 @@ fn managed_resource_commands_install_php_pair_preflights_frankenphp_track_before
         .with_text(&manifest)
         .with_bytes(&php_artifact.bytes);
 
-    let result = commands.install_php_pair(TrackSelector::Latest, &client);
-    let state_after_failure = raw_track_records_summary(&paths, tempdir.path())?;
+    let result = commands.install_php_pair(TrackSelector::Latest, &client, &NoDownloadProgress);
+    let state_after_failure = Database::open(&paths)?.managed_resource_tracks()?;
 
     assert_debug_snapshot!((result, state_after_failure, client.byte_request_count(),));
 
@@ -1151,9 +1060,8 @@ fn managed_resource_commands_install_php_pair_preflights_frankenphp_track_before
 
 #[test]
 fn managed_resource_commands_install_composer_failure_removes_prepared_php_pair() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (tempdir, paths, commands) = test_commands()?;
+    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let php_artifact = runtime_artifact("php", "8.4.8-pv1", "php 8.4")?;
     let frankenphp_artifact = runtime_artifact("frankenphp", "8.4.8-pv1", "frankenphp 8.4")?;
     let composer_artifact = composer_fixture_artifact("2.8.1-pv1", "v2")?;
@@ -1167,15 +1075,19 @@ fn managed_resource_commands_install_composer_failure_removes_prepared_php_pair(
         .with_bytes(&php_artifact.bytes)
         .with_bytes(&frankenphp_artifact.bytes);
 
-    let result = commands.install_composer_with_php_pair(TrackSelector::Latest, &client);
-    let state_after_failure = raw_track_records_summary(&paths, tempdir.path())?;
-    let php_release_exists = path_exists(&release_path(
+    let result = commands.install_composer_with_php_pair(
+        TrackSelector::Latest,
+        &client,
+        &NoDownloadProgress,
+    );
+    let state_after_failure = Database::open(&paths)?.managed_resource_tracks()?;
+    let php_release_exists = fs::path_entry_exists(&release_path(
         &paths,
         "php",
         "8.4",
         php_artifact.version.as_str(),
     ))?;
-    let frankenphp_release_exists = path_exists(&release_path(
+    let frankenphp_release_exists = fs::path_entry_exists(&release_path(
         &paths,
         "frankenphp",
         "8.4",
@@ -1183,11 +1095,6 @@ fn managed_resource_commands_install_composer_failure_removes_prepared_php_pair(
     ))?;
     let php_current_target = symlink_target(&current_path(&paths, "php", "8.4"))?;
     let frankenphp_current_target = symlink_target(&current_path(&paths, "frankenphp", "8.4"))?;
-
-    assert!(!php_release_exists);
-    assert!(!frankenphp_release_exists);
-    assert_eq!(php_current_target, None);
-    assert_eq!(frankenphp_current_target, None);
 
     assert_debug_snapshot!((
         result,
@@ -1204,9 +1111,8 @@ fn managed_resource_commands_install_composer_failure_removes_prepared_php_pair(
 
 #[test]
 fn managed_resource_commands_install_composer_with_php_pair_seeds_track_defaults() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (tempdir, paths, commands) = test_commands()?;
+    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let php_artifact = runtime_artifact("php", "8.4.8-pv1", "php 8.4")?;
     let frankenphp_artifact = runtime_artifact("frankenphp", "8.4.8-pv1", "frankenphp 8.4")?;
     let composer_artifact = composer_fixture_artifact("2.8.1-pv1", "v2")?;
@@ -1221,34 +1127,21 @@ fn managed_resource_commands_install_composer_with_php_pair_seeds_track_defaults
         .with_bytes(&frankenphp_artifact.bytes)
         .with_bytes(&composer_artifact.bytes);
 
-    let installed = commands.install_composer_with_php_pair(TrackSelector::Latest, &client)?;
-    let defaults = php_track_defaults(&paths, installed.php_pair.php.track().as_str())?;
-
-    assert_eq!(
-        fs::read_to_string(defaults.php_ini())?,
-        PHP_TRACK_DEFAULT_INI
-    );
-    assert!(fs::path_is_directory(defaults.conf_dir())?);
-    assert_debug_snapshot!((
-        install_summary(&installed.php_pair.php, tempdir.path())?,
-        install_summary(&installed.php_pair.frankenphp, tempdir.path())?,
-        install_summary(&installed.composer, tempdir.path())?,
-        defaults.php_ini().strip_prefix(tempdir.path())?.to_string(),
-        defaults
-            .conf_dir()
-            .strip_prefix(tempdir.path())?
-            .to_string(),
-    ));
-
+    let installed = commands.install_composer_with_php_pair(
+        TrackSelector::Latest,
+        &client,
+        &NoDownloadProgress,
+    )?;
+    let defaults = checked_php_defaults(&paths, installed.php_pair.php.track().as_str())?;
+    assert_debug_snapshot!((installed, defaults));
     Ok(())
 }
 
 #[test]
 fn managed_resource_commands_update_php_pairs_uses_installed_track_union_and_one_manifest_refresh()
 -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (tempdir, _paths, commands) = test_commands()?;
+    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let php_adapter = php_adapter()?;
     let frankenphp_adapter = frankenphp_adapter()?;
     let php_83_artifact = runtime_artifact("php", "8.3.23-pv1", "php 8.3")?;
@@ -1321,14 +1214,14 @@ fn managed_resource_commands_update_php_pairs_uses_installed_track_union_and_one
         &client,
     )?;
     let manifest_requests_before_update = client.text_request_count();
-    let updated = commands.update_php_pairs(&client)?;
+    let updated = commands.update_php_pairs(&client, &NoDownloadProgress)?;
     let listed_after_update = commands.list(None)?;
     let manifest_refreshes_during_update =
         client.text_request_count() - manifest_requests_before_update;
 
     assert_debug_snapshot!((
-        install_summaries(&updated.installs, tempdir.path())?,
-        track_records_summary(&listed_after_update, tempdir.path())?,
+        updated.installs,
+        listed_after_update,
         manifest_refreshes_during_update,
     ));
 
@@ -1337,9 +1230,8 @@ fn managed_resource_commands_update_php_pairs_uses_installed_track_union_and_one
 
 #[test]
 fn managed_resource_commands_update_php_pairs_preserves_existing_php_ini() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (tempdir, paths, commands) = test_commands()?;
+    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let old_php = runtime_artifact("php", "8.4.8-pv1", "old php")?;
     let old_frankenphp = runtime_artifact("frankenphp", "8.4.8-pv1", "old fpm")?;
     let new_php = runtime_artifact("php", "8.4.9-pv1", "new php")?;
@@ -1360,17 +1252,17 @@ fn managed_resource_commands_update_php_pairs_preserves_existing_php_ini() -> Re
         .with_bytes(&new_php.bytes)
         .with_bytes(&new_frankenphp.bytes);
 
-    commands.install_php_pair(TrackSelector::Latest, &client)?;
+    commands.install_php_pair(TrackSelector::Latest, &client, &NoDownloadProgress)?;
     let defaults = php_track_defaults(&paths, "8.4")?;
     fs::write_sensitive_file(defaults.php_ini(), "memory_limit = 768M\n")?;
 
-    let updated = commands.update_php_pairs(&client)?;
+    let updated = commands.update_php_pairs(&client, &NoDownloadProgress)?;
 
     assert_eq!(
         fs::read_to_string(defaults.php_ini())?,
         "memory_limit = 768M\n"
     );
-    assert_debug_snapshot!(install_summaries(&updated.installs, tempdir.path())?);
+    assert_debug_snapshot!(updated.installs);
 
     Ok(())
 }
@@ -1396,9 +1288,8 @@ fn update_php_pair_failures_preserve_installed_state() -> Result<()> {
             single_track("frankenphp", "8.4", &[&frankenphp, &update]),
         ),
     ] {
-        let (tempdir, paths) = test_home()?;
-        let commands =
-            ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+        let (tempdir, paths, commands) = test_commands()?;
+        let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
         let update_manifest = manifest_with_resources(&[
             single_track("php", "8.4", &[&php_artifact, &php_update_artifact]),
             frankenphp_track,
@@ -1411,20 +1302,24 @@ fn update_php_pair_failures_preserve_installed_state() -> Result<()> {
             .with_text(&update_manifest)
             .with_bytes(&php_update_artifact.bytes);
 
-        commands.install_php_pair(TrackSelector::Latest, &client)?;
-        let state_before_update = raw_track_records_summary(&paths, tempdir.path())?;
+        commands.install_php_pair(TrackSelector::Latest, &client, &NoDownloadProgress)?;
+        let state_before_update = Database::open(&paths)?.managed_resource_tracks()?;
         let byte_downloads_before_update = client.byte_request_count();
-        let result = commands.update_php_pairs(&client);
-        let state_after_update = raw_track_records_summary(&paths, tempdir.path())?;
+        let result = commands.update_php_pairs(&client, &NoDownloadProgress);
+        assert_eq!(
+            Database::open(&paths)?.managed_resource_tracks()?,
+            state_before_update,
+            "{case}"
+        );
         let byte_downloads_during_update =
             client.byte_request_count() - byte_downloads_before_update;
-        let old_php_release_exists = path_exists(&release_path(
+        let old_php_release_exists = fs::path_entry_exists(&release_path(
             &paths,
             "php",
             "8.4",
             php_artifact.version.as_str(),
         ))?;
-        let new_php_release_exists = path_exists(&release_path(
+        let new_php_release_exists = fs::path_entry_exists(&release_path(
             &paths,
             "php",
             "8.4",
@@ -1437,7 +1332,6 @@ fn update_php_pair_failures_preserve_installed_state() -> Result<()> {
             (
                 result,
                 state_before_update,
-                state_after_update,
                 old_php_release_exists,
                 new_php_release_exists,
                 php_current_target,
@@ -1450,9 +1344,8 @@ fn update_php_pair_failures_preserve_installed_state() -> Result<()> {
 
 #[test]
 fn managed_resource_commands_uninstall_php_pair_records_both_removal_intents() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (tempdir, paths, commands) = test_commands()?;
+    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let php_artifact = runtime_artifact("php", "8.4.8-pv1", "php 8.4")?;
     let frankenphp_artifact = runtime_artifact("frankenphp", "8.4.8-pv1", "frankenphp 8.4")?;
     let manifest = manifest_with_resources(&[
@@ -1464,7 +1357,7 @@ fn managed_resource_commands_uninstall_php_pair_records_both_removal_intents() -
         .with_bytes(&php_artifact.bytes)
         .with_bytes(&frankenphp_artifact.bytes);
 
-    commands.install_php_pair(TrackSelector::Latest, &client)?;
+    commands.install_php_pair(TrackSelector::Latest, &client, &NoDownloadProgress)?;
     commands.uninstall_php_pair(
         &TrackName::new("8.4")?,
         ManagedResourceUninstallOptions {
@@ -1472,7 +1365,7 @@ fn managed_resource_commands_uninstall_php_pair_records_both_removal_intents() -
             force: true,
         },
     )?;
-    let state_after_uninstall = raw_track_records_summary(&paths, tempdir.path())?;
+    let state_after_uninstall = Database::open(&paths)?.managed_resource_tracks()?;
 
     assert_debug_snapshot!(state_after_uninstall);
 
@@ -1482,6 +1375,7 @@ fn managed_resource_commands_uninstall_php_pair_records_both_removal_intents() -
 #[test]
 fn managed_resource_commands_uninstall_php_pair_refusal_leaves_php_installed() -> Result<()> {
     let tempdir = tempdir()?;
+    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let php_artifact = runtime_artifact("php", "8.4.8-pv1", "php 8.4")?;
     let frankenphp_artifact = runtime_artifact("frankenphp", "8.4.8-pv1", "frankenphp 8.4")?;
     let manifest = manifest_with_resources(&[
@@ -1502,17 +1396,21 @@ fn managed_resource_commands_uninstall_php_pair_refusal_leaves_php_installed() -
         if case == "missing_frankenphp" {
             commands.install(&php_adapter()?, TrackSelector::Latest, &client)?;
         } else {
-            commands.install_php_pair(TrackSelector::Latest, &client)?;
+            commands.install_php_pair(TrackSelector::Latest, &client, &NoDownloadProgress)?;
             set_usage_count(&paths, "frankenphp", "8.4", 2)?;
         }
 
-        let state_before_uninstall = raw_track_records_summary(&paths, &root)?;
+        let state_before_uninstall = Database::open(&paths)?.managed_resource_tracks()?;
         let result = commands.uninstall_php_pair(
             &TrackName::new("8.4")?,
             ManagedResourceUninstallOptions::default(),
         );
-        let state_after_uninstall = raw_track_records_summary(&paths, &root)?;
-        results.push((case, result, state_before_uninstall, state_after_uninstall));
+        assert_eq!(
+            Database::open(&paths)?.managed_resource_tracks()?,
+            state_before_uninstall,
+            "{case}"
+        );
+        results.push((case, result, state_before_uninstall));
     }
 
     assert_debug_snapshot!(results);
@@ -1522,9 +1420,8 @@ fn managed_resource_commands_uninstall_php_pair_refusal_leaves_php_installed() -
 
 #[test]
 fn managed_resource_commands_install_update_and_uninstall_composer_track_two() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (tempdir, paths, commands) = test_commands()?;
+    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let first_artifact = composer_fixture_artifact("2.8.0-pv1", "first")?;
     let second_artifact = composer_fixture_artifact("2.8.1-pv1", "second")?;
     let first_manifest =
@@ -1540,28 +1437,27 @@ fn managed_resource_commands_install_update_and_uninstall_composer_track_two() -
         .with_text(&second_manifest)
         .with_bytes(&second_artifact.bytes);
 
-    let installed = commands.install_composer(&client)?;
-    let updated = commands.update_composer(&client)?;
+    let installed = commands.install(
+        &composer_adapter()?,
+        TrackSelector::Track(TrackName::new(COMPOSER_TRACK)?),
+        &client,
+    )?;
+    let updated = commands.update_composer(&client, &NoDownloadProgress)?;
     commands.uninstall_composer(ManagedResourceUninstallOptions {
         prune: true,
         ..Default::default()
     })?;
-    let state_after_uninstall = raw_track_records_summary(&paths, tempdir.path())?;
+    let state_after_uninstall = Database::open(&paths)?.managed_resource_tracks()?;
 
-    assert_debug_snapshot!((
-        install_summary(&installed, tempdir.path())?,
-        update_summary(&updated, tempdir.path())?,
-        state_after_uninstall,
-    ));
+    assert_debug_snapshot!((installed, updated, state_after_uninstall,));
 
     Ok(())
 }
 
 #[test]
 fn managed_resource_commands_update_composer_ignores_installed_non_v2_tracks() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (tempdir, _paths, commands) = test_commands()?;
+    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let composer = composer_adapter()?;
     let first_v1_artifact = composer_fixture_artifact("1.0.0-pv1", "v1 first")?;
     let second_v1_artifact = composer_fixture_artifact("1.0.1-pv1", "v1 second")?;
@@ -1596,26 +1492,24 @@ fn managed_resource_commands_update_composer_ignores_installed_non_v2_tracks() -
         TrackSelector::Track(TrackName::new("1")?),
         &client,
     )?;
-    commands.install_composer(&client)?;
+    commands.install(
+        &composer_adapter()?,
+        TrackSelector::Track(TrackName::new(COMPOSER_TRACK)?),
+        &client,
+    )?;
     let byte_downloads_before_update = client.byte_request_count();
-    let updated = commands.update_composer(&client)?;
+    let updated = commands.update_composer(&client, &NoDownloadProgress)?;
     let listed_after_update = commands.list(Some(composer.resource_name()))?;
     let byte_downloads_during_update = client.byte_request_count() - byte_downloads_before_update;
 
-    assert_debug_snapshot!((
-        update_summary(&updated, tempdir.path())?,
-        track_records_summary(&listed_after_update, tempdir.path())?,
-        byte_downloads_during_update,
-    ));
+    assert_debug_snapshot!((updated, listed_after_update, byte_downloads_during_update,));
 
     Ok(())
 }
 
 #[test]
 fn managed_resource_commands_update_requires_fresh_manifest_after_cache_exists() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (_tempdir, _paths, commands) = test_commands()?;
     let adapter = redis_adapter()?;
     let artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let manifest = manifest_with_artifacts(&[&artifact]);
@@ -1628,7 +1522,7 @@ fn managed_resource_commands_update_requires_fresh_manifest_after_cache_exists()
         });
 
     commands.install(&adapter, TrackSelector::Latest, &client)?;
-    let update = commands.update(&adapter, &client);
+    let update = commands.update(&adapter, &client, &NoDownloadProgress);
 
     assert_debug_snapshot!(update);
 
@@ -1638,9 +1532,8 @@ fn managed_resource_commands_update_requires_fresh_manifest_after_cache_exists()
 #[test]
 fn managed_resource_commands_install_from_saved_manifest_but_cannot_check_after_server_error()
 -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (tempdir, paths, commands) = test_commands()?;
+    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let adapter = redis_adapter()?;
     let artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let manifest = manifest_with_artifacts(&[&artifact]);
@@ -1656,7 +1549,7 @@ fn managed_resource_commands_install_from_saved_manifest_but_cannot_check_after_
     ArtifactManifestCache::new(paths.downloads()).refresh(MANIFEST_URL, &client)?;
 
     let installed = commands.install(&adapter, TrackSelector::Latest, &client)?;
-    assert_debug_snapshot!(install_summary(&installed, tempdir.path())?);
+    assert_debug_snapshot!(installed);
     assert!(matches!(
         commands.check_updates(&client),
         Err(ManagedResourceCommandError::Resources(
@@ -1673,9 +1566,8 @@ fn managed_resource_commands_install_from_saved_manifest_but_cannot_check_after_
 
 #[test]
 fn managed_resource_commands_install_reports_cached_manifest_fallback() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (tempdir, _paths, commands) = test_commands()?;
+    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let adapter = redis_adapter()?;
     let artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let manifest = manifest_with_artifacts(&[&artifact]);
@@ -1692,7 +1584,7 @@ fn managed_resource_commands_install_reports_cached_manifest_fallback() -> Resul
     let reinstalled =
         commands.install_with_progress(&adapter, TrackSelector::Latest, &client, &progress)?;
 
-    assert_debug_snapshot!(install_summary(&reinstalled, tempdir.path())?);
+    assert_debug_snapshot!(reinstalled);
     assert_eq!(
         progress.operations(),
         [
@@ -1716,8 +1608,7 @@ fn managed_resource_commands_install_reports_cached_manifest_fallback() -> Resul
 
 #[test]
 fn managed_resource_operations_are_announced_before_execution() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    let commands = ManagedResourceCommands::new(paths, MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (_tempdir, _paths, commands) = test_commands()?;
     let artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let progress = RecordingDownloadProgress::default();
     let adapter = OperationCheckingAdapter {
@@ -1739,9 +1630,8 @@ fn managed_resource_operations_are_announced_before_execution() -> Result<()> {
 #[test]
 fn managed_resource_commands_install_uses_existing_release_without_downloading_again() -> Result<()>
 {
-    let (tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (tempdir, paths, commands) = test_commands()?;
+    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let adapter = redis_adapter()?;
     let artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let manifest = manifest_with_artifacts(&[&artifact]);
@@ -1758,20 +1648,15 @@ fn managed_resource_commands_install_uses_existing_release_without_downloading_a
     let reinstalled = commands.install(&adapter, TrackSelector::Latest, &client)?;
     let artifact_download_count = client.byte_request_count();
 
-    assert_debug_snapshot!((
-        install_summary(&installed, tempdir.path())?,
-        install_summary(&reinstalled, tempdir.path())?,
-        artifact_download_count,
-    ));
+    assert_debug_snapshot!((installed, reinstalled, artifact_download_count,));
 
     Ok(())
 }
 
 #[test]
 fn managed_resource_commands_uninstall_rejects_in_use_tracks_without_force() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (tempdir, paths, commands) = test_commands()?;
+    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let adapter = redis_adapter()?;
     let artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let manifest = manifest_with_artifacts(&[&artifact]);
@@ -1798,16 +1683,14 @@ fn managed_resource_commands_uninstall_rejects_in_use_tracks_without_force() -> 
         },
     )?;
 
-    assert_debug_snapshot!((rejected, raw_track_records_summary(&paths, tempdir.path())?));
+    assert_debug_snapshot!((rejected, Database::open(&paths)?.managed_resource_tracks()?));
 
     Ok(())
 }
 
 #[test]
 fn managed_resource_commands_uninstall_rejects_tracks_that_are_not_installed() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let (_tempdir, _paths, commands) = test_commands()?;
     let resource_name = ResourceName::new("redis")?;
     let results = [TrackName::new("7.2")?, TrackName::new("latest")?]
         .into_iter()
@@ -1868,219 +1751,24 @@ fn assert_operation_started(operations: &RefCell<Vec<String>>, expected: &str) {
     );
 }
 
-#[derive(Debug)]
-#[expect(
-    dead_code,
-    reason = "snapshot-only structure is read through derived Debug"
-)]
-struct InstallSnapshot {
-    resource_name: String,
-    track: String,
-    artifact_version: String,
-    current_artifact_path: String,
-    manifest_source: String,
-    revoked_latest: Option<RevokedLatestSnapshot>,
-    downloaded_from_cache: bool,
+fn test_commands() -> Result<(Utf8TempDir, PvPaths, ManagedResourceCommands)> {
+    let (directory, paths) = test_home()?;
+    let commands =
+        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    Ok((directory, paths, commands))
 }
 
-#[derive(Debug)]
-#[expect(
-    dead_code,
-    reason = "snapshot-only structure is read through derived Debug"
-)]
-struct TrackRecordSnapshot {
-    resource_name: String,
-    track: String,
-    installed_version: String,
-    current_artifact_path: String,
-    usage_count: i64,
-}
-
-#[derive(Debug)]
-#[expect(
-    dead_code,
-    reason = "snapshot-only structure is read through derived Debug"
-)]
-struct RevokedLatestSnapshot {
-    artifact_version: String,
-    reason: String,
-}
-
-#[derive(Debug)]
-#[expect(
-    dead_code,
-    reason = "snapshot-only structure is read through derived Debug"
-)]
-struct RawTrackRecordSnapshot {
-    resource_name: String,
-    track: String,
-    desired_state: String,
-    installed_version: Option<String>,
-    current_artifact_path: Option<String>,
-    usage_count: i64,
-    removal_prune: bool,
-    removal_force: bool,
-}
-
-#[derive(Debug)]
-#[expect(
-    dead_code,
-    reason = "snapshot-only structure is read through derived Debug"
-)]
-struct UpdateCheckTrackSnapshot {
-    status: String,
-    resource_name: String,
-    track: String,
-    current_artifact_version: String,
-    current_artifact_path: String,
-    latest_artifact_version: Option<String>,
-    current_revocation: Option<RevokedLatestSnapshot>,
-    latest_revocation: Option<RevokedLatestSnapshot>,
-    blocked_by: Option<String>,
-    reason: Option<String>,
-}
-
-fn update_summary(update: &ManagedResourceUpdate, root: &Utf8Path) -> Result<Vec<InstallSnapshot>> {
-    install_summaries(&update.installs, root)
-}
-
-fn managed_resource_update_check_summary(
-    check: &ManagedResourceUpdateCheck,
-    root: &Utf8Path,
-) -> Result<Vec<UpdateCheckTrackSnapshot>> {
-    check
-        .tracks
-        .iter()
-        .map(|track| managed_resource_update_check_track_summary(track, root))
-        .collect()
-}
-
-fn managed_resource_update_check_track_summary(
-    track: &ManagedResourceUpdateCheckTrack,
-    root: &Utf8Path,
-) -> Result<UpdateCheckTrackSnapshot> {
-    Ok(UpdateCheckTrackSnapshot {
-        status: format!("{:?}", track.status),
-        resource_name: track.resource.clone(),
-        track: track.track.clone(),
-        current_artifact_version: track.current_artifact_version.clone(),
-        current_artifact_path: Utf8Path::new(&track.current_artifact_path)
-            .strip_prefix(root)?
-            .to_string(),
-        latest_artifact_version: track.latest_artifact_version.clone(),
-        current_revocation: track
-            .current_revocation
-            .as_ref()
-            .map(revoked_update_check_snapshot),
-        latest_revocation: track
-            .latest_revocation
-            .as_ref()
-            .map(revoked_update_check_snapshot),
-        blocked_by: track.blocked_by.as_ref().map(ToString::to_string),
-        reason: track.reason.clone(),
-    })
-}
-
-fn revoked_update_check_snapshot(
-    revocation: &resources::ManagedResourceUpdateRevocation,
-) -> RevokedLatestSnapshot {
-    RevokedLatestSnapshot {
-        artifact_version: revocation.artifact_version.clone(),
-        reason: revocation.reason.clone(),
-    }
-}
-
-fn install_summaries(
-    installs: &[ManagedResourceInstall],
-    root: &Utf8Path,
-) -> Result<Vec<InstallSnapshot>> {
-    installs
-        .iter()
-        .map(|install| install_summary(install, root))
-        .collect()
-}
-
-fn install_summary(install: &ManagedResourceInstall, root: &Utf8Path) -> Result<InstallSnapshot> {
-    Ok(InstallSnapshot {
-        resource_name: install.resource_name().as_str().to_string(),
-        track: install.track().as_str().to_string(),
-        artifact_version: install.artifact_version().as_str().to_string(),
-        current_artifact_path: install
-            .current_artifact_path()
-            .strip_prefix(root)?
-            .to_string(),
-        manifest_source: manifest_source_summary(&install.manifest_source),
-        revoked_latest: install
-            .revoked_latest
-            .as_ref()
-            .map(revoked_update_check_snapshot),
-        downloaded_from_cache: install.downloaded_from_cache,
-    })
-}
-
-fn manifest_source_summary(source: &ArtifactManifestSource) -> String {
-    match source {
-        ArtifactManifestSource::Latest => "Latest".to_string(),
-        ArtifactManifestSource::Cached { reason } => format!("Cached: {reason}"),
-    }
-}
-
-fn track_records_summary(
-    records: &[ManagedResourceTrack],
-    root: &Utf8Path,
-) -> Result<Vec<TrackRecordSnapshot>> {
-    records
-        .iter()
-        .map(|record| track_record_summary(record, root))
-        .collect()
-}
-
-fn track_record_summary(
-    record: &ManagedResourceTrack,
-    root: &Utf8Path,
-) -> Result<TrackRecordSnapshot> {
-    Ok(TrackRecordSnapshot {
-        resource_name: record.resource_name().as_str().to_string(),
-        track: record.track().as_str().to_string(),
-        installed_version: record.installed_version().as_str().to_string(),
-        current_artifact_path: record
-            .current_artifact_path()
-            .strip_prefix(root)?
-            .to_string(),
-        usage_count: record.usage_count(),
-    })
-}
-
-fn raw_track_records_summary(
-    paths: &PvPaths,
-    root: &Utf8Path,
-) -> Result<Vec<RawTrackRecordSnapshot>> {
-    let database = Database::open(paths)?;
-    database
-        .managed_resource_tracks()?
-        .iter()
-        .map(|record| raw_track_record_summary(record, root))
-        .collect()
-}
-
-fn raw_track_record_summary(
-    record: &ManagedResourceTrackRecord,
-    root: &Utf8Path,
-) -> Result<RawTrackRecordSnapshot> {
-    Ok(RawTrackRecordSnapshot {
-        resource_name: record.resource_name.clone(),
-        track: record.track.clone(),
-        desired_state: format!("{:?}", record.desired_state),
-        installed_version: record.installed_version.clone(),
-        current_artifact_path: record
-            .current_artifact_path
-            .as_ref()
-            .map(|path| path.strip_prefix(root).map(Utf8Path::to_string))
-            .transpose()?,
-        usage_count: record.usage_count,
-        removal_prune: record.removal_prune,
-        removal_force: record.removal_force,
-    })
+fn snapshot_settings(root: &Utf8Path) -> Settings {
+    let mut settings = Settings::clone_current();
+    settings.add_filter(root.as_str(), "<tempdir>");
+    // Keep single-string newtypes on one line without hiding their type or value.
+    settings.add_filter(
+        r#"(ResourceName|TrackName|ArtifactVersion|Some)\(\s+("[^"]*"),\s+\)"#,
+        "$1($2)",
+    );
+    settings.add_filter("/private<tempdir>", "<tempdir>");
+    settings.add_filter(r#"updated_at: "[^"]+""#, r#"updated_at: "<timestamp>""#);
+    settings
 }
 
 fn fixture_artifact(version: &str, marker: &str) -> Result<FixtureArtifact> {
@@ -2174,12 +1862,6 @@ fn manifest_with_tracks(tracks: &[(&str, &[&FixtureArtifact])]) -> String {
 
 const MANIFEST_URL: &str = "https://artifacts.example.test/manifest.json";
 
-fn write_fixture_bytes(path: &Utf8Path, bytes: &[u8]) -> Result<()> {
-    fs_err::write(path, bytes)?;
-
-    Ok(())
-}
-
 fn release_path(
     paths: &PvPaths,
     resource_name: &str,
@@ -2200,14 +1882,6 @@ fn current_path(paths: &PvPaths, resource_name: &str, track: &str) -> Utf8PathBu
         .join(resource_name)
         .join(track)
         .join("current")
-}
-
-fn path_exists(path: &Utf8Path) -> Result<bool> {
-    match fs_err::symlink_metadata(path) {
-        Ok(_metadata) => Ok(true),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
 }
 
 fn symlink_target(path: &Utf8Path) -> Result<Option<String>> {

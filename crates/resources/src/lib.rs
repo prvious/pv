@@ -50,7 +50,7 @@ pub use manifest::{
 };
 pub use php_defaults::{
     PHP_TRACK_DEFAULT_INI, PhpTrackDefaults, ensure_php_track_defaults, php_track_defaults,
-    php_track_environment, php_track_exec_environment,
+    php_track_environment,
 };
 pub use php_extensions::{
     BUILT_IN_PHP_EXTENSIONS, PHP_EXTENSION_METADATA_PATH, PhpExtensionLoadKind, PhpExtensionModule,

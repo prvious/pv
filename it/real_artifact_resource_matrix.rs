@@ -5,9 +5,10 @@ use camino::Utf8Path;
 use platform::clock::real;
 use pv_fake::real_artifact_manifest_url;
 use resources::{
-    ArtifactManifestCache, ManagedResourceCommands, ResourceAdapter, RuntimeArtifactAdapter,
-    TargetPlatform, TrackName, TrackSelector, composer_adapter, frankenphp_adapter,
-    mailpit_adapter, mysql_adapter, php_adapter, postgres_adapter, redis_adapter, rustfs_adapter,
+    ArtifactManifestCache, ManagedResourceCommands, NoDownloadProgress, ResourceAdapter,
+    RuntimeArtifactAdapter, TargetPlatform, TrackName, TrackSelector, composer_adapter,
+    frankenphp_adapter, mailpit_adapter, mysql_adapter, php_adapter, postgres_adapter,
+    redis_adapter, rustfs_adapter,
 };
 use state::testing::{project_input, test_home};
 use state::{
@@ -82,9 +83,8 @@ async fn real_artifact_manifest_contains_setup_defaults_for_current_platform() -
     };
     let (_tempdir, paths) = test_home()?;
     let client = resources::UreqResourceHttpClient::new();
-    let manifest = ArtifactManifestCache::new(paths.downloads())
-        .refresh_latest(&manifest_url, &client)?
-        .into_manifest();
+    let refresh =
+        ArtifactManifestCache::new(paths.downloads()).refresh_latest(&manifest_url, &client)?;
     let target = TargetPlatform::current()?;
 
     for default in SETUP_DEFAULTS {
@@ -94,7 +94,8 @@ async fn real_artifact_manifest_contains_setup_defaults_for_current_platform() -
 
         let adapter = (default.adapter)()?;
         let track = TrackName::new(default.track)?;
-        manifest
+        refresh
+            .manifest()
             .select_latest(adapter.resource_name(), &track, target)
             .with_context(|| {
                 format!(
@@ -135,7 +136,11 @@ async fn real_artifact_resource_matrix_smokes_backing_services_and_composer() ->
     let rustfs = commands.install(&rustfs_adapter()?, setup_track_selector("rustfs")?, &client)?;
     let with_composer = TargetPlatform::current()? != TargetPlatform::DarwinAmd64;
     if with_composer {
-        commands.install_composer_with_php_pair(setup_track_selector("php")?, &client)?;
+        commands.install_composer_with_php_pair(
+            setup_track_selector("php")?,
+            &client,
+            &NoDownloadProgress,
+        )?;
     }
 
     let project = link_resource_matrix_project(

@@ -1,35 +1,60 @@
 ---
 source: crates/resources/tests/it/managed_resource_commands.rs
-expression: "(install_summary(installed.php_pair().php(), tempdir.path())?,\ninstall_summary(installed.php_pair().frankenphp(), tempdir.path())?,\ninstall_summary(installed.composer(), tempdir.path())?,\ndefaults.php_ini().strip_prefix(tempdir.path())?.to_string(),\ndefaults.conf_dir().strip_prefix(tempdir.path())?.to_string(),)"
+expression: "(installed, defaults)"
 ---
 (
-    InstallSnapshot {
-        resource_name: "php",
-        track: "8.4",
-        artifact_version: "8.4.8-pv1",
-        current_artifact_path: "home/.pv/resources/php/8.4/releases/8.4.8-pv1",
-        manifest_source: "Latest",
-        revoked_latest: None,
-        downloaded_from_cache: false,
+    ComposerWithPhpPairInstall {
+        php_pair: PhpPairInstall {
+            php: ManagedResourceInstall {
+                manifest_source: Latest,
+                revoked_latest: None,
+                downloaded_from_cache: false,
+                download_path: None,
+                artifact_install: ArtifactInstall {
+                    resource_name: ResourceName("php"),
+                    track: TrackName("8.4"),
+                    artifact_version: ArtifactVersion("8.4.8-pv1"),
+                    release_path: "<tempdir>/home/.pv/resources/php/8.4/releases/8.4.8-pv1",
+                    track_dir: "<tempdir>/home/.pv/resources/php/8.4",
+                    previous_release: None,
+                    release_existed_before: false,
+                },
+            },
+            frankenphp: ManagedResourceInstall {
+                manifest_source: Latest,
+                revoked_latest: None,
+                downloaded_from_cache: false,
+                download_path: None,
+                artifact_install: ArtifactInstall {
+                    resource_name: ResourceName("frankenphp"),
+                    track: TrackName("8.4"),
+                    artifact_version: ArtifactVersion("8.4.8-pv1"),
+                    release_path: "<tempdir>/home/.pv/resources/frankenphp/8.4/releases/8.4.8-pv1",
+                    track_dir: "<tempdir>/home/.pv/resources/frankenphp/8.4",
+                    previous_release: None,
+                    release_existed_before: false,
+                },
+            },
+        },
+        composer: ManagedResourceInstall {
+            manifest_source: Latest,
+            revoked_latest: None,
+            downloaded_from_cache: false,
+            download_path: None,
+            artifact_install: ArtifactInstall {
+                resource_name: ResourceName("composer"),
+                track: TrackName("2"),
+                artifact_version: ArtifactVersion("2.8.1-pv1"),
+                release_path: "<tempdir>/home/.pv/resources/composer/2/releases/2.8.1-pv1",
+                track_dir: "<tempdir>/home/.pv/resources/composer/2",
+                previous_release: None,
+                release_existed_before: false,
+            },
+        },
     },
-    InstallSnapshot {
-        resource_name: "frankenphp",
-        track: "8.4",
-        artifact_version: "8.4.8-pv1",
-        current_artifact_path: "home/.pv/resources/frankenphp/8.4/releases/8.4.8-pv1",
-        manifest_source: "Latest",
-        revoked_latest: None,
-        downloaded_from_cache: false,
+    PhpTrackDefaults {
+        etc_dir: "<tempdir>/home/.pv/resources/php/8.4/etc",
+        php_ini: "<tempdir>/home/.pv/resources/php/8.4/etc/php.ini",
+        conf_dir: "<tempdir>/home/.pv/resources/php/8.4/etc/conf.d",
     },
-    InstallSnapshot {
-        resource_name: "composer",
-        track: "2",
-        artifact_version: "2.8.1-pv1",
-        current_artifact_path: "home/.pv/resources/composer/2/releases/2.8.1-pv1",
-        manifest_source: "Latest",
-        revoked_latest: None,
-        downloaded_from_cache: false,
-    },
-    "home/.pv/resources/php/8.4/etc/php.ini",
-    "home/.pv/resources/php/8.4/etc/conf.d",
 )

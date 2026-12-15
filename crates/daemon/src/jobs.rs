@@ -255,9 +255,9 @@ impl DaemonDownloadProgress {
         self.manifest_snapshot
             .get_or_init(|| {
                 let result = if latest_only {
-                    commands.latest_manifest_snapshot_with_progress(client, self)
+                    commands.latest_manifest_snapshot(client, self)
                 } else {
-                    commands.manifest_snapshot_with_progress(client, self)
+                    commands.manifest_snapshot(client, self)
                 };
 
                 result.map(Arc::new)

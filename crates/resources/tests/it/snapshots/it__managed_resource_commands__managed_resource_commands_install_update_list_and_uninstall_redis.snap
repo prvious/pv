@@ -1,52 +1,67 @@
 ---
 source: crates/resources/tests/it/managed_resource_commands.rs
-expression: "(install_summary(&installed, tempdir.path())?,\nupdate_summary(&updated, tempdir.path())?,\ntrack_records_summary(&listed_after_update, tempdir.path())?,\ntrack_records_summary(&listed_after_uninstall, tempdir.path())?,\nstate_after_uninstall,)"
+expression: "(installed, updated, listed_after_update, listed_after_uninstall,\nstate_after_uninstall,)"
 ---
 (
-    InstallSnapshot {
-        resource_name: "redis",
-        track: "7.2",
-        artifact_version: "7.2.5-pv1",
-        current_artifact_path: "home/.pv/resources/redis/7.2/releases/7.2.5-pv1",
-        manifest_source: "Latest",
+    ManagedResourceInstall {
+        manifest_source: Latest,
         revoked_latest: None,
         downloaded_from_cache: false,
+        download_path: None,
+        artifact_install: ArtifactInstall {
+            resource_name: ResourceName("redis"),
+            track: TrackName("7.2"),
+            artifact_version: ArtifactVersion("7.2.5-pv1"),
+            release_path: "<tempdir>/home/.pv/resources/redis/7.2/releases/7.2.5-pv1",
+            track_dir: "<tempdir>/home/.pv/resources/redis/7.2",
+            previous_release: None,
+            release_existed_before: false,
+        },
+    },
+    ManagedResourceUpdate {
+        installs: [
+            ManagedResourceInstall {
+                manifest_source: Latest,
+                revoked_latest: None,
+                downloaded_from_cache: false,
+                download_path: None,
+                artifact_install: ArtifactInstall {
+                    resource_name: ResourceName("redis"),
+                    track: TrackName("7.2"),
+                    artifact_version: ArtifactVersion("7.2.6-pv1"),
+                    release_path: "<tempdir>/home/.pv/resources/redis/7.2/releases/7.2.6-pv1",
+                    track_dir: "<tempdir>/home/.pv/resources/redis/7.2",
+                    previous_release: Some(
+                        ArtifactVersion("7.2.5-pv1"),
+                    ),
+                    release_existed_before: false,
+                },
+            },
+        ],
+        blocked_tracks: [],
     },
     [
-        InstallSnapshot {
-            resource_name: "redis",
-            track: "7.2",
-            artifact_version: "7.2.6-pv1",
-            current_artifact_path: "home/.pv/resources/redis/7.2/releases/7.2.6-pv1",
-            manifest_source: "Latest",
-            revoked_latest: None,
-            downloaded_from_cache: false,
-        },
-    ],
-    [
-        TrackRecordSnapshot {
-            resource_name: "redis",
-            track: "7.2",
-            installed_version: "7.2.6-pv1",
-            current_artifact_path: "home/.pv/resources/redis/7.2/releases/7.2.6-pv1",
+        ManagedResourceTrack {
+            resource_name: ResourceName("redis"),
+            track: TrackName("7.2"),
+            installed_version: ArtifactVersion("7.2.6-pv1"),
+            current_artifact_path: "<tempdir>/home/.pv/resources/redis/7.2/releases/7.2.6-pv1",
             usage_count: 0,
         },
     ],
     [],
     [
-        RawTrackRecordSnapshot {
+        ManagedResourceTrackRecord {
             resource_name: "redis",
             track: "7.2",
-            desired_state: "Removed",
-            installed_version: Some(
-                "7.2.6-pv1",
-            ),
-            current_artifact_path: Some(
-                "home/.pv/resources/redis/7.2/releases/7.2.6-pv1",
-            ),
+            desired_state: Removed,
+            installed_version: Some("7.2.6-pv1"),
+            current_artifact_path: Some("<tempdir>/home/.pv/resources/redis/7.2/releases/7.2.6-pv1"),
+            env: {},
             usage_count: 0,
             removal_prune: false,
             removal_force: false,
+            updated_at: "<timestamp>",
         },
     ],
 )

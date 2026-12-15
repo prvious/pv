@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::io;
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -73,16 +72,6 @@ pub fn php_track_environment(
             defaults.conf_dir().to_string(),
         ),
     ]))
-}
-
-pub fn php_track_exec_environment(
-    paths: &PvPaths,
-    track: &str,
-) -> Result<Vec<(OsString, OsString)>, StateError> {
-    Ok(php_track_environment(paths, track)?
-        .into_iter()
-        .map(|(key, value)| (OsString::from(key), OsString::from(value)))
-        .collect())
 }
 
 fn ensure_directory_path(path: &Utf8Path, name: &'static str) -> Result<(), StateError> {

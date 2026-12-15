@@ -7,7 +7,7 @@ use camino_tempfile::tempdir;
 use insta::assert_debug_snapshot;
 use resources::{
     PHP_TRACK_DEFAULT_INI, PhpTrackDefaults, ensure_php_track_defaults, php_track_defaults,
-    php_track_environment, php_track_exec_environment,
+    php_track_environment,
 };
 use state::testing::test_home;
 use state::{PvPaths, StateError, fs};
@@ -41,7 +41,6 @@ fn php_track_defaults_reject_unsupported_tracks() -> Result<()> {
     assert_invalid_track(ensure_php_track_defaults(&paths, "8.2"), "8.2")?;
     assert_invalid_track(php_track_defaults(&paths, "8.2"), "8.2")?;
     assert_invalid_track(php_track_environment(&paths, "8.2"), "8.2")?;
-    assert_invalid_track(php_track_exec_environment(&paths, "8.2"), "8.2")?;
 
     Ok(())
 }
@@ -116,30 +115,6 @@ fn php_track_defaults_env_helpers_point_at_track_etc() -> Result<()> {
                 paths.resources().join("php/8.3/etc/conf.d").to_string(),
             ),
         ])
-    );
-
-    let exec_env = php_track_exec_environment(&paths, "8.3")?
-        .into_iter()
-        .map(|(key, value)| {
-            (
-                key.to_string_lossy().into_owned(),
-                value.to_string_lossy().into_owned(),
-            )
-        })
-        .collect::<Vec<_>>();
-
-    assert_eq!(
-        exec_env,
-        vec![
-            (
-                "PHPRC".to_owned(),
-                paths.resources().join("php/8.3/etc").to_string(),
-            ),
-            (
-                "PHP_INI_SCAN_DIR".to_owned(),
-                paths.resources().join("php/8.3/etc/conf.d").to_string(),
-            ),
-        ]
     );
 
     Ok(())

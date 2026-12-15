@@ -285,7 +285,7 @@ impl ManagedResourceCommands {
         result
     }
 
-    pub fn manifest_snapshot_with_progress(
+    pub fn manifest_snapshot(
         &self,
         client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
@@ -293,7 +293,7 @@ impl ManagedResourceCommands {
         self.refresh_manifest(client, progress, false)
     }
 
-    pub fn latest_manifest_snapshot_with_progress(
+    pub fn latest_manifest_snapshot(
         &self,
         client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
@@ -354,7 +354,7 @@ impl ManagedResourceCommands {
         })
     }
 
-    pub fn install_resolved_artifact_with_progress(
+    pub fn install_resolved_artifact(
         &self,
         adapter: &(impl ResourceAdapter + ?Sized),
         resolved: ManagedResourceInstallArtifact,
@@ -369,7 +369,7 @@ impl ManagedResourceCommands {
         self.record_install(&mut database, install)
     }
 
-    pub fn install_resolved_php_pair_with_progress(
+    pub fn install_resolved_php_pair(
         &self,
         php_resolved: ManagedResourceInstallArtifact,
         php_download: Option<&ArtifactDownload>,
@@ -446,14 +446,6 @@ impl ManagedResourceCommands {
     }
 
     pub fn install_php_pair(
-        &self,
-        selector: TrackSelector,
-        client: &dyn ResourceHttpClient,
-    ) -> ManagedResourceCommandResult<PhpPairInstall> {
-        self.install_php_pair_with_progress(selector, client, &NoDownloadProgress)
-    }
-
-    pub fn install_php_pair_with_progress(
         &self,
         selector: TrackSelector,
         client: &dyn ResourceHttpClient,
@@ -710,14 +702,6 @@ impl ManagedResourceCommands {
         &self,
         adapter: &(impl ResourceAdapter + ?Sized),
         client: &dyn ResourceHttpClient,
-    ) -> ManagedResourceCommandResult<ManagedResourceUpdate> {
-        self.update_with_progress(adapter, client, &NoDownloadProgress)
-    }
-
-    pub fn update_with_progress(
-        &self,
-        adapter: &(impl ResourceAdapter + ?Sized),
-        client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<ManagedResourceUpdate> {
         registry::resolve_canonical(adapter.resource_name().as_str())?;
@@ -754,13 +738,6 @@ impl ManagedResourceCommands {
     }
 
     pub fn update_php_pairs(
-        &self,
-        client: &dyn ResourceHttpClient,
-    ) -> ManagedResourceCommandResult<ManagedResourceUpdate> {
-        self.update_php_pairs_with_progress(client, &NoDownloadProgress)
-    }
-
-    pub fn update_php_pairs_with_progress(
         &self,
         client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
@@ -807,27 +784,7 @@ impl ManagedResourceCommands {
         })
     }
 
-    pub fn install_composer(
-        &self,
-        client: &dyn ResourceHttpClient,
-    ) -> ManagedResourceCommandResult<ManagedResourceInstall> {
-        self.install_with_progress(
-            &composer_adapter()?,
-            TrackSelector::Track(composer_track()?),
-            client,
-            &NoDownloadProgress,
-        )
-    }
-
     pub fn install_composer_with_php_pair(
-        &self,
-        php_selector: TrackSelector,
-        client: &dyn ResourceHttpClient,
-    ) -> ManagedResourceCommandResult<ComposerWithPhpPairInstall> {
-        self.install_composer_with_php_pair_and_progress(php_selector, client, &NoDownloadProgress)
-    }
-
-    pub fn install_composer_with_php_pair_and_progress(
         &self,
         php_selector: TrackSelector,
         client: &dyn ResourceHttpClient,
@@ -876,13 +833,6 @@ impl ManagedResourceCommands {
     pub fn update_composer(
         &self,
         client: &dyn ResourceHttpClient,
-    ) -> ManagedResourceCommandResult<ManagedResourceUpdate> {
-        self.update_composer_with_progress(client, &NoDownloadProgress)
-    }
-
-    pub fn update_composer_with_progress(
-        &self,
-        client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<ManagedResourceUpdate> {
         let composer = composer_adapter()?;
@@ -892,7 +842,7 @@ impl ManagedResourceCommands {
         self.update_tracks(&composer, installed, client, progress)
     }
 
-    pub fn update_all_installed_from_manifest_prefetched_with_progress(
+    pub fn update_all_installed(
         &self,
         resource_adapters: &[&dyn ResourceAdapter],
         refresh: &ArtifactManifestRefresh,
@@ -1040,7 +990,7 @@ impl ManagedResourceCommands {
                         prefetched_update_download(&downloads, &frankenphp),
                     ) {
                         (Ok(php_download), Ok(frankenphp_download)) => self
-                            .install_resolved_php_pair_with_progress(
+                            .install_resolved_php_pair(
                                 php,
                                 php_download,
                                 *frankenphp,
@@ -1054,9 +1004,7 @@ impl ManagedResourceCommands {
                 PrefetchedUpdate::Artifact { adapter, resolved } => {
                     match prefetched_update_download(&downloads, &resolved) {
                         Ok(download) => self
-                            .install_resolved_artifact_with_progress(
-                                adapter, resolved, download, progress,
-                            )
+                            .install_resolved_artifact(adapter, resolved, download, progress)
                             .map(|install| vec![install]),
                         Err(error) => Err(error),
                     }

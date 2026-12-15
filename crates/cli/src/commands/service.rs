@@ -132,7 +132,7 @@ impl Service {
         let jobs_lock = super::acquire_jobs_lock(&paths)?;
         let progress = DownloadProgressRenderer::with_output(&mut streams.err);
         let updated = with_resource_http_client(environment, |client| {
-            commands.update_with_progress(&adapter, client, &progress)
+            commands.update(&adapter, client, &progress)
         })?;
         drop(progress);
         drop(jobs_lock);

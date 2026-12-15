@@ -32,7 +32,7 @@ pub(crate) fn use_track(
 
     if args.global {
         let installed = with_resource_http_client(environment, |client| {
-            commands.install_php_pair_with_progress(selector, client, &progress)
+            commands.install_php_pair(selector, client, &progress)
         })?;
         drop(progress);
         let output = &mut streams.out;
@@ -60,7 +60,7 @@ pub(crate) fn use_track(
     }
     let previous_tracks = database.managed_resource_tracks()?;
     let installed = with_resource_http_client(environment, |client| {
-        commands.install_php_pair_with_progress(selector, client, &progress)
+        commands.install_php_pair(selector, client, &progress)
     })?;
     let artifacts_changed = [&installed.php, &installed.frankenphp]
         .into_iter()
@@ -119,7 +119,7 @@ pub(crate) fn install(
     let jobs_lock = super::acquire_jobs_lock(&paths)?;
     let progress = DownloadProgressRenderer::with_output(&mut streams.err);
     let installed = with_resource_http_client(environment, |client| {
-        commands.install_php_pair_with_progress(selector, client, &progress)
+        commands.install_php_pair(selector, client, &progress)
     })?;
     drop(progress);
     drop(jobs_lock);
@@ -149,7 +149,7 @@ pub(crate) fn update(
     let jobs_lock = super::acquire_jobs_lock(&paths)?;
     let progress = DownloadProgressRenderer::with_output(&mut streams.err);
     let updated = with_resource_http_client(environment, |client| {
-        commands.update_php_pairs_with_progress(client, &progress)
+        commands.update_php_pairs(client, &progress)
     })?;
     drop(progress);
     drop(jobs_lock);

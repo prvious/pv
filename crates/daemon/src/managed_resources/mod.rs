@@ -736,7 +736,7 @@ pub(crate) async fn update_installed_with_progress(
             .map(|adapter| adapter as &dyn resources::ResourceAdapter)
             .collect::<Vec<_>>();
         let snapshot = progress.latest_manifest_snapshot(&commands, client.as_ref())?;
-        let update_result = commands.update_all_installed_from_manifest_prefetched_with_progress(
+        let update_result = commands.update_all_installed(
             &resource_adapters,
             &snapshot,
             client.as_ref(),
@@ -1498,7 +1498,7 @@ fn install_resolved_desired_resource(
         ResolvedDesiredResourceInstallKind::PhpPair { php, frankenphp } => {
             let php_download = prefetched_download(downloads, php)?;
             let frankenphp_download = prefetched_download(downloads, frankenphp)?;
-            commands.install_resolved_php_pair_with_progress(
+            commands.install_resolved_php_pair(
                 php.clone(),
                 php_download,
                 frankenphp.as_ref().clone(),
@@ -1508,21 +1508,11 @@ fn install_resolved_desired_resource(
         }
         ResolvedDesiredResourceInstallKind::Composer { adapter, artifact } => {
             let download = prefetched_download(downloads, artifact)?;
-            commands.install_resolved_artifact_with_progress(
-                adapter,
-                artifact.clone(),
-                download,
-                progress,
-            )?;
+            commands.install_resolved_artifact(adapter, artifact.clone(), download, progress)?;
         }
         ResolvedDesiredResourceInstallKind::Runtime { adapter, artifact } => {
             let download = prefetched_download(downloads, artifact)?;
-            commands.install_resolved_artifact_with_progress(
-                adapter,
-                artifact.clone(),
-                download,
-                progress,
-            )?;
+            commands.install_resolved_artifact(adapter, artifact.clone(), download, progress)?;
         }
     }
 

@@ -43,10 +43,6 @@ impl ArtifactManifestRefresh {
         &self.manifest
     }
 
-    pub fn into_manifest(self) -> ArtifactManifest {
-        self.manifest
-    }
-
     pub fn source(&self) -> &ArtifactManifestSource {
         &self.source
     }

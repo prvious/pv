@@ -25,7 +25,8 @@ use platform::{
 };
 use resources::testing::ScriptedClient;
 use resources::{
-    ManagedResourceCommands, ResourceHttpClient, ResourcesError, TargetPlatform, TrackSelector,
+    ManagedResourceCommands, NoDownloadProgress, ResourceHttpClient, ResourcesError,
+    TargetPlatform, TrackSelector,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -747,7 +748,7 @@ fn setup_daemon_installing_php(fixture: &Fixture, track: &str) -> anyhow::Result
             "setup saved PHP before the pair was installed"
         );
         ManagedResourceCommands::new(paths, MANIFEST_URL, environment.target_platform)
-            .install_php_pair(selector, &environment.client)?;
+            .install_php_pair(selector, &environment.client, &NoDownloadProgress)?;
         Ok(())
     })
 }
