@@ -107,7 +107,7 @@ async fn real_postgres_satisfies_the_runtime_contract() -> Result<()> {
 async fn postgres_forced_exit_keeps_recovery_records() -> Result<()> {
     let (_tempdir, paths) = initialized_home()?;
     let (artifact_path, lifeline) = fake_postgres_artifact(&paths)?;
-    let adapter = SqlEngine::Postgres.adapter();
+    let adapter = SqlEngine::Postgres;
     run_contract(&paths, &adapter, &artifact_path, "18", async |_| {
         let metadata = paths.resource_runtime_metadata("postgres", "18");
         let postmaster = supervisor::adopt_recorded(&paths, &metadata)?
@@ -264,7 +264,7 @@ async fn postgres_contract(
     track: &str,
     artifact: Artifact,
 ) -> Result<()> {
-    let adapter = SqlEngine::Postgres.adapter();
+    let adapter = SqlEngine::Postgres;
     run_contract(paths, &adapter, artifact_path, track, async |context| {
         let port = context.required_port("postgres")?;
         let database = "pv_contract";
@@ -317,7 +317,7 @@ async fn real_mysql_deletes_allocations(
     artifact_path: &Utf8Path,
     track: &str,
 ) -> Result<()> {
-    let adapter = SqlEngine::Mysql.adapter();
+    let adapter = SqlEngine::Mysql;
     run_contract(paths, &adapter, artifact_path, track, async |context| {
         let port = context.required_port("mysql")?;
         let deleted = "pv_contract";

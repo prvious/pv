@@ -186,7 +186,7 @@ fn record_mysql_context(home: &Utf8Path, project: &ProjectRecord) -> anyhow::Res
         &[("app", "acme_test_app")],
     )?;
     database.mark_resource_allocation_ready(
-        &database.resource_allocation(&project.id, "mysql", "app")?,
+        &database.resource_allocation(&project.id, "mysql", "app", None)?,
         &env_context(&[
             ("database", "acme_test_app"),
             ("password", "app-secret"),

@@ -7,7 +7,7 @@ use platform::clock::{self, Limit};
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgSslMode};
 use sqlx::{Connection, MySqlConnection};
-use state::{Database, EnvContextValues, PvPaths, ResourceAllocationRecord, StateError};
+use state::{Database, EnvContextValues, PvPaths, ResourceAllocationRecord};
 
 use super::{
     ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_HOST,
@@ -29,7 +29,7 @@ pub(super) enum SqlEngine {
 }
 
 pub(super) fn sql_env(engine: SqlEngine, port: u16, database: Option<&str>) -> EnvContextValues {
-    let scheme = engine.name();
+    let scheme = engine.resource_name();
     let username = match engine {
         SqlEngine::Mysql => MYSQL_USER,
         SqlEngine::Postgres => POSTGRES_USER,
@@ -166,46 +166,23 @@ impl SqlAdmin for SqlEngine {
     }
 }
 
-pub(super) struct SqlRuntimeAdapter<Admin> {
-    admin: Admin,
-    ports: [(&'static str, u16); 1],
-}
-
 impl SqlEngine {
-    fn name(self) -> &'static str {
+    fn port_spec(self) -> &'static (&'static str, u16) {
         match self {
-            Self::Mysql => "mysql",
-            Self::Postgres => "postgres",
-        }
-    }
-
-    pub(super) fn adapter(self) -> SqlRuntimeAdapter<Self> {
-        let port = match self {
-            Self::Mysql => 3306,
-            Self::Postgres => 5432,
-        };
-        SqlRuntimeAdapter::new(self, port)
-    }
-}
-
-impl<Admin: SqlAdmin> SqlRuntimeAdapter<Admin> {
-    pub(super) fn new(admin: Admin, port: u16) -> Self {
-        let name = admin.engine().name();
-        Self {
-            admin,
-            ports: [(name, port)],
+            Self::Mysql => &("mysql", 3306),
+            Self::Postgres => &("postgres", 5432),
         }
     }
 }
 
 #[async_trait]
-impl<Admin: SqlAdmin> ManagedResourceRuntimeAdapter for SqlRuntimeAdapter<Admin> {
+impl<Admin: SqlAdmin> ManagedResourceRuntimeAdapter for Admin {
     fn resource_name(&self) -> &'static str {
-        self.admin.engine().name()
+        self.engine().port_spec().0
     }
 
     fn port_specs(&self) -> &[(&str, u16)] {
-        &self.ports
+        std::slice::from_ref(self.engine().port_spec())
     }
 
     async fn prepare_runtime(
@@ -213,7 +190,7 @@ impl<Admin: SqlAdmin> ManagedResourceRuntimeAdapter for SqlRuntimeAdapter<Admin>
         paths: &PvPaths,
         context: &ManagedResourceRuntimeContext,
     ) -> Result<()> {
-        let engine = self.admin.engine();
+        let engine = self.engine();
         let paths = paths.clone();
         let context = context.clone();
         tokio::task::spawn_blocking(move || match engine {
@@ -228,14 +205,14 @@ impl<Admin: SqlAdmin> ManagedResourceRuntimeAdapter for SqlRuntimeAdapter<Admin>
         paths: &PvPaths,
         context: &ManagedResourceRuntimeContext,
     ) -> Result<ProcessSpec> {
-        match self.admin.engine() {
+        match self.engine() {
             SqlEngine::Mysql => mysql::build_process_spec(paths, context),
             SqlEngine::Postgres => postgres::build_process_spec(paths, context),
         }
     }
 
     fn readiness(&self, context: &ManagedResourceRuntimeContext) -> Result<ReadinessCheck> {
-        let admin = self.admin.clone();
+        let admin = self.clone();
         let port = context.required_port(self.resource_name())?;
         let name = match admin.engine() {
             SqlEngine::Mysql => "mysql-admin",
@@ -248,7 +225,7 @@ impl<Admin: SqlAdmin> ManagedResourceRuntimeAdapter for SqlRuntimeAdapter<Admin>
 
     fn resource_env(&self, context: &ManagedResourceRuntimeContext) -> Result<EnvContextValues> {
         Ok(sql_env(
-            self.admin.engine(),
+            self.engine(),
             context.required_port(self.resource_name())?,
             None,
         ))
@@ -264,33 +241,22 @@ impl<Admin: SqlAdmin> ManagedResourceRuntimeAdapter for SqlRuntimeAdapter<Admin>
         let port = context.required_port(self.resource_name())?;
         // Check MySQL's named zones here, including on existing data directories, so
         // health stays read-only and hosts without zone data still get their databases.
-        if let Err(error) = self
-            .admin
-            .ensure_time_zones(port, &context.artifact_path)
-            .await
-        {
+        if let Err(error) = self.ensure_time_zones(port, &context.artifact_path).await {
             structured_log::mysql_time_zones_not_loaded(paths, &context.track, &error.to_string());
         }
 
         for requested in allocations {
             // Provision only the current allocation on this track. Another project apply
             // may have changed it while the database server was starting.
-            let allocation = database
-                .resource_allocations(&requested.project_id, &requested.resource_name)?
-                .into_iter()
-                .find(|record| {
-                    record.track == requested.track
-                        && record.allocation_name == requested.allocation_name
-                })
-                .ok_or_else(|| StateError::ResourceAllocationNotFound {
-                    project_id: requested.project_id.clone(),
-                    resource: requested.resource_name.clone(),
-                    allocation: requested.allocation_name.clone(),
-                })?;
-            self.admin
-                .execute(port, DatabaseAction::Create, &allocation.generated_name)
+            let allocation = database.resource_allocation(
+                &requested.project_id,
+                &requested.resource_name,
+                &requested.allocation_name,
+                Some(&requested.track),
+            )?;
+            self.execute(port, DatabaseAction::Create, &allocation.generated_name)
                 .await?;
-            let env = sql_env(self.admin.engine(), port, Some(&allocation.generated_name));
+            let env = sql_env(self.engine(), port, Some(&allocation.generated_name));
             database.reconcile_allocation_env(&allocation, &env)?;
         }
         Ok(())
@@ -302,8 +268,7 @@ impl<Admin: SqlAdmin> ManagedResourceRuntimeAdapter for SqlRuntimeAdapter<Admin>
         generated_name: &str,
     ) -> Result<()> {
         let port = context.required_port(self.resource_name())?;
-        self.admin
-            .execute(port, DatabaseAction::Drop, generated_name)
+        self.execute(port, DatabaseAction::Drop, generated_name)
             .await
     }
 }

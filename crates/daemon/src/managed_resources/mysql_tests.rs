@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 use super::{
     ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_HOST, RuntimeCatalog,
     mysql::{TIME_ZONE_QUERY, TimeZoneTables, ZONEINFO},
-    sql::{DatabaseAction, SqlAdmin, SqlEngine, SqlRuntimeAdapter, sql_env},
+    sql::{DatabaseAction, SqlAdmin, SqlEngine, sql_env},
     tests::runtime_settings,
 };
 use crate::{
@@ -43,11 +43,10 @@ async fn mysql_refreshes_allocation_port_and_drops_only_the_named_database() -> 
         &[("app-db", name)],
     )?;
     let ready = database.mark_resource_allocation_ready(
-        &database.resource_allocation(&project.id, "mysql", "app-db")?,
+        &database.resource_allocation(&project.id, "mysql", "app-db", None)?,
         &sql_env(SqlEngine::Mysql, 19_001, Some(name)),
     )?;
     let admin = Arc::new(RecordingMysqlAdmin::default());
-    let adapter = admin.adapter()?;
     let port = 19_002;
     let context = ManagedResourceRuntimeContext {
         resource_name: "mysql".to_string(),
@@ -57,7 +56,7 @@ async fn mysql_refreshes_allocation_port_and_drops_only_the_named_database() -> 
         ports: BTreeMap::from([("mysql".to_string(), port)]),
         env: BTreeMap::new(),
     };
-    adapter
+    admin
         .reconcile_allocations(
             &paths,
             &mut database,
@@ -71,7 +70,7 @@ async fn mysql_refreshes_allocation_port_and_drops_only_the_named_database() -> 
         allocations[0].env,
         sql_env(SqlEngine::Mysql, port, Some(name))
     );
-    adapter
+    admin
         .delete_allocation(&context, &ready.generated_name)
         .await?;
     let observed = (admin.take_operations().await, allocations);
@@ -84,7 +83,8 @@ async fn mysql_reconciliation_creates_database_allocation_and_renders_env() -> R
     let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project_with_mysql_database_env(&paths, &tempdir.path().join("project"))?;
     let admin = Arc::new(RecordingMysqlAdmin::default());
-    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(admin.adapter()?);
+    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(admin.clone());
+    pv_fake::seed_resource_port(&mut Database::open(&paths)?, "mysql", MYSQL_TRACK, "mysql")?;
     seed_mysql_fixture_artifact(&paths, MYSQL_TRACK)?;
 
     let mut operations = Vec::new();
@@ -171,10 +171,6 @@ impl RecordedSession {
 }
 
 impl RecordingMysqlAdmin {
-    pub(super) fn adapter(self: &Arc<Self>) -> Result<SqlRuntimeAdapter<Arc<Self>>> {
-        Ok(SqlRuntimeAdapter::new(self.clone(), pv_fake::port()?))
-    }
-
     pub(super) async fn reject_allocation(&self, name: &'static str) {
         self.0.lock().await.rejected_allocation = Some(name);
     }

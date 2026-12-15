@@ -1,3 +1,7 @@
+use std::io;
+
+use tokio::runtime::{Builder, Runtime};
+
 mod browser;
 mod ca;
 pub mod clock;
@@ -93,3 +97,8 @@ pub use trust::{
 pub use unprivileged_ports::{
     UNPRIVILEGED_PORTS_PATH, UnprivilegedPortsState, inspect_unprivileged_ports,
 };
+
+/// Build a runtime for a synchronous caller that drives its own I/O and timers.
+pub fn current_thread_runtime() -> io::Result<Runtime> {
+    Builder::new_current_thread().enable_all().build()
+}

@@ -10,7 +10,7 @@ use super::{
 use crate::clock::{self, Limit};
 use crate::error::integration_error;
 use crate::systemd;
-use crate::{PlatformError, Result};
+use crate::{PlatformError, Result, current_thread_runtime};
 
 pub const DAEMON_REGISTRATION_LABEL: &str = "pv-daemon.service";
 pub const DAEMON_REGISTRATION_FILE_NAME: &str = DAEMON_REGISTRATION_LABEL;
@@ -179,10 +179,7 @@ fn run_operation<T>(
     limit: &Limit,
     work: impl AsyncFnOnce(&Proxy<'static>) -> Result<T>,
 ) -> Result<T> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(integration_error)?;
+    let runtime = current_thread_runtime().map_err(integration_error)?;
     runtime
         .block_on(clock::timeout(limit, async {
             work(&manager().await?).await

@@ -2,23 +2,19 @@ use std::time::Duration;
 
 use camino::Utf8Path;
 use state::fs;
-use tokio::runtime::Builder;
 use zbus::Connection;
 use zbus::zvariant::OwnedObjectPath;
 
 use crate::clock::{self, Limit};
 use crate::systemd;
-use crate::{PlatformError, Result};
+use crate::{PlatformError, Result, current_thread_runtime};
 
 const INSPECTION: Limit = Limit::new("resolved stub inspection", Duration::from_secs(10));
 const STUB_ADDRESS: &str = "127.0.0.53";
 
 /// Checks that systemd-resolved is running.
 pub(super) fn check_active() -> Result<()> {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(resolved_error)?;
+    let runtime = current_thread_runtime().map_err(resolved_error)?;
     let active = runtime
         .block_on(clock::timeout(&INSPECTION, active_state()))
         .map_err(resolved_error)?

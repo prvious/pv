@@ -31,7 +31,7 @@ use crate::supervisor::{
     clear_inherited_php_ini, reap_process_if_child, stop_process_group, subject_resource_name,
     wait_for_process_group_exit,
 };
-use crate::{DaemonError, Result, StopSignal, build_runtime, startup_error_after_cleanup};
+use crate::{DaemonError, Result, StopSignal, startup_error_after_cleanup};
 
 const PROTOCOL_VERSION: u32 = 1;
 /// macOS keeps a Unix socket path in 104 bytes, including its terminating NUL.
@@ -466,7 +466,7 @@ async fn wait_for_reservation(paths: &PvPaths, subject: &str) -> Result<MonitorR
 pub fn run_monitor_blocking(paths: PvPaths, hooks: MonitorHooks) -> Result<()> {
     // A session of its own, so a signal for the controller's group or terminal never reaches it.
     rustix::process::setsid().map_err(io::Error::from)?;
-    let runtime = build_runtime()?;
+    let runtime = platform::current_thread_runtime()?;
     let result = runtime.block_on(run_monitor(&paths, &hooks));
     // A held rotation or the lifeline reader must not keep the monitor alive.
     runtime.shutdown_background();

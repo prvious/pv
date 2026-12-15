@@ -22,7 +22,7 @@ use super::{
 };
 use crate::clock::{self, Limit};
 use crate::systemd::{self, within};
-use crate::{PlatformError, Result};
+use crate::{PlatformError, Result, current_thread_runtime};
 
 pub const HELPER_EXECUTABLE_PATH: &str = "/usr/local/libexec/pv/pv-helper";
 pub const HELPER_METADATA_PATH: &str = "/var/lib/pv/helper.json";
@@ -252,10 +252,7 @@ pub fn run_privileged_helper_lifecycle(owner_uid: u32) -> Result<PrivilegedHelpe
     }
     ensure_root_directory(Utf8Path::new(EXECUTABLE_DIRECTORY), 0o755)?;
     ensure_root_directory(Utf8Path::new(WORK_DIRECTORY), 0o700)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(PlatformError::PrivilegedHelperIo)?;
+    let runtime = current_thread_runtime().map_err(PlatformError::PrivilegedHelperIo)?;
     runtime.block_on(async {
         let manager = manager().await?;
         let previous = inspect_previous(&manager, metadata).await?;

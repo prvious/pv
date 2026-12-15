@@ -11,7 +11,6 @@ use camino::Utf8PathBuf;
 use daemon::{DaemonError, MONITOR_GATE_COMMAND, MONITOR_RUN_COMMAND, MonitorHooks};
 use platform::clock::{self, FakeClock, Limit};
 use state::PvPaths;
-use tokio::runtime::Builder;
 
 const HOOKS_FILE: &str = "pv-monitor-hooks.json";
 
@@ -52,7 +51,7 @@ fn start_clock_driver(paths: &PvPaths) -> daemon::Result<()> {
     }
 
     let clock = clock::install_fake_for_test();
-    let runtime = Builder::new_current_thread().enable_all().build()?;
+    let runtime = platform::current_thread_runtime()?;
     thread::Builder::new()
         .name("pv-monitor-clock".to_owned())
         .spawn(move || {

@@ -36,7 +36,7 @@ use async_trait::async_trait;
 use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use camino::Utf8Path;
 use camino_tempfile::Utf8TempDir;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, TryFutureExt};
 use insta::{Settings, assert_debug_snapshot};
 use platform::clock::{self, real};
 use protocol::{DaemonResponse, ResponseStatus};
@@ -676,7 +676,7 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
         let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
         let catalog = if name == "mysql" {
             RuntimeCatalog::without_adapters()?
-                .with_adapter(Arc::new(RecordingMysqlAdmin::default()).adapter()?)
+                .with_adapter(Arc::new(RecordingMysqlAdmin::default()))
         } else {
             RuntimeCatalog::production()?
         };
@@ -832,7 +832,7 @@ async fn postgres_track_removal_preserves_user_config_except_when_pruning() -> R
     seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
     let config = resources::postgres_user_config(&paths, POSTGRES_TRACK);
     let mut database = Database::open(&paths)?;
-    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(SqlEngine::Postgres.adapter());
+    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(SqlEngine::Postgres);
     stop_undemanded_system_resource_runtimes(&paths, &catalog).await?;
     assert!(state::fs::path_is_file(&config)?);
 
@@ -873,7 +873,7 @@ async fn postgres_replacement_and_stop_do_not_wait_for_an_open_client() -> Resul
         &paths,
         "postgres",
         POSTGRES_TRACK,
-        &RuntimeCatalog::without_adapters()?.with_adapter(SqlEngine::Postgres.adapter()),
+        &RuntimeCatalog::without_adapters()?.with_adapter(SqlEngine::Postgres),
     )
     .await?;
     let stopped_within = real::elapsed(stop_started);
@@ -909,9 +909,19 @@ async fn postgres_reconciliation_cleans_up_after_readiness_failure() -> Result<(
     let fake = seed_postgres_fixture_artifact_with(&paths, POSTGRES_TRACK, Persona::LongRunning)?;
     let port = reserve_postgres_port(&paths)?;
 
-    let result =
-        reconcile_project_env_with_unready_postgres_runtime_catalog(&paths, &project.id, &fake)
-            .await;
+    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(SqlEngine::Postgres);
+    let clock = clock::install_fake_for_test();
+    let result = tokio::try_join!(
+        reconcile_project_env(&paths, &project.id, &catalog).map_err(anyhow::Error::from),
+        async {
+            // The fake records startup after installing its graceful signal handlers.
+            fake.wait_for_start().await?;
+            clock
+                .advance_when_waiting(&RESOURCE_STARTUP_TIMEOUT)
+                .await?;
+            Ok(())
+        },
+    );
     let snapshot = (
         format!("{result:#?}"),
         read_optional_dotenv(&project)?,
@@ -1112,7 +1122,7 @@ async fn targeted_resource_reconciliation_isolates_project_allocation_failures()
     let port = pv_fake::seed_resource_port(&mut database, "mysql", FAKE_SQL_TRACK, "mysql")?;
     let admin = Arc::new(RecordingMysqlAdmin::default());
     admin.reject_allocation("broken").await;
-    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(admin.adapter()?);
+    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(admin);
 
     // An established, running track can repair its own pending allocations.
     database.record_runtime_observed_snapshot(
@@ -2391,30 +2401,6 @@ async fn reconcile_with_rustfs(paths: &PvPaths, project_id: &str) -> Result<()> 
 async fn reconcile_with_unready_mailpit(paths: &PvPaths, project_id: &str) -> crate::Result<()> {
     clock::install_fake_for_test().advance_when_waiting_in_background(&RESOURCE_STARTUP_TIMEOUT);
     reconcile_with_mailpit(paths, project_id).await
-}
-
-async fn reconcile_project_env_with_unready_postgres_runtime_catalog(
-    paths: &PvPaths,
-    project_id: &str,
-    fake: &InstalledFake,
-) -> Result<()> {
-    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(SqlEngine::Postgres.adapter());
-    let fake_clock = clock::install_fake_for_test();
-    let (result, timeout) = tokio::join!(
-        reconcile_project_env(paths, project_id, &catalog),
-        real::timeout(Duration::from_secs(5), async {
-            // The fake logs startup only after installing its graceful signal handlers.
-            fake.wait_for_start().await?;
-            fake_clock
-                .advance_when_waiting(&RESOURCE_STARTUP_TIMEOUT)
-                .await?;
-            Ok::<_, anyhow::Error>(())
-        }),
-    );
-    timeout??;
-    result?;
-
-    Ok(())
 }
 
 fn postgres_lifecycle(fake: &InstalledFake) -> Result<Vec<&'static str>> {

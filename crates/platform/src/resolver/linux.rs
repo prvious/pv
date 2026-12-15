@@ -10,7 +10,6 @@ use rtnetlink::packet_route::address::{AddressAttribute, AddressMessage, Address
 use rtnetlink::packet_route::link::{InfoKind, LinkAttribute, LinkFlags, LinkInfo, LinkMessage};
 use rtnetlink::{Handle, LinkDummy, LinkUnspec};
 use rustix::net::AddressFamily;
-use tokio::runtime::Builder;
 use zbus::fdo::{DBusProxy, Error as DBusError};
 use zbus::names::BusName;
 use zbus::zvariant::OwnedObjectPath;
@@ -25,7 +24,7 @@ use crate::systemd::{
     self, is_method_error, read_owned_unit, remove_leftover_candidate, system_manager,
     uncached_proxy, unit_job, within, write_owned_unit,
 };
-use crate::{PlatformError, Result};
+use crate::{PlatformError, Result, current_thread_runtime};
 
 const LINK_NAME: &str = "pv0";
 const LINK_ALIAS: &str = "Managed by PV";
@@ -243,10 +242,7 @@ pub(super) fn inspect(expected: Option<&ResolverConfig>) -> ResolverFileState {
 }
 
 fn run_native<T>(limit: &Limit, future: impl Future<Output = Result<T>>) -> Result<T> {
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(io_error)?;
+    let runtime = current_thread_runtime().map_err(io_error)?;
     runtime.block_on(async {
         within(limit, future).await.ok_or_else(|| {
             PlatformError::SystemIntegration(format!(

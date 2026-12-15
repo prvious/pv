@@ -56,9 +56,7 @@ pub(crate) fn run() -> Result<ExitCode> {
         _ => gateway::InheritedListeners::default(),
     };
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let runtime = platform::current_thread_runtime()?;
     let result = match argv.as_slice() {
         [_executable, flag, parent_fd] if flag == DESCENDANT_FLAG => {
             let parent_fd = parent_fd

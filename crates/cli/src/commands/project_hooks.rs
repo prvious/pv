@@ -31,9 +31,7 @@ impl<'a> LinkHookRun<'a> {
             source_path,
             captured: None,
             admission,
-            runtime: tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?,
+            runtime: platform::current_thread_runtime()?,
         })
     }
 

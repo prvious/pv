@@ -1083,7 +1083,7 @@ fn seed_postgres_context(paths: &PvPaths, project: &ProjectRecord) -> Result<()>
         &[("app-db", "acme_test_app_db")],
     )?;
     database.mark_resource_allocation_ready(
-        &database.resource_allocation(&project.id, "postgres", "app-db")?,
+        &database.resource_allocation(&project.id, "postgres", "app-db", None)?,
         &env_context(&[("database", "acme_test_app_db")]),
     )?;
 

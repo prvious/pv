@@ -203,8 +203,8 @@ impl RuntimeCatalog {
             .with_adapter(MailpitRuntimeAdapter)
             .with_adapter(redis::RedisRuntimeAdapter::DEFAULT)
             .with_adapter(rustfs::RustfsRuntimeAdapter::DEFAULT)
-            .with_adapter(sql::SqlEngine::Mysql.adapter())
-            .with_adapter(sql::SqlEngine::Postgres.adapter()))
+            .with_adapter(sql::SqlEngine::Mysql)
+            .with_adapter(sql::SqlEngine::Postgres))
     }
 
     /// An empty catalog whose artifact manifest is offline.

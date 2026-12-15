@@ -2345,7 +2345,7 @@ pub(crate) mod tests {
             ] {
                 if with_mappings && status == Some(RuntimeObservedStatus::Failed) {
                     database.mark_resource_allocation_ready(
-                        &database.resource_allocation(&project.id, "mysql", "app")?,
+                        &database.resource_allocation(&project.id, "mysql", "app", None)?,
                         &BTreeMap::new(),
                     )?;
                 }

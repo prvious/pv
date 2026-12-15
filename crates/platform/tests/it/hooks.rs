@@ -225,56 +225,53 @@ fn hooks_detach_the_login_shell_and_commands_under_a_terminal() -> Result<()> {
     if let Some(home) = std::env::var_os(CHILD_HOME) {
         let home = Utf8PathBuf::from_path_buf(home.into())
             .map_err(|_| anyhow!("non-UTF-8 fixture home"))?;
-        return tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async {
-                let shutdown = CancellationToken::new();
-                let cancel = async {
-                    let shell = wait_for_pid(&home.join("shell.pid")).await?;
-                    let descendant = wait_for_pid(&home.join("descendant.pid")).await?;
-                    shutdown.cancel();
-                    Ok::<_, anyhow::Error>((shell, descendant))
-                };
-                let (result, processes) = real::timeout(Duration::from_secs(5), async {
-                    tokio::join!(
-                        capture_environment(
-                            Utf8Path::new("/bin/zsh").as_std_path(),
-                            &home,
-                            &home,
-                            &shutdown
-                        ),
-                        cancel
-                    )
-                })
-                .await?;
-                assert!(matches!(result, Err(HookError::Interrupted)));
-                let (shell, descendant) = processes?;
-                assert_stopped(shell).await?;
-                assert_stopped(descendant).await?;
-                let paths = PvPaths::for_home(&home);
-                let shutdown = CancellationToken::new();
-                let environment = test_environment(&home, &shutdown).await?;
-                let result = real::timeout(
-                    Duration::from_secs(5),
-                    run_commands(
-                        &HookCommandContext {
-                            paths: &paths,
-                            project_path: &home,
-                            source_path: None,
-                            environment: &environment,
-                            output: HookOutput::Terminal,
-                        },
-                        "setup",
-                        &["read x < /dev/tty".to_string()],
-                        &shutdown,
-                        |_| Ok(()),
+        return platform::current_thread_runtime()?.block_on(async {
+            let shutdown = CancellationToken::new();
+            let cancel = async {
+                let shell = wait_for_pid(&home.join("shell.pid")).await?;
+                let descendant = wait_for_pid(&home.join("descendant.pid")).await?;
+                shutdown.cancel();
+                Ok::<_, anyhow::Error>((shell, descendant))
+            };
+            let (result, processes) = real::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    capture_environment(
+                        Utf8Path::new("/bin/zsh").as_std_path(),
+                        &home,
+                        &home,
+                        &shutdown
                     ),
+                    cancel
                 )
-                .await?;
-                assert!(matches!(result, Err(HookError::CommandFailed { .. })));
-                Ok(())
-            });
+            })
+            .await?;
+            assert!(matches!(result, Err(HookError::Interrupted)));
+            let (shell, descendant) = processes?;
+            assert_stopped(shell).await?;
+            assert_stopped(descendant).await?;
+            let paths = PvPaths::for_home(&home);
+            let shutdown = CancellationToken::new();
+            let environment = test_environment(&home, &shutdown).await?;
+            let result = real::timeout(
+                Duration::from_secs(5),
+                run_commands(
+                    &HookCommandContext {
+                        paths: &paths,
+                        project_path: &home,
+                        source_path: None,
+                        environment: &environment,
+                        output: HookOutput::Terminal,
+                    },
+                    "setup",
+                    &["read x < /dev/tty".to_string()],
+                    &shutdown,
+                    |_| Ok(()),
+                ),
+            )
+            .await?;
+            assert!(matches!(result, Err(HookError::CommandFailed { .. })));
+            Ok(())
+        });
     }
 
     let temporary = tempdir()?;

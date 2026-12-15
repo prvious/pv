@@ -1,5 +1,6 @@
 #![cfg(test)]
 
+use std::assert_matches;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io;
@@ -1181,6 +1182,10 @@ fn resource_allocation_ready_requires_desired_track() -> Result<()> {
     let already_ready = mark_app_database_ready(&mut database, &desired[0]);
     database.replace_project_resource_allocations(&project.id, "mysql", "8.4", &allocation)?;
     let switched = database.resource_allocations(&project.id, "mysql")?;
+    assert_matches!(
+        database.resource_allocation(&project.id, "mysql", "app-db", Some("8.0")),
+        Err(StateError::ResourceAllocationNotFound { .. })
+    );
     let stale_track = mark_app_database_ready(&mut database, &desired[0]);
     let stale_refresh =
         database.reconcile_allocation_env(&ready, &env_context(&[("port", "3307")]));
@@ -1195,9 +1200,7 @@ fn resource_allocation_ready_requires_desired_track() -> Result<()> {
         (stale_refresh.unwrap_err(), "8.0"),
         (inactive.unwrap_err(), "8.4"),
     ] {
-        assert!(
-            matches!(error, StateError::ResourceAllocationNotDesired { track, .. } if track == expected_track)
-        );
+        assert_matches!(error, StateError::ResourceAllocationNotDesired { track, .. } if track == expected_track);
     }
 
     let _settings = state_snapshot_settings().bind_to_scope();

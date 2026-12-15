@@ -33,7 +33,6 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use state::{Database, PvPaths, StateError};
-use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -254,14 +253,7 @@ async fn publish_started_daemon(paths: &PvPaths, daemon: RunningDaemon) -> Resul
 pub fn block_on<T, E: From<io::Error>>(
     operation: impl Future<Output = std::result::Result<T, E>>,
 ) -> std::result::Result<T, E> {
-    build_runtime()?.block_on(operation)
-}
-
-fn build_runtime() -> io::Result<Runtime> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()
+    platform::current_thread_runtime()?.block_on(operation)
 }
 
 async fn wait_for_shutdown(
@@ -307,24 +299,13 @@ mod tests {
     use std::{future, io, time::Duration};
 
     use insta::assert_debug_snapshot;
-    use platform::clock::{self, real};
+    use platform::clock::real;
     use state::testing::{initialized_home, test_home};
 
     use super::{
-        DaemonError, DaemonTask, RunningDaemon, RuntimeCatalog, build_runtime,
-        publish_started_daemon, startup_error_after_cleanup, wait_for_shutdown,
+        DaemonError, DaemonTask, RunningDaemon, RuntimeCatalog, publish_started_daemon,
+        startup_error_after_cleanup, wait_for_shutdown,
     };
-
-    #[test]
-    fn daemon_runtime_enables_tokio_timers() -> anyhow::Result<()> {
-        let runtime = build_runtime()?;
-
-        runtime.block_on(async {
-            clock::poll(std::time::Duration::from_millis(1)).await;
-        });
-
-        Ok(())
-    }
 
     #[test]
     fn startup_cleanup_failure_keeps_startup_error_primary() {

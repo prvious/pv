@@ -1981,7 +1981,7 @@ impl Database {
                 expected.as_str(),
             ],
         )?;
-        let record = self.resource_allocation(project_id, resource_name, allocation_name)?;
+        let record = self.resource_allocation(project_id, resource_name, allocation_name, None)?;
         if updated == 0 {
             return Err(StateError::ResourceAllocationNotDesired {
                 project_id: project_id.clone(),
@@ -1999,6 +1999,7 @@ impl Database {
         project_id: &str,
         resource_name: &str,
         allocation_name: &str,
+        expected_track: Option<&str>,
     ) -> Result<ResourceAllocationRecord> {
         query_optional(
             &self.connection,
@@ -2006,6 +2007,7 @@ impl Database {
             [project_id, resource_name, allocation_name],
             resource_allocation_from_row,
         )?
+        .filter(|record| expected_track.is_none_or(|track| record.track == track))
         .ok_or_else(|| StateError::ResourceAllocationNotFound {
             project_id: project_id.to_string(),
             resource: resource_name.to_string(),
