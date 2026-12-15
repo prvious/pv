@@ -4846,7 +4846,7 @@ mod tests {
                     "8.0",
                     &[ResourceAllocationInput {
                         allocation_name: "app".to_owned(),
-                        generated_name: generated.generated_name().to_owned(),
+                        generated_name: generated,
                     }],
                 )?;
             }
@@ -5065,7 +5065,7 @@ mod tests {
             "8.0",
             &[ResourceAllocationInput {
                 allocation_name: "app".to_owned(),
-                generated_name: mysql_allocation.generated_name().to_owned(),
+                generated_name: mysql_allocation,
             }],
         )?;
         database.replace_project_resource_allocations(&project.id, "mysql", "8.0", &[])?;
@@ -5077,7 +5077,7 @@ mod tests {
             "1.0",
             &[ResourceAllocationInput {
                 allocation_name: "retired".to_owned(),
-                generated_name: retired_allocation.generated_name().to_owned(),
+                generated_name: retired_allocation,
             }],
         )?;
         let uploads_allocation =
@@ -5088,7 +5088,7 @@ mod tests {
             "1.0",
             &[ResourceAllocationInput {
                 allocation_name: "uploads".to_owned(),
-                generated_name: uploads_allocation.generated_name().to_owned(),
+                generated_name: uploads_allocation,
             }],
         )?;
         database.mark_resource_allocation_ready(

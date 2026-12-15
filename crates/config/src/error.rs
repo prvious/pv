@@ -142,11 +142,6 @@ pub enum ConfigError {
     #[error("unknown Project config env placeholder `{placeholder}` in `{field}`")]
     UnknownEnvPlaceholder { field: String, placeholder: String },
 
-    #[error(
-        "failed to load env placeholder contract for Project config resource `{resource}`: {reason}"
-    )]
-    EnvPlaceholderContract { resource: String, reason: String },
-
     #[error("missing Project env context for resource `{resource}`")]
     MissingResourceEnvContext { resource: String },
 

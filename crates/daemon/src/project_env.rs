@@ -1288,9 +1288,11 @@ fn allocation_generated_name(
         return Ok(existing.generated_name.clone());
     }
 
-    let generated = generated_allocation_name(resource, &project.slug, allocation)?;
-
-    Ok(generated.generated_name().to_string())
+    Ok(generated_allocation_name(
+        resource,
+        &project.slug,
+        allocation,
+    )?)
 }
 
 fn resolved_project_resource_track(

@@ -4,6 +4,8 @@ use camino::{Utf8Path, Utf8PathBuf};
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 
+use crate::env::value_uses_serving_placeholder;
+
 const DEFAULT_ENV_FILE: &str = ".env";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -140,87 +142,29 @@ impl ProjectConfig {
         self.serve && self.proxy_port.is_none()
     }
 
-    pub fn has_env_mappings(&self) -> bool {
-        !self.env.is_empty()
-            || self.resources.values().any(|resource| {
-                !resource.env.is_empty()
-                    || resource
+    fn env_values(&self) -> impl Iterator<Item = &String> {
+        self.env
+            .values()
+            .chain(self.resources.values().flat_map(|resource| {
+                resource.env.values().chain(
+                    resource
                         .allocations
                         .values()
-                        .any(|allocation| !allocation.env.is_empty())
-            })
+                        .flat_map(|allocation| allocation.env.values()),
+                )
+            }))
+    }
+
+    pub fn has_env_mappings(&self) -> bool {
+        self.env_values().next().is_some()
     }
 
     pub fn uses_tls_placeholders(&self) -> bool {
         self.serve
-            && (self
-                .env
-                .values()
-                .any(|value| value_uses_tls_placeholder(value))
-                || self.resources.values().any(|resource| {
-                    resource
-                        .env
-                        .values()
-                        .any(|value| value_uses_tls_placeholder(value))
-                        || resource.allocations.values().any(|allocation| {
-                            allocation
-                                .env
-                                .values()
-                                .any(|value| value_uses_tls_placeholder(value))
-                        })
-                }))
+            && self
+                .env_values()
+                .any(|value| value_uses_serving_placeholder(value, false))
     }
-}
-
-fn value_uses_tls_placeholder(value: &str) -> bool {
-    value_uses_any_placeholder(value, &["tls.ca", "tls.cert", "tls.key"])
-}
-
-pub(crate) fn value_uses_serving_placeholder(value: &str, project_scope: bool) -> bool {
-    if project_scope {
-        value_uses_any_placeholder(value, &["url", "tls.ca", "tls.cert", "tls.key"])
-    } else {
-        value_uses_tls_placeholder(value)
-    }
-}
-
-fn value_uses_any_placeholder(value: &str, placeholders: &[&str]) -> bool {
-    let characters = value.chars().collect::<Vec<_>>();
-    let mut index = 0;
-
-    while index < characters.len() {
-        if characters[index] != '$' {
-            index += 1;
-            continue;
-        }
-
-        if characters.get(index + 1) == Some(&'$') {
-            index += 2;
-            continue;
-        }
-
-        if characters.get(index + 1) != Some(&'{') {
-            index += 1;
-            continue;
-        }
-
-        let Some(end_index) = characters[index + 2..]
-            .iter()
-            .position(|character| *character == '}')
-            .map(|offset| index + 2 + offset)
-        else {
-            index += 2;
-            continue;
-        };
-        let placeholder = characters[index + 2..end_index].iter().collect::<String>();
-        if placeholders.contains(&placeholder.as_str()) {
-            return true;
-        }
-
-        index = end_index + 1;
-    }
-
-    false
 }
 
 fn serialize_optional_path<S>(path: &Option<Utf8PathBuf>, serializer: S) -> Result<S::Ok, S::Error>

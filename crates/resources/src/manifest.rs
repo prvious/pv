@@ -347,10 +347,10 @@ impl ArtifactManifest {
                 }
                 Err(error) => return Err(error),
             };
-            if descriptor.is_alias(&name) {
+            if descriptor.name != name {
                 return Err(ResourcesError::ManifestUsesAlias {
                     alias: name,
-                    canonical: descriptor.name(),
+                    canonical: descriptor.name,
                 });
             }
 

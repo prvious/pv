@@ -1,5 +1,4 @@
 use crate::error::{ResourcesError, Result};
-use crate::identity::ResourceName;
 use crate::registry;
 
 const MAX_GENERATED_ALLOCATION_NAME_LEN: usize = 63;
@@ -18,52 +17,12 @@ pub enum ResourceAllocationKind {
     RustfsBucket,
 }
 
-/// Generated Resource allocation name and its canonical resource owner.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ResourceAllocationName {
-    resource_name: ResourceName,
-    allocation_name: String,
-    generated_name: String,
-}
-
-/// Placeholders PV can provide for resource and allocation env rendering.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EnvPlaceholderContract {
-    resource_placeholders: &'static [&'static str],
-    allocation_placeholders: &'static [&'static str],
-}
-
-impl EnvPlaceholderContract {
-    pub const fn new(
-        resource_placeholders: &'static [&'static str],
-        allocation_placeholders: &'static [&'static str],
-    ) -> Self {
-        Self {
-            resource_placeholders,
-            allocation_placeholders,
+impl ResourceAllocationKind {
+    pub fn normalized_name(self, allocation: &str) -> String {
+        match self {
+            Self::SqlDatabase => allocation.replace('-', "_"),
+            Self::RedisPrefix | Self::RustfsBucket => allocation.replace('_', "-"),
         }
-    }
-
-    pub fn resource_placeholders(self) -> &'static [&'static str] {
-        self.resource_placeholders
-    }
-
-    pub fn allocation_placeholders(self) -> &'static [&'static str] {
-        self.allocation_placeholders
-    }
-}
-
-impl ResourceAllocationName {
-    pub fn resource_name(&self) -> &ResourceName {
-        &self.resource_name
-    }
-
-    pub fn allocation_name(&self) -> &str {
-        &self.allocation_name
-    }
-
-    pub fn generated_name(&self) -> &str {
-        &self.generated_name
     }
 }
 
@@ -72,60 +31,37 @@ pub fn generated_allocation_name(
     resource_name_or_alias: &str,
     project_slug: &str,
     allocation_name: &str,
-) -> Result<ResourceAllocationName> {
+) -> Result<String> {
     let descriptor = registry::resolve(resource_name_or_alias)?;
-    let Some(allocation_kind) = descriptor.allocation_kind() else {
+    let Some(allocation_kind) = descriptor.allocation_kind else {
         return Err(ResourcesError::UnsupportedResourceAllocation {
-            resource: descriptor.name().to_string(),
+            resource: descriptor.name.to_string(),
         });
     };
+    let normalized = allocation_kind.normalized_name(allocation_name);
     let (generated_name, max) = match allocation_kind {
         ResourceAllocationKind::SqlDatabase => (
-            format!(
-                "{}_{}",
-                project_slug.replace('-', "_"),
-                allocation_name.replace('-', "_")
-            ),
+            format!("{}_{}", project_slug.replace('-', "_"), normalized),
             MAX_SQL_DATABASE_NAME_LEN,
         ),
         ResourceAllocationKind::RedisPrefix => (
-            format!("{}.{}.", project_slug, allocation_name.replace('_', "-")),
+            format!("{project_slug}.{normalized}."),
             MAX_GENERATED_ALLOCATION_NAME_LEN,
         ),
         ResourceAllocationKind::RustfsBucket => (
-            format!("{}-{}", project_slug, allocation_name.replace('_', "-")),
+            format!("{project_slug}-{normalized}"),
             MAX_GENERATED_ALLOCATION_NAME_LEN,
         ),
     };
 
     if generated_name.len() > max {
         return Err(ResourcesError::GeneratedAllocationNameTooLong {
-            resource: descriptor.name().to_string(),
+            resource: descriptor.name.to_string(),
             allocation: allocation_name.to_string(),
             generated: generated_name,
             max,
         });
     }
 
-    Ok(ResourceAllocationName {
-        resource_name: ResourceName::new(descriptor.name())?,
-        allocation_name: allocation_name.to_string(),
-        generated_name,
-    })
-}
-
-/// Returns resource-level env placeholders for a canonical resource or alias.
-pub fn resource_env_placeholders(resource_name_or_alias: &str) -> Result<&'static [&'static str]> {
-    Ok(registry::resolve(resource_name_or_alias)?
-        .env_placeholder_contract()
-        .resource_placeholders())
-}
-
-/// Returns allocation-level env placeholders for a canonical resource or alias.
-pub fn allocation_env_placeholders(
-    resource_name_or_alias: &str,
-) -> Result<&'static [&'static str]> {
-    Ok(registry::resolve(resource_name_or_alias)?
-        .env_placeholder_contract()
-        .allocation_placeholders())
+    Ok(generated_name)
 }

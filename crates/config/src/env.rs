@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 
 use camino::Utf8Path;
 
-use crate::model::value_uses_serving_placeholder;
 use crate::{ConfigError, ProjectConfig, filesystem};
 
 pub const MANAGED_ENV_START_MARKER: &str = "# >>> PV MANAGED";
@@ -340,58 +339,79 @@ fn render_mapping(
     Ok(rendered)
 }
 
+pub(crate) const TLS_PLACEHOLDERS: &[&str] = &["tls.ca", "tls.cert", "tls.key"];
+
+pub(crate) enum EnvPart<'a> {
+    Text(&'a str),
+    Placeholder(&'a str),
+}
+
+/// Validation, serving detection and rendering must agree on escaped dollars.
+pub(crate) fn env_parts<'a>(
+    field: &'a str,
+    mut value: &'a str,
+) -> impl Iterator<Item = Result<EnvPart<'a>, ConfigError>> {
+    std::iter::from_fn(move || {
+        if value.is_empty() {
+            return None;
+        }
+        let Some(rest) = value.strip_prefix('$') else {
+            let (text, rest) = value.split_at(value.find('$').unwrap_or(value.len()));
+            value = rest;
+            return Some(Ok(EnvPart::Text(text)));
+        };
+        if let Some(rest) = rest.strip_prefix('$') {
+            value = rest;
+            return Some(Ok(EnvPart::Text("$")));
+        }
+        let Some(body) = rest.strip_prefix('{') else {
+            value = rest;
+            return Some(Err(ConfigError::InvalidEnvPlaceholder {
+                field: field.to_string(),
+                placeholder: "$".to_string(),
+                reason: "literal dollar signs must be escaped as `$$`",
+            }));
+        };
+        let Some((name, rest)) = body.split_once('}') else {
+            let placeholder = value.to_string();
+            value = "";
+            return Some(Err(ConfigError::InvalidEnvPlaceholder {
+                field: field.to_string(),
+                placeholder,
+                reason: "placeholder must end with `}`",
+            }));
+        };
+        value = rest;
+        Some(Ok(EnvPart::Placeholder(name)))
+    })
+}
+
+pub(crate) fn value_uses_serving_placeholder(value: &str, project_scope: bool) -> bool {
+    env_parts("env", value).any(|part| {
+        matches!(part, Ok(EnvPart::Placeholder(name))
+            if TLS_PLACEHOLDERS.contains(&name) || (project_scope && name == "url"))
+    })
+}
+
 fn render_env_value(
     field: &str,
     value: &str,
     context_values: &BTreeMap<String, String>,
 ) -> Result<String, ConfigError> {
-    let characters = value.chars().collect::<Vec<_>>();
     let mut rendered = String::new();
-    let mut index = 0;
-
-    while index < characters.len() {
-        if characters[index] != '$' {
-            rendered.push(characters[index]);
-            index += 1;
-            continue;
-        }
-
-        if characters.get(index + 1) == Some(&'$') {
-            rendered.push('$');
-            index += 2;
-            continue;
-        }
-
-        if characters.get(index + 1) != Some(&'{') {
-            return Err(ConfigError::InvalidEnvPlaceholder {
-                field: field.to_string(),
-                placeholder: "$".to_string(),
-                reason: "literal dollar signs must be escaped as `$$`",
-            });
-        }
-
-        let Some(end_index) = characters[index + 2..]
-            .iter()
-            .position(|character| *character == '}')
-            .map(|offset| index + 2 + offset)
-        else {
-            return Err(ConfigError::InvalidEnvPlaceholder {
-                field: field.to_string(),
-                placeholder: characters[index..].iter().collect(),
-                reason: "placeholder must end with `}`",
-            });
-        };
-        let placeholder = characters[index + 2..end_index].iter().collect::<String>();
-        let Some(value) = context_values.get(&placeholder) else {
-            return Err(ConfigError::MissingEnvContext {
-                field: field.to_string(),
-                placeholder,
-            });
-        };
-        rendered.push_str(value);
-        index = end_index + 1;
+    for part in env_parts(field, value) {
+        rendered.push_str(match part? {
+            EnvPart::Text(text) => text,
+            EnvPart::Placeholder(name) => {
+                context_values
+                    .get(name)
+                    .ok_or_else(|| ConfigError::MissingEnvContext {
+                        field: field.to_string(),
+                        placeholder: name.to_string(),
+                    })?
+            }
+        });
     }
-
     Ok(rendered)
 }
 

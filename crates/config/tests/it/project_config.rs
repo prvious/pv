@@ -197,6 +197,11 @@ fn project_config_checks_env_placeholders_and_their_scope() -> Result<()> {
         "mysql:\n  env:\n    DB_DATABASE: \"${database}\"\n",
         "mysql:\n  env:\n    MAIL_HOST: \"${smtp_host}\"\n",
         "redis:\n  allocations:\n    app:\n      env:\n        S3_BUCKET: \"${bucket}\"\n",
+        "mailpit:\n  env:\n    MAIL_URL: \"${url}\"\n",
+        "mysql:\n  allocations:\n    app:\n      env:\n        DATABASE_URL: \"${database_url}\"\n",
+        "env:\n  VALUE: \"ç$\"\n",
+        "env:\n  VALUE: \"ç${url\"\n",
+        "env:\n  VALUE: \"${}\"\n",
     ]
     .map(|yaml| {
         (
@@ -223,113 +228,6 @@ fn project_config_checks_env_placeholders_and_their_scope() -> Result<()> {
     }
 
     Ok(())
-}
-
-#[test]
-fn project_config_validates_url_placeholder_scopes() {
-    let cases = vec![
-        (
-            "project-url-root-env",
-            ProjectConfig::parse(
-                r#"
-env:
-  APP_URL: "${url}"
-"#,
-            ),
-        ),
-        (
-            "tls-placeholders-project-env",
-            ProjectConfig::parse(
-                r#"
-env:
-  VITE_DEV_SERVER_KEY: "${tls.key}"
-  VITE_DEV_SERVER_CERT: "${tls.cert}"
-  PV_TLS_CA: "${tls.ca}"
-"#,
-            ),
-        ),
-        (
-            "unknown-project-env",
-            ProjectConfig::parse(
-                r#"
-env:
-  APP_URL: "${missing_url}"
-"#,
-            ),
-        ),
-        (
-            "resource-project-tls",
-            ProjectConfig::parse(
-                r#"
-mysql:
-  env:
-    VITE_DEV_SERVER_KEY: "${tls.key}"
-    VITE_DEV_SERVER_CERT: "${tls.cert}"
-    PV_TLS_CA: "${tls.ca}"
-"#,
-            ),
-        ),
-        (
-            "resource-scoped-url",
-            ProjectConfig::parse(
-                r#"
-mysql:
-  env:
-    DATABASE_URL: "${url}"
-"#,
-            ),
-        ),
-        (
-            "resource-url-not-exposed",
-            ProjectConfig::parse(
-                r#"
-mailpit:
-  env:
-    MAIL_URL: "${url}"
-"#,
-            ),
-        ),
-        (
-            "allocation-project-tls",
-            ProjectConfig::parse(
-                r#"
-mysql:
-  allocations:
-    app:
-      env:
-        VITE_DEV_SERVER_KEY: "${tls.key}"
-        VITE_DEV_SERVER_CERT: "${tls.cert}"
-        PV_TLS_CA: "${tls.ca}"
-"#,
-            ),
-        ),
-        (
-            "allocation-scoped-url",
-            ProjectConfig::parse(
-                r#"
-mysql:
-  allocations:
-    app:
-      env:
-        DATABASE_URL: "${url}"
-"#,
-            ),
-        ),
-        (
-            "allocation-unknown-url-like-placeholder",
-            ProjectConfig::parse(
-                r#"
-mysql:
-  allocations:
-    app:
-      env:
-        DATABASE_URL: "${database_url}"
-"#,
-            ),
-        ),
-    ];
-
-    assert_debug_snapshot!(cases);
 }
 
 #[test]

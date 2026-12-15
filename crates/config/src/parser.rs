@@ -1,25 +1,14 @@
 use std::collections::BTreeMap;
 
 use camino::Utf8PathBuf;
-use resources::{
-    ResourceCapability, ResourceKind, TrackSelector, allocation_env_placeholders, registry,
-    resource_env_placeholders,
-};
-use yaml_serde::{Mapping, Number, Value};
+use resources::{ResourceAllocationKind, ResourceDescriptor, TrackSelector, registry};
+use yaml_serde::{Mapping, Value};
 
 use crate::discovery::validate_root_shape;
+use crate::env::{EnvPart, TLS_PLACEHOLDERS, env_parts};
 use crate::{
     AllocationConfig, ConfigError, PhpConfig, ProjectConfig, ProjectHooks, ResourceConfig,
 };
-
-const TLS_ENV_PLACEHOLDERS: &[&str] = &["tls.ca", "tls.cert", "tls.key"];
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum EnvPlaceholderScope<'a> {
-    Project,
-    Resource { resource: &'a str },
-    Allocation { resource: &'a str },
-}
 
 impl ProjectConfig {
     pub fn parse(source: &str) -> Result<Self, ConfigError> {
@@ -51,7 +40,7 @@ fn parse_project_mapping(mapping: Mapping) -> Result<ProjectConfig, ConfigError>
     let mut config = ProjectConfig::default();
 
     for (key, value) in mapping {
-        let key = string_key(key)?;
+        let key = string_key(&key)?;
         match key.as_str() {
             "serve" => {
                 config.serve = bool_scalar("serve", &value)?;
@@ -79,16 +68,20 @@ fn parse_project_mapping(mapping: Mapping) -> Result<ProjectConfig, ConfigError>
                 config.root = Some(root);
             }
             "env" => {
-                config.env = parse_env_mapping("env", EnvPlaceholderScope::Project, &value)?;
+                config.env = parse_env_mapping("env", &["url"], &value)?;
             }
             "hooks" => {
                 config.hooks = parse_hooks(&value)?;
             }
             resource => {
-                let Some(resource_name) = project_config_resource_name(resource) else {
-                    return Err(ConfigError::UnknownTopLevelKey { key: key.clone() });
+                let Some(descriptor) = registry::resolve(resource)
+                    .ok()
+                    .filter(|entry| entry.backing_service)
+                else {
+                    return Err(ConfigError::UnknownTopLevelKey { key });
                 };
-                let resource_config = parse_resource_config(resource_name, &value)?;
+                let resource_name = descriptor.name;
+                let resource_config = parse_resource_config(descriptor, &value)?;
                 if config
                     .resources
                     .insert(resource_name.to_string(), resource_config)
@@ -116,55 +109,34 @@ fn parse_project_mapping(mapping: Mapping) -> Result<ProjectConfig, ConfigError>
 
 fn parse_hooks(value: &Value) -> Result<ProjectHooks, ConfigError> {
     let Value::Mapping(mapping) = value else {
-        return Err(ConfigError::InvalidFieldType {
-            field: "hooks".to_string(),
-            expected: "a mapping",
-            found: value_type(value),
-        });
+        return Err(invalid_type("hooks", "a mapping", value));
     };
     let mut hooks = ProjectHooks::default();
     for (key, value) in mapping {
-        let key = string_key_ref(key)?;
+        let key = string_key(key)?;
         let commands = match key.as_str() {
             "prepare" => &mut hooks.prepare,
             "setup" => &mut hooks.setup,
             _ => return Err(ConfigError::UnknownHookKey { key }),
         };
         let field = format!("hooks.{key}");
-        let Value::Sequence(sequence) = value else {
-            return Err(ConfigError::InvalidFieldType {
-                field,
-                expected: "a sequence",
-                found: value_type(value),
-            });
-        };
-        *commands = sequence
-            .iter()
-            .map(|value| non_empty_string(&field, value))
-            .collect::<Result<_, _>>()?;
+        *commands = string_sequence(&field, value)?;
     }
     Ok(hooks)
 }
 
 fn parse_resource_config(
-    resource: &'static str,
+    descriptor: &ResourceDescriptor,
     value: &Value,
 ) -> Result<ResourceConfig, ConfigError> {
-    let mapping = match value {
-        Value::Null => return Ok(ResourceConfig::default()),
-        Value::Mapping(mapping) => mapping,
-        value => {
-            return Err(ConfigError::InvalidFieldType {
-                field: resource.to_string(),
-                expected: "a mapping",
-                found: value_type(value),
-            });
-        }
+    let resource = descriptor.name;
+    let Some(mapping) = optional_mapping(resource, value)? else {
+        return Ok(ResourceConfig::default());
     };
     let mut config = ResourceConfig::default();
 
     for (key, value) in mapping {
-        let key = string_key_ref(key)?;
+        let key = string_key(key)?;
         match key.as_str() {
             "version" => {
                 config.track = Some(resource_track(resource, value)?);
@@ -172,17 +144,17 @@ fn parse_resource_config(
             "env" => {
                 config.env = parse_env_mapping(
                     &format!("{resource}.env"),
-                    EnvPlaceholderScope::Resource { resource },
+                    descriptor.resource_placeholders,
                     value,
                 )?;
             }
             "allocations" => {
-                if !resource_supports_allocations(resource) {
+                let Some(kind) = descriptor.allocation_kind else {
                     return Err(ConfigError::UnsupportedResourceAllocations {
                         resource: resource.to_string(),
                     });
-                }
-                config.allocations = parse_allocations(resource, value)?;
+                };
+                config.allocations = parse_allocations(descriptor, kind, value)?;
             }
             _ => {
                 return Err(ConfigError::UnknownResourceKey {
@@ -197,27 +169,21 @@ fn parse_resource_config(
 }
 
 fn parse_allocations(
-    resource: &str,
+    descriptor: &ResourceDescriptor,
+    kind: ResourceAllocationKind,
     value: &Value,
 ) -> Result<BTreeMap<String, AllocationConfig>, ConfigError> {
-    let mapping = match value {
-        Value::Null => return Ok(BTreeMap::new()),
-        Value::Mapping(mapping) => mapping,
-        value => {
-            return Err(ConfigError::InvalidFieldType {
-                field: format!("{resource}.allocations"),
-                expected: "a mapping",
-                found: value_type(value),
-            });
-        }
+    let resource = descriptor.name;
+    let Some(mapping) = optional_mapping(&format!("{resource}.allocations"), value)? else {
+        return Ok(BTreeMap::new());
     };
     let mut allocations = BTreeMap::new();
     let mut normalized_allocations = BTreeMap::new();
 
     for (key, value) in mapping {
-        let allocation = string_key_ref(key)?;
+        let allocation = string_key(key)?;
         validate_allocation_name(&allocation)?;
-        let normalized = normalized_allocation_name(resource, &allocation);
+        let normalized = kind.normalized_name(&allocation);
         if normalized_allocations
             .insert(normalized.clone(), allocation.clone())
             .is_some()
@@ -229,7 +195,7 @@ fn parse_allocations(
             });
         }
 
-        let config = parse_allocation_config(resource, &allocation, value)?;
+        let config = parse_allocation_config(descriptor, &allocation, value)?;
         allocations.insert(allocation, config);
     }
 
@@ -237,30 +203,24 @@ fn parse_allocations(
 }
 
 fn parse_allocation_config(
-    resource: &str,
+    descriptor: &ResourceDescriptor,
     allocation: &str,
     value: &Value,
 ) -> Result<AllocationConfig, ConfigError> {
-    let mapping = match value {
-        Value::Null => return Ok(AllocationConfig::default()),
-        Value::Mapping(mapping) => mapping,
-        value => {
-            return Err(ConfigError::InvalidFieldType {
-                field: format!("{resource}.allocations.{allocation}"),
-                expected: "a mapping",
-                found: value_type(value),
-            });
-        }
+    let resource = descriptor.name;
+    let Some(mapping) = optional_mapping(&format!("{resource}.allocations.{allocation}"), value)?
+    else {
+        return Ok(AllocationConfig::default());
     };
     let mut config = AllocationConfig::default();
 
     for (key, value) in mapping {
-        let key = string_key_ref(key)?;
+        let key = string_key(key)?;
         match key.as_str() {
             "env" => {
                 config.env = parse_env_mapping(
                     &format!("{resource}.allocations.{allocation}.env"),
-                    EnvPlaceholderScope::Allocation { resource },
+                    descriptor.allocation_placeholders,
                     value,
                 )?;
             }
@@ -302,28 +262,20 @@ fn validate_env_file(env_file: Utf8PathBuf) -> Result<Utf8PathBuf, ConfigError> 
 
 fn parse_env_mapping(
     field: &str,
-    scope: EnvPlaceholderScope<'_>,
+    allowed: &[&str],
     value: &Value,
 ) -> Result<BTreeMap<String, String>, ConfigError> {
-    let mapping = match value {
-        Value::Null => return Ok(BTreeMap::new()),
-        Value::Mapping(mapping) => mapping,
-        value => {
-            return Err(ConfigError::InvalidFieldType {
-                field: field.to_string(),
-                expected: "a mapping",
-                found: value_type(value),
-            });
-        }
+    let Some(mapping) = optional_mapping(field, value)? else {
+        return Ok(BTreeMap::new());
     };
     let mut env = BTreeMap::new();
 
     for (key, value) in mapping {
-        let key = string_key_ref(key)?;
+        let key = string_key(key)?;
         validate_env_key(&key)?;
         let value_field = format!("{field}.{key}");
         let value = env_scalar_to_string(&value_field, value)?;
-        validate_env_placeholders(&value_field, scope, &value)?;
+        validate_env_placeholders(&value_field, allowed, &value)?;
         env.insert(key, value);
     }
 
@@ -331,18 +283,19 @@ fn parse_env_mapping(
 }
 
 fn non_empty_string(field: &str, value: &Value) -> Result<String, ConfigError> {
-    let scalar = string_scalar(field, value)?;
-    if scalar.trim().is_empty() {
-        return Err(ConfigError::EmptyField {
-            field: field.to_string(),
-        });
-    }
-
-    Ok(scalar)
+    non_empty(field, string_scalar(field, value)?)
 }
 
 fn non_empty_string_or_number(field: &str, value: &Value) -> Result<String, ConfigError> {
-    let scalar = string_or_number_to_string(field, value)?;
+    let scalar = match value {
+        Value::String(value) => value.clone(),
+        Value::Number(number) => number.to_string(),
+        value => return Err(invalid_type(field, "a string or number", value)),
+    };
+    non_empty(field, scalar)
+}
+
+fn non_empty(field: &str, scalar: String) -> Result<String, ConfigError> {
     if scalar.trim().is_empty() {
         return Err(ConfigError::EmptyField {
             field: field.to_string(),
@@ -355,7 +308,7 @@ fn non_empty_string_or_number(field: &str, value: &Value) -> Result<String, Conf
 fn php_config(value: &Value) -> Result<PhpConfig, ConfigError> {
     match value {
         Value::Mapping(mapping) => php_config_mapping(mapping),
-        value => php_track(value).map(PhpConfig::version),
+        value => php_track_field("php", value).map(PhpConfig::version),
     }
 }
 
@@ -363,13 +316,13 @@ fn php_config_mapping(mapping: &Mapping) -> Result<PhpConfig, ConfigError> {
     let mut config = PhpConfig::default();
 
     for (key, value) in mapping {
-        let key = string_key_ref(key)?;
+        let key = string_key(key)?;
         match key.as_str() {
             "version" => {
                 config.version = Some(php_track_field("php.version", value)?);
             }
             "extensions" => {
-                config.extensions = php_extensions(value)?;
+                config.extensions = string_sequence("php.extensions", value)?;
             }
             _ => {
                 return Err(ConfigError::UnknownPhpKey { key });
@@ -378,10 +331,6 @@ fn php_config_mapping(mapping: &Mapping) -> Result<PhpConfig, ConfigError> {
     }
 
     Ok(config)
-}
-
-fn php_track(value: &Value) -> Result<String, ConfigError> {
-    php_track_field("php", value)
 }
 
 fn php_track_field(field: &str, value: &Value) -> Result<String, ConfigError> {
@@ -394,21 +343,13 @@ fn php_track_field(field: &str, value: &Value) -> Result<String, ConfigError> {
     Ok(track)
 }
 
-fn php_extensions(value: &Value) -> Result<Vec<String>, ConfigError> {
-    let sequence = match value {
-        Value::Sequence(sequence) => sequence,
-        value => {
-            return Err(ConfigError::InvalidFieldType {
-                field: "php.extensions".to_string(),
-                expected: "a sequence",
-                found: value_type(value),
-            });
-        }
+fn string_sequence(field: &str, value: &Value) -> Result<Vec<String>, ConfigError> {
+    let Value::Sequence(sequence) = value else {
+        return Err(invalid_type(field, "a sequence", value));
     };
-
     sequence
         .iter()
-        .map(|value| non_empty_string("php.extensions", value))
+        .map(|item| non_empty_string(field, item))
         .collect()
 }
 
@@ -427,220 +368,85 @@ fn resource_track(resource: &str, value: &Value) -> Result<String, ConfigError> 
 fn string_scalar(field: &str, value: &Value) -> Result<String, ConfigError> {
     match value {
         Value::String(value) => Ok(value.clone()),
-        value => Err(ConfigError::InvalidFieldType {
-            field: field.to_string(),
-            expected: "a string",
-            found: value_type(value),
-        }),
+        value => Err(invalid_type(field, "a string", value)),
     }
 }
 
 fn bool_scalar(field: &str, value: &Value) -> Result<bool, ConfigError> {
     match value {
         Value::Bool(value) => Ok(*value),
-        value => Err(ConfigError::InvalidFieldType {
-            field: field.to_string(),
-            expected: "a boolean",
-            found: value_type(value),
-        }),
-    }
-}
-
-fn string_or_number_to_string(field: &str, value: &Value) -> Result<String, ConfigError> {
-    match value {
-        Value::String(value) => Ok(value.clone()),
-        Value::Number(number) => Ok(number_to_string(number)),
-        value => Err(ConfigError::InvalidFieldType {
-            field: field.to_string(),
-            expected: "a string or number",
-            found: value_type(value),
-        }),
+        value => Err(invalid_type(field, "a boolean", value)),
     }
 }
 
 fn env_scalar_to_string(field: &str, value: &Value) -> Result<String, ConfigError> {
     match value {
         Value::String(value) => Ok(value.clone()),
-        Value::Number(number) => Ok(number_to_string(number)),
+        Value::Number(number) => Ok(number.to_string()),
         Value::Bool(value) => Ok(value.to_string()),
-        value => Err(ConfigError::InvalidFieldType {
-            field: field.to_string(),
-            expected: "a string, number, or boolean",
-            found: value_type(value),
-        }),
+        value => Err(invalid_type(field, "a string, number, or boolean", value)),
     }
 }
 
-fn number_to_string(number: &Number) -> String {
-    format!("{number}")
+fn string_key(value: &Value) -> Result<String, ConfigError> {
+    string_scalar("mapping key", value)
 }
 
-fn string_key(value: Value) -> Result<String, ConfigError> {
+fn invalid_type(field: &str, expected: &'static str, value: &Value) -> ConfigError {
+    ConfigError::InvalidFieldType {
+        field: field.to_string(),
+        expected,
+        found: value_type(value),
+    }
+}
+
+fn optional_mapping<'a>(field: &str, value: &'a Value) -> Result<Option<&'a Mapping>, ConfigError> {
     match value {
-        Value::String(key) => Ok(key),
-        value => Err(ConfigError::InvalidFieldType {
-            field: "mapping key".to_string(),
-            expected: "a string",
-            found: value_type(&value),
-        }),
-    }
-}
-
-fn string_key_ref(value: &Value) -> Result<String, ConfigError> {
-    match value {
-        Value::String(key) => Ok(key.clone()),
-        value => Err(ConfigError::InvalidFieldType {
-            field: "mapping key".to_string(),
-            expected: "a string",
-            found: value_type(value),
-        }),
-    }
-}
-
-fn project_config_resource_name(name: &str) -> Option<&'static str> {
-    registry::resolve(name)
-        .ok()
-        .filter(|descriptor| descriptor.kind() == ResourceKind::BackingService)
-        .map(|descriptor| descriptor.name())
-}
-
-fn resource_supports_allocations(resource: &str) -> bool {
-    matches!(
-        registry::resolve_canonical(resource),
-        Ok(descriptor) if descriptor.capabilities().contains(&ResourceCapability::Allocation)
-    )
-}
-
-fn normalized_allocation_name(resource: &str, allocation: &str) -> String {
-    match resource {
-        "mysql" | "postgres" => allocation.replace('-', "_"),
-        "redis" | "rustfs" => allocation.replace('_', "-"),
-        _ => allocation.to_string(),
+        Value::Null => Ok(None),
+        Value::Mapping(mapping) => Ok(Some(mapping)),
+        value => Err(invalid_type(field, "a mapping", value)),
     }
 }
 
 fn validate_env_placeholders(
     field: &str,
-    scope: EnvPlaceholderScope<'_>,
+    allowed: &[&str],
     value: &str,
 ) -> Result<(), ConfigError> {
-    let characters = value.chars().collect::<Vec<_>>();
-    let mut index = 0;
-
-    while index < characters.len() {
-        if characters[index] != '$' {
-            index += 1;
+    for part in env_parts(field, value) {
+        let EnvPart::Placeholder(name) = part? else {
             continue;
-        }
-
-        if characters.get(index + 1) == Some(&'$') {
-            index += 2;
-            continue;
-        }
-
-        if characters.get(index + 1) != Some(&'{') {
-            return Err(ConfigError::InvalidEnvPlaceholder {
-                field: field.to_string(),
-                placeholder: "$".to_string(),
-                reason: "literal dollar signs must be escaped as `$$`",
-            });
-        }
-
-        let Some(end_index) = characters[index + 2..]
-            .iter()
-            .position(|character| *character == '}')
-            .map(|offset| index + 2 + offset)
-        else {
-            return Err(ConfigError::InvalidEnvPlaceholder {
-                field: field.to_string(),
-                placeholder: characters[index..].iter().collect(),
-                reason: "placeholder must end with `}`",
-            });
         };
-        let placeholder = characters[index + 2..end_index].iter().collect::<String>();
-        validate_placeholder_name(field, &placeholder)?;
-        if !scope.allows_placeholder(&placeholder)? {
-            return Err(ConfigError::UnknownEnvPlaceholder {
+        if TLS_PLACEHOLDERS.contains(&name) || allowed.contains(&name) {
+            continue;
+        }
+        let mut bytes = name.bytes();
+        if !bytes.next().is_some_and(|first| first.is_ascii_lowercase())
+            || !bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        {
+            return Err(ConfigError::InvalidEnvPlaceholder {
                 field: field.to_string(),
-                placeholder,
+                placeholder: name.to_string(),
+                reason: if name.is_empty() {
+                    "placeholder name must not be empty"
+                } else {
+                    "placeholder names must use lowercase snake_case"
+                },
             });
         }
-
-        index = end_index + 1;
-    }
-
-    Ok(())
-}
-
-impl<'a> EnvPlaceholderScope<'a> {
-    fn allows_placeholder(self, placeholder: &str) -> Result<bool, ConfigError> {
-        if TLS_ENV_PLACEHOLDERS.contains(&placeholder) {
-            return Ok(true);
-        }
-
-        match self {
-            Self::Project => Ok(placeholder == "url"),
-            Self::Resource { resource } => {
-                Ok(resource_placeholders(resource)?.contains(&placeholder))
-            }
-            Self::Allocation { resource } => Ok(resource_placeholders(resource)?
-                .contains(&placeholder)
-                || allocation_placeholders(resource)?.contains(&placeholder)),
-        }
-    }
-}
-
-fn resource_placeholders(resource: &str) -> Result<&'static [&'static str], ConfigError> {
-    resource_env_placeholders(resource).map_err(|source| ConfigError::EnvPlaceholderContract {
-        resource: resource.to_string(),
-        reason: source.to_string(),
-    })
-}
-
-fn allocation_placeholders(resource: &str) -> Result<&'static [&'static str], ConfigError> {
-    allocation_env_placeholders(resource).map_err(|source| ConfigError::EnvPlaceholderContract {
-        resource: resource.to_string(),
-        reason: source.to_string(),
-    })
-}
-
-fn validate_placeholder_name(field: &str, placeholder: &str) -> Result<(), ConfigError> {
-    if matches!(placeholder, "tls.ca" | "tls.cert" | "tls.key") {
-        return Ok(());
-    }
-
-    let mut bytes = placeholder.bytes();
-    let Some(first) = bytes.next() else {
-        return Err(ConfigError::InvalidEnvPlaceholder {
+        return Err(ConfigError::UnknownEnvPlaceholder {
             field: field.to_string(),
-            placeholder: placeholder.to_string(),
-            reason: "placeholder name must not be empty",
+            placeholder: name.to_string(),
         });
-    };
-    let first_valid = first.is_ascii_lowercase();
-    let rest_valid =
-        bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
-
-    if first_valid && rest_valid {
-        Ok(())
-    } else {
-        Err(ConfigError::InvalidEnvPlaceholder {
-            field: field.to_string(),
-            placeholder: placeholder.to_string(),
-            reason: "placeholder names must use lowercase snake_case",
-        })
     }
+    Ok(())
 }
 
 fn validate_env_key(key: &str) -> Result<(), ConfigError> {
     let mut bytes = key.bytes();
-    let Some(first) = bytes.next() else {
-        return Err(ConfigError::InvalidEnvKey {
-            key: key.to_string(),
-        });
-    };
-
-    let first_valid = first.is_ascii_uppercase() || first == b'_';
+    let first_valid = bytes
+        .next()
+        .is_some_and(|first| first.is_ascii_uppercase() || first == b'_');
     let rest_valid =
         bytes.all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_');
 
@@ -657,13 +463,7 @@ fn validate_env_key(key: &str) -> Result<(), ConfigError> {
 /// by lowercase letters, digits, `_`, or `-`.
 pub fn validate_allocation_name(allocation: &str) -> Result<(), ConfigError> {
     let mut bytes = allocation.bytes();
-    let Some(first) = bytes.next() else {
-        return Err(ConfigError::InvalidAllocationName {
-            allocation: allocation.to_string(),
-        });
-    };
-
-    let first_valid = first.is_ascii_lowercase();
+    let first_valid = bytes.next().is_some_and(|first| first.is_ascii_lowercase());
     let rest_valid = bytes.all(|byte| {
         byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
     });

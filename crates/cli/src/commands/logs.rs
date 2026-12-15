@@ -103,7 +103,7 @@ fn select_sources(args: &LogsArgs, paths: &PvPaths) -> Result<LogSelection, Exec
 
     if let Some(resource) = &args.resource {
         let descriptor = resources::registry::resolve(resource)?;
-        let resource_name = descriptor.name();
+        let resource_name = descriptor.name;
         let track = resolve_resource_track(paths, resource_name, args.track.as_deref())?;
 
         return Ok(LogSelection {

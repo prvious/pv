@@ -16,10 +16,7 @@ mod postgres_config;
 pub mod registry;
 pub mod runtime;
 
-pub use allocation::{
-    EnvPlaceholderContract, ResourceAllocationKind, ResourceAllocationName,
-    allocation_env_placeholders, generated_allocation_name, resource_env_placeholders,
-};
+pub use allocation::{ResourceAllocationKind, generated_allocation_name};
 pub use cache::{ArtifactManifestCache, ArtifactManifestRefresh, ArtifactManifestSource};
 pub use command::{
     ManagedResourceCommandError, ManagedResourceCommandResult, ManagedResourceCommands,
@@ -60,7 +57,7 @@ pub use php_extensions::{
 };
 pub use platform::{ArtifactPlatform, TargetPlatform};
 pub use postgres_config::{ensure_postgres_user_config, postgres_user_config};
-pub use registry::{ResourceCapability, ResourceDescriptor, ResourceKind};
+pub use registry::ResourceDescriptor;
 pub use runtime::{
     RuntimeArtifactAdapter, caddy_adapter, composer_adapter, frankenphp_adapter, mailpit_adapter,
     mysql_adapter, php_adapter, postgres_adapter, redis_adapter, rustfs_adapter,

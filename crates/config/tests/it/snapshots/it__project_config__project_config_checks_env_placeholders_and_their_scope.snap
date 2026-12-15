@@ -63,4 +63,34 @@ expression: rejected
             "unknown Project config env placeholder `bucket` in `redis.allocations.app.env.S3_BUCKET`",
         ),
     ),
+    (
+        "mailpit:\n  env:\n    MAIL_URL: \"${url}\"\n",
+        Err(
+            "unknown Project config env placeholder `url` in `mailpit.env.MAIL_URL`",
+        ),
+    ),
+    (
+        "mysql:\n  allocations:\n    app:\n      env:\n        DATABASE_URL: \"${database_url}\"\n",
+        Err(
+            "unknown Project config env placeholder `database_url` in `mysql.allocations.app.env.DATABASE_URL`",
+        ),
+    ),
+    (
+        "env:\n  VALUE: \"ç$\"\n",
+        Err(
+            "invalid Project config env placeholder `$` in `env.VALUE`: literal dollar signs must be escaped as `$$`",
+        ),
+    ),
+    (
+        "env:\n  VALUE: \"ç${url\"\n",
+        Err(
+            "invalid Project config env placeholder `${url` in `env.VALUE`: placeholder must end with `}`",
+        ),
+    ),
+    (
+        "env:\n  VALUE: \"${}\"\n",
+        Err(
+            "invalid Project config env placeholder `` in `env.VALUE`: placeholder name must not be empty",
+        ),
+    ),
 ]

@@ -1,10 +1,7 @@
 use anyhow::{Result, anyhow};
 use insta::assert_debug_snapshot;
 use resources::registry;
-use resources::{
-    ConcreteTrackName, ResourceAllocationName, ResourceName, ResourcesError,
-    allocation_env_placeholders, generated_allocation_name, resource_env_placeholders,
-};
+use resources::{ConcreteTrackName, ResourceName, ResourcesError, generated_allocation_name};
 
 #[derive(Debug)]
 #[expect(
@@ -44,11 +41,11 @@ fn resource_allocations_generate_resource_specific_names() -> Result<()> {
     ]
     .into_iter()
     .map(|(resource, project_slug, allocation)| {
-        Ok(allocation_name_summary(generated_allocation_name(
-            resource,
-            project_slug,
-            allocation,
-        )?))
+        Ok(AllocationNameSnapshot {
+            resource_name: registry::resolve(resource)?.name.to_string(),
+            allocation_name: allocation.to_string(),
+            generated_name: generated_allocation_name(resource, project_slug, allocation)?,
+        })
     })
     .collect::<Result<Vec<_>>>()?;
 
@@ -68,9 +65,7 @@ fn generated_allocation_names_enforce_resource_limits() -> Result<()> {
     ] {
         let allocation = "a".repeat(allocation_len);
         assert_eq!(
-            generated_allocation_name(resource, "a", &allocation)?
-                .generated_name()
-                .len(),
+            generated_allocation_name(resource, "a", &allocation)?.len(),
             limit
         );
         errors.push(allocation_error(resource, "a", &format!("{allocation}a"))?);
@@ -130,25 +125,17 @@ fn placeholder_contracts_are_resource_specific_and_alias_aware() -> Result<()> {
     .collect::<Result<Vec<_>>>()?;
 
     assert_eq!(
-        resource_env_placeholders("pg")?,
-        resource_env_placeholders("postgres")?
+        registry::resolve("pg")?.resource_placeholders,
+        registry::resolve("postgres")?.resource_placeholders
     );
     assert_eq!(
-        allocation_env_placeholders("s3")?,
-        allocation_env_placeholders("rustfs")?
+        registry::resolve("s3")?.allocation_placeholders,
+        registry::resolve("rustfs")?.allocation_placeholders
     );
 
     assert_debug_snapshot!(contracts);
 
     Ok(())
-}
-
-fn allocation_name_summary(name: ResourceAllocationName) -> AllocationNameSnapshot {
-    AllocationNameSnapshot {
-        resource_name: name.resource_name().as_str().to_string(),
-        allocation_name: name.allocation_name().to_string(),
-        generated_name: name.generated_name().to_string(),
-    }
 }
 
 fn allocation_error(
@@ -175,11 +162,11 @@ fn placeholder_contract_summary(resource: &'static str) -> Result<PlaceholderCon
     let descriptor = registry::resolve(resource)?;
 
     Ok(PlaceholderContractSnapshot {
-        resource: descriptor.name(),
+        resource: descriptor.name,
         allocation_kind: descriptor
-            .allocation_kind()
+            .allocation_kind
             .map(|allocation_kind| format!("{allocation_kind:?}")),
-        resource_placeholders: resource_env_placeholders(resource)?.to_vec(),
-        allocation_placeholders: allocation_env_placeholders(resource)?.to_vec(),
+        resource_placeholders: descriptor.resource_placeholders.to_vec(),
+        allocation_placeholders: descriptor.allocation_placeholders.to_vec(),
     })
 }

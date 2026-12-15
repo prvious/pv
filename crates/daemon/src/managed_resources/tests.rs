@@ -1721,7 +1721,7 @@ async fn targeted_resource_reconciliation_isolates_project_allocation_failures()
             FAKE_SQL_TRACK,
             &[ResourceAllocationInput {
                 allocation_name: allocation_name.to_owned(),
-                generated_name: generated.generated_name().to_owned(),
+                generated_name: generated,
             }],
         )?;
     }
@@ -1729,7 +1729,7 @@ async fn targeted_resource_reconciliation_isolates_project_allocation_failures()
     let removed_name = resources::generated_allocation_name("mysql", &healthy.slug, "broken")?;
     let desired_healthy = ResourceAllocationInput {
         allocation_name: "healthy".to_owned(),
-        generated_name: healthy_name.generated_name().to_owned(),
+        generated_name: healthy_name,
     };
     database.replace_project_resource_allocations(
         &healthy.id,
@@ -1738,7 +1738,7 @@ async fn targeted_resource_reconciliation_isolates_project_allocation_failures()
         &[
             ResourceAllocationInput {
                 allocation_name: "broken".to_owned(),
-                generated_name: removed_name.generated_name().to_owned(),
+                generated_name: removed_name,
             },
             desired_healthy.clone(),
         ],

@@ -30,12 +30,11 @@ struct InvalidManifestSnapshot {
 
 #[test]
 fn registry_normalizes_compiled_in_aliases() -> Result<()> {
-    assert_eq!(registry::resolve("postgresql")?.name(), "postgres");
-    assert_eq!(registry::resolve("pg")?.name(), "postgres");
-    assert_eq!(registry::resolve("mail")?.name(), "mailpit");
-    assert_eq!(registry::resolve("s3")?.name(), "rustfs");
-    assert!(registry::resolve("postgresql")?.is_alias("postgresql"));
-    assert!(registry::resolve("mysql")?.is_canonical("mysql"));
+    assert_eq!(registry::resolve("postgresql")?.name, "postgres");
+    assert_eq!(registry::resolve("pg")?.name, "postgres");
+    assert_eq!(registry::resolve("mail")?.name, "mailpit");
+    assert_eq!(registry::resolve("s3")?.name, "rustfs");
+    assert_eq!(registry::resolve_canonical("mysql")?.name, "mysql");
     assert!(registry::resolve_canonical("postgresql").is_err());
 
     Ok(())
