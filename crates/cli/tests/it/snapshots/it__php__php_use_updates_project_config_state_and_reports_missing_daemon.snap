@@ -1,6 +1,6 @@
 ---
 source: crates/cli/tests/it/php.rs
-expression: "(output, config_file.config, project_after, records,\nenvironment.text_request_count(), environment.byte_request_count(),)"
+expression: "(output, fs_err::read_to_string(project.join(\"pv.yml\"))?, config_file.config,\nproject_after, records, environment.text_request_count(),\nenvironment.byte_request_count(),)"
 ---
 (
     RunOutput {
@@ -12,6 +12,7 @@ expression: "(output, config_file.config, project_after, records,\nenvironment.t
         stdout: "Set acme.test PHP track to 8.4\n  Updated Project config: <tempdir>/acme/pv.yml\nInstalled PHP track 8.4 (8.4.8-pv1)\nInstalled FrankenPHP track 8.4\n",
         stderr: "warning: PV daemon is not running; reconciliation will run after `pv setup` starts it\n",
     },
+    "php: '8.4'\nroot: .\nhooks:\n  prepare:\n  - cp template.env .env\n  setup:\n  - composer install\n  - pnpm build\n",
     ProjectConfig {
         serve: true,
         proxy_port: None,
@@ -50,9 +51,6 @@ expression: "(output, config_file.config, project_after, records,\nenvironment.t
             "acme.test",
         ),
         config_path: "<tempdir>/acme/pv.yml",
-        desired_php_track: Some(
-            "8.4",
-        ),
         php_runtime: ProjectPhpRuntimeRecord {
             track: Some(
                 "8.4",

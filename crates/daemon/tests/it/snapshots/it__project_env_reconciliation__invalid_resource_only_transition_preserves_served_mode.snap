@@ -59,7 +59,6 @@ expression: snapshot
             "acme.test",
         ),
         config_path: "<tempdir>/project/pv.yml",
-        desired_php_track: None,
         php_runtime: ProjectPhpRuntimeRecord {
             track: None,
             requested_extensions: [],

@@ -151,11 +151,8 @@ impl ProjectPhpTrackDemand {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ResolvedPhpRuntime {
-    pub(crate) track: String,
+    pub(crate) selection: ProjectPhpRuntimeInput,
     pub(crate) runtime_key: String,
-    pub(crate) requested_extensions: Vec<String>,
-    pub(crate) loaded_extensions: Vec<String>,
-    pub(crate) ignored_extensions: Vec<String>,
     pub(crate) missing_from_serving_build: BTreeSet<String>,
 }
 
@@ -521,7 +518,7 @@ async fn reconcile_loaded_project(
         .is_some_and(|php| !php.requested_extensions().is_empty());
     let pre_render_result = async {
         if let Some(runtime) = &resolved_php_runtime {
-            record_project_php_runtime_resource_requirements(database, runtime)?;
+            record_project_php_runtime_resource_requirements(database, &runtime.selection.track)?;
         }
         // Record Requirements resolves what the Project needs and returns it; it does not replace
         // usage, because the Resources phase has not installed the artifacts yet.
@@ -535,15 +532,17 @@ async fn reconcile_loaded_project(
             })?;
             // The shims run standalone PHP, so their overlay names the standalone build's modules.
             if let Some(runtime) = &resolved_php_runtime
-                && !runtime.loaded_extensions.is_empty()
+                && !runtime.selection.loaded_extensions.is_empty()
                 && let Some(release) = installed_php_release(
                     &database.managed_resource_tracks()?,
                     "php",
-                    &runtime.track,
+                    &runtime.selection.track,
                 )
             {
-                let modules =
-                    resolve_persisted_php_extension_modules(release, &runtime.loaded_extensions)?;
+                let modules = resolve_persisted_php_extension_modules(
+                    release,
+                    &runtime.selection.loaded_extensions,
+                )?;
                 ensure_php_runtime_overlay(paths, &runtime.runtime_key, release, &modules)?;
             }
             apply_project_resource_plan(database, &candidate_project.id, &plan)?;
@@ -563,7 +562,7 @@ async fn reconcile_loaded_project(
             .as_ref()
             .map(|runtime| {
                 ignored_php_extension_warnings(
-                    &runtime.ignored_extensions,
+                    &runtime.selection.ignored_extensions,
                     &runtime.missing_from_serving_build,
                 )
             })
@@ -620,7 +619,7 @@ async fn reconcile_loaded_project(
         database,
         project,
         &config_file,
-        resolved_php_runtime.as_ref(),
+        resolved_php_runtime.map(|runtime| runtime.selection),
         &rendered,
     )?;
     if let Some(job_id) = setup_job
@@ -741,7 +740,7 @@ fn maybe_resolve_project_php_track(
     }
 
     if php.is_none()
-        && project.desired_php_track.is_none()
+        && project.php_runtime.track.is_none()
         && !paths.downloads().join("manifest.json").exists()
         && global_version_selector.is_none()
     {
@@ -815,43 +814,38 @@ pub(crate) fn project_php_identity_matches_applied(
     let Ok(config_file) = ProjectConfigFile::read_from_root(&project.path) else {
         return false;
     };
-    let Ok(global_version_selector) = database.global_php_default_track() else {
-        return false;
-    };
-    let Ok(php_track) = maybe_resolve_project_php_track(
+    php_identity_matches_config(paths, database, project, &config_file.config).unwrap_or(false)
+}
+
+fn php_identity_matches_config(
+    paths: &PvPaths,
+    database: &Database,
+    project: &ProjectRecord,
+    config: &ProjectConfig,
+) -> Result<bool, DaemonError> {
+    let global_version_selector = database.global_php_default_track()?;
+    let php_track = maybe_resolve_project_php_track(
         paths,
         global_version_selector.as_deref(),
         project,
-        config_file.config.php.as_ref(),
-        config_file.config.serves_php(),
+        config.php.as_ref(),
+        config.serves_php(),
         None,
-    ) else {
-        return false;
+    )?;
+    let applied = &project.php_runtime;
+    let Some(track) = php_track else {
+        return Ok(*applied == Default::default());
     };
-    match php_track {
-        Some(track) => {
-            if project.mode == ProjectMode::Served
-                && database
-                    .managed_resource_tracks()
-                    .ok()
-                    .as_deref()
-                    .and_then(|tracks| installed_php_release(tracks, "php", &track))
-                    .is_none()
-            {
-                return false;
-            }
-            let Ok(runtime) =
-                resolve_project_php_runtime_for_track(database, &config_file.config, track)
-            else {
-                return false;
-            };
-            project.php_runtime.track.as_deref() == Some(runtime.track.as_str())
-                && project.php_runtime.requested_extensions == runtime.requested_extensions
-                && project.php_runtime.loaded_extensions == runtime.loaded_extensions
-                && project.php_runtime.ignored_extensions == runtime.ignored_extensions
-        }
-        None => project.php_runtime == Default::default(),
+    if project.mode == ProjectMode::Served
+        && installed_php_release(&database.managed_resource_tracks()?, "php", &track).is_none()
+    {
+        return Ok(false);
     }
+    let selected = resolve_project_php_runtime_for_track(database, config, track)?.selection;
+    Ok(applied.track.as_deref() == Some(selected.track.as_str())
+        && applied.requested_extensions == selected.requested_extensions
+        && applied.loaded_extensions == selected.loaded_extensions
+        && applied.ignored_extensions == selected.ignored_extensions)
 }
 
 fn selected_project_php_track(
@@ -864,7 +858,7 @@ fn selected_project_php_track(
     let stored_selector = if selector.is_some()
         || (!paths.downloads().join("manifest.json").exists() && global_version_selector.is_none())
     {
-        project.desired_php_track.as_deref()
+        project.php_runtime.track.as_deref()
     } else {
         None
     };
@@ -873,11 +867,7 @@ fn selected_project_php_track(
     if let Err(error) = &resolved
         && selector.is_none()
         && global_version_selector.is_none()
-        && let Some(previous_track) = project
-            .php_runtime
-            .track
-            .as_deref()
-            .or(project.desired_php_track.as_deref())
+        && let Some(previous_track) = project.php_runtime.track.as_deref()
     {
         structured_log::artifact_manifest_warning(
             paths,
@@ -905,11 +895,13 @@ fn resolve_project_php_runtime_for_track(
     let runtime_key = state::php_runtime_key(&track, &loaded_extensions)?;
 
     Ok(ResolvedPhpRuntime {
-        track,
+        selection: ProjectPhpRuntimeInput {
+            track,
+            requested_extensions: resolution.requested,
+            loaded_extensions,
+            ignored_extensions: resolution.ignored,
+        },
         runtime_key,
-        requested_extensions: resolution.requested,
-        loaded_extensions,
-        ignored_extensions: resolution.ignored,
         missing_from_serving_build: resolution.missing_from_serving_build,
     })
 }
@@ -996,24 +988,19 @@ fn installed_php_release<'a>(
 
 fn record_project_php_runtime_resource_requirements(
     database: &mut Database,
-    runtime: &ResolvedPhpRuntime,
+    track: &str,
 ) -> Result<(), DaemonError> {
     // Avoid touching stable removal timestamps when intent is already visible. The sticky batch
     // below handles removal committed after this pre-check.
-    for resource_name in ["php", "frankenphp"] {
-        crate::managed_resources::installed_track(database, resource_name, &runtime.track)?;
+    let pair = ["php", "frankenphp"];
+    for resource_name in pair {
+        crate::managed_resources::installed_track(database, resource_name, track)?;
     }
 
-    let inputs = [
-        ManagedResourceTrackDesiredInput {
-            resource_name: "php",
-            track: &runtime.track,
-        },
-        ManagedResourceTrackDesiredInput {
-            resource_name: "frankenphp",
-            track: &runtime.track,
-        },
-    ];
+    let inputs = pair.map(|resource_name| ManagedResourceTrackDesiredInput {
+        resource_name,
+        track,
+    });
     let records = database.record_managed_resource_tracks_desired(&inputs)?;
     if let Some(record) = records
         .into_iter()
@@ -1064,7 +1051,7 @@ fn finalize_project_reconciliation_state(
     database: &mut Database,
     project: &ProjectRecord,
     config_file: &ProjectConfigFile,
-    resolved_php_runtime: Option<&ResolvedPhpRuntime>,
+    php_runtime: Option<ProjectPhpRuntimeInput>,
     rendered: &ProjectEnvRender,
 ) -> Result<Option<String>, DaemonError> {
     let project =
@@ -1078,12 +1065,6 @@ fn finalize_project_reconciliation_state(
         .primary_hostname
         .clone()
         .unwrap_or_else(|| format!("{}.test", project.slug));
-    let php_runtime = resolved_php_runtime.map(|runtime| ProjectPhpRuntimeInput {
-        track: runtime.track.clone(),
-        requested_extensions: runtime.requested_extensions.clone(),
-        loaded_extensions: runtime.loaded_extensions.clone(),
-        ignored_extensions: runtime.ignored_extensions.clone(),
-    });
     let (_project, setup_job) =
         database.finalize_project_reconciliation(ProjectReconciliationStateInput {
             setup_hook_log: (!config_file.config.hooks.setup.is_empty())
@@ -1433,34 +1414,7 @@ fn validate_persisted_project_env_dependencies(
             reason: "serving mode, resource tracks, or allocation identities differ from their last applied state".to_owned(),
         });
     }
-    let global_version_selector = database.global_php_default_track()?;
-    let php_track = maybe_resolve_project_php_track(
-        paths,
-        global_version_selector.as_deref(),
-        project,
-        config_file.config.php.as_ref(),
-        config_file.config.serves_php(),
-        None,
-    )?;
-    let php_matches = match php_track {
-        Some(track)
-            if candidate_project.mode == ProjectMode::Served
-                && installed_php_release(&database.managed_resource_tracks()?, "php", &track)
-                    .is_none() =>
-        {
-            false
-        }
-        Some(track) => {
-            let runtime =
-                resolve_project_php_runtime_for_track(database, &config_file.config, track)?;
-            project.php_runtime.track.as_deref() == Some(runtime.track.as_str())
-                && project.php_runtime.requested_extensions == runtime.requested_extensions
-                && project.php_runtime.loaded_extensions == runtime.loaded_extensions
-                && project.php_runtime.ignored_extensions == runtime.ignored_extensions
-        }
-        None => project.php_runtime == Default::default(),
-    };
-    if !php_matches {
+    if !php_identity_matches_config(paths, database, project, &config_file.config)? {
         return Err(DaemonError::ProjectEnvDependenciesNotApplied {
             project_id: project.id.clone(),
             reason: "PHP track or extensions differ from their last applied state".to_owned(),

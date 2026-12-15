@@ -39,7 +39,7 @@ pub mod testing {
     use rusqlite::Transaction;
 
     pub use crate::migrations::Migration;
-    use crate::{Database, LinkProjectInput, PvPaths, StateError};
+    use crate::{Database, LinkProjectInput, ProjectPhpRuntimeInput, PvPaths, StateError};
 
     /// Keep the temporary directory alive while using the isolated PV home inside it.
     pub fn test_home() -> std::io::Result<(Utf8TempDir, PvPaths)> {
@@ -60,6 +60,17 @@ pub mod testing {
             primary_hostname: hostname.to_owned(),
             config_path: path.join("pv.yml"),
             desired_php_track: php_track.map(str::to_owned),
+        }
+    }
+
+    /// An applied runtime where every requested extension loaded successfully.
+    pub fn php_runtime_input(track: &str, extensions: &[&str]) -> ProjectPhpRuntimeInput {
+        let loaded_extensions: Vec<_> = extensions.iter().map(|name| (*name).to_owned()).collect();
+        ProjectPhpRuntimeInput {
+            track: track.to_owned(),
+            requested_extensions: loaded_extensions.clone(),
+            loaded_extensions,
+            ignored_extensions: Vec::new(),
         }
     }
 

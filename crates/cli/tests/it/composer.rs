@@ -3,6 +3,7 @@ use std::process::ExitCode;
 use camino_tempfile::tempdir;
 use insta::{assert_debug_snapshot, assert_snapshot};
 use pv_fake::write_fixture;
+use state::testing::php_runtime_input;
 use state::{Database, PvPaths};
 
 use crate::support::php_cli::{
@@ -188,7 +189,6 @@ fn composer_shim_inherits_project_php_extension_runtime_overlay() -> anyhow::Res
     let tempdir = tempdir()?;
     let home = tempdir.path().join("home");
     let project = tempdir.path().join("acme");
-    fs_err::create_dir_all(&project)?;
     write_fixture(
         &project.join("pv.yml"),
         "php:\n  version: 8.4\n  extensions: [redis]\n",
@@ -198,18 +198,10 @@ fn composer_shim_inherits_project_php_extension_runtime_overlay() -> anyhow::Res
     let composer_artifact = composer_fixture_artifact("2.8.1-pv1");
     let composer_release = record_installed_artifact(&home, "2", &composer_artifact)?;
     let composer_phar = composer_release.join("composer.phar");
-    {
-        let mut database = Database::open(&PvPaths::for_home(&home))?;
-        database.replace_project_php_runtime(
-            &project_record.id,
-            Some(&state::ProjectPhpRuntimeInput {
-                track: "8.4".to_string(),
-                requested_extensions: vec!["redis".to_string()],
-                loaded_extensions: vec!["redis".to_string()],
-                ignored_extensions: Vec::new(),
-            }),
-        )?;
-    }
+    Database::open(&PvPaths::for_home(&home))?.replace_project_php_runtime(
+        &project_record.id,
+        Some(&php_runtime_input("8.4", &["redis"])),
+    )?;
     let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::default());
 
     let output = run_pv(&["shim:composer", "about"], &environment)?;

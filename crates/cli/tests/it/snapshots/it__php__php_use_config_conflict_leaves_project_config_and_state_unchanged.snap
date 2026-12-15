@@ -25,9 +25,6 @@ expression: "(output, preferred_after, alternate_after, project_after, records,\
             "acme.test",
         ),
         config_path: "<tempdir>/acme/pv.yml",
-        desired_php_track: Some(
-            "8.3",
-        ),
         php_runtime: ProjectPhpRuntimeRecord {
             track: Some(
                 "8.3",

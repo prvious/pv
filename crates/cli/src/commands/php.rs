@@ -580,7 +580,7 @@ fn active_php_selection_usage_count(
 ) -> Result<i64, ExecuteError> {
     let mut usage_count = 0_i64;
     for project in database.projects()? {
-        let project_track = project.desired_php_track.as_deref().or(default_track);
+        let project_track = project.php_runtime.track.as_deref().or(default_track);
         if project_track == Some(track.as_str()) {
             usage_count += 1;
         }
@@ -598,7 +598,7 @@ fn php_project_selection_counts(
 ) -> Result<HashMap<String, i64>, ExecuteError> {
     let mut counts = HashMap::new();
     for project in database.projects()? {
-        let track = if let Some(track) = project.desired_php_track.as_deref() {
+        let track = if let Some(track) = project.php_runtime.track.as_deref() {
             Some(track)
         } else {
             default_track

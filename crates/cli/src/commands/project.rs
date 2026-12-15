@@ -1075,7 +1075,7 @@ fn project_php_label(project: &ProjectRecord) -> &str {
     if project.proxy_port.is_some() {
         "none"
     } else {
-        project.desired_php_track.as_deref().unwrap_or("default")
+        project.php_runtime.track.as_deref().unwrap_or("default")
     }
 }
 

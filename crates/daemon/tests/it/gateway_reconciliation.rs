@@ -21,13 +21,12 @@ use resources::testing::manifest_with_resources;
 use resources::{PHP_TRACK_DEFAULT_INI, ResourcesError, php_track_defaults};
 use rustix::process::{Pid, test_kill_process};
 use serde_json::{Value, json};
-use state::testing::{project_input, test_home};
+use state::testing::{php_runtime_input, project_input, test_home};
 use state::{
     Database, JobDiagnosticSubject, JobRecord, JobStatus, LinkDiscoveredProjectInput,
     LinkProjectInput, ManagedResourceTrackRemovalInput, PortOwner, PortRequest,
-    ProjectEnvObservedStatus, ProjectMode, ProjectPhpRuntimeInput, ProjectReconciliationStateInput,
-    ProjectRecord, PvPaths, RUNTIME_PORT_FALLBACK_START, RuntimeObservedStatus, RuntimeSubject,
-    StateError, fs,
+    ProjectEnvObservedStatus, ProjectMode, ProjectReconciliationStateInput, ProjectRecord, PvPaths,
+    RUNTIME_PORT_FALLBACK_START, RuntimeObservedStatus, RuntimeSubject, StateError, fs,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -1569,15 +1568,7 @@ env:
         PortRequest::php_worker("8.5", worker_85_port, worker_85_port, worker_85_port),
         |_port| true,
     )?;
-    database.replace_project_php_runtime(
-        &acme.id,
-        Some(&ProjectPhpRuntimeInput {
-            track: "8.5".to_owned(),
-            requested_extensions: Vec::new(),
-            loaded_extensions: Vec::new(),
-            ignored_extensions: Vec::new(),
-        }),
-    )?;
+    database.replace_project_php_runtime(&acme.id, Some(&php_runtime_input("8.5", &[])))?;
     drop(database);
     reconcile_project_gateway_runtimes_for_test(&paths, &gateway_listeners, &acme.id)
         .await
@@ -1760,15 +1751,7 @@ async fn targeted_project_reconciliation_preserves_old_route_until_new_worker_is
 
     write_fixture(&project.config_path, "php: \"8.5\"\nroot: public\n")?;
     let mut database = Database::open(&paths)?;
-    database.replace_project_php_runtime(
-        &project.id,
-        Some(&ProjectPhpRuntimeInput {
-            track: "8.5".to_owned(),
-            requested_extensions: Vec::new(),
-            loaded_extensions: Vec::new(),
-            ignored_extensions: Vec::new(),
-        }),
-    )?;
+    database.replace_project_php_runtime(&project.id, Some(&php_runtime_input("8.5", &[])))?;
     drop(database);
     let failed =
         reconcile_project_gateway_runtimes_for_test(&paths, &gateway_listeners, &project.id).await;
@@ -2632,12 +2615,7 @@ async fn gateway_reconciliation_recovers_peer_with_a_stale_persisted_extension()
         .context("expected the peer Project")?;
     database.replace_project_php_runtime(
         &sql_project.id,
-        Some(&ProjectPhpRuntimeInput {
-            track: "8.4".to_owned(),
-            requested_extensions: vec!["redis".to_owned(), "pdo_sqlsrv".to_owned()],
-            loaded_extensions: vec!["redis".to_owned(), "pdo_sqlsrv".to_owned()],
-            ignored_extensions: Vec::new(),
-        }),
+        Some(&php_runtime_input("8.4", &["redis", "pdo_sqlsrv"])),
     )?;
     let [sql_port, peer_port] = pv_fake::ports()?;
     seed_runtime_ports(
@@ -2717,12 +2695,7 @@ async fn gateway_runtime_plan_preserves_a_stale_extension_key_without_saved_frag
     })?;
     database.replace_project_php_runtime(
         &project.project.id,
-        Some(&ProjectPhpRuntimeInput {
-            track: "8.4".to_owned(),
-            requested_extensions: vec!["redis".to_owned()],
-            loaded_extensions: vec!["redis".to_owned()],
-            ignored_extensions: Vec::new(),
-        }),
+        Some(&php_runtime_input("8.4", &["redis"])),
     )?;
     drop(database);
     seed_installed_php_with_extensions(&paths, "8.4", &["redis"])?;
@@ -3780,12 +3753,7 @@ fn runtime_plan_holds_a_discovered_worktree_until_its_first_reconciliation() -> 
         project_id: worktree.id.clone(),
         link: project_input(&worktree_path, "acme-feat.test", Some("8.4")),
         mode: ProjectMode::Served,
-        php_runtime: Some(ProjectPhpRuntimeInput {
-            track: "8.4".to_owned(),
-            requested_extensions: Vec::new(),
-            loaded_extensions: Vec::new(),
-            ignored_extensions: Vec::new(),
-        }),
+        php_runtime: Some(php_runtime_input("8.4", &[])),
         env_status: ProjectEnvObservedStatus::Rendered,
         env_message: None,
         env_warnings: Vec::new(),

@@ -15,7 +15,7 @@ use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use insta::{Settings, assert_debug_snapshot};
 use rusqlite::{Connection, TransactionBehavior, params};
-use state::testing::{Migration, test_home};
+use state::testing::{Migration, php_runtime_input, test_home};
 use state::{
     AppReleaseLayout, Database, EnvContextValues, HelperLifecycleLock, JobDiagnosticSubject,
     JobStatus, JobsLock, LinkDiscoveredProjectInput, ManagedResourceDesiredState,
@@ -1491,33 +1491,9 @@ fn php_runtime_demand_is_exact_and_excludes_resource_only_projects() -> Result<(
         .project;
     let other = link_test_project(&mut database, tempdir.path(), "other", "other.test")?;
 
-    database.replace_project_php_runtime(
-        &acme.id,
-        Some(&ProjectPhpRuntimeInput {
-            track: "8.4".to_owned(),
-            requested_extensions: vec!["redis".to_owned()],
-            loaded_extensions: vec!["redis".to_owned()],
-            ignored_extensions: Vec::new(),
-        }),
-    )?;
-    database.replace_project_php_runtime(
-        &beta.id,
-        Some(&ProjectPhpRuntimeInput {
-            track: "8.5".to_owned(),
-            requested_extensions: vec!["redis".to_owned()],
-            loaded_extensions: vec!["redis".to_owned()],
-            ignored_extensions: Vec::new(),
-        }),
-    )?;
-    database.replace_project_php_runtime(
-        &other.id,
-        Some(&ProjectPhpRuntimeInput {
-            track: "8.4".to_owned(),
-            requested_extensions: Vec::new(),
-            loaded_extensions: Vec::new(),
-            ignored_extensions: Vec::new(),
-        }),
-    )?;
+    database.replace_project_php_runtime(&acme.id, Some(&php_runtime_input("8.4", &["redis"])))?;
+    database.replace_project_php_runtime(&beta.id, Some(&php_runtime_input("8.5", &["redis"])))?;
+    database.replace_project_php_runtime(&other.id, Some(&php_runtime_input("8.4", &[])))?;
 
     assert!(database.php_runtime_is_demanded("8.4+redis")?);
     assert!(database.php_runtime_is_demanded("8.4")?);
@@ -2163,12 +2139,7 @@ fn held_worktrees_demand_no_php_worker_until_their_first_reconciliation() -> Res
                 project_id: worktree.id.clone(),
                 link: link.clone(),
                 mode: ProjectMode::Served,
-                php_runtime: Some(ProjectPhpRuntimeInput {
-                    track: "8.4".to_string(),
-                    requested_extensions: Vec::new(),
-                    loaded_extensions: Vec::new(),
-                    ignored_extensions: Vec::new(),
-                }),
+                php_runtime: Some(php_runtime_input("8.4", &[])),
                 env_status: ProjectEnvObservedStatus::Rendered,
                 env_message: None,
                 env_warnings: Vec::new(),
@@ -2629,15 +2600,7 @@ fn project_reconciliation_finalization_rolls_back_gateway_state_on_failure() -> 
     let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let project = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
-    database.replace_project_php_runtime(
-        &project.id,
-        Some(&state::ProjectPhpRuntimeInput {
-            track: "8.4".to_string(),
-            requested_extensions: Vec::new(),
-            loaded_extensions: Vec::new(),
-            ignored_extensions: Vec::new(),
-        }),
-    )?;
+    database.replace_project_php_runtime(&project.id, Some(&php_runtime_input("8.4", &[])))?;
     state::testing::transaction(&mut database, |transaction| {
         transaction.execute_batch(
             "CREATE TRIGGER fail_project_observed_state
@@ -2662,12 +2625,7 @@ fn project_reconciliation_finalization_rolls_back_gateway_state_on_failure() -> 
             desired_php_track: None,
         },
         mode: ProjectMode::ResourceOnly,
-        php_runtime: Some(state::ProjectPhpRuntimeInput {
-            track: "8.3".to_string(),
-            requested_extensions: Vec::new(),
-            loaded_extensions: Vec::new(),
-            ignored_extensions: Vec::new(),
-        }),
+        php_runtime: Some(php_runtime_input("8.3", &[])),
         env_status: ProjectEnvObservedStatus::Rendered,
         env_message: Some("rendered Project env".to_string()),
         env_warnings: Vec::new(),
@@ -2697,7 +2655,7 @@ fn project_php_runtime_extensions_round_trip_through_state() -> Result<()> {
 
     database.replace_project_php_runtime(
         &project.project.id,
-        Some(&state::ProjectPhpRuntimeInput {
+        Some(&ProjectPhpRuntimeInput {
             track: "8.4".to_string(),
             requested_extensions: vec!["xdebug".to_string(), "redis".to_string()],
             loaded_extensions: vec!["redis".to_string(), "xdebug".to_string()],
@@ -2734,7 +2692,7 @@ fn project_php_runtime_extensions_round_trip_through_state() -> Result<()> {
 
     database.replace_project_php_runtime(
         &project.id,
-        Some(&state::ProjectPhpRuntimeInput {
+        Some(&ProjectPhpRuntimeInput {
             track: "8.4".to_string(),
             requested_extensions: vec!["not-supported-yet".to_string()],
             loaded_extensions: Vec::new(),
@@ -2775,7 +2733,7 @@ fn project_php_runtime_rejects_non_identity_loaded_extensions() -> Result<()> {
 
     let error = database.replace_project_php_runtime(
         &project.project.id,
-        Some(&state::ProjectPhpRuntimeInput {
+        Some(&ProjectPhpRuntimeInput {
             track: "8.4".to_string(),
             requested_extensions: Vec::new(),
             loaded_extensions: vec!["not-supported-yet".to_string()],
@@ -2805,7 +2763,7 @@ fn linked_project_scalar_php_update_clears_runtime_extensions() -> Result<()> {
 
     database.replace_project_php_runtime(
         &project.project.id,
-        Some(&state::ProjectPhpRuntimeInput {
+        Some(&ProjectPhpRuntimeInput {
             track: "8.4".to_string(),
             requested_extensions: vec!["xdebug".to_string(), "redis".to_string()],
             loaded_extensions: vec!["redis".to_string(), "xdebug".to_string()],

@@ -679,7 +679,7 @@ async fn project_env_reconciliation_updates_persisted_php_track() -> Result<()> 
         .project_by_id(&project.id)?
         .ok_or_else(|| anyhow!("expected linked project"))?;
 
-    assert_eq!(project.desired_php_track.as_deref(), Some("8.3"));
+    assert_eq!(project.php_runtime.track.as_deref(), Some("8.3"));
 
     Ok(())
 }
@@ -875,7 +875,7 @@ async fn project_env_reconciliation_reuses_concrete_track_for_latest_php() -> Re
     let resolved = Database::open(&paths)?
         .project_by_id(&project.id)?
         .ok_or_else(|| anyhow!("expected linked project"))?;
-    assert_eq!(resolved.desired_php_track.as_deref(), Some("8.4"));
+    assert_eq!(resolved.php_runtime.track.as_deref(), Some("8.4"));
     seed_manifest(&paths, "8.3")?;
     run_project_reconciliation(&paths, &project).await?;
 
@@ -884,7 +884,7 @@ async fn project_env_reconciliation_reuses_concrete_track_for_latest_php() -> Re
         .project_by_id(&project.id)?
         .ok_or_else(|| anyhow!("expected linked project"))?;
 
-    assert_eq!(project.desired_php_track.as_deref(), Some("8.4"));
+    assert_eq!(project.php_runtime.track.as_deref(), Some("8.4"));
 
     Ok(())
 }
@@ -914,7 +914,6 @@ async fn project_env_reconciliation_persists_default_php_track_when_config_omits
         let resolved = database
             .project_by_id(&project.id)?
             .ok_or_else(|| anyhow!("expected linked project"))?;
-        assert_eq!(resolved.desired_php_track.as_deref(), Some("8.0"));
         assert_eq!(resolved.php_runtime.track.as_deref(), Some("8.0"));
         let job = latest_job(&database, &format!("project:{}", project.id))?;
         assert_eq!(job.status, state::JobStatus::Succeeded);
@@ -1515,7 +1514,7 @@ async fn project_env_reconciliation_uses_global_php_default_for_extension_only_c
         .project_by_id(&project.id)?
         .ok_or_else(|| anyhow!("expected linked project"))?;
 
-    assert_eq!(project.desired_php_track.as_deref(), Some("8.3"));
+    assert_eq!(project.php_runtime.track.as_deref(), Some("8.3"));
     assert_eq!(
         project.php_runtime.requested_extensions,
         vec!["redis".to_string()]
@@ -1762,7 +1761,7 @@ fn update_project_primary_hostname(
         original_path: project.original_path.clone(),
         primary_hostname: primary_hostname.to_string(),
         config_path: project.config_path.clone(),
-        desired_php_track: project.desired_php_track.clone(),
+        desired_php_track: project.php_runtime.track.clone(),
     })?;
 
     Ok(result.project)

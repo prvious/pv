@@ -1590,7 +1590,7 @@ fn plan_gateway_projects(
         append_runtime_project(
             &mut database,
             &mut workers,
-            runtime.track,
+            runtime.selection.track,
             runtime.runtime_key,
             RuntimeProject {
                 id: project.id,

@@ -456,7 +456,6 @@ pub struct ProjectRecord {
     pub original_path: Utf8PathBuf,
     pub primary_hostname: Option<String>,
     pub config_path: Utf8PathBuf,
-    pub desired_php_track: Option<String>,
     pub php_runtime: ProjectPhpRuntimeRecord,
     pub created_at: String,
     pub updated_at: String,
@@ -3968,7 +3967,7 @@ fn project_matches_input(
                 .then_some(input.primary_hostname.as_str())
         && project.mode == mode
         && project.config_path == input.config_path
-        && project.desired_php_track == input.desired_php_track
+        && project.php_runtime.track == input.desired_php_track
 }
 
 fn insert_project_in_transaction(
@@ -4632,8 +4631,7 @@ fn runtime_observed_state_from_row(
 
 fn project_from_row(connection: &Connection, row: &Row<'_>) -> Result<ProjectRecord, StateError> {
     let id: String = row.get(0)?;
-    let desired_php_track: Option<String> = row.get(5)?;
-    let php_runtime = project_php_runtime_for_project(connection, &id, desired_php_track.clone())?;
+    let php_runtime = project_php_runtime_for_project(connection, &id, row.get(5)?)?;
     let path = Utf8PathBuf::from(row.get::<_, String>(1)?);
     let original_path = row
         .get::<_, Option<String>>(2)?
@@ -4661,7 +4659,6 @@ fn project_from_row(connection: &Connection, row: &Row<'_>) -> Result<ProjectRec
         original_path,
         primary_hostname: (!is_internal_project_hostname(&hostname)).then_some(hostname),
         config_path,
-        desired_php_track,
         php_runtime,
         created_at: row.get(6)?,
         updated_at: row.get(7)?,

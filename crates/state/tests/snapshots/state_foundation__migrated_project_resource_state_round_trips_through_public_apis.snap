@@ -46,9 +46,6 @@ expression: "(before, after)"
                     "acme.test",
                 ),
                 config_path: "<tempdir>/acme/pv.yml",
-                desired_php_track: Some(
-                    "8.4",
-                ),
                 php_runtime: ProjectPhpRuntimeRecord {
                     track: Some(
                         "8.4",
@@ -93,9 +90,6 @@ expression: "(before, after)"
                     "acme.test",
                 ),
                 config_path: "<tempdir>/acme/pv.yml",
-                desired_php_track: Some(
-                    "8.4",
-                ),
                 php_runtime: ProjectPhpRuntimeRecord {
                     track: Some(
                         "8.4",
@@ -120,9 +114,6 @@ expression: "(before, after)"
                     "acme.test",
                 ),
                 config_path: "<tempdir>/acme/pv.yml",
-                desired_php_track: Some(
-                    "8.4",
-                ),
                 php_runtime: ProjectPhpRuntimeRecord {
                     track: Some(
                         "8.4",

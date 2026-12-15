@@ -2899,7 +2899,7 @@ mod tests {
     use resources::{ManagedResourceCommandError, ResourceHttpClient, ResourcesError};
     use rusqlite::{Connection, Error as SqliteError};
     use serde_json::json;
-    use state::testing::{project_input, test_home};
+    use state::testing::{php_runtime_input, project_input, test_home};
     use state::{
         Database, JobDiagnosticSubject, JobRecord, JobStatus, JobsLock, LinkProjectInput,
         ManagedResourceDesiredState, PortRequest, ProjectEnvObservedStatus,
@@ -3898,12 +3898,7 @@ mod tests {
             if mode == served {
                 database.replace_project_php_runtime(
                     &project.id,
-                    Some(&ProjectPhpRuntimeInput {
-                        track: PHP_TEST_TRACK.to_owned(),
-                        requested_extensions: Vec::new(),
-                        loaded_extensions: Vec::new(),
-                        ignored_extensions: Vec::new(),
-                    }),
+                    Some(&php_runtime_input(PHP_TEST_TRACK, &[])),
                 )?;
                 if installed {
                     database.record_managed_resource_track_installed(
@@ -5177,12 +5172,7 @@ mod tests {
         )?;
         database.replace_project_php_runtime(
             &linked.project.id,
-            Some(&ProjectPhpRuntimeInput {
-                track: "8.5".to_owned(),
-                requested_extensions: vec!["redis".to_owned()],
-                loaded_extensions: vec!["redis".to_owned()],
-                ignored_extensions: Vec::new(),
-            }),
+            Some(&php_runtime_input("8.5", &["redis"])),
         )?;
         let projects_before = database.projects()?;
         let tracks_before = database.managed_resource_tracks()?;
@@ -5281,7 +5271,7 @@ mod tests {
             let project = database
                 .project_by_id(&linked.project.id)?
                 .ok_or_else(|| anyhow::anyhow!("expected linked Project"))?;
-            applied_tracks.push((name, project.desired_php_track, project.php_runtime.track));
+            applied_tracks.push((name, project.php_runtime.track));
         }
         assert_debug_snapshot!(applied_tracks, @r#"
         [
@@ -5290,15 +5280,9 @@ mod tests {
                 Some(
                     "8.4",
                 ),
-                Some(
-                    "8.4",
-                ),
             ),
             (
                 "latest",
-                Some(
-                    "8.5",
-                ),
                 Some(
                     "8.5",
                 ),

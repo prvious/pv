@@ -67,9 +67,6 @@ expression: snapshot
         original_path: "<tempdir>/Resource Project",
         primary_hostname: None,
         config_path: "<tempdir>/Resource Project/pv.yml",
-        desired_php_track: Some(
-            "8.4",
-        ),
         php_runtime: ProjectPhpRuntimeRecord {
             track: Some(
                 "8.4",
