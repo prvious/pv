@@ -11,8 +11,8 @@ use resources::testing::{
     archive_bytes, manifest_with_resources, single_track,
 };
 use resources::{
-    ArtifactInstall, ArtifactInstaller, ArtifactManifest, ResourcesError, TargetPlatform,
-    TrackName, redis_adapter,
+    ArtifactInstall, ArtifactInstaller, ArtifactManifest, ResourceAdapter, ResourcesError,
+    TargetPlatform, TrackName,
 };
 use tar::EntryType;
 
@@ -21,7 +21,8 @@ fn install_archive(
     version: &str,
     archive: &Utf8Path,
 ) -> resources::Result<ArtifactInstall> {
-    let adapter = redis_adapter()?;
+    let target = TargetPlatform::new("darwin-arm64")?;
+    let adapter = ResourceAdapter::for_target("redis", target)?;
     let track = TrackName::new("7.2")?;
     let artifact = FixtureArtifact::new("redis", version, "darwin-arm64", "bin/redis-server");
     let manifest = ArtifactManifest::parse(&manifest_with_resources(&[single_track(
@@ -29,11 +30,7 @@ fn install_archive(
         "7.2",
         &[&artifact],
     )]))?;
-    let selected = manifest.select_latest(
-        adapter.resource_name(),
-        &track,
-        TargetPlatform::new("darwin-arm64")?,
-    )?;
+    let selected = manifest.select_latest(adapter.resource_name(), &track, target)?;
     ArtifactInstaller::new(root.join("resources")).install(
         &adapter,
         &track,

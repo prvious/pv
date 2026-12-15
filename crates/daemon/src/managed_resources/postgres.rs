@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use camino::Utf8Path;
 use platform::clock;
-use resources::{TargetPlatform, ensure_postgres_user_config, postgres_user_config};
+use resources::{ensure_postgres_user_config, postgres_user_config};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgRow;
 use sqlx::{Connection, FromRow, PgConnection};
@@ -46,9 +46,7 @@ const USER_SETTING_ERRORS: &str = concat!(
 type PostgresCheckCommand = tokio::process::Command;
 
 #[derive(Clone, Debug)]
-pub(crate) struct PostgresRuntimeAdapter {
-    target_platform: TargetPlatform,
-}
+pub(crate) struct PostgresRuntimeAdapter;
 
 pub(super) async fn check_restart_config(
     paths: &PvPaths,
@@ -167,20 +165,10 @@ where
     .and_then(|result| result.map_err(|error| error.to_string()))
 }
 
-impl PostgresRuntimeAdapter {
-    pub(crate) fn new(target_platform: TargetPlatform) -> Self {
-        Self { target_platform }
-    }
-}
-
 #[async_trait]
 impl ManagedResourceRuntimeAdapter for PostgresRuntimeAdapter {
     fn resource_name(&self) -> &'static str {
         "postgres"
-    }
-
-    fn artifact_adapter(&self) -> Result<resources::ResourceAdapter, DaemonError> {
-        resources::postgres_adapter(self.target_platform).map_err(Into::into)
     }
 
     fn port_specs(&self) -> &[(&str, u16)] {
@@ -220,10 +208,9 @@ impl ManagedResourceRuntimeAdapter for PostgresRuntimeAdapter {
             config_fingerprint: Some(format!("sha256:v1:{:x}", Sha256::digest(&config))),
             ..context.process_spec(
                 paths,
-                &self.artifact_adapter()?,
                 paths.resource_runtime_config(&context.resource_name, &context.track),
                 arguments,
-            )
+            )?
         })
     }
 

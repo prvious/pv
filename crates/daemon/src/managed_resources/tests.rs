@@ -38,7 +38,7 @@ use pv_fake::{
 };
 use regex::escape;
 use resources::testing::{ScriptedClient, manifest_with_resources as manifest};
-use resources::{ManagedResourceCommandError, ResourceAdapter, ResourcesError, TargetPlatform};
+use resources::{ManagedResourceCommandError, ResourcesError, TargetPlatform};
 use rusqlite::{Connection, TransactionBehavior};
 use serde::Deserialize;
 
@@ -3556,10 +3556,6 @@ impl ManagedResourceRuntimeAdapter for SqlFixture {
         "mysql"
     }
 
-    fn artifact_adapter(&self) -> Result<ResourceAdapter, DaemonError> {
-        Ok(resources::mysql_adapter()?)
-    }
-
     fn port_specs(&self) -> &[(&str, u16)] {
         &[("mysql", 3306)]
     }
@@ -3594,7 +3590,7 @@ impl ManagedResourceRuntimeAdapter for SqlFixture {
         }
         let config_path = paths.resource_runtime_config(&context.resource_name, &context.track);
         state::fs::write_sensitive_file(&config_path, "{}")?;
-        Ok(context.process_spec(paths, &self.artifact_adapter()?, config_path, Vec::new()))
+        context.process_spec(paths, config_path, Vec::new())
     }
 
     fn readiness(

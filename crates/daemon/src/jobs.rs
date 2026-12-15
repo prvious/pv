@@ -2521,6 +2521,7 @@ mod tests {
     use pv_fake::{Persona, write_fixture};
     use resources::testing::{
         ObservedClient, Request, ScriptedClient, manifest_with_resources as manifest,
+        write_php_extensions,
     };
     use resources::{ManagedResourceCommandError, ResourcesError};
     use rusqlite::{Connection, Error as SqliteError};
@@ -6577,11 +6578,7 @@ mod tests {
     fn php_archive(tempdir: &Utf8Path, name: &str) -> anyhow::Result<TestArtifact> {
         let root = tempdir.join(name);
         write_stub(&root.join("bin").join(name))?;
-        write_fixture(
-            &root.join("share/pv/php-extensions.json"),
-            r#"[{"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"}]"#,
-        )?;
-        state::fs::create_new_file(&root.join("lib/php/extensions/redis.so"))?;
+        write_php_extensions(&root, "lib/php/extensions", &["redis"])?;
         TestArtifact::from_directory(name, PHP_TEST_TRACK, PHP_TEST_ARTIFACT_VERSION, &root)
     }
 

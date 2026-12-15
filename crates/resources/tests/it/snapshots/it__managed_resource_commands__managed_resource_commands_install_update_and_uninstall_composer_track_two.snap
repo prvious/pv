@@ -1,6 +1,6 @@
 ---
 source: crates/resources/tests/it/managed_resource_commands.rs
-expression: "(installed, updated, state_after_uninstall,)"
+expression: "(installed, updated, listed_after_update, byte_downloads_during_update,\nstate_after_uninstall)"
 ---
 (
     ManagedResourceInstall {
@@ -40,6 +40,23 @@ expression: "(installed, updated, state_after_uninstall,)"
         ],
         blocked_tracks: [],
     },
+    [
+        ManagedResourceTrack {
+            resource_name: ResourceName("composer"),
+            track: TrackName("1"),
+            installed_version: ArtifactVersion("1.0.0-pv1"),
+            current_artifact_path: "<tempdir>/home/.pv/resources/composer/1/releases/1.0.0-pv1",
+            usage_count: 0,
+        },
+        ManagedResourceTrack {
+            resource_name: ResourceName("composer"),
+            track: TrackName("2"),
+            installed_version: ArtifactVersion("2.8.1-pv1"),
+            current_artifact_path: "<tempdir>/home/.pv/resources/composer/2/releases/2.8.1-pv1",
+            usage_count: 0,
+        },
+    ],
+    1,
     [
         ManagedResourceTrackRecord {
             resource_name: "composer",

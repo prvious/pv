@@ -23,7 +23,7 @@ use insta::{Settings, allow_duplicates, assert_debug_snapshot};
 use platform::clock::{self, Limit, real};
 use pv_fake::{FakeSettings, GatewayListeners, Persona, write_fixture};
 use pv_fs::{file_mode, set_mode};
-use resources::testing::manifest_with_resources;
+use resources::testing::{manifest_with_resources, write_php_extensions};
 use resources::{PHP_TRACK_DEFAULT_INI, ResourcesError, php_track_defaults};
 use serde_json::{Value, json};
 use state::testing::{php_runtime_input, project_input, relink_input, rendered_project, test_home};
@@ -3660,12 +3660,7 @@ fn record_extension_artifact(
     release: &Utf8Path,
     extensions: &[&str],
 ) -> Result<()> {
-    let directory = format!("lib/{resource}/extensions");
-    let metadata = extension_metadata(extensions, &directory)?;
-    write_fixture(&release.join("share/pv/php-extensions.json"), &metadata)?;
-    for extension in extensions {
-        write_fixture(&release.join(format!("{directory}/{extension}.so")), "")?;
-    }
+    write_php_extensions(release, &format!("lib/{resource}/extensions"), extensions)?;
     Database::open(paths)?.record_managed_resource_track_installed(
         resource,
         track,
@@ -3673,21 +3668,6 @@ fn record_extension_artifact(
         release,
     )?;
     Ok(())
-}
-
-fn extension_metadata(extensions: &[&str], directory: &str) -> Result<String> {
-    let modules = extensions
-        .iter()
-        .map(|extension| {
-            json!({
-                "name": extension,
-                "load_kind": if *extension == "xdebug" { "zend_extension" } else { "extension" },
-                "path": format!("{directory}/{extension}.so"),
-            })
-        })
-        .collect::<Vec<_>>();
-
-    Ok(serde_json::to_string(&modules)?)
 }
 
 fn assign_worker_ports<'a>(

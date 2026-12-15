@@ -4,7 +4,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use daemon::DaemonError;
-use resources::{ManagedResourceUninstallOptions, ResourceName, TrackName, TrackSelector};
+use resources::{
+    ManagedResourceUninstallOptions, ResourceAdapter, ResourceName, TrackName, TrackSelector,
+};
 use serde::Serialize;
 use state::{Database, PortAssignment, PortOwner, RuntimeObservedStatus, RuntimeSubject};
 
@@ -18,25 +20,23 @@ use crate::output::{Line, Mark, Streams, Table, display_resource};
 use crate::progress::DownloadProgressRenderer;
 use crate::prompt;
 
-type Adapter = fn(resources::TargetPlatform) -> resources::Result<resources::ResourceAdapter>;
-
 #[derive(Clone, Copy)]
 pub(super) enum Service {
     Php,
-    Backing(&'static str, Adapter),
+    Backing(&'static str),
 }
 
-pub(super) const MAILPIT: Service = Service::Backing("mailpit", |_| resources::mailpit_adapter());
-pub(super) const MYSQL: Service = Service::Backing("mysql", |_| resources::mysql_adapter());
-pub(super) const POSTGRES: Service = Service::Backing("postgres", resources::postgres_adapter);
-pub(super) const REDIS: Service = Service::Backing("redis", |_| resources::redis_adapter());
-pub(super) const RUSTFS: Service = Service::Backing("rustfs", |_| resources::rustfs_adapter());
+pub(super) const MAILPIT: Service = Service::Backing("mailpit");
+pub(super) const MYSQL: Service = Service::Backing("mysql");
+pub(super) const POSTGRES: Service = Service::Backing("postgres");
+pub(super) const REDIS: Service = Service::Backing("redis");
+pub(super) const RUSTFS: Service = Service::Backing("rustfs");
 
 impl Service {
     fn name(self) -> &'static str {
         match self {
             Self::Php => "php",
-            Self::Backing(name, _) => name,
+            Self::Backing(name) => name,
         }
     }
 
@@ -95,13 +95,14 @@ impl Service {
                 )?;
                 super::write_php_install(&pair, PhpAction::Install, streams)?;
             }
-            Self::Backing(_, adapter) => {
+            Self::Backing(name) => {
                 let installed = download_resource(
                     &paths,
                     environment,
                     &mut streams.err,
                     |commands, client, progress| {
-                        let adapter = adapter(commands.target_platform())?;
+                        let adapter =
+                            ResourceAdapter::for_target(name, commands.target_platform())?;
                         Ok(commands.install_with_progress(&adapter, selector, client, progress)?)
                     },
                 )?;
@@ -126,9 +127,11 @@ impl Service {
             |commands, client, progress| {
                 Ok(match self {
                     Self::Php => commands.update_php_pairs(client, progress)?,
-                    Self::Backing(_, adapter) => {
-                        commands.update(&adapter(commands.target_platform())?, client, progress)?
-                    }
+                    Self::Backing(name) => commands.update(
+                        &ResourceAdapter::for_target(name, commands.target_platform())?,
+                        client,
+                        progress,
+                    )?,
                 })
             },
         )?;

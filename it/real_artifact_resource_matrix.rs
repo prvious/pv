@@ -1,13 +1,12 @@
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use camino::Utf8Path;
 use platform::clock::real;
 use pv_fake::real_artifact_manifest_url;
 use resources::{
     ArtifactManifestCache, ManagedResourceCommands, NoDownloadProgress, ResourceAdapter,
-    TargetPlatform, TrackName, TrackSelector, composer_adapter, frankenphp_adapter,
-    mailpit_adapter, mysql_adapter, php_adapter, postgres_adapter, redis_adapter, rustfs_adapter,
+    TargetPlatform, TrackName, TrackSelector,
 };
 use state::testing::{project_input, test_home};
 use state::{
@@ -16,63 +15,16 @@ use state::{
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(600);
-const SETUP_DEFAULTS: &[SetupDefault] = &[
-    SetupDefault {
-        resource: "composer",
-        track: "2",
-        adapter: composer_adapter,
-        darwin_amd64_required: true,
-    },
-    SetupDefault {
-        resource: "frankenphp",
-        track: "8.5",
-        adapter: frankenphp_adapter,
-        darwin_amd64_required: false,
-    },
-    SetupDefault {
-        resource: "mailpit",
-        track: "1",
-        adapter: mailpit_adapter,
-        darwin_amd64_required: true,
-    },
-    SetupDefault {
-        resource: "mysql",
-        track: "8.4",
-        adapter: mysql_adapter,
-        darwin_amd64_required: true,
-    },
-    SetupDefault {
-        resource: "php",
-        track: "8.5",
-        adapter: php_adapter,
-        darwin_amd64_required: false,
-    },
-    SetupDefault {
-        resource: "postgres",
-        track: "18",
-        adapter: || postgres_adapter(TargetPlatform::current()?),
-        darwin_amd64_required: true,
-    },
-    SetupDefault {
-        resource: "redis",
-        track: "8.8",
-        adapter: redis_adapter,
-        darwin_amd64_required: true,
-    },
-    SetupDefault {
-        resource: "rustfs",
-        track: "1",
-        adapter: rustfs_adapter,
-        darwin_amd64_required: true,
-    },
+const SETUP_DEFAULTS: &[(&str, &str)] = &[
+    ("composer", "2"),
+    ("frankenphp", "8.5"),
+    ("mailpit", "1"),
+    ("mysql", "8.4"),
+    ("php", "8.5"),
+    ("postgres", "18"),
+    ("redis", "8.8"),
+    ("rustfs", "1"),
 ];
-
-struct SetupDefault {
-    resource: &'static str,
-    track: &'static str,
-    adapter: fn() -> resources::Result<ResourceAdapter>,
-    darwin_amd64_required: bool,
-}
 
 #[tokio::test]
 #[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
@@ -86,21 +38,17 @@ async fn real_artifact_manifest_contains_setup_defaults_for_current_platform() -
         ArtifactManifestCache::new(paths.downloads()).refresh_latest(&manifest_url, &client)?;
     let target = TargetPlatform::current()?;
 
-    for default in SETUP_DEFAULTS {
-        if skip_unstable_darwin_amd64_default(default, target) {
+    for &(name, version) in SETUP_DEFAULTS {
+        if target == TargetPlatform::DarwinAmd64 && matches!(name, "php" | "frankenphp") {
             continue;
         }
-
-        let adapter = (default.adapter)()?;
-        let track = TrackName::new(default.track)?;
+        let adapter = ResourceAdapter::for_target(name, target)?;
+        let track = TrackName::new(version)?;
         refresh
             .manifest()
             .select_latest(adapter.resource_name(), &track, target)
             .with_context(|| {
-                format!(
-                    "manifest is missing setup default {} track {} for {:?}",
-                    default.resource, default.track, target
-                )
+                format!("manifest is missing setup default {name} track {track} for {target:?}")
             })?;
     }
 
@@ -117,23 +65,14 @@ async fn real_artifact_resource_matrix_smokes_backing_services_and_composer() ->
     let (tempdir, paths) = test_home()?;
     pv_fake::install_monitor(&paths)?;
     let client = resources::UreqResourceHttpClient::new();
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), manifest_url, TargetPlatform::current()?);
-
-    let mysql = commands.install(&mysql_adapter()?, setup_track_selector("mysql")?, &client)?;
-    let postgres = commands.install(
-        &postgres_adapter(TargetPlatform::current()?)?,
-        setup_track_selector("postgres")?,
-        &client,
-    )?;
-    let redis = commands.install(&redis_adapter()?, setup_track_selector("redis")?, &client)?;
-    let mailpit = commands.install(
-        &mailpit_adapter()?,
-        setup_track_selector("mailpit")?,
-        &client,
-    )?;
-    let rustfs = commands.install(&rustfs_adapter()?, setup_track_selector("rustfs")?, &client)?;
-    let with_composer = TargetPlatform::current()? != TargetPlatform::DarwinAmd64;
+    let target = TargetPlatform::current()?;
+    let commands = ManagedResourceCommands::new(paths.clone(), manifest_url, target);
+    for name in ["mysql", "postgres", "redis", "mailpit", "rustfs"] {
+        let adapter = ResourceAdapter::for_target(name, target)?;
+        let installed = commands.install(&adapter, setup_track_selector(name)?, &client)?;
+        assert_eq!(installed.track().as_str(), setup_track(name)?);
+    }
+    let with_composer = target != TargetPlatform::DarwinAmd64;
     if with_composer {
         commands.install_composer_with_php_pair(
             setup_track_selector("php")?,
@@ -142,21 +81,14 @@ async fn real_artifact_resource_matrix_smokes_backing_services_and_composer() ->
         )?;
     }
 
-    let project = link_resource_matrix_project(
-        &paths,
-        &tempdir.path().join("project"),
-        mysql.track().as_str(),
-        postgres.track().as_str(),
-        redis.track().as_str(),
-        mailpit.track().as_str(),
-        rustfs.track().as_str(),
-    )?;
+    let project = link_resource_matrix_project(&paths, &tempdir.path().join("project"))?;
+    let scope = format!("project:{}", project.id);
     pv_fake::seed_local_ca(&paths)?;
     pv_fake::seed_dns_port(&paths)?;
     pv_fake::file_events::wait_for_file_events_before_now().await?;
     let daemon = daemon::RunningDaemon::start(paths.clone(), crate::test_host()?).await?;
     let result = real::timeout(TEST_TIMEOUT, async {
-        run_reconciliation_job(&paths, &format!("project:{}", project.id)).await?;
+        run_reconciliation_job(&paths, &scope).await?;
         assert_resource_matrix_evidence(&paths, &project)?;
         if with_composer {
             run_composer_shim(&paths).await?;
@@ -168,75 +100,37 @@ async fn real_artifact_resource_matrix_smokes_backing_services_and_composer() ->
     .and_then(|result| result);
 
     let demand_cleanup = async {
-        write_project_config(
-            &project,
+        state::fs::write_sensitive_file(
+            &project.config_path,
             r#"env:
   APP_URL: "${url}"
 "#,
         )?;
-        real::timeout(
-            TEST_TIMEOUT,
-            run_reconciliation_job(&paths, &format!("project:{}", project.id)),
-        )
-        .await
-        .context("cleanup reconciliation timed out")??;
+        real::timeout(TEST_TIMEOUT, run_reconciliation_job(&paths, &scope))
+            .await
+            .context("cleanup reconciliation timed out")??;
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    let daemon_cleanup = daemon.shutdown().await;
-
-    preserve_primary_result_with_cleanup(
-        result,
-        [
-            ("demand cleanup", demand_cleanup),
-            (
-                "daemon shutdown",
-                daemon_cleanup.map_err(anyhow::Error::from),
-            ),
-        ],
-    )
-}
-
-fn preserve_primary_result_with_cleanup<const N: usize>(
-    result: Result<()>,
-    cleanup_results: [(&'static str, Result<()>); N],
-) -> Result<()> {
-    let cleanup_context = cleanup_failure_context(cleanup_results);
-    match (result, cleanup_context) {
-        (Ok(()), None) => Ok(()),
-        (Ok(()), Some(cleanup_context)) => bail!("{cleanup_context}"),
-        (Err(error), None) => Err(error),
-        (Err(error), Some(cleanup_context)) => Err(error.context(cleanup_context)),
-    }
-}
-
-fn cleanup_failure_context<const N: usize>(
-    cleanup_results: [(&'static str, Result<()>); N],
-) -> Option<String> {
-    let failures = cleanup_results
-        .into_iter()
-        .filter_map(|(label, result)| result.err().map(|error| format!("{label}: {error:#}")))
-        .collect::<Vec<_>>();
+    let shutdown = daemon.shutdown().await.map_err(anyhow::Error::from);
+    let failures = [
+        ("demand cleanup", demand_cleanup),
+        ("daemon shutdown", shutdown),
+    ]
+    .into_iter()
+    .filter_map(|(label, outcome)| outcome.err().map(|error| format!("{label}: {error:#}")))
+    .collect::<Vec<_>>();
     if failures.is_empty() {
-        None
-    } else {
-        Some(format!("cleanup also failed:\n{}", failures.join("\n")))
+        return result;
+    }
+    let cleanup = format!("cleanup also failed:\n{}", failures.join("\n"));
+    match result {
+        Ok(()) => bail!("{cleanup}"),
+        Err(error) => Err(error.context(cleanup)),
     }
 }
 
-fn skip_unstable_darwin_amd64_default(default: &SetupDefault, target: TargetPlatform) -> bool {
-    target == TargetPlatform::DarwinAmd64 && !default.darwin_amd64_required
-}
-
-fn link_resource_matrix_project(
-    paths: &PvPaths,
-    project_path: &Utf8Path,
-    mysql_track: &str,
-    postgres_track: &str,
-    redis_track: &str,
-    mailpit_track: &str,
-    rustfs_track: &str,
-) -> Result<ProjectRecord> {
+fn link_resource_matrix_project(paths: &PvPaths, project_path: &Utf8Path) -> Result<ProjectRecord> {
     let config = format!(
         r#"env:
   APP_URL: "${{url}}"
@@ -294,7 +188,12 @@ rustfs:
         AWS_ACCESS_KEY_ID: "${{access_key}}"
         AWS_SECRET_ACCESS_KEY: "${{secret_key}}"
         AWS_URL: "${{url}}"
-"#
+"#,
+        mysql_track = setup_track("mysql")?,
+        postgres_track = setup_track("postgres")?,
+        redis_track = setup_track("redis")?,
+        mailpit_track = setup_track("mailpit")?,
+        rustfs_track = setup_track("rustfs")?,
     );
 
     state::fs::write_sensitive_file(&project_path.join("pv.yml"), &config)?;
@@ -306,12 +205,6 @@ rustfs:
     ))?;
 
     Ok(result.project)
-}
-
-fn write_project_config(project: &ProjectRecord, config: &str) -> Result<()> {
-    state::fs::write_sensitive_file(&project.config_path, config)?;
-
-    Ok(())
 }
 
 fn assert_resource_matrix_evidence(paths: &PvPaths, project: &ProjectRecord) -> Result<()> {
@@ -327,13 +220,23 @@ fn assert_resource_matrix_evidence(paths: &PvPaths, project: &ProjectRecord) -> 
         "AWS_BUCKET=project-uploads",
         "AWS_ENDPOINT=http://127.0.0.1:",
     ] {
-        assert_dotenv_contains(&dotenv, expected)?;
+        ensure!(
+            dotenv.contains(expected),
+            "expected .env to contain `{expected}`; .env content redacted"
+        );
     }
 
-    assert_ready_allocations(&database, &project.id, "mysql", 1)?;
-    assert_ready_allocations(&database, &project.id, "postgres", 1)?;
-    assert_ready_allocations(&database, &project.id, "redis", 1)?;
-    assert_ready_allocations(&database, &project.id, "rustfs", 1)?;
+    for name in ["mysql", "postgres", "redis", "rustfs"] {
+        let allocations = database.resource_allocations(&project.id, name)?;
+        let ready = allocations
+            .iter()
+            .filter(|allocation| allocation.status == ResourceAllocationStatus::Ready)
+            .count();
+        ensure!(
+            ready == 1,
+            "expected one ready `{name}` allocation, got {ready}: {allocations:#?}"
+        );
+    }
 
     let runtime_states = database.runtime_observed_states()?;
     for resource in ["mailpit", "mysql", "postgres", "redis", "rustfs"] {
@@ -356,19 +259,10 @@ fn assert_resource_matrix_evidence(paths: &PvPaths, project: &ProjectRecord) -> 
     Ok(())
 }
 
-fn assert_dotenv_contains(dotenv: &str, expected: &str) -> Result<()> {
-    if dotenv.contains(expected) {
-        return Ok(());
-    }
-
-    bail!("expected .env to contain `{expected}`; .env content redacted");
-}
-
 fn setup_track(resource: &str) -> Result<&'static str> {
     SETUP_DEFAULTS
         .iter()
-        .find(|default| default.resource == resource)
-        .map(|default| default.track)
+        .find_map(|&(name, track)| (name == resource).then_some(track))
         .with_context(|| format!("unknown setup resource `{resource}`"))
 }
 
@@ -376,27 +270,6 @@ fn setup_track_selector(resource: &str) -> Result<TrackSelector> {
     Ok(TrackSelector::Track(TrackName::new(setup_track(
         resource,
     )?)?))
-}
-
-fn assert_ready_allocations(
-    database: &Database,
-    project_id: &str,
-    resource: &str,
-    expected_count: usize,
-) -> Result<()> {
-    let allocations = database.resource_allocations(project_id, resource)?;
-    let ready_count = allocations
-        .iter()
-        .filter(|allocation| allocation.status == ResourceAllocationStatus::Ready)
-        .count();
-
-    if ready_count != expected_count {
-        bail!(
-            "expected {expected_count} ready `{resource}` allocation(s), got {ready_count}: {allocations:#?}"
-        );
-    }
-
-    Ok(())
 }
 
 async fn run_reconciliation_job(paths: &PvPaths, scope: &str) -> Result<()> {

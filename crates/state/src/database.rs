@@ -644,18 +644,17 @@ pub struct RuntimeObservedStateRecord {
 
 pub fn php_runtime_key(track: &str, loaded_extensions: &[String]) -> Result<String, StateError> {
     validate_project_php_track(track)?;
-    for extension in loaded_extensions {
-        validate_php_extension_identity(extension)?;
-    }
+    PhpExtensions::Loaded.validate(loaded_extensions)?;
+    let mut names: Vec<_> = loaded_extensions.iter().map(String::as_str).collect();
+    names.sort_unstable();
+    names.dedup();
 
-    let mut loaded_extensions = loaded_extensions.to_vec();
-    loaded_extensions.sort();
-    loaded_extensions.dedup();
-    if loaded_extensions.is_empty() {
-        return Ok(track.to_string());
+    let mut key = track.to_owned();
+    for name in names {
+        key.push('+');
+        key.push_str(name);
     }
-
-    Ok(format!("{track}+{}", loaded_extensions.join("+")))
+    Ok(key)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1795,7 +1794,7 @@ impl Database {
         for row in rows {
             let (project_id, track, loaded_extensions_json) = row?;
             let loaded_extensions =
-                parse_runtime_extension_json(&project_id, "loaded", &loaded_extensions_json)?;
+                PhpExtensions::Loaded.parse(&project_id, &loaded_extensions_json)?;
             if php_runtime_key(&track, &loaded_extensions)? == runtime_key {
                 return Ok(true);
             }
@@ -2761,9 +2760,11 @@ fn project_php_runtime_database_values(
 
             Ok(ProjectPhpRuntimeDatabaseValues {
                 track: Some(runtime.track.clone()),
-                requested_extensions_json: user_extension_json(&runtime.requested_extensions)?,
-                loaded_extensions_json: runtime_extension_json(&runtime.loaded_extensions)?,
-                ignored_extensions_json: user_extension_json(&runtime.ignored_extensions)?,
+                requested_extensions_json: PhpExtensions::Requested
+                    .encode(&runtime.requested_extensions)?,
+                loaded_extensions_json: PhpExtensions::Loaded.encode(&runtime.loaded_extensions)?,
+                ignored_extensions_json: PhpExtensions::Ignored
+                    .encode(&runtime.ignored_extensions)?,
             })
         }
         None => Ok(ProjectPhpRuntimeDatabaseValues {
@@ -3523,16 +3524,11 @@ fn validate_runtime_php_track(php_track: &str) -> Result<(), StateError> {
 
 fn validate_php_runtime_key(php_runtime: &str) -> Result<(), StateError> {
     let mut parts = php_runtime.split('+');
-    let Some(track) = parts.next() else {
+    if validate_concrete_track(parts.next().unwrap_or_default()).is_err()
+        || !parts.all(identity::is_ascii_word)
+    {
         return Err(invalid_php_runtime(php_runtime));
-    };
-
-    validate_concrete_track(track).map_err(|_error| invalid_php_runtime(php_runtime))?;
-    for extension in parts {
-        validate_php_extension_identity(extension)
-            .map_err(|_error| invalid_php_runtime(php_runtime))?;
     }
-
     Ok(())
 }
 
@@ -3540,44 +3536,6 @@ fn invalid_php_runtime(php_runtime: &str) -> StateError {
     StateError::InvalidRuntimeSubject {
         kind: "php_runtime",
         value: php_runtime.to_string(),
-    }
-}
-
-fn validate_php_extension_list(extensions: &[String]) -> Result<(), StateError> {
-    for extension in extensions {
-        validate_php_extension_identity(extension)?;
-    }
-
-    Ok(())
-}
-
-fn validate_requested_php_extension_list(extensions: &[String]) -> Result<(), StateError> {
-    for extension in extensions {
-        validate_requested_php_extension(extension)?;
-    }
-
-    Ok(())
-}
-
-fn validate_requested_php_extension(extension: &str) -> Result<(), StateError> {
-    if !extension.trim().is_empty() {
-        return Ok(());
-    }
-
-    Err(StateError::InvalidRuntimeSubject {
-        kind: "php_extension",
-        value: extension.to_string(),
-    })
-}
-
-fn validate_php_extension_identity(extension: &str) -> Result<(), StateError> {
-    if identity::is_ascii_word(extension) {
-        Ok(())
-    } else {
-        Err(StateError::InvalidRuntimeSubject {
-            kind: "php_extension",
-            value: extension.to_string(),
-        })
     }
 }
 
@@ -4075,9 +4033,9 @@ fn project_from_row(row: &Row<'_>) -> Result<ProjectRecord, StateError> {
     let ignored: String = row.get(13)?;
     let php_runtime = ProjectPhpRuntimeRecord {
         track,
-        requested_extensions: parse_user_extension_json(&id, "requested", &requested)?,
-        loaded_extensions: parse_runtime_extension_json(&id, "loaded", &loaded)?,
-        ignored_extensions: parse_user_extension_json(&id, "ignored", &ignored)?,
+        requested_extensions: PhpExtensions::Requested.parse(&id, &requested)?,
+        loaded_extensions: PhpExtensions::Loaded.parse(&id, &loaded)?,
+        ignored_extensions: PhpExtensions::Ignored.parse(&id, &ignored)?,
     };
     let path = Utf8PathBuf::from(row.get::<_, String>(1)?);
     let original_path = row
@@ -4178,56 +4136,55 @@ fn validate_project_env_observed_warning_component(
     Ok(())
 }
 
-fn user_extension_json(extensions: &[String]) -> Result<String, StateError> {
-    validate_requested_php_extension_list(extensions)?;
-    serialize_extension_json(extensions)
+/// Only loaded extensions become part of a runtime key. Preserve unrecognized
+/// user requests in the requested and ignored lists so PV can explain them.
+#[derive(Clone, Copy)]
+enum PhpExtensions {
+    Requested,
+    Loaded,
+    Ignored,
 }
 
-fn runtime_extension_json(extensions: &[String]) -> Result<String, StateError> {
-    validate_php_extension_list(extensions)?;
-    serialize_extension_json(extensions)
-}
-
-fn serialize_extension_json(extensions: &[String]) -> Result<String, StateError> {
-    serde_json::to_string(extensions).map_err(|source| StateError::InvalidEnvJson {
-        context: "Project PHP runtime extensions".to_string(),
-        reason: source.to_string(),
-    })
-}
-
-fn parse_user_extension_json(
-    project_id: &str,
-    extension_kind: &str,
-    extension_json: &str,
-) -> Result<Vec<String>, StateError> {
-    let extensions = parse_extension_json(project_id, extension_kind, extension_json)?;
-    validate_requested_php_extension_list(&extensions)?;
-
-    Ok(extensions)
-}
-
-fn parse_runtime_extension_json(
-    project_id: &str,
-    extension_kind: &str,
-    extension_json: &str,
-) -> Result<Vec<String>, StateError> {
-    let extensions = parse_extension_json(project_id, extension_kind, extension_json)?;
-    validate_php_extension_list(&extensions)?;
-
-    Ok(extensions)
-}
-
-fn parse_extension_json(
-    project_id: &str,
-    extension_kind: &str,
-    extension_json: &str,
-) -> Result<Vec<String>, StateError> {
-    serde_json::from_str::<Vec<String>>(extension_json).map_err(|source| {
-        StateError::InvalidEnvJson {
-            context: format!("Project {project_id:?} PHP {extension_kind} extensions"),
-            reason: source.to_string(),
+impl PhpExtensions {
+    fn validate(self, extensions: &[String]) -> Result<(), StateError> {
+        for name in extensions {
+            let valid = match self {
+                Self::Loaded => identity::is_ascii_word(name),
+                Self::Requested | Self::Ignored => !name.trim().is_empty(),
+            };
+            if !valid {
+                return Err(StateError::InvalidRuntimeSubject {
+                    kind: "php_extension",
+                    value: name.clone(),
+                });
+            }
         }
-    })
+        Ok(())
+    }
+
+    fn encode(self, extensions: &[String]) -> Result<String, StateError> {
+        self.validate(extensions)?;
+        serde_json::to_string(extensions).map_err(|source| StateError::InvalidEnvJson {
+            context: "Project PHP runtime extensions".to_string(),
+            reason: source.to_string(),
+        })
+    }
+
+    fn parse(self, project_id: &str, json: &str) -> Result<Vec<String>, StateError> {
+        let names = serde_json::from_str::<Vec<String>>(json).map_err(|source| {
+            let kind = match self {
+                Self::Requested => "requested",
+                Self::Loaded => "loaded",
+                Self::Ignored => "ignored",
+            };
+            StateError::InvalidEnvJson {
+                context: format!("Project {project_id:?} PHP {kind} extensions"),
+                reason: source.to_string(),
+            }
+        })?;
+        self.validate(&names)?;
+        Ok(names)
+    }
 }
 
 fn serialize_env_context(context: &str, env: &EnvContextValues) -> Result<String, StateError> {

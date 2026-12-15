@@ -5,6 +5,7 @@ use crate::error::{ResourcesError, Result};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResourceDescriptor {
     pub name: &'static str,
+    pub executable: &'static str,
     aliases: &'static [&'static str],
     pub backing_service: bool,
     pub allocation_kind: Option<ResourceAllocationKind>,
@@ -12,9 +13,10 @@ pub struct ResourceDescriptor {
     pub allocation_placeholders: &'static [&'static str],
 }
 
-const fn standalone(name: &'static str) -> ResourceDescriptor {
+const fn standalone(name: &'static str, executable: &'static str) -> ResourceDescriptor {
     ResourceDescriptor {
         name,
+        executable,
         aliases: &[],
         backing_service: false,
         allocation_kind: None,
@@ -48,12 +50,13 @@ const RUSTFS_ALLOCATION_ENV_PLACEHOLDERS: &[&str] = &[
 ];
 
 static RESOURCES: &[ResourceDescriptor] = &[
-    standalone("php"),
-    standalone("frankenphp"),
-    standalone("caddy"),
-    standalone("composer"),
+    standalone("php", "bin/php"),
+    standalone("frankenphp", "bin/frankenphp"),
+    standalone("caddy", "bin/caddy"),
+    standalone("composer", "composer.phar"),
     ResourceDescriptor {
         name: "mysql",
+        executable: "bin/mysqld",
         aliases: &[],
         backing_service: true,
         allocation_kind: Some(ResourceAllocationKind::SqlDatabase),
@@ -62,6 +65,7 @@ static RESOURCES: &[ResourceDescriptor] = &[
     },
     ResourceDescriptor {
         name: "postgres",
+        executable: "bin/postgres",
         aliases: &["postgresql", "pg"],
         backing_service: true,
         allocation_kind: Some(ResourceAllocationKind::SqlDatabase),
@@ -70,6 +74,7 @@ static RESOURCES: &[ResourceDescriptor] = &[
     },
     ResourceDescriptor {
         name: "redis",
+        executable: "bin/redis-server",
         aliases: &[],
         backing_service: true,
         allocation_kind: Some(ResourceAllocationKind::RedisPrefix),
@@ -78,6 +83,7 @@ static RESOURCES: &[ResourceDescriptor] = &[
     },
     ResourceDescriptor {
         name: "mailpit",
+        executable: "bin/mailpit",
         aliases: &["mail"],
         backing_service: true,
         allocation_kind: None,
@@ -86,6 +92,7 @@ static RESOURCES: &[ResourceDescriptor] = &[
     },
     ResourceDescriptor {
         name: "rustfs",
+        executable: "bin/rustfs",
         aliases: &["s3"],
         backing_service: true,
         allocation_kind: Some(ResourceAllocationKind::RustfsBucket),

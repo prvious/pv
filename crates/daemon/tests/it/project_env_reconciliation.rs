@@ -16,8 +16,8 @@ use insta::{Settings, assert_debug_snapshot, assert_snapshot};
 use platform::GeneratedLocalCa;
 use platform::clock;
 use pv_fake::{Persona, write_fixture};
-use resources::testing::manifest_with_resources;
-use serde_json::{Value, json};
+use resources::testing::{manifest_with_resources, write_php_extensions};
+use serde_json::Value;
 use state::fs::{open_read_file, read_dir_paths, read_to_string};
 use state::testing::{env_context, project_input, relink_input, test_home};
 use state::{
@@ -633,16 +633,7 @@ async fn project_env_reconciliation_persists_php_extension_runtime() -> Result<(
             } else {
                 write_fixture(&release.join("bin/php"), "fixture executable")?;
             }
-            let mut metadata = Vec::new();
-            for extension in extensions {
-                let path = format!("lib/{resource}/{extension}.so");
-                write_fixture(&release.join(&path), "")?;
-                metadata.push(json!({"name": extension, "load_kind": "extension", "path": path}));
-            }
-            write_fixture(
-                &release.join("share/pv/php-extensions.json"),
-                &serde_json::to_string(&metadata)?,
-            )?;
+            write_php_extensions(&release, &format!("lib/{resource}"), extensions)?;
             database.record_managed_resource_track_installed(resource, "8.4", version, &release)?;
         }
         drop(database);
@@ -734,11 +725,7 @@ async fn project_env_reconciliation_prepares_cli_php_overlay() -> Result<()> {
     )?;
     let release = paths.resources().join("php/8.4/releases/8.4.8-pv1");
     write_fixture(&release.join("bin/php"), "")?;
-    write_fixture(
-        &release.join("share/pv/php-extensions.json"),
-        r#"[{"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"}]"#,
-    )?;
-    write_fixture(&release.join("lib/php/extensions/redis.so"), "")?;
+    write_php_extensions(&release, "lib/php/extensions", &["redis"])?;
     let frankenphp_release = paths
         .resources()
         .join("frankenphp/8.4/releases/8.4.8-frankenphp-pv1");

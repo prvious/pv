@@ -20,10 +20,6 @@ impl ManagedResourceRuntimeAdapter for MailpitRuntimeAdapter {
         Self::NAME
     }
 
-    fn artifact_adapter(&self) -> Result<resources::ResourceAdapter, DaemonError> {
-        resources::mailpit_adapter().map_err(Into::into)
-    }
-
     fn port_specs(&self) -> &[(&str, u16)] {
         &[("smtp", 1025), ("dashboard", 8025)]
     }
@@ -48,9 +44,8 @@ impl ManagedResourceRuntimeAdapter for MailpitRuntimeAdapter {
         state::fs::ensure_user_dir(&context.data_dir)?;
         state::fs::write_sensitive_file(&config_path, &serde_json::to_string_pretty(&config)?)?;
 
-        Ok(context.process_spec(
+        context.process_spec(
             paths,
-            &self.artifact_adapter()?,
             config_path,
             vec![
                 "--smtp".to_string(),
@@ -61,7 +56,7 @@ impl ManagedResourceRuntimeAdapter for MailpitRuntimeAdapter {
                 database_path.to_string(),
                 "--disable-version-check".to_string(),
             ],
-        ))
+        )
     }
 
     fn readiness(

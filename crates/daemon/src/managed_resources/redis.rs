@@ -31,10 +31,6 @@ impl ManagedResourceRuntimeAdapter for RedisRuntimeAdapter {
         "redis"
     }
 
-    fn artifact_adapter(&self) -> Result<resources::ResourceAdapter, DaemonError> {
-        resources::redis_adapter().map_err(Into::into)
-    }
-
     fn port_specs(&self) -> &[(&str, u16)] {
         &self.0
     }
@@ -63,7 +59,7 @@ set-proc-title no
         pv_fs::create_dir_all(&context.data_dir).map_err(|error| error.source)?;
         state::fs::write_sensitive_file(&config_path, &config)?;
 
-        Ok(context.process_spec(paths, &self.artifact_adapter()?, config_path, arguments))
+        context.process_spec(paths, config_path, arguments)
     }
 
     fn readiness(

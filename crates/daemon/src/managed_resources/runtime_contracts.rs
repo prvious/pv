@@ -13,8 +13,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::Utf8TempDir;
 use pv_fake::{Persona, real_artifact_manifest_url};
 use resources::{
-    ManagedResourceCommands, ManagedResourceInstall, ResourceAdapter, TargetPlatform,
-    TrackSelector, mysql_adapter, postgres_adapter, redis_adapter,
+    ManagedResourceCommands, ManagedResourceInstall, ResourceAdapter, TargetPlatform, TrackSelector,
 };
 use sqlx::mysql::{MySqlDatabaseError, MySqlPool};
 use sqlx::postgres::PgPool;
@@ -53,7 +52,7 @@ async fn real_redis_satisfies_the_runtime_contract() -> Result<()> {
         return Ok(());
     };
     let (_tempdir, paths) = contract_paths()?;
-    let redis = install_real_artifact(&paths, manifest_url, &redis_adapter()?)?;
+    let redis = install_real_artifact(&paths, manifest_url, "redis")?;
 
     redis_contract(
         &paths,
@@ -132,11 +131,7 @@ async fn real_postgres_satisfies_the_runtime_contract() -> Result<()> {
         return Ok(());
     };
     let (_tempdir, paths) = contract_paths()?;
-    let postgres = install_real_artifact(
-        &paths,
-        manifest_url,
-        &postgres_adapter(TargetPlatform::current()?)?,
-    )?;
+    let postgres = install_real_artifact(&paths, manifest_url, "postgres")?;
 
     postgres_contract(
         &paths,
@@ -152,7 +147,7 @@ async fn postgres_forced_exit_keeps_recovery_records() -> Result<()> {
     let (_tempdir, paths) = contract_paths()?;
     let artifact_path = fake_postgres_artifact(&paths)?;
     let port = pv_fake::port()?;
-    let adapter = super::postgres::PostgresRuntimeAdapter::new(TargetPlatform::current()?);
+    let adapter = super::postgres::PostgresRuntimeAdapter;
     let context = runtime_context(
         &paths,
         "postgres",
@@ -213,7 +208,7 @@ async fn real_mysql_satisfies_the_runtime_contract() -> Result<()> {
         return Ok(());
     };
     let (_tempdir, paths) = contract_paths()?;
-    let mysql = install_real_artifact(&paths, manifest_url, &mysql_adapter()?)?;
+    let mysql = install_real_artifact(&paths, manifest_url, "mysql")?;
 
     real_mysql_deletes_allocations(
         &paths,
@@ -339,7 +334,7 @@ async fn postgres_contract(
     artifact: Artifact,
 ) -> Result<()> {
     let [port] = pv_fake::ports()?;
-    let adapter = super::postgres::PostgresRuntimeAdapter::new(TargetPlatform::current()?);
+    let adapter = super::postgres::PostgresRuntimeAdapter;
     let context = runtime_context(
         paths,
         "postgres",
@@ -555,13 +550,13 @@ fn runtime_context<const PORTS: usize>(
 fn install_real_artifact(
     paths: &PvPaths,
     manifest_url: String,
-    adapter: &ResourceAdapter,
+    name: &str,
 ) -> Result<ManagedResourceInstall> {
     let commands =
         ManagedResourceCommands::new(paths.clone(), manifest_url, TargetPlatform::current()?);
 
     Ok(commands.install(
-        adapter,
+        &ResourceAdapter::for_target(name, commands.target_platform())?,
         TrackSelector::Latest,
         &resources::UreqResourceHttpClient::new(),
     )?)

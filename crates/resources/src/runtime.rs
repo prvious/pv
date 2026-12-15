@@ -1,6 +1,6 @@
 use camino::{Utf8Path, Utf8PathBuf};
 
-use crate::{ResourceName, ResourcesError, Result, TargetPlatform};
+use crate::{ResourceName, ResourcesError, Result, TargetPlatform, registry};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResourceAdapter {
@@ -10,6 +10,14 @@ pub struct ResourceAdapter {
 }
 
 impl ResourceAdapter {
+    pub fn for_target(name: &str, target: TargetPlatform) -> Result<Self> {
+        if name == "postgres" {
+            postgres_adapter(target)
+        } else {
+            runtime_adapter(name)
+        }
+    }
+
     pub fn executable_path(&self, release: &Utf8Path) -> Utf8PathBuf {
         release.join(self.executable_relative_path)
     }
@@ -46,39 +54,23 @@ impl ResourceAdapter {
 }
 
 pub fn php_adapter() -> Result<ResourceAdapter> {
-    runtime_adapter("php", "bin/php")
+    runtime_adapter("php")
 }
 
 pub fn frankenphp_adapter() -> Result<ResourceAdapter> {
-    runtime_adapter("frankenphp", "bin/frankenphp")
+    runtime_adapter("frankenphp")
 }
 
 pub fn caddy_adapter() -> Result<ResourceAdapter> {
-    runtime_adapter("caddy", "bin/caddy")
+    runtime_adapter("caddy")
 }
 
 pub fn composer_adapter() -> Result<ResourceAdapter> {
-    runtime_adapter("composer", "composer.phar")
+    runtime_adapter("composer")
 }
 
-pub fn mailpit_adapter() -> Result<ResourceAdapter> {
-    runtime_adapter("mailpit", "bin/mailpit")
-}
-
-pub fn redis_adapter() -> Result<ResourceAdapter> {
-    runtime_adapter("redis", "bin/redis-server")
-}
-
-pub fn rustfs_adapter() -> Result<ResourceAdapter> {
-    runtime_adapter("rustfs", "bin/rustfs")
-}
-
-pub fn mysql_adapter() -> Result<ResourceAdapter> {
-    runtime_adapter("mysql", "bin/mysqld")
-}
-
-pub fn postgres_adapter(target_platform: TargetPlatform) -> Result<ResourceAdapter> {
-    let mut adapter = runtime_adapter("postgres", "bin/postgres")?
+fn postgres_adapter(target_platform: TargetPlatform) -> Result<ResourceAdapter> {
+    let mut adapter = runtime_adapter("postgres")?
         .required_file("bin/initdb")
         .required_file("share/postgres.bki");
     for library in target_platform.openssl_library_names() {
@@ -97,13 +89,11 @@ pub fn postgres_adapter(target_platform: TargetPlatform) -> Result<ResourceAdapt
         .required_file("share/extension/sslinfo.control"))
 }
 
-fn runtime_adapter(
-    resource_name: &str,
-    executable_relative_path: &'static str,
-) -> Result<ResourceAdapter> {
+fn runtime_adapter(resource_name: &str) -> Result<ResourceAdapter> {
+    let descriptor = registry::resolve_canonical(resource_name)?;
     Ok(ResourceAdapter {
-        resource_name: ResourceName::new(resource_name)?,
-        executable_relative_path,
+        resource_name: ResourceName::new(descriptor.name)?,
+        executable_relative_path: descriptor.executable,
         required_file_relative_paths: Vec::new(),
     })
 }

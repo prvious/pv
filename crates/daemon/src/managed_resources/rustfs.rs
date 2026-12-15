@@ -39,10 +39,6 @@ impl ManagedResourceRuntimeAdapter for RustfsRuntimeAdapter {
         RESOURCE_NAME
     }
 
-    fn artifact_adapter(&self) -> Result<resources::ResourceAdapter, DaemonError> {
-        resources::rustfs_adapter().map_err(Into::into)
-    }
-
     fn port_specs(&self) -> &[(&str, u16)] {
         &self.0
     }
@@ -68,7 +64,6 @@ impl ManagedResourceRuntimeAdapter for RustfsRuntimeAdapter {
 
         let mut spec = context.process_spec(
             paths,
-            &self.artifact_adapter()?,
             config_path,
             vec![
                 "--address".to_string(),
@@ -77,7 +72,7 @@ impl ManagedResourceRuntimeAdapter for RustfsRuntimeAdapter {
                 format!("{RESOURCE_HOST}:{console_port}"),
                 context.data_dir.to_string(),
             ],
-        );
+        )?;
         spec.private_environment = process_environment(&context.env)?;
         Ok(spec)
     }

@@ -42,10 +42,6 @@ impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
         RESOURCE_NAME
     }
 
-    fn artifact_adapter(&self) -> Result<resources::ResourceAdapter, DaemonError> {
-        resources::mysql_adapter().map_err(Into::into)
-    }
-
     fn port_specs(&self) -> &[(&str, u16)] {
         &self.ports
     }
@@ -55,9 +51,7 @@ impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
         _paths: &PvPaths,
         context: &ManagedResourceRuntimeContext,
     ) -> Result<(), DaemonError> {
-        let executable = self
-            .artifact_adapter()?
-            .executable_path(&context.artifact_path);
+        let executable = context.executable()?;
         let data_dir = context.data_dir.clone();
         let artifact_path = context.artifact_path.clone();
 
@@ -74,7 +68,6 @@ impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
         paths: &PvPaths,
         context: &ManagedResourceRuntimeContext,
     ) -> Result<ProcessSpec, DaemonError> {
-        let adapter = self.artifact_adapter()?;
         let mysql_port = context.required_port(MYSQL_PORT_NAME)?;
         let run_dir = paths.run().join("resources");
         let socket_path = run_dir.join(format!("mysql-{}.sock", context.track));
@@ -99,9 +92,8 @@ impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
         )?;
         state::fs::write_sensitive_file(&config_path, &serde_json::to_string_pretty(&config)?)?;
 
-        Ok(context.process_spec(
+        context.process_spec(
             paths,
-            &adapter,
             config_path,
             vec![
                 "--no-defaults".to_string(),
@@ -120,7 +112,7 @@ impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
                 "--init-file".to_string(),
                 init_file_path.to_string(),
             ],
-        ))
+        )
     }
 
     fn readiness(

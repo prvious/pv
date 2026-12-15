@@ -13,9 +13,8 @@ use resources::{
     ArtifactDownloader, ArtifactManifest, ArtifactManifestCache, COMPOSER_TRACK,
     ManagedResourceCommandError, ManagedResourceCommands, ManagedResourceUninstallOptions,
     ManagedResourceUpdateStatus, NoDownloadProgress, PHP_TRACK_DEFAULT_INI, PhpTrackDefaults,
-    ResourceName, ResourcesError, TargetPlatform, TrackName, TrackSelector, caddy_adapter,
-    composer_adapter, frankenphp_adapter, mailpit_adapter, php_adapter, php_track_defaults,
-    redis_adapter, rustfs_adapter,
+    ResourceAdapter, ResourceName, ResourcesError, TargetPlatform, TrackName, TrackSelector,
+    caddy_adapter, composer_adapter, frankenphp_adapter, php_adapter, php_track_defaults,
 };
 use serde_json::json;
 use state::testing::test_home;
@@ -23,11 +22,13 @@ use state::{Database, PvPaths, fs};
 
 use crate::download::{RecordingDownloadProgress, ScriptedClient};
 
+const TARGET: TargetPlatform = TargetPlatform::DarwinArm64;
+
 #[test]
 fn managed_resource_commands_install_update_list_and_uninstall_redis() -> Result<()> {
     let (tempdir, paths, commands) = test_commands()?;
     let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
-    let adapter = redis_adapter()?;
+    let adapter = ResourceAdapter::for_target("redis", TARGET)?;
     let second_artifact = fixture_artifact("7.2.6-pv1", "second")?;
     let client = redis_update_client(&second_artifact)?;
 
@@ -56,8 +57,8 @@ fn managed_resource_commands_install_update_list_and_uninstall_redis() -> Result
 #[test]
 fn managed_resource_commands_install_redis_when_php_has_an_unknown_load_kind() -> Result<()> {
     let (_tempdir, _paths, commands) = test_commands()?;
-    let target = TargetPlatform::DarwinArm64;
-    let redis = redis_adapter()?;
+    let target = TARGET;
+    let redis = ResourceAdapter::for_target("redis", TARGET)?;
     let redis_artifact = fixture_artifact("7.2.5-pv1", "redis")?;
     let mut php_artifact = runtime_artifact("php", "8.4.8-pv1", "php 8.4")?;
     unknown_php_extension(&mut php_artifact);
@@ -93,14 +94,14 @@ fn managed_resource_commands_report_download_progress() -> Result<()> {
         ManagedResourceCommands::new(
             PvPaths::for_home(tempdir.path().join(home)),
             MANIFEST_URL,
-            TargetPlatform::DarwinArm64,
+            TARGET,
         )
     };
     // Start with a broken release. Progress must bracket its removal and promotion.
     let release = PvPaths::for_home(tempdir.path().join("install"))
         .resources()
         .join("redis/7.2/releases/7.2.5-pv1");
-    let adapter = redis_adapter()?;
+    let adapter = ResourceAdapter::for_target("redis", TARGET)?;
     let executable = adapter.executable_path(&release);
     fs_err::create_dir_all(&executable)?;
     let install_progress = RecordingDownloadProgress::watching(executable);
@@ -149,7 +150,7 @@ fn managed_resource_commands_report_download_progress() -> Result<()> {
 fn managed_resource_commands_install_uses_prefetched_download_snapshot_without_rehashing()
 -> Result<()> {
     let tempdir = tempdir()?;
-    let adapter = redis_adapter()?;
+    let adapter = ResourceAdapter::for_target("redis", TARGET)?;
     let artifact = fixture_artifact("7.2.5-pv1", "original")?;
     let replacement = fixture_artifact("7.2.5-pv1", "replacement")?;
     let manifest = manifest_with_artifacts(&[&artifact]);
@@ -160,8 +161,7 @@ fn managed_resource_commands_install_uses_prefetched_download_snapshot_without_r
         ("symlinked", false, true),
     ] {
         let paths = PvPaths::for_home(tempdir.path().join(home));
-        let commands =
-            ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+        let commands = ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TARGET);
         let client = ScriptedClient::default()
             .with_text(&manifest)
             .with_bytes(&artifact.bytes);
@@ -202,7 +202,7 @@ fn managed_resource_commands_install_uses_prefetched_download_snapshot_without_r
 #[test]
 fn failed_prefetched_install_does_not_record_desired_state() -> Result<()> {
     let (_tempdir, paths, commands) = test_commands()?;
-    let adapter = redis_adapter()?;
+    let adapter = ResourceAdapter::for_target("redis", TARGET)?;
     let artifact = runtime_fixture_artifact("redis", "7.2.5-pv1", "README.md", "invalid")?;
     let client = redis_client(&artifact);
     let snapshot = commands.manifest_snapshot(&client, &NoDownloadProgress)?;
@@ -293,7 +293,7 @@ fn managed_resource_commands_install_rolls_back_artifact_when_installed_state_wr
 fn managed_resource_commands_keep_installed_state_when_update_validation_fails() -> Result<()> {
     let (tempdir, _paths, commands) = test_commands()?;
     let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
-    let adapter = redis_adapter()?;
+    let adapter = ResourceAdapter::for_target("redis", TARGET)?;
     let broken_artifact = runtime_fixture_artifact("redis", "7.2.6-pv1", "README.md", "broken")?;
     let client = redis_update_client(&broken_artifact)?;
 
@@ -310,7 +310,7 @@ fn managed_resource_commands_keep_installed_state_when_update_validation_fails()
 fn managed_resource_commands_reject_update_when_current_pointer_is_missing() -> Result<()> {
     let (tempdir, paths, commands) = test_commands()?;
     let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
-    let adapter = redis_adapter()?;
+    let adapter = ResourceAdapter::for_target("redis", TARGET)?;
     let first_artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let second_artifact = fixture_artifact("8.0.1-pv1", "8.0")?;
     let first_manifest = manifest_with_artifacts(&[&first_artifact]);
@@ -365,7 +365,7 @@ fn managed_resource_commands_reject_update_when_current_pointer_is_missing() -> 
 fn managed_resource_commands_report_revoked_latest_fallback() -> Result<()> {
     let (tempdir, paths, commands) = test_commands()?;
     let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
-    let adapter = redis_adapter()?;
+    let adapter = ResourceAdapter::for_target("redis", TARGET)?;
     let fallback_artifact = fixture_artifact("7.2.6-pv1", "fallback")?;
     let revoked_artifact = fixture_artifact("7.2.7-pv1", "revoked")?.revoked("bad package");
     let manifest = manifest_with_artifacts(&[&fallback_artifact, &revoked_artifact]);
@@ -393,7 +393,7 @@ fn managed_resource_commands_report_revoked_latest_fallback() -> Result<()> {
 fn managed_resource_commands_update_all_installed_tracks_from_one_manifest_refresh() -> Result<()> {
     let (tempdir, _paths, commands) = test_commands()?;
     let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
-    let adapter = redis_adapter()?;
+    let adapter = ResourceAdapter::for_target("redis", TARGET)?;
     let first_72_artifact = fixture_artifact("7.2.5-pv1", "7.2 first")?;
     let second_72_artifact = fixture_artifact("7.2.6-pv1", "7.2 second")?;
     let first_80_artifact = fixture_artifact("8.0.1-pv1", "8.0 first")?;
@@ -434,9 +434,9 @@ fn managed_resource_commands_update_all_installed_tracks_from_one_manifest_refre
 fn prefetched_update_reports_blockers_and_retries_both_tracks_with_one_download() -> Result<()> {
     let (tempdir, _paths, commands) = test_commands()?;
     let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
-    let mailpit = mailpit_adapter()?;
-    let redis = redis_adapter()?;
-    let rustfs = rustfs_adapter()?;
+    let mailpit = ResourceAdapter::for_target("mailpit", TARGET)?;
+    let redis = ResourceAdapter::for_target("redis", TARGET)?;
+    let rustfs = ResourceAdapter::for_target("rustfs", TARGET)?;
     let first_mailpit = runtime_artifact("mailpit", "1.0.0-pv1", "mailpit first")?;
     let second_mailpit = runtime_artifact("mailpit", "1.0.1-pv1", "mailpit second")?;
     let first_72_artifact = fixture_artifact("7.2.5-pv1", "7.2 first")?;
@@ -541,7 +541,7 @@ fn managed_resource_commands_update_without_installed_tracks_does_not_refresh_ma
 -> Result<()> {
     let (tempdir, _paths, commands) = test_commands()?;
     let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
-    let adapter = redis_adapter()?;
+    let adapter = ResourceAdapter::for_target("redis", TARGET)?;
     let client = ScriptedClient::default();
 
     let updated = commands.update(&adapter, &client, &NoDownloadProgress)?;
@@ -560,7 +560,7 @@ fn managed_resource_commands_update_without_installed_tracks_does_not_refresh_ma
 fn managed_resource_commands_check_updates_is_read_only() -> Result<()> {
     let (tempdir, _paths, commands) = test_commands()?;
     let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
-    let adapter = redis_adapter()?;
+    let adapter = ResourceAdapter::for_target("redis", TARGET)?;
     let first_artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let second_artifact = fixture_artifact("7.2.6-pv1", "second")?;
     let first_manifest = manifest_with_artifacts(&[&first_artifact]);
@@ -617,7 +617,7 @@ fn managed_resource_commands_check_updates_is_read_only() -> Result<()> {
 fn managed_resource_commands_check_updates_reports_manifest_blockers() -> Result<()> {
     let (tempdir, _paths, commands) = test_commands()?;
     let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
-    let adapter = redis_adapter()?;
+    let adapter = ResourceAdapter::for_target("redis", TARGET)?;
     let installed = fixture_artifact("7.2.5-pv1", "installed")?;
     let install_client = redis_client(&installed);
     commands.install(&adapter, TrackSelector::Latest, &install_client)?;
@@ -648,8 +648,8 @@ fn managed_resource_commands_check_updates_reports_manifest_blockers() -> Result
 fn managed_resource_commands_skip_artifacts_that_require_newer_pv() -> Result<()> {
     let (tempdir, _paths, commands) = test_commands()?;
     let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
-    let redis = redis_adapter()?;
-    let mailpit = mailpit_adapter()?;
+    let redis = ResourceAdapter::for_target("redis", TARGET)?;
+    let mailpit = ResourceAdapter::for_target("mailpit", TARGET)?;
     let redis_old = fixture_artifact("7.2.5-pv1", "compatible")?;
     let mut redis_new = fixture_artifact("7.2.6-pv1", "future")?;
     redis_new.entry["minimum_pv_version"] = "998.0.0".into();
@@ -727,8 +727,7 @@ fn managed_resource_commands_install_php_pair_resolves_latest_once_for_both_reso
     for (name, php_artifacts, frankenphp_artifacts) in cases {
         let root = tempdir.path().join(name);
         let paths = PvPaths::for_home(root.join("home"));
-        let commands =
-            ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+        let commands = ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TARGET);
         let manifest = manifest_with_resources(&[
             single_track("php", "8.4", &php_artifacts),
             manifest_resource(
@@ -1147,8 +1146,7 @@ fn managed_resource_commands_uninstall_php_pair_refusal_leaves_php_installed() -
     for case in ["missing_frankenphp", "in_use_frankenphp"] {
         let root = tempdir.path().join(case);
         let paths = PvPaths::for_home(root.join("home"));
-        let commands =
-            ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+        let commands = ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TARGET);
         let client = php_client(&php_pair()?, None);
         if case == "missing_frankenphp" {
             commands.install(&php_adapter()?, TrackSelector::Latest, &client)?;
@@ -1179,42 +1177,6 @@ fn managed_resource_commands_uninstall_php_pair_refusal_leaves_php_installed() -
 fn managed_resource_commands_install_update_and_uninstall_composer_track_two() -> Result<()> {
     let (tempdir, paths, commands) = test_commands()?;
     let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
-    let first_artifact = composer_fixture_artifact("2.8.0-pv1", "first")?;
-    let second_artifact = composer_fixture_artifact("2.8.1-pv1", "second")?;
-    let first_manifest =
-        manifest_with_resources(&[single_track("composer", "2", &[&first_artifact])]);
-    let second_manifest = manifest_with_resources(&[single_track(
-        "composer",
-        "2",
-        &[&first_artifact, &second_artifact],
-    )]);
-    let client = ScriptedClient::default()
-        .with_text(&first_manifest)
-        .with_bytes(&first_artifact.bytes)
-        .with_text(&second_manifest)
-        .with_bytes(&second_artifact.bytes);
-
-    let installed = commands.install(
-        &composer_adapter()?,
-        TrackSelector::Track(TrackName::new(COMPOSER_TRACK)?),
-        &client,
-    )?;
-    let updated = commands.update_composer(&client, &NoDownloadProgress)?;
-    commands.uninstall_composer(ManagedResourceUninstallOptions {
-        prune: true,
-        ..Default::default()
-    })?;
-    let state_after_uninstall = Database::open(&paths)?.managed_resource_tracks()?;
-
-    assert_debug_snapshot!((installed, updated, state_after_uninstall,));
-
-    Ok(())
-}
-
-#[test]
-fn managed_resource_commands_update_composer_ignores_installed_non_v2_tracks() -> Result<()> {
-    let (tempdir, _paths, commands) = test_commands()?;
-    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let composer = composer_adapter()?;
     let first_v1_artifact = composer_fixture_artifact("1.0.0-pv1", "v1 first")?;
     let second_v1_artifact = composer_fixture_artifact("1.0.1-pv1", "v1 second")?;
@@ -1244,22 +1206,36 @@ fn managed_resource_commands_update_composer_ignores_installed_non_v2_tracks() -
         .with_text(&updated_manifest)
         .with_bytes(&second_v2_artifact.bytes);
 
-    commands.install(
-        &composer,
-        TrackSelector::Track(TrackName::new("1")?),
-        &client,
-    )?;
-    commands.install(
-        &composer_adapter()?,
-        TrackSelector::Track(TrackName::new(COMPOSER_TRACK)?),
-        &client,
-    )?;
+    let install = |track: &str| {
+        commands.install(
+            &composer,
+            TrackSelector::Track(TrackName::new(track)?),
+            &client,
+        )
+    };
+    install("1")?;
+    let database = Database::open(&paths)?;
+    let original_v1 = database.managed_resource_track("composer", "1")?;
+    let installed = install(COMPOSER_TRACK)?;
     let byte_downloads_before_update = client.byte_request_count();
     let updated = commands.update_composer(&client, &NoDownloadProgress)?;
     let listed_after_update = commands.list(Some(composer.resource_name()))?;
     let byte_downloads_during_update = client.byte_request_count() - byte_downloads_before_update;
 
-    assert_debug_snapshot!((updated, listed_after_update, byte_downloads_during_update,));
+    commands.uninstall_composer(ManagedResourceUninstallOptions {
+        prune: true,
+        ..Default::default()
+    })?;
+    let records = database.managed_resource_tracks()?;
+    let (unchanged, state_after_uninstall) = records.split_first().unwrap();
+    assert_eq!(unchanged, &original_v1);
+    assert_debug_snapshot!((
+        installed,
+        updated,
+        listed_after_update,
+        byte_downloads_during_update,
+        state_after_uninstall
+    ));
 
     Ok(())
 }
@@ -1269,7 +1245,7 @@ fn managed_resource_commands_install_from_saved_manifest_but_cannot_check_after_
 -> Result<()> {
     let (tempdir, paths, commands) = test_commands()?;
     let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
-    let adapter = redis_adapter()?;
+    let adapter = ResourceAdapter::for_target("redis", TARGET)?;
     let artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let manifest = manifest_with_artifacts(&[&artifact]);
     let server_error = ResourcesError::HttpStatusFailed {
@@ -1303,7 +1279,7 @@ fn managed_resource_commands_install_from_saved_manifest_but_cannot_check_after_
 fn managed_resource_commands_install_reports_cached_manifest_fallback() -> Result<()> {
     let (tempdir, _paths, commands) = test_commands()?;
     let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
-    let adapter = redis_adapter()?;
+    let adapter = ResourceAdapter::for_target("redis", TARGET)?;
     let offline = ResourcesError::HttpRequestFailed {
         url: MANIFEST_URL.to_string(),
         reason: "offline".to_string(),
@@ -1350,7 +1326,7 @@ fn managed_resource_commands_install_uses_existing_release_without_downloading_a
 {
     let (tempdir, paths, commands) = test_commands()?;
     let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
-    let adapter = redis_adapter()?;
+    let adapter = ResourceAdapter::for_target("redis", TARGET)?;
     let artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let manifest = manifest_with_artifacts(&[&artifact]);
     let client = ScriptedClient::default()
@@ -1375,7 +1351,7 @@ fn managed_resource_commands_install_uses_existing_release_without_downloading_a
 fn managed_resource_commands_uninstall_rejects_in_use_tracks_without_force() -> Result<()> {
     let (tempdir, paths, commands) = test_commands()?;
     let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
-    let adapter = redis_adapter()?;
+    let adapter = ResourceAdapter::for_target("redis", TARGET)?;
     let artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let client = redis_client(&artifact);
     let resource_name = ResourceName::new("redis")?;
@@ -1425,8 +1401,7 @@ fn managed_resource_commands_uninstall_rejects_tracks_that_are_not_installed() -
 
 fn test_commands() -> Result<(Utf8TempDir, PvPaths, ManagedResourceCommands)> {
     let (directory, paths) = test_home()?;
-    let commands =
-        ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
+    let commands = ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TARGET);
     Ok((directory, paths, commands))
 }
 

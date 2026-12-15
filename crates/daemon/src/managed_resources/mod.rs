@@ -81,16 +81,20 @@ impl ManagedResourceRuntimeContext {
             })
     }
 
+    fn executable(&self) -> Result<Utf8PathBuf, DaemonError> {
+        let descriptor = resources::registry::resolve_canonical(&self.resource_name)?;
+        Ok(self.artifact_path.join(descriptor.executable))
+    }
+
     fn process_spec(
         &self,
         paths: &PvPaths,
-        artifact: &ResourceAdapter,
         config_path: Utf8PathBuf,
         arguments: Vec<String>,
-    ) -> ProcessSpec {
-        ProcessSpec {
+    ) -> Result<ProcessSpec, DaemonError> {
+        Ok(ProcessSpec {
             name: format!("{}-{}", self.resource_name, self.track),
-            command: artifact.executable_path(&self.artifact_path),
+            command: self.executable()?,
             arguments,
             private_environment: BTreeMap::new(),
             config_path,
@@ -99,7 +103,7 @@ impl ManagedResourceRuntimeContext {
             metadata_path: paths.resource_runtime_metadata(&self.resource_name, &self.track),
             resource_name: self.resource_name.clone(),
             track: self.track.clone(),
-        }
+        })
     }
 }
 
@@ -141,8 +145,6 @@ impl From<ReadinessCheck> for ManagedResourceReadiness {
 #[async_trait]
 pub(crate) trait ManagedResourceRuntimeAdapter: Send + Sync {
     fn resource_name(&self) -> &'static str;
-
-    fn artifact_adapter(&self) -> Result<ResourceAdapter, DaemonError>;
 
     /// Named ports and their preferred numbers, in order of assignment.
     fn port_specs(&self) -> &[(&str, u16)];
@@ -246,13 +248,12 @@ impl ManagedResourceUpdateReport {
 impl RuntimeCatalog {
     pub(crate) fn production() -> Result<Self, DaemonError> {
         let catalog = Self::for_manifest(resources::default_artifact_manifest_url())?;
-        let target_platform = catalog.install_options.target_platform;
         Ok(catalog
             .with_adapter(MailpitRuntimeAdapter)
             .with_adapter(redis::RedisRuntimeAdapter::DEFAULT)
             .with_adapter(rustfs::RustfsRuntimeAdapter::DEFAULT)
             .with_adapter(mysql::MysqlRuntimeAdapter::new())
-            .with_adapter(postgres::PostgresRuntimeAdapter::new(target_platform)))
+            .with_adapter(postgres::PostgresRuntimeAdapter))
     }
 
     pub(crate) fn without_adapters() -> Result<Self, DaemonError> {
@@ -357,11 +358,12 @@ impl RuntimeCatalog {
         adapter.readiness(&context).map(Some)
     }
 
-    fn artifact_adapters(&self) -> Result<Vec<ResourceAdapter>, DaemonError> {
-        self.adapters
-            .values()
-            .map(|adapter| adapter.artifact_adapter())
-            .collect()
+    fn artifact_adapter(&self, name: &str) -> Result<ResourceAdapter, DaemonError> {
+        self.require_adapter(name)?;
+        Ok(ResourceAdapter::for_target(
+            name,
+            self.install_options.target_platform,
+        )?)
     }
 }
 
@@ -765,10 +767,18 @@ pub(crate) async fn update_installed_with_progress(
 }
 
 fn update_artifact_adapters(catalog: &RuntimeCatalog) -> Result<Vec<ResourceAdapter>, DaemonError> {
-    let mut artifact_adapters = catalog.artifact_adapters()?;
-    artifact_adapters.push(resources::caddy_adapter()?);
-
-    Ok(artifact_adapters)
+    catalog
+        .adapters
+        .keys()
+        .copied()
+        .chain(["caddy"])
+        .map(|name| {
+            Ok(ResourceAdapter::for_target(
+                name,
+                catalog.install_options.target_platform,
+            )?)
+        })
+        .collect()
 }
 
 pub(crate) async fn reconcile_system_resources(
@@ -1121,9 +1131,7 @@ fn missing_resource_installs(
                         reason: format!("Composer setup default expected track `2`, got `{track}`"),
                     })
                 } else {
-                    catalog
-                        .require_adapter(resource_name)
-                        .and_then(|adapter| adapter.artifact_adapter())
+                    catalog.artifact_adapter(resource_name)
                 };
                 match adapter {
                     Ok(adapter) => runtimes.push(runtime(adapter)),
@@ -1999,7 +2007,5 @@ pub(crate) fn rustfs_runtime_catalog(manifest_url: &str) -> Result<RuntimeCatalo
 #[cfg(test)]
 #[doc(hidden)]
 pub(crate) fn postgres_runtime_catalog(manifest_url: &str) -> Result<RuntimeCatalog, DaemonError> {
-    Ok(RuntimeCatalog::for_manifest(manifest_url)?.with_adapter(
-        postgres::PostgresRuntimeAdapter::new(resources::TargetPlatform::current()?),
-    ))
+    Ok(RuntimeCatalog::for_manifest(manifest_url)?.with_adapter(postgres::PostgresRuntimeAdapter))
 }
