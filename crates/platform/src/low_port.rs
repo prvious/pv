@@ -29,6 +29,14 @@ pub struct PortOwner {
 }
 
 impl LowPortState {
+    pub fn new(port: u16, available: bool) -> Self {
+        Self {
+            port,
+            available,
+            owners: Vec::new(),
+        }
+    }
+
     pub fn conflict_message(&self) -> String {
         if self.owners.is_empty() {
             return format!(
@@ -54,11 +62,7 @@ pub(crate) fn inspect_loopback_ports(ports: &[u16]) -> Result<LowPortInspection,
     let mut inspection = LowPortInspection {
         ports: ports
             .iter()
-            .map(|&port| LowPortState {
-                port,
-                available: loopback_tcp_port_available(port),
-                owners: Vec::new(),
-            })
+            .map(|&port| LowPortState::new(port, loopback_tcp_port_available(port)))
             .collect(),
     };
     if inspection.ports.iter().all(|port| port.available) {
@@ -156,17 +160,9 @@ mod tests {
             ),
         ] {
             let mut inspection = LowPortInspection {
-                ports: [80, 443]
-                    .into_iter()
-                    .map(|port| LowPortState {
-                        port,
-                        available: false,
-                        owners: Vec::new(),
-                    })
-                    .collect(),
+                ports: vec![LowPortState::new(80, false), LowPortState::new(443, false)],
             };
             parse_lsof_owners(fields, &mut inspection.ports);
-            assert!(inspection.ports.iter().all(|port| !port.available));
             let messages = inspection
                 .ports
                 .iter()
@@ -181,21 +177,8 @@ mod tests {
         let fields = (1..=10)
             .map(|pid| format!("p{pid}\ncnginx\nn*:80\nn*:443\n"))
             .collect::<String>();
-        let mut states = vec![
-            LowPortState {
-                port: 80,
-                available: false,
-                owners: Vec::new(),
-            },
-            LowPortState {
-                port: 443,
-                available: true,
-                owners: Vec::new(),
-            },
-        ];
+        let mut states = vec![LowPortState::new(80, false), LowPortState::new(443, true)];
         parse_lsof_owners(&fields, &mut states);
-        assert_eq!(states[0].owners.len(), 8);
-        assert!(states[1].owners.is_empty());
         assert_debug_snapshot!(states);
     }
 

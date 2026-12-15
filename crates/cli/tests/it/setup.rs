@@ -318,14 +318,7 @@ impl Environment for Fixture {
 
     fn inspect_low_ports(&self) -> Result<LowPortInspection, platform::PlatformError> {
         Ok(LowPortInspection {
-            ports: [80, 443]
-                .into_iter()
-                .map(|port| LowPortState {
-                    port,
-                    available: true,
-                    owners: Vec::new(),
-                })
-                .collect(),
+            ports: vec![LowPortState::new(80, true), LowPortState::new(443, true)],
         })
     }
 

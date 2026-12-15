@@ -118,11 +118,7 @@ impl Environment for DiagnosticEnvironment {
                         command: "nginx".to_owned(),
                     }],
                 },
-                platform::LowPortState {
-                    port: 443,
-                    available: true,
-                    owners: Vec::new(),
-                },
+                platform::LowPortState::new(443, true),
             ],
         })
     }
