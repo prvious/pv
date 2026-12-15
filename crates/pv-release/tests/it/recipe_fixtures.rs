@@ -8,40 +8,31 @@ use crate::{assert_command_success, run_pv_release};
 
 #[test]
 fn recipe_fixture_generation_validates_archives_records_and_manifest() -> Result<()> {
-    let workspace_root = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let artifacts = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../../release/artifacts");
+    let recipes = artifacts.join("recipes");
     let tempdir = tempdir()?;
     let archives = tempdir.path().join("archives");
     let records = tempdir.path().join("records");
-    let revocations = workspace_root.join("release/artifacts/revocations");
     let manifest = tempdir.path().join("manifest.json");
-    let php = workspace_root.join("release/artifacts/recipes/php/tracks.toml");
-    let composer = workspace_root.join("release/artifacts/recipes/composer/composer.toml");
-    let redis = workspace_root.join("release/artifacts/recipes/redis/recipe.toml");
-    let mysql = workspace_root.join("release/artifacts/recipes/mysql/recipe.toml");
-    let postgres = workspace_root.join("release/artifacts/recipes/postgres/recipe.toml");
-    let mailpit = workspace_root.join("release/artifacts/recipes/mailpit/recipe.toml");
-    let caddy = workspace_root.join("release/artifacts/recipes/caddy/recipe.toml");
-    let rustfs = workspace_root.join("release/artifacts/recipes/rustfs/recipe.toml");
-    let defaults = workspace_root.join("release/artifacts/default-tracks.toml");
 
     let fixture_output = run_pv_release([
         "generate-recipe-fixtures",
         "--php",
-        php.as_str(),
+        recipes.join("php/tracks.toml").as_str(),
         "--composer",
-        composer.as_str(),
+        recipes.join("composer/composer.toml").as_str(),
         "--redis",
-        redis.as_str(),
+        recipes.join("redis/recipe.toml").as_str(),
         "--mysql",
-        mysql.as_str(),
+        recipes.join("mysql/recipe.toml").as_str(),
         "--postgres",
-        postgres.as_str(),
+        recipes.join("postgres/recipe.toml").as_str(),
         "--mailpit",
-        mailpit.as_str(),
+        recipes.join("mailpit/recipe.toml").as_str(),
         "--caddy",
-        caddy.as_str(),
+        recipes.join("caddy/recipe.toml").as_str(),
         "--rustfs",
-        rustfs.as_str(),
+        recipes.join("rustfs/recipe.toml").as_str(),
         "--archives",
         archives.as_str(),
         "--records",
@@ -69,9 +60,9 @@ fn recipe_fixture_generation_validates_archives_records_and_manifest() -> Result
         "--records",
         records.as_str(),
         "--revocations",
-        revocations.as_str(),
+        artifacts.join("revocations").as_str(),
         "--defaults",
-        defaults.as_str(),
+        artifacts.join("default-tracks.toml").as_str(),
         "--output",
         manifest.as_str(),
         "--base-url",

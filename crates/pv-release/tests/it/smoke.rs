@@ -1,3 +1,9 @@
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+mod linux;
+
 use crate::{
     assert_command_success, sha256, write_archive, write_executable, write_file, write_tar,
 };
@@ -67,8 +73,8 @@ done
 fn caddy_smoke_checks_the_packaged_gateway_and_stops_it() -> Result<()> {
     let fixture = RecipeFixture::new(&["CADDY"])?;
     write_executable(&fixture.artifact().join("bin/caddy"), FAKE_CADDY)?;
-    write_executable(
-        &fixture.bin.join("curl"),
+    fixture.tool(
+        "curl",
         r#"#!/bin/sh
 set -eu
 grep -Fx run "$PV_TEST_CADDY_LOG" >/dev/null || exit 7
@@ -191,8 +197,8 @@ case "${1:-}" in
 esac
 "#,
     )?;
-    write_executable(
-        &fixture.bin.join("curl"),
+    fixture.tool(
+        "curl",
         r#"#!/bin/sh
 set -eu
 grep -F 'php-server 127.0.0.1:' "$PV_TEST_FRANKENPHP_LOG" >/dev/null || exit 28
@@ -370,12 +376,9 @@ fn php_build_recipe_smoke() -> Result<()> {
     assert_command_success(&run.output, "PHP build")?;
     assert_snapshot!(
         "php_build_recipe_staticphp_invocation",
-        run.spc_log.replace(&run.out_dir, "<out>")
+        run.fixture.build_log("SPC")?
     );
-    assert_snapshot!(
-        "php_build_recipe_downloads",
-        run.curl_log.replace(&run.out_dir, "<out>")
-    );
+    assert_snapshot!("php_build_recipe_downloads", run.fixture.build_log("CURL")?);
     assert_snapshot!(run.inputs);
     run.assert_extensions(&["imagick", "rar", "redis", "xdebug"]);
 
@@ -408,12 +411,12 @@ fn php_build_recipe_smoke() -> Result<()> {
 #[test]
 fn php_build_rejects_changed_tools_before_packaging() -> Result<()> {
     let checksum = run_php_build_recipe_smoke("darwin-arm64", Some(&"0".repeat(64)), &[])?;
-    assert!(checksum.spc_log.is_empty());
+    assert!(checksum.fixture.log("SPC")?.is_empty());
     assert!(checksum.validate_log.is_empty());
     assert!(checksum.rejection(1).contains("checksum mismatch"));
 
     let replaced = build_macos_php(&[("PV_TEST_REPLACE_XCADDY", "true")])?;
-    assert!(!replaced.spc_log.is_empty());
+    assert!(!replaced.fixture.log("SPC")?.is_empty());
     assert!(replaced.validate_log.is_empty());
     assert_snapshot!(replaced.rejection(1));
     Ok(())
@@ -481,147 +484,6 @@ fn backing_build_recipes_reject_invalid_inputs_before_publishing() -> Result<()>
     Ok(())
 }
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "x86_64")
-))]
-fn build_elf_fixture(script: &str) -> Result<Utf8TempDir> {
-    let directory = tempdir()?;
-    let output = Command::new("/bin/sh")
-        .args(["-euc", script])
-        .current_dir(directory.path())
-        .output()?;
-    assert_command_success(&output, "ELF fixture compilation")?;
-    Ok(directory)
-}
-
-#[test]
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "x86_64")
-))]
-fn common_recipe_helper_validates_linux_openssl_prefix() -> Result<()> {
-    let tempdir = build_elf_fixture(
-        r#"mkdir -p valid/include/openssl valid/lib
-printf '%s\n' 'fixture header' > valid/include/openssl/ssl.h
-printf '%s\n' 'fixture license' > valid/LICENSE.txt
-printf '%s\n' 'int crypto(void) { return 1; }' > crypto.c
-printf '%s\n' 'int crypto(void); int ssl(void) { return crypto(); }' > ssl.c
-cc -shared -fPIC crypto.c -Wl,-soname,libcrypto.so.3 -o valid/lib/libcrypto.so.3
-cc -shared -fPIC ssl.c -Lvalid/lib -l:libcrypto.so.3 -Wl,-soname,libssl.so.3 '-Wl,-rpath,$ORIGIN' -o valid/lib/libssl.so.3
-cp -R valid missing-library
-rm missing-library/lib/libssl.so.3
-cp -R valid invalid-rpath
-patchelf --set-rpath /tmp/build/lib invalid-rpath/lib/libssl.so.3
-"#,
-    )?;
-    let platform = TargetPlatform::current()?.as_str();
-    let mut results = Vec::new();
-    for (scenario, expected_success) in [
-        ("valid", true),
-        ("missing-library", false),
-        ("invalid-rpath", false),
-    ] {
-        let output = recipe_helper("pv_recipe_validate_openssl_prefix")
-            .arg(tempdir.path().join(scenario))
-            .arg(platform)
-            .arg("")
-            .output()?;
-        assert_eq!(
-            output.status.success(),
-            expected_success,
-            "{scenario}: {:?}",
-            output
-        );
-        assert!(output.stdout.is_empty());
-        results.push((
-            scenario,
-            expected_success,
-            String::from_utf8(output.stderr)?.replace(tempdir.path().as_str(), "<tmp>"),
-        ));
-    }
-    assert_debug_snapshot!(results);
-    Ok(())
-}
-
-#[test]
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "x86_64")
-))]
-fn common_recipe_helper_validates_real_elf_portability() -> Result<()> {
-    let tempdir = build_elf_fixture(
-        r#"printf '%s\n' 'int fixture(void) { return 0; }' > library.c
-printf '%s\n' '#include <stdio.h>' 'int fixture(void);' 'int main(void) { puts("fixture"); return fixture(); }' > main.c
-printf '%s\n' 'GLIBC_2.35 { global: fixture; local: *; };' > baseline.map
-printf '%s\n' 'GLIBC_2.36 { global: fixture; local: *; };' > newer.map
-printf '%s\n' 'GLIBC_ABI_DT_RELR { global: fixture; local: *; };' > newer-abi.map
-mkdir -p valid/bin valid/lib
-cc -shared -fPIC library.c -Wl,-soname,libfixture.so.1 -Wl,--version-script=baseline.map -o valid/lib/libfixture.so.1
-cc main.c -Lvalid/lib -l:libfixture.so.1 '-Wl,-rpath,$ORIGIN/../lib:${ORIGIN}/../lib' -o valid/bin/tool
-printf '%s\n' 'ordinary non-ELF content' > valid/README
-
-for scenario in legacy-rpath absolute-rpath missing-library; do
-    cp -R valid "$scenario"
-done
-patchelf --force-rpath --set-rpath '$ORIGIN/../lib' legacy-rpath/bin/tool
-patchelf --set-rpath /tmp/build/lib absolute-rpath/bin/tool
-rm missing-library/lib/libfixture.so.1
-
-mkdir -p newer-definition/share/nested newer-requirement/bin newer-requirement/lib static/bin
-cc -shared -fPIC library.c -Wl,-soname,libfixture.so.1 -Wl,--version-script=newer.map -o newer-definition/share/nested/libfixture.so.1
-cc main.c -Lnewer-definition/share/nested -l:libfixture.so.1 '-Wl,-rpath,$ORIGIN/../lib' -o newer-requirement/bin/tool
-cc -shared -fPIC library.c -Wl,-soname,libfixture.so.1 -o newer-requirement/lib/libfixture.so.1
-mkdir -p abi-link newer-abi/bin newer-abi/lib
-cc -shared -fPIC library.c -Wl,-soname,libfixture.so.1 -Wl,--version-script=newer-abi.map -o abi-link/libfixture.so.1
-cc main.c -Labi-link -l:libfixture.so.1 '-Wl,-rpath,$ORIGIN/../lib' -o newer-abi/bin/tool
-cp newer-requirement/lib/libfixture.so.1 newer-abi/lib/
-printf '%s\n' 'int main(void) { return 0; }' > static.c
-cc -static static.c -o static/bin/tool
-"#,
-    )?;
-
-    let (native_platform, other_platform, native_arch, other_arch) =
-        if cfg!(target_arch = "aarch64") {
-            ("linux-arm64", "linux-amd64", "aarch64", "x86_64")
-        } else {
-            ("linux-amd64", "linux-arm64", "x86_64", "aarch64")
-        };
-    let mut results = Vec::new();
-    for (scenario, platform, expected_success) in [
-        ("valid", native_platform, true),
-        ("legacy-rpath", native_platform, true),
-        ("static", native_platform, true),
-        ("static", other_platform, false),
-        ("absolute-rpath", native_platform, false),
-        ("missing-library", native_platform, false),
-        ("newer-definition", native_platform, false),
-        ("newer-requirement", native_platform, false),
-        ("newer-abi", native_platform, false),
-    ] {
-        let output = recipe_helper("pv_recipe_validate_elf_tree")
-            .arg(tempdir.path().join(scenario))
-            .arg(platform)
-            .output()?;
-        assert_eq!(
-            output.status.success(),
-            expected_success,
-            "{scenario} ({platform}): {:?}",
-            output
-        );
-        assert!(output.stdout.is_empty());
-        let error = String::from_utf8(output.stderr)?
-            .replace(tempdir.path().as_str(), "<tmp>")
-            .replace(native_platform, "<native-platform>")
-            .replace(other_platform, "<other-platform>")
-            .replace(native_arch, "<native-arch>")
-            .replace(other_arch, "<other-arch>");
-        results.push((scenario, expected_success, error));
-    }
-    assert_debug_snapshot!(results);
-    Ok(())
-}
-
 fn recipe_helper(name: &str) -> Command {
     let mut command = Command::new("/bin/sh");
     command
@@ -642,9 +504,9 @@ impl RecipeFixture {
         for file in files {
             write_file(&artifact.join(file), "mach-o fixture\n")?;
         }
-        write_executable(&self.bin.join("otool"), otool)?;
-        write_executable(&self.bin.join("file"), FAKE_MACHO_FILE)?;
-        write_executable(&self.bin.join(tool), implementation)?;
+        self.tool("otool", otool)?;
+        self.tool("file", FAKE_MACHO_FILE)?;
+        self.tool(tool, implementation)?;
         let mut command = recipe_helper(name);
         command
             .arg(artifact)
@@ -796,13 +658,19 @@ fn mysql_smoke_uses_tcp_readiness_and_select() -> Result<()> {
 }
 
 impl RecipeFixture {
+    fn install_macho_tools(&self) -> Result<()> {
+        self.tool("lipo", FAKE_LIPO)?;
+        self.tool("otool", FAKE_OTOOL)?;
+        self.tool("file", FAKE_MACHO_FILE)
+    }
+
     fn install_database_tools(&self) -> Result<()> {
-        write_executable(&self.bin.join("make"), FAKE_DATABASE_MAKE)?;
-        write_executable(&self.bin.join("perl"), FAKE_OPENSSL_PERL)
+        self.tool("make", FAKE_DATABASE_MAKE)?;
+        self.tool("perl", FAKE_OPENSSL_PERL)
     }
 
     fn install_postgres_darwin_tools(&self) -> Result<()> {
-        install_macho_tools(&self.bin)?;
+        self.install_macho_tools()?;
         for (name, script) in [
             ("install_name_tool", FAKE_INSTALL_NAME_TOOL),
             ("codesign", FAKE_CODESIGN),
@@ -811,7 +679,7 @@ impl RecipeFixture {
             ("xcrun", FAKE_XCRUN),
             ("xcodebuild", FAKE_XCODEBUILD),
         ] {
-            write_executable(&self.bin.join(name), script)?;
+            self.tool(name, script)?;
         }
         Ok(())
     }
@@ -943,48 +811,6 @@ fn postgres_dependency_cache_contract_is_exact_and_track_independent() -> Result
 }
 
 #[test]
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "x86_64")
-))]
-fn postgres_linux_dependency_contract_uses_native_toolchain() -> Result<()> {
-    let fixture = RecipeFixture::for_build(&[])?;
-    let (platform, other_platform, architecture) = if cfg!(target_arch = "aarch64") {
-        ("linux-arm64", "linux-amd64", "aarch64")
-    } else {
-        ("linux-amd64", "linux-arm64", "x86_64")
-    };
-    let contract = fixture.postgres_dependency_contract(platform)?;
-    let wrong_cpu =
-        fixture.describe_postgres_dependencies(other_platform, "17", "", "wrong-cpu")?;
-    assert!(!wrong_cpu.status.success());
-    assert!(
-        !fixture
-            .tempdir
-            .path()
-            .join("wrong-cpu/openssl-contract.txt")
-            .exists()
-    );
-
-    let mut normalized = Vec::new();
-    for line in contract.lines() {
-        if let Some((key, value)) = line.split_once('=')
-            && matches!(key, "compiler_path" | "compiler_version" | "libc_version")
-        {
-            assert!(!value.is_empty(), "missing native toolchain value: {key}");
-            normalized.push(format!("{key}=<{key}>"));
-        } else {
-            normalized.push(
-                line.replace(platform, "<native-platform>")
-                    .replace(architecture, "<native-arch>"),
-            );
-        }
-    }
-    assert_snapshot!(normalized.join("\n"));
-    Ok(())
-}
-
-#[test]
 fn postgres_smoke_uses_pv_auth_and_validates_supplied_extensions() -> Result<()> {
     let (initdb_log, pg_ctl_log, psql_log, _) = run_postgres_smoke_fixture("darwin-arm64", false)?;
     let extension_catalog = recipe_path("postgres/catalogs/17.txt");
@@ -1018,33 +844,6 @@ fn postgres_smoke_uses_pv_auth_and_validates_supplied_extensions() -> Result<()>
 }
 
 #[test]
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "x86_64")
-))]
-fn postgres_linux_smoke_validates_elf_before_initializing_database() -> Result<()> {
-    let platform = TargetPlatform::current()?.as_str();
-    let mut results = Vec::new();
-    for invalid_elf in [false, true] {
-        let (initdb, pg_ctl, psql, error) = run_postgres_smoke_fixture(platform, invalid_elf)?;
-        assert_eq!(initdb.is_empty(), invalid_elf);
-        assert_eq!(pg_ctl.is_empty(), invalid_elf);
-        assert_eq!(psql.is_empty(), invalid_elf);
-        results.push((
-            invalid_elf,
-            pg_ctl.matches("action=start").count(),
-            pg_ctl.matches("action=stop").count(),
-            psql.lines()
-                .filter(|line| line.starts_with("CREATE EXTENSION"))
-                .count(),
-            error,
-        ));
-    }
-    assert_debug_snapshot!(results);
-    Ok(())
-}
-
-#[test]
 fn postgres_build_recipe_packages_restore_tools_and_supplied_extensions() -> Result<()> {
     let run = run_postgres_build_recipe_smoke("darwin-arm64", PostgresBuild::Valid)?;
 
@@ -1071,43 +870,6 @@ fn postgres_build_recipe_packages_restore_tools_and_supplied_extensions() -> Res
 
     assert_snapshot!(serde_json::to_string_pretty(&run.package())?);
 
-    Ok(())
-}
-
-#[test]
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "x86_64")
-))]
-fn postgres_linux_build_packages_relocatable_elf_and_rejects_newer_glibc() -> Result<()> {
-    let platform = TargetPlatform::current()?.as_str();
-    let mut results = Vec::new();
-    for invalid_elf in [false, true] {
-        let build = if invalid_elf {
-            PostgresBuild::InvalidElf
-        } else {
-            PostgresBuild::Valid
-        };
-        let run = run_postgres_build_recipe_smoke(platform, build)?;
-        assert_eq!(run.validate_log.is_empty(), invalid_elf);
-        assert!(run.fixture.log("CODESIGN")?.is_empty());
-        let libraries = run
-            .published
-            .iter()
-            .flat_map(|(archive, _)| archive.regular_files())
-            .filter(|entry| entry.contains("/lib/"))
-            .map(|entry| entry.replace(platform, "<native-platform>"))
-            .collect::<Vec<_>>();
-        results.push((
-            invalid_elf,
-            run.validate_log.replace(platform, "<native-platform>"),
-            libraries,
-            String::from_utf8(run.output.stderr)?
-                .replace(run.fixture.out.as_str(), "<out>")
-                .replace(platform, "<native-platform>"),
-        ));
-    }
-    assert_debug_snapshot!(results);
     Ok(())
 }
 
@@ -1202,36 +964,6 @@ fn backing_build_recipes_ad_hoc_sign_macho_payloads() -> Result<()> {
 }
 
 #[test]
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "x86_64")
-))]
-fn linux_build_recipes_validate_elf_before_final_outputs() -> Result<()> {
-    let mut summaries = Vec::new();
-    let platform = TargetPlatform::current()?.as_str();
-    for resource in BACKING_RESOURCES {
-        for payload in [Payload::Valid, Payload::InvalidElfRpath] {
-            let run = build_backing_resource(resource, platform, payload)?;
-            let invalid_rpath = payload == Payload::InvalidElfRpath;
-            assert!(run.fixture.log("CODESIGN")?.is_empty());
-            assert_eq!(run.validate_log.is_empty(), invalid_rpath);
-            summaries.push((
-                resource,
-                invalid_rpath,
-                run.validate_log
-                    .replace(run.fixture.out.as_str(), "<out>")
-                    .replace(platform, "<native-platform>"),
-                String::from_utf8(run.output.stderr)?
-                    .replace(run.fixture.out.as_str(), "<out>")
-                    .replace(platform, "<native-platform>"),
-            ));
-        }
-    }
-    assert_debug_snapshot!(summaries);
-    Ok(())
-}
-
-#[test]
 fn php_build_rejects_invalid_macho_metadata_before_archive_validation() -> Result<()> {
     let unmanaged =
         "\t/usr/local/lib/libfoo.dylib (compatibility version 1.0.0, current version 1.0.0)";
@@ -1293,63 +1025,21 @@ fn php_pair_accepts_portable_libraries_and_removes_unmanaged_rpath_before_valida
 
     assert_command_success(&run.output, "build recipe")?;
     run.assert_extensions(&["pdo_sqlsrv", "redis", "sqlsrv", "xdebug"]);
-    assert_snapshot!(
-        "php_sqlsrv_build",
-        run.spc_log.replace(&run.out_dir, "<out>")
-    );
+    assert_snapshot!("php_sqlsrv_build", run.fixture.build_log("SPC")?);
     assert_eq!(
         run.validate_log,
         "archive=php-8.4.20-pv1-darwin-arm64.tar.gz record=php-8.4.20-pv1-darwin-arm64.json upstream=8.4.20 php=8.4.20 expected=json deployment=13.0\n\
 archive=frankenphp-8.4.20-frankenphp1.12.3-pv1-darwin-arm64.tar.gz record=frankenphp-8.4.20-frankenphp1.12.3-pv1-darwin-arm64.json upstream=8.4.20-frankenphp1.12.3 php=8.4.20 expected=json deployment=13.0\n"
     );
 
-    let work = format!("{}/work/php-pair-8.4-darwin-arm64", run.out_dir);
-    let normalized = run.removed_rpaths_log.replace(&format!("{work}/"), "");
+    let work = format!("{}/work/php-pair-8.4-darwin-arm64", run.fixture.out);
+    let normalized = run
+        .fixture
+        .log("REMOVED_RPATHS")?
+        .replace(&format!("{work}/"), "");
     let mut removals = normalized.lines().collect::<Vec<_>>();
     removals.sort_unstable();
     assert_debug_snapshot!(removals);
-    Ok(())
-}
-
-#[test]
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "x86_64")
-))]
-fn php_linux_pair_exports_symbols_for_relocated_modules_and_rejects_newer_glibc() -> Result<()> {
-    let platform = TargetPlatform::current()?.as_str();
-    let mut results = Vec::new();
-    for invalid_elf in [false, true] {
-        let invalid = if invalid_elf { "1" } else { "" };
-        let run =
-            run_php_build_recipe_smoke(platform, None, &[("PV_TEST_PHP_INVALID_ELF", invalid)])?;
-        assert_eq!(
-            run.output.status.success(),
-            !invalid_elf,
-            "invalid_elf={invalid_elf}: {:?}",
-            run.output
-        );
-        assert_eq!(run.validate_log.is_empty(), invalid_elf);
-        assert!(run.removed_rpaths_log.is_empty());
-        let modules = run
-            .artifacts
-            .iter()
-            .map(|artifact| &artifact.record["php_extensions"])
-            .cloned()
-            .collect::<Vec<_>>();
-        results.push((
-            invalid_elf,
-            modules,
-            run.spc_log
-                .replace(&run.out_dir, "<out>")
-                .replace(platform, "<native-platform>"),
-            run.validate_log.replace(platform, "<native-platform>"),
-            String::from_utf8(run.output.stderr)?
-                .replace(&run.out_dir, "<out>")
-                .replace(platform, "<native-platform>"),
-        ));
-    }
-    assert_debug_snapshot!(results);
     Ok(())
 }
 
@@ -1369,18 +1059,15 @@ struct BuiltPhp {
     notice: String,
 }
 
-struct BuildRecipeRun {
-    out_dir: String,
+struct PhpBuild {
+    fixture: RecipeFixture,
     output: Output,
     artifacts: Vec<BuiltPhp>,
-    spc_log: String,
     inputs: String,
-    curl_log: String,
     validate_log: String,
-    removed_rpaths_log: String,
 }
 
-impl BuildRecipeRun {
+impl PhpBuild {
     fn assert_extensions(&self, expected: &[&str]) {
         assert_eq!(self.artifacts.len(), 2);
         for artifact in &self.artifacts {
@@ -1400,7 +1087,7 @@ impl BuildRecipeRun {
         assert!(self.output.stdout.is_empty(), "unexpected archive paths");
         std::str::from_utf8(&self.output.stderr)
             .unwrap()
-            .replace(&self.out_dir, "<out>")
+            .replace(self.fixture.out.as_str(), "<out>")
     }
 }
 
@@ -1517,10 +1204,10 @@ for archive do :; done
             .output()?;
         assert_command_success(&output, "smoke ELF compilation")?;
     } else {
-        write_executable(&fixture.bin.join("codesign"), FAKE_CODESIGN)?;
-        install_macho_tools(&fixture.bin)?;
+        fixture.tool("codesign", FAKE_CODESIGN)?;
+        fixture.install_macho_tools()?;
     }
-    write_executable(&fixture.bin.join("sleep"), "#!/bin/sh\nexit 0\n")?;
+    fixture.tool("sleep", "#!/bin/sh\nexit 0\n")?;
 
     let output = fixture
         .smoke("postgres")
@@ -1597,9 +1284,9 @@ fn run_postgres_build_recipe_smoke(platform: &str, build: PostgresBuild) -> Resu
         fixture.install_postgres_darwin_tools()?;
     }
     fixture.install_database_tools()?;
-    write_executable(&fixture.bin.join("shasum"), FAKE_POSTGRES_SHASUM)?;
-    write_executable(
-        &fixture.bin.join("sha256sum"),
+    fixture.tool("shasum", FAKE_POSTGRES_SHASUM)?;
+    fixture.tool(
+        "sha256sum",
         "#!/bin/sh\nexec \"${0%/*}/shasum\" -a 256 \"$@\"\n",
     )?;
     let mut command = fixture.command(&recipe_path("postgres/build.sh"), &source_archive)?;
@@ -1778,16 +1465,13 @@ fn run_mysql_build(
         .arg(&boost_source_archive)
         .output()?;
     assert_command_success(&compressed, "Boost fixture compression")?;
-    write_executable(&fixture.bin.join("brew"), FAKE_BREW)?;
-    write_executable(&fixture.bin.join("cmake"), FAKE_MYSQL_CMAKE)?;
-    write_executable(
-        &fixture.bin.join("install_name_tool"),
-        FAKE_INSTALL_NAME_TOOL,
-    )?;
-    install_macho_tools(&fixture.bin)?;
-    write_executable(&fixture.bin.join("codesign"), FAKE_CODESIGN)?;
+    fixture.tool("brew", FAKE_BREW)?;
+    fixture.tool("cmake", FAKE_MYSQL_CMAKE)?;
+    fixture.tool("install_name_tool", FAKE_INSTALL_NAME_TOOL)?;
+    fixture.install_macho_tools()?;
+    fixture.tool("codesign", FAKE_CODESIGN)?;
     fixture.install_database_tools()?;
-    write_fake_nproc(&fixture.bin)?;
+    fixture.tool("nproc", FAKE_NPROC)?;
 
     Ok(fixture
         .command(&recipe_path("mysql/build.sh"), &source_archive)?
@@ -1833,11 +1517,11 @@ fn build_backing_resource(resource: &str, platform: &str, payload: Payload) -> R
     let source_archive = root.join(format!("{resource}-source"));
 
     write_backing_source_archive(&source_archive, resource, platform, payload)?;
-    write_fake_nproc(&fixture.bin)?;
+    fixture.tool("nproc", FAKE_NPROC)?;
     if !platform.starts_with("linux-") {
-        write_executable(&fixture.bin.join("codesign"), FAKE_CODESIGN)?;
-        install_macho_tools(&fixture.bin)?;
-        write_executable(&fixture.bin.join("uname"), FAKE_UNAME)?;
+        fixture.tool("codesign", FAKE_CODESIGN)?;
+        fixture.install_macho_tools()?;
+        fixture.tool("uname", FAKE_UNAME)?;
     }
 
     let override_env = match payload {
@@ -1861,7 +1545,7 @@ fn build_backing_resource(resource: &str, platform: &str, payload: Payload) -> R
     fixture.finish(output, paths, payload == Payload::Valid)
 }
 
-fn build_macos_php(overrides: &[(&str, &str)]) -> Result<BuildRecipeRun> {
+fn build_macos_php(overrides: &[(&str, &str)]) -> Result<PhpBuild> {
     run_php_build_recipe_smoke("darwin-arm64", None, overrides)
 }
 
@@ -1869,7 +1553,7 @@ fn run_php_build_recipe_smoke(
     platform: &str,
     checksum: Option<&str>,
     overrides: &[(&str, &str)],
-) -> Result<BuildRecipeRun> {
+) -> Result<PhpBuild> {
     let recipe_track = "8.4";
     let php_version = "8.4.20";
     let frankenphp_version = "1.12.3";
@@ -1903,12 +1587,9 @@ fn run_php_build_recipe_smoke(
         )],
     )?;
     if !platform.starts_with("linux-") {
-        write_executable(
-            &fixture.bin.join("install_name_tool"),
-            FAKE_INSTALL_NAME_TOOL,
-        )?;
-        install_macho_tools(&fixture.bin)?;
-        write_executable(&fixture.bin.join("pkg-config"), "#!/bin/sh\nexit 0\n")?;
+        fixture.tool("install_name_tool", FAKE_INSTALL_NAME_TOOL)?;
+        fixture.install_macho_tools()?;
+        fixture.tool("pkg-config", "#!/bin/sh\nexit 0\n")?;
     }
     write_single_file_archive(&spc_archive, "spc", FAKE_SPC.as_bytes())?;
     write_single_file_archive(&xcaddy_archive, "xcaddy", b"xcaddy fixture")?;
@@ -2051,15 +1732,12 @@ fn run_php_build_recipe_smoke(
         }
     }
 
-    Ok(BuildRecipeRun {
-        out_dir: fixture.out.to_string(),
+    Ok(PhpBuild {
         output,
         artifacts,
-        spc_log: fixture.log("SPC")?,
         inputs: inputs.replace(&spc_checksum, "<staticphp-sha256>"),
-        curl_log: fixture.log("CURL")?,
         validate_log: fixture.log("VALIDATE")?,
-        removed_rpaths_log: fixture.log("REMOVED_RPATHS")?,
+        fixture,
     })
 }
 
@@ -2112,8 +1790,8 @@ impl RecipeFixture {
 
     fn for_build(extra_logs: &[&str]) -> Result<Self> {
         let fixture = Self::new(&[extra_logs, &["CURL", "VALIDATE"]].concat())?;
-        write_executable(&fixture.bin.join("cargo"), FAKE_CARGO)?;
-        write_executable(&fixture.bin.join("curl"), FAKE_CURL)?;
+        fixture.tool("cargo", FAKE_CARGO)?;
+        fixture.tool("curl", FAKE_CURL)?;
         Ok(fixture)
     }
 
@@ -2138,6 +1816,14 @@ impl RecipeFixture {
 
     fn log(&self, name: &str) -> Result<String> {
         Ok(fs_err::read_to_string(self.tempdir.path().join(name))?)
+    }
+
+    fn build_log(&self, name: &str) -> Result<String> {
+        Ok(self.log(name)?.replace(self.out.as_str(), "<out>"))
+    }
+
+    fn tool(&self, name: &str, implementation: &str) -> Result<()> {
+        write_executable(&self.bin.join(name), implementation)
     }
 
     fn artifact(&self) -> Utf8PathBuf {
@@ -2858,18 +2544,7 @@ case "${1:-}" in
 esac
 "#;
 
-fn install_macho_tools(fake_bin: &Utf8Path) -> Result<()> {
-    write_executable(&fake_bin.join("lipo"), FAKE_LIPO)?;
-    write_executable(&fake_bin.join("otool"), FAKE_OTOOL)?;
-    write_executable(&fake_bin.join("file"), FAKE_MACHO_FILE)
-}
-
-fn write_fake_nproc(directory: &Utf8Path) -> Result<()> {
-    write_executable(
-        &directory.join("nproc"),
-        "#!/bin/sh\n[ \"$#\" -eq 0 ] || exit 78\nprintf '%s\\n' 1\n",
-    )
-}
+const FAKE_NPROC: &str = "#!/bin/sh\n[ \"$#\" -eq 0 ] || exit 78\nprintf '%s\\n' 1\n";
 
 const FAKE_COMPILER: &str = r#"#!/bin/sh
 set -eu

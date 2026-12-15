@@ -1,5 +1,5 @@
 ---
-source: crates/pv-release/tests/it/smoke.rs
+source: crates/pv-release/tests/it/smoke/linux.rs
 expression: "normalized.join(\"\\n\")"
 ---
 format=1

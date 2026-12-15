@@ -86,7 +86,6 @@ pub(crate) struct RecipeHeader {
 
 #[derive(Clone, Debug)]
 struct PhpSettings {
-    deployment_target: String,
     default_extensions: Vec<String>,
     optional_extensions: Vec<String>,
     expected_extensions: Vec<String>,
@@ -506,7 +505,6 @@ impl PhpSettings {
             .map_err(|reason| invalid(path, reason))?;
         let rar = RecipeSource::parse(path, "php.rar_", raw.rar_source_url, raw.rar_source_sha256)?;
         Ok(Self {
-            deployment_target: raw.deployment_target,
             default_extensions: raw.default_extensions,
             optional_extensions: raw.optional_extensions,
             expected_extensions: raw.expected_extensions,
@@ -586,8 +584,17 @@ impl RecipeArtifact<'_> {
     fn env(&self, php: Option<(&PhpSettings, &RecipeTrack)>) -> crate::Result<String> {
         let mut env = String::new();
         let mut set = |field: &str, value: &str| -> crate::Result<()> {
-            let quoted = shell_quote_assignment_value(&self.header.path, field, value)?;
-            env.push_str(&format!("PV_{}={quoted}\n", field.to_ascii_uppercase()));
+            if value.contains(['\n', '\r']) {
+                return Err(invalid(
+                    &self.header.path,
+                    format!(
+                        "{field} contains a line break and cannot be written to recipe env output"
+                    ),
+                ));
+            }
+            let key = field.to_ascii_uppercase();
+            let escaped = value.replace('\'', "'\\''");
+            env.push_str(&format!("PV_{key}='{escaped}'\n"));
             Ok(())
         };
 
@@ -609,7 +616,7 @@ impl RecipeArtifact<'_> {
             set("rar_source_revision", &settings.rar_source_revision)?;
             set("rar_source_url", &settings.rar.url)?;
             set("rar_source_sha256", settings.rar.sha256.as_str())?;
-            set("deployment_target", &settings.deployment_target)?;
+            set("deployment_target", PHP_DEPLOYMENT_TARGET)?;
 
             let default_extensions = settings.default_extensions.join(",");
             // Microsoft's ODBC driver hangs with the OpenSSL statically linked into PHP on Linux.
@@ -825,32 +832,16 @@ impl RecipeHeader {
             .iter()
             .find(|candidate| name(candidate) == value)
             .ok_or_else(|| {
-                let expected = options.iter().map(name).collect::<BTreeSet<_>>();
                 invalid(
                     &self.path,
                     format!(
                         "{} {field} must be one of {}, got `{value}`",
                         self.kind,
-                        format_expected_values(&expected)
+                        format_expected_values(options.iter().map(name))
                     ),
                 )
             })
     }
-}
-
-fn shell_quote_assignment_value(
-    path: &Utf8Path,
-    field: &str,
-    value: &str,
-) -> crate::Result<String> {
-    if value.contains('\n') || value.contains('\r') {
-        return Err(invalid(
-            path,
-            format!("{field} contains a line break and cannot be written to recipe env output"),
-        ));
-    }
-
-    Ok(format!("'{}'", value.replace('\'', "'\\''")))
 }
 
 #[derive(Clone, Copy)]
@@ -881,18 +872,18 @@ fn validate_exact_names<'a>(
     path: &Utf8Path,
     recipe_kind: &str,
     field: &str,
-    actual: impl Iterator<Item = &'a str>,
+    mut actual: impl ExactSizeIterator<Item = &'a str>,
     expected: &[&str],
 ) -> crate::Result<()> {
-    let expected = expected.iter().copied().collect::<BTreeSet<_>>();
-    if actual.collect::<BTreeSet<_>>() == expected {
+    // parse_names has already rejected duplicates.
+    if actual.len() == expected.len() && actual.all(|name| expected.contains(&name)) {
         Ok(())
     } else {
         Err(invalid(
             path,
             format!(
                 "{recipe_kind} {field} must be exactly {}",
-                format_expected_values(&expected)
+                format_expected_values(expected.iter().copied())
             ),
         ))
     }
@@ -903,21 +894,21 @@ fn validate_php_track_version(
     track: &TrackName,
     php_version: &str,
 ) -> crate::Result<()> {
-    let components = php_version.split('.').collect::<Vec<_>>();
-    let numeric = components
-        .iter()
-        .all(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()));
-    let expected_track = match components.as_slice() {
-        [major, minor, _] if numeric => format!("{major}.{minor}"),
-        _ => {
-            return Err(invalid(
-                path,
-                format!(
-                    "php_version `{php_version}` must be major.minor.patch with numeric components"
-                ),
-            ));
-        }
+    let malformed = || {
+        invalid(
+            path,
+            format!(
+                "php_version `{php_version}` must be major.minor.patch with numeric components"
+            ),
+        )
     };
+    let (expected_track, patch) = php_version.rsplit_once('.').ok_or_else(malformed)?;
+    let (major, minor) = expected_track.split_once('.').ok_or_else(malformed)?;
+    for part in [major, minor, patch] {
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(malformed());
+        }
+    }
     if track.as_str() == expected_track {
         Ok(())
     } else {
@@ -983,9 +974,10 @@ fn extension_names<'a>(
     Ok(seen)
 }
 
-fn format_expected_values(values: &BTreeSet<&str>) -> String {
+fn format_expected_values<'a>(values: impl Iterator<Item = &'a str>) -> String {
     values
-        .iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .map(|value| format!("`{value}`"))
         .collect::<Vec<_>>()
         .join(", ")

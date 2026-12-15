@@ -3,7 +3,6 @@ use crate::record::{Provenance, ReleaseRecordJson, SourceInput};
 use camino::{Utf8Path, Utf8PathBuf};
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use std::io::Write;
 use tar::{Builder, Header};
 
 use crate::recipe::{
@@ -44,14 +43,13 @@ pub fn generate_recipe_fixtures_with_backing(
 
     for (kind, path) in backing_recipes {
         let recipe = BackingRecipe::load(path, *kind)?;
-        let payloads = recipe
-            .payload_paths
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
         for track in &recipe.tracks {
             for &platform in &recipe.header.platforms {
-                fixtures.write(recipe.artifact(track, platform), &payloads, Vec::new())?;
+                fixtures.write(
+                    recipe.artifact(track, platform),
+                    &recipe.payload_paths,
+                    Vec::new(),
+                )?;
             }
         }
     }
@@ -78,7 +76,7 @@ impl Fixtures<'_> {
     fn write(
         &self,
         artifact: RecipeArtifact<'_>,
-        payloads: &[&str],
+        payloads: &[impl AsRef<str>],
         source_inputs: Vec<SourceInput>,
     ) -> crate::Result<()> {
         let header = artifact.header;
@@ -129,95 +127,59 @@ impl Fixtures<'_> {
 fn write_fixture_archive(
     archive: &Utf8Path,
     header: &RecipeHeader,
-    payloads: &[&str],
+    payloads: &[impl AsRef<str>],
     archive_root: &str,
 ) -> crate::Result<()> {
     if let Some(parent) = archive.parent() {
         create_dir_all(parent)?;
     }
 
-    let file = create_file(archive)?;
-    let encoder = GzEncoder::new(file, Compression::best());
+    let encoder = GzEncoder::new(create_file(archive)?, Compression::best());
     let mut builder = Builder::new(encoder);
-    for license_file in &header.license_files {
-        append_archive_file(
-            archive,
-            &mut builder,
-            &format!("{archive_root}/{license_file}"),
-            b"fixture license\n",
-            0o644,
-        )?;
+    let mut append = |path: &str, content: &[u8], mode| {
+        let mut entry = Header::new_gnu();
+        entry.set_size(content.len() as u64);
+        entry.set_mode(mode);
+        entry.set_uid(0);
+        entry.set_gid(0);
+        entry.set_mtime(0);
+        entry.set_cksum();
+        builder
+            .append_data(&mut entry, format!("{archive_root}/{path}"), content)
+            .map_err(|error| filesystem_error(archive, error))
+    };
+    for path in &header.license_files {
+        append(path, b"fixture license\n", 0o644)?;
     }
-    for notice_file in &header.notice_files {
-        append_archive_file(
-            archive,
-            &mut builder,
-            &format!("{archive_root}/{notice_file}"),
-            b"fixture notice\n",
-            0o644,
-        )?;
+    for path in &header.notice_files {
+        append(path, b"fixture notice\n", 0o644)?;
     }
-    for payload_path in payloads {
-        append_archive_file(
-            archive,
-            &mut builder,
-            &format!("{archive_root}/{payload_path}"),
-            b"fixture binary\n",
-            if payload_path.starts_with("bin/") {
-                0o755
-            } else {
-                0o644
-            },
-        )?;
+    for path in payloads {
+        let path = path.as_ref();
+        let mode = if path.starts_with("bin/") {
+            0o755
+        } else {
+            0o644
+        };
+        append(path, b"fixture binary\n", mode)?;
     }
-    let encoder = builder
-        .into_inner()
-        .map_err(|error| filesystem_error(archive, error))?;
-    encoder
-        .finish()
-        .map_err(|error| filesystem_error(archive, error))?;
-
-    Ok(())
-}
-
-fn append_archive_file<W: Write>(
-    archive: &Utf8Path,
-    builder: &mut Builder<W>,
-    path: &str,
-    content: &[u8],
-    mode: u32,
-) -> crate::Result<()> {
-    let mut header = Header::new_gnu();
-    header.set_size(content.len() as u64);
-    header.set_mode(mode);
-    header.set_uid(0);
-    header.set_gid(0);
-    header.set_mtime(0);
-    header.set_cksum();
     builder
-        .append_data(&mut header, path, content)
+        .into_inner()
+        .and_then(GzEncoder::finish)
+        .map(drop)
         .map_err(|error| filesystem_error(archive, error))
 }
 
 fn recipe_provenance_path(path: &Utf8Path) -> String {
-    let release_root = Utf8Path::new("release").join("artifacts");
-    if let Ok(path) = path.strip_prefix(&release_root) {
+    let release_root = Utf8Path::new("release/artifacts");
+    if let Ok(path) = path.strip_prefix(release_root) {
         return release_root.join(path).to_string();
     }
 
-    let mut components = Vec::new();
-    let mut found_release_root = false;
-    for component in path.components() {
-        if found_release_root {
-            components.push(component.as_str());
-            continue;
-        }
-        if component.as_str() == "release" {
-            components.push(component.as_str());
-            found_release_root = true;
-        }
-    }
-
+    let components = path
+        .iter()
+        .skip_while(|&part| part != "release")
+        .collect::<Vec<_>>();
     if components.get(1).copied() == Some("artifacts") {
         components.join("/")
     } else {

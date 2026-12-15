@@ -1,6 +1,5 @@
 use crate::files::{create_dir_all, digest_and_size, filesystem_error, open_file, read_to_string};
-use camino::Utf8Path;
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::Utf8TempDir;
 use flate2::read::GzDecoder;
 use std::collections::BTreeSet;
@@ -72,15 +71,7 @@ fn checked_entries<'a, R: Read>(
         let bytes = entry.path_bytes();
         let path =
             std::str::from_utf8(&bytes).map_err(|error| invalid_archive(archive_path, error))?;
-        check_entry_path(archive_path, path)?;
-        let normalized = path.trim_end_matches('/');
-        if !normalized.contains('/') && !entry_type.is_dir() {
-            return Err(invalid_archive(
-                archive_path,
-                format!("entry `{path}` must be under a top-level directory"),
-            ));
-        }
-        Ok((normalized.to_owned(), entry))
+        Ok((checked_entry_path(archive_path, path, entry_type)?, entry))
     }))
 }
 
@@ -95,11 +86,10 @@ pub fn validate_archive<T: AsRef<str>>(
     let mut regular_file_entries = BTreeSet::new();
     for entry in checked_entries(archive_path, &mut archive)? {
         let (path, entry) = entry?;
-        roots.insert(
-            path.split_once('/')
-                .map_or(path.as_str(), |(root, _)| root)
-                .to_owned(),
-        );
+        let root = path.split_once('/').map_or(path.as_str(), |(root, _)| root);
+        if !roots.contains(root) {
+            roots.insert(root.to_owned());
+        }
         if entry.header().entry_type().is_file() {
             regular_file_entries.insert(path);
         }
@@ -190,38 +180,31 @@ fn run_archive_smoke_hook(
     crate::smoke::run_smoke_hook(hook, &root)
 }
 
-fn check_entry_path(archive_path: &Utf8Path, path: &str) -> crate::Result<()> {
-    if path.is_empty() {
-        return Err(invalid_archive(archive_path, "entry path is empty"));
-    }
-    if path.starts_with('/') {
-        return Err(invalid_archive(
-            archive_path,
-            format!("absolute entry path `{path}`"),
-        ));
-    }
-    if path.contains('\\') {
-        return Err(invalid_archive(
-            archive_path,
-            format!("backslash entry path `{path}`"),
-        ));
-    }
-
-    let mut components = path.trim_end_matches('/').split('/');
-    if components.clone().any(str::is_empty) {
-        return Err(invalid_archive(
-            archive_path,
-            format!("empty path component in `{path}`"),
-        ));
-    }
-    if components.any(|component| matches!(component, "." | "..")) {
-        return Err(invalid_archive(
-            archive_path,
-            format!("unsafe entry path `{path}`"),
-        ));
-    }
-
-    Ok(())
+fn checked_entry_path(
+    archive_path: &Utf8Path,
+    path: &str,
+    entry_type: EntryType,
+) -> crate::Result<String> {
+    let normalized = path.trim_end_matches('/');
+    let reason = if path.is_empty() {
+        "entry path is empty".to_owned()
+    } else if path.starts_with('/') {
+        format!("absolute entry path `{path}`")
+    } else if path.contains('\\') {
+        format!("backslash entry path `{path}`")
+    } else if normalized.contains("//") {
+        format!("empty path component in `{path}`")
+    } else if normalized
+        .split('/')
+        .any(|component| matches!(component, "." | ".."))
+    {
+        format!("unsafe entry path `{path}`")
+    } else if !entry_type.is_dir() && !normalized.contains('/') {
+        format!("entry `{path}` must be under a top-level directory")
+    } else {
+        return Ok(normalized.to_owned());
+    };
+    Err(invalid_archive(archive_path, reason))
 }
 
 pub(crate) fn invalid_archive(path: &Utf8Path, reason: impl ToString) -> crate::ReleaseError {
