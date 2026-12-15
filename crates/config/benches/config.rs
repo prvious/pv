@@ -64,7 +64,6 @@ fn render_inputs() -> (ProjectConfig, ProjectEnvContext) {
     resources.insert(
         "mysql".to_string(),
         ResourceEnvContext {
-            track: "8.4".to_string(),
             values: env_context(&[
                 ("host", "127.0.0.1"),
                 ("port", "3306"),
@@ -87,7 +86,6 @@ fn render_inputs() -> (ProjectConfig, ProjectEnvContext) {
     resources.insert(
         "rustfs".to_string(),
         ResourceEnvContext {
-            track: "2026.1".to_string(),
             values: env_context(&[
                 ("endpoint", "http://127.0.0.1:9000"),
                 ("url", "http://127.0.0.1:9001"),

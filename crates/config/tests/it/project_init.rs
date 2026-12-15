@@ -230,7 +230,7 @@ mysql:
         ("DB_PORT", "custom-port"),
     ] {
         assert!(!app_env.contains_key(key), "{key}");
-        assert_eq!(rendered.values[key], expected, "{key}");
+        assert_eq!(rendered[key], expected, "{key}");
     }
 
     Ok(())

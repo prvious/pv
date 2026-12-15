@@ -2,6 +2,9 @@
 source: crates/platform/tests/it/hooks.rs
 expression: content
 ---
+Running prepare: printf '%s\n' "$FIRST" "$SECOND"
+prefix__PV_HOOK_ENV_END__
+retained__PV_HOOK_ENV_END__
 Running prepare: if read -r answer; then exit 91; fi; printf 'hook stderr\n' >&2
 hook stderr
 Running prepare: printf '%s\n' "$PATH" "$COMPOSER_HOME" "$COMPOSER_CACHE_DIR" "$PV_SOURCE_PATH" "$MULTILINE" "${OLDPWD-unset}" "${PV_HOOK_PROJECT-unset}"

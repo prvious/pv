@@ -16,11 +16,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use crate::reconciliation::{ReconciliationDebouncer, ReconciliationScope};
 use crate::{DaemonError, structured_log};
 
-/// A handle to the daemon's file watcher. Clones share one watcher.
-#[derive(Clone)]
 pub(crate) struct ProjectConfigWatcher {
     paths: PvPaths,
-    state: Arc<Mutex<WatchState>>,
+    state: Mutex<WatchState>,
 }
 
 pub(crate) enum WatchMessage {
@@ -63,7 +61,7 @@ impl ProjectConfigWatcher {
     pub(crate) fn start(
         paths: PvPaths,
         database: &Database,
-    ) -> Result<(Self, UnboundedReceiver<WatchMessage>), DaemonError> {
+    ) -> Result<(Arc<Self>, UnboundedReceiver<WatchMessage>), DaemonError> {
         let (messages, receiver) = unbounded_channel();
         let events = messages.clone();
         // notify calls this on its own thread, which a reload stops while it holds the watch
@@ -71,15 +69,15 @@ impl ProjectConfigWatcher {
         let watcher = notify::recommended_watcher(move |event| {
             let _result = events.send(WatchMessage::Event(event));
         })?;
-        let watcher = Self {
+        let watcher = Arc::new(Self {
             paths,
-            state: Arc::new(Mutex::new(WatchState {
+            state: Mutex::new(WatchState {
                 watcher,
                 messages,
                 watched: BTreeMap::new(),
                 projects: BTreeMap::new(),
-            })),
-        };
+            }),
+        });
         watcher.watch(database.project_config_watches()?);
         // Startup reconciliation discovers the worktrees that exist now.
         watcher.lock().collect_changes(None, &mut BTreeSet::new());
@@ -106,9 +104,9 @@ impl ProjectConfigWatcher {
 
     /// Requests reconciliation for what each file event changed, until the daemon stops.
     pub(crate) async fn run(
-        self,
+        self: Arc<Self>,
         mut messages: UnboundedReceiver<WatchMessage>,
-        debouncer: ReconciliationDebouncer,
+        debouncer: Arc<ReconciliationDebouncer>,
     ) -> Result<(), DaemonError> {
         while let Some(message) = messages.recv().await {
             // One save is a dozen events. Checking them in one trip keeps their requests inside
@@ -376,6 +374,7 @@ pub(crate) fn config_modified_times(project_path: &Utf8Path) -> ConfigModifiedTi
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+    use std::sync::Arc;
     use std::time::Duration;
 
     use anyhow::{Context, Result, anyhow};
@@ -387,11 +386,11 @@ mod tests {
     use pv_fake::file_events::wait_for_file_events_before_now;
     use state::testing::project_input;
     use state::{Database, PvPaths};
-    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+    use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::task::JoinHandle;
 
     use super::{ProjectConfigWatcher, WatchMessage};
-    use crate::reconciliation::ReconciliationDebouncer;
+    use crate::reconciliation::{ReconciliationDebouncer, ReconciliationScope};
 
     /// Long enough for FSEvents to deliver an event on a busy CI runner.
     const EVENT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -432,7 +431,7 @@ mod tests {
             Ok((path, format!("project:{}", project.id)))
         }
 
-        fn watch(&self) -> Result<(ProjectConfigWatcher, UnboundedReceiver<WatchMessage>)> {
+        fn watch(&self) -> Result<(Arc<ProjectConfigWatcher>, UnboundedReceiver<WatchMessage>)> {
             Ok(ProjectConfigWatcher::start(
                 self.paths.clone(),
                 &Database::open(&self.paths)?,
@@ -445,10 +444,7 @@ mod tests {
         async fn run(&self) -> Result<RunningWatcher> {
             wait_for_file_events_before_now().await?;
             let (watcher, messages) = self.watch()?;
-            let (sender, scopes) = unbounded_channel();
-            let debouncer = ReconciliationDebouncer::new(Duration::from_millis(50), move |scope| {
-                let _result = sender.send(scope.to_string());
-            });
+            let (debouncer, scopes) = ReconciliationDebouncer::channel();
             let task = tokio::spawn(watcher.clone().run(messages, debouncer));
             let mut running = RunningWatcher {
                 watcher,
@@ -465,8 +461,8 @@ mod tests {
     }
 
     struct RunningWatcher {
-        watcher: ProjectConfigWatcher,
-        scopes: UnboundedReceiver<String>,
+        watcher: Arc<ProjectConfigWatcher>,
+        scopes: UnboundedReceiver<ReconciliationScope>,
         task: JoinHandle<Result<(), crate::DaemonError>>,
     }
 
@@ -474,6 +470,7 @@ mod tests {
         async fn next_scope(&mut self) -> Result<String> {
             real::timeout(EVENT_TIMEOUT, self.scopes.recv())
                 .await?
+                .map(|scope| scope.to_string())
                 .context("watcher scope recorder closed")
         }
 
@@ -498,7 +495,7 @@ mod tests {
         async fn settle(&mut self) -> Vec<String> {
             let mut scopes = Vec::new();
             while let Ok(Some(scope)) = real::timeout(QUIET_PERIOD, self.scopes.recv()).await {
-                scopes.push(scope);
+                scopes.push(scope.to_string());
             }
 
             scopes

@@ -63,9 +63,7 @@ pub use monitor::{
 };
 pub use project_env::resolve_project_php_extensions;
 pub use protocol::PROTOCOL_VERSION;
-pub use reconciliation::{
-    ReconciliationDebouncer, ReconciliationScope, ReconciliationScopeParseError,
-};
+pub use reconciliation::{ReconciliationScope, ReconciliationScopeParseError};
 pub use runtime_stop::{
     DAEMON_EXIT_GRACE, DaemonProcess, daemon_process_for_stop, require_runtimes_stopped,
     stop_recorded_gateway, stop_recorded_runtimes,

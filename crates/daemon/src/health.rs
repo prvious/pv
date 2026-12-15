@@ -270,11 +270,11 @@ fn runtime_retry_delay(attempts: usize) -> Duration {
 pub(crate) async fn scan_runtime_health(
     paths: PvPaths,
     runtime_catalog: Arc<RuntimeCatalog>,
-    hooks: Option<DaemonHooks>,
+    hooks: Option<Arc<DaemonHooks>>,
     gateway_ports: (u16, u16),
 ) -> Result<RuntimeHealthScan, DaemonError> {
     let (probes, mut scan) = tokio::task::spawn_blocking(move || {
-        collect_runtime_health_probes(&paths, &runtime_catalog, hooks.as_ref(), gateway_ports)
+        collect_runtime_health_probes(&paths, &runtime_catalog, hooks.as_deref(), gateway_ports)
     })
     .await??;
     scan.observations.reserve(probes.len());

@@ -35,7 +35,7 @@ use state::{
 use state::{JobRecord, JobStatus, LinkDiscoveredProjectInput, ProjectMode};
 #[cfg(target_os = "macos")]
 use state::{WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus};
-use support::run_pv_in;
+use support::{PREPARE_HOOK, hook_project, run_pv_in};
 
 mod real_artifact_resource_matrix;
 mod support;
@@ -64,11 +64,7 @@ fn run_pv(args: &[&str]) -> Result<CommandOutput> {
     )
 }
 
-fn run_pv_in_dir_with_home(
-    args: &[&str],
-    current_dir: &Utf8Path,
-    home: &Utf8Path,
-) -> Result<CommandOutput> {
+fn run_with_home(args: &[&str], current_dir: &Utf8Path, home: &Utf8Path) -> Result<CommandOutput> {
     command_output(run_pv_in(args, current_dir, home)?)
 }
 
@@ -103,15 +99,10 @@ fn daemon_run_is_hidden_from_top_level_help() -> Result<()> {
 
 #[test]
 fn hooks_trust_without_a_terminal_never_approves_or_links() -> Result<()> {
-    let directory = tempdir()?;
-    let project = directory.path().join("acme");
-    let home = directory.path().join("home");
-    fs_err::create_dir_all(&project)?;
-    fs_err::write(
-        project.join("pv.yml"),
+    let (directory, home, project) = hook_project(
         "serve: false\nhooks:\n  prepare:\n    - touch prepared\n  setup:\n    - touch set-up\n",
     )?;
-    let output = run_pv_in_dir_with_home(&["hooks:trust"], &project, &home)?;
+    let output = run_with_home(&["hooks:trust"], &project, &home)?;
     let database = Database::open(&PvPaths::for_home(&home))?;
     let folder = state::fs::canonicalize(&project)?;
     let commands = vec!["touch prepared".to_owned(), "touch set-up".to_owned()];
@@ -133,12 +124,12 @@ fn hooks_trust_validates_config_and_handles_empty_hooks() -> Result<()> {
     let project = directory.path().join("acme");
     let home = directory.path().join("home");
     fs_err::create_dir_all(&project)?;
-    let missing = run_pv_in_dir_with_home(&["hooks:trust"], &project, &home)?;
+    let missing = run_with_home(&["hooks:trust"], &project, &home)?;
     fs_err::write(project.join("pv.yml"), "serve: false\nhooks: invalid\n")?;
-    let invalid = run_pv_in_dir_with_home(&["hooks:trust"], &project, &home)?;
+    let invalid = run_with_home(&["hooks:trust"], &project, &home)?;
     fs_err::write(project.join("pv.yml"), "serve: false\n")?;
-    let empty = run_pv_in_dir_with_home(&["hooks:trust"], &project, &home)?;
-    let automatic = run_pv_in_dir_with_home(&["hooks:trust", "--yes"], &project, &home)?;
+    let empty = run_with_home(&["hooks:trust"], &project, &home)?;
+    let automatic = run_with_home(&["hooks:trust", "--yes"], &project, &home)?;
     assert!(!PvPaths::for_home(&home).db().exists());
     with_tempdir(directory.path(), || {
         assert_debug_snapshot!((missing, invalid, empty, automatic))
@@ -148,13 +139,9 @@ fn hooks_trust_validates_config_and_handles_empty_hooks() -> Result<()> {
 
 #[test]
 fn hooks_trust_refuses_an_active_update() -> Result<()> {
-    let directory = tempdir()?;
-    let project = directory.path().join("acme");
-    let home = directory.path().join("home");
-    fs_err::create_dir_all(&project)?;
-    fs_err::write(project.join("pv.yml"), "serve: false\n")?;
+    let (directory, home, project) = hook_project("serve: false\n")?;
     let _lock = UpdateLock::acquire(&PvPaths::for_home(&home))?;
-    let output = run_pv_in_dir_with_home(&["hooks:trust"], &project, &home)?;
+    let output = run_with_home(&["hooks:trust"], &project, &home)?;
     with_tempdir(directory.path(), || assert_debug_snapshot!(output));
     Ok(())
 }
@@ -253,10 +240,10 @@ fn project_link_list_and_unlink_use_injected_home() -> Result<()> {
         "php: 8.4\nenv:\n  APP_URL: \"${url}\"\n",
     )?;
 
-    let link = run_pv_in_dir_with_home(&["link"], &project, &home)?;
-    let list_after_link = run_pv_in_dir_with_home(&["list"], &project, &home)?;
-    let unlink = run_pv_in_dir_with_home(&["unlink", "acme-store.test"], &project, &home)?;
-    let list_after_unlink = run_pv_in_dir_with_home(&["list"], &project, &home)?;
+    let link = run_with_home(&["link"], &project, &home)?;
+    let list_after_link = run_with_home(&["list"], &project, &home)?;
+    let unlink = run_with_home(&["unlink", "acme-store.test"], &project, &home)?;
+    let list_after_unlink = run_with_home(&["list"], &project, &home)?;
 
     with_tempdir(tempdir.path(), || {
         assert_debug_snapshot!((link, list_after_link, unlink, list_after_unlink))
@@ -267,16 +254,10 @@ fn project_link_list_and_unlink_use_injected_home() -> Result<()> {
 
 #[test]
 fn project_link_runs_prepare_and_warns_about_setup_without_a_daemon() -> Result<()> {
-    let directory = tempdir()?;
-    let home = directory.path().join("home");
-    let project = directory.path().join("acme");
-    fs_err::create_dir_all(&project)?;
-    fs_err::create_dir_all(&home)?;
-    fs_err::write(
-        project.join("pv.yml"),
+    let (directory, home, project) = hook_project(
         "serve: false\nhooks:\n  prepare:\n    - printf 'prepare output\\n'\n    - printf prepared > prepared\n  setup:\n    - printf setup > setup\n",
     )?;
-    let output = run_hook_pv(&["link"], &project, &home)?;
+    let output = run_approved(&["link"], &project, &home)?;
     let database = Database::open(&PvPaths::for_home(&home))?;
     assert!(state::fs::path_entry_exists(&project.join("prepared"))?);
     assert!(!state::fs::path_entry_exists(&project.join("setup"))?);
@@ -292,29 +273,20 @@ fn project_link_runs_prepare_and_warns_about_setup_without_a_daemon() -> Result<
 #[test]
 fn project_link_prepare_failure_preserves_existing_state_and_skip_hooks_bypasses_execution()
 -> Result<()> {
-    let directory = tempdir()?;
-    let home = directory.path().join("home");
-    let project = directory.path().join("acme");
-    fs_err::create_dir_all(&project)?;
-    fs_err::create_dir_all(&home)?;
     let source = "serve: false\nhooks:\n  prepare:\n    - printf 'prepare failed\\n'; exit 7\n  setup:\n    - printf setup > setup\n";
-    fs_err::write(project.join("pv.yml"), source)?;
-    let first = run_hook_pv(&["link"], &project, &home)?;
+    let (directory, home, project) = hook_project(source)?;
+    let first = run_approved(&["link"], &project, &home)?;
     let paths = PvPaths::for_home(&home);
     assert!(Database::open(&paths)?.projects()?.is_empty());
     assert!(Database::open(&paths)?.recent_jobs()?.is_empty());
-    let skipped = run_hook_pv(&["link", "--skip-hooks"], &project, &home)?;
+    let skipped = run_approved(&["link", "--skip-hooks"], &project, &home)?;
     let before = Database::open(&paths)?.projects()?;
     fs_err::write(project.join("pv.yml"), format!("php: 8.4\n{source}"))?;
-    let relink = run_hook_pv(&["link"], &project, &home)?;
+    let relink = run_approved(&["link"], &project, &home)?;
     let database = Database::open(&paths)?;
     assert_eq!(database.projects()?, before);
     assert!(!state::fs::path_entry_exists(&project.join("setup"))?);
-    let jobs = database
-        .recent_jobs()?
-        .into_iter()
-        .map(|job| (job.kind, job.status, job.error))
-        .collect::<Vec<_>>();
+    let jobs = job_errors(&database)?;
     with_tempdir(directory.path(), || {
         assert_debug_snapshot!((first, skipped, relink, jobs))
     });
@@ -323,24 +295,17 @@ fn project_link_prepare_failure_preserves_existing_state_and_skip_hooks_bypasses
 
 #[test]
 fn project_link_refuses_queued_daemon_hooks_unless_skipped() -> Result<()> {
-    let directory = tempdir()?;
-    let home = directory.path().join("home");
-    let project = directory.path().join("acme");
-    fs_err::create_dir_all(&project)?;
-    fs_err::create_dir_all(&home)?;
-    fs_err::write(
-        project.join("pv.yml"),
-        "serve: false\nhooks:\n  prepare:\n    - printf ran > ran\n",
-    )?;
-    run_hook_pv(&["link", "--skip-hooks"], &project, &home)?;
+    let (directory, home, project) =
+        hook_project("serve: false\nhooks:\n  prepare:\n    - printf ran > ran\n")?;
+    run_approved(&["link", "--skip-hooks"], &project, &home)?;
     let paths = PvPaths::for_home(&home);
     let mut database = Database::open(&paths)?;
     let linked = database.projects()?.remove(0);
     let job = database.start_job("hooks", &format!("project:{}", linked.id))?;
-    let refused = run_hook_pv(&["link"], &project, &home)?;
+    let refused = run_approved(&["link"], &project, &home)?;
     fs_err::write(project.join("pv.yml"), "serve: false\n")?;
-    let without_hooks = run_hook_pv(&["link"], &project, &home)?;
-    let skipped = run_hook_pv(&["link", "--skip-hooks"], &project, &home)?;
+    let without_hooks = run_approved(&["link"], &project, &home)?;
+    let skipped = run_approved(&["link", "--skip-hooks"], &project, &home)?;
     assert!(!state::fs::path_entry_exists(&project.join("ran"))?);
     assert_eq!(
         database.job(&job.id)?.map(|job| job.status),
@@ -361,7 +326,7 @@ async fn project_link_during_daemon_prepare_stays_ordinary_after_prepare_finishe
     let paths = PvPaths::for_home(&home);
     let source_path = root.join("source");
     let project = root.join("feature");
-    register_worktree(&source_path, "feature", &project)?;
+    let entry = register_worktree(&source_path, "feature", &project)?;
     fs_err::write(source_path.join("pv.yml"), "serve: false\n")?;
     let source = Database::open(&paths)?
         .link_project_with_mode(
@@ -385,14 +350,9 @@ async fn project_link_during_daemon_prepare_stays_ordinary_after_prepare_finishe
             }
         })
         .await?;
-        // Keep the daemon prepare held while startup's unrelated reconciliation drains.
-        wait_for_finished_job(&paths, "job_000001").await?;
-        let terminal_project = project.clone();
-        let terminal_home = home.clone();
-        let output = tokio::task::spawn_blocking(move || {
-            run_hook_pv(&["link"], &terminal_project, &terminal_home)
-        })
-        .await??;
+        let id = state::fs::read_to_string(&entry.join("pv-id"))?;
+        let prepare_scope = format!("worktree:{}:{}", source.id, id.trim());
+        let output = link_with_daemon(&paths, &project, &["link"]).await?;
         assert_eq!(
             state::fs::read_to_string(&project.join("terminal-prepare"))?,
             "terminal"
@@ -407,25 +367,16 @@ async fn project_link_during_daemon_prepare_stays_ordinary_after_prepare_finishe
             project.join("pv.yml"),
             "serve: false\nhooks:\n  setup:\n    - touch unexpected-daemon-setup\n",
         )?;
+        approve_project_hooks(&project, &home)?;
         fs_err::write(project.join("release"), "")?;
-        real::timeout(Duration::from_secs(20), async {
-            loop {
-                let database = Database::open(&paths)?;
-                if database.recent_jobs()?.iter().any(|job| {
-                    job.kind == "hooks"
-                        && job.scope.starts_with("worktree:")
-                        && job.status == JobStatus::Succeeded
-                }) {
-                    break Ok::<(), anyhow::Error>(());
-                }
-                clock::poll(Duration::from_millis(25)).await;
-            }
-        })
-        .await??;
+        wait_for_hook(&paths, &prepare_scope).await?;
         for _ in 0..2 {
-            let accepted_id = daemon::submit_job(&paths, "reconcile", "system").await?;
-            wait_for_finished_job(&paths, &accepted_id).await?;
+            reconcile(&paths, "system").await?;
         }
+        assert_eq!(
+            hook_scopes(&paths)?,
+            [format!("project:{}", ordinary.id), prepare_scope]
+        );
         let database = Database::open(&paths)?;
         assert_eq!(
             database
@@ -480,11 +431,7 @@ fn project_link_setup_failure_keeps_the_link_and_env_and_records_failure() -> Re
         state::fs::read_to_string(&project.join(".env"))?,
         "READY=yes\n"
     );
-    let jobs = database
-        .recent_jobs()?
-        .into_iter()
-        .map(|job| (job.kind, job.status, job.error))
-        .collect::<Vec<_>>();
+    let jobs = job_errors(&database)?;
     with_tempdir(directory.path(), || assert_debug_snapshot!((output, jobs)));
     Ok(())
 }
@@ -498,7 +445,7 @@ fn project_link_skipped_setup_does_not_clear_an_earlier_hook_failure() -> Result
         LinkJobOutcome::Succeeded,
     )?;
     assert_ne!(output.code, Some(0));
-    let output = run_hook_pv(&["link"], &project, paths.home())?;
+    let output = run_approved(&["link"], &project, paths.home())?;
     let database = Database::open(&paths)?;
     let failures = database.unresolved_job_failures()?;
     assert_eq!(failures.len(), 1);
@@ -524,7 +471,7 @@ fn project_link_records_ctrl_c_during_prepare_and_reconciliation_retries() -> Re
         fs_err::create_dir_all(&project)?;
         fs_err::create_dir_all(&home)?;
         fs_err::write(project.join("pv.yml"), "serve: false\n")?;
-        run_hook_pv(&["link", "--skip-hooks"], &project, &home)?;
+        run_approved(&["link", "--skip-hooks"], &project, &home)?;
         let command = if phase == "prepare" {
             "touch ready; count=0; while test \"$count\" -lt 1500; do sleep 0.1; count=$((count + 1)); done"
         } else {
@@ -567,11 +514,7 @@ fn project_link_records_ctrl_c_during_prepare_and_reconciliation_retries() -> Re
                 .map_err(|_| anyhow::anyhow!("fixture daemon panicked"))??;
         }
         assert_ne!(output.code, Some(0));
-        let jobs = Database::open(&paths)?
-            .recent_jobs()?
-            .into_iter()
-            .map(|job| (job.kind, job.status, job.error))
-            .collect::<Vec<_>>();
+        let jobs = job_errors(&Database::open(&paths)?)?;
         outputs.push((phase, output, jobs));
     }
     with_tempdir(directory.path(), || assert_debug_snapshot!(outputs));
@@ -729,7 +672,7 @@ fn project_link_refuses_a_discovered_project_until_its_first_apply_without_readi
         project.join("pv.yml"),
         "serve: false\nhooks:\n  prepare:\n    - touch unexpected-prepare\n  setup:\n    - touch unexpected-setup\n",
     )?;
-    run_hook_pv(&["link", "--skip-hooks"], &source, &home)?;
+    run_approved(&["link", "--skip-hooks"], &source, &home)?;
     let paths = PvPaths::for_home(&home);
     let mut database = Database::open(&paths)?;
     let source = database.projects()?.remove(0);
@@ -742,13 +685,13 @@ fn project_link_refuses_a_discovered_project_until_its_first_apply_without_readi
         mode: ProjectMode::ResourceOnly,
     })?;
     assert!(database.recent_jobs()?.is_empty());
-    let refused = run_hook_pv(&["link"], &project, &home)?;
+    let refused = run_approved(&["link"], &project, &home)?;
     assert_eq!(database.project_by_id(&linked.id)?, Some(linked));
     assert!(database.recent_jobs()?.is_empty());
     // A Project without hooks can relink before its first successful reconciliation.
     fs_err::write(project.join("pv.yml"), "serve: false\n")?;
-    let edited = run_hook_pv(&["link"], &project, &home)?;
-    let skipped = run_hook_pv(&["link", "--skip-hooks"], &project, &home)?;
+    let edited = run_approved(&["link"], &project, &home)?;
+    let skipped = run_approved(&["link", "--skip-hooks"], &project, &home)?;
     assert!(!project.join("unexpected-prepare").exists());
     assert!(!project.join("unexpected-setup").exists());
     with_tempdir(directory.path(), || {
@@ -781,12 +724,12 @@ fn project_link_handles_discovery_during_terminal_prepare() -> Result<()> {
             project.join("pv.yml"),
             format!("{config}hooks:\n  prepare:\n    - {prepare}\n  setup:\n    - {setup}\n"),
         )?;
-        run_hook_pv(&["link", "--skip-hooks"], &source, home)?;
+        run_approved(&["link", "--skip-hooks"], &source, home)?;
         let task_home = home.to_owned();
         let task_project = project.clone();
         let command = thread::Builder::new()
             .name("link-during-discovery".to_string())
-            .spawn(move || run_hook_pv(&["link"], &task_project, &task_home))?;
+            .spawn(move || run_approved(&["link"], &task_project, &task_home))?;
         wait_for_hook_fixture(&project.join("started"))?;
 
         // Discovery links the worktree while the terminal prepare is still running.
@@ -848,18 +791,13 @@ fn project_link_handles_discovery_during_terminal_prepare() -> Result<()> {
 
 #[test]
 fn project_link_shows_hidden_characters_in_unapproved_commands() -> Result<()> {
-    let directory = tempdir()?;
-    let home = directory.path().join("home");
-    let project = directory.path().join("acme");
-    fs_err::create_dir_all(&project)?;
     // On a terminal, the carriage return and erase-line sequence would hide the real command.
     // The next two differ only in a literal `\u{a}` against a real newline, and the last two hide
     // a zero-width space and a Cyrillic `е` in what looks like `./bin/setup`.
-    fs_err::write(
-        project.join("pv.yml"),
+    let (directory, home, project) = hook_project(
         "serve: false\nhooks:\n  prepare:\n    - \"touch hidden # \\e[2K\\recho safe-looking-hook\"\n    - 'true # \\u{a}exit 73'\n    - \"true # \\nexit 73\"\n    - \"./bin/\\u200bsetup\"\n    - \"./bin/s\\u0435tup\"\n",
     )?;
-    let output = run_unapproved_hook_pv(&["link"], &project, &home)?;
+    let output = run_with_home(&["link"], &project, &home)?;
     assert!(!project.join("hidden").exists());
     with_tempdir(directory.path(), || assert_debug_snapshot!(output));
     Ok(())
@@ -867,16 +805,9 @@ fn project_link_shows_hidden_characters_in_unapproved_commands() -> Result<()> {
 
 #[test]
 fn project_link_skips_hooks_until_every_command_is_approved() -> Result<()> {
-    let directory = tempdir()?;
-    let home = directory.path().join("home");
-    let project = directory.path().join("acme");
-    fs_err::create_dir_all(&project)?;
-    fs_err::write(
-        project.join("pv.yml"),
-        "serve: false\nhooks:\n  prepare:\n    - touch prepared\n",
-    )?;
+    let (directory, home, project) = hook_project(PREPARE_HOOK)?;
     // Without a terminal nothing is approved, but linking doesn't wait.
-    let unapproved = run_unapproved_hook_pv(&["link"], &project, &home)?;
+    let unapproved = run_with_home(&["link"], &project, &home)?;
     assert!(!project.join("prepared").exists());
     assert_eq!(
         Database::open(&PvPaths::for_home(&home))?.projects()?.len(),
@@ -888,7 +819,7 @@ fn project_link_skips_hooks_until_every_command_is_approved() -> Result<()> {
         project.join("pv.yml"),
         "serve: false\nhooks:\n  prepare:\n    - touch prepared\n  setup:\n    - touch set-up\n",
     )?;
-    let changed = run_unapproved_hook_pv(&["link"], &project, &home)?;
+    let changed = run_with_home(&["link"], &project, &home)?;
     assert!(!project.join("prepared").exists());
     with_tempdir(directory.path(), || {
         assert_debug_snapshot!((unapproved, changed))
@@ -925,11 +856,7 @@ fn project_link_skips_setup_after_failed_job_even_with_successful_env_observatio
         let database = Database::open(&paths)?;
         let linked = database.project_by_path(&state::fs::canonicalize(&project)?)?;
         assert!(linked.is_some());
-        let jobs = database
-            .recent_jobs()?
-            .into_iter()
-            .map(|job| (job.kind, job.status, job.error))
-            .collect::<Vec<_>>();
+        let jobs = job_errors(&database)?;
         outputs.push((output, jobs));
     }
     with_tempdir(directory.path(), || assert_debug_snapshot!(outputs));
@@ -978,56 +905,22 @@ async fn project_link_skip_hooks_still_runs_discovered_first_setup_in_the_daemon
     database.unlink_project(&initial.id)?;
     drop(database);
     with_daemon(&paths, async {
-        wait_for_finished_job(&paths, "job_000001").await?;
         let linked = Database::open(&paths)?.link_discovered_project(input)?;
-        let task_project = project.clone();
-        let task_home = home.clone();
-        let (refused, skipped) = tokio::task::spawn_blocking(move || {
-            Ok::<_, anyhow::Error>((
-                run_hook_pv(&["link"], &task_project, &task_home)?,
-                run_hook_pv(&["link", "--skip-hooks"], &task_project, &task_home)?,
-            ))
-        })
-        .await??;
-        real::timeout(Duration::from_secs(20), async {
-            while !project.join("setup-count").exists() {
-                clock::poll(Duration::from_millis(25)).await;
-            }
-        })
-        .await?;
-        let database = Database::open(&paths)?;
-        let jobs = database
-            .recent_jobs()?
-            .into_iter()
-            .filter(|job| job.kind == "hooks")
-            .collect::<Vec<_>>();
-        assert_eq!(jobs.len(), 1);
-        assert_eq!(
-            wait_for_finished_job(&paths, &jobs[0].id).await?.status,
-            JobStatus::Succeeded
-        );
+        let refused = link_with_daemon(&paths, &project, &["link"]).await?;
+        let skipped = link_with_daemon(&paths, &project, &["link", "--skip-hooks"]).await?;
+        let scope = format!("project:{}", linked.id);
+        wait_for_hook(&paths, &scope).await?;
         assert!(!project.join("unexpected-prepare").exists());
-        assert_eq!(
-            database
-                .require_project(&linked.id)?
-                .worktree
-                .as_ref()
-                .map(|child| &child.source_project_id),
-            Some(&source.id)
-        );
-        let repeated_id =
-            daemon::submit_job(&paths, "reconcile", &format!("project:{}", linked.id)).await?;
-        wait_for_finished_job(&paths, &repeated_id).await?;
+        let applied = Database::open(&paths)?.require_project(&linked.id)?;
+        assert!(linked.is_held());
+        assert!(!applied.is_held());
+        let worktree = applied.worktree.context("lost discovery link")?;
+        assert_eq!(worktree.source_project_id, source.id);
+        assert_eq!(worktree.worktree_id, "skipfirst");
+        reconcile(&paths, &scope).await?;
         let setup_count = state::fs::read_to_string(&project.join("setup-count"))?;
         assert_eq!(setup_count, "setup\n");
-        assert_eq!(
-            database
-                .recent_jobs()?
-                .iter()
-                .filter(|job| job.kind == "hooks")
-                .count(),
-            1
-        );
+        assert_eq!(hook_scopes(&paths)?, [scope]);
         with_reconciliation(&root, || {
             assert_debug_snapshot!((refused, skipped, setup_count))
         });
@@ -1045,7 +938,13 @@ async fn with_daemon<T>(paths: &PvPaths, run: impl Future<Output = Result<T>>) -
         daemon::RuntimeCatalog::without_adapters()?,
     )
     .await?;
-    match (run.await, daemon.shutdown().await) {
+    let outcome = async {
+        // Let startup drain before the terminal makes its own changes.
+        wait_for_finished_job(paths, |job| job.id == "job_000001").await?;
+        run.await
+    }
+    .await;
+    match (outcome, daemon.shutdown().await) {
         (outcome, Ok(())) => outcome,
         (Ok(_), Err(error)) => Err(error.into()),
         (Err(original), Err(cleanup)) => {
@@ -1054,11 +953,53 @@ async fn with_daemon<T>(paths: &PvPaths, run: impl Future<Output = Result<T>>) -
     }
 }
 
-async fn wait_for_finished_job(paths: &PvPaths, id: &str) -> Result<JobRecord> {
+async fn link_with_daemon(
+    paths: &PvPaths,
+    project: &Utf8Path,
+    args: &'static [&'static str],
+) -> Result<CommandOutput> {
+    let (home, project) = (paths.home().to_owned(), project.to_owned());
+    tokio::task::spawn_blocking(move || run_approved(args, &project, &home)).await?
+}
+
+fn job_errors(database: &Database) -> Result<Vec<(String, JobStatus, Option<String>)>> {
+    Ok(database
+        .recent_jobs()?
+        .into_iter()
+        .map(|job| (job.kind, job.status, job.error))
+        .collect())
+}
+
+fn hook_scopes(paths: &PvPaths) -> Result<Vec<String>> {
+    Ok(Database::open(paths)?
+        .recent_jobs()?
+        .into_iter()
+        .filter(|job| job.kind == "hooks")
+        .map(|job| job.scope)
+        .collect())
+}
+
+async fn reconcile(paths: &PvPaths, scope: &str) -> Result<JobRecord> {
+    let id = daemon::submit_job(paths, "reconcile", scope).await?;
+    wait_for_finished_job(paths, |job| job.id == id).await
+}
+
+async fn wait_for_hook(paths: &PvPaths, scope: &str) -> Result<()> {
+    let job = wait_for_finished_job(paths, |job| job.kind == "hooks" && job.scope == scope).await?;
+    assert_eq!(job.status, JobStatus::Succeeded, "{job:?}");
+    Ok(())
+}
+
+async fn wait_for_finished_job(
+    paths: &PvPaths,
+    matches: impl Fn(&JobRecord) -> bool,
+) -> Result<JobRecord> {
     real::timeout(Duration::from_secs(20), async {
         loop {
-            if let Some(job) = Database::open(paths)?.job(id)?
-                && job.status != JobStatus::Running
+            if let Some(job) = Database::open(paths)?
+                .recent_jobs()?
+                .into_iter()
+                .find(|job| matches(job) && job.status != JobStatus::Running)
             {
                 return Ok::<_, anyhow::Error>(job);
             }
@@ -1069,9 +1010,9 @@ async fn wait_for_finished_job(paths: &PvPaths, id: &str) -> Result<JobRecord> {
 }
 
 /// Runs `pv` after approving the Project's hook commands, as `pv link` in a terminal would.
-fn run_hook_pv(args: &[&str], project: &Utf8Path, home: &Utf8Path) -> Result<CommandOutput> {
+fn run_approved(args: &[&str], project: &Utf8Path, home: &Utf8Path) -> Result<CommandOutput> {
     approve_project_hooks(project, home)?;
-    run_unapproved_hook_pv(args, project, home)
+    run_with_home(args, project, home)
 }
 
 /// Approves the hook commands in `project`'s config once, as the user would in a terminal.
@@ -1083,21 +1024,6 @@ fn approve_project_hooks(project: &Utf8Path, home: &Utf8Path) -> Result<()> {
             .approve_hook_commands(&folder, hooks.commands())?;
     }
     Ok(())
-}
-
-fn run_unapproved_hook_pv(
-    args: &[&str],
-    project: &Utf8Path,
-    home: &Utf8Path,
-) -> Result<CommandOutput> {
-    let output = Command::cargo_bin("pv")?
-        .env("HOME", home)
-        .env_remove("NO_COLOR")
-        .current_dir(project)
-        .timeout(Duration::from_secs(20))
-        .args(args)
-        .output()?;
-    command_output(output)
 }
 
 fn with_reconciliation(directory: &Utf8Path, assert: impl FnOnce()) {
@@ -1132,7 +1058,7 @@ fn link_with_job(
     let project = root.join("acme");
     write_fixture(&project.join("pv.yml"), config)?;
     let server = fake_link_reconciliation(&paths, &project, outcome)?;
-    let output = run_hook_pv(&["link"], &project, paths.home())?;
+    let output = run_approved(&["link"], &project, paths.home())?;
     server
         .join()
         .map_err(|_| anyhow::anyhow!("fixture daemon panicked"))??;
@@ -1218,8 +1144,8 @@ fn project_link_accepts_relative_path_arguments() -> Result<()> {
     fs_err::create_dir_all(&work)?;
     fs_err::write(project.join("pv.yml"), "php: 8.4\n")?;
 
-    let link = run_pv_in_dir_with_home(&["link", "../Acme Store"], &work, &home)?;
-    let list = run_pv_in_dir_with_home(&["list"], &work, &home)?;
+    let link = run_with_home(&["link", "../Acme Store"], &work, &home)?;
+    let list = run_with_home(&["list"], &work, &home)?;
 
     with_tempdir(tempdir.path(), || assert_debug_snapshot!((link, list)));
 
@@ -1262,7 +1188,7 @@ fn project_init_leaves_config_untouched_on_preview_or_error() -> Result<()> {
                 fs_err::write(project.join(file), content)?;
             }
         }
-        let output = run_pv_in_dir_with_home(args, &project, paths.home())?;
+        let output = run_with_home(args, &project, paths.home())?;
         for (file, content) in configs {
             let path = project.join(file);
             if let Some(content) = content {
@@ -1314,9 +1240,9 @@ fn project_init_writes_to_the_selected_config() -> Result<()> {
         let output = if relative {
             let work = parent.join("work");
             fs_err::create_dir_all(&work)?;
-            run_pv_in_dir_with_home(&["init", "../Acme Store", "--yes"], &work, paths.home())?
+            run_with_home(&["init", "../Acme Store", "--yes"], &work, paths.home())?
         } else {
-            run_pv_in_dir_with_home(&["init", "--yes"], &project, paths.home())?
+            run_with_home(&["init", "--yes"], &project, paths.home())?
         };
         let config = fs_err::read_to_string(project.join(file))?;
         let other = if file == "pv.yml" {
@@ -1342,9 +1268,9 @@ fn project_list_shows_project_and_mode_for_served_and_resource_only_projects() -
     fs_err::create_dir_all(&resource_only)?;
     fs_err::write(resource_only.join("pv.yml"), "serve: false\n")?;
 
-    let link_served = run_pv_in_dir_with_home(&["link", "--hostname", "alpha"], &served, &home)?;
-    let link_resource_only = run_pv_in_dir_with_home(&["link"], &resource_only, &home)?;
-    let list = run_pv_in_dir_with_home(&["list"], &resource_only, &home)?;
+    let link_served = run_with_home(&["link", "--hostname", "alpha"], &served, &home)?;
+    let link_resource_only = run_with_home(&["link"], &resource_only, &home)?;
+    let list = run_with_home(&["list"], &resource_only, &home)?;
 
     with_tempdir(tempdir.path(), || {
         assert_debug_snapshot!((link_served, link_resource_only, list))
@@ -1380,7 +1306,7 @@ redis:
         let project = tempdir.path().join("Acme Store");
         let config = project.join("pv.yml");
         write_fixture(&config, initial)?;
-        let run = |args: &[&str]| run_pv_in_dir_with_home(args, &project, paths.home());
+        let run = |args: &[&str]| run_with_home(args, &project, paths.home());
         let link = run(&["link"])?;
         fs_err::write(&config, invalid)?;
         let list = run(&["list"])?;
@@ -1409,7 +1335,7 @@ fn project_list_reports_env_observed_status() -> Result<()> {
         if let Some(config) = config {
             fs_err::write(project.join("pv.yml"), config)?;
         }
-        let run = |command| run_pv_in_dir_with_home(&[command], &project, paths.home());
+        let run = |command| run_with_home(&[command], &project, paths.home());
         let link = run("link")?;
         let mut database = Database::open(&paths)?;
         let [linked_project] = database
@@ -1553,13 +1479,10 @@ async fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_th
     state::fs::ensure_user_dir(&etc_dir.join("conf.d"))?;
     state::fs::write_sensitive_file(&etc_dir.join("php.ini"), "")?;
     let project = with_daemon(&paths, async {
-        wait_for_finished_job(&paths, "job_000001").await?;
         let project = Database::open(&paths)?
             .link_project(project_input(&workspace, "workspace.test", Some("8.4")))?
             .project;
-        let accepted_id =
-            daemon::submit_job(&paths, "reconcile", &format!("project:{}", project.id)).await?;
-        let completed = wait_for_finished_job(&paths, &accepted_id).await?;
+        let completed = reconcile(&paths, &format!("project:{}", project.id)).await?;
         let applied = Database::open(&paths)?.require_project(&project.id)?;
         // The offline daemon has no Gateway artifact. Check the Project Apply result.
         assert_eq!(

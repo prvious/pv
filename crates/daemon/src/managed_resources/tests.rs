@@ -2647,7 +2647,10 @@ async fn redis_reuses_ready_prefix_and_refreshes_env_on_port_reassignment() -> R
     let track = database.managed_resource_track("redis", REDIS_TRACK)?;
     let context = database.project_env_context(&project.id)?;
     let redis = &context.resources["redis"];
-    assert_eq!(redis.track, REDIS_TRACK);
+    assert_eq!(
+        database.project_managed_resources(&project.id)?,
+        [ResourceTrack::new("redis", REDIS_TRACK)]
+    );
     assert_eq!(redis.values, track.env);
     assert_eq!(&redis.allocations["cache"].generated_name, prefix);
     assert_eq!(redis.allocations["cache"].values, allocation.env);

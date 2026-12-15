@@ -38,7 +38,6 @@ expression: "(created, ready, context, after_removal, readded)"
         ),
         resources: {
             "mysql": ProjectEnvResourceContext {
-                track: "8.0",
                 values: {
                     "host": "127.0.0.1",
                     "password": "secret",

@@ -321,20 +321,32 @@ impl Environment for ProcessEnvironment {
         platform::PrivilegedHelperClient.remove_unprivileged_ports()
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "PV environment helper owns direct process environment reads"
+    )]
     fn var_os(&self, key: &str) -> Option<OsString> {
-        process_var_os(key)
+        std::env::var_os(key)
     }
 
     fn home_dir(&self) -> Option<PathBuf> {
         home::home_dir()
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "PV environment helper owns current directory reads for testable Project resolution"
+    )]
     fn current_dir(&self) -> io::Result<PathBuf> {
-        process_current_dir()
+        std::env::current_dir()
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "PV environment helper owns current executable reads for testable LaunchAgent setup"
+    )]
     fn current_exe(&self) -> io::Result<PathBuf> {
-        process_current_exe()
+        std::env::current_exe()
     }
 
     fn stdin_is_terminal(&self) -> bool {
@@ -377,28 +389,4 @@ impl Environment for ProcessEnvironment {
     ) -> io::Result<ExitCode> {
         platform::exec_replace_with_env(program, args, env)
     }
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV environment helper owns direct process environment reads"
-)]
-fn process_var_os(key: &str) -> Option<OsString> {
-    std::env::var_os(key)
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV environment helper owns current directory reads for testable Project resolution"
-)]
-fn process_current_dir() -> io::Result<PathBuf> {
-    std::env::current_dir()
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV environment helper owns current executable reads for testable LaunchAgent setup"
-)]
-fn process_current_exe() -> io::Result<PathBuf> {
-    std::env::current_exe()
 }

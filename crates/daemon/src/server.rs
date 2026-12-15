@@ -30,7 +30,9 @@ use crate::jobs::{
     enqueue_background_reconciliation_job, record_background_reconciliation_error, run_job,
 };
 use crate::managed_resources::RuntimeCatalog;
-use crate::reconciliation::{EnqueueResult, ReconciliationQueue, ReconciliationScope};
+use crate::reconciliation::{
+    EnqueueResult, ReconciliationDebouncer, ReconciliationQueue, ReconciliationScope,
+};
 use crate::structured_log;
 use crate::watcher::{ProjectConfigWatcher, WatchMessage};
 use crate::{DaemonError, DnsRepair, GatewayListenerHolder, HostIntegration};
@@ -39,7 +41,6 @@ use protocol::{
 };
 
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
-const PROJECT_CONFIG_DEBOUNCE: Duration = Duration::from_millis(50);
 /// How long the daemon waits for a connected client to send its request.
 const REQUEST_LINE_TIMEOUT: Limit = Limit::new("daemon request line", Duration::from_secs(30));
 
@@ -58,7 +59,7 @@ pub(crate) async fn serve(
     gateway_listeners: Arc<GatewayListenerHolder>,
     host: HostIntegration,
     (project_config_watcher, watch_messages): (
-        ProjectConfigWatcher,
+        Arc<ProjectConfigWatcher>,
         mpsc::UnboundedReceiver<WatchMessage>,
     ),
 ) -> Result<(), DaemonError> {
@@ -79,18 +80,9 @@ pub(crate) async fn serve(
         jobs.clone()
             .scheduled(ScheduledReconciliation::Startup, startup_shutdown_receiver),
     ));
-    let (background_scope_sender, mut background_scope_receiver) = mpsc::unbounded_channel();
-    let debouncer = crate::reconciliation::ReconciliationDebouncer::new(
-        PROJECT_CONFIG_DEBOUNCE,
-        move |scope| {
-            let _send_result = background_scope_sender.send(scope);
-        },
-    );
+    let (debouncer, mut background_scope_receiver) = ReconciliationDebouncer::channel();
     let (hook_shutdown, hook_shutdown_receiver) = watch::channel(false);
-    let runner = hooks.clone();
-    let hook_debouncer = debouncer.clone();
-    let mut hook_task =
-        tokio::spawn(async move { runner.run(hook_debouncer, hook_shutdown_receiver).await });
+    let mut hook_task = tokio::spawn(hooks.clone().run(debouncer.clone(), hook_shutdown_receiver));
     let mut hook_task_finished = false;
     let mut watcher_task =
         tokio::spawn(project_config_watcher.run(watch_messages, debouncer.clone()));

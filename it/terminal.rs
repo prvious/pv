@@ -17,7 +17,7 @@ use portable_pty::{Child, CommandBuilder, PtySize, SlavePty, native_pty_system};
 use pv_fake::{laravel_project, register_worktree};
 use state::testing::project_input;
 use state::{Database, ProjectMode, PvPaths};
-use support::run_pv_in;
+use support::{PREPARE_HOOK, hook_project, run_pv_in};
 
 mod support;
 
@@ -166,14 +166,7 @@ fn prune_confirmation_declines_with_n_or_the_default_answer() -> Result<()> {
 
 #[test]
 fn link_shows_hooks_to_approve_when_stdout_is_redirected() -> Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    fs_err::create_dir_all(&project)?;
-    fs_err::write(
-        project.join("pv.yml"),
-        "serve: false\nhooks:\n  prepare:\n    - touch prepared\n",
-    )?;
+    let (_tempdir, home, project) = hook_project(PREPARE_HOOK)?;
     let mut command = CommandBuilder::new("/bin/sh");
     command.args(["-c", "exec \"$0\" link > out.log", env!("CARGO_BIN_EXE_pv")]);
     let mut session = Session::spawn_command(command, &project, &home)?;
@@ -192,14 +185,7 @@ fn link_shows_hooks_to_approve_when_stdout_is_redirected() -> Result<()> {
 #[test]
 fn link_asks_once_to_approve_hooks_and_remembers_the_answer() -> Result<()> {
     for (key, approved) in [("y", true), ("n", false)] {
-        let tempdir = tempdir()?;
-        let home = tempdir.path().join("home");
-        let project = tempdir.path().join("acme");
-        fs_err::create_dir_all(&project)?;
-        fs_err::write(
-            project.join("pv.yml"),
-            "serve: false\nhooks:\n  prepare:\n    - touch prepared\n",
-        )?;
+        let (tempdir, home, project) = hook_project(PREPARE_HOOK)?;
         let mut session = Session::spawn(&["link"], &project, &home)?;
 
         session.wait_for(CONFIRM_HINT)?;
@@ -231,12 +217,8 @@ fn hooks_trust_approves_exact_commands_without_running_or_linking() -> Result<()
         "Hook commands not approved for ",
     );
     let _settings = settings.bind_to_scope();
-    let directory = tempdir()?;
-    let home = directory.path().join("home");
-    let project = directory.path().join("acme");
-    fs_err::create_dir_all(&project)?;
     let config = "serve: false\nhooks:\n  prepare:\n    - touch prepared\n  setup:\n    - \"touch set-up # \\e[2K\\rhidden\"\n";
-    fs_err::write(project.join("pv.yml"), config)?;
+    let (directory, home, project) = hook_project(config)?;
     let mut session = Session::spawn(&["hooks:trust"], &project, &home)?;
     session.wait_for(CONFIRM_HINT)?;
     assert_screen_snapshot("hooks_trust_approval_prompt", directory.path(), &session);
@@ -312,14 +294,7 @@ fn hooks_trust_approves_exact_commands_without_running_or_linking() -> Result<()
 #[test]
 fn hooks_trust_decline_default_and_cancellation_save_no_approvals() -> Result<()> {
     for (key, exit_code) in [("n", 0), (ENTER, 0), (ESCAPE, 130), (CTRL_C, 130)] {
-        let directory = tempdir()?;
-        let home = directory.path().join("home");
-        let project = directory.path().join("acme");
-        fs_err::create_dir_all(&project)?;
-        fs_err::write(
-            project.join("pv.yml"),
-            "serve: false\nhooks:\n  prepare:\n    - touch prepared\n",
-        )?;
+        let (_directory, home, project) = hook_project(PREPARE_HOOK)?;
         let mut session = Session::spawn(&["hooks:trust"], &project, &home)?;
         session.wait_for(CONFIRM_HINT)?;
         session.press(key)?;
@@ -351,12 +326,11 @@ fn hooks_trust_worktree_uses_its_main_checkout_project_folder() -> Result<()> {
     let main = root.join("main");
     let worktree = root.join("elsewhere/feature");
     register_worktree(&main, "feature", &worktree)?;
-    let config = "serve: false\nhooks:\n  prepare:\n    - touch prepared\n";
     let main_project = main.join("apps/web");
     let worktree_project = worktree.join("apps/web");
     for project in [&main_project, &worktree_project] {
         fs_err::create_dir_all(project)?;
-        fs_err::write(project.join("pv.yml"), config)?;
+        fs_err::write(project.join("pv.yml"), PREPARE_HOOK)?;
     }
     let mut session = Session::spawn(&["hooks:trust"], &worktree_project, &home)?;
     session.wait_for(CONFIRM_HINT)?;

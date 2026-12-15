@@ -586,7 +586,6 @@ pub struct ProjectEnvStateContext {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ProjectEnvResourceContext {
-    pub track: String,
     pub values: EnvContextValues,
     pub allocations: BTreeMap<String, ProjectEnvAllocationContext>,
 }
@@ -2107,7 +2106,6 @@ impl Database {
             resources.insert(
                 requirement.resource_name,
                 ProjectEnvResourceContext {
-                    track: requirement.track,
                     values: track.env,
                     allocations,
                 },

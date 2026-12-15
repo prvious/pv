@@ -62,26 +62,22 @@ pub async fn capture_environment(
     let child = &mut process.child;
     let mut stdout = BufReader::new(child.stdout.take().ok_or_else(missing_output)?);
     let mut stderr = child.stderr.take().ok_or_else(missing_output)?;
-    let mut stdout_bytes = Vec::new();
     let mut stderr_bytes = Vec::new();
     let result = {
         let capture = async {
-            let capture = async {
-                read_environment_output(&mut stdout, &mut stdout_bytes).await?;
-                // Discard exit-time output so the shell never blocks on a full pipe, but don't
-                // wait for end-of-file: a background job may keep stdout open.
-                let mut discard = sink();
-                let mut drained = false;
-                loop {
-                    tokio::select! {
-                        status = process.child.wait() => break status,
-                        result = copy(&mut stdout, &mut discard), if !drained => {
-                            result?;
-                            drained = true;
-                        }
-                    }
+            let entries = read_environment_entries(&mut stdout).await?;
+            // Drain exit-time output, but a background job can keep stdout open past shell exit.
+            let mut discard = sink();
+            let status = tokio::select! {
+                status = process.child.wait() => status?,
+                drained = copy(&mut stdout, &mut discard) => {
+                    drained?;
+                    process.child.wait().await?
                 }
             };
+            Ok::<_, io::Error>((status, entries))
+        };
+        let wait = async {
             tokio::pin!(capture);
             tokio::select! {
                 biased;
@@ -93,14 +89,10 @@ pub async fn capture_environment(
             }
         };
         tokio::select! {
-            result = clock::timeout(&CAPTURE_TIMEOUT, capture) => match result {
-                Ok(Ok(status)) => Ok(status),
-                Ok(Err(error)) => Err(HookError::Io(error)),
+            result = clock::timeout(&CAPTURE_TIMEOUT, wait) => match result {
+                Ok(result) => result.map_err(HookError::Io),
                 Err(_) => Err(environment_error(
-                    format!(
-                        "timed out after {} seconds",
-                        CAPTURE_TIMEOUT.duration().as_secs()
-                    ),
+                    format!("timed out after {} seconds", CAPTURE_TIMEOUT.duration().as_secs()),
                     &[],
                 )),
             },
@@ -109,8 +101,12 @@ pub async fn capture_environment(
     };
     let cleanup = process.stop().await;
     let result = match result {
-        Ok(status) if status.success() => parse_environment(&stdout_bytes, &stderr_bytes),
-        Ok(status) => Err(environment_error(status.to_string(), &stderr_bytes)),
+        Ok((status, _)) if !status.success() => {
+            Err(environment_error(status.to_string(), &stderr_bytes))
+        }
+        Ok((_, entries)) => entries
+            .and_then(|entries| parse_environment(&entries))
+            .map_err(|reason| environment_error(reason, &stderr_bytes)),
         Err(HookError::Interrupted) => Err(HookError::Interrupted),
         Err(HookError::Environment { reason, .. }) => Err(environment_error(reason, &stderr_bytes)),
         Err(error) => Err(environment_error(error.to_string(), &stderr_bytes)),
@@ -143,19 +139,26 @@ fn missing_output() -> io::Error {
     io::Error::other("hook environment capture output was not piped")
 }
 
-async fn read_environment_output(
+// Pipe errors abort capture. A framing error is reported only if the shell exits successfully.
+async fn read_environment_entries(
     output: &mut (impl AsyncBufRead + Unpin),
-    bytes: &mut Vec<u8>,
-) -> io::Result<()> {
-    let mut started = false;
+) -> io::Result<Result<Vec<u8>, &'static str>> {
+    let mut bytes = Vec::new();
+    while !bytes.ends_with(START_MARKER) {
+        bytes.clear();
+        if output.read_until(0, &mut bytes).await? == 0 {
+            return Ok(Err("missing start marker"));
+        }
+    }
+    bytes.clear();
     loop {
         let start = bytes.len();
-        if output.read_until(0, bytes).await? == 0 {
-            return Ok(());
+        if output.read_until(0, &mut bytes).await? == 0 {
+            return Ok(Err("missing end marker"));
         }
-        started |= bytes.ends_with(START_MARKER);
-        if started && &bytes[start..] == END_MARKER {
-            return Ok(());
+        if &bytes[start..] == END_MARKER {
+            bytes.truncate(start);
+            return Ok(Ok(bytes));
         }
     }
 }
@@ -175,33 +178,14 @@ async fn read_stderr_tail(
     }
 }
 
-fn environment_end(bytes: &[u8]) -> Option<usize> {
-    bytes
-        .windows(END_MARKER.len())
-        .enumerate()
-        .find_map(|(index, window)| {
-            (window == END_MARKER && (index == 0 || bytes[index - 1] == 0)).then_some(index)
-        })
-}
-
-fn parse_environment(stdout: &[u8], stderr: &[u8]) -> Result<HookEnvironment, HookError> {
-    let Some(start) = stdout
-        .windows(START_MARKER.len())
-        .position(|bytes| bytes == START_MARKER)
-    else {
-        return Err(environment_error("missing start marker", stderr));
-    };
-    let remaining = &stdout[start + START_MARKER.len()..];
-    let Some(end) = environment_end(remaining) else {
-        return Err(environment_error("missing end marker", stderr));
-    };
+fn parse_environment(entries: &[u8]) -> Result<HookEnvironment, &'static str> {
     let mut values = BTreeMap::new();
-    for entry in remaining[..end]
+    for entry in entries
         .split(|byte| *byte == 0)
         .filter(|entry| !entry.is_empty())
     {
         let Some(separator) = entry.iter().position(|byte| *byte == b'=') else {
-            return Err(environment_error("invalid environment entry", stderr));
+            return Err("invalid environment entry");
         };
         let key = &entry[..separator];
         if matches!(
@@ -219,8 +203,7 @@ fn parse_environment(stdout: &[u8], stderr: &[u8]) -> Result<HookEnvironment, Ho
 }
 
 fn environment_error(reason: impl Into<String>, stderr: &[u8]) -> HookError {
-    let tail = &stderr[stderr.len().saturating_sub(STDERR_TAIL_LENGTH)..];
-    let stderr = String::from_utf8_lossy(tail);
+    let stderr = String::from_utf8_lossy(stderr);
     let stderr = stderr.trim();
     HookError::Environment {
         reason: reason.into(),
@@ -418,14 +401,12 @@ mod tests {
     }
 
     #[test]
-    fn capture_drops_shell_bookkeeping_without_changing_values() -> anyhow::Result<()> {
+    fn capture_drops_shell_bookkeeping_without_changing_values() {
         let environment = parse_environment(
-            b"__PV_HOOK_ENV_START__\0PWD=stale\0OLDPWD=stale\0SHLVL=99\0_=shell\0PV_HOOK_PROJECT=temporary\0MULTILINE=first\nsecond=value\0__PV_HOOK_ENV_END__\0",
-            b"",
-        )?;
+            b"PWD=stale\0OLDPWD=stale\0SHLVL=99\0_=shell\0PV_HOOK_PROJECT=temporary\0MULTILINE=first\nsecond=value\0",
+        ).unwrap();
         let values = environment.values.into_iter().collect::<Vec<_>>();
         insta::assert_debug_snapshot!(values);
-        Ok(())
     }
 
     #[cfg(target_os = "macos")]

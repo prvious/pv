@@ -60,7 +60,6 @@ rustfs:
         (
             "rustfs",
             ResourceEnvContext {
-                track: "2026.1".to_string(),
                 values: env_context(&[
                     ("access_key", "pv-access"),
                     ("endpoint", "http://127.0.0.1:9000"),
@@ -108,26 +107,7 @@ mysql:
 "#,
     )?;
     let context = ProjectEnvContext {
-        resources: BTreeMap::from([(
-            "mysql".to_string(),
-            ResourceEnvContext {
-                track: "8.4".to_string(),
-                values: env_context(&[
-                    ("host", "127.0.0.1"),
-                    ("url", "mysql://root@127.0.0.1:3306"),
-                ]),
-                allocations: BTreeMap::from([(
-                    "app".into(),
-                    AllocationEnvContext {
-                        generated_name: "acme_app".to_string(),
-                        values: env_context(&[
-                            ("database", "acme_app"),
-                            ("url", "mysql://root@127.0.0.1:3306/acme_app"),
-                        ]),
-                    },
-                )]),
-            },
-        )]),
+        resources: BTreeMap::from([("mysql".to_owned(), mysql())]),
         ..ProjectEnvContext::default()
     };
     validate_project_env_shape(&config)?;
@@ -184,30 +164,26 @@ mysql:
 
 #[test]
 fn project_env_formatting_quotes_and_escapes_dotenv_values() {
-    let rendered = RenderedProjectEnv {
-        values: env_context(&[
-            ("BACKSLASH", r"C:\tmp\pv"),
-            ("DOLLAR", "pa$$word"),
-            ("EMPTY", ""),
-            ("HASH", "value#fragment"),
-            ("MULTILINE", "first\nsecond"),
-            ("QUOTE", r#"say "hi""#),
-            ("SAFE", "https://acme.test/path"),
-            ("SPACE", "hello world"),
-        ]),
-    };
+    let rendered = env_context(&[
+        ("BACKSLASH", r"C:\tmp\pv"),
+        ("DOLLAR", "pa$$word"),
+        ("EMPTY", ""),
+        ("HASH", "value#fragment"),
+        ("MULTILINE", "first\nsecond"),
+        ("QUOTE", r#"say "hi""#),
+        ("SAFE", "https://acme.test/path"),
+        ("SPACE", "hello world"),
+    ]);
 
     assert_debug_snapshot!(format_project_env(&rendered));
 }
 
 #[test]
 fn managed_env_block_transformer_replaces_appends_and_folds() -> Result<()> {
-    let rendered = RenderedProjectEnv {
-        values: env_context(&[
-            ("APP_URL", "https://acme.test"),
-            ("DB_PASSWORD", "pa$$ word"),
-        ]),
-    };
+    let rendered = env_context(&[
+        ("APP_URL", "https://acme.test"),
+        ("DB_PASSWORD", "pa$$ word"),
+    ]);
     let inputs = [
         ("missing-file", None),
         ("empty-file", Some("")),
@@ -246,12 +222,8 @@ AFTER=1
 
 #[test]
 fn managed_env_block_transformer_comments_out_and_restores_overridden_assignments() -> Result<()> {
-    let both_keys = RenderedProjectEnv {
-        values: env_context(&[("APP_URL", "https://acme.test"), ("DB_HOST", "127.0.0.1")]),
-    };
-    let app_url_only = RenderedProjectEnv {
-        values: env_context(&[("APP_URL", "https://acme.test")]),
-    };
+    let both_keys = env_context(&[("APP_URL", "https://acme.test"), ("DB_HOST", "127.0.0.1")]);
+    let app_url_only = env_context(&[("APP_URL", "https://acme.test")]);
     let existing = r#"APP_URL=https://user.test
   export DB_HOST=localhost
 # APP_URL=https://commented.test
@@ -292,9 +264,7 @@ USER_ONLY=1
 #[test]
 fn managed_env_block_transformer_moves_multiline_values_and_tab_exports_with_their_assignment()
 -> Result<()> {
-    let rendered = RenderedProjectEnv {
-        values: env_context(&[("APP_KEY", "base64:key"), ("APP_URL", "https://acme.test")]),
-    };
+    let rendered = env_context(&[("APP_KEY", "base64:key"), ("APP_URL", "https://acme.test")]);
     let existing = concat!(
         r#"APP_KEY="first
 second \" still quoted
@@ -321,9 +291,7 @@ APP_URL=https://embedded.test
 
 #[test]
 fn managed_env_block_transformer_rejects_malformed_markers() {
-    let rendered = RenderedProjectEnv {
-        values: env_context(&[("APP_URL", "https://acme.test")]),
-    };
+    let rendered = env_context(&[("APP_URL", "https://acme.test")]);
     let malformed = [
         ("start-without-end", "# >>> PV MANAGED\nAPP_URL=old\n"),
         ("end-without-start", "APP_URL=old\n# <<< PV MANAGED\n"),
@@ -346,9 +314,7 @@ fn project_env_writer_updates_existing_env_preserving_permissions_and_normalizin
         "USER_ONLY=1\r\n# >>> PV MANAGED\r\nOLD_VALUE=stale\r\n# <<< PV MANAGED\r\nTAIL=1",
     )?;
     set_mode(&env_path, 0o640)?;
-    let rendered = RenderedProjectEnv {
-        values: env_context(&[("APP_URL", "https://acme.test")]),
-    };
+    let rendered = env_context(&[("APP_URL", "https://acme.test")]);
 
     let first_transform = write_project_env_file(&env_path, &rendered)?;
     let second_transform = write_project_env_file(&env_path, &rendered)?;
@@ -365,7 +331,6 @@ fn project_env_writer_updates_existing_env_preserving_permissions_and_normalizin
 
 pub(super) fn mysql() -> ResourceEnvContext {
     ResourceEnvContext {
-        track: "8.4".to_string(),
         // TLS paths always come from the Project, never a resource or allocation.
         values: env_context(&[
             ("host", "127.0.0.1"),
@@ -383,6 +348,7 @@ pub(super) fn mysql() -> ResourceEnvContext {
                 generated_name: "acme_test_app".to_string(),
                 values: env_context(&[
                     ("database", "acme_test_app"),
+                    ("url", "mysql://root:secret@127.0.0.1:3306/acme_test_app"),
                     ("tls.key", "/unexpected/allocation.key"),
                     ("tls.cert", "/unexpected/allocation.crt"),
                     ("tls.ca", "/unexpected/allocation-ca.pem"),

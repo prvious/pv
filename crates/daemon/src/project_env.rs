@@ -1,8 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use config::{
-    AllocationEnvContext, ProjectConfig, ProjectConfigFile, ProjectEnvContext, RenderedProjectEnv,
-    ResourceEnvContext,
+    ProjectConfig, ProjectConfigFile, ProjectEnvContext, RenderedProjectEnv, ResourceEnvContext,
 };
 use resources::{
     ArtifactManifest, ArtifactManifestCache, PhpExtensionResolution, ResourceName, TrackName,
@@ -996,13 +995,26 @@ fn project_env_context_for_plan(
     let mut resources = BTreeMap::new();
 
     for (resource, allocation_plan) in plan {
-        let allocations = planned_allocation_contexts(
-            database,
-            &project.id,
-            &resource.resource_name,
-            &resource.track,
-            allocation_plan,
-        )?;
+        let mut ready = database
+            .resource_allocations(&project.id, &resource.resource_name)?
+            .into_iter()
+            .filter(|record| {
+                record.track == resource.track && record.status == ResourceAllocationStatus::Ready
+            })
+            .map(ResourceAllocationRecord::into_env_context)
+            .collect::<BTreeMap<_, _>>();
+        let mut allocations = BTreeMap::new();
+        for allocation in allocation_plan {
+            let name = &allocation.allocation_name;
+            let Some((name, context)) = ready.remove_entry(name) else {
+                return Err(config::ConfigError::MissingAllocationEnvContext {
+                    resource: resource.resource_name.clone(),
+                    allocation: name.clone(),
+                }
+                .into());
+            };
+            allocations.insert(name, context);
+        }
         let track = database.managed_resource_track(&resource.resource_name, &resource.track)?;
         if track.env.is_empty() {
             return Err(config::ConfigError::MissingResourceEnvContext {
@@ -1014,7 +1026,6 @@ fn project_env_context_for_plan(
         resources.insert(
             resource.resource_name.clone(),
             ResourceEnvContext {
-                track: resource.track.clone(),
                 values: track.env,
                 allocations,
             },
@@ -1032,34 +1043,6 @@ fn project_env_context_for_plan(
         hostname,
         resources,
     ))
-}
-
-fn planned_allocation_contexts(
-    database: &Database,
-    project_id: &str,
-    resource_name: &str,
-    track: &str,
-    allocation_plan: &[ResourceAllocationInput],
-) -> Result<BTreeMap<String, AllocationEnvContext>, DaemonError> {
-    let ready = database
-        .resource_allocations(project_id, resource_name)?
-        .into_iter()
-        .filter(|record| record.track == track && record.status == ResourceAllocationStatus::Ready)
-        .map(ResourceAllocationRecord::into_env_context)
-        .collect::<BTreeMap<_, _>>();
-    let mut allocations = BTreeMap::new();
-    for allocation in allocation_plan {
-        let name = &allocation.allocation_name;
-        let Some(context) = ready.get(name) else {
-            return Err(config::ConfigError::MissingAllocationEnvContext {
-                resource: resource_name.to_string(),
-                allocation: name.clone(),
-            }
-            .into());
-        };
-        allocations.insert(name.clone(), context.clone());
-    }
-    Ok(allocations)
 }
 
 fn read_optional_project_env_file(

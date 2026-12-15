@@ -17,11 +17,10 @@ use crate::{structured_log, worktrees};
 
 const CONCURRENCY: usize = 4;
 
-#[derive(Clone)]
 pub(crate) struct DaemonHooks {
     paths: PvPaths,
-    inner: Arc<Mutex<HookState>>,
-    changed: Arc<Notify>,
+    state: Mutex<HookState>,
+    changed: Notify,
 }
 
 #[derive(Default)]
@@ -77,16 +76,16 @@ impl HookRun {
 }
 
 impl DaemonHooks {
-    pub(crate) fn new(paths: PvPaths) -> Self {
-        Self {
+    pub(crate) fn new(paths: PvPaths) -> Arc<Self> {
+        Arc::new(Self {
             paths,
-            inner: Arc::default(),
-            changed: Arc::default(),
-        }
+            state: Mutex::default(),
+            changed: Notify::new(),
+        })
     }
 
     fn state(&self) -> MutexGuard<'_, HookState> {
-        self.inner.lock().unwrap_or_else(|error| error.into_inner())
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     pub(crate) fn begin_shutdown(&self) {
@@ -375,8 +374,8 @@ impl DaemonHooks {
     }
 
     pub(crate) async fn run(
-        &self,
-        debouncer: ReconciliationDebouncer,
+        self: Arc<Self>,
+        debouncer: Arc<ReconciliationDebouncer>,
         mut shutdown: watch::Receiver<bool>,
     ) {
         let mut tasks = JoinSet::new();
@@ -405,9 +404,9 @@ impl DaemonHooks {
                         cancel,
                     },
                 );
-                let paths = self.paths.clone();
+                let hooks = self.clone();
                 tasks.spawn(async move {
-                    let outcome = execute(&paths, &run, receiver).await;
+                    let outcome = execute(&hooks.paths, &run, receiver).await;
                     (run, outcome)
                 });
             }
@@ -653,15 +652,8 @@ mod tests {
             .active_hook_job(&format!("project:{}", project.id))?
             .context("setup was not queued")?;
         let (shutdown, receiver) = watch::channel(false);
-        let runner = hooks.clone();
-        let task = tokio::spawn(async move {
-            runner
-                .run(
-                    ReconciliationDebouncer::new(Duration::ZERO, |_| {}),
-                    receiver,
-                )
-                .await
-        });
+        let (debouncer, _scopes) = ReconciliationDebouncer::channel();
+        let task = tokio::spawn(hooks.run(debouncer, receiver));
         let completed = real::timeout(Duration::from_secs(10), async {
             loop {
                 if let Some(job) = database.job(&queued.id)?

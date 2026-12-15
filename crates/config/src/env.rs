@@ -93,10 +93,7 @@ impl ProjectEnvContext {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct RenderedProjectEnv {
-    pub values: BTreeMap<String, String>,
-}
+pub type RenderedProjectEnv = BTreeMap<String, String>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManagedEnvBlockTransform {
@@ -115,7 +112,7 @@ pub fn render_project_env(
         });
     }
     let url = format!("https://{}", context.primary_hostname);
-    let mut rendered = RenderedProjectEnv::default();
+    let mut rendered = RenderedProjectEnv::new();
     for (key, value) in &config.env {
         if !config.serve && value_uses_serving_placeholder(value, true) {
             continue;
@@ -124,14 +121,14 @@ pub fn render_project_env(
             "url" => Some(url.as_str()),
             _ => context.tls_path(name),
         })?;
-        rendered.values.insert(key.clone(), value);
+        rendered.insert(key.clone(), value);
     }
     apply_resource_env(config, Some(context), &mut rendered)?;
     Ok(rendered)
 }
 
 pub fn validate_project_env_shape(config: &ProjectConfig) -> Result<(), ConfigError> {
-    apply_resource_env(config, None, &mut RenderedProjectEnv::default())
+    apply_resource_env(config, None, &mut RenderedProjectEnv::new())
 }
 
 /// Process each depth in order so allocations override resources and both override
@@ -177,7 +174,7 @@ fn apply_resource_env(
             };
             if let Some(lookup) = &lookup {
                 let value = render_env_value(&field(resource, allocation), value, lookup)?;
-                rendered.values.insert(key.clone(), value);
+                rendered.insert(key.clone(), value);
             }
             // Missing values within this mapping take precedence over sibling collisions.
             if duplicate.is_none()
@@ -199,7 +196,7 @@ fn apply_resource_env(
 
 pub fn format_project_env(rendered: &RenderedProjectEnv) -> String {
     let mut output = String::new();
-    for (key, value) in &rendered.values {
+    for (key, value) in rendered {
         output.push_str(key);
         output.push('=');
         output.push_str(&format_env_value(value));
@@ -236,7 +233,7 @@ pub fn transform_managed_env_block(
     let existing_content = existing_content.unwrap_or_default();
     let (lines, placement) = user_env_lines(existing_content)?;
     let mut updated = comment_overridden_assignments(&lines, rendered);
-    if matches!(placement, ManagedBlock::Absent) && rendered.values.is_empty() {
+    if matches!(placement, ManagedBlock::Absent) && rendered.is_empty() {
         if updated == lines {
             // Leave line endings alone when there is no managed work to do.
             return Ok(ManagedEnvBlockTransform {
@@ -434,11 +431,11 @@ fn comment_overridden_assignments(lines: &[&str], rendered: &RenderedProjectEnv)
             (tagged, toggle, content)
         } else {
             let (tagged, toggle, content) = if let Some(key) = assignment_key(line) {
-                (false, rendered.values.contains_key(key), line)
+                (false, rendered.contains_key(key), line)
             } else if let Some(original) = line.strip_prefix(OVERRIDDEN_ENV_PREFIX)
                 && let Some(key) = assignment_key(original)
             {
-                (true, !rendered.values.contains_key(key), original)
+                (true, !rendered.contains_key(key), original)
             } else {
                 transformed.push(line.to_owned());
                 continue;

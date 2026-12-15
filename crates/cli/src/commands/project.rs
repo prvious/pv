@@ -420,7 +420,7 @@ pub(crate) fn env(
     }
 
     if args.json {
-        streams.out.json(&rendered.values)?;
+        streams.out.json(&rendered)?;
 
         return Ok(ExitCode::SUCCESS);
     }

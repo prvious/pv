@@ -27,6 +27,8 @@ async fn hook_capture_ignores_startup_noise_and_prompt_and_applies_overlay() -> 
     let source = temporary.path().join("main checkout");
     fs::ensure_user_dir(paths.home())?;
     fs::ensure_user_dir(&project)?;
+    // Two values ending in the marker ensure one follows the other in any env order.
+    // A verbose exit hook can fill the pipe while a background job keeps it open.
     let shell = fake_shell(
         temporary.path(),
         &format!(
@@ -38,11 +40,16 @@ printf 'Startup prompt: ' >&2
 read -r answer || :
 export MULTILINE='first line
 second=line'
+export FIRST=prefix__PV_HOOK_ENV_END__
+export SECOND=retained__PV_HOOK_ENV_END__
 export OLDPWD=/stale
 export PV_SOURCE_PATH=/stale-source
 export PATH={path}
-/bin/sh -c "$4"
+/bin/sleep 150 &
+printf '%s' "$!" > "$PV_HOOK_PROJECT/pid"
+/bin/sh -c "$4" || exit 92
 printf 'Goodbye\n'
+/bin/dd if=/dev/zero bs=65536 count=4 2>/dev/null
 "#,
             path = quote(&format!(
                 "{}:/usr/bin:{}:/bin",
@@ -52,8 +59,12 @@ printf 'Goodbye\n'
         ),
     )?;
     let (_sender, mut shutdown) = watch::channel(false);
-    let environment =
-        capture_environment(shell.as_std_path(), paths.home(), &project, &mut shutdown).await?;
+    let environment = real::timeout(
+        Duration::from_secs(5),
+        capture_environment(shell.as_std_path(), paths.home(), &project, &mut shutdown),
+    )
+    .await??;
+    assert_stopped(fs::read_to_string(&project.join("pid"))?.parse()?).await?;
     let capture_start = fs::read_to_string(&project.join("capture-start"))?;
     assert_eq!(
         fs::canonicalize(Utf8Path::new(&capture_start))?,
@@ -61,22 +72,20 @@ printf 'Goodbye\n'
     );
     let log = temporary.path().join("hook.log");
     let commands = vec![
+        r#"printf '%s\n' "$FIRST" "$SECOND""#.to_string(),
         r#"if read -r answer; then exit 91; fi; printf 'hook stderr\n' >&2"#.to_string(),
         r#"printf '%s\n' "$PATH" "$COMPOSER_HOME" "$COMPOSER_CACHE_DIR" "$PV_SOURCE_PATH" "$MULTILINE" "${OLDPWD-unset}" "${PV_HOOK_PROJECT-unset}""#.to_string(),
     ];
-    run_commands(
-        &HookCommandContext {
-            paths: &paths,
-            project_path: &project,
-            source_path: Some(&source),
-            environment: &environment,
-            output: HookOutput::Log(&log),
-        },
-        "prepare",
-        &commands,
-        &mut shutdown,
-        |_| Err(std::io::Error::other("log output must not use terminal")),
-    )
+    let mut context = HookCommandContext {
+        paths: &paths,
+        project_path: &project,
+        source_path: Some(&source),
+        environment: &environment,
+        output: HookOutput::Log(&log),
+    };
+    run_commands(&context, "prepare", &commands, &mut shutdown, |_| {
+        Err(std::io::Error::other("log output must not use terminal"))
+    })
     .await?;
     let content = fs::read_to_string(&log)?;
     insta::with_settings!({filters => vec![(temporary.path().as_str(), "[TEMP]")]}, {
@@ -88,14 +97,9 @@ printf 'Goodbye\n'
         0o700
     );
 
+    context.source_path = None;
     run_commands(
-        &HookCommandContext {
-            paths: &paths,
-            project_path: &project,
-            source_path: None,
-            environment: &environment,
-            output: HookOutput::Log(&log),
-        },
+        &context,
         "setup",
         &[r#"printf '%s\n' "${PV_SOURCE_PATH-unset}""#.to_string()],
         &mut shutdown,
@@ -110,84 +114,6 @@ printf 'Goodbye\n'
 }
 
 #[tokio::test]
-async fn hook_capture_preserves_marker_text_inside_values_and_later_entries() -> Result<()> {
-    let temporary = tempdir()?;
-    let paths = PvPaths::for_home(temporary.path());
-    let shell = fake_shell(
-        temporary.path(),
-        "printf '__PV_HOOK_ENV_START__\\0FIRST=prefix__PV_HOOK_ENV_END__\\0AFTER=retained\\0__PV_HOOK_ENV_END__\\0'",
-    )?;
-    let (_sender, mut shutdown) = watch::channel(false);
-    let environment = capture_environment(
-        shell.as_std_path(),
-        paths.home(),
-        temporary.path(),
-        &mut shutdown,
-    )
-    .await?;
-    let log = temporary.path().join("hook.log");
-    run_commands(
-        &HookCommandContext {
-            paths: &paths,
-            project_path: temporary.path(),
-            source_path: None,
-            environment: &environment,
-            output: HookOutput::Log(&log),
-        },
-        "prepare",
-        &[r#"printf '%s\n' "$FIRST" "$AFTER""#.to_string()],
-        &mut shutdown,
-        |_| Ok(()),
-    )
-    .await?;
-    assert_snapshot!(fs::read_to_string(&log)?);
-    Ok(())
-}
-
-#[tokio::test]
-async fn hook_capture_does_not_wait_for_background_jobs_holding_output() -> Result<()> {
-    let temporary = tempdir()?;
-    let shell = fake_shell(
-        temporary.path(),
-        r#"/bin/sleep 150 & descendant=$!; printf '%s' "$descendant" > "$PV_HOOK_PROJECT/pid"; /bin/sh -c "$4""#,
-    )?;
-    let (_sender, mut shutdown) = watch::channel(false);
-    real::timeout(
-        Duration::from_secs(5),
-        capture_environment(
-            shell.as_std_path(),
-            temporary.path(),
-            temporary.path(),
-            &mut shutdown,
-        ),
-    )
-    .await??;
-    assert_stopped(fs::read_to_string(&temporary.path().join("pid"))?.parse::<u32>()?).await
-}
-
-#[tokio::test]
-async fn hook_capture_discards_output_written_after_the_end_marker() -> Result<()> {
-    let temporary = tempdir()?;
-    // More than a pipe buffer after the marker, like a verbose exit hook.
-    let shell = fake_shell(
-        temporary.path(),
-        r#"/bin/sh -c "$4" || exit; /bin/dd if=/dev/zero bs=65536 count=4 2>/dev/null"#,
-    )?;
-    let (_sender, mut shutdown) = watch::channel(false);
-    real::timeout(
-        Duration::from_secs(5),
-        capture_environment(
-            shell.as_std_path(),
-            temporary.path(),
-            temporary.path(),
-            &mut shutdown,
-        ),
-    )
-    .await??;
-    Ok(())
-}
-
-#[tokio::test]
 async fn hook_capture_rejects_nonzero_exit_and_missing_markers() -> Result<()> {
     let temporary = tempdir()?;
     let (_sender, mut shutdown) = watch::channel(false);
@@ -195,7 +121,7 @@ async fn hook_capture_rejects_nonzero_exit_and_missing_markers() -> Result<()> {
     for script in [
         "printf 'shell startup failed' >&2; exit 9",
         "printf 'banner without environment'",
-        "printf '__PV_HOOK_ENV_START__\\0PATH=/bin\\0'",
+        "printf '__PV_HOOK_ENV_START__\\0PATH=/bin\\0invalid\\0X=__PV_HOOK_ENV_END__\\0'",
         "printf '__PV_HOOK_ENV_START__\\0private-value-without-equals\\0__PV_HOOK_ENV_END__\\0'",
     ] {
         let shell = fake_shell(temporary.path(), script)?;

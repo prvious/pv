@@ -8,6 +8,7 @@ use platform::clock;
 use state::{Database, JobsLock, PvPaths};
 use thiserror::Error;
 use tokio::sync::Notify;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::DaemonError;
 use crate::hooks::DaemonHooks;
@@ -112,11 +113,11 @@ pub(crate) struct RunningReconciliation {
     started_at: Instant,
 }
 
-#[derive(Clone)]
-pub struct ReconciliationDebouncer {
-    delay: Duration,
-    pending: Arc<Mutex<BTreeSet<ReconciliationScope>>>,
-    handler: Arc<dyn Fn(ReconciliationScope) + Send + Sync>,
+const PROJECT_CONFIG_DEBOUNCE: Duration = Duration::from_millis(50);
+
+pub(crate) struct ReconciliationDebouncer {
+    pending: Mutex<BTreeSet<ReconciliationScope>>,
+    sender: UnboundedSender<ReconciliationScope>,
 }
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
@@ -143,8 +144,8 @@ pub(crate) struct ReconciliationQueue {
     pub(crate) paths: PvPaths,
     state: Mutex<QueueState>,
     notify: Notify,
-    project_config_watcher: Option<ProjectConfigWatcher>,
-    hooks: Option<DaemonHooks>,
+    project_config_watcher: Option<Arc<ProjectConfigWatcher>>,
+    hooks: Option<Arc<DaemonHooks>>,
 }
 
 #[derive(Debug, Default)]
@@ -157,7 +158,7 @@ struct QueueState {
 impl ReconciliationQueue {
     pub(crate) fn new(
         paths: PvPaths,
-        services: Option<(ProjectConfigWatcher, DaemonHooks)>,
+        services: Option<(Arc<ProjectConfigWatcher>, Arc<DaemonHooks>)>,
     ) -> Arc<Self> {
         let (project_config_watcher, hooks) = services.unzip();
         Arc::new(Self {
@@ -287,8 +288,8 @@ impl RunningReconciliation {
         &self.reservation.job.request
     }
 
-    pub(crate) fn hooks(&self) -> Option<DaemonHooks> {
-        self.reservation.queue.hooks.clone()
+    pub(crate) fn hooks(&self) -> Option<&DaemonHooks> {
+        self.reservation.queue.hooks.as_deref()
     }
 
     pub fn scope(&self) -> &ReconciliationScope {
@@ -314,31 +315,29 @@ impl RunningReconciliation {
 }
 
 impl ReconciliationDebouncer {
-    pub fn new(
-        delay: Duration,
-        handler: impl Fn(ReconciliationScope) + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            delay,
-            pending: Arc::default(),
-            handler: Arc::new(handler),
-        }
+    pub(crate) fn channel() -> (Arc<Self>, UnboundedReceiver<ReconciliationScope>) {
+        let (sender, receiver) = unbounded_channel();
+        let debouncer = Self {
+            pending: Mutex::default(),
+            sender,
+        };
+        (Arc::new(debouncer), receiver)
     }
 
     fn pending(&self) -> MutexGuard<'_, BTreeSet<ReconciliationScope>> {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn request(&self, scope: ReconciliationScope) {
+    pub(crate) fn request(self: &Arc<Self>, scope: ReconciliationScope) {
         let mut pending = self.pending();
         // Only the first request in a burst schedules a flush.
         if pending.insert(scope) && pending.len() == 1 {
             let debouncer = self.clone();
             tokio::spawn(async move {
-                clock::poll(debouncer.delay).await;
+                clock::poll(PROJECT_CONFIG_DEBOUNCE).await;
                 let scopes = std::mem::take(&mut *debouncer.pending());
                 for scope in scopes {
-                    (debouncer.handler)(scope);
+                    let _sent = debouncer.sender.send(scope);
                 }
             });
         }
@@ -582,10 +581,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn debounce_coalesces_bursts_before_queueing_reconciliation() -> anyhow::Result<()> {
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        let debouncer = ReconciliationDebouncer::new(Duration::from_millis(10), move |scope| {
-            let _sent = sender.send(scope);
-        });
+        let (debouncer, mut receiver) = ReconciliationDebouncer::channel();
         let project_scope = ReconciliationScope::project("project_1")?;
 
         for _ in 0..2 {

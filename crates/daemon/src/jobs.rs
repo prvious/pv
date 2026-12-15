@@ -1239,7 +1239,7 @@ async fn complete_managed_resource_reconciliation_with_options(
 struct ReconciliationJobOptions<'a> {
     gateway_listeners: &'a GatewayListenerHolder,
     discard_obsolete_project: bool,
-    hooks: Option<DaemonHooks>,
+    hooks: Option<&'a DaemonHooks>,
     /// The startup job's shutdown signal; only the system scope reads it.
     shutdown: Option<&'a watch::Receiver<bool>>,
 }
@@ -1304,7 +1304,7 @@ async fn complete_job(
                 runtime_catalog,
                 progress,
                 &phase_log,
-                options.hooks.as_ref(),
+                options.hooks,
             )
             .await
         }
@@ -1418,10 +1418,10 @@ async fn complete_system_reconciliation_with_progress(
 ) -> Result<JobSuccess, DaemonError> {
     let gateway_listeners = options.gateway_listeners;
     // Worktree discovery links, moves, and unlinks Projects, so it runs before PV reads them.
-    if let Some(context) = &options.hooks {
+    if let Some(context) = options.hooks {
         context.stop_obsolete().await?;
     }
-    crate::worktrees::discover_worktrees(paths, options.hooks.as_ref())?;
+    crate::worktrees::discover_worktrees(paths, options.hooks)?;
     let discovery_timer = phase_log.start(ReconciliationPhase::DemandDiscovery, "linked_projects");
     let discovery_result = discover_system_project_demand(paths);
     finish_demand_discovery_phase(discovery_timer, &discovery_result);
@@ -1461,7 +1461,7 @@ async fn complete_system_reconciliation_with_progress(
         paths,
         runtime_catalog,
         &demand,
-        ProjectApplyStage::CompleteStagedApply(options.hooks.as_ref()),
+        ProjectApplyStage::CompleteStagedApply(options.hooks),
         &projects,
         &BTreeSet::new(),
     )
@@ -1494,7 +1494,7 @@ async fn complete_system_reconciliation_with_progress(
     if gateway_result.is_ok() {
         // Git or a terminal unlink may have changed since discovery's initial barrier.
         // A stopped group, not a removed Project row, admits allocation deletion.
-        if let Some(context) = &options.hooks {
+        if let Some(context) = options.hooks {
             context.stop_obsolete().await?;
         }
         if let Err(error) =
@@ -1562,7 +1562,7 @@ async fn complete_project_reconciliation_with_options(
         runtime_catalog,
         progress.clone(),
         phase_log,
-        options.hooks.as_ref(),
+        options.hooks,
     )
     .await;
     let project_env_summary = match project_result {
