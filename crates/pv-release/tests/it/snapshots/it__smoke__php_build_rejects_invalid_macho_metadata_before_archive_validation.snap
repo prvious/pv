@@ -1,0 +1,13 @@
+---
+source: crates/pv-release/tests/it/smoke.rs
+expression: errors
+---
+[
+    "error: <out>/work/php-pair-8.4-darwin-arm64/php-8.4.20-pv1-darwin-arm64/bin/php Mach-O architecture x86_64 does not match expected arm64 for darwin-arm64\n",
+    "error: <out>/work/php-pair-8.4-darwin-arm64/php-8.4.20-pv1-darwin-arm64/bin/php Mach-O minimum macOS 14.0 is newer than deployment target 13.0\n",
+    "error: <out>/work/php-pair-8.4-darwin-arm64/php-8.4.20-pv1-darwin-arm64/bin/php Mach-O linked library references unmanaged runtime path /opt/homebrew/opt/icu4c/lib/libicuuc.74.dylib\n",
+    "error: <out>/work/php-pair-8.4-darwin-arm64/php-8.4.20-pv1-darwin-arm64/bin/php Mach-O linked library references unmanaged runtime path /usr/local/lib/libfoo.dylib\n",
+    "error: <out>/work/php-pair-8.4-darwin-arm64/php-8.4.20-pv1-darwin-arm64/lib/php/extensions/redis.so Mach-O linked library references unmanaged runtime path /usr/local/lib/libfoo.dylib\n",
+    "error: <out>/work/php-pair-8.4-darwin-arm64/frankenphp-8.4.20-frankenphp1.12.3-pv1-darwin-arm64/bin/frankenphp Mach-O rpath references unmanaged runtime path /usr/local/opt/openssl@3/lib\n",
+    "error: <out>/work/php-pair-8.4-darwin-arm64/frankenphp-8.4.20-frankenphp1.12.3-pv1-darwin-arm64/bin/frankenphp Mach-O rpath references unmanaged runtime path /Users/runner/hostedtoolcache/php/lib\n",
+]

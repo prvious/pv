@@ -226,7 +226,7 @@ impl ReleaseRecord {
         let invalid = |reason| invalid_archive(path, reason);
         for extension in &self.php_extensions {
             let expected = format!("{}/{}", validation.root(), extension.path);
-            if !validation.has_regular_file(&expected) {
+            if !validation.regular_files().contains(&expected) {
                 return Err(invalid(format!(
                     "missing advertised PHP extension module `{}`",
                     extension.path
@@ -234,7 +234,7 @@ impl ReleaseRecord {
             }
         }
         let metadata_path = format!("{}/{}", validation.root(), PHP_EXTENSION_METADATA_PATH);
-        if !validation.has_regular_file(&metadata_path) {
+        if !validation.regular_files().contains(&metadata_path) {
             return Err(invalid(format!(
                 "missing PHP extension metadata `{PHP_EXTENSION_METADATA_PATH}` for advertised PHP extensions"
             )));

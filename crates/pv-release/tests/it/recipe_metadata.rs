@@ -8,6 +8,7 @@ use pv_release::recipe::{
     composer_recipe_env, php_recipe_env,
 };
 use resources::BUILT_IN_PHP_EXTENSIONS;
+use toml::Table;
 
 #[test]
 fn built_in_php_extensions_match_the_committed_recipe() -> Result<()> {
@@ -32,212 +33,104 @@ fn built_in_php_extensions_match_the_committed_recipe() -> Result<()> {
 }
 
 #[test]
-fn backing_recipe_metadata_rejects_invalid_shapes() -> Result<()> {
-    let wrong_resource =
-        VALID_REDIS_TOML.replace("resources = [\"redis\"]", "resources = [\"mysql\"]");
-    let missing_platform = VALID_REDIS_TOML.replace(
-        "platforms = [\"darwin-arm64\", \"darwin-amd64\", \"linux-amd64\", \"linux-arm64\"]",
-        "platforms = [\"darwin-arm64\"]",
-    );
-    let missing_default_track =
-        VALID_REDIS_TOML.replace("default_track = \"8.2\"", "default_track = \"8.0\"");
-    let empty_payload_paths = VALID_REDIS_TOML.replace(
-        "payload_paths = [\"bin/redis-server\", \"bin/redis-cli\"]",
-        "payload_paths = []",
-    );
-    let unsafe_payload_path = VALID_REDIS_TOML.replace(
-        "\"bin/redis-server\", \"bin/redis-cli\"",
-        "\"bin/redis-server\", \"../bin/redis-cli\"",
-    );
-    let insecure_source_url = VALID_REDIS_TOML.replace(
-        "https://download.redis.io/releases/redis-8.2.1.tar.gz",
-        "http://download.redis.io/releases/redis-8.2.1.tar.gz",
-    );
-    let bad_source_sha256 = VALID_REDIS_TOML.replace(
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "bad",
-    );
-    let missing_platform_source = VALID_MAILPIT_TOML.replace(
-        r#"
-[[tracks.sources]]
-platform = "darwin-amd64"
-source_url = "https://github.com/axllent/mailpit/releases/download/v1.35.0/mailpit-darwin-amd64.tar.gz"
-source_sha256 = "a0d94ea13e8aefa3981dfd3a73fbdb49891d9b43e4e40b42b610b96a91ad8509"
-"#,
-        "",
-    );
-    let duplicate_platform_source =
-        VALID_MAILPIT_TOML.replace("platform = \"darwin-amd64\"", "platform = \"darwin-arm64\"");
-    let unsupported_platform_source =
-        VALID_MAILPIT_TOML.replace("platform = \"darwin-amd64\"", "platform = \"any\"");
-    let mixed_common_and_platform_sources = VALID_MAILPIT_TOML.replace(
-        "upstream_version = \"1.35.0\"\n\n[[tracks.sources]]",
-        "upstream_version = \"1.35.0\"\nsource_url = \"https://github.com/axllent/mailpit/releases/download/v1.35.0/mailpit-darwin-arm64.tar.gz\"\nsource_sha256 = \"fe06e41ba3d4d91687377236a05c3d11adc2736c7576d52fb0debcc9dedc1b76\"\n\n[[tracks.sources]]",
-    );
-
-    assert_debug_snapshot!((
-        BackingRecipe::from_toml(
-            Utf8Path::new("wrong-resource.toml"),
-            BackingRecipeKind::Redis,
-            &wrong_resource,
+fn backing_recipe_metadata_rejects_invalid_shapes() {
+    let redis = |path: &str, original: &str, replacement: &str| {
+        let recipe = VALID_REDIS_TOML.replacen(original, replacement, 1);
+        BackingRecipe::from_toml(Utf8Path::new(path), BackingRecipeKind::Redis, &recipe)
+            .expect_err(path)
+    };
+    let mailpit = |path: &str, edit_track: fn(&mut Table)| {
+        let mut recipe: Table = toml::from_str(VALID_MAILPIT_TOML).unwrap();
+        edit_track(recipe["tracks"][0].as_table_mut().unwrap());
+        let recipe = toml::to_string(&recipe).unwrap();
+        BackingRecipe::from_toml(Utf8Path::new(path), BackingRecipeKind::Mailpit, &recipe)
+            .expect_err(path)
+    };
+    let errors = [
+        redis("wrong-resource.toml", "\"redis\"", "\"mysql\""),
+        redis(
+            "missing-platform.toml",
+            ", \"darwin-amd64\", \"linux-amd64\", \"linux-arm64\"",
+            "",
         ),
-        BackingRecipe::from_toml(
-            Utf8Path::new("missing-platform.toml"),
-            BackingRecipeKind::Redis,
-            &missing_platform,
+        redis(
+            "missing-default-track.toml",
+            "default_track = \"8.2\"",
+            "default_track = \"8.0\"",
         ),
-        BackingRecipe::from_toml(
-            Utf8Path::new("missing-default-track.toml"),
-            BackingRecipeKind::Redis,
-            &missing_default_track,
+        redis(
+            "empty-payload-paths.toml",
+            "\"bin/redis-server\", \"bin/redis-cli\"",
+            "",
         ),
-        BackingRecipe::from_toml(
-            Utf8Path::new("empty-payload-paths.toml"),
-            BackingRecipeKind::Redis,
-            &empty_payload_paths,
+        redis(
+            "unsafe-payload-path.toml",
+            "bin/redis-cli",
+            "../bin/redis-cli",
         ),
-        BackingRecipe::from_toml(
-            Utf8Path::new("unsafe-payload-path.toml"),
-            BackingRecipeKind::Redis,
-            &unsafe_payload_path,
-        ),
-        BackingRecipe::from_toml(
-            Utf8Path::new("insecure-source-url.toml"),
-            BackingRecipeKind::Redis,
-            &insecure_source_url,
-        ),
-        BackingRecipe::from_toml(
-            Utf8Path::new("bad-source-sha256.toml"),
-            BackingRecipeKind::Redis,
-            &bad_source_sha256,
-        ),
-        BackingRecipe::from_toml(
-            Utf8Path::new("missing-platform-source.toml"),
-            BackingRecipeKind::Mailpit,
-            &missing_platform_source,
-        ),
-        BackingRecipe::from_toml(
-            Utf8Path::new("duplicate-platform-source.toml"),
-            BackingRecipeKind::Mailpit,
-            &duplicate_platform_source,
-        ),
-        BackingRecipe::from_toml(
-            Utf8Path::new("unsupported-platform-source.toml"),
-            BackingRecipeKind::Mailpit,
-            &unsupported_platform_source,
-        ),
-        BackingRecipe::from_toml(
-            Utf8Path::new("mixed-common-and-platform-sources.toml"),
-            BackingRecipeKind::Mailpit,
-            &mixed_common_and_platform_sources,
-        ),
-    ));
-
-    Ok(())
+        redis("insecure-source-url.toml", "https:", "http:"),
+        redis("bad-source-sha256.toml", &"a".repeat(64), "bad"),
+        mailpit("missing-platform-source.toml", |track| {
+            track["sources"].as_array_mut().unwrap().remove(1);
+        }),
+        mailpit("duplicate-platform-source.toml", |track| {
+            track["sources"][1]["platform"] = "darwin-arm64".into();
+        }),
+        mailpit("unsupported-platform-source.toml", |track| {
+            track["sources"][1]["platform"] = "any".into();
+        }),
+        mailpit("mixed-common-and-platform-sources.toml", |track| {
+            for field in ["source_url", "source_sha256"] {
+                track.insert(field.into(), track["sources"][0][field].clone());
+            }
+        }),
+    ];
+    assert_debug_snapshot!(errors);
 }
 
 #[test]
-fn recipe_metadata_rejects_invalid_shapes() -> Result<()> {
-    let duplicate_track = VALID_PHP_TOML.replace("name = \"8.3\"", "name = \"8.4\"");
-    let missing_extension = VALID_PHP_TOML.replace("\"phar\", \"posix\"", "\"posix\"");
-    let bad_checksum = VALID_COMPOSER_TOML.replace(
-        "564e8ef1c09f08d3e3244b652e61379ee5153a8ea014debce0490ac9f81ec8de",
-        "bad",
-    );
-    let extra_license_file = VALID_PHP_TOML.replace(
-        "license_files = [\"LICENSE\"]",
-        "license_files = [\"LICENSE\", \"COPYING\"]",
-    );
-    let alternate_notice_file = VALID_COMPOSER_TOML.replace(
-        "notice_files = [\"NOTICE\"]",
-        "notice_files = [\"THIRD_PARTY_NOTICES\"]",
-    );
-
-    assert_debug_snapshot!((
-        PhpRecipe::from_toml(Utf8Path::new("duplicate.toml"), &duplicate_track),
-        PhpRecipe::from_toml(Utf8Path::new("missing-extension.toml"), &missing_extension),
-        ComposerRecipe::from_toml(Utf8Path::new("bad-composer.toml"), &bad_checksum),
-        PhpRecipe::from_toml(Utf8Path::new("extra-license.toml"), &extra_license_file),
-        ComposerRecipe::from_toml(
-            Utf8Path::new("alternate-notice.toml"),
-            &alternate_notice_file
+fn recipe_metadata_rejects_invalid_shapes() {
+    let php = |path: &str, original: &str, replacement: &str| {
+        let recipe = VALID_PHP_TOML.replacen(original, replacement, 1);
+        PhpRecipe::from_toml(Utf8Path::new(path), &recipe).expect_err(path)
+    };
+    let composer = |path: &str, original: &str, replacement: &str| {
+        let recipe = VALID_COMPOSER_TOML.replace(original, replacement);
+        ComposerRecipe::from_toml(Utf8Path::new(path), &recipe).expect_err(path)
+    };
+    let errors = [
+        php("duplicate.toml", "name = \"8.3\"", "name = \"8.4\""),
+        php("missing-extension.toml", "\"phar\", ", ""),
+        composer(
+            "bad-composer.toml",
+            "564e8ef1c09f08d3e3244b652e61379ee5153a8ea014debce0490ac9f81ec8de",
+            "bad",
         ),
-    ));
-    Ok(())
-}
-
-#[test]
-fn recipe_metadata_rejects_strict_php_metadata() -> Result<()> {
-    let invalid_deployment_target = VALID_PHP_TOML.replacen(
-        "deployment_target = \"13.0\"",
-        "deployment_target = \"14.0\"",
-        1,
-    );
-    let php_version_without_patch =
-        VALID_PHP_TOML.replacen("php_version = \"8.4.20\"", "php_version = \"8.4\"", 1);
-    let unexpected_expected_extension =
-        VALID_PHP_TOML.replacen("\"zlib\"]", "\"zlib\", \"xdebug\"]", 1);
-    let duplicate_default_extension = VALID_PHP_TOML.replacen(
-        "\"bcmath\", \"curl\"",
-        "\"bcmath\", \"bcmath\", \"curl\"",
-        1,
-    );
-    let invalid_default_extension =
-        VALID_PHP_TOML.replacen("\"bcmath\", \"curl\"", "\"bad-extension\", \"curl\"", 1);
-    let overlapping_optional_extension =
-        VALID_PHP_TOML.replacen("\"redis\", \"sqlsrv\"", "\"bcmath\", \"sqlsrv\"", 1);
-    let empty_license_files =
-        VALID_PHP_TOML.replacen("license_files = [\"LICENSE\"]", "license_files = []", 1);
-    let unsafe_license_file = VALID_PHP_TOML.replacen(
-        "license_files = [\"LICENSE\"]",
-        "license_files = [\"../LICENSE\"]",
-        1,
-    );
-    let unsafe_notice_file = VALID_PHP_TOML.replacen(
-        "notice_files = [\"NOTICE\"]",
-        "notice_files = [\"../NOTICE\"]",
-        1,
-    );
-
-    assert_debug_snapshot!((
-        PhpRecipe::from_toml(
-            Utf8Path::new("invalid-deployment-target.toml"),
-            &invalid_deployment_target,
+        php(
+            "extra-license.toml",
+            "\"LICENSE\"",
+            "\"LICENSE\", \"COPYING\"",
         ),
-        PhpRecipe::from_toml(
-            Utf8Path::new("php-version-without-patch.toml"),
-            &php_version_without_patch,
+        composer("alternate-notice.toml", "NOTICE", "THIRD_PARTY_NOTICES"),
+        php("invalid-deployment-target.toml", "13.0", "14.0"),
+        php("php-version-without-patch.toml", "8.4.20", "8.4"),
+        php(
+            "unexpected-expected-extension.toml",
+            "\"zlib\"",
+            "\"zlib\", \"xdebug\"",
         ),
-        PhpRecipe::from_toml(
-            Utf8Path::new("unexpected-expected-extension.toml"),
-            &unexpected_expected_extension,
+        php(
+            "duplicate-default-extension.toml",
+            "\"bcmath\"",
+            "\"bcmath\", \"bcmath\"",
         ),
-        PhpRecipe::from_toml(
-            Utf8Path::new("duplicate-default-extension.toml"),
-            &duplicate_default_extension,
-        ),
-        PhpRecipe::from_toml(
-            Utf8Path::new("invalid-default-extension.toml"),
-            &invalid_default_extension,
-        ),
-        PhpRecipe::from_toml(
-            Utf8Path::new("overlapping-optional-extension.toml"),
-            &overlapping_optional_extension,
-        ),
-        PhpRecipe::from_toml(
-            Utf8Path::new("empty-license-files.toml"),
-            &empty_license_files
-        ),
-        PhpRecipe::from_toml(
-            Utf8Path::new("unsafe-license-file.toml"),
-            &unsafe_license_file
-        ),
-        PhpRecipe::from_toml(
-            Utf8Path::new("unsafe-notice-file.toml"),
-            &unsafe_notice_file
-        ),
-    ));
-    Ok(())
+        php("invalid-default-extension.toml", "bcmath", "bad-extension"),
+        php("overlapping-optional-extension.toml", "redis", "bcmath"),
+        php("empty-license-files.toml", "\"LICENSE\"", ""),
+        php("unsafe-license-file.toml", "LICENSE", "../LICENSE"),
+        php("unsafe-notice-file.toml", "NOTICE", "../NOTICE"),
+    ];
+    assert_debug_snapshot!(errors);
 }
 
 #[test]

@@ -8,7 +8,8 @@ use camino_tempfile::{Utf8TempDir, tempdir};
 use insta::{assert_debug_snapshot, assert_snapshot};
 use platform::clock;
 use pv_release::ReleaseError;
-use pv_release::archive::validate_archive;
+use pv_release::archive::ArchiveValidation;
+use pv_release::record::ReleaseRecord;
 use pv_release::smoke::{SMOKE_HOOK_TIMEOUT, run_smoke_hook};
 use resources::TargetPlatform;
 use resources::testing::{TarEntry, write_php_extensions};
@@ -24,11 +25,15 @@ fn smoke_hook_reports_success_and_failure() -> Result<()> {
     write_executable(&success, "#!/bin/sh\nexit 0\n")?;
     write_executable(&failure, "#!/bin/sh\nexit 42\n")?;
 
-    assert_debug_snapshot!((
-        summarize_result(run_smoke_hook(&success, tempdir.path())),
-        summarize_result(run_smoke_hook(&failure, tempdir.path())),
-    ));
-
+    run_smoke_hook(&success, tempdir.path())?;
+    let result = run_smoke_hook(&failure, tempdir.path());
+    assert!(
+        matches!(&result,
+            Err(ReleaseError::SmokeHookFailed {hook,status})
+                if hook == failure.as_str() && status == "exit status: 42"
+        ),
+        "{result:?}"
+    );
     Ok(())
 }
 
@@ -49,7 +54,13 @@ done
 
     let result = run_smoke_hook(&hook, tempdir.path());
 
-    assert_debug_snapshot!(summarize_result(result));
+    assert!(
+        matches!(&result,
+            Err(ReleaseError::SmokeHookTimedOut {hook:path,timeout})
+                if path == hook.as_str() && timeout == "120s"
+        ),
+        "{result:?}"
+    );
     Ok(())
 }
 
@@ -385,55 +396,27 @@ fn php_build_recipe_smoke() -> Result<()> {
     let [php, frankenphp] = run.artifacts.as_slice() else {
         unreachable!()
     };
-    assert_debug_snapshot!(
-        "php_pair_build_smoke_builds_cli_and_frankenphp_from_one_staticphp_buildroot",
-        php.record["provenance"]
-    );
-    assert_debug_snapshot!(
-        "php_pair_build_smoke_builds_cli_and_frankenphp_from_one_staticphp_buildroot-2",
-        frankenphp.record["provenance"]
-    );
-    assert_debug_snapshot!(
-        "php_pair_build_smoke_builds_cli_and_frankenphp_from_one_staticphp_buildroot-3",
-        frankenphp
-            .notice
-            .lines()
-            .filter(|line| line.contains("source"))
-            .collect::<Vec<_>>()
-    );
+    let provenance = [&php.record["provenance"], &frankenphp.record["provenance"]];
+    let sources = frankenphp
+        .notice
+        .lines()
+        .filter(|line| line.contains("source"))
+        .collect::<Vec<_>>();
+    assert_debug_snapshot!("php_pair_provenance", (provenance, sources));
     Ok(())
 }
 
 #[test]
-fn php_macos_pair_builds_sqlsrv_extensions_for_both_artifacts() -> Result<()> {
-    let run = build_macos_php(&[(
-        "PV_TEST_PHP_OPTIONAL_EXTENSIONS",
-        "redis,sqlsrv,pdo_sqlsrv,xdebug",
-    )])?;
+fn php_build_rejects_changed_tools_before_packaging() -> Result<()> {
+    let checksum = run_php_build_recipe_smoke("darwin-arm64", Some(&"0".repeat(64)), &[])?;
+    assert!(checksum.spc_log.is_empty());
+    assert!(checksum.validate_log.is_empty());
+    assert!(checksum.rejection(1).contains("checksum mismatch"));
 
-    assert_command_success(&run.output, "build recipe")?;
-    run.assert_extensions(&["pdo_sqlsrv", "redis", "sqlsrv", "xdebug"]);
-    Ok(())
-}
-
-#[test]
-fn php_build_recipe_rejects_mismatched_staticphp_checksum() -> Result<()> {
-    let run = run_php_build_recipe_smoke("darwin-arm64", Some(&"0".repeat(64)), &[])?;
-    assert_eq!(run.output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&run.output.stderr).contains("checksum mismatch"));
-    assert!(run.spc_log.is_empty());
-    run.assert_unpublished();
-    Ok(())
-}
-
-#[test]
-fn php_build_recipe_rejects_xcaddy_replaced_by_staticphp() -> Result<()> {
-    let run = build_macos_php(&[("PV_TEST_REPLACE_XCADDY", "true")])?;
-
-    assert_eq!(run.output.status.code(), Some(1));
-    assert!(!run.spc_log.is_empty());
-    assert!(run.validate_log.is_empty());
-    run.assert_unpublished();
+    let replaced = build_macos_php(&[("PV_TEST_REPLACE_XCADDY", "true")])?;
+    assert!(!replaced.spc_log.is_empty());
+    assert!(replaced.validate_log.is_empty());
+    assert_snapshot!(replaced.rejection(1));
     Ok(())
 }
 
@@ -457,30 +440,16 @@ fn composer_build_smoke_uses_platform_suffixed_archive_name() -> Result<()> {
         )
         .output()?;
 
-    let artifact_version = "2.11.4-pv1";
-    let platform_artifact_basename = "composer-2.11.4-pv1-any";
-    let record = fixture.record("composer", "2", artifact_version, "any");
-
-    assert_command_success(&output, "Composer build")?;
-    assert!(
-        fixture
-            .out
-            .join(format!("{platform_artifact_basename}.tar.gz"))
-            .exists()
-    );
-    assert!(!fixture.out.join("composer-2.11.4-pv1.tar.gz").exists());
-    assert_eq!(
-        fixture.log("VALIDATE")?,
-        "archive=composer-2.11.4-pv1-any.tar.gz record=composer-2.11.4-pv1-any.json smoke=smoke.sh\n"
-    );
+    let paths = fixture.outputs("composer", "2", "2.11.4-pv1", "any");
+    let run = fixture.finish(output, paths, true)?;
+    assert!(!run.fixture.out.join("composer-2.11.4-pv1.tar.gz").exists());
     let expected_curl_log = format!(
         "argv=[-L][--fail][--show-error][--silent][--retry][3][--retry-delay][2][--retry-all-errors][--connect-timeout][20][--max-time][300][https://sources.example.test/composer.phar][-o][{}/work/composer-2.11.4-pv1-any/composer-2.11.4-pv1-any/composer.phar]\n",
-        fixture.out
+        run.fixture.out
     );
-    assert_eq!(fixture.log("CURL")?, expected_curl_log);
-    let record: Value = serde_json::from_slice(&fs_err::read(record)?)?;
+    assert_eq!(run.fixture.log("CURL")?, expected_curl_log);
     assert_eq!(
-        record["object_key"],
+        run.package()["object_key"],
         "resources/composer/2/2.11.4-pv1/any/composer-2.11.4-pv1-any.tar.gz"
     );
 
@@ -489,13 +458,13 @@ fn composer_build_smoke_uses_platform_suffixed_archive_name() -> Result<()> {
 
 #[test]
 fn backing_build_recipes_reject_invalid_inputs_before_publishing() -> Result<()> {
-    for (recipe, payload) in [
-        (BackingBuildRecipe::MAILPIT, Payload::WrongArchitecture),
-        (BackingBuildRecipe::RUSTFS, Payload::NewerMacOs),
-        (BackingBuildRecipe::REDIS, Payload::MissingRedisHeader),
-        (BackingBuildRecipe::REDIS, Payload::RejectArchive),
+    for (resource, payload) in [
+        ("mailpit", Payload::WrongArchitecture),
+        ("rustfs", Payload::NewerMacOs),
+        ("redis", Payload::MissingRedisHeader),
+        ("redis", Payload::RejectArchive),
     ] {
-        let run = run_backing_build_recipe_payload_smoke(recipe, payload)?;
+        let run = build_backing_resource(resource, "darwin-arm64", payload)?;
         assert_eq!(
             run.validate_log.is_empty(),
             payload != Payload::RejectArchive
@@ -1076,10 +1045,6 @@ fn postgres_linux_smoke_validates_elf_before_initializing_database() -> Result<(
 fn postgres_build_recipe_packages_restore_tools_and_supplied_extensions() -> Result<()> {
     let run = run_postgres_build_recipe_smoke("darwin-arm64", PostgresBuild::Valid)?;
 
-    assert_eq!(
-        run.validate_log,
-        "archive=postgres-17.12-pv1-darwin-arm64.tar.gz record=postgres-17.12-pv1-darwin-arm64.json smoke=smoke.sh\n"
-    );
     let make = run.fixture.log("MAKE")?;
     let openssl = run.fixture.log("OPENSSL_BUILD")?;
     let codesign = run.fixture.log("CODESIGN")?;
@@ -1101,46 +1066,7 @@ fn postgres_build_recipe_packages_restore_tools_and_supplied_extensions() -> Res
     assert!(codesign.contains("lib/postgresql/pgcrypto.dylib"));
     assert!(!codesign.contains("libpgcommon.a"));
 
-    let archive_entries = run.archive_entries.join("\n");
-    for relative_path in [
-        "bin/pg_dump",
-        "bin/pg_restore",
-        "lib/libcrypto.3.dylib",
-        "lib/libssl.3.dylib",
-        "lib/postgresql/pg_trgm.dylib",
-        "lib/postgresql/pgcrypto.dylib",
-        "lib/postgresql/sslinfo.dylib",
-        "lib/postgresql/vector.dylib",
-        "share/extension/pg_trgm.control",
-        "share/extension/pgcrypto.control",
-        "share/extension/sslinfo.control",
-        "share/extension/vector.control",
-        "OPENSSL-LICENSE",
-        "ZLIB-LICENSE",
-        "PGVECTOR-LICENSE",
-        "THIRD-PARTY-NOTICES",
-    ] {
-        assert!(
-            archive_entries.contains(relative_path),
-            "Postgres archive is missing {relative_path}: {archive_entries}"
-        );
-    }
-
-    let record = run.record.unwrap();
-    assert_eq!(
-        record["license_files"],
-        serde_json::json!([
-            "LICENSE",
-            "OPENSSL-LICENSE",
-            "ZLIB-LICENSE",
-            "PGVECTOR-LICENSE"
-        ])
-    );
-    assert_eq!(
-        record["notice_files"],
-        serde_json::json!(["NOTICE", "THIRD-PARTY-NOTICES"])
-    );
-    assert_debug_snapshot!(record["provenance"]["source_inputs"]);
+    assert_snapshot!(serde_json::to_string_pretty(&run.package())?);
 
     Ok(())
 }
@@ -1162,13 +1088,13 @@ fn postgres_linux_build_packages_relocatable_elf_and_rejects_newer_glibc() -> Re
         let run = run_postgres_build_recipe_smoke(platform, build)?;
         assert_eq!(run.validate_log.is_empty(), invalid_elf);
         assert!(run.fixture.log("CODESIGN")?.is_empty());
-        let mut libraries = run
-            .archive_entries
+        let libraries = run
+            .published
             .iter()
-            .filter(|entry| entry.contains("/lib/") && !entry.ends_with('/'))
+            .flat_map(|(archive, _)| archive.regular_files())
+            .filter(|entry| entry.contains("/lib/"))
             .map(|entry| entry.replace(platform, "<native-platform>"))
             .collect::<Vec<_>>();
-        libraries.sort();
         results.push((
             invalid_elf,
             run.validate_log.replace(platform, "<native-platform>"),
@@ -1214,6 +1140,7 @@ fn postgres_build_rejects_invalid_inputs_before_publishing() -> Result<()> {
 
 #[test]
 fn mysql_build_validates_dependencies_and_rejects_only_required_broken_links() -> Result<()> {
+    let mut packages = Vec::new();
     for (track, version, broken_link) in [
         ("8.4", "8.4.13.1", "plugin"),
         ("8.0", "8.0.46", "none"),
@@ -1221,44 +1148,27 @@ fn mysql_build_validates_dependencies_and_rejects_only_required_broken_links() -
     ] {
         let fixture = RecipeFixture::for_build(&["CMAKE", "OPENSSL_BUILD", "CODESIGN"])?;
         let artifact = format!("mysql-{version}-pv2-darwin-arm64");
-        let archive = fixture.out.join(format!("{artifact}.tar.gz"));
-        let record = fixture.record("mysql", track, &format!("{version}-pv2"), "darwin-arm64");
+        let paths = fixture.outputs("mysql", track, &format!("{version}-pv2"), "darwin-arm64");
         let openssl = fixture
             .out
             .join("work")
             .join(&artifact)
             .join("openssl-3.5.7");
         let output = run_mysql_build(&fixture, track, version, broken_link, &openssl)?;
+        let run = fixture.finish(output, paths, broken_link != "required")?;
         if broken_link == "required" {
-            assert!(!output.status.success(), "{output:?}");
-            assert!(
-                String::from_utf8_lossy(&output.stderr).contains("broken MySQL install symlink"),
-                "{output:?}"
-            );
-            assert!(!archive.exists() && !record.exists());
+            assert!(String::from_utf8(run.output.stderr)?.contains("broken MySQL install symlink"));
             continue;
         }
 
-        assert_command_success(&output, "MySQL build")?;
-        let files = archive_entries(&archive)?;
-        assert!(
-            !files
-                .iter()
-                .any(|path| path.ends_with("authentication_fido_client.so")),
-            "{files:?}"
-        );
-        assert_eq!(
-            fixture.log("VALIDATE")?,
-            format!("archive={artifact}.tar.gz record={artifact}.json smoke=smoke.sh\n")
-        );
-
         // Fake CMake requires the exact recipe-built OpenSSL prefix and Homebrew Bison path.
-        let cmake = fixture.log("CMAKE")?;
+        let cmake = run.fixture.log("CMAKE")?;
         assert!(
             !cmake.contains("OPENSSL_USE_STATIC_LIBS") && !cmake.contains("[-DWITH_SSL=bundled]"),
             "{cmake}"
         );
-        let build = fixture
+        let build = run
+            .fixture
             .log("OPENSSL_BUILD")?
             .replace(openssl.as_str(), "<openssl>");
         for expected in [
@@ -1269,53 +1179,22 @@ fn mysql_build_validates_dependencies_and_rejects_only_required_broken_links() -
         ] {
             assert!(build.contains(expected), "missing {expected} in {build}");
         }
-        let record: Value = serde_json::from_str(&fs_err::read_to_string(record)?)?;
-        let inputs = &record["provenance"]["source_inputs"];
-        if track == "8.0" {
-            assert_debug_snapshot!("mysql_80_build_recipe_records_boost_source_input", inputs);
-        } else {
-            assert_debug_snapshot!(inputs, @r#"
-            Array [
-                Object {
-                    "name": String("openssl"),
-                    "source_sha256": String("ae8fb74173066e791044f26e58c3d089b261b2170e47efe43bb2fc56fc8cc85c"),
-                    "source_url": String("https://sources.example.test/openssl.tar.gz"),
-                },
-            ]
-            "#);
-        }
+        packages.push(run.package());
     }
+    assert_snapshot!(serde_json::to_string_pretty(&packages)?);
     Ok(())
 }
 
 #[test]
 fn backing_build_recipes_ad_hoc_sign_macho_payloads() -> Result<()> {
-    let mut summaries = Vec::new();
-    for recipe in BackingBuildRecipe::all() {
-        let run = run_backing_build_recipe_payload_smoke(recipe, Payload::Valid)?;
-        if matches!(recipe.source_kind, BackingSourceKind::Redis) {
-            let notice = format!("{}/THIRD-PARTY-NOTICES", recipe.artifact_basename());
-            assert!(
-                run.archive_entries.contains(&notice),
-                "{:?}",
-                run.archive_entries
-            );
-            let record = run.record.unwrap();
-            assert_eq!(record["license_files"], serde_json::json!(["LICENSE"]));
-            assert_eq!(
-                record["notice_files"],
-                serde_json::json!(["NOTICE", "THIRD-PARTY-NOTICES"])
-            );
-        }
-        summaries.push((
-            recipe.resource,
-            codesigned_file_names(&run.fixture.log("CODESIGN")?),
-            run.validate_log.replace(run.fixture.out.as_str(), "<out>"),
-        ));
+    let mut packages = Vec::new();
+    for resource in BACKING_RESOURCES {
+        let run = build_backing_resource(resource, "darwin-arm64", Payload::Valid)?;
+        let mut package = run.package();
+        package["signed"] = serde_json::json!(codesigned_file_names(&run.fixture.log("CODESIGN")?));
+        packages.push(package);
     }
-
-    assert_debug_snapshot!(summaries);
-
+    assert_snapshot!(serde_json::to_string_pretty(&packages)?);
     Ok(())
 }
 
@@ -1326,22 +1205,22 @@ fn backing_build_recipes_ad_hoc_sign_macho_payloads() -> Result<()> {
 ))]
 fn linux_build_recipes_validate_elf_before_final_outputs() -> Result<()> {
     let mut summaries = Vec::new();
-    for mut recipe in BackingBuildRecipe::all() {
-        recipe.platform = TargetPlatform::current()?.as_str();
+    let platform = TargetPlatform::current()?.as_str();
+    for resource in BACKING_RESOURCES {
         for payload in [Payload::Valid, Payload::InvalidElfRpath] {
-            let run = run_backing_build_recipe_payload_smoke(recipe, payload)?;
+            let run = build_backing_resource(resource, platform, payload)?;
             let invalid_rpath = payload == Payload::InvalidElfRpath;
             assert!(run.fixture.log("CODESIGN")?.is_empty());
             assert_eq!(run.validate_log.is_empty(), invalid_rpath);
             summaries.push((
-                recipe.resource,
+                resource,
                 invalid_rpath,
                 run.validate_log
                     .replace(run.fixture.out.as_str(), "<out>")
-                    .replace(recipe.platform, "<native-platform>"),
+                    .replace(platform, "<native-platform>"),
                 String::from_utf8(run.output.stderr)?
                     .replace(run.fixture.out.as_str(), "<out>")
-                    .replace(recipe.platform, "<native-platform>"),
+                    .replace(platform, "<native-platform>"),
             ));
         }
     }
@@ -1350,34 +1229,36 @@ fn linux_build_recipes_validate_elf_before_final_outputs() -> Result<()> {
 }
 
 #[test]
-fn php_build_rejects_invalid_macho_metadata() -> Result<()> {
-    for (snapshot, key, value) in [
-        (
-            "php_build_smoke_rejects_unexpected_macho_architecture",
-            "PV_TEST_LIPO_ARCHS",
-            "x86_64",
-        ),
-        (
-            "php_build_smoke_rejects_newer_macho_minimum_os",
-            "PV_TEST_MACHO_MINOS",
-            "14.0",
-        ),
-        (
-            "php_build_smoke_rejects_homebrew_linked_dylib",
+fn php_build_rejects_invalid_macho_metadata_before_archive_validation() -> Result<()> {
+    let unmanaged =
+        "\t/usr/local/lib/libfoo.dylib (compatibility version 1.0.0, current version 1.0.0)";
+    let rpath = |path| {
+        vec![
+            (
+                "PV_TEST_FRANKENPHP_MACHO_LIBRARIES",
+                "\t@rpath/libphp.dylib (compatibility version 1.0.0, current version 1.0.0)",
+            ),
+            ("PV_TEST_FRANKENPHP_MACHO_RPATHS", path),
+        ]
+    };
+    let mut errors = Vec::new();
+    for overrides in [
+        vec![("PV_TEST_LIPO_ARCHS", "x86_64")],
+        vec![("PV_TEST_MACHO_MINOS", "14.0")],
+        vec![(
             "PV_TEST_MACHO_LIBRARIES",
             "\t/opt/homebrew/opt/icu4c/lib/libicuuc.74.dylib (compatibility version 74.0.0, current version 74.2.0)",
-        ),
-        (
-            "php_build_smoke_rejects_usr_local_linked_dylib",
-            "PV_TEST_MACHO_LIBRARIES",
-            "\t/usr/local/lib/libfoo.dylib (compatibility version 1.0.0, current version 1.0.0)",
-        ),
+        )],
+        vec![("PV_TEST_MACHO_LIBRARIES", unmanaged)],
+        vec![("PV_TEST_EXTENSION_MACHO_LIBRARIES", unmanaged)],
+        rpath("/usr/local/opt/openssl@3/lib"),
+        rpath("/Users/runner/hostedtoolcache/php/lib"),
     ] {
-        let run = build_macos_php(&[(key, value)])?;
-        run.assert_unpublished();
-        assert!(run.validate_log.is_empty(), "{snapshot}");
-        assert_debug_snapshot!(snapshot, build_recipe_output_summary(&run));
+        let run = build_macos_php(&overrides)?;
+        assert!(run.validate_log.is_empty(), "{overrides:?}");
+        errors.push(run.rejection(1));
     }
+    assert_debug_snapshot!(errors);
     Ok(())
 }
 
@@ -1385,6 +1266,10 @@ fn php_build_rejects_invalid_macho_metadata() -> Result<()> {
 fn php_pair_accepts_portable_libraries_and_removes_unmanaged_rpath_before_validation() -> Result<()>
 {
     let run = build_macos_php(&[
+        (
+            "PV_TEST_PHP_OPTIONAL_EXTENSIONS",
+            "redis,sqlsrv,pdo_sqlsrv,xdebug",
+        ),
         (
             "PV_TEST_MACHO_LIBRARIES",
             "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)\n\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0, current version 2503.1.0)\n\t@rpath/libphp.dylib (compatibility version 1.0.0, current version 1.0.0)\n\t@loader_path/../lib/libz.dylib (compatibility version 1.0.0, current version 1.3.1)",
@@ -1404,6 +1289,11 @@ fn php_pair_accepts_portable_libraries_and_removes_unmanaged_rpath_before_valida
     ])?;
 
     assert_command_success(&run.output, "build recipe")?;
+    run.assert_extensions(&["pdo_sqlsrv", "redis", "sqlsrv", "xdebug"]);
+    assert_snapshot!(
+        "php_sqlsrv_build",
+        run.spc_log.replace(&run.out_dir, "<out>")
+    );
     assert_eq!(
         run.validate_log,
         "archive=php-8.4.20-pv1-darwin-arm64.tar.gz record=php-8.4.20-pv1-darwin-arm64.json upstream=8.4.20 php=8.4.20 expected=json deployment=13.0\n\
@@ -1461,66 +1351,14 @@ fn php_linux_pair_exports_symbols_for_relocated_modules_and_rejects_newer_glibc(
 }
 
 #[test]
-fn php_pair_build_smoke_rejects_frankenphp_archive_validation_without_final_outputs() -> Result<()>
-{
+fn php_pair_publishes_neither_archive_if_the_second_validation_fails() -> Result<()> {
     let run = build_macos_php(&[("PV_TEST_VALIDATE_ARCHIVE_FAILURE_RESOURCE", "frankenphp")])?;
-
-    run.assert_unpublished();
-    assert_debug_snapshot!(build_recipe_output_summary(&run));
+    assert_eq!(run.validate_log.lines().count(), 2);
+    assert_eq!(
+        run.rejection(79),
+        "validate-archive failed for frankenphp-8.4.20-frankenphp1.12.3-pv1-darwin-arm64.tar.gz\n"
+    );
     Ok(())
-}
-
-#[test]
-fn php_pair_rejects_unmanaged_library_search_paths() -> Result<()> {
-    for (snapshot, rpath) in [
-        (
-            "php_pair_build_smoke_rejects_homebrew_rpath_on_frankenphp_binary",
-            "/usr/local/opt/openssl@3/lib",
-        ),
-        (
-            "php_pair_build_smoke_rejects_runner_rpath_on_frankenphp_binary",
-            "/Users/runner/hostedtoolcache/php/lib",
-        ),
-    ] {
-        let run = build_macos_php(&[
-            (
-                "PV_TEST_FRANKENPHP_MACHO_LIBRARIES",
-                "\t@rpath/libphp.dylib (compatibility version 1.0.0, current version 1.0.0)",
-            ),
-            ("PV_TEST_FRANKENPHP_MACHO_RPATHS", rpath),
-        ])?;
-        run.assert_unpublished();
-        assert!(run.validate_log.is_empty(), "{snapshot}");
-        assert_debug_snapshot!(snapshot, build_recipe_output_summary(&run));
-    }
-    Ok(())
-}
-
-#[test]
-fn php_pair_build_smoke_rejects_unmanaged_optional_extension_library() -> Result<()> {
-    let run = build_macos_php(&[(
-        "PV_TEST_EXTENSION_MACHO_LIBRARIES",
-        "\t/usr/local/lib/libfoo.dylib (compatibility version 1.0.0, current version 1.0.0)",
-    )])?;
-
-    run.assert_unpublished();
-    assert!(run.validate_log.is_empty());
-    assert_debug_snapshot!(build_recipe_output_summary(&run), @r#"
-    (
-        false,
-        Some(
-            1,
-        ),
-        "",
-        "error: <out>/work/php-pair-8.4-darwin-arm64/php-8.4.20-pv1-darwin-arm64/lib/php/extensions/redis.so Mach-O linked library references unmanaged runtime path /usr/local/lib/libfoo.dylib\n",
-    )
-    "#);
-
-    Ok(())
-}
-
-fn summarize_result(result: pv_release::Result<()>) -> Result<(), ErrorSummary> {
-    result.map_err(ErrorSummary::from)
 }
 
 struct BuiltPhp {
@@ -1554,17 +1392,19 @@ impl BuildRecipeRun {
         }
     }
 
-    fn assert_unpublished(&self) {
-        assert!(!self.output.status.success(), "{:?}", self.output);
+    fn rejection(&self, code: i32) -> String {
+        assert_eq!(self.output.status.code(), Some(code), "{:?}", self.output);
         assert!(self.output.stdout.is_empty(), "unexpected archive paths");
+        std::str::from_utf8(&self.output.stderr)
+            .unwrap()
+            .replace(&self.out_dir, "<out>")
     }
 }
 
 struct RecipeRun {
     fixture: RecipeFixture,
     output: Output,
-    record: Option<Value>,
-    archive_entries: Vec<String>,
+    published: Option<(ArchiveValidation, Value)>,
     validate_log: String,
 }
 
@@ -1579,22 +1419,7 @@ enum PostgresBuild {
     MissingOpensslHeader,
 }
 
-#[derive(Clone, Copy)]
-struct BackingBuildRecipe {
-    resource: &'static str,
-    track: &'static str,
-    upstream_version: &'static str,
-    artifact_version: &'static str,
-    platform: &'static str,
-    source_kind: BackingSourceKind,
-}
-
-#[derive(Clone, Copy)]
-enum BackingSourceKind {
-    Redis,
-    TarGzBinary,
-    ZipBinary,
-}
+const BACKING_RESOURCES: [&str; 4] = ["redis", "mailpit", "caddy", "rustfs"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Payload {
@@ -1606,52 +1431,16 @@ enum Payload {
     RejectArchive,
 }
 
-impl BackingBuildRecipe {
-    const REDIS: Self = Self {
-        resource: "redis",
-        track: "8.2",
-        upstream_version: "8.2.1",
-        artifact_version: "8.2.1-pv1",
-        platform: "darwin-arm64",
-        source_kind: BackingSourceKind::Redis,
-    };
-    const MAILPIT: Self = Self {
-        resource: "mailpit",
-        track: "1",
-        upstream_version: "1.35.0",
-        artifact_version: "1.35.0-pv1",
-        platform: "darwin-arm64",
-        source_kind: BackingSourceKind::TarGzBinary,
-    };
-    const RUSTFS: Self = Self {
-        resource: "rustfs",
-        track: "1",
-        upstream_version: "1.0.0-beta.9",
-        artifact_version: "1.0.0-beta.9-pv1",
-        platform: "darwin-arm64",
-        source_kind: BackingSourceKind::ZipBinary,
-    };
-    fn all() -> [Self; 4] {
-        [
-            Self::REDIS,
-            Self::MAILPIT,
-            Self {
-                resource: "caddy",
-                track: "2",
-                upstream_version: "2.11.4",
-                artifact_version: "2.11.4-pv1",
-                platform: "darwin-arm64",
-                source_kind: BackingSourceKind::TarGzBinary,
-            },
-            Self::RUSTFS,
-        ]
-    }
-
-    fn artifact_basename(self) -> String {
-        format!(
-            "{}-{}-{}",
-            self.resource, self.artifact_version, self.platform
-        )
+impl RecipeRun {
+    fn package(&self) -> Value {
+        let (archive, record) = self.published.as_ref().unwrap();
+        serde_json::json!({
+            "object_key": record["object_key"],
+            "files": archive.regular_files(),
+            "license_files": record["license_files"],
+            "notice_files": record["notice_files"],
+            "source_inputs": record["provenance"]["source_inputs"],
+        })
     }
 }
 
@@ -1902,8 +1691,7 @@ fn run_postgres_build_recipe_smoke(platform: &str, build: PostgresBuild) -> Resu
         .env("PV_TEST_UPSTREAM_VERSION", "17.12")
         .output()?;
 
-    let archive = fixture.out.join(format!("{artifact_basename}.tar.gz"));
-    let record = fixture.record("postgres", "17", "17.12-pv1", platform);
+    let (archive, record) = fixture.outputs("postgres", "17", "17.12-pv1", platform);
     if platform.starts_with("linux-") && archive.exists() {
         let relocated = root.join("relocated");
         extract_archive(&archive, &relocated)?;
@@ -1921,7 +1709,7 @@ fn run_postgres_build_recipe_smoke(platform: &str, build: PostgresBuild) -> Resu
         }
     }
 
-    fixture.finish(output, &archive, &record, build == PostgresBuild::Valid)
+    fixture.finish(output, (archive, record), build == PostgresBuild::Valid)
 }
 
 fn extract_archive(archive: &Utf8Path, directory: &Utf8Path) -> Result<()> {
@@ -2032,17 +1820,21 @@ fn run_mysql_build(
         .output()?)
 }
 
-fn run_backing_build_recipe_payload_smoke(
-    recipe: BackingBuildRecipe,
-    payload: Payload,
-) -> Result<RecipeRun> {
+fn build_backing_resource(resource: &str, platform: &str, payload: Payload) -> Result<RecipeRun> {
+    let (track, version) = match resource {
+        "redis" => ("8.2", "8.2.1"),
+        "mailpit" => ("1", "1.35.0"),
+        "caddy" => ("2", "2.11.4"),
+        "rustfs" => ("1", "1.0.0-beta.9"),
+        _ => unreachable!("no fixture for {resource}"),
+    };
     let fixture = RecipeFixture::for_build(&["CODESIGN"])?;
     let root = fixture.tempdir.path();
-    let source_archive = root.join(format!("{}-source", recipe.resource));
+    let source_archive = root.join(format!("{resource}-source"));
 
-    write_backing_source_archive(&source_archive, recipe, payload)?;
+    write_backing_source_archive(&source_archive, resource, platform, payload)?;
     write_fake_cpu_tools(&fixture.bin)?;
-    if !recipe.platform.starts_with("linux-") {
+    if !platform.starts_with("linux-") {
         write_executable(&fixture.bin.join("make"), FAKE_MAKE)?;
         write_executable(&fixture.bin.join("codesign"), FAKE_CODESIGN)?;
         install_macho_tools(&fixture.bin)?;
@@ -2051,32 +1843,22 @@ fn run_backing_build_recipe_payload_smoke(
     }
 
     let override_env = match payload {
-        Payload::RejectArchive => {
-            Some(("PV_TEST_VALIDATE_ARCHIVE_FAILURE_RESOURCE", recipe.resource))
-        }
+        Payload::RejectArchive => Some(("PV_TEST_VALIDATE_ARCHIVE_FAILURE_RESOURCE", resource)),
         Payload::WrongArchitecture => Some(("PV_TEST_LIPO_ARCHS", "x86_64")),
         Payload::NewerMacOs => Some(("PV_TEST_MACHO_MINOS", "14.0")),
         Payload::Valid | Payload::InvalidElfRpath | Payload::MissingRedisHeader => None,
     };
-    let build_script = recipe_path(recipe.resource).join("build.sh");
+    let build_script = recipe_path(resource).join("build.sh");
     let output = fixture
         .command(&build_script, &source_archive)?
-        .env("PV_RECIPE_PLATFORM", recipe.platform)
-        .env("PV_RECIPE_TRACK", recipe.track)
+        .env("PV_RECIPE_PLATFORM", platform)
+        .env("PV_RECIPE_TRACK", track)
         .envs(override_env)
-        .env("PV_TEST_UPSTREAM_VERSION", recipe.upstream_version)
+        .env("PV_TEST_UPSTREAM_VERSION", version)
         .output()?;
 
-    let artifact_basename = recipe.artifact_basename();
-    let archive = fixture.out.join(format!("{artifact_basename}.tar.gz"));
-    let record = fixture.record(
-        recipe.resource,
-        recipe.track,
-        recipe.artifact_version,
-        recipe.platform,
-    );
-
-    fixture.finish(output, &archive, &record, payload == Payload::Valid)
+    let paths = fixture.outputs(resource, track, &format!("{version}-pv1"), platform);
+    fixture.finish(output, paths, payload == Payload::Valid)
 }
 
 fn build_macos_php(overrides: &[(&str, &str)]) -> Result<BuildRecipeRun> {
@@ -2228,10 +2010,7 @@ fn run_php_build_recipe_smoke(
     let relocated = root.join("relocated");
     let linux = platform.starts_with("linux-");
     for (binary, version) in &pair {
-        let archive = fixture
-            .out
-            .join(format!("{binary}-{version}-{platform}.tar.gz"));
-        let record = fixture.record(binary, recipe_track, version, platform);
+        let (archive, record) = fixture.outputs(binary, recipe_track, version, platform);
         if !output.status.success() {
             assert!(
                 !archive.exists() && !record.exists(),
@@ -2239,13 +2018,18 @@ fn run_php_build_recipe_smoke(
             );
             continue;
         }
-        let validation = validate_archive(&archive, &["LICENSE"], &["NOTICE"])?;
+        let (validation, record) = verify_package(&archive, &record)?;
+        assert!(
+            validation
+                .regular_files()
+                .contains(&format!("{}/LICENSE", validation.root()))
+        );
         let read = |file: &str| {
             validation.read_regular_file_to_string(&format!("{}/{file}", validation.root()))
         };
         assert_eq!(read("share/pv/build-inputs.txt")?, inputs);
         artifacts.push(BuiltPhp {
-            record: serde_json::from_str(&fs_err::read_to_string(record)?)?,
+            record,
             notice: read("NOTICE")?,
         });
         if linux {
@@ -2279,16 +2063,6 @@ fn run_php_build_recipe_smoke(
     })
 }
 
-fn build_recipe_output_summary(run: &BuildRecipeRun) -> (bool, Option<i32>, String, String) {
-    let output = &run.output;
-    (
-        output.status.success(),
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout).replace(&run.out_dir, "<out>"),
-        String::from_utf8_lossy(&output.stderr).replace(&run.out_dir, "<out>"),
-    )
-}
-
 const VALID_MACHO: [(&str, &str); 4] = [
     ("PV_TEST_LIPO_ARCHS", "arm64"),
     ("PV_TEST_MACHO_LIBRARIES", ""),
@@ -2308,26 +2082,30 @@ impl RecipeFixture {
     fn finish(
         self,
         output: Output,
-        archive: &Utf8Path,
-        record: &Utf8Path,
+        (archive, record): (Utf8PathBuf, Utf8PathBuf),
         publish: bool,
     ) -> Result<RecipeRun> {
         assert_eq!(output.status.success(), publish, "{archive}: {output:?}");
         assert_eq!(archive.exists(), publish, "{archive}");
         assert_eq!(record.exists(), publish, "{record}");
+        let validate_log = self.log("VALIDATE")?;
+        let published = if publish {
+            assert_eq!(
+                validate_log,
+                format!(
+                    "archive={} record={} smoke=smoke.sh\n",
+                    archive.file_name().unwrap(),
+                    record.file_name().unwrap()
+                )
+            );
+            Some(verify_package(&archive, &record)?)
+        } else {
+            None
+        };
         Ok(RecipeRun {
             output,
-            record: if publish {
-                Some(serde_json::from_slice(&fs_err::read(record)?)?)
-            } else {
-                None
-            },
-            archive_entries: if publish {
-                archive_entries(archive)?
-            } else {
-                Vec::new()
-            },
-            validate_log: self.log("VALIDATE")?,
+            published,
+            validate_log,
             fixture: self,
         })
     }
@@ -2399,10 +2177,20 @@ impl RecipeFixture {
         Ok(command)
     }
 
-    fn record(&self, resource: &str, track: &str, version: &str, platform: &str) -> Utf8PathBuf {
-        self.tempdir.path().join(format!(
-            "records/{resource}/{track}/{version}/{platform}/{resource}-{version}-{platform}.json"
-        ))
+    fn outputs(
+        &self,
+        resource: &str,
+        track: &str,
+        version: &str,
+        platform: &str,
+    ) -> (Utf8PathBuf, Utf8PathBuf) {
+        let name = format!("{resource}-{version}-{platform}");
+        (
+            self.out.join(format!("{name}.tar.gz")),
+            self.tempdir.path().join(format!(
+                "records/{resource}/{track}/{version}/{platform}/{name}.json"
+            )),
+        )
     }
 }
 
@@ -3594,18 +3382,19 @@ fn write_openssl_source_archive(path: &Utf8Path) -> Result<()> {
 
 fn write_backing_source_archive(
     path: &Utf8Path,
-    recipe: BackingBuildRecipe,
+    resource: &str,
+    platform: &str,
     payload: Payload,
 ) -> Result<()> {
     let invalid_elf_rpath = payload == Payload::InvalidElfRpath;
-    if matches!(recipe.source_kind, BackingSourceKind::Redis) {
+    if resource == "redis" {
         return write_redis_source_archive_with_options(
             path,
             payload != Payload::MissingRedisHeader,
             invalid_elf_rpath,
         );
     }
-    if recipe.platform.starts_with("linux-") {
+    if platform.starts_with("linux-") {
         let source = path.with_extension("c");
         let binary = path.with_extension("elf");
         fs_err::write(&source, "int main(void) { return 0; }\n")?;
@@ -3616,7 +3405,7 @@ fn write_backing_source_archive(
         }
         let output = command.output()?;
         assert_command_success(&output, "ELF compilation")?;
-        if matches!(recipe.source_kind, BackingSourceKind::ZipBinary) {
+        if resource == "rustfs" {
             let output = StdCommand::new("python3")
                 .args([
                     "-c",
@@ -3624,17 +3413,17 @@ fn write_backing_source_archive(
                 ])
                 .arg(path)
                 .arg(&binary)
-                .arg(recipe.resource)
+                .arg(resource)
                 .output()?;
             assert_command_success(&output, "ZIP creation")?;
             return Ok(());
         }
-        return write_single_file_archive(path, recipe.resource, &fs_err::read(&binary)?);
+        return write_single_file_archive(path, resource, &fs_err::read(&binary)?);
     }
-    if matches!(recipe.source_kind, BackingSourceKind::ZipBinary) {
+    if resource == "rustfs" {
         Ok(fs_err::write(path, "zip fixture\n")?)
     } else {
-        write_single_file_archive(path, recipe.resource, b"binary fixture")
+        write_single_file_archive(path, resource, b"binary fixture")
     }
 }
 
@@ -3693,70 +3482,24 @@ fn write_redis_source_archive_with_options(
     )
 }
 
-fn archive_entries(path: &Utf8Path) -> Result<Vec<String>> {
-    let file = fs_err::File::open(path)?;
-    let decoder = flate2::read::GzDecoder::new(file);
-    let mut archive = tar::Archive::new(decoder);
-    let mut entries = Vec::new();
-
-    for entry in archive.entries()? {
-        let entry = entry?;
-        entries.push(entry.path()?.to_string_lossy().into_owned());
-    }
-
-    Ok(entries)
+fn verify_package(archive: &Utf8Path, record: &Utf8Path) -> Result<(ArchiveValidation, Value)> {
+    let json = fs_err::read_to_string(record)?;
+    let validation = ReleaseRecord::from_json(record, &json)?.verify_archive(archive)?;
+    Ok((validation, serde_json::from_str(&json)?))
 }
 
 fn file_sha256(path: &Utf8Path) -> Result<String> {
     Ok(sha256(&fs_err::read(path)?))
 }
 
-fn codesigned_file_names(sign_log: &str) -> Vec<String> {
-    let mut file_names = Vec::new();
-    for line in sign_log.lines() {
-        if let Some((_prefix, path)) = line.rsplit_once('[') {
-            let path = path.trim_end_matches(']');
-            if let Some(file_name) = Utf8Path::new(path).file_name() {
-                file_names.push(file_name.to_string());
-            }
-        }
-    }
+fn codesigned_file_names(sign_log: &str) -> Vec<&str> {
+    let mut file_names = sign_log
+        .lines()
+        .filter_map(|line| {
+            let (_, path) = line.rsplit_once('[')?;
+            Utf8Path::new(path.trim_end_matches(']')).file_name()
+        })
+        .collect::<Vec<_>>();
     file_names.sort();
     file_names
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct ErrorSummary {
-    kind: &'static str,
-    path: String,
-    reason: String,
-}
-
-impl From<ReleaseError> for ErrorSummary {
-    fn from(error: ReleaseError) -> Self {
-        match error {
-            ReleaseError::SmokeHookFailed { hook, status } => Self {
-                kind: "SmokeHookFailed",
-                path: file_name(&hook),
-                reason: status,
-            },
-            ReleaseError::SmokeHookTimedOut { hook, timeout } => Self {
-                kind: "SmokeHookTimedOut",
-                path: file_name(&hook),
-                reason: timeout,
-            },
-            error => Self {
-                kind: "Other",
-                path: String::new(),
-                reason: error.to_string(),
-            },
-        }
-    }
-}
-
-fn file_name(path: &str) -> String {
-    match Utf8Path::new(path).file_name() {
-        Some(file_name) => file_name.to_string(),
-        None => path.to_string(),
-    }
 }

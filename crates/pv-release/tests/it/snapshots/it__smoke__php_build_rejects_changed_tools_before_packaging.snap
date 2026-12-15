@@ -1,0 +1,5 @@
+---
+source: crates/pv-release/tests/it/smoke.rs
+expression: replaced.rejection(1)
+---
+error: <out>/work/php-pair-8.4-darwin-arm64/staticphp/pkgroot/go-xcaddy/bin/xcaddy checksum mismatch: expected d983787cfe40238cad2deeced1ae291a84a618eb30ccf35f2099d5c3a8dfd1f0, got e0ac753632b41a95c79540760da5bbaacaffd069470d47c8f77fdde8f81c2af8

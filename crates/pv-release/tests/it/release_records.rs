@@ -3,10 +3,7 @@ use anyhow::Result;
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use insta::assert_debug_snapshot;
-use pv_release::Result as ReleaseResult;
-use pv_release::record::{
-    ReleaseRecord, RevocationRecord, load_release_records, load_revocation_records,
-};
+use pv_release::record::{ReleaseRecord, load_release_records, load_revocation_records};
 use serde_json::{Value, json};
 
 #[test]
@@ -21,60 +18,35 @@ fn release_records_reject_invalid_object_key_and_provenance_metadata() -> Result
             .expect_err(name);
         errors.push((name, error));
     };
-    reject(
-        "absolute_object_key",
-        &redis,
-        "/object_key",
-        json!("/resources/redis.tar.gz"),
-    );
-    reject(
-        "parent_object_key",
-        &redis,
-        "/object_key",
-        json!("resources/../redis.tar.gz"),
-    );
-    reject(
-        "mismatched_object_key",
-        &redis,
-        "/object_key",
-        json!("resources/mysql/8.0/7.2.5-pv1/darwin-arm64/redis-7.2.5-pv1-darwin-arm64.tar.gz"),
-    );
-    reject(
-        "invalid_source_url",
-        &redis,
-        "/provenance/source_url",
-        json!("not a url"),
-    );
-    reject(
-        "invalid_source_sha256",
-        &redis,
-        "/provenance/source_sha256",
-        json!("bad"),
-    );
-    reject(
-        "invalid_recipe",
-        &redis,
-        "/provenance/recipe",
-        json!("../build.sh"),
-    );
-    reject(
-        "invalid_commit",
-        &redis,
-        "/provenance/pv_commit",
-        json!("not-a-commit"),
-    );
-    reject(
-        "empty_build_run",
-        &redis,
-        "/provenance/build_run_id",
-        json!(""),
-    );
-    reject(
-        "mismatched_artifact_version",
-        &redis,
-        "/artifact_version",
-        json!("7.2.5-pv2"),
-    );
+    for (name, field, value) in [
+        (
+            "absolute_object_key",
+            "/object_key",
+            "/resources/redis.tar.gz",
+        ),
+        (
+            "parent_object_key",
+            "/object_key",
+            "resources/../redis.tar.gz",
+        ),
+        (
+            "mismatched_object_key",
+            "/object_key",
+            "resources/mysql/8.0/7.2.5-pv1/darwin-arm64/redis-7.2.5-pv1-darwin-arm64.tar.gz",
+        ),
+        ("invalid_source_url", "/provenance/source_url", "not a url"),
+        ("invalid_source_sha256", "/provenance/source_sha256", "bad"),
+        ("invalid_recipe", "/provenance/recipe", "../build.sh"),
+        ("invalid_commit", "/provenance/pv_commit", "not-a-commit"),
+        ("empty_build_run", "/provenance/build_run_id", ""),
+        (
+            "mismatched_artifact_version",
+            "/artifact_version",
+            "7.2.5-pv2",
+        ),
+    ] {
+        reject(name, &redis, field, json!(value));
+    }
     reject("missing_license", &redis, "/license_files", json!([]));
     for (name, field, value) in [
         ("invalid_source_input_name", "name", "PHP source"),
@@ -140,39 +112,22 @@ fn release_record_loader_rejects_duplicate_artifact_identity() -> Result<()> {
 
 #[test]
 fn revocation_loader_rejects_conflicting_revocations() -> Result<()> {
-    let cases = [
-        (
-            "same_instant",
-            VALID_REVOCATION_RECORD.replace("13:00:00Z", "15:00:00+02:00"),
-        ),
-        (
-            "different_reason",
-            VALID_REVOCATION_RECORD.replace("security issue", "broken archive"),
-        ),
-        (
-            "different_replacement",
-            VALID_REVOCATION_RECORD.replace("7.2.6-pv1", "7.2.7-pv1"),
-        ),
-        (
-            "different_revoked_at",
-            VALID_REVOCATION_RECORD.replace("13:00:00Z", "14:00:00Z"),
-        ),
-    ]
-    .into_iter()
-    .map(|(name, second_record)| Ok((name, load_revocation_pair(&second_record)?)))
-    .collect::<Result<Vec<_>>>()?;
-
-    assert_debug_snapshot!(cases);
-
-    Ok(())
-}
-
-fn load_revocation_pair(second_record: &str) -> Result<ReleaseResult<Vec<RevocationRecord>>> {
     let tempdir = tempdir()?;
     fs_err::write(tempdir.path().join("one.json"), VALID_REVOCATION_RECORD)?;
-    fs_err::write(tempdir.path().join("two.json"), second_record)?;
-
-    Ok(load_revocation_records(tempdir.path()))
+    let mut cases = Vec::new();
+    for (name, original, replacement) in [
+        ("same_instant", "13:00:00Z", "15:00:00+02:00"),
+        ("different_reason", "security issue", "broken archive"),
+        ("different_replacement", "7.2.6-pv1", "7.2.7-pv1"),
+        ("different_revoked_at", "13:00:00Z", "14:00:00Z"),
+    ] {
+        let second = VALID_REVOCATION_RECORD.replace(original, replacement);
+        assert_ne!(second, VALID_REVOCATION_RECORD, "{name}");
+        fs_err::write(tempdir.path().join("two.json"), second)?;
+        cases.push((name, load_revocation_records(tempdir.path())));
+    }
+    assert_debug_snapshot!(cases);
+    Ok(())
 }
 
 const FRANKENPHP_RELEASE_RECORD_WITH_SOURCE_INPUTS: &str = r#"{

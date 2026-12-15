@@ -21,14 +21,14 @@ impl ArchiveValidation {
         &self.root
     }
 
-    pub(crate) fn has_regular_file(&self, path: &str) -> bool {
-        self.regular_file_entries.contains(path)
+    pub fn regular_files(&self) -> &BTreeSet<String> {
+        &self.regular_file_entries
     }
 
     pub fn read_regular_file_to_string(&self, path: &str) -> crate::Result<String> {
         let missing =
             || invalid_archive(&self.archive_path, format!("missing regular file `{path}`"));
-        if !self.has_regular_file(path) {
+        if !self.regular_files().contains(path) {
             return Err(missing());
         }
         let mut archive = open_archive(&self.archive_path)?;

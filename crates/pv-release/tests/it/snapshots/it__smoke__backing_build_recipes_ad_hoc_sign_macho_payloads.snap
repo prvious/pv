@@ -1,35 +1,82 @@
 ---
 source: crates/pv-release/tests/it/smoke.rs
-expression: summaries
+expression: "serde_json::to_string_pretty(&packages)?"
 ---
 [
-    (
-        "redis",
-        [
-            "redis-cli",
-            "redis-server",
-        ],
-        "archive=redis-8.2.1-pv1-darwin-arm64.tar.gz record=redis-8.2.1-pv1-darwin-arm64.json smoke=smoke.sh\n",
-    ),
-    (
-        "mailpit",
-        [
-            "mailpit",
-        ],
-        "archive=mailpit-1.35.0-pv1-darwin-arm64.tar.gz record=mailpit-1.35.0-pv1-darwin-arm64.json smoke=smoke.sh\n",
-    ),
-    (
-        "caddy",
-        [
-            "caddy",
-        ],
-        "archive=caddy-2.11.4-pv1-darwin-arm64.tar.gz record=caddy-2.11.4-pv1-darwin-arm64.json smoke=smoke.sh\n",
-    ),
-    (
-        "rustfs",
-        [
-            "rustfs",
-        ],
-        "archive=rustfs-1.0.0-beta.9-pv1-darwin-arm64.tar.gz record=rustfs-1.0.0-beta.9-pv1-darwin-arm64.json smoke=smoke.sh\n",
-    ),
+  {
+    "files": [
+      "redis-8.2.1-pv1-darwin-arm64/LICENSE",
+      "redis-8.2.1-pv1-darwin-arm64/NOTICE",
+      "redis-8.2.1-pv1-darwin-arm64/THIRD-PARTY-NOTICES",
+      "redis-8.2.1-pv1-darwin-arm64/bin/redis-cli",
+      "redis-8.2.1-pv1-darwin-arm64/bin/redis-server"
+    ],
+    "license_files": [
+      "LICENSE"
+    ],
+    "notice_files": [
+      "NOTICE",
+      "THIRD-PARTY-NOTICES"
+    ],
+    "object_key": "resources/redis/8.2/8.2.1-pv1/darwin-arm64/redis-8.2.1-pv1-darwin-arm64.tar.gz",
+    "signed": [
+      "redis-cli",
+      "redis-server"
+    ],
+    "source_inputs": null
+  },
+  {
+    "files": [
+      "mailpit-1.35.0-pv1-darwin-arm64/LICENSE",
+      "mailpit-1.35.0-pv1-darwin-arm64/NOTICE",
+      "mailpit-1.35.0-pv1-darwin-arm64/bin/mailpit"
+    ],
+    "license_files": [
+      "LICENSE"
+    ],
+    "notice_files": [
+      "NOTICE"
+    ],
+    "object_key": "resources/mailpit/1/1.35.0-pv1/darwin-arm64/mailpit-1.35.0-pv1-darwin-arm64.tar.gz",
+    "signed": [
+      "mailpit"
+    ],
+    "source_inputs": null
+  },
+  {
+    "files": [
+      "caddy-2.11.4-pv1-darwin-arm64/LICENSE",
+      "caddy-2.11.4-pv1-darwin-arm64/NOTICE",
+      "caddy-2.11.4-pv1-darwin-arm64/bin/caddy"
+    ],
+    "license_files": [
+      "LICENSE"
+    ],
+    "notice_files": [
+      "NOTICE"
+    ],
+    "object_key": "resources/caddy/2/2.11.4-pv1/darwin-arm64/caddy-2.11.4-pv1-darwin-arm64.tar.gz",
+    "signed": [
+      "caddy"
+    ],
+    "source_inputs": null
+  },
+  {
+    "files": [
+      "rustfs-1.0.0-beta.9-pv1-darwin-arm64/LICENSE",
+      "rustfs-1.0.0-beta.9-pv1-darwin-arm64/NOTICE",
+      "rustfs-1.0.0-beta.9-pv1-darwin-arm64/bin/rustfs"
+    ],
+    "license_files": [
+      "LICENSE"
+    ],
+    "notice_files": [
+      "NOTICE"
+    ],
+    "object_key": "resources/rustfs/1/1.0.0-beta.9-pv1/darwin-arm64/rustfs-1.0.0-beta.9-pv1-darwin-arm64.tar.gz",
+    "signed": [
+      "rustfs"
+    ],
+    "source_inputs": null
+  }
 ]
