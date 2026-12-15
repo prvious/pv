@@ -1,3 +1,4 @@
+use std::fmt::Arguments;
 use std::io::{self, Write as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::sync::Mutex;
@@ -260,183 +261,117 @@ pub(crate) fn artifact_manifest_warning(paths: &PvPaths, warning: &str) {
     );
 }
 
-pub(crate) fn daemon_started(paths: &PvPaths) {
-    append_best_effort(
-        paths,
-        "info",
-        "daemon",
-        "daemon_started",
-        "daemon started",
-        &[],
-    );
+// The function name is the log event, and each string argument is a field with the
+// same name. Events with computed fields or a failure fallback are written out below.
+macro_rules! event {
+    ($name:ident($($field:ident),*), $level:literal, $target:literal, $message:expr $(,)?) => {
+        pub(crate) fn $name(paths: &PvPaths, $($field: &str),*) {
+            append_best_effort(
+                paths, $level, $target, stringify!($name), $message,
+                &[$((stringify!($field), $field)),*],
+            );
+        }
+    };
 }
 
-pub(crate) fn daemon_stopped(paths: &PvPaths) {
-    append_best_effort(
-        paths,
-        "info",
-        "daemon",
-        "daemon_stopped",
-        "daemon stopped",
-        &[],
-    );
-}
+event!(daemon_started(), "info", "daemon", "daemon started");
 
-pub(crate) fn job_started(paths: &PvPaths, job_id: &str, kind: &str, scope: &str) {
-    append_best_effort(
-        paths,
-        "info",
-        "reconciliation",
-        "job_started",
-        "job started",
-        &[("job_id", job_id), ("kind", kind), ("scope", scope)],
-    );
-}
+event!(daemon_stopped(), "info", "daemon", "daemon stopped");
 
-pub(crate) fn job_completed(paths: &PvPaths, job_id: &str, kind: &str, scope: &str, summary: &str) {
-    append_best_effort(
-        paths,
-        "info",
-        "reconciliation",
-        "job_completed",
-        summary,
-        &[
-            ("job_id", job_id),
-            ("kind", kind),
-            ("scope", scope),
-            ("summary", summary),
-        ],
-    );
-}
+event!(
+    job_started(job_id, kind, scope),
+    "info",
+    "reconciliation",
+    "job started"
+);
 
-pub(crate) fn job_failed(paths: &PvPaths, job_id: &str, kind: &str, scope: &str, error: &str) {
-    append_best_effort(
-        paths,
-        "error",
-        "reconciliation",
-        "job_failed",
-        error,
-        &[
-            ("job_id", job_id),
-            ("kind", kind),
-            ("scope", scope),
-            ("error", error),
-        ],
-    );
-}
+event!(
+    job_completed(job_id, kind, scope, summary),
+    "info",
+    "reconciliation",
+    summary
+);
 
-pub(crate) fn job_failure_recording_failed(
+event!(
+    job_failed(job_id, kind, scope, error),
+    "error",
+    "reconciliation",
+    error
+);
+
+pub(crate) fn job_recording_failed(
     paths: &PvPaths,
     job_id: &str,
     kind: &str,
     scope: &str,
-    error: &str,
+    outcome: Result<&str, &str>,
     recording_error: &str,
 ) {
-    let result = append(
-        paths,
-        "error",
-        "reconciliation",
-        "job_failure_recording_failed",
-        "failed to persist job failure",
-        &[
-            ("job_id", job_id),
-            ("kind", kind),
-            ("scope", scope),
-            ("error", error),
-            ("recording_error", recording_error),
-        ],
-    );
-    if let Err(log_error) = result {
-        let mut standard_error = io::stderr().lock();
-        let _fallback_result = writeln!(
-            standard_error,
-            "PV {kind} job {job_id} failed with {error}; additionally failed to persist the failure with {recording_error} and to write the daemon log with {log_error}"
-        );
-    }
-}
-
-pub(crate) fn job_completion_recording_failed(
-    paths: &PvPaths,
-    job_id: &str,
-    kind: &str,
-    scope: &str,
-    summary: &str,
-    recording_error: &str,
-) {
-    let result = append(
-        paths,
-        "error",
-        "reconciliation",
-        "job_completion_recording_failed",
-        "failed to persist job completion",
-        &[
-            ("job_id", job_id),
-            ("kind", kind),
-            ("scope", scope),
+    let (event, message, detail) = match outcome {
+        Ok(summary) => (
+            "job_completion_recording_failed",
+            "failed to persist job completion",
             ("summary", summary),
+        ),
+        Err(error) => (
+            "job_failure_recording_failed",
+            "failed to persist job failure",
+            ("error", error),
+        ),
+    };
+    if let Err(log_error) = append(
+        paths,
+        "error",
+        "reconciliation",
+        event,
+        message,
+        &[
+            ("job_id", job_id),
+            ("kind", kind),
+            ("scope", scope),
+            detail,
             ("recording_error", recording_error),
         ],
-    );
-    if let Err(log_error) = result {
-        let mut standard_error = io::stderr().lock();
+    ) {
+        let description = match outcome {
+            Ok(summary) => format!("completed with {summary}; failed to persist the completion"),
+            Err(error) => {
+                format!("failed with {error}; additionally failed to persist the failure")
+            }
+        };
         let _fallback_result = writeln!(
-            standard_error,
-            "PV {kind} job {job_id} completed with {summary}; failed to persist the completion with {recording_error} and to write the daemon log with {log_error}"
+            io::stderr().lock(),
+            "PV {kind} job {job_id} {description} with {recording_error} and to write the daemon log with {log_error}"
         );
     }
 }
 
 pub(crate) fn job_abandonment_failed(paths: &PvPaths, job_id: &str, kind: &str, error: &str) {
-    let result = append(
+    append_with_stderr_fallback(
         paths,
-        "error",
         "reconciliation",
         "job_abandonment_failed",
         "failed to persist abandoned job status",
         &[("job_id", job_id), ("kind", kind), ("error", error)],
-    );
-    if let Err(log_error) = result {
-        let mut standard_error = io::stderr().lock();
-        let _fallback_result = writeln!(
-            standard_error,
-            "PV failed to persist abandoned {kind} job {job_id}: {error}; additionally failed to write the daemon log: {log_error}"
-        );
-    }
-}
-
-pub(crate) fn runtime_readiness_diagnostics(
-    paths: &PvPaths,
-    runtime: &str,
-    readiness: &str,
-    process_exited: &str,
-) {
-    append_best_effort(
-        paths,
-        "error",
-        "runtime",
-        "runtime_readiness_diagnostics",
-        "runtime readiness failed diagnostics",
-        &[
-            ("runtime", runtime),
-            ("readiness", readiness),
-            ("process_exited", process_exited),
-        ],
+        format_args!("PV failed to persist abandoned {kind} job {job_id}: {error}"),
     );
 }
 
-/// Records worktree discovery work that failed and will be retried on the next scan: a source
-/// Project whose Git worktrees PV couldn't read, or one change it couldn't make.
-pub(crate) fn worktree_discovery_failed(paths: &PvPaths, subject: &str, error: &str) {
-    append_best_effort(
-        paths,
-        "warn",
-        "worktrees",
-        "worktree_discovery_failed",
-        "worktree discovery failed",
-        &[("subject", subject), ("error", error)],
-    );
-}
+event!(
+    runtime_readiness_diagnostics(runtime, readiness, process_exited),
+    "error",
+    "runtime",
+    "runtime readiness failed diagnostics"
+);
+
+// Records worktree discovery work that failed and will be retried on the next scan: a source
+// Project whose Git worktrees PV couldn't read, or one change it couldn't make.
+event!(
+    worktree_discovery_failed(subject, error),
+    "warn",
+    "worktrees",
+    "worktree discovery failed"
+);
 
 pub(crate) fn worktree_discovery_issue(
     paths: &PvPaths,
@@ -469,31 +404,23 @@ pub(crate) fn worktree_discovery_issue(
     );
 }
 
-/// Records a path the file watcher couldn't follow. The watcher tries again whenever it re-reads
-/// the linked Projects.
-pub(crate) fn file_watch_failed(paths: &PvPaths, subject: &str, error: &str) {
-    append_best_effort(
-        paths,
-        "warn",
-        "watcher",
-        "file_watch_failed",
-        "file watcher could not follow a path",
-        &[("subject", subject), ("error", error)],
-    );
-}
+// Records a path the file watcher couldn't follow. The watcher tries again whenever it re-reads
+// the linked Projects.
+event!(
+    file_watch_failed(subject, error),
+    "warn",
+    "watcher",
+    "file watcher could not follow a path"
+);
 
-/// Records a cleanup run for removed worktrees that stopped early. The cleanup list keeps every
-/// object it didn't delete for the next system reconciliation.
-pub(crate) fn worktree_cleanup_failed(paths: &PvPaths, error: &str) {
-    append_best_effort(
-        paths,
-        "warn",
-        "worktrees",
-        "worktree_cleanup_failed",
-        "worktree cleanup failed",
-        &[("error", error)],
-    );
-}
+// Records a cleanup run for removed worktrees that stopped early. The cleanup list keeps every
+// object it didn't delete for the next system reconciliation.
+event!(
+    worktree_cleanup_failed(error),
+    "warn",
+    "worktrees",
+    "worktree cleanup failed"
+);
 
 /// Records how a monitored runtime exited before its monitor is released and forgets it.
 pub(crate) fn runtime_exited(paths: &PvPaths, subject: &str, exit: &str) {
@@ -517,51 +444,35 @@ fn runtime_exit_line(subject: &str, exit: &str) -> Result<String, DaemonError> {
     )
 }
 
-/// Records a reconciliation that found the jobs lock held by another process. It retries until the
-/// lock frees or the daemon shuts down.
-pub(crate) fn reconciliation_waiting_for_jobs_lock(paths: &PvPaths, scope: &str) {
-    append_best_effort(
-        paths,
-        "info",
-        "reconciliation",
-        "reconciliation_waiting_for_jobs_lock",
-        "reconciliation is waiting for the jobs lock",
-        &[("scope", scope)],
-    );
-}
+// Records a reconciliation that found the jobs lock held by another process. It retries until the
+// lock frees or the daemon shuts down.
+event!(
+    reconciliation_waiting_for_jobs_lock(scope),
+    "info",
+    "reconciliation",
+    "reconciliation is waiting for the jobs lock"
+);
 
-pub(crate) fn runtime_config_cleanup_failed(paths: &PvPaths, runtime: &str, error: &str) {
-    append_best_effort(
-        paths,
-        "warn",
-        "runtime",
-        "runtime_config_cleanup_failed",
-        "runtime config committed but backup cleanup failed",
-        &[("runtime", runtime), ("error", error)],
-    );
-}
+event!(
+    runtime_config_cleanup_failed(runtime, error),
+    "warn",
+    "runtime",
+    "runtime config committed but backup cleanup failed"
+);
 
-pub(crate) fn mysql_time_zones_not_loaded(paths: &PvPaths, track: &str, error: &str) {
-    append_best_effort(
-        paths,
-        "warn",
-        "resource",
-        "mysql_time_zones_not_loaded",
-        "MySQL named time zones were not loaded",
-        &[("track", track), ("error", error)],
-    );
-}
+event!(
+    mysql_time_zones_not_loaded(track, error),
+    "warn",
+    "resource",
+    "MySQL named time zones were not loaded"
+);
 
-pub(crate) fn project_tls_maintenance_failed(paths: &PvPaths, project_id: &str, error: &str) {
-    append_best_effort(
-        paths,
-        "error",
-        "reconciliation",
-        "project_tls_maintenance_failed",
-        "Project TLS maintenance failed",
-        &[("project_id", project_id), ("error", error)],
-    );
-}
+event!(
+    project_tls_maintenance_failed(project_id, error),
+    "error",
+    "reconciliation",
+    "Project TLS maintenance failed"
+);
 
 /// Records the daemon moving its DNS resolver off a port another program took.
 pub(crate) fn dns_port_moved(paths: &PvPaths, from: u16, to: u16) {
@@ -601,50 +512,37 @@ pub(crate) fn dns_resolver_not_repaired(paths: &PvPaths, port: u16, reason: &str
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn openssl_ca_repaired(paths: &PvPaths) {
-    append_best_effort(
-        paths,
-        "info",
-        "runtime",
-        "openssl_ca_repaired",
-        "restored PV local CA in the OpenSSL certificate directory",
-        &[],
-    );
-}
+event!(
+    openssl_ca_repaired(),
+    "info",
+    "runtime",
+    "restored PV local CA in the OpenSSL certificate directory"
+);
 
 #[cfg(target_os = "macos")]
-pub(crate) fn openssl_ca_repair_failure_cleared(paths: &PvPaths) {
-    append_best_effort(
-        paths,
-        "info",
-        "runtime",
-        "openssl_ca_repair_failure_cleared",
-        "OpenSSL CA directory repair is no longer needed",
-        &[],
-    );
-}
+event!(
+    openssl_ca_repair_failure_cleared(),
+    "info",
+    "runtime",
+    "OpenSSL CA directory repair is no longer needed"
+);
 
 #[cfg(target_os = "macos")]
-pub(crate) fn openssl_ca_not_repaired(paths: &PvPaths, error: &str) {
-    append_best_effort(
-        paths,
-        "warn",
-        "runtime",
-        "openssl_ca_not_repaired",
-        "could not repair the OpenSSL CA directory",
-        &[("error", error)],
-    );
-}
+event!(
+    openssl_ca_not_repaired(error),
+    "warn",
+    "runtime",
+    "could not repair the OpenSSL CA directory"
+);
 
 pub(crate) fn runtime_health_scan_failed(paths: &PvPaths, error: &str) {
     append_with_stderr_fallback(
         paths,
-        "error",
         "runtime",
         "runtime_health_scan_failed",
         "runtime health scan failed",
         &[("error", error)],
-        &format!("PV runtime health scan failed: {error}"),
+        format_args!("PV runtime health scan failed: {error}"),
     );
 }
 
@@ -656,12 +554,11 @@ pub(crate) fn runtime_health_probe_failed(
 ) {
     append_with_stderr_fallback(
         paths,
-        "error",
         "runtime",
         "runtime_health_probe_failed",
         "runtime health probe failed",
         &[("subject", subject), ("scope", scope), ("error", error)],
-        &format!("PV runtime health probe failed for {subject} ({scope}): {error}"),
+        format_args!("PV runtime health probe failed for {subject} ({scope}): {error}"),
     );
 }
 
@@ -673,7 +570,6 @@ pub(crate) fn background_reconciliation_error_recording_failed(
 ) {
     append_with_stderr_fallback(
         paths,
-        "error",
         "reconciliation",
         "background_reconciliation_error_recording_failed",
         "failed to record background reconciliation error",
@@ -682,7 +578,7 @@ pub(crate) fn background_reconciliation_error_recording_failed(
             ("reconciliation_error", reconciliation_error),
             ("recording_error", recording_error),
         ],
-        &format!(
+        format_args!(
             "PV background reconciliation failed for {scope}: {reconciliation_error}; additionally failed to record the error: {recording_error}"
         ),
     );
@@ -690,14 +586,13 @@ pub(crate) fn background_reconciliation_error_recording_failed(
 
 fn append_with_stderr_fallback(
     paths: &PvPaths,
-    level: &str,
     target: &str,
     event: &str,
     message: &str,
     fields: &[(&str, &str)],
-    fallback: &str,
+    fallback: Arguments<'_>,
 ) {
-    if let Err(log_error) = append(paths, level, target, event, message, fields) {
+    if let Err(log_error) = append(paths, "error", target, event, message, fields) {
         let mut standard_error = io::stderr().lock();
         let _fallback_result = writeln!(
             standard_error,
@@ -735,17 +630,18 @@ fn event_line(
     message: &str,
     fields: &[(&str, &str)],
 ) -> Result<String, DaemonError> {
-    let mut record = Map::new();
-    record.insert("timestamp".to_string(), Value::String(timestamp()?));
-    record.insert("level".to_string(), Value::String(level.to_string()));
-    record.insert("target".to_string(), Value::String(target.to_string()));
-    record.insert("event".to_string(), Value::String(event.to_string()));
-    record.insert("message".to_string(), Value::String(message.to_string()));
-
-    for (key, value) in fields {
-        record.insert((*key).to_string(), Value::String((*value).to_string()));
-    }
-
+    let timestamp = timestamp()?;
+    let record = [
+        ("timestamp", timestamp.as_str()),
+        ("level", level),
+        ("target", target),
+        ("event", event),
+        ("message", message),
+    ]
+    .into_iter()
+    .chain(fields.iter().copied())
+    .map(|(key, value)| (key.into(), value.into()))
+    .collect();
     Ok(record_line(record))
 }
 
@@ -765,36 +661,20 @@ fn append_phase(
     for (key, value) in counts {
         record.insert((*key).to_string(), Value::from(*value));
     }
-    record.insert("timestamp".to_string(), Value::String(timestamp()?));
-    record.insert("level".to_string(), Value::String("info".to_string()));
-    record.insert(
-        "target".to_string(),
-        Value::String("reconciliation".to_string()),
-    );
-    record.insert(
-        "event".to_string(),
-        Value::String("reconciliation_phase_completed".to_string()),
-    );
-    record.insert(
-        "message".to_string(),
-        Value::String("reconciliation phase completed".to_string()),
-    );
-    record.insert("job_id".to_string(), Value::String(log.job_id.clone()));
-    record.insert("kind".to_string(), Value::String(log.kind.clone()));
-    record.insert("scope".to_string(), Value::String(log.scope.clone()));
-    record.insert(
-        "phase".to_string(),
-        Value::String(phase.as_str().to_string()),
-    );
-    record.insert(
-        "outcome".to_string(),
-        Value::String(outcome.as_str().to_string()),
-    );
-    record.insert(
-        "elapsed_ms".to_string(),
-        Value::from(elapsed_milliseconds(elapsed)),
-    );
-    record.insert("subject".to_string(), Value::String(subject.to_string()));
+    record.extend([
+        ("timestamp".into(), timestamp()?.into()),
+        ("level".into(), "info".into()),
+        ("target".into(), "reconciliation".into()),
+        ("event".into(), "reconciliation_phase_completed".into()),
+        ("message".into(), "reconciliation phase completed".into()),
+        ("job_id".into(), log.job_id.as_str().into()),
+        ("kind".into(), log.kind.as_str().into()),
+        ("scope".into(), log.scope.as_str().into()),
+        ("phase".into(), phase.as_str().into()),
+        ("outcome".into(), outcome.as_str().into()),
+        ("elapsed_ms".into(), elapsed_milliseconds(elapsed).into()),
+        ("subject".into(), subject.into()),
+    ]);
     append_line(&log.paths, &record_line(record))
 }
 

@@ -549,20 +549,16 @@ impl DaemonHooks {
                 &run.scope,
                 &message,
             ),
-            (Ok(()), Err(error)) => structured_log::job_completion_recording_failed(
+            (_, Err(error)) => structured_log::job_recording_failed(
                 &self.paths,
                 &run.job_id,
                 "hooks",
                 &run.scope,
-                &message,
-                &error.to_string(),
-            ),
-            (Err(_), Err(error)) => structured_log::job_failure_recording_failed(
-                &self.paths,
-                &run.job_id,
-                "hooks",
-                &run.scope,
-                &message,
+                if outcome.is_ok() {
+                    Ok(&message)
+                } else {
+                    Err(&message)
+                },
                 &error.to_string(),
             ),
             (Err(_), Ok(())) => {}

@@ -6,6 +6,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
+use futures_util::future::OptionFuture;
 use platform::clock::{self, Limit};
 #[cfg(target_os = "macos")]
 use platform::{
@@ -25,9 +26,9 @@ use crate::health::{
 use crate::hooks::DaemonHooks;
 use crate::ipc::{LocalListener, LocalStream};
 use crate::jobs::{
-    BackgroundReconciliationError, complete_queued_background_reconciliation_job,
-    complete_running_background_reconciliation_job, enqueue_background_reconciliation_job,
-    record_background_reconciliation_error, run_job, run_startup_reconciliation_job,
+    BackgroundReconciliationError, ScheduledReconciliation,
+    complete_queued_background_reconciliation_job, enqueue_background_reconciliation_job,
+    record_background_reconciliation_error, run_job,
 };
 use crate::managed_resources::RuntimeCatalog;
 use crate::reconciliation::{EnqueueResult, ReconciliationQueue, ReconciliationScope};
@@ -42,6 +43,14 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const PROJECT_CONFIG_DEBOUNCE: Duration = Duration::from_millis(50);
 /// How long the daemon waits for a connected client to send its request.
 const REQUEST_LINE_TIMEOUT: Limit = Limit::new("daemon request line", Duration::from_secs(30));
+
+#[derive(Clone)]
+struct ServerJobs {
+    paths: PvPaths,
+    gateway_listeners: Arc<GatewayListenerHolder>,
+    queue: ReconciliationQueue,
+    runtime_catalog: Arc<RuntimeCatalog>,
+}
 
 pub(crate) async fn serve(
     paths: PvPaths,
@@ -62,25 +71,18 @@ pub(crate) async fn serve(
         project_config_watcher.clone(),
         hooks.clone(),
     );
-    let startup_paths = paths.clone();
-    let startup_queue = queue.clone();
-    let startup_runtime_catalog = runtime_catalog.clone();
-    let startup_gateway_listeners = Arc::clone(&gateway_listeners);
-    let (startup_shutdown, startup_shutdown_receiver) = oneshot::channel();
-    let mut startup_shutdown = Some(startup_shutdown);
-    let mut startup_task = Some(tokio::spawn(async move {
-        run_startup_reconciliation_job(
-            startup_paths,
-            &startup_gateway_listeners,
-            startup_queue,
-            &startup_runtime_catalog,
-            startup_shutdown_receiver,
-        )
-        .await
-    }));
+    let jobs = ServerJobs {
+        paths,
+        gateway_listeners,
+        queue,
+        runtime_catalog,
+    };
+    let (background_shutdown, startup_shutdown_receiver) = watch::channel(false);
+    let mut startup_task = Some(tokio::spawn(
+        jobs.clone()
+            .scheduled(ScheduledReconciliation::Startup, startup_shutdown_receiver),
+    ));
     let (background_scope_sender, mut background_scope_receiver) = mpsc::unbounded_channel();
-    let mut background_scopes_open = true;
-    let (background_shutdown, background_shutdown_receiver) = watch::channel(false);
     let debouncer = crate::reconciliation::ReconciliationDebouncer::new(
         PROJECT_CONFIG_DEBOUNCE,
         move |scope| {
@@ -110,6 +112,8 @@ pub(crate) async fn serve(
     });
 
     let result = loop {
+        let health_timer =
+            next_health_scan.map(|deadline| clock::sleep_until(&RUNTIME_HEALTH_SCAN, deadline));
         tokio::select! {
             outcome = &mut hook_task => {
                 hook_task_finished = true;
@@ -121,129 +125,44 @@ pub(crate) async fn serve(
             watcher_result = &mut watcher_task => {
                 watcher_task_finished = true;
                 break match watcher_result {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(error)) => Err(error),
+                    Ok(result) => result,
                     Err(error) if error.is_panic() => Err(error.into()),
                     Err(_error) => Ok(()),
                 };
             }
-            startup_result = async {
-                match startup_task.as_mut() {
-                    Some(task) => Some(task.await),
-                    None => None,
-                }
-            }, if startup_task.is_some() => {
+            Some(result) = OptionFuture::from(startup_task.as_mut()) => {
                 startup_task = None;
-                startup_shutdown = None;
-                if let Some(startup_result) = startup_result
-                    && let Err(error) = handle_startup_task_result(&paths, startup_result)
-                {
+                if let Err(error) = handle_startup_task_result(&jobs.paths, result) {
                     break Err(error);
                 }
                 next_health_scan = Some(recovery_backoff.next_scan_at(clock::now()));
             }
-            runtime_health_result = async {
-                match runtime_health_task.as_mut() {
-                    Some(task) => Some(task.await),
-                    None => None,
-                }
-            }, if runtime_health_task.is_some() => {
+            Some(result) = OptionFuture::from(runtime_health_task.as_mut()) => {
                 runtime_health_task = None;
                 let now = clock::now();
-                if let Some(runtime_health_result) = runtime_health_result {
-                    match runtime_health_result {
-                        Ok(Ok(scan)) => {
-                            for error in &scan.errors {
-                                structured_log::runtime_health_probe_failed(
-                                    &paths,
-                                    &error.subject,
-                                    &error.scope,
-                                    &error.error,
-                                );
-                            }
-                            if let Err(error) =
-                                recovery_backoff.record_exhausted_failures(&paths, &scan)
-                            {
-                                structured_log::runtime_health_scan_failed(
-                                    &paths,
-                                    &error.to_string(),
-                                );
-                            }
-                            if let Err(error) =
-                                recovery_backoff.record_healthy_resets(&paths, &scan, now)
-                            {
-                                structured_log::runtime_health_scan_failed(
-                                    &paths,
-                                    &error.to_string(),
-                                );
-                            }
-                            let runtime_scopes = recovery_backoff.scopes_due(now, &scan);
-                            for scope in runtime_scopes {
-                                let scope_text = scope.to_string();
-                                match enqueue_runtime_recovery_job(
-                                    &paths,
-                                    &queue,
-                                    &mut recovery_backoff,
-                                    now,
-                                    &scan,
-                                    &scope,
-                                ) {
-                                    Ok(Some(EnqueueResult::Queued(queued))) => {
-                                        let completion_paths = paths.clone();
-                                        let completion_runtime_catalog = runtime_catalog.clone();
-                                        let completion_gateway_listeners =
-                                            Arc::clone(&gateway_listeners);
-                                        background_tasks.spawn(async move {
-                                            let result = complete_queued_background_reconciliation_job(
-                                                &completion_paths,
-                                                &completion_gateway_listeners,
-                                                queued,
-                                                &completion_runtime_catalog,
-                                            )
-                                            .await;
-                                            let _result = handle_background_reconciliation_result(
-                                                &completion_paths,
-                                                &scope_text,
-                                                result,
-                                            );
-                                        });
-                                    }
-                                    Ok(Some(EnqueueResult::Coalesced(_)) | None) => {}
-                                    Err(error) => {
-                                        let _result = handle_background_reconciliation_result(
-                                            &paths,
-                                            &scope_text,
-                                            Err(error),
-                                        );
-                                    }
-                                }
-                            }
-                            for scope in scan.maintenance_scopes {
-                                debouncer.request(scope).await;
-                            }
-                            next_health_scan = Some(recovery_backoff.next_scan_at(now));
-                        }
-                        Ok(Err(error)) => {
-                            structured_log::runtime_health_scan_failed(&paths, &error.to_string());
-                            next_health_scan = Some(recovery_backoff.next_scan_at(now));
-                        }
-                        Err(error) if error.is_panic() => break Err(error.into()),
-                        Err(error) => {
-                            structured_log::runtime_health_scan_failed(&paths, &error.to_string());
-                            next_health_scan = Some(recovery_backoff.next_scan_at(now));
+                match result {
+                    Ok(Ok(scan)) => {
+                        jobs.recover(&mut background_tasks, &mut recovery_backoff, now, &scan);
+                        for scope in scan.maintenance_scopes {
+                            debouncer.request(scope).await;
                         }
                     }
+                    Ok(Err(error)) => {
+                        structured_log::runtime_health_scan_failed(&jobs.paths, &error.to_string());
+                    }
+                    Err(error) if error.is_panic() => break Err(error.into()),
+                    Err(error) => {
+                        structured_log::runtime_health_scan_failed(&jobs.paths, &error.to_string());
+                    }
                 }
+                next_health_scan = Some(recovery_backoff.next_scan_at(now));
             }
-            _ = async {
-                if let Some(next_health_scan) = next_health_scan {
-                    clock::sleep_until(&RUNTIME_HEALTH_SCAN, next_health_scan).await;
-                }
-            }, if next_health_scan.is_some() && runtime_health_task.is_none() => {
-                let health_paths = paths.clone();
-                let health_runtime_catalog = runtime_catalog.clone();
+            Some(()) = OptionFuture::from(health_timer) => {
+                next_health_scan = None;
+                let health_paths = jobs.paths.clone();
+                let health_runtime_catalog = jobs.runtime_catalog.clone();
                 let health_hooks = hooks.clone();
-                let gateway_ports = gateway_listeners.source().ports();
+                let gateway_ports = jobs.gateway_listeners.source().ports();
                 #[cfg(target_os = "macos")]
                 let openssl_ca = openssl_ca.clone();
                 runtime_health_task = Some(tokio::spawn(async move {
@@ -263,75 +182,32 @@ pub(crate) async fn serve(
                     .await
                 }));
             }
-            scope = background_scope_receiver.recv(), if background_scopes_open => {
-                match scope {
-                    Some(scope) => {
-                        let task_paths = paths.clone();
-                        let task_queue = queue.clone();
-                        let task_runtime_catalog = runtime_catalog.clone();
-                        let task_gateway_listeners = Arc::clone(&gateway_listeners);
-                        let task_shutdown = background_shutdown_receiver.clone();
-
-                        background_tasks.spawn(async move {
-                            let scope_text = scope.to_string();
-                            let result = run_debounced_reconciliation_job(
-                                task_paths.clone(),
-                                &task_gateway_listeners,
-                                task_queue,
-                                scope,
-                                &task_runtime_catalog,
-                                task_shutdown,
-                            )
-                            .await;
-                            let _result = handle_background_reconciliation_result(
-                                &task_paths,
-                                &scope_text,
-                                result,
-                            );
-                        });
-                    }
-                    None => {
-                        background_scopes_open = false;
-                    }
+            Some(scope) = background_scope_receiver.recv() => {
+                let paths = jobs.paths.clone();
+                let scope_text = scope.to_string();
+                let job = jobs.clone().scheduled(
+                    ScheduledReconciliation::Debounced(scope),
+                    background_shutdown.subscribe(),
+                );
+                background_tasks.spawn(async move {
+                    let _result =
+                        handle_background_reconciliation_result(&paths, &scope_text, job.await);
+                });
+            }
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _address)) => {
+                    connections.spawn(jobs.clone().handle_connection(stream));
+                }
+                Err(_error) => clock::poll(ACCEPT_ERROR_BACKOFF).await,
+            },
+            Some(joined) = connections.join_next() => {
+                if let Err(error) = joined && error.is_panic() {
+                    break Err(error.into());
                 }
             }
-            accepted = listener.accept() => {
-                match accepted {
-                    Ok((stream, _address)) => {
-                        let connection_paths = paths.clone();
-                        let connection_queue = queue.clone();
-                        let connection_runtime_catalog = runtime_catalog.clone();
-                        let connection_gateway_listeners = Arc::clone(&gateway_listeners);
-
-                        connections.spawn(async move {
-                            handle_connection(
-                                connection_paths,
-                                &connection_gateway_listeners,
-                                connection_queue,
-                                stream,
-                                connection_runtime_catalog,
-                            )
-                            .await
-                        });
-                    }
-                    Err(_error) => {
-                        clock::poll(ACCEPT_ERROR_BACKOFF).await;
-                    }
-                }
-            }
-            joined = connections.join_next(), if !connections.is_empty() => {
-                match joined {
-                    Some(Ok(Ok(()))) | None => {}
-                    Some(Ok(Err(_error))) => {}
-                    Some(Err(error)) if error.is_panic() => break Err(error.into()),
-                    Some(Err(_error)) => {}
-                }
-            }
-            joined = background_tasks.join_next(), if !background_tasks.is_empty() => {
-                match joined {
-                    Some(Ok(())) | None => {}
-                    Some(Err(error)) if error.is_panic() => break Err(error.into()),
-                    Some(Err(_error)) => {}
+            Some(joined) = background_tasks.join_next() => {
+                if let Err(error) = joined && error.is_panic() {
+                    break Err(error.into());
                 }
             }
         }
@@ -348,9 +224,11 @@ pub(crate) async fn serve(
         task.abort();
         let _join_result = task.await;
     }
-    let _send_result = background_shutdown.send(true);
-    let startup_result =
-        stop_startup_task(&paths, startup_shutdown.take(), startup_task.take()).await;
+    background_shutdown.send_replace(true);
+    let startup_result = match startup_task {
+        Some(task) => handle_startup_task_result(&jobs.paths, task.await),
+        None => Ok(()),
+    };
     connections.abort_all();
     while background_tasks.join_next().await.is_some() {}
     while connections.join_next().await.is_some() {}
@@ -366,7 +244,7 @@ pub(crate) async fn serve(
         if let Err(error) = secondary {
             if result.is_err() {
                 structured_log::runtime_config_cleanup_failed(
-                    &paths,
+                    &jobs.paths,
                     "daemon shutdown",
                     &error.to_string(),
                 );
@@ -378,74 +256,6 @@ pub(crate) async fn serve(
     result
 }
 
-async fn run_debounced_reconciliation_job(
-    paths: PvPaths,
-    gateway_listeners: &GatewayListenerHolder,
-    queue: ReconciliationQueue,
-    scope: ReconciliationScope,
-    runtime_catalog: &RuntimeCatalog,
-    mut shutdown: watch::Receiver<bool>,
-) -> Result<(), BackgroundReconciliationError> {
-    let mut waiting_for_jobs_lock = false;
-    let result = loop {
-        match enqueue_background_reconciliation_job(&paths, &queue, scope.clone()) {
-            Ok(Some(result)) => break result,
-            Ok(None) => return Ok(()),
-            Err(BackgroundReconciliationError::Admission(error))
-                if matches!(
-                    error.as_ref(),
-                    DaemonError::State(state::StateError::CoordinationLockHeld { path })
-                        if path == &paths.jobs_lock()
-                ) =>
-            {
-                if !waiting_for_jobs_lock {
-                    waiting_for_jobs_lock = true;
-                    structured_log::reconciliation_waiting_for_jobs_lock(
-                        &paths,
-                        &scope.to_string(),
-                    );
-                }
-                tokio::select! {
-                    () = clock::poll(PROJECT_CONFIG_DEBOUNCE) => {}
-                    () = wait_for_background_shutdown(&mut shutdown) => return Ok(()),
-                }
-            }
-            Err(error) => return Err(error),
-        }
-    };
-
-    let EnqueueResult::Queued(queued) = result else {
-        return Ok(());
-    };
-    let running = tokio::select! {
-        biased;
-        _ = wait_for_background_shutdown(&mut shutdown) => return Ok(()),
-        running = queued.wait_for_turn() => running,
-    };
-
-    complete_running_background_reconciliation_job(
-        &paths,
-        gateway_listeners,
-        running,
-        runtime_catalog,
-        None,
-    )
-    .await
-}
-
-/// Resolves once daemon shutdown is requested, or once the shutdown signal can no
-/// longer arrive because the server task is being torn down.
-///
-/// Watching `changed()` alone would miss a shutdown that was already requested, so
-/// the current value is checked first.
-async fn wait_for_background_shutdown(shutdown: &mut watch::Receiver<bool>) {
-    if *shutdown.borrow() {
-        return;
-    }
-
-    let _changed = shutdown.changed().await;
-}
-
 fn enqueue_runtime_recovery_job(
     paths: &PvPaths,
     queue: &ReconciliationQueue,
@@ -454,7 +264,8 @@ fn enqueue_runtime_recovery_job(
     scan: &RuntimeHealthScan,
     scope: &ReconciliationScope,
 ) -> Result<Option<EnqueueResult>, BackgroundReconciliationError> {
-    let result = enqueue_background_reconciliation_job(paths, queue, scope.clone())?;
+    let result = enqueue_background_reconciliation_job(paths, queue, scope.clone())
+        .map_err(BackgroundReconciliationError::admission)?;
     if matches!(&result, Some(EnqueueResult::Queued(_))) {
         recovery_backoff.record_accepted_recovery(now, scan, scope);
     }
@@ -466,10 +277,7 @@ fn handle_startup_task_result(
     paths: &PvPaths,
     result: Result<Result<(), BackgroundReconciliationError>, tokio::task::JoinError>,
 ) -> Result<(), DaemonError> {
-    match result {
-        Ok(result) => handle_background_reconciliation_result(paths, "system", result),
-        Err(error) => Err(error.into()),
-    }
+    handle_background_reconciliation_result(paths, "system", result?)
 }
 
 fn handle_background_reconciliation_result(
@@ -488,12 +296,12 @@ fn handle_background_reconciliation_result(
             error,
             recording_error: Some(recording_error),
         }) => {
-            structured_log::job_failure_recording_failed(
+            structured_log::job_recording_failed(
                 paths,
                 &job_id,
                 "reconcile",
                 scope,
-                &error.to_string(),
+                Err(&error.to_string()),
                 &recording_error.to_string(),
             );
             Err(*recording_error)
@@ -514,115 +322,141 @@ fn handle_background_reconciliation_result(
     }
 }
 
-async fn stop_startup_task(
-    paths: &PvPaths,
-    shutdown: Option<oneshot::Sender<()>>,
-    task: Option<JoinHandle<Result<(), BackgroundReconciliationError>>>,
-) -> Result<(), DaemonError> {
-    if let Some(shutdown) = shutdown {
-        let _send_result = shutdown.send(());
-    }
-    let Some(task) = task else {
-        return Ok(());
-    };
-
-    handle_startup_task_result(paths, task.await)
-}
-
-async fn handle_connection(
-    paths: PvPaths,
-    gateway_listeners: &GatewayListenerHolder,
-    queue: ReconciliationQueue,
-    stream: LocalStream,
-    runtime_catalog: Arc<RuntimeCatalog>,
-) -> Result<(), DaemonError> {
-    let mut transport = protocol::transport(stream);
-    let request = match read_request_line(&mut transport).await {
-        Ok(Some(line)) => serde_json::from_str::<DaemonRequest>(&line).map_err(|error| {
-            let detail = error.to_string();
-            format!("{detail:.256}")
-        }),
-        Ok(None) => return Ok(()),
-        Err(error) => Err(error.to_string()),
-    };
-    let request = match request {
-        Ok(request) => request,
-        Err(error) => {
-            write_line(
-                &mut transport,
-                &DaemonResponse::error(format!("invalid daemon request: {error}")),
-            )
-            .await?;
-            return Ok(());
-        }
-    };
-
-    if request.protocol_version != PROTOCOL_VERSION
-        && !matches!(request.command, DaemonCommand::Health)
-    {
-        write_line(
-            &mut transport,
-            &DaemonResponse::error("daemon protocol mismatch; run `pv daemon:restart`"),
-        )
-        .await?;
-
-        return Ok(());
-    }
-
-    match request.command {
-        DaemonCommand::Health => {
-            write_line(&mut transport, &DaemonResponse::ok("daemon healthy")).await?;
-
-            Ok(())
-        }
-        DaemonCommand::RunJob { kind, scope } => {
-            run_job(
-                paths,
-                gateway_listeners,
-                queue,
-                transport,
-                &kind,
-                &scope,
-                &runtime_catalog,
+impl ServerJobs {
+    async fn scheduled(
+        self,
+        request: ScheduledReconciliation,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<(), BackgroundReconciliationError> {
+        request
+            .run(
+                &self.paths,
+                &self.gateway_listeners,
+                &self.queue,
+                &self.runtime_catalog,
+                shutdown,
             )
             .await
+    }
+
+    fn recover(
+        &self,
+        tasks: &mut JoinSet<()>,
+        backoff: &mut RuntimeRecoveryBackoff,
+        now: Instant,
+        scan: &RuntimeHealthScan,
+    ) {
+        let paths = &self.paths;
+        for error in &scan.errors {
+            structured_log::runtime_health_probe_failed(
+                paths,
+                &error.subject,
+                &error.scope,
+                &error.error,
+            );
         }
-        DaemonCommand::ManagedResourceUpdateCheck => {
-            let update_paths = paths.clone();
-            let update_catalog = runtime_catalog.clone();
-            let update_check_result = tokio::task::spawn_blocking(move || {
-                crate::managed_resources::update_check(update_paths, &update_catalog)
-            })
-            .await?;
-            match update_check_result {
-                Ok(update_check) => {
-                    write_line(
-                        &mut transport,
-                        &DaemonResponse::ok_update_check(
-                            "Managed Resource update check completed",
-                            update_check,
-                        ),
-                    )
-                    .await?;
+        if let Err(error) = backoff.record_exhausted_failures(paths, scan) {
+            structured_log::runtime_health_scan_failed(paths, &error.to_string());
+        }
+        if let Err(error) = backoff.record_healthy_resets(paths, scan, now) {
+            structured_log::runtime_health_scan_failed(paths, &error.to_string());
+        }
+        for scope in backoff.scopes_due(now, scan) {
+            let scope_text = scope.to_string();
+            match enqueue_runtime_recovery_job(paths, &self.queue, backoff, now, scan, &scope) {
+                Ok(Some(EnqueueResult::Queued(queued))) => {
+                    let jobs = self.clone();
+                    tasks.spawn(async move {
+                        let result = complete_queued_background_reconciliation_job(
+                            &jobs.paths,
+                            &jobs.gateway_listeners,
+                            queued,
+                            &jobs.runtime_catalog,
+                        )
+                        .await;
+                        let _result = handle_background_reconciliation_result(
+                            &jobs.paths,
+                            &scope_text,
+                            result,
+                        );
+                    });
                 }
+                Ok(Some(EnqueueResult::Coalesced(_)) | None) => {}
                 Err(error) => {
-                    write_line(&mut transport, &DaemonResponse::error(error.to_string())).await?;
+                    let _result =
+                        handle_background_reconciliation_result(paths, &scope_text, Err(error));
                 }
             }
-
-            Ok(())
         }
-        DaemonCommand::Unknown => {
+    }
+
+    async fn handle_connection(self, stream: LocalStream) -> Result<(), DaemonError> {
+        let mut transport = protocol::transport(stream);
+        let request = match read_request_line(&mut transport).await {
+            Ok(Some(line)) => serde_json::from_str::<DaemonRequest>(&line).map_err(|error| {
+                let detail = error.to_string();
+                format!("{detail:.256}")
+            }),
+            Ok(None) => return Ok(()),
+            Err(error) => Err(error.to_string()),
+        };
+        let request = match request {
+            Ok(request) => request,
+            Err(error) => {
+                write_line(
+                    &mut transport,
+                    &DaemonResponse::error(format!("invalid daemon request: {error}")),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+
+        if request.protocol_version != PROTOCOL_VERSION
+            && !matches!(request.command, DaemonCommand::Health)
+        {
             write_line(
                 &mut transport,
-                &DaemonResponse::error(
-                    "unrecognized daemon command; if PV was updated, run `pv daemon:restart`",
-                ),
+                &DaemonResponse::error("daemon protocol mismatch; run `pv daemon:restart`"),
             )
             .await?;
 
-            Ok(())
+            return Ok(());
         }
+
+        let response = match request.command {
+            DaemonCommand::Health => DaemonResponse::ok("daemon healthy"),
+            DaemonCommand::RunJob { kind, scope } => {
+                return run_job(
+                    self.paths,
+                    &self.gateway_listeners,
+                    self.queue,
+                    transport,
+                    &kind,
+                    &scope,
+                    &self.runtime_catalog,
+                )
+                .await;
+            }
+            DaemonCommand::ManagedResourceUpdateCheck => {
+                let result = tokio::task::spawn_blocking(move || {
+                    crate::managed_resources::update_check(self.paths, &self.runtime_catalog)
+                })
+                .await?;
+                match result {
+                    Ok(update_check) => DaemonResponse::ok_update_check(
+                        "Managed Resource update check completed",
+                        update_check,
+                    ),
+                    Err(error) => DaemonResponse::error(error.to_string()),
+                }
+            }
+            DaemonCommand::Unknown => DaemonResponse::error(
+                "unrecognized daemon command; if PV was updated, run `pv daemon:restart`",
+            ),
+        };
+        write_line(&mut transport, &response).await?;
+        Ok(())
     }
 }
 
@@ -724,13 +558,10 @@ mod tests {
     use tokio::sync::watch;
 
     use super::enqueue_runtime_recovery_job;
-    use super::{
-        REQUEST_LINE_TIMEOUT, handle_startup_task_result, read_request_line,
-        run_debounced_reconciliation_job,
-    };
+    use super::{REQUEST_LINE_TIMEOUT, handle_startup_task_result, read_request_line};
     use crate::health::collect_project_tls_health_scopes;
     use crate::health::{RuntimeRecoveryBackoff, scan_runtime_health};
-    use crate::jobs::BackgroundReconciliationError;
+    use crate::jobs::{BackgroundReconciliationError, ScheduledReconciliation};
     use crate::managed_resources::RuntimeCatalog;
     use crate::reconciliation::EnqueueResult;
     use crate::reconciliation::{ReconciliationQueue, ReconciliationScope};
@@ -870,84 +701,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn watcher_reconciliation_retries_after_jobs_lock_contention() -> Result<()> {
-        let gateway_listeners = test_gateway_listeners()?;
-        let (tempdir, paths) = test_home()?;
-        let project = link_project(
-            &paths,
-            &tempdir.path().join("invalid-project"),
-            "invalid-project.test",
-            "php: [\n",
-        )?;
-        let jobs_lock = JobsLock::acquire(&paths)?;
-        let task_paths = paths.clone();
-        let scope = ReconciliationScope::project(project.id)?;
-        let (_shutdown_sender, shutdown_receiver) = watch::channel(false);
-        let catalog = RuntimeCatalog::production()?;
-        let task = tokio::spawn(async move {
-            run_debounced_reconciliation_job(
-                task_paths,
-                &gateway_listeners,
-                ReconciliationQueue::new(),
-                scope,
-                &catalog,
-                shutdown_receiver,
-            )
-            .await
-        });
-
-        clock::poll(Duration::from_millis(100)).await;
-        assert!(Database::open(&paths)?.recent_jobs()?.is_empty());
-        drop(jobs_lock);
-
-        let result = real::timeout(Duration::from_secs(1), task).await??;
-        assert!(matches!(
-            result,
-            Err(BackgroundReconciliationError::Execution { .. })
-        ));
-        assert_eq!(Database::open(&paths)?.recent_jobs()?.len(), 1);
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn watcher_reconciliation_stops_retrying_when_shutdown_is_requested() -> Result<()> {
-        let gateway_listeners = test_gateway_listeners()?;
-        let (tempdir, paths) = test_home()?;
-        let project = link_project(
-            &paths,
-            &tempdir.path().join("invalid-project"),
-            "invalid-project.test",
-            "php: [\n",
-        )?;
-        let jobs_lock = JobsLock::acquire(&paths)?;
-        let task_paths = paths.clone();
-        let scope = ReconciliationScope::project(project.id)?;
-        let (shutdown_sender, shutdown_receiver) = watch::channel(false);
-        let catalog = RuntimeCatalog::production()?;
-        let task = tokio::spawn(async move {
-            run_debounced_reconciliation_job(
-                task_paths,
-                &gateway_listeners,
-                ReconciliationQueue::new(),
-                scope,
-                &catalog,
-                shutdown_receiver,
-            )
-            .await
-        });
-
-        clock::poll(Duration::from_millis(100)).await;
-        assert!(Database::open(&paths)?.recent_jobs()?.is_empty());
-        shutdown_sender
-            .send(true)
-            .map_err(|_error| anyhow!("watcher shutdown receiver was dropped"))?;
-        let result = real::timeout(Duration::from_secs(1), task).await??;
-        drop(jobs_lock);
-
-        assert!(result.is_ok());
-        assert!(Database::open(&paths)?.recent_jobs()?.is_empty());
-
+    async fn watcher_retries_jobs_lock_contention_until_admitted_or_shutdown() -> Result<()> {
+        for stop in [false, true] {
+            let gateway_listeners = test_gateway_listeners()?;
+            let (tempdir, paths) = test_home()?;
+            let project = link_project(
+                &paths,
+                &tempdir.path().join("invalid-project"),
+                "invalid-project.test",
+                "php: [\n",
+            )?;
+            let lock = JobsLock::acquire(&paths)?;
+            let queue = ReconciliationQueue::new();
+            let (shutdown, receiver) = watch::channel(false);
+            let catalog = RuntimeCatalog::production()?;
+            let job = ScheduledReconciliation::Debounced(ReconciliationScope::project(project.id)?);
+            let run = job.run(&paths, &gateway_listeners, &queue, &catalog, receiver);
+            tokio::pin!(run);
+            // Poll through the first admission attempt while the lock is held.
+            assert!(futures_util::poll!(&mut run).is_pending());
+            assert!(Database::open(&paths)?.recent_jobs()?.is_empty());
+            if stop {
+                shutdown.send_replace(true);
+            } else {
+                drop(lock);
+            }
+            let result = real::timeout(Duration::from_secs(1), run).await?;
+            if stop {
+                assert!(result.is_ok());
+                assert!(Database::open(&paths)?.recent_jobs()?.is_empty());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(BackgroundReconciliationError::Execution { .. })
+                ));
+                assert_eq!(Database::open(&paths)?.recent_jobs()?.len(), 1);
+            }
+        }
         Ok(())
     }
 
