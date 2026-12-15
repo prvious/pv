@@ -9,21 +9,19 @@ use state::{
 };
 
 use super::project_hooks::{self, LinkHookRun};
-use super::{current_dir, pv_paths, resolve_project_path};
+use super::{current_dir, project_display_name, pv_paths, resolve_project_path};
 use crate::args::{LinkArgs, ListArgs, OpenArgs, ProjectEnvArgs, UnlinkArgs};
-use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError, ExecuteResult};
-use crate::output::{Line, Mark, Streams, Table, Tone};
+use crate::output::{CommandContext, Line, Mark, Table, Tone};
 use crate::prompt::{self, Choice};
 
 pub(crate) fn link(
     args: LinkArgs,
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
+    context: &mut CommandContext<'_>,
     runtime_lifecycle_lock: Option<RuntimeLifecycleLock>,
 ) -> ExecuteResult<()> {
-    let paths = pv_paths(environment)?;
-    let original_project_path = resolve_project_path(args.path.as_deref(), environment)?;
+    let paths = pv_paths(context.environment)?;
+    let original_project_path = resolve_project_path(args.path.as_deref(), context.environment)?;
     let config_file = ProjectConfigFile::read_from_root(&original_project_path)?;
     config::validate_project_env_shape(&config_file.config)?;
     let project_path = config_file.project_root()?.to_owned();
@@ -59,12 +57,11 @@ pub(crate) fn link(
             &mut database,
             hooks,
             &project_path,
-            environment,
-            streams,
+            context,
             "Run them and remember the approval?",
         )?;
         if !hooks_enabled {
-            streams.err.warning(
+            context.err.warning(
                 "Hooks skipped because they aren't approved; run `pv hooks:trust` here in a terminal to review them",
             )?;
         }
@@ -85,7 +82,7 @@ pub(crate) fn link(
         LinkHookRun::new(&paths, &project_path, source_path, runtime_lifecycle_lock)?;
     let prepare = hooks_enabled && !hooks.prepare.is_empty();
     let setup = hooks_enabled && !hooks.setup.is_empty();
-    if prepare && let Err(error) = hook_run.run("prepare", &hooks.prepare, streams)? {
+    if prepare && let Err(error) = hook_run.run("prepare", &hooks.prepare, context)? {
         return match &existing {
             Some(project) => project_hooks::finish_run(&paths, project, Err(error), false),
             None => Err(error),
@@ -114,14 +111,7 @@ pub(crate) fn link(
     })?;
     drop(database);
 
-    let output = &mut streams.out;
-    let project_name = if result.project.mode == ProjectMode::ResourceOnly {
-        format!("{} (resource-only)", result.project.slug)
-    } else if let Some(hostname) = result.project.primary_hostname.as_deref() {
-        format!("https://{hostname}")
-    } else {
-        super::project_display_name(&result.project).to_string()
-    };
+    let output = &mut context.out;
     let (mark, verb) = match result.status {
         LinkProjectStatus::Created => (Mark::Success, "Linked"),
         LinkProjectStatus::Updated => (Mark::Success, "Updated"),
@@ -146,22 +136,27 @@ pub(crate) fn link(
         }
         output.detail(Line::default().value(result.project.path.as_str()))?;
     } else {
+        let project_name = match (result.project.mode, &result.project.primary_hostname) {
+            (ProjectMode::ResourceOnly, _) => format!("{} (resource-only)", result.project.slug),
+            (_, Some(hostname)) => format!("https://{hostname}"),
+            (_, None) => result.project.slug.clone(),
+        };
         output.status(
             mark,
             Line::field(&format!("{verb} {project_name} -> "), &result.project.path),
         )?;
     }
-    let submitted = hook_run.request_reconciliation(&result.project, streams, hooks_enabled);
+    let submitted = hook_run.request_reconciliation(&result.project, context, hooks_enabled);
     let setup_skipped = setup && matches!(submitted, Ok(None));
     let outcome = match submitted {
         Err(error) => Err(error),
-        Ok(Some(job_id)) if setup => match hook_run.wait_for_reconciliation(&job_id, streams) {
+        Ok(Some(job_id)) if setup => match hook_run.wait_for_reconciliation(&job_id, context) {
             Err(error) => Err(error),
-            Ok(()) => hook_run.run("setup", &hooks.setup, streams)?,
+            Ok(()) => hook_run.run("setup", &hooks.setup, context)?,
         },
         Ok(_) => {
             if setup_skipped {
-                streams
+                context
                     .err
                     .warning("Setup hooks skipped; run `pv link` again after `pv setup`")?;
             }
@@ -175,34 +170,30 @@ pub(crate) fn link(
     }
 }
 
-pub(crate) fn trust_hooks(
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> ExecuteResult<()> {
-    let project_path = resolve_project_path(None, environment)?;
+pub(crate) fn trust_hooks(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+    let project_path = resolve_project_path(None, context.environment)?;
     let config_file = ProjectConfigFile::read_from_root(&project_path)?;
     config::validate_project_env_shape(&config_file.config)?;
     if config_file.config.hooks.is_empty() {
-        streams
+        context
             .out
             .status(Mark::Idle, "No Project hook commands to approve")?;
         return Ok(());
     }
-    let mut database = Database::open(&pv_paths(environment)?)?;
+    let mut database = Database::open(&pv_paths(context.environment)?)?;
     if approve_hooks(
         &mut database,
         &config_file.config.hooks,
         config_file.project_root()?,
-        environment,
-        streams,
+        context,
         "Remember the approval without running hooks?",
     )? {
-        streams.out.status(
+        context.out.status(
             Mark::Success,
             "All Project hook commands are approved; no hooks were run",
         )?;
     } else {
-        streams.err.warning(
+        context.err.warning(
             "Hook approval skipped; run `pv hooks:trust` here in a terminal to review the commands",
         )?;
     }
@@ -214,8 +205,7 @@ fn approve_hooks(
     database: &mut Database,
     hooks: &ProjectHooks,
     project_path: &Utf8Path,
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
+    context: &mut CommandContext<'_>,
     question: &str,
 ) -> ExecuteResult<bool> {
     let folder = daemon::hook_approval_folder(project_path);
@@ -224,7 +214,7 @@ fn approve_hooks(
         return Ok(true);
     }
     // The prompt draws on stderr, so the commands it asks about go there too.
-    let output = &mut streams.err;
+    let output = &mut context.err;
     output.status(
         Mark::Warning,
         Line::field("Hook commands not approved for ", visible(folder.as_str())),
@@ -241,7 +231,7 @@ fn approve_hooks(
                 .value(visible(command)),
         )?;
     }
-    if streams.interactive && prompt::confirm(environment, &streams.out, question, false)? {
+    if context.interactive && prompt::confirm(context, question, false)? {
         database.approve_hook_commands(&folder, &unapproved)?;
         return Ok(true);
     }
@@ -286,14 +276,10 @@ fn discovered_source_path(
         .map(|source| source.path))
 }
 
-pub(crate) fn unlink(
-    args: UnlinkArgs,
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> ExecuteResult<()> {
-    let paths = pv_paths(environment)?;
+pub(crate) fn unlink(args: UnlinkArgs, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+    let paths = pv_paths(context.environment)?;
     let mut database = Database::open(&paths)?;
-    let project = resolve_project(&database, args.hostname.as_deref(), environment, None)?;
+    let project = resolve_project(&database, args.hostname.as_deref(), context, false)?;
     // Unlinking a source also unlinks the worktree Projects PV discovered for it.
     let project_id = project.id.clone();
     let mut unlinked = vec![project];
@@ -302,9 +288,9 @@ pub(crate) fn unlink(
         state::fs::remove_dir_all_if_exists(&paths.project_tls_dir(&project.id))?;
     }
     database.unlink_project(&project_id)?;
-    let output = &mut streams.out;
+    let output = &mut context.out;
     for project in &unlinked {
-        let name = super::project_display_name(project);
+        let name = project_display_name(project);
         if output.surface.decorated {
             output.success(Line::field("Unlinked ", name))?;
             output.detail(Line::default().value(project.path.as_str()))?;
@@ -312,23 +298,19 @@ pub(crate) fn unlink(
             output.success(Line::field(&format!("Unlinked {name} -> "), &project.path))?;
         }
     }
-    super::request_system_reconciliation(&paths, streams)?;
+    super::request_system_reconciliation(&paths, context)?;
 
     Ok(())
 }
 
-pub(crate) fn open(
-    args: OpenArgs,
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> ExecuteResult<()> {
-    let paths = pv_paths(environment)?;
+pub(crate) fn open(args: OpenArgs, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+    let paths = pv_paths(context.environment)?;
     let database = super::open_database_for_reading(&paths)?;
     let project = resolve_project(
         &database,
         args.hostname.as_deref(),
-        environment,
-        streams.interactive.then_some(streams),
+        context,
+        context.interactive,
     )?;
     if project.mode == ProjectMode::ResourceOnly {
         return Err(CliError::ResourceOnlyProjectCannotOpen {
@@ -339,9 +321,9 @@ pub(crate) fn open(
     let hostname = project.served_hostname()?;
     let url = format!("https://{hostname}");
 
-    environment.open_url(&url)?;
+    context.environment.open_url(&url)?;
 
-    streams.out.success(
+    context.out.success(
         Line::from("Opened ")
             .value(url)
             .text(format!(" for {hostname}")),
@@ -350,14 +332,10 @@ pub(crate) fn open(
     Ok(())
 }
 
-pub(crate) fn env(
-    args: ProjectEnvArgs,
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> ExecuteResult<()> {
-    let paths = pv_paths(environment)?;
+pub(crate) fn env(args: ProjectEnvArgs, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+    let paths = pv_paths(context.environment)?;
     let database = super::open_database_for_reading(&paths)?;
-    let project = resolve_project(&database, args.hostname.as_deref(), environment, None)?;
+    let project = resolve_project(&database, args.hostname.as_deref(), context, false)?;
     let config_file = ProjectConfigFile::read_from_root(&project.path)?;
     let serves_http = project.mode == ProjectMode::Served && config_file.config.serve;
     if serves_http {
@@ -369,19 +347,19 @@ pub(crate) fn env(
     config::validate_project_env_shape(&config_file.config)?;
 
     let state = database.project_env_context(&project.id)?;
-    let context = ProjectEnvContext::for_project(
+    let render_context = ProjectEnvContext::for_project(
         &paths,
         &state.project_id,
         serves_http.then_some(state.primary_hostname.as_deref().unwrap_or_default()),
         state.resources,
     );
-    let rendered = config::render_project_env(&config_file.config, &context)?;
+    let rendered = config::render_project_env(&config_file.config, &render_context)?;
     if config_file.config.has_env_mappings() {
         config::validate_managed_env_block::<ExecuteError>(&project.path, &config_file.config)?;
     }
 
     if args.json {
-        streams.out.json(&rendered)?;
+        context.out.json(&rendered)?;
 
         return Ok(());
     }
@@ -391,26 +369,18 @@ pub(crate) fn env(
         return Ok(());
     }
 
-    write!(streams.out.writer(), "{content}")?;
+    write!(context.out.writer(), "{content}")?;
 
     Ok(())
 }
 
-pub(crate) fn list(
-    args: ListArgs,
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> ExecuteResult<()> {
-    let paths = pv_paths(environment)?;
+pub(crate) fn list(args: ListArgs, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+    let paths = pv_paths(context.environment)?;
     let database = super::open_database_for_reading(&paths)?;
     let mut projects = database.projects()?;
-    projects.sort_by(|left, right| {
-        super::project_display_name(left)
-            .cmp(super::project_display_name(right))
-            .then_with(|| left.id.cmp(&right.id))
-    });
+    sort_by_display_name(&mut projects);
 
-    let output = &mut streams.out;
+    let output = &mut context.out;
     if args.json {
         let projects = projects
             .into_iter()
@@ -459,7 +429,7 @@ pub(crate) fn list(
             declared_resources.map_or_else(|| "unknown".to_owned(), |count| count.to_string());
         if let Some(table) = &mut table {
             table.row(vec![
-                Line::from(super::project_display_name(project)),
+                Line::from(project_display_name(project)),
                 Line::from(project.mode.as_str()),
                 Line::from(project_php_label(project)),
                 Line::from(status.project),
@@ -487,11 +457,7 @@ pub(crate) fn list(
         output.line("")?;
         output.status(
             status.mark,
-            format!(
-                "{} · {}",
-                super::project_display_name(project),
-                status.project
-            ),
+            format!("{} · {}", project_display_name(project), status.project),
         )?;
         output.detail(format!(
             "{} · PHP {} · {resources} {resource_label} · env {}",
@@ -539,29 +505,31 @@ pub(crate) fn list(
     Ok(())
 }
 
-fn select_project(
-    database: &Database,
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> ExecuteResult<ProjectRecord> {
-    let mut projects = database
-        .projects()?
-        .into_iter()
-        .filter(|project| project.mode == ProjectMode::Served && project.primary_hostname.is_some())
-        .collect::<Vec<_>>();
+fn sort_by_display_name(projects: &mut [ProjectRecord]) {
     projects.sort_by(|left, right| {
-        left.primary_hostname
-            .cmp(&right.primary_hostname)
+        project_display_name(left)
+            .cmp(project_display_name(right))
             .then_with(|| left.id.cmp(&right.id))
     });
+}
+
+fn select_project(
+    database: &Database,
+    context: &mut CommandContext<'_>,
+) -> ExecuteResult<ProjectRecord> {
+    let mut projects = database.projects()?;
+    projects.retain(|project| {
+        project.mode == ProjectMode::Served && project.primary_hostname.is_some()
+    });
+    sort_by_display_name(&mut projects);
     if projects.is_empty() {
         return Err(CliError::NoServedProjects.into());
     }
     let choices = projects
         .iter()
-        .map(|project| Choice::new(super::project_display_name(project), project.path.as_str()))
+        .map(|project| Choice::new(project_display_name(project), project.path.as_str()))
         .collect::<Vec<_>>();
-    let index = prompt::select(environment, &streams.out, "Select a Project", &choices)?;
+    let index = prompt::select(context, "Select a Project", &choices)?;
 
     Ok(projects.swap_remove(index))
 }
@@ -569,20 +537,18 @@ fn select_project(
 fn resolve_project(
     database: &Database,
     selector: Option<&str>,
-    environment: &impl Environment,
-    picker: Option<&mut Streams<'_>>,
+    context: &mut CommandContext<'_>,
+    offer_picker: bool,
 ) -> ExecuteResult<ProjectRecord> {
     if let Some(selector) = selector {
         return resolve_project_selector(database, selector);
     }
 
-    let current_dir = current_dir(environment)?;
+    let current_dir = current_dir(context.environment)?;
     match database.nearest_project_for_path(&current_dir)? {
         Some(project) => Ok(project),
-        None => match picker {
-            Some(streams) => select_project(database, environment, streams),
-            None => Err(super::unresolved_project_error(database, &current_dir)?),
-        },
+        None if offer_picker => select_project(database, context),
+        None => Err(super::unresolved_project_error(database, &current_dir)?),
     }
 }
 
@@ -729,8 +695,8 @@ fn project_list_item(
         config_error: status.config_error,
         env_detail: status.env_detail,
         resources,
-        path: project.path.to_string(),
-        config_path: project.config_path.to_string(),
+        path: project.path.into_string(),
+        config_path: project.config_path.into_string(),
     })
 }
 

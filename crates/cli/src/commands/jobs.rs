@@ -2,22 +2,16 @@ use state::{Database, JobStatus};
 
 use super::pv_paths;
 use crate::args::JobsArgs;
-use crate::environment::Environment;
 use crate::error::ExecuteResult;
-use crate::output::{Line, Mark, Streams, Table};
+use crate::output::{CommandContext, Line, Mark, Table};
 
-pub(crate) fn run(
-    args: JobsArgs,
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> ExecuteResult<()> {
-    let paths = pv_paths(environment)?;
-    let jobs = match Database::open_read_only(&paths)? {
-        Some(database) => database.recent_jobs()?,
-        None => Vec::new(),
-    };
+pub(crate) fn run(args: JobsArgs, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+    let paths = pv_paths(context.environment)?;
+    let jobs = Database::open_read_only(&paths)?
+        .as_ref()
+        .map_or(Ok(Vec::new()), Database::recent_jobs)?;
 
-    let output = &mut streams.out;
+    let output = &mut context.out;
     if args.json {
         output.json_list("jobs", jobs)?;
         return Ok(());

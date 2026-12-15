@@ -1,4 +1,3 @@
-use daemon::{block_on, health};
 use platform::{
     CaFileState, DAEMON_REGISTRATION_NAME, DaemonRegistrationFileState, ResolverConfig,
     ResolverFileState, TrustDomainState,
@@ -6,16 +5,17 @@ use platform::{
 use resources::app_update;
 use serde::Serialize;
 use state::{
-    Database, JobDiagnosticSubject, PvPaths, RuntimeObservedStatus, RuntimeSubject,
+    Database, JobDiagnosticSubject, PvPaths, RuntimeObservedStateRecord, RuntimeSubject,
     WorktreeDiscoveryStatus,
 };
 
+use super::daemon::{SocketHealth, inspect_daemon};
 use super::pv_paths;
 use crate::args::DoctorArgs;
 use crate::environment::Environment;
 use crate::error::{ExecuteError, ExecuteResult};
 use crate::helper_release::HelperReleaseMetadata;
-use crate::output::{Line, Mark, Output, Streams, Tone};
+use crate::output::{CommandContext, Line, Mark, Output, Tone};
 
 use super::linux_distribution::LinuxDistribution;
 use super::worktree_discovery::{
@@ -25,16 +25,12 @@ use super::worktree_discovery::{
 
 const WORKTREE_DISCOVERY_CHECK: &str = "Worktree discovery";
 
-pub(crate) fn run(
-    args: DoctorArgs,
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> ExecuteResult<()> {
-    let report = DoctorReport::read(environment)?;
+pub(crate) fn run(args: DoctorArgs, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+    let report = DoctorReport::read(context.environment)?;
     if args.json {
-        streams.out.json(&report)?;
+        context.out.json(&report)?;
     } else {
-        report.write(&mut streams.out)?;
+        report.write(&mut context.out)?;
     }
     if report.count(CheckStatus::Fail) > 0 {
         return Err(ExecuteError::Reported);
@@ -57,13 +53,11 @@ struct DoctorSection {
 }
 
 impl DoctorReport {
-    fn read(environment: &impl Environment) -> ExecuteResult<Self> {
+    fn read(environment: &dyn Environment) -> ExecuteResult<Self> {
         let paths = pv_paths(environment)?;
         let database = Database::open_read_only(&paths)?;
-        let daemon_registration_path = super::daemon::daemon_registration_path(environment)?;
-        let registration =
-            platform::inspect_daemon_registration_file(&daemon_registration_path, None);
-        let socket_check = daemon_socket_check(&paths, &registration);
+        let (registration, socket) = inspect_daemon(environment, &paths)?;
+        let socket_check = daemon_socket_check(&paths, &registration, socket);
         let last_known_discovery = socket_check.status != CheckStatus::Pass;
         let database = database.as_ref();
         let system = DoctorSection {
@@ -74,13 +68,11 @@ impl DoctorReport {
                 privileged_helper_check(environment, &paths),
             ],
         };
-        let mut routing = DoctorSection {
-            title: "Routing",
-            checks: vec![
-                dns_check(environment, database)?,
-                ports_check(environment, database)?,
-            ],
-        };
+        let dns = dns_check(environment, database)?;
+        let runtimes = database
+            .map(Database::runtime_observed_states)
+            .transpose()?;
+        let ports = ports_check(environment, runtimes.as_deref().unwrap_or_default());
         let local = super::ca::local_ca(&paths);
         let metadata = local.metadata();
         let trust = super::ca::trust_state(environment, metadata);
@@ -88,14 +80,17 @@ impl DoctorReport {
         let drift = super::ca::openssl_ca_drift(environment, &paths, &trust);
         #[cfg(target_os = "linux")]
         let drift = None;
-        routing.checks.push(ca_check(&paths, &local, trust, drift));
+        let mut routing = DoctorSection {
+            title: "Routing",
+            checks: vec![dns, ports, ca_check(&paths, &local, trust, drift)],
+        };
         let mut daemon = DoctorSection {
             title: "Daemon & jobs",
             checks: vec![
                 daemon_registration_check(&registration),
                 socket_check,
                 recent_jobs_check(database)?,
-                runtime_states_check(database)?,
+                runtime_states_check(runtimes.as_deref()),
                 manifest_cache_check(&paths),
             ],
         };
@@ -228,7 +223,7 @@ impl DoctorReport {
     }
 }
 
-fn privileged_helper_check(environment: &impl Environment, paths: &PvPaths) -> DoctorCheck {
+fn privileged_helper_check(environment: &dyn Environment, paths: &PvPaths) -> DoctorCheck {
     let name = "Privileged helper";
     let reinstall = |message| DoctorCheck::fail(name, message, "reinstall PV, then run `pv setup`");
     let version = match app_update::current_version() {
@@ -435,31 +430,33 @@ fn daemon_registration_check(state: &DaemonRegistrationFileState) -> DoctorCheck
     }
 }
 
-fn daemon_socket_check(paths: &PvPaths, registration: &DaemonRegistrationFileState) -> DoctorCheck {
+fn daemon_socket_check(
+    paths: &PvPaths,
+    registration: &DaemonRegistrationFileState,
+    health: SocketHealth,
+) -> DoctorCheck {
     let repair = match registration {
         DaemonRegistrationFileState::Current { .. } => "pv daemon:restart",
         _ => "pv daemon:enable",
     };
 
     let socket = paths.daemon_socket();
-    if !socket.exists() {
-        return DoctorCheck::fail("Daemon socket", "daemon socket is missing", repair)
-            .with_detail(format!("path: {socket}"));
-    }
-
-    match block_on(health(paths)) {
-        Ok(()) => DoctorCheck::pass("Daemon socket", "daemon answered health check")
+    let name = "Daemon socket";
+    match health {
+        SocketHealth::Missing => DoctorCheck::fail(name, "daemon socket is missing", repair)
             .with_detail(format!("path: {socket}")),
-        Err(error) if super::daemon_connection_denied(&error) => DoctorCheck::warn(
-            "Daemon socket",
+        SocketHealth::Healthy => DoctorCheck::pass(name, "daemon answered health check")
+            .with_detail(format!("path: {socket}")),
+        SocketHealth::Denied => DoctorCheck::warn(
+            name,
             "permission to connect to the daemon socket was denied, as inside an agent sandbox",
             None,
         )
         .with_detail(format!(
             "path: {socket}; run `pv doctor` outside the sandbox, or allow this socket in its settings"
         )),
-        Err(error) => DoctorCheck::fail(
-            "Daemon socket",
+        SocketHealth::Unhealthy(error) => DoctorCheck::fail(
+            name,
             "daemon socket is present but daemon did not answer health check",
             repair,
         )
@@ -468,7 +465,7 @@ fn daemon_socket_check(paths: &PvPaths, registration: &DaemonRegistrationFileSta
 }
 
 fn dns_check(
-    environment: &impl Environment,
+    environment: &dyn Environment,
     database: Option<&Database>,
 ) -> ExecuteResult<DoctorCheck> {
     let fail = |message| DoctorCheck::fail("DNS config", message, "pv setup");
@@ -642,22 +639,22 @@ fn repair_for_job_subject(subject: &JobDiagnosticSubject) -> String {
 /// Whether the Gateway has ports 80 and 443, from its latest observation. On Linux it also needs
 /// PV's kernel setting.
 fn ports_check(
-    environment: &impl Environment,
-    database: Option<&Database>,
-) -> ExecuteResult<DoctorCheck> {
+    environment: &dyn Environment,
+    states: &[RuntimeObservedStateRecord],
+) -> DoctorCheck {
     const NAME: &str = "Ports 80 and 443";
     #[cfg(target_os = "linux")]
     match environment.inspect_unprivileged_ports() {
         platform::UnprivilegedPortsState::Current => {}
         platform::UnprivilegedPortsState::Missing => {
-            return Ok(DoctorCheck::fail(
+            return DoctorCheck::fail(
                 NAME,
                 "PV's kernel setting for ports 80 and 443 is missing",
                 "pv setup",
-            ));
+            );
         }
         platform::UnprivilegedPortsState::Overridden { value, files } => {
-            return Ok(DoctorCheck::fail(
+            return DoctorCheck::fail(
                 NAME,
                 format!("the kernel still keeps ports below {value} from PV"),
                 "remove or change those files, then run `pv setup`",
@@ -669,27 +666,24 @@ fn ports_check(
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
                     .join(", ")
-            )));
+            ));
         }
         platform::UnprivilegedPortsState::Unreadable { message } => {
-            return Ok(DoctorCheck::warn(
+            return DoctorCheck::warn(
                 NAME,
                 format!("PV's kernel setting could not be read: {message}"),
                 None,
-            ));
+            );
         }
     }
     // The Gateway's own failure shows under "Runtime states"; this check only names the programs
     // holding the ports when that failure says others hold them. Otherwise the ports are PV's: the
     // daemon and a running or failed Gateway keep them.
-    let ports_held_by_others = match database {
-        Some(database) => RuntimeSubject::Gateway
-            .failure_message(&database.runtime_observed_states()?)
-            .is_some_and(daemon::gateway_failure_is_port_conflict),
-        None => false,
-    };
+    let ports_held_by_others = RuntimeSubject::Gateway
+        .failure_message(states)
+        .is_some_and(daemon::gateway_failure_is_port_conflict);
     if !ports_held_by_others {
-        return Ok(DoctorCheck::pass(NAME, "no conflict reported"));
+        return DoctorCheck::pass(NAME, "no conflict reported");
     }
     let conflicts = match environment.inspect_low_ports() {
         Ok(inspection) => inspection
@@ -699,38 +693,32 @@ fn ports_check(
             .map(platform::LowPortState::conflict_message)
             .collect::<Vec<_>>(),
         Err(error) => {
-            return Ok(DoctorCheck::warn(
+            return DoctorCheck::warn(
                 NAME,
                 format!("the programs holding them are unknown: {error}"),
                 Some("pv setup"),
-            ));
+            );
         }
     };
     if conflicts.is_empty() {
-        return Ok(DoctorCheck::pass(NAME, "no other program holds them"));
+        return DoctorCheck::pass(NAME, "no other program holds them");
     }
 
-    Ok(DoctorCheck::fail(
+    DoctorCheck::fail(
         NAME,
         "another program holds them; free them, then restart PV's daemon",
         "pv daemon:restart",
     )
-    .with_detail(conflicts.join(" ")))
+    .with_detail(conflicts.join(" "))
 }
 
-fn runtime_states_check(database: Option<&Database>) -> ExecuteResult<DoctorCheck> {
-    let Some(database) = database else {
-        return Ok(DoctorCheck::missing_database("Runtime states"));
+fn runtime_states_check(states: Option<&[RuntimeObservedStateRecord]>) -> DoctorCheck {
+    let Some(states) = states else {
+        return DoctorCheck::missing_database("Runtime states");
     };
-    let failures = database
-        .runtime_observed_states()?
-        .into_iter()
-        .filter(|state| {
-            matches!(
-                state.status,
-                RuntimeObservedStatus::Degraded | RuntimeObservedStatus::Failed
-            )
-        })
+    let failures = states
+        .iter()
+        .filter(|state| super::runtime_mark(Some(state.status)) == Mark::Failure)
         .map(|state| {
             format!(
                 "{} {}",
@@ -740,13 +728,13 @@ fn runtime_states_check(database: Option<&Database>) -> ExecuteResult<DoctorChec
         })
         .collect::<Vec<_>>();
     if failures.is_empty() {
-        return Ok(DoctorCheck::pass(
+        return DoctorCheck::pass(
             "Runtime states",
             "no degraded or failed runtime observations",
-        ));
+        );
     }
 
-    Ok(DoctorCheck::fail(
+    DoctorCheck::fail(
         "Runtime states",
         format!(
             "{} degraded or failed runtime observation(s)",
@@ -754,7 +742,7 @@ fn runtime_states_check(database: Option<&Database>) -> ExecuteResult<DoctorChec
         ),
         "pv daemon:restart",
     )
-    .with_detail(failures.join("; ")))
+    .with_detail(failures.join("; "))
 }
 
 fn manifest_cache_check(paths: &PvPaths) -> DoctorCheck {

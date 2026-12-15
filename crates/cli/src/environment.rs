@@ -34,7 +34,7 @@ pub trait Environment {
         Terminals::default()
     }
 
-    /// Asks a keyboard prompt. Callers check `Streams::interactive` first.
+    /// Asks a keyboard prompt. Callers check `CommandContext::interactive` first.
     fn prompt(&self, prompt: &Prompt<'_>) -> io::Result<Answer> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,

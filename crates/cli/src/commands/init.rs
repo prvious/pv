@@ -8,23 +8,18 @@ use resources::TrackSelector;
 
 use super::resolve_project_path;
 use crate::args::InitArgs;
-use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError, ExecuteResult};
-use crate::output::{Line, Mark, Output, Streams};
+use crate::output::{CommandContext, Line, Mark, Output};
 use crate::prompt::{self, Choice};
 
 const VITE_NOTE: &str = "Vite HTTPS: configure the app's Vite config to read VITE_DEV_SERVER_CERT and VITE_DEV_SERVER_KEY.";
 
-pub(crate) fn run(
-    args: InitArgs,
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> ExecuteResult<()> {
-    let project_root = resolve_project_path(args.path.as_deref(), environment)?;
+pub(crate) fn run(args: InitArgs, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+    let project_root = resolve_project_path(args.path.as_deref(), context.environment)?;
     let detection = detect_project_init(&project_root)?;
     let selection = default_project_init_selection(&detection);
     let config = render_project_init_config(&detection, &selection)?;
-    let output = &mut streams.out;
+    let output = &mut context.out;
     if args.print {
         write!(output.writer(), "{}", config.to_yaml()?)?;
         return Ok(());
@@ -46,7 +41,7 @@ pub(crate) fn run(
         return Ok(());
     }
 
-    if !streams.interactive {
+    if !context.interactive {
         return Err(CliError::InitRequiresTerminal.into());
     }
 
@@ -60,22 +55,24 @@ pub(crate) fn run(
         Choice::new("Edit", "change selections"),
     ];
     let include_vite_tls = selection.include_vite_tls;
-    let config = match prompt::select(environment, output, "Use these selections?", &choices)? {
+    let config = match prompt::select(context, "Use these selections?", &choices)? {
         0 => config,
-        1 => return cancelled(output),
-        _ => edit(detection, selection, environment, output)?,
+        1 => return cancelled(&mut context.out),
+        _ => edit(detection, selection, context)?,
     };
 
-    output.flow_step(Mark::Done, "Project config preview:")?;
+    context
+        .out
+        .flow_step(Mark::Done, "Project config preview:")?;
     for line in config.to_yaml()?.lines() {
-        output.quote(line)?;
+        context.out.quote(line)?;
     }
-    if !prompt::confirm(environment, output, "Write Project config?", true)? {
-        return cancelled(output);
+    if !prompt::confirm(context, "Write Project config?", true)? {
+        return cancelled(&mut context.out);
     }
 
     let written = write_project_config(&project_root, &config)?;
-    finish_written(output, &written.path, include_vite_tls)?;
+    finish_written(&mut context.out, &written.path, include_vite_tls)?;
 
     Ok(())
 }
@@ -139,17 +136,10 @@ fn write_resource_checklist(
 fn edit(
     mut detection: ProjectInitDetection,
     mut selection: ProjectInitSelection,
-    environment: &impl Environment,
-    output: &Output<'_>,
+    context: &CommandContext<'_>,
 ) -> ExecuteResult<ProjectConfig> {
     if detection.config_file.config.proxy_port.is_none() {
-        selection.php = prompt::text(
-            environment,
-            output,
-            "PHP track",
-            &selection.php,
-            validate_track,
-        )?;
+        selection.php = prompt::text(context, "PHP track", &selection.php, validate_track)?;
 
         let root = selection.root.as_ref().map_or(".", |path| path.as_str());
         let root_detection = detection.clone();
@@ -161,21 +151,20 @@ fn edit(
                 .map(|_| ())
                 .map_err(|error| error.to_string())
         };
-        let answer = prompt::text(environment, output, "Document root", root, validate_root)?;
+        let answer = prompt::text(context, "Document root", root, validate_root)?;
         if answer != root {
             selection.root = Some(Utf8PathBuf::from(answer));
         }
     }
 
-    edit_resources(&mut detection, &mut selection, environment, output)?;
+    edit_resources(&mut detection, &mut selection, context)?;
     Ok(render_project_init_config(&detection, &selection)?)
 }
 
 fn edit_resources(
     detection: &mut ProjectInitDetection,
     selection: &mut ProjectInitSelection,
-    environment: &impl Environment,
-    output: &Output<'_>,
+    context: &CommandContext<'_>,
 ) -> ExecuteResult<()> {
     let available = available_resources(selection);
     let choices = available
@@ -188,13 +177,7 @@ fn edit_resources(
         .filter(|(_, (name, _))| selection.resources[name].selected)
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
-    let chosen = prompt::multiselect(
-        environment,
-        output,
-        "Select Project resources",
-        &choices,
-        &selected,
-    )?;
+    let chosen = prompt::multiselect(context, "Select Project resources", &choices, &selected)?;
     for (index, (name, label)) in available.into_iter().enumerate() {
         let resource = selection
             .resources
@@ -205,8 +188,7 @@ fn edit_resources(
             continue;
         }
         resource.track = prompt::text(
-            environment,
-            output,
+            context,
             &format!("{label} track"),
             &resource.track,
             validate_track,
@@ -216,8 +198,7 @@ fn edit_resources(
             continue;
         }
         let answer = prompt::text(
-            environment,
-            output,
+            context,
             &format!("{label} allocations"),
             &resource.allocations.join(","),
             validate_allocations,

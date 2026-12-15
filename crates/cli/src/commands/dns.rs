@@ -5,19 +5,16 @@ use platform::{ResolverConfig, ResolverFileState};
 use state::{Database, PortOwner, PortRequest};
 
 use super::pv_paths;
-use crate::environment::Environment;
 use crate::error::{ExecuteError, ExecuteResult};
-use crate::output::{Line, Mark, Output, Streams};
+use crate::output::{CommandContext, Line, Mark, Output};
 
-pub(crate) fn status(
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> ExecuteResult<()> {
-    let paths = pv_paths(environment)?;
+pub(crate) fn status(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+    let paths = pv_paths(context.environment)?;
     let dns_port = assigned_dns_port(Database::open_read_only(&paths)?.as_ref())?;
-    let system_state =
-        environment.inspect_system_resolver(dns_port.map(ResolverConfig::new).as_ref());
-    let output = &mut streams.out;
+    let system_state = context
+        .environment
+        .inspect_system_resolver(dns_port.map(ResolverConfig::new).as_ref());
+    let output = &mut context.out;
 
     output.heading("dns:status", Some("DNS resolver status"))?;
     match dns_port {
@@ -32,10 +29,8 @@ pub(crate) fn status(
 }
 
 /// Assigns PV's DNS port when `pv.db` has none, then points the system's `.test` lookups at it.
-pub(crate) fn configure(
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> ExecuteResult<()> {
+pub(crate) fn configure(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+    let environment = context.environment;
     let paths = pv_paths(environment)?;
     let mut database = Database::open(&paths)?;
     let assigned = database.dns_port()?;
@@ -48,7 +43,7 @@ pub(crate) fn configure(
         }
     };
     let system_state = environment.inspect_system_resolver(Some(&ResolverConfig::new(dns_port)));
-    let output = &mut streams.out;
+    let output = &mut context.out;
 
     match system_state {
         ResolverFileState::Current { path, port } => {
@@ -97,13 +92,10 @@ pub(crate) fn configure(
 
 /// Removes PV's `.test` resolver configuration. The DNS port stays in `pv.db` until uninstall
 /// deletes PV's state.
-pub(crate) fn remove(
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> ExecuteResult<()> {
-    let output = &mut streams.out;
+pub(crate) fn remove(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+    let output = &mut context.out;
 
-    match environment.inspect_system_resolver(None) {
+    match context.environment.inspect_system_resolver(None) {
         ResolverFileState::Missing { path } => {
             output.note(Line::field(
                 "System resolver config already absent: ",
@@ -131,7 +123,7 @@ pub(crate) fn remove(
         | ResolverFileState::Stale { path, .. }
         | ResolverFileState::Conflict { path }
         | ResolverFileState::Unreadable { path, .. } => {
-            environment.remove_system_resolver()?;
+            context.environment.remove_system_resolver()?;
             if output.surface.decorated {
                 output.success(".test domain routing removed")?;
                 output.detail(Line::default().value(path.as_str()))?;

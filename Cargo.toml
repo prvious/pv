@@ -123,7 +123,7 @@ platform = { path = "crates/platform", features = ["test-support"] }
 portable-pty = { workspace = true }
 protocol = { path = "crates/protocol" }
 pv-fake = { path = "crates/pv-fake" }
-resources = { path = "crates/resources" }
+resources = { path = "crates/resources", features = ["test-support"] }
 serde_json = { workspace = true }
 state = { path = "crates/state", features = ["test-support"] }
 tokio = { workspace = true }

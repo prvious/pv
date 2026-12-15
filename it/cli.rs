@@ -22,7 +22,10 @@ use protocol::{DaemonCommand, DaemonRequest, DaemonResponse, PROTOCOL_VERSION};
 use pv_fake::{
     ChildGuard, Signal, acme_project, laravel_project, register_worktree, write_fixture,
 };
+#[cfg(target_os = "macos")]
+use resources::testing::write_php_extensions;
 use serde_json::{Value, json};
+use state::ProjectEnvObservedStatus::{Failed, Pending, Rendered, Warning};
 use state::testing::{execute, resource_only_input, test_home, worktree_input};
 use state::{
     Database, JobRecord, JobStatus, LinkDiscoveredProjectInput, MonitorReservation,
@@ -514,21 +517,32 @@ fn wait_for_hook_fixture(path: &Utf8Path) -> Result<()> {
 }
 
 #[test]
-fn project_link_runs_setup_after_successful_job_without_fresh_env_observation() -> Result<()> {
+fn project_link_setup_follows_the_accepted_job_even_if_the_env_disagrees() -> Result<()> {
     let directory = tempdir()?;
     let mut outputs = Vec::new();
-    for (name, outcome) in [
-        ("uncovered", LinkJobOutcome::Uncovered),
-        ("stale", LinkJobOutcome::StaleProject),
+    for (name, outcome, runs_setup) in [
+        ("uncovered", LinkJobOutcome::Uncovered, true),
+        ("stale", LinkJobOutcome::StaleEnv, true),
+        ("failed", LinkJobOutcome::Failed, false),
+        ("rendered", LinkJobOutcome::FailedWithEnv(Rendered), false),
+        ("warning", LinkJobOutcome::FailedWithEnv(Warning), false),
+        ("failed-env", LinkJobOutcome::FailedWithEnv(Failed), false),
     ] {
-        let (output, _, project) = link_with_job(
+        let (output, paths, project) = link_with_job(
             &directory.path().join(name),
             "serve: false\nhooks:\n  setup:\n    - printf setup > setup\n",
             outcome,
         )?;
-        assert_eq!(output.code, Some(0));
-        assert!(state::fs::path_entry_exists(&project.join("setup"))?);
-        outputs.push(output);
+        assert_eq!(output.code == Some(0), runs_setup, "{name}");
+        assert_eq!(
+            state::fs::path_entry_exists(&project.join("setup"))?,
+            runs_setup,
+            "{name}"
+        );
+        let database = Database::open(&paths)?;
+        let linked = database.project_by_path(&state::fs::canonicalize(&project)?)?;
+        assert!(linked.is_some(), "{name}");
+        outputs.push((output, job_errors(&database)?));
     }
     with_tempdir(directory.path(), || assert_debug_snapshot!(outputs));
     Ok(())
@@ -687,42 +701,6 @@ fn project_link_skips_hooks_until_every_command_is_approved() -> Result<()> {
     with_tempdir(directory.path(), || {
         assert_debug_snapshot!((unapproved, changed))
     });
-    Ok(())
-}
-
-#[test]
-fn project_link_skips_setup_after_failed_job_even_with_successful_env_observation() -> Result<()> {
-    let directory = tempdir()?;
-    let mut outputs = Vec::new();
-    for (name, outcome) in [
-        ("failed", LinkJobOutcome::Failed),
-        (
-            "rendered",
-            LinkJobOutcome::FailedWithProject(ProjectEnvObservedStatus::Rendered),
-        ),
-        (
-            "warning",
-            LinkJobOutcome::FailedWithProject(ProjectEnvObservedStatus::Warning),
-        ),
-        (
-            "failed-env",
-            LinkJobOutcome::FailedWithProject(ProjectEnvObservedStatus::Failed),
-        ),
-    ] {
-        let (output, paths, project) = link_with_job(
-            &directory.path().join(name),
-            "serve: false\nhooks:\n  setup:\n    - touch setup-ran\n",
-            outcome,
-        )?;
-        assert_ne!(output.code, Some(0));
-        assert!(!project.join("setup-ran").exists());
-        let database = Database::open(&paths)?;
-        let linked = database.project_by_path(&state::fs::canonicalize(&project)?)?;
-        assert!(linked.is_some());
-        let jobs = job_errors(&database)?;
-        outputs.push((output, jobs));
-    }
-    with_tempdir(directory.path(), || assert_debug_snapshot!(outputs));
     Ok(())
 }
 
@@ -895,8 +873,8 @@ fn with_tempdir(directory: &Utf8Path, assert: impl FnOnce()) {
 enum LinkJobOutcome {
     Succeeded,
     Failed,
-    FailedWithProject(ProjectEnvObservedStatus),
-    StaleProject,
+    FailedWithEnv(ProjectEnvObservedStatus),
+    StaleEnv,
     Uncovered,
     Running,
 }
@@ -996,10 +974,10 @@ fn answer_link_job(
     };
     match outcome {
         LinkJobOutcome::Succeeded => {
-            record(ProjectEnvObservedStatus::Rendered)?;
+            record(Rendered)?;
             database.complete_job(&job.id, "reconciled")?;
         }
-        LinkJobOutcome::FailedWithProject(status) => {
+        LinkJobOutcome::FailedWithEnv(status) => {
             record(status)?;
             // A newer env observation is deliberately insufficient when the accepted job fails.
             state::testing::transaction(&mut database, |transaction| {
@@ -1012,10 +990,9 @@ fn answer_link_job(
             })?;
             database.fail_job(&job.id, "fixture Gateway failed after Project apply")?;
         }
-        LinkJobOutcome::Uncovered | LinkJobOutcome::StaleProject => {
-            if matches!(outcome, LinkJobOutcome::StaleProject) {
-                let status = ProjectEnvObservedStatus::Rendered;
-                database.record_project_env_observed_snapshot(&linked.id, status, None, &[])?;
+        LinkJobOutcome::Uncovered | LinkJobOutcome::StaleEnv => {
+            if matches!(outcome, LinkJobOutcome::StaleEnv) {
+                database.record_project_env_observed_snapshot(&linked.id, Rendered, None, &[])?;
                 execute(
                     &mut database,
                     "UPDATE observed_states SET observed_at = ?1 WHERE subject_id = ?2",
@@ -1253,29 +1230,17 @@ fn project_list_reports_env_observed_status() -> Result<()> {
                 kind: "ignored_php_extension".to_string(),
                 message: format!("ignored unsupported PHP extension `{name}`"),
             });
-            let list = observe(
-                ProjectEnvObservedStatus::Warning,
-                "Project runtime has warnings",
-                &warnings,
-            )?;
+            let list = observe(Warning, "Project runtime has warnings", &warnings)?;
             with_tempdir(tempdir.path(), || {
                 assert_debug_snapshot!("project_list_reports_ignored_php_extensions", (link, list))
             });
             continue;
         }
         let initial = run("list")?;
-        let list_pending = observe(
-            ProjectEnvObservedStatus::Pending,
-            "Project env reconciliation pending",
-            &[],
-        )?;
-        let list_rendered = observe(
-            ProjectEnvObservedStatus::Rendered,
-            "rendered Project env",
-            &[],
-        )?;
+        let list_pending = observe(Pending, "Project env reconciliation pending", &[])?;
+        let list_rendered = observe(Rendered, "rendered Project env", &[])?;
         let list_warning = observe(
-            ProjectEnvObservedStatus::Warning,
+            Warning,
             "rendered with warnings",
             &[ProjectEnvWarning {
                 kind: "duplicate_key".to_string(),
@@ -1283,7 +1248,7 @@ fn project_list_reports_env_observed_status() -> Result<()> {
             }],
         )?;
         let list_failed = observe(
-            ProjectEnvObservedStatus::Failed,
+            Failed,
             "Project config error: duplicate rendered Project env key `DATABASE_URL`",
             &[],
         )?;
@@ -1323,53 +1288,39 @@ async fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_th
     let root = state::fs::canonicalize(tempdir.path())?;
     let home = root.join("home");
     let workspace = root.join("workspace");
-    fs_err::create_dir_all(&workspace)?;
     let paths = PvPaths::for_home(&home);
-    let release = paths.resources().join("php/8.4/releases/8.4.0-pv1");
-    fs_err::create_dir_all(release.join("bin"))?;
-    fs_err::create_dir_all(release.join("lib/php/extensions"))?;
-    fs_err::create_dir_all(release.join("share/pv"))?;
-    write_executable(
-        &release.join("bin/php"),
+    let mut database = Database::open(&paths)?;
+    let mut install = |name: &str, track: &str, version: &str| -> Result<Utf8PathBuf> {
+        let path = paths
+            .resources()
+            .join(format!("{name}/{track}/releases/{version}"));
+        database.record_managed_resource_track_installed(name, track, version, &path)?;
+        Ok(path)
+    };
+    let php = install("php", "8.4", "8.4.0-pv1")?;
+    let frankenphp = install("frankenphp", "8.4", "8.4.0-frankenphp-pv1")?;
+    let composer = install("composer", "2", "2.9.0-pv1")?;
+    write_fixture(&composer.join("composer.phar"), "")?;
+    let executable = php.join("bin/php");
+    write_fixture(
+        &executable,
         "#!/bin/sh\necho \"fake php $* with $PHP_INI_SCAN_DIR\"\n",
     )?;
-    fs_err::write(release.join("lib/php/extensions/redis.so"), "")?;
-    fs_err::write(
-        release.join("share/pv/php-extensions.json"),
-        r#"[{"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"}]"#,
-    )?;
-    let composer_release = paths.resources().join("composer/2/releases/2.9.0-pv1");
-    state::fs::write_sensitive_file(&composer_release.join("composer.phar"), "")?;
-    let frankenphp_release = paths
-        .resources()
-        .join("frankenphp/8.4/releases/8.4.0-frankenphp-pv1");
-    state::fs::write_sensitive_file(&frankenphp_release.join("lib/php/extensions/redis.so"), "")?;
-    state::fs::write_sensitive_file(
-        &frankenphp_release.join("share/pv/php-extensions.json"),
-        r#"[{"name":"redis","load_kind":"extension","path":"lib/php/extensions/redis.so"}]"#,
-    )?;
-    // The workspace is a Project that loads an optional extension, so the shim uses an overlay.
-    fs_err::write(
-        workspace.join("pv.yml"),
+    fs_err::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))?;
+
+    // Both shims need the same optional extension overlay before any worker starts.
+    for release in [&php, &frankenphp] {
+        write_php_extensions(release, "lib/php/extensions", &["redis"])?;
+    }
+    write_fixture(
+        &workspace.join("pv.yml"),
         "php:\n  version: \"8.4\"\n  extensions: [redis]\n",
     )?;
-    let mut database = Database::open(&paths)?;
-    database.record_managed_resource_track_installed("php", "8.4", "8.4.0-pv1", &release)?;
-    database.record_managed_resource_track_installed(
-        "frankenphp",
-        "8.4",
-        "8.4.0-frankenphp-pv1",
-        &frankenphp_release,
-    )?;
-    database.record_managed_resource_track_installed(
-        "composer",
-        "2",
-        "2.9.0-pv1",
-        &composer_release,
-    )?;
     database.record_global_php_default_track("8.4")?;
-    let worker_port = pv_fake::port()?;
-    database.assign_port(PortRequest::php_worker("8.4+redis", worker_port), |_| true)?;
+    database.assign_port(
+        PortRequest::php_worker("8.4+redis", pv_fake::port()?),
+        |_| true,
+    )?;
     drop(database);
     // The track's ini defaults already exist on an installed machine.
     let etc_dir = paths.resources().join("php/8.4/etc");
@@ -1425,24 +1376,15 @@ async fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_th
     assert_eq!(plan.workers.len(), 1);
     let worker = &plan.workers["8.4+redis"];
     assert_eq!(worker.runtime_key, "8.4+redis");
-    let Some((_, scan_directories)) = shim.stdout.rsplit_once(" with ") else {
-        anyhow::bail!("expected the fake PHP to print its scan directories: {shim:?}");
-    };
+    let (_, scan_directories) = shim
+        .stdout
+        .rsplit_once(" with ")
+        .context("missing PHP scan directories")?;
     assert!(composer.stdout.ends_with(scan_directories), "{composer:?}");
-    for preparation in 1..=2 {
-        worker_process_spec(&paths, worker, &frankenphp_release)?;
-        for arguments in [["shim:php", "-v"], ["shim:composer", "--version"]] {
-            let output = sandboxed(&arguments)?;
-            assert_eq!(
-                output.code,
-                Some(0),
-                "{arguments:?} after worker preparation {preparation}: {output:?}"
-            );
-            assert!(
-                output.stdout.ends_with(scan_directories),
-                "{arguments:?} after worker preparation {preparation}: {output:?}"
-            );
-        }
+    for _ in 0..2 {
+        worker_process_spec(&paths, worker, &frankenphp)?;
+        assert_eq!(sandboxed(&["shim:php", "-v"])?, shim);
+        assert_eq!(sandboxed(&["shim:composer", "--version"])?, composer);
     }
 
     let list = sandboxed(&["list", "--json"])?;
@@ -1500,14 +1442,6 @@ async fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_th
             outdated
         ));
     });
-
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn write_executable(path: &Utf8Path, contents: &str) -> Result<()> {
-    fs_err::write(path, contents)?;
-    fs_err::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
 
     Ok(())
 }

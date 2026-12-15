@@ -6,7 +6,7 @@ use state::{Database, JobStatus, ProjectRecord, PvPaths, RuntimeLifecycleLock};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{CliError, ExecuteError, ExecuteResult};
-use crate::output::Streams;
+use crate::output::CommandContext;
 
 /// One terminal invocation captures its environment once across prepare and setup.
 pub(super) struct LinkHookRun<'a> {
@@ -47,7 +47,7 @@ impl<'a> LinkHookRun<'a> {
         &mut self,
         phase: &'static str,
         commands: &[String],
-        streams: &mut Streams<'_>,
+        context: &mut CommandContext<'_>,
     ) -> ExecuteResult<ExecuteResult<()>> {
         // Release shared admission for the whole hook list, including environment capture.
         let had_admission = self.admission.take().is_some();
@@ -66,19 +66,24 @@ impl<'a> LinkHookRun<'a> {
                         .await?
                     }
                 };
-                let context = HookCommandContext {
+                let hook_context = HookCommandContext {
                     paths: self.paths,
                     project_path: self.project_path,
                     source_path: self.source_path.as_deref(),
                     environment: &captured,
                     output: HookOutput::Terminal,
                 };
-                let result =
-                    hooks::run_commands(&context, phase, commands, &shutdown, |announcement| {
-                        streams.out.line(announcement)?;
-                        streams.out.writer().flush()
-                    })
-                    .await;
+                let result = hooks::run_commands(
+                    &hook_context,
+                    phase,
+                    commands,
+                    &shutdown,
+                    |announcement| {
+                        context.out.line(announcement)?;
+                        context.out.writer().flush()
+                    },
+                )
+                .await;
                 self.captured = Some(captured);
                 result
             };
@@ -124,22 +129,22 @@ impl<'a> LinkHookRun<'a> {
     pub(super) fn wait_for_reconciliation(
         &self,
         job_id: &str,
-        streams: &mut Streams<'_>,
+        context: &mut CommandContext<'_>,
     ) -> ExecuteResult<()> {
-        streams
+        context
             .out
             .line(&format!("Waiting for reconciliation {job_id} before setup"))?;
-        streams.out.writer().flush()?;
+        context.out.writer().flush()?;
         self.interruptible("setup", wait_for_reconciliation_job(self.paths, job_id))
     }
 
     pub(super) fn request_reconciliation(
         &self,
         project: &ProjectRecord,
-        streams: &mut Streams<'_>,
+        context: &mut CommandContext<'_>,
         hooks_enabled: bool,
     ) -> ExecuteResult<Option<String>> {
-        let request = super::request_project_reconciliation_async(self.paths, project, streams);
+        let request = super::request_project_reconciliation(self.paths, project, context);
         if hooks_enabled {
             self.interruptible("reconciliation", request)
         } else {

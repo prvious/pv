@@ -76,7 +76,7 @@ pub(crate) struct Presentation {
 }
 
 impl Presentation {
-    pub(crate) fn detect(args: &[OsString], environment: &impl Environment) -> Self {
+    pub(crate) fn detect(args: &[OsString], environment: &dyn Environment) -> Self {
         let no_color = args.iter().any(|argument| argument == "--no-color")
             || environment.var_os("NO_COLOR").is_some();
         let terminals = environment.terminals();
@@ -710,20 +710,23 @@ impl<'writer> Output<'writer> {
     }
 }
 
-/// The command's stdout and stderr, and whether it may prompt.
-pub(crate) struct Streams<'writer> {
-    pub(crate) out: Output<'writer>,
-    pub(crate) err: Output<'writer>,
+/// A command's environment, output streams and permission to prompt.
+pub(crate) struct CommandContext<'a> {
+    pub(crate) environment: &'a dyn Environment,
+    pub(crate) out: Output<'a>,
+    pub(crate) err: Output<'a>,
     pub(crate) interactive: bool,
 }
 
-impl<'writer> Streams<'writer> {
+impl<'a> CommandContext<'a> {
     pub(crate) fn new(
-        stdout: &'writer mut dyn Write,
-        stderr: &'writer mut dyn Write,
+        environment: &'a dyn Environment,
+        stdout: &'a mut dyn Write,
+        stderr: &'a mut dyn Write,
         presentation: Presentation,
     ) -> Self {
         Self {
+            environment,
             out: Output::new(stdout, presentation.stdout),
             err: Output::new(stderr, presentation.stderr),
             interactive: presentation.interactive,
@@ -738,9 +741,10 @@ impl<'writer> Streams<'writer> {
         &mut self,
         out: &mut Vec<u8>,
         err: &mut Vec<u8>,
-        step: impl FnOnce(&mut Streams<'_>) -> T,
+        step: impl FnOnce(&mut CommandContext<'_>) -> T,
     ) -> T {
-        let mut captured = Streams {
+        let mut captured = CommandContext {
+            environment: self.environment,
             out: Output::new(out, self.out.surface),
             err: Output::new(err, self.err.surface),
             interactive: false,

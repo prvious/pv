@@ -8,17 +8,15 @@ use state::PvPaths;
 use super::pv_paths;
 use crate::environment::Environment;
 use crate::error::{ExecuteError, ExecuteResult};
-use crate::output::{Line, Mark, Output, Streams};
+use crate::output::{CommandContext, Line, Mark, Output};
 
-pub(crate) fn status(
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> ExecuteResult<()> {
+pub(crate) fn status(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+    let environment = context.environment;
     let paths = pv_paths(environment)?;
     let local_state = local_ca(&paths);
     let local_metadata = local_state.metadata();
     let trust_state = trust_state(environment, local_metadata);
-    let output = &mut streams.out;
+    let output = &mut context.out;
 
     output.heading("ca:status", Some("CA trust status"))?;
     write_local_ca_state(output, &paths, &local_state)?;
@@ -34,14 +32,12 @@ pub(crate) fn status(
     Ok(())
 }
 
-pub(crate) fn trust(
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> ExecuteResult<()> {
+pub(crate) fn trust(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+    let environment = context.environment;
     let paths = pv_paths(environment)?;
     let (metadata, generated_fingerprint) = ensure_local_ca(&paths)?;
     let trust_state = trust_state(environment, Some(&metadata));
-    let output = &mut streams.out;
+    let output = &mut context.out;
     let decorated = output.surface.decorated;
 
     output.success("Prepared PV local CA")?;
@@ -126,13 +122,13 @@ pub(super) enum UntrustReason {
 }
 
 pub(super) fn untrust(
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
+    context: &mut CommandContext<'_>,
     reason: UntrustReason,
 ) -> ExecuteResult<()> {
+    let environment = context.environment;
     let paths = pv_paths(environment)?;
     let local_state = local_ca(&paths);
-    let output = &mut streams.out;
+    let output = &mut context.out;
     if (matches!(reason, UntrustReason::Uninstall) || cfg!(target_os = "macos"))
         && matches!(local_state, CaFileState::Missing)
     {
@@ -167,7 +163,7 @@ pub(super) fn untrust(
 }
 
 fn untrust_local_ca(
-    environment: &impl Environment,
+    environment: &dyn Environment,
     paths: &PvPaths,
     local_state: &CaFileState,
     output: &mut Output<'_>,
@@ -242,7 +238,7 @@ fn untrust_local_ca(
 
 #[cfg(target_os = "macos")]
 fn remove_openssl_ca_if_needed(
-    environment: &impl Environment,
+    environment: &dyn Environment,
     paths: &PvPaths,
     fingerprint: Option<&str>,
 ) -> platform::Result<()> {
@@ -287,7 +283,7 @@ fn ensure_local_ca(paths: &PvPaths) -> ExecuteResult<(LocalCaMetadata, Option<St
 }
 
 pub(crate) fn trust_state(
-    environment: &impl Environment,
+    environment: &dyn Environment,
     metadata: Option<&LocalCaMetadata>,
 ) -> TrustDomainState {
     platform::inspect_system_ca_trust(metadata, || environment.trusted_ca_certificates())
@@ -295,7 +291,7 @@ pub(crate) fn trust_state(
 
 #[cfg(target_os = "macos")]
 fn openssl_ca_issue(
-    environment: &impl Environment,
+    environment: &dyn Environment,
     paths: &PvPaths,
     fingerprint: &str,
 ) -> Option<String> {
@@ -309,7 +305,7 @@ fn openssl_ca_issue(
 
 #[cfg(target_os = "macos")]
 pub(crate) fn openssl_ca_drift(
-    environment: &impl Environment,
+    environment: &dyn Environment,
     paths: &PvPaths,
     trust: &TrustDomainState,
 ) -> Option<(String, Option<&'static str>)> {
@@ -473,7 +469,7 @@ pub(crate) const SYSTEM_STORE_LABEL: &str = if cfg!(target_os = "linux") {
 
 /// Browser databases trust PV's CA only once it exists, so there is nothing to report before.
 pub(crate) fn browser_ca_reports(
-    environment: &impl Environment,
+    environment: &dyn Environment,
     paths: &PvPaths,
     metadata: Option<&LocalCaMetadata>,
 ) -> ExecuteResult<Vec<BrowserCaReport>> {

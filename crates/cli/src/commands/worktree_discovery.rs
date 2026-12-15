@@ -41,11 +41,8 @@ pub(super) struct DiscoveryIssue {
 
 impl WorktreeDiscoveryDiagnostic {
     pub(super) fn read(database: Option<&Database>) -> state::Result<Vec<Self>> {
-        let Some(database) = database else {
-            return Ok(Vec::new());
-        };
         Ok(database
-            .worktree_discovery_observations()?
+            .map_or(Ok(Vec::new()), Database::worktree_discovery_observations)?
             .into_iter()
             .map(Self::from_observation)
             .collect())

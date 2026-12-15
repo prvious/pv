@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use daemon::{block_on, health};
 use platform::{
     CaFileState, DAEMON_REGISTRATION_NAME, DaemonRegistrationFileState as Registration,
     ResolverConfig, ResolverFileState, TrustDomainState,
@@ -11,26 +10,23 @@ use state::{
     RuntimeObservedStatus, RuntimeSubject, WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus,
 };
 
+use super::daemon::{SocketHealth, inspect_daemon};
 use super::pv_paths;
 use crate::args::StatusArgs;
 use crate::environment::Environment;
 use crate::error::{ExecuteError, ExecuteResult};
-use crate::output::{Line, Mark, Output, Streams, Table, Tone};
+use crate::output::{CommandContext, Line, Mark, Output, Table, Tone};
 
 use super::worktree_discovery::{
     CLEANUP_PAUSED, PRUNE_DATA, PRUNE_ONLY_DELETED, REPAIR_FIRST, WorktreeDiscoveryDiagnostic,
 };
 
-pub(crate) fn run(
-    args: StatusArgs,
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> ExecuteResult<()> {
-    let snapshot = StatusSnapshot::read(environment)?;
+pub(crate) fn run(args: StatusArgs, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+    let snapshot = StatusSnapshot::read(context.environment)?;
     if args.json {
-        streams.out.json(&snapshot)?;
+        context.out.json(&snapshot)?;
     } else {
-        snapshot.write(&mut streams.out)?;
+        snapshot.write(&mut context.out)?;
     }
 
     if snapshot.has_failure() {
@@ -53,37 +49,27 @@ struct StatusSnapshot {
     worktree_discovery: Vec<WorktreeDiscoveryDiagnostic>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     worktree_cleanups: Vec<PendingCleanupRecord>,
-    recent_errors: Vec<JobStatusSummary>,
+    recent_errors: Vec<RecentError>,
     log_directory: String,
 }
 
 impl StatusSnapshot {
-    fn read(environment: &impl Environment) -> ExecuteResult<Self> {
+    fn read(environment: &dyn Environment) -> ExecuteResult<Self> {
         let paths = pv_paths(environment)?;
         let database = Database::open_read_only(&paths)?;
         let daemon = DaemonStatus::read(environment, &paths)?;
-        let integrations = IntegrationStatuses::read(environment, &paths, database.as_ref())?;
-        let (managed_resources, runtimes) = match &database {
-            Some(database) => runtime_statuses(database)?,
-            None => Default::default(),
-        };
-        let projects = match &database {
-            Some(database) => project_statuses(database)?,
-            None => Vec::new(),
-        };
-        let worktree_discovery = WorktreeDiscoveryDiagnostic::read(database.as_ref())?;
-        let worktree_cleanups = match &database {
-            Some(database) => database.pending_cleanups()?,
-            None => Vec::new(),
-        };
-        let recent_errors = match &database {
-            Some(database) => database
-                .unresolved_job_failures()?
-                .into_iter()
-                .map(|failure| JobStatusSummary::from_job(failure.job))
-                .collect::<Vec<_>>(),
-            None => Vec::new(),
-        };
+        let database = database.as_ref();
+        let integrations = IntegrationStatuses::read(environment, &paths, database)?;
+        let (managed_resources, runtimes) =
+            database.map_or(Ok(Default::default()), runtime_statuses)?;
+        let projects = database.map_or(Ok(Vec::new()), project_statuses)?;
+        let worktree_discovery = WorktreeDiscoveryDiagnostic::read(database)?;
+        let worktree_cleanups = database.map_or(Ok(Vec::new()), Database::pending_cleanups)?;
+        let recent_errors = database
+            .map_or(Ok(Vec::new()), Database::unresolved_job_failures)?
+            .into_iter()
+            .map(|failure| RecentError(failure.job))
+            .collect::<Vec<_>>();
         let system_failure = [daemon.mark, integrations.dns_mark, integrations.ca_mark]
             .contains(&Mark::Failure)
             || managed_resources
@@ -210,7 +196,7 @@ impl StatusSnapshot {
         if self.recent_errors.is_empty() {
             output.section_row(Mark::Idle, "none")?;
         }
-        for job in &self.recent_errors {
+        for RecentError(job) in &self.recent_errors {
             let time = job.finished_at.as_deref().unwrap_or(&job.started_at);
             let suffix = if decorated { "" } else { ":" };
             let row = Line::default().value(job.id.as_str()).text(format!(
@@ -431,21 +417,15 @@ struct DaemonStatus {
 }
 
 impl DaemonStatus {
-    fn read(environment: &impl Environment, paths: &PvPaths) -> ExecuteResult<Self> {
-        let daemon_registration_path = super::daemon::daemon_registration_path(environment)?;
-        let registration =
-            platform::inspect_daemon_registration_file(&daemon_registration_path, None);
-        let socket = if !paths.daemon_socket().exists() {
-            "missing"
-        } else {
-            match block_on(health(paths)) {
-                Ok(()) => "healthy",
-                Err(error) if super::daemon_connection_denied(&error) => "denied",
-                Err(_) => "unhealthy",
-            }
+    fn read(environment: &dyn Environment, paths: &PvPaths) -> ExecuteResult<Self> {
+        let (registration, health) = inspect_daemon(environment, paths)?;
+        let socket = match health {
+            SocketHealth::Missing => "missing",
+            SocketHealth::Healthy => "healthy",
+            SocketHealth::Denied => "denied",
+            SocketHealth::Unhealthy(_) => "unhealthy",
         };
         let (state, mark) = match (&registration, socket) {
-            // A refused connection can be a sandbox restriction, so the daemon's health is unknown.
             (Registration::Missing { .. } | Registration::Current { .. }, "denied") => {
                 ("unknown", Mark::Warning)
             }
@@ -484,7 +464,7 @@ struct IntegrationStatuses {
 
 impl IntegrationStatuses {
     fn read(
-        environment: &impl Environment,
+        environment: &dyn Environment,
         paths: &PvPaths,
         database: Option<&Database>,
     ) -> ExecuteResult<Self> {
@@ -574,6 +554,11 @@ impl ProjectStatus {
 }
 
 #[derive(Serialize)]
+struct RecentError(#[serde(with = "JobStatusSummary")] JobRecord);
+
+// Keep status JSON limited to the diagnostic fields, even if jobs gain new fields.
+#[derive(Serialize)]
+#[serde(remote = "JobRecord")]
 struct JobStatusSummary {
     id: String,
     kind: String,
@@ -581,19 +566,6 @@ struct JobStatusSummary {
     started_at: String,
     finished_at: Option<String>,
     error: Option<String>,
-}
-
-impl JobStatusSummary {
-    fn from_job(job: JobRecord) -> Self {
-        Self {
-            id: job.id,
-            kind: job.kind,
-            scope: job.scope,
-            started_at: job.started_at,
-            finished_at: job.finished_at,
-            error: job.error,
-        }
-    }
 }
 
 fn runtime_statuses(

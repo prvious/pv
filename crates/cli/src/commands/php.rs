@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::io;
 use std::process::ExitCode;
 
+use daemon::block_on;
 use platform::hooks::composer_env_overlay;
 use resources::{
     ArtifactManifestCache, COMPOSER_TRACK, ManagedResourceInstall, ManagedResourceTrack, TrackName,
@@ -17,27 +18,24 @@ use super::{PhpAction, current_dir, pv_paths, resource_commands, with_resource_h
 use crate::args::{ListArgs, PhpUseArgs};
 use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError, ExecuteResult};
-use crate::output::{Line, Mark, Output, Streams, Table};
+use crate::output::{CommandContext, Line, Mark, Output, Table};
 use crate::progress::DownloadProgressRenderer;
 
-pub(crate) fn use_track(
-    args: PhpUseArgs,
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> ExecuteResult<()> {
+pub(crate) fn use_track(args: PhpUseArgs, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+    let environment = context.environment;
     let paths = pv_paths(environment)?;
     let requested_track = args.track;
     let selector = TrackSelector::parse(requested_track.as_str())?;
     let commands = resource_commands(&paths, environment)?;
     let jobs_lock = super::acquire_jobs_lock(&paths)?;
-    let progress = DownloadProgressRenderer::with_output(&mut streams.err);
+    let progress = DownloadProgressRenderer::with_output(&mut context.err);
 
     if args.global {
         let installed = with_resource_http_client(environment, |client| {
             commands.install_php_pair(selector, client, &progress)
         })?;
         drop(progress);
-        let output = &mut streams.out;
+        let output = &mut context.out;
         let track = installed.php.track().as_str();
         let mut database = Database::open(&paths)?;
         database.record_global_php_default_track(track)?;
@@ -49,8 +47,8 @@ pub(crate) fn use_track(
             "Set global PHP track to "
         };
         output.success(Line::field(label, track))?;
-        super::write_php_install(&installed, PhpAction::Use, streams)?;
-        super::request_system_reconciliation(&paths, streams)?;
+        super::write_php_install(&installed, PhpAction::Use, context)?;
+        super::request_system_reconciliation(&paths, context)?;
 
         return Ok(());
     }
@@ -77,7 +75,7 @@ pub(crate) fn use_track(
             })
         });
     drop(progress);
-    let output = &mut streams.out;
+    let output = &mut context.out;
     let track = installed.php.track().as_str();
     let config_file = config::write_project_php_track(&project.path, &requested_track)?;
     let project =
@@ -92,11 +90,13 @@ pub(crate) fn use_track(
     };
     output.success(Line::field(&label, track))?;
     output.detail(Line::field("Updated Project config: ", config_file.path))?;
-    super::write_php_install(&installed, PhpAction::Use, streams)?;
+    super::write_php_install(&installed, PhpAction::Use, context)?;
     if artifacts_changed {
-        super::request_system_reconciliation(&paths, streams)?;
+        super::request_system_reconciliation(&paths, context)?;
     } else {
-        super::request_project_reconciliation(&paths, &project, streams)?;
+        block_on(super::request_project_reconciliation(
+            &paths, &project, context,
+        ))?;
     }
 
     Ok(())
@@ -104,11 +104,11 @@ pub(crate) fn use_track(
 
 pub(super) fn write_update(
     installs: &[ManagedResourceInstall],
-    streams: &mut Streams<'_>,
+    context: &mut CommandContext<'_>,
 ) -> io::Result<()> {
-    let output = &mut streams.out;
+    let output = &mut context.out;
 
-    super::write_revoked_latest_warnings(installs, &mut streams.err);
+    super::write_revoked_latest_warnings(installs, &mut context.err);
     let what = if output.surface.decorated {
         "PHP runtime artifacts"
     } else {
@@ -203,7 +203,7 @@ struct PhpListTrack<'a> {
 pub(super) fn shim(
     mut args: Vec<String>,
     composer: bool,
-    environment: &impl Environment,
+    environment: &dyn Environment,
     runtime_lifecycle_lock: Option<RuntimeLifecycleLock>,
 ) -> ExecuteResult<ExitCode> {
     let paths = pv_paths(environment)?;
@@ -269,7 +269,7 @@ impl PhpShimRuntime {
 fn resolve_php_runtime_for_shim(
     paths: &PvPaths,
     database: &Database,
-    environment: &impl Environment,
+    environment: &dyn Environment,
 ) -> ExecuteResult<PhpShimRuntime> {
     if let Some(project) = database.nearest_project_for_path(&current_dir(environment)?)? {
         let stored = project.php_runtime;
@@ -358,7 +358,7 @@ fn effective_global_php_default_track(
 
 fn resolve_current_project(
     database: &Database,
-    environment: &impl Environment,
+    environment: &dyn Environment,
 ) -> ExecuteResult<ProjectRecord> {
     let current_dir = current_dir(environment)?;
 

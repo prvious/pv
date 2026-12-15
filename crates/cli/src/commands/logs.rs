@@ -11,25 +11,20 @@ use state::{Database, PvPaths};
 
 use super::pv_paths;
 use crate::args::LogsArgs;
-use crate::environment::Environment;
 use crate::error::{CliError, ExecuteResult};
-use crate::output::{Output, Streams, Tone};
+use crate::output::{CommandContext, Output, Tone};
 
 const MAX_LINE_COUNT: usize = 5000;
 
-pub(crate) fn run(
-    args: LogsArgs,
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> ExecuteResult<()> {
+pub(crate) fn run(args: LogsArgs, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
     let line_count = line_count(args.lines)?;
-    let paths = pv_paths(environment)?;
+    let paths = pv_paths(context.environment)?;
     let selection = select_sources(&args, &paths)?;
-    write_initial_tail(&selection, line_count, &mut streams.out)?;
+    write_initial_tail(&selection, line_count, &mut context.out)?;
 
     if args.follow {
-        let color_enabled = streams.out.surface.color;
-        let stdout = streams.out.writer();
+        let color_enabled = context.out.surface.color;
+        let stdout = context.out.writer();
         let mut follower = LogFollower::start(&selection.sources, color_enabled, stdout)?;
         while follower.write_next(stdout)? {}
     }

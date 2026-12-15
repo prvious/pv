@@ -1,4 +1,6 @@
-use ::daemon::{ProtocolCheck, block_on, submit_job, wait_until_healthy};
+use std::io::ErrorKind;
+
+use ::daemon::{DaemonError, ProtocolCheck, block_on, health, submit_job, wait_until_healthy};
 use camino::{Utf8Path, Utf8PathBuf};
 use platform::{
     DAEMON_REGISTRATION_NAME, DaemonRegistrationConfig, DaemonRegistrationFileState as Registration,
@@ -8,7 +10,7 @@ use state::PvPaths;
 use super::pv_paths;
 use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError, ExecuteResult};
-use crate::output::{Line, Output, Streams};
+use crate::output::{CommandContext, Line, Output};
 
 const RECONCILE_KIND: &str = "reconcile";
 
@@ -19,17 +21,14 @@ pub(super) enum StartReason {
     Restart,
 }
 
-pub(super) fn start(
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-    reason: StartReason,
-) -> ExecuteResult<()> {
+pub(super) fn start(context: &mut CommandContext<'_>, reason: StartReason) -> ExecuteResult<()> {
+    let environment = context.environment;
     let paths = pv_paths(environment)?;
     state::fs::ensure_layout(&paths)?;
     let config = DaemonRegistrationConfig::for_paths(&paths);
     let path = daemon_registration_path(environment)?;
-    let state = editable_registration(&path, Some(&config), &mut streams.err)?;
-    let output = &mut streams.out;
+    let state = editable_registration(&path, Some(&config), &mut context.err)?;
+    let output = &mut context.out;
     let restart = reason == StartReason::Restart;
 
     if matches!(state, Registration::Current { .. }) {
@@ -78,17 +77,15 @@ pub(super) fn start(
     Ok(())
 }
 
-pub(crate) fn disable(
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> ExecuteResult<()> {
+pub(crate) fn disable(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+    let environment = context.environment;
     let path = daemon_registration_path(environment)?;
-    let state = editable_registration(&path, None, &mut streams.err)?;
+    let state = editable_registration(&path, None, &mut context.err)?;
     let paths = pv_paths(environment)?;
     unload_and_wait_for_daemon(environment, &paths)?;
     block_on(::daemon::stop_recorded_runtimes(&paths))?;
 
-    let output = &mut streams.out;
+    let output = &mut context.out;
     if matches!(state, Registration::Missing { .. }) {
         output.note(if output.surface.decorated {
             "PV is already disabled".to_string()
@@ -111,7 +108,7 @@ pub(crate) fn disable(
 }
 
 pub(crate) fn unload_and_wait_for_daemon(
-    environment: &impl Environment,
+    environment: &dyn Environment,
     paths: &PvPaths,
 ) -> ExecuteResult<()> {
     let daemon = environment.daemon_process_for_stop(paths)?;
@@ -159,7 +156,7 @@ fn editable_registration(
     Err(ExecuteError::Reported)
 }
 
-fn stop_daemon_registration_if_loaded(environment: &impl Environment) -> ExecuteResult<()> {
+fn stop_daemon_registration_if_loaded(environment: &dyn Environment) -> ExecuteResult<()> {
     match environment.stop_daemon_registration() {
         Ok(()) => Ok(()),
         Err(error) if daemon_registration_is_already_stopped(&error) => Ok(()),
@@ -183,17 +180,45 @@ fn daemon_registration_is_already_stopped(error: &platform::PlatformError) -> bo
 }
 
 pub(super) fn daemon_registration_path(
-    environment: &impl Environment,
+    environment: &dyn Environment,
 ) -> ExecuteResult<Utf8PathBuf> {
     Utf8PathBuf::from_path_buf(environment.daemon_registration_path())
         .map_err(|path| CliError::NonUtf8Path { path }.into())
+}
+
+pub(super) enum SocketHealth {
+    Missing,
+    Healthy,
+    Denied,
+    Unhealthy(DaemonError),
+}
+
+pub(super) fn inspect_daemon(
+    environment: &dyn Environment,
+    paths: &PvPaths,
+) -> ExecuteResult<(Registration, SocketHealth)> {
+    let path = daemon_registration_path(environment)?;
+    let registration = platform::inspect_daemon_registration_file(&path, None);
+    let socket = if paths.daemon_socket().exists() {
+        match block_on(health(paths)) {
+            Ok(()) => SocketHealth::Healthy,
+            // A sandbox can deny access even when the daemon is healthy.
+            Err(DaemonError::Io(error)) if error.kind() == ErrorKind::PermissionDenied => {
+                SocketHealth::Denied
+            }
+            Err(error) => SocketHealth::Unhealthy(error),
+        }
+    } else {
+        SocketHealth::Missing
+    };
+    Ok((registration, socket))
 }
 
 /// Unloads the daemon, waits for it to exit, and loads its registration again. launchd opens a
 /// LaunchAgent's sockets only when it loads the agent, so this also picks up ports 80 and 443
 /// after a conflict cleared.
 pub(super) fn restart_daemon_without_reconciliation(
-    environment: &impl Environment,
+    environment: &dyn Environment,
     paths: &PvPaths,
     daemon_registration_path: &Utf8Path,
     protocol: ProtocolCheck,

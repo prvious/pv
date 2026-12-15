@@ -20,7 +20,7 @@ pub use environment::{Environment, ProcessEnvironment, Terminals};
 pub use error::CliError;
 use error::{ExecuteError, ExecuteResult};
 pub use helper_release::HelperReleaseMetadata;
-use output::{Presentation, Streams, Surface};
+use output::{CommandContext, Presentation, Surface};
 pub use prompt::{Answer, Choice, Prompt, PromptKind, Validator};
 
 pub fn run<I, Argument>(
@@ -37,7 +37,7 @@ where
 
 pub fn run_with_environment<I, Argument>(
     args: I,
-    environment: &impl Environment,
+    environment: &dyn Environment,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Result<ExitCode>
@@ -57,15 +57,15 @@ where
     };
 
     environment.set_terminal_colors(presentation.stderr.color);
-    let mut streams = Streams::new(stdout, stderr, presentation);
-    let result = commands::execute(cli, environment, &mut streams);
+    let mut context = CommandContext::new(environment, stdout, stderr, presentation);
+    let result = commands::execute(cli, &mut context);
 
-    finish_execution(result, &mut streams)
+    finish_execution(result, &mut context)
 }
 
 fn finish_execution(
     result: ExecuteResult<ExitCode>,
-    streams: &mut Streams<'_>,
+    context: &mut CommandContext<'_>,
 ) -> Result<ExitCode> {
     let terminal_hint = match &result {
         Err(ExecuteError::User(CliError::ResourceOnlyProjectCannotOpen { .. })) => {
@@ -79,7 +79,7 @@ fn finish_execution(
     let closed = match &result {
         Ok(exit_code) if *exit_code == ExitCode::SUCCESS => Ok(()),
         Err(ExecuteError::User(CliError::PromptCancelled)) => Ok(()),
-        _ => streams.out.flow_stopped(),
+        _ => context.out.flow_stopped(),
     };
     let message = match result {
         Ok(exit_code) => {
@@ -93,11 +93,11 @@ fn finish_execution(
         Err(ExecuteError::State(error)) => format!("{:#}", anyhow::Error::from(error)),
         Err(error) => error.to_string(),
     };
-    streams.err.error(&message)?;
+    context.err.error(&message)?;
     if let Some((label, command)) = terminal_hint
-        && streams.err.surface.decorated
+        && context.err.surface.decorated
     {
-        streams.err.hint(label, command)?;
+        context.err.hint(label, command)?;
     }
     closed?;
 

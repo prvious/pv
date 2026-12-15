@@ -14,9 +14,8 @@ use super::{
     PhpAction, daemon_is_unavailable, download_resource, php, pv_paths, resource_commands,
 };
 use crate::args::{ListArgs, ServiceAction};
-use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError, ExecuteResult};
-use crate::output::{Line, Mark, Streams, Table, display_resource};
+use crate::output::{CommandContext, Line, Mark, Table, display_resource};
 use crate::progress::DownloadProgressRenderer;
 use crate::prompt;
 
@@ -49,12 +48,11 @@ impl Service {
     pub(super) fn run(
         self,
         action: ServiceAction,
-        environment: &impl Environment,
-        streams: &mut Streams<'_>,
+        context: &mut CommandContext<'_>,
     ) -> ExecuteResult<()> {
         match action {
-            ServiceAction::Install(track) => self.install(track, environment, streams),
-            ServiceAction::Update => self.update(environment, streams),
+            ServiceAction::Install(track) => self.install(track, context),
+            ServiceAction::Update => self.update(context),
             ServiceAction::Restart(track) => restart(
                 self.name(),
                 match self {
@@ -62,33 +60,31 @@ impl Service {
                     Self::Composer | Self::Backing(..) => self.display_name(),
                 },
                 track,
-                environment,
-                streams,
+                context,
             ),
             ServiceAction::Uninstall {
                 track,
                 prune,
                 force,
-            } => self.uninstall(&track, prune, force, environment, streams),
-            ServiceAction::List(args) => self.list(args, environment, streams),
+            } => self.uninstall(&track, prune, force, context),
+            ServiceAction::List(args) => self.list(args, context),
         }
     }
 
     pub(super) fn install(
         self,
         track: Option<String>,
-        environment: &impl Environment,
-        streams: &mut Streams<'_>,
+        context: &mut CommandContext<'_>,
     ) -> ExecuteResult<()> {
-        let paths = pv_paths(environment)?;
+        let paths = pv_paths(context.environment)?;
         let selector = match track {
             Some(track) => TrackSelector::parse(track)?,
             None => TrackSelector::Latest,
         };
         let (php_pair, resource) = download_resource(
             &paths,
-            environment,
-            &mut streams.err,
+            context.environment,
+            &mut context.err,
             |commands, client, progress| {
                 Ok(match self {
                     Self::Php => (
@@ -114,26 +110,22 @@ impl Service {
             },
         )?;
         if let Some(pair) = php_pair {
-            super::write_php_install(&pair, PhpAction::Install, streams)?;
+            super::write_php_install(&pair, PhpAction::Install, context)?;
         }
         if let Some(installed) = resource {
-            super::write_track_install(self.display_name(), &installed, streams)?;
+            super::write_track_install(self.display_name(), &installed, context)?;
         }
-        super::request_system_reconciliation(&paths, streams)?;
+        super::request_system_reconciliation(&paths, context)?;
 
         Ok(())
     }
 
-    pub(super) fn update(
-        self,
-        environment: &impl Environment,
-        streams: &mut Streams<'_>,
-    ) -> ExecuteResult<()> {
-        let paths = pv_paths(environment)?;
+    pub(super) fn update(self, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+        let paths = pv_paths(context.environment)?;
         let updated = download_resource(
             &paths,
-            environment,
-            &mut streams.err,
+            context.environment,
+            &mut context.err,
             |commands, client, progress| {
                 Ok(match self {
                     Self::Php => commands.update_php_pairs(client, progress)?,
@@ -146,17 +138,17 @@ impl Service {
             },
         )?;
         match self {
-            Self::Php => php::write_update(&updated.installs, streams)?,
-            Self::Backing(..) if streams.out.surface.decorated && updated.installs.is_empty() => {
-                streams
+            Self::Php => php::write_update(&updated.installs, context)?,
+            Self::Backing(..) if context.out.surface.decorated && updated.installs.is_empty() => {
+                context
                     .out
                     .success(format!("{} is up to date.", self.display_name()))?;
             }
             Self::Composer | Self::Backing(..) => {
-                super::write_track_update(self.display_name(), &updated.installs, streams)?
+                super::write_track_update(self.display_name(), &updated.installs, context)?
             }
         }
-        super::request_system_reconciliation(&paths, streams)?;
+        super::request_system_reconciliation(&paths, context)?;
 
         Ok(())
     }
@@ -166,13 +158,12 @@ impl Service {
         track: &str,
         prune: bool,
         force: bool,
-        environment: &impl Environment,
-        streams: &mut Streams<'_>,
+        context: &mut CommandContext<'_>,
     ) -> ExecuteResult<()> {
-        let paths = pv_paths(environment)?;
+        let paths = pv_paths(context.environment)?;
         let resource_name = ResourceName::new(self.name())?;
         let track = TrackName::new(track)?;
-        let commands = resource_commands(&paths, environment)?;
+        let commands = resource_commands(&paths, context.environment)?;
         let label = match self {
             Self::Php => {
                 if !force {
@@ -197,13 +188,13 @@ impl Service {
                     format!("Prune PV-owned data for {label} track {track}?"),
                 ),
             };
-            if !prompt::confirm_or(environment, streams, refusal, &message, false)? {
-                super::write_prune_cancelled(&mut streams.out)?;
+            if !prompt::confirm_or(context, refusal, &message, false)? {
+                super::write_prune_cancelled(&mut context.out)?;
                 return Ok(());
             }
         }
         let options = ManagedResourceUninstallOptions { prune, force };
-        let output = &mut streams.out;
+        let output = &mut context.out;
         let decorated = output.surface.decorated;
         let summary = if decorated {
             format!("Removal requested for {label} track ")
@@ -217,7 +208,7 @@ impl Service {
             if !decorated {
                 output.success(Line::field("Queued removal for FrankenPHP track ", &track))?;
             }
-            return super::request_system_reconciliation(&paths, streams);
+            return super::request_system_reconciliation(&paths, context);
         }
         let displayed = displayed.and_then(|()| {
             let prefix = if decorated { "·  " } else { "" };
@@ -239,26 +230,22 @@ impl Service {
             }
             Ok(())
         });
-        super::request_system_reconciliation(&paths, streams)?;
+        super::request_system_reconciliation(&paths, context)?;
         displayed?;
         Ok(())
     }
 
-    fn list(
-        self,
-        args: ListArgs,
-        environment: &impl Environment,
-        streams: &mut Streams<'_>,
-    ) -> ExecuteResult<()> {
-        let paths = pv_paths(environment)?;
-        let adapter = ResourceAdapter::for_target(self.name(), environment.target_platform()?)?;
+    fn list(self, args: ListArgs, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+        let paths = pv_paths(context.environment)?;
+        let adapter =
+            ResourceAdapter::for_target(self.name(), context.environment.target_platform()?)?;
         // PHP reports the full state error chain when opening its project database.
         let database = match self {
             Self::Php => Database::open(&paths)?,
             _ => Database::open(&paths).map_err(ManagedResourceCommandError::from)?,
         };
         let tracks = ManagedResourceTrack::load(&database, Some(adapter.resource_name()))?;
-        let output = &mut streams.out;
+        let output = &mut context.out;
         if let Self::Php = self {
             return php::list(&database, &paths, tracks, args, output);
         }
@@ -369,12 +356,11 @@ fn restart(
     resource: &'static str,
     display_name: &'static str,
     track: String,
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
+    context: &mut CommandContext<'_>,
 ) -> ExecuteResult<()> {
-    let paths = pv_paths(environment)?;
+    let paths = pv_paths(context.environment)?;
     let track = TrackName::new(track)?;
-    let mut progress = DownloadProgressRenderer::with_output(&mut streams.err);
+    let mut progress = DownloadProgressRenderer::with_output(&mut context.err);
     let job = block_on(daemon::run_job(
         &paths,
         "restart",
@@ -393,15 +379,12 @@ fn restart(
         error => ExecuteError::from(error),
     })?;
     drop(progress);
-    streams.out.success(job.summary)?;
+    context.out.success(job.summary)?;
     Ok(())
 }
 
-pub(super) fn open_mailpit(
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> ExecuteResult<()> {
-    let database = Database::open(&pv_paths(environment)?)?;
+pub(super) fn open_mailpit(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+    let database = Database::open(&pv_paths(context.environment)?)?;
     let statuses = track_statuses(&database, MAILPIT.name())?;
     let url = database
         .managed_resource_tracks()?
@@ -412,14 +395,11 @@ pub(super) fn open_mailpit(
                 && statuses.get(&track.track) == Some(&RuntimeObservedStatus::Running)
         })
         .find_map(|mut track| track.env.remove("dashboard_url"));
-    open(MAILPIT, "dashboard", url, environment, streams)
+    open(MAILPIT, "dashboard", url, context)
 }
 
-pub(super) fn open_rustfs(
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> ExecuteResult<()> {
-    let database = Database::open(&pv_paths(environment)?)?;
+pub(super) fn open_rustfs(context: &mut CommandContext<'_>) -> ExecuteResult<()> {
+    let database = Database::open(&pv_paths(context.environment)?)?;
     let mut url = None;
     for (track, status) in track_statuses(&database, RUSTFS.name())? {
         if status != RuntimeObservedStatus::Running {
@@ -434,20 +414,19 @@ pub(super) fn open_rustfs(
             break;
         }
     }
-    open(RUSTFS, "console", url, environment, streams)
+    open(RUSTFS, "console", url, context)
 }
 
 fn open(
     service: Service,
     page: &str,
     url: Option<String>,
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
+    context: &mut CommandContext<'_>,
 ) -> ExecuteResult<()> {
     let name = service.display_name();
-    let output = &mut streams.out;
+    let output = &mut context.out;
     if let Some(url) = url {
-        environment.open_url(&url)?;
+        context.environment.open_url(&url)?;
         output.success(Line::field(&format!("Opened {name} {page} at "), &url))?;
     } else {
         output.note(format!("{name} is not running for any linked Project"))?;

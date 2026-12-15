@@ -1,18 +1,17 @@
 //! Keyboard prompts behind a PV-owned adapter.
 //!
 //! Commands call the typed helpers here; [`Prompt`] and [`Answer`] are the
-//! [`Environment::prompt`] seam that tests script. Only this module knows
+//! [`crate::environment::Environment::prompt`] seam that tests script. Only this module knows
 //! about Cliclack. Prompts render on stderr and require
 //! stdin and stderr to be terminals, which callers check through
-//! `Streams::interactive` before prompting, because each command documents
+//! `CommandContext::interactive` before prompting, because each command documents
 //! its own non-interactive behavior.
 
 use std::io;
 use std::sync::Arc;
 
-use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError, ExecuteResult};
-use crate::output::{Output, Streams};
+use crate::output::CommandContext;
 
 mod theme;
 
@@ -67,40 +66,37 @@ pub enum Answer {
 }
 
 pub(crate) fn confirm(
-    environment: &impl Environment,
-    output: &Output<'_>,
+    context: &CommandContext<'_>,
     message: &str,
     default: bool,
 ) -> ExecuteResult<bool> {
     let kind = PromptKind::Confirm { default };
-    match ask(environment, output, message, kind)? {
+    match ask(context, message, kind)? {
         Answer::Confirmed(confirmed) => Ok(confirmed),
         answer => Err(unexpected(&answer)),
     }
 }
 
 pub(crate) fn select(
-    environment: &impl Environment,
-    output: &Output<'_>,
+    context: &CommandContext<'_>,
     message: &str,
     choices: &[Choice<'_>],
 ) -> ExecuteResult<usize> {
     let kind = PromptKind::Select { choices };
-    match ask(environment, output, message, kind)? {
+    match ask(context, message, kind)? {
         Answer::Selected(index) if index < choices.len() => Ok(index),
         answer => Err(unexpected(&answer)),
     }
 }
 
 pub(crate) fn multiselect(
-    environment: &impl Environment,
-    output: &Output<'_>,
+    context: &CommandContext<'_>,
     message: &str,
     choices: &[Choice<'_>],
     selected: &[usize],
 ) -> ExecuteResult<Vec<usize>> {
     let kind = PromptKind::MultiSelect { choices, selected };
-    match ask(environment, output, message, kind)? {
+    match ask(context, message, kind)? {
         Answer::SelectedMany(indexes) if indexes.iter().all(|index| *index < choices.len()) => {
             Ok(indexes)
         }
@@ -110,8 +106,7 @@ pub(crate) fn multiselect(
 
 /// Asks for text. The answer is trimmed, and a blank one returns `default`.
 pub(crate) fn text(
-    environment: &impl Environment,
-    output: &Output<'_>,
+    context: &CommandContext<'_>,
     message: &str,
     default: &str,
     validate: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
@@ -121,7 +116,7 @@ pub(crate) fn text(
         default,
         validator: Arc::new(move |answer| validate(text_value(answer, &fallback))),
     };
-    match ask(environment, output, message, kind)? {
+    match ask(context, message, kind)? {
         Answer::Text(text) => Ok(text_value(&text, default).to_owned()),
         answer => Err(unexpected(&answer)),
     }
@@ -139,31 +134,25 @@ fn text_value<'a>(text: &'a str, default: &'a str) -> &'a str {
 /// Asks a confirmation, or fails with `refusal` when stdin and stderr are not
 /// both terminals. Each command chooses a refusal that names its rerun flag.
 pub(crate) fn confirm_or(
-    environment: &impl Environment,
-    streams: &Streams<'_>,
+    context: &CommandContext<'_>,
     refusal: CliError,
     message: &str,
     default: bool,
 ) -> ExecuteResult<bool> {
-    if !streams.interactive {
+    if !context.interactive {
         return Err(refusal.into());
     }
 
-    confirm(environment, &streams.out, message, default)
+    confirm(context, message, default)
 }
 
-fn ask(
-    environment: &impl Environment,
-    output: &Output<'_>,
-    message: &str,
-    kind: PromptKind<'_>,
-) -> ExecuteResult<Answer> {
+fn ask(context: &CommandContext<'_>, message: &str, kind: PromptKind<'_>) -> ExecuteResult<Answer> {
     let prompt = Prompt {
         message,
-        joined: output.in_flow(),
+        joined: context.out.in_flow(),
         kind,
     };
-    match environment.prompt(&prompt)? {
+    match context.environment.prompt(&prompt)? {
         Answer::Cancelled => Err(CliError::PromptCancelled.into()),
         answer => Ok(answer),
     }

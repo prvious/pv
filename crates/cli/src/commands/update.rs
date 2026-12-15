@@ -23,30 +23,26 @@ use crate::args::UpdateArgs;
 use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError, ExecuteResult};
 use crate::helper_release::{HelperReleaseMetadata, metadata_path as helper_metadata_path};
-use crate::output::{Mark, Output, Streams};
+use crate::output::{CommandContext, Mark, Output};
 use crate::progress::DownloadProgressRenderer;
 
 static APP_DOWNLOAD_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MANAGED_RESOURCE_UPDATE_CONTINUATION: &str = "internal:update-managed-resources";
 const UPDATE_TITLE: &str = "PV update";
 
-pub(crate) fn run(
-    args: UpdateArgs,
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> ExecuteResult<ExitCode> {
-    let paths = pv_paths(environment)?;
+pub(crate) fn run(args: UpdateArgs, context: &mut CommandContext<'_>) -> ExecuteResult<ExitCode> {
+    let paths = pv_paths(context.environment)?;
     if !args.check {
-        return match run_app_update_phase(environment, &paths, streams)? {
-            UpdateContinuation::InProcess => run_managed_resource_update_phase(&paths, streams),
+        return match run_app_update_phase(&paths, context)? {
+            UpdateContinuation::InProcess => run_managed_resource_update_phase(&paths, context),
             UpdateContinuation::Reexec => {
-                reexec_managed_resource_update(environment, &paths.active_pv_binary(), streams)
+                reexec_managed_resource_update(&paths.active_pv_binary(), context)
             }
         };
     }
 
     block_on(daemon::health(&paths)).map_err(update_check_daemon_error)?;
-    let app = app_update_status(environment, &mut streams.err)?;
+    let app = app_update_status(context.environment, &mut context.err)?;
     let managed_resources = block_on(daemon::managed_resource_update_check(&paths))
         .map_err(update_check_daemon_error)?
         .managed_resources;
@@ -56,19 +52,20 @@ pub(crate) fn run(
     };
 
     if args.json {
-        streams.out.json(&check)?;
+        context.out.json(&check)?;
     } else {
-        check.write(&mut streams.out)?;
+        check.write(&mut context.out)?;
     }
     Ok(ExitCode::SUCCESS)
 }
 
 pub(crate) fn run_managed_resource_continuation(
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
+    context: &mut CommandContext<'_>,
 ) -> ExecuteResult<ExitCode> {
+    let environment = context.environment;
+
     // This process continues the flow the updating `pv update` opened.
-    streams.out.flow_resume(UPDATE_TITLE);
+    context.out.flow_resume(UPDATE_TITLE);
     let paths = pv_paths(environment)?;
     let current_version = app_update::current_version()?;
     validate_active_release(&paths, &current_version)?;
@@ -84,36 +81,36 @@ pub(crate) fn run_managed_resource_continuation(
         )?;
     }
 
-    run_managed_resource_update_phase(&paths, streams)
+    run_managed_resource_update_phase(&paths, context)
 }
 
 fn run_managed_resource_update_phase(
     paths: &PvPaths,
-    streams: &mut Streams<'_>,
+    context: &mut CommandContext<'_>,
 ) -> ExecuteResult<ExitCode> {
-    let mut progress = DownloadProgressRenderer::with_output(&mut streams.err);
+    let mut progress = DownloadProgressRenderer::with_output(&mut context.err);
     let job = block_on(daemon::run_job(paths, "update", "system", &mut progress))
         .map_err(managed_resource_update_daemon_error)?;
     drop(progress);
-    write_managed_resource_update_summary(&mut streams.out, &job.summary)?;
+    write_managed_resource_update_summary(&mut context.out, &job.summary)?;
 
     Ok(ExitCode::SUCCESS)
 }
 
 fn reexec_managed_resource_update(
-    environment: &impl Environment,
     active_pv_binary: &Utf8Path,
-    streams: &Streams<'_>,
+    context: &CommandContext<'_>,
 ) -> ExecuteResult<ExitCode> {
     let mut args = vec![MANAGED_RESOURCE_UPDATE_CONTINUATION.to_string()];
     // NO_COLOR is inherited. An explicit --no-color has to cross the exec boundary.
-    if [streams.out.surface, streams.err.surface]
+    if [context.out.surface, context.err.surface]
         .iter()
         .any(|surface| surface.decorated && !surface.color)
     {
         args.push("--no-color".to_string());
     }
-    environment
+    context
+        .environment
         .exec(active_pv_binary.as_std_path(), &args, &[])
         .map_err(|error| CliError::ManagedResourceUpdateContinuationFailed {
             message: error.to_string(),
@@ -162,7 +159,7 @@ fn validate_active_release(paths: &PvPaths, current_version: &PvVersion) -> Exec
 /// Rewrites a stale daemon registration from this version's template. Returns its path and
 /// whether it was rewritten.
 fn normalize_daemon_registration(
-    environment: &impl Environment,
+    environment: &dyn Environment,
     paths: &PvPaths,
 ) -> ExecuteResult<(Utf8PathBuf, bool)> {
     let expected = DaemonRegistrationConfig::for_paths(paths);
@@ -193,14 +190,14 @@ fn normalize_daemon_registration(
     Ok(normalized)
 }
 
-fn app_platform(environment: &impl Environment) -> Result<TargetPlatform, AppUpdateManifestError> {
+fn app_platform(environment: &dyn Environment) -> Result<TargetPlatform, AppUpdateManifestError> {
     environment
         .target_platform()
         .map_err(|_| AppUpdateManifestError::UnsupportedCurrentPlatform)
 }
 
 fn fetch_app_update_manifest(
-    environment: &impl Environment,
+    environment: &dyn Environment,
     stderr: &mut Output<'_>,
 ) -> ExecuteResult<AppUpdateManifest> {
     let url = app_update::default_app_update_manifest_url();
@@ -214,7 +211,7 @@ fn fetch_app_update_manifest(
 }
 
 fn download_verified_asset(
-    environment: &impl Environment,
+    environment: &dyn Environment,
     paths: &PvPaths,
     temporary_name: &str,
     progress_label: &str,
@@ -290,12 +287,12 @@ enum UpdateContinuation {
 }
 
 fn run_app_update_phase(
-    environment: &impl Environment,
     paths: &PvPaths,
-    streams: &mut Streams<'_>,
+    context: &mut CommandContext<'_>,
 ) -> ExecuteResult<UpdateContinuation> {
-    let output = &mut streams.out;
-    let stderr = &mut streams.err;
+    let environment = context.environment;
+    let output = &mut context.out;
+    let stderr = &mut context.err;
     output.flow_start("update", UPDATE_TITLE, None)?;
 
     let _update_lock = state::UpdateLock::acquire(paths).map_err(coordination_lock_error)?;
@@ -479,26 +476,25 @@ fn run_app_update_phase(
     let helper_rollback = helper_rollback.as_ref();
     if app_update_required {
         activate_app_update(
-            environment,
             paths,
             &daemon_registration_path,
             previous_version,
             release_version,
             helper_rollback,
-            streams,
+            context,
         )?;
     } else {
         let _ = write_warnings(stderr, [cleanup_helper_rollback(helper_rollback)]);
     }
 
     if helper_update_required {
-        streams.out.flow_step(
+        context.out.flow_step(
             Mark::Done,
             format!("Privileged helper: updated to {helper_version} (protocol {protocol})"),
         )?;
-        let _ = write_warnings(&mut streams.err, [helper_install_cleanup_warning]);
+        let _ = write_warnings(&mut context.err, [helper_install_cleanup_warning]);
     } else if let InstalledHelperState::Ready(status) = &installed_helper {
-        streams.out.flow_step(Mark::Done, current_helper(status))?;
+        context.out.flow_step(Mark::Done, current_helper(status))?;
     }
     if !app_update_required {
         let summary = if older_manifest {
@@ -506,20 +502,20 @@ fn run_app_update_phase(
         } else {
             current_app
         };
-        streams.out.flow_step(Mark::Done, summary)?;
+        context.out.flow_step(Mark::Done, summary)?;
         return Ok(UpdateContinuation::InProcess);
     }
 
-    streams.out.flow_step(
+    context.out.flow_step(
         Mark::Done,
         format!("PV application: updated {previous_version} -> {latest}"),
     )?;
-    streams
+    context
         .out
         .flow_step(Mark::Done, "Daemon restarted and healthy")?;
-    let _ = write_warnings(&mut streams.err, [cleanup_helper_rollback(helper_rollback)]);
+    let _ = write_warnings(&mut context.err, [cleanup_helper_rollback(helper_rollback)]);
     if let Err(error) = app_release::prune(paths, previous_version) {
-        let _ = streams
+        let _ = context
             .err
             .warning(&format!("failed to prune old PV app releases: {error}"));
     }
@@ -577,9 +573,7 @@ struct HelperRollbackPlan {
     release_metadata: HelperReleaseMetadata,
 }
 
-fn installed_helper_state(
-    environment: &impl Environment,
-) -> platform::Result<InstalledHelperState> {
+fn installed_helper_state(environment: &dyn Environment) -> platform::Result<InstalledHelperState> {
     match environment.privileged_helper_status() {
         Ok(status) => Ok(InstalledHelperState::Ready(status)),
         Err(platform::PlatformError::PrivilegedHelperUnavailable) => {
@@ -646,7 +640,7 @@ fn prepare_helper_rollback(
 }
 
 fn restore_helper(
-    environment: &impl Environment,
+    environment: &dyn Environment,
     rollback: &HelperRollbackPlan,
 ) -> platform::Result<Option<String>> {
     match &rollback.registered {
@@ -679,7 +673,7 @@ enum HelperFailure {
 }
 
 fn rollback_helper_update(
-    environment: &impl Environment,
+    environment: &dyn Environment,
     rollback: &HelperRollbackPlan,
     failure: HelperFailure,
     download_warning: Option<String>,
@@ -749,17 +743,16 @@ fn restore_helper_release(rollback: &HelperRollbackPlan) -> ExecuteResult<()> {
 }
 
 fn activate_app_update(
-    environment: &impl Environment,
     paths: &PvPaths,
     registration: &Utf8Path,
     previous: &str,
     release: &str,
     helper_rollback: Option<&HelperRollbackPlan>,
-    streams: &mut Streams<'_>,
+    context: &mut CommandContext<'_>,
 ) -> ExecuteResult<()> {
     let restart = |protocol| {
         super::daemon::restart_daemon_without_reconciliation(
-            environment,
+            context.environment,
             paths,
             registration,
             protocol,
@@ -793,7 +786,7 @@ fn activate_app_update(
     if rollback_errors.is_empty()
         && let Some(rollback) = helper_rollback
     {
-        match restore_helper(environment, rollback) {
+        match restore_helper(context.environment, rollback) {
             Ok(cleanup_warning) => helper_restore_cleanup_warning = cleanup_warning,
             Err(restore_error) => {
                 rollback_errors.push(format!("privileged helper: {restore_error}"));
@@ -818,13 +811,13 @@ fn activate_app_update(
                 rollback.release_candidate
             ));
         }
-        if let Err(error) = streams.out.flow_end(
+        if let Err(error) = context.out.flow_end(
             Mark::Failure,
             "PV application: update failed; rollback failed",
         ) {
             rollback_errors.push(format!("failed to report rollback status: {error}"));
         }
-        if let Err(error) = write_warnings(&mut streams.err, [helper_restore_cleanup_warning]) {
+        if let Err(error) = write_warnings(&mut context.err, [helper_restore_cleanup_warning]) {
             rollback_errors.push(format!(
                 "failed to report privileged-helper cleanup warning: {error}"
             ));
@@ -845,7 +838,7 @@ fn activate_app_update(
         "restored"
     };
     let mut report_errors = String::new();
-    if let Err(error) = streams.out.flow_end(
+    if let Err(error) = context.out.flow_end(
         Mark::Failure,
         format!("PV application: update failed; {action} {previous}"),
     ) {
@@ -856,7 +849,7 @@ fn activate_app_update(
         ("privileged-helper", helper_restore_cleanup_warning),
         ("app", release_warning),
     ] {
-        if let Err(error) = write_warnings(&mut streams.err, [warning]) {
+        if let Err(error) = write_warnings(&mut context.err, [warning]) {
             report_errors.push_str(&format!(
                 "; failed to report {target} cleanup warning: {error}"
             ));
@@ -1100,7 +1093,7 @@ impl PrivilegedHelperUpdateStatus {
 }
 
 fn app_update_status(
-    environment: &impl Environment,
+    environment: &dyn Environment,
     stderr: &mut Output<'_>,
 ) -> ExecuteResult<AppUpdateStatus> {
     let manifest = fetch_app_update_manifest(environment, stderr)?;

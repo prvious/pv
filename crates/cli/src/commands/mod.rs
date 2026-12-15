@@ -17,7 +17,7 @@ use self::service::Service;
 use crate::args::{Cli, Command};
 use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError, ExecuteResult};
-use crate::output::{Line, Mark, Output, Streams};
+use crate::output::{CommandContext, Line, Mark, Output};
 use crate::progress::DownloadProgressRenderer;
 
 mod ca;
@@ -39,11 +39,9 @@ mod status;
 mod update;
 mod worktree_discovery;
 
-pub(crate) fn execute(
-    cli: Cli,
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> ExecuteResult<ExitCode> {
+pub(crate) fn execute(cli: Cli, context: &mut CommandContext<'_>) -> ExecuteResult<ExitCode> {
+    let environment = context.environment;
+
     #[cfg(target_os = "linux")]
     if matches!(cli.command, Command::Setup(_)) {
         environment.check_linux_setup_host()?;
@@ -51,16 +49,16 @@ pub(crate) fn execute(
     let runtime_lifecycle_lock = admit_command(&cli.command, environment)?;
 
     let result = match cli.command {
-        Command::Env(args) => env::run(args, environment, streams),
+        Command::Env(args) => env::run(args, context),
         Command::Completions(args) => {
-            completions::run(args, streams);
+            completions::run(args, context);
             Ok(())
         }
-        Command::Setup(args) => setup::setup(args, environment, streams),
-        Command::Uninstall(args) => setup::uninstall(args, environment, streams),
-        Command::DaemonEnable => daemon::start(environment, streams, daemon::StartReason::Enable),
-        Command::DaemonDisable => daemon::disable(environment, streams),
-        Command::DaemonRestart => daemon::start(environment, streams, daemon::StartReason::Restart),
+        Command::Setup(args) => setup::setup(args, context),
+        Command::Uninstall(args) => setup::uninstall(args, context),
+        Command::DaemonEnable => daemon::start(context, daemon::StartReason::Enable),
+        Command::DaemonDisable => daemon::disable(context),
+        Command::DaemonRestart => daemon::start(context, daemon::StartReason::Restart),
         Command::DaemonRun => run_blocking(PvPaths::default_home()?, HostIntegration::production())
             .map_err(Into::into),
         Command::MonitorRun => {
@@ -74,46 +72,42 @@ pub(crate) fn execute(
         Command::ShimComposer(args) => {
             return php::shim(args.args, true, environment, runtime_lifecycle_lock);
         }
-        Command::DnsStatus => dns::status(environment, streams),
-        Command::CaStatus => ca::status(environment, streams),
-        Command::CaTrust => ca::trust(environment, streams),
-        Command::CaUntrust => ca::untrust(environment, streams, ca::UntrustReason::Command),
-        Command::Link(args) => project::link(args, environment, streams, runtime_lifecycle_lock),
-        Command::HooksTrust => project::trust_hooks(environment, streams),
-        Command::Init(args) => init::run(args, environment, streams),
-        Command::Unlink(args) => project::unlink(args, environment, streams),
-        Command::Open(args) => project::open(args, environment, streams),
-        Command::ProjectEnv(args) => project::env(args, environment, streams),
-        Command::Status(args) => status::run(args, environment, streams),
-        Command::Logs(args) => logs::run(args, environment, streams),
-        Command::Doctor(args) => doctor::run(args, environment, streams),
-        Command::Jobs(args) => jobs::run(args, environment, streams),
-        Command::Update(args) => return update::run(args, environment, streams),
+        Command::DnsStatus => dns::status(context),
+        Command::CaStatus => ca::status(context),
+        Command::CaTrust => ca::trust(context),
+        Command::CaUntrust => ca::untrust(context, ca::UntrustReason::Command),
+        Command::Link(args) => project::link(args, context, runtime_lifecycle_lock),
+        Command::HooksTrust => project::trust_hooks(context),
+        Command::Init(args) => init::run(args, context),
+        Command::Unlink(args) => project::unlink(args, context),
+        Command::Open(args) => project::open(args, context),
+        Command::ProjectEnv(args) => project::env(args, context),
+        Command::Status(args) => status::run(args, context),
+        Command::Logs(args) => logs::run(args, context),
+        Command::Doctor(args) => doctor::run(args, context),
+        Command::Jobs(args) => jobs::run(args, context),
+        Command::Update(args) => return update::run(args, context),
         Command::InternalUpdateManagedResources => {
-            return update::run_managed_resource_continuation(environment, streams);
+            return update::run_managed_resource_continuation(context);
         }
-        Command::List(args) => project::list(args, environment, streams),
-        Command::PhpUse(args) => php::use_track(args, environment, streams),
-        Command::Php(args) => Service::Php.run(args.into(), environment, streams),
-        Command::ComposerInstall => Service::Composer.install(None, environment, streams),
-        Command::ComposerUpdate => Service::Composer.update(environment, streams),
-        Command::ComposerUninstall(args) => Service::Composer.uninstall(
-            COMPOSER_TRACK,
-            args.prune,
-            args.force,
-            environment,
-            streams,
-        ),
-        Command::Mailpit(args) => service::MAILPIT.run(args.into(), environment, streams),
-        Command::Mail(args) => service::MAILPIT.run(args.into(), environment, streams),
-        Command::Redis(args) => service::REDIS.run(args.into(), environment, streams),
-        Command::Rustfs(args) => service::RUSTFS.run(args.into(), environment, streams),
-        Command::S3(args) => service::RUSTFS.run(args.into(), environment, streams),
-        Command::Mysql(args) => service::MYSQL.run(args.into(), environment, streams),
-        Command::Postgres(args) => service::POSTGRES.run(args.into(), environment, streams),
-        Command::Pg(args) => service::POSTGRES.run(args.into(), environment, streams),
-        Command::MailpitOpen | Command::MailOpen => service::open_mailpit(environment, streams),
-        Command::RustfsOpen | Command::S3Open => service::open_rustfs(environment, streams),
+        Command::List(args) => project::list(args, context),
+        Command::PhpUse(args) => php::use_track(args, context),
+        Command::Php(args) => Service::Php.run(args.into(), context),
+        Command::ComposerInstall => Service::Composer.install(None, context),
+        Command::ComposerUpdate => Service::Composer.update(context),
+        Command::ComposerUninstall(args) => {
+            Service::Composer.uninstall(COMPOSER_TRACK, args.prune, args.force, context)
+        }
+        Command::Mailpit(args) => service::MAILPIT.run(args.into(), context),
+        Command::Mail(args) => service::MAILPIT.run(args.into(), context),
+        Command::Redis(args) => service::REDIS.run(args.into(), context),
+        Command::Rustfs(args) => service::RUSTFS.run(args.into(), context),
+        Command::S3(args) => service::RUSTFS.run(args.into(), context),
+        Command::Mysql(args) => service::MYSQL.run(args.into(), context),
+        Command::Postgres(args) => service::POSTGRES.run(args.into(), context),
+        Command::Pg(args) => service::POSTGRES.run(args.into(), context),
+        Command::MailpitOpen | Command::MailOpen => service::open_mailpit(context),
+        Command::RustfsOpen | Command::S3Open => service::open_rustfs(context),
     };
     match result {
         Ok(()) => Ok(ExitCode::SUCCESS),
@@ -124,7 +118,7 @@ pub(crate) fn execute(
 
 fn admit_command(
     command: &Command,
-    environment: &impl Environment,
+    environment: &dyn Environment,
 ) -> ExecuteResult<Option<state::RuntimeLifecycleLock>> {
     let check_update = match command {
         // The controller holds admission during startup. A monitor outlives its command
@@ -244,35 +238,27 @@ async fn submit_reconciliation(
 
 /// Requests system reconciliation for committed state. The job line is part
 /// of the command's result; warnings go to stderr.
-fn request_system_reconciliation(paths: &PvPaths, streams: &mut Streams<'_>) -> ExecuteResult<()> {
-    if let Some(job_id) = block_on(submit_reconciliation(paths, SYSTEM_SCOPE, &mut streams.err))? {
-        write_reconciliation_requested(&mut streams.out, &job_id)?;
+fn request_system_reconciliation(
+    paths: &PvPaths,
+    context: &mut CommandContext<'_>,
+) -> ExecuteResult<()> {
+    if let Some(job_id) = block_on(submit_reconciliation(paths, SYSTEM_SCOPE, &mut context.err))? {
+        write_reconciliation_requested(&mut context.out, &job_id)?;
     }
 
     Ok(())
 }
 
 /// Requests reconciliation of one Project for committed state.
-fn request_project_reconciliation(
+async fn request_project_reconciliation(
     paths: &PvPaths,
     project: &state::ProjectRecord,
-    streams: &mut Streams<'_>,
-) -> ExecuteResult<()> {
-    block_on(request_project_reconciliation_async(
-        paths, project, streams,
-    ))?;
-    Ok(())
-}
-
-async fn request_project_reconciliation_async(
-    paths: &PvPaths,
-    project: &state::ProjectRecord,
-    streams: &mut Streams<'_>,
+    context: &mut CommandContext<'_>,
 ) -> ExecuteResult<Option<String>> {
     let scope = format!("project:{}", project.id);
-    let submitted = submit_reconciliation(paths, &scope, &mut streams.err).await?;
+    let submitted = submit_reconciliation(paths, &scope, &mut context.err).await?;
     if let Some(job_id) = &submitted {
-        streams.out.follow_up(
+        context.out.follow_up(
             Line::from("Queued reconciliation ")
                 .value(job_id)
                 .text(format!(" for {}", project_display_name(project))),
@@ -280,12 +266,6 @@ async fn request_project_reconciliation_async(
     }
 
     Ok(submitted)
-}
-
-/// Whether the operating system refused to connect to the daemon socket, as an agent sandbox does,
-/// rather than finding no daemon behind it.
-fn daemon_connection_denied(error: &DaemonError) -> bool {
-    matches!(error, DaemonError::Io(source) if source.kind() == io::ErrorKind::PermissionDenied)
 }
 
 /// Opens `pv.db` for a command that only reads it. Current state opens read-only, so the command
@@ -315,14 +295,10 @@ fn open_database_for_reading(paths: &PvPaths) -> ExecuteResult<Database> {
 /// The name users know a Project by: its slug when resource-only, otherwise
 /// its primary hostname.
 fn project_display_name(project: &state::ProjectRecord) -> &str {
-    if project.mode == state::ProjectMode::ResourceOnly {
-        return project.slug.as_str();
+    match (project.mode, &project.primary_hostname) {
+        (state::ProjectMode::Served, Some(hostname)) => hostname,
+        _ => &project.slug,
     }
-
-    project
-        .primary_hostname
-        .as_deref()
-        .unwrap_or(project.slug.as_str())
 }
 
 /// The error for a current directory that resolves to no Project. Inside a Git checkout nested in
@@ -382,11 +358,11 @@ enum PhpAction {
 fn write_php_install(
     installed: &PhpPairInstall,
     action: PhpAction,
-    streams: &mut Streams<'_>,
+    context: &mut CommandContext<'_>,
 ) -> io::Result<()> {
-    write_revoked_latest_warning(&installed.php, &mut streams.err);
-    write_revoked_latest_warning(&installed.frankenphp, &mut streams.err);
-    let output = &mut streams.out;
+    write_revoked_latest_warning(&installed.php, &mut context.err);
+    write_revoked_latest_warning(&installed.frankenphp, &mut context.err);
+    let output = &mut context.out;
     let track = installed.php.track();
     let version = installed.php.artifact_version().as_str();
     if !output.surface.decorated {
@@ -413,10 +389,10 @@ fn write_php_install(
 fn write_track_install(
     name: &str,
     installed: &ManagedResourceInstall,
-    streams: &mut Streams<'_>,
+    context: &mut CommandContext<'_>,
 ) -> io::Result<()> {
-    write_revoked_latest_warning(installed, &mut streams.err);
-    let output = &mut streams.out;
+    write_revoked_latest_warning(installed, &mut context.err);
+    let output = &mut context.out;
     let summary = Line::field(&format!("Installed {name} track "), installed.track());
     let version = installed.artifact_version().as_str();
     if output.surface.decorated {
@@ -430,10 +406,10 @@ fn write_track_install(
 fn write_track_update(
     name: &str,
     installs: &[ManagedResourceInstall],
-    streams: &mut Streams<'_>,
+    context: &mut CommandContext<'_>,
 ) -> io::Result<()> {
-    write_revoked_latest_warnings(installs, &mut streams.err);
-    let output = &mut streams.out;
+    write_revoked_latest_warnings(installs, &mut context.err);
+    let output = &mut context.out;
     if output.surface.decorated
         && let [install] = installs
     {
@@ -514,7 +490,7 @@ fn coordination_lock_error(error: StateError) -> ExecuteError {
     }
 }
 
-fn pv_paths(environment: &impl Environment) -> ExecuteResult<PvPaths> {
+fn pv_paths(environment: &dyn Environment) -> ExecuteResult<PvPaths> {
     let home = environment.home_dir().ok_or(StateError::MissingHome)?;
     let home = Utf8PathBuf::from_path_buf(home).map_err(|path| StateError::NonUtf8Home { path })?;
 
@@ -529,14 +505,14 @@ fn cached_default_track(paths: &PvPaths, resource: &str) -> ExecuteResult<String
         .to_string())
 }
 
-fn current_dir(environment: &impl Environment) -> ExecuteResult<Utf8PathBuf> {
+fn current_dir(environment: &dyn Environment) -> ExecuteResult<Utf8PathBuf> {
     Utf8PathBuf::from_path_buf(environment.current_dir()?)
         .map_err(|path| CliError::NonUtf8Path { path }.into())
 }
 
 fn resolve_project_path(
     path: Option<&str>,
-    environment: &impl Environment,
+    environment: &dyn Environment,
 ) -> ExecuteResult<Utf8PathBuf> {
     match path.map(Utf8Path::new) {
         Some(path) if path.is_absolute() => Ok(path.to_owned()),
@@ -547,7 +523,7 @@ fn resolve_project_path(
 
 fn resource_commands(
     paths: &PvPaths,
-    environment: &impl Environment,
+    environment: &dyn Environment,
 ) -> ExecuteResult<ManagedResourceCommands> {
     Ok(ManagedResourceCommands::new(
         paths.clone(),
@@ -559,7 +535,7 @@ fn resource_commands(
 /// Keep the mutation lock through installation and release it before asking the daemon to reconcile.
 fn download_resource<T>(
     paths: &PvPaths,
-    environment: &impl Environment,
+    environment: &dyn Environment,
     stderr: &mut Output<'_>,
     operation: impl FnOnce(
         &ManagedResourceCommands,
@@ -576,7 +552,7 @@ fn download_resource<T>(
 }
 
 fn with_resource_http_client<T>(
-    environment: &impl Environment,
+    environment: &dyn Environment,
     operation: impl FnOnce(&dyn ResourceHttpClient) -> T,
 ) -> T {
     match environment.resource_http_client() {
