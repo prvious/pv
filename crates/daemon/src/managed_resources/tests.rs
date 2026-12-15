@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use crate::artifact_fixture::{TestArtifact, manifest, seed_mailpit_ports, write_stub};
+use crate::artifact_fixture::{TestArtifact, seed_mailpit_ports, seed_release, write_stub};
 use crate::{
     DaemonError, ProcessSpec, ProcessSupervisor,
     jobs::{DaemonDownloadProgress, enqueue_reconciliation_job, reconcile_project_env},
@@ -36,7 +36,8 @@ use protocol::{DaemonResponse, ResponseStatus};
 use pv_fake::{
     EventKind, FakeSettings, InstalledFake, MailpitAfterResponse, Pause, Persona, write_fixture,
 };
-use resources::testing::ScriptedClient;
+use regex::escape;
+use resources::testing::{ScriptedClient, manifest_with_resources as manifest};
 use resources::{
     ManagedResourceCommandError, ResourceAdapter, ResourcesError, RuntimeArtifactAdapter,
     TargetPlatform,
@@ -56,6 +57,32 @@ use state::{
 use tokio::net::UnixStream;
 use tokio::sync::Semaphore;
 
+const NO_RESOURCES: &str = r#"env:
+  APP_URL: "${url}"
+"#;
+const MAILPIT_ENV: &str = r#"mailpit:
+  version: "1.0"
+  env:
+    MAIL_HOST: "${smtp_host}"
+    MAIL_PORT: "${smtp_port}"
+    MAILPIT_DASHBOARD: "${dashboard_url}"
+"#;
+const RUSTFS_BUCKET: &str = r#"rustfs:
+  version: "1.0"
+  env:
+    S3_ENDPOINT: "${endpoint}"
+    S3_ACCESS_KEY: "${access_key}"
+    S3_SECRET_KEY: "${secret_key}"
+  allocations:
+    uploads:
+      env:
+        AWS_BUCKET: "${bucket}"
+        AWS_ENDPOINT: "${endpoint}"
+        AWS_ACCESS_KEY_ID: "${access_key}"
+        AWS_SECRET_ACCESS_KEY: "${secret_key}"
+        AWS_URL: "${url}"
+"#;
+
 const FAKE_MAILPIT_TRACK: &str = "1.0";
 const FAKE_MAILPIT_NEXT_TRACK: &str = "1.1";
 const FAKE_MAILPIT_ARTIFACT_VERSION: &str = "1.0.0-pv1";
@@ -66,23 +93,6 @@ const REDIS_ARTIFACT_VERSION: &str = "7.2.0-pv1";
 const RUSTFS_TRACK: &str = "1.0";
 const RUSTFS_ARTIFACT_VERSION: &str = "1.0.0-pv1";
 const POSTGRES_TRACK: &str = "16";
-const SETUP_DEFAULT_PHP_TRACK: &str = "8.5";
-const SETUP_DEFAULT_PHP_ARTIFACT_VERSION: &str = "8.5.0-pv1";
-const SETUP_DEFAULT_CADDY_TRACK: &str = "2";
-const SETUP_DEFAULT_CADDY_ARTIFACT_VERSION: &str = "2.11.4-pv1";
-const SETUP_DEFAULT_COMPOSER_TRACK: &str = "2";
-const SETUP_DEFAULT_COMPOSER_ARTIFACT_VERSION: &str = "2.8.0-pv1";
-const SETUP_DEFAULT_MYSQL_TRACK: &str = "8.4";
-const SETUP_DEFAULT_MYSQL_ARTIFACT_VERSION: &str = "8.4.0-pv1";
-const SETUP_DEFAULT_POSTGRES_TRACK: &str = "18";
-const SETUP_DEFAULT_POSTGRES_ARTIFACT_VERSION: &str = "18.0-pv1";
-const SETUP_DEFAULT_REDIS_TRACK: &str = "8.8";
-const SETUP_DEFAULT_REDIS_ARTIFACT_VERSION: &str = "8.8.0-pv1";
-const SETUP_DEFAULT_MAILPIT_TRACK: &str = "1";
-const SETUP_DEFAULT_MAILPIT_ARTIFACT_VERSION: &str = "1.27.0-pv1";
-const SETUP_DEFAULT_RUSTFS_TRACK: &str = "1";
-const SETUP_DEFAULT_RUSTFS_ARTIFACT_VERSION: &str = "1.0.0-pv1";
-const OFFLINE_TEST_MANIFEST_URL: &str = "https://127.0.0.1:9/manifest.json";
 const TEST_ARTIFACT_MANIFEST_URL: &str = "https://artifacts.example.test/manifest.json";
 const EMPTY_ARTIFACT_MANIFEST: &str = r#"
 {
@@ -92,68 +102,55 @@ const EMPTY_ARTIFACT_MANIFEST: &str = r#"
 }
 "#;
 
-const SETUP_DEFAULT_FIXTURES: &[SetupDefaultFixture] = &[
-    SetupDefaultFixture {
-        resource_name: "caddy",
-        track: SETUP_DEFAULT_CADDY_TRACK,
-        artifact_version: SETUP_DEFAULT_CADDY_ARTIFACT_VERSION,
-        executable_relative_path: "bin/caddy",
-    },
-    SetupDefaultFixture {
-        resource_name: "composer",
-        track: SETUP_DEFAULT_COMPOSER_TRACK,
-        artifact_version: SETUP_DEFAULT_COMPOSER_ARTIFACT_VERSION,
-        executable_relative_path: "composer.phar",
-    },
-    SetupDefaultFixture {
-        resource_name: "frankenphp",
-        track: SETUP_DEFAULT_PHP_TRACK,
-        artifact_version: SETUP_DEFAULT_PHP_ARTIFACT_VERSION,
-        executable_relative_path: "bin/frankenphp",
-    },
-    SetupDefaultFixture {
-        resource_name: "mailpit",
-        track: SETUP_DEFAULT_MAILPIT_TRACK,
-        artifact_version: SETUP_DEFAULT_MAILPIT_ARTIFACT_VERSION,
-        executable_relative_path: "bin/mailpit",
-    },
-    SetupDefaultFixture {
-        resource_name: "mysql",
-        track: SETUP_DEFAULT_MYSQL_TRACK,
-        artifact_version: SETUP_DEFAULT_MYSQL_ARTIFACT_VERSION,
-        executable_relative_path: "bin/mysqld",
-    },
-    SetupDefaultFixture {
-        resource_name: "php",
-        track: SETUP_DEFAULT_PHP_TRACK,
-        artifact_version: SETUP_DEFAULT_PHP_ARTIFACT_VERSION,
-        executable_relative_path: "bin/php",
-    },
-    SetupDefaultFixture {
-        resource_name: "postgres",
-        track: SETUP_DEFAULT_POSTGRES_TRACK,
-        artifact_version: SETUP_DEFAULT_POSTGRES_ARTIFACT_VERSION,
-        executable_relative_path: "bin/postgres",
-    },
-    SetupDefaultFixture {
-        resource_name: "redis",
-        track: SETUP_DEFAULT_REDIS_TRACK,
-        artifact_version: SETUP_DEFAULT_REDIS_ARTIFACT_VERSION,
-        executable_relative_path: "bin/redis-server",
-    },
-    SetupDefaultFixture {
-        resource_name: "rustfs",
-        track: SETUP_DEFAULT_RUSTFS_TRACK,
-        artifact_version: SETUP_DEFAULT_RUSTFS_ARTIFACT_VERSION,
-        executable_relative_path: "bin/rustfs",
-    },
+const DEFAULT_CADDY: SetupDefault = setup_default("caddy", "2", "2.11.4-pv1", "bin/caddy");
+const DEFAULT_COMPOSER: SetupDefault = setup_default("composer", "2", "2.8.0-pv1", "composer.phar");
+const DEFAULT_FRANKENPHP: SetupDefault =
+    setup_default("frankenphp", "8.5", "8.5.0-pv1", "bin/frankenphp");
+const DEFAULT_MAILPIT: SetupDefault = setup_default("mailpit", "1", "1.27.0-pv1", "bin/mailpit");
+const DEFAULT_MYSQL: SetupDefault = setup_default("mysql", "8.4", "8.4.0-pv1", "bin/mysqld");
+const DEFAULT_PHP: SetupDefault = setup_default("php", "8.5", "8.5.0-pv1", "bin/php");
+const DEFAULT_POSTGRES: SetupDefault = setup_default("postgres", "18", "18.0-pv1", "bin/postgres");
+const DEFAULT_REDIS: SetupDefault = setup_default("redis", "8.8", "8.8.0-pv1", "bin/redis-server");
+const DEFAULT_RUSTFS: SetupDefault = setup_default("rustfs", "1", "1.0.0-pv1", "bin/rustfs");
+
+const SETUP_DEFAULTS: [SetupDefault; 9] = [
+    DEFAULT_CADDY,
+    DEFAULT_COMPOSER,
+    DEFAULT_FRANKENPHP,
+    DEFAULT_MAILPIT,
+    DEFAULT_MYSQL,
+    DEFAULT_PHP,
+    DEFAULT_POSTGRES,
+    DEFAULT_REDIS,
+    DEFAULT_RUSTFS,
 ];
+
 #[derive(Clone, Copy, Debug)]
-struct SetupDefaultFixture {
+struct SetupDefault {
     resource_name: &'static str,
     track: &'static str,
     artifact_version: &'static str,
     executable_relative_path: &'static str,
+}
+
+const fn setup_default(
+    resource_name: &'static str,
+    track: &'static str,
+    artifact_version: &'static str,
+    executable_relative_path: &'static str,
+) -> SetupDefault {
+    SetupDefault {
+        resource_name,
+        track,
+        artifact_version,
+        executable_relative_path,
+    }
+}
+
+impl SetupDefault {
+    fn key(self) -> (&'static str, &'static str) {
+        (self.resource_name, self.track)
+    }
 }
 
 #[test]
@@ -254,11 +251,11 @@ async fn postgres_reconciliation_creates_database_allocation_and_renders_env() -
         )
     };
 
-    assert_with_normalized_postgres_runtime(
+    assert_postgres_snapshot(
         tempdir.path(),
         "postgres_reconciliation_creates_database_allocation_and_renders_env",
         snapshot,
-    )?;
+    );
     runtimes.cleanup().await?;
 
     Ok(())
@@ -544,11 +541,11 @@ async fn postgres_reconciliation_writes_tcp_only_runtime_config() -> Result<()> 
     runtimes.cleanup().await?;
 
     assert_eq!(data_config, runtime_config);
-    assert_with_normalized_postgres_runtime(
+    assert_postgres_snapshot(
         tempdir.path(),
         "postgres_reconciliation_writes_tcp_only_runtime_config",
         (runtime_config, arguments),
-    )?;
+    );
 
     Ok(())
 }
@@ -648,7 +645,7 @@ async fn postgres_restart_checks_edits_and_replaces_only_the_running_track() -> 
             .count(),
         2
     );
-    assert_with_normalized_postgres_runtime(
+    assert_postgres_snapshot(
         tempdir.path(),
         "postgres_restart_checks_edits_and_replaces_only_the_running_track",
         (
@@ -660,7 +657,7 @@ async fn postgres_restart_checks_edits_and_replaces_only_the_running_track() -> 
             not_installed,
             unknown,
         ),
-    )?;
+    );
 
     Ok(())
 }
@@ -811,11 +808,11 @@ async fn postgres_restart_refuses_a_config_check_that_does_not_finish() -> Resul
     connect_postgres_admin(port).await?.close().await;
     runtimes.cleanup().await?;
 
-    assert_with_normalized_postgres_runtime(
+    assert_postgres_snapshot(
         tempdir.path(),
         "postgres_restart_refuses_a_config_check_that_does_not_finish",
         failed,
-    )?;
+    );
 
     Ok(())
 }
@@ -843,7 +840,7 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
     ] {
         let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
         let catalog = if name == "mysql" {
-            RuntimeCatalog::for_manifest(OFFLINE_TEST_MANIFEST_URL)?
+            RuntimeCatalog::for_manifest(super::OFFLINE_MANIFEST_URL)?
                 .with_adapter(Arc::new(RecordingMysqlAdmin::default()).adapter()?)
         } else {
             RuntimeCatalog::production()?
@@ -853,24 +850,20 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
         let mut database = Database::open(&paths)?;
         let uninstalled = job_events(&paths, &queue, "restart", &scope, &catalog).await?;
 
-        let release = paths
-            .resources()
-            .join(name)
-            .join(track)
-            .join("releases/1.0.0-pv1");
         let gate = tempdir.path().join("start");
         write_fixture(&gate, "")?;
-        let fake = pv_fake::install_with_settings(
-            &release.join(executable),
-            persona,
-            FakeSettings {
-                start_pause: Some(Pause {
-                    until: gate.clone(),
-                }),
-                ..FakeSettings::default()
-            },
-        )?;
-        database.record_managed_resource_track_installed(name, track, "1.0.0-pv1", &release)?;
+        let fake = seed_release(&paths, name, track, "1.0.0-pv1", |release| {
+            pv_fake::install_with_settings(
+                &release.join(executable),
+                persona,
+                FakeSettings {
+                    start_pause: Some(Pause {
+                        until: gate.clone(),
+                    }),
+                    ..FakeSettings::default()
+                },
+            )
+        })?;
         let stopped = job_events(&paths, &queue, "restart", &scope, &catalog).await?;
         assert!(database.recent_jobs()?.is_empty());
 
@@ -1031,7 +1024,7 @@ async fn postgres_track_removal_preserves_user_config_except_when_pruning() -> R
     seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
     let config = resources::postgres_user_config(&paths, POSTGRES_TRACK);
     let mut database = Database::open(&paths)?;
-    let catalog = super::postgres_runtime_catalog(OFFLINE_TEST_MANIFEST_URL)?;
+    let catalog = super::postgres_runtime_catalog(super::OFFLINE_MANIFEST_URL)?;
     super::stop_undemanded_system_resource_runtimes(&paths, &catalog).await?;
     assert!(state::fs::path_is_file(&config)?);
 
@@ -1075,7 +1068,7 @@ async fn postgres_replacement_and_stop_do_not_wait_for_an_open_client() -> Resul
         &paths,
         "postgres",
         POSTGRES_TRACK,
-        &super::postgres_runtime_catalog(OFFLINE_TEST_MANIFEST_URL)?,
+        &super::postgres_runtime_catalog(super::OFFLINE_MANIFEST_URL)?,
         DaemonDownloadProgress::default(),
     )
     .await?;
@@ -1126,68 +1119,11 @@ async fn postgres_reconciliation_cleans_up_after_readiness_failure() -> Result<(
     );
     runtimes.cleanup().await?;
 
-    assert_with_normalized_postgres_runtime(
+    assert_postgres_snapshot(
         tempdir.path(),
         "postgres_reconciliation_cleans_up_after_readiness_failure",
         snapshot,
-    )?;
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn mailpit_reconciliation_records_smtp_and_dashboard_env() -> Result<()> {
-    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        r#"mailpit:
-  version: "1.0"
-  env:
-    MAIL_HOST: "${smtp_host}"
-    MAIL_PORT: "${smtp_port}"
-    MAILPIT_DASHBOARD: "${dashboard_url}"
-"#,
-    )?;
-    seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
-
-    mailpit_fixture_result(
-        &paths,
-        reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await,
-    )?;
-    let snapshot = {
-        let database = Database::open(&paths)?;
-        let runtime_states = database.runtime_observed_states()?;
-
-        assert_runtime_status(
-            &runtime_states,
-            FAKE_MAILPIT_TRACK,
-            RuntimeObservedStatus::Running,
-        );
-
-        (
-            read_dotenv(&project)?,
-            database.managed_resource_track("mailpit", FAKE_MAILPIT_TRACK)?,
-            database.assigned_ports()?,
-            runtime_states,
-        )
-    };
-
-    assert_with_normalized_runtime(
-        tempdir.path(),
-        "mailpit_reconciliation_records_smtp_and_dashboard_env",
-        snapshot,
-    )?;
-
-    write_project_config(
-        &project,
-        r#"env:
-  APP_URL: "${url}"
-"#,
-    )?;
-    reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
-    runtimes.cleanup().await?;
+    );
 
     Ok(())
 }
@@ -1215,26 +1151,21 @@ fn mailpit_process_spec_uses_persistent_database_and_disables_version_check() ->
 
     assert_eq!(
         spec.arguments,
-        vec![
-            "--smtp".to_string(),
-            "127.0.0.1:1025".to_string(),
-            "--listen".to_string(),
-            "127.0.0.1:8025".to_string(),
-            "--database".to_string(),
-            database_path.to_string(),
-            "--disable-version-check".to_string(),
-        ],
+        [
+            "--smtp",
+            "127.0.0.1:1025",
+            "--listen",
+            "127.0.0.1:8025",
+            "--database",
+            database_path.as_str(),
+            "--disable-version-check",
+        ]
     );
-    assert!(
-        path_exists(&context.data_dir)?,
-        "expected Mailpit data directory to be created before process start"
-    );
-
-    assert_with_normalized_runtime(
+    assert_runtime_snapshot(
         tempdir.path(),
         "mailpit_process_spec_uses_persistent_database_and_disables_version_check",
         (spec.arguments, path_exists(&context.data_dir)?),
-    )?;
+    );
 
     Ok(())
 }
@@ -1242,64 +1173,42 @@ fn mailpit_process_spec_uses_persistent_database_and_disables_version_check() ->
 #[tokio::test]
 async fn demanded_resource_starts_fake_multi_port_runtime_before_env_rendering() -> Result<()> {
     let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        r#"mailpit:
-  version: "1.0"
-  env:
-    MAIL_HOST: "${smtp_host}"
-    MAIL_PORT: "${smtp_port}"
-    MAILPIT_DASHBOARD: "${dashboard_url}"
-"#,
-    )?;
+    let project = link_mailpit_project(&paths, tempdir.path())?;
     seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
 
-    reconcile_with_mailpit(&paths, &project.id).await?;
-    let started_snapshot = {
+    let catalog = RuntimeCatalog::production()?;
+    let snapshot = || -> Result<_> {
         let database = Database::open(&paths)?;
-
-        (
+        Ok((
             read_dotenv(&project)?,
             database.managed_resource_track("mailpit", FAKE_MAILPIT_TRACK)?,
             database.assigned_ports()?,
             database.runtime_observed_states()?,
-        )
+        ))
     };
-
-    write_project_config(
-        &project,
-        r#"env:
-  APP_URL: "${url}"
-"#,
+    mailpit_fixture_result(
+        &paths,
+        reconcile_project_env(&paths, &project.id, &catalog).await,
     )?;
-    reconcile_with_mailpit(&paths, &project.id).await?;
-    let stopped_snapshot = {
-        let database = Database::open(&paths)?;
-
-        (
-            read_dotenv(&project)?,
-            database.managed_resource_track("mailpit", FAKE_MAILPIT_TRACK)?,
-            database.assigned_ports()?,
-            database.runtime_observed_states()?,
-        )
-    };
-    runtimes.cleanup().await?;
-
-    assert_with_normalized_runtime(
+    let started = snapshot()?;
+    assert_runtime_status(
+        &started.3,
+        FAKE_MAILPIT_TRACK,
+        RuntimeObservedStatus::Running,
+    );
+    assert_runtime_snapshot(
         tempdir.path(),
         "demanded_resource_starts_fake_multi_port_runtime_before_env_rendering",
-        started_snapshot,
-    )?;
-
-    assert_with_normalized_runtime(
+        started,
+    );
+    write_project_config(&project, NO_RESOURCES)?;
+    reconcile_project_env(&paths, &project.id, &catalog).await?;
+    assert_runtime_snapshot(
         tempdir.path(),
         "fake_multi_port_runtime_stops_when_project_demand_is_removed",
-        stopped_snapshot,
-    )?;
-
-    Ok(())
+        snapshot()?,
+    );
+    runtimes.cleanup().await
 }
 
 #[tokio::test]
@@ -1575,18 +1484,7 @@ async fn targeted_resource_reconciliation_isolates_project_allocation_failures()
 #[tokio::test]
 async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Result<()> {
     let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        r#"mailpit:
-  version: "1.0"
-  env:
-    MAIL_HOST: "${smtp_host}"
-    MAIL_PORT: "${smtp_port}"
-    MAILPIT_DASHBOARD: "${dashboard_url}"
-"#,
-    )?;
+    let project = link_mailpit_project(&paths, tempdir.path())?;
     seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
 
     reconcile_with_mailpit(&paths, &project.id).await?;
@@ -1627,8 +1525,7 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
         FAKE_MAILPIT_TRACK,
         "obsolete",
     )?;
-    let caddy_fixture = setup_default_fixture("caddy")?;
-    seed_setup_default_cached_fixture(&paths, tempdir.path(), &[caddy_fixture])?;
+    seed_setup_default_cached_fixture(&paths, tempdir.path(), &[DEFAULT_CADDY])?;
 
     let cleanup_snapshot = {
         let mut database = Database::open(&paths)?;
@@ -1674,11 +1571,11 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
         },
         "expected system cleanup to remove runtime files"
     );
-    assert_with_normalized_runtime(
+    assert_runtime_snapshot(
         tempdir.path(),
         "system_resource_reconciliation_stops_unlinked_project_runtime",
         cleanup_snapshot,
-    )?;
+    );
     runtimes.cleanup().await?;
 
     Ok(())
@@ -1689,77 +1586,18 @@ async fn system_reconciliation_installs_desired_setup_defaults_without_starting_
 -> Result<()> {
     let (tempdir, paths) = test_home()?;
 
-    seed_setup_default_cached_fixture(&paths, tempdir.path(), SETUP_DEFAULT_FIXTURES)?;
+    seed_setup_default_cached_fixture(&paths, tempdir.path(), &SETUP_DEFAULTS)?;
     let mut database = Database::open(&paths)?;
-    let setup_default_tracks = setup_default_tracks();
+    let setup_default_tracks = SETUP_DEFAULTS.map(SetupDefault::key);
     record_desired_setup_tracks(&mut database, &setup_default_tracks)?;
-    let mut catalog = RuntimeCatalog::production()?;
-    catalog.install_options.manifest_url = OFFLINE_TEST_MANIFEST_URL.to_string();
+    let catalog = offline_catalog()?;
 
     super::reconcile_system_resources_with_catalog(&paths, &mut database, &catalog).await?;
 
-    let tracks = database.managed_resource_tracks()?;
-    for (resource_name, track) in setup_default_tracks {
-        let record = find_managed_resource_track(&tracks, resource_name, track)?;
-
-        assert_eq!(
-            record.desired_state,
-            state::ManagedResourceDesiredState::Installed
-        );
-        assert!(
-            record.installed_version.is_some(),
-            "expected {resource_name} {track} to record an installed artifact version"
-        );
-        let Some(current_artifact_path) = &record.current_artifact_path else {
-            bail!("expected {resource_name} {track} to record a current artifact path");
-        };
-        assert!(
-            path_exists(current_artifact_path)?,
-            "expected installed artifact path `{current_artifact_path}` to exist"
-        );
+    for fixture in SETUP_DEFAULTS {
+        assert_default_install(&database, fixture.key(), Some(fixture.artifact_version))?;
     }
-
-    assert!(
-        database.assigned_ports()?.is_empty(),
-        "setup default installs must not assign runtime ports"
-    );
-    let runtime_states = database.runtime_observed_states()?;
-    for (resource_name, track) in [
-        ("mailpit", SETUP_DEFAULT_MAILPIT_TRACK),
-        ("mysql", SETUP_DEFAULT_MYSQL_TRACK),
-        ("postgres", SETUP_DEFAULT_POSTGRES_TRACK),
-        ("redis", SETUP_DEFAULT_REDIS_TRACK),
-        ("rustfs", SETUP_DEFAULT_RUSTFS_TRACK),
-    ] {
-        assert!(
-            !runtime_has_status_for_resource(
-                &runtime_states,
-                resource_name,
-                track,
-                RuntimeObservedStatus::Running,
-            ),
-            "setup default install unexpectedly started {resource_name}"
-        );
-        assert!(
-            !runtime_has_status_for_resource(
-                &runtime_states,
-                resource_name,
-                track,
-                RuntimeObservedStatus::Failed,
-            ),
-            "setup default install unexpectedly failed runtime state for {resource_name}"
-        );
-        assert_eq!(
-            runtime_files_exist_for_resource(&paths, resource_name, track)?,
-            RuntimeFilePresence {
-                metadata: false,
-                config: false,
-            },
-            "setup default install unexpectedly wrote runtime files for {resource_name}"
-        );
-    }
-
-    Ok(())
+    assert_no_default_runtimes(&database, &paths, &setup_default_tracks)
 }
 
 #[test]
@@ -1769,10 +1607,9 @@ async fn system_reconciliation_installs_desired_setup_defaults_without_starting_
 )]
 fn system_setup_default_downloads_are_parallel_and_bounded_at_four() -> Result<()> {
     let (tempdir, paths) = test_home()?;
-    let (manifest, archives) =
-        remote_setup_default_fixtures(tempdir.path(), SETUP_DEFAULT_FIXTURES)?;
+    let (manifest, archives) = remote_setup_default_fixtures(tempdir.path(), &SETUP_DEFAULTS)?;
     let mut database = Database::open(&paths)?;
-    record_desired_setup_tracks(&mut database, &setup_default_tracks())?;
+    record_desired_setup_tracks(&mut database, &SETUP_DEFAULTS.map(SetupDefault::key))?;
     let catalog = RuntimeCatalog::production()?;
     let installs = super::missing_desired_resource_installs(&database, &catalog)?;
     let install_options = catalog.install_options.clone();
@@ -1841,24 +1678,15 @@ fn system_setup_default_downloads_are_parallel_and_bounded_at_four() -> Result<(
 fn setup_default_download_failures_follow_original_plan_order() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let fixtures = [
-        setup_default_fixture("caddy")?,
-        setup_default_fixture("php")?,
-        setup_default_fixture("frankenphp")?,
-        setup_default_fixture("mysql")?,
-        setup_default_fixture("redis")?,
+        DEFAULT_CADDY,
+        DEFAULT_PHP,
+        DEFAULT_FRANKENPHP,
+        DEFAULT_MYSQL,
+        DEFAULT_REDIS,
     ];
     let (manifest, _archives) = remote_setup_default_fixtures(tempdir.path(), &fixtures)?;
     let mut database = Database::open(&paths)?;
-    record_desired_setup_tracks(
-        &mut database,
-        &[
-            ("caddy", SETUP_DEFAULT_CADDY_TRACK),
-            ("php", SETUP_DEFAULT_PHP_TRACK),
-            ("frankenphp", SETUP_DEFAULT_PHP_TRACK),
-            ("mysql", SETUP_DEFAULT_MYSQL_TRACK),
-            ("redis", SETUP_DEFAULT_REDIS_TRACK),
-        ],
-    )?;
+    record_desired_setup_tracks(&mut database, &fixtures.map(SetupDefault::key))?;
     let mut catalog = RuntimeCatalog::production()?;
     catalog.install_options.manifest_url = TEST_ARTIFACT_MANIFEST_URL.to_owned();
     let installs = super::missing_desired_resource_installs(&database, &catalog)?;
@@ -1938,10 +1766,7 @@ fn failure_only_setup_plan_does_not_fetch_manifest() -> Result<()> {
 fn manifest_failure_does_not_hide_existing_setup_plan_failure() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    record_desired_setup_tracks(
-        &mut database,
-        &[("unsupported", "1"), ("redis", SETUP_DEFAULT_REDIS_TRACK)],
-    )?;
+    record_desired_setup_tracks(&mut database, &[("unsupported", "1"), DEFAULT_REDIS.key()])?;
     let catalog = RuntimeCatalog::production()?;
     let installs = super::missing_desired_resource_installs(&database, &catalog)?;
     drop(database);
@@ -1977,28 +1802,18 @@ fn manifest_failure_does_not_hide_existing_setup_plan_failure() -> Result<()> {
 #[tokio::test]
 async fn system_reconciliation_upserts_and_installs_caddy_for_existing_state() -> Result<()> {
     let (tempdir, paths) = test_home()?;
-    let caddy_fixture = setup_default_fixture("caddy")?;
 
-    seed_setup_default_cached_fixture(&paths, tempdir.path(), &[caddy_fixture])?;
+    seed_setup_default_cached_fixture(&paths, tempdir.path(), &[DEFAULT_CADDY])?;
     let mut database = Database::open(&paths)?;
-    let mut catalog = RuntimeCatalog::production()?;
-    catalog.install_options.manifest_url = OFFLINE_TEST_MANIFEST_URL.to_string();
+    let catalog = offline_catalog()?;
 
     super::reconcile_system_resources_with_catalog(&paths, &mut database, &catalog).await?;
 
-    let record = database.managed_resource_track("caddy", SETUP_DEFAULT_CADDY_TRACK)?;
-    assert_eq!(
-        record.desired_state,
-        state::ManagedResourceDesiredState::Installed
-    );
-    assert_eq!(
-        record.installed_version.as_deref(),
-        Some(SETUP_DEFAULT_CADDY_ARTIFACT_VERSION)
-    );
-    let Some(current_artifact_path) = record.current_artifact_path else {
-        bail!("expected Caddy to record a current artifact path");
-    };
-    assert!(path_exists(&current_artifact_path)?);
+    assert_default_install(
+        &database,
+        DEFAULT_CADDY.key(),
+        Some(DEFAULT_CADDY.artifact_version),
+    )?;
     assert!(database.assigned_ports()?.is_empty());
 
     Ok(())
@@ -2012,8 +1827,7 @@ async fn system_reconciliation_job_records_missing_gateway_when_caddy_install_fa
 
     seed_setup_default_cached_fixture(&paths, tempdir.path(), &[])?;
 
-    let mut catalog = RuntimeCatalog::production()?;
-    catalog.install_options.manifest_url = OFFLINE_TEST_MANIFEST_URL.to_string();
+    let catalog = offline_catalog()?;
     let result = crate::jobs::run_background_reconciliation_job(
         paths.clone(),
         &gateway_listeners,
@@ -2041,13 +1855,7 @@ async fn system_reconciliation_job_records_missing_gateway_when_caddy_install_fa
     assert_eq!(job.status, JobStatus::Failed);
     assert_eq!(job.error.as_deref(), Some(error_message.as_str()));
 
-    let caddy_record = database.managed_resource_track("caddy", SETUP_DEFAULT_CADDY_TRACK)?;
-    assert_eq!(
-        caddy_record.desired_state,
-        state::ManagedResourceDesiredState::Installed
-    );
-    assert!(caddy_record.installed_version.is_none());
-    assert!(caddy_record.current_artifact_path.is_none());
+    assert_default_install(&database, DEFAULT_CADDY.key(), None)?;
     let states = database.runtime_observed_states()?;
     assert!(
         states
@@ -2073,20 +1881,12 @@ async fn system_reconciliation_job_records_missing_gateway_when_caddy_install_fa
 async fn system_reconciliation_rejects_incomplete_php_default_pair_without_partial_install()
 -> Result<()> {
     let (tempdir, paths) = test_home()?;
-    let php_fixture = setup_default_fixture("php")?;
 
-    let caddy_fixture = setup_default_fixture("caddy")?;
-    seed_setup_default_cached_fixture(&paths, tempdir.path(), &[caddy_fixture, php_fixture])?;
+    seed_setup_default_cached_fixture(&paths, tempdir.path(), &[DEFAULT_CADDY, DEFAULT_PHP])?;
     let mut database = Database::open(&paths)?;
-    record_desired_setup_tracks(
-        &mut database,
-        &[
-            ("frankenphp", SETUP_DEFAULT_PHP_TRACK),
-            ("php", SETUP_DEFAULT_PHP_TRACK),
-        ],
-    )?;
-    let mut catalog = RuntimeCatalog::production()?;
-    catalog.install_options.manifest_url = OFFLINE_TEST_MANIFEST_URL.to_string();
+    let pair = [DEFAULT_FRANKENPHP.key(), DEFAULT_PHP.key()];
+    record_desired_setup_tracks(&mut database, &pair)?;
+    let catalog = offline_catalog()?;
 
     let result =
         super::reconcile_system_resources_with_catalog(&paths, &mut database, &catalog).await;
@@ -2098,32 +1898,11 @@ async fn system_reconciliation_rejects_incomplete_php_default_pair_without_parti
     };
 
     assert_eq!(resource, "frankenphp");
-    let tracks = database.managed_resource_tracks()?;
-    for resource_name in ["frankenphp", "php"] {
-        let record = find_managed_resource_track(&tracks, resource_name, SETUP_DEFAULT_PHP_TRACK)?;
-
-        assert_eq!(
-            record.desired_state,
-            state::ManagedResourceDesiredState::Installed
-        );
-        assert!(
-            record.installed_version.is_none(),
-            "failed PHP pair install must not record {resource_name} as installed"
-        );
-        assert!(
-            record.current_artifact_path.is_none(),
-            "failed PHP pair install must not record a current path for {resource_name}"
-        );
+    for track in pair {
+        assert_default_install(&database, track, None)?;
     }
-    assert!(
-        database.assigned_ports()?.is_empty(),
-        "failed setup default install must not assign runtime ports"
-    );
-    assert!(
-        database.runtime_observed_states()?.is_empty(),
-        "failed setup default install must not start or observe runtime processes"
-    );
-
+    assert!(database.assigned_ports()?.is_empty());
+    assert!(database.runtime_observed_states()?.is_empty());
     Ok(())
 }
 
@@ -2132,17 +1911,14 @@ async fn system_reconciliation_job_fails_unsupported_manifest_track_without_part
 -> Result<()> {
     let gateway_listeners = test_gateway_listeners()?;
     let (tempdir, paths) = test_home()?;
-    let mysql_fixture = setup_default_fixture("mysql")?;
     let unsupported_track = "9.9";
 
-    let caddy_fixture = setup_default_fixture("caddy")?;
-    seed_setup_default_cached_fixture(&paths, tempdir.path(), &[caddy_fixture, mysql_fixture])?;
+    seed_setup_default_cached_fixture(&paths, tempdir.path(), &[DEFAULT_CADDY, DEFAULT_MYSQL])?;
     let mut database = Database::open(&paths)?;
     record_desired_setup_tracks(&mut database, &[("mysql", unsupported_track)])?;
     drop(database);
 
-    let mut catalog = RuntimeCatalog::production()?;
-    catalog.install_options.manifest_url = OFFLINE_TEST_MANIFEST_URL.to_string();
+    let catalog = offline_catalog()?;
     let result = crate::jobs::run_background_reconciliation_job(
         paths.clone(),
         &gateway_listeners,
@@ -2177,50 +1953,28 @@ async fn system_reconciliation_job_fails_unsupported_manifest_track_without_part
 
     assert_eq!(job.status, JobStatus::Failed);
     assert_eq!(job.error.as_deref(), Some(error_message.as_str()));
-    let tracks = database.managed_resource_tracks()?;
-    let record = find_managed_resource_track(&tracks, "mysql", unsupported_track)?;
-
-    assert_eq!(
-        record.desired_state,
-        state::ManagedResourceDesiredState::Installed
-    );
-    assert!(
-        record.installed_version.is_none(),
-        "failed mysql install must not record an installed artifact version"
-    );
-    assert!(
-        record.current_artifact_path.is_none(),
-        "failed mysql install must not record a current artifact path"
-    );
-
-    Ok(())
+    assert_default_install(&database, ("mysql", unsupported_track), None)
 }
 
 #[tokio::test]
 async fn system_reconciliation_continues_independent_setup_defaults_after_failures() -> Result<()> {
     let (tempdir, paths) = test_home()?;
-    let mysql_fixture = setup_default_fixture("mysql")?;
-    let redis_fixture = setup_default_fixture("redis")?;
     let unsupported_track = "1";
     let missing_mysql_track = "9.9";
 
-    let caddy_fixture = setup_default_fixture("caddy")?;
     seed_setup_default_cached_fixture(
         &paths,
         tempdir.path(),
-        &[caddy_fixture, mysql_fixture, redis_fixture],
+        &[DEFAULT_CADDY, DEFAULT_MYSQL, DEFAULT_REDIS],
     )?;
     let mut database = Database::open(&paths)?;
-    record_desired_setup_tracks(
-        &mut database,
-        &[
-            ("mysql", missing_mysql_track),
-            ("redis", SETUP_DEFAULT_REDIS_TRACK),
-            ("unsupported", unsupported_track),
-        ],
-    )?;
-    let mut catalog = RuntimeCatalog::production()?;
-    catalog.install_options.manifest_url = OFFLINE_TEST_MANIFEST_URL.to_string();
+    let tracks = [
+        ("mysql", missing_mysql_track),
+        DEFAULT_REDIS.key(),
+        ("unsupported", unsupported_track),
+    ];
+    record_desired_setup_tracks(&mut database, &tracks)?;
+    let catalog = offline_catalog()?;
 
     let result =
         super::reconcile_system_resources_with_catalog(&paths, &mut database, &catalog).await;
@@ -2235,92 +1989,21 @@ async fn system_reconciliation_continues_independent_setup_defaults_after_failur
     ]
     "###);
 
-    let tracks = database.managed_resource_tracks()?;
-    let redis_record = find_managed_resource_track(&tracks, "redis", SETUP_DEFAULT_REDIS_TRACK)?;
-    assert!(
-        redis_record.installed_version.is_some(),
-        "successful independent setup default must still record an installed artifact version"
-    );
-    let Some(redis_artifact_path) = &redis_record.current_artifact_path else {
-        bail!("successful independent setup default must record a current artifact path");
-    };
-    assert!(
-        path_exists(redis_artifact_path)?,
-        "expected installed redis artifact path `{redis_artifact_path}` to exist"
-    );
-
-    for (resource_name, track) in [
-        ("mysql", missing_mysql_track),
-        ("unsupported", unsupported_track),
-    ] {
-        let record = find_managed_resource_track(&tracks, resource_name, track)?;
-
-        assert!(
-            record.installed_version.is_none(),
-            "failed setup default must not record {resource_name} as installed"
-        );
-        assert!(
-            record.current_artifact_path.is_none(),
-            "failed setup default must not record a current path for {resource_name}"
-        );
-    }
-
-    assert!(
-        database.assigned_ports()?.is_empty(),
-        "setup default installs must not assign runtime ports"
-    );
-    let runtime_states = database.runtime_observed_states()?;
-    for (resource_name, track) in [
-        ("mysql", missing_mysql_track),
-        ("redis", SETUP_DEFAULT_REDIS_TRACK),
-    ] {
-        assert!(
-            !runtime_has_status_for_resource(
-                &runtime_states,
-                resource_name,
-                track,
-                RuntimeObservedStatus::Running,
-            ),
-            "setup default install unexpectedly started {resource_name}"
-        );
-        assert!(
-            !runtime_has_status_for_resource(
-                &runtime_states,
-                resource_name,
-                track,
-                RuntimeObservedStatus::Failed,
-            ),
-            "setup default install unexpectedly failed runtime state for {resource_name}"
-        );
-        assert_eq!(
-            runtime_files_exist_for_resource(&paths, resource_name, track)?,
-            RuntimeFilePresence {
-                metadata: false,
-                config: false,
-            },
-            "setup default install unexpectedly wrote runtime files for {resource_name}"
-        );
-    }
-
-    Ok(())
+    assert_default_install(
+        &database,
+        DEFAULT_REDIS.key(),
+        Some(DEFAULT_REDIS.artifact_version),
+    )?;
+    assert_default_install(&database, ("mysql", missing_mysql_track), None)?;
+    assert_default_install(&database, ("unsupported", unsupported_track), None)?;
+    assert_no_default_runtimes(&database, &paths, &tracks)
 }
 
 #[tokio::test]
 async fn demanded_resource_reassigns_persisted_port_when_non_pv_listener_occupies_it() -> Result<()>
 {
     let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        r#"mailpit:
-  version: "1.0"
-  env:
-    MAIL_HOST: "${smtp_host}"
-    MAIL_PORT: "${smtp_port}"
-    MAILPIT_DASHBOARD: "${dashboard_url}"
-"#,
-    )?;
+    let project = link_mailpit_project(&paths, tempdir.path())?;
     let [stale_smtp_port, stale_dashboard_port] =
         seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
     let _stale_smtp_guard = TcpListener::bind(("127.0.0.1", stale_smtp_port))?;
@@ -2372,117 +2055,65 @@ async fn demanded_resource_reassigns_persisted_port_when_non_pv_listener_occupie
         FAKE_MAILPIT_TRACK,
         RuntimeObservedStatus::Running,
     );
-    assert_with_normalized_runtime(
+    assert_runtime_snapshot(
         tempdir.path(),
         "demanded_resource_reassigns_persisted_port_when_non_pv_listener_occupies_it",
         reassign_snapshot,
-    )?;
+    );
 
     Ok(())
 }
 
 #[tokio::test]
-async fn rustfs_reconciliation_creates_bucket_and_renders_env() -> Result<()> {
+async fn rustfs_reconciliation_creates_and_repairs_bucket_and_preserves_env() -> Result<()> {
     let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project_with_rustfs_bucket_env(&paths, &tempdir.path().join("project"))?;
     seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
     reserve_available_rustfs_ports(&paths)?;
 
     reconcile_with_rustfs(&paths, &project.id).await?;
-    let snapshot = {
-        let database = Database::open(&paths)?;
-        let allocations = database.resource_allocations(&project.id, "rustfs")?;
-        let Some(allocation) = allocations.first() else {
-            bail!("RustFS reconciliation did not record an allocation");
-        };
-
+    let database = Database::open(&paths)?;
+    let initial = database.resource_allocations(&project.id, "rustfs")?;
+    let [allocation] = initial.as_slice() else {
+        bail!("expected one RustFS allocation: {initial:?}");
+    };
+    let bucket = &allocation.generated_name;
+    assert_runtime_snapshot(
+        tempdir.path(),
+        "rustfs_reconciliation_creates_bucket_and_renders_env",
         (
             read_dotenv(&project)?,
             database.managed_resource_track("rustfs", RUSTFS_TRACK)?,
-            rustfs_bucket_exists(&paths, &allocation.generated_name).await?,
-            allocations,
+            rustfs_bucket_exists(&paths, bucket).await?,
+            &initial,
             database.assigned_ports()?,
             database.runtime_observed_states()?,
-        )
-    };
+        ),
+    );
 
-    write_project_config(
-        &project,
-        r#"env:
-  APP_URL: "${url}"
-"#,
-    )?;
-    runtimes.cleanup().await?;
-
-    assert_with_normalized_runtime(
-        tempdir.path(),
-        "rustfs_reconciliation_creates_bucket_and_renders_env",
-        snapshot,
-    )?;
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn rustfs_ready_allocation_reconciliation_repairs_missing_bucket_and_preserves_env()
--> Result<()> {
-    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-    let project = link_project_with_rustfs_bucket_env(&paths, &tempdir.path().join("project"))?;
-    seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
-    reserve_available_rustfs_ports(&paths)?;
-
-    reconcile_with_rustfs(&paths, &project.id).await?;
-    let (bucket, allocation_env_before) = {
-        let database = Database::open(&paths)?;
-        let allocations = database.resource_allocations(&project.id, "rustfs")?;
-        let Some(allocation) = allocations.first() else {
-            bail!("RustFS reconciliation did not record an allocation");
-        };
-
-        (allocation.generated_name.clone(), allocation.env.clone())
-    };
     // Deleting the bucket directly also verifies that reconciliation left it empty.
     rustfs_client(&paths)?
         .delete_bucket()
-        .bucket(&bucket)
+        .bucket(bucket)
         .send()
         .await?;
-
     reconcile_with_rustfs(&paths, &project.id).await?;
-    let snapshot = {
-        let database = Database::open(&paths)?;
-        let allocations = database.resource_allocations(&project.id, "rustfs")?;
-        let Some(allocation) = allocations.first() else {
-            bail!("RustFS reconciliation did not preserve an allocation");
-        };
-
-        assert_eq!(
-            allocation.env, allocation_env_before,
-            "Ready RustFS allocation env should not change during drift repair"
-        );
-
-        (
-            read_dotenv(&project)?,
-            allocations,
-            rustfs_bucket_exists(&paths, &bucket).await?,
-        )
+    let repaired = database.resource_allocations(&project.id, "rustfs")?;
+    let [after] = repaired.as_slice() else {
+        bail!("expected one repaired RustFS allocation: {repaired:?}");
     };
-
-    write_project_config(
-        &project,
-        r#"env:
-  APP_URL: "${url}"
-"#,
-    )?;
-    runtimes.cleanup().await?;
-
-    assert_with_normalized_runtime(
+    assert_eq!(allocation.env, after.env);
+    assert_eq!(allocation.generated_name, after.generated_name);
+    assert_runtime_snapshot(
         tempdir.path(),
         "rustfs_ready_allocation_reconciliation_repairs_missing_bucket_and_preserves_env",
-        snapshot,
-    )?;
-
-    Ok(())
+        (
+            read_dotenv(&project)?,
+            repaired,
+            rustfs_bucket_exists(&paths, bucket).await?,
+        ),
+    );
+    runtimes.cleanup().await
 }
 
 #[tokio::test]
@@ -2518,9 +2149,8 @@ async fn rustfs_port_reassignment_renders_current_endpoint_for_ready_allocation(
 
         (allocation.generated_name.clone(), endpoint)
     };
-    stop_recorded_rustfs_runtime(&paths).await?;
-    let _port_guards =
-        bind_loopback_ports_when_available([initial_api_port, initial_console_port]).await?;
+    stop_recorded_runtime(&paths, "rustfs", RUSTFS_TRACK).await?;
+    let _port_guards = occupy_ports(&[initial_api_port, initial_console_port]).await?;
 
     reconcile_project_env(&paths, &project.id, &catalog).await?;
     let snapshot = {
@@ -2552,18 +2182,12 @@ async fn rustfs_port_reassignment_renders_current_endpoint_for_ready_allocation(
             !allocation.env.contains_key("endpoint"),
             "Ready allocation env should not persist resource-level endpoint values"
         );
-        assert!(
-            dotenv.contains(&format!("S3_ENDPOINT={current_endpoint}")),
-            "resource-level endpoint should render from current RustFS resource env"
-        );
-        assert!(
-            dotenv.contains(&format!("AWS_ENDPOINT={current_endpoint}")),
-            "allocation endpoint should render from current RustFS resource env"
-        );
-        assert!(
-            dotenv.contains(&format!("AWS_URL={current_endpoint}")),
-            "allocation URL should render from current RustFS resource env"
-        );
+        for name in ["S3_ENDPOINT", "AWS_ENDPOINT", "AWS_URL"] {
+            assert!(
+                dotenv.contains(&format!("{name}={current_endpoint}")),
+                "{name} must use the current RustFS endpoint"
+            );
+        }
 
         (
             dotenv,
@@ -2574,19 +2198,13 @@ async fn rustfs_port_reassignment_renders_current_endpoint_for_ready_allocation(
         )
     };
 
-    write_project_config(
-        &project,
-        r#"env:
-  APP_URL: "${url}"
-"#,
-    )?;
     runtimes.cleanup().await?;
 
-    assert_with_normalized_runtime(
+    assert_runtime_snapshot(
         tempdir.path(),
         "rustfs_port_reassignment_renders_current_endpoint_for_ready_allocation",
         snapshot,
-    )?;
+    );
 
     Ok(())
 }
@@ -2630,11 +2248,11 @@ async fn rustfs_allocation_failure_preserves_project_env_and_records_failed_runt
             .any(|state| state.status == RuntimeObservedStatus::Failed),
         "allocation failure should record a failed RustFS runtime"
     );
-    assert_with_normalized_runtime(
+    assert_runtime_snapshot(
         tempdir.path(),
         "rustfs_allocation_failure_preserves_project_env_and_records_failed_runtime",
         snapshot,
-    )?;
+    );
     runtimes.cleanup().await?;
 
     Ok(())
@@ -2672,7 +2290,7 @@ async fn failed_ready_allocation_rechecks_block_unrelated_resource_env_refresh()
         seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
         seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
         reserve_available_rustfs_ports(&paths)?;
-        let catalog = super::rustfs_runtime_catalog(OFFLINE_TEST_MANIFEST_URL)?
+        let catalog = super::rustfs_runtime_catalog(super::OFFLINE_MANIFEST_URL)?
             .with_adapter(super::MailpitRuntimeAdapter);
         let mut database = Database::open(&paths)?;
         let capture = || -> Result<_> {
@@ -2729,7 +2347,7 @@ async fn failed_ready_allocation_rechecks_block_unrelated_resource_env_refresh()
             let initial = capture()?;
             let bucket = initial.0.iter().find(|allocation| allocation.allocation_name == "uploads")
                 .ok_or_else(|| anyhow!("missing uploads allocation"))?.generated_name.clone();
-            stop_recorded_rustfs_runtime(&paths).await?;
+            stop_recorded_runtime(&paths, "rustfs", RUSTFS_TRACK).await?;
             seed_auth_rejecting_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
             if mode == "recording" {
                 state::testing::transaction(&mut database, |transaction| transaction.execute_batch(&format!(
@@ -2861,7 +2479,7 @@ async fn failed_ready_allocation_rechecks_block_unrelated_resource_env_refresh()
                      DROP TRIGGER reject_unrelated_observation_update;",
                 )
             })?;
-            stop_recorded_rustfs_runtime(&paths).await?;
+            stop_recorded_runtime(&paths, "rustfs", RUSTFS_TRACK).await?;
             // The fake keeps buckets in memory, so the restarted runtime has lost the bucket and
             // this reconciliation must repair it.
             seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
@@ -2914,41 +2532,15 @@ async fn rustfs_runtime_receives_private_credentials_without_persisting_them() -
     reconcile_with_rustfs(&paths, &project.id).await?;
     // The fake checks every request's signature against the keys it was started with, so the
     // allocation succeeding proves PV passed the runtime its recorded keys.
-    let first_snapshot = rustfs_runtime_credential_snapshot(&paths, &project.id)?;
-    assert_runtime_metadata_omits_credentials(&first_snapshot)?;
-    assert_rustfs_runtime_uses_supported_arguments(&first_snapshot);
+    let first_snapshot = rustfs_runtime_credential_snapshot(&paths)?;
 
-    write_project_config(
-        &project,
-        r#"env:
-  APP_URL: "${url}"
-"#,
-    )?;
+    write_project_config(&project, NO_RESOURCES)?;
     reconcile_with_rustfs(&paths, &project.id).await?;
     reserve_available_rustfs_ports(&paths)?;
 
-    write_project_config(
-        &project,
-        r#"rustfs:
-  version: "1.0"
-  env:
-    S3_ENDPOINT: "${endpoint}"
-    S3_ACCESS_KEY: "${access_key}"
-    S3_SECRET_KEY: "${secret_key}"
-  allocations:
-    uploads:
-      env:
-        AWS_BUCKET: "${bucket}"
-        AWS_ENDPOINT: "${endpoint}"
-        AWS_ACCESS_KEY_ID: "${access_key}"
-        AWS_SECRET_ACCESS_KEY: "${secret_key}"
-        AWS_URL: "${url}"
-"#,
-    )?;
+    write_project_config(&project, RUSTFS_BUCKET)?;
     reconcile_with_rustfs(&paths, &project.id).await?;
-    let restarted_snapshot = rustfs_runtime_credential_snapshot(&paths, &project.id)?;
-    assert_runtime_metadata_omits_credentials(&restarted_snapshot)?;
-    assert_rustfs_runtime_uses_supported_arguments(&restarted_snapshot);
+    let restarted_snapshot = rustfs_runtime_credential_snapshot(&paths)?;
     assert_eq!(
         first_snapshot.recorded_access_key, restarted_snapshot.recorded_access_key,
         "RustFS access key should remain stable from recorded context"
@@ -2958,19 +2550,13 @@ async fn rustfs_runtime_receives_private_credentials_without_persisting_them() -
         "RustFS secret key should remain stable from recorded context"
     );
 
-    write_project_config(
-        &project,
-        r#"env:
-  APP_URL: "${url}"
-"#,
-    )?;
     runtimes.cleanup().await?;
 
-    assert_with_normalized_runtime(
+    assert_runtime_snapshot(
         tempdir.path(),
         "rustfs_runtime_receives_private_credentials_without_persisting_them",
         (first_snapshot, restarted_snapshot),
-    )?;
+    );
 
     Ok(())
 }
@@ -3019,18 +2605,7 @@ async fn adopted_resource_keeps_the_short_readiness_timeout() -> Result<()> {
 async fn demanded_resource_records_failed_runtime_when_readiness_fails_before_env_rendering()
 -> Result<()> {
     let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        r#"mailpit:
-  version: "1.0"
-  env:
-    MAIL_HOST: "${smtp_host}"
-    MAIL_PORT: "${smtp_port}"
-    MAILPIT_DASHBOARD: "${dashboard_url}"
-"#,
-    )?;
+    let project = link_mailpit_project(&paths, tempdir.path())?;
     seed_unready_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
 
     let result = reconcile_with_unready_mailpit(&paths, &project.id).await;
@@ -3062,11 +2637,11 @@ async fn demanded_resource_records_failed_runtime_when_readiness_fails_before_en
         },
         "expected readiness failure cleanup to remove runtime files"
     );
-    assert_with_normalized_runtime(
+    assert_runtime_snapshot(
         tempdir.path(),
         "demanded_resource_records_failed_runtime_when_readiness_fails_before_env_rendering",
         failure_snapshot,
-    )?;
+    );
     runtimes.cleanup().await?;
 
     Ok(())
@@ -3126,18 +2701,7 @@ mailpit:
 #[tokio::test]
 async fn demanded_resource_cleans_runtime_files_when_process_exits_after_readiness() -> Result<()> {
     let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        r#"mailpit:
-  version: "1.0"
-  env:
-    MAIL_HOST: "${smtp_host}"
-    MAIL_PORT: "${smtp_port}"
-    MAILPIT_DASHBOARD: "${dashboard_url}"
-"#,
-    )?;
+    let project = link_mailpit_project(&paths, tempdir.path())?;
     seed_fast_exit_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
 
     let result = reconcile_with_mailpit(&paths, &project.id).await;
@@ -3182,11 +2746,11 @@ async fn demanded_resource_cleans_runtime_files_when_process_exits_after_readine
         ),
         "expected fast-exit failure cleanup to release the runtime's monitor"
     );
-    assert_with_normalized_runtime(
+    assert_runtime_snapshot(
         tempdir.path(),
         "demanded_resource_cleans_runtime_files_when_process_exits_after_readiness",
         failure_snapshot,
-    )?;
+    );
     runtimes.cleanup().await?;
 
     Ok(())
@@ -3200,8 +2764,7 @@ async fn system_reconciliation_preserves_removed_demanded_tracks() -> Result<()>
         ("frankenphp", "php"),
     ] {
         let (tempdir, paths) = test_home()?;
-        let caddy_fixture = setup_default_fixture("caddy")?;
-        seed_setup_default_cached_fixture(&paths, tempdir.path(), &[caddy_fixture])?;
+        seed_setup_default_cached_fixture(&paths, tempdir.path(), &[DEFAULT_CADDY])?;
         let mut database = Database::open(&paths)?;
         let before = database.record_managed_resource_track_removal_intent(
             resource_name,
@@ -3243,18 +2806,7 @@ async fn system_reconciliation_preserves_removed_demanded_tracks() -> Result<()>
 #[tokio::test]
 async fn demanded_removed_track_fails_without_starting_runtime() -> Result<()> {
     let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        r#"mailpit:
-  version: "1.0"
-  env:
-    MAIL_HOST: "${smtp_host}"
-    MAIL_PORT: "${smtp_port}"
-    MAILPIT_DASHBOARD: "${dashboard_url}"
-"#,
-    )?;
+    let project = link_mailpit_project(&paths, tempdir.path())?;
     seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
     {
         let mut database = Database::open(&paths)?;
@@ -3282,12 +2834,7 @@ async fn demanded_removed_track_fails_without_starting_runtime() -> Result<()> {
     };
 
     if result.is_ok() {
-        write_project_config(
-            &project,
-            r#"env:
-  APP_URL: "${url}"
-"#,
-        )?;
+        write_project_config(&project, NO_RESOURCES)?;
         let _cleanup = reconcile_with_mailpit(&paths, &project.id).await;
     }
 
@@ -3295,11 +2842,11 @@ async fn demanded_removed_track_fails_without_starting_runtime() -> Result<()> {
         result.is_err(),
         "expected removed track to fail before runtime start, got {result:#?}"
     );
-    assert_with_normalized_runtime(
+    assert_runtime_snapshot(
         tempdir.path(),
         "demanded_removed_track_fails_without_starting_runtime",
         failure_snapshot,
-    )?;
+    );
 
     Ok(())
 }
@@ -3307,18 +2854,7 @@ async fn demanded_removed_track_fails_without_starting_runtime() -> Result<()> {
 #[tokio::test]
 async fn demand_change_stops_previous_runtime_when_new_runtime_readiness_fails() -> Result<()> {
     let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        r#"mailpit:
-  version: "1.0"
-  env:
-    MAIL_HOST: "${smtp_host}"
-    MAIL_PORT: "${smtp_port}"
-    MAILPIT_DASHBOARD: "${dashboard_url}"
-"#,
-    )?;
+    let project = link_mailpit_project(&paths, tempdir.path())?;
     seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
 
     reconcile_with_mailpit(&paths, &project.id).await?;
@@ -3363,11 +2899,11 @@ async fn demand_change_stops_previous_runtime_when_new_runtime_readiness_fails()
         FAKE_MAILPIT_NEXT_TRACK,
         RuntimeObservedStatus::Failed,
     );
-    assert_with_normalized_runtime(
+    assert_runtime_snapshot(
         tempdir.path(),
         "demand_change_stops_previous_runtime_when_new_runtime_readiness_fails",
         failure_snapshot,
-    )?;
+    );
     runtimes.cleanup().await?;
 
     Ok(())
@@ -3401,20 +2937,15 @@ async fn demanded_resource_uses_async_readiness_and_allocation_hooks() -> Result
         adapter.events(),
     );
 
-    write_project_config(
-        &project,
-        r#"env:
-  APP_URL: "${url}"
-"#,
-    )?;
+    write_project_config(&project, NO_RESOURCES)?;
     reconcile_project_env(&paths, &project.id, &catalog).await?;
     runtimes.cleanup().await?;
 
-    assert_with_normalized_runtime(
+    assert_runtime_snapshot(
         tempdir.path(),
         "demanded_resource_uses_async_readiness_and_allocation_hooks",
         started_snapshot,
-    )?;
+    );
 
     Ok(())
 }
@@ -3426,7 +2957,7 @@ async fn resource_readiness_slots_include_start_and_poll_during_preparation() ->
         &paths,
         &tempdir.path().join("project"),
         "acme.test",
-        "env:\n  APP_URL: \"${url}\"\n",
+        NO_RESOURCES,
     )?;
     let tracks = ["8.0", "8.1", "8.2", "8.3", "8.4"];
     for track in tracks {
@@ -3489,7 +3020,7 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
         &paths,
         &tempdir.path().join("project"),
         "acme.test",
-        "env:\n  APP_URL: \"${url}\"\n",
+        NO_RESOURCES,
     )?;
     let ready_tracks = ["8.0", "8.1"];
     for track in ready_tracks {
@@ -3629,142 +3160,6 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
     Ok(())
 }
 
-#[tokio::test]
-async fn redis_reconciliation_marks_prefix_allocation_ready_and_renders_env() -> Result<()> {
-    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        redis_project_config(),
-    )?;
-    seed_redis_fixture_artifact(&paths, REDIS_TRACK)?;
-    seed_redis_runtime_port(&paths)?;
-
-    reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
-    let snapshot = {
-        let database = Database::open(&paths)?;
-
-        (
-            read_dotenv(&project)?,
-            database.managed_resource_track("redis", REDIS_TRACK)?,
-            database.resource_allocations(&project.id, "redis")?,
-            database.assigned_ports()?,
-            database.runtime_observed_states()?,
-        )
-    };
-
-    write_project_config(
-        &project,
-        r#"env:
-  APP_URL: "${url}"
-"#,
-    )?;
-    reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
-    runtimes.cleanup().await?;
-
-    assert_with_normalized_runtime(
-        tempdir.path(),
-        "redis_reconciliation_marks_prefix_allocation_ready_and_renders_env",
-        snapshot,
-    )?;
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn redis_reconciliation_reuses_ready_prefix_allocation() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        redis_project_config(),
-    )?;
-    let mut database = Database::open(&paths)?;
-    database.replace_project_managed_resources(
-        &project.id,
-        &[ResourceTrack::new("redis", REDIS_TRACK)],
-    )?;
-    database.record_managed_resource_track_env_context(
-        "redis",
-        REDIS_TRACK,
-        &BTreeMap::from([
-            ("host".to_string(), "127.0.0.1".to_string()),
-            ("port".to_string(), "6379".to_string()),
-            ("url".to_string(), "redis://127.0.0.1:6379/0".to_string()),
-        ]),
-    )?;
-    database.replace_project_resource_allocations(
-        &project.id,
-        "redis",
-        REDIS_TRACK,
-        &[ResourceAllocationInput::new("cache", "acme-test-cache-")],
-    )?;
-    let adapter = RedisRuntimeAdapter::DEFAULT;
-    let context = ManagedResourceRuntimeContext {
-        resource_name: "redis".to_string(),
-        track: REDIS_TRACK.to_string(),
-        artifact_path: paths
-            .resources()
-            .join("redis")
-            .join(REDIS_TRACK)
-            .join(format!("releases/{REDIS_ARTIFACT_VERSION}")),
-        data_dir: paths.resource_data_dir("redis", REDIS_TRACK),
-        ports: BTreeMap::from([("redis".to_string(), 6379)]),
-        env: BTreeMap::new(),
-    };
-
-    let desired_allocations = database.resource_allocations(&project.id, "redis")?;
-    adapter
-        .reconcile_allocations(&paths, &mut database, &context, &desired_allocations)
-        .await?;
-    let first_snapshot = (
-        database.resource_allocations(&project.id, "redis")?,
-        database.project_env_context(&project.id)?,
-    );
-
-    let ready_allocations = database.resource_allocations(&project.id, "redis")?;
-    adapter
-        .reconcile_allocations(&paths, &mut database, &context, &ready_allocations)
-        .await?;
-    let second_snapshot = (
-        database.resource_allocations(&project.id, "redis")?,
-        database.project_env_context(&project.id)?,
-    );
-    let [first_allocation] = first_snapshot.0.as_slice() else {
-        bail!(
-            "expected one Redis allocation after first reconciliation, got {:#?}",
-            first_snapshot.0
-        );
-    };
-    let [second_allocation] = second_snapshot.0.as_slice() else {
-        bail!(
-            "expected one Redis allocation after second reconciliation, got {:#?}",
-            second_snapshot.0
-        );
-    };
-
-    assert_eq!(first_allocation.status, ResourceAllocationStatus::Ready);
-    assert_eq!(second_allocation.status, ResourceAllocationStatus::Ready);
-    assert_eq!(
-        first_allocation.generated_name, second_allocation.generated_name,
-        "Redis prefix allocation should remain stable across reconciliations"
-    );
-    assert_eq!(
-        first_allocation.env, second_allocation.env,
-        "Redis allocation env should remain stable across reconciliations"
-    );
-
-    assert_with_normalized_runtime(
-        tempdir.path(),
-        "redis_reconciliation_reuses_ready_prefix_allocation",
-        (first_snapshot, second_snapshot),
-    )?;
-
-    Ok(())
-}
-
 #[test]
 fn redis_process_spec_disables_rdb_enables_aof_and_preserves_process_title() -> Result<()> {
     let (tempdir, paths) = test_home()?;
@@ -3780,132 +3175,118 @@ fn redis_process_spec_disables_rdb_enables_aof_and_preserves_process_title() -> 
 
     let spec = ManagedResourceRuntimeAdapter::build_process_spec(&adapter, &paths, &context)?;
 
-    assert!(
-        !spec.arguments.iter().any(String::is_empty),
-        "Redis process arguments must not contain empty argv tokens: {:#?}",
-        spec.arguments
-    );
     let config = state::fs::read_to_string(&spec.config_path)?;
-    assert!(
-        config.lines().any(|line| line == "save \"\""),
-        "Redis config must disable RDB snapshots: {config}"
-    );
-    assert!(
-        config.lines().any(|line| line == "appendonly yes"),
-        "Redis config must enable AOF persistence: {config}"
-    );
-    assert!(
-        config.lines().any(|line| line == "appendfsync everysec"),
-        "Redis config must use the explicit AOF fsync policy: {config}"
-    );
-    assert!(
-        config.lines().any(|line| line == "set-proc-title no"),
-        "Redis config must preserve the original process command for PV ownership checks: {config}"
-    );
-    assert_with_normalized_runtime(
+    assert_runtime_snapshot(
         tempdir.path(),
         "redis_process_spec_disables_rdb_enables_aof_and_preserves_process_title",
         (spec.arguments, config),
-    )?;
+    );
 
     Ok(())
 }
 
 #[tokio::test]
-async fn redis_port_reassignment_refreshes_ready_allocation_env() -> Result<()> {
+async fn redis_reuses_ready_prefix_and_refreshes_env_on_port_reassignment() -> Result<()> {
     let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
         "acme.test",
-        redis_project_config(),
+        REDIS_PROJECT,
     )?;
     seed_redis_fixture_artifact(&paths, REDIS_TRACK)?;
     let initial_port = seed_redis_runtime_port(&paths)?;
+    let production = RuntimeCatalog::production()?;
+    reconcile_project_env(&paths, &project.id, &production).await?;
+    let database = Database::open(&paths)?;
+    let original = database.resource_allocations(&project.id, "redis")?;
+    let [allocation] = original.as_slice() else {
+        bail!("expected one Redis allocation: {original:?}");
+    };
+    let prefix = &allocation.generated_name;
+    let track = database.managed_resource_track("redis", REDIS_TRACK)?;
+    let context = database.project_env_context(&project.id)?;
+    let redis = &context.resources["redis"];
+    assert_eq!(redis.track, REDIS_TRACK);
+    assert_eq!(redis.values, track.env);
+    assert_eq!(&redis.allocations["cache"].generated_name, prefix);
+    assert_eq!(redis.allocations["cache"].values, allocation.env);
+    let ports = database.assigned_ports()?;
+    assert!(matches!(ports.as_slice(), [assignment] if assignment.port == initial_port));
+    assert_eq!(
+        required_env_value(&track.env, "port")?,
+        initial_port.to_string()
+    );
+    assert_runtime_snapshot(
+        tempdir.path(),
+        "redis_reconciliation_marks_prefix_allocation_ready_and_renders_env",
+        (
+            read_dotenv(&project)?,
+            track,
+            &original,
+            ports,
+            database.runtime_observed_states()?,
+        ),
+    );
+
+    // Reconciliation updates the timestamp, but must reuse the ready prefix and its env.
+    reconcile_project_env(&paths, &project.id, &production).await?;
+    let repeated = database.resource_allocations(&project.id, "redis")?;
+    let [ready] = repeated.as_slice() else {
+        bail!("expected one Redis allocation: {repeated:?}");
+    };
+    assert_eq!(ready.id, allocation.id);
+    assert_eq!(ready.status, ResourceAllocationStatus::Ready);
+    assert_eq!(ready.env, allocation.env);
+    assert_eq!(database.project_env_context(&project.id)?, context);
+
     let replacement_port = pv_fake::port()?;
     let catalog = RuntimeCatalog::without_adapters()?
         .with_adapter(RedisRuntimeAdapter::new(replacement_port));
+    stop_recorded_runtime(&paths, "redis", REDIS_TRACK).await?;
+    let redis_port_guard = occupy_ports(&[initial_port]).await?;
 
     reconcile_project_env(&paths, &project.id, &catalog).await?;
-    let prefix = {
-        let database = Database::open(&paths)?;
-        let track = database.managed_resource_track("redis", REDIS_TRACK)?;
-        let allocations = database.resource_allocations(&project.id, "redis")?;
-        let Some(allocation) = allocations.first() else {
-            bail!("Redis reconciliation did not record an allocation");
-        };
-
-        let assigned_ports = database.assigned_ports()?;
-        assert!(
-            matches!(assigned_ports.as_slice(), [assignment] if assignment.port == initial_port),
-            "Redis should keep its saved port while it is available: {assigned_ports:?}"
-        );
-        assert_eq!(
-            required_env_value(&track.env, "port")?,
-            initial_port.to_string()
-        );
-        allocation.generated_name.clone()
+    let track = database.managed_resource_track("redis", REDIS_TRACK)?;
+    let current_port = required_env_value(&track.env, "port")?;
+    let allocations = database.resource_allocations(&project.id, "redis")?;
+    let [allocation] = allocations.as_slice() else {
+        bail!("expected one Redis allocation: {allocations:?}");
     };
-    stop_recorded_redis_runtime(&paths).await?;
-    let redis_port_guard = bind_loopback_port_when_available(initial_port).await?;
-
-    reconcile_project_env(&paths, &project.id, &catalog).await?;
-    let snapshot = {
-        let database = Database::open(&paths)?;
-        let track = database.managed_resource_track("redis", REDIS_TRACK)?;
-        let current_port = required_env_value(&track.env, "port")?;
-        let allocations = database.resource_allocations(&project.id, "redis")?;
-        let Some(allocation) = allocations.first() else {
-            bail!("Redis reconciliation did not preserve an allocation");
-        };
-        let dotenv = read_dotenv(&project)?;
-
-        assert_ne!(
-            initial_port.to_string(),
-            current_port,
-            "test setup should force Redis onto a new port"
-        );
-        assert_eq!(current_port, replacement_port.to_string());
-        assert_eq!(allocation.status, ResourceAllocationStatus::Ready);
-        assert_eq!(allocation.generated_name, prefix);
-        assert_eq!(required_env_value(&allocation.env, "prefix")?, prefix);
-        assert_eq!(required_env_value(&allocation.env, "port")?, current_port);
-        assert_eq!(
-            required_env_value(&allocation.env, "url")?,
-            format!("redis://127.0.0.1:{current_port}/0")
-        );
-        assert!(dotenv.contains(&format!("REDIS_PORT={current_port}")));
-        assert!(dotenv.contains(&format!("CACHE_REDIS_PORT={current_port}")));
-        assert!(dotenv.contains(&format!(
-            "CACHE_REDIS_URL=redis://127.0.0.1:{current_port}/0"
-        )));
-
+    let dotenv = read_dotenv(&project)?;
+    assert_ne!(initial_port, replacement_port);
+    assert_eq!(current_port, replacement_port.to_string());
+    assert_eq!(&allocation.generated_name, prefix);
+    assert_eq!(required_env_value(&allocation.env, "prefix")?, *prefix);
+    assert_eq!(required_env_value(&allocation.env, "port")?, current_port);
+    assert_eq!(
+        required_env_value(&allocation.env, "url")?,
+        format!("redis://127.0.0.1:{current_port}/0")
+    );
+    assert!(dotenv.contains(&format!("REDIS_PORT={current_port}")));
+    assert!(dotenv.contains(&format!("CACHE_REDIS_PORT={current_port}")));
+    assert!(dotenv.contains(&format!(
+        "CACHE_REDIS_URL=redis://127.0.0.1:{current_port}/0"
+    )));
+    assert_runtime_snapshot(
+        tempdir.path(),
+        "redis_port_reassignment_refreshes_ready_allocation_env",
         (
             dotenv,
             track,
             allocations,
             database.assigned_ports()?,
             database.runtime_observed_states()?,
-        )
-    };
-
+        ),
+    );
     drop(redis_port_guard);
-    write_project_config(
-        &project,
-        r#"env:
-  APP_URL: "${url}"
-"#,
-    )?;
-    reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
-    runtimes.cleanup().await?;
+    write_project_config(&project, NO_RESOURCES)?;
+    reconcile_project_env(&paths, &project.id, &production).await?;
+    runtimes.cleanup().await
+}
 
-    assert_with_normalized_runtime(
-        tempdir.path(),
-        "redis_port_reassignment_refreshes_ready_allocation_env",
-        snapshot,
-    )?;
-
-    Ok(())
+fn link_mailpit_project(paths: &PvPaths, root: &Utf8Path) -> Result<ProjectRecord> {
+    link_project(paths, &root.join("project"), "acme.test", MAILPIT_ENV)
 }
 
 async fn reconcile_with_mailpit(paths: &PvPaths, project_id: &str) -> Result<()> {
@@ -3968,26 +3349,7 @@ fn link_project_with_rustfs_bucket_env(
     paths: &PvPaths,
     project_path: &Utf8Path,
 ) -> Result<ProjectRecord> {
-    link_project(
-        paths,
-        project_path,
-        "acme.test",
-        r#"rustfs:
-  version: "1.0"
-  env:
-    S3_ENDPOINT: "${endpoint}"
-    S3_ACCESS_KEY: "${access_key}"
-    S3_SECRET_KEY: "${secret_key}"
-  allocations:
-    uploads:
-      env:
-        AWS_BUCKET: "${bucket}"
-        AWS_ENDPOINT: "${endpoint}"
-        AWS_ACCESS_KEY_ID: "${access_key}"
-        AWS_SECRET_ACCESS_KEY: "${secret_key}"
-        AWS_URL: "${url}"
-"#,
-    )
+    link_project(paths, project_path, "acme.test", RUSTFS_BUCKET)
 }
 
 fn link_project_with_postgres_database_env(
@@ -4047,43 +3409,21 @@ async fn connect_postgres_admin(port: u16) -> Result<PgPool> {
     Ok(PgPool::connect_with(super::sql::postgres_options(port)).await?)
 }
 
-async fn bind_loopback_ports_when_available(ports: [u16; 2]) -> Result<[TcpListener; 2]> {
+async fn occupy_ports(ports: &[u16]) -> Result<Vec<TcpListener>> {
     let deadline = real::now() + Duration::from_secs(3);
-
     loop {
-        match bind_loopback_ports(ports) {
+        let listeners = ports
+            .iter()
+            .map(|&port| TcpListener::bind(("127.0.0.1", port)))
+            .collect::<std::io::Result<Vec<_>>>();
+        match listeners {
             Ok(listeners) => return Ok(listeners),
             Err(error) if real::now() >= deadline => {
-                bail!("timed out waiting for RustFS ports to become available: {error}");
+                bail!("timed out waiting for ports {ports:?}: {error}")
             }
-            Err(_error) => {
-                clock::poll(Duration::from_millis(10)).await;
-            }
+            Err(_) => clock::poll(Duration::from_millis(10)).await,
         }
     }
-}
-
-async fn bind_loopback_port_when_available(port: u16) -> Result<TcpListener> {
-    let deadline = real::now() + Duration::from_secs(3);
-
-    loop {
-        match TcpListener::bind(("127.0.0.1", port)) {
-            Ok(listener) => return Ok(listener),
-            Err(error) if real::now() >= deadline => {
-                bail!("timed out waiting for Redis port {port} to become available: {error}");
-            }
-            Err(_error) => {
-                clock::poll(Duration::from_millis(10)).await;
-            }
-        }
-    }
-}
-
-fn bind_loopback_ports(ports: [u16; 2]) -> std::io::Result<[TcpListener; 2]> {
-    let api_listener = TcpListener::bind(("127.0.0.1", ports[0]))?;
-    let console_listener = TcpListener::bind(("127.0.0.1", ports[1]))?;
-
-    Ok([api_listener, console_listener])
 }
 
 /// An S3 client signed with the keys PV recorded for the RustFS track.
@@ -4093,23 +3433,12 @@ fn rustfs_client(paths: &PvPaths) -> Result<aws_sdk_s3::Client> {
     Ok(super::rustfs::s3_client(&track.env)?)
 }
 
-async fn stop_recorded_rustfs_runtime(paths: &PvPaths) -> Result<()> {
+async fn stop_recorded_runtime(paths: &PvPaths, resource: &str, track: &str) -> Result<()> {
     if let Some(process) = ProcessSupervisor::new(paths.clone())
-        .adopt_recorded(&paths.resource_runtime_metadata("rustfs", RUSTFS_TRACK))?
+        .adopt_recorded(&paths.resource_runtime_metadata(resource, track))?
     {
         process.stop(Duration::from_secs(1)).await?;
     }
-
-    Ok(())
-}
-
-async fn stop_recorded_redis_runtime(paths: &PvPaths) -> Result<()> {
-    if let Some(process) = ProcessSupervisor::new(paths.clone())
-        .adopt_recorded(&paths.resource_runtime_metadata("redis", REDIS_TRACK))?
-    {
-        process.stop(Duration::from_secs(1)).await?;
-    }
-
     Ok(())
 }
 
@@ -4132,8 +3461,7 @@ async fn rustfs_bucket_exists(paths: &PvPaths, bucket: &str) -> Result<bool> {
     }
 }
 
-fn redis_project_config() -> &'static str {
-    r#"redis:
+const REDIS_PROJECT: &str = r#"redis:
   version: "7.2"
   env:
     REDIS_HOST: "${host}"
@@ -4146,34 +3474,29 @@ fn redis_project_config() -> &'static str {
         CACHE_REDIS_PORT: "${port}"
         CACHE_REDIS_PREFIX: "${prefix}"
         CACHE_REDIS_URL: "${url}"
-"#
-}
+"#;
 
-fn rustfs_runtime_credential_snapshot(
-    paths: &PvPaths,
-    _project_id: &str,
-) -> Result<RustfsRuntimeCredentialSnapshot> {
+fn rustfs_runtime_credential_snapshot(paths: &PvPaths) -> Result<RustfsRuntimeCredentialSnapshot> {
     let database = Database::open(paths)?;
     let track = database.managed_resource_track("rustfs", RUSTFS_TRACK)?;
-    let runtime_metadata_source =
+    let source =
         state::fs::read_to_string(&paths.resource_runtime_metadata("rustfs", RUSTFS_TRACK))?;
-    let recorded_access_key = required_env_value(&track.env, "access_key")?;
-    let recorded_secret_key = required_env_value(&track.env, "secret_key")?;
-    assert!(
-        !runtime_metadata_source.contains(&recorded_access_key),
-        "raw RustFS runtime metadata should not contain the access key"
-    );
-    assert!(
-        !runtime_metadata_source.contains(&recorded_secret_key),
-        "raw RustFS runtime metadata should not contain the secret key"
-    );
-    let runtime_metadata = serde_json::from_str(&runtime_metadata_source)?;
-
-    Ok(RustfsRuntimeCredentialSnapshot {
-        recorded_access_key,
-        recorded_secret_key,
-        runtime_metadata,
-    })
+    let snapshot = RustfsRuntimeCredentialSnapshot {
+        recorded_access_key: required_env_value(&track.env, "access_key")?,
+        recorded_secret_key: required_env_value(&track.env, "secret_key")?,
+        runtime_metadata: serde_json::from_str(&source)?,
+    };
+    let parsed = format!("{:#?}", snapshot.runtime_metadata);
+    for key in [&snapshot.recorded_access_key, &snapshot.recorded_secret_key] {
+        assert!(
+            !source.contains(key) && !parsed.contains(key),
+            "RustFS keys leaked into runtime metadata"
+        );
+    }
+    let arguments = &snapshot.runtime_metadata.arguments;
+    assert_eq!(arguments.first().map(String::as_str), Some("--address"));
+    assert!(!arguments.iter().any(|argument| argument == "server"));
+    Ok(snapshot)
 }
 
 fn required_env_value(env: &BTreeMap<String, String>, key: &str) -> Result<String> {
@@ -4182,43 +3505,6 @@ fn required_env_value(env: &BTreeMap<String, String>, key: &str) -> Result<Strin
     };
 
     Ok(value.clone())
-}
-
-fn assert_runtime_metadata_omits_credentials(
-    snapshot: &RustfsRuntimeCredentialSnapshot,
-) -> Result<()> {
-    let runtime_metadata = format!("{:#?}", snapshot.runtime_metadata);
-
-    assert!(
-        !runtime_metadata.contains(&snapshot.recorded_access_key),
-        "RustFS runtime metadata should not contain the access key"
-    );
-    assert!(
-        !runtime_metadata.contains(&snapshot.recorded_secret_key),
-        "RustFS runtime metadata should not contain the secret key"
-    );
-
-    Ok(())
-}
-
-fn assert_rustfs_runtime_uses_supported_arguments(snapshot: &RustfsRuntimeCredentialSnapshot) {
-    assert_eq!(
-        snapshot
-            .runtime_metadata
-            .arguments
-            .first()
-            .map(String::as_str),
-        Some("--address"),
-        "RustFS should receive flags directly without an unsupported subcommand"
-    );
-    assert!(
-        !snapshot
-            .runtime_metadata
-            .arguments
-            .iter()
-            .any(|argument| argument == "server"),
-        "RustFS should not receive the unsupported `server` subcommand"
-    );
 }
 
 fn seed_fake_mailpit_artifact(paths: &PvPaths, track: &str) -> Result<[u16; 2]> {
@@ -4230,43 +3516,75 @@ fn record_desired_setup_tracks(database: &mut Database, tracks: &[(&str, &str)])
         database.record_managed_resource_track_desired(
             resource_name,
             track,
-            state::ManagedResourceDesiredState::Installed,
+            ManagedResourceDesiredState::Installed,
         )?;
     }
 
     Ok(())
 }
 
-fn setup_default_tracks() -> Vec<(&'static str, &'static str)> {
-    SETUP_DEFAULT_FIXTURES
-        .iter()
-        .map(|fixture| (fixture.resource_name, fixture.track))
-        .collect()
+fn offline_catalog() -> Result<RuntimeCatalog> {
+    let mut catalog = RuntimeCatalog::production()?;
+    catalog.install_options.manifest_url = super::OFFLINE_MANIFEST_URL.to_owned();
+    Ok(catalog)
 }
 
-fn find_managed_resource_track<'records>(
-    tracks: &'records [state::ManagedResourceTrackRecord],
-    resource_name: &str,
-    track: &str,
-) -> Result<&'records state::ManagedResourceTrackRecord> {
-    tracks
-        .iter()
-        .find(|record| record.resource_name == resource_name && record.track == track)
-        .ok_or_else(|| anyhow::anyhow!("missing Managed Resource track {resource_name} {track}"))
+fn assert_default_install(
+    database: &Database,
+    (resource, track): (&str, &str),
+    version: Option<&str>,
+) -> Result<()> {
+    let record = database.managed_resource_track(resource, track)?;
+    assert_eq!(
+        record.desired_state,
+        ManagedResourceDesiredState::Installed,
+        "{resource} {track}"
+    );
+    assert_eq!(
+        record.installed_version.as_deref(),
+        version,
+        "{resource} {track}"
+    );
+    assert_eq!(
+        record.current_artifact_path.is_some(),
+        version.is_some(),
+        "{resource} {track}"
+    );
+    if let Some(path) = record.current_artifact_path {
+        assert!(
+            path_exists(&path)?,
+            "missing installed {resource} {track} at {path}"
+        );
+    }
+    Ok(())
 }
 
-fn setup_default_fixture(resource_name: &str) -> Result<SetupDefaultFixture> {
-    SETUP_DEFAULT_FIXTURES
-        .iter()
-        .copied()
-        .find(|fixture| fixture.resource_name == resource_name)
-        .ok_or_else(|| anyhow::anyhow!("missing setup default fixture {resource_name}"))
+fn assert_no_default_runtimes(
+    database: &Database,
+    paths: &PvPaths,
+    tracks: &[(&str, &str)],
+) -> Result<()> {
+    assert!(database.assigned_ports()?.is_empty());
+    for state in database.runtime_observed_states()? {
+        assert_eq!(state.status, RuntimeObservedStatus::Stopped, "{state:?}");
+    }
+    for (resource, track) in tracks {
+        assert_eq!(
+            runtime_files_exist_for_resource(paths, resource, track)?,
+            RuntimeFilePresence {
+                metadata: false,
+                config: false
+            },
+            "{resource} {track}"
+        );
+    }
+    Ok(())
 }
 
 fn seed_setup_default_cached_fixture(
     paths: &PvPaths,
     tempdir: &Utf8Path,
-    fixtures: &[SetupDefaultFixture],
+    fixtures: &[SetupDefault],
 ) -> Result<()> {
     pv_fake::install_monitor(paths)?;
     let mut resources = Vec::new();
@@ -4284,7 +3602,7 @@ fn seed_setup_default_cached_fixture(
 
 fn remote_setup_default_fixtures(
     tempdir: &Utf8Path,
-    fixtures: &[SetupDefaultFixture],
+    fixtures: &[SetupDefault],
 ) -> Result<(String, BTreeMap<String, Vec<u8>>)> {
     let mut resources = Vec::new();
     let mut archives = BTreeMap::new();
@@ -4296,10 +3614,7 @@ fn remote_setup_default_fixtures(
     Ok((manifest(&resources), archives))
 }
 
-fn setup_default_artifact(
-    tempdir: &Utf8Path,
-    fixture: &SetupDefaultFixture,
-) -> Result<TestArtifact> {
+fn setup_default_artifact(tempdir: &Utf8Path, fixture: &SetupDefault) -> Result<TestArtifact> {
     let root = tempdir.join(format!("{}-setup-default-archive", fixture.resource_name));
     write_stub(&root.join(fixture.executable_relative_path))?;
     if fixture.resource_name == "postgres" {
@@ -4320,22 +3635,14 @@ fn seed_fake_mailpit_artifact_with(
     persona: Persona,
     settings: FakeSettings,
 ) -> Result<[u16; 2]> {
-    let release_path = paths
-        .resources()
-        .join("mailpit")
-        .join(track)
-        .join(format!("releases/{FAKE_MAILPIT_ARTIFACT_VERSION}"));
-
-    pv_fake::install_with_settings(&release_path.join("bin/mailpit"), persona, settings)?;
-    let mut database = Database::open(paths)?;
-    database.record_managed_resource_track_installed(
+    seed_release(
+        paths,
         "mailpit",
         track,
         FAKE_MAILPIT_ARTIFACT_VERSION,
-        &release_path,
+        |release| pv_fake::install_with_settings(&release.join("bin/mailpit"), persona, settings),
     )?;
-
-    seed_mailpit_ports(&mut database, track)
+    seed_mailpit_ports(&mut Database::open(paths)?, track)
 }
 
 /// A runtime that stays alive and never serves its dashboard.
@@ -4357,20 +3664,14 @@ fn seed_fast_exit_fake_mailpit_artifact(paths: &PvPaths, track: &str) -> Result<
 }
 
 fn seed_fake_mysql(paths: &PvPaths, track: &str) -> Result<()> {
-    let release = paths
-        .resources()
-        .join("mysql")
-        .join(track)
-        .join(format!("releases/{FAKE_SQL_ARTIFACT_VERSION}"));
-    pv_fake::install(&release.join("bin/mysqld"), Persona::LongRunning)?;
-    let mut database = Database::open(paths)?;
-    database.record_managed_resource_track_installed(
+    seed_release(
+        paths,
         "mysql",
         track,
         FAKE_SQL_ARTIFACT_VERSION,
-        &release,
+        |release| pv_fake::install(&release.join("bin/mysqld"), Persona::LongRunning),
     )?;
-    pv_fake::seed_resource_port(&mut database, "mysql", track, "mysql")?;
+    pv_fake::seed_resource_port(&mut Database::open(paths)?, "mysql", track, "mysql")?;
     Ok(())
 }
 
@@ -4383,24 +3684,17 @@ fn seed_postgres_fixture_artifact_with(
     track: &str,
     postgres: Persona,
 ) -> Result<InstalledFake> {
-    let artifact_version = format!("{track}.0-pv1");
-    let release_path = paths
-        .resources()
-        .join("postgres")
-        .join(track)
-        .join(format!("releases/{artifact_version}"));
-
-    let fake = install_postgres_fakes(&release_path, postgres)?;
-    write_postgres_support_files(&release_path)?;
-    let mut database = Database::open(paths)?;
-    database.record_managed_resource_track_installed(
+    seed_release(
+        paths,
         "postgres",
         track,
-        &artifact_version,
-        &release_path,
-    )?;
-
-    Ok(fake)
+        &format!("{track}.0-pv1"),
+        |release| {
+            let fake = install_postgres_fakes(release, postgres)?;
+            write_postgres_support_files(release)?;
+            Ok(fake)
+        },
+    )
 }
 
 fn postgres_runtime_arguments(paths: &PvPaths, track: &str) -> Result<Vec<String>> {
@@ -4420,20 +3714,9 @@ fn resource_runtime_metadata_pid(paths: &PvPaths, resource_name: &str, track: &s
 }
 
 fn seed_redis_fixture_artifact(paths: &PvPaths, track: &str) -> Result<()> {
-    let release_path = paths
-        .resources()
-        .join("redis")
-        .join(track)
-        .join(format!("releases/{REDIS_ARTIFACT_VERSION}"));
-    pv_fake::install(&release_path.join("bin/redis-server"), Persona::RedisServer)?;
-    let mut database = Database::open(paths)?;
-    database.record_managed_resource_track_installed(
-        "redis",
-        track,
-        REDIS_ARTIFACT_VERSION,
-        &release_path,
-    )?;
-
+    seed_release(paths, "redis", track, REDIS_ARTIFACT_VERSION, |release| {
+        pv_fake::install(&release.join("bin/redis-server"), Persona::RedisServer)
+    })?;
     Ok(())
 }
 
@@ -4458,21 +3741,9 @@ fn seed_rustfs_fixture_artifact_with(
     track: &str,
     settings: FakeSettings,
 ) -> Result<()> {
-    let release_path = paths
-        .resources()
-        .join("rustfs")
-        .join(track)
-        .join(format!("releases/{RUSTFS_ARTIFACT_VERSION}"));
-
-    pv_fake::install_with_settings(&release_path.join("bin/rustfs"), Persona::Rustfs, settings)?;
-    let mut database = Database::open(paths)?;
-    database.record_managed_resource_track_installed(
-        "rustfs",
-        track,
-        RUSTFS_ARTIFACT_VERSION,
-        &release_path,
-    )?;
-
+    seed_release(paths, "rustfs", track, RUSTFS_ARTIFACT_VERSION, |release| {
+        pv_fake::install_with_settings(&release.join("bin/rustfs"), Persona::Rustfs, settings)
+    })?;
     Ok(())
 }
 
@@ -4714,18 +3985,19 @@ impl ReadinessWaveGate {
     }
 }
 
-fn assert_with_normalized_postgres_runtime(
-    tempdir: &Utf8Path,
-    name: &'static str,
-    snapshot: impl std::fmt::Debug,
-) -> Result<()> {
+pub(super) fn runtime_settings(tempdir: &Utf8Path) -> Settings {
     let mut settings = Settings::clone_current();
     settings.add_filter(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", "<timestamp>");
-    settings.add_filter(&regex_literal(tempdir.as_str()), "<tempdir>");
+    settings.add_filter(&escape(tempdir.as_str()), "<tempdir>");
     settings.add_filter(
         r#"project_id: "[a-z0-9]{10}""#,
         r#"project_id: "<project_id>""#,
     );
+    settings
+}
+
+fn assert_postgres_snapshot(tempdir: &Utf8Path, name: &'static str, snapshot: impl Debug) {
+    let mut settings = runtime_settings(tempdir);
     settings.add_filter(r"127\.0\.0\.1:\d+", "127.0.0.1:<postgres_port>");
     settings.add_filter(r"DB_PORT=\d+", "DB_PORT=<postgres_port>");
     settings.add_filter(r"port = \d+", "port = <postgres_port>");
@@ -4733,85 +4005,28 @@ fn assert_with_normalized_postgres_runtime(
     settings.add_filter(r"PGPORT=\d+", "PGPORT=<postgres_port>");
     settings.add_filter(r#""port": "\d+""#, r#""port": "<postgres_port>""#);
     settings.add_filter(r"port: \d+", "port: <postgres_port>");
-    settings.bind(|| {
-        assert_debug_snapshot!(name, snapshot);
-        Ok::<(), anyhow::Error>(())
-    })?;
-
-    Ok(())
+    settings.bind(|| assert_debug_snapshot!(name, snapshot));
 }
 
-fn assert_with_normalized_runtime(
-    tempdir: &Utf8Path,
-    name: &'static str,
-    snapshot: impl std::fmt::Debug,
-) -> Result<()> {
-    let mut settings = Settings::clone_current();
-    settings.add_filter(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", "<timestamp>");
-    settings.add_filter(&regex_literal(tempdir.as_str()), "<tempdir>");
+fn assert_runtime_snapshot(tempdir: &Utf8Path, name: &'static str, snapshot: impl Debug) {
+    let mut settings = runtime_settings(tempdir);
     settings.add_filter(
-        r#"project_id: "[a-z0-9]{10}""#,
-        r#"project_id: "<project_id>""#,
+        r#"(MAILPIT_DASHBOARD=|"dashboard_url": ")http://127\.0\.0\.1:\d+"#,
+        "${1}http://127.0.0.1:<dashboard_port>",
+    );
+    settings.add_filter(r#"(MAIL_PORT=|"smtp_port": ")\d+"#, "$1<smtp_port>");
+    settings.add_filter(
+        r#"((?:S3_ENDPOINT|AWS_ENDPOINT|AWS_URL)=|"(?:endpoint|url)": ")http://127\.0\.0\.1:\d+"#,
+        "${1}http://127.0.0.1:<api_port>",
     );
     settings.add_filter(
-        r"MAILPIT_DASHBOARD=http://127\.0\.0\.1:\d+",
-        "MAILPIT_DASHBOARD=http://127.0.0.1:<dashboard_port>",
-    );
-    settings.add_filter(r"MAIL_PORT=\d+", "MAIL_PORT=<smtp_port>");
-    settings.add_filter(
-        r"S3_ENDPOINT=http://127\.0\.0\.1:\d+",
-        "S3_ENDPOINT=http://127.0.0.1:<api_port>",
-    );
-    settings.add_filter(
-        r"AWS_ENDPOINT=http://127\.0\.0\.1:\d+",
-        "AWS_ENDPOINT=http://127.0.0.1:<api_port>",
-    );
-    settings.add_filter(
-        r"AWS_URL=http://127\.0\.0\.1:\d+",
-        "AWS_URL=http://127.0.0.1:<api_port>",
-    );
-    settings.add_filter(
-        r"(S3_SECRET_KEY|AWS_SECRET_ACCESS_KEY)=[0-9a-f]{32}",
-        "$1=<secret_key>",
+        r#"((?:S3_SECRET_KEY|AWS_SECRET_ACCESS_KEY)=|"(?:RUSTFS_SECRET_KEY|secret_key)": "|recorded_secret_key: ")[0-9a-f]{32}"#,
+        "$1<secret_key>",
     );
     settings.add_filter(r"REDIS_PORT=\d+", "REDIS_PORT=<redis_port>");
     settings.add_filter(
-        r"REDIS_URL=redis://127\.0\.0\.1:\d+/0",
-        "REDIS_URL=redis://127.0.0.1:<redis_port>/0",
-    );
-    settings.add_filter(r"CACHE_REDIS_PORT=\d+", "CACHE_REDIS_PORT=<redis_port>");
-    settings.add_filter(
-        r"CACHE_REDIS_URL=redis://127\.0\.0\.1:\d+/0",
-        "CACHE_REDIS_URL=redis://127.0.0.1:<redis_port>/0",
-    );
-    settings.add_filter(
-        r#""RUSTFS_SECRET_KEY": "[0-9a-f]{32}""#,
-        r#""RUSTFS_SECRET_KEY": "<secret_key>""#,
-    );
-    settings.add_filter(
-        r#"recorded_secret_key: "[0-9a-f]{32}""#,
-        r#"recorded_secret_key: "<secret_key>""#,
-    );
-    settings.add_filter(
-        r#""dashboard_url": "http://127\.0\.0\.1:\d+""#,
-        r#""dashboard_url": "http://127.0.0.1:<dashboard_port>""#,
-    );
-    settings.add_filter(
-        r#""endpoint": "http://127\.0\.0\.1:\d+""#,
-        r#""endpoint": "http://127.0.0.1:<api_port>""#,
-    );
-    settings.add_filter(
-        r#""url": "http://127\.0\.0\.1:\d+""#,
-        r#""url": "http://127.0.0.1:<api_port>""#,
-    );
-    settings.add_filter(
-        r#""secret_key": "[0-9a-f]{32}""#,
-        r#""secret_key": "<secret_key>""#,
-    );
-    settings.add_filter(r#""smtp_port": "\d+""#, r#""smtp_port": "<smtp_port>""#);
-    settings.add_filter(
-        r#""url": "redis://127\.0\.0\.1:\d+/0""#,
-        r#""url": "redis://127.0.0.1:<redis_port>/0""#,
+        r#"(REDIS_URL=|"url": ")redis://127\.0\.0\.1:\d+/0"#,
+        "${1}redis://127.0.0.1:<redis_port>/0",
     );
     settings.add_filter(
         r"redis-ping:127\.0\.0\.1:\d+",
@@ -4830,7 +4045,6 @@ fn assert_with_normalized_runtime(
         r"http:127\.0\.0\.1:\d+/",
         "http:127.0.0.1:<readiness_port>/",
     );
-    settings.add_filter(r"http:127\.0\.0\.1:\d+/", "http:127.0.0.1:<api_port>/");
     settings.add_filter(r"http://127\.0\.0\.1:\d+/", "http://127.0.0.1:<api_port>/");
     settings.add_filter(r"127\.0\.0\.1:\d+", "127.0.0.1:<port>");
     settings.add_filter(r"timeout_ms: \d+", "timeout_ms: <timeout_ms>");
@@ -4840,12 +4054,7 @@ fn assert_with_normalized_runtime(
         "I/O error: readiness unavailable",
     );
     settings.add_filter(r"port: \d+", "port: <port>");
-    settings.bind(|| {
-        assert_debug_snapshot!(name, snapshot);
-        Ok::<(), anyhow::Error>(())
-    })?;
-
-    Ok(())
+    settings.bind(|| assert_debug_snapshot!(name, snapshot));
 }
 
 fn assert_failed_mailpit_runtime(states: &[state::RuntimeObservedStateRecord]) {
@@ -4941,20 +4150,4 @@ fn make_fifo(path: &Utf8Path) -> Result<()> {
         bail!("mkfifo failed for {path}: {status}");
     }
     Ok(())
-}
-
-fn regex_literal(value: &str) -> String {
-    let mut literal = String::new();
-
-    for character in value.chars() {
-        if matches!(
-            character,
-            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
-        ) {
-            literal.push('\\');
-        }
-        literal.push(character);
-    }
-
-    literal
 }

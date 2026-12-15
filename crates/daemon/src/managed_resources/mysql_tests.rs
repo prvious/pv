@@ -5,7 +5,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use async_trait::async_trait;
 use camino::Utf8Path;
-use insta::{Settings, assert_debug_snapshot};
+use insta::assert_debug_snapshot;
 use pv_fake::Persona;
 use serde_json::{Value, json};
 use state::testing::test_home;
@@ -17,9 +17,11 @@ use super::{
     ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_HOST, RuntimeCatalog,
     mysql::{MysqlAdmin, MysqlRuntimeAdapter, TIME_ZONE_QUERY, TimeZoneTables, ZONEINFO},
     sql::{SqlEngine, create_database_statement, drop_database_statement, sql_env},
+    tests::runtime_settings,
 };
 use crate::{
     DaemonError,
+    artifact_fixture::seed_release,
     test_host::{RuntimeGuard, link_project, read_dotenv},
 };
 
@@ -60,7 +62,7 @@ fn mysql_runtime_arguments_disable_x_protocol() -> Result<()> {
         tempdir.path(),
         "mysql_runtime_arguments_disable_x_protocol",
         spec.arguments,
-    )?;
+    );
 
     Ok(())
 }
@@ -123,7 +125,8 @@ async fn mysql_refreshes_ready_allocation_env_when_the_port_changes() -> Result<
         tempdir.path(),
         "mysql_refreshes_ready_allocation_env_when_the_port_changes",
         (admin.take_operations().await, allocations),
-    )
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -161,7 +164,7 @@ async fn mysql_reconciliation_creates_database_allocation_and_renders_env() -> R
         tempdir.path(),
         "mysql_reconciliation_creates_database_allocation_and_renders_env",
         snapshot,
-    )?;
+    );
     runtimes.cleanup().await?;
 
     Ok(())
@@ -204,37 +207,15 @@ fn read_runtime_metadata(paths: &PvPaths, track: &str) -> Result<Value> {
 }
 
 fn seed_mysql_fixture_artifact(paths: &PvPaths, track: &str) -> Result<()> {
-    let release_path = paths
-        .resources()
-        .join("mysql")
-        .join(track)
-        .join(format!("releases/{MYSQL_ARTIFACT_VERSION}"));
-    pv_fake::install(&release_path.join("bin/mysqld"), Persona::Mysqld)?;
-    let mut database = Database::open(paths)?;
-    database.record_managed_resource_track_installed(
-        "mysql",
-        track,
-        MYSQL_ARTIFACT_VERSION,
-        &release_path,
-    )?;
-
+    seed_release(paths, "mysql", track, MYSQL_ARTIFACT_VERSION, |release| {
+        pv_fake::install(&release.join("bin/mysqld"), Persona::Mysqld)
+    })?;
     Ok(())
 }
 
-fn assert_mysql_snapshot(
-    tempdir: &Utf8Path,
-    name: &'static str,
-    snapshot: impl std::fmt::Debug,
-) -> Result<()> {
-    let mut settings = Settings::clone_current();
-
-    settings.add_filter(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", "<timestamp>");
-    settings.add_filter(&regex_literal(tempdir.as_str()), "<tempdir>");
+fn assert_mysql_snapshot(tempdir: &Utf8Path, name: &'static str, snapshot: impl std::fmt::Debug) {
+    let mut settings = runtime_settings(tempdir);
     settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.add_filter(
-        r#"project_id: "[a-z0-9]{10}""#,
-        r#"project_id: "<project_id>""#,
-    );
     settings.add_filter(r#"id: "allocation_[0-9]{6}""#, r#"id: "<allocation_id>""#);
     settings.add_filter(r"Number\(\d+\)", "Number(<pid>)");
     settings.add_filter(r"127\.0\.0\.1:\d+", "127.0.0.1:<mysql_port>");
@@ -243,28 +224,7 @@ fn assert_mysql_snapshot(
     settings.add_filter(r#"String\("\d+"\)"#, r#"String("<mysql_port>")"#);
     settings.add_filter(r#""--port","\d+""#, r#""--port","<mysql_port>""#);
     settings.add_filter(r"port: \d+", "port: <mysql_port>");
-    settings.bind(|| {
-        assert_debug_snapshot!(name, snapshot);
-        Ok::<(), anyhow::Error>(())
-    })?;
-
-    Ok(())
-}
-
-fn regex_literal(value: &str) -> String {
-    let mut literal = String::new();
-
-    for character in value.chars() {
-        if matches!(
-            character,
-            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
-        ) {
-            literal.push('\\');
-        }
-        literal.push(character);
-    }
-
-    literal
+    settings.bind(|| assert_debug_snapshot!(name, snapshot));
 }
 
 #[derive(Default)]

@@ -1363,6 +1363,7 @@ dependencies = [
  "pv-fake",
  "rcgen",
  "redis",
+ "regex",
  "resources",
  "rusqlite",
  "rustix",

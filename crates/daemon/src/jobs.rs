@@ -2876,7 +2876,7 @@ pub(crate) fn record_background_reconciliation_error(
 
 #[cfg(test)]
 mod tests {
-    use crate::test_host::{RuntimeGuard, test_gateway_listeners};
+    use crate::test_host::{RuntimeGuard, link_project, test_gateway_listeners};
 
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
@@ -2895,7 +2895,7 @@ mod tests {
     use insta::{Settings, assert_debug_snapshot, assert_snapshot};
     use platform::clock::{self, real};
     use pv_fake::{Persona, write_fixture};
-    use resources::testing::ScriptedClient;
+    use resources::testing::{ScriptedClient, manifest_with_resources as manifest};
     use resources::{ManagedResourceCommandError, ResourceHttpClient, ResourcesError};
     use rusqlite::{Connection, Error as SqliteError};
     use serde_json::json;
@@ -2917,7 +2917,7 @@ mod tests {
     use tokio::task::JoinHandle;
 
     use crate::artifact_fixture::{
-        TestArtifact, manifest, manifest_artifact, seed_mailpit_ports, write_stub,
+        TestArtifact, manifest_artifact, seed_mailpit_ports, seed_release, write_stub,
     };
     use crate::gateway::reconcile_gateway_runtimes;
     use crate::managed_resources::MailpitRuntimeAdapter;
@@ -3571,13 +3571,7 @@ mod tests {
         let mut outcomes = Vec::new();
         for reject_observation in [false, true] {
             let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
-            seed_installed_artifact(
-                &paths,
-                "mailpit",
-                MAILPIT_TEST_TRACK,
-                MAILPIT_TEST_ARTIFACT_VERSION,
-                "bin/mailpit",
-            )?;
+            seed_installed_mailpit(&paths)?;
             pv_fake::install(
                 &paths.resources().join("mailpit/1.0/current/bin/mailpit"),
                 Persona::LongRunning,
@@ -4702,13 +4696,7 @@ mod tests {
         let gateway_listeners = test_gateway_listeners()?;
         let (tempdir, paths, mut caddy_guard) = RuntimeGuard::home()?;
         seed_installed_caddy(&paths)?;
-        seed_installed_artifact(
-            &paths,
-            "mailpit",
-            MAILPIT_TEST_TRACK,
-            MAILPIT_TEST_ARTIFACT_VERSION,
-            "bin/mailpit",
-        )?;
+        seed_installed_mailpit(&paths)?;
         pv_fake::install(
             &paths.resources().join("mailpit/1.0/current/bin/mailpit"),
             Persona::Mailpit,
@@ -5029,13 +5017,7 @@ mod tests {
             seed_cached_php_pair(&paths)?;
             seed_installed_caddy(&paths)?;
             let mut caddy_guard = RuntimeGuard::new(&paths)?;
-            seed_installed_artifact(
-                &paths,
-                "mailpit",
-                MAILPIT_TEST_TRACK,
-                MAILPIT_TEST_ARTIFACT_VERSION,
-                "bin/mailpit",
-            )?;
+            seed_installed_mailpit(&paths)?;
             if fail_gateway {
                 let caddy_path = paths.resources().join("caddy/2/current/bin/caddy");
                 write_fixture(&caddy_path, "#!/bin/sh\nexit 1\n")?;
@@ -5217,13 +5199,7 @@ mod tests {
             seed_cached_php_pair(&paths)?;
             for (track, artifact_version) in [("8.5", "8.5.0-pv1"), ("8.4", "8.4.0-pv1")] {
                 for resource in ["php", "frankenphp"] {
-                    seed_installed_artifact(
-                        &paths,
-                        resource,
-                        track,
-                        artifact_version,
-                        &format!("bin/{resource}"),
-                    )?;
+                    seed_installed_stub(&paths, resource, track, artifact_version)?;
                 }
             }
             let project_path = tempdir.path().join("project");
@@ -5699,14 +5675,8 @@ mod tests {
         ] {
             let (_tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
             seed_installed_caddy(&paths)?;
-            for (resource, executable) in [("php", "bin/php"), ("frankenphp", "bin/frankenphp")] {
-                seed_installed_artifact(
-                    &paths,
-                    resource,
-                    PHP_TEST_TRACK,
-                    PHP_TEST_ARTIFACT_VERSION,
-                    executable,
-                )?;
+            for resource in ["php", "frankenphp"] {
+                seed_installed_stub(&paths, resource, PHP_TEST_TRACK, PHP_TEST_ARTIFACT_VERSION)?;
             }
             if missing_frankenphp_pointer {
                 state::fs::remove_file(
@@ -5717,19 +5687,13 @@ mod tests {
                         .join("current"),
                 )?;
             }
-            seed_installed_artifact(
+            seed_installed_stub(
                 &paths,
                 "composer",
                 COMPOSER_TEST_TRACK,
                 COMPOSER_TEST_ARTIFACT_VERSION,
-                "composer.phar",
             )?;
-            let composer = TestArtifact::stub(
-                "composer",
-                COMPOSER_TEST_TRACK,
-                "2.8.1-pv1",
-                "composer.phar",
-            )?;
+            let composer = composer_update()?;
             let mut resources = vec![composer.resource];
             let frankenphp_version = if missing_frankenphp_pointer {
                 "8.5.1-pv1"
@@ -5877,12 +5841,7 @@ mod tests {
     -> anyhow::Result<()> {
         let (_tempdir, paths) = test_home()?;
 
-        let composer = TestArtifact::stub(
-            "composer",
-            COMPOSER_TEST_TRACK,
-            "2.8.1-pv1",
-            "composer.phar",
-        )?;
+        let composer = composer_update()?;
         let caddy_update_url = "https://artifacts.example.test/caddy-2.11.5-pv1-any.tar.gz";
         let manifest = manifest(&[
             composer.resource,
@@ -5897,19 +5856,17 @@ mod tests {
                 }],
             }),
         ]);
-        seed_installed_artifact(
+        seed_installed_stub(
             &paths,
             "composer",
             COMPOSER_TEST_TRACK,
             COMPOSER_TEST_ARTIFACT_VERSION,
-            "composer.phar",
         )?;
-        seed_installed_artifact(
+        seed_installed_stub(
             &paths,
             "caddy",
             CADDY_TEST_TRACK,
             CADDY_TEST_ARTIFACT_VERSION,
-            "bin/caddy",
         )?;
 
         let catalog = RuntimeCatalog::new(
@@ -5971,8 +5928,9 @@ mod tests {
         let gateway_listeners = test_gateway_listeners()?;
         let (_tempdir, paths, mut caddy_guard) = RuntimeGuard::home()?;
         seed_installed_caddy(&paths)?;
-        let (client, _total_bytes) =
-            scripted_artifact_client("caddy", CADDY_TEST_TRACK, "2.11.5-pv1", "bin/caddy")?;
+        let caddy = TestArtifact::stub("caddy", CADDY_TEST_TRACK, "2.11.5-pv1", "bin/caddy")?;
+        let client =
+            ScriptedClient::serving(manifest(&[caddy.resource]), [(caddy.url, caddy.archive)]);
         let catalog = RuntimeCatalog::new(OFFLINE_TEST_MANIFEST_URL, client)?;
         let job_id = start_job(&paths, "update", "system")?;
 
@@ -6049,45 +6007,22 @@ mod tests {
     async fn foreground_system_reconciliation_streams_manifest_and_setup_download_before_completion()
     -> anyhow::Result<()> {
         let (_tempdir, paths) = test_home()?;
-        let (resource_client, total_bytes) = scripted_artifact_client(
+        record_composer_demand(&paths)?;
+        let job_id = start_job(&paths, "reconcile", "system")?;
+        let composer = TestArtifact::stub(
             "composer",
             COMPOSER_TEST_TRACK,
             COMPOSER_TEST_ARTIFACT_VERSION,
             "bin/composer",
         )?;
-
-        let mut database = Database::open(&paths)?;
-        database.record_managed_resource_track_desired(
-            "composer",
-            COMPOSER_TEST_TRACK,
-            state::ManagedResourceDesiredState::Installed,
-        )?;
-        drop(database);
-        let job_id = start_job(&paths, "reconcile", "system")?;
-        let (held_client, progress) = hold_download(
-            resource_client.clone(),
-            None,
-            json!({
-                "type": "download_progress",
-                "job_id": job_id,
-                "resource": "composer",
-                "track": COMPOSER_TEST_TRACK,
-                "artifact_version": COMPOSER_TEST_ARTIFACT_VERSION,
-                "downloaded_bytes": 0,
-                "total_bytes": total_bytes,
-            }),
-        );
-        let catalog = RuntimeCatalog::new(OFFLINE_TEST_MANIFEST_URL, held_client)?;
-        let events = foreground_events(
-            paths.clone(),
+        let events = held_download_events(
+            &paths,
             &job_id,
             ForegroundJob::Reconcile(ReconciliationScope::System),
-            &catalog,
-            Some(progress),
+            None,
+            composer,
         )
         .await?;
-        assert_eq!(resource_client.text_request_count(), 1);
-        assert_eq!(resource_client.byte_request_count(), 1);
 
         // Downloading still streams progress to the foreground command, but the artifact work
         // is timed once by the Resources phase that owns it rather than by records nested
@@ -6138,13 +6073,7 @@ mod tests {
     async fn failed_system_reconciliation_streams_and_persists_failure_phases() -> anyhow::Result<()>
     {
         let (tempdir, paths) = test_home()?;
-        let mut database = Database::open(&paths)?;
-        database.record_managed_resource_track_desired(
-            "composer",
-            COMPOSER_TEST_TRACK,
-            state::ManagedResourceDesiredState::Installed,
-        )?;
-        drop(database);
+        record_composer_demand(&paths)?;
         let job_id = start_job(&paths, "reconcile", "system")?;
         let catalog = RuntimeCatalog::new(
             OFFLINE_TEST_MANIFEST_URL,
@@ -6198,49 +6127,28 @@ mod tests {
     #[tokio::test]
     async fn foreground_project_reconciliation_streams_download_progress() -> anyhow::Result<()> {
         let (tempdir, paths) = test_home()?;
-        let project_path = tempdir.path().join("project");
-        let config_path = project_path.join("pv.yml");
-
-        write_fixture(
-            &config_path,
+        let project = link_project(
+            &paths,
+            &tempdir.path().join("project"),
+            "project.test",
             "mailpit:\n  version: \"1.0\"\n  env:\n    MAIL_HOST: \"${smtp_host}\"\n",
         )?;
-        let (resource_client, total_bytes) = scripted_artifact_client(
+        let mailpit = TestArtifact::stub(
             "mailpit",
             MAILPIT_TEST_TRACK,
             MAILPIT_TEST_ARTIFACT_VERSION,
             "bin/mailpit",
         )?;
-        let mut database = Database::open(&paths)?;
-        let linked = database.link_project(project_input(&project_path, "project.test", None))?;
-        drop(database);
-        let scope = format!("project:{}", linked.project.id).parse::<ReconciliationScope>()?;
+        let scope = ReconciliationScope::project(project.id)?;
         let job_id = start_job(&paths, "reconcile", &scope.to_string())?;
-        let (held_client, progress) = hold_download(
-            resource_client.clone(),
-            None,
-            json!({
-                "type": "download_progress",
-                "job_id": job_id,
-                "resource": "mailpit",
-                "track": MAILPIT_TEST_TRACK,
-                "artifact_version": MAILPIT_TEST_ARTIFACT_VERSION,
-                "downloaded_bytes": 0,
-                "total_bytes": total_bytes,
-            }),
-        );
-        let catalog = RuntimeCatalog::new(OFFLINE_TEST_MANIFEST_URL, held_client)?
-            .with_adapter(MailpitRuntimeAdapter);
-        let events = foreground_events(
-            paths,
+        let events = held_download_events(
+            &paths,
             &job_id,
             ForegroundJob::Reconcile(scope),
-            &catalog,
-            Some(progress),
+            None,
+            mailpit,
         )
         .await?;
-        assert_eq!(resource_client.text_request_count(), 1);
-        assert_eq!(resource_client.byte_request_count(), 1);
 
         let live_phases = live_phase_names(&events);
         assert_eq!(
@@ -6266,51 +6174,16 @@ mod tests {
     -> anyhow::Result<()> {
         let (_tempdir, paths) = test_home()?;
         let mailpit = TestArtifact::stub("mailpit", "1.0", "1.0.1-pv1", "bin/mailpit")?;
-        let composer = TestArtifact::stub(
-            "composer",
-            COMPOSER_TEST_TRACK,
-            "2.8.1-pv1",
-            "composer.phar",
-        )?;
-        let composer_size = composer.archive.len() as u64;
-        let manifest = manifest(&[mailpit.resource, composer.resource]);
-        let client = ScriptedClient::serving(
-            manifest,
-            [
-                (mailpit.url, mailpit.archive),
-                (composer.url.clone(), composer.archive),
-            ],
-        );
-        seed_installed_artifact(&paths, "mailpit", "1.0", "1.0.0-pv1", "bin/mailpit")?;
-        let mut database = Database::open(&paths)?;
-        database.record_managed_resource_track_desired(
-            "composer",
-            COMPOSER_TEST_TRACK,
-            state::ManagedResourceDesiredState::Installed,
-        )?;
-        drop(database);
+        let composer = composer_update()?;
+        seed_installed_mailpit(&paths)?;
+        record_composer_demand(&paths)?;
         let job_id = start_job(&paths, "update", "system")?;
-        let (held_client, progress) = hold_download(
-            client.clone(),
-            Some(composer.url),
-            json!({
-                "type": "download_progress",
-                "job_id": job_id,
-                "resource": "composer",
-                "track": COMPOSER_TEST_TRACK,
-                "artifact_version": "2.8.1-pv1",
-                "downloaded_bytes": 0,
-                "total_bytes": composer_size,
-            }),
-        );
-        let catalog = RuntimeCatalog::new(OFFLINE_TEST_MANIFEST_URL, held_client)?
-            .with_adapter(MailpitRuntimeAdapter);
-        let events = foreground_events(
-            paths,
+        let events = held_download_events(
+            &paths,
             &job_id,
             ForegroundJob::Update,
-            &catalog,
-            Some(progress),
+            Some(mailpit),
+            composer,
         )
         .await?;
         assert_eq!(
@@ -6348,8 +6221,6 @@ mod tests {
             events.last().and_then(|event| event["type"].as_str()),
             Some("job_failed")
         );
-        assert_eq!(client.text_request_count(), 1);
-
         Ok(())
     }
 
@@ -7831,7 +7702,7 @@ mod tests {
     fn seed_cached_php_pair(paths: &PvPaths) -> anyhow::Result<Utf8PathBuf> {
         let source = tempdir()?;
         let caddy = source.path().join("caddy");
-        write_caddy_fixture(&caddy.join("bin/caddy"))?;
+        pv_fake::install(&caddy.join("bin/caddy"), Persona::Caddy)?;
         let caddy = TestArtifact::from_directory(
             "caddy",
             CADDY_TEST_TRACK,
@@ -7862,39 +7733,17 @@ mod tests {
     }
 
     fn seed_installed_caddy(paths: &PvPaths) -> anyhow::Result<()> {
-        let release_path = paths
-            .resources()
-            .join("caddy")
-            .join(CADDY_TEST_TRACK)
-            .join("releases")
-            .join(CADDY_TEST_ARTIFACT_VERSION);
-        write_caddy_fixture(&release_path.join("bin/caddy"))?;
-        let current_path = release_path
-            .parent()
-            .and_then(Utf8Path::parent)
-            .ok_or_else(|| anyhow::anyhow!("missing Caddy track directory"))?
-            .join("current");
-        state::fs::symlink_file(
-            &Utf8PathBuf::from(format!("releases/{CADDY_TEST_ARTIFACT_VERSION}")),
-            &current_path,
-        )?;
-
-        pv_fake::seed_local_ca(paths)?;
-
-        let mut database = Database::open(paths)?;
-        database.record_managed_resource_track_installed(
+        seed_active_release(
+            paths,
             "caddy",
             CADDY_TEST_TRACK,
             CADDY_TEST_ARTIFACT_VERSION,
-            &release_path,
+            |release| {
+                pv_fake::install(&release.join("bin/caddy"), Persona::Caddy)?;
+                Ok(())
+            },
         )?;
-
-        Ok(())
-    }
-
-    fn write_caddy_fixture(executable: &Utf8Path) -> anyhow::Result<()> {
-        pv_fake::install(executable, Persona::Caddy)?;
-
+        pv_fake::seed_local_ca(paths)?;
         Ok(())
     }
 
@@ -7912,59 +7761,66 @@ mod tests {
         Ok(())
     }
 
-    fn scripted_artifact_client(
-        resource_name: &str,
-        track: &str,
-        artifact_version: &str,
-        executable_relative_path: &str,
-    ) -> anyhow::Result<(ScriptedClient, u64)> {
-        let artifact = TestArtifact::stub(
-            resource_name,
-            track,
-            artifact_version,
-            executable_relative_path,
-        )?;
-        let total_bytes = artifact.archive.len() as u64;
-        Ok((
-            ScriptedClient::serving(
-                manifest(&[artifact.resource]),
-                [(artifact.url, artifact.archive)],
-            ),
-            total_bytes,
-        ))
+    fn composer_update() -> anyhow::Result<TestArtifact> {
+        TestArtifact::stub(
+            "composer",
+            COMPOSER_TEST_TRACK,
+            "2.8.1-pv1",
+            "composer.phar",
+        )
     }
 
-    fn seed_installed_artifact(
+    fn record_composer_demand(paths: &PvPaths) -> anyhow::Result<()> {
+        Database::open(paths)?.record_managed_resource_track_desired(
+            "composer",
+            COMPOSER_TEST_TRACK,
+            ManagedResourceDesiredState::Installed,
+        )?;
+        Ok(())
+    }
+
+    fn seed_installed_mailpit(paths: &PvPaths) -> anyhow::Result<()> {
+        seed_installed_stub(
+            paths,
+            "mailpit",
+            MAILPIT_TEST_TRACK,
+            MAILPIT_TEST_ARTIFACT_VERSION,
+        )
+    }
+
+    fn seed_installed_stub(
+        paths: &PvPaths,
+        resource: &str,
+        track: &str,
+        version: &str,
+    ) -> anyhow::Result<()> {
+        seed_active_release(paths, resource, track, version, |release| {
+            let executable = if resource == "composer" {
+                release.join("composer.phar")
+            } else {
+                release.join("bin").join(resource)
+            };
+            write_stub(&executable)
+        })
+    }
+
+    fn seed_active_release(
         paths: &PvPaths,
         resource_name: &str,
         track: &str,
         artifact_version: &str,
-        executable_relative_path: &str,
+        install: impl FnOnce(&Utf8Path) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
-        let release_path = paths
-            .resources()
-            .join(resource_name)
-            .join(track)
-            .join("releases")
-            .join(artifact_version);
-        let executable = release_path.join(executable_relative_path);
-        write_stub(&executable)?;
-        state::fs::symlink_file(
-            &Utf8PathBuf::from(format!("releases/{artifact_version}")),
-            &paths
+        seed_release(paths, resource_name, track, artifact_version, |release| {
+            install(release)?;
+            let current = paths
                 .resources()
                 .join(resource_name)
                 .join(track)
-                .join("current"),
-        )?;
-        Database::open(paths)?.record_managed_resource_track_installed(
-            resource_name,
-            track,
-            artifact_version,
-            &release_path,
-        )?;
-
-        Ok(())
+                .join("current");
+            state::fs::symlink_file(&Utf8Path::new("releases").join(artifact_version), &current)?;
+            Ok(())
+        })
     }
 
     struct HeldArtifactClient {
@@ -7975,26 +7831,54 @@ mod tests {
 
     /// Block the manifest and then the selected download until the foreground
     /// stream exposes the corresponding progress event.
-    fn hold_download(
-        inner: ScriptedClient,
-        held_url: Option<String>,
-        expected: serde_json::Value,
-    ) -> (HeldArtifactClient, HeldDownloadProgress) {
+    async fn held_download_events(
+        paths: &PvPaths,
+        job_id: &str,
+        job: ForegroundJob,
+        earlier: Option<TestArtifact>,
+        held: TestArtifact,
+    ) -> anyhow::Result<Vec<serde_json::Value>> {
         let (sender, receiver) = mpsc::channel();
         let progress = HeldDownloadProgress {
             release: sender,
             manifest_pending: true,
-            first_download: held_url.is_none(),
-            expected,
+            first_download: earlier.is_none(),
+            expected: json!({
+                "type": "download_progress",
+                "job_id": job_id,
+                "resource": held.resource["name"],
+                "track": held.resource["default_track"],
+                "artifact_version": held.resource["tracks"][0]["artifacts"][0]["artifact_version"],
+                "downloaded_bytes": 0,
+                "total_bytes": held.archive.len(),
+            }),
         };
-        (
-            HeldArtifactClient {
-                inner,
-                held_url,
-                release: Mutex::new(receiver),
-            },
-            progress,
-        )
+        // The update fetches Mailpit first. Pause only the subsequent Composer download.
+        let held_url = earlier.is_some().then(|| held.url.clone());
+        let mut resources = Vec::new();
+        let mut archives = Vec::new();
+        for artifact in earlier.into_iter().chain([held]) {
+            resources.push(artifact.resource);
+            archives.push((artifact.url, artifact.archive));
+        }
+        let client = ScriptedClient::serving(manifest(&resources), archives);
+        let transfer = HeldArtifactClient {
+            inner: client.clone(),
+            held_url,
+            release: Mutex::new(receiver),
+        };
+        let mut catalog = RuntimeCatalog::new(OFFLINE_TEST_MANIFEST_URL, transfer)?;
+        if resources
+            .iter()
+            .any(|resource| resource["name"] == "mailpit")
+        {
+            catalog = catalog.with_adapter(MailpitRuntimeAdapter);
+        }
+        let events =
+            foreground_events(paths.clone(), job_id, job, &catalog, Some(progress)).await?;
+        assert_eq!(client.text_request_count(), 1);
+        assert_eq!(client.byte_request_count(), resources.len());
+        Ok(events)
     }
 
     impl ResourceHttpClient for HeldArtifactClient {

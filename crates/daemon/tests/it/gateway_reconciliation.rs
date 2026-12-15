@@ -67,9 +67,7 @@ fn seed_php_restart_projects(
     ];
     let mut database = Database::open(paths)?;
     for (track, extensions) in [("8.3", &[][..]), ("8.4", &["redis"][..]), ("8.5", &[][..])] {
-        let release = seed_installed_php_with_extensions(paths, track, extensions)?;
-        seed_installed_frankenphp_with_extensions(paths, track, &release, extensions)?;
-        write_fake_frankenphp(&release.join("bin/frankenphp"))?;
+        seed_php_pair(paths, track, extensions)?;
     }
     for (project, track, extensions) in [
         ("base", "8.4", ""),
@@ -427,10 +425,8 @@ async fn gateway_reconciliation_rejects_invalid_caddy_two_without_fallback() -> 
     let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
     let caddy_release = tempdir.path().join("fake-caddy-3-release");
     let invalid_caddy_release = tempdir.path().join("invalid-caddy-2-release");
-    let frankenphp_release = tempdir.path().join("fake-frankenphp-release");
 
-    write_fake_caddy(&caddy_release.join("bin/caddy"))?;
-    write_fake_frankenphp(&frankenphp_release.join("bin/frankenphp"))?;
+    pv_fake::install(&caddy_release.join("bin/caddy"), Persona::Caddy)?;
 
     let mut database = Database::open(&paths)?;
     database.record_managed_resource_track_installed(
@@ -445,12 +441,7 @@ async fn gateway_reconciliation_rejects_invalid_caddy_two_without_fallback() -> 
         "invalid-caddy-2-pv1",
         &invalid_caddy_release,
     )?;
-    database.record_managed_resource_track_installed(
-        "frankenphp",
-        "8.4",
-        "fake-frankenphp-pv1",
-        &frankenphp_release,
-    )?;
+    install_worker(&mut database, tempdir.path(), "8.4", "fake-frankenphp-pv1")?;
     pv_fake::seed_local_ca(&paths)?;
     drop(database);
 
@@ -547,13 +538,7 @@ async fn gateway_reconciliation_starts_gateway_and_one_worker_per_php_track() ->
     let gateway_listeners = crate::host::test_gateway_listeners()?;
     let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
     let project_root = tempdir.path().join("acme");
-    let release_path = tempdir.path().join("fake-frankenphp-release");
-    let decoy_release_path = tempdir.path().join("fake-frankenphp-83-release");
-    let fake_frankenphp = release_path.join("bin/frankenphp");
-    let decoy_frankenphp = decoy_release_path.join("bin/frankenphp");
 
-    write_fake_frankenphp(&fake_frankenphp)?;
-    write_fake_frankenphp(&decoy_frankenphp)?;
     create_project(
         &project_root,
         r#"php: "8.4"
@@ -563,18 +548,14 @@ root: public
 
     let mut database = Database::open(&paths)?;
     database.link_project(project_input(&project_root, "acme.test", None))?;
-    database.record_managed_resource_track_installed(
-        "frankenphp",
+    install_worker(
+        &mut database,
+        tempdir.path(),
         "8.3",
         "fake-frankenphp-83-pv1",
-        &decoy_release_path,
     )?;
-    database.record_managed_resource_track_installed(
-        "frankenphp",
-        "8.4",
-        "fake-frankenphp-pv1",
-        &release_path,
-    )?;
+    let fake_frankenphp =
+        install_worker(&mut database, tempdir.path(), "8.4", "fake-frankenphp-pv1")?;
     seed_runtime_ports(&paths, &mut database, &[("8.4", pv_fake::port()?)])?;
     drop(database);
 
@@ -639,15 +620,7 @@ async fn gateway_reconciliation_recovers_after_bounded_worker_wave_is_cancelled(
         database.link_project(project_input(&project_root, hostname, Some(track)))?;
     }
     drop(database);
-    let release_path =
-        seed_installed_php_with_extensions(&paths, track, &["apcu", "redis", "xdebug"])?;
-    seed_installed_frankenphp_with_extensions(
-        &paths,
-        track,
-        &release_path,
-        &["apcu", "redis", "xdebug"],
-    )?;
-    write_fake_frankenphp(&release_path.join("bin/frankenphp"))?;
+    seed_php_pair(&paths, track, &["apcu", "redis", "xdebug"])?;
     let mut database = Database::open(&paths)?;
     pv_fake::seed_local_ca(&paths)?;
     for key in &runtime_keys {
@@ -926,9 +899,7 @@ async fn failed_worker_readiness_does_not_cancel_siblings_or_reload_gateway() ->
         .find(|project| project.path == peer_project)
         .ok_or_else(|| anyhow::anyhow!("missing peer Project"))?;
 
-    let release_path = seed_installed_php_with_extensions(&paths, track, &["redis", "xdebug"])?;
-    seed_installed_frankenphp_with_extensions(&paths, track, &release_path, &["redis", "xdebug"])?;
-    write_fake_frankenphp(&release_path.join("bin/frankenphp"))?;
+    seed_php_pair(&paths, track, &["redis", "xdebug"])?;
     ensure_fake_caddy(&paths)?;
 
     let base_runtime_key = state::php_runtime_key(track, &[])?;
@@ -1625,7 +1596,7 @@ env:
         "expected changed CA key to reach validation: {changed_root:?}"
     );
     write_fixture(&paths.ca_private_key(), &original_key)?;
-    write_fake_caddy(&caddy)?;
+    pv_fake::install(&caddy, Persona::Caddy)?;
     write_fixture(&unrelated.join("pv.yml"), "php: \"8.3\"\n")?;
 
     for (delete_gateway, delete_worker) in [(true, false), (false, true), (true, true)] {
@@ -1780,7 +1751,10 @@ async fn targeted_project_reconciliation_preserves_old_route_until_new_worker_is
     );
     assert!(!paths.worker_runtime_metadata("8.5").exists());
 
-    write_fake_frankenphp(&frankenphp_85_release.join("bin/frankenphp"))?;
+    pv_fake::install(
+        &frankenphp_85_release.join("bin/frankenphp"),
+        Persona::FrankenPhp,
+    )?;
     reconcile_project_gateway_runtimes_for_test(&paths, &gateway_listeners, &project.id)
         .await
         .context("retrying PHP runtime transition")?;
@@ -1987,7 +1961,7 @@ async fn gateway_reconciliation_replaces_legacy_admin_off_process_before_admin_c
     let legacy_release = tempdir.path().join("fake-caddy-legacy-release");
     let legacy_executable = legacy_release.join("bin/caddy");
 
-    write_fake_caddy(&legacy_executable)?;
+    pv_fake::install(&legacy_executable, Persona::Caddy)?;
 
     let http_port = pv_fake::port()?;
     pv_fake::seed_local_ca(&paths)?;
@@ -2176,13 +2150,7 @@ async fn retired_worker_cleanup_removes_runtime_identity() -> Result<()> {
     let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
     let project_root = tempdir.path().join("acme");
     let surviving_project_root = tempdir.path().join("other");
-    let release_path = tempdir.path().join("fake-frankenphp-release");
-    let gateway_release_path = tempdir.path().join("fake-frankenphp-gateway-release");
-    let fake_frankenphp = release_path.join("bin/frankenphp");
-    let gateway_frankenphp = gateway_release_path.join("bin/frankenphp");
 
-    write_fake_frankenphp(&fake_frankenphp)?;
-    write_fake_frankenphp(&gateway_frankenphp)?;
     create_project(
         &project_root,
         r#"php: "8.4"
@@ -2203,17 +2171,12 @@ root: public
         "other.test",
         Some("8.3"),
     ))?;
-    database.record_managed_resource_track_installed(
-        "frankenphp",
-        "8.4",
-        "fake-frankenphp-pv1",
-        &release_path,
-    )?;
-    database.record_managed_resource_track_installed(
-        "frankenphp",
+    install_worker(&mut database, tempdir.path(), "8.4", "fake-frankenphp-pv1")?;
+    install_worker(
+        &mut database,
+        tempdir.path(),
         "8.3",
         "fake-frankenphp-83-pv1",
-        &gateway_release_path,
     )?;
     seed_runtime_ports(
         &paths,
@@ -2454,10 +2417,7 @@ async fn gateway_reconciliation_skips_invalid_project_without_preserved_fragment
     let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
     let acme_root = tempdir.path().join("acme");
     let broken_root = tempdir.path().join("broken");
-    let release_path = tempdir.path().join("fake-frankenphp-release");
-    let fake_frankenphp = release_path.join("bin/frankenphp");
 
-    write_fake_frankenphp(&fake_frankenphp)?;
     create_project(
         &acme_root,
         r#"php: "8.4"
@@ -2469,12 +2429,7 @@ root: public
     let mut database = Database::open(&paths)?;
     let acme = database.link_project(project_input(&acme_root, "acme.test", Some("8.4")))?;
     let broken = database.link_project(project_input(&broken_root, "broken.test", Some("8.4")))?;
-    database.record_managed_resource_track_installed(
-        "frankenphp",
-        "8.4",
-        "fake-frankenphp-pv1",
-        &release_path,
-    )?;
+    install_worker(&mut database, tempdir.path(), "8.4", "fake-frankenphp-pv1")?;
     seed_runtime_ports(&paths, &mut database, &[("8.4", pv_fake::port()?)])?;
     drop(database);
 
@@ -2511,13 +2466,7 @@ async fn gateway_reconciliation_uses_persisted_track_after_config_becomes_invali
     let gateway_listeners = crate::host::test_gateway_listeners()?;
     let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
     let project_root = tempdir.path().join("acme");
-    let release_84_path = tempdir.path().join("fake-frankenphp-84-release");
-    let release_83_path = tempdir.path().join("fake-frankenphp-83-release");
-    let fake_frankenphp_84 = release_84_path.join("bin/frankenphp");
-    let fake_frankenphp_83 = release_83_path.join("bin/frankenphp");
 
-    write_fake_frankenphp(&fake_frankenphp_84)?;
-    write_fake_frankenphp(&fake_frankenphp_83)?;
     create_project(
         &project_root,
         r#"php: "8.4"
@@ -2527,17 +2476,17 @@ root: public
 
     let mut database = Database::open(&paths)?;
     let project = database.link_project(project_input(&project_root, "acme.test", Some("8.4")))?;
-    database.record_managed_resource_track_installed(
-        "frankenphp",
+    install_worker(
+        &mut database,
+        tempdir.path(),
         "8.4",
         "fake-frankenphp-84-pv1",
-        &release_84_path,
     )?;
-    database.record_managed_resource_track_installed(
-        "frankenphp",
+    install_worker(
+        &mut database,
+        tempdir.path(),
         "8.3",
         "fake-frankenphp-83-pv1",
-        &release_83_path,
     )?;
     seed_runtime_ports(
         &paths,
@@ -2600,10 +2549,8 @@ async fn gateway_reconciliation_recovers_peer_with_a_stale_persisted_extension()
         &sql_release,
         &["redis", "pdo_sqlsrv"],
     )?;
-    write_fake_frankenphp(&sql_release.join("bin/frankenphp"))?;
     let peer_release = tempdir.path().join("frankenphp-83-release");
     seed_installed_frankenphp_with_extensions(&paths, "8.3", &peer_release, &[])?;
-    write_fake_frankenphp(&peer_release.join("bin/frankenphp"))?;
 
     let sql_runtime_key = "8.4+pdo_sqlsrv+redis";
     let mut database = Database::open(&paths)?;
@@ -2640,7 +2587,6 @@ async fn gateway_reconciliation_recovers_peer_with_a_stale_persisted_extension()
     write_fixture(&sql.join("pv.yml"), "php: [\n")?;
     let new_release = tempdir.path().join("new-frankenphp-84-release");
     seed_installed_frankenphp_with_extensions(&paths, "8.4", &new_release, &["redis"])?;
-    write_fake_frankenphp(&new_release.join("bin/frankenphp"))?;
     stop_recorded_runtime_preserving_files(&paths, &peer_metadata).await?;
 
     reconcile_project_gateway_runtimes_for_test(&paths, &gateway_listeners, &peer_project.id)
@@ -2977,18 +2923,11 @@ async fn hostname_takeover_between_projects_on_one_worker_reconciles() -> Result
             create_project_with_config(tempdir.path(), "parent", "php: \"8.4\"\nroot: public\n")?;
         let child =
             create_project_with_config(tempdir.path(), "child", "php: \"8.4\"\nroot: public\n")?;
-        let frankenphp_release = tempdir.path().join("fake-frankenphp-release");
-        write_fake_frankenphp(&frankenphp_release.join("bin/frankenphp"))?;
         link_project_record(&paths, &parent, "laravel.test", Some("8.4"))?;
         link_project_record(&paths, &child, "api.laravel.test", Some("8.4"))?;
         let port = pv_fake::port()?;
         let mut database = Database::open(&paths)?;
-        database.record_managed_resource_track_installed(
-            "frankenphp",
-            "8.4",
-            "fake-frankenphp-pv1",
-            &frankenphp_release,
-        )?;
+        install_worker(&mut database, tempdir.path(), "8.4", "fake-frankenphp-pv1")?;
         seed_runtime_ports(&paths, &mut database, &[("8.4", port)])?;
         drop(database);
         reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
@@ -3371,13 +3310,11 @@ async fn hostname_takeover_recovery_does_not_restart_a_retired_gateway_site() ->
     assert_project_error(&paths, &previous_record.id, &validation_error)?;
     assert_project_error(&paths, &peer_record.id, &peer_error)?;
 
-    let release = paths.home().join("fake-frankenphp-8.5-release");
-    write_fake_frankenphp(&release.join("bin/frankenphp"))?;
-    Database::open(&paths)?.record_managed_resource_track_installed(
-        "frankenphp",
+    install_worker(
+        &mut Database::open(&paths)?,
+        &paths.home().join("8.5"),
         "8.5",
         "fake-frankenphp-pv1",
-        &release,
     )?;
     reconcile_gateway_runtimes(&paths, &listeners).await?;
     assert_active_php_route(&paths, &previous_record, worker, None, None)?;
@@ -3413,15 +3350,11 @@ fn write_malformed_project_env(root: &Utf8Path) -> Result<String> {
 fn install_route_test_workers(paths: &PvPaths, workers: &BTreeSet<(&str, u16)>) -> Result<()> {
     let mut database = Database::open(paths)?;
     for &(track, _) in workers {
-        let release = paths
-            .home()
-            .join(format!("fake-frankenphp-{track}-release"));
-        write_fake_frankenphp(&release.join("bin/frankenphp"))?;
-        database.record_managed_resource_track_installed(
-            "frankenphp",
+        install_worker(
+            &mut database,
+            &paths.home().join(track),
             track,
             "fake-frankenphp-pv1",
-            &release,
         )?;
     }
     seed_runtime_ports(
@@ -3789,7 +3722,6 @@ async fn gateway_runtime_plan_groups_projects_by_php_track_and_extensions() -> R
         &release,
         &["redis", "xdebug", "imagick"],
     )?;
-    write_fake_frankenphp(&release.join("bin/frankenphp"))?;
 
     seed_runtime_ports(
         &paths,
@@ -4073,12 +4005,6 @@ fn write_failing_validator(path: &Utf8Path) -> Result<camino::Utf8PathBuf> {
     Ok(path.to_path_buf())
 }
 
-fn write_fake_frankenphp(path: &Utf8Path) -> Result<()> {
-    pv_fake::install(path, Persona::FrankenPhp)?;
-
-    Ok(())
-}
-
 fn ensure_fake_caddy(paths: &PvPaths) -> Result<()> {
     if !Database::open(paths)?
         .managed_resource_tracks()?
@@ -4093,7 +4019,7 @@ fn ensure_fake_caddy(paths: &PvPaths) -> Result<()> {
 fn seed_caddy(paths: &PvPaths, root: &Utf8Path) -> Result<Utf8PathBuf> {
     let release = root.join("fake-caddy-release");
     let executable = release.join("bin/caddy");
-    write_fake_caddy(&executable)?;
+    pv_fake::install(&executable, Persona::Caddy)?;
     Database::open(paths)?.record_managed_resource_track_installed(
         "caddy",
         "2",
@@ -4108,11 +4034,12 @@ fn install_worker(
     root: &Utf8Path,
     track: &str,
     version: &str,
-) -> Result<()> {
+) -> Result<Utf8PathBuf> {
     let release = root.join(version);
-    write_fake_frankenphp(&release.join("bin/frankenphp"))?;
+    let executable = release.join("bin/frankenphp");
+    pv_fake::install(&executable, Persona::FrankenPhp)?;
     database.record_managed_resource_track_installed("frankenphp", track, version, &release)?;
-    Ok(())
+    Ok(executable)
 }
 
 fn seed_php_project(
@@ -4127,12 +4054,6 @@ fn seed_php_project(
     let port = pv_fake::port()?;
     seed_runtime_ports(paths, &mut database, &[("8.4", port)])?;
     Ok((linked.project, port))
-}
-
-fn write_fake_caddy(path: &Utf8Path) -> Result<()> {
-    pv_fake::install(path, Persona::Caddy)?;
-
-    Ok(())
 }
 
 /// Lets a [`write_fast_exit_runtime`] runtime exit once PV has recorded it as started, so it exits
@@ -4263,26 +4184,19 @@ fn link_project_record(
     Ok(())
 }
 
+fn seed_php_pair(paths: &PvPaths, track: &str, extensions: &[&str]) -> Result<()> {
+    let release = seed_installed_php_with_extensions(paths, track, extensions)?;
+    seed_installed_frankenphp_with_extensions(paths, track, &release, extensions)
+}
+
 fn seed_installed_php_with_extensions(
     paths: &PvPaths,
     track: &str,
     extensions: &[&str],
-) -> Result<camino::Utf8PathBuf> {
-    let release = paths
-        .home()
-        .join(format!("{track}-php-release"))
-        .to_path_buf();
-    let directory = "lib/php/extensions";
-    let metadata = extension_metadata(extensions, directory)?;
-    let mut database = Database::open(paths)?;
-
+) -> Result<Utf8PathBuf> {
+    let release = paths.home().join(format!("{track}-php-release"));
     write_fixture(&release.join("bin/php"), "#!/bin/sh\n")?;
-    write_fixture(&release.join("share/pv/php-extensions.json"), &metadata)?;
-    for extension in extensions {
-        write_fixture(&release.join(format!("{directory}/{extension}.so")), "")?;
-    }
-    database.record_managed_resource_track_installed("php", track, "8.4.8-pv1", &release)?;
-
+    record_extension_artifact(paths, "php", track, &release, extensions)?;
     Ok(release)
 }
 
@@ -4292,17 +4206,29 @@ fn seed_installed_frankenphp_with_extensions(
     release: &Utf8Path,
     extensions: &[&str],
 ) -> Result<()> {
-    let directory = "lib/frankenphp/extensions";
-    let metadata = extension_metadata(extensions, directory)?;
-    let mut database = Database::open(paths)?;
+    pv_fake::install(&release.join("bin/frankenphp"), Persona::FrankenPhp)?;
+    record_extension_artifact(paths, "frankenphp", track, release, extensions)
+}
 
-    write_fixture(&release.join("bin/frankenphp"), "#!/bin/sh\n")?;
+fn record_extension_artifact(
+    paths: &PvPaths,
+    resource: &str,
+    track: &str,
+    release: &Utf8Path,
+    extensions: &[&str],
+) -> Result<()> {
+    let directory = format!("lib/{resource}/extensions");
+    let metadata = extension_metadata(extensions, &directory)?;
     write_fixture(&release.join("share/pv/php-extensions.json"), &metadata)?;
     for extension in extensions {
         write_fixture(&release.join(format!("{directory}/{extension}.so")), "")?;
     }
-    database.record_managed_resource_track_installed("frankenphp", track, "8.4.8-pv1", release)?;
-
+    Database::open(paths)?.record_managed_resource_track_installed(
+        resource,
+        track,
+        "8.4.8-pv1",
+        release,
+    )?;
     Ok(())
 }
 

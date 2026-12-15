@@ -69,15 +69,6 @@ pub(crate) fn write_stub(path: &Utf8Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn manifest(resources: &[Value]) -> String {
-    json!({
-        "schema_version": 1,
-        "minimum_pv_version": "0.1.0",
-        "resources": resources,
-    })
-    .to_string()
-}
-
 pub(crate) fn manifest_artifact(
     artifact_version: &str,
     upstream_version: &str,
@@ -95,6 +86,26 @@ pub(crate) fn manifest_artifact(
         "size": size,
         "published_at": "2026-06-08T00:00:00Z",
     })
+}
+
+/// Put the runtime files and the installed-track record at the same release.
+pub(crate) fn seed_release<T>(
+    paths: &PvPaths,
+    resource: &str,
+    track: &str,
+    version: &str,
+    install: impl FnOnce(&Utf8Path) -> Result<T>,
+) -> Result<T> {
+    let release = paths
+        .resources()
+        .join(resource)
+        .join(track)
+        .join("releases")
+        .join(version);
+    let installed = install(&release)?;
+    Database::open(paths)?
+        .record_managed_resource_track_installed(resource, track, version, &release)?;
+    Ok(installed)
 }
 
 pub(crate) fn seed_mailpit_ports(database: &mut Database, track: &str) -> Result<[u16; 2]> {
