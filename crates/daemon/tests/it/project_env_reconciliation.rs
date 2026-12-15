@@ -11,6 +11,7 @@ use crate::host::{
 };
 use anyhow::{Context, Result, anyhow};
 use camino::Utf8Path;
+use camino_tempfile::Utf8TempDir;
 use insta::{Settings, assert_debug_snapshot, assert_snapshot};
 use platform::GeneratedLocalCa;
 use platform::clock;
@@ -191,13 +192,7 @@ postgres:
 
 #[tokio::test]
 async fn invalid_resource_only_transition_preserves_served_mode() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        "env:\n  APP_NAME: acme\n",
-    )?;
+    let (tempdir, paths, project) = linked_project("env:\n  APP_NAME: acme\n")?;
     write_project_config(
         &project,
         r#"serve: false
@@ -227,7 +222,7 @@ postgres:
             lines,
             reconciled,
             database.project_env_observed_state(&project.id)?,
-            latest_job(&database, &format!("project:{}", project.id))?,
+            latest_job(&database, &project)?,
         ),
         tempdir.path(),
     )?;
@@ -268,7 +263,7 @@ async fn failed_mode_transition_after_preflight_preserves_the_previous_mode() ->
         let reconciled = database
             .project_by_id(&project.id)?
             .ok_or_else(|| anyhow!("expected failed transition to preserve Project state"))?;
-        let job = latest_job(&database, &format!("project:{}", project.id))?;
+        let job = latest_job(&database, &project)?;
 
         assert!(!lines.is_empty(), "{from_mode:?}");
         assert_eq!(job.status, state::JobStatus::Failed, "{from_mode:?}");
@@ -285,13 +280,7 @@ async fn failed_mode_transition_after_preflight_preserves_the_previous_mode() ->
 
 #[tokio::test]
 async fn failed_transition_after_php_resolution_preserves_served_runtime() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        "php: \"8.4\"\n",
-    )?;
+    let (_tempdir, paths, project) = linked_project("php: \"8.4\"\n")?;
     run_project_reconciliation(&paths, &project).await?;
     let locked_directory = project.path.join("locked");
     state::fs::ensure_user_dir(&locked_directory)?;
@@ -312,7 +301,7 @@ env:
     let reconciled = database
         .project_by_id(&project.id)?
         .ok_or_else(|| anyhow!("expected failed transition to preserve Project state"))?;
-    let job = latest_job(&database, &format!("project:{}", project.id))?;
+    let job = latest_job(&database, &project)?;
 
     assert!(!lines.is_empty());
     assert_eq!(job.status, state::JobStatus::Failed);
@@ -324,11 +313,7 @@ env:
 
 #[tokio::test]
 async fn root_only_env_rendering_writes_dotenv_and_records_rendered_state() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
+    let (tempdir, paths, project) = linked_project(
         r#"env:
   APP_URL: "${url}"
   APP_NAME: acme
@@ -370,13 +355,7 @@ async fn root_only_env_rendering_writes_dotenv_and_records_rendered_state() -> R
 
 #[tokio::test]
 async fn changing_env_file_and_unlinking_leave_previous_managed_blocks_untouched() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        "env:\n  APP_NAME: first\n",
-    )?;
+    let (_tempdir, paths, project) = linked_project("env:\n  APP_NAME: first\n")?;
 
     run_project_reconciliation(&paths, &project).await?;
     let original_env = read_dotenv(&project)?;
@@ -405,11 +384,7 @@ async fn changing_env_file_and_unlinking_leave_previous_managed_blocks_untouched
 
 #[tokio::test]
 async fn tls_placeholders_generate_and_refresh_primary_hostname_certificate() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
+    let (_tempdir, paths, project) = linked_project(
         r#"env:
   VITE_DEV_SERVER_KEY: "${tls.key}"
   VITE_DEV_SERVER_CERT: "${tls.cert}"
@@ -470,13 +445,8 @@ async fn tls_placeholders_generate_and_refresh_primary_hostname_certificate() ->
 
 #[tokio::test]
 async fn disabling_serving_retains_tls_files_without_refreshing_them() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        "env:\n  VITE_DEV_SERVER_CERT: \"${tls.cert}\"\n",
-    )?;
+    let (_tempdir, paths, project) =
+        linked_project("env:\n  VITE_DEV_SERVER_CERT: \"${tls.cert}\"\n")?;
     let local_ca = pv_fake::seed_local_ca(&paths)?;
     write_project_certificate(&paths, &project, &local_ca, 7)?;
     let certificate_before =
@@ -510,13 +480,7 @@ async fn disabling_serving_retains_tls_files_without_refreshing_them() -> Result
 
 #[tokio::test]
 async fn serving_transition_clears_and_restores_all_dormant_env_entries() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        "env:\n  APP_URL: \"${url}\"\n",
-    )?;
+    let (_tempdir, paths, project) = linked_project("env:\n  APP_URL: \"${url}\"\n")?;
     write_fixture(&project.path.join(".env"), "USER_VALUE=kept\n")?;
 
     run_project_reconciliation(&paths, &project).await?;
@@ -558,11 +522,7 @@ async fn daemon_health_tick_replaces_expiring_tls_certificate_without_explicit_r
 -> Result<()> {
     let host = crate::host::test_host()?;
     let clock = platform::clock::install_fake_for_test();
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
+    let (_tempdir, paths, project) = linked_project(
         r#"env:
   VITE_DEV_SERVER_CERT: "${tls.cert}"
   VITE_DEV_SERVER_KEY: "${tls.key}"
@@ -650,7 +610,7 @@ async fn project_env_reconciliation_uses_project_root_not_config_path_for_dotenv
             state::fs::read_to_string(&original_path.join(".env"))?,
             state::fs::read_to_string(&stored_config_path)?,
             database.project_env_observed_state(&project.project.id)?,
-            latest_job(&database, &format!("project:{}", project.project.id))?,
+            latest_job(&database, &project.project)?,
         ),
     )?;
 
@@ -659,13 +619,7 @@ async fn project_env_reconciliation_uses_project_root_not_config_path_for_dotenv
 
 #[tokio::test]
 async fn project_env_reconciliation_updates_persisted_php_track() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        "php: \"8.4\"\n",
-    )?;
+    let (_tempdir, paths, project) = linked_project("php: \"8.4\"\n")?;
 
     run_project_reconciliation(&paths, &project).await?;
     write_project_config(&project, "php: \"8.3\"\n")?;
@@ -859,13 +813,7 @@ async fn project_env_reconciliation_prepares_cli_php_overlay() -> Result<()> {
 
 #[tokio::test]
 async fn project_env_reconciliation_reuses_concrete_track_for_latest_php() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        "php: latest\n",
-    )?;
+    let (_tempdir, paths, project) = linked_project("php: latest\n")?;
     seed_manifest(&paths, "8.4")?;
 
     run_project_reconciliation(&paths, &project).await?;
@@ -889,13 +837,7 @@ async fn project_env_reconciliation_reuses_concrete_track_for_latest_php() -> Re
 #[tokio::test]
 async fn project_env_reconciliation_persists_default_php_track_when_config_omits_php() -> Result<()>
 {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        "php: \"8.4\"\n",
-    )?;
+    let (_tempdir, paths, project) = linked_project("php: \"8.4\"\n")?;
 
     run_project_reconciliation(&paths, &project).await?;
     seed_manifest(&paths, "8.0")?;
@@ -912,7 +854,7 @@ async fn project_env_reconciliation_persists_default_php_track_when_config_omits
             .project_by_id(&project.id)?
             .ok_or_else(|| anyhow!("expected linked project"))?;
         assert_eq!(resolved.php_runtime.track.as_deref(), Some("8.0"));
-        let job = latest_job(&database, &format!("project:{}", project.id))?;
+        let job = latest_job(&database, &project)?;
         assert_eq!(job.status, state::JobStatus::Succeeded);
     }
 
@@ -921,11 +863,7 @@ async fn project_env_reconciliation_persists_default_php_track_when_config_omits
 
 #[tokio::test]
 async fn seeded_resource_and_allocation_contexts_render_dotenv() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
+    let (_tempdir, paths, project) = linked_project(
         r#"postgres:
   version: "8.0"
   allocations:
@@ -940,31 +878,17 @@ async fn seeded_resource_and_allocation_contexts_render_dotenv() -> Result<()> {
     )?;
     seed_postgres_context(&paths, &project)?;
 
-    let lines = run_project_reconciliation(&paths, &project).await?;
-    let database = Database::open(&paths)?;
-
-    assert_with_normalized_timestamps(
+    assert_postgres_reconciliation(
+        &paths,
+        &project,
         "seeded_resource_and_allocation_contexts_render_dotenv",
-        (
-            lines,
-            read_optional_dotenv(&project)?,
-            database.project_managed_resources(&project.id)?,
-            database.resource_allocations(&project.id, "postgres")?,
-            database.project_env_observed_state(&project.id)?,
-            latest_job(&database, &format!("project:{}", project.id))?,
-        ),
-    )?;
-
-    Ok(())
+    )
+    .await
 }
 
 #[tokio::test]
 async fn existing_allocation_name_survives_primary_hostname_change() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
+    let (_tempdir, paths, project) = linked_project(
         r#"postgres:
   version: "8.0"
   allocations:
@@ -990,7 +914,7 @@ async fn existing_allocation_name_survives_primary_hostname_change() -> Result<(
             read_optional_dotenv(&project)?,
             database.resource_allocations(&project.id, "postgres")?,
             database.project_env_observed_state(&project.id)?,
-            latest_job(&database, &format!("project:{}", project.id))?,
+            latest_job(&database, &project)?,
         ),
     )?;
 
@@ -999,13 +923,8 @@ async fn existing_allocation_name_survives_primary_hostname_change() -> Result<(
 
 #[tokio::test]
 async fn missing_context_leaves_dotenv_unchanged_and_records_failure() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        "postgres:\n  version: \"8.0\"\n  env:\n    DB_HOST: \"${host}\"\n",
-    )?;
+    let (_tempdir, paths, project) =
+        linked_project("postgres:\n  version: \"8.0\"\n  env:\n    DB_HOST: \"${host}\"\n")?;
     write_fixture(&project.path.join(".env"), "USER_VALUE=kept\n")?;
 
     let lines = run_project_reconciliation(&paths, &project).await?;
@@ -1017,7 +936,7 @@ async fn missing_context_leaves_dotenv_unchanged_and_records_failure() -> Result
             lines,
             read_dotenv(&project)?,
             database.project_env_observed_state(&project.id)?,
-            latest_job(&database, &format!("project:{}", project.id))?,
+            latest_job(&database, &project)?,
         ),
     )?;
 
@@ -1026,13 +945,8 @@ async fn missing_context_leaves_dotenv_unchanged_and_records_failure() -> Result
 
 #[tokio::test]
 async fn root_env_with_resource_waits_for_resource_context_before_dotenv() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        "env:\n  APP_URL: \"${url}\"\npostgres:\n  version: \"8.0\"\n",
-    )?;
+    let (_tempdir, paths, project) =
+        linked_project("env:\n  APP_URL: \"${url}\"\npostgres:\n  version: \"8.0\"\n")?;
     write_fixture(&project.path.join(".env"), "USER_VALUE=kept\n")?;
 
     let lines = run_project_reconciliation(&paths, &project).await?;
@@ -1045,7 +959,7 @@ async fn root_env_with_resource_waits_for_resource_context_before_dotenv() -> Re
             read_dotenv(&project)?,
             database.project_managed_resources(&project.id)?,
             database.project_env_observed_state(&project.id)?,
-            latest_job(&database, &format!("project:{}", project.id))?,
+            latest_job(&database, &project)?,
         ),
     )?;
 
@@ -1055,11 +969,7 @@ async fn root_env_with_resource_waits_for_resource_context_before_dotenv() -> Re
 #[tokio::test]
 async fn first_allocation_reconciliation_records_desired_state_before_context_failure() -> Result<()>
 {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
+    let (_tempdir, paths, project) = linked_project(
         r#"postgres:
   version: "8.0"
   allocations:
@@ -1069,31 +979,17 @@ async fn first_allocation_reconciliation_records_desired_state_before_context_fa
 "#,
     )?;
 
-    let lines = run_project_reconciliation(&paths, &project).await?;
-    let database = Database::open(&paths)?;
-
-    assert_with_normalized_timestamps(
+    assert_postgres_reconciliation(
+        &paths,
+        &project,
         "first_allocation_reconciliation_records_desired_state_before_context_failure",
-        (
-            lines,
-            read_optional_dotenv(&project)?,
-            database.project_managed_resources(&project.id)?,
-            database.resource_allocations(&project.id, "postgres")?,
-            database.project_env_observed_state(&project.id)?,
-            latest_job(&database, &format!("project:{}", project.id))?,
-        ),
-    )?;
-
-    Ok(())
+    )
+    .await
 }
 
 #[tokio::test]
 async fn malformed_pv_block_preflight_preserves_resource_and_hostname_state() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
+    let (_tempdir, paths, project) = linked_project(
         r#"postgres:
   version: "8.0"
   env:
@@ -1120,7 +1016,7 @@ async fn malformed_pv_block_preflight_preserves_resource_and_hostname_state() ->
             database.project_managed_resources(&project.id)?,
             database.resource_allocations(&project.id, "postgres")?,
             database.project_env_observed_state(&project.id)?,
-            latest_job(&database, &format!("project:{}", project.id))?,
+            latest_job(&database, &project)?,
         ),
     )?;
 
@@ -1129,18 +1025,12 @@ async fn malformed_pv_block_preflight_preserves_resource_and_hostname_state() ->
 
 #[tokio::test]
 async fn removing_env_mappings_restores_commented_assignments() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        "env:\n  APP_NAME: acme\n  APP_URL: \"${url}\"\n",
-    )?;
+    let (_tempdir, paths, project) =
+        linked_project("env:\n  APP_NAME: acme\n  APP_URL: \"${url}\"\n")?;
     write_fixture(
         &project.path.join(".env"),
         "APP_NAME=user\nAPP_URL=https://user.test\nUSER_ONLY=1\n",
     )?;
-    let project_scope = format!("project:{}", project.id);
     let mut stages = Vec::new();
 
     for (stage, config_source) in [
@@ -1157,7 +1047,7 @@ async fn removing_env_mappings_restores_commented_assignments() -> Result<()> {
         stages.push((
             stage,
             read_dotenv(&project)?,
-            latest_job(&database, &project_scope)?.summary,
+            latest_job(&database, &project)?.summary,
             database.project_env_observed_state(&project.id)?,
         ));
     }
@@ -1172,11 +1062,7 @@ async fn removing_env_mappings_restores_commented_assignments() -> Result<()> {
 
 #[tokio::test]
 async fn duplicate_rendered_env_key_leaves_resource_state_unchanged() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
+    let (_tempdir, paths, project) = linked_project(
         r#"postgres:
   version: "8.0"
   allocations:
@@ -1189,22 +1075,12 @@ async fn duplicate_rendered_env_key_leaves_resource_state_unchanged() -> Result<
 "#,
     )?;
 
-    let lines = run_project_reconciliation(&paths, &project).await?;
-    let database = Database::open(&paths)?;
-
-    assert_with_normalized_timestamps(
+    assert_postgres_reconciliation(
+        &paths,
+        &project,
         "duplicate_rendered_env_key_leaves_resource_state_unchanged",
-        (
-            lines,
-            read_optional_dotenv(&project)?,
-            database.project_managed_resources(&project.id)?,
-            database.resource_allocations(&project.id, "postgres")?,
-            database.project_env_observed_state(&project.id)?,
-            latest_job(&database, &format!("project:{}", project.id))?,
-        ),
-    )?;
-
-    Ok(())
+    )
+    .await
 }
 
 #[tokio::test]
@@ -1226,31 +1102,17 @@ async fn generated_allocation_name_too_long_leaves_resource_state_unchanged() ->
         ),
     )?;
 
-    let lines = run_project_reconciliation(&paths, &project).await?;
-    let database = Database::open(&paths)?;
-
-    assert_with_normalized_timestamps(
+    assert_postgres_reconciliation(
+        &paths,
+        &project,
         "generated_allocation_name_too_long_leaves_resource_state_unchanged",
-        (
-            lines,
-            read_optional_dotenv(&project)?,
-            database.project_managed_resources(&project.id)?,
-            database.resource_allocations(&project.id, "postgres")?,
-            database.project_env_observed_state(&project.id)?,
-            latest_job(&database, &format!("project:{}", project.id))?,
-        ),
-    )?;
-
-    Ok(())
+    )
+    .await
 }
 
 #[tokio::test]
 async fn invalid_config_failure_rolls_back_resource_state_mutations() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
+    let (_tempdir, paths, project) = linked_project(
         r#"postgres:
   version: "8.0"
   allocations:
@@ -1304,7 +1166,7 @@ async fn invalid_config_failure_rolls_back_resource_state_mutations() -> Result<
             database.resource_allocations(&project.id, "redis")?,
             dotenv_after,
             database.project_env_observed_state(&project.id)?,
-            latest_job(&database, &format!("project:{}", project.id))?,
+            latest_job(&database, &project)?,
         ),
     )?;
 
@@ -1315,11 +1177,7 @@ async fn invalid_config_failure_rolls_back_resource_state_mutations() -> Result<
 async fn malformed_config_with_existing_tls_is_renewed_by_daemon_health() -> Result<()> {
     let host = crate::host::test_host()?;
     let clock = platform::clock::install_fake_for_test();
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
+    let (_tempdir, paths, project) = linked_project(
         r#"env:
   VITE_DEV_SERVER_KEY: "${tls.key}"
   VITE_DEV_SERVER_CERT: "${tls.cert}"
@@ -1399,70 +1257,40 @@ async fn malformed_config_with_existing_tls_is_renewed_by_daemon_health() -> Res
 }
 
 #[tokio::test]
-async fn no_mappings_do_not_touch_existing_dotenv_and_record_noop_success() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        "php: \"8.4\"\n",
-    )?;
-    write_fixture(&project.path.join(".env"), "USER_VALUE=kept\n")?;
-
-    let lines = run_project_reconciliation(&paths, &project).await?;
-    let database = Database::open(&paths)?;
-
-    assert_with_normalized_timestamps(
-        "no_mappings_do_not_touch_existing_dotenv_and_record_noop_success",
+async fn unmapped_project_keeps_existing_dotenv() -> Result<()> {
+    for (snapshot, existing) in [
         (
-            lines,
-            read_dotenv(&project)?,
-            database.project_env_observed_state(&project.id)?,
-            latest_job(&database, &format!("project:{}", project.id))?,
+            "no_mappings_do_not_touch_existing_dotenv_and_record_noop_success",
+            "USER_VALUE=kept\n",
         ),
-    )?;
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn no_mappings_cleanup_leaves_malformed_dotenv_unchanged_and_records_failure() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        "php: \"8.4\"\n",
-    )?;
-    write_fixture(
-        &project.path.join(".env"),
-        "# pv: APP_URL=https://user.test\n# >>> PV MANAGED\nAPP_URL=https://old.test\n",
-    )?;
-
-    let lines = run_project_reconciliation(&paths, &project).await?;
-    let database = Database::open(&paths)?;
-
-    assert_with_normalized_timestamps(
-        "no_mappings_cleanup_leaves_malformed_dotenv_unchanged_and_records_failure",
         (
-            lines,
-            read_dotenv(&project)?,
-            database.project_env_observed_state(&project.id)?,
-            latest_job(&database, &format!("project:{}", project.id))?,
+            "no_mappings_cleanup_leaves_malformed_dotenv_unchanged_and_records_failure",
+            "# pv: APP_URL=https://user.test\n# >>> PV MANAGED\nAPP_URL=https://old.test\n",
         ),
-    )?;
+    ] {
+        let (_tempdir, paths, project) = linked_project("php: \"8.4\"\n")?;
+        write_fixture(&project.path.join(".env"), existing)?;
 
+        let lines = run_project_reconciliation(&paths, &project).await?;
+        let database = Database::open(&paths)?;
+
+        assert_with_normalized_timestamps(
+            snapshot,
+            (
+                lines,
+                read_dotenv(&project)?,
+                database.project_env_observed_state(&project.id)?,
+                latest_job(&database, &project)?,
+            ),
+        )?;
+    }
     Ok(())
 }
 
 #[tokio::test]
 async fn resources_and_empty_allocations_without_env_mappings_update_state_without_dotenv()
 -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
+    let (_tempdir, paths, project) = linked_project(
         r#"postgres:
   version: "8.0"
   allocations:
@@ -1470,34 +1298,18 @@ async fn resources_and_empty_allocations_without_env_mappings_update_state_witho
 "#,
     )?;
 
-    let lines = run_project_reconciliation(&paths, &project).await?;
-    let database = Database::open(&paths)?;
-
-    assert_with_normalized_timestamps(
+    assert_postgres_reconciliation(
+        &paths,
+        &project,
         "resources_and_empty_allocations_without_env_mappings_update_state_without_dotenv",
-        (
-            lines,
-            read_optional_dotenv(&project)?,
-            database.project_managed_resources(&project.id)?,
-            database.resource_allocations(&project.id, "postgres")?,
-            database.project_env_observed_state(&project.id)?,
-            latest_job(&database, &format!("project:{}", project.id))?,
-        ),
-    )?;
-
-    Ok(())
+    )
+    .await
 }
 
 #[tokio::test]
 async fn project_env_reconciliation_uses_global_php_default_for_extension_only_config() -> Result<()>
 {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        "php:\n  extensions: [redis]\n",
-    )?;
+    let (_tempdir, paths, project) = linked_project("php:\n  extensions: [redis]\n")?;
     seed_manifest(&paths, "8.5")?;
     {
         let mut database = Database::open(&paths)?;
@@ -1527,13 +1339,8 @@ async fn project_env_reconciliation_uses_global_php_default_for_extension_only_c
 #[tokio::test]
 async fn latest_resource_track_resolves_default_track_before_state_and_dotenv_writes() -> Result<()>
 {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        "postgres:\n  version: latest\n  env:\n    DB_HOST: \"${host}\"\n",
-    )?;
+    let (_tempdir, paths, project) =
+        linked_project("postgres:\n  version: latest\n  env:\n    DB_HOST: \"${host}\"\n")?;
     seed_manifest(&paths, "8.0")?;
     seed_postgres_resource_context(&paths)?;
 
@@ -1549,7 +1356,7 @@ async fn latest_resource_track_resolves_default_track_before_state_and_dotenv_wr
             database.project_managed_resources(&project.id)?,
             database.resource_allocations(&project.id, "postgres")?,
             database.project_env_observed_state(&project.id)?,
-            latest_job(&database, &format!("project:{}", project.id))?,
+            latest_job(&database, &project)?,
         ),
     )?;
 
@@ -1557,100 +1364,81 @@ async fn latest_resource_track_resolves_default_track_before_state_and_dotenv_wr
 }
 
 #[tokio::test]
-async fn latest_resource_track_reuses_stored_track_when_manifest_default_changes() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        "postgres:\n  version: latest\n  env:\n    DB_HOST: \"${host}\"\n    DB_PORT: \"${port}\"\n",
-    )?;
-    seed_manifest(&paths, "8.0")?;
-    seed_postgres_resource_context(&paths)?;
-    let initial_lines = run_project_reconciliation(&paths, &project).await?;
-
-    seed_manifest(&paths, "8.4")?;
-    seed_postgres_resource_context_for_track(&paths, "8.4", "3406")?;
-    let rerun_lines = run_project_reconciliation(&paths, &project).await?;
-    let database = Database::open(&paths)?;
-
-    assert_with_normalized_timestamps(
-        "latest_resource_track_reuses_stored_track_when_manifest_default_changes",
+async fn stored_resource_track_survives_a_manifest_default_change() -> Result<()> {
+    for (snapshot, config) in [
         (
-            initial_lines,
-            rerun_lines,
-            read_project_config(&project)?,
-            read_optional_dotenv(&project)?,
-            database.project_managed_resources(&project.id)?,
-            database.project_env_observed_state(&project.id)?,
-            latest_job(&database, &format!("project:{}", project.id))?,
+            "latest_resource_track_reuses_stored_track_when_manifest_default_changes",
+            "postgres:\n  version: latest\n  env:\n    DB_HOST: \"${host}\"\n    DB_PORT: \"${port}\"\n",
         ),
-    )?;
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn omitted_resource_track_reuses_stored_track_when_manifest_default_changes() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        "postgres:\n  env:\n    DB_HOST: \"${host}\"\n    DB_PORT: \"${port}\"\n",
-    )?;
-    seed_manifest(&paths, "8.0")?;
-    seed_postgres_resource_context(&paths)?;
-    let initial_lines = run_project_reconciliation(&paths, &project).await?;
-
-    seed_manifest(&paths, "8.4")?;
-    seed_postgres_resource_context_for_track(&paths, "8.4", "3406")?;
-    let rerun_lines = run_project_reconciliation(&paths, &project).await?;
-    let database = Database::open(&paths)?;
-
-    assert_with_normalized_timestamps(
-        "omitted_resource_track_reuses_stored_track_when_manifest_default_changes",
         (
-            initial_lines,
-            rerun_lines,
-            read_project_config(&project)?,
-            read_optional_dotenv(&project)?,
-            database.project_managed_resources(&project.id)?,
-            database.project_env_observed_state(&project.id)?,
-            latest_job(&database, &format!("project:{}", project.id))?,
+            "omitted_resource_track_reuses_stored_track_when_manifest_default_changes",
+            "postgres:\n  env:\n    DB_HOST: \"${host}\"\n    DB_PORT: \"${port}\"\n",
         ),
-    )?;
+    ] {
+        let (_tempdir, paths, project) = linked_project(config)?;
+        seed_manifest(&paths, "8.0")?;
+        seed_postgres_resource_context(&paths)?;
+        let initial_lines = run_project_reconciliation(&paths, &project).await?;
 
+        seed_manifest(&paths, "8.4")?;
+        seed_postgres_resource_context_for_track(&paths, "8.4", "3406")?;
+        let rerun_lines = run_project_reconciliation(&paths, &project).await?;
+        let database = Database::open(&paths)?;
+
+        assert_with_normalized_timestamps(
+            snapshot,
+            (
+                initial_lines,
+                rerun_lines,
+                read_project_config(&project)?,
+                read_optional_dotenv(&project)?,
+                database.project_managed_resources(&project.id)?,
+                database.project_env_observed_state(&project.id)?,
+                latest_job(&database, &project)?,
+            ),
+        )?;
+    }
     Ok(())
 }
 
 #[tokio::test]
 async fn omitted_resource_track_without_mappings_updates_state_without_dotenv() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let project = link_project(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        "postgres:\n",
-    )?;
+    let (_tempdir, paths, project) = linked_project("postgres:\n")?;
     seed_manifest(&paths, "8.0")?;
 
-    let lines = run_project_reconciliation(&paths, &project).await?;
-    let database = Database::open(&paths)?;
+    assert_postgres_reconciliation(
+        &paths,
+        &project,
+        "omitted_resource_track_without_mappings_updates_state_without_dotenv",
+    )
+    .await
+}
+
+fn linked_project(config: &str) -> Result<(Utf8TempDir, PvPaths, ProjectRecord)> {
+    let (tempdir, paths) = test_home()?;
+    let project = link_project(&paths, &tempdir.path().join("project"), "acme.test", config)?;
+    Ok((tempdir, paths, project))
+}
+
+async fn assert_postgres_reconciliation(
+    paths: &PvPaths,
+    project: &ProjectRecord,
+    snapshot: &'static str,
+) -> Result<()> {
+    let lines = run_project_reconciliation(paths, project).await?;
+    let database = Database::open(paths)?;
 
     assert_with_normalized_timestamps(
-        "omitted_resource_track_without_mappings_updates_state_without_dotenv",
+        snapshot,
         (
             lines,
-            read_optional_dotenv(&project)?,
+            read_optional_dotenv(project)?,
             database.project_managed_resources(&project.id)?,
             database.resource_allocations(&project.id, "postgres")?,
             database.project_env_observed_state(&project.id)?,
-            latest_job(&database, &format!("project:{}", project.id))?,
+            latest_job(&database, project)?,
         ),
-    )?;
-
-    Ok(())
+    )
 }
 
 async fn run_project_reconciliation(
@@ -1738,7 +1526,7 @@ fn update_project_primary_hostname(
 fn seed_postgres_context(paths: &PvPaths, project: &ProjectRecord) -> Result<()> {
     let mut database = Database::open(paths)?;
 
-    seed_postgres_resource_context_in_database(&mut database)?;
+    seed_postgres_resource_context_for_track_in_database(&mut database, "8.0", "3306")?;
     database
         .replace_project_managed_resources(&project.id, &[ResourceTrack::new("postgres", "8.0")])?;
     database.replace_project_resource_allocations(
@@ -1769,10 +1557,6 @@ fn seed_postgres_resource_context_for_track(
 ) -> Result<()> {
     let mut database = Database::open(paths)?;
     seed_postgres_resource_context_for_track_in_database(&mut database, track, port)
-}
-
-fn seed_postgres_resource_context_in_database(database: &mut Database) -> Result<()> {
-    seed_postgres_resource_context_for_track_in_database(database, "8.0", "3306")
 }
 
 fn seed_postgres_resource_context_for_track_in_database(
@@ -1865,7 +1649,8 @@ fn mode_string(path: &Utf8Path) -> Result<String> {
     Ok(format!("{mode:o}"))
 }
 
-fn latest_job(database: &Database, scope: &str) -> Result<JobRecord> {
+fn latest_job(database: &Database, project: &ProjectRecord) -> Result<JobRecord> {
+    let scope = format!("project:{}", project.id);
     database
         .recent_jobs()?
         .into_iter()
@@ -1904,20 +1689,5 @@ fn assert_with_normalized_timestamps_and_tempdir(
     let mut settings = Settings::clone_current();
     settings.add_filter(tempdir.as_str(), "<tempdir>");
     settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.add_filter(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", "<timestamp>");
-    settings.add_filter(r"project:[a-z0-9]{10}", "project:<project_id>");
-    settings.add_filter(r"projects/[a-z0-9]{10}/", "projects/<project_id>/");
-    settings.add_filter(
-        r#"project_id: "[a-z0-9]{10}""#,
-        r#"project_id: "<project_id>""#,
-    );
-    settings.add_filter(
-        "id: \"[a-z0-9]{10}\",\n        slug:",
-        "id: \"<project_id>\",\n        slug:",
-    );
-    settings.add_filter(r"Project `[a-z0-9]{10}`", "Project `<project_id>`");
-    settings.bind(|| {
-        assert_debug_snapshot!(name, snapshot);
-        Ok::<(), anyhow::Error>(())
-    })
+    settings.bind(|| assert_with_normalized_timestamps(name, snapshot))
 }

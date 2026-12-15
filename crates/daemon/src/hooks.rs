@@ -639,9 +639,7 @@ mod tests {
 
     use super::DaemonHooks;
     use crate::managed_resources::RuntimeCatalog;
-    use crate::project_env::{
-        ProjectApplyOptions, ProjectApplyStage, reconcile_project_env_with_runtime_catalog,
-    };
+    use crate::project_env::{ProjectApplyStage, reconcile_project_env_with_runtime_catalog};
     use crate::reconciliation::ReconciliationDebouncer;
 
     #[tokio::test]
@@ -686,8 +684,7 @@ mod tests {
             &RuntimeCatalog::production()?,
             None,
             &BTreeSet::new(),
-            ProjectApplyOptions::new(ProjectApplyStage::CompleteStagedApply)
-                .with_hooks(Some(&hooks)),
+            ProjectApplyStage::CompleteStagedApply(Some(&hooks)),
         )
         .await?;
         state::fs::remove_file(&config_path)?;

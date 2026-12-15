@@ -19,8 +19,9 @@ use crate::managed_resources::{
     verify_system_resource_installations,
 };
 use crate::project_env::{
-    ProjectApplyOptions, ProjectApplyStage, ProjectDemand, discover_project_demand,
-    reconcile_project_env_with_runtime_catalog, record_project_env_failure,
+    ProjectApplyStage, ProjectDemand, ProjectEnvReconciliationSummary, check_applied_dependencies,
+    discover_project_demand, reconcile_project_env_with_runtime_catalog,
+    record_project_env_failure,
 };
 use crate::reconciliation::{
     EnqueueResult, QueuedReconciliation, ReconciliationJobTiming, ReconciliationQueue,
@@ -1577,26 +1578,8 @@ fn unready_established_resource_projects(
         if demands.is_empty() {
             continue;
         }
-        if !crate::project_env::project_resource_demands_match_recorded(paths, &demands, project) {
-            failures.insert(
-                project.id.clone(),
-                DaemonError::ProjectEnvDependenciesNotApplied {
-                    project_id: project.id.clone(),
-                    reason: "serving mode, resource tracks, or allocation identities differ from their last applied state"
-                        .to_owned(),
-                },
-            );
-            continue;
-        }
-        if !crate::project_env::project_php_identity_matches_applied(paths, &database, project) {
-            failures.insert(
-                project.id.clone(),
-                DaemonError::ProjectEnvDependenciesNotApplied {
-                    project_id: project.id.clone(),
-                    reason: "PHP track or extensions differ from their last applied state"
-                        .to_owned(),
-                },
-            );
+        if let Err(error) = check_applied_dependencies(paths, &database, project, &demands) {
+            failures.insert(project.id.clone(), error);
             continue;
         }
         for demand in &demands {
@@ -1644,43 +1627,29 @@ fn unready_established_resource_projects(
                         if name == &demand.resource_name && track == &demand.track
                 )
             });
-            let failure = match observed {
-                None => Some(DaemonError::ProjectEnvDependenciesNotApplied {
+            let problem = match observed {
+                Some(observed) if observed.status == RuntimeObservedStatus::Running => continue,
+                Some(observed) => format!(
+                    "is {}: {}",
+                    observed.status.as_str(),
+                    observed
+                        .message
+                        .as_deref()
+                        .unwrap_or("no diagnostic recorded")
+                ),
+                None => "has no observed state".to_owned(),
+            };
+            failures.insert(
+                project.id.clone(),
+                DaemonError::ProjectEnvDependenciesNotApplied {
                     project_id: project.id.clone(),
                     reason: format!(
-                        "required resource {} track {} has no observed state",
+                        "required resource {} track {} {problem}",
                         demand.resource_name, demand.track
                     ),
-                }),
-                Some(observed) => match observed.status {
-                    RuntimeObservedStatus::Running => None,
-                    failed => {
-                        let status = match failed {
-                            RuntimeObservedStatus::Failed => "failed",
-                            RuntimeObservedStatus::Degraded => "degraded",
-                            RuntimeObservedStatus::Stopped => "stopped",
-                            RuntimeObservedStatus::Pending => "pending",
-                            RuntimeObservedStatus::Running => "running",
-                        };
-                        Some(DaemonError::ProjectEnvDependenciesNotApplied {
-                            project_id: project.id.clone(),
-                            reason: format!(
-                                "required resource {} track {} is {status}: {}",
-                                demand.resource_name,
-                                demand.track,
-                                observed
-                                    .message
-                                    .as_deref()
-                                    .unwrap_or("no diagnostic recorded")
-                            ),
-                        })
-                    }
                 },
-            };
-            if let Some(error) = failure {
-                failures.insert(project.id.clone(), error);
-                break;
-            }
+            );
+            break;
         }
     }
     Ok(failures)
@@ -1718,12 +1687,10 @@ async fn complete_managed_resource_reconciliation_with_options(
     let record_result = reconcile_system_projects(
         paths,
         runtime_catalog,
-        &BTreeSet::new(),
-        &BTreeMap::new(),
+        &SystemProjectDemandReport::default(),
         ProjectApplyStage::RecordRequirements,
         &linked_projects(paths)?,
         &skip_projects,
-        hooks,
     )
     .await;
     finish_project_phase(record_timer, &record_result);
@@ -1764,12 +1731,10 @@ async fn complete_managed_resource_reconciliation_with_options(
     let project_result = reconcile_system_projects(
         paths,
         runtime_catalog,
-        &BTreeSet::new(),
-        &BTreeMap::new(),
-        ProjectApplyStage::CompleteStagedApply,
+        &SystemProjectDemandReport::default(),
+        ProjectApplyStage::CompleteStagedApply(hooks),
         &dependent_projects,
         &skip_projects,
-        hooks,
     )
     .await;
     finish_project_phase(project_timer, &project_result);
@@ -1801,65 +1766,6 @@ async fn complete_managed_resource_reconciliation_with_options(
     coverage.extend(project_report.successful_project_coverage());
 
     Ok(JobSuccess { summary, coverage })
-}
-
-/// Applies persisted environments after a resource change. Only tests exercise this path
-/// directly now; job-orchestrated scopes apply through the staged flows instead.
-#[cfg(test)]
-fn reconcile_persisted_project_envs(
-    paths: &PvPaths,
-    projects: &[ProjectRecord],
-    mut resource_failures: BTreeMap<String, DaemonError>,
-) -> Result<SystemProjectReconciliationReport, DaemonError> {
-    use crate::project_env::reconcile_project_env_from_persisted_state;
-    let mut report = SystemProjectReconciliationReport {
-        total: projects.len(),
-        ..SystemProjectReconciliationReport::default()
-    };
-
-    for project in projects {
-        let project_label = project.primary_hostname.as_deref().unwrap_or(&project.slug);
-        if let Some(error) = resource_failures.remove(&project.id) {
-            let error_message = error.to_string();
-            let recording_result =
-                Database::open(paths)
-                    .map_err(DaemonError::from)
-                    .and_then(|mut database| {
-                        record_project_env_failure(&mut database, &project.id, &error_message)
-                    });
-            if let Err(recording) = recording_result {
-                return Err(DaemonError::ProjectAllocationFailureRecordingFailed {
-                    project_id: project.id.clone(),
-                    allocation: Box::new(error),
-                    recording: Box::new(recording),
-                });
-            }
-            report.failures.push(DaemonError::ProjectReconciliation {
-                project_label: project_label.to_owned(),
-                source: Box::new(error),
-            });
-            continue;
-        }
-        let mut database = Database::open(paths)?;
-        match reconcile_project_env_from_persisted_state(paths, &mut database, &project.id) {
-            Ok(summary) => {
-                report.succeeded += 1;
-                report.successful_project_ids.push(project.id.clone());
-                report.summaries.push(summary.to_owned());
-            }
-            Err(error @ DaemonError::ProjectEnvFailureRecordingFailed { .. }) => {
-                return Err(error);
-            }
-            Err(error) => {
-                report.failures.push(DaemonError::ProjectReconciliation {
-                    project_label: project_label.to_owned(),
-                    source: Box::new(error),
-                });
-            }
-        }
-    }
-
-    Ok(report)
 }
 
 #[cfg(test)]
@@ -2107,7 +2013,7 @@ async fn complete_system_reconciliation_with_progress(
     let discovery_timer = phase_log.start(ReconciliationPhase::DemandDiscovery, "linked_projects");
     let discovery_result = discover_system_project_demand(paths);
     finish_demand_discovery_phase(discovery_timer, &discovery_result);
-    let demand = discovery_result?;
+    let mut demand = discovery_result?;
 
     let resources_timer = phase_log.start(ReconciliationPhase::Resources, "desired_resources");
     let mut resources_progress = progress.clone().suppressing_operation_phases();
@@ -2140,16 +2046,12 @@ async fn complete_system_reconciliation_with_progress(
         .await;
         retry_timer.finish(PhaseOutcome::from_succeeded(resources_result.is_ok()), &[]);
     }
-    let mut resource_tracks = demand.resource_tracks;
-    let mut project_demands = demand.project_demands;
-    let has_late_resource_demand =
-        discover_late_system_project_demand(paths, &mut resource_tracks, &mut project_demands)?;
-    if has_late_resource_demand {
+    if demand.discover_new_projects(paths)? {
         let late_timer = phase_log.start(ReconciliationPhase::Resources, "desired_resources");
         resources_result = reconcile_system_resources_with_runtime_catalog_and_progress(
             paths,
             runtime_catalog,
-            &resource_tracks,
+            &demand.resource_tracks,
             resources_progress,
         )
         .await;
@@ -2160,12 +2062,10 @@ async fn complete_system_reconciliation_with_progress(
     let project_result = reconcile_system_projects(
         paths,
         runtime_catalog,
-        &resource_tracks,
-        &project_demands,
-        ProjectApplyStage::CompleteStagedApply,
+        &demand,
+        ProjectApplyStage::CompleteStagedApply(options.hooks.as_ref()),
         &projects,
         &BTreeSet::new(),
-        options.hooks.as_ref(),
     )
     .await;
     finish_project_phase(project_timer, &project_result);
@@ -2301,9 +2201,9 @@ async fn complete_project_reconciliation_with_options(
         }
     };
     let summary = if gateway_summary == CADDY_NOT_INSTALLED {
-        project_env_summary.as_str().to_string()
+        project_env_summary.message.to_string()
     } else {
-        format!("{}; {gateway_summary}", project_env_summary.as_str())
+        format!("{}; {gateway_summary}", project_env_summary.message)
     };
     let mut coverage = vec![JobDiagnosticSubject::Project { id: id.to_owned() }];
     if gateway_evaluated {
@@ -2319,7 +2219,7 @@ fn finish_project_phase(
 ) {
     let (project_count, succeeded_count, failed_count) =
         result.as_ref().map_or((0, 0, 0), |report| {
-            (report.total, report.succeeded, report.failures.len())
+            (report.total, report.successes.len(), report.failures.len())
         });
     let succeeded = result
         .as_ref()
@@ -2341,10 +2241,10 @@ fn finish_demand_discovery_phase(
     let (outcome, project_count, fallback_count) = match result {
         Ok(report) if report.fallback_count > 0 => (
             PhaseOutcome::Fallback,
-            report.project_count,
+            report.project_demands.len(),
             report.fallback_count,
         ),
-        Ok(report) => (PhaseOutcome::Succeeded, report.project_count, 0),
+        Ok(report) => (PhaseOutcome::Succeeded, report.project_demands.len(), 0),
         Err(_) => (PhaseOutcome::Failed, 0, 0),
     };
     timer.finish(
@@ -2369,7 +2269,7 @@ pub(crate) async fn reconcile_project_env(
     paths: &PvPaths,
     project_id: &str,
     runtime_catalog: &RuntimeCatalog,
-) -> Result<crate::project_env::ProjectEnvReconciliationSummary, DaemonError> {
+) -> Result<ProjectEnvReconciliationSummary, DaemonError> {
     reconcile_project_env_and_missing_resources_with_progress(
         paths,
         project_id,
@@ -2393,7 +2293,7 @@ async fn reconcile_project_env_and_missing_resources_with_progress(
     progress: DaemonDownloadProgress,
     phase_log: &ReconciliationPhaseLog,
     hooks: Option<&DaemonHooks>,
-) -> Result<crate::project_env::ProjectEnvReconciliationSummary, DaemonError> {
+) -> Result<ProjectEnvReconciliationSummary, DaemonError> {
     let record_timer = phase_log.start(ReconciliationPhase::ProjectApply, project_id);
     let record_result = reconcile_project_env_with_runtime_catalog(
         paths,
@@ -2401,7 +2301,7 @@ async fn reconcile_project_env_and_missing_resources_with_progress(
         runtime_catalog,
         None,
         &BTreeSet::new(),
-        ProjectApplyOptions::new(ProjectApplyStage::RecordRequirements),
+        ProjectApplyStage::RecordRequirements,
     )
     .await;
     record_timer.finish(
@@ -2409,19 +2309,10 @@ async fn reconcile_project_env_and_missing_resources_with_progress(
         &[("project_count", 1)],
     );
     let recorded = record_result?;
-    let requested_php_extensions = recorded.requested_php_extensions();
-    let recorded_tracks = recorded.recorded_tracks().clone();
 
     let resources_timer = phase_log.start(ReconciliationPhase::Resources, "desired_resources");
-    let resources_result = install_project_resources(
-        paths,
-        &recorded_tracks,
-        runtime_catalog,
-        &BTreeSet::new(),
-        progress.clone(),
-        requested_php_extensions,
-    )
-    .await;
+    let resources_result =
+        install_project_resources(paths, &recorded, runtime_catalog, progress).await;
     resources_timer.finish(
         match &resources_result {
             Ok(install) if install.deferred_error.is_some() => PhaseOutcome::Failed,
@@ -2440,7 +2331,7 @@ async fn reconcile_project_env_and_missing_resources_with_progress(
         runtime_catalog,
         None,
         &BTreeSet::new(),
-        ProjectApplyOptions::new(ProjectApplyStage::CompleteStagedApply).with_hooks(hooks),
+        ProjectApplyStage::CompleteStagedApply(hooks),
     )
     .await;
     apply_timer.finish(
@@ -2480,21 +2371,19 @@ struct ProjectResourceInstall {
 
 async fn install_project_resources(
     paths: &PvPaths,
-    recorded_tracks: &BTreeSet<ResourceTrack>,
+    recorded: &ProjectEnvReconciliationSummary,
     runtime_catalog: &RuntimeCatalog,
-    demanded_tracks: &BTreeSet<ResourceTrack>,
     progress: DaemonDownloadProgress,
-    requested_php_extensions: bool,
 ) -> Result<ProjectResourceInstall, DaemonError> {
     let installed = crate::managed_resources::install_missing_resource_tracks(
         paths,
         runtime_catalog,
-        recorded_tracks,
+        &recorded.recorded_tracks,
         progress.clone().suppressing_operation_phases(),
     )
     .await?;
 
-    if !requested_php_extensions || !missing_gateway_runtime_resource(paths)? {
+    if !recorded.requested_php_extensions || !missing_gateway_runtime_resource(paths)? {
         return Ok(ProjectResourceInstall {
             installed,
             deferred_error: None,
@@ -2504,7 +2393,7 @@ async fn install_project_resources(
     let repair_result = reconcile_system_resources_with_runtime_catalog_and_progress(
         paths,
         runtime_catalog,
-        demanded_tracks,
+        &BTreeSet::new(),
         progress.suppressing_operation_phases(),
     )
     .await;
@@ -2530,15 +2419,12 @@ fn missing_gateway_runtime_resource(paths: &PvPaths) -> Result<bool, DaemonError
 #[derive(Debug, Default)]
 struct SystemProjectReconciliationReport {
     total: usize,
-    succeeded: usize,
-    successful_project_ids: Vec<String>,
-    summaries: Vec<String>,
+    successes: Vec<(String, &'static str)>,
     failures: Vec<DaemonError>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct SystemProjectDemandReport {
-    project_count: usize,
     fallback_count: usize,
     resource_tracks: BTreeSet<ResourceTrack>,
     project_demands: BTreeMap<String, ProjectDemand>,
@@ -2546,35 +2432,24 @@ struct SystemProjectDemandReport {
 
 impl SystemProjectReconciliationReport {
     fn successful_project_coverage(&self) -> impl Iterator<Item = JobDiagnosticSubject> + '_ {
-        self.successful_project_ids
+        self.successes
             .iter()
-            .cloned()
-            .map(|id| JobDiagnosticSubject::Project { id })
+            .map(|(id, _)| JobDiagnosticSubject::Project { id: id.clone() })
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "`projects` scopes the apply to a resource scope's dependents while \
-              `skip_project_ids` carries established-demand failures that must be reported \
-              without being re-applied; neither is derivable from the other."
-)]
 async fn reconcile_system_projects(
     paths: &PvPaths,
     runtime_catalog: &RuntimeCatalog,
-    demanded_tracks: &BTreeSet<ResourceTrack>,
-    project_demands: &BTreeMap<String, ProjectDemand>,
-    stage: ProjectApplyStage,
+    demand: &SystemProjectDemandReport,
+    stage: ProjectApplyStage<'_>,
     projects: &[ProjectRecord],
     skip_project_ids: &BTreeSet<String>,
-    hooks: Option<&DaemonHooks>,
 ) -> Result<SystemProjectReconciliationReport, DaemonError> {
     let mut report = SystemProjectReconciliationReport {
         total: projects.len(),
         ..SystemProjectReconciliationReport::default()
     };
-    // Projects linked after discovery still need prerequisite installation.
-    let empty_demand = ProjectDemand::default();
 
     for project in projects {
         if skip_project_ids.contains(&project.id) {
@@ -2584,16 +2459,14 @@ async fn reconcile_system_projects(
             paths,
             &project.id,
             runtime_catalog,
-            Some(project_demands.get(&project.id).unwrap_or(&empty_demand)),
-            demanded_tracks,
-            ProjectApplyOptions::new(stage).with_hooks(hooks),
+            demand.project_demands.get(&project.id),
+            &demand.resource_tracks,
+            stage,
         )
         .await
         {
             Ok(summary) => {
-                report.succeeded += 1;
-                report.successful_project_ids.push(project.id.clone());
-                report.summaries.push(summary.as_str().to_owned());
+                report.successes.push((project.id.clone(), summary.message));
             }
             Err(error @ DaemonError::ProjectEnvFailureRecordingFailed { .. }) => {
                 return Err(error);
@@ -2611,27 +2484,25 @@ async fn reconcile_system_projects(
     Ok(report)
 }
 
-/// Adds Projects linked while Resources was running to the demand pinned for Project Apply.
-/// Returns whether a new Project added resource demand that needs another full Resources pass.
-fn discover_late_system_project_demand(
-    paths: &PvPaths,
-    resource_tracks: &mut BTreeSet<ResourceTrack>,
-    project_demands: &mut BTreeMap<String, ProjectDemand>,
-) -> Result<bool, DaemonError> {
-    let database = Database::open(paths)?;
-    let mut has_late_resource_demand = false;
-
-    for project in database.projects()? {
-        if project_demands.contains_key(&project.id) {
-            continue;
+impl SystemProjectDemandReport {
+    /// Pin each Project's demand once. A Project linked during Resources can require a
+    /// second pass, but an existing selection must survive a manifest refresh.
+    fn discover_new_projects(&mut self, paths: &PvPaths) -> Result<bool, DaemonError> {
+        let database = Database::open(paths)?;
+        let mut added_resources = false;
+        for project in database.projects()? {
+            if self.project_demands.contains_key(&project.id) {
+                continue;
+            }
+            let demand = discover_project_demand(paths, &database, &project)?;
+            added_resources |= !demand.resource_tracks.is_empty();
+            self.fallback_count += usize::from(demand.used_persisted_state);
+            self.resource_tracks
+                .extend(demand.resource_tracks.iter().cloned());
+            self.project_demands.insert(project.id, demand);
         }
-        let demand = discover_project_demand(paths, &database, &project)?;
-        has_late_resource_demand |= !demand.resource_tracks.is_empty();
-        resource_tracks.extend(demand.resource_tracks.iter().cloned());
-        project_demands.insert(project.id, demand);
+        Ok(added_resources)
     }
-
-    Ok(has_late_resource_demand)
 }
 
 fn verify_system_resources_after_project_application(
@@ -2644,7 +2515,8 @@ fn verify_system_resources_after_project_application(
     let mut demanded_tracks = BTreeSet::new();
     for project in database.projects()? {
         // Successful application persisted its selected tracks; rediscovery could reselect PHP.
-        if project_report.is_some_and(|report| report.successful_project_ids.contains(&project.id))
+        if project_report
+            .is_some_and(|report| report.successes.iter().any(|(id, _)| id == &project.id))
         {
             continue;
         }
@@ -2682,25 +2554,9 @@ async fn reconcile_system_resources_with_runtime_catalog_and_progress(
 fn discover_system_project_demand(
     paths: &PvPaths,
 ) -> Result<SystemProjectDemandReport, DaemonError> {
-    let database = Database::open(paths)?;
-    let projects = database.projects()?;
-    let mut resource_tracks = BTreeSet::new();
-    let mut project_demands = BTreeMap::new();
-    let mut fallback_count = 0;
-
-    for project in &projects {
-        let demand = discover_project_demand(paths, &database, project)?;
-        fallback_count += usize::from(demand.used_persisted_state);
-        resource_tracks.extend(demand.resource_tracks.iter().cloned());
-        project_demands.insert(project.id.clone(), demand);
-    }
-
-    Ok(SystemProjectDemandReport {
-        project_count: projects.len(),
-        fallback_count,
-        resource_tracks,
-        project_demands,
-    })
+    let mut demand = SystemProjectDemandReport::default();
+    demand.discover_new_projects(paths)?;
+    Ok(demand)
 }
 
 pub(crate) fn linked_projects(paths: &PvPaths) -> Result<Vec<ProjectRecord>, DaemonError> {
@@ -2716,7 +2572,7 @@ fn completed_system_reconciliation_coverage(
 ) -> Result<Vec<JobDiagnosticSubject>, DaemonError> {
     let database = Database::open(paths)?;
     let mut resource_subjects = BTreeSet::new();
-    for project_id in &project_report.successful_project_ids {
+    for (project_id, _) in &project_report.successes {
         for resource in database.project_managed_resources(project_id)? {
             resource_subjects.insert((resource.resource_name, resource.track));
         }
@@ -2757,7 +2613,7 @@ fn system_project_summary(report: &SystemProjectReconciliationReport) -> Option<
     if !report.failures.is_empty() {
         return Some(format!(
             "Project env reconciled for {} of {} Projects; failures: {}",
-            report.succeeded,
+            report.successes.len(),
             report.total,
             report
                 .failures
@@ -2768,13 +2624,13 @@ fn system_project_summary(report: &SystemProjectReconciliationReport) -> Option<
         ));
     }
 
-    if report.summaries.len() == 1 {
-        return report.summaries.first().cloned();
+    if let [(_, summary)] = report.successes.as_slice() {
+        return Some((*summary).to_owned());
     }
 
     Some(format!(
         "Project env reconciled for {} Projects",
-        report.succeeded
+        report.successes.len()
     ))
 }
 
@@ -2880,7 +2736,6 @@ mod tests {
     };
     use crate::gateway::reconcile_gateway_runtimes;
     use crate::managed_resources::MailpitRuntimeAdapter;
-    use crate::project_env::reconcile_project_env_from_persisted_state;
 
     use super::{
         BackgroundReconciliationError, DaemonDownloadProgress, FOREGROUND_JOB_HEARTBEAT_INTERVAL,
@@ -2895,15 +2750,14 @@ mod tests {
         completed_system_reconciliation_coverage, discover_system_project_demand,
         enqueue_background_reconciliation_job, enqueue_foreground_reconciliation_job,
         enqueue_reconciliation_job, enqueue_startup_reconciliation_job, enqueue_update_job,
-        linked_projects, managed_resource_reconciliation_summary, reconcile_persisted_project_envs,
-        reconcile_project_env, reconcile_project_env_with_runtime_catalog,
+        linked_projects, reconcile_project_env, reconcile_project_env_with_runtime_catalog,
         reconcile_system_projects, record_background_reconciliation_error,
         run_background_reconciliation_job, run_foreground_job, start_job,
         stop_undemanded_system_resource_runtimes, stream_foreground_job, stream_progress,
         unready_established_resource_projects, wait_for_background_turn, wait_for_foreground_turn,
         write_coalesced_update_response, write_foreground_event,
     };
-    use crate::project_env::{ProjectApplyOptions, ProjectApplyStage};
+    use crate::project_env::ProjectApplyStage;
     use crate::reconciliation::{
         EnqueueResult, QueuedReconciliation, ReconciliationJobTiming, ReconciliationQueue,
         ReconciliationScope,
@@ -3360,47 +3214,7 @@ mod tests {
                 "php:\n  version: \"8.5\"\n  extensions: [unsupported_fixture]\n{project_config}"
             ),
         )?;
-        reconcile_project_env_from_persisted_state(
-            &paths,
-            &mut Database::open(&paths)?,
-            &projects[1].id,
-        )?;
-        assert_eq!(
-            Database::open(&paths)?
-                .project_env_observed_state(&projects[1].id)?
-                .map(|observed| observed.status),
-            Some(ProjectEnvObservedStatus::Warning)
-        );
         write_fixture(&projects[1].path.join(".env"), "EXISTING=beta\n")?;
-        let allocation_report = reconcile_persisted_project_envs(
-            &paths,
-            &projects[..2],
-            BTreeMap::from([(
-                projects[1].id.clone(),
-                DaemonError::UnexpectedProtocolResponse {
-                    reason: "fixture rejected allocation `database`".to_owned(),
-                },
-            )]),
-        )?;
-        let mut allocation_coverage = vec![JobDiagnosticSubject::Resource {
-            name: "mailpit".to_owned(),
-            track: MAILPIT_TEST_TRACK.to_owned(),
-        }];
-        allocation_coverage.extend(allocation_report.successful_project_coverage());
-        let database = Database::open(&paths)?;
-        let allocation_statuses = statuses(&database, &projects[..2])?;
-        drop(database);
-        let allocation_partial_snapshot = (
-            managed_resource_reconciliation_summary(
-                "mailpit",
-                MAILPIT_TEST_TRACK,
-                &allocation_report,
-            ),
-            allocation_coverage,
-            allocation_statuses,
-            state::fs::read_to_string(&projects[1].path.join(".env"))?,
-        );
-
         let success = reconcile_mailpit(&paths, &catalog, "targeted-resource-success").await?;
         let database = Database::open(&paths)?;
         let success_statuses = statuses(&database, &projects)?;
@@ -3436,10 +3250,6 @@ mod tests {
 
         settings.bind(|| {
             assert_debug_snapshot!("targeted_resource_scope_partial_failure", partial_snapshot);
-            assert_debug_snapshot!(
-                "targeted_resource_scope_allocation_partial_failure",
-                allocation_partial_snapshot
-            );
             assert_debug_snapshot!("targeted_resource_scope_success", success_snapshot);
         });
 
@@ -3780,18 +3590,16 @@ mod tests {
             ready_mailpit(&mut database)?;
             let previous_env = "USER_VALUE=kept\n";
             write_fixture(&project.path.join(".env"), previous_env)?;
-            let result =
-                reconcile_project_env_from_persisted_state(&paths, &mut database, &project.id);
-            if ready {
-                assert!(result.is_ok(), "{result:?}");
-            } else {
-                assert!(
-                    matches!(
-                        result,
-                        Err(DaemonError::ProjectEnvDependenciesNotApplied { .. })
-                    ),
-                    "{result:?}"
-                );
+            let failures = unready_established_resource_projects(
+                &paths,
+                &database.projects()?,
+                "mailpit",
+                MAILPIT_TEST_TRACK,
+            )?;
+            match failures.get(&project.id) {
+                None if ready => {}
+                Some(DaemonError::ProjectEnvDependenciesNotApplied { .. }) if !ready => {}
+                other => anyhow::bail!("{mode:?} {php_config:?} installed={installed}: {other:?}"),
             }
             let catalog = RuntimeCatalog::without_adapters()?;
 
@@ -3917,29 +3725,31 @@ mod tests {
                 }
                 let resource_observations = database.runtime_observed_states()?;
                 write_fixture(&project_path.join(".env"), previous_env)?;
-                let prior_message = if status.is_none() {
-                    "Project config error: previous config failure"
-                } else {
-                    "previous dependency failure"
-                };
-                database.record_project_env_observed_snapshot(
-                    &project.id,
-                    ProjectEnvObservedStatus::Failed,
-                    Some(prior_message),
-                    &[],
-                )?;
-                let result = reconcile_project_env_from_persisted_state(
+                // The first refusal should be recorded. Subsequent refusals must retain an
+                // existing failure until all dependencies recover.
+                let prior_message = status.map(|_| "previous dependency failure");
+                if let Some(message) = prior_message {
+                    database.record_project_env_observed_snapshot(
+                        &project.id,
+                        ProjectEnvObservedStatus::Failed,
+                        Some(message),
+                        &[],
+                    )?;
+                }
+                let failure = unready_established_resource_projects(
                     &paths,
-                    &mut Database::open(&paths)?,
-                    &project.id,
-                );
+                    std::slice::from_ref(&project),
+                    "mailpit",
+                    MAILPIT_TEST_TRACK,
+                )?
+                .remove(&project.id);
                 let completion =
                     reconcile_mailpit(&paths, &catalog, "dependency-readiness").await?;
                 let healthy = status == Some(RuntimeObservedStatus::Running);
                 let case = format!("mappings={with_mappings}, status={status_name}");
-                match &result {
-                    Ok(_) if healthy => {}
-                    Err(DaemonError::Config(ConfigError::MissingAllocationEnvContext {
+                match &failure {
+                    None if healthy => {}
+                    Some(DaemonError::Config(ConfigError::MissingAllocationEnvContext {
                         resource,
                         allocation,
                     })) if status.is_none() && with_mappings => {
@@ -3949,9 +3759,10 @@ mod tests {
                             "{case}"
                         );
                     }
-                    Err(DaemonError::ProjectEnvDependenciesNotApplied { project_id, reason })
-                        if !healthy && (status.is_some() || !with_mappings) =>
-                    {
+                    Some(
+                        error
+                        @ DaemonError::ProjectEnvDependenciesNotApplied { project_id, reason },
+                    ) if !healthy && (status.is_some() || !with_mappings) => {
                         assert_eq!(project_id, &project.id, "{case}");
                         let cause = if status.is_none() {
                             "has no observed state".to_owned()
@@ -3964,14 +3775,14 @@ mod tests {
                             "{case}"
                         );
                         assert_eq!(
-                            result.as_ref().unwrap_err().to_string(),
+                            error.to_string(),
                             format!(
                                 "Project `{}` env dependencies cannot be refreshed: {reason}",
                                 project.id
                             )
                         );
                     }
-                    _ => anyhow::bail!("{case}: {result:?}"),
+                    _ => anyhow::bail!("{case}: {failure:?}"),
                 }
                 let mut expected_coverage = vec![JobDiagnosticSubject::Resource {
                     name: "mailpit".to_owned(),
@@ -4009,10 +3820,14 @@ mod tests {
                     resource_observations,
                     "{case}"
                 );
-                if status.is_none() {
+                if let Some(failure) = failure {
                     assert_eq!(
                         observed.message,
-                        result.err().map(|error| error.to_string()),
+                        Some(
+                            prior_message
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| failure.to_string())
+                        ),
                         "{case}"
                     );
                 }
@@ -4132,9 +3947,7 @@ mod tests {
         settings.add_filter(&failed.project.id, "<failed>");
         let report = SystemProjectReconciliationReport {
             total: 2,
-            succeeded: 1,
-            successful_project_ids: vec![successful.project.id],
-            summaries: vec!["Project env current".to_owned()],
+            successes: vec![(successful.project.id, "Project env current")],
             failures: vec![DaemonError::ProjectReconciliation {
                 project_label: "failed.test".to_owned(),
                 source: Box::new(
@@ -4945,7 +4758,7 @@ mod tests {
 
         let demand = discover_system_project_demand(&paths)?;
 
-        assert_eq!(demand.project_count, 2);
+        assert_eq!(demand.project_demands.len(), 2);
         assert_eq!(demand.fallback_count, 0);
         assert_eq!(
             demand.resource_tracks,
@@ -5062,16 +4875,14 @@ mod tests {
             let report = reconcile_system_projects(
                 &paths,
                 &catalog,
-                &demand.resource_tracks,
-                &demand.project_demands,
-                ProjectApplyStage::CompleteStagedApply,
+                &demand,
+                ProjectApplyStage::CompleteStagedApply(None),
                 &linked_projects(&paths)?,
                 &BTreeSet::new(),
-                None,
             )
             .await?;
 
-            assert_eq!((report.total, report.succeeded), (1, 1));
+            assert_eq!((report.total, report.successes.len()), (1, 1));
             assert!(report.failures.is_empty());
             let database = Database::open(&paths)?;
             assert_eq!(database.global_php_default_track()?.as_deref(), Some("8.4"));
@@ -5284,7 +5095,7 @@ mod tests {
             &catalog,
             None,
             &BTreeSet::new(),
-            ProjectApplyOptions::new(ProjectApplyStage::CompleteStagedApply),
+            ProjectApplyStage::CompleteStagedApply(None),
         )
         .await;
 

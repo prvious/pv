@@ -13,9 +13,10 @@ use resources::{
 };
 use state::{
     Database, LinkProjectInput, ManagedResourceDesiredState, ManagedResourceTrackRecord,
-    ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, ProjectMode, ProjectPhpRuntimeInput,
-    ProjectReconciliationStateInput, ProjectRecord, PvPaths, ResourceAllocationInput,
-    ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack, StateError,
+    ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, ProjectManagedResourceRecord,
+    ProjectMode, ProjectPhpRuntimeInput, ProjectReconciliationStateInput, ProjectRecord, PvPaths,
+    ResourceAllocationInput, ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack,
+    StateError,
 };
 
 use crate::DaemonError;
@@ -26,19 +27,11 @@ use crate::structured_log;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ProjectEnvReconciliationSummary {
-    message: &'static str,
-    requested_php_extensions: bool,
-    recorded_tracks: BTreeSet<ResourceTrack>,
-}
-
-impl ProjectEnvReconciliationSummary {
-    /// The resource tracks the Record Requirements pass resolved from the current config:
-    /// declared backing resources plus the PHP pair when the Project configures PHP. The
-    /// Resources phase installs exactly these, so install work is never timed inside a
-    /// Project Apply span.
-    pub(crate) fn recorded_tracks(&self) -> &BTreeSet<ResourceTrack> {
-        &self.recorded_tracks
-    }
+    pub(crate) message: &'static str,
+    /// Requests for optional PHP extensions also trigger the system-wide repair pass.
+    pub(crate) requested_php_extensions: bool,
+    /// Only the Record Requirements pass returns tracks for the Resources phase to install.
+    pub(crate) recorded_tracks: BTreeSet<ResourceTrack>,
 }
 
 struct ProjectEnvRender {
@@ -63,32 +56,15 @@ impl ProjectEnvRender {
 /// [`ProjectApplyStage::CompleteStagedApply`]. Neither stage installs, so artifact work can only
 /// ever be timed and attributed to Resources even when the Project config gains a resource after
 /// requirements were recorded.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ProjectApplyStage {
+#[derive(Clone, Copy)]
+pub(crate) enum ProjectApplyStage<'a> {
     /// Validate the config and record what the Project needs. This may read cached manifest
     /// metadata to resolve a default or `latest` track, but downloads and installs nothing.
     RecordRequirements,
     /// Reconcile the Project's resources and render its environment, requiring every artifact
     /// to be installed already. A missing artifact fails with
     /// [`DaemonError::ManagedResourceArtifactMissing`] before any manifest read or install.
-    CompleteStagedApply,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct ProjectApplyOptions<'a> {
-    stage: ProjectApplyStage,
-    hooks: Option<&'a DaemonHooks>,
-}
-
-impl<'a> ProjectApplyOptions<'a> {
-    pub(crate) fn new(stage: ProjectApplyStage) -> Self {
-        Self { stage, hooks: None }
-    }
-
-    pub(crate) fn with_hooks(mut self, hooks: Option<&'a DaemonHooks>) -> Self {
-        self.hooks = hooks;
-        self
-    }
+    CompleteStagedApply(Option<&'a DaemonHooks>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -97,17 +73,13 @@ pub(crate) struct ProjectResourcePlan {
     pub(crate) allocations: BTreeMap<String, Vec<ResourceAllocationInput>>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ProjectDemand {
     pub(crate) resource_tracks: BTreeSet<ResourceTrack>,
     resource_selections: BTreeMap<String, ProjectResourceTrackDemand>,
     pub(crate) php_track: Option<ProjectPhpTrackDemand>,
-    /// Whether the Resources phase was given this demand's PHP pair to install, so a staged apply
-    /// may require it. Only a successful system Demand Discovery promises that. A Record
-    /// Requirements pin does not: a Project scope installs its adapter-backed declared tracks and
-    /// may reach the pair only through its conditional repair pass, and a Resource scope installs
-    /// just the one track its scope names.
-    pub(crate) resources_install_php_pair: bool,
+    /// A failed discovery keeps the last applied tracks alive, but cannot promise the
+    /// Resources phase installed the PHP pair the current config will select.
     pub(crate) used_persisted_state: bool,
 }
 
@@ -120,32 +92,8 @@ struct ProjectResourceTrackDemand {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ProjectPhpTrackDemand {
     php_configured: bool,
-    version_selector: Option<String>,
-    global_version_selector: Option<String>,
-    serves_php: bool,
+    selector: String,
     track: String,
-}
-
-impl ProjectPhpTrackDemand {
-    fn matches(
-        &self,
-        php: Option<&config::PhpConfig>,
-        serves_php: bool,
-        global_version_selector: Option<&str>,
-    ) -> bool {
-        let discovered_selector = self
-            .version_selector
-            .as_deref()
-            .or(self.global_version_selector.as_deref())
-            .unwrap_or("latest");
-        let current_selector = php
-            .and_then(config::PhpConfig::version_selector)
-            .or(global_version_selector)
-            .unwrap_or("latest");
-        self.php_configured == php.is_some()
-            && discovered_selector == current_selector
-            && (self.php_configured || self.serves_php == serves_php)
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -155,26 +103,13 @@ pub(crate) struct ResolvedPhpRuntime {
     pub(crate) missing_from_serving_build: BTreeSet<String>,
 }
 
-impl ProjectEnvReconciliationSummary {
-    pub(crate) fn as_str(&self) -> &'static str {
-        self.message
-    }
-
-    /// Whether the Project asked for optional PHP extensions. This is the original gate on the
-    /// system-wide repair pass the Resources phase may run, which installs every desired
-    /// Managed Resource track that is missing, not only this Project's PHP/FrankenPHP pair.
-    pub(crate) fn requested_php_extensions(&self) -> bool {
-        self.requested_php_extensions
-    }
-}
-
 pub(crate) async fn reconcile_project_env_with_runtime_catalog(
     paths: &PvPaths,
     project_id: &str,
     catalog: &RuntimeCatalog,
     discovered_demand: Option<&ProjectDemand>,
     demanded_tracks: &BTreeSet<ResourceTrack>,
-    options: ProjectApplyOptions<'_>,
+    stage: ProjectApplyStage<'_>,
 ) -> Result<ProjectEnvReconciliationSummary, DaemonError> {
     let mut database = Database::open(paths)?;
     let result: Result<ProjectEnvReconciliationSummary, DaemonError> = async {
@@ -186,7 +121,7 @@ pub(crate) async fn reconcile_project_env_with_runtime_catalog(
             catalog,
             discovered_demand,
             demanded_tracks,
-            options,
+            stage,
         )
         .await
     }
@@ -201,81 +136,6 @@ pub(crate) async fn reconcile_project_env_with_runtime_catalog(
         Err(reconciliation) => {
             let message = reconciliation.to_string();
             if let Err(recording) = record_project_env_failure(&mut database, project_id, &message)
-            {
-                return Err(DaemonError::ProjectEnvFailureRecordingFailed {
-                    project_id: project_id.to_owned(),
-                    reconciliation: Box::new(reconciliation),
-                    recording: Box::new(recording),
-                });
-            }
-
-            Err(reconciliation)
-        }
-    }
-}
-
-/// Applies a Project from persisted state without revalidating its config. Only tests
-/// exercise this path directly now; job-orchestrated scopes apply through the staged flows.
-#[cfg(test)]
-pub(crate) fn reconcile_project_env_from_persisted_state(
-    paths: &PvPaths,
-    database: &mut Database,
-    project_id: &str,
-) -> Result<&'static str, DaemonError> {
-    use config::ConfigError;
-    let mut preserve_existing_failure = false;
-    let result: Result<&'static str, DaemonError> = (|| {
-        let project =
-            database
-                .project_by_id(project_id)?
-                .ok_or_else(|| StateError::ProjectNotFound {
-                    target: project_id.to_owned(),
-                })?;
-        let config_file = ProjectConfigFile::read_from_root(&project.path)?;
-        if let Err(error) =
-            validate_persisted_project_env_dependencies(paths, database, &project, &config_file)
-        {
-            if matches!(
-                &error,
-                DaemonError::Config(ConfigError::MissingAllocationEnvContext { .. })
-            ) {
-                preserve_existing_failure = database
-                    .project_env_observed_state(project_id)?
-                    .is_some_and(|observed| {
-                        observed.status == ProjectEnvObservedStatus::Failed
-                            && observed.message.is_some_and(|message| {
-                                !message.starts_with("Project config error:")
-                            })
-                    });
-            }
-            return Err(error);
-        }
-        let context = config_file
-            .config
-            .has_env_mappings()
-            .then(|| persisted_project_env_context(paths, database, &project))
-            .transpose()?;
-        let runtime_warnings = ignored_php_extension_warnings(
-            &project.php_runtime.ignored_extensions,
-            &BTreeSet::new(),
-        );
-        let rendered =
-            render_project_env(&project, &config_file, context.as_ref(), runtime_warnings)?;
-        database.record_project_env_observed_snapshot(
-            &project.id,
-            rendered.status(),
-            Some(rendered.message),
-            &rendered.warnings,
-        )?;
-        Ok(rendered.summary)
-    })();
-
-    match result {
-        Ok(summary) => Ok(summary),
-        Err(reconciliation) => {
-            let message = reconciliation.to_string();
-            if !preserve_existing_failure
-                && let Err(recording) = record_project_env_failure(database, project_id, &message)
             {
                 return Err(DaemonError::ProjectEnvFailureRecordingFailed {
                     project_id: project_id.to_owned(),
@@ -305,91 +165,63 @@ pub(crate) fn discover_project_demand(
     database: &Database,
     project: &ProjectRecord,
 ) -> Result<ProjectDemand, DaemonError> {
-    let discovered = (|| {
-        let config_file = ProjectConfigFile::read_from_root(&project.path)?;
-        let candidate_project = project_with_config_mode(project, &config_file.config);
-        let plan = validate_project_config_and_plan(
-            paths,
-            database,
-            &candidate_project,
-            &config_file,
-            None,
-        )?;
-        let global_version_selector = database.global_php_default_track()?;
-        let php_track = maybe_resolve_project_php_track(
-            paths,
-            global_version_selector.as_deref(),
-            &candidate_project,
-            config_file.config.php.as_ref(),
-            config_file.config.serves_php(),
-            None,
-        )?;
-
-        Ok::<_, DaemonError>(project_demand_from_plan(
-            &plan,
-            &config_file.config,
-            config_file.config.serves_php(),
-            php_track,
-            global_version_selector,
-        ))
-    })();
-
-    // Discovery is conservative: current-config errors retain last-applied demand so the resource
-    // pass cannot tear down runtimes before authoritative application reports persistent errors.
-    match discovered {
-        Ok(mut demand) => {
-            // Resources installs this discovered demand, the PHP pair included, so the staged
-            // apply that follows may require it.
-            demand.resources_install_php_pair = true;
-
-            Ok(demand)
-        }
-        Err(_error) => persisted_project_demand(database, project),
-    }
+    // On a config error, preserve last-applied demand until Project Apply can report it.
+    current_project_demand(paths, database, project)
+        .or_else(|_| persisted_project_demand(database, project))
 }
 
-fn project_demand_from_plan(
-    plan: &ProjectResourcePlan,
-    config: &ProjectConfig,
-    serves_php: bool,
-    php_track: Option<String>,
-    global_version_selector: Option<String>,
-) -> ProjectDemand {
-    let php = config.php.as_ref();
+fn current_project_demand(
+    paths: &PvPaths,
+    database: &Database,
+    project: &ProjectRecord,
+) -> Result<ProjectDemand, DaemonError> {
+    let file = ProjectConfigFile::read_from_root(&project.path)?;
+    let candidate = project_with_config_mode(project, &file.config);
+    let (plan, php_track) = plan_project(paths, database, &candidate, &file, None)?;
+    let resource_tracks =
+        recorded_demand_tracks(&plan, php_track.as_ref().map(|php| php.track.as_str()));
     let resource_selections = plan
         .resources
-        .iter()
+        .into_iter()
         .map(|resource| {
+            let version_selector = file
+                .config
+                .resources
+                .get(&resource.resource_name)
+                .and_then(|config| config.track.clone());
             (
-                resource.resource_name.clone(),
+                resource.resource_name,
                 ProjectResourceTrackDemand {
-                    version_selector: config
-                        .resources
-                        .get(&resource.resource_name)
-                        .and_then(|config| config.track.clone()),
-                    track: resource.track.clone(),
+                    version_selector,
+                    track: resource.track,
                 },
             )
         })
         .collect();
-    let resource_tracks = recorded_demand_tracks(plan, php_track.as_deref());
-
-    ProjectDemand {
+    Ok(ProjectDemand {
         resource_tracks,
         resource_selections,
-        php_track: php_track.map(|track| ProjectPhpTrackDemand {
-            php_configured: php.is_some(),
-            version_selector: php
-                .and_then(config::PhpConfig::version_selector)
-                .map(str::to_owned),
-            global_version_selector,
-            serves_php,
-            track,
-        }),
-        // Only successful system Demand Discovery promises the pair, and it sets this itself.
-        resources_install_php_pair: false,
+        php_track,
         used_persisted_state: false,
-    }
+    })
+}
+
+fn plan_project(
+    paths: &PvPaths,
+    database: &Database,
+    project: &ProjectRecord,
+    file: &ProjectConfigFile,
+    discovery: Option<&ProjectDemand>,
+) -> Result<(ProjectResourcePlan, Option<ProjectPhpTrackDemand>), DaemonError> {
+    let plan = validate_project_config_and_plan(paths, database, project, file, discovery)?;
+    let php = maybe_resolve_project_php_track(
+        paths,
+        database,
+        project,
+        &file.config,
+        discovery.and_then(|demand| demand.php_track.as_ref()),
+    )?;
+    Ok((plan, php))
 }
 
 fn persisted_project_demand(
@@ -410,9 +242,6 @@ fn persisted_project_demand(
         resource_tracks,
         resource_selections: BTreeMap::new(),
         php_track: None,
-        // Resources received last-applied demand, which may not name the track the current config
-        // selects, so the apply must not require the pair either.
-        resources_install_php_pair: false,
         used_persisted_state: true,
     })
 }
@@ -424,85 +253,49 @@ async fn reconcile_loaded_project(
     catalog: &RuntimeCatalog,
     discovered_demand: Option<&ProjectDemand>,
     demanded_tracks: &BTreeSet<ResourceTrack>,
-    options: ProjectApplyOptions<'_>,
+    stage: ProjectApplyStage<'_>,
 ) -> Result<ProjectEnvReconciliationSummary, DaemonError> {
-    let ProjectApplyOptions { stage, hooks } = options;
-    let config_file = match ProjectConfigFile::read_from_root(&project.path) {
-        Ok(config_file) => config_file,
-        Err(error) => {
-            maintain_existing_project_tls_after_config_error(paths, project, false);
-            return Err(error.into());
-        }
-    };
+    let config_file = ProjectConfigFile::read_from_root(&project.path).inspect_err(|_| {
+        maintain_existing_project_tls_after_config_error(paths, project, false);
+    })?;
     let candidate_project = project_with_config_mode(project, &config_file.config);
     let serves_http = candidate_project.mode == ProjectMode::Served;
-    let preflight_result = (|| {
-        let plan = validate_project_config_and_plan(
+    let preflight = (|| {
+        let (plan, php) = plan_project(
             paths,
             database,
             &candidate_project,
             &config_file,
             discovered_demand,
         )?;
-        let global_version_selector = database.global_php_default_track()?;
-        let php_track = maybe_resolve_project_php_track(
-            paths,
-            global_version_selector.as_deref(),
-            &candidate_project,
-            config_file.config.php.as_ref(),
-            config_file.config.serves_php(),
-            discovered_demand.and_then(|demand| demand.php_track.as_ref()),
-        )?;
-
-        Ok::<_, DaemonError>((plan, php_track))
-    })();
-    let (plan, php_track) = match preflight_result {
-        Ok(result) => result,
-        Err(error) => {
-            maintain_existing_project_tls_after_config_error(
-                paths,
-                project,
-                config_file.config.uses_tls_placeholders(),
-            );
-            return Err(error);
+        // Only successful system discovery includes the PHP pair in the Resources phase.
+        if discovered_demand.is_some_and(|demand| !demand.used_persisted_state)
+            && let Some(php) = &php
+        {
+            crate::managed_resources::ensure_installed_php_pair(database, &php.track).map_err(
+                |source| DaemonError::ProjectResourceInstallation {
+                    source: Box::new(source),
+                },
+            )?;
         }
-    };
-    let recorded_tracks = recorded_demand_tracks(&plan, php_track.as_deref());
-    // The Resources phase owns every install, so an apply that follows one only reports a pair it
-    // did not provide. Which phase should have provided it differs by scope, but reporting does
-    // not: no Project Apply downloads.
-    if discovered_demand.is_some_and(|demand| demand.resources_install_php_pair)
-        && let Some(track) = php_track.as_deref()
-        && let Err(error) = crate::managed_resources::ensure_installed_php_pair(database, track)
-    {
+        let runtime = php
+            .map(|php| {
+                resolve_project_php_runtime_for_track(database, &config_file.config, php.track)
+            })
+            .transpose()?;
+        Ok::<_, DaemonError>((plan, runtime))
+    })();
+    let (plan, resolved_php_runtime) = preflight.inspect_err(|_| {
         maintain_existing_project_tls_after_config_error(
             paths,
             project,
             config_file.config.uses_tls_placeholders(),
         );
-        return Err(DaemonError::ProjectResourceInstallation {
-            source: Box::new(error),
-        });
-    }
-
-    let resolved_php_runtime = match php_track
-        .map(|track| resolve_project_php_runtime_for_track(database, &config_file.config, track))
-        .transpose()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            maintain_existing_project_tls_after_config_error(
-                paths,
-                project,
-                config_file.config.uses_tls_placeholders(),
-            );
-            return Err(error);
-        }
-    };
+    })?;
     let tls_maintenance_result = if serves_http && config_file.config.uses_tls_placeholders() {
-        Some(ensure_project_tls_files(paths, &candidate_project))
+        ensure_project_tls_files(paths, &candidate_project)
     } else {
-        None
+        Ok(())
     };
     let has_env_mappings = config_file.config.has_env_mappings();
     let requested_php_extensions = config_file
@@ -516,7 +309,7 @@ async fn reconcile_loaded_project(
         }
         // Record Requirements resolves what the Project needs and returns it; it does not replace
         // usage, because the Resources phase has not installed the artifacts yet.
-        if stage != ProjectApplyStage::RecordRequirements {
+        if matches!(stage, ProjectApplyStage::CompleteStagedApply(_)) {
             // Fail before replacing usage when an artifact the Resources phase should have
             // installed is missing, so the runtime this apply would replace stays demanded.
             ensure_planned_artifacts_installed(database, &plan, catalog).map_err(|error| {
@@ -552,44 +345,40 @@ async fn reconcile_loaded_project(
             .await?;
         }
 
-        let runtime_warnings = resolved_php_runtime
-            .as_ref()
-            .map(|runtime| {
-                ignored_php_extension_warnings(
-                    &runtime.selection.ignored_extensions,
-                    &runtime.missing_from_serving_build,
-                )
-            })
-            .unwrap_or_default();
-
-        Ok::<_, DaemonError>((plan, runtime_warnings))
+        Ok::<_, DaemonError>(())
     }
     .await;
-    let (plan, runtime_warnings) = match pre_render_result {
-        Ok(values) => values,
-        Err(error) => {
-            if let Some(Err(tls_error)) = tls_maintenance_result.as_ref() {
-                structured_log::project_tls_maintenance_failed(
-                    paths,
-                    &candidate_project.id,
-                    &tls_error.to_string(),
-                );
-            }
-            return Err(error);
+    if let Err(error) = pre_render_result {
+        if let Err(tls_error) = tls_maintenance_result {
+            structured_log::project_tls_maintenance_failed(
+                paths,
+                &candidate_project.id,
+                &tls_error.to_string(),
+            );
         }
-    };
-
-    if let Some(Err(error)) = tls_maintenance_result {
         return Err(error);
     }
+    tls_maintenance_result?;
 
-    if stage == ProjectApplyStage::RecordRequirements {
+    let ProjectApplyStage::CompleteStagedApply(hooks) = stage else {
+        let php_track = resolved_php_runtime
+            .as_ref()
+            .map(|runtime| runtime.selection.track.as_str());
         return Ok(ProjectEnvReconciliationSummary {
             message: "project requirements recorded",
             requested_php_extensions,
-            recorded_tracks,
+            recorded_tracks: recorded_demand_tracks(&plan, php_track),
         });
-    }
+    };
+    let runtime_warnings = resolved_php_runtime
+        .as_ref()
+        .map(|runtime| {
+            ignored_php_extension_warnings(
+                &runtime.selection.ignored_extensions,
+                &runtime.missing_from_serving_build,
+            )
+        })
+        .unwrap_or_default();
 
     let context = has_env_mappings
         .then(|| {
@@ -716,32 +505,42 @@ pub(crate) fn project_tls_artifact_exists(
 
 fn maybe_resolve_project_php_track(
     paths: &PvPaths,
-    global_version_selector: Option<&str>,
+    database: &Database,
     project: &ProjectRecord,
-    php: Option<&config::PhpConfig>,
-    serves_php: bool,
-    discovered_php_track: Option<&ProjectPhpTrackDemand>,
-) -> Result<Option<String>, DaemonError> {
-    if !serves_php && php.is_none() {
+    config: &ProjectConfig,
+    discovered: Option<&ProjectPhpTrackDemand>,
+) -> Result<Option<ProjectPhpTrackDemand>, DaemonError> {
+    let global = database.global_php_default_track()?;
+    let php = config.php.as_ref();
+    if php.is_none() && !config.serves_php() {
         return Ok(None);
     }
-
-    if let Some(discovered_php_track) = discovered_php_track
-        && discovered_php_track.matches(php, serves_php, global_version_selector)
+    let selector = php
+        .and_then(config::PhpConfig::version_selector)
+        .or(global.as_deref())
+        .unwrap_or("latest");
+    // A manifest refresh between phases must not change the selected track. An
+    // implicit selection is eligible only while the Project still serves PHP.
+    if let Some(pin) = discovered
+        && pin.php_configured == php.is_some()
+        && pin.selector == selector
     {
-        // Keep `latest` stable when the resource pass refreshes the manifest between phases.
-        return Ok(Some(discovered_php_track.track.clone()));
+        return Ok(Some(pin.clone()));
     }
 
     if php.is_none()
         && project.php_runtime.track.is_none()
         && !paths.downloads().join("manifest.json").exists()
-        && global_version_selector.is_none()
+        && global.is_none()
     {
         return Ok(None);
     }
 
-    selected_project_php_track(paths, global_version_selector, project, php).map(Some)
+    Ok(Some(ProjectPhpTrackDemand {
+        php_configured: php.is_some(),
+        selector: selector.to_owned(),
+        track: selected_project_php_track(paths, global.as_deref(), project, php)?,
+    }))
 }
 
 pub(crate) fn resolve_project_php_runtime(
@@ -761,54 +560,51 @@ pub(crate) fn resolve_project_php_runtime(
     resolve_project_php_runtime_for_track(database, config, track)
 }
 
-/// Whether the Project's recorded backing-resource demands still match its current
-/// config. Resource scopes refuse to apply drifted demands; re-resolving them
-/// belongs to Project and System scopes. Unresolvable configs never match.
-pub(crate) fn project_resource_demands_match_recorded(
-    paths: &PvPaths,
-    recorded: &[state::ProjectManagedResourceRecord],
-    project: &ProjectRecord,
-) -> bool {
-    let Ok(config_file) = ProjectConfigFile::read_from_root(&project.path) else {
-        return false;
-    };
-    if config_file.config.active_proxy_port() != project.proxy_port {
-        return false;
-    }
-    if recorded.len() != config_file.config.resources.len() {
-        return false;
-    }
-    recorded.iter().all(|demand| {
-        let Ok(resource_name) = ResourceName::new(demand.resource_name.clone()) else {
-            return false;
-        };
-        let Some(resource_config) = config_file.config.resources.get(&demand.resource_name) else {
-            return false;
-        };
-        let Ok(resolved) = resolved_project_resource_track(
-            paths,
-            &resource_name,
-            resource_config.track.as_deref(),
-            Some(demand.track.as_str()),
-        ) else {
-            return false;
-        };
-        resolved == demand.track
-    })
-}
-
-/// Whether the Project's current config resolves to its last applied PHP runtime
-/// identity. Resource scopes refuse to apply a changed identity; switching runtimes
-/// belongs to Project and System scopes. Unresolvable configs never match.
-pub(crate) fn project_php_identity_matches_applied(
+/// Resource scopes may only refresh an already applied configuration. Check both
+/// identities against one read so a concurrent edit cannot mix two configurations.
+pub(crate) fn check_applied_dependencies(
     paths: &PvPaths,
     database: &Database,
     project: &ProjectRecord,
-) -> bool {
-    let Ok(config_file) = ProjectConfigFile::read_from_root(&project.path) else {
-        return false;
+    recorded: &[ProjectManagedResourceRecord],
+) -> Result<(), DaemonError> {
+    let drift = || {
+        DaemonError::ProjectEnvDependenciesNotApplied {
+        project_id: project.id.clone(),
+        reason: "serving mode, resource tracks, or allocation identities differ from their last applied state".to_owned(),
+    }
     };
-    php_identity_matches_config(paths, database, project, &config_file.config).unwrap_or(false)
+    let config = ProjectConfigFile::read_from_root(&project.path)
+        .map_err(|_| drift())?
+        .config;
+    if config.active_proxy_port() != project.proxy_port || recorded.len() != config.resources.len()
+    {
+        return Err(drift());
+    }
+    for demand in recorded {
+        let name = ResourceName::new(demand.resource_name.clone()).map_err(|_| drift())?;
+        let resource = config
+            .resources
+            .get(&demand.resource_name)
+            .ok_or_else(drift)?;
+        let resolved = resolved_project_resource_track(
+            paths,
+            &name,
+            resource.track.as_deref(),
+            Some(&demand.track),
+        )
+        .map_err(|_| drift())?;
+        if resolved != demand.track {
+            return Err(drift());
+        }
+    }
+    if !php_identity_matches_config(paths, database, project, &config).unwrap_or(false) {
+        return Err(DaemonError::ProjectEnvDependenciesNotApplied {
+            project_id: project.id.clone(),
+            reason: "PHP track or extensions differ from their last applied state".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn php_identity_matches_config(
@@ -817,15 +613,8 @@ fn php_identity_matches_config(
     project: &ProjectRecord,
     config: &ProjectConfig,
 ) -> Result<bool, DaemonError> {
-    let global_version_selector = database.global_php_default_track()?;
-    let php_track = maybe_resolve_project_php_track(
-        paths,
-        global_version_selector.as_deref(),
-        project,
-        config.php.as_ref(),
-        config.serves_php(),
-        None,
-    )?;
+    let php_track = maybe_resolve_project_php_track(paths, database, project, config, None)?
+        .map(|php| php.track);
     let applied = &project.php_runtime;
     let Some(track) = php_track else {
         return Ok(*applied == Default::default());
@@ -1342,187 +1131,6 @@ fn render_project_env(
         message,
         warnings,
         summary,
-    })
-}
-
-// Use current env mappings with persisted Project/resource values. Full Project reconciliation
-// applies changes to the serving mode, PHP identity, resource tracks, and allocation identities.
-#[cfg(test)]
-fn validate_persisted_project_env_dependencies(
-    paths: &PvPaths,
-    database: &Database,
-    project: &ProjectRecord,
-    config_file: &ProjectConfigFile,
-) -> Result<(), DaemonError> {
-    use state::{RuntimeObservedStatus, RuntimeSubject};
-    let candidate_project = project_with_config_mode(project, &config_file.config);
-    let plan =
-        validate_project_config_and_plan(paths, database, &candidate_project, config_file, None)?;
-    let persisted_resources = database
-        .project_managed_resources(&project.id)?
-        .into_iter()
-        .map(|resource| ResourceTrack::new(resource.resource_name, resource.track))
-        .collect::<Vec<_>>();
-    let resources_match = plan.resources == persisted_resources;
-    let mut allocations_match = true;
-    for resource in &plan.resources {
-        let planned = plan
-            .allocations
-            .get(&resource.resource_name)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let persisted = database
-            .resource_allocations(&project.id, &resource.resource_name)?
-            .into_iter()
-            .filter(|allocation| allocation.status != ResourceAllocationStatus::Inactive)
-            .collect::<Vec<_>>();
-        allocations_match &= persisted
-            .iter()
-            .all(|allocation| allocation.track == resource.track)
-            && planned
-                == persisted
-                    .into_iter()
-                    .map(|allocation| {
-                        ResourceAllocationInput::new(
-                            allocation.allocation_name,
-                            allocation.generated_name,
-                        )
-                    })
-                    .collect::<Vec<_>>();
-    }
-    if candidate_project.mode != project.mode
-        || config_file.config.active_proxy_port() != project.proxy_port
-        || !resources_match
-        || !allocations_match
-    {
-        return Err(DaemonError::ProjectEnvDependenciesNotApplied {
-            project_id: project.id.clone(),
-            reason: "serving mode, resource tracks, or allocation identities differ from their last applied state".to_owned(),
-        });
-    }
-    if !php_identity_matches_config(paths, database, project, &config_file.config)? {
-        return Err(DaemonError::ProjectEnvDependenciesNotApplied {
-            project_id: project.id.clone(),
-            reason: "PHP track or extensions differ from their last applied state".to_owned(),
-        });
-    }
-    for resource in &plan.resources {
-        planned_allocation_contexts(
-            database,
-            &project.id,
-            &resource.resource_name,
-            &resource.track,
-            plan.allocations
-                .get(&resource.resource_name)
-                .map(Vec::as_slice),
-        )?;
-    }
-    let observations = database.runtime_observed_states()?;
-    for resource in &plan.resources {
-        let observed = observations.iter().find(|observed| {
-            matches!(
-                &observed.subject,
-                RuntimeSubject::Resource { name, track }
-                    if name == &resource.resource_name && track == &resource.track
-            )
-        });
-        let Some(observed) = observed else {
-            return Err(DaemonError::ProjectEnvDependenciesNotApplied {
-                project_id: project.id.clone(),
-                reason: format!(
-                    "required resource {} track {} has no observed state",
-                    resource.resource_name, resource.track
-                ),
-            });
-        };
-        let status = match observed.status {
-            RuntimeObservedStatus::Failed => "failed",
-            RuntimeObservedStatus::Degraded => "degraded",
-            RuntimeObservedStatus::Stopped => "stopped",
-            RuntimeObservedStatus::Pending => "pending",
-            RuntimeObservedStatus::Running => continue,
-        };
-        return Err(DaemonError::ProjectEnvDependenciesNotApplied {
-            project_id: project.id.clone(),
-            reason: format!(
-                "required resource {} track {} is {status}: {}",
-                resource.resource_name,
-                resource.track,
-                observed
-                    .message
-                    .as_deref()
-                    .unwrap_or("no diagnostic recorded")
-            ),
-        });
-    }
-    if candidate_project.mode == ProjectMode::Served && config_file.config.uses_tls_placeholders() {
-        ensure_project_tls_files(paths, project)?;
-    }
-
-    Ok(())
-}
-
-#[cfg(test)]
-fn persisted_project_env_context(
-    paths: &PvPaths,
-    database: &Database,
-    project: &ProjectRecord,
-) -> Result<ProjectEnvContext, DaemonError> {
-    let persisted = database.project_env_context(&project.id)?;
-    let mut resources = BTreeMap::new();
-    for (resource_name, resource) in persisted.resources {
-        if resource.values.is_empty() {
-            return Err(config::ConfigError::MissingResourceEnvContext {
-                resource: resource_name,
-            }
-            .into());
-        }
-        let allocations = resource
-            .allocations
-            .into_iter()
-            .map(|(allocation_name, allocation)| {
-                (
-                    allocation_name,
-                    AllocationEnvContext {
-                        generated_name: allocation.generated_name,
-                        values: allocation.values,
-                    },
-                )
-            })
-            .collect();
-        resources.insert(
-            resource_name,
-            ResourceEnvContext {
-                track: resource.track,
-                values: resource.values,
-                allocations,
-            },
-        );
-    }
-
-    let serves_http = project.mode == ProjectMode::Served;
-    Ok(ProjectEnvContext {
-        primary_hostname: if serves_http {
-            served_project_hostname(project)?.to_owned()
-        } else {
-            String::new()
-        },
-        tls_ca_path: if serves_http {
-            paths.ca_certificate().to_string()
-        } else {
-            String::new()
-        },
-        tls_cert_path: if serves_http {
-            paths.project_tls_certificate(&project.id).to_string()
-        } else {
-            String::new()
-        },
-        tls_key_path: if serves_http {
-            paths.project_tls_private_key(&project.id).to_string()
-        } else {
-            String::new()
-        },
-        resources,
     })
 }
 

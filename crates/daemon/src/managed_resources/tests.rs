@@ -22,7 +22,7 @@ use crate::{
         rustfs::RustfsRuntimeAdapter,
         sql::{SqlEngine, sql_env},
     },
-    project_env::reconcile_project_env_with_runtime_catalog,
+    project_env::{ProjectApplyStage, reconcile_project_env_with_runtime_catalog},
     reconciliation::{EnqueueResult, ReconciliationQueue, ReconciliationScope},
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -1348,6 +1348,21 @@ async fn targeted_resource_reconciliation_preserves_other_tracks_and_stops_final
     Ok(())
 }
 
+fn successful_subjects(
+    database: &mut Database,
+    job_id: &str,
+) -> Result<BTreeSet<(String, String)>> {
+    Ok(state::testing::transaction(database, |transaction| {
+        let mut statement = transaction.prepare(
+            "SELECT subject_kind, subject_id FROM job_diagnostic_outcomes
+             WHERE job_id = ?1 AND outcome = 'success'",
+        )?;
+        statement
+            .query_map([job_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+    })?)
+}
+
 #[tokio::test]
 async fn targeted_resource_reconciliation_isolates_project_allocation_failures() -> Result<()> {
     let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
@@ -1411,53 +1426,70 @@ async fn targeted_resource_reconciliation_isolates_project_allocation_failures()
         FAKE_SQL_TRACK,
         &[desired_healthy],
     )?;
-    drop(database);
     seed_fake_mysql(&paths, FAKE_SQL_TRACK)?;
     let catalog = RuntimeCatalog::without_adapters()?.with_adapter(SqlFixture {
         failing_allocation: Some("broken"),
         ..SqlFixture::default()
     });
 
-    let (projects, failures) = super::reconcile_persisted_resource_track_with_progress(
-        &paths,
-        "mysql",
-        FAKE_SQL_TRACK,
+    // An established, running track can repair its own pending allocations.
+    database.record_runtime_observed_snapshot(
+        RuntimeSubject::resource("mysql", FAKE_SQL_TRACK),
+        RuntimeObservedStatus::Running,
+        None,
+    )?;
+    crate::jobs::run_background_reconciliation_job(
+        paths.clone(),
+        &test_gateway_listeners()?,
+        ReconciliationQueue::new(),
+        ReconciliationScope::resource("mysql", FAKE_SQL_TRACK)?,
         &catalog,
-        crate::jobs::DaemonDownloadProgress::default(),
     )
     .await?;
-    for project in &projects {
-        if !failures.contains_key(&project.id) {
-            crate::project_env::reconcile_project_env_from_persisted_state(
-                &paths,
-                &mut Database::open(&paths)?,
-                &project.id,
-            )?;
-        }
-    }
-    let database = Database::open(&paths)?;
-    let broken_allocation = database.resource_allocations(&broken.id, "mysql")?;
-    let healthy_allocation = database.resource_allocations(&healthy.id, "mysql")?;
-    let [broken_allocation] = broken_allocation.as_slice() else {
-        bail!("expected one broken Project allocation, got {broken_allocation:#?}");
-    };
-    let [removed_allocation, healthy_allocation] = healthy_allocation.as_slice() else {
-        bail!(
-            "expected removed and active healthy Project allocations, got {healthy_allocation:#?}"
-        );
-    };
-    let broken_env = read_dotenv(&broken)?;
-    let healthy_env = read_dotenv(&healthy)?;
-    let broken_status = broken_allocation.status;
-    let healthy_status = healthy_allocation.status;
-    let removed_status = removed_allocation.status;
+    let failed = database
+        .project_env_observed_state(&broken.id)?
+        .context("broken Project observation")?;
+    assert_eq!(failed.status, ProjectEnvObservedStatus::Failed);
+    assert_eq!(
+        failed.message.as_deref(),
+        Some("daemon protocol error: fixture rejected allocation `broken`")
+    );
+    let rendered = database
+        .project_env_observed_state(&healthy.id)?
+        .context("healthy Project observation")?;
+    assert_eq!(
+        rendered.status,
+        ProjectEnvObservedStatus::Rendered,
+        "{rendered:?}"
+    );
+    let [job] = database
+        .recent_jobs()?
+        .try_into()
+        .expect("one reconciliation job");
+    assert_eq!(job.status, JobStatus::Succeeded);
+    assert_eq!(
+        successful_subjects(&mut database, &job.id)?,
+        BTreeSet::from([
+            ("resource".into(), format!("mysql:{FAKE_SQL_TRACK}")),
+            ("project".into(), healthy.id.clone()),
+        ])
+    );
+    let [broken_allocation] = database
+        .resource_allocations(&broken.id, "mysql")?
+        .try_into()
+        .expect("one broken allocation");
+    let [removed, ready] = database
+        .resource_allocations(&healthy.id, "mysql")?
+        .try_into()
+        .expect("one removed and one healthy allocation");
+    assert_eq!(broken_allocation.status, ResourceAllocationStatus::Desired);
+    assert_eq!(removed.status, ResourceAllocationStatus::Inactive);
+    assert_eq!(ready.status, ResourceAllocationStatus::Ready);
+    assert_eq!(read_dotenv(&broken)?, "EXISTING=broken\n");
+    assert!(read_dotenv(&healthy)?.contains("DATABASE_URL=mysql://"));
+    database.replace_project_managed_resources(&broken.id, &[])?;
+    database.replace_project_managed_resources(&healthy.id, &[])?;
     drop(database);
-
-    {
-        let mut database = Database::open(&paths)?;
-        database.replace_project_managed_resources(&broken.id, &[])?;
-        database.replace_project_managed_resources(&healthy.id, &[])?;
-    }
     super::reconcile_persisted_resource_track_with_progress(
         &paths,
         "mysql",
@@ -1467,14 +1499,6 @@ async fn targeted_resource_reconciliation_isolates_project_allocation_failures()
     )
     .await?;
 
-    assert_eq!(projects.len(), 2);
-    assert_eq!(failures.len(), 1);
-    assert!(failures.contains_key(&broken.id));
-    assert_eq!(broken_status, ResourceAllocationStatus::Desired);
-    assert_eq!(removed_status, ResourceAllocationStatus::Inactive);
-    assert_eq!(healthy_status, ResourceAllocationStatus::Ready);
-    assert_eq!(broken_env, "EXISTING=broken\n");
-    assert!(healthy_env.contains("DATABASE_URL=mysql://"));
     runtimes.cleanup().await?;
 
     Ok(())
@@ -1507,9 +1531,7 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
         &catalog,
         None,
         &demanded_tracks,
-        crate::project_env::ProjectApplyOptions::new(
-            crate::project_env::ProjectApplyStage::CompleteStagedApply,
-        ),
+        ProjectApplyStage::CompleteStagedApply(None),
     )
     .await?;
 
@@ -2320,14 +2342,7 @@ async fn failed_ready_allocation_rechecks_block_unrelated_resource_env_refresh()
             if job.scope != scope {
                 bail!("expected {scope} job, got {}", job.scope);
             }
-            let coverage = state::testing::transaction(&mut database, |transaction| {
-                let mut statement = transaction.prepare("SELECT subject_kind, subject_id FROM job_diagnostic_outcomes WHERE job_id = ?1 AND outcome = 'success' ORDER BY subject_kind, subject_id")?;
-                statement
-                    .query_map([&job.id], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                    })?
-                    .collect::<rusqlite::Result<BTreeSet<_>>>()
-            })?;
+            let coverage = successful_subjects(&mut database, &job.id)?;
             Ok((job.status, job.error.clone(), coverage))
         };
         let verification: Result<_> = async {
@@ -3937,11 +3952,8 @@ impl ManagedResourceRuntimeAdapter for SqlFixture {
                     ),
                 });
             }
-            database.mark_resource_allocation_ready(
-                &allocation.project_id,
-                &allocation.resource_name,
-                &allocation.track,
-                &allocation.allocation_name,
+            database.reconcile_allocation_env(
+                allocation,
                 &sql_env(SqlEngine::Mysql, port, Some(&allocation.generated_name)),
             )?;
         }
