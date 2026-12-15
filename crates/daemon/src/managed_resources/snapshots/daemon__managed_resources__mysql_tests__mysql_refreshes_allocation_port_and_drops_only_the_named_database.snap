@@ -20,6 +20,10 @@ expression: snapshot
             "acme_test_app_db",
             "CREATE DATABASE IF NOT EXISTS `acme_test_app_db`",
         ),
+        (
+            "acme_test_app_db",
+            "DROP DATABASE IF EXISTS `acme_test_app_db`",
+        ),
     ],
     [
         ResourceAllocationRecord {

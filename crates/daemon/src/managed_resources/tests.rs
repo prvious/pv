@@ -18,7 +18,6 @@ use crate::{
         ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext,
         RESOURCE_READINESS_TIMEOUT, RESOURCE_STARTUP_TIMEOUT, RuntimeCatalog,
         mysql_tests::{RecordingMysqlAdmin, seed_mysql_fixture_artifact},
-        postgres::PostgresRuntimeAdapter,
         reconcile_persisted_resource_track,
         redis::RedisRuntimeAdapter,
         rustfs::RustfsRuntimeAdapter,
@@ -924,7 +923,7 @@ async fn postgres_track_removal_preserves_user_config_except_when_pruning() -> R
     seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
     let config = resources::postgres_user_config(&paths, POSTGRES_TRACK);
     let mut database = Database::open(&paths)?;
-    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(PostgresRuntimeAdapter);
+    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(SqlEngine::Postgres.adapter());
     super::stop_undemanded_system_resource_runtimes(&paths, &catalog).await?;
     assert!(state::fs::path_is_file(&config)?);
 
@@ -965,7 +964,7 @@ async fn postgres_replacement_and_stop_do_not_wait_for_an_open_client() -> Resul
         &paths,
         "postgres",
         POSTGRES_TRACK,
-        &RuntimeCatalog::without_adapters()?.with_adapter(PostgresRuntimeAdapter),
+        &RuntimeCatalog::without_adapters()?.with_adapter(SqlEngine::Postgres.adapter()),
     )
     .await?;
     let stopped_within = real::elapsed(stop_started);
@@ -2574,7 +2573,7 @@ async fn reconcile_project_env_with_unready_postgres_runtime_catalog(
     project_id: &str,
     fake: &InstalledFake,
 ) -> Result<()> {
-    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(PostgresRuntimeAdapter);
+    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(SqlEngine::Postgres.adapter());
     let fake_clock = clock::install_fake_for_test();
     let (result, timeout) = tokio::join!(
         reconcile_project_env(paths, project_id, &catalog),

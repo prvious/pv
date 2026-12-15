@@ -3,7 +3,6 @@ use std::io;
 use std::sync::Arc;
 
 use anyhow::Result;
-use async_trait::async_trait;
 use camino::Utf8Path;
 use insta::assert_debug_snapshot;
 use pv_fake::Persona;
@@ -14,8 +13,8 @@ use tokio::sync::Mutex;
 
 use super::{
     ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_HOST, RuntimeCatalog,
-    mysql::{MysqlAdmin, MysqlRuntimeAdapter, TIME_ZONE_QUERY, TimeZoneTables, ZONEINFO},
-    sql::{DatabaseAction, SqlEngine, sql_env},
+    mysql::{TIME_ZONE_QUERY, TimeZoneTables, ZONEINFO},
+    sql::{DatabaseAction, SqlAdmin, SqlEngine, SqlRuntimeAdapter, sql_env},
     tests::runtime_settings,
 };
 use crate::{
@@ -27,33 +26,8 @@ use crate::{
 const MYSQL_TRACK: &str = "8.0";
 const MYSQL_ARTIFACT_VERSION: &str = "8.0.35-pv1";
 
-fn mysql_context(paths: &PvPaths, root: &Utf8Path, port: u16) -> ManagedResourceRuntimeContext {
-    ManagedResourceRuntimeContext {
-        resource_name: "mysql".to_string(),
-        track: MYSQL_TRACK.to_string(),
-        artifact_path: root.join("mysql-artifact"),
-        data_dir: paths.resource_data_dir("mysql", MYSQL_TRACK),
-        ports: BTreeMap::from([("mysql".to_string(), port)]),
-        env: BTreeMap::new(),
-    }
-}
-
 #[tokio::test]
-async fn mysql_allocation_cleanup_drops_only_the_named_database() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let admin = Arc::new(RecordingMysqlAdmin::default());
-    let adapter = admin.adapter()?;
-    let context = mysql_context(&paths, tempdir.path(), 3307);
-
-    adapter.delete_allocation(&context, "acme_app_db").await?;
-
-    assert_debug_snapshot!(admin.take_operations().await);
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn mysql_refreshes_ready_allocation_env_when_the_port_changes() -> Result<()> {
+async fn mysql_refreshes_allocation_port_and_drops_only_the_named_database() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let project = link_project_with_mysql_database_env(&paths, &tempdir.path().join("project"))?;
     let mut database = Database::open(&paths)?;
@@ -74,7 +48,15 @@ async fn mysql_refreshes_ready_allocation_env_when_the_port_changes() -> Result<
     )?;
     let admin = Arc::new(RecordingMysqlAdmin::default());
     let adapter = admin.adapter()?;
-    let context = mysql_context(&paths, tempdir.path(), 19_002);
+    let port = 19_002;
+    let context = ManagedResourceRuntimeContext {
+        resource_name: "mysql".to_string(),
+        track: MYSQL_TRACK.to_string(),
+        artifact_path: tempdir.path().join("mysql-artifact"),
+        data_dir: paths.resource_data_dir("mysql", MYSQL_TRACK),
+        ports: BTreeMap::from([("mysql".to_string(), port)]),
+        env: BTreeMap::new(),
+    };
     adapter
         .reconcile_allocations(
             &paths,
@@ -87,12 +69,15 @@ async fn mysql_refreshes_ready_allocation_env_when_the_port_changes() -> Result<
     assert_eq!(allocations[0].id, ready.id);
     assert_eq!(
         allocations[0].env,
-        sql_env(SqlEngine::Mysql, 19_002, Some(name))
+        sql_env(SqlEngine::Mysql, port, Some(name))
     );
+    adapter
+        .delete_allocation(&context, &ready.generated_name)
+        .await?;
     assert_mysql_snapshot(
         tempdir.path(),
-        19_002,
-        "mysql_refreshes_ready_allocation_env_when_the_port_changes",
+        port,
+        "mysql_refreshes_allocation_port_and_drops_only_the_named_database",
         (admin.take_operations().await, allocations),
     );
     Ok(())
@@ -199,11 +184,8 @@ impl RecordedSession {
 }
 
 impl RecordingMysqlAdmin {
-    pub(super) fn adapter(self: &Arc<Self>) -> Result<MysqlRuntimeAdapter> {
-        Ok(MysqlRuntimeAdapter::with_admin(
-            self.clone(),
-            pv_fake::port()?,
-        ))
+    pub(super) fn adapter(self: &Arc<Self>) -> Result<SqlRuntimeAdapter<Arc<Self>>> {
+        Ok(SqlRuntimeAdapter::new(self.clone(), pv_fake::port()?))
     }
 
     pub(super) async fn reject_allocation(&self, name: &'static str) {
@@ -215,9 +197,12 @@ impl RecordingMysqlAdmin {
     }
 }
 
-#[async_trait]
-impl MysqlAdmin for RecordingMysqlAdmin {
-    async fn ping_admin(&self, port: u16) -> Result<(), DaemonError> {
+impl SqlAdmin for Arc<RecordingMysqlAdmin> {
+    fn engine(&self) -> SqlEngine {
+        SqlEngine::Mysql
+    }
+
+    async fn ping_admin(self, port: u16) -> Result<(), DaemonError> {
         TcpStream::connect((RESOURCE_HOST, port)).await?;
         Ok(())
     }

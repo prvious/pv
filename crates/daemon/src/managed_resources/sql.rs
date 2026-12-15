@@ -1,31 +1,39 @@
 use std::io;
 use std::time::Duration;
 
+use async_trait::async_trait;
+use camino::Utf8Path;
 use platform::clock::{self, Limit};
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgSslMode};
 use sqlx::{Connection, MySqlConnection};
-use state::{Database, EnvContextValues, ResourceAllocationRecord, StateError};
+use state::{Database, EnvContextValues, PvPaths, ResourceAllocationRecord, StateError};
 
-use super::RESOURCE_HOST;
-use crate::DaemonError;
+use super::{
+    ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext,
+    RESOURCE_HOST,
+    mysql::{self, TimeZoneTables},
+    postgres,
+};
+use crate::{DaemonError, ProcessSpec, structured_log};
 
 const MYSQL_CONNECT_TIMEOUT: Limit = Limit::new("MySQL admin connection", Duration::from_secs(30));
 
-pub(crate) const MYSQL_USER: &str = "root";
-pub(crate) const POSTGRES_USER: &str = "postgres";
-pub(crate) const PASSWORD: &str = "password";
+pub(super) const MYSQL_USER: &str = "root";
+pub(super) const POSTGRES_USER: &str = "postgres";
+pub(super) const PASSWORD: &str = "password";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SqlEngine {
+pub(super) enum SqlEngine {
     Mysql,
     Postgres,
 }
 
-pub(crate) fn sql_env(engine: SqlEngine, port: u16, database: Option<&str>) -> EnvContextValues {
-    let (scheme, username) = match engine {
-        SqlEngine::Mysql => ("mysql", MYSQL_USER),
-        SqlEngine::Postgres => ("postgres", POSTGRES_USER),
+pub(super) fn sql_env(engine: SqlEngine, port: u16, database: Option<&str>) -> EnvContextValues {
+    let scheme = engine.name();
+    let username = match engine {
+        SqlEngine::Mysql => MYSQL_USER,
+        SqlEngine::Postgres => POSTGRES_USER,
     };
     let mut url = format!("{scheme}://{username}:{PASSWORD}@{RESOURCE_HOST}:{port}");
     let mut env = EnvContextValues::from([
@@ -43,22 +51,7 @@ pub(crate) fn sql_env(engine: SqlEngine, port: u16, database: Option<&str>) -> E
     env
 }
 
-pub(crate) async fn ping_admin(engine: SqlEngine, port: u16) -> Result<(), DaemonError> {
-    match engine {
-        SqlEngine::Mysql => {
-            let pool = MySqlPool::connect_with(mysql_options(port)).await?;
-            sqlx::query("SELECT 1").execute(&pool).await?;
-        }
-        SqlEngine::Postgres => {
-            let pool = PgPool::connect_with(postgres_options(port)).await?;
-            sqlx::query("SELECT 1").execute(&pool).await?;
-        }
-    }
-
-    Ok(())
-}
-
-pub(super) async fn mysql_ddl_connection(port: u16) -> Result<MySqlConnection, DaemonError> {
+async fn mysql_ddl_connection(port: u16) -> Result<MySqlConnection, DaemonError> {
     let mut connection = clock::timeout(
         &MYSQL_CONNECT_TIMEOUT,
         MySqlConnection::connect_with(&mysql_options(port).database("mysql")),
@@ -96,15 +89,70 @@ impl DatabaseAction {
             }
         })
     }
+}
 
-    pub(super) async fn execute(
-        self,
-        engine: SqlEngine,
+/// Administrative operations on the running server. Runtime setup and allocation
+/// bookkeeping stay in the adapter, including when a test records these operations.
+pub(super) trait SqlAdmin: Clone + Send + Sync + 'static {
+    fn engine(&self) -> SqlEngine;
+    fn ping_admin(self, port: u16) -> impl Future<Output = Result<(), DaemonError>> + Send;
+    fn ensure_time_zones(
+        &self,
         port: u16,
+        artifact_path: &Utf8Path,
+    ) -> impl Future<Output = Result<(), DaemonError>> + Send;
+    fn execute(
+        &self,
+        port: u16,
+        action: DatabaseAction,
+        database: &str,
+    ) -> impl Future<Output = Result<(), DaemonError>> + Send;
+}
+
+impl SqlAdmin for SqlEngine {
+    fn engine(&self) -> SqlEngine {
+        *self
+    }
+
+    async fn ping_admin(self, port: u16) -> Result<(), DaemonError> {
+        match self {
+            SqlEngine::Mysql => {
+                let pool = MySqlPool::connect_with(mysql_options(port)).await?;
+                sqlx::query("SELECT 1").execute(&pool).await?;
+            }
+            SqlEngine::Postgres => {
+                let pool = PgPool::connect_with(postgres_options(port)).await?;
+                sqlx::query("SELECT 1").execute(&pool).await?;
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn ensure_time_zones(
+        &self,
+        port: u16,
+        artifact_path: &Utf8Path,
+    ) -> Result<(), DaemonError> {
+        match self {
+            Self::Postgres => Ok(()),
+            Self::Mysql => {
+                mysql_ddl_connection(port)
+                    .await?
+                    .ensure_time_zones(artifact_path)
+                    .await
+            }
+        }
+    }
+
+    async fn execute(
+        &self,
+        port: u16,
+        action: DatabaseAction,
         name: &str,
     ) -> Result<(), DaemonError> {
-        let statement = sqlx::AssertSqlSafe(self.statement(engine, name)?);
-        match engine {
+        let statement = sqlx::AssertSqlSafe(action.statement(*self, name)?);
+        match self {
             SqlEngine::Mysql => {
                 sqlx::query(statement)
                     .execute(&mut mysql_ddl_connection(port).await?)
@@ -112,7 +160,7 @@ impl DatabaseAction {
             }
             SqlEngine::Postgres => {
                 let pool = PgPool::connect_with(postgres_options(port)).await?;
-                if matches!(self, Self::Create)
+                if matches!(action, DatabaseAction::Create)
                     && sqlx::query("SELECT 1 FROM pg_database WHERE datname = $1")
                         .bind(name)
                         .fetch_optional(&pool)
@@ -128,35 +176,152 @@ impl DatabaseAction {
     }
 }
 
-pub(super) async fn reconcile_database_allocations<
-    F: Future<Output = Result<(), DaemonError>> + Send,
->(
-    database: &mut Database,
-    allocations: &[ResourceAllocationRecord],
-    engine: SqlEngine,
-    port: u16,
-    create: impl Fn(String) -> F + Send,
-) -> Result<(), DaemonError> {
-    for requested in allocations {
-        // Provision only the current allocation on this track. Another project apply
-        // may have changed it while the database server was starting.
-        let allocation = database
-            .resource_allocations(&requested.project_id, &requested.resource_name)?
-            .into_iter()
-            .find(|record| {
-                record.track == requested.track
-                    && record.allocation_name == requested.allocation_name
-            })
-            .ok_or_else(|| StateError::ResourceAllocationNotFound {
-                project_id: requested.project_id.clone(),
-                resource: requested.resource_name.clone(),
-                allocation: requested.allocation_name.clone(),
-            })?;
-        create(allocation.generated_name.clone()).await?;
-        let env = sql_env(engine, port, Some(&allocation.generated_name));
-        database.reconcile_allocation_env(&allocation, &env)?;
+pub(super) struct SqlRuntimeAdapter<Admin> {
+    admin: Admin,
+    ports: [(&'static str, u16); 1],
+}
+
+impl SqlEngine {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Mysql => "mysql",
+            Self::Postgres => "postgres",
+        }
     }
-    Ok(())
+
+    pub(super) fn adapter(self) -> SqlRuntimeAdapter<Self> {
+        let port = match self {
+            Self::Mysql => 3306,
+            Self::Postgres => 5432,
+        };
+        SqlRuntimeAdapter::new(self, port)
+    }
+}
+
+impl<Admin: SqlAdmin> SqlRuntimeAdapter<Admin> {
+    pub(super) fn new(admin: Admin, port: u16) -> Self {
+        let name = admin.engine().name();
+        Self {
+            admin,
+            ports: [(name, port)],
+        }
+    }
+}
+
+#[async_trait]
+impl<Admin: SqlAdmin> ManagedResourceRuntimeAdapter for SqlRuntimeAdapter<Admin> {
+    fn resource_name(&self) -> &'static str {
+        self.admin.engine().name()
+    }
+
+    fn port_specs(&self) -> &[(&str, u16)] {
+        &self.ports
+    }
+
+    async fn prepare_runtime(
+        &self,
+        paths: &PvPaths,
+        context: &ManagedResourceRuntimeContext,
+    ) -> Result<(), DaemonError> {
+        let engine = self.admin.engine();
+        let paths = paths.clone();
+        let context = context.clone();
+        tokio::task::spawn_blocking(move || match engine {
+            SqlEngine::Mysql => mysql::prepare_runtime(&context),
+            SqlEngine::Postgres => postgres::prepare_runtime(&paths, &context),
+        })
+        .await?
+    }
+
+    fn build_process_spec(
+        &self,
+        paths: &PvPaths,
+        context: &ManagedResourceRuntimeContext,
+    ) -> Result<ProcessSpec, DaemonError> {
+        match self.admin.engine() {
+            SqlEngine::Mysql => mysql::build_process_spec(paths, context),
+            SqlEngine::Postgres => postgres::build_process_spec(paths, context),
+        }
+    }
+
+    fn readiness(
+        &self,
+        context: &ManagedResourceRuntimeContext,
+    ) -> Result<ManagedResourceReadiness, DaemonError> {
+        let admin = self.admin.clone();
+        let port = context.required_port(self.resource_name())?;
+        let name = match admin.engine() {
+            SqlEngine::Mysql => "mysql-admin",
+            SqlEngine::Postgres => "sql:postgres:admin",
+        };
+        Ok(ManagedResourceReadiness::async_check(name, move || {
+            Box::pin(admin.clone().ping_admin(port))
+        }))
+    }
+
+    fn resource_env(
+        &self,
+        context: &ManagedResourceRuntimeContext,
+    ) -> Result<EnvContextValues, DaemonError> {
+        Ok(sql_env(
+            self.admin.engine(),
+            context.required_port(self.resource_name())?,
+            None,
+        ))
+    }
+
+    async fn reconcile_allocations(
+        &self,
+        paths: &PvPaths,
+        database: &mut Database,
+        context: &ManagedResourceRuntimeContext,
+        allocations: &[ResourceAllocationRecord],
+    ) -> Result<(), DaemonError> {
+        let port = context.required_port(self.resource_name())?;
+        // Check MySQL's named zones here, including on existing data directories, so
+        // health stays read-only and hosts without zone data still get their databases.
+        if let Err(error) = self
+            .admin
+            .ensure_time_zones(port, &context.artifact_path)
+            .await
+        {
+            structured_log::mysql_time_zones_not_loaded(paths, &context.track, &error.to_string());
+        }
+
+        for requested in allocations {
+            // Provision only the current allocation on this track. Another project apply
+            // may have changed it while the database server was starting.
+            let allocation = database
+                .resource_allocations(&requested.project_id, &requested.resource_name)?
+                .into_iter()
+                .find(|record| {
+                    record.track == requested.track
+                        && record.allocation_name == requested.allocation_name
+                })
+                .ok_or_else(|| StateError::ResourceAllocationNotFound {
+                    project_id: requested.project_id.clone(),
+                    resource: requested.resource_name.clone(),
+                    allocation: requested.allocation_name.clone(),
+                })?;
+            self.admin
+                .execute(port, DatabaseAction::Create, &allocation.generated_name)
+                .await?;
+            let env = sql_env(self.admin.engine(), port, Some(&allocation.generated_name));
+            database.reconcile_allocation_env(&allocation, &env)?;
+        }
+        Ok(())
+    }
+
+    async fn delete_allocation(
+        &self,
+        context: &ManagedResourceRuntimeContext,
+        generated_name: &str,
+    ) -> Result<(), DaemonError> {
+        let port = context.required_port(self.resource_name())?;
+        self.admin
+            .execute(port, DatabaseAction::Drop, generated_name)
+            .await
+    }
 }
 
 fn mysql_options(port: u16) -> MySqlConnectOptions {
@@ -167,7 +332,7 @@ fn mysql_options(port: u16) -> MySqlConnectOptions {
         .password(PASSWORD)
 }
 
-pub(crate) fn postgres_options(port: u16) -> PgConnectOptions {
+pub(super) fn postgres_options(port: u16) -> PgConnectOptions {
     PgConnectOptions::new()
         .host(RESOURCE_HOST)
         .port(port)
@@ -180,7 +345,7 @@ pub(crate) fn postgres_options(port: u16) -> PgConnectOptions {
 
 #[cfg(test)]
 mod tests {
-    use super::{DatabaseAction, SqlEngine, postgres_options};
+    use super::{DatabaseAction, SqlAdmin, SqlEngine, postgres_options};
     use crate::{DaemonError, test_host::run_test_with_env};
     use anyhow::Result;
     use sqlx::postgres::PgSslMode;
@@ -212,7 +377,7 @@ mod tests {
     async fn rejects_unsafe_database_identifier_before_connecting() {
         for engine in [SqlEngine::Mysql, SqlEngine::Postgres] {
             for action in [DatabaseAction::Create, DatabaseAction::Drop] {
-                let result = action.execute(engine, 0, "bad-name").await;
+                let result = engine.execute(0, action, "bad-name").await;
                 assert!(
                     matches!(result, Err(DaemonError::InvalidSqlIdentifier { identifier }) if identifier == "bad-name")
                 );

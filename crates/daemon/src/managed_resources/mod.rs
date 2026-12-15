@@ -1,5 +1,5 @@
 mod mailpit;
-pub(crate) mod mysql;
+mod mysql;
 #[cfg(test)]
 mod mysql_tests;
 mod postgres;
@@ -7,7 +7,7 @@ mod redis;
 #[cfg(test)]
 mod runtime_contracts;
 mod rustfs;
-pub(crate) mod sql;
+mod sql;
 #[cfg(test)]
 mod tests;
 
@@ -253,8 +253,8 @@ impl RuntimeCatalog {
             .with_adapter(MailpitRuntimeAdapter)
             .with_adapter(redis::RedisRuntimeAdapter::DEFAULT)
             .with_adapter(rustfs::RustfsRuntimeAdapter::DEFAULT)
-            .with_adapter(mysql::MysqlRuntimeAdapter::new())
-            .with_adapter(postgres::PostgresRuntimeAdapter))
+            .with_adapter(sql::SqlEngine::Mysql.adapter())
+            .with_adapter(sql::SqlEngine::Postgres.adapter()))
     }
 
     /// An empty catalog whose artifact manifest is offline.

@@ -372,7 +372,8 @@ fn daemon_disable_keeps_a_live_runtime_record_without_a_monitor_record() -> anyh
 }
 
 #[test]
-fn daemon_disable_keeps_dead_postgres_records_when_cleanup_is_unproven() -> anyhow::Result<()> {
+fn daemon_disable_keeps_unproven_postgres_records_until_reboot_and_spares_a_reused_pid()
+-> anyhow::Result<()> {
     let (_tempdir, paths, environment) = TestEnvironment::launch_agent()?;
     let mut spec = gateway_spec(&paths);
     spec.resource_name = "postgres".to_owned();
@@ -386,46 +387,14 @@ fn daemon_disable_keeps_dead_postgres_records_when_cleanup_is_unproven() -> anyh
     let output = run_pv(&["daemon:disable"], &environment)?;
     assert_eq!(output.exit_code, ExitCode::FAILURE);
     assert_eq!(state::fs::read_to_string(&metadata_path)?, metadata);
-    assert!(state::fs::path_entry_exists(
-        &paths
-            .monitor_dir("resources/postgres/18")
-            .join("monitor.json")
-    )?);
-    Ok(())
-}
-
-#[test]
-fn daemon_disable_clears_a_previous_boot_postgres_monitor_without_signalling_reused_pid()
--> anyhow::Result<()> {
-    let (_tempdir, paths, environment) = TestEnvironment::launch_agent()?;
-    let mut spec = gateway_spec(&paths);
-    spec.resource_name = "postgres".to_owned();
-    spec.track = "18".to_owned();
-    spec.metadata_path = paths.resource_runtime_metadata("postgres", "18");
-    let mut runtime = RuntimeFixture::start(&paths, spec)?;
-    runtime.cleanup()?;
-    // A reboot ends the monitor too, and the runtime's pid may now be another process's.
-    let record_path = paths
-        .monitor_dir("resources/postgres/18")
-        .join("monitor.json");
+    let subject = "resources/postgres/18";
+    let record_path = paths.monitor_dir(subject).join("monitor.json");
     let mut record: serde_json::Value =
         serde_json::from_str(&state::fs::read_to_string(&record_path)?)?;
-    let monitor_pid = record["monitor"]["pid"]
-        .as_u64()
-        .and_then(|pid| u32::try_from(pid).ok())
-        .ok_or_else(|| anyhow::anyhow!("monitor record has no pid"))?;
-    let killed = TestCommand::new("/bin/kill")
-        .args(["-KILL", &monitor_pid.to_string()])
-        .status()?;
-    assert!(killed.success());
-    let deadline = real::now() + Duration::from_secs(5);
-    while platform::inspect_process_start_identity(monitor_pid)?.is_some() {
-        assert!(
-            real::now() < deadline,
-            "monitor {monitor_pid} outlived SIGKILL"
-        );
-        clock::poll_blocking(Duration::from_millis(10));
-    }
+
+    // Simulate a reboot by releasing the fixture's monitor and restoring its record
+    // with an earlier boot ID and a PID that now belongs to another process.
+    block_on(daemon::release_monitor(&paths, subject))?;
     let reused = ChildGuard(
         TestCommand::new("/bin/sleep")
             .arg("30")
@@ -441,9 +410,7 @@ fn daemon_disable_clears_a_previous_boot_postgres_monitor_without_signalling_reu
     let output = run_pv(&["daemon:disable"], &environment)?;
     assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
     assert!(runtime.records_absent()?);
-    assert!(!state::fs::path_entry_exists(
-        &paths.monitor_dir("resources/postgres/18")
-    )?);
+    assert!(!state::fs::path_entry_exists(&paths.monitor_dir(subject))?);
     assert!(platform::process_group_has_live_members(reused.0.id())?);
     Ok(())
 }

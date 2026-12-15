@@ -1,17 +1,15 @@
-use async_trait::async_trait;
 use camino::Utf8Path;
 use platform::clock;
 use resources::{ensure_postgres_user_config, postgres_user_config};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgRow;
 use sqlx::{Connection, FromRow, PgConnection};
-use state::{EnvContextValues, PvPaths, ResourceAllocationRecord};
+use state::PvPaths;
 
 use crate::jobs::ResourceRestartProgress;
-use crate::managed_resources::sql::{self, DatabaseAction, SqlEngine};
+use crate::managed_resources::sql;
 use crate::managed_resources::{
-    ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext,
-    RESOURCE_HOST, RESOURCE_READINESS_TIMEOUT,
+    ManagedResourceRuntimeContext, RESOURCE_HOST, RESOURCE_READINESS_TIMEOUT,
 };
 use crate::{DaemonError, ProcessSpec};
 
@@ -44,9 +42,6 @@ const USER_SETTING_ERRORS: &str = concat!(
     reason = "Postgres adapter runs the one-shot postgres -C check outside the runtime supervisor"
 )]
 type PostgresCheckCommand = tokio::process::Command;
-
-#[derive(Clone, Debug)]
-pub(crate) struct PostgresRuntimeAdapter;
 
 pub(super) async fn check_restart_config(
     paths: &PvPaths,
@@ -165,115 +160,36 @@ where
     .and_then(|result| result.map_err(|error| error.to_string()))
 }
 
-#[async_trait]
-impl ManagedResourceRuntimeAdapter for PostgresRuntimeAdapter {
-    fn resource_name(&self) -> &'static str {
-        "postgres"
-    }
+pub(super) fn prepare_runtime(
+    paths: &PvPaths,
+    context: &ManagedResourceRuntimeContext,
+) -> Result<(), DaemonError> {
+    ensure_postgres_user_config(paths, &context.track)?;
+    initialize_data_dir_if_missing(paths, context)?;
+    let config = postgres_config(paths, context);
+    state::fs::write_sensitive_file(&context.data_dir.join("postgresql.conf"), &config)?;
+    state::fs::write_sensitive_file(
+        &paths.resource_runtime_config(&context.resource_name, &context.track),
+        &config,
+    )?;
+    Ok(())
+}
 
-    fn port_specs(&self) -> &[(&str, u16)] {
-        &[("postgres", 5432)]
-    }
+pub(super) fn build_process_spec(
+    paths: &PvPaths,
+    context: &ManagedResourceRuntimeContext,
+) -> Result<ProcessSpec, DaemonError> {
+    let arguments = postgres_arguments(context)?;
+    let config = postgres_config(paths, context);
 
-    async fn prepare_runtime(
-        &self,
-        paths: &PvPaths,
-        context: &ManagedResourceRuntimeContext,
-    ) -> Result<(), DaemonError> {
-        let paths = paths.clone();
-        let context = context.clone();
-        tokio::task::spawn_blocking(move || {
-            ensure_postgres_user_config(&paths, &context.track)?;
-            initialize_data_dir_if_missing(&paths, &context)?;
-            let config = postgres_config(&paths, &context);
-            state::fs::write_sensitive_file(&context.data_dir.join("postgresql.conf"), &config)?;
-            state::fs::write_sensitive_file(
-                &paths.resource_runtime_config(&context.resource_name, &context.track),
-                &config,
-            )?;
-            Ok(())
-        })
-        .await?
-    }
-
-    fn build_process_spec(
-        &self,
-        paths: &PvPaths,
-        context: &ManagedResourceRuntimeContext,
-    ) -> Result<ProcessSpec, DaemonError> {
-        let arguments = postgres_arguments(context)?;
-        let config = postgres_config(paths, context);
-
-        Ok(ProcessSpec {
-            config_fingerprint: Some(format!("sha256:v1:{:x}", Sha256::digest(&config))),
-            ..context.process_spec(
-                paths,
-                paths.resource_runtime_config(&context.resource_name, &context.track),
-                arguments,
-            )?
-        })
-    }
-
-    fn readiness(
-        &self,
-        context: &ManagedResourceRuntimeContext,
-    ) -> Result<ManagedResourceReadiness, DaemonError> {
-        let port = context.required_port("postgres")?;
-
-        Ok(ManagedResourceReadiness::async_check(
-            "sql:postgres:admin",
-            move || Box::pin(sql::ping_admin(SqlEngine::Postgres, port)),
-        ))
-    }
-
-    /// Use PostgreSQL's fast shutdown so open clients do not delay stopping the track (#391).
-    fn resource_env(
-        &self,
-        context: &ManagedResourceRuntimeContext,
-    ) -> Result<EnvContextValues, DaemonError> {
-        Ok(sql::sql_env(
-            SqlEngine::Postgres,
-            context.required_port("postgres")?,
-            None,
-        ))
-    }
-
-    async fn reconcile_allocations(
-        &self,
-        _paths: &PvPaths,
-        database: &mut state::Database,
-        context: &ManagedResourceRuntimeContext,
-        allocations: &[ResourceAllocationRecord],
-    ) -> Result<(), DaemonError> {
-        let port = context.required_port("postgres")?;
-
-        sql::reconcile_database_allocations(
-            database,
-            allocations,
-            SqlEngine::Postgres,
-            port,
-            |name| async move {
-                DatabaseAction::Create
-                    .execute(SqlEngine::Postgres, port, &name)
-                    .await
-            },
-        )
-        .await
-    }
-
-    async fn delete_allocation(
-        &self,
-        context: &ManagedResourceRuntimeContext,
-        generated_name: &str,
-    ) -> Result<(), DaemonError> {
-        DatabaseAction::Drop
-            .execute(
-                SqlEngine::Postgres,
-                context.required_port("postgres")?,
-                generated_name,
-            )
-            .await
-    }
+    Ok(ProcessSpec {
+        config_fingerprint: Some(format!("sha256:v1:{:x}", Sha256::digest(&config))),
+        ..context.process_spec(
+            paths,
+            paths.resource_runtime_config(&context.resource_name, &context.track),
+            arguments,
+        )?
+    })
 }
 
 fn initialize_data_dir_if_missing(

@@ -13,7 +13,7 @@ use sqlx::mysql::{MySqlDatabaseError, MySqlPool};
 use sqlx::postgres::PgPool;
 use state::{Database, PvPaths};
 
-use super::sql::{self, DatabaseAction, SqlEngine};
+use super::sql::{self, DatabaseAction, SqlAdmin, SqlEngine};
 use super::{ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, start_or_adopt_runtime};
 use crate::test_host::{
     RuntimeGuard, install_latest, real_artifact_home, runtime_home, runtime_log,
@@ -103,7 +103,7 @@ async fn real_postgres_satisfies_the_runtime_contract() -> Result<()> {
 async fn postgres_forced_exit_keeps_recovery_records() -> Result<()> {
     let (_tempdir, paths) = runtime_home()?;
     let artifact_path = fake_postgres_artifact(&paths)?;
-    let adapter = super::postgres::PostgresRuntimeAdapter;
+    let adapter = SqlEngine::Postgres.adapter();
     run_contract(&paths, &adapter, &artifact_path, "18", async |_| {
         let metadata = paths.resource_runtime_metadata("postgres", "18");
         let postmaster = supervisor::adopt_recorded(&paths, &metadata)?
@@ -260,12 +260,12 @@ async fn postgres_contract(
     track: &str,
     artifact: Artifact,
 ) -> Result<()> {
-    let adapter = super::postgres::PostgresRuntimeAdapter;
+    let adapter = SqlEngine::Postgres.adapter();
     run_contract(paths, &adapter, artifact_path, track, async |context| {
         let port = context.required_port("postgres")?;
         let database = "pv_contract";
-        DatabaseAction::Create
-            .execute(SqlEngine::Postgres, port, database)
+        SqlEngine::Postgres
+            .execute(port, DatabaseAction::Create, database)
             .await?;
         // Keep an admin client connected through PV's monitored stop (#391).
         let pool = PgPool::connect_with(sql::postgres_options(port)).await?;
@@ -273,11 +273,11 @@ async fn postgres_contract(
         let attempts = match artifact {
             Artifact::Fake => {
                 // Reconciliation must find the existing database and leave its neighbor alone.
-                DatabaseAction::Create
-                    .execute(SqlEngine::Postgres, port, database)
+                SqlEngine::Postgres
+                    .execute(port, DatabaseAction::Create, database)
                     .await?;
-                DatabaseAction::Create
-                    .execute(SqlEngine::Postgres, port, kept)
+                SqlEngine::Postgres
+                    .execute(port, DatabaseAction::Create, kept)
                     .await?;
                 2
             }
@@ -313,12 +313,12 @@ async fn real_mysql_deletes_allocations(
     artifact_path: &Utf8Path,
     track: &str,
 ) -> Result<()> {
-    let adapter = super::mysql::MysqlRuntimeAdapter::new();
+    let adapter = SqlEngine::Mysql.adapter();
     run_contract(paths, &adapter, artifact_path, track, async |context| {
         let port = context.required_port("mysql")?;
         let deleted = "pv_contract";
-        DatabaseAction::Create
-            .execute(SqlEngine::Mysql, port, deleted)
+        SqlEngine::Mysql
+            .execute(port, DatabaseAction::Create, deleted)
             .await?;
         let pool = MySqlPool::connect(&context.env["url"]).await?;
         let mut database = Database::open(paths)?;
@@ -339,7 +339,7 @@ async fn real_mysql_deletes_allocations(
             .execute(&mut *transaction)
             .await?;
         let (create, drop) = tokio::join!(
-            DatabaseAction::Create.execute(SqlEngine::Mysql, port, deleted),
+            SqlEngine::Mysql.execute(port, DatabaseAction::Create, deleted),
             adapter.delete_allocation(context, deleted),
         );
         for (operation, held) in [("create", create), ("drop", drop)] {
