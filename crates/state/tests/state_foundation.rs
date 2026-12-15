@@ -1,20 +1,19 @@
 #![cfg(test)]
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use insta::{Settings, assert_debug_snapshot};
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, params};
 use state::JobDiagnosticSubject::{
     GatewayRuntime, Project, Resource, SystemReconciliation, UpdateAssessment,
 };
@@ -246,54 +245,63 @@ fn hook_failures_keep_queued_log_paths_and_ignore_unlinked_subjects() -> Result<
 }
 
 #[test]
-fn job_insertions_wait_for_a_writer_before_reading_the_next_id() -> Result<()> {
-    let (_temporary, paths) = test_home()?;
-    let mut jobs = Vec::new();
-    for finished in [false, true] {
-        let mut database = Database::open(&paths)?;
-        let existing_job = database.start_job("reconcile", "system")?;
-        let mut connection = Connection::open(paths.db())?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute(
-            "UPDATE jobs SET summary = 'held' WHERE id = ?1",
-            params![existing_job.id],
+fn starting_and_finishing_jobs_wait_for_a_competing_writer() -> Result<()> {
+    // SQLite's busy handler takes a function pointer. Commit the other connection's
+    // changes only when this connection actually tries to acquire the writer lock.
+    thread_local! { static WRITER: Cell<Option<Connection>> = const { Cell::new(None) }; }
+    let (_temporary, paths, mut database) = test_database()?;
+    state::testing::transaction(&mut database, |transaction| {
+        transaction.busy_handler(Some(|_| {
+            WRITER
+                .take()
+                .is_some_and(|writer| writer.execute_batch("COMMIT").is_ok())
+        }))
+    })?;
+
+    let hold_writer = |id: &str| -> Result<()> {
+        let writer = Connection::open(paths.db())?;
+        writer.execute_batch("BEGIN IMMEDIATE")?;
+        writer.execute(
+            "INSERT INTO jobs (id, kind, scope, status, started_at)
+             VALUES (?1, 'reconcile', 'system', 'running', '2026-05-23T00:00:00Z')",
+            [id],
         )?;
-        let (started, ready) = mpsc::channel();
-        let job = thread::scope(|scope| -> Result<_> {
-            let writer = scope.spawn(move || -> Result<_> {
-                started.send(())?;
-                if finished {
-                    let id = database.record_hook_run("project:fixture", Ok("finished"), false)?;
-                    Ok(database.job(&id)?.unwrap())
-                } else {
-                    Ok(database.start_job("reconcile", "system")?)
-                }
-            });
-            ready.recv_timeout(Duration::from_secs(5))?;
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "`state` can't use `platform::clock`, which depends on it"
-            )]
-            thread::sleep(Duration::from_millis(25));
-            transaction.commit()?;
-            writer
-                .join()
-                .map_err(|_| anyhow!("job writer thread panicked"))?
-        })?;
-        jobs.push((job.id, job.status));
-    }
-    assert_debug_snapshot!(jobs, @r#"
-    [
-        (
-            "job_000002",
-            Running,
-        ),
-        (
-            "job_000004",
-            Succeeded,
-        ),
-    ]
-    "#);
+        WRITER.set(Some(writer));
+        Ok(())
+    };
+
+    hold_writer("job_000001")?;
+    let job = database.start_job("reconcile", "system")?;
+    assert_eq!(job.id, "job_000002");
+    assert_eq!(job.status, JobStatus::Running);
+
+    hold_writer("job_000003")?;
+    let hook = database.record_hook_run("project:fixture", Ok("finished"), false)?;
+    assert_eq!(hook, "job_000004");
+    assert_eq!(database.job(&hook)?.unwrap().status, JobStatus::Succeeded);
+
+    hold_writer("job_000005")?;
+    database.fail_job(&job.id, "failed")?;
+    let failures = database.unresolved_job_failures()?;
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].job.id, job.id);
+    assert_eq!(failures[0].job.status, JobStatus::Failed);
+    assert_eq!(
+        failures[0].subject,
+        JobDiagnosticSubject::SystemReconciliation
+    );
+
+    let writer = Connection::open(paths.db())?;
+    writer.execute_batch(
+        "BEGIN IMMEDIATE; UPDATE jobs SET status = 'succeeded' WHERE id = 'job_000001'",
+    )?;
+    WRITER.set(Some(writer));
+    assert_eq!(database.fail_running_jobs("interrupted")?, 2);
+    assert_eq!(
+        database.job("job_000001")?.unwrap().status,
+        JobStatus::Succeeded
+    );
+    assert_eq!(database.unresolved_job_failures()?[0].job.id, "job_000005");
     Ok(())
 }
 

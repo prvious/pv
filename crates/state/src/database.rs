@@ -5,7 +5,7 @@ use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
-
+use indexmap::IndexMap;
 use rusqlite::{
     Connection, MAIN_DB, OpenFlags, OptionalExtension, Params, Row, Transaction,
     TransactionBehavior, ffi, params, types::FromSql,
@@ -192,7 +192,7 @@ pub struct JobRecord {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum JobDiagnosticSubject {
     SystemReconciliation,
     GatewayRuntime,
@@ -529,7 +529,7 @@ pub struct ProjectReconciliationStateInput {
     pub env_warnings: Vec<ProjectEnvWarning>,
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct ResourceTrack {
     #[serde(rename = "resource")]
     pub resource_name: String,
@@ -832,7 +832,8 @@ impl Database {
             ],
         )?;
         let subject = (result.is_err() || verified).then(|| JobDiagnosticSubject::hooks(scope));
-        commit_job(transaction, &id, subject.as_slice(), outcome)?;
+        let diagnostic = subject.as_ref().map(|subject| (id.as_str(), subject));
+        commit_jobs(transaction, diagnostic, outcome)?;
         Ok(id)
     }
 
@@ -855,64 +856,57 @@ impl Database {
         let (status, outcome) = terminal_job_status(result);
         let finished_at = timestamp()?;
         let transaction = self.connection.transaction()?;
-        let inferred = if result.is_err() {
-            transaction
-                .query_row(
-                    "SELECT kind, scope FROM jobs WHERE id = ?1",
-                    [id],
-                    job_subject_from_row,
-                )
-                .optional()?
-        } else {
-            None
-        };
         // Failed hooks keep the log path recorded when the job started.
-        let updated = transaction.execute(
+        let Some(inferred) = query_optional(
+            &transaction,
             "UPDATE jobs SET status = ?1, finished_at = ?2,
-             summary = COALESCE(?3, summary), error = ?4 WHERE id = ?5",
+             summary = COALESCE(?3, summary), error = ?4 WHERE id = ?5
+             RETURNING kind, scope",
             params![status.as_str(), finished_at, result.ok(), result.err(), id],
-        )?;
-        if updated == 0 {
+            |row| match result {
+                Ok(_) => Ok(None),
+                Err(_) => Ok(Some(job_subject_from_row(row)?)),
+            },
+        )?
+        else {
             return Err(StateError::JobNotFound { id: id.to_owned() });
-        }
+        };
         let subjects = if subjects.is_empty() {
             inferred.as_slice()
         } else {
             subjects
         };
-        commit_job(transaction, id, subjects, outcome)
+        let diagnostics = subjects.iter().map(|subject| (id, subject));
+        commit_jobs(transaction, diagnostics, outcome)
     }
 
     pub fn fail_running_jobs(&mut self, error: &str) -> Result<usize> {
-        let finished_at = timestamp()?;
-        self.transaction(|transaction| {
-            let mut running = transaction
-                .prepare("SELECT id, kind, scope FROM jobs WHERE status = ?1 ORDER BY id")?;
-            let jobs = running
-                .query_map([JobStatus::Running.as_str()], |row| {
-                    Ok((row.get::<_, String>(0)?, job_subject_from_row(row)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            if jobs.is_empty() {
-                return Ok(0);
-            }
-            transaction.execute(
-                "UPDATE jobs SET status = ?1, finished_at = ?2,
-                 error = CASE WHEN kind = 'hooks' AND summary IS NOT NULL
-                     THEN ?3 || '; ' || summary ELSE ?3 END WHERE status = ?4",
-                params![
-                    JobStatus::Failed.as_str(),
-                    finished_at,
-                    error,
-                    JobStatus::Running.as_str()
-                ],
-            )?;
-            for (id, subject) in &jobs {
-                insert_job_diagnostic_outcome(transaction, id, subject, "failure")?;
-            }
-            prune_old_jobs(transaction)?;
-            Ok(jobs.len())
-        })
+        // Keep idle startup read-only. Read the actual list under the writer
+        // lock so a job completed in the meantime keeps its result.
+        const RUNNING: &str = "SELECT id, kind, scope FROM jobs WHERE status = ?1 ORDER BY id";
+        let running = JobStatus::Running.as_str();
+        if !self.connection.prepare_cached(RUNNING)?.exists([running])? {
+            return Ok(0);
+        }
+        let transaction = self.begin_write()?;
+        let jobs = transaction
+            .prepare_cached(RUNNING)?
+            .query_map([running], |row| {
+                Ok((row.get::<_, String>(0)?, job_subject_from_row(row)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if jobs.is_empty() {
+            return Ok(0);
+        }
+        transaction.execute(
+            "UPDATE jobs SET status = ?1, finished_at = ?2,
+             error = CASE WHEN kind = 'hooks' AND summary IS NOT NULL
+                 THEN ?3 || '; ' || summary ELSE ?3 END WHERE status = ?4",
+            params![JobStatus::Failed.as_str(), timestamp()?, error, running],
+        )?;
+        let diagnostics = jobs.iter().map(|(id, subject)| (id.as_str(), subject));
+        commit_jobs(transaction, diagnostics, "failure")?;
+        Ok(jobs.len())
     }
 
     pub fn recent_jobs(&self) -> Result<Vec<JobRecord>> {
@@ -947,15 +941,14 @@ impl Database {
 
     pub fn unresolved_job_failures(&self) -> Result<Vec<UnresolvedJobFailure>> {
         let jobs = self.recent_jobs()?;
-        let jobs_by_id = jobs
+        let mut by_id = jobs
             .iter()
-            .map(|job| (job.id.as_str(), job))
-            .collect::<BTreeMap<_, _>>();
-        let mut seen = BTreeSet::new();
-        let mut recorded = BTreeSet::new();
-        let mut failures = Vec::new();
+            .map(|job| (job.id.as_str(), (job, false)))
+            .collect::<IndexMap<_, _>>();
 
-        // Newest first: the first success or retained failure settles this subject.
+        // Newest first. Keep the first outcome per subject in completion order.
+        // A success reserves the subject without reporting a failure.
+        let mut latest = IndexMap::new();
         let mut statement = self.connection.prepare(
             "SELECT job_id, subject_kind, subject_id, outcome
              FROM job_diagnostic_outcomes ORDER BY sequence DESC",
@@ -966,31 +959,28 @@ impl Database {
             let subject = JobDiagnosticSubject::from_database(row.get(1)?, row.get(2)?);
             let outcome: String = row.get(3)?;
             if outcome == "success" {
-                seen.insert(subject);
+                latest.entry(subject).or_insert(None);
             } else if outcome == "failure"
-                && let Some(&job) = jobs_by_id.get(id.as_str())
+                && let Some((job, recorded)) = by_id.get_mut(id.as_str())
             {
-                recorded.insert(job.id.as_str());
-                if seen.insert(subject.clone()) {
-                    failures.push((job, subject));
-                }
+                *recorded = true;
+                latest.entry(subject).or_insert(Some(*job));
             }
         }
 
-        // Failures without an explicit subject follow all sequenced outcomes.
-        for job in &jobs {
-            if job.status == JobStatus::Failed && !recorded.contains(job.id.as_str()) {
+        // Unsequenced failures come last, in recent-job order.
+        for (job, recorded) in by_id.into_values() {
+            if !recorded && job.status == JobStatus::Failed {
                 let subject = JobDiagnosticSubject::from_job_identity(&job.kind, &job.scope);
-                if seen.insert(subject.clone()) {
-                    failures.push((job, subject));
-                }
+                latest.entry(subject).or_insert(Some(job));
             }
         }
 
         let runtime_states = self.runtime_observed_states()?;
         let mut unresolved = Vec::new();
-        for (job, subject) in failures {
-            if !self.has_newer_healthy_observation(job, &subject, &runtime_states)?
+        for (subject, job) in latest {
+            if let Some(job) = job
+                && !self.has_newer_healthy_observation(job, &subject, &runtime_states)?
                 && self.hook_failure_is_linked(&subject)?
             {
                 unresolved.push(UnresolvedJobFailure {
@@ -3896,17 +3886,6 @@ fn next_resource_allocation_id(transaction: &Transaction<'_>) -> rusqlite::Resul
     Ok(format!("allocation_{next_number:06}"))
 }
 
-fn prune_old_jobs(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
-    transaction.execute(
-        "DELETE FROM jobs WHERE status != ?1 AND id NOT IN (
-            SELECT id FROM jobs WHERE status != ?1 ORDER BY started_at DESC, id DESC LIMIT ?2
-        )",
-        params![JobStatus::Running.as_str(), RECENT_JOB_LIMIT],
-    )?;
-
-    Ok(())
-}
-
 fn terminal_job_status(result: std::result::Result<&str, &str>) -> (JobStatus, &'static str) {
     match result {
         Ok(_) => (JobStatus::Succeeded, "success"),
@@ -3914,37 +3893,28 @@ fn terminal_job_status(result: std::result::Result<&str, &str>) -> (JobStatus, &
     }
 }
 
-fn commit_job(
+fn commit_jobs<'a>(
     transaction: Transaction<'_>,
-    id: &str,
-    subjects: &[JobDiagnosticSubject],
+    diagnostics: impl IntoIterator<Item = (&'a str, &'a JobDiagnosticSubject)>,
     outcome: &str,
 ) -> Result<()> {
-    for subject in subjects {
-        insert_job_diagnostic_outcome(&transaction, id, subject, outcome)?;
+    for (id, subject) in diagnostics {
+        let (kind, subject_id) = subject.database_identity();
+        transaction
+            .prepare_cached(
+                "INSERT OR IGNORE INTO job_diagnostic_outcomes
+                 (job_id, subject_kind, subject_id, outcome) VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![id, kind, subject_id, outcome])?;
     }
-    prune_old_jobs(&transaction)?;
+    transaction
+        .prepare_cached(
+            "DELETE FROM jobs WHERE status != ?1 AND id NOT IN (
+                SELECT id FROM jobs WHERE status != ?1 ORDER BY started_at DESC, id DESC LIMIT ?2
+            )",
+        )?
+        .execute(params![JobStatus::Running.as_str(), RECENT_JOB_LIMIT])?;
     Ok(transaction.commit()?)
-}
-
-fn insert_job_diagnostic_outcome(
-    transaction: &Transaction<'_>,
-    job_id: &str,
-    subject: &JobDiagnosticSubject,
-    outcome: &str,
-) -> rusqlite::Result<()> {
-    let (subject_kind, subject_id) = subject.database_identity();
-    transaction.execute(
-        "INSERT OR IGNORE INTO job_diagnostic_outcomes (
-            job_id,
-            subject_kind,
-            subject_id,
-            outcome
-        ) VALUES (?1, ?2, ?3, ?4)",
-        params![job_id, subject_kind, subject_id, outcome],
-    )?;
-
-    Ok(())
 }
 
 fn start_job_in_transaction(

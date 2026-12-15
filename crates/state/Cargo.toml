@@ -15,6 +15,7 @@ camino = { workspace = true }
 camino-tempfile = { workspace = true, optional = true }
 fastrand = { workspace = true }
 home = { workspace = true }
+indexmap = { workspace = true }
 pv-fs = { path = "../pv-fs" }
 rusqlite = { workspace = true }
 rustix = { workspace = true }
