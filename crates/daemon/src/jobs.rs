@@ -7085,26 +7085,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn foreground_reconciliation_still_rejects_missing_project() -> anyhow::Result<()> {
-        let (_tempdir, paths) = test_home()?;
-        Database::open(&paths)?;
-
-        let result = enqueue_foreground_reconciliation_job(
-            &paths,
-            &ReconciliationQueue::new(),
-            ReconciliationScope::project("missing")?,
-        );
-
-        assert!(matches!(
-            result,
-            Err(DaemonError::State(StateError::ProjectNotFound { target })) if target == "missing"
-        ));
-        assert!(Database::open(&paths)?.recent_jobs()?.is_empty());
-
-        Ok(())
-    }
-
     #[tokio::test]
     async fn startup_shutdown_wins_ready_queue_handoff() -> anyhow::Result<()> {
         let (_tempdir, paths) = test_home()?;

@@ -1003,15 +1003,15 @@ async fn job_events(
             .await
             .context("missing daemon job response")??;
         let response: DaemonResponse = serde_json::from_str(&response)?;
-        if response.status() == ResponseStatus::Error {
-            assert_eq!(response.job_id(), None);
+        if response.status == ResponseStatus::Error {
+            assert_eq!(response.job_id.as_deref(), None);
             return Ok(vec![serde_json::to_value(response)?]);
         }
-        assert_eq!(response.status(), ResponseStatus::Accepted);
+        assert_eq!(response.status, ResponseStatus::Accepted);
         let mut events = Vec::new();
         while let Some(line) = transport.next().await {
             let mut event: serde_json::Value = serde_json::from_str(&line?)?;
-            assert_eq!(event["job_id"].as_str(), response.job_id());
+            assert_eq!(event["job_id"].as_str(), response.job_id.as_deref());
             event
                 .as_object_mut()
                 .context("expected job event object")?

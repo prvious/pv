@@ -1,7 +1,7 @@
 #[cfg(target_os = "macos")]
 use crate::daemon_fixture::JOB_STATUS_WAIT_TIMEOUT;
 use crate::daemon_fixture::{
-    JOB_STATUS_POLL_INTERVAL, REQUEST_LINES_TIMEOUT, open_request, request_lines,
+    JOB_STATUS_POLL_INTERVAL, REQUEST_LINES_TIMEOUT, job_request, open_request, request_lines,
     request_lines_from_bytes, start_without_adapters, wait_for_job_scope_status, wait_for_jobs,
     wait_for_succeeded_job_count, wait_for_succeeded_job_scope,
 };
@@ -94,16 +94,7 @@ async fn socket_protocol_streams_job_progress_and_persists_final_status() -> Res
 
     let lines_result = async {
         wait_for_succeeded_job_id(&paths, "job_000001").await?;
-        request_lines(
-            &paths,
-            json!({
-                "protocol_version": daemon::PROTOCOL_VERSION,
-                "command": "run_job",
-                "kind": "reconcile",
-                "scope": "system",
-            }),
-        )
-        .await
+        request_lines(&paths, job_request("reconcile", "system")).await
     }
     .await;
 
@@ -160,16 +151,7 @@ async fn gateway_lookup_failure_streams_and_records_failed_gateway_phase() -> Re
     )?;
     let daemon = start_without_adapters(&paths, host).await?;
     wait_for_job_scope_status(&paths, "system", JobStatus::Failed).await?;
-    let response = request_lines(
-        &paths,
-        json!({
-            "protocol_version": daemon::PROTOCOL_VERSION,
-            "command": "run_job",
-            "kind": "reconcile",
-            "scope": "resource:caddy:2",
-        }),
-    )
-    .await;
+    let response = request_lines(&paths, job_request("reconcile", "resource:caddy:2")).await;
     daemon.shutdown().await?;
     let lines = response?;
 
@@ -246,21 +228,11 @@ async fn invalid_job_requests_return_errors_without_recording_jobs() -> Result<(
     for (kind, scope) in [
         ("unsupported", "system"),
         ("reconcile", "project:"),
+        ("reconcile", "project:missing"),
         ("reconcile", long_scope.as_str()),
         ("update", "project:project_1"),
     ] {
-        replies.push(
-            request_lines(
-                &paths,
-                json!({
-                    "protocol_version": daemon::PROTOCOL_VERSION,
-                    "command": "run_job",
-                    "kind": kind,
-                    "scope": scope,
-                }),
-            )
-            .await?,
-        );
+        replies.push(request_lines(&paths, job_request(kind, scope)).await?);
     }
     let client_paths = paths.clone();
     let (client_result, health) = tokio::task::spawn_blocking(move || {
@@ -304,16 +276,7 @@ async fn update_locks_delay_startup_reconciliation_but_keep_health_available() -
         .context("starting the fixture daemon")?;
 
     let result = async {
-        let run_job_lines = request_lines(
-            &paths,
-            json!({
-                "protocol_version": daemon::PROTOCOL_VERSION,
-                "command": "run_job",
-                "kind": "reconcile",
-                "scope": "system",
-            }),
-        )
-        .await?;
+        let run_job_lines = request_lines(&paths, job_request("reconcile", "system")).await?;
         let health_lines = health_request(&paths).await?;
         let update_check_lines = request_lines(
             &paths,
@@ -1092,12 +1055,7 @@ async fn repeated_system_requests_during_startup_create_one_trailing_job() -> Re
         gateway_guard.start(host).await?;
         wait_for_fake_hold(&caddy).await?;
 
-        let request = serde_json::to_string(&json!({
-            "protocol_version": daemon::PROTOCOL_VERSION,
-            "command": "run_job",
-            "kind": "reconcile",
-            "scope": "system",
-        }))?;
+        let request = serde_json::to_string(&job_request("reconcile", "system"))?;
         let mut responses = Vec::new();
         real::timeout(REQUEST_LINES_TIMEOUT, async {
             let mut readers = Vec::new();
@@ -1366,16 +1324,7 @@ async fn jobs_lock_rejects_update_jobs_before_manifest_refresh() -> Result<()> {
     )
     .await?;
 
-    let lines = request_lines(
-        &paths,
-        json!({
-            "protocol_version": daemon::PROTOCOL_VERSION,
-            "command": "run_job",
-            "kind": "update",
-            "scope": "system",
-        }),
-    )
-    .await?;
+    let lines = request_lines(&paths, job_request("update", "system")).await?;
 
     daemon.shutdown().await?;
     drop(jobs_lock);
@@ -1858,16 +1807,7 @@ async fn run_targeted_gateway_phase_scenario() -> Result<(JobStatus, Vec<Value>)
     let mut gateway_guard = SeededGatewayGuard::new(&paths)?;
     gateway_guard.start(host).await?;
     let operation_result = real::timeout(TARGETED_SCENARIO_TIMEOUT, async {
-        let initial_lines = request_lines(
-            &paths,
-            json!({
-                "protocol_version": daemon::PROTOCOL_VERSION,
-                "command": "run_job",
-                "kind": "reconcile",
-                "scope": "system",
-            }),
-        )
-        .await?;
+        let initial_lines = request_lines(&paths, job_request("reconcile", "system")).await?;
         let initial_job_id = required_response_job_id(&initial_lines)?;
         wait_for_succeeded_job_id(&paths, initial_job_id).await?;
 
@@ -1875,12 +1815,7 @@ async fn run_targeted_gateway_phase_scenario() -> Result<(JobStatus, Vec<Value>)
 
         let lines = request_lines(
             &paths,
-            json!({
-                "protocol_version": daemon::PROTOCOL_VERSION,
-                "command": "run_job",
-                "kind": "reconcile",
-                "scope": format!("project:{}", target.id),
-            }),
+            job_request("reconcile", &format!("project:{}", target.id)),
         )
         .await?;
         required_response_job_id(&lines).map(str::to_owned)
@@ -2295,19 +2230,7 @@ async fn disconnected_job_stream_still_persists_final_status() -> Result<()> {
     gateway_guard.start(host).await?;
 
     let request_result = async {
-        send_raw_request(
-            &paths,
-            &format!(
-                "{}\n",
-                json!({
-                    "protocol_version": daemon::PROTOCOL_VERSION,
-                    "command": "run_job",
-                    "kind": "reconcile",
-                    "scope": "system",
-                })
-            ),
-        )
-        .await?;
+        send_raw_request(&paths, &format!("{}\n", job_request("reconcile", "system"))).await?;
         let health_lines = health_request(&paths).await?;
         assert_eq!(health_lines.len(), 1);
         assert_eq!(health_lines[0]["type"], json!("response"));

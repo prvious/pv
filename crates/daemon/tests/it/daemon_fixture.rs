@@ -3,7 +3,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use daemon::{HostIntegration, RunningDaemon};
 use platform::clock::{self, real};
-use serde_json::Value;
+use serde_json::{Value, json};
 use state::{Database, JobRecord, JobStatus, PvPaths};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixStream;
@@ -73,6 +73,15 @@ pub(super) async fn wait_for_jobs(
         }
         clock::poll(JOB_STATUS_POLL_INTERVAL).await;
     }
+}
+
+pub(super) fn job_request(kind: &str, scope: &str) -> Value {
+    json!({
+        "protocol_version": daemon::PROTOCOL_VERSION,
+        "command": "run_job",
+        "kind":kind,
+        "scope":scope,
+    })
 }
 
 pub(super) async fn request_lines(paths: &PvPaths, request: Value) -> Result<Vec<Value>> {

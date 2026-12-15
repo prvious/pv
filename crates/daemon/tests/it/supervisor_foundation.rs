@@ -8,8 +8,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use daemon::{MonitorStop, StopSignal};
 use daemon::{
-    ProcessSpec, ProcessSupervisor, READINESS_PROBE_TIMEOUT, ReadinessCheck,
-    wait_for_custom_readiness, wait_for_readiness,
+    ProcessSpec, ProcessSupervisor, READINESS_PROBE_TIMEOUT, ReadinessCheck, wait_for_readiness,
 };
 use insta::{Settings, assert_debug_snapshot};
 use platform::clock::{self, Limit, real};
@@ -152,7 +151,7 @@ async fn http_readiness_succeeds_for_successful_responses() -> Result<()> {
 }
 
 #[tokio::test]
-async fn gateway_https_readiness_accepts_non_success_status_lines() -> Result<()> {
+async fn gateway_readiness_needs_the_identity_response_over_tls() -> Result<()> {
     let tempdir = tempdir()?;
     let ca_certificate_path = tempdir.path().join("ca.pem");
     let certified_key = rcgen::generate_simple_self_signed(vec!["acme.test".to_owned()])?;
@@ -172,93 +171,43 @@ async fn gateway_https_readiness_accepts_non_success_status_lines() -> Result<()
     let http_port = http_listener.local_addr()?.port();
     let https_listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let https_port = https_listener.local_addr()?.port();
+    // Only the final HTTPS response proves the Gateway is serving its health route.
     let server = tokio::spawn(async move {
-        let result: Result<(), std::io::Error> = async {
-            loop {
-                let (stream, _address) = https_listener.accept().await?;
-                let mut stream = match acceptor.accept(stream).await {
-                    Ok(stream) => stream,
-                    Err(_error) => continue,
-                };
-                let mut request = [0_u8; 1024];
-                let _bytes = stream.read(&mut request).await?;
-                stream
-                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
-                    .await?;
-            }
-
-            #[expect(unreachable_code, reason = "test server runs until aborted")]
-            Ok(())
+        for response in [
+            "",
+            "HTTP/1.1 503 Unavailable\r\nContent-Length: 5\r\n\r\nready",
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nother",
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nready",
+        ] {
+            let mut request = [0; 1024];
+            let (mut http, _) = http_listener.accept().await?;
+            let _bytes = http.read(&mut request).await?;
+            http.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nready")
+                .await?;
+            http.shutdown().await?;
+            let (stream, _) = https_listener.accept().await?;
+            let mut https = acceptor.accept(stream).await?;
+            let _bytes = https.read(&mut request).await?;
+            https.write_all(response.as_bytes()).await?;
+            https.shutdown().await?;
         }
-        .await;
-
-        result
+        Ok::<_, std::io::Error>(())
     });
-
     wait_for_readiness(
-        ReadinessCheck::GatewayHttps {
+        ReadinessCheck::GatewayIdentity {
             http_host: "127.0.0.1".to_owned(),
             http_port,
             https_host: "127.0.0.1".to_owned(),
             https_port,
             server_name: "acme.test".to_owned(),
+            path: "/__pv/health".to_owned(),
+            expected_body: "ready".to_owned(),
             ca_certificate_path,
         },
         &READINESS,
     )
     .await?;
-
-    server.abort();
-    drop(http_listener);
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn gateway_https_readiness_accepts_tls_handshake_without_app_response() -> Result<()> {
-    let tempdir = tempdir()?;
-    let ca_certificate_path = tempdir.path().join("ca.pem");
-    let certified_key = rcgen::generate_simple_self_signed(vec!["acme.test".to_owned()])?;
-    state::fs::write_sensitive_file(&ca_certificate_path, &certified_key.cert.pem())?;
-    let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|error| anyhow!("TLS protocol configuration failed: {error}"))?
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![certified_key.cert.der().clone()],
-        PrivateKeyDer::Pkcs8(certified_key.signing_key.serialize_der().into()),
-    )?;
-    let acceptor = TlsAcceptor::from(Arc::new(server_config));
-    let http_listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let http_port = http_listener.local_addr()?.port();
-    let https_listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let https_port = https_listener.local_addr()?.port();
-    let server = tokio::spawn(async move {
-        let (stream, _address) = https_listener.accept().await?;
-        let _stream = acceptor.accept(stream).await?;
-        std::future::pending::<()>().await;
-
-        Ok::<(), std::io::Error>(())
-    });
-
-    wait_for_readiness(
-        ReadinessCheck::GatewayHttps {
-            http_host: "127.0.0.1".to_owned(),
-            http_port,
-            https_host: "127.0.0.1".to_owned(),
-            https_port,
-            server_name: "acme.test".to_owned(),
-            ca_certificate_path,
-        },
-        &READINESS,
-    )
-    .await?;
-
-    server.abort();
-    drop(http_listener);
-
+    real::timeout(Duration::from_secs(5), server).await???;
     Ok(())
 }
 
@@ -364,38 +313,6 @@ async fn readiness_retries_after_one_probe_hangs() -> Result<()> {
         },
     )?;
     server.await??;
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn custom_readiness_retries_until_the_check_succeeds() -> Result<()> {
-    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let check_attempts = std::sync::Arc::clone(&attempts);
-
-    wait_for_custom_readiness("test-custom", &READINESS, move || {
-        let attempts = std::sync::Arc::clone(&check_attempts);
-        async move { attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 }
-    })
-    .await?;
-
-    assert!(attempts.load(std::sync::atomic::Ordering::SeqCst) >= 2);
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn custom_readiness_timeout_bounds_a_hanging_check_future() -> Result<()> {
-    clock::install_fake_for_test().advance_when_waiting_in_background(&READINESS);
-    let result = real::timeout(
-        Duration::from_secs(5),
-        wait_for_custom_readiness("hanging-custom", &READINESS, || {
-            std::future::pending::<bool>()
-        }),
-    )
-    .await?;
-
-    assert!(result.is_err());
 
     Ok(())
 }

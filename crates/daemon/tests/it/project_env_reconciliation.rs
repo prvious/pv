@@ -3,7 +3,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 use crate::catalog_resource;
 use crate::daemon_fixture::{
-    request_lines, start_without_adapters, wait_for_jobs, wait_for_succeeded_job_scope,
+    job_request, request_lines, start_without_adapters, wait_for_jobs, wait_for_succeeded_job_scope,
 };
 use crate::host::{
     link_project, read_dotenv, read_optional_dotenv, served_project_hostname,
@@ -1664,12 +1664,7 @@ async fn run_project_reconciliation(
         wait_for_new_finished_system_job(paths, finished_system_jobs).await?;
         request_lines(
             paths,
-            json!({
-                "protocol_version": daemon::PROTOCOL_VERSION,
-                "command": "run_job",
-                "kind": "reconcile",
-                "scope": format!("project:{}", project.id),
-            }),
+            job_request("reconcile", &format!("project:{}", project.id)),
         )
         .await
     }

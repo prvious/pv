@@ -157,14 +157,6 @@ pub enum ReadinessCheck {
         host: String,
         port: u16,
     },
-    GatewayHttps {
-        http_host: String,
-        http_port: u16,
-        https_host: String,
-        https_port: u16,
-        server_name: String,
-        ca_certificate_path: Utf8PathBuf,
-    },
     GatewayIdentity {
         http_host: String,
         http_port: u16,
@@ -797,13 +789,23 @@ impl AdoptedProcess {
 }
 
 pub async fn wait_for_readiness(check: ReadinessCheck, budget: &Limit) -> Result<(), DaemonError> {
+    wait_for_readiness_while(&check, budget, || Ok(()), ReadinessCheck::name).await
+}
+
+pub(crate) async fn wait_for_readiness_while(
+    check: &ReadinessCheck,
+    budget: &Limit,
+    mut before_probe: impl FnMut() -> Result<(), DaemonError>,
+    describe: impl FnOnce(&ReadinessCheck) -> String,
+) -> Result<(), DaemonError> {
     let deadline = Deadline::after(budget);
     let mut last_error = None;
 
     // Probe at least once, even when the budget passed before the first probe could start.
     loop {
+        before_probe()?;
         match deadline
-            .timeout(&READINESS_PROBE_TIMEOUT, check_once(&check))
+            .timeout(&READINESS_PROBE_TIMEOUT, probe_readiness_once(check))
             .await
         {
             Ok(Ok(())) => return Ok(()),
@@ -823,44 +825,9 @@ pub async fn wait_for_readiness(check: ReadinessCheck, budget: &Limit) -> Result
     }
 
     Err(DaemonError::ReadinessTimedOut {
-        check: check.name(),
+        check: describe(check),
         timeout_ms: budget.duration().as_millis(),
         last_error,
-    })
-}
-
-pub(crate) async fn probe_readiness_once(check: &ReadinessCheck) -> Result<(), DaemonError> {
-    check_once(check).await
-}
-
-pub async fn wait_for_custom_readiness<F, Fut>(
-    name: &str,
-    budget: &Limit,
-    mut check: F,
-) -> Result<(), DaemonError>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = bool>,
-{
-    let deadline = Deadline::after(budget);
-
-    // Check at least once, even when the budget passed before the first check could start.
-    let last_error = loop {
-        let error = match deadline.timeout(budget, check()).await {
-            Ok(true) => return Ok(()),
-            Ok(false) => "custom readiness returned false".to_string(),
-            Err(elapsed) => break elapsed.to_string(),
-        };
-        clock::poll(READINESS_POLL_INTERVAL).await;
-        if deadline.is_expired() {
-            break error;
-        }
-    };
-
-    Err(DaemonError::ReadinessTimedOut {
-        check: format!("custom:{name}"),
-        timeout_ms: budget.duration().as_millis(),
-        last_error: Some(last_error),
     })
 }
 
@@ -868,18 +835,6 @@ impl ReadinessCheck {
     fn name(&self) -> String {
         match self {
             Self::Tcp { host, port } => format!("tcp:{host}:{port}"),
-            Self::GatewayHttps {
-                http_host,
-                http_port,
-                https_host,
-                https_port,
-                server_name,
-                ..
-            } => {
-                format!(
-                    "gateway:https:{server_name}:{https_host}:{https_port};tcp:{http_host}:{http_port}"
-                )
-            }
             Self::GatewayIdentity {
                 http_host,
                 http_port,
@@ -906,20 +861,9 @@ impl ReadinessCheck {
     }
 }
 
-async fn check_once(check: &ReadinessCheck) -> Result<(), DaemonError> {
+pub(crate) async fn probe_readiness_once(check: &ReadinessCheck) -> Result<(), DaemonError> {
     match check {
         ReadinessCheck::Tcp { host, port } => check_tcp_once(host, *port).await,
-        ReadinessCheck::GatewayHttps {
-            http_host,
-            http_port,
-            https_host,
-            https_port,
-            server_name,
-            ca_certificate_path,
-        } => {
-            check_tcp_once(http_host, *http_port).await?;
-            check_https_once(https_host, *https_port, server_name, ca_certificate_path).await
-        }
         ReadinessCheck::GatewayIdentity {
             http_host,
             http_port,
@@ -1019,26 +963,6 @@ fn http_response_has_success_body(response: &[u8], expected_body: &[u8]) -> bool
 
 async fn check_tcp_once(host: &str, port: u16) -> Result<(), DaemonError> {
     let _stream = TcpStream::connect((host, port)).await?;
-
-    Ok(())
-}
-
-async fn check_https_once(
-    host: &str,
-    port: u16,
-    server_name: &str,
-    ca_certificate_path: &Utf8Path,
-) -> Result<(), DaemonError> {
-    let tcp_stream = TcpStream::connect((host, port)).await?;
-    let connector = TlsConnector::from(tls_client_config(ca_certificate_path)?);
-    let server_name_text = server_name.to_owned();
-    let server_name = ServerName::try_from(server_name_text.clone()).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid TLS server name `{server_name_text}`: {error}"),
-        )
-    })?;
-    let _stream = connector.connect(server_name, tcp_stream).await?;
 
     Ok(())
 }

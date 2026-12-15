@@ -44,7 +44,7 @@ use crate::project_env::{
 use crate::structured_log;
 use crate::supervisor::{
     ManagedProcess, READINESS_PROBE_TIMEOUT, RecordedConfigFingerprint, bounded_runtime_readiness,
-    probe_readiness_once, runtime_exited_before_readiness_error,
+    probe_readiness_once, runtime_exited_before_readiness_error, wait_for_readiness_while,
     wait_for_started_runtime_readiness,
 };
 use crate::{
@@ -2709,10 +2709,11 @@ async fn reload_runtime(
 
     // Caddy ignores an identical /load. If the accepted config is unready, preserve the
     // pending marker so the next reconciliation replaces this runtime.
-    wait_for_owned_readiness(
-        readiness.check.clone(),
+    wait_for_readiness_while(
+        &readiness.check,
         &RUNTIME_RELOAD_READINESS_TIMEOUT,
         || verify_runtime_ownership(supervisor, spec),
+        |check| format!("{check:?}"),
     )
     .await
     .map_err(RuntimeTransactionError::pending_preserve)?;
@@ -2812,10 +2813,11 @@ async fn wait_for_fresh_runtime(
         OWNED_READINESS_POLL_INTERVAL,
     )
     .await?;
-    let service_readiness = wait_for_owned_readiness(
-        readiness.check.clone(),
+    let service_readiness = wait_for_readiness_while(
+        &readiness.check,
         &RUNTIME_START_READINESS_TIMEOUT,
         || verify_runtime_ownership(supervisor, spec),
+        |check| format!("{check:?}"),
     );
     wait_for_started_runtime_readiness(
         process,
@@ -2951,47 +2953,6 @@ fn daemon_error_as_caddy_admin_for_operation(
             reason: error.to_string(),
         },
     }
-}
-
-async fn wait_for_owned_readiness<BeforeProbe>(
-    check: ReadinessCheck,
-    budget: &Limit,
-    mut before_probe: BeforeProbe,
-) -> Result<(), DaemonError>
-where
-    BeforeProbe: FnMut() -> Result<(), DaemonError>,
-{
-    let deadline = Deadline::after(budget);
-    let mut last_error = None;
-
-    // Probe at least once, even when the budget passed before the first probe could start.
-    loop {
-        before_probe()?;
-        match deadline
-            .timeout(&READINESS_PROBE_TIMEOUT, probe_readiness_once(&check))
-            .await
-        {
-            Ok(Ok(())) => return Ok(()),
-            Ok(Err(error)) => {
-                last_error = Some(error.to_string());
-                clock::poll(OWNED_READINESS_POLL_INTERVAL).await;
-            }
-            // A probe the budget cut short says less than the failure before it.
-            Err(elapsed) if last_error.is_none() || !deadline.is_expired() => {
-                last_error = Some(elapsed.to_string());
-            }
-            Err(_elapsed) => {}
-        }
-        if deadline.is_expired() {
-            break;
-        }
-    }
-
-    Err(DaemonError::ReadinessTimedOut {
-        check: format!("{check:?}"),
-        timeout_ms: budget.duration().as_millis(),
-        last_error,
-    })
 }
 
 async fn foreign_listener_is_ready(readiness: &ReadinessCheck) -> bool {
