@@ -1,8 +1,10 @@
 use crate::files::{digest_and_size, json_files, read_to_string, write};
-use crate::validation::{relative_path_is_valid, validate_commit, validate_https_url};
+use crate::validation::{
+    artifact_url, relative_path_is_valid, validate_commit, validate_https_url,
+};
 use camino::{Utf8Path, Utf8PathBuf};
-use resources::TargetPlatform;
-use resources::app_update::{self, AppUpdateManifest, AppUpdateManifestError};
+use resources::app_update::{self, AppDownload, AppUpdateManifest, AppUpdateManifestError};
+use resources::{PvVersion, Sha256Digest, TargetPlatform};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -389,24 +391,29 @@ pub struct WriteAppReleaseRecordRequest {
 }
 
 #[derive(Clone, Debug)]
-pub struct AppReleaseRecord {
-    path: Utf8PathBuf,
-    schema_version: u64,
-    channel: String,
-    version: String,
-    minimum_pv_version: String,
-    published_at: String,
-    platform: TargetPlatform,
-    object_key: String,
-    sha256: String,
-    size: u64,
-    helper: AppReleaseHelper,
-    provenance: AppReleaseProvenance,
+pub(crate) struct AppReleaseRecord {
+    pub path: Utf8PathBuf,
+    pub version: PvVersion,
+    pub minimum_pv_version: PvVersion,
+    pub published_at: String,
+    pub platform: TargetPlatform,
+    pub binary: AppBinary,
+    pub helper: AppBinary,
+    pub helper_version: PvVersion,
+    pub helper_protocol_version: u32,
+    pub build_run_id: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AppBinary {
+    pub object_key: String,
+    pub sha256: Sha256Digest,
+    pub size: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct AppReleaseHelper {
+struct AppReleaseHelper {
     version: String,
     protocol_version: u32,
     object_key: String,
@@ -416,7 +423,7 @@ pub struct AppReleaseHelper {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct AppReleaseProvenance {
+struct AppReleaseProvenance {
     source_url: String,
     source_sha256: String,
     recipe: String,
@@ -452,10 +459,9 @@ struct AppManifestJson {
 
 #[derive(Serialize)]
 struct AppManifestAssetJson {
-    platform: String,
-    url: String,
-    sha256: String,
-    size: u64,
+    platform: &'static str,
+    #[serde(flatten)]
+    download: AppDownload,
     helper: AppManifestHelperAssetJson,
 }
 
@@ -463,18 +469,18 @@ struct AppManifestAssetJson {
 struct AppManifestHelperAssetJson {
     version: String,
     protocol_version: u32,
-    url: String,
-    sha256: String,
-    size: u64,
+    #[serde(flatten)]
+    download: AppDownload,
 }
 
-struct InstallerAsset {
-    url: String,
-    sha256: String,
-    size: u64,
-    helper_url: String,
-    helper_sha256: String,
-    helper_size: u64,
+impl AppBinary {
+    fn download(&self, base_url: &str) -> AppDownload {
+        AppDownload {
+            url: artifact_url(base_url, &self.object_key),
+            sha256: self.sha256.clone(),
+            size: self.size,
+        }
+    }
 }
 
 impl AppReleaseRecord {
@@ -504,15 +510,16 @@ impl AppReleaseRecord {
             ));
         }
 
-        app_update::parse_version(&raw.version)
+        let version = app_update::parse_version(&raw.version)
             .map_err(|error| invalid_app(path, format!("invalid version: {error}")))?;
-        app_update::parse_version(&raw.minimum_pv_version)
+        let minimum_pv_version = app_update::parse_version(&raw.minimum_pv_version)
             .map_err(|error| invalid_app(path, format!("invalid minimum_pv_version: {error}")))?;
         app_update::validate_published_at(&raw.published_at)
             .map_err(|error| invalid_app(path, error))?;
         let platform =
             app_update::parse_platform(&raw.platform).map_err(|error| invalid_app(path, error))?;
-        app_update::parse_sha256(&raw.sha256).map_err(|error| invalid_app(path, error))?;
+        let sha256 =
+            app_update::parse_sha256(&raw.sha256).map_err(|error| invalid_app(path, error))?;
         if raw.size == 0 {
             return Err(invalid_app(
                 path,
@@ -538,7 +545,7 @@ impl AppReleaseRecord {
                 "helper protocol_version must be greater than zero",
             ));
         }
-        app_update::parse_sha256(&raw.helper.sha256)
+        let helper_sha256 = app_update::parse_sha256(&raw.helper.sha256)
             .map_err(|error| invalid_app(path, format!("invalid helper sha256: {error}")))?;
         if raw.helper.size == 0 {
             return Err(invalid_app(path, "helper size must be greater than zero"));
@@ -560,91 +567,24 @@ impl AppReleaseRecord {
 
         Ok(Self {
             path: path.to_path_buf(),
-            schema_version: raw.schema_version,
-            channel: raw.channel,
-            version: raw.version,
-            minimum_pv_version: raw.minimum_pv_version,
+            version,
+            minimum_pv_version,
             published_at: raw.published_at,
             platform,
-            object_key: raw.object_key,
-            sha256: raw.sha256.to_ascii_lowercase(),
-            size: raw.size,
-            helper: AppReleaseHelper {
-                sha256: raw.helper.sha256.to_ascii_lowercase(),
-                ..raw.helper
+            binary: AppBinary {
+                object_key: raw.object_key,
+                sha256,
+                size: raw.size,
             },
-            provenance: raw.provenance,
+            helper: AppBinary {
+                object_key: raw.helper.object_key,
+                sha256: helper_sha256,
+                size: raw.helper.size,
+            },
+            helper_version,
+            helper_protocol_version: raw.helper.protocol_version,
+            build_run_id: raw.provenance.build_run_id,
         })
-    }
-
-    pub fn path(&self) -> &Utf8Path {
-        &self.path
-    }
-
-    pub fn schema_version(&self) -> u64 {
-        self.schema_version
-    }
-
-    pub fn channel(&self) -> &str {
-        &self.channel
-    }
-
-    pub fn version(&self) -> &str {
-        &self.version
-    }
-
-    pub fn minimum_pv_version(&self) -> &str {
-        &self.minimum_pv_version
-    }
-
-    pub fn published_at(&self) -> &str {
-        &self.published_at
-    }
-
-    pub fn platform(&self) -> TargetPlatform {
-        self.platform
-    }
-
-    pub fn object_key(&self) -> &str {
-        &self.object_key
-    }
-
-    pub fn sha256(&self) -> &str {
-        &self.sha256
-    }
-
-    pub fn size(&self) -> u64 {
-        self.size
-    }
-
-    pub fn helper(&self) -> &AppReleaseHelper {
-        &self.helper
-    }
-
-    pub fn provenance(&self) -> &AppReleaseProvenance {
-        &self.provenance
-    }
-}
-
-impl AppReleaseHelper {
-    pub fn version(&self) -> &str {
-        &self.version
-    }
-
-    pub fn protocol_version(&self) -> u32 {
-        self.protocol_version
-    }
-
-    pub fn object_key(&self) -> &str {
-        &self.object_key
-    }
-
-    pub fn sha256(&self) -> &str {
-        &self.sha256
-    }
-
-    pub fn size(&self) -> u64 {
-        self.size
     }
 }
 
@@ -660,26 +600,6 @@ impl AppReleaseProvenance {
         require_non_empty(path, "build_run_id", &self.build_run_id)?;
 
         Ok(())
-    }
-
-    pub fn source_url(&self) -> &str {
-        &self.source_url
-    }
-
-    pub fn source_sha256(&self) -> &str {
-        &self.source_sha256
-    }
-
-    pub fn recipe(&self) -> &str {
-        &self.recipe
-    }
-
-    pub fn pv_commit(&self) -> &str {
-        &self.pv_commit
-    }
-
-    pub fn build_run_id(&self) -> &str {
-        &self.build_run_id
     }
 }
 
@@ -726,7 +646,7 @@ pub fn generate_app_manifest_file(
     base_url: &str,
 ) -> crate::Result<()> {
     let records = load_app_release_records(records)?;
-    let manifest = generate_app_manifest_json(&records, base_url)?;
+    let (manifest, _) = generate_app_manifest(&records, base_url)?;
 
     write(output, &manifest)
 }
@@ -737,43 +657,44 @@ pub fn generate_app_installer_file(
     base_url: &str,
 ) -> crate::Result<()> {
     let records = load_app_release_records(records)?;
-    let installer = generate_app_installer_script(&records, base_url)?;
+    if records.is_empty() {
+        return Err(crate::ReleaseError::GeneratedAppInstallerInvalid {
+            reason: "app release records must not be empty".to_string(),
+        });
+    }
+    let (_, manifest) = generate_app_manifest(&records, base_url)?;
+    let installer = generate_app_installer_script(&manifest);
 
     write(output, &installer)
 }
 
-pub fn generate_app_manifest_json(
+pub(crate) fn generate_app_manifest(
     records: &[AppReleaseRecord],
     base_url: &str,
-) -> crate::Result<String> {
+) -> crate::Result<(String, AppUpdateManifest)> {
     let Some((first_record, remaining_records)) = records.split_first() else {
         return Err(crate::ReleaseError::GeneratedAppManifestInvalid {
             reason: "app release records must not be empty".to_string(),
         });
     };
 
-    let mut seen_platforms = BTreeSet::new();
-    validate_app_record_group(first_record, remaining_records, &mut seen_platforms)?;
+    validate_app_record_group(first_record, remaining_records)?;
 
     let manifest = AppManifestJson {
-        schema_version: first_record.schema_version(),
-        channel: first_record.channel().to_string(),
-        version: first_record.version().to_string(),
-        minimum_pv_version: first_record.minimum_pv_version().to_string(),
-        published_at: first_record.published_at().to_string(),
+        schema_version: SUPPORTED_SCHEMA_VERSION,
+        channel: STABLE_CHANNEL.to_string(),
+        version: first_record.version.to_string(),
+        minimum_pv_version: first_record.minimum_pv_version.to_string(),
+        published_at: first_record.published_at.clone(),
         assets: records
             .iter()
             .map(|record| AppManifestAssetJson {
-                platform: record.platform().as_str().to_string(),
-                url: artifact_url(base_url, record.object_key()),
-                sha256: record.sha256().to_string(),
-                size: record.size(),
+                platform: record.platform.as_str(),
+                download: record.binary.download(base_url),
                 helper: AppManifestHelperAssetJson {
-                    version: record.helper().version().to_string(),
-                    protocol_version: record.helper().protocol_version(),
-                    url: artifact_url(base_url, record.helper().object_key()),
-                    sha256: record.helper().sha256().to_string(),
-                    size: record.helper().size(),
+                    version: record.helper_version.to_string(),
+                    protocol_version: record.helper_protocol_version,
+                    download: record.helper.download(base_url),
                 },
             })
             .collect(),
@@ -784,38 +705,30 @@ pub fn generate_app_manifest_json(
             reason: error.to_string(),
         }
     })?;
-    AppUpdateManifest::parse_strict(&json).map_err(|error| {
+    let manifest = AppUpdateManifest::parse_strict(&json).map_err(|error| {
         crate::ReleaseError::GeneratedAppManifestInvalid {
             reason: error.to_string(),
         }
     })?;
 
-    Ok(json)
+    Ok((json, manifest))
 }
 
-pub fn generate_app_installer_script(
-    records: &[AppReleaseRecord],
-    base_url: &str,
-) -> crate::Result<String> {
-    let Some((first_record, remaining_records)) = records.split_first() else {
-        return Err(crate::ReleaseError::GeneratedAppInstallerInvalid {
-            reason: "app release records must not be empty".to_string(),
-        });
-    };
-
-    let mut seen_platforms = BTreeSet::new();
-    validate_app_record_group(first_record, remaining_records, &mut seen_platforms)?;
-    generate_app_manifest_json(records, base_url)?;
-
+pub(crate) fn generate_app_installer_script(manifest: &AppUpdateManifest) -> String {
+    let helper = manifest
+        .assets()
+        .first()
+        .expect("generated app manifests have at least one asset")
+        .helper();
     let mut installer = APP_INSTALLER_TEMPLATE
-        .replace("@@PV_VERSION@@", &shell_quote(first_record.version()))
+        .replace("@@PV_VERSION@@", &shell_quote(manifest.version().as_str()))
         .replace(
             "@@HELPER_VERSION@@",
-            &shell_quote(first_record.helper().version()),
+            &shell_quote(helper.version().as_str()),
         )
         .replace(
             "@@HELPER_PROTOCOL_VERSION@@",
-            &shell_quote(&first_record.helper().protocol_version().to_string()),
+            &shell_quote(&helper.protocol_version().to_string()),
         );
     for (prefix, platform) in [
         ("ARM64", TargetPlatform::DarwinArm64),
@@ -823,22 +736,29 @@ pub fn generate_app_installer_script(
         ("LINUX_ARM64", TargetPlatform::LinuxArm64),
         ("LINUX_AMD64", TargetPlatform::LinuxAmd64),
     ] {
-        let asset = installer_asset(records, platform, base_url);
-        for (field, value) in [
-            ("URL", asset.url),
-            ("SHA256", asset.sha256),
-            ("SIZE", asset.size.to_string()),
-            ("HELPER_URL", asset.helper_url),
-            ("HELPER_SHA256", asset.helper_sha256),
-            ("HELPER_SIZE", asset.helper_size.to_string()),
+        let asset = manifest
+            .assets()
+            .iter()
+            .find(|asset| asset.platform() == platform);
+        for (kind, download) in [
+            ("", asset.map(|asset| &asset.download)),
+            ("HELPER_", asset.map(|asset| &asset.helper().download)),
         ] {
-            installer = installer.replace(&format!("@@{prefix}_{field}@@"), &shell_quote(&value));
+            let size = download.map_or(0, |file| file.size).to_string();
+            for (field, value) in [
+                ("URL", download.map_or("", |file| file.url.as_str())),
+                ("SHA256", download.map_or("", |file| file.sha256.as_str())),
+                ("SIZE", size.as_str()),
+            ] {
+                installer =
+                    installer.replace(&format!("@@{prefix}_{kind}{field}@@"), &shell_quote(value));
+            }
         }
     }
-    Ok(installer)
+    installer
 }
 
-pub fn load_app_release_records(root: &Utf8Path) -> crate::Result<Vec<AppReleaseRecord>> {
+pub(crate) fn load_app_release_records(root: &Utf8Path) -> crate::Result<Vec<AppReleaseRecord>> {
     json_files(root)?
         .into_iter()
         .map(|path| {
@@ -851,82 +771,49 @@ pub fn load_app_release_records(root: &Utf8Path) -> crate::Result<Vec<AppRelease
 fn validate_app_record_group(
     first_record: &AppReleaseRecord,
     remaining_records: &[AppReleaseRecord],
-    seen_platforms: &mut BTreeSet<TargetPlatform>,
 ) -> crate::Result<()> {
-    seen_platforms.insert(first_record.platform());
+    let mut seen_platforms = BTreeSet::from([first_record.platform]);
     for record in remaining_records {
-        require_same_metadata(
-            "channel",
-            first_record.channel(),
-            record.channel(),
-            record.path(),
-        )?;
-        require_same_metadata(
-            "version",
-            first_record.version(),
-            record.version(),
-            record.path(),
-        )?;
-        require_same_metadata(
-            "minimum_pv_version",
-            first_record.minimum_pv_version(),
-            record.minimum_pv_version(),
-            record.path(),
-        )?;
-        require_same_metadata(
-            "published_at",
-            first_record.published_at(),
-            record.published_at(),
-            record.path(),
-        )?;
-        require_same_metadata(
-            "helper.version",
-            first_record.helper().version(),
-            record.helper().version(),
-            record.path(),
-        )?;
-        if first_record.helper().protocol_version() != record.helper().protocol_version() {
+        for (field, expected, actual) in [
+            (
+                "version",
+                first_record.version.as_str(),
+                record.version.as_str(),
+            ),
+            (
+                "minimum_pv_version",
+                first_record.minimum_pv_version.as_str(),
+                record.minimum_pv_version.as_str(),
+            ),
+            (
+                "published_at",
+                first_record.published_at.as_str(),
+                record.published_at.as_str(),
+            ),
+            (
+                "helper.version",
+                first_record.helper_version.as_str(),
+                record.helper_version.as_str(),
+            ),
+        ] {
+            require_same_metadata(field, expected, actual, &record.path)?;
+        }
+        if first_record.helper_protocol_version != record.helper_protocol_version {
             return Err(crate::ReleaseError::AppReleaseMetadataMismatch {
                 field: "helper.protocol_version",
-                expected: first_record.helper().protocol_version().to_string(),
-                actual: record.helper().protocol_version().to_string(),
-                path: record.path().to_string(),
+                expected: first_record.helper_protocol_version.to_string(),
+                actual: record.helper_protocol_version.to_string(),
+                path: record.path.to_string(),
             });
         }
-        if !seen_platforms.insert(record.platform()) {
+        if !seen_platforms.insert(record.platform) {
             return Err(crate::ReleaseError::DuplicateAppReleasePlatform {
-                platform: record.platform().as_str().to_string(),
+                platform: record.platform.as_str().to_string(),
             });
         }
     }
 
     Ok(())
-}
-
-fn installer_asset(
-    records: &[AppReleaseRecord],
-    platform: TargetPlatform,
-    base_url: &str,
-) -> InstallerAsset {
-    let Some(record) = records.iter().find(|record| record.platform() == platform) else {
-        return InstallerAsset {
-            url: String::new(),
-            sha256: String::new(),
-            size: 0,
-            helper_url: String::new(),
-            helper_sha256: String::new(),
-            helper_size: 0,
-        };
-    };
-
-    InstallerAsset {
-        url: artifact_url(base_url, record.object_key()),
-        sha256: record.sha256().to_string(),
-        size: record.size(),
-        helper_url: artifact_url(base_url, record.helper().object_key()),
-        helper_sha256: record.helper().sha256().to_string(),
-        helper_size: record.helper().size(),
-    }
 }
 
 fn require_same_metadata(
@@ -947,25 +834,8 @@ fn require_same_metadata(
     }
 }
 
-pub(crate) fn artifact_url(base_url: &str, object_key: &str) -> String {
-    format!(
-        "{}/{}",
-        base_url.trim_end_matches('/'),
-        object_key.trim_start_matches('/')
-    )
-}
-
 fn shell_quote(value: &str) -> String {
-    let mut quoted = String::from("'");
-    for character in value.chars() {
-        if character == '\'' {
-            quoted.push_str("'\\''");
-        } else {
-            quoted.push(character);
-        }
-    }
-    quoted.push('\'');
-    quoted
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn validate_relative_path(path: &Utf8Path, field: &str, value: &str) -> crate::Result<()> {

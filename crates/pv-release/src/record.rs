@@ -1,3 +1,4 @@
+use crate::archive::{ArchiveValidation, validate_archive};
 use crate::files::{json_files, read_to_string, write};
 use crate::validation::{relative_path_is_valid, validate_commit, validate_https_url};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -12,17 +13,17 @@ use std::fmt;
 
 #[derive(Clone, Debug)]
 pub struct ReleaseRecord {
-    resource: ResourceName,
-    track: TrackName,
-    upstream_version: String,
-    pv_build_revision: String,
-    platform: ArtifactPlatform,
-    artifact_version: ArtifactVersion,
+    pub(crate) resource: ResourceName,
+    pub(crate) track: TrackName,
+    pub(crate) upstream_version: String,
+    pub(crate) pv_build_revision: String,
+    pub(crate) platform: ArtifactPlatform,
+    pub(crate) artifact_version: ArtifactVersion,
     object_key: String,
-    sha256: Sha256Digest,
-    size: u64,
-    published_at_raw: String,
-    minimum_pv_version: PvVersion,
+    pub(crate) sha256: Sha256Digest,
+    pub(crate) size: u64,
+    pub(crate) published_at_raw: String,
+    pub(crate) minimum_pv_version: PvVersion,
     license_files: Vec<String>,
     notice_files: Vec<String>,
     php_extensions: Vec<PhpExtensionRecord>,
@@ -44,10 +45,10 @@ pub struct RevocationRecord {
     track: TrackName,
     artifact_version: ArtifactVersion,
     platform: ArtifactPlatform,
-    reason: String,
-    revoked_at_raw: String,
+    pub(crate) reason: String,
+    pub(crate) revoked_at_raw: String,
     revoked_at: PublishedAt,
-    replacement_artifact_version: Option<ArtifactVersion>,
+    pub(crate) replacement_artifact_version: Option<ArtifactVersion>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -204,83 +205,33 @@ impl ReleaseRecord {
         )
     }
 
-    pub fn resource(&self) -> &ResourceName {
-        &self.resource
-    }
-
-    pub fn track(&self) -> &TrackName {
-        &self.track
-    }
-
-    pub fn artifact_version(&self) -> &ArtifactVersion {
-        &self.artifact_version
-    }
-
-    pub fn platform(&self) -> ArtifactPlatform {
-        self.platform
-    }
-
     pub fn object_key(&self) -> &str {
         &self.object_key
-    }
-
-    pub fn sha256(&self) -> &Sha256Digest {
-        &self.sha256
-    }
-
-    pub fn size(&self) -> u64 {
-        self.size
-    }
-
-    pub fn published_at_raw(&self) -> &str {
-        &self.published_at_raw
-    }
-
-    pub fn minimum_pv_version(&self) -> &PvVersion {
-        &self.minimum_pv_version
-    }
-
-    pub fn upstream_version(&self) -> &str {
-        &self.upstream_version
-    }
-
-    pub fn pv_build_revision(&self) -> &str {
-        &self.pv_build_revision
     }
 
     pub fn provenance(&self) -> &Provenance {
         &self.provenance
     }
 
-    pub fn license_files(&self) -> &[String] {
-        &self.license_files
-    }
-
-    pub fn notice_files(&self) -> &[String] {
-        &self.notice_files
-    }
-
     pub fn php_extensions(&self) -> &[PhpExtensionRecord] {
         &self.php_extensions
     }
 
-    pub fn verify_archive(
-        &self,
-        validation: &crate::archive::ArchiveValidation,
-    ) -> crate::Result<()> {
-        if self.sha256.as_str() != validation.sha256() {
+    pub fn verify_archive(&self, path: &Utf8Path) -> crate::Result<ArchiveValidation> {
+        let validation = validate_archive(path, &self.license_files, &self.notice_files)?;
+        if self.sha256.as_str() != validation.sha256 {
             return Err(crate::ReleaseError::ChecksumMismatch {
-                path: validation.archive_path().to_string(),
+                path: validation.archive_path.to_string(),
                 expected: self.sha256.as_str().to_string(),
-                actual: validation.sha256().to_string(),
+                actual: validation.sha256,
             });
         }
 
-        if self.size != validation.size() {
+        if self.size != validation.size {
             return Err(crate::ReleaseError::SizeMismatch {
-                path: validation.archive_path().to_string(),
+                path: validation.archive_path.to_string(),
                 expected: self.size,
-                actual: validation.size(),
+                actual: validation.size,
             });
         }
 
@@ -288,7 +239,7 @@ impl ReleaseRecord {
             let expected = format!("{}/{}", validation.root(), extension.path);
             if !validation.has_regular_file(&expected) {
                 return Err(crate::ReleaseError::InvalidArchive {
-                    path: validation.archive_path().to_string(),
+                    path: validation.archive_path.to_string(),
                     reason: format!(
                         "missing advertised PHP extension module `{}`",
                         extension.path
@@ -296,14 +247,14 @@ impl ReleaseRecord {
                 });
             }
         }
-        self.verify_archive_php_extension_metadata(validation)?;
+        self.verify_archive_php_extension_metadata(&validation)?;
 
-        Ok(())
+        Ok(validation)
     }
 
     fn verify_archive_php_extension_metadata(
         &self,
-        validation: &crate::archive::ArchiveValidation,
+        validation: &ArchiveValidation,
     ) -> crate::Result<()> {
         if self.php_extensions.is_empty() {
             return Ok(());
@@ -312,7 +263,7 @@ impl ReleaseRecord {
         let metadata_path = format!("{}/{}", validation.root(), PHP_EXTENSION_METADATA_PATH);
         if !validation.has_regular_file(&metadata_path) {
             return Err(crate::ReleaseError::InvalidArchive {
-                path: validation.archive_path().to_string(),
+                path: validation.archive_path.to_string(),
                 reason: format!(
                     "missing PHP extension metadata `{PHP_EXTENSION_METADATA_PATH}` for advertised PHP extensions"
                 ),
@@ -322,7 +273,7 @@ impl ReleaseRecord {
         let metadata = validation.read_regular_file_to_string(&metadata_path)?;
         let archive_extensions = serde_json::from_str::<Vec<PhpExtensionRecord>>(&metadata)
             .map_err(|error| crate::ReleaseError::InvalidArchive {
-                path: validation.archive_path().to_string(),
+                path: validation.archive_path.to_string(),
                 reason: format!(
                     "invalid PHP extension metadata `{PHP_EXTENSION_METADATA_PATH}`: {error}"
                 ),
@@ -330,7 +281,7 @@ impl ReleaseRecord {
         if php_extension_catalog(&archive_extensions) != php_extension_catalog(&self.php_extensions)
         {
             return Err(crate::ReleaseError::InvalidArchive {
-                path: validation.archive_path().to_string(),
+                path: validation.archive_path.to_string(),
                 reason: format!(
                     "PHP extension metadata `{PHP_EXTENSION_METADATA_PATH}` does not match release record php_extensions"
                 ),
@@ -387,18 +338,6 @@ impl RevocationRecord {
                     self.resource, self.track, replacement, self.platform
                 )
             })
-    }
-
-    pub fn reason(&self) -> &str {
-        &self.reason
-    }
-
-    pub fn revoked_at(&self) -> &str {
-        &self.revoked_at_raw
-    }
-
-    pub fn replacement_artifact_version(&self) -> Option<&ArtifactVersion> {
-        self.replacement_artifact_version.as_ref()
     }
 
     fn revocation_metadata(&self) -> RevocationMetadata {
@@ -475,17 +414,17 @@ impl fmt::Debug for RevocationRecord {
 }
 
 pub fn load_release_records(root: &Utf8Path) -> crate::Result<Vec<ReleaseRecord>> {
-    map_release_records(root, |_, record, _| record)
+    map_release_records(json_files(root)?, |_, record, _| record)
 }
 
 pub(crate) fn map_release_records<T>(
-    root: &Utf8Path,
+    paths: impl IntoIterator<Item = Utf8PathBuf>,
     map: impl Fn(Utf8PathBuf, ReleaseRecord, String) -> T,
 ) -> crate::Result<Vec<T>> {
     let mut records = Vec::new();
     let mut seen = BTreeSet::new();
 
-    for path in json_files(root)? {
+    for path in paths {
         let json = read_to_string(&path)?;
         let record = ReleaseRecord::from_json(&path, &json)?;
         let identity = record.manifest_key();

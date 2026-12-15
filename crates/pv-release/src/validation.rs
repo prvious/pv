@@ -33,3 +33,11 @@ pub(crate) fn relative_path_is_valid(value: &str) -> bool {
             .components()
             .any(|component| matches!(component.as_str(), "." | ".."))
 }
+
+pub(crate) fn artifact_url(base_url: &str, object_key: &str) -> String {
+    format!(
+        "{}/{}",
+        base_url.trim_end_matches('/'),
+        object_key.trim_start_matches('/')
+    )
+}

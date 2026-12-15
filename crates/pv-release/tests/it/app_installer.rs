@@ -1,5 +1,8 @@
-use crate::{StdCommand, digest_and_size, run_pv_release, write_executable, write_file};
-use anyhow::{Context, Result};
+use crate::{
+    StdCommand, assert_command_success, digest_and_size, run_pv_release, sha256, write_executable,
+    write_file,
+};
+use anyhow::Result;
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
 use insta::assert_snapshot;
@@ -8,8 +11,8 @@ use std::process::Output;
 
 const APP_VERSION: &str = "0.9.0";
 const STAGING_BASE_URL: &str = "https://artifacts-staging.pv.prvious.dev";
-const ARM64_OBJECT_KEY: &str = "pv/0.9.0/pv-darwin-arm64";
-const AMD64_OBJECT_KEY: &str = "pv/0.9.0/pv-darwin-amd64";
+const AMD64_BINARY: &str = "#!/bin/sh\nprintf '%s\\n' pv-amd64-fixture\n";
+const DARWIN: &[&str] = &["darwin-arm64", "darwin-amd64"];
 
 #[test]
 fn linux_installer_selects_native_assets_and_installs_the_app_helper_pair() -> Result<()> {
@@ -19,31 +22,10 @@ fn linux_installer_selects_native_assets_and_installs_the_app_helper_pair() -> R
         ("aarch64", "glibc 2.100"),
         ("arm64", "glibc 3.0"),
     ] {
-        let fixture = InstallerExecutionFixture::new()?;
-        let output = fixture.run_host_installer("Linux", machine, Some(libc), true)?;
-        assert!(
-            output.status.success(),
-            "{}",
-            command_output_summary(&output)
-        );
-        assert_eq!(
-            fs_err::read_to_string(fixture.release_binary())?,
-            fake_pv_binary()
-        );
-        assert_eq!(
-            fs_err::read_to_string(fixture.release_helper())?,
-            fake_helper_binary()
-        );
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&fs_err::read_to_string(
-                fixture.release_helper_metadata()
-            )?)?,
-            json!({"version": "1.0.0", "protocol_version": 1, "sha256": helper_sha256()})
-        );
-        assert!(active_pv_symlink_points_to_release(
-            &fixture.active_binary(),
-            &fixture.release_binary()
-        )?);
+        let mut fixture = InstallerFixture::for_host("Linux", machine, libc, true)?;
+        let output = fixture.command.output()?;
+        assert_command_success(&output, machine)?;
+        fixture.assert_installed(fake_pv_binary())?;
         let checksum_log = fs_err::read_to_string(&fixture.checksum_log)?;
         let checksum_tools = checksum_log
             .lines()
@@ -63,34 +45,16 @@ fn linux_installer_selects_native_assets_and_installs_the_app_helper_pair() -> R
 fn linux_installer_refuses_incompatible_hosts_before_download_or_installation() -> Result<()> {
     let mut summaries = Vec::new();
     for (name, os, machine, libc, systemd) in [
-        ("missing glibc", "Linux", "x86_64", None, true),
-        ("musl", "Linux", "aarch64", Some("musl 1.2.5"), true),
-        ("old glibc", "Linux", "x86_64", Some("glibc 2.34"), true),
-        (
-            "single-digit minor",
-            "Linux",
-            "x86_64",
-            Some("glibc 2.9"),
-            true,
-        ),
-        ("no systemd", "Linux", "aarch64", Some("glibc 2.35"), false),
-        (
-            "unsupported CPU",
-            "Linux",
-            "riscv64",
-            Some("glibc 2.35"),
-            true,
-        ),
-        (
-            "unsupported OS",
-            "FreeBSD",
-            "x86_64",
-            Some("glibc 2.35"),
-            true,
-        ),
+        ("missing glibc", "Linux", "x86_64", "", true),
+        ("musl", "Linux", "aarch64", "musl 1.2.5", true),
+        ("old glibc", "Linux", "x86_64", "glibc 2.34", true),
+        ("single-digit minor", "Linux", "x86_64", "glibc 2.9", true),
+        ("no systemd", "Linux", "aarch64", "glibc 2.35", false),
+        ("unsupported CPU", "Linux", "riscv64", "glibc 2.35", true),
+        ("unsupported OS", "FreeBSD", "x86_64", "glibc 2.35", true),
     ] {
-        let fixture = InstallerExecutionFixture::new()?;
-        let output = fixture.run_host_installer(os, machine, libc, systemd)?;
+        let mut fixture = InstallerFixture::for_host(os, machine, libc, systemd)?;
+        let output = fixture.command.output()?;
         assert!(
             !output.status.success(),
             "{name}: {}",
@@ -111,67 +75,55 @@ fn linux_installer_refuses_incompatible_hosts_before_download_or_installation() 
 
 #[test]
 fn installer_no_setup_installs_release_binaries_metadata_and_symlink() -> Result<()> {
-    let fixture = InstallerExecutionFixture::new()?;
-    let output = fixture.run_installer(&["--no-setup"], ChecksumMode::Match)?;
-
-    assert!(
-        output.status.success(),
-        "installer should succeed with --no-setup: {}",
-        command_output_summary(&output)
-    );
-    assert_eq!(
-        fs_err::read_to_string(fixture.release_binary())?,
-        fake_pv_binary()
-    );
-    assert_eq!(
-        fs_err::read_to_string(fixture.release_helper())?,
-        fake_helper_binary()
-    );
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&fs_err::read_to_string(
-            fixture.release_helper_metadata()
-        )?)?,
-        json!({
-            "version": "1.0.0",
-            "protocol_version": 1,
-            "sha256": helper_sha256(),
-        })
-    );
-    assert!(active_pv_symlink_points_to_release(
-        &fixture.active_binary(),
-        &fixture.release_binary()
-    )?);
-    assert_eq!(
-        read_link(&fixture.active_binary())?,
-        Utf8PathBuf::from(format!("releases/{APP_VERSION}/pv"))
-    );
-    assert!(!fixture.pv_log().exists());
-    assert!(!fixture.home().join(".zprofile").exists());
-    assert!(!fixture.home().join(".bash_profile").exists());
-    assert!(!fixture.home().join(".config/fish/config.fish").exists());
-
-    assert_snapshot!(fixture.command_logs()?, @"
-    curl:
-    url=https://artifacts-staging.pv.prvious.dev/pv/0.9.0/pv-darwin-arm64
-    output=<download>
-    url=https://artifacts-staging.pv.prvious.dev/pv/0.9.0/pv-helper-1.0.0-darwin-arm64
-    output=<download>
-
-    checksum:
-    tool=<checksum-tool> target=<download> sha=<arm64-sha256>
-    tool=<checksum-tool> target=<download> sha=<helper-sha256>
-
-    pv:
-    <missing>
-    ");
-
+    let mut reports = Vec::new();
+    for (machine, translated, binary) in [
+        ("arm64", "0", fake_pv_binary()),
+        ("x86_64", "0", AMD64_BINARY),
+        ("x86_64", "1", fake_pv_binary()),
+    ] {
+        let mut fixture = InstallerFixture::new()?;
+        let output = fixture
+            .command
+            .arg("--no-setup")
+            .env("PV_TEST_UNAME_MACHINE", machine)
+            .env("PV_TEST_SYSCTL_TRANSLATED", translated)
+            .output()?;
+        assert_command_success(&output, machine)?;
+        fixture.assert_installed(binary)?;
+        assert!(!fixture.pv_log.exists());
+        for profile in [".zprofile", ".bash_profile", ".config/fish/config.fish"] {
+            assert!(!fixture.home.join(profile).exists());
+        }
+        reports.push(format!(
+            "machine={machine} translated={translated}\n{}",
+            fixture.command_logs()?
+        ));
+    }
+    assert_snapshot!(reports.join("\n\n"));
     Ok(())
 }
 
 #[test]
 fn installer_default_mode_without_a_controlling_terminal_stops_before_download() -> Result<()> {
-    let fixture = InstallerExecutionFixture::new()?;
-    let output = fixture.run_installer_without_controlling_terminal(&[], ChecksumMode::Match)?;
+    // Start Bash in a new session so /dev/tty cannot prompt the test runner.
+    let mut command = StdCommand::new("/usr/bin/env");
+    command.args([
+        "python3",
+        "-c",
+        r#"import os
+import sys
+
+child_process_id = os.fork()
+if child_process_id:
+    _, status = os.waitpid(child_process_id, 0)
+    sys.exit(os.waitstatus_to_exitcode(status))
+
+os.setsid()
+os.execv(sys.argv[1], sys.argv[1:])"#,
+        "/bin/bash",
+    ]);
+    let mut fixture = InstallerFixture::prepare(command, DARWIN)?;
+    let output = fixture.command.output()?;
 
     assert!(
         !output.status.success(),
@@ -181,21 +133,10 @@ fn installer_default_mode_without_a_controlling_terminal_stops_before_download()
     assert!(!fixture.release_binary().exists());
     assert!(!fixture.active_binary().exists());
 
-    assert_snapshot!(confirmation_required_summary(&output, &fixture)?, @"
-    status_success=false
-    stderr_mentions_controlling_terminal=true
-    stderr_mentions_yes=true
-    stderr_mentions_no_setup=true
-    logs:
-    curl:
-    <missing>
-
-    checksum:
-    <missing>
-
-    pv:
-    <missing>
-    ");
+    assert!(!fixture.curl_log.exists());
+    assert!(!fixture.checksum_log.exists());
+    assert!(!fixture.pv_log.exists());
+    assert_snapshot!(normalize_output(&command_output_summary(&output), &fixture));
 
     Ok(())
 }
@@ -210,31 +151,19 @@ fn installer_delegates_setup_flags_and_shell_profiles_to_pv_setup() -> Result<()
         &["--yes", "--no-path"],
         &["--non-interactive"],
     ] {
-        let fixture = InstallerExecutionFixture::new()?;
-        let profile = fixture.home().join(".zprofile");
+        let mut fixture = InstallerFixture::new()?;
+        let profile = fixture.home.join(".zprofile");
         write_file(&profile, original_profile)?;
-
-        let output = fixture.run_installer_with_shell(flags, ChecksumMode::Match, "/bin/zsh")?;
-
-        assert!(
-            output.status.success(),
-            "installer {flags:?} should delegate setup: {}",
-            command_output_summary(&output)
-        );
-        assert_eq!(
-            fs_err::read_to_string(fixture.release_binary())?,
-            fake_pv_binary()
-        );
-        assert!(active_pv_symlink_points_to_release(
-            &fixture.active_binary(),
-            &fixture.release_binary()
-        )?);
+        let output = fixture
+            .command
+            .args(flags)
+            .env("SHELL", "/bin/zsh")
+            .output()?;
+        assert_command_success(&output, &flags.join(" "))?;
+        fixture.assert_installed(fake_pv_binary())?;
         assert_eq!(fs_err::read_to_string(&profile)?, original_profile);
-        let logs = fixture.command_logs()?;
-        let pv_calls = logs
-            .split_once("pv:\n")
-            .map_or("<missing>", |(_, pv_calls)| pv_calls.trim());
-        setup_calls.push(format!("{}: {pv_calls}", flags.join(" ")));
+        let pv_calls = fs_err::read_to_string(&fixture.pv_log)?;
+        setup_calls.push(format!("{}: {}", flags.join(" "), pv_calls.trim()));
     }
 
     assert_snapshot!(setup_calls.join("\n"), @"
@@ -248,252 +177,103 @@ fn installer_delegates_setup_flags_and_shell_profiles_to_pv_setup() -> Result<()
 
 #[test]
 fn installer_checksum_mismatch_deletes_bad_download_and_does_not_install() -> Result<()> {
-    let fixture = InstallerExecutionFixture::new()?;
-    let output = fixture.run_installer(&["--no-setup"], ChecksumMode::AppMismatch)?;
-
-    assert!(
-        !output.status.success(),
-        "installer should reject checksum mismatches"
-    );
-    assert!(!fixture.release_binary().exists());
-    assert!(!fixture.active_binary().exists());
-    assert!(!fixture.pv_log().exists());
-    assert_download_outputs_were_removed(fixture.curl_log())?;
-
-    assert_snapshot!(checksum_mismatch_summary(&output, &fixture)?, @r#"
-    status_success=false
-    stderr_mentions_checksum=true
-    logs:
-    curl:
-    url=https://artifacts-staging.pv.prvious.dev/pv/0.9.0/pv-darwin-arm64
-    output=<download>
-
-    checksum:
-    tool=<checksum-tool> target=<download> sha=0000000000000000000000000000000000000000000000000000000000000000
-
-    pv:
-    <missing>
-    "#);
-
+    let mut reports = Vec::new();
+    for failure in ["app_mismatch", "helper_mismatch"] {
+        let mut fixture = InstallerFixture::new()?;
+        let output = fixture
+            .command
+            .arg("--no-setup")
+            .env("PV_TEST_CHECKSUM_MODE", failure)
+            .output()?;
+        assert!(!output.status.success(), "{failure}");
+        assert!(!fixture.release_binary().exists());
+        assert!(!fixture.release_helper().exists());
+        assert!(!fixture.active_binary().exists());
+        assert!(!fixture.pv_log.exists());
+        assert_download_outputs_were_removed(&fixture.curl_log)?;
+        reports.push(format!(
+            "{failure}\n{}\n{}",
+            normalize_output(&command_output_summary(&output), &fixture),
+            fixture.command_logs()?
+        ));
+    }
+    assert_snapshot!(reports.join("\n\n"));
     Ok(())
 }
 
-#[test]
-fn installer_helper_checksum_mismatch_installs_neither_binary() -> Result<()> {
-    let fixture = InstallerExecutionFixture::new()?;
-    let output = fixture.run_installer(&["--no-setup"], ChecksumMode::HelperMismatch)?;
-
-    assert!(!output.status.success());
-    assert!(!fixture.release_binary().exists());
-    assert!(!fixture.release_helper().exists());
-    assert!(!fixture.active_binary().exists());
-    assert!(!fixture.pv_log().exists());
-    assert_download_outputs_were_removed(fixture.curl_log())?;
-
-    assert_snapshot!(checksum_mismatch_summary(&output, &fixture)?, @r#"
-    status_success=false
-    stderr_mentions_checksum=true
-    logs:
-    curl:
-    url=https://artifacts-staging.pv.prvious.dev/pv/0.9.0/pv-darwin-arm64
-    output=<download>
-    url=https://artifacts-staging.pv.prvious.dev/pv/0.9.0/pv-helper-1.0.0-darwin-arm64
-    output=<download>
-
-    checksum:
-    tool=<checksum-tool> target=<download> sha=<arm64-sha256>
-    tool=<checksum-tool> target=<download> sha=0000000000000000000000000000000000000000000000000000000000000000
-
-    pv:
-    <missing>
-    "#);
-
-    Ok(())
-}
-
-#[test]
-fn installer_downloads_amd64_asset_on_native_x86_64() -> Result<()> {
-    let fixture = InstallerExecutionFixture::new()?;
-    let output = fixture.run_installer_with_platform(
-        &["--no-setup"],
-        ChecksumMode::Match,
-        "/bin/pv-unsupported-shell",
-        "x86_64",
-        false,
-    )?;
-
-    assert!(
-        output.status.success(),
-        "installer should succeed on native x86_64: {}",
-        command_output_summary(&output)
-    );
-
-    assert_snapshot!(fixture.command_logs()?, @"
-    curl:
-    url=https://artifacts-staging.pv.prvious.dev/pv/0.9.0/pv-darwin-amd64
-    output=<download>
-    url=https://artifacts-staging.pv.prvious.dev/pv/0.9.0/pv-helper-1.0.0-darwin-amd64
-    output=<download>
-
-    checksum:
-    tool=<checksum-tool> target=<download> sha=<amd64-sha256>
-    tool=<checksum-tool> target=<download> sha=<helper-sha256>
-
-    pv:
-    <missing>
-    ");
-
-    Ok(())
-}
-
-#[test]
-fn installer_downloads_arm64_asset_under_rosetta() -> Result<()> {
-    let fixture = InstallerExecutionFixture::new()?;
-    let output = fixture.run_installer_with_platform(
-        &["--no-setup"],
-        ChecksumMode::Match,
-        "/bin/pv-unsupported-shell",
-        "x86_64",
-        true,
-    )?;
-
-    assert!(
-        output.status.success(),
-        "installer should succeed under Rosetta: {}",
-        command_output_summary(&output)
-    );
-
-    assert_snapshot!(fixture.command_logs()?, @"
-    curl:
-    url=https://artifacts-staging.pv.prvious.dev/pv/0.9.0/pv-darwin-arm64
-    output=<download>
-    url=https://artifacts-staging.pv.prvious.dev/pv/0.9.0/pv-helper-1.0.0-darwin-arm64
-    output=<download>
-
-    checksum:
-    tool=<checksum-tool> target=<download> sha=<arm64-sha256>
-    tool=<checksum-tool> target=<download> sha=<helper-sha256>
-
-    pv:
-    <missing>
-    ");
-
-    Ok(())
-}
-
-struct AppInstallerFixture {
+struct InstallerFixture {
     tempdir: Utf8TempDir,
-    records: Utf8PathBuf,
-    output: Utf8PathBuf,
-    arm64_sha256: String,
-    amd64_sha256: String,
-}
-
-impl AppInstallerFixture {
-    fn new() -> Result<Self> {
-        let tempdir = tempdir()?;
-        let records = tempdir.path().join("records");
-        let output = tempdir.path().join("install.sh");
-        let arm64_binary = fake_pv_binary();
-        let amd64_binary = "#!/bin/sh\nprintf '%s\\n' pv-amd64-fixture\n";
-        let (arm64_sha256, arm64_size) = digest_and_size(arm64_binary.as_bytes());
-        let (amd64_sha256, amd64_size) = digest_and_size(amd64_binary.as_bytes());
-
-        fs_err::create_dir_all(&records)?;
-        write_app_record(
-            &records.join("pv-0.9.0-darwin-arm64.json"),
-            "darwin-arm64",
-            ARM64_OBJECT_KEY,
-            &arm64_sha256,
-            arm64_size,
-        )?;
-        write_app_record(
-            &records.join("pv-0.9.0-darwin-amd64.json"),
-            "darwin-amd64",
-            AMD64_OBJECT_KEY,
-            &amd64_sha256,
-            amd64_size,
-        )?;
-
-        Ok(Self {
-            tempdir,
-            records,
-            output,
-            arm64_sha256,
-            amd64_sha256,
-        })
-    }
-
-    fn add_linux_records(&self) -> Result<()> {
-        let (sha256, size) = digest_and_size(fake_pv_binary().as_bytes());
-        for platform in ["linux-amd64", "linux-arm64"] {
-            write_app_record(
-                &self
-                    .records
-                    .join(format!("pv-{APP_VERSION}-{platform}.json")),
-                platform,
-                &format!("pv/{APP_VERSION}/pv-{platform}"),
-                &sha256,
-                size,
-            )?;
-        }
-        Ok(())
-    }
-
-    fn generate_installer(&self) -> Result<String> {
-        let output = run_pv_release([
-            "generate-app-installer",
-            "--records",
-            self.records.as_str(),
-            "--output",
-            self.output.as_str(),
-            "--base-url",
-            STAGING_BASE_URL,
-        ])?;
-
-        if !output.status.success() {
-            return Err(anyhow::anyhow!(
-                "generate-app-installer failed: {}",
-                command_output_summary(&output)
-            ));
-        }
-
-        Ok(fs_err::read_to_string(&self.output)?)
-    }
-}
-
-struct InstallerExecutionFixture {
-    app: AppInstallerFixture,
+    command: StdCommand,
     home: Utf8PathBuf,
-    fake_bin: Utf8PathBuf,
-    download_source: Utf8PathBuf,
-    amd64_download_source: Utf8PathBuf,
-    helper_download_source: Utf8PathBuf,
     curl_log: Utf8PathBuf,
     checksum_log: Utf8PathBuf,
     pv_log: Utf8PathBuf,
 }
 
-impl InstallerExecutionFixture {
+impl InstallerFixture {
     fn new() -> Result<Self> {
-        let app = AppInstallerFixture::new()?;
-        let home = app.tempdir.path().join("home");
-        let fake_bin = app.tempdir.path().join("fake-bin");
-        let download_source = app.tempdir.path().join("fake-download/pv");
-        let amd64_download_source = app.tempdir.path().join("fake-download/pv-amd64");
-        let helper_download_source = app.tempdir.path().join("fake-download/pv-helper");
-        let curl_log = app.tempdir.path().join("curl.log");
-        let checksum_log = app.tempdir.path().join("checksum.log");
-        let pv_log = app.tempdir.path().join("pv.log");
+        Self::prepare(StdCommand::new("/bin/bash"), DARWIN)
+    }
+
+    fn for_host(os: &str, machine: &str, libc: &str, systemd: bool) -> Result<Self> {
+        let mut fixture = Self::prepare(
+            StdCommand::new("/bin/bash"),
+            &["darwin-arm64", "darwin-amd64", "linux-amd64", "linux-arm64"],
+        )?;
+        if systemd {
+            fs_err::create_dir_all(fixture.tempdir.path().join("systemd"))?;
+        }
+        fixture
+            .command
+            .arg("--yes")
+            .env("PV_TEST_UNAME_OS", os)
+            .env("PV_TEST_UNAME_MACHINE", machine)
+            .env("PV_TEST_GLIBC", libc)
+            .env("PV_TEST_SYSCTL_TRANSLATED", "1")
+            .env("SHELL", "/bin/bash");
+        Ok(fixture)
+    }
+
+    fn prepare(mut command: StdCommand, platforms: &[&str]) -> Result<Self> {
+        let tempdir = tempdir()?;
+        let root = tempdir.path();
+        let records = root.join("records");
+        let installer = root.join("install.sh");
+        for platform in platforms {
+            let binary = if *platform == "darwin-amd64" {
+                AMD64_BINARY
+            } else {
+                fake_pv_binary()
+            };
+            write_app_record(&records, platform, binary)?;
+        }
+        let output = run_pv_release([
+            "generate-app-installer",
+            "--records",
+            records.as_str(),
+            "--output",
+            installer.as_str(),
+            "--base-url",
+            STAGING_BASE_URL,
+        ])?;
+        assert_command_success(&output, "generate-app-installer")?;
+        // Point the installer's host check at this fixture's systemd directory.
+        let script = fs_err::read_to_string(&installer)?
+            .replace("/run/systemd/system", root.join("systemd").as_str());
+        write_executable(&installer, &script)?;
+
+        let home = root.join("home");
+        let fake_bin = root.join("fake-bin");
+        let curl_log = root.join("curl.log");
+        let checksum_log = root.join("checksum.log");
+        let pv_log = root.join("pv.log");
+        let download_source = root.join("fake-download/pv");
+        let amd64_download_source = root.join("fake-download/pv-amd64");
+        let helper_download_source = root.join("fake-download/pv-helper");
 
         fs_err::create_dir_all(&home)?;
-        fs_err::create_dir_all(&fake_bin)?;
-        fs_err::create_dir_all(download_source.parent().context("download source parent")?)?;
         write_executable(&download_source, fake_pv_binary())?;
-        write_executable(
-            &amd64_download_source,
-            "#!/bin/sh\nprintf '%s\\n' pv-amd64-fixture\n",
-        )?;
+        write_executable(&amd64_download_source, AMD64_BINARY)?;
         write_executable(&helper_download_source, fake_helper_binary())?;
         write_fake_curl(&fake_bin.join("curl"))?;
         write_fake_checksum_tool(&fake_bin.join("shasum"))?;
@@ -505,165 +285,51 @@ impl InstallerExecutionFixture {
             "#!/bin/sh\n[ \"$*\" = GNU_LIBC_VERSION ] || exit 2\n[ -n \"${PV_TEST_GLIBC:-}\" ] || exit 1\nprintf '%s\\n' \"$PV_TEST_GLIBC\"\n",
         )?;
 
+        command
+            .arg(installer)
+            .env("HOME", &home)
+            .env("PATH", format!("{fake_bin}:/usr/bin:/bin:/usr/sbin:/sbin"))
+            .env("SHELL", "/bin/pv-unsupported-shell")
+            .env("PV_TEST_CURL_LOG", &curl_log)
+            .env("PV_TEST_CHECKSUM_LOG", &checksum_log)
+            .env("PV_TEST_PV_LOG", &pv_log)
+            .env("PV_TEST_DOWNLOAD_SOURCE", download_source)
+            .env("PV_TEST_AMD64_DOWNLOAD_SOURCE", amd64_download_source)
+            .env("PV_TEST_HELPER_DOWNLOAD_SOURCE", helper_download_source)
+            .env("PV_TEST_ARM64_SHA256", sha256(fake_pv_binary().as_bytes()))
+            .env("PV_TEST_AMD64_SHA256", sha256(AMD64_BINARY.as_bytes()))
+            .env("PV_TEST_HELPER_SHA256", helper_sha256())
+            .env("PV_TEST_CHECKSUM_MODE", "match")
+            .env("PV_TEST_UNAME_OS", "Darwin")
+            .env("PV_TEST_UNAME_MACHINE", "arm64")
+            .env("PV_TEST_SYSCTL_TRANSLATED", "0");
         Ok(Self {
-            app,
+            tempdir,
+            command,
             home,
-            fake_bin,
-            download_source,
-            amd64_download_source,
-            helper_download_source,
             curl_log,
             checksum_log,
             pv_log,
         })
     }
 
-    fn run_installer(&self, args: &[&str], checksum_mode: ChecksumMode) -> Result<Output> {
-        self.run_installer_with_shell(args, checksum_mode, "/bin/pv-unsupported-shell")
-    }
-
-    fn run_installer_without_controlling_terminal(
-        &self,
-        args: &[&str],
-        checksum_mode: ChecksumMode,
-    ) -> Result<Output> {
-        Ok(self
-            .installer_command(
-                args,
-                checksum_mode,
-                "/bin/pv-unsupported-shell",
-                "arm64",
-                false,
-                true,
-            )?
-            .output()?)
-    }
-
-    fn run_installer_with_shell(
-        &self,
-        args: &[&str],
-        checksum_mode: ChecksumMode,
-        shell: &str,
-    ) -> Result<Output> {
-        self.run_installer_with_platform(args, checksum_mode, shell, "arm64", false)
-    }
-
-    fn run_installer_with_platform(
-        &self,
-        args: &[&str],
-        checksum_mode: ChecksumMode,
-        shell: &str,
-        machine: &str,
-        translated: bool,
-    ) -> Result<Output> {
-        Ok(self
-            .installer_command(args, checksum_mode, shell, machine, translated, false)?
-            .output()?)
-    }
-
-    fn run_host_installer(
-        &self,
-        os: &str,
-        machine: &str,
-        libc: Option<&str>,
-        systemd: bool,
-    ) -> Result<Output> {
-        self.app.add_linux_records()?;
-        let mut command = self.installer_command(
-            &["--yes"],
-            ChecksumMode::Match,
-            "/bin/bash",
-            machine,
-            true,
-            false,
-        )?;
-        let systemd_dir = self.app.tempdir.path().join("systemd");
-        if systemd {
-            fs_err::create_dir_all(&systemd_dir)?;
-        }
-        let installer = fs_err::read_to_string(&self.app.output)?;
-        assert!(installer.contains("/run/systemd/system"));
-        let installer = installer.replace("/run/systemd/system", systemd_dir.as_str());
-        write_executable(&self.app.output, &installer)?;
-        command
-            .env("PV_TEST_UNAME_OS", os)
-            .env("PV_TEST_GLIBC", libc.unwrap_or_default());
-        Ok(command.output()?)
-    }
-
-    fn installer_command(
-        &self,
-        args: &[&str],
-        checksum_mode: ChecksumMode,
-        shell: &str,
-        machine: &str,
-        translated: bool,
-        detach_controlling_terminal: bool,
-    ) -> Result<StdCommand> {
-        let installer = self.app.generate_installer()?;
-        write_executable(&self.app.output, &installer)?;
-
-        let path = format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.fake_bin);
-        let mut command = if detach_controlling_terminal {
-            let mut command = StdCommand::new("/usr/bin/env");
-            command
-                .arg("python3")
-                .arg("-c")
-                .arg(
-                    r#"import os
-import sys
-
-child_process_id = os.fork()
-if child_process_id:
-    _, status = os.waitpid(child_process_id, 0)
-    sys.exit(os.waitstatus_to_exitcode(status))
-
-os.setsid()
-os.execv(sys.argv[1], sys.argv[1:])"#,
-                )
-                .arg("/bin/bash");
-            command
-        } else {
-            StdCommand::new("/bin/bash")
-        };
-        command
-            .arg(&self.app.output)
-            .args(args)
-            .env("HOME", &self.home)
-            .env("PATH", path)
-            .env("SHELL", shell)
-            .env("PV_TEST_CURL_LOG", &self.curl_log)
-            .env("PV_TEST_CHECKSUM_LOG", &self.checksum_log)
-            .env("PV_TEST_PV_LOG", &self.pv_log)
-            .env("PV_TEST_DOWNLOAD_SOURCE", &self.download_source)
-            .env("PV_TEST_AMD64_DOWNLOAD_SOURCE", &self.amd64_download_source)
-            .env(
-                "PV_TEST_HELPER_DOWNLOAD_SOURCE",
-                &self.helper_download_source,
-            )
-            .env("PV_TEST_ARM64_SHA256", &self.app.arm64_sha256)
-            .env("PV_TEST_AMD64_SHA256", &self.app.amd64_sha256)
-            .env("PV_TEST_HELPER_SHA256", helper_sha256())
-            .env("PV_TEST_CHECKSUM_MODE", checksum_mode.as_env_value())
-            .env("PV_TEST_UNAME_MACHINE", machine)
-            .env(
-                "PV_TEST_SYSCTL_TRANSLATED",
-                if translated { "1" } else { "0" },
-            );
-
-        Ok(command)
-    }
-
-    fn home(&self) -> &Utf8Path {
-        &self.home
-    }
-
-    fn curl_log(&self) -> &Utf8Path {
-        &self.curl_log
-    }
-
-    fn pv_log(&self) -> Utf8PathBuf {
-        self.pv_log.clone()
+    fn assert_installed(&self, binary: &str) -> Result<()> {
+        assert_eq!(fs_err::read_to_string(self.release_binary())?, binary);
+        assert_eq!(
+            fs_err::read_to_string(self.release_helper())?,
+            fake_helper_binary()
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs_err::read(
+                self.release_helper_metadata()
+            )?)?,
+            json!({"version":"1.0.0", "protocol_version":1, "sha256":helper_sha256()})
+        );
+        assert_eq!(
+            fs_err::read_link(self.active_binary())?,
+            Utf8PathBuf::from(format!("releases/{APP_VERSION}/pv"))
+        );
+        Ok(())
     }
 
     fn release_binary(&self) -> Utf8PathBuf {
@@ -695,30 +361,9 @@ os.execv(sys.argv[1], sys.argv[1:])"#,
     }
 }
 
-#[derive(Clone, Copy)]
-enum ChecksumMode {
-    Match,
-    AppMismatch,
-    HelperMismatch,
-}
-
-impl ChecksumMode {
-    fn as_env_value(self) -> &'static str {
-        match self {
-            Self::Match => "match",
-            Self::AppMismatch => "app_mismatch",
-            Self::HelperMismatch => "helper_mismatch",
-        }
-    }
-}
-
-fn write_app_record(
-    path: &Utf8Path,
-    platform: &str,
-    object_key: &str,
-    sha256: &str,
-    size: u64,
-) -> Result<()> {
+fn write_app_record(records: &Utf8Path, platform: &str, binary: &str) -> Result<()> {
+    let (sha256, size) = digest_and_size(binary.as_bytes());
+    let object_key = format!("pv/{APP_VERSION}/pv-{platform}");
     let helper_object_key = format!("pv/{APP_VERSION}/pv-helper-1.0.0-{platform}");
     let (helper_sha256, helper_size) = digest_and_size(fake_helper_binary().as_bytes());
     let record = json!({
@@ -747,7 +392,10 @@ fn write_app_record(
         },
     });
     let json = format!("{}\n", serde_json::to_string_pretty(&record)?);
-    write_file(path, &json)
+    write_file(
+        &records.join(format!("pv-{APP_VERSION}-{platform}.json")),
+        json,
+    )
 }
 
 fn command_output_summary(output: &Output) -> String {
@@ -783,7 +431,7 @@ fn fake_helper_binary() -> &'static str {
 }
 
 fn helper_sha256() -> String {
-    digest_and_size(fake_helper_binary().as_bytes()).0
+    sha256(fake_helper_binary().as_bytes())
 }
 
 fn write_fake_curl(path: &Utf8Path) -> Result<()> {
@@ -913,7 +561,7 @@ esac
     )
 }
 
-fn normalize_log_file(path: &Utf8Path, fixture: &InstallerExecutionFixture) -> Result<String> {
+fn normalize_log_file(path: &Utf8Path, fixture: &InstallerFixture) -> Result<String> {
     if !path.exists() {
         return Ok("<missing>".to_string());
     }
@@ -926,15 +574,15 @@ fn normalize_log_file(path: &Utf8Path, fixture: &InstallerExecutionFixture) -> R
         .join("\n"))
 }
 
-fn normalize_output(output: &str, fixture: &InstallerExecutionFixture) -> String {
+fn normalize_output(output: &str, fixture: &InstallerFixture) -> String {
     output
-        .replace(&fixture.app.arm64_sha256, "<arm64-sha256>")
-        .replace(&fixture.app.amd64_sha256, "<amd64-sha256>")
+        .replace(&sha256(fake_pv_binary().as_bytes()), "<arm64-sha256>")
+        .replace(&sha256(AMD64_BINARY.as_bytes()), "<amd64-sha256>")
         .replace(&helper_sha256(), "<helper-sha256>")
-        .replace(fixture.app.tempdir.path().as_str(), "<tmp>")
+        .replace(fixture.tempdir.path().as_str(), "<tmp>")
 }
 
-fn normalize_log_line(line: &str, fixture: &InstallerExecutionFixture) -> String {
+fn normalize_log_line(line: &str, fixture: &InstallerFixture) -> String {
     let line = normalize_output(line, fixture);
     if line.starts_with("output=") {
         return "output=<download>".to_string();
@@ -952,52 +600,6 @@ fn normalize_log_line(line: &str, fixture: &InstallerExecutionFixture) -> String
     }
 
     line
-}
-
-fn checksum_mismatch_summary(
-    output: &Output,
-    fixture: &InstallerExecutionFixture,
-) -> Result<String> {
-    let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
-    Ok(format!(
-        "status_success={}\nstderr_mentions_checksum={}\nlogs:\n{}",
-        output.status.success(),
-        stderr.contains("checksum") || stderr.contains("sha256"),
-        fixture.command_logs()?
-    ))
-}
-
-fn confirmation_required_summary(
-    output: &Output,
-    fixture: &InstallerExecutionFixture,
-) -> Result<String> {
-    let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
-    Ok(format!(
-        "status_success={}\nstderr_mentions_controlling_terminal={}\nstderr_mentions_yes={}\nstderr_mentions_no_setup={}\nlogs:\n{}",
-        output.status.success(),
-        stderr.contains("controlling terminal"),
-        stderr.contains("--yes"),
-        stderr.contains("--no-setup"),
-        fixture.command_logs()?
-    ))
-}
-
-fn active_pv_symlink_points_to_release(active: &Utf8Path, release: &Utf8Path) -> Result<bool> {
-    if !is_symlink(active)? {
-        return Ok(false);
-    }
-
-    let Some(active_parent) = active.parent() else {
-        return Ok(false);
-    };
-    let target = read_link(active)?;
-    let resolved = if target.is_absolute() {
-        target
-    } else {
-        active_parent.join(target)
-    };
-
-    Ok(resolved == release)
 }
 
 fn assert_download_outputs_were_removed(curl_log: &Utf8Path) -> Result<()> {
@@ -1019,14 +621,4 @@ fn assert_download_outputs_were_removed(curl_log: &Utf8Path) -> Result<()> {
     }
 
     Ok(())
-}
-
-fn is_symlink(path: &Utf8Path) -> Result<bool> {
-    Ok(fs_err::symlink_metadata(path)?.file_type().is_symlink())
-}
-
-fn read_link(path: &Utf8Path) -> Result<Utf8PathBuf> {
-    let target = fs_err::read_link(path)?;
-    Utf8PathBuf::from_path_buf(target)
-        .map_err(|path| anyhow::anyhow!("symlink target is not UTF-8: {path:?}"))
 }

@@ -1,16 +1,14 @@
+use crate::app::{AppBinary, AppReleaseRecord};
 use crate::files::{
     copy_file, digest_and_size, ensure_immutable_target_absent, read_to_string, write,
 };
+use crate::publication::{PublicationPlanObject, write_publication_plan};
+use crate::validation::artifact_url;
 use camino::{Utf8Path, Utf8PathBuf};
 use resources::app_update::{self, AppUpdateManifest};
 use resources::{PvVersion, TargetPlatform};
 use serde::Serialize;
-use std::collections::BTreeMap;
 
-use crate::app::AppReleaseRecord;
-
-const VERSIONED_APP_MANIFEST_NAME: &str = "pv-app-manifest.json";
-const VERSIONED_INSTALLER_NAME: &str = "install.sh";
 const STABLE_APP_MANIFEST_KEY: &str = "pv-app-manifest.json";
 const STABLE_INSTALLER_KEY: &str = "install.sh";
 
@@ -35,31 +33,11 @@ pub struct AppPublicationRequest {
     pub drop_platforms: Vec<TargetPlatform>,
 }
 
-#[derive(Debug)]
-struct AppPublicationCandidate {
-    record: AppReleaseRecord,
-    source_binary: Utf8PathBuf,
-    source_helper: Utf8PathBuf,
-    source_record: Utf8PathBuf,
-    binary_local_path: Utf8PathBuf,
-    binary_object_key: String,
-    helper_local_path: Utf8PathBuf,
-    helper_object_key: String,
-    record_local_path: Utf8PathBuf,
-    record_object_key: String,
-}
-
 #[derive(Serialize)]
-struct AppPublicationPlan {
-    immutable_uploads: Vec<AppPublicationPlanObject>,
-    stable_app_manifest: AppPublicationPlanObject,
-    stable_installer: AppPublicationPlanObject,
-}
-
-#[derive(Serialize)]
-struct AppPublicationPlanObject {
-    local_path: String,
-    object_key: String,
+struct AppPublicationPlan<'a> {
+    immutable_uploads: Vec<PublicationPlanObject<'a>>,
+    stable_app_manifest: PublicationPlanObject<'a>,
+    stable_installer: PublicationPlanObject<'a>,
 }
 
 pub fn stage_app_publication(request: &AppPublicationRequest) -> crate::Result<()> {
@@ -67,115 +45,61 @@ pub fn stage_app_publication(request: &AppPublicationRequest) -> crate::Result<(
     let records = crate::app::load_app_release_records(&request.candidate_records)?;
     validate_records_match_source_run(&records, &request.source_run_id)?;
     validate_candidate_against_current(&records, request)?;
-    let manifest = crate::app::generate_app_manifest_json(&records, &request.base_url)?;
-    let installer = crate::app::generate_app_installer_script(&records, &request.base_url)?;
+    let (manifest, parsed) = crate::app::generate_app_manifest(&records, &request.base_url)?;
+    let installer = crate::app::generate_app_installer_script(&parsed);
 
-    let candidates = app_publication_candidates(request, &records)?;
-    let versioned_app_manifest_key =
-        versioned_generated_key(&request.source_run_id, VERSIONED_APP_MANIFEST_NAME);
-    let versioned_installer_key =
-        versioned_generated_key(&request.source_run_id, VERSIONED_INSTALLER_NAME);
-    validate_app_publication_object_keys(
-        &candidates,
-        &versioned_app_manifest_key,
-        &versioned_installer_key,
-    )?;
-    validate_app_publication_local_paths(
-        &candidates,
-        &versioned_app_manifest_key,
-        &versioned_installer_key,
-    )?;
-
-    for candidate in &candidates {
-        verify_artifact(
-            &candidate.source_binary,
-            candidate.record.size(),
-            candidate.record.sha256(),
-        )?;
-        verify_artifact(
-            &candidate.source_helper,
-            candidate.record.helper().size(),
-            candidate.record.helper().sha256(),
-        )?;
-        let binary_stage_path = request.stage.join(&candidate.binary_local_path);
-        ensure_immutable_target_absent(&candidate.binary_object_key, &binary_stage_path)?;
-        let helper_stage_path = request.stage.join(&candidate.helper_local_path);
-        ensure_immutable_target_absent(&candidate.helper_object_key, &helper_stage_path)?;
-        let record_stage_path = request.stage.join(&candidate.record_local_path);
-        ensure_immutable_target_absent(&candidate.record_object_key, &record_stage_path)?;
+    // The record parser enforces canonical binary and helper keys under pv/<version>/,
+    // and manifest generation rejects duplicate platforms. The generated record and
+    // manifest keys use disjoint prefixes. Each local path is exactly its upload key.
+    let mut files = Vec::new();
+    for record in records {
+        let record_key = format!(
+            "pv/records/{}/{}/pv-{}.json",
+            record.version,
+            record.helper_version,
+            record.platform.as_str()
+        );
+        let uploads = [
+            verified_binary(&request.source_binaries, record.binary)?,
+            verified_binary(&request.source_binaries, record.helper)?,
+            (record.path, record_key),
+        ];
+        for (_, key) in &uploads {
+            ensure_immutable_target_absent(key, &request.stage.join(key))?;
+        }
+        files.extend(uploads);
+    }
+    let versioned_manifest =
+        versioned_generated_key(&request.source_run_id, STABLE_APP_MANIFEST_KEY);
+    let versioned_installer = versioned_generated_key(&request.source_run_id, STABLE_INSTALLER_KEY);
+    for key in [&versioned_manifest, &versioned_installer] {
+        ensure_immutable_target_absent(key, &request.stage.join(key))?;
     }
 
-    let versioned_manifest_path = request.stage.join(&versioned_app_manifest_key);
-    ensure_immutable_target_absent(&versioned_app_manifest_key, &versioned_manifest_path)?;
-    let versioned_installer_path = request.stage.join(&versioned_installer_key);
-    ensure_immutable_target_absent(&versioned_installer_key, &versioned_installer_path)?;
-
-    for candidate in &candidates {
-        let binary_stage_path = request.stage.join(&candidate.binary_local_path);
-        copy_file(&candidate.source_binary, &binary_stage_path)?;
-
-        let helper_stage_path = request.stage.join(&candidate.helper_local_path);
-        copy_file(&candidate.source_helper, &helper_stage_path)?;
-
-        let record_stage_path = request.stage.join(&candidate.record_local_path);
-        copy_file(&candidate.source_record, &record_stage_path)?;
+    // No staging writes until all source files and immutable destinations pass.
+    let mut immutable_uploads = Vec::new();
+    for (source, key) in &files {
+        copy_file(source, &request.stage.join(key))?;
+        immutable_uploads.push(PublicationPlanObject::at(key));
     }
-
-    write(&versioned_manifest_path, &manifest)?;
-    write(&versioned_installer_path, &installer)?;
+    for (key, content) in [
+        (&versioned_manifest, &manifest),
+        (&versioned_installer, &installer),
+    ] {
+        write(&request.stage.join(key), content)?;
+        immutable_uploads.push(PublicationPlanObject::at(key));
+    }
     write(&request.stage.join(STABLE_APP_MANIFEST_KEY), &manifest)?;
     write(&request.stage.join(STABLE_INSTALLER_KEY), &installer)?;
 
-    let plan = app_publication_plan(
-        &candidates,
-        &versioned_app_manifest_key,
-        &versioned_installer_key,
-    );
-    let plan_json = serde_json::to_string_pretty(&plan).map_err(|error| {
-        crate::ReleaseError::InvalidPublicationInput {
-            path: request.stage.to_string(),
-            reason: error.to_string(),
-        }
-    })?;
-    write(
-        &request.stage.join("publication-plan.json"),
-        &format!("{plan_json}\n"),
+    write_publication_plan(
+        &request.stage,
+        &AppPublicationPlan {
+            immutable_uploads,
+            stable_app_manifest: PublicationPlanObject::at(STABLE_APP_MANIFEST_KEY),
+            stable_installer: PublicationPlanObject::at(STABLE_INSTALLER_KEY),
+        },
     )
-}
-
-fn app_publication_candidates(
-    request: &AppPublicationRequest,
-    records: &[AppReleaseRecord],
-) -> crate::Result<Vec<AppPublicationCandidate>> {
-    records
-        .iter()
-        .map(|record| {
-            validate_app_binary_object_key(record.object_key())?;
-            validate_app_binary_object_key(record.helper().object_key())?;
-            let source_binary = request.source_binaries.join(record.object_key());
-            let source_helper = request.source_binaries.join(record.helper().object_key());
-            let record_object_key = format!(
-                "pv/records/{}/{}/pv-{}.json",
-                record.version(),
-                record.helper().version(),
-                record.platform().as_str()
-            );
-            validate_app_record_object_key(&record_object_key)?;
-
-            Ok(AppPublicationCandidate {
-                record: record.clone(),
-                source_binary,
-                source_helper,
-                source_record: record.path().to_path_buf(),
-                binary_local_path: Utf8PathBuf::from(record.object_key()),
-                binary_object_key: record.object_key().to_string(),
-                helper_local_path: Utf8PathBuf::from(record.helper().object_key()),
-                helper_object_key: record.helper().object_key().to_string(),
-                record_local_path: Utf8PathBuf::from(&record_object_key),
-                record_object_key,
-            })
-        })
-        .collect()
 }
 
 fn validate_records_match_source_run(
@@ -183,12 +107,12 @@ fn validate_records_match_source_run(
     source_run_id: &str,
 ) -> crate::Result<()> {
     for record in records {
-        if record.provenance().build_run_id() != source_run_id {
+        if record.build_run_id != source_run_id {
             return Err(crate::ReleaseError::InvalidPublicationInput {
-                path: record.path().to_string(),
+                path: record.path.to_string(),
                 reason: format!(
                     "app release record build_run_id `{}` does not match source_run_id `{source_run_id}`",
-                    record.provenance().build_run_id()
+                    record.build_run_id
                 ),
             });
         }
@@ -213,47 +137,44 @@ fn validate_candidate_against_current(
             ),
         });
     }
-    if current_app_manifest.is_none() && current_app_installer.is_none() {
+    let Some(path) = current_app_manifest.or(current_app_installer) else {
         return Ok(());
-    }
-
+    };
     let Some(first_record) = records.first() else {
-        let path = current_app_manifest
-            .or(current_app_installer)
-            .map(Utf8Path::to_string)
-            .unwrap_or_else(|| "current-stable-app".to_string());
         return Err(crate::ReleaseError::InvalidPublicationInput {
-            path,
+            path: path.to_string(),
             reason: "current stable app metadata was provided but no candidate records were found"
                 .to_string(),
         });
     };
 
-    let candidate_version = app_update::parse_version(first_record.version()).map_err(|error| {
-        crate::ReleaseError::InvalidPublicationInput {
-            path: first_record.path().to_string(),
-            reason: format!("failed to parse candidate app version: {error}"),
-        }
-    })?;
-    let Some(current_version) =
-        current_stable_app_version(current_app_manifest, current_app_installer)?
-    else {
-        return Ok(());
+    let manifest = current_app_manifest
+        .map(current_stable_app_manifest)
+        .transpose()?;
+    let installer = current_app_installer
+        .map(current_stable_app_installer_version)
+        .transpose()?;
+    let app = manifest.as_ref().map(AppUpdateManifest::version);
+    let (current_version, source) = match (app, installer.as_ref()) {
+        (Some(app), Some(installer)) if installer > app => (installer, "installer"),
+        (Some(app), _) => (app, "app manifest"),
+        (None, Some(installer)) => (installer, "installer"),
+        (None, None) => return Ok(()),
     };
 
-    if candidate_version < current_version.version {
+    let candidate_version = &first_record.version;
+    if candidate_version < current_version {
         return Err(crate::ReleaseError::InvalidPublicationInput {
-            path: first_record.path().to_string(),
+            path: first_record.path.to_string(),
             reason: format!(
-                "candidate app version `{candidate_version}` must not be older than current stable {} `{}`",
-                current_version.source, current_version.version
+                "candidate app version `{candidate_version}` must not be older than current stable {source} `{current_version}`"
             ),
         });
     }
-    if let Some(current_app_manifest) = current_app_manifest {
-        validate_app_release_continuity(records, current_app_manifest, &request.drop_platforms)?;
-        if candidate_version == current_version.version {
-            validate_equal_version_helper_update(records, current_app_manifest, &request.base_url)?;
+    if let Some(ref manifest) = manifest {
+        validate_app_release_continuity(records, path, manifest, &request.drop_platforms)?;
+        if candidate_version == current_version {
+            validate_equal_version_helper_update(records, path, manifest, &request.base_url)?;
         }
     }
 
@@ -263,20 +184,14 @@ fn validate_candidate_against_current(
 fn validate_app_release_continuity(
     records: &[AppReleaseRecord],
     current_app_manifest: &Utf8Path,
+    current_manifest: &AppUpdateManifest,
     drop_platforms: &[TargetPlatform],
 ) -> crate::Result<()> {
-    let current_json = read_to_string(current_app_manifest)?;
-    let current_manifest = AppUpdateManifest::parse_strict(&current_json).map_err(|error| {
-        crate::ReleaseError::InvalidPublicationInput {
-            path: current_app_manifest.to_string(),
-            reason: format!("failed to parse current stable app manifest: {error}"),
-        }
-    })?;
     let dropped_platforms = current_manifest
         .assets()
         .iter()
         .map(|asset| asset.platform())
-        .filter(|platform| !records.iter().any(|record| record.platform() == *platform))
+        .filter(|platform| !records.iter().any(|record| record.platform == *platform))
         .collect::<Vec<_>>();
     if let Some(platform) = drop_platforms
         .iter()
@@ -306,32 +221,28 @@ fn validate_app_release_continuity(
         let Some(current_asset) = current_manifest
             .assets()
             .iter()
-            .find(|asset| asset.platform() == record.platform())
+            .find(|asset| asset.platform() == record.platform)
         else {
             continue;
         };
         let current_helper = current_asset.helper();
-        let candidate_helper_version = app_update::parse_version(record.helper().version())
-            .map_err(|error| crate::ReleaseError::InvalidPublicationInput {
-                path: record.path().to_string(),
-                reason: format!("failed to parse candidate helper version: {error}"),
-            })?;
-        if candidate_helper_version < *current_helper.version() {
+        if record.helper_version < *current_helper.version() {
             return Err(crate::ReleaseError::InvalidPublicationInput {
-                path: record.path().to_string(),
+                path: record.path.to_string(),
                 reason: format!(
-                    "candidate helper version `{candidate_helper_version}` must not be older than current stable `{}`",
+                    "candidate helper version `{}` must not be older than current stable `{}`",
+                    record.helper_version,
                     current_helper.version()
                 ),
             });
         }
-        if candidate_helper_version == *current_helper.version()
-            && (record.helper().protocol_version() != current_helper.protocol_version()
-                || record.helper().sha256() != current_helper.download.sha256.as_str()
-                || record.helper().size() != current_helper.download.size)
+        if record.helper_version == *current_helper.version()
+            && (record.helper_protocol_version != current_helper.protocol_version()
+                || record.helper.sha256.as_str() != current_helper.download.sha256.as_str()
+                || record.helper.size != current_helper.download.size)
         {
             return Err(crate::ReleaseError::InvalidPublicationInput {
-                path: record.path().to_string(),
+                path: record.path.to_string(),
                 reason: "an existing helper version must keep its published protocol, checksum, and size"
                     .to_string(),
             });
@@ -344,17 +255,11 @@ fn validate_app_release_continuity(
 fn validate_equal_version_helper_update(
     records: &[AppReleaseRecord],
     current_app_manifest: &Utf8Path,
+    current_manifest: &AppUpdateManifest,
     base_url: &str,
 ) -> crate::Result<()> {
-    let current_json = read_to_string(current_app_manifest)?;
-    let current_manifest = AppUpdateManifest::parse_strict(&current_json).map_err(|error| {
-        crate::ReleaseError::InvalidPublicationInput {
-            path: current_app_manifest.to_string(),
-            reason: format!("failed to parse current stable app manifest: {error}"),
-        }
-    })?;
     if records.first().is_some_and(|record| {
-        record.minimum_pv_version() != current_manifest.minimum_pv_version().as_str()
+        record.minimum_pv_version.as_str() != current_manifest.minimum_pv_version().as_str()
     }) {
         return Err(crate::ReleaseError::InvalidPublicationInput {
             path: current_app_manifest.to_string(),
@@ -363,44 +268,38 @@ fn validate_equal_version_helper_update(
     }
     for record in records {
         let current_asset = current_manifest
-            .select_platform(record.platform())
+            .select_platform(record.platform)
             .map_err(|error| crate::ReleaseError::InvalidPublicationInput {
                 path: current_app_manifest.to_string(),
                 reason: format!(
                     "current stable app manifest has no matching {} asset: {error}",
-                    record.platform().as_str()
+                    record.platform.as_str()
                 ),
             })?;
-        if record.sha256() != current_asset.download.sha256.as_str()
-            || record.size() != current_asset.download.size
-            || current_asset.download.url != crate::app::artifact_url(base_url, record.object_key())
+        if record.binary.sha256.as_str() != current_asset.download.sha256.as_str()
+            || record.binary.size != current_asset.download.size
+            || current_asset.download.url != artifact_url(base_url, &record.binary.object_key)
         {
             return Err(crate::ReleaseError::InvalidPublicationInput {
-                path: record.path().to_string(),
+                path: record.path.to_string(),
                 reason: format!(
                     "equal-version app publication must preserve the current {} app asset",
-                    record.platform().as_str()
+                    record.platform.as_str()
                 ),
             });
         }
         let current_helper = current_asset.helper();
-        let candidate_helper_version = app_update::parse_version(record.helper().version())
-            .map_err(|error| crate::ReleaseError::InvalidPublicationInput {
-                path: record.path().to_string(),
-                reason: format!("failed to parse candidate helper version: {error}"),
-            })?;
-        if record.helper().protocol_version() != current_helper.protocol_version() {
+        if record.helper_protocol_version != current_helper.protocol_version() {
             return Err(crate::ReleaseError::InvalidPublicationInput {
-                path: record.path().to_string(),
+                path: record.path.to_string(),
                 reason: "a helper protocol change requires a newer app version".to_string(),
             });
         }
-        if candidate_helper_version == *current_helper.version()
-            && current_helper.download.url
-                != crate::app::artifact_url(base_url, record.helper().object_key())
+        if record.helper_version == *current_helper.version()
+            && current_helper.download.url != artifact_url(base_url, &record.helper.object_key)
         {
             return Err(crate::ReleaseError::InvalidPublicationInput {
-                path: record.path().to_string(),
+                path: record.path.to_string(),
                 reason: "an existing helper version must keep its published object key".to_string(),
             });
         }
@@ -409,55 +308,16 @@ fn validate_equal_version_helper_update(
     Ok(())
 }
 
-struct CurrentStableAppVersion {
-    version: PvVersion,
-    source: &'static str,
-}
-
-fn current_stable_app_version(
-    current_app_manifest: Option<&Utf8Path>,
-    current_app_installer: Option<&Utf8Path>,
-) -> crate::Result<Option<CurrentStableAppVersion>> {
-    let mut current_version = None;
-    if let Some(current_app_manifest) = current_app_manifest {
-        let version = current_stable_app_manifest_version(current_app_manifest)?;
-        record_current_stable_app_version(&mut current_version, version, "app manifest");
-    }
-
-    if let Some(current_app_installer) = current_app_installer {
-        let version = current_stable_app_installer_version(current_app_installer)?;
-        record_current_stable_app_version(&mut current_version, version, "installer");
-    }
-
-    Ok(current_version)
-}
-
-fn record_current_stable_app_version(
-    current_version: &mut Option<CurrentStableAppVersion>,
-    version: PvVersion,
-    source: &'static str,
-) {
-    let should_replace = current_version
-        .as_ref()
-        .map(|current_version| version > current_version.version)
-        .unwrap_or(true);
-    if should_replace {
-        *current_version = Some(CurrentStableAppVersion { version, source });
-    }
-}
-
-fn current_stable_app_manifest_version(
+fn current_stable_app_manifest(
     current_app_manifest: &Utf8Path,
-) -> crate::Result<PvVersion> {
+) -> crate::Result<AppUpdateManifest> {
     let current_json = read_to_string(current_app_manifest)?;
-    let current_manifest = AppUpdateManifest::parse_strict(&current_json).map_err(|error| {
+    AppUpdateManifest::parse_strict(&current_json).map_err(|error| {
         crate::ReleaseError::InvalidPublicationInput {
             path: current_app_manifest.to_string(),
             reason: format!("failed to parse current stable app manifest: {error}"),
         }
-    })?;
-
-    Ok(current_manifest.version().clone())
+    })
 }
 
 fn current_stable_app_installer_version(
@@ -484,203 +344,6 @@ fn installer_version_line(line: &str) -> Option<&str> {
     value.strip_prefix('\'')?.strip_suffix('\'')
 }
 
-fn validate_app_binary_object_key(object_key: &str) -> crate::Result<()> {
-    validate_not_managed_resource_key(object_key)?;
-    if object_key.starts_with("pv/") {
-        Ok(())
-    } else {
-        Err(crate::ReleaseError::InvalidPublicationInput {
-            path: object_key.to_string(),
-            reason: "app binary object key must be under `pv/`".to_string(),
-        })
-    }
-}
-
-fn validate_app_record_object_key(object_key: &str) -> crate::Result<()> {
-    validate_not_managed_resource_key(object_key)?;
-    if object_key.starts_with("pv/records/") {
-        Ok(())
-    } else {
-        Err(crate::ReleaseError::InvalidPublicationInput {
-            path: object_key.to_string(),
-            reason: "app record object key must be under `pv/records/`".to_string(),
-        })
-    }
-}
-
-fn validate_not_managed_resource_key(object_key: &str) -> crate::Result<()> {
-    if object_key == "manifest.json"
-        || object_key.starts_with("resources/")
-        || object_key.starts_with("records/")
-        || object_key.starts_with("revocations/")
-    {
-        Err(crate::ReleaseError::InvalidPublicationInput {
-            path: object_key.to_string(),
-            reason: "app publication object key is reserved for Managed Resource publication"
-                .to_string(),
-        })
-    } else {
-        Ok(())
-    }
-}
-
-fn validate_app_publication_object_keys(
-    candidates: &[AppPublicationCandidate],
-    versioned_app_manifest_key: &str,
-    versioned_installer_key: &str,
-) -> crate::Result<()> {
-    let mut seen = BTreeMap::new();
-    for candidate in candidates {
-        record_app_publication_object_key(
-            &mut seen,
-            &candidate.binary_object_key,
-            "app binary records",
-        )?;
-        record_app_publication_object_key(
-            &mut seen,
-            &candidate.helper_object_key,
-            "privileged helper records",
-        )?;
-        record_app_publication_object_key(
-            &mut seen,
-            &candidate.record_object_key,
-            "app release records",
-        )?;
-    }
-
-    record_app_publication_object_key(
-        &mut seen,
-        versioned_app_manifest_key,
-        "versioned app manifest",
-    )?;
-    record_app_publication_object_key(&mut seen, versioned_installer_key, "versioned installer")?;
-    record_app_publication_object_key(&mut seen, STABLE_APP_MANIFEST_KEY, "stable app manifest")?;
-    record_app_publication_object_key(&mut seen, STABLE_INSTALLER_KEY, "stable installer")
-}
-
-fn record_app_publication_object_key(
-    seen: &mut BTreeMap<String, String>,
-    object_key: &str,
-    purpose: &str,
-) -> crate::Result<()> {
-    validate_not_managed_resource_key(object_key)?;
-    if let Some(existing) = seen.insert(object_key.to_string(), purpose.to_string()) {
-        let reason = if existing == "app binary records" && purpose == "app binary records" {
-            "app publication object key collides between app binary records".to_string()
-        } else {
-            format!("app publication object key collides between `{existing}` and `{purpose}`")
-        };
-        Err(crate::ReleaseError::InvalidPublicationInput {
-            path: object_key.to_string(),
-            reason,
-        })
-    } else {
-        Ok(())
-    }
-}
-
-fn validate_app_publication_local_paths(
-    candidates: &[AppPublicationCandidate],
-    versioned_app_manifest_key: &str,
-    versioned_installer_key: &str,
-) -> crate::Result<()> {
-    let mut seen = BTreeMap::new();
-    for candidate in candidates {
-        record_app_publication_local_path(
-            &mut seen,
-            candidate.binary_local_path.as_str(),
-            "app binary",
-        )?;
-        record_app_publication_local_path(
-            &mut seen,
-            candidate.helper_local_path.as_str(),
-            "privileged helper",
-        )?;
-        record_app_publication_local_path(
-            &mut seen,
-            candidate.record_local_path.as_str(),
-            "app release record",
-        )?;
-    }
-
-    for (local_path, purpose) in [
-        (versioned_app_manifest_key, "versioned app manifest"),
-        (versioned_installer_key, "versioned installer"),
-        (STABLE_APP_MANIFEST_KEY, "stable app manifest"),
-        (STABLE_INSTALLER_KEY, "stable installer"),
-        ("publication-plan.json", "publication plan"),
-    ] {
-        record_app_publication_local_path(&mut seen, local_path, purpose)?;
-    }
-
-    Ok(())
-}
-
-fn record_app_publication_local_path(
-    seen: &mut BTreeMap<String, String>,
-    local_path: &str,
-    purpose: &str,
-) -> crate::Result<()> {
-    if let Some(existing) = seen.insert(local_path.to_string(), purpose.to_string()) {
-        Err(crate::ReleaseError::InvalidPublicationInput {
-            path: local_path.to_string(),
-            reason: format!(
-                "app publication local path collides between `{existing}` and `{purpose}`"
-            ),
-        })
-    } else {
-        Ok(())
-    }
-}
-
-fn app_publication_plan(
-    candidates: &[AppPublicationCandidate],
-    versioned_app_manifest_key: &str,
-    versioned_installer_key: &str,
-) -> AppPublicationPlan {
-    let mut immutable_uploads = candidates
-        .iter()
-        .flat_map(|candidate| {
-            [
-                AppPublicationPlanObject {
-                    local_path: candidate.binary_local_path.to_string(),
-                    object_key: candidate.binary_object_key.clone(),
-                },
-                AppPublicationPlanObject {
-                    local_path: candidate.helper_local_path.to_string(),
-                    object_key: candidate.helper_object_key.clone(),
-                },
-                AppPublicationPlanObject {
-                    local_path: candidate.record_local_path.to_string(),
-                    object_key: candidate.record_object_key.clone(),
-                },
-            ]
-        })
-        .collect::<Vec<_>>();
-    immutable_uploads.extend([
-        AppPublicationPlanObject {
-            local_path: versioned_app_manifest_key.to_string(),
-            object_key: versioned_app_manifest_key.to_string(),
-        },
-        AppPublicationPlanObject {
-            local_path: versioned_installer_key.to_string(),
-            object_key: versioned_installer_key.to_string(),
-        },
-    ]);
-
-    AppPublicationPlan {
-        immutable_uploads,
-        stable_app_manifest: AppPublicationPlanObject {
-            local_path: STABLE_APP_MANIFEST_KEY.to_string(),
-            object_key: STABLE_APP_MANIFEST_KEY.to_string(),
-        },
-        stable_installer: AppPublicationPlanObject {
-            local_path: STABLE_INSTALLER_KEY.to_string(),
-            object_key: STABLE_INSTALLER_KEY.to_string(),
-        },
-    }
-}
-
 fn versioned_generated_key(source_run_id: &str, file_name: &str) -> String {
     format!("pv/manifests/runs/{source_run_id}/{file_name}")
 }
@@ -701,26 +364,23 @@ fn validate_source_run_id(source_run_id: &str) -> crate::Result<()> {
     Ok(())
 }
 
-fn verify_artifact(
-    path: &Utf8Path,
-    expected_size: u64,
-    expected_sha256: &str,
-) -> crate::Result<()> {
-    let (sha256, size) = digest_and_size(path)?;
-    if size != expected_size {
+fn verified_binary(root: &Utf8Path, binary: AppBinary) -> crate::Result<(Utf8PathBuf, String)> {
+    let path = root.join(&binary.object_key);
+    let (sha256, size) = digest_and_size(&path)?;
+    if size != binary.size {
         return Err(crate::ReleaseError::SizeMismatch {
             path: path.to_string(),
-            expected: expected_size,
+            expected: binary.size,
             actual: size,
         });
     }
-    if sha256 != expected_sha256 {
+    if sha256 != binary.sha256.as_str() {
         return Err(crate::ReleaseError::ChecksumMismatch {
             path: path.to_string(),
-            expected: expected_sha256.to_string(),
+            expected: binary.sha256.as_str().to_string(),
             actual: sha256,
         });
     }
 
-    Ok(())
+    Ok((path, binary.object_key))
 }

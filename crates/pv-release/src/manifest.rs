@@ -1,4 +1,5 @@
 use crate::files::write;
+use crate::validation::artifact_url;
 use camino::Utf8Path;
 use resources::{ArtifactManifest, PvVersion, ResourceName, TrackName};
 use serde::Serialize;
@@ -25,19 +26,22 @@ pub fn generate_manifest_file_with_defaults(
         Some(path) => ManifestDefaults::load(path)?,
         None => ManifestDefaults::empty(),
     };
-    let manifest =
-        generate_manifest_json_with_defaults(&records, &revocations, &defaults, base_url)?;
+    let (manifest, _) = generate_manifest(&records, &revocations, &defaults, base_url)?;
 
     write(output, &manifest)
 }
 
-pub fn generate_manifest_json_with_defaults(
+pub(crate) fn generate_manifest(
     records: &[ReleaseRecord],
     revocations: &[RevocationRecord],
     defaults: &ManifestDefaults,
     base_url: &str,
-) -> crate::Result<String> {
-    let Some(highest_minimum) = records.iter().map(ReleaseRecord::minimum_pv_version).max() else {
+) -> crate::Result<(String, ArtifactManifest)> {
+    let Some(highest_minimum) = records
+        .iter()
+        .map(|record| &record.minimum_pv_version)
+        .max()
+    else {
         return Err(crate::ReleaseError::GeneratedManifestInvalid {
             reason: "release records must not be empty".to_string(),
         });
@@ -78,9 +82,9 @@ pub fn generate_manifest_json_with_defaults(
             base_url,
         );
         grouped
-            .entry(record.resource().clone())
+            .entry(record.resource.clone())
             .or_default()
-            .entry(record.track().clone())
+            .entry(record.track.clone())
             .or_default()
             .push(artifact);
     }
@@ -101,13 +105,13 @@ pub fn generate_manifest_json_with_defaults(
         }
     })?;
 
-    ArtifactManifest::parse_strict(&json).map_err(|error| {
+    let parsed = ArtifactManifest::parse_strict(&json).map_err(|error| {
         crate::ReleaseError::GeneratedManifestInvalid {
             reason: error.to_string(),
         }
     })?;
 
-    Ok(json)
+    Ok((json, parsed))
 }
 
 #[derive(Serialize)]
@@ -185,22 +189,22 @@ impl ManifestArtifactJson {
         base_url: &str,
     ) -> Self {
         Self {
-            artifact_version: record.artifact_version().as_str().to_string(),
-            minimum_pv_version: record.minimum_pv_version().as_str().to_string(),
-            upstream_version: record.upstream_version().to_string(),
-            pv_build_revision: record.pv_build_revision().to_string(),
-            platform: record.platform().as_str().to_string(),
+            artifact_version: record.artifact_version.as_str().to_string(),
+            minimum_pv_version: record.minimum_pv_version.as_str().to_string(),
+            upstream_version: record.upstream_version.clone(),
+            pv_build_revision: record.pv_build_revision.clone(),
+            platform: record.platform.as_str().to_string(),
             url: artifact_url(base_url, record.object_key()),
-            sha256: record.sha256().as_str().to_string(),
-            size: record.size(),
-            published_at: record.published_at_raw().to_string(),
+            sha256: record.sha256.as_str().to_string(),
+            size: record.size,
+            published_at: record.published_at_raw.clone(),
             php_extensions: record.php_extensions().to_vec(),
             provenance: record.provenance().clone(),
             revoked: revocation.is_some(),
-            revocation_reason: revocation.map(|revocation| revocation.reason().to_string()),
-            revoked_at: revocation.map(|revocation| revocation.revoked_at().to_string()),
+            revocation_reason: revocation.map(|revocation| revocation.reason.clone()),
+            revoked_at: revocation.map(|revocation| revocation.revoked_at_raw.clone()),
             replacement_artifact_version: revocation
-                .and_then(RevocationRecord::replacement_artifact_version)
+                .and_then(|revocation| revocation.replacement_artifact_version.as_ref())
                 .map(|artifact_version| artifact_version.as_str().to_string()),
         }
     }
@@ -209,10 +213,7 @@ impl ManifestArtifactJson {
 fn release_key(record: &ReleaseRecord) -> String {
     format!(
         "{}:{}:{}:{}",
-        record.resource(),
-        record.track(),
-        record.artifact_version(),
-        record.platform()
+        record.resource, record.track, record.artifact_version, record.platform
     )
 }
 
@@ -245,14 +246,6 @@ fn validate_replacement(
     } else {
         Ok(())
     }
-}
-
-fn artifact_url(base_url: &str, object_key: &str) -> String {
-    format!(
-        "{}/{}",
-        base_url.trim_end_matches('/'),
-        object_key.trim_start_matches('/')
-    )
 }
 
 fn default_track_for_resource(

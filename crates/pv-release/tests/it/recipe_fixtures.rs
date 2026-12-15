@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
-use pv_release::archive::validate_archive;
 use pv_release::record::load_release_records;
 use resources::ArtifactManifest;
 
@@ -57,7 +56,7 @@ fn recipe_fixture_generation_validates_archives_records_and_manifest() -> Result
     // Every archive unpacks into one folder named after its published file.
     for record in load_release_records(&records)? {
         let archive = archives.join(record.object_key());
-        let validation = validate_archive(&archive, record.license_files(), record.notice_files())?;
+        let validation = record.verify_archive(&archive)?;
         let archive_name = archive
             .file_name()
             .and_then(|name| name.strip_suffix(".tar.gz"))

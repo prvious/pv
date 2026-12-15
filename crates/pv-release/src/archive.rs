@@ -9,31 +9,19 @@ use tar::{Archive, Entry, EntryType};
 
 #[derive(Debug)]
 pub struct ArchiveValidation {
-    archive_path: Utf8PathBuf,
-    sha256: String,
-    size: u64,
+    pub(crate) archive_path: Utf8PathBuf,
+    pub(crate) sha256: String,
+    pub(crate) size: u64,
     root: String,
     regular_file_entries: BTreeSet<String>,
 }
 
 impl ArchiveValidation {
-    pub fn archive_path(&self) -> &Utf8Path {
-        &self.archive_path
-    }
-
-    pub fn sha256(&self) -> &str {
-        &self.sha256
-    }
-
-    pub fn size(&self) -> u64 {
-        self.size
-    }
-
     pub fn root(&self) -> &str {
         &self.root
     }
 
-    pub fn has_regular_file(&self, path: &str) -> bool {
+    pub(crate) fn has_regular_file(&self, path: &str) -> bool {
         self.regular_file_entries.contains(path)
     }
 
@@ -156,8 +144,7 @@ pub fn validate_archive_for_record_file(
 ) -> crate::Result<()> {
     let json = read_to_string(record)?;
     let record = crate::record::ReleaseRecord::from_json(record, &json)?;
-    let validation = validate_archive(archive, record.license_files(), record.notice_files())?;
-    record.verify_archive(&validation)?;
+    let validation = record.verify_archive(archive)?;
     let Some(smoke_hook) = smoke_hook else {
         return Ok(());
     };
