@@ -16,13 +16,14 @@ use camino_tempfile::tempdir;
 use insta::{Settings, assert_debug_snapshot};
 use rusqlite::{Connection, TransactionBehavior, params};
 use state::testing::{
-    DEFAULT_MIGRATIONS, Migration, open_with_migrations, php_runtime_input, test_home,
+    DEFAULT_MIGRATIONS, Migration, open_with_migrations, php_runtime_input, project_input,
+    relink_input, rendered_project, test_home,
 };
 use state::{
     AppReleaseLayout, Database, EnvContextValues, HelperLifecycleLock, JobDiagnosticSubject,
-    JobStatus, JobsLock, LinkDiscoveredProjectInput, ManagedResourceDesiredState,
-    ManagedResourceTrackInstallInput, ManagedResourceTrackRemovalInput, PortOwner, PortRequest,
-    ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, ProjectMode, ProjectPhpRuntimeInput,
+    JobStatus, JobsLock, LinkDiscoveredProjectInput, LinkProjectInput, ManagedResourceDesiredState,
+    ManagedResourceTrackInstallInput, PortOwner, PortRequest, ProjectEnvObservedStatus,
+    ProjectEnvObservedWarningInput, ProjectMode, ProjectPhpRuntimeInput,
     ProjectReconciliationStateInput, ProjectRecord, PvPaths, RUNTIME_PORT_FALLBACK_END,
     ResourceAllocationInput, ResourceAllocationStatus, ResourceTrack, RuntimeLifecycleLock,
     RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock,
@@ -42,21 +43,9 @@ fn first_discovered_apply_and_setup_admission_commit_atomically() -> Result<()> 
         ProjectMode::ResourceOnly,
     ))?;
     let input = ProjectReconciliationStateInput {
-        proxy_port: None,
         setup_hook_log: Some(paths.project_hook_log(&project.id)),
-        project_id: project.id.clone(),
-        link: state::LinkProjectInput {
-            path: project.path.clone(),
-            original_path: project.original_path.clone(),
-            primary_hostname: "atomic.test".to_string(),
-            config_path: project.config_path.clone(),
-            desired_php_track: None,
-        },
-        mode: ProjectMode::ResourceOnly,
-        php_runtime: None,
-        env_status: ProjectEnvObservedStatus::Rendered,
-        env_message: Some("ready".to_string()),
-        env_warnings: Vec::new(),
+        env_message: Some("ready".to_owned()),
+        ..rendered_project(&project, "atomic.test", ProjectMode::ResourceOnly)
     };
     state::testing::transaction(&mut database, |transaction| {
         transaction.execute_batch(
@@ -108,21 +97,8 @@ fn first_discovered_apply_and_setup_admission_commit_atomically() -> Result<()> 
     // The same flag on an ordinary Project never admits daemon setup.
     let (_source, ordinary) =
         database.finalize_project_reconciliation(ProjectReconciliationStateInput {
-            proxy_port: None,
             setup_hook_log: Some(paths.project_hook_log(&source.id)),
-            project_id: source.id.clone(),
-            link: state::LinkProjectInput {
-                path: source.path.clone(),
-                original_path: source.original_path.clone(),
-                primary_hostname: "source.test".to_string(),
-                config_path: source.config_path.clone(),
-                desired_php_track: None,
-            },
-            mode: source.mode,
-            php_runtime: None,
-            env_status: ProjectEnvObservedStatus::Rendered,
-            env_message: None,
-            env_warnings: Vec::new(),
+            ..rendered_project(&source, "source.test", source.mode)
         })?;
     assert!(ordinary.is_none());
     assert_eq!(database.recent_jobs()?.len(), 1);
@@ -731,7 +707,7 @@ fn legacy_alias_rows_keep_reserving_their_hostnames() -> Result<()> {
     drop(old_database);
 
     let mut database = Database::open(&paths)?;
-    let collision = database.link_project(state::testing::project_input(
+    let collision = database.link_project(project_input(
         &tempdir.path().join("api"),
         "api.acme.test",
         None,
@@ -929,30 +905,29 @@ fn applied_migration_name_mismatches_are_reported() -> Result<()> {
 }
 
 #[test]
-fn managed_resource_tracks_record_desired_and_installed_batch_atomically() -> Result<()> {
+fn managed_resource_install_and_removal_batches_are_atomic() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let php_path = Utf8Path::new("/Users/example/.pv/resources/php/8.4/releases/8.4.8-pv1");
-    let frankenphp_path =
-        Utf8Path::new("/Users/example/.pv/resources/frankenphp/8.4/releases/8.4.8-pv1");
+    let pair = [
+        (
+            "php",
+            "/Users/example/.pv/resources/php/8.4/releases/8.4.8-pv1",
+        ),
+        (
+            "frankenphp",
+            "/Users/example/.pv/resources/frankenphp/8.4/releases/8.4.8-pv1",
+        ),
+    ]
+    .map(|(resource_name, path)| ManagedResourceTrackInstallInput {
+        resource_name,
+        track: "8.4",
+        installed_version: "8.4.8-pv1",
+        current_artifact_path: Utf8Path::new(path),
+    });
+    database.record_managed_resource_tracks_desired_and_installed(&pair)?;
+    let installed = database.managed_resource_tracks()?;
 
-    database.record_managed_resource_tracks_desired_and_installed(&[
-        ManagedResourceTrackInstallInput {
-            resource_name: "php",
-            track: "8.4",
-            installed_version: "8.4.8-pv1",
-            current_artifact_path: php_path,
-        },
-        ManagedResourceTrackInstallInput {
-            resource_name: "frankenphp",
-            track: "8.4",
-            installed_version: "8.4.8-pv1",
-            current_artifact_path: frankenphp_path,
-        },
-    ])?;
-    let installed_tracks = database.managed_resource_tracks()?;
-
-    let result = database.record_managed_resource_tracks_desired_and_installed(&[
+    let install = database.record_managed_resource_tracks_desired_and_installed(&[
         ManagedResourceTrackInstallInput {
             resource_name: "redis",
             track: "7.2",
@@ -970,102 +945,70 @@ fn managed_resource_tracks_record_desired_and_installed_batch_atomically() -> Re
             ),
         },
     ]);
-    let tracks_after_invalid_batch = database.managed_resource_tracks()?;
+    assert!(
+        matches!(install, Err(StateError::ReservedConcreteTrack { track }) if track == "latest")
+    );
+    assert_eq!(database.managed_resource_tracks()?, installed);
 
-    assert!(matches!(
-        result,
-        Err(StateError::ReservedConcreteTrack { track }) if track == "latest"
-    ));
-    let _settings = state_snapshot_settings().bind_to_scope();
-    assert_debug_snapshot!((installed_tracks, tracks_after_invalid_batch));
+    let php = ResourceTrack::new("php", "8.4");
+    let removal = database.record_managed_resource_tracks_removal_intent(
+        &[php.clone(), ResourceTrack::new("frankenphp", "latest")],
+        true,
+        true,
+    );
+    assert!(
+        matches!(removal, Err(StateError::ReservedConcreteTrack { track }) if track == "latest")
+    );
+    assert_eq!(database.managed_resource_tracks()?, installed);
 
-    Ok(())
-}
-
-#[test]
-fn managed_resource_installed_update_preserves_removed_desired_state() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    let mut database = Database::open(&paths)?;
-
-    database.record_managed_resource_track_desired(
-        "redis",
-        "7.2",
-        ManagedResourceDesiredState::Removed,
-    )?;
-    let record = database.record_managed_resource_track_installed(
-        "redis",
-        "7.2",
-        "7.2.5-pv1",
-        Utf8Path::new("/Users/example/.pv/resources/redis/7.2/releases/7.2.5-pv1"),
-    )?;
-
-    assert_eq!(record.desired_state, ManagedResourceDesiredState::Removed);
-    assert_eq!(record.installed_version.as_deref(), Some("7.2.5-pv1"));
-
-    Ok(())
-}
-
-#[test]
-fn managed_resource_tracks_record_removal_intents_batch_atomically() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    let mut database = Database::open(&paths)?;
-
-    database.record_managed_resource_tracks_desired_and_installed(&[
-        ManagedResourceTrackInstallInput {
-            resource_name: "php",
-            track: "8.4",
-            installed_version: "8.4.8-pv1",
-            current_artifact_path: Utf8Path::new(
-                "/Users/example/.pv/resources/php/8.4/releases/8.4.8-pv1",
-            ),
-        },
-        ManagedResourceTrackInstallInput {
-            resource_name: "frankenphp",
-            track: "8.4",
-            installed_version: "8.4.8-pv1",
-            current_artifact_path: Utf8Path::new(
-                "/Users/example/.pv/resources/frankenphp/8.4/releases/8.4.8-pv1",
-            ),
-        },
-    ])?;
-    let tracks_before_invalid_batch = database.managed_resource_tracks()?;
-
-    let result = database.record_managed_resource_tracks_removal_intent(&[
-        ManagedResourceTrackRemovalInput {
-            resource_name: "php",
-            track: "8.4",
-            prune: true,
-            force: true,
-        },
-        ManagedResourceTrackRemovalInput {
-            resource_name: "frankenphp",
-            track: "latest",
-            prune: true,
-            force: true,
-        },
-    ]);
-    let tracks_after_invalid_batch = database.managed_resource_tracks()?;
-    database.record_managed_resource_track_removal_intent("php", "8.4", true, true)?;
-    let tracks_with_removal_intent = database.managed_resource_tracks()?;
+    database.record_managed_resource_tracks_removal_intent(&[php], true, true)?;
+    let removed = database.managed_resource_tracks()?;
     database.record_managed_resource_track_desired(
         "php",
         "8.4",
         ManagedResourceDesiredState::Installed,
     )?;
-    let tracks_after_reinstall_intent = database.managed_resource_tracks()?;
-
-    assert!(matches!(
-        result,
-        Err(StateError::ReservedConcreteTrack { track }) if track == "latest"
-    ));
+    let reinstalled = database.managed_resource_tracks()?;
     let _settings = state_snapshot_settings().bind_to_scope();
-    assert_debug_snapshot!((
-        tracks_before_invalid_batch,
-        tracks_after_invalid_batch,
-        tracks_with_removal_intent,
-        tracks_after_reinstall_intent,
-    ));
+    assert_debug_snapshot!((installed, removed, reinstalled));
+    Ok(())
+}
 
+#[test]
+fn project_demand_and_artifact_rollback_preserve_an_explicit_removal() -> Result<()> {
+    let (_tempdir, paths) = test_home()?;
+    let mut database = Database::open(&paths)?;
+    let tracks = [ResourceTrack::new("redis", "7.2")];
+    let previous = ManagedResourceTrackInstallInput {
+        resource_name: "redis",
+        track: "7.2",
+        installed_version: "7.2.5-pv1",
+        current_artifact_path: Utf8Path::new(
+            "/Users/example/.pv/resources/redis/7.2/releases/7.2.5-pv1",
+        ),
+    };
+    database.record_managed_resource_tracks_removal_intent(&tracks, true, true)?;
+    let demand = database.record_managed_resource_tracks_desired(&tracks)?;
+    let active = database.record_managed_resource_track_installed(
+        "redis",
+        "7.2",
+        previous.installed_version,
+        previous.current_artifact_path,
+    )?;
+    for track in [&demand[0], &active] {
+        assert_eq!(track.desired_state, ManagedResourceDesiredState::Removed);
+        assert!(track.removal_prune && track.removal_force);
+    }
+    assert_eq!(
+        active.installed_version.as_deref(),
+        Some(previous.installed_version)
+    );
+    let reinstalled = database.record_managed_resource_tracks_desired_and_installed(&[previous])?;
+    assert_eq!(
+        reinstalled[0].desired_state,
+        ManagedResourceDesiredState::Installed
+    );
+    assert!(!reinstalled[0].removal_prune && !reinstalled[0].removal_force);
     Ok(())
 }
 
@@ -1295,7 +1238,7 @@ fn php_runtime_demand_is_exact_and_excludes_resource_only_projects() -> Result<(
     let beta_path = tempdir.path().join("beta");
     let beta = database
         .link_project_with_mode(
-            state::testing::project_input(&beta_path, "ignored.test", None),
+            project_input(&beta_path, "ignored.test", None),
             ProjectMode::ResourceOnly,
         )?
         .project;
@@ -1888,15 +1831,9 @@ fn held_worktrees_demand_no_php_worker_until_their_first_reconciliation() -> Res
         "feat",
         ProjectMode::Served,
     ))?;
-    let link = state::LinkProjectInput {
-        path: worktree.path.clone(),
-        original_path: worktree.path.clone(),
-        primary_hostname: "acme-feat.test".to_string(),
-        config_path: worktree.config_path.clone(),
-        desired_php_track: Some("8.4".to_string()),
-    };
+    let link = relink_input(&worktree, "acme-feat.test", Some("8.4"));
     // A relink, as `pv link` in the worktree does, records a PHP track before any reconciliation.
-    database.link_project(link.clone())?;
+    database.link_project(link)?;
     let held = (
         database.held_project_ids()?,
         database.php_runtime_is_demanded("8.4")?,
@@ -1905,15 +1842,8 @@ fn held_worktrees_demand_no_php_worker_until_their_first_reconciliation() -> Res
     for _ in 0..2 {
         let (_project, setup_job) =
             database.finalize_project_reconciliation(ProjectReconciliationStateInput {
-                proxy_port: None,
-                setup_hook_log: None,
-                project_id: worktree.id.clone(),
-                link: link.clone(),
-                mode: ProjectMode::Served,
                 php_runtime: Some(php_runtime_input("8.4", &[])),
-                env_status: ProjectEnvObservedStatus::Rendered,
-                env_message: None,
-                env_warnings: Vec::new(),
+                ..rendered_project(&worktree, "acme-feat.test", ProjectMode::Served)
             })?;
         assert!(setup_job.is_none());
     }
@@ -2210,16 +2140,8 @@ fn linked_projects_preserve_ids_and_refresh_hostnames() -> Result<()> {
     let project_path = tempdir.path().join("acme");
     let _config_path = project_path.join("pv.yml");
 
-    let created = database.link_project(state::testing::project_input(
-        &project_path,
-        "acme.test",
-        Some("8.4"),
-    ))?;
-    let updated = database.link_project(state::testing::project_input(
-        &project_path,
-        "store.test",
-        Some("8.3"),
-    ))?;
+    let created = database.link_project(project_input(&project_path, "acme.test", Some("8.4")))?;
+    let updated = database.link_project(project_input(&project_path, "store.test", Some("8.3")))?;
 
     assert_eq!(created.project.id, updated.project.id);
     let mut settings = state_snapshot_settings();
@@ -2237,23 +2159,13 @@ fn linked_projects_assign_immutable_slugs_and_persist_serving_mode() -> Result<(
     let first_path = tempdir.path().join("first/Appointment");
     let second_path = tempdir.path().join("second/Appointment");
 
-    let first = database.link_project(state::testing::project_input(
-        &first_path,
-        "appointment.test",
-        None,
-    ))?;
+    let first = database.link_project(project_input(&first_path, "appointment.test", None))?;
     let second = database.link_project_with_mode(
-        state::testing::project_input(&second_path, "ignored.test", None),
+        project_input(&second_path, "ignored.test", None),
         ProjectMode::ResourceOnly,
     )?;
     let second_relinked = database.link_project_with_mode(
-        state::LinkProjectInput {
-            path: second_path.clone(),
-            original_path: second_path,
-            primary_hostname: "another-ignored.test".to_string(),
-            config_path: second.project.config_path.clone(),
-            desired_php_track: None,
-        },
+        relink_input(&second.project, "another-ignored.test", None),
         ProjectMode::ResourceOnly,
     )?;
 
@@ -2279,13 +2191,7 @@ fn linked_projects_assign_immutable_slugs_and_persist_serving_mode() -> Result<(
     );
 
     let first_disabled = database.link_project_with_mode(
-        state::LinkProjectInput {
-            path: first.project.path.clone(),
-            original_path: first.project.original_path.clone(),
-            primary_hostname: "ignored.test".to_string(),
-            config_path: first.project.config_path.clone(),
-            desired_php_track: None,
-        },
+        relink_input(&first.project, "ignored.test", None),
         ProjectMode::ResourceOnly,
     )?;
     assert_eq!(first_disabled.project.slug, first.project.slug);
@@ -2297,13 +2203,7 @@ fn linked_projects_assign_immutable_slugs_and_persist_serving_mode() -> Result<(
     assert!(database.project_by_hostname("appointment.test")?.is_some());
 
     let second_enabled = database.link_project_with_mode(
-        state::LinkProjectInput {
-            path: second.project.path.clone(),
-            original_path: second.project.original_path.clone(),
-            primary_hostname: "appointment-1.test".to_string(),
-            config_path: second.project.config_path.clone(),
-            desired_php_track: None,
-        },
+        relink_input(&second.project, "appointment-1.test", None),
         ProjectMode::Served,
     )?;
     assert_eq!(second_enabled.project.slug, second.project.slug);
@@ -2319,16 +2219,10 @@ fn linked_projects_assign_immutable_slugs_and_persist_serving_mode() -> Result<(
         .path()
         .join("long-second")
         .join(&maximum_length_name);
-    let long_first = database.link_project(state::testing::project_input(
-        &long_first_path,
-        "long-first.test",
-        None,
-    ))?;
-    let long_second = database.link_project(state::testing::project_input(
-        &long_second_path,
-        "long-second.test",
-        None,
-    ))?;
+    let long_first =
+        database.link_project(project_input(&long_first_path, "long-first.test", None))?;
+    let long_second =
+        database.link_project(project_input(&long_second_path, "long-second.test", None))?;
     assert_eq!(long_first.project.slug, maximum_length_name);
     assert_eq!(long_second.project.slug, format!("{}-1", "a".repeat(61)));
 
@@ -2378,22 +2272,10 @@ fn project_reconciliation_finalization_rolls_back_gateway_state_on_failure() -> 
         Ok(())
     })?;
 
-    let result = database.finalize_project_reconciliation(state::ProjectReconciliationStateInput {
-        proxy_port: None,
-        setup_hook_log: None,
-        project_id: project.id.clone(),
-        link: state::LinkProjectInput {
-            path: project.path.clone(),
-            original_path: project.original_path.clone(),
-            primary_hostname: "ignored.test".to_string(),
-            config_path: project.config_path.clone(),
-            desired_php_track: None,
-        },
-        mode: ProjectMode::ResourceOnly,
+    let result = database.finalize_project_reconciliation(ProjectReconciliationStateInput {
         php_runtime: Some(php_runtime_input("8.3", &[])),
-        env_status: ProjectEnvObservedStatus::Rendered,
-        env_message: Some("rendered Project env".to_string()),
-        env_warnings: Vec::new(),
+        env_message: Some("rendered Project env".to_owned()),
+        ..rendered_project(&project, "ignored.test", ProjectMode::ResourceOnly)
     });
     let after_failure = database
         .project_by_id(&project.id)?
@@ -2412,7 +2294,7 @@ fn project_reconciliation_finalization_rolls_back_gateway_state_on_failure() -> 
 fn project_php_runtime_extensions_round_trip_through_state() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let project = database.link_project(state::testing::project_input(
+    let project = database.link_project(project_input(
         &tempdir.path().join("acme"),
         "acme.test",
         Some("8.4"),
@@ -2490,7 +2372,7 @@ fn project_php_runtime_extensions_round_trip_through_state() -> Result<()> {
 fn project_php_runtime_rejects_non_identity_loaded_extensions() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let project = database.link_project(state::testing::project_input(
+    let project = database.link_project(project_input(
         &tempdir.path().join("acme"),
         "acme.test",
         Some("8.4"),
@@ -2520,11 +2402,7 @@ fn linked_project_scalar_php_update_clears_runtime_extensions() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let project_path = tempdir.path().join("acme");
-    let project = database.link_project(state::testing::project_input(
-        &project_path,
-        "acme.test",
-        Some("8.4"),
-    ))?;
+    let project = database.link_project(project_input(&project_path, "acme.test", Some("8.4")))?;
 
     database.replace_project_php_runtime(
         &project.project.id,
@@ -2536,11 +2414,7 @@ fn linked_project_scalar_php_update_clears_runtime_extensions() -> Result<()> {
         }),
     )?;
 
-    let updated = database.link_project(state::testing::project_input(
-        &project_path,
-        "acme.test",
-        Some("8.3"),
-    ))?;
+    let updated = database.link_project(project_input(&project_path, "acme.test", Some("8.3")))?;
 
     assert_eq!(updated.project.php_runtime.track.as_deref(), Some("8.3"));
     assert!(updated.project.php_runtime.requested_extensions.is_empty());
@@ -2557,12 +2431,9 @@ fn linked_projects_store_original_and_canonical_paths() -> Result<()> {
     let original_path = tempdir.path().join("work").join("..").join("linked-acme");
     let canonical_path = tempdir.path().join("real-acme");
 
-    let created = database.link_project(state::LinkProjectInput {
-        path: canonical_path.clone(),
+    let created = database.link_project(LinkProjectInput {
         original_path: original_path.clone(),
-        primary_hostname: "acme.test".to_string(),
-        config_path: canonical_path.join("pv.yml"),
-        desired_php_track: None,
+        ..project_input(&canonical_path, "acme.test", None)
     })?;
     let resolved = database
         .project_by_path(&canonical_path)?
@@ -2580,48 +2451,37 @@ fn link_project_rejects_invalid_input_shapes() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
 
+    let valid = project_input(&tempdir.path().join("acme"), "acme.test", None);
     assert!(matches!(
-        database.link_project(state::LinkProjectInput {
+        database.link_project(LinkProjectInput {
             path: "relative".into(),
-            original_path: tempdir.path().join("acme"),
-            primary_hostname: "acme.test".to_string(),
-            config_path: tempdir.path().join("acme/pv.yml"),
-            desired_php_track: None,
+            ..valid.clone()
         }),
-        Err(state::StateError::InvalidProjectPath { kind: "path", .. })
+        Err(StateError::InvalidProjectPath { kind: "path", .. })
     ));
     assert!(matches!(
-        database.link_project(state::LinkProjectInput {
-            path: tempdir.path().join("acme"),
+        database.link_project(LinkProjectInput {
             original_path: "relative".into(),
-            primary_hostname: "acme.test".to_string(),
-            config_path: tempdir.path().join("acme/pv.yml"),
-            desired_php_track: None,
+            ..valid.clone()
         }),
-        Err(state::StateError::InvalidProjectPath {
+        Err(StateError::InvalidProjectPath {
             kind: "original path",
             ..
         })
     ));
     assert!(matches!(
-        database.link_project(state::LinkProjectInput {
-            path: tempdir.path().join("acme"),
-            original_path: tempdir.path().join("acme"),
-            primary_hostname: "Acme.test".to_string(),
-            config_path: tempdir.path().join("acme/pv.yml"),
-            desired_php_track: None,
+        database.link_project(LinkProjectInput {
+            primary_hostname: "Acme.test".to_owned(),
+            ..valid.clone()
         }),
-        Err(state::StateError::InvalidProjectHostname { hostname, .. }) if hostname == "Acme.test"
+        Err(StateError::InvalidProjectHostname { hostname, .. }) if hostname == "Acme.test"
     ));
     assert!(matches!(
-        database.link_project(state::LinkProjectInput {
-            path: tempdir.path().join("acme"),
-            original_path: tempdir.path().join("acme"),
-            primary_hostname: "acme.test".to_string(),
-            config_path: tempdir.path().join("acme/pv.yml"),
+        database.link_project(LinkProjectInput {
             desired_php_track: Some(String::new()),
+            ..valid
         }),
-        Err(state::StateError::InvalidProjectTrack { track }) if track.is_empty()
+        Err(StateError::InvalidProjectTrack { track }) if track.is_empty()
     ));
 
     Ok(())
@@ -2632,17 +2492,17 @@ fn linked_project_hostname_collisions_are_rejected() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
 
-    let first = database.link_project(state::testing::project_input(
+    let first = database.link_project(project_input(
         &tempdir.path().join("acme"),
         "acme.test",
         None,
     ))?;
-    let subdomain = database.link_project(state::testing::project_input(
+    let subdomain = database.link_project(project_input(
         &tempdir.path().join("api"),
         "api.acme.test",
         None,
     ))?;
-    let collision = database.link_project(state::testing::project_input(
+    let collision = database.link_project(project_input(
         &tempdir.path().join("other"),
         "acme.test",
         None,
@@ -2665,12 +2525,12 @@ fn linked_project_primary_hostname_validation_checks_other_projects() -> Result<
     let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
 
-    let first = database.link_project(state::testing::project_input(
+    let first = database.link_project(project_input(
         &tempdir.path().join("acme"),
         "acme.test",
         None,
     ))?;
-    let second = database.link_project(state::testing::project_input(
+    let second = database.link_project(project_input(
         &tempdir.path().join("other"),
         "other.test",
         None,
@@ -2699,20 +2559,8 @@ fn nearest_project_resolution_prefers_nested_projects() -> Result<()> {
     let nested_path = parent_path.join("packages/admin");
     let nested_child_path = nested_path.join("src");
 
-    database.link_project(state::LinkProjectInput {
-        path: parent_path.clone(),
-        original_path: parent_path,
-        primary_hostname: "acme.test".to_string(),
-        config_path: tempdir.path().join("acme/pv.yml"),
-        desired_php_track: None,
-    })?;
-    let nested = database.link_project(state::LinkProjectInput {
-        path: nested_path.clone(),
-        original_path: nested_path,
-        primary_hostname: "admin.acme.test".to_string(),
-        config_path: tempdir.path().join("acme/packages/admin/pv.yml"),
-        desired_php_track: None,
-    })?;
+    database.link_project(project_input(&parent_path, "acme.test", None))?;
+    let nested = database.link_project(project_input(&nested_path, "admin.acme.test", None))?;
 
     let resolved = database
         .nearest_project_for_path(&nested_child_path)?
@@ -2745,7 +2593,7 @@ fn nearest_project_resolution_stops_at_the_git_checkout() -> Result<()> {
         (&member, "api.acme.test"),
         (&unversioned, "notes.test"),
     ] {
-        database.link_project(state::testing::project_input(path, hostname, None))?;
+        database.link_project(project_input(path, hostname, None))?;
     }
     let resolve = |database: &Database, path: &Utf8Path| -> Result<Option<String>> {
         Ok(database
@@ -2764,11 +2612,7 @@ fn nearest_project_resolution_stops_at_the_git_checkout() -> Result<()> {
     .iter()
     .map(|path| resolve(&database, path))
     .collect::<Result<Vec<_>>>()?;
-    database.link_project(state::testing::project_input(
-        &worktree,
-        "acme-happy-otter.test",
-        None,
-    ))?;
+    database.link_project(project_input(&worktree, "acme-happy-otter.test", None))?;
     let linked_worktree = resolve(&database, &worktree.join("apps/api/src"))?;
 
     assert_eq!(
@@ -3293,7 +3137,7 @@ fn link_test_project(
     let path = root.join(directory_name);
 
     Ok(database
-        .link_project(state::testing::project_input(&path, primary_hostname, None))?
+        .link_project(project_input(&path, primary_hostname, None))?
         .project)
 }
 

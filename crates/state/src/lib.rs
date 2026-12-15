@@ -13,18 +13,18 @@ pub use database::{
     DNS_PREFERRED_PORT, Database, DatabaseInspection, DiscoveredProjectRecord, EnvContextValues,
     JobDiagnosticSubject, JobRecord, JobStatus, LinkDiscoveredProjectInput, LinkProjectInput,
     LinkProjectResult, LinkProjectStatus, ManagedResourceDesiredState,
-    ManagedResourceTrackDesiredInput, ManagedResourceTrackInstallInput, ManagedResourceTrackRecord,
-    ManagedResourceTrackRemovalInput, PendingCleanupRecord, PortAssignment, PortOwner, PortRequest,
-    ProjectConfigWatch, ProjectEnvAllocationContext, ProjectEnvObservedStateRecord,
-    ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, ProjectEnvObservedWarningRecord,
-    ProjectEnvResourceContext, ProjectEnvStateContext, ProjectManagedResourceRecord, ProjectMode,
-    ProjectPhpRuntimeInput, ProjectPhpRuntimeRecord, ProjectReconciliationStateInput,
-    ProjectRecord, RUNTIME_PORT_FALLBACK_END, RUNTIME_PORT_FALLBACK_START, ResourceAllocationInput,
-    ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack,
-    RetiredResourceAllocationRecord, RuntimeObservedStateRecord, RuntimeObservedStatus,
-    RuntimeSubject, UnresolvedJobFailure, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind,
-    WorktreeDiscoveryIssueRecord, WorktreeDiscoveryObservation, WorktreeDiscoveryStatus,
-    WorktreeOptOutRecord, php_runtime_key, validate_worktree_id,
+    ManagedResourceTrackInstallInput, ManagedResourceTrackRecord, PendingCleanupRecord,
+    PortAssignment, PortOwner, PortRequest, ProjectConfigWatch, ProjectEnvAllocationContext,
+    ProjectEnvObservedStateRecord, ProjectEnvObservedStatus, ProjectEnvObservedWarningInput,
+    ProjectEnvObservedWarningRecord, ProjectEnvResourceContext, ProjectEnvStateContext,
+    ProjectManagedResourceRecord, ProjectMode, ProjectPhpRuntimeInput, ProjectPhpRuntimeRecord,
+    ProjectReconciliationStateInput, ProjectRecord, RUNTIME_PORT_FALLBACK_END,
+    RUNTIME_PORT_FALLBACK_START, ResourceAllocationInput, ResourceAllocationRecord,
+    ResourceAllocationStatus, ResourceTrack, RetiredResourceAllocationRecord,
+    RuntimeObservedStateRecord, RuntimeObservedStatus, RuntimeSubject, UnresolvedJobFailure,
+    WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscoveryIssueRecord,
+    WorktreeDiscoveryObservation, WorktreeDiscoveryStatus, WorktreeOptOutRecord, php_runtime_key,
+    validate_worktree_id,
 };
 pub use error::StateError;
 pub use paths::PvPaths;
@@ -40,7 +40,10 @@ pub mod testing {
     use rusqlite::Transaction;
 
     pub use crate::migrations::{DEFAULT_MIGRATIONS, Migration};
-    use crate::{Database, LinkProjectInput, ProjectPhpRuntimeInput, PvPaths, StateError};
+    use crate::{
+        Database, LinkProjectInput, ProjectEnvObservedStatus, ProjectMode, ProjectPhpRuntimeInput,
+        ProjectReconciliationStateInput, ProjectRecord, PvPaths, StateError,
+    };
 
     /// Keep the temporary directory alive while using the isolated PV home inside it.
     pub fn test_home() -> std::io::Result<(Utf8TempDir, PvPaths)> {
@@ -61,6 +64,39 @@ pub mod testing {
             primary_hostname: hostname.to_owned(),
             config_path: path.join("pv.yml"),
             desired_php_track: php_track.map(str::to_owned),
+        }
+    }
+
+    /// A relink keeps both paths, including the path the user originally linked.
+    pub fn relink_input(
+        project: &ProjectRecord,
+        hostname: &str,
+        php_track: Option<&str>,
+    ) -> LinkProjectInput {
+        LinkProjectInput {
+            path: project.path.clone(),
+            original_path: project.original_path.clone(),
+            primary_hostname: hostname.to_owned(),
+            config_path: project.config_path.clone(),
+            desired_php_track: php_track.map(str::to_owned),
+        }
+    }
+
+    pub fn rendered_project(
+        project: &ProjectRecord,
+        hostname: &str,
+        mode: ProjectMode,
+    ) -> ProjectReconciliationStateInput {
+        ProjectReconciliationStateInput {
+            project_id: project.id.clone(),
+            link: relink_input(project, hostname, None),
+            mode,
+            proxy_port: None,
+            setup_hook_log: None,
+            php_runtime: None,
+            env_status: ProjectEnvObservedStatus::Rendered,
+            env_message: None,
+            env_warnings: Vec::new(),
         }
     }
 

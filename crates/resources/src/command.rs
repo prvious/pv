@@ -5,7 +5,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 use state::{
     Database, ManagedResourceDesiredState, ManagedResourceTrackInstallInput,
-    ManagedResourceTrackRecord, ManagedResourceTrackRemovalInput, PvPaths, StateError,
+    ManagedResourceTrackRecord, PvPaths, ResourceTrack, StateError,
 };
 use thiserror::Error;
 
@@ -1218,19 +1218,7 @@ impl ManagedResourceCommands {
         track: &TrackName,
         options: ManagedResourceUninstallOptions,
     ) -> ManagedResourceCommandResult<()> {
-        validate_uninstall_request(resource_name, track)?;
-        let mut database = Database::open(&self.paths)?;
-        let records = database.managed_resource_tracks()?;
-        validate_uninstall_eligibility(&records, resource_name, track, options)?;
-
-        // Only record intent. Reconciliation stops the runtime and removes data.
-        database.record_managed_resource_track_removal_intent(
-            resource_name.as_str(),
-            track.as_str(),
-            options.prune,
-            options.force,
-        )?;
-        Ok(())
+        self.request_uninstall([resource_name], track, options)
     }
 
     pub fn uninstall_php_pair(
@@ -1240,7 +1228,19 @@ impl ManagedResourceCommands {
     ) -> ManagedResourceCommandResult<()> {
         let php = php_adapter()?;
         let frankenphp = frankenphp_adapter()?;
-        let resources = [php.resource_name(), frankenphp.resource_name()];
+        self.request_uninstall(
+            [php.resource_name(), frankenphp.resource_name()],
+            track,
+            options,
+        )
+    }
+
+    fn request_uninstall<const N: usize>(
+        &self,
+        resources: [&ResourceName; N],
+        track: &TrackName,
+        options: ManagedResourceUninstallOptions,
+    ) -> ManagedResourceCommandResult<()> {
         for resource in resources {
             validate_uninstall_request(resource, track)?;
         }
@@ -1250,14 +1250,14 @@ impl ManagedResourceCommands {
             validate_uninstall_eligibility(&records, resource, track, options)?;
         }
 
-        database.record_managed_resource_tracks_removal_intent(&resources.map(|resource| {
-            ManagedResourceTrackRemovalInput {
-                resource_name: resource.as_str(),
-                track: track.as_str(),
-                prune: options.prune,
-                force: options.force,
-            }
-        }))?;
+        // Only record intent. Reconciliation stops the runtime and removes data.
+        let tracks =
+            resources.map(|resource| ResourceTrack::new(resource.as_str(), track.as_str()));
+        database.record_managed_resource_tracks_removal_intent(
+            &tracks,
+            options.prune,
+            options.force,
+        )?;
         Ok(())
     }
 

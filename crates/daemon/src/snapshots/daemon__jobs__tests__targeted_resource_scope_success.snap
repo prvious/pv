@@ -10,10 +10,10 @@ expression: success_snapshot
             track: "1.0",
         },
         Project {
-            id: "<project_id>",
+            id: "<acme>",
         },
         Project {
-            id: "<project_id>",
+            id: "<beta>",
         },
     ],
     [

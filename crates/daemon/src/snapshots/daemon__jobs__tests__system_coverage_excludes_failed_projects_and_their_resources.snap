@@ -6,7 +6,7 @@ expression: coverage
     SystemReconciliation,
     GatewayRuntime,
     Project {
-        id: "<project_id>",
+        id: "<successful>",
     },
     Resource {
         name: "redis",

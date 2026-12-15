@@ -320,25 +320,11 @@ pub struct ManagedResourceTrackRecord {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ManagedResourceTrackDesiredInput<'a> {
-    pub resource_name: &'a str,
-    pub track: &'a str,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ManagedResourceTrackInstallInput<'a> {
     pub resource_name: &'a str,
     pub track: &'a str,
     pub installed_version: &'a str,
     pub current_artifact_path: &'a Utf8Path,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ManagedResourceTrackRemovalInput<'a> {
-    pub resource_name: &'a str,
-    pub track: &'a str,
-    pub prune: bool,
-    pub force: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1689,12 +1675,7 @@ impl Database {
         let updated_at = timestamp()?;
 
         for requirement in requirements {
-            upsert_managed_resource_track_desired_in_transaction(
-                &transaction,
-                &requirement.resource_name,
-                &requirement.track,
-                &updated_at,
-            )?;
+            require_track(&transaction, requirement, &updated_at)?;
             transaction.execute(
                 "INSERT INTO project_managed_resources (
                     project_id,
@@ -1807,7 +1788,7 @@ impl Database {
             &self.connection,
             resource_name,
             track,
-            desired_state,
+            Some(desired_state),
             false,
             false,
             &timestamp()?,
@@ -1841,81 +1822,45 @@ impl Database {
 
     pub fn record_managed_resource_tracks_desired(
         &mut self,
-        inputs: &[ManagedResourceTrackDesiredInput<'_>],
+        tracks: &[ResourceTrack],
     ) -> Result<Vec<ManagedResourceTrackRecord>, StateError> {
-        for input in inputs {
-            validate_resource_track(input.resource_name, input.track)?;
+        for track in tracks {
+            validate_resource_track(&track.resource_name, &track.track)?;
         }
-
         let updated_at = timestamp()?;
         let transaction = self.begin_write()?;
-        for input in inputs {
-            upsert_managed_resource_track_desired_in_transaction(
-                &transaction,
-                input.resource_name,
-                input.track,
-                &updated_at,
-            )?;
+        for track in tracks {
+            require_track(&transaction, track, &updated_at)?;
         }
-        let records = inputs
-            .iter()
-            .map(|input| {
-                managed_resource_track_in_connection(&transaction, input.resource_name, input.track)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let records = read_tracks(&transaction, tracks)?;
         transaction.commit()?;
-
         Ok(records)
-    }
-
-    pub fn record_managed_resource_track_removal_intent(
-        &mut self,
-        resource_name: &str,
-        track: &str,
-        prune: bool,
-        force: bool,
-    ) -> Result<ManagedResourceTrackRecord, StateError> {
-        validate_resource_track(resource_name, track)?;
-
-        write_track_intent(
-            &self.connection,
-            resource_name,
-            track,
-            ManagedResourceDesiredState::Removed,
-            prune,
-            force,
-            &timestamp()?,
-        )?;
-        self.managed_resource_track(resource_name, track)
     }
 
     pub fn record_managed_resource_tracks_removal_intent(
         &mut self,
-        removals: &[ManagedResourceTrackRemovalInput<'_>],
+        tracks: &[ResourceTrack],
+        prune: bool,
+        force: bool,
     ) -> Result<Vec<ManagedResourceTrackRecord>, StateError> {
-        for removal in removals {
-            validate_resource_track(removal.resource_name, removal.track)?;
+        for track in tracks {
+            validate_resource_track(&track.resource_name, &track.track)?;
         }
-
         let updated_at = timestamp()?;
         let transaction = self.begin_write()?;
-        for removal in removals {
+        for track in tracks {
             write_track_intent(
                 &transaction,
-                removal.resource_name,
-                removal.track,
-                ManagedResourceDesiredState::Removed,
-                removal.prune,
-                removal.force,
+                &track.resource_name,
+                &track.track,
+                Some(ManagedResourceDesiredState::Removed),
+                prune,
+                force,
                 &updated_at,
             )?;
         }
         transaction.commit()?;
-
-        removals
-            .iter()
-            .map(|removal| self.managed_resource_track(removal.resource_name, removal.track))
-            .collect()
+        read_tracks(&self.connection, tracks)
     }
 
     pub fn record_managed_resource_track_installed(
@@ -1928,31 +1873,17 @@ impl Database {
         validate_resource_track(resource_name, track)?;
         validate_managed_resource_identity("artifact version", installed_version)?;
 
-        let updated_at = timestamp()?;
-        self.connection.execute(
-            "INSERT INTO managed_resource_tracks (
+        write_track_install(
+            &self.connection,
+            &ManagedResourceTrackInstallInput {
                 resource_name,
                 track,
-                desired_state,
                 installed_version,
                 current_artifact_path,
-                updated_at
-            )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-            ON CONFLICT(resource_name, track) DO UPDATE SET
-                installed_version = excluded.installed_version,
-                current_artifact_path = excluded.current_artifact_path,
-                updated_at = excluded.updated_at",
-            params![
-                resource_name,
-                track,
-                ManagedResourceDesiredState::Installed.as_str(),
-                installed_version,
-                current_artifact_path.as_str(),
-                updated_at,
-            ],
+            },
+            false,
+            &timestamp()?,
         )?;
-
         self.managed_resource_track(resource_name, track)
     }
 
@@ -1968,11 +1899,7 @@ impl Database {
         let updated_at = timestamp()?;
         let transaction = self.begin_write()?;
         for install in installs {
-            upsert_managed_resource_track_desired_and_installed_in_transaction(
-                &transaction,
-                install,
-                &updated_at,
-            )?;
+            write_track_install(&transaction, install, true, &updated_at)?;
         }
         transaction.commit()?;
 
@@ -3284,92 +3211,41 @@ fn validate_project_managed_resource_inputs(
     Ok(())
 }
 
-fn upsert_managed_resource_track_desired_in_transaction(
-    transaction: &Transaction<'_>,
-    resource_name: &str,
-    track: &str,
-    updated_at: &str,
-) -> Result<(), StateError> {
-    transaction.execute(
-        "INSERT INTO managed_resource_tracks (
-            resource_name,
-            track,
-            desired_state,
-            removal_prune,
-            removal_force,
-            updated_at
-        )
-        VALUES (?1, ?2, ?3, 0, 0, ?4)
-        ON CONFLICT(resource_name, track) DO UPDATE SET
-            desired_state = CASE
-                WHEN managed_resource_tracks.desired_state = 'removed'
-                THEN managed_resource_tracks.desired_state
-                ELSE excluded.desired_state
-            END,
-            removal_prune = CASE
-                WHEN managed_resource_tracks.desired_state = 'removed'
-                THEN managed_resource_tracks.removal_prune
-                ELSE 0
-            END,
-            removal_force = CASE
-                WHEN managed_resource_tracks.desired_state = 'removed'
-                THEN managed_resource_tracks.removal_force
-                ELSE 0
-            END,
-            updated_at = excluded.updated_at",
-        params![
-            resource_name,
-            track,
-            ManagedResourceDesiredState::Installed.as_str(),
-            updated_at,
-        ],
-    )?;
-
-    Ok(())
+fn read_tracks(
+    connection: &Connection,
+    tracks: &[ResourceTrack],
+) -> Result<Vec<ManagedResourceTrackRecord>, StateError> {
+    tracks
+        .iter()
+        .map(|track| {
+            managed_resource_track_in_connection(connection, &track.resource_name, &track.track)
+        })
+        .collect()
 }
 
-fn upsert_managed_resource_track_desired_and_installed_in_transaction(
+fn require_track(
     transaction: &Transaction<'_>,
-    install: &ManagedResourceTrackInstallInput<'_>,
+    track: &ResourceTrack,
     updated_at: &str,
 ) -> Result<(), StateError> {
-    transaction.execute(
-        "INSERT INTO managed_resource_tracks (
-            resource_name,
-            track,
-            desired_state,
-            installed_version,
-            current_artifact_path,
-            removal_prune,
-            removal_force,
-            updated_at
-        )
-        VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6)
-        ON CONFLICT(resource_name, track) DO UPDATE SET
-            desired_state = excluded.desired_state,
-            installed_version = excluded.installed_version,
-            current_artifact_path = excluded.current_artifact_path,
-            removal_prune = 0,
-            removal_force = 0,
-            updated_at = excluded.updated_at",
-        params![
-            install.resource_name,
-            install.track,
-            ManagedResourceDesiredState::Installed.as_str(),
-            install.installed_version,
-            install.current_artifact_path.as_str(),
-            updated_at,
-        ],
-    )?;
-
-    Ok(())
+    write_track_intent(
+        transaction,
+        &track.resource_name,
+        &track.track,
+        None,
+        false,
+        false,
+        updated_at,
+    )
 }
 
+/// Project demand has no explicit intent. It defaults to installed, preserving an
+/// existing removal and both of its flags until the user requests a reinstall.
 fn write_track_intent(
     connection: &Connection,
     resource_name: &str,
     track: &str,
-    desired: ManagedResourceDesiredState,
+    desired: Option<ManagedResourceDesiredState>,
     prune: bool,
     force: bool,
     updated_at: &str,
@@ -3377,20 +3253,47 @@ fn write_track_intent(
     connection.execute(
         "INSERT INTO managed_resource_tracks (
             resource_name, track, desired_state, removal_prune, removal_force, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        ) VALUES (?1, ?2, COALESCE(?3, 'installed'), ?4, ?5, ?6)
         ON CONFLICT(resource_name, track) DO UPDATE SET
-            desired_state = excluded.desired_state,
-            removal_prune = excluded.removal_prune,
-            removal_force = excluded.removal_force,
+            desired_state = CASE WHEN ?3 IS NULL AND desired_state = 'removed'
+                THEN desired_state ELSE excluded.desired_state END,
+            removal_prune = CASE WHEN ?3 IS NULL AND desired_state = 'removed'
+                THEN removal_prune ELSE excluded.removal_prune END,
+            removal_force = CASE WHEN ?3 IS NULL AND desired_state = 'removed'
+                THEN removal_force ELSE excluded.removal_force END,
             updated_at = excluded.updated_at",
         params![
             resource_name,
             track,
-            desired.as_str(),
+            desired.map(ManagedResourceDesiredState::as_str),
             prune,
             force,
             updated_at
         ],
+    )?;
+    Ok(())
+}
+
+/// Recording the active artifact (including rollback) leaves intent unchanged.
+/// Installing a requested group of artifacts also makes every member desired.
+fn write_track_install(
+    connection: &Connection,
+    install: &ManagedResourceTrackInstallInput<'_>,
+    set_desired: bool,
+    updated_at: &str,
+) -> Result<(), StateError> {
+    connection.execute(
+        "INSERT INTO managed_resource_tracks (
+            resource_name, track, desired_state, installed_version, current_artifact_path, updated_at
+        ) VALUES (?1, ?2, 'installed', ?3, ?4, ?5)
+        ON CONFLICT(resource_name, track) DO UPDATE SET
+            desired_state = CASE WHEN ?6 THEN excluded.desired_state ELSE desired_state END,
+            removal_prune = CASE WHEN ?6 THEN 0 ELSE removal_prune END,
+            removal_force = CASE WHEN ?6 THEN 0 ELSE removal_force END,
+            installed_version = excluded.installed_version,
+            current_artifact_path = excluded.current_artifact_path,
+            updated_at = excluded.updated_at",
+        params![install.resource_name,install.track,install.installed_version,install.current_artifact_path.as_str(),updated_at,set_desired],
     )?;
     Ok(())
 }

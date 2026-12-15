@@ -1029,9 +1029,8 @@ async fn postgres_track_removal_preserves_user_config_except_when_pruning() -> R
     assert!(state::fs::path_is_file(&config)?);
 
     for prune in [false, true] {
-        database.record_managed_resource_track_removal_intent(
-            "postgres",
-            POSTGRES_TRACK,
+        database.record_managed_resource_tracks_removal_intent(
+            &[ResourceTrack::new("postgres", POSTGRES_TRACK)],
             prune,
             true,
         )?;
@@ -2766,12 +2765,14 @@ async fn system_reconciliation_preserves_removed_demanded_tracks() -> Result<()>
         let (tempdir, paths) = test_home()?;
         seed_setup_default_cached_fixture(&paths, tempdir.path(), &[DEFAULT_CADDY])?;
         let mut database = Database::open(&paths)?;
-        let before = database.record_managed_resource_track_removal_intent(
-            resource_name,
-            "1.0",
-            false,
-            true,
-        )?;
+        let before = database
+            .record_managed_resource_tracks_removal_intent(
+                &[ResourceTrack::new(resource_name, "1.0")],
+                false,
+                true,
+            )?
+            .pop()
+            .unwrap();
         let catalog =
             RuntimeCatalog::without_adapters()?.with_adapter(super::MailpitRuntimeAdapter);
         let demands = BTreeSet::from([ResourceTrack::new(demanded_resource, "1.0")]);
@@ -2810,9 +2811,8 @@ async fn demanded_removed_track_fails_without_starting_runtime() -> Result<()> {
     seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
     {
         let mut database = Database::open(&paths)?;
-        database.record_managed_resource_track_removal_intent(
-            "mailpit",
-            FAKE_MAILPIT_TRACK,
+        database.record_managed_resource_tracks_removal_intent(
+            &[ResourceTrack::new("mailpit", FAKE_MAILPIT_TRACK)],
             false,
             true,
         )?;

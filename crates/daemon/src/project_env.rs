@@ -12,11 +12,10 @@ use resources::{
     resolve_php_extension_catalogs,
 };
 use state::{
-    Database, LinkProjectInput, ManagedResourceDesiredState, ManagedResourceTrackDesiredInput,
-    ManagedResourceTrackRecord, ProjectEnvObservedStatus, ProjectEnvObservedWarningInput,
-    ProjectMode, ProjectPhpRuntimeInput, ProjectReconciliationStateInput, ProjectRecord, PvPaths,
-    ResourceAllocationInput, ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack,
-    StateError,
+    Database, LinkProjectInput, ManagedResourceDesiredState, ManagedResourceTrackRecord,
+    ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, ProjectMode, ProjectPhpRuntimeInput,
+    ProjectReconciliationStateInput, ProjectRecord, PvPaths, ResourceAllocationInput,
+    ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack, StateError,
 };
 
 use crate::DaemonError;
@@ -992,10 +991,7 @@ fn record_project_php_runtime_resource_requirements(
         crate::managed_resources::installed_track(database, resource_name, track)?;
     }
 
-    let inputs = pair.map(|resource_name| ManagedResourceTrackDesiredInput {
-        resource_name,
-        track,
-    });
+    let inputs = pair.map(|resource_name| ResourceTrack::new(resource_name, track));
     let records = database.record_managed_resource_tracks_desired(&inputs)?;
     if let Some(record) = records
         .into_iter()

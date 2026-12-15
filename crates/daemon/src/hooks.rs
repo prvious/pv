@@ -633,9 +633,8 @@ mod tests {
     use camino_tempfile::tempdir;
     use platform::clock::{self, real};
 
-    use state::{
-        Database, JobStatus, LinkDiscoveredProjectInput, LinkProjectInput, ProjectMode, PvPaths,
-    };
+    use state::testing::project_input;
+    use state::{Database, JobStatus, LinkDiscoveredProjectInput, ProjectMode, PvPaths};
     use tokio::sync::watch;
 
     use super::DaemonHooks;
@@ -668,13 +667,7 @@ mod tests {
         )?;
         let source = database
             .link_project_with_mode(
-                LinkProjectInput {
-                    path: source_path.clone(),
-                    original_path: source_path,
-                    primary_hostname: "source.test".to_owned(),
-                    config_path: directory.path().join("source/pv.yml"),
-                    desired_php_track: None,
-                },
+                project_input(&source_path, "source.test", None),
                 ProjectMode::ResourceOnly,
             )?
             .project;

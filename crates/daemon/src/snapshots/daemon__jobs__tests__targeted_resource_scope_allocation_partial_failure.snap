@@ -10,7 +10,7 @@ expression: allocation_partial_snapshot
             track: "1.0",
         },
         Project {
-            id: "<project_id>",
+            id: "<acme>",
         },
     ],
     [

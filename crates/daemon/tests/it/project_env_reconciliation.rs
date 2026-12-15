@@ -18,7 +18,7 @@ use pv_fake::{Persona, write_fixture};
 use resources::testing::manifest_with_resources;
 use serde_json::{Value, json};
 use state::fs::{open_read_file, read_dir_paths, read_to_string};
-use state::testing::{project_input, test_home};
+use state::testing::{project_input, relink_input, test_home};
 use state::{
     Database, EnvContextValues, JobRecord, LinkProjectInput, PortRequest, ProjectEnvObservedStatus,
     ProjectMode, ProjectRecord, PvPaths, ResourceAllocationInput, ResourceTrack, StateError,
@@ -1726,13 +1726,11 @@ fn update_project_primary_hostname(
     primary_hostname: &str,
 ) -> Result<ProjectRecord> {
     let mut database = Database::open(paths)?;
-    let result = database.link_project(LinkProjectInput {
-        path: project.path.clone(),
-        original_path: project.original_path.clone(),
-        primary_hostname: primary_hostname.to_string(),
-        config_path: project.config_path.clone(),
-        desired_php_track: project.php_runtime.track.clone(),
-    })?;
+    let result = database.link_project(relink_input(
+        project,
+        primary_hostname,
+        project.php_runtime.track.as_deref(),
+    ))?;
 
     Ok(result.project)
 }

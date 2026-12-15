@@ -2859,13 +2859,13 @@ mod tests {
     use resources::{ManagedResourceCommandError, ResourceHttpClient, ResourcesError};
     use rusqlite::{Connection, Error as SqliteError};
     use serde_json::json;
-    use state::testing::{php_runtime_input, project_input, test_home};
+    use state::testing::{php_runtime_input, project_input, rendered_project, test_home};
     use state::{
         Database, JobDiagnosticSubject, JobRecord, JobStatus, JobsLock, LinkProjectInput,
         ManagedResourceDesiredState, PortRequest, ProjectEnvObservedStatus,
         ProjectEnvObservedWarningInput, ProjectMode, ProjectPhpRuntimeInput,
-        ProjectReconciliationStateInput, PvPaths, ResourceAllocationInput, ResourceTrack,
-        RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock,
+        ProjectReconciliationStateInput, ProjectRecord, PvPaths, ResourceAllocationInput,
+        ResourceTrack, RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock,
     };
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, ReadBuf, duplex};
     use tokio::net::UnixStream;
@@ -3264,17 +3264,28 @@ mod tests {
     MAIL_HOST: "${smtp_host}"
 "#;
         let mut projects = Vec::new();
+        let mut settings = Settings::clone_current();
+        settings.add_filter(&regex::escape(tempdir.path().as_str()), "<tempdir>");
         for name in ["acme", "beta", "unrelated"] {
-            let project_path = tempdir.path().join(name);
-            let config_path = project_path.join("pv.yml");
-            write_fixture(&config_path, project_config)?;
-            let linked = database.link_project(project_input(
-                &project_path,
+            let project = link_project(
+                &paths,
+                &tempdir.path().join(name),
                 &format!("{name}.test"),
-                None,
-            ))?;
-            projects.push(linked.project);
+                project_config,
+            )?;
+            settings.add_filter(&project.id, format!("<{name}>"));
+            projects.push(project);
         }
+        let statuses = |database: &Database, projects: &[ProjectRecord]| {
+            projects
+                .iter()
+                .map(|project| {
+                    Ok(database
+                        .project_env_observed_state(&project.id)?
+                        .map(|state| state.status))
+                })
+                .collect::<Result<Vec<_>, StateError>>()
+        };
         let desired_resource = ResourceTrack::new("mailpit", MAILPIT_TEST_TRACK);
         for project in &projects[..2] {
             database.replace_project_managed_resources(
@@ -3282,25 +3293,8 @@ mod tests {
                 std::slice::from_ref(&desired_resource),
             )?;
         }
-        database.record_managed_resource_track_env_context(
-            "mailpit",
-            MAILPIT_TEST_TRACK,
-            &BTreeMap::from([("smtp_host".to_owned(), "127.0.0.1".to_owned())]),
-        )?;
-        database.record_runtime_observed_snapshot(
-            RuntimeSubject::resource("mailpit", MAILPIT_TEST_TRACK),
-            RuntimeObservedStatus::Running,
-            Some("fixture mailpit readiness diagnostic"),
-        )?;
-        database.record_managed_resource_track_installed(
-            "php",
-            PHP_TEST_TRACK,
-            PHP_TEST_ARTIFACT_VERSION,
-            &paths
-                .resources()
-                .join("php/8.5/releases")
-                .join(PHP_TEST_ARTIFACT_VERSION),
-        )?;
+        ready_mailpit(&mut database)?;
+        record_installed_php(&paths, &mut database)?;
         database.replace_project_php_runtime(
             &projects[1].id,
             Some(&ProjectPhpRuntimeInput {
@@ -3343,32 +3337,13 @@ mod tests {
 
         let partial = reconcile_mailpit(&paths, &catalog, "targeted-resource-partial").await?;
         let database = Database::open(&paths)?;
-        let partial_statuses = projects
-            .iter()
-            .map(|project| {
-                database
-                    .project_env_observed_state(&project.id)
-                    .map(|observed| observed.map(|observed| observed.status))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let partial_statuses = statuses(&database, &projects)?;
         let persisted_beta_demand = database
             .project_managed_resources(&projects[1].id)?
             .into_iter()
             .map(|resource| (resource.resource_name, resource.track))
             .collect::<Vec<_>>();
         drop(database);
-        assert_eq!(
-            partial.coverage,
-            vec![
-                JobDiagnosticSubject::Resource {
-                    name: "mailpit".to_owned(),
-                    track: MAILPIT_TEST_TRACK.to_owned()
-                },
-                JobDiagnosticSubject::Project {
-                    id: projects[0].id.clone()
-                },
-            ]
-        );
         let partial_snapshot = (
             partial.summary,
             partial.coverage,
@@ -3413,27 +3388,8 @@ mod tests {
         }];
         allocation_coverage.extend(allocation_report.successful_project_coverage());
         let database = Database::open(&paths)?;
-        let allocation_statuses = projects[..2]
-            .iter()
-            .map(|project| {
-                database
-                    .project_env_observed_state(&project.id)
-                    .map(|observed| observed.map(|observed| observed.status))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let allocation_statuses = statuses(&database, &projects[..2])?;
         drop(database);
-        assert_eq!(
-            allocation_coverage,
-            vec![
-                JobDiagnosticSubject::Resource {
-                    name: "mailpit".to_owned(),
-                    track: MAILPIT_TEST_TRACK.to_owned()
-                },
-                JobDiagnosticSubject::Project {
-                    id: projects[0].id.clone()
-                },
-            ]
-        );
         let allocation_partial_snapshot = (
             managed_resource_reconciliation_summary(
                 "mailpit",
@@ -3447,37 +3403,7 @@ mod tests {
 
         let success = reconcile_mailpit(&paths, &catalog, "targeted-resource-success").await?;
         let database = Database::open(&paths)?;
-        let success_statuses = projects
-            .iter()
-            .map(|project| {
-                database
-                    .project_env_observed_state(&project.id)
-                    .map(|observed| observed.map(|observed| observed.status))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(
-            success_statuses,
-            [
-                Some(ProjectEnvObservedStatus::Rendered),
-                Some(ProjectEnvObservedStatus::Warning),
-                None,
-            ]
-        );
-        assert_eq!(
-            success.coverage,
-            vec![
-                JobDiagnosticSubject::Resource {
-                    name: "mailpit".to_owned(),
-                    track: MAILPIT_TEST_TRACK.to_owned()
-                },
-                JobDiagnosticSubject::Project {
-                    id: projects[0].id.clone()
-                },
-                JobDiagnosticSubject::Project {
-                    id: projects[1].id.clone()
-                },
-            ]
-        );
+        let success_statuses = statuses(&database, &projects)?;
         assert_eq!(
             database
                 .project_by_id(&projects[1].id)?
@@ -3508,10 +3434,6 @@ mod tests {
             state::fs::path_entry_exists(&projects[2].path.join(".env"))?,
         );
 
-        let mut settings = Settings::clone_current();
-        settings.add_filter(tempdir.path().as_str(), "<tempdir>");
-        settings.add_filter(r#"id: "[a-z0-9]{10}""#, r#"id: "<project_id>""#);
-        settings.add_filter(r"Project `[a-z0-9]{10}`", "Project `<project_id>`");
         settings.bind(|| {
             assert_debug_snapshot!("targeted_resource_scope_partial_failure", partial_snapshot);
             assert_debug_snapshot!(
@@ -3691,16 +3613,7 @@ mod tests {
             )?;
             projects.push(project);
         }
-        database.record_managed_resource_track_env_context(
-            "mailpit",
-            MAILPIT_TEST_TRACK,
-            &BTreeMap::from([("smtp_host".to_owned(), "127.0.0.1".to_owned())]),
-        )?;
-        database.record_runtime_observed_snapshot(
-            RuntimeSubject::resource("mailpit", MAILPIT_TEST_TRACK),
-            RuntimeObservedStatus::Running,
-            Some("fixture mailpit readiness diagnostic"),
-        )?;
+        ready_mailpit(&mut database)?;
         let catalog = RuntimeCatalog::without_adapters()?;
         let scope = ReconciliationScope::resource("mailpit", MAILPIT_TEST_TRACK)?;
         run_background_reconciliation_job(
@@ -3854,15 +3767,7 @@ mod tests {
                     Some(&php_runtime_input(PHP_TEST_TRACK, &[])),
                 )?;
                 if installed {
-                    database.record_managed_resource_track_installed(
-                        "php",
-                        PHP_TEST_TRACK,
-                        PHP_TEST_ARTIFACT_VERSION,
-                        &paths
-                            .resources()
-                            .join("php/8.5/releases")
-                            .join(PHP_TEST_ARTIFACT_VERSION),
-                    )?;
+                    record_installed_php(&paths, &mut database)?;
                 }
             } else {
                 database.record_project_env_observed_snapshot(
@@ -3872,16 +3777,7 @@ mod tests {
                     &[],
                 )?;
             }
-            database.record_managed_resource_track_env_context(
-                "mailpit",
-                "1.0",
-                &BTreeMap::from([("smtp_host".to_owned(), "127.0.0.1".to_owned())]),
-            )?;
-            database.record_runtime_observed_snapshot(
-                RuntimeSubject::resource("mailpit", "1.0"),
-                RuntimeObservedStatus::Running,
-                Some("fixture mailpit readiness diagnostic"),
-            )?;
+            ready_mailpit(&mut database)?;
             let previous_env = "USER_VALUE=kept\n";
             write_fixture(&project.path.join(".env"), previous_env)?;
             let result =
@@ -3944,7 +3840,6 @@ mod tests {
 
     #[tokio::test]
     async fn targeted_resource_scope_refuses_unready_sibling_dependencies() -> anyhow::Result<()> {
-        let mut checks = Vec::new();
         for with_mappings in [true, false] {
             let (tempdir, paths) = test_home()?;
             let project_path = tempdir.path().join("project");
@@ -3976,17 +3871,11 @@ mod tests {
                     ResourceTrack::new("mysql", "8.0"),
                 ],
             )?;
-            for (resource, track) in [("mailpit", "1.0"), ("mysql", "8.0")] {
-                database.record_managed_resource_track_env_context(
-                    resource,
-                    track,
-                    &BTreeMap::from([("smtp_host".to_owned(), "127.0.0.1".to_owned())]),
-                )?;
-            }
-            database.record_runtime_observed_snapshot(
-                RuntimeSubject::resource("mailpit", "1.0"),
-                RuntimeObservedStatus::Running,
-                Some("fixture mailpit readiness diagnostic"),
+            ready_mailpit(&mut database)?;
+            database.record_managed_resource_track_env_context(
+                "mysql",
+                "8.0",
+                &BTreeMap::from([("smtp_host".to_owned(), "127.0.0.1".to_owned())]),
             )?;
             if with_mappings {
                 let generated =
@@ -4028,20 +3917,14 @@ mod tests {
                 }
                 let resource_observations = database.runtime_observed_states()?;
                 write_fixture(&project_path.join(".env"), previous_env)?;
-                let (prior_status, prior_message) = if status.is_none() {
-                    (
-                        ProjectEnvObservedStatus::Failed,
-                        "Project config error: previous config failure",
-                    )
+                let prior_message = if status.is_none() {
+                    "Project config error: previous config failure"
                 } else {
-                    (
-                        ProjectEnvObservedStatus::Failed,
-                        "previous dependency failure",
-                    )
+                    "previous dependency failure"
                 };
                 database.record_project_env_observed_snapshot(
                     &project.id,
-                    prior_status,
+                    ProjectEnvObservedStatus::Failed,
                     Some(prior_message),
                     &[],
                 )?;
@@ -4053,40 +3936,43 @@ mod tests {
                 let completion =
                     reconcile_mailpit(&paths, &catalog, "dependency-readiness").await?;
                 let healthy = status == Some(RuntimeObservedStatus::Running);
-                let correct_result = match (&result, status) {
-                    (
-                        Err(DaemonError::Config(ConfigError::MissingAllocationEnvContext {
-                            resource,
-                            allocation,
-                        })),
-                        None,
-                    ) if with_mappings => resource == "mysql" && allocation == "app",
-                    (
-                        Err(DaemonError::ProjectEnvDependenciesNotApplied { project_id, reason }),
-                        None,
-                    ) => {
-                        project_id == &project.id
-                            && reason == "required resource mysql track 8.0 has no observed state"
+                let case = format!("mappings={with_mappings}, status={status_name}");
+                match &result {
+                    Ok(_) if healthy => {}
+                    Err(DaemonError::Config(ConfigError::MissingAllocationEnvContext {
+                        resource,
+                        allocation,
+                    })) if status.is_none() && with_mappings => {
+                        assert_eq!(
+                            (resource.as_str(), allocation.as_str()),
+                            ("mysql", "app"),
+                            "{case}"
+                        );
                     }
-                    (
-                        Err(DaemonError::ProjectEnvDependenciesNotApplied { project_id, .. }),
-                        Some(
-                            RuntimeObservedStatus::Failed
-                            | RuntimeObservedStatus::Degraded
-                            | RuntimeObservedStatus::Stopped
-                            | RuntimeObservedStatus::Pending,
-                        ),
-                    ) => {
-                        project_id == &project.id
-                            && result.as_ref().err().map(ToString::to_string)
-                                == Some(format!(
-                                    "Project `{}` env dependencies cannot be refreshed: required resource mysql track 8.0 is {status_name}: fixture mysql readiness diagnostic",
-                                    project.id
-                                ))
+                    Err(DaemonError::ProjectEnvDependenciesNotApplied { project_id, reason })
+                        if !healthy && (status.is_some() || !with_mappings) =>
+                    {
+                        assert_eq!(project_id, &project.id, "{case}");
+                        let cause = if status.is_none() {
+                            "has no observed state".to_owned()
+                        } else {
+                            format!("is {status_name}: fixture mysql readiness diagnostic")
+                        };
+                        assert_eq!(
+                            reason,
+                            &format!("required resource mysql track 8.0 {cause}"),
+                            "{case}"
+                        );
+                        assert_eq!(
+                            result.as_ref().unwrap_err().to_string(),
+                            format!(
+                                "Project `{}` env dependencies cannot be refreshed: {reason}",
+                                project.id
+                            )
+                        );
                     }
-                    (Ok(_), Some(RuntimeObservedStatus::Running)) => true,
-                    _ => false,
-                };
+                    _ => anyhow::bail!("{case}: {result:?}"),
+                }
                 let mut expected_coverage = vec![JobDiagnosticSubject::Resource {
                     name: "mailpit".to_owned(),
                     track: "1.0".to_owned(),
@@ -4106,47 +3992,32 @@ mod tests {
                 let observed = database
                     .project_env_observed_state(&project.id)?
                     .ok_or_else(|| anyhow::anyhow!("expected Project observation"))?;
-                checks.push((
-                    format!("mappings={with_mappings}, status={status:?}, result={result:?}"),
-                    [
-                        correct_result,
-                        completion.coverage == expected_coverage,
-                        observed.status
-                            == if healthy {
-                                ProjectEnvObservedStatus::Rendered
-                            } else {
-                                ProjectEnvObservedStatus::Failed
-                            },
-                        state::fs::read_to_string(&project_path.join(".env"))? == expected_env,
-                        database.runtime_observed_states()? == resource_observations,
-                        status.is_some()
-                            || observed.message
-                                == Some(if with_mappings {
-                                    DaemonError::Config(
-                                        ConfigError::MissingAllocationEnvContext {
-                                            resource: "mysql".to_owned(),
-                                            allocation: "app".to_owned(),
-                                        },
-                                    )
-                                    .to_string()
-                                } else {
-                                    DaemonError::ProjectEnvDependenciesNotApplied {
-                                        project_id: project.id.clone(),
-                                        reason: "required resource mysql track 8.0 has no observed state"
-                                            .to_owned(),
-                                    }
-                                    .to_string()
-                                }),
-                    ],
-                ));
+                assert_eq!(completion.coverage, expected_coverage, "{case}");
+                let expected_status = if healthy {
+                    ProjectEnvObservedStatus::Rendered
+                } else {
+                    ProjectEnvObservedStatus::Failed
+                };
+                assert_eq!(observed.status, expected_status, "{case}");
+                assert_eq!(
+                    state::fs::read_to_string(&project.path.join(".env"))?,
+                    expected_env,
+                    "{case}"
+                );
+                assert_eq!(
+                    database.runtime_observed_states()?,
+                    resource_observations,
+                    "{case}"
+                );
+                if status.is_none() {
+                    assert_eq!(
+                        observed.message,
+                        result.err().map(|error| error.to_string()),
+                        "{case}"
+                    );
+                }
             }
         }
-        assert!(
-            checks
-                .iter()
-                .all(|(_, checks)| checks.iter().all(|passed| *passed)),
-            "dependency outcomes: {checks:#?}"
-        );
         Ok(())
     }
 
@@ -4256,6 +4127,9 @@ mod tests {
         )?;
         drop(database);
 
+        let mut settings = Settings::clone_current();
+        settings.add_filter(&successful.project.id, "<successful>");
+        settings.add_filter(&failed.project.id, "<failed>");
         let report = SystemProjectReconciliationReport {
             total: 2,
             succeeded: 1,
@@ -4277,8 +4151,6 @@ mod tests {
             &report,
             vec![JobDiagnosticSubject::GatewayRuntime],
         )?;
-        let mut settings = Settings::clone_current();
-        settings.add_filter(r#"id: "[a-z0-9]{10}""#, r#"id: "<project_id>""#);
         settings.bind(|| {
             assert_debug_snapshot!(coverage);
         });
@@ -5242,21 +5114,8 @@ mod tests {
         let mut database = Database::open(&paths)?;
         let linked = database.link_project(project_input(&project_path, "project.test", None))?;
         database.finalize_project_reconciliation(ProjectReconciliationStateInput {
-            proxy_port: None,
-            setup_hook_log: None,
-            project_id: linked.project.id.clone(),
-            link: LinkProjectInput {
-                path: linked.project.path.clone(),
-                original_path: linked.project.original_path.clone(),
-                primary_hostname: "project.test".to_owned(),
-                config_path: linked.project.config_path.clone(),
-                desired_php_track: None,
-            },
-            mode: ProjectMode::ResourceOnly,
-            php_runtime: None,
-            env_status: ProjectEnvObservedStatus::Rendered,
             env_message: Some("fixture state".to_owned()),
-            env_warnings: Vec::new(),
+            ..rendered_project(&linked.project, "project.test", ProjectMode::ResourceOnly)
         })?;
         drop(database);
         let catalog = RuntimeCatalog::without_adapters()?;
@@ -5298,32 +5157,10 @@ mod tests {
             &linked.project.id,
             &[ResourceTrack::new("mailpit", MAILPIT_TEST_TRACK)],
         )?;
-        database.record_managed_resource_track_env_context(
-            "mailpit",
-            MAILPIT_TEST_TRACK,
-            &BTreeMap::from([("smtp_host".to_owned(), "127.0.0.1".to_owned())]),
-        )?;
-        database.record_runtime_observed_snapshot(
-            RuntimeSubject::resource("mailpit", MAILPIT_TEST_TRACK),
-            RuntimeObservedStatus::Running,
-            Some("fixture mailpit readiness diagnostic"),
-        )?;
+        ready_mailpit(&mut database)?;
         database.finalize_project_reconciliation(ProjectReconciliationStateInput {
-            proxy_port: None,
-            setup_hook_log: None,
-            project_id: linked.project.id.clone(),
-            link: LinkProjectInput {
-                path: linked.project.path.clone(),
-                original_path: linked.project.original_path.clone(),
-                primary_hostname: "project.test".to_owned(),
-                config_path: linked.project.config_path.clone(),
-                desired_php_track: None,
-            },
-            mode: ProjectMode::ResourceOnly,
-            php_runtime: None,
-            env_status: ProjectEnvObservedStatus::Rendered,
             env_message: Some("fixture state".to_owned()),
-            env_warnings: Vec::new(),
+            ..rendered_project(&linked.project, "project.test", ProjectMode::ResourceOnly)
         })?;
         drop(database);
 
@@ -7116,6 +6953,33 @@ mod tests {
             ReconciliationJobOptions::new(listeners),
         )
         .await
+    }
+
+    fn ready_mailpit(database: &mut Database) -> anyhow::Result<()> {
+        database.record_managed_resource_track_env_context(
+            "mailpit",
+            MAILPIT_TEST_TRACK,
+            &BTreeMap::from([("smtp_host".to_owned(), "127.0.0.1".to_owned())]),
+        )?;
+        database.record_runtime_observed_snapshot(
+            RuntimeSubject::resource("mailpit", MAILPIT_TEST_TRACK),
+            RuntimeObservedStatus::Running,
+            Some("fixture mailpit readiness diagnostic"),
+        )?;
+        Ok(())
+    }
+
+    fn record_installed_php(paths: &PvPaths, database: &mut Database) -> anyhow::Result<()> {
+        database.record_managed_resource_track_installed(
+            "php",
+            PHP_TEST_TRACK,
+            PHP_TEST_ARTIFACT_VERSION,
+            &paths
+                .resources()
+                .join("php/8.5/releases")
+                .join(PHP_TEST_ARTIFACT_VERSION),
+        )?;
+        Ok(())
     }
 
     async fn reconcile_mailpit(

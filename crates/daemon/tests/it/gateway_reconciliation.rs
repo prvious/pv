@@ -21,12 +21,12 @@ use resources::testing::manifest_with_resources;
 use resources::{PHP_TRACK_DEFAULT_INI, ResourcesError, php_track_defaults};
 use rustix::process::{Pid, test_kill_process};
 use serde_json::{Value, json};
-use state::testing::{php_runtime_input, project_input, test_home};
+use state::testing::{php_runtime_input, project_input, relink_input, rendered_project, test_home};
 use state::{
     Database, JobDiagnosticSubject, JobRecord, JobStatus, LinkDiscoveredProjectInput,
-    LinkProjectInput, ManagedResourceTrackRemovalInput, PortOwner, PortRequest,
-    ProjectEnvObservedStatus, ProjectMode, ProjectReconciliationStateInput, ProjectRecord, PvPaths,
-    RUNTIME_PORT_FALLBACK_START, RuntimeObservedStatus, RuntimeSubject, StateError, fs,
+    LinkProjectInput, PortOwner, PortRequest, ProjectEnvObservedStatus, ProjectMode,
+    ProjectReconciliationStateInput, ProjectRecord, PvPaths, RUNTIME_PORT_FALLBACK_START,
+    ResourceTrack, RuntimeObservedStatus, RuntimeSubject, StateError, fs,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -340,14 +340,7 @@ async fn php_restart_refuses_or_skips_a_pair_pending_removal() -> Result<()> {
             database.job(&blocker.id)?.context("missing blocking restart")?.status,
             JobStatus::Running
         );
-        database.record_managed_resource_tracks_removal_intent(&["php", "frankenphp"].map(
-            |resource_name| ManagedResourceTrackRemovalInput {
-                resource_name,
-                track: "8.4",
-                prune: false,
-                force: true,
-            },
-        ))?;
+        database.record_managed_resource_tracks_removal_intent(&["php","frankenphp"].map(|name|ResourceTrack::new(name,"8.4")),false,true)?;
         fs::remove_file(&readiness_gate)?;
         let blocker = wait_for_job(&database, |job| job.id == blocker.id).await?;
         assert_eq!(blocker.status, JobStatus::Succeeded, "{blocker:?}");
@@ -1611,13 +1604,7 @@ env:
         write_fixture(&acme.config_path, "serve: false\nphp: \"8.5\"\n")?;
         let mut database = Database::open(&paths)?;
         database.link_project_with_mode(
-            LinkProjectInput {
-                path: acme.path.clone(),
-                original_path: acme.original_path.clone(),
-                primary_hostname: "acme.test".to_owned(),
-                config_path: acme.config_path.clone(),
-                desired_php_track: Some("8.5".to_owned()),
-            },
+            relink_input(&acme, "acme.test", Some("8.5")),
             ProjectMode::ResourceOnly,
         )?;
         drop(database);
@@ -1645,13 +1632,7 @@ env:
             |_port| true,
         )?;
         database.link_project_with_mode(
-            LinkProjectInput {
-                path: acme.path.clone(),
-                original_path: acme.original_path.clone(),
-                primary_hostname: "acme.test".to_owned(),
-                config_path: acme.config_path.clone(),
-                desired_php_track: Some("8.5".to_owned()),
-            },
+            relink_input(&acme, "acme.test", Some("8.5")),
             ProjectMode::Served,
         )?;
         drop(database);
@@ -1777,13 +1758,7 @@ async fn targeted_project_reconciliation_preserves_old_route_until_new_worker_is
     write_fixture(&project.config_path, "serve: false\nphp: \"8.5\"\n")?;
     let mut database = Database::open(&paths)?;
     database.link_project_with_mode(
-        LinkProjectInput {
-            path: project.path.clone(),
-            original_path: project.original_path.clone(),
-            primary_hostname: "ignored.test".to_owned(),
-            config_path: project.config_path.clone(),
-            desired_php_track: Some("8.5".to_owned()),
-        },
+        relink_input(&project, "ignored.test", Some("8.5")),
         ProjectMode::ResourceOnly,
     )?;
     drop(database);
@@ -2600,9 +2575,8 @@ async fn gateway_reconciliation_recovers_peer_with_a_stale_persisted_extension()
     )?)?);
     assert_eq!(fs::read_to_string(&sql_route)?, saved_route);
 
-    Database::open(&paths)?.record_managed_resource_track_removal_intent(
-        "frankenphp",
-        "8.4",
+    Database::open(&paths)?.record_managed_resource_tracks_removal_intent(
+        &[ResourceTrack::new("frankenphp", "8.4")],
         false,
         true,
     )?;
@@ -2632,13 +2606,7 @@ async fn gateway_runtime_plan_preserves_a_stale_extension_key_without_saved_frag
 
     create_project(&project_root, "php: [\n")?;
     let mut database = Database::open(&paths)?;
-    let project = database.link_project(LinkProjectInput {
-        path: project_root.clone(),
-        original_path: project_root,
-        primary_hostname: "acme.test".to_owned(),
-        config_path: tempdir.path().join("acme/pv.yml"),
-        desired_php_track: Some("8.4".to_owned()),
-    })?;
+    let project = database.link_project(project_input(&project_root, "acme.test", Some("8.4")))?;
     database.replace_project_php_runtime(
         &project.project.id,
         Some(&php_runtime_input("8.4", &["redis"])),
@@ -2693,13 +2661,7 @@ async fn gateway_runtime_plan_recovers_preserved_worker_tree_without_metadata() 
     create_project(&project_root, "php: [\n")?;
     let mut database = Database::open(&paths)?;
     let project = database
-        .link_project(LinkProjectInput {
-            path: project_root.clone(),
-            original_path: project_root,
-            primary_hostname: "acme.test".to_owned(),
-            config_path: tempdir.path().join("acme/pv.yml"),
-            desired_php_track: Some("8.4".to_owned()),
-        })?
+        .link_project(project_input(&project_root, "acme.test", Some("8.4")))?
         .project;
     let port = pv_fake::port()?;
     seed_runtime_ports(&paths, &mut database, &[("8.4", port)])?;
@@ -3192,17 +3154,11 @@ async fn invalid_proxy_projects_keep_only_an_owned_saved_hostname() -> Result<()
     let proxy = create_project_with_config(tempdir.path(), "proxy", &format!("proxy: {port}\n"))?;
     let link = project_input(&proxy, "proxy.test", None);
     let mut database = Database::open(&paths)?;
-    let project_id = database.link_project(link.clone())?.project.id;
+    let project = database.link_project(link)?.project;
+    let project_id = &project.id;
     database.finalize_project_reconciliation(ProjectReconciliationStateInput {
-        setup_hook_log: None,
-        project_id: project_id.clone(),
-        link,
-        mode: ProjectMode::Served,
         proxy_port: Some(port),
-        php_runtime: None,
-        env_status: ProjectEnvObservedStatus::Rendered,
-        env_message: None,
-        env_warnings: Vec::new(),
+        ..rendered_project(&project, "proxy.test", ProjectMode::Served)
     })?;
     pv_fake::seed_local_ca(&paths)?;
     drop(database);
@@ -3217,12 +3173,12 @@ async fn invalid_proxy_projects_keep_only_an_owned_saved_hostname() -> Result<()
     let validation_error = project_config_error(&proxy)?;
     reconcile_gateway_runtimes(&paths, &listeners).await?;
     assert_eq!(fs::read_to_string(&fragment_path)?, original);
-    assert_project_error(&paths, &project_id, &validation_error)?;
+    assert_project_error(&paths, project_id, &validation_error)?;
 
     link_project_record(&paths, &proxy, "new-proxy.test", None)?;
     reconcile_gateway_runtimes(&paths, &listeners).await?;
     assert!(!fragment_path.exists());
-    assert_project_error(&paths, &project_id, &validation_error)?;
+    assert_project_error(&paths, project_id, &validation_error)?;
 
     write_fixture(&proxy.join("pv.yml"), &format!("proxy: {port}\n"))?;
     reconcile_gateway_runtimes(&paths, &listeners).await?;
@@ -3240,7 +3196,7 @@ async fn invalid_proxy_projects_keep_only_an_owned_saved_hostname() -> Result<()
         reconcile_gateway_runtimes(&paths, &listeners).await?;
         assert!(!fragment_path.exists());
     }
-    assert_project_error(&paths, &project_id, &validation_error)?;
+    assert_project_error(&paths, project_id, &validation_error)?;
 
     runtime_guard.cleanup().await?;
 
@@ -3681,15 +3637,8 @@ fn runtime_plan_holds_a_discovered_worktree_until_its_first_reconciliation() -> 
 
     let held = planned_project_ids(&paths)?;
     Database::open(&paths)?.finalize_project_reconciliation(ProjectReconciliationStateInput {
-        proxy_port: None,
-        setup_hook_log: None,
-        project_id: worktree.id.clone(),
-        link: project_input(&worktree_path, "acme-feat.test", Some("8.4")),
-        mode: ProjectMode::Served,
         php_runtime: Some(php_runtime_input("8.4", &[])),
-        env_status: ProjectEnvObservedStatus::Rendered,
-        env_message: None,
-        env_warnings: Vec::new(),
+        ..rendered_project(&worktree, "acme-feat.test", ProjectMode::Served)
     })?;
     let released = planned_project_ids(&paths)?;
 
