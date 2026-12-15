@@ -2,8 +2,10 @@
 
 #![cfg(test)]
 
-// `sql_foundation` includes the daemon's own `sql.rs`, which names `crate::DaemonError`.
-use daemon::DaemonError;
+// Shared sources in host and sql_foundation import these from the crate root.
+use daemon::{
+    DaemonError, DnsRepair, GatewayListenerHolder, HostIntegration, stop_recorded_runtimes,
+};
 use pv_fake::file_events;
 
 mod caddy_admin;

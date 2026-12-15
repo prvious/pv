@@ -20,8 +20,8 @@ use sqlx::postgres::PgPool;
 use state::{Database, PvPaths};
 
 use super::sql::{self, SqlEngine};
-use super::tests::ManagedResourceFixtureGuard;
 use super::{ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, start_or_adopt_runtime};
+use crate::test_host::RuntimeGuard;
 use crate::{DaemonError, ProcessSupervisor};
 
 enum Artifact {
@@ -463,7 +463,7 @@ async fn run_contract<Held>(
 ) -> Result<()> {
     let env = adapter.resource_env(&context)?;
     let context = ManagedResourceRuntimeContext { env, ..context };
-    let mut runtimes = ManagedResourceFixtureGuard::new(paths)?;
+    let mut runtimes = RuntimeGuard::new(paths)?;
 
     let outcome = start_wait_and_stop(paths, adapter, &context, check).await;
     match (outcome, runtimes.cleanup().await) {

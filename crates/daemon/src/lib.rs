@@ -19,6 +19,9 @@ mod runtime_stop;
 mod server;
 mod structured_log;
 mod supervisor;
+#[cfg(test)]
+#[path = "../tests/it/host.rs"]
+mod test_host;
 mod watcher;
 mod worktrees;
 #[cfg(test)]
@@ -358,20 +361,7 @@ async fn termination_signal() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    /// Two test ports for the Gateway instead of the host's ports 80 and 443.
-    fn test_host() -> anyhow::Result<super::HostIntegration> {
-        let [http_port, https_port] = pv_fake::ports()?;
-
-        Ok(super::HostIntegration {
-            gateway_listeners: platform::GatewayListenerSource::Bind {
-                http_port,
-                https_port,
-            },
-            dns_repair: super::DnsRepair::Off,
-            #[cfg(target_os = "macos")]
-            openssl_ca: None,
-        })
-    }
+    use crate::test_host::test_host;
 
     use std::{future, io, time::Duration};
 

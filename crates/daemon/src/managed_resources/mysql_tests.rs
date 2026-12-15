@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 use state::testing::project_input;
 use state::{Database, ProjectRecord, PvPaths};
 
-use super::{ManagedResourceRuntimeAdapter, tests::ManagedResourceFixtureGuard};
+use super::ManagedResourceRuntimeAdapter;
+use crate::test_host::RuntimeGuard;
 
 const MYSQL_TRACK: &str = "8.0";
 const MYSQL_ARTIFACT_VERSION: &str = "8.0.35-pv1";
@@ -85,7 +86,7 @@ async fn mysql_reconciliation_creates_database_allocation_and_renders_env() -> R
         resources::default_artifact_manifest_url(),
         admin.clone(),
     )?;
-    let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
+    let mut runtimes = RuntimeGuard::new(&paths)?;
     seed_mysql_fixture_artifact(&paths, MYSQL_TRACK)?;
 
     let mut operations = Vec::new();

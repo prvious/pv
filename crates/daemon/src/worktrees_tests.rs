@@ -10,6 +10,8 @@ use state::{
 #[cfg(target_os = "macos")]
 use crate::hooks::DaemonHooks;
 #[cfg(target_os = "macos")]
+use crate::test_host::test_gateway_listeners;
+#[cfg(target_os = "macos")]
 use crate::worktrees::discover_worktrees_with_hooks;
 use crate::worktrees::{
     WorktreeChange, discover_worktrees, hook_approval_folder, plan_worktree_changes,
@@ -820,18 +822,4 @@ fn hook_approvals_use_the_folder_in_the_main_checkout() -> Result<()> {
     )?;
     assert_eq!(hook_approval_folder(&symlinked), symlinked);
     Ok(())
-}
-
-/// Two test ports for the Gateway, shared by every reconciliation in a test, as the daemon
-/// shares its listeners.
-#[cfg(target_os = "macos")]
-fn test_gateway_listeners() -> anyhow::Result<crate::GatewayListenerHolder> {
-    let [http_port, https_port] = pv_fake::ports()?;
-
-    Ok(crate::GatewayListenerHolder::new(
-        platform::GatewayListenerSource::Bind {
-            http_port,
-            https_port,
-        },
-    ))
 }

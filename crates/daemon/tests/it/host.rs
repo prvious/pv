@@ -1,5 +1,11 @@
-use anyhow::Result;
-use daemon::{DnsRepair, GatewayListenerHolder, HostIntegration};
+use std::io::Write as _;
+
+use anyhow::{Result, anyhow};
+use camino_tempfile::{Utf8TempDir, tempdir};
+use serde_json::json;
+use state::{PvPaths, fs};
+
+use crate::{DnsRepair, GatewayListenerHolder, HostIntegration, stop_recorded_runtimes};
 use platform::GatewayListenerSource;
 
 /// The daemon's host for a test: two test ports for the Gateway instead of ports 80 and 443, and
@@ -23,4 +29,63 @@ pub(crate) fn test_host() -> Result<HostIntegration> {
 /// The Gateway's listeners for a test that reconciles without a daemon.
 pub(crate) fn test_gateway_listeners() -> Result<GatewayListenerHolder> {
     Ok(GatewayListenerHolder::new(test_host()?.gateway_listeners))
+}
+
+/// Stop the test home's runtimes through their monitors. An early return or panic
+/// falls back to a separate thread because Drop may run inside a Tokio runtime.
+pub(crate) struct RuntimeGuard(Option<PvPaths>);
+
+impl RuntimeGuard {
+    pub(crate) fn home() -> Result<(Utf8TempDir, PvPaths, Self)> {
+        let directory = tempdir()?;
+        let paths = PvPaths::for_home(directory.path().join("home"));
+        let guard = Self::new(&paths)?;
+        Ok((directory, paths, guard))
+    }
+
+    pub(crate) fn new(paths: &PvPaths) -> Result<Self> {
+        pv_fake::install_monitor(paths)?;
+        Ok(Self(Some(paths.clone())))
+    }
+
+    pub(crate) async fn cleanup(&mut self) -> Result<()> {
+        if let Some(paths) = &self.0 {
+            stop_recorded_runtimes(paths.clone()).await?;
+            self.0 = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RuntimeGuard {
+    fn drop(&mut self) {
+        let Some(paths) = self.0.take() else {
+            return;
+        };
+        let cleanup_paths = paths.clone();
+        let cleanup = || -> Result<()> {
+            std::thread::Builder::new()
+                .spawn(move || -> Result<()> {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?
+                        .block_on(stop_recorded_runtimes(cleanup_paths))?;
+                    Ok(())
+                })?
+                .join()
+                .map_err(|_| anyhow!("cleanup thread panicked"))?
+        };
+        if let Err(error) = cleanup() {
+            let record = json!({
+                "level": "error",
+                "target": "test_runtime",
+                "event": "fixture_runtime_cleanup_failed",
+                "message": format!("{error:#}"),
+            });
+            if let Ok(mut log) = fs::open_append_file(&paths.daemon_log()) {
+                let _result = writeln!(log, "{record}");
+            }
+            let _result = writeln!(std::io::stderr().lock(), "{record}");
+        }
+    }
 }

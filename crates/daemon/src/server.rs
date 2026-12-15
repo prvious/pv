@@ -710,18 +710,7 @@ impl OpenSslCaHealth {
 
 #[cfg(test)]
 mod tests {
-    /// Two test ports for the Gateway, shared by every reconciliation in a test, as the daemon
-    /// shares its listeners.
-    fn test_gateway_listeners() -> anyhow::Result<crate::GatewayListenerHolder> {
-        let [http_port, https_port] = pv_fake::ports()?;
-
-        Ok(crate::GatewayListenerHolder::new(
-            platform::GatewayListenerSource::Bind {
-                http_port,
-                https_port,
-            },
-        ))
-    }
+    use crate::test_host::test_gateway_listeners;
 
     use std::sync::Arc;
     use std::time::Duration;

@@ -2933,18 +2933,7 @@ pub(crate) fn record_background_reconciliation_error(
 
 #[cfg(test)]
 mod tests {
-    /// Two test ports for the Gateway, shared by every reconciliation in a test, as the daemon
-    /// shares its listeners.
-    fn test_gateway_listeners() -> anyhow::Result<crate::GatewayListenerHolder> {
-        let [http_port, https_port] = pv_fake::ports()?;
-
-        Ok(crate::GatewayListenerHolder::new(
-            platform::GatewayListenerSource::Bind {
-                http_port,
-                https_port,
-            },
-        ))
-    }
+    use crate::test_host::{RuntimeGuard, test_gateway_listeners};
 
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::fs;
@@ -3027,7 +3016,7 @@ mod tests {
         let tempdir = tempdir()?;
         let paths = PvPaths::for_home(tempdir.path().join("home"));
         seed_installed_caddy(&paths)?;
-        let mut caddy_guard = SeededRuntimeGuard::new(paths.clone())?;
+        let mut caddy_guard = RuntimeGuard::new(&paths)?;
         let release = tempdir.path().join("frankenphp-release");
         let executable = release.join("bin/frankenphp");
         pv_fake::install(&executable, Persona::FrankenPhp)?;
@@ -3104,7 +3093,7 @@ mod tests {
         let tempdir = tempdir()?;
         let paths = PvPaths::for_home(tempdir.path().join("home"));
         seed_installed_caddy(&paths)?;
-        let mut caddy_guard = SeededRuntimeGuard::new(paths.clone())?;
+        let mut caddy_guard = RuntimeGuard::new(&paths)?;
         let project_path = tempdir.path().join("project");
         let config_path = project_path.join("pv.yml");
         write_fixture(&config_path, "php: [\n")?;
@@ -3156,7 +3145,7 @@ mod tests {
             .project;
         drop(database);
         seed_installed_caddy(&paths)?;
-        let mut caddy_guard = SeededRuntimeGuard::new(paths.clone())?;
+        let mut caddy_guard = RuntimeGuard::new(&paths)?;
         crate::gateway::reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
         let mut database = Database::open(&paths)?;
         let uncertain = database
@@ -3229,7 +3218,7 @@ mod tests {
             .project;
         drop(database);
         seed_installed_caddy(&paths)?;
-        let mut caddy_guard = SeededRuntimeGuard::new(paths.clone())?;
+        let mut caddy_guard = RuntimeGuard::new(&paths)?;
         crate::gateway::reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
         let mut database = Database::open(&paths)?;
         database.record_runtime_observed_snapshot(
@@ -3350,7 +3339,7 @@ mod tests {
             "# stale active target route\n",
         )?;
         seed_installed_caddy(&paths)?;
-        let mut caddy_guard = SeededRuntimeGuard::new(paths.clone())?;
+        let mut caddy_guard = RuntimeGuard::new(&paths)?;
         let scope = ReconciliationScope::project(target.id.clone())?;
         let ReconciliationScope::Project { id } = &scope else {
             return Err(anyhow::anyhow!("expected Project scope"));
@@ -3714,9 +3703,7 @@ mod tests {
     -> anyhow::Result<()> {
         let mut outcomes = Vec::new();
         for reject_observation in [false, true] {
-            let tempdir = tempdir()?;
-            let paths = PvPaths::for_home(tempdir.path().join("home"));
-            let mut runtime_guard = SeededRuntimeGuard::new(paths.clone())?;
+            let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
             seed_installed_artifact(
                 &paths,
                 "mailpit",
@@ -4694,7 +4681,7 @@ mod tests {
             let tempdir = tempdir()?;
             let paths = PvPaths::for_home(tempdir.path().join("home"));
             let php_cache = seed_cached_php_pair(&paths)?;
-            let mut caddy_guard = SeededRuntimeGuard::new(paths.clone())?;
+            let mut caddy_guard = RuntimeGuard::new(&paths)?;
             pv_fake::seed_local_ca(&paths)?;
             if fail_install {
                 state::fs::remove_file(&php_cache)?;
@@ -5039,7 +5026,7 @@ mod tests {
         }
         let refreshed_manifest = serde_json::to_string_pretty(&refreshed_manifest)?;
         seed_installed_caddy(&paths)?;
-        let mut caddy_guard = SeededRuntimeGuard::new(paths.clone())?;
+        let mut caddy_guard = RuntimeGuard::new(&paths)?;
         let mut database = Database::open(&paths)?;
         database.link_project(project_input(&project_path, "project.test", None))?;
         drop(database);
@@ -5141,7 +5128,7 @@ mod tests {
         let paths = PvPaths::for_home(tempdir.path().join("home"));
         seed_cached_php_pair(&paths)?;
         seed_installed_caddy(&paths)?;
-        let mut caddy_guard = SeededRuntimeGuard::new(paths.clone())?;
+        let mut caddy_guard = RuntimeGuard::new(&paths)?;
         let manifest = state::fs::read_to_string(&paths.downloads().join("manifest.json"))?;
         let mut database = Database::open(&paths)?;
         let mut projects = Vec::new();
@@ -5253,7 +5240,7 @@ mod tests {
         let tempdir = tempdir()?;
         let paths = PvPaths::for_home(tempdir.path().join("home"));
         seed_installed_caddy(&paths)?;
-        let mut caddy_guard = SeededRuntimeGuard::new(paths.clone())?;
+        let mut caddy_guard = RuntimeGuard::new(&paths)?;
         seed_installed_artifact(
             &paths,
             "mailpit",
@@ -5438,7 +5425,7 @@ mod tests {
             let paths = PvPaths::for_home(tempdir.path().join("home"));
             let php_cache = seed_cached_php_pair(&paths)?;
             seed_installed_caddy(&paths)?;
-            let mut caddy_guard = SeededRuntimeGuard::new(paths.clone())?;
+            let mut caddy_guard = RuntimeGuard::new(&paths)?;
             let archive = state::fs::read_bytes(&php_cache)?;
             state::fs::remove_file(&php_cache)?;
             let manifest = state::fs::read_to_string(&paths.downloads().join("manifest.json"))?;
@@ -5584,7 +5571,7 @@ mod tests {
             let tempdir = tempdir()?;
             let paths = PvPaths::for_home(tempdir.path().join("home"));
             seed_installed_caddy(&paths)?;
-            let mut caddy_guard = SeededRuntimeGuard::new(paths.clone())?;
+            let mut caddy_guard = RuntimeGuard::new(&paths)?;
             let (client, _) = scripted_artifact_client(
                 "mailpit",
                 MAILPIT_TEST_TRACK,
@@ -5739,7 +5726,7 @@ mod tests {
             let paths = PvPaths::for_home(tempdir.path().join("home"));
             seed_cached_php_pair(&paths)?;
             seed_installed_caddy(&paths)?;
-            let mut caddy_guard = SeededRuntimeGuard::new(paths.clone())?;
+            let mut caddy_guard = RuntimeGuard::new(&paths)?;
             seed_installed_artifact(
                 &paths,
                 "mailpit",
@@ -6476,7 +6463,7 @@ mod tests {
             let tempdir = tempdir()?;
             let paths = PvPaths::for_home(tempdir.path().join("home"));
             seed_installed_caddy(&paths)?;
-            let mut runtime_guard = SeededRuntimeGuard::new(paths.clone())?;
+            let mut runtime_guard = RuntimeGuard::new(&paths)?;
             for (resource, executable) in [("php", "bin/php"), ("frankenphp", "bin/frankenphp")] {
                 seed_installed_artifact(
                     &paths,
@@ -6758,7 +6745,7 @@ mod tests {
         let tempdir = tempdir()?;
         let paths = PvPaths::for_home(tempdir.path().join("home"));
         seed_installed_caddy(&paths)?;
-        let mut caddy_guard = SeededRuntimeGuard::new(paths.clone())?;
+        let mut caddy_guard = RuntimeGuard::new(&paths)?;
         let (client, _total_bytes) =
             scripted_artifact_client("caddy", CADDY_TEST_TRACK, "2.11.5-pv1", "bin/caddy")?;
         let catalog = RuntimeCatalog::new(OFFLINE_TEST_MANIFEST_URL, client)?;
@@ -9033,75 +9020,6 @@ mod tests {
         pv_fake::install(executable, Persona::Caddy)?;
 
         Ok(())
-    }
-
-    /// Installs the test monitor PV starts runtimes through, then stops every runtime the test's
-    /// PV home still runs, as `pv daemon:disable` does. A test that dies first leaves them to the
-    /// test process's lifeline.
-    struct SeededRuntimeGuard {
-        paths: Option<PvPaths>,
-    }
-
-    impl SeededRuntimeGuard {
-        fn new(paths: PvPaths) -> anyhow::Result<Self> {
-            pv_fake::install_monitor(&paths)?;
-
-            Ok(Self { paths: Some(paths) })
-        }
-
-        async fn cleanup(&mut self) -> anyhow::Result<()> {
-            let Some(paths) = self.paths.as_ref() else {
-                return Ok(());
-            };
-            crate::stop_recorded_runtimes(paths.clone()).await?;
-            self.paths = None;
-            Ok(())
-        }
-    }
-
-    impl Drop for SeededRuntimeGuard {
-        fn drop(&mut self) {
-            let Some(paths) = self.paths.as_ref() else {
-                return;
-            };
-            let cleanup_result = std::thread::scope(|scope| {
-                let cleanup_thread = std::thread::Builder::new().spawn_scoped(scope, || {
-                    let runtime = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|error| {
-                            anyhow::anyhow!("cleanup runtime construction failed: {error}")
-                        })?;
-
-                    runtime
-                        .block_on(crate::stop_recorded_runtimes(paths.clone()))
-                        .map_err(anyhow::Error::from)
-                });
-                match cleanup_thread {
-                    Ok(cleanup_thread) => match cleanup_thread.join() {
-                        Ok(result) => result.map_err(|error| format!("cleanup failed: {error:#}")),
-                        Err(_panic) => Err("cleanup thread panicked".to_owned()),
-                    },
-                    Err(error) => Err(format!("cleanup thread construction failed: {error}")),
-                }
-            });
-            if let Err(failure) = cleanup_result {
-                report_seeded_runtime_cleanup_failure(paths, &failure);
-            }
-        }
-    }
-
-    fn report_seeded_runtime_cleanup_failure(paths: &PvPaths, message: &str) {
-        let record = json!({
-            "level": "error",
-            "target": "jobs",
-            "event": "seeded_runtime_cleanup_failed",
-            "message": message,
-        });
-        if let Ok(mut log) = state::fs::open_append_file(&paths.daemon_log()) {
-            let _write_result = log.write_all(format!("{record}\n").as_bytes());
-        }
-        let _write_result = writeln!(io::stderr().lock(), "{record}");
     }
 
     /// Stops the seeded Gateway through its monitor and removes its record.
