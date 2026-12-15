@@ -4,9 +4,10 @@ use std::ffi::OsString;
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use state::identity::is_ascii_word;
+pub use state::identity::is_ascii_word as valid_extension_name;
 use state::{PvPaths, StateError, fs};
 
+use crate::identity::valid_artifact_path;
 use crate::{ResourcesError, Result, php_track_environment};
 
 pub const PHP_EXTENSION_METADATA_PATH: &str = "share/pv/php-extensions.json";
@@ -273,7 +274,7 @@ pub fn php_runtime_exec_environment(
 }
 
 impl PhpExtensionLoadKind {
-    pub(crate) fn parse(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         match value {
             "extension" => Some(Self::Extension),
             "zend_extension" => Some(Self::ZendExtension),
@@ -304,20 +305,13 @@ impl PhpExtensionModule {
 }
 
 pub(crate) fn extension_path(name: &str, path: String) -> std::result::Result<Utf8PathBuf, String> {
-    if !is_ascii_word(name) {
+    if !valid_extension_name(name) {
         return Err(format!("invalid PHP extension name `{name}`"));
     }
-    let path = Utf8PathBuf::from(path);
-    if path.as_str().contains('\\')
-        || path.as_str().split('/').any(str::is_empty)
-        || path.is_absolute()
-        || path
-            .components()
-            .any(|component| matches!(component.as_str(), "." | ".."))
-    {
+    if !valid_artifact_path(&path) {
         return Err(format!("invalid PHP extension path `{path}`"));
     }
-    Ok(path)
+    Ok(path.into())
 }
 
 fn resources_error_from_state(error: StateError, resource: &str) -> ResourcesError {

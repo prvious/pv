@@ -217,11 +217,7 @@ fn validate_app_release_continuity(
     }
 
     for record in records {
-        let Some(current_asset) = current_manifest
-            .assets()
-            .iter()
-            .find(|asset| asset.platform() == record.platform)
-        else {
+        let Some(current_asset) = current_manifest.asset(record.platform) else {
             continue;
         };
         let current_helper = current_asset.helper();
@@ -237,7 +233,7 @@ fn validate_app_release_continuity(
         }
         if record.helper_version == *current_helper.version()
             && (record.helper_protocol_version != current_helper.protocol_version()
-                || record.helper.sha256.as_str() != current_helper.download.sha256.as_str()
+                || record.helper.sha256 != current_helper.download.sha256
                 || record.helper.size != current_helper.download.size)
         {
             return Err(invalid_publication(
@@ -256,9 +252,10 @@ fn validate_equal_version_helper_update(
     current_manifest: &AppUpdateManifest,
     base_url: &str,
 ) -> crate::Result<()> {
-    if records.first().is_some_and(|record| {
-        record.minimum_pv_version.as_str() != current_manifest.minimum_pv_version().as_str()
-    }) {
+    if records
+        .first()
+        .is_some_and(|record| &record.minimum_pv_version != current_manifest.minimum_pv_version())
+    {
         return Err(invalid_publication(
             current_app_manifest,
             "equal-version app publication must preserve minimum_pv_version",
@@ -276,7 +273,7 @@ fn validate_equal_version_helper_update(
                     ),
                 )
             })?;
-        if record.binary.sha256.as_str() != current_asset.download.sha256.as_str()
+        if record.binary.sha256 != current_asset.download.sha256
             || record.binary.size != current_asset.download.size
             || current_asset.download.url != artifact_url(base_url, &record.binary.object_key)
         {

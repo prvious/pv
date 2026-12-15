@@ -1,15 +1,17 @@
-use crate::archive::{ArchiveValidation, validate_archive};
+use crate::archive::{ArchiveValidation, invalid_archive, validate_archive};
 use crate::files::{json_files, read_to_string, write};
-use crate::validation::{relative_path_is_valid, validate_commit, validate_https_url};
+use crate::validation::{
+    non_empty, validate_https_url, validate_legal_files, validate_object_key, validate_provenance,
+    validate_relative_path,
+};
 use camino::{Utf8Path, Utf8PathBuf};
+use resources::php_extensions::{PhpExtensionLoadKind, valid_extension_name};
 use resources::{
     ArtifactPlatform, ArtifactVersion, PHP_EXTENSION_METADATA_PATH, PublishedAt, PvVersion,
     ResourceName, ResourcesError, Sha256Digest, TrackName,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 
 #[derive(Clone, Debug)]
 pub struct ReleaseRecord {
@@ -30,7 +32,7 @@ pub struct ReleaseRecord {
     provenance: Provenance,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
 pub struct PhpExtensionRecord {
     pub(crate) name: String,
@@ -38,9 +40,8 @@ pub struct PhpExtensionRecord {
     pub(crate) path: String,
 }
 
-#[derive(Clone)]
+#[derive(Debug)]
 pub struct RevocationRecord {
-    path: Utf8PathBuf,
     resource: ResourceName,
     track: TrackName,
     artifact_version: ArtifactVersion,
@@ -49,13 +50,6 @@ pub struct RevocationRecord {
     pub(crate) revoked_at_raw: String,
     revoked_at: PublishedAt,
     pub(crate) replacement_artifact_version: Option<ArtifactVersion>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct RevocationMetadata {
-    reason: String,
-    revoked_at: PublishedAt,
-    replacement_artifact_version: Option<ArtifactVersion>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -151,11 +145,10 @@ impl ReleaseRecord {
         if raw.license_files.is_empty() {
             return Err(invalid_release(path, "license_files must not be empty"));
         }
-        validate_relative_file_list(path, "license_files", &raw.license_files)?;
-        validate_relative_file_list(path, "notice_files", &raw.notice_files)?;
-        validate_relative_path(path, "object_key", &raw.object_key)?;
+        validate_legal_files(&raw.license_files, &raw.notice_files)
+            .map_err(|reason| invalid_release(path, reason))?;
         validate_object_key_layout(path, &raw)?;
-        let resource = ResourceName::new(raw.resource.clone())
+        let resource = ResourceName::new(raw.resource)
             .map_err(|error| invalid_release_identity(path, "resource", error))?;
         validate_php_extensions(path, &resource, &raw.php_extensions)?;
         raw.provenance.validate(path)?;
@@ -164,23 +157,15 @@ impl ReleaseRecord {
             resource,
             track: TrackName::new(raw.track)
                 .map_err(|error| invalid_release_identity(path, "track", error))?,
-            upstream_version: require_non_empty_release(
-                path,
-                "upstream_version",
-                &raw.upstream_version,
-            )?
-            .to_string(),
-            pv_build_revision: require_non_empty_release(
-                path,
-                "pv_build_revision",
-                &raw.pv_build_revision,
-            )?
-            .to_string(),
+            upstream_version: non_empty("upstream_version", raw.upstream_version)
+                .map_err(|reason| invalid_release(path, reason))?,
+            pv_build_revision: non_empty("pv_build_revision", raw.pv_build_revision)
+                .map_err(|reason| invalid_release(path, reason))?,
             platform: ArtifactPlatform::new(&raw.platform)
                 .map_err(|error| invalid_release_identity(path, "platform", error))?,
             artifact_version: ArtifactVersion::new(raw.artifact_version)
                 .map_err(|error| invalid_release_identity(path, "artifact_version", error))?,
-            object_key: require_non_empty_release(path, "object_key", &raw.object_key)?.to_string(),
+            object_key: raw.object_key,
             sha256: Sha256Digest::new(raw.sha256)
                 .map_err(|error| invalid_release_identity(path, "sha256", error))?,
             size: raw.size,
@@ -221,7 +206,7 @@ impl ReleaseRecord {
         let validation = validate_archive(path, &self.license_files, &self.notice_files)?;
         if self.sha256.as_str() != validation.sha256 {
             return Err(crate::ReleaseError::ChecksumMismatch {
-                path: validation.archive_path.to_string(),
+                path: path.to_string(),
                 expected: self.sha256.as_str().to_string(),
                 actual: validation.sha256,
             });
@@ -229,66 +214,47 @@ impl ReleaseRecord {
 
         if self.size != validation.size {
             return Err(crate::ReleaseError::SizeMismatch {
-                path: validation.archive_path.to_string(),
+                path: path.to_string(),
                 expected: self.size,
                 actual: validation.size,
             });
         }
 
+        if self.php_extensions.is_empty() {
+            return Ok(validation);
+        }
+        let invalid = |reason| invalid_archive(path, reason);
         for extension in &self.php_extensions {
             let expected = format!("{}/{}", validation.root(), extension.path);
             if !validation.has_regular_file(&expected) {
-                return Err(crate::ReleaseError::InvalidArchive {
-                    path: validation.archive_path.to_string(),
-                    reason: format!(
-                        "missing advertised PHP extension module `{}`",
-                        extension.path
-                    ),
-                });
+                return Err(invalid(format!(
+                    "missing advertised PHP extension module `{}`",
+                    extension.path
+                )));
             }
         }
-        self.verify_archive_php_extension_metadata(&validation)?;
-
-        Ok(validation)
-    }
-
-    fn verify_archive_php_extension_metadata(
-        &self,
-        validation: &ArchiveValidation,
-    ) -> crate::Result<()> {
-        if self.php_extensions.is_empty() {
-            return Ok(());
-        }
-
         let metadata_path = format!("{}/{}", validation.root(), PHP_EXTENSION_METADATA_PATH);
         if !validation.has_regular_file(&metadata_path) {
-            return Err(crate::ReleaseError::InvalidArchive {
-                path: validation.archive_path.to_string(),
-                reason: format!(
-                    "missing PHP extension metadata `{PHP_EXTENSION_METADATA_PATH}` for advertised PHP extensions"
-                ),
-            });
+            return Err(invalid(format!(
+                "missing PHP extension metadata `{PHP_EXTENSION_METADATA_PATH}` for advertised PHP extensions"
+            )));
         }
 
         let metadata = validation.read_regular_file_to_string(&metadata_path)?;
         let archive_extensions = serde_json::from_str::<Vec<PhpExtensionRecord>>(&metadata)
-            .map_err(|error| crate::ReleaseError::InvalidArchive {
-                path: validation.archive_path.to_string(),
-                reason: format!(
+            .map_err(|error| {
+                invalid(format!(
                     "invalid PHP extension metadata `{PHP_EXTENSION_METADATA_PATH}`: {error}"
-                ),
+                ))
             })?;
         if php_extension_catalog(&archive_extensions) != php_extension_catalog(&self.php_extensions)
         {
-            return Err(crate::ReleaseError::InvalidArchive {
-                path: validation.archive_path.to_string(),
-                reason: format!(
-                    "PHP extension metadata `{PHP_EXTENSION_METADATA_PATH}` does not match release record php_extensions"
-                ),
-            });
+            return Err(invalid(format!(
+                "PHP extension metadata `{PHP_EXTENSION_METADATA_PATH}` does not match release record php_extensions"
+            )));
         }
 
-        Ok(())
+        Ok(validation)
     }
 }
 
@@ -296,10 +262,11 @@ impl RevocationRecord {
     pub fn from_json(path: &Utf8Path, json: &str) -> crate::Result<Self> {
         let raw: RawRevocationRecord = serde_json::from_str(json)
             .map_err(|error| invalid_revocation(path, error.to_string()))?;
-        let reason = require_non_empty_revocation(path, "reason", &raw.reason)?.to_string();
+        if raw.reason.trim().is_empty() {
+            return Err(invalid_revocation(path, "reason must not be empty"));
+        }
 
         Ok(Self {
-            path: path.to_path_buf(),
             resource: ResourceName::new(raw.resource)
                 .map_err(|error| invalid_revocation_identity(path, "resource", error))?,
             track: TrackName::new(raw.track)
@@ -308,10 +275,10 @@ impl RevocationRecord {
                 .map_err(|error| invalid_revocation_identity(path, "artifact_version", error))?,
             platform: ArtifactPlatform::new(&raw.platform)
                 .map_err(|error| invalid_revocation_identity(path, "platform", error))?,
-            reason,
-            revoked_at_raw: raw.revoked_at.clone(),
-            revoked_at: PublishedAt::parse(raw.revoked_at)
+            reason: raw.reason,
+            revoked_at: PublishedAt::parse(&raw.revoked_at)
                 .map_err(|error| invalid_revocation_identity(path, "revoked_at", error))?,
+            revoked_at_raw: raw.revoked_at,
             replacement_artifact_version: raw
                 .replacement_artifact_version
                 .map(ArtifactVersion::new)
@@ -339,14 +306,6 @@ impl RevocationRecord {
                 )
             })
     }
-
-    fn revocation_metadata(&self) -> RevocationMetadata {
-        RevocationMetadata {
-            reason: self.reason.clone(),
-            revoked_at: self.revoked_at.clone(),
-            replacement_artifact_version: self.replacement_artifact_version.clone(),
-        }
-    }
 }
 
 impl Provenance {
@@ -365,11 +324,8 @@ impl Provenance {
                 ));
             }
         }
-        validate_relative_path(path, "recipe", &self.recipe)?;
-        validate_commit(&self.pv_commit).map_err(|reason| invalid_release(path, reason))?;
-        require_non_empty_release(path, "build_run_id", &self.build_run_id)?;
-
-        Ok(())
+        validate_provenance(&self.recipe, &self.pv_commit, &self.build_run_id)
+            .map_err(|reason| invalid_release(path, reason))
     }
 
     pub fn source_inputs(&self) -> &[SourceInput] {
@@ -391,25 +347,6 @@ impl SourceInput {
         })?;
 
         Ok(())
-    }
-}
-
-impl fmt::Debug for RevocationRecord {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RevocationRecord")
-            .field("path", &self.path)
-            .field("resource", &self.resource)
-            .field("track", &self.track)
-            .field("artifact_version", &self.artifact_version)
-            .field("platform", &self.platform)
-            .field("reason", &self.reason)
-            .field("revoked_at", &self.revoked_at)
-            .field(
-                "replacement_artifact_version",
-                &self.replacement_artifact_version,
-            )
-            .finish()
     }
 }
 
@@ -438,61 +375,31 @@ pub(crate) fn map_release_records<T>(
 }
 
 pub fn load_revocation_records(root: &Utf8Path) -> crate::Result<Vec<RevocationRecord>> {
-    let mut records = Vec::new();
-    let mut seen = BTreeMap::new();
+    let mut records = Vec::<RevocationRecord>::new();
+    let mut seen = BTreeMap::<_, usize>::new();
 
     for path in json_files(root)? {
-        let json = read_to_string(&path)?;
-        let record = RevocationRecord::from_json(&path, &json)?;
-        let target = record.target_key();
-        let metadata = record.revocation_metadata();
-        match seen.entry(target) {
-            Entry::Vacant(entry) => {
-                entry.insert(metadata);
-            }
-            Entry::Occupied(entry) if entry.get() != &metadata => {
-                return Err(crate::ReleaseError::ConflictingRevocation {
-                    identity: entry.key().clone(),
-                });
-            }
-            Entry::Occupied(entry) => {
-                return Err(crate::ReleaseError::DuplicateRevocation {
-                    identity: entry.key().clone(),
-                });
-            }
+        let record = RevocationRecord::from_json(&path, &read_to_string(&path)?)?;
+        let identity = record.target_key();
+        if let Some(&index) = seen.get(&identity) {
+            let previous = &records[index];
+            // Compare instants, but preserve the original offset in the manifest.
+            return Err(
+                if previous.reason == record.reason
+                    && previous.revoked_at == record.revoked_at
+                    && previous.replacement_artifact_version == record.replacement_artifact_version
+                {
+                    crate::ReleaseError::DuplicateRevocation { identity }
+                } else {
+                    crate::ReleaseError::ConflictingRevocation { identity }
+                },
+            );
         }
+        seen.insert(identity, records.len());
         records.push(record);
     }
 
     Ok(records)
-}
-
-fn validate_relative_file_list(
-    path: &Utf8Path,
-    field: &str,
-    values: &[String],
-) -> crate::Result<()> {
-    for value in values {
-        if !relative_path_is_valid(value) {
-            return Err(invalid_release(
-                path,
-                format!("{field} contains invalid relative path `{value}`"),
-            ));
-        }
-    }
-
-    Ok(())
-}
-
-fn validate_relative_path(path: &Utf8Path, field: &str, value: &str) -> crate::Result<()> {
-    if relative_path_is_valid(value) {
-        Ok(())
-    } else {
-        Err(invalid_release(
-            path,
-            format!("{field} contains invalid relative path `{value}`"),
-        ))
-    }
 }
 
 fn validate_php_extensions(
@@ -500,7 +407,7 @@ fn validate_php_extensions(
     resource: &ResourceName,
     extensions: &[PhpExtensionRecord],
 ) -> crate::Result<()> {
-    if !extensions.is_empty() && !resource_supports_php_extensions(resource) {
+    if !extensions.is_empty() && !resource.is_php_pair_member() {
         return Err(invalid_release(
             path,
             "php_extensions are only supported on php or frankenphp artifacts",
@@ -508,93 +415,59 @@ fn validate_php_extensions(
     }
 
     let mut names = BTreeSet::new();
-    for extension in extensions {
-        validate_php_extension_name(path, &extension.name)?;
-        validate_php_extension_load_kind(path, &extension.load_kind)?;
-        validate_relative_path(path, "php_extensions.path", &extension.path)?;
-        if !names.insert(extension.name.as_str()) {
+    for PhpExtensionRecord {
+        name,
+        load_kind,
+        path: module_path,
+    } in extensions
+    {
+        if !valid_extension_name(name) {
             return Err(invalid_release(
                 path,
-                format!(
-                    "php_extensions contains duplicate extension `{}`",
-                    extension.name
-                ),
+                format!("php_extensions contains invalid extension `{name}`"),
+            ));
+        }
+        if PhpExtensionLoadKind::parse(load_kind).is_none() {
+            return Err(invalid_release(
+                path,
+                format!("php_extensions contains invalid load kind `{load_kind}`"),
+            ));
+        }
+        validate_relative_path("php_extensions.path", module_path)
+            .map_err(|reason| invalid_release(path, reason))?;
+        if !names.insert(name) {
+            return Err(invalid_release(
+                path,
+                format!("php_extensions contains duplicate extension `{name}`"),
             ));
         }
     }
-
     Ok(())
 }
 
-fn resource_supports_php_extensions(resource: &ResourceName) -> bool {
-    matches!(resource.as_str(), "php" | "frankenphp")
-}
-
-fn php_extension_catalog(extensions: &[PhpExtensionRecord]) -> Vec<(String, String, String)> {
-    let mut catalog = extensions
-        .iter()
-        .map(|extension| {
-            (
-                extension.name.clone(),
-                extension.load_kind.clone(),
-                extension.path.clone(),
-            )
-        })
-        .collect::<Vec<_>>();
-    catalog.sort();
+fn php_extension_catalog(extensions: &[PhpExtensionRecord]) -> Vec<&PhpExtensionRecord> {
+    let mut catalog: Vec<_> = extensions.iter().collect();
+    catalog.sort_unstable();
     catalog
 }
 
-fn validate_php_extension_name(path: &Utf8Path, name: &str) -> crate::Result<()> {
-    let valid = !name.is_empty()
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-    if valid {
-        return Ok(());
-    }
-
-    Err(invalid_release(
-        path,
-        format!("php_extensions contains invalid extension `{name}`"),
-    ))
-}
-
-fn validate_php_extension_load_kind(path: &Utf8Path, load_kind: &str) -> crate::Result<()> {
-    if matches!(load_kind, "extension" | "zend_extension") {
-        return Ok(());
-    }
-
-    Err(invalid_release(
-        path,
-        format!("php_extensions contains invalid load kind `{load_kind}`"),
-    ))
-}
-
 fn validate_object_key_layout(path: &Utf8Path, raw: &ReleaseRecordJson) -> crate::Result<()> {
+    let ReleaseRecordJson {
+        resource,
+        track,
+        artifact_version,
+        platform,
+        ..
+    } = raw;
     let expected = format!(
-        "resources/{}/{}/{}/{}/{}-{}-{}.tar.gz",
-        raw.resource,
-        raw.track,
-        raw.artifact_version,
-        raw.platform,
-        raw.resource,
-        raw.artifact_version,
-        raw.platform
+        "resources/{resource}/{track}/{artifact_version}/{platform}/{resource}-{artifact_version}-{platform}.tar.gz"
     );
-
-    if raw.object_key == expected {
-        Ok(())
-    } else {
-        Err(invalid_release(
-            path,
-            format!("object_key must be `{expected}`"),
-        ))
-    }
+    validate_object_key("object_key", &raw.object_key, expected)
+        .map_err(|reason| invalid_release(path, reason))
 }
 
 fn validate_source_input_name(path: &Utf8Path, value: &str) -> crate::Result<()> {
-    let value = require_non_empty_release(path, "source_inputs.name", value)?;
+    non_empty("source_inputs.name", value).map_err(|reason| invalid_release(path, reason))?;
     if value
         .bytes()
         .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
@@ -605,33 +478,6 @@ fn validate_source_input_name(path: &Utf8Path, value: &str) -> crate::Result<()>
             path,
             format!("source_inputs.name contains invalid value `{value}`"),
         ))
-    }
-}
-
-fn require_non_empty_release<'a>(
-    path: &Utf8Path,
-    field: &str,
-    value: &'a str,
-) -> crate::Result<&'a str> {
-    if value.trim().is_empty() {
-        Err(invalid_release(path, format!("{field} must not be empty")))
-    } else {
-        Ok(value)
-    }
-}
-
-fn require_non_empty_revocation<'a>(
-    path: &Utf8Path,
-    field: &str,
-    value: &'a str,
-) -> crate::Result<&'a str> {
-    if value.trim().is_empty() {
-        Err(invalid_revocation(
-            path,
-            format!("{field} must not be empty"),
-        ))
-    } else {
-        Ok(value)
     }
 }
 
@@ -650,23 +496,17 @@ fn invalid_revocation(path: &Utf8Path, reason: impl Into<String>) -> crate::Rele
 }
 
 fn invalid_release_identity(
-    path: impl ToString,
+    path: &Utf8Path,
     field: &str,
     error: ResourcesError,
 ) -> crate::ReleaseError {
-    crate::ReleaseError::InvalidReleaseRecord {
-        path: path.to_string(),
-        reason: format!("invalid {field}: {error}"),
-    }
+    invalid_release(path, format!("invalid {field}: {error}"))
 }
 
 fn invalid_revocation_identity(
-    path: impl ToString,
+    path: &Utf8Path,
     field: &str,
     error: ResourcesError,
 ) -> crate::ReleaseError {
-    crate::ReleaseError::InvalidRevocationRecord {
-        path: path.to_string(),
-        reason: format!("invalid {field}: {error}"),
-    }
+    invalid_revocation(path, format!("invalid {field}: {error}"))
 }

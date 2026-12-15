@@ -2,15 +2,21 @@ use crate::app_release_records::app_record;
 use crate::{
     StdCommand, assert_command_success, run_pv_release, sha256, write_executable, write_file,
 };
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
 use insta::assert_snapshot;
 use serde_json::json;
+use std::os::unix::fs::PermissionsExt;
 use std::process::Output;
 
 const APP_VERSION: &str = "0.9.0";
 const STAGING_BASE_URL: &str = "https://artifacts-staging.pv.prvious.dev";
+const PV_BINARY: &str = r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >>"$PV_TEST_PV_LOG"
+"#;
+const HELPER_BINARY: &str = "#!/bin/sh\nprintf '%s\\n' pv-helper-fixture\n";
 const AMD64_BINARY: &str = "#!/bin/sh\nprintf '%s\\n' pv-amd64-fixture\n";
 const DARWIN: &[&str] = &["darwin-arm64", "darwin-amd64"];
 
@@ -25,7 +31,7 @@ fn linux_installer_selects_native_assets_and_installs_the_app_helper_pair() -> R
         let mut fixture = InstallerFixture::for_host("Linux", machine, libc, true)?;
         let output = fixture.command.output()?;
         assert_command_success(&output, machine)?;
-        fixture.assert_installed(fake_pv_binary())?;
+        fixture.assert_installed(PV_BINARY)?;
         let checksum_log = fs_err::read_to_string(&fixture.checksum_log)?;
         let checksum_tools = checksum_log
             .lines()
@@ -77,9 +83,9 @@ fn linux_installer_refuses_incompatible_hosts_before_download_or_installation() 
 fn installer_no_setup_installs_release_binaries_metadata_and_symlink() -> Result<()> {
     let mut reports = Vec::new();
     for (machine, translated, binary) in [
-        ("arm64", "0", fake_pv_binary()),
+        ("arm64", "0", PV_BINARY),
         ("x86_64", "0", AMD64_BINARY),
-        ("x86_64", "1", fake_pv_binary()),
+        ("x86_64", "1", PV_BINARY),
     ] {
         let mut fixture = InstallerFixture::new()?;
         let output = fixture
@@ -130,8 +136,7 @@ os.execv(sys.argv[1], sys.argv[1:])"#,
         "installer should require explicit consent without a controlling terminal: {}",
         command_output_summary(&output)
     );
-    assert!(!fixture.release_binary().exists());
-    assert!(!fixture.active_binary().exists());
+    fixture.assert_not_installed();
 
     assert!(!fixture.curl_log.exists());
     assert!(!fixture.checksum_log.exists());
@@ -160,7 +165,7 @@ fn installer_delegates_setup_flags_and_shell_profiles_to_pv_setup() -> Result<()
             .env("SHELL", "/bin/zsh")
             .output()?;
         assert_command_success(&output, &flags.join(" "))?;
-        fixture.assert_installed(fake_pv_binary())?;
+        fixture.assert_installed(PV_BINARY)?;
         assert_eq!(fs_err::read_to_string(&profile)?, original_profile);
         let pv_calls = fs_err::read_to_string(&fixture.pv_log)?;
         setup_calls.push(format!("{}: {}", flags.join(" "), pv_calls.trim()));
@@ -186,9 +191,7 @@ fn installer_checksum_mismatch_deletes_bad_download_and_does_not_install() -> Re
             .env("PV_TEST_CHECKSUM_MODE", failure)
             .output()?;
         assert!(!output.status.success(), "{failure}");
-        assert!(!fixture.release_binary().exists());
-        assert!(!fixture.release_helper().exists());
-        assert!(!fixture.active_binary().exists());
+        fixture.assert_not_installed();
         assert!(!fixture.pv_log.exists());
         assert_download_outputs_were_removed(&fixture.curl_log)?;
         reports.push(format!(
@@ -239,17 +242,23 @@ impl InstallerFixture {
         let root = tempdir.path();
         let records = root.join("records");
         let installer = root.join("install.sh");
+        let assets = root.join("assets");
         for platform in platforms {
             let binary = if *platform == "darwin-amd64" {
                 AMD64_BINARY
             } else {
-                fake_pv_binary()
+                PV_BINARY
             };
+            write_file(&assets.join(format!("pv-{platform}")), binary)?;
+            write_file(
+                &assets.join(format!("pv-helper-1.0.0-{platform}")),
+                HELPER_BINARY,
+            )?;
             let record = app_record(
                 APP_VERSION,
                 platform,
                 binary.as_bytes(),
-                ("1.0.0", 1, fake_helper_binary().as_bytes()),
+                ("1.0.0", 1, HELPER_BINARY.as_bytes()),
             );
             write_file(
                 &records.join(format!("pv-{APP_VERSION}-{platform}.json")),
@@ -276,19 +285,11 @@ impl InstallerFixture {
         let curl_log = root.join("curl.log");
         let checksum_log = root.join("checksum.log");
         let pv_log = root.join("pv.log");
-        let download_source = root.join("fake-download/pv");
-        let amd64_download_source = root.join("fake-download/pv-amd64");
-        let helper_download_source = root.join("fake-download/pv-helper");
-
         fs_err::create_dir_all(&home)?;
-        write_executable(&download_source, fake_pv_binary())?;
-        write_executable(&amd64_download_source, AMD64_BINARY)?;
-        write_executable(&helper_download_source, fake_helper_binary())?;
-        write_fake_curl(&fake_bin.join("curl"))?;
-        write_fake_checksum_tool(&fake_bin.join("shasum"))?;
-        write_fake_checksum_tool(&fake_bin.join("sha256sum"))?;
-        write_fake_uname(&fake_bin.join("uname"))?;
-        write_fake_sysctl(&fake_bin.join("sysctl"))?;
+        write_installer_tools(&fake_bin)?;
+        for name in ["shasum", "sha256sum"] {
+            write_executable(&fake_bin.join(name), CHECKSUM_TOOL)?;
+        }
         write_executable(
             &fake_bin.join("getconf"),
             "#!/bin/sh\n[ \"$*\" = GNU_LIBC_VERSION ] || exit 2\n[ -n \"${PV_TEST_GLIBC:-}\" ] || exit 1\nprintf '%s\\n' \"$PV_TEST_GLIBC\"\n",
@@ -302,12 +303,7 @@ impl InstallerFixture {
             .env("PV_TEST_CURL_LOG", &curl_log)
             .env("PV_TEST_CHECKSUM_LOG", &checksum_log)
             .env("PV_TEST_PV_LOG", &pv_log)
-            .env("PV_TEST_DOWNLOAD_SOURCE", download_source)
-            .env("PV_TEST_AMD64_DOWNLOAD_SOURCE", amd64_download_source)
-            .env("PV_TEST_HELPER_DOWNLOAD_SOURCE", helper_download_source)
-            .env("PV_TEST_ARM64_SHA256", sha256(fake_pv_binary().as_bytes()))
-            .env("PV_TEST_AMD64_SHA256", sha256(AMD64_BINARY.as_bytes()))
-            .env("PV_TEST_HELPER_SHA256", helper_sha256())
+            .env("PV_TEST_ASSETS", assets)
             .env("PV_TEST_CHECKSUM_MODE", "match")
             .env("PV_TEST_UNAME_OS", "Darwin")
             .env("PV_TEST_UNAME_MACHINE", "arm64")
@@ -323,50 +319,28 @@ impl InstallerFixture {
     }
 
     fn assert_installed(&self, binary: &str) -> Result<()> {
-        assert_eq!(fs_err::read_to_string(self.release_binary())?, binary);
-        assert_eq!(
-            fs_err::read_to_string(self.release_helper())?,
-            fake_helper_binary()
-        );
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&fs_err::read(
-                self.release_helper_metadata()
-            )?)?,
-            json!({"version":"1.0.0", "protocol_version":1, "sha256":helper_sha256()})
-        );
-        assert_eq!(
-            fs_err::read_link(self.active_binary())?,
-            Utf8PathBuf::from(format!("releases/{APP_VERSION}/pv"))
-        );
-        Ok(())
+        assert_installation(
+            &self.home,
+            APP_VERSION,
+            binary.as_bytes(),
+            "1.0.0",
+            HELPER_BINARY.as_bytes(),
+        )
     }
 
-    fn release_binary(&self) -> Utf8PathBuf {
-        self.home.join(format!(".pv/bin/releases/{APP_VERSION}/pv"))
-    }
-
-    fn release_helper(&self) -> Utf8PathBuf {
-        self.home
-            .join(format!(".pv/bin/releases/{APP_VERSION}/pv-helper"))
-    }
-
-    fn release_helper_metadata(&self) -> Utf8PathBuf {
-        self.home
-            .join(format!(".pv/bin/releases/{APP_VERSION}/pv-helper.json"))
-    }
-
-    fn active_binary(&self) -> Utf8PathBuf {
-        self.home.join(".pv/bin/pv")
+    fn assert_not_installed(&self) {
+        let bin = self.home.join(".pv/bin");
+        assert!(!bin.join(format!("releases/{APP_VERSION}")).exists());
+        assert!(!bin.join("pv").is_symlink() && !bin.join("pv").exists());
     }
 
     fn command_logs(&self) -> Result<String> {
-        let logs = format!(
+        Ok(format!(
             "curl:\n{}\n\nchecksum:\n{}\n\npv:\n{}",
             normalize_log_file(&self.curl_log, self)?,
             normalize_log_file(&self.checksum_log, self)?,
             normalize_log_file(&self.pv_log, self)?
-        );
-        Ok(logs)
+        ))
     }
 }
 
@@ -379,31 +353,28 @@ fn command_output_summary(output: &Output) -> String {
     )
 }
 
-fn fake_pv_binary() -> &'static str {
-    r#"#!/bin/sh
-set -eu
-printf '%s\n' "$*" >>"$PV_TEST_PV_LOG"
-case "${1:-}" in
-  setup)
-    exit 0
-    ;;
-  env)
-    printf '%s\n' 'export PATH="$HOME/.pv/bin:$PATH"'
-    exit 0
-    ;;
-  *)
-    exit 0
-    ;;
-esac
-"#
-}
-
-fn fake_helper_binary() -> &'static str {
-    "#!/bin/sh\nprintf '%s\\n' pv-helper-fixture\n"
-}
-
-fn helper_sha256() -> String {
-    sha256(fake_helper_binary().as_bytes())
+fn assert_installation(
+    home: &Utf8Path,
+    version: &str,
+    binary: &[u8],
+    helper_version: &str,
+    helper: &[u8],
+) -> Result<()> {
+    let bin = home.join(".pv/bin");
+    let relative = Utf8Path::new("releases").join(version);
+    assert_eq!(fs_err::read_link(bin.join("pv"))?, relative.join("pv"));
+    let release = bin.join(relative);
+    for (name, bytes) in [("pv", binary), ("pv-helper", helper)] {
+        let path = release.join(name);
+        assert_eq!(fs_err::read(&path)?, bytes);
+        assert_ne!(fs_err::metadata(path)?.permissions().mode() & 0o100, 0);
+    }
+    let metadata = fs_err::read(release.join("pv-helper.json"))?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&metadata)?,
+        json!({"version":helper_version, "protocol_version":1, "sha256":sha256(helper)})
+    );
+    Ok(())
 }
 
 /// Exercise the exact staged installer against the local artifacts it advertises.
@@ -414,9 +385,7 @@ pub(super) fn assert_staged_installer(
 ) -> Result<()> {
     let tempdir = tempdir()?;
     let tools = tempdir.path();
-    write_fake_curl(&tools.join("curl"))?;
-    write_fake_uname(&tools.join("uname"))?;
-    write_fake_sysctl(&tools.join("sysctl"))?;
+    write_installer_tools(tools)?;
     for (machine, platform) in [("arm64", "darwin-arm64"), ("x86_64", "darwin-amd64")] {
         let home = tools.join(platform);
         let curl_log = home.join("curl.log");
@@ -430,9 +399,7 @@ pub(super) fn assert_staged_installer(
             .env("PATH", format!("{tools}:/usr/bin:/bin"))
             .env("PV_TEST_UNAME_MACHINE", machine)
             .env("PV_TEST_CURL_LOG", &curl_log)
-            .env("PV_TEST_DOWNLOAD_SOURCE", stage.join(&app_key))
-            .env("PV_TEST_AMD64_DOWNLOAD_SOURCE", stage.join(&app_key))
-            .env("PV_TEST_HELPER_DOWNLOAD_SOURCE", stage.join(&helper_key))
+            .env("PV_TEST_ASSETS", stage.join("pv/0.2.0"))
             .output()?;
         assert_command_success(&output, platform)?;
         let downloads = fs_err::read_to_string(curl_log)?;
@@ -447,149 +414,74 @@ pub(super) fn assert_staged_installer(
                 format!("{base_url}/{helper_key}")
             ]
         );
-        let release = home.join(".pv/bin/releases/0.2.0");
-        let helper_bytes = fs_err::read(stage.join(helper_key))?;
-        assert_eq!(
-            fs_err::read(home.join(".pv/bin/pv"))?,
-            fs_err::read(stage.join(app_key))?
-        );
-        assert_eq!(fs_err::read(release.join("pv-helper"))?, helper_bytes);
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&fs_err::read(
-                release.join("pv-helper.json")
-            )?)?,
-            json!({"version":helper, "protocol_version":1, "sha256":sha256(&helper_bytes)})
-        );
+        assert_installation(
+            &home,
+            "0.2.0",
+            &fs_err::read(stage.join(app_key))?,
+            helper,
+            &fs_err::read(stage.join(helper_key))?,
+        )?;
     }
     Ok(())
 }
 
-fn write_fake_curl(path: &Utf8Path) -> Result<()> {
+fn write_installer_tools(tools: &Utf8Path) -> Result<()> {
     write_executable(
-        path,
+        &tools.join("curl"),
         r#"#!/bin/sh
 set -eu
-url=
-output=
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    -o|--output)
-      shift
-      output=${1:-}
-      ;;
-    -o*)
-      output=${1#-o}
-      ;;
-    --output=*)
-      output=${1#--output=}
-      ;;
-    -*)
-      ;;
-    *)
-      url=$1
-      ;;
+    -o|--output) shift; output=$1 ;;
+    -o*) output=${1#-o} ;;
+    --output=*) output=${1#--output=} ;;
+    https://*) url=$1 ;;
   esac
   shift
 done
-{
-  printf 'url=%s\n' "$url"
-  printf 'output=%s\n' "$output"
-} >>"$PV_TEST_CURL_LOG"
-if [ -n "$output" ]; then
-  mkdir -p "$(dirname "$output")"
-  case "$url" in
-    *pv-helper-*)
-      cp "$PV_TEST_HELPER_DOWNLOAD_SOURCE" "$output"
-      ;;
-    *darwin-amd64)
-      cp "$PV_TEST_AMD64_DOWNLOAD_SOURCE" "$output"
-      ;;
-    *)
-      cp "$PV_TEST_DOWNLOAD_SOURCE" "$output"
-      ;;
-  esac
-else
-  cat "$PV_TEST_DOWNLOAD_SOURCE"
-fi
+printf 'url=%s\noutput=%s\n' "$url" "$output" >>"$PV_TEST_CURL_LOG"
+cp "$PV_TEST_ASSETS/${url##*/}" "$output"
+"#,
+    )?;
+    write_executable(
+        &tools.join("uname"),
+        r#"#!/bin/sh
+case "$1" in
+  -s) echo "${PV_TEST_UNAME_OS:-Darwin}" ;;
+  -m) echo "${PV_TEST_UNAME_MACHINE:-arm64}" ;;
+  *) exit 1 ;;
+esac
+"#,
+    )?;
+    write_executable(
+        &tools.join("sysctl"),
+        r#"#!/bin/sh
+case "$*" in
+  *sysctl.proc_translated*) echo "${PV_TEST_SYSCTL_TRANSLATED:-0}" ;;
+  *) exit 1 ;;
+esac
 "#,
     )
 }
 
-fn write_fake_checksum_tool(path: &Utf8Path) -> Result<()> {
-    write_executable(
-        path,
-        r#"#!/bin/sh
+// Log which tool the installer selects. Hash the downloaded bytes with the host tool.
+const CHECKSUM_TOOL: &str = r#"#!/bin/sh
 set -eu
-target=
-for arg in "$@"; do
-  case "$arg" in
-    -*)
-      ;;
-    *)
-      target=$arg
-      ;;
-  esac
-done
-case "${PV_TEST_CHECKSUM_MODE:-match}" in
-  app_mismatch)
-    sha=0000000000000000000000000000000000000000000000000000000000000000
-    ;;
-  *)
-    if grep -q pv-helper-fixture "$target"; then
-      if [ "${PV_TEST_CHECKSUM_MODE:-match}" = helper_mismatch ]; then
-        sha=0000000000000000000000000000000000000000000000000000000000000000
-      else
-        sha=$PV_TEST_HELPER_SHA256
-      fi
-    elif grep -q pv-amd64-fixture "$target"; then
-      sha=$PV_TEST_AMD64_SHA256
-    else
-      sha=$PV_TEST_ARM64_SHA256
-    fi
-    ;;
-esac
+PATH=/usr/bin:/bin
+if [ "$1" = -a ]; then shift 2; fi
+target=$1
+if [ "$PV_TEST_CHECKSUM_MODE" = app_mismatch ] ||
+   { [ "$PV_TEST_CHECKSUM_MODE" = helper_mismatch ] && grep -q pv-helper-fixture "$target"; }; then
+  sha=$(printf '%064d' 0)
+elif command -v sha256sum >/dev/null; then
+  sha=$(sha256sum "$target")
+else
+  sha=$(shasum -a 256 "$target")
+fi
+sha=${sha%% *}
 printf '%s  %s\n' "$sha" "$target"
 printf 'tool=%s target=%s sha=%s\n' "${0##*/}" "$target" "$sha" >>"$PV_TEST_CHECKSUM_LOG"
-"#,
-    )
-}
-
-fn write_fake_uname(path: &Utf8Path) -> Result<()> {
-    write_executable(
-        path,
-        r#"#!/bin/sh
-set -eu
-case "${1:-}" in
-  -s)
-    printf '%s\n' "${PV_TEST_UNAME_OS:-Darwin}"
-    ;;
-  -m)
-    printf '%s\n' "${PV_TEST_UNAME_MACHINE:-arm64}"
-    ;;
-  *)
-    printf '%s\n' Darwin
-    ;;
-esac
-"#,
-    )
-}
-
-fn write_fake_sysctl(path: &Utf8Path) -> Result<()> {
-    write_executable(
-        path,
-        r#"#!/bin/sh
-set -eu
-case "$*" in
-  *sysctl.proc_translated*)
-    printf '%s\n' "${PV_TEST_SYSCTL_TRANSLATED:-0}"
-    ;;
-  *)
-    exit 1
-    ;;
-esac
-"#,
-    )
-}
+"#;
 
 fn normalize_log_file(path: &Utf8Path, fixture: &InstallerFixture) -> Result<String> {
     if !path.exists() {
@@ -606,9 +498,9 @@ fn normalize_log_file(path: &Utf8Path, fixture: &InstallerFixture) -> Result<Str
 
 fn normalize_output(output: &str, fixture: &InstallerFixture) -> String {
     output
-        .replace(&sha256(fake_pv_binary().as_bytes()), "<arm64-sha256>")
+        .replace(&sha256(PV_BINARY.as_bytes()), "<arm64-sha256>")
         .replace(&sha256(AMD64_BINARY.as_bytes()), "<amd64-sha256>")
-        .replace(&helper_sha256(), "<helper-sha256>")
+        .replace(&sha256(HELPER_BINARY.as_bytes()), "<helper-sha256>")
         .replace(fixture.tempdir.path().as_str(), "<tmp>")
 }
 
@@ -618,14 +510,10 @@ fn normalize_log_line(line: &str, fixture: &InstallerFixture) -> String {
         return "output=<download>".to_string();
     }
 
-    if line.starts_with("tool=") && line.contains(" target=") {
-        let checksum_tool = line
-            .split_once(' ')
-            .map(|(_, rest)| rest)
-            .unwrap_or(line.as_str());
-        let Some((_, sha)) = checksum_tool.split_once(" sha=") else {
-            return line;
-        };
+    if line.starts_with("tool=")
+        && line.contains(" target=")
+        && let Some((_, sha)) = line.rsplit_once(" sha=")
+    {
         return format!("tool=<checksum-tool> target=<download> sha={sha}");
     }
 
@@ -634,21 +522,12 @@ fn normalize_log_line(line: &str, fixture: &InstallerFixture) -> String {
 
 fn assert_download_outputs_were_removed(curl_log: &Utf8Path) -> Result<()> {
     let log = fs_err::read_to_string(curl_log)?;
-    for line in log.lines() {
-        let Some(output) = line.strip_prefix("output=") else {
-            continue;
-        };
-        if output.is_empty() {
-            return Err(anyhow::anyhow!(
-                "fake curl was not given an output path, so cleanup cannot be verified"
-            ));
-        }
-        if Utf8Path::new(output).exists() {
-            return Err(anyhow::anyhow!(
-                "bad download was left behind at `{output}`"
-            ));
-        }
+    for output in log.lines().filter_map(|line| line.strip_prefix("output=")) {
+        ensure!(!output.is_empty(), "fake curl received no output path");
+        ensure!(
+            !Utf8Path::new(output).exists(),
+            "bad download was left behind at `{output}`"
+        );
     }
-
     Ok(())
 }

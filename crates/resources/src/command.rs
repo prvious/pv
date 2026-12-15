@@ -950,7 +950,7 @@ impl ManagedResourceCommands {
         for track in installed_tracks {
             let validation = self.validate_installed_track(&track);
             if let Err(error) = &validation
-                && is_php_pair_member(&track.resource_name)
+                && track.resource_name.is_php_pair_member()
             {
                 php_pair_failures.insert(
                     track.track.clone(),
@@ -1202,7 +1202,7 @@ impl ManagedResourceUpdateCheckTrack {
         target: TargetPlatform,
         pair_failures: &BTreeMap<TrackName, String>,
     ) -> Self {
-        let is_pair = is_php_pair_member(&track.resource_name);
+        let is_pair = track.resource_name.is_php_pair_member();
         let current_revocation = match track.metadata(manifest, target) {
             Ok(artifact) => artifact.and_then(update_revocation_from_current_artifact),
             Err(error) if metadata_blocks_update(&error) => {
@@ -1378,10 +1378,6 @@ fn blocked_metadata_reason(
         ),
         None => error.to_string(),
     }
-}
-
-fn is_php_pair_member(resource: &ResourceName) -> bool {
-    matches!(resource.as_str(), "php" | "frankenphp")
 }
 
 fn update_revocation_from_current_artifact(

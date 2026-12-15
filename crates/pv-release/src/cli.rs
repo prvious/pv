@@ -33,42 +33,12 @@ enum Command {
         #[arg(long)]
         base_url: String,
     },
-    GenerateAppManifest {
-        #[arg(long)]
-        records: Utf8PathBuf,
-        #[arg(long)]
-        output: Utf8PathBuf,
-        #[arg(long)]
-        base_url: String,
-    },
-    GenerateAppInstaller {
-        #[arg(long)]
-        records: Utf8PathBuf,
-        #[arg(long)]
-        output: Utf8PathBuf,
-        #[arg(long)]
-        base_url: String,
-    },
+    GenerateAppManifest(AppOutput),
+    GenerateAppInstaller(AppOutput),
     StagePublication {
-        #[arg(long)]
-        source_archives: Utf8PathBuf,
-        #[arg(long)]
-        candidate_records: Utf8PathBuf,
-        #[arg(long)]
-        published_records: Utf8PathBuf,
-        #[arg(long)]
-        published_revocations: Utf8PathBuf,
-        #[arg(long)]
-        defaults: Utf8PathBuf,
-        #[arg(long)]
-        stage: Utf8PathBuf,
-        #[arg(long)]
-        base_url: String,
-        #[arg(long)]
-        versioned_manifest_key: String,
-        #[arg(long)]
-        stable_manifest_key: String,
-        #[arg(long = "required-native-platform")]
+        #[command(flatten)]
+        request: PublicationRequest,
+        #[arg(long = "required-native-platform", default_values = ["darwin-arm64", "darwin-amd64"], hide_default_value = true)]
         required_native_platforms: Vec<String>,
     },
     StageAppPublication(AppPublicationRequest),
@@ -96,54 +66,7 @@ enum Command {
         #[arg(long)]
         smoke_hook: Option<Utf8PathBuf>,
     },
-    WriteReleaseRecord {
-        #[arg(long)]
-        record: Utf8PathBuf,
-        #[arg(long)]
-        archive: Utf8PathBuf,
-        #[arg(long)]
-        resource: String,
-        #[arg(long)]
-        track: String,
-        #[arg(long)]
-        upstream_version: String,
-        #[arg(long)]
-        pv_build_revision: String,
-        #[arg(long)]
-        platform: String,
-        #[arg(long)]
-        object_key: String,
-        #[arg(long)]
-        source_url: String,
-        #[arg(long)]
-        source_sha256: String,
-        #[arg(long)]
-        recipe: String,
-        #[arg(long)]
-        pv_commit: String,
-        #[arg(long)]
-        build_run_id: String,
-        #[arg(long)]
-        minimum_pv_version: String,
-        #[arg(long)]
-        published_at: String,
-        #[arg(
-            long = "license-file",
-            default_value = "LICENSE",
-            hide_default_value = true
-        )]
-        license_files: Vec<String>,
-        #[arg(
-            long = "notice-file",
-            default_value = "NOTICE",
-            hide_default_value = true
-        )]
-        notice_files: Vec<String>,
-        #[arg(long = "php-extension", num_args = 3, value_names = ["NAME", "LOAD_KIND", "PATH"])]
-        php_extensions: Vec<String>,
-        #[arg(long = "source-input", num_args = 3, value_names = ["NAME", "URL", "SHA256"])]
-        source_inputs: Vec<String>,
-    },
+    WriteReleaseRecord(WriteReleaseRecord),
     WriteAppReleaseRecord(WriteAppReleaseRecordRequest),
     PrintRecipeEnv {
         #[arg(long)]
@@ -178,42 +101,28 @@ pub fn run() -> anyhow::Result<()> {
             &base_url,
         )
         .with_context(|| format!("failed to generate manifest at `{output}`")),
-        Command::GenerateAppManifest {
-            records,
-            output,
-            base_url,
-        } => crate::app::generate_app_manifest_file(&records, &output, &base_url)
-            .map_err(anyhow::Error::from),
-        Command::GenerateAppInstaller {
-            records,
-            output,
-            base_url,
-        } => crate::app::generate_app_installer_file(&records, &output, &base_url)
-            .map_err(anyhow::Error::from),
+        Command::GenerateAppManifest(args) => {
+            crate::app::generate_app_manifest_file(&args.records, &args.output, &args.base_url)
+                .map_err(anyhow::Error::from)
+        }
+        Command::GenerateAppInstaller(args) => {
+            crate::app::generate_app_installer_file(&args.records, &args.output, &args.base_url)
+                .map_err(anyhow::Error::from)
+        }
         Command::StagePublication {
-            source_archives,
-            candidate_records,
-            published_records,
-            published_revocations,
-            defaults,
-            stage,
-            base_url,
-            versioned_manifest_key,
-            stable_manifest_key,
+            request,
             required_native_platforms,
-        } => crate::publication::prepare_publication(&PublicationRequest {
-            source_archives,
-            candidate_records,
-            published_records,
-            published_revocations,
-            defaults,
-            stage,
-            base_url,
-            versioned_manifest_key,
-            stable_manifest_key,
-            required_native_platforms: parse_required_native_platforms(required_native_platforms)?,
-        })
-        .context("failed to stage publication"),
+        } => {
+            let platforms = required_native_platforms
+                .into_iter()
+                .map(|value| {
+                    ArtifactPlatform::new(&value)
+                        .with_context(|| format!("invalid required native platform `{value}`"))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            crate::publication::prepare_publication(&request, &platforms)
+                .context("failed to stage publication")
+        }
         Command::StageAppPublication(request) => {
             crate::app_publication::stage_app_publication(&request)
                 .context("failed to stage app publication")
@@ -246,57 +155,7 @@ pub fn run() -> anyhow::Result<()> {
             smoke_hook.as_deref(),
         )
         .with_context(|| format!("failed to validate archive `{archive}`")),
-        Command::WriteReleaseRecord {
-            record,
-            archive,
-            resource,
-            track,
-            upstream_version,
-            pv_build_revision,
-            platform,
-            object_key,
-            source_url,
-            source_sha256,
-            recipe,
-            pv_commit,
-            build_run_id,
-            minimum_pv_version,
-            published_at,
-            license_files,
-            notice_files,
-            php_extensions,
-            source_inputs,
-        } => {
-            let context = format!("failed to write release record `{record}`");
-            let php_extensions = parse_php_extensions(&php_extensions)?;
-            let source_inputs = parse_source_inputs(&source_inputs)?;
-            let (sha256, size) = digest_and_size(&archive).with_context(|| context.clone())?;
-            let metadata = ReleaseRecordJson {
-                resource,
-                track,
-                artifact_version: format!("{upstream_version}-{pv_build_revision}"),
-                upstream_version,
-                pv_build_revision,
-                platform,
-                object_key,
-                sha256,
-                size,
-                published_at,
-                minimum_pv_version,
-                license_files,
-                notice_files,
-                php_extensions,
-                provenance: Provenance {
-                    source_url,
-                    source_sha256,
-                    source_inputs,
-                    recipe,
-                    pv_commit,
-                    build_run_id,
-                },
-            };
-            metadata.write(&record).context(context)
-        }
+        Command::WriteReleaseRecord(request) => request.write(),
         Command::WriteAppReleaseRecord(request) => {
             crate::app::write_app_release_record(request).map_err(anyhow::Error::from)
         }
@@ -315,6 +174,66 @@ pub fn run() -> anyhow::Result<()> {
                 .context("failed to write recipe environment to stdout")
         }
     }
+}
+
+#[derive(Debug, clap::Args)]
+struct AppOutput {
+    #[arg(long)]
+    records: Utf8PathBuf,
+    #[arg(long)]
+    output: Utf8PathBuf,
+    #[arg(long)]
+    base_url: String,
+}
+
+#[derive(Debug, clap::Args)]
+struct WriteReleaseRecord {
+    #[arg(long)]
+    record: Utf8PathBuf,
+    #[arg(long)]
+    archive: Utf8PathBuf,
+    #[arg(long)]
+    resource: String,
+    #[arg(long)]
+    track: String,
+    #[arg(long)]
+    upstream_version: String,
+    #[arg(long)]
+    pv_build_revision: String,
+    #[arg(long)]
+    platform: String,
+    #[arg(long)]
+    object_key: String,
+    #[arg(long)]
+    source_url: String,
+    #[arg(long)]
+    source_sha256: String,
+    #[arg(long)]
+    recipe: String,
+    #[arg(long)]
+    pv_commit: String,
+    #[arg(long)]
+    build_run_id: String,
+    #[arg(long)]
+    minimum_pv_version: String,
+    #[arg(long)]
+    published_at: String,
+    #[arg(
+        long = "license-file",
+        default_value = "LICENSE",
+        hide_default_value = true
+    )]
+    license_files: Vec<String>,
+    #[arg(
+        long = "notice-file",
+        default_value = "NOTICE",
+        hide_default_value = true
+    )]
+    notice_files: Vec<String>,
+    #[arg(long = "php-extension", num_args = 3, value_names = ["NAME", "LOAD_KIND", "PATH"])]
+    php_extensions: Vec<String>,
+    #[arg(long = "source-input", num_args = 3, value_names = ["NAME", "URL", "SHA256"])]
+    source_inputs: Vec<String>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -348,56 +267,57 @@ impl BackingRecipes {
     }
 }
 
-fn parse_source_inputs(values: &[String]) -> anyhow::Result<Vec<SourceInput>> {
-    let (chunks, remainder) = values.as_chunks::<3>();
-    let source_inputs = chunks
-        .iter()
-        .map(|[name, source_url, source_sha256]| SourceInput {
-            name: name.clone(),
-            source_url: source_url.clone(),
-            source_sha256: source_sha256.clone(),
-        })
-        .collect::<Vec<_>>();
-
-    if !remainder.is_empty() {
-        anyhow::bail!("each --source-input requires NAME URL SHA256");
+impl WriteReleaseRecord {
+    fn write(self) -> anyhow::Result<()> {
+        let context = format!("failed to write release record `{}`", self.record);
+        let (sha256, size) = digest_and_size(&self.archive).with_context(|| context.clone())?;
+        let metadata = ReleaseRecordJson {
+            resource: self.resource,
+            track: self.track,
+            artifact_version: format!("{}-{}", self.upstream_version, self.pv_build_revision),
+            upstream_version: self.upstream_version,
+            pv_build_revision: self.pv_build_revision,
+            platform: self.platform,
+            object_key: self.object_key,
+            sha256,
+            size,
+            published_at: self.published_at,
+            minimum_pv_version: self.minimum_pv_version,
+            license_files: self.license_files,
+            notice_files: self.notice_files,
+            php_extensions: triples(&self.php_extensions)
+                .map(|[name, load_kind, path]| PhpExtensionRecord {
+                    name,
+                    load_kind,
+                    path,
+                })
+                .collect(),
+            provenance: Provenance {
+                source_url: self.source_url,
+                source_sha256: self.source_sha256,
+                source_inputs: triples(&self.source_inputs)
+                    .map(|[name, source_url, source_sha256]| SourceInput {
+                        name,
+                        source_url,
+                        source_sha256,
+                    })
+                    .collect(),
+                recipe: self.recipe,
+                pv_commit: self.pv_commit,
+                build_run_id: self.build_run_id,
+            },
+        };
+        metadata.write(&self.record).context(context)
     }
-
-    Ok(source_inputs)
 }
 
-fn parse_php_extensions(values: &[String]) -> anyhow::Result<Vec<PhpExtensionRecord>> {
+fn triples(values: &[String]) -> impl Iterator<Item = [String; 3]> {
     let (chunks, remainder) = values.as_chunks::<3>();
-    let php_extensions = chunks
-        .iter()
-        .map(|[name, load_kind, path]| PhpExtensionRecord {
-            name: name.clone(),
-            load_kind: load_kind.clone(),
-            path: path.clone(),
-        })
-        .collect::<Vec<_>>();
-
-    if !remainder.is_empty() {
-        anyhow::bail!("each --php-extension requires NAME LOAD_KIND PATH");
-    }
-
-    Ok(php_extensions)
-}
-
-fn parse_required_native_platforms(values: Vec<String>) -> anyhow::Result<Vec<ArtifactPlatform>> {
-    let values = if values.is_empty() {
-        vec!["darwin-arm64".to_string(), "darwin-amd64".to_string()]
-    } else {
-        values
-    };
-
-    values
-        .into_iter()
-        .map(|value| {
-            ArtifactPlatform::new(&value)
-                .with_context(|| format!("invalid required native platform `{value}`"))
-        })
-        .collect()
+    debug_assert!(
+        remainder.is_empty(),
+        "clap requires three values per occurrence"
+    );
+    chunks.iter().cloned()
 }
 
 fn print_recipe_env(

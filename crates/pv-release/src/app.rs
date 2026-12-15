@@ -1,9 +1,12 @@
 use crate::files::{digest_and_size, json_files, read_to_string, write};
 use crate::validation::{
-    artifact_url, relative_path_is_valid, validate_commit, validate_https_url,
+    artifact_url, validate_https_url, validate_object_key, validate_provenance,
 };
 use camino::{Utf8Path, Utf8PathBuf};
-use resources::app_update::{self, AppDownload, AppUpdateManifest, AppUpdateManifestError};
+use resources::app_update::{
+    self, AppUpdateManifest, AppUpdateManifestError, RawAsset, RawManifest,
+    RawPrivilegedHelperAsset,
+};
 use resources::{PvVersion, Sha256Digest, TargetPlatform};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -447,42 +450,6 @@ struct AppReleaseRecordJson {
     provenance: AppReleaseProvenance,
 }
 
-#[derive(Serialize)]
-struct AppManifestJson {
-    schema_version: u64,
-    channel: String,
-    version: String,
-    minimum_pv_version: String,
-    published_at: String,
-    assets: Vec<AppManifestAssetJson>,
-}
-
-#[derive(Serialize)]
-struct AppManifestAssetJson {
-    platform: &'static str,
-    #[serde(flatten)]
-    download: AppDownload,
-    helper: AppManifestHelperAssetJson,
-}
-
-#[derive(Serialize)]
-struct AppManifestHelperAssetJson {
-    version: String,
-    protocol_version: u32,
-    #[serde(flatten)]
-    download: AppDownload,
-}
-
-impl AppBinary {
-    fn download(&self, base_url: &str) -> AppDownload {
-        AppDownload {
-            url: artifact_url(base_url, &self.object_key),
-            sha256: self.sha256.clone(),
-            size: self.size,
-        }
-    }
-}
-
 impl AppReleaseRecord {
     pub fn from_json(path: &Utf8Path, json: &str) -> crate::Result<Self> {
         let raw: AppReleaseRecordJson =
@@ -505,7 +472,7 @@ impl AppReleaseRecord {
             return Err(invalid_app(
                 path,
                 AppUpdateManifestError::UnsupportedChannel {
-                    channel: raw.channel.clone(),
+                    channel: raw.channel,
                 },
             ));
         }
@@ -529,14 +496,12 @@ impl AppReleaseRecord {
                 },
             ));
         }
-        validate_relative_path(path, "object_key", &raw.object_key)?;
-        let expected_object_key = format!("pv/{}/pv-{}", raw.version, platform.as_str());
-        if raw.object_key != expected_object_key {
-            return Err(invalid_app(
-                path,
-                format!("object_key must be `{expected_object_key}`"),
-            ));
-        }
+        validate_object_key(
+            "object_key",
+            &raw.object_key,
+            format!("pv/{}/pv-{}", raw.version, platform.as_str()),
+        )
+        .map_err(|reason| invalid_app(path, reason))?;
         let helper_version = app_update::parse_version(&raw.helper.version)
             .map_err(|error| invalid_app(path, format!("invalid helper version: {error}")))?;
         if raw.helper.protocol_version == 0 {
@@ -550,19 +515,17 @@ impl AppReleaseRecord {
         if raw.helper.size == 0 {
             return Err(invalid_app(path, "helper size must be greater than zero"));
         }
-        validate_relative_path(path, "helper.object_key", &raw.helper.object_key)?;
-        let expected_helper_object_key = format!(
-            "pv/{}/pv-helper-{}-{}",
-            raw.version,
-            helper_version.as_str(),
-            platform.as_str()
-        );
-        if raw.helper.object_key != expected_helper_object_key {
-            return Err(invalid_app(
-                path,
-                format!("helper.object_key must be `{expected_helper_object_key}`"),
-            ));
-        }
+        validate_object_key(
+            "helper.object_key",
+            &raw.helper.object_key,
+            format!(
+                "pv/{}/pv-helper-{}-{}",
+                raw.version,
+                helper_version.as_str(),
+                platform.as_str()
+            ),
+        )
+        .map_err(|reason| invalid_app(path, reason))?;
         raw.provenance.validate(path)?;
 
         Ok(Self {
@@ -595,11 +558,8 @@ impl AppReleaseProvenance {
         app_update::parse_sha256(&self.source_sha256).map_err(|error| {
             invalid_app(path, format!("invalid provenance source_sha256: {error}"))
         })?;
-        validate_relative_path(path, "recipe", &self.recipe)?;
-        validate_commit(&self.pv_commit).map_err(|reason| invalid_app(path, reason))?;
-        require_non_empty(path, "build_run_id", &self.build_run_id)?;
-
-        Ok(())
+        validate_provenance(&self.recipe, &self.pv_commit, &self.build_run_id)
+            .map_err(|reason| invalid_app(path, reason))
     }
 }
 
@@ -680,7 +640,7 @@ pub(crate) fn generate_app_manifest(
 
     validate_app_record_group(first_record, remaining_records)?;
 
-    let manifest = AppManifestJson {
+    let manifest = RawManifest {
         schema_version: SUPPORTED_SCHEMA_VERSION,
         channel: STABLE_CHANNEL.to_string(),
         version: first_record.version.to_string(),
@@ -688,13 +648,17 @@ pub(crate) fn generate_app_manifest(
         published_at: first_record.published_at.clone(),
         assets: records
             .iter()
-            .map(|record| AppManifestAssetJson {
-                platform: record.platform.as_str(),
-                download: record.binary.download(base_url),
-                helper: AppManifestHelperAssetJson {
+            .map(|record| RawAsset {
+                platform: record.platform.to_string(),
+                url: artifact_url(base_url, &record.binary.object_key),
+                sha256: record.binary.sha256.as_str().to_owned(),
+                size: record.binary.size,
+                helper: RawPrivilegedHelperAsset {
                     version: record.helper_version.to_string(),
                     protocol_version: record.helper_protocol_version,
-                    download: record.helper.download(base_url),
+                    url: artifact_url(base_url, &record.helper.object_key),
+                    sha256: record.helper.sha256.as_str().to_owned(),
+                    size: record.helper.size,
                 },
             })
             .collect(),
@@ -736,10 +700,7 @@ pub(crate) fn generate_app_installer_script(manifest: &AppUpdateManifest) -> Str
         ("LINUX_ARM64", TargetPlatform::LinuxArm64),
         ("LINUX_AMD64", TargetPlatform::LinuxAmd64),
     ] {
-        let asset = manifest
-            .assets()
-            .iter()
-            .find(|asset| asset.platform() == platform);
+        let asset = manifest.asset(platform);
         for (kind, download) in [
             ("", asset.map(|asset| &asset.download)),
             ("HELPER_", asset.map(|asset| &asset.helper().download)),
@@ -836,25 +797,6 @@ fn require_same_metadata(
 
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
-}
-
-fn validate_relative_path(path: &Utf8Path, field: &str, value: &str) -> crate::Result<()> {
-    if relative_path_is_valid(value) {
-        Ok(())
-    } else {
-        Err(invalid_app(
-            path,
-            format!("{field} contains invalid relative path `{value}`"),
-        ))
-    }
-}
-
-fn require_non_empty<'a>(path: &Utf8Path, field: &str, value: &'a str) -> crate::Result<&'a str> {
-    if value.trim().is_empty() {
-        Err(invalid_app(path, format!("{field} must not be empty")))
-    } else {
-        Ok(value)
-    }
 }
 
 fn invalid_app(path: &Utf8Path, reason: impl ToString) -> crate::ReleaseError {

@@ -1,5 +1,6 @@
-use crate::validation::{relative_path_is_valid, validate_https_url};
+use crate::validation::{non_empty, validate_file_list, validate_https_url, validate_legal_files};
 use camino::{Utf8Path, Utf8PathBuf};
+use resources::php_extensions::valid_extension_name;
 use resources::{
     ArtifactPlatform, BUILT_IN_PHP_EXTENSIONS, PvVersion, ResourceName, ResourcesError,
     Sha256Digest, TargetPlatform, TrackName,
@@ -254,22 +255,12 @@ impl BackingRecipe {
         if raw.artifact.payload_paths.is_empty() {
             return Err(invalid(path, "artifact.payload_paths must not be empty"));
         }
-        validate_relative_file_list(path, "artifact.payload_paths", &raw.artifact.payload_paths)?;
-        let names = parse_names(
-            path,
-            "track",
-            raw.tracks.iter().map(|track| track.name.clone()),
-            TrackName::new,
-        )?;
-        let tracks = names
-            .into_iter()
-            .zip(raw.tracks)
-            .map(|(name, track)| BackingTrack::from_raw(path, name, &header.platforms, track))
-            .collect::<crate::Result<Vec<_>>>()?;
-        validate_default_track_exists(
-            path,
-            &header.default_track,
-            tracks.iter().map(|track| &track.name),
+        validate_file_list("artifact.payload_paths", &raw.artifact.payload_paths)
+            .map_err(|reason| invalid(path, reason))?;
+        let tracks = header.parse_tracks(
+            raw.tracks,
+            |track| track.name.clone(),
+            |name, track| BackingTrack::from_raw(path, name, &header.platforms, track),
         )?;
 
         Ok(Self {
@@ -288,7 +279,8 @@ impl BackingTrack {
         platforms: &[ArtifactPlatform],
         raw: RawBackingTrack,
     ) -> crate::Result<Self> {
-        let upstream_version = require_non_empty(path, "upstream_version", raw.upstream_version)?;
+        let upstream_version = non_empty("upstream_version", raw.upstream_version)
+            .map_err(|reason| invalid(path, reason))?;
         let sources = match (raw.source_url, raw.source_sha256, raw.sources.is_empty()) {
             (Some(url), Some(sha256), true) => {
                 let source = RecipeSource::parse(path, "", url, sha256)?;
@@ -378,25 +370,20 @@ impl PhpRecipe {
         )?;
 
         let php = PhpSettings::from_raw(path, raw.php)?;
-        let frankenphp_version =
-            require_non_empty(path, "frankenphp.version", raw.frankenphp.version)?;
+        let frankenphp_version = non_empty("frankenphp.version", raw.frankenphp.version)
+            .map_err(|reason| invalid(path, reason))?;
         let frankenphp = RecipeSource::parse(
             path,
             "frankenphp.",
             raw.frankenphp.source_url,
             raw.frankenphp.source_sha256,
         )?;
-        let names = parse_names(
-            path,
-            "track",
-            raw.tracks.iter().map(|track| track.name.clone()),
-            TrackName::new,
-        )?;
-        let tracks = names
-            .into_iter()
-            .zip(raw.tracks)
-            .map(|(name, track)| {
-                let upstream_version = require_non_empty(path, "php_version", track.php_version)?;
+        let tracks = header.parse_tracks(
+            raw.tracks,
+            |track| track.name.clone(),
+            |name, track| {
+                let upstream_version = non_empty("php_version", track.php_version)
+                    .map_err(|reason| invalid(path, reason))?;
                 validate_php_track_version(path, &name, &upstream_version)?;
                 let source = RecipeSource::parse(
                     path,
@@ -409,12 +396,7 @@ impl PhpRecipe {
                     upstream_version,
                     source,
                 })
-            })
-            .collect::<crate::Result<Vec<_>>>()?;
-        validate_default_track_exists(
-            path,
-            &header.default_track,
-            tracks.iter().map(|track| &track.name),
+            },
         )?;
 
         Ok(Self {
@@ -450,10 +432,10 @@ impl RecipeHeader {
         })?;
         let minimum_pv_version = PvVersion::parse(raw.minimum_pv_version)
             .map_err(|error| invalid_identity(path, "minimum_pv_version", error))?;
-        let pv_build_revision =
-            require_non_empty(path, "pv_build_revision", raw.pv_build_revision)?;
-        validate_relative_file_list(path, "license_files", &raw.license_files)?;
-        validate_relative_file_list(path, "notice_files", &raw.notice_files)?;
+        let pv_build_revision = non_empty("pv_build_revision", raw.pv_build_revision)
+            .map_err(|reason| invalid(path, reason))?;
+        validate_legal_files(&raw.license_files, &raw.notice_files)
+            .map_err(|reason| invalid(path, reason))?;
         for (field, files, required) in [
             ("license_files", &raw.license_files, "LICENSE"),
             ("notice_files", &raw.notice_files, "NOTICE"),
@@ -535,8 +517,8 @@ impl PhpSettings {
                 ));
             }
         }
-        let rar_source_revision =
-            require_non_empty(path, "php.rar_source_revision", raw.rar_source_revision)?;
+        let rar_source_revision = non_empty("php.rar_source_revision", raw.rar_source_revision)
+            .map_err(|reason| invalid(path, reason))?;
         let rar = RecipeSource::parse(path, "php.rar_", raw.rar_source_url, raw.rar_source_sha256)?;
         Ok(Self {
             deployment_target: raw.deployment_target,
@@ -580,8 +562,8 @@ impl ComposerRecipe {
             })?;
         let name = TrackName::new(raw_track.name)
             .map_err(|error| invalid_identity(path, "track", error))?;
-        let upstream_version =
-            require_non_empty(path, "upstream_version", raw_track.upstream_version)?;
+        let upstream_version = non_empty("upstream_version", raw_track.upstream_version)
+            .map_err(|reason| invalid(path, reason))?;
         let source = RecipeSource::parse(path, "", raw_track.source_url, raw_track.source_sha256)?;
         let track = RecipeTrack {
             name,
@@ -591,7 +573,9 @@ impl ComposerRecipe {
         if track.name.as_str() != "2" {
             return Err(invalid(path, "Composer recipe track must be `2`"));
         }
-        validate_default_track_exists(path, &header.default_track, std::iter::once(&track.name))?;
+        if header.default_track != track.name {
+            return Err(header.missing_default_track());
+        }
 
         Ok(Self { header, track })
     }
@@ -713,9 +697,10 @@ impl PhpRecipe {
         track: &'a RecipeTrack,
         platform: ArtifactPlatform,
     ) -> RecipeArtifact<'a> {
-        let (upstream_version, source) = match resource {
-            PhpRecipeResource::Php => (track.upstream_version.clone(), &track.source),
+        let (resource, upstream_version, source) = match resource {
+            PhpRecipeResource::Php => ("php", track.upstream_version.clone(), &track.source),
             PhpRecipeResource::Frankenphp => (
+                "frankenphp",
                 format!(
                     "{}-frankenphp{}",
                     track.upstream_version, self.frankenphp_version
@@ -725,7 +710,7 @@ impl PhpRecipe {
         };
         RecipeArtifact {
             header: &self.header,
-            resource: resource.as_str(),
+            resource,
             track: track.name.as_str(),
             platform,
             upstream_version,
@@ -746,13 +731,9 @@ pub fn backing_recipe_env(
         .header
         .select("track", track, &recipe.tracks, |track| track.name.as_str())?;
     let platform = recipe.header.platform(platform)?;
-    validate_request_value(
-        &recipe.header.path,
-        kind.recipe_kind(),
-        "resource",
-        resource,
-        kind.resource_name(),
-    )?;
+    recipe
+        .header
+        .require_value("resource", resource, kind.resource_name())?;
     recipe.artifact(track, platform).env(None)
 }
 
@@ -769,7 +750,7 @@ pub fn composer_recipe_env(
         ("track", track, artifact.track),
         ("platform", platform, artifact.platform.as_str()),
     ] {
-        validate_request_value(composer, "Composer recipe", field, actual, expected)?;
+        recipe.header.require_value(field, actual, expected)?;
     }
     artifact.env(None)
 }
@@ -781,7 +762,16 @@ pub fn php_recipe_env(
     platform: &str,
 ) -> crate::Result<String> {
     let recipe = PhpRecipe::load(php)?;
-    let resource = validate_php_recipe_resource(php, resource)?;
+    let resource = match resource {
+        "php" => PhpRecipeResource::Php,
+        "frankenphp" => PhpRecipeResource::Frankenphp,
+        _ => {
+            return Err(invalid(
+                php,
+                format!("PHP recipe resource must be `php` or `frankenphp`, got `{resource}`"),
+            ));
+        }
+    };
     let track = recipe
         .header
         .select("track", track, &recipe.tracks, |track| track.name.as_str())?;
@@ -792,6 +782,46 @@ pub fn php_recipe_env(
 }
 
 impl RecipeHeader {
+    fn parse_tracks<Raw, Track>(
+        &self,
+        raw: Vec<Raw>,
+        name: impl Fn(&Raw) -> String,
+        parse: impl Fn(TrackName, Raw) -> crate::Result<Track>,
+    ) -> crate::Result<Vec<Track>> {
+        // Report duplicate or invalid names before source errors, and a missing default last.
+        let names = parse_names(&self.path, "track", raw.iter().map(name), TrackName::new)?;
+        let has_default = names.contains(&self.default_track);
+        let tracks = names
+            .into_iter()
+            .zip(raw)
+            .map(|(name, raw)| parse(name, raw))
+            .collect::<crate::Result<_>>()?;
+        if !has_default {
+            return Err(self.missing_default_track());
+        }
+        Ok(tracks)
+    }
+
+    fn missing_default_track(&self) -> crate::ReleaseError {
+        invalid(
+            &self.path,
+            format!(
+                "recipe.default_track `{}` must exist in tracks",
+                self.default_track
+            ),
+        )
+    }
+
+    fn require_value(&self, field: &str, actual: &str, expected: &str) -> crate::Result<()> {
+        if actual != expected {
+            return Err(invalid(
+                &self.path,
+                format!("{} {field} must be `{expected}`, got `{actual}`", self.kind),
+            ));
+        }
+        Ok(())
+    }
+
     fn platform(&self, platform: &str) -> crate::Result<ArtifactPlatform> {
         self.select("platform", platform, &self.platforms, |value| {
             value.as_str()
@@ -844,46 +874,6 @@ pub(crate) enum PhpRecipeResource {
     Frankenphp,
 }
 
-impl PhpRecipeResource {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Php => "php",
-            Self::Frankenphp => "frankenphp",
-        }
-    }
-}
-
-fn validate_php_recipe_resource(
-    path: &Utf8Path,
-    resource: &str,
-) -> crate::Result<PhpRecipeResource> {
-    match resource {
-        "php" => Ok(PhpRecipeResource::Php),
-        "frankenphp" => Ok(PhpRecipeResource::Frankenphp),
-        _ => Err(invalid(
-            path,
-            format!("PHP recipe resource must be `php` or `frankenphp`, got `{resource}`"),
-        )),
-    }
-}
-
-fn validate_request_value(
-    path: &Utf8Path,
-    recipe_kind: &str,
-    field: &str,
-    actual: &str,
-    expected: &str,
-) -> crate::Result<()> {
-    if actual == expected {
-        Ok(())
-    } else {
-        Err(invalid(
-            path,
-            format!("{recipe_kind} {field} must be `{expected}`, got `{actual}`"),
-        ))
-    }
-}
-
 fn parse_names<T: Clone + Ord + Display>(
     path: &Utf8Path,
     kind: &str,
@@ -919,21 +909,6 @@ fn validate_exact_names<'a>(
                 "{recipe_kind} {field} must be exactly {}",
                 format_expected_values(&expected)
             ),
-        ))
-    }
-}
-
-fn validate_default_track_exists<'a>(
-    path: &Utf8Path,
-    default_track: &TrackName,
-    tracks: impl Iterator<Item = &'a TrackName>,
-) -> crate::Result<()> {
-    if tracks.into_iter().any(|track| track == default_track) {
-        Ok(())
-    } else {
-        Err(invalid(
-            path,
-            format!("recipe.default_track `{default_track}` must exist in tracks"),
         ))
     }
 }
@@ -1006,11 +981,7 @@ fn extension_names<'a>(
 ) -> crate::Result<BTreeSet<&'a str>> {
     let mut seen = BTreeSet::new();
     for extension in extensions {
-        let valid = !extension.is_empty()
-            && extension
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-        if !valid {
+        if !valid_extension_name(extension) {
             return Err(invalid(
                 path,
                 format!("{field} contains invalid extension `{extension}`"),
@@ -1025,31 +996,6 @@ fn extension_names<'a>(
     }
 
     Ok(seen)
-}
-
-fn validate_relative_file_list(
-    path: &Utf8Path,
-    field: &str,
-    values: &[String],
-) -> crate::Result<()> {
-    for value in values {
-        if !relative_path_is_valid(value) {
-            return Err(invalid(
-                path,
-                format!("{field} contains invalid relative path `{value}`"),
-            ));
-        }
-    }
-
-    Ok(())
-}
-
-fn require_non_empty(path: &Utf8Path, field: &str, value: String) -> crate::Result<String> {
-    if value.trim().is_empty() {
-        Err(invalid(path, format!("{field} must not be empty")))
-    } else {
-        Ok(value)
-    }
 }
 
 fn format_expected_values(values: &BTreeSet<&str>) -> String {

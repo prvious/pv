@@ -116,33 +116,34 @@ pub enum AppUpdateManifestError {
 
 pub type Result<T> = std::result::Result<T, AppUpdateManifestError>;
 
-#[derive(Debug, Deserialize)]
-struct RawManifest {
-    schema_version: u64,
-    channel: String,
-    version: String,
-    minimum_pv_version: String,
-    published_at: String,
-    assets: Vec<Box<RawValue>>,
+/// Publication writes complete assets. Readers inspect each raw platform first,
+/// so an unknown platform can be skipped without decoding its payload.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct RawManifest<Asset = RawAsset> {
+    pub schema_version: u64,
+    pub channel: String,
+    pub version: String,
+    pub minimum_pv_version: String,
+    pub published_at: String,
+    pub assets: Vec<Asset>,
 }
 
-#[derive(Debug, Deserialize)]
-struct RawAsset {
-    #[serde(rename = "platform")]
-    _platform: String,
-    url: String,
-    sha256: String,
-    size: u64,
-    helper: RawPrivilegedHelperAsset,
+#[derive(Debug, Deserialize, Serialize)]
+pub struct RawAsset {
+    pub platform: String,
+    pub url: String,
+    pub sha256: String,
+    pub size: u64,
+    pub helper: RawPrivilegedHelperAsset,
 }
 
-#[derive(Debug, Deserialize)]
-struct RawPrivilegedHelperAsset {
-    version: String,
-    protocol_version: u32,
-    url: String,
-    sha256: String,
-    size: u64,
+#[derive(Debug, Deserialize, Serialize)]
+pub struct RawPrivilegedHelperAsset {
+    pub version: String,
+    pub protocol_version: u32,
+    pub url: String,
+    pub sha256: String,
+    pub size: u64,
 }
 
 impl From<serde_json::Error> for AppUpdateManifestError {
@@ -175,12 +176,14 @@ impl AppUpdateManifest {
         &self.warnings
     }
 
+    pub fn asset(&self, platform: TargetPlatform) -> Option<&AppUpdateAsset> {
+        self.assets.iter().find(|asset| asset.platform == platform)
+    }
+
     pub fn select_platform(&self, platform: TargetPlatform) -> Result<&AppUpdateAsset> {
-        self.assets
-            .iter()
-            .find(|asset| asset.platform == platform)
+        self.asset(platform)
             .ok_or_else(|| AppUpdateManifestError::MissingPlatform {
-                platform: platform.as_str().to_string(),
+                platform: platform.to_string(),
             })
     }
 
@@ -196,7 +199,7 @@ impl AppUpdateManifest {
         &self.assets
     }
 
-    fn from_raw(raw: RawManifest, mut warnings: Vec<String>) -> Result<Self> {
+    fn from_raw(raw: RawManifest<Box<RawValue>>, mut warnings: Vec<String>) -> Result<Self> {
         if raw.schema_version != SUPPORTED_SCHEMA_VERSION {
             return Err(AppUpdateManifestError::UnsupportedManifestSchema {
                 schema_version: raw.schema_version,

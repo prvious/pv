@@ -1,25 +1,33 @@
 use crate::files::{copy_file, ensure_immutable_target_absent, json_files, matching_files, write};
 use camino::{Utf8Path, Utf8PathBuf};
+use resources::identity::valid_artifact_path;
 use resources::{ArtifactPlatform, ResourceName, ResourcesError, TargetPlatform, TrackName};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::defaults::ManifestDefaults;
 use crate::record::{ReleaseRecord, load_revocation_records, map_release_records};
-use crate::validation::relative_path_is_valid;
 
-#[derive(Clone, Debug)]
+#[derive(Debug, clap::Args)]
 pub struct PublicationRequest {
+    #[arg(long)]
     pub source_archives: Utf8PathBuf,
+    #[arg(long)]
     pub candidate_records: Utf8PathBuf,
+    #[arg(long)]
     pub published_records: Utf8PathBuf,
+    #[arg(long)]
     pub published_revocations: Utf8PathBuf,
+    #[arg(long)]
     pub defaults: Utf8PathBuf,
+    #[arg(long)]
     pub stage: Utf8PathBuf,
+    #[arg(long)]
     pub base_url: String,
+    #[arg(long)]
     pub versioned_manifest_key: String,
+    #[arg(long)]
     pub stable_manifest_key: String,
-    pub required_native_platforms: Vec<ArtifactPlatform>,
 }
 
 #[derive(Debug)]
@@ -58,12 +66,15 @@ struct CandidateUpload {
     purpose: &'static str,
 }
 
-pub fn prepare_publication(request: &PublicationRequest) -> crate::Result<()> {
+pub fn prepare_publication(
+    request: &PublicationRequest,
+    required_native_platforms: &[ArtifactPlatform],
+) -> crate::Result<()> {
     for key in [
         &request.versioned_manifest_key,
         &request.stable_manifest_key,
     ] {
-        if !relative_path_is_valid(key) {
+        if !valid_artifact_path(key) {
             return Err(invalid_publication(
                 key,
                 "object key must be a safe relative path",
@@ -76,8 +87,7 @@ pub fn prepare_publication(request: &PublicationRequest) -> crate::Result<()> {
             "stable manifest key must be `manifest.json`",
         ));
     }
-    let required_native_platforms =
-        validate_required_native_platforms(&request.required_native_platforms)?;
+    let required_native_platforms = validate_required_native_platforms(required_native_platforms)?;
 
     let candidate_records = load_release_record_files(&request.candidate_records)?;
     let published_records = load_release_record_files(&request.published_records)?;

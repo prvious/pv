@@ -1,4 +1,5 @@
 use crate::error::{ResourcesError, Result};
+use camino::Utf8Path;
 use std::fmt;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -48,6 +49,12 @@ pub struct PvVersion {
 pub enum TrackSelector {
     Latest,
     Track(TrackName),
+}
+
+impl ResourceName {
+    pub fn is_php_pair_member(&self) -> bool {
+        matches!(self.as_str(), "php" | "frankenphp")
+    }
 }
 
 impl TrackName {
@@ -145,6 +152,16 @@ impl fmt::Display for PvVersion {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
     }
+}
+
+pub fn valid_artifact_path(value: &str) -> bool {
+    let candidate = Utf8Path::new(value);
+    !candidate.is_absolute()
+        && !value.contains('\\')
+        && !value.split('/').any(str::is_empty)
+        && !candidate
+            .components()
+            .any(|component| matches!(component.as_str(), "." | ".."))
 }
 
 fn validate_identity(kind: &'static str, value: String) -> Result<String> {

@@ -141,24 +141,21 @@ fn release_record_loader_rejects_duplicate_artifact_identity() -> Result<()> {
 #[test]
 fn revocation_loader_rejects_conflicting_revocations() -> Result<()> {
     let cases = [
-        ("duplicate", VALID_REVOCATION_RECORD.to_string()),
+        (
+            "same_instant",
+            VALID_REVOCATION_RECORD.replace("13:00:00Z", "15:00:00+02:00"),
+        ),
         (
             "different_reason",
             VALID_REVOCATION_RECORD.replace("security issue", "broken archive"),
         ),
         (
             "different_replacement",
-            VALID_REVOCATION_RECORD.replace(
-                "\"replacement_artifact_version\": \"7.2.6-pv1\"",
-                "\"replacement_artifact_version\": \"7.2.7-pv1\"",
-            ),
+            VALID_REVOCATION_RECORD.replace("7.2.6-pv1", "7.2.7-pv1"),
         ),
         (
             "different_revoked_at",
-            VALID_REVOCATION_RECORD.replace(
-                "\"revoked_at\": \"2026-06-06T13:00:00Z\"",
-                "\"revoked_at\": \"2026-06-06T14:00:00Z\"",
-            ),
+            VALID_REVOCATION_RECORD.replace("13:00:00Z", "14:00:00Z"),
         ),
     ]
     .into_iter()

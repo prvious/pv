@@ -9,7 +9,7 @@ use tar::{Archive, Entry, EntryType};
 
 #[derive(Debug)]
 pub struct ArchiveValidation {
-    pub(crate) archive_path: Utf8PathBuf,
+    archive_path: Utf8PathBuf,
     pub(crate) sha256: String,
     pub(crate) size: u64,
     root: String,
@@ -224,7 +224,7 @@ fn check_entry_path(archive_path: &Utf8Path, path: &str) -> crate::Result<()> {
     Ok(())
 }
 
-fn invalid_archive(path: &Utf8Path, reason: impl ToString) -> crate::ReleaseError {
+pub(crate) fn invalid_archive(path: &Utf8Path, reason: impl ToString) -> crate::ReleaseError {
     crate::ReleaseError::InvalidArchive {
         path: path.to_string(),
         reason: reason.to_string(),
