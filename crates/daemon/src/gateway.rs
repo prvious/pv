@@ -37,7 +37,7 @@ use crate::gateway_config::{
     render_php_worker_config, render_php_worker_project_config, worker_health_response,
     worker_project_sites_match,
 };
-use crate::jobs::{CompletedReconciliationJob, ResourceRestartProgress};
+use crate::jobs::{JobSuccess, ResourceRestartProgress};
 use crate::project_env::{
     ResolvedPhpRuntime, resolve_project_php_runtime, validate_project_config_for_gateway,
 };
@@ -241,7 +241,7 @@ pub(crate) async fn reconcile_gateway_runtimes_with_phase_log(
     paths: &PvPaths,
     listeners: &GatewayListenerHolder,
     phase_log: &structured_log::ReconciliationPhaseLog,
-) -> Result<CompletedReconciliationJob, DaemonError> {
+) -> Result<JobSuccess, DaemonError> {
     reconcile_all_gateway_runtimes(paths, listeners, Some(phase_log)).await
 }
 
@@ -278,7 +278,7 @@ pub(crate) async fn reconcile_project_gateway_runtimes_with_phase_log(
     phase_log: &structured_log::ReconciliationPhaseLog,
 ) -> Result<ProjectGatewayReconciliationOutcome, DaemonError> {
     let Some(gateway_command) = first_installed_caddy_command(paths)? else {
-        let CompletedReconciliationJob { summary, .. } =
+        let JobSuccess { summary, .. } =
             reconcile_all_gateway_runtimes(paths, listeners, Some(phase_log)).await?;
 
         return Ok(ProjectGatewayReconciliationOutcome::Reconciled {
@@ -476,7 +476,7 @@ async fn reconcile_all_gateway_runtimes(
     paths: &PvPaths,
     listeners: &GatewayListenerHolder,
     phase_log: Option<&structured_log::ReconciliationPhaseLog>,
-) -> Result<CompletedReconciliationJob, DaemonError> {
+) -> Result<JobSuccess, DaemonError> {
     let lookup_started_at = clock::now();
     let gateway_command = first_installed_caddy_command(paths).inspect_err(|_| {
         if let Some(phase_log) = phase_log {
@@ -531,7 +531,7 @@ async fn reconcile_all_gateway_runtimes(
             );
         }
 
-        return Ok(CompletedReconciliationJob {
+        return Ok(JobSuccess {
             summary: CADDY_NOT_INSTALLED.to_owned(),
             coverage: vec![JobDiagnosticSubject::GatewayRuntime],
         });
@@ -750,7 +750,7 @@ async fn reconcile_all_gateway_runtimes(
                 track: track.to_owned(),
             }),
     );
-    Ok(CompletedReconciliationJob {
+    Ok(JobSuccess {
         summary: GATEWAY_RUNTIME_RECONCILED.to_owned(),
         coverage,
     })
@@ -977,14 +977,14 @@ pub(crate) async fn restart_running_php_workers(
     paths: &PvPaths,
     track: &str,
     progress: ResourceRestartProgress,
-) -> Result<CompletedReconciliationJob, DaemonError> {
+) -> Result<JobSuccess, DaemonError> {
     let database = Database::open(paths)?;
     let frankenphp = match php_restart_pair(&database, track) {
         Ok(frankenphp) => frankenphp,
         Err(DaemonError::ManagedResourceCommand(
             ManagedResourceCommandError::TrackNotInstalled { .. },
         )) => {
-            return Ok(CompletedReconciliationJob::skipped_resource_restart(
+            return Ok(JobSuccess::skipped_resource_restart(
                 "php",
                 track,
                 "installed",
@@ -1019,7 +1019,7 @@ pub(crate) async fn restart_running_php_workers(
     if !failures.is_empty() {
         return Err(combined_runtime_reconciliation_error(failures));
     }
-    Ok(CompletedReconciliationJob {
+    Ok(JobSuccess {
         summary: format!("Restarted PHP workers for track {track}"),
         coverage: vec![JobDiagnosticSubject::Resource {
             name: "php".to_owned(),

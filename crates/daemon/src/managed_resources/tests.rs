@@ -9,11 +9,11 @@ use std::time::Duration;
 use crate::artifact_fixture::{TestArtifact, manifest, write_stub};
 use crate::{
     DaemonError, ProcessSpec, ProcessSupervisor,
-    jobs::{DaemonDownloadProgress, enqueue_reconciliation_job},
+    jobs::{DaemonDownloadProgress, enqueue_reconciliation_job, reconcile_project_env},
     managed_resources::{
-        ManagedResourceAllocationFuture, ManagedResourceInstallOptions, ManagedResourcePortSpec,
-        ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeCatalog,
-        ManagedResourceRuntimeContext, RESOURCE_READINESS_TIMEOUT, RESOURCE_STARTUP_TIMEOUT,
+        ManagedResourceAllocationFuture, ManagedResourcePortSpec, ManagedResourceReadiness,
+        ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_READINESS_TIMEOUT,
+        RESOURCE_STARTUP_TIMEOUT, RuntimeCatalog,
         mysql::{RecordingMysqlAdmin, mysql_runtime_catalog_with_recording_admin},
         reconcile_persisted_resource_track_for_projects_with_progress,
         redis::RedisRuntimeAdapter,
@@ -237,19 +237,15 @@ fn update_check_refreshes_manifest_when_no_resources_are_installed() -> Result<(
     let tempdir = tempdir()?;
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     let manifest_requests = Arc::new(Mutex::new(Vec::new()));
-    let catalog = super::ManagedResourceRuntimeCatalog {
-        adapters: BTreeMap::new(),
-        install_options: super::ManagedResourceInstallOptions {
-            manifest_url: TEST_ARTIFACT_MANIFEST_URL.to_string(),
-            target_platform: resources::TargetPlatform::current()?,
-        },
-        http_client: Some(Arc::new(RecordingManifestClient {
+    let catalog = RuntimeCatalog::new(
+        TEST_ARTIFACT_MANIFEST_URL,
+        RecordingManifestClient {
             body: EMPTY_ARTIFACT_MANIFEST,
             requests: Arc::clone(&manifest_requests),
-        })),
-    };
+        },
+    )?;
 
-    let update_check = super::update_check(paths, Some(&catalog))?;
+    let update_check = super::update_check(paths, &catalog)?;
     let manifest_requests = manifest_requests
         .lock()
         .map_err(|_poison| anyhow::anyhow!("manifest request log lock poisoned"))?;
@@ -434,7 +430,7 @@ async fn postgres_reconciliation_creates_database_allocation_and_renders_env() -
     seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
     reserve_postgres_port(&paths)?;
 
-    crate::project_env::reconcile_project_env(&paths, &project.id).await?;
+    reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
     let snapshot = {
         let database = Database::open(&paths)?;
 
@@ -473,7 +469,7 @@ async fn postgres_takeover_restarts_only_after_a_proven_stop() -> Result<()> {
         let fake = seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
         reserve_postgres_port(&paths)?;
 
-        crate::project_env::reconcile_project_env(&paths, &project.id).await?;
+        reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
         let metadata = paths.resource_runtime_metadata("postgres", POSTGRES_TRACK);
         let original_pid = u32::try_from(resource_runtime_metadata_pid(
             &paths,
@@ -500,7 +496,8 @@ async fn postgres_takeover_restarts_only_after_a_proven_stop() -> Result<()> {
         if let Some(file) = hidden_file {
             state::fs::rename(&monitor_dir.join(file), &held_path)?;
         }
-        let result = crate::project_env::reconcile_project_env(&paths, &project.id).await;
+        let result =
+            reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await;
         if let Some(file) = hidden_file {
             state::fs::rename(&held_path, &monitor_dir.join(file))?;
         }
@@ -586,7 +583,7 @@ async fn postgres_reconciliation_starts_with_a_stale_cluster_lock() -> Result<()
         let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
         let fake = seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
         reserve_postgres_port(&paths)?;
-        crate::project_env::reconcile_project_env(&paths, &project.id).await?;
+        reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
         let original_pid = u32::try_from(resource_runtime_metadata_pid(
             &paths,
             "postgres",
@@ -606,7 +603,8 @@ async fn postgres_reconciliation_starts_with_a_stale_cluster_lock() -> Result<()
         let lock_path = data_dir.join("postmaster.pid");
         let old_lock = state::fs::read_to_string(&lock_path)?;
         let mut replacement = ManagedResourceFixtureGuard::new(&paths)?;
-        let result = crate::project_env::reconcile_project_env(&paths, &project.id).await;
+        let result =
+            reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await;
         let events = fake.events();
         let cleanup = replacement.cleanup().await;
         result.with_context(|| format!("replacement shutdown result: {cleanup:?}"))?;
@@ -660,7 +658,7 @@ async fn cleanup_starts_a_stopped_track_to_drop_listed_databases_then_stops_it()
     let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
     seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
     reserve_postgres_port(&paths)?;
-    crate::project_env::reconcile_project_env(&paths, &project.id).await?;
+    reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
     // The fake keeps one file per database, so it survives the stop below as a real one would.
     let database_file = paths
         .resource_data_dir("postgres", POSTGRES_TRACK)
@@ -669,9 +667,9 @@ async fn cleanup_starts_a_stopped_track_to_drop_listed_databases_then_stops_it()
 
     // Git dropped the worktree, and the run stopped the Postgres no Project uses anymore.
     Database::open(&paths)?.remove_discovered_project(&project.id)?;
-    super::stop_undemanded_system_resource_runtimes(&paths, None).await?;
+    super::stop_undemanded_system_resource_runtimes(&paths, &RuntimeCatalog::production()?).await?;
     reserve_postgres_port(&paths)?;
-    super::clean_up_removed_allocations(&paths, None).await?;
+    super::clean_up_removed_allocations(&paths, &RuntimeCatalog::production()?).await?;
     let database = Database::open(&paths)?;
     let postgres_status = database
         .runtime_observed_states()?
@@ -719,11 +717,11 @@ async fn cleanup_waits_for_an_uninstalled_track_unless_its_data_is_gone() -> Res
     let data_dir = paths.resource_data_dir("postgres", "17");
     state::fs::ensure_user_dir(&data_dir)?;
 
-    super::clean_up_removed_allocations(&paths, None).await?;
+    super::clean_up_removed_allocations(&paths, &RuntimeCatalog::production()?).await?;
     let waiting = Database::open(&paths)?.pending_cleanups()?;
     // `--prune` deletes the data directory, and the database with it.
     state::fs::delete_dir_all(&data_dir)?;
-    super::clean_up_removed_allocations(&paths, None).await?;
+    super::clean_up_removed_allocations(&paths, &RuntimeCatalog::production()?).await?;
 
     assert_debug_snapshot!(waiting);
     assert_eq!(Database::open(&paths)?.pending_cleanups()?, []);
@@ -740,7 +738,7 @@ async fn postgres_reconciliation_writes_tcp_only_runtime_config() -> Result<()> 
     seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
     reserve_postgres_port(&paths)?;
 
-    crate::project_env::reconcile_project_env(&paths, &project.id).await?;
+    reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
     let data_config = state::fs::read_to_string(
         &paths
             .resource_data_dir("postgres", POSTGRES_TRACK)
@@ -776,7 +774,7 @@ async fn postgres_restart_checks_edits_and_replaces_only_the_running_track() -> 
     let auto_config = paths
         .resource_data_dir("postgres", POSTGRES_TRACK)
         .join("postgresql.auto.conf");
-    crate::project_env::reconcile_project_env(&paths, &project.id).await?;
+    reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
     let original_pid = resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?;
     let seeded = state::fs::read_to_string(&config)?;
     database.record_managed_resource_track_desired(
@@ -806,7 +804,7 @@ async fn postgres_restart_checks_edits_and_replaces_only_the_running_track() -> 
         "shared_preload_libraries = 'pg_stat_statements'\n",
     );
     write_fixture(&config, edits)?;
-    crate::project_env::reconcile_project_env(&paths, &project.id).await?;
+    reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
     assert_eq!(state::fs::read_to_string(&config)?, edits);
     assert_eq!(
         resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?,
@@ -884,7 +882,7 @@ async fn postgres_restart_skips_a_track_stopped_while_queued() -> Result<()> {
     let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
     seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
     reserve_postgres_port(&paths)?;
-    crate::project_env::reconcile_project_env(&paths, &project.id).await?;
+    reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
 
     let queue = ReconciliationQueue::new();
     let EnqueueResult::Queued(blocker) =
@@ -909,7 +907,8 @@ async fn postgres_restart_skips_a_track_stopped_while_queued() -> Result<()> {
             })
             .await??;
             database.unlink_project(&project.id)?;
-            super::stop_undemanded_system_resource_runtimes(&paths, None).await?;
+            super::stop_undemanded_system_resource_runtimes(&paths, &RuntimeCatalog::production()?)
+                .await?;
             database.complete_job(blocker.job_id(), "Stopped undemanded runtimes")?;
             blocker.finish();
             Ok(())
@@ -958,7 +957,7 @@ async fn postgres_restart_warns_on_lookup_failure_and_refuses_a_duplicate() -> R
     let monitor_clock = paths.home().join("pv-monitor-clock");
     state::fs::ensure_user_dir(&monitor_clock)?;
     let port = reserve_postgres_port(&paths)?;
-    crate::project_env::reconcile_project_env(&paths, &project.id).await?;
+    reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
     let original_pid = resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?;
     let queue = ReconciliationQueue::new();
 
@@ -1006,7 +1005,7 @@ async fn postgres_restart_refuses_a_config_check_that_does_not_finish() -> Resul
     let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
     seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
     let port = reserve_postgres_port(&paths)?;
-    crate::project_env::reconcile_project_env(&paths, &project.id).await?;
+    reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
     let original_pid = resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?;
     // Reading a named pipe nobody writes to never finishes.
     let config = resources::postgres_user_config(&paths, POSTGRES_TRACK);
@@ -1066,12 +1065,12 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
                 RecordingMysqlAdmin::default(),
             )?
         } else {
-            ManagedResourceRuntimeCatalog::production()?
+            RuntimeCatalog::production()?
         };
         let scope = format!("resource:{name}:{track}");
         let queue = ReconciliationQueue::new();
         let mut database = Database::open(&paths)?;
-        let uninstalled = job_events(&paths, &queue, "restart", &scope, Some(&catalog)).await?;
+        let uninstalled = job_events(&paths, &queue, "restart", &scope, &catalog).await?;
 
         let release = paths
             .resources()
@@ -1091,7 +1090,7 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
             },
         )?;
         database.record_managed_resource_track_installed(name, track, "1.0.0-pv1", &release)?;
-        let stopped = job_events(&paths, &queue, "restart", &scope, Some(&catalog)).await?;
+        let stopped = job_events(&paths, &queue, "restart", &scope, &catalog).await?;
         assert!(database.recent_jobs()?.is_empty());
 
         let project = link_project(&paths, &tempdir.path().join("project"), "acme.test", "")?;
@@ -1110,9 +1109,9 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
             &paths,
             name,
             track,
-            Some(&catalog),
+            &catalog,
             &[project],
-            DaemonDownloadProgress::disabled(),
+            DaemonDownloadProgress::default(),
         )
         .await?;
         assert!(failures.is_empty());
@@ -1125,7 +1124,7 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
         state::fs::remove_file(&gate)?;
 
         let (completed, duplicate) = tokio::join!(
-            job_events(&paths, &queue, "restart", &scope, Some(&catalog)),
+            job_events(&paths, &queue, "restart", &scope, &catalog),
             async {
                 let duplicate = real::timeout(Duration::from_secs(10), async {
                     while fake
@@ -1137,7 +1136,7 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
                     {
                         clock::poll(Duration::from_millis(10)).await;
                     }
-                    job_events(&paths, &queue, "restart", &scope, Some(&catalog)).await
+                    job_events(&paths, &queue, "restart", &scope, &catalog).await
                 })
                 .await;
                 write_fixture(&gate, "")?;
@@ -1171,7 +1170,16 @@ async fn restart_rejects_unsupported_scopes_without_recording_jobs() -> Result<(
         "resource:caddy:2",
         "resource:frankenphp:8.4",
     ] {
-        responses.push(job_events(&paths, &queue, "restart", scope, None).await?);
+        responses.push(
+            job_events(
+                &paths,
+                &queue,
+                "restart",
+                scope,
+                &RuntimeCatalog::production()?,
+            )
+            .await?,
+        );
     }
     assert!(Database::open(&paths)?.recent_jobs()?.is_empty());
     assert_debug_snapshot!(responses);
@@ -1189,7 +1197,7 @@ async fn postgres_job_events(
         queue,
         kind,
         &format!("resource:postgres:{track}"),
-        None,
+        &RuntimeCatalog::production()?,
     )
     .await
 }
@@ -1199,7 +1207,7 @@ async fn job_events(
     queue: &ReconciliationQueue,
     kind: &str,
     scope: &str,
-    catalog: Option<&ManagedResourceRuntimeCatalog>,
+    catalog: &RuntimeCatalog,
 ) -> Result<Vec<serde_json::Value>> {
     let (client, server) = UnixStream::pair()?;
     let gateway_listeners = test_gateway_listeners()?;
@@ -1249,7 +1257,7 @@ async fn postgres_track_removal_preserves_user_config_except_when_pruning() -> R
     let config = resources::postgres_user_config(&paths, POSTGRES_TRACK);
     let mut database = Database::open(&paths)?;
     let catalog = super::postgres_runtime_catalog(OFFLINE_TEST_MANIFEST_URL)?;
-    super::stop_undemanded_system_resource_runtimes(&paths, Some(&catalog)).await?;
+    super::stop_undemanded_system_resource_runtimes(&paths, &catalog).await?;
     assert!(state::fs::path_is_file(&config)?);
 
     for prune in [false, true] {
@@ -1259,7 +1267,7 @@ async fn postgres_track_removal_preserves_user_config_except_when_pruning() -> R
             prune,
             true,
         )?;
-        super::stop_undemanded_system_resource_runtimes(&paths, Some(&catalog)).await?;
+        super::stop_undemanded_system_resource_runtimes(&paths, &catalog).await?;
         assert_eq!(state::fs::path_is_file(&config)?, !prune);
     }
     Ok(())
@@ -1276,14 +1284,14 @@ async fn postgres_replacement_and_stop_do_not_wait_for_an_open_client() -> Resul
     let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
     seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
     let postgres_port = reserve_postgres_port(&paths)?;
-    crate::project_env::reconcile_project_env(&paths, &project.id).await?;
+    reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
     let original_pid = resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?;
 
     let first_client = connect_postgres_admin(postgres_port).await?;
     super::release_resource_track_ports(&mut Database::open(&paths)?, "postgres", POSTGRES_TRACK)?;
     let replacement_port = reserve_postgres_port(&paths)?;
     let replacement_started = real::now();
-    crate::project_env::reconcile_project_env(&paths, &project.id).await?;
+    reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
     let replaced_within = real::elapsed(replacement_started);
     let replacement_pid = resource_runtime_metadata_pid(&paths, "postgres", POSTGRES_TRACK)?;
 
@@ -1294,8 +1302,8 @@ async fn postgres_replacement_and_stop_do_not_wait_for_an_open_client() -> Resul
         &paths,
         "postgres",
         POSTGRES_TRACK,
-        Some(&super::postgres_runtime_catalog(OFFLINE_TEST_MANIFEST_URL)?),
-        DaemonDownloadProgress::disabled(),
+        &super::postgres_runtime_catalog(OFFLINE_TEST_MANIFEST_URL)?,
+        DaemonDownloadProgress::default(),
     )
     .await?;
     let stopped_within = real::elapsed(stop_started);
@@ -1378,7 +1386,7 @@ async fn mailpit_reconciliation_records_smtp_and_dashboard_env() -> Result<()> {
 
     mailpit_fixture_result(
         &paths,
-        crate::project_env::reconcile_project_env(&paths, &project.id).await,
+        reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await,
     )?;
     let snapshot = {
         let database = Database::open(&paths)?;
@@ -1410,7 +1418,7 @@ async fn mailpit_reconciliation_records_smtp_and_dashboard_env() -> Result<()> {
   APP_URL: "${url}"
 "#,
     )?;
-    crate::project_env::reconcile_project_env(&paths, &project.id).await?;
+    reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
     runtimes.cleanup().await?;
 
     Ok(())
@@ -1484,7 +1492,7 @@ async fn demanded_resource_starts_fake_multi_port_runtime_before_env_rendering()
     seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
     seed_mailpit_runtime_ports(&paths, FAKE_MAILPIT_TRACK)?;
 
-    reconcile_project_env_with_fake_runtime_catalog(&paths, &project.id).await?;
+    reconcile_with_mailpit(&paths, &project.id).await?;
     let started_snapshot = {
         let database = Database::open(&paths)?;
 
@@ -1502,7 +1510,7 @@ async fn demanded_resource_starts_fake_multi_port_runtime_before_env_rendering()
   APP_URL: "${url}"
 "#,
     )?;
-    reconcile_project_env_with_fake_runtime_catalog(&paths, &project.id).await?;
+    reconcile_with_mailpit(&paths, &project.id).await?;
     let stopped_snapshot = {
         let database = Database::open(&paths)?;
 
@@ -1574,9 +1582,9 @@ async fn targeted_resource_reconciliation_preserves_other_tracks_and_stops_final
     seed_mailpit_runtime_ports(&paths, FAKE_MAILPIT_TRACK)?;
     seed_mailpit_runtime_ports(&paths, FAKE_MAILPIT_NEXT_TRACK)?;
 
-    reconcile_project_env_with_fake_runtime_catalog(&paths, &first.id).await?;
-    reconcile_project_env_with_fake_runtime_catalog(&paths, &second.id).await?;
-    reconcile_project_env_with_fake_runtime_catalog(&paths, &other_track.id).await?;
+    reconcile_with_mailpit(&paths, &first.id).await?;
+    reconcile_with_mailpit(&paths, &second.id).await?;
+    reconcile_with_mailpit(&paths, &other_track.id).await?;
     let original_current_pid =
         resource_runtime_metadata_pid(&paths, "mailpit", FAKE_MAILPIT_TRACK)?;
     let original_other_pid =
@@ -1587,8 +1595,8 @@ async fn targeted_resource_reconciliation_preserves_other_tracks_and_stops_final
         &paths,
         "mailpit",
         FAKE_MAILPIT_TRACK,
-        Some(&catalog),
-        crate::jobs::DaemonDownloadProgress::disabled(),
+        &catalog,
+        crate::jobs::DaemonDownloadProgress::default(),
     )
     .await?;
     assert_eq!(
@@ -1608,8 +1616,8 @@ async fn targeted_resource_reconciliation_preserves_other_tracks_and_stops_final
         &paths,
         "mailpit",
         FAKE_MAILPIT_TRACK,
-        Some(&catalog),
-        crate::jobs::DaemonDownloadProgress::disabled(),
+        &catalog,
+        crate::jobs::DaemonDownloadProgress::default(),
     )
     .await?;
     assert_eq!(
@@ -1625,8 +1633,8 @@ async fn targeted_resource_reconciliation_preserves_other_tracks_and_stops_final
         &paths,
         "mailpit",
         FAKE_MAILPIT_TRACK,
-        Some(&catalog),
-        crate::jobs::DaemonDownloadProgress::disabled(),
+        &catalog,
+        crate::jobs::DaemonDownloadProgress::default(),
     )
     .await?;
     assert_eq!(
@@ -1649,8 +1657,8 @@ async fn targeted_resource_reconciliation_preserves_other_tracks_and_stops_final
         &paths,
         "mailpit",
         FAKE_MAILPIT_NEXT_TRACK,
-        Some(&catalog),
-        crate::jobs::DaemonDownloadProgress::disabled(),
+        &catalog,
+        crate::jobs::DaemonDownloadProgress::default(),
     )
     .await?;
 
@@ -1752,11 +1760,7 @@ async fn targeted_resource_reconciliation_isolates_project_allocation_failures()
     drop(database);
     seed_fake_sql_artifact(&paths, "mysql", FAKE_SQL_TRACK)?;
     let hook_events = Arc::new(Mutex::new(Vec::new()));
-    let catalog = super::ManagedResourceRuntimeCatalog::with_adapter(
-        super::ManagedResourceInstallOptions {
-            manifest_url: OFFLINE_TEST_MANIFEST_URL.to_owned(),
-            target_platform: resources::TargetPlatform::current()?,
-        },
+    let catalog = RuntimeCatalog::for_manifest(OFFLINE_TEST_MANIFEST_URL)?.with_adapter(
         AsyncSqlHookRuntimeAdapter::failing_allocation(Arc::clone(&hook_events), "broken")?,
     );
 
@@ -1764,8 +1768,8 @@ async fn targeted_resource_reconciliation_isolates_project_allocation_failures()
         &paths,
         "mysql",
         FAKE_SQL_TRACK,
-        Some(&catalog),
-        crate::jobs::DaemonDownloadProgress::disabled(),
+        &catalog,
+        crate::jobs::DaemonDownloadProgress::default(),
     )
     .await?;
     for project in &projects {
@@ -1804,8 +1808,8 @@ async fn targeted_resource_reconciliation_isolates_project_allocation_failures()
         &paths,
         "mysql",
         FAKE_SQL_TRACK,
-        Some(&catalog),
-        crate::jobs::DaemonDownloadProgress::disabled(),
+        &catalog,
+        crate::jobs::DaemonDownloadProgress::default(),
     )
     .await?;
 
@@ -1842,7 +1846,7 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
     seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
     seed_mailpit_runtime_ports(&paths, FAKE_MAILPIT_TRACK)?;
 
-    reconcile_project_env_with_fake_runtime_catalog(&paths, &project.id).await?;
+    reconcile_with_mailpit(&paths, &project.id).await?;
     let first_project = link_project(
         &paths,
         &tempdir.path().join("first-project"),
@@ -1861,7 +1865,7 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
     reconcile_project_env_with_runtime_catalog(
         &paths,
         &first_project.id,
-        Some(&catalog),
+        &catalog,
         None,
         &demanded_tracks,
         crate::project_env::ProjectApplyOptions::new(
@@ -1888,7 +1892,7 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
             &mut database,
             &catalog,
             &demanded_tracks,
-            DaemonDownloadProgress::disabled(),
+            DaemonDownloadProgress::default(),
         )
         .await?;
         assert_eq!(
@@ -1943,7 +1947,7 @@ async fn system_reconciliation_installs_desired_setup_defaults_without_starting_
     let mut database = Database::open(&paths)?;
     let setup_default_tracks = setup_default_tracks();
     record_desired_setup_tracks(&mut database, &setup_default_tracks)?;
-    let mut catalog = super::ManagedResourceRuntimeCatalog::production()?;
+    let mut catalog = RuntimeCatalog::production()?;
     catalog.install_options.manifest_url = OFFLINE_TEST_MANIFEST_URL.to_string();
 
     super::reconcile_system_resources_with_catalog(&paths, &mut database, &catalog).await?;
@@ -2024,7 +2028,7 @@ fn system_setup_default_downloads_are_parallel_and_bounded_at_four() -> Result<(
         remote_setup_default_fixtures(tempdir.path(), SETUP_DEFAULT_FIXTURES)?;
     let mut database = Database::open(&paths)?;
     record_desired_setup_tracks(&mut database, &setup_default_tracks())?;
-    let catalog = super::ManagedResourceRuntimeCatalog::production()?;
+    let catalog = RuntimeCatalog::production()?;
     let installs = super::missing_desired_resource_installs(&database, &catalog)?;
     let install_options = catalog.install_options.clone();
     drop(database);
@@ -2050,9 +2054,9 @@ fn system_setup_default_downloads_are_parallel_and_bounded_at_four() -> Result<(
         super::install_missing_desired_resource_tracks_blocking(
             install_paths,
             install_options,
-            Some(http_client),
+            http_client,
             installs,
-            crate::jobs::DaemonDownloadProgress::disabled(),
+            crate::jobs::DaemonDownloadProgress::default(),
         )
     });
 
@@ -2121,7 +2125,7 @@ fn setup_default_download_failures_follow_original_plan_order() -> Result<()> {
             ("redis", SETUP_DEFAULT_REDIS_TRACK),
         ],
     )?;
-    let mut catalog = super::ManagedResourceRuntimeCatalog::production()?;
+    let mut catalog = RuntimeCatalog::production()?;
     catalog.install_options.manifest_url = TEST_ARTIFACT_MANIFEST_URL.to_owned();
     let installs = super::missing_desired_resource_installs(&database, &catalog)?;
     drop(database);
@@ -2132,11 +2136,11 @@ fn setup_default_download_failures_follow_original_plan_order() -> Result<()> {
             manifest_requests: Arc::new(AtomicUsize::new(0)),
         });
 
-    let progress = DaemonDownloadProgress::disabled();
+    let progress = DaemonDownloadProgress::default();
     let result = super::install_missing_desired_resource_tracks_blocking(
         paths.clone(),
         catalog.install_options.clone(),
-        Some(client),
+        client,
         installs,
         progress.clone(),
     );
@@ -2154,12 +2158,8 @@ fn setup_default_download_failures_follow_original_plan_order() -> Result<()> {
     ]
     "###);
 
-    let verification = super::verify_system_resource_installations(
-        &paths,
-        Some(&catalog),
-        BTreeSet::new(),
-        &progress,
-    );
+    let verification =
+        super::verify_system_resource_installations(&paths, &catalog, BTreeSet::new(), &progress);
     let Err(DaemonError::ManagedResourceDefaultInstallFailures { failures }) = verification else {
         bail!("expected current installation failures: {verification:?}");
     };
@@ -2180,7 +2180,7 @@ fn failure_only_setup_plan_does_not_fetch_manifest() -> Result<()> {
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     let mut database = Database::open(&paths)?;
     record_desired_setup_tracks(&mut database, &[("unsupported", "1")])?;
-    let catalog = super::ManagedResourceRuntimeCatalog::production()?;
+    let catalog = RuntimeCatalog::production()?;
     let installs = super::missing_desired_resource_installs(&database, &catalog)?;
     drop(database);
     let manifest_requests = Arc::new(AtomicUsize::new(0));
@@ -2194,9 +2194,9 @@ fn failure_only_setup_plan_does_not_fetch_manifest() -> Result<()> {
     let result = super::install_missing_desired_resource_tracks_blocking(
         paths,
         catalog.install_options,
-        Some(client),
+        client,
         installs,
-        crate::jobs::DaemonDownloadProgress::disabled(),
+        crate::jobs::DaemonDownloadProgress::default(),
     );
 
     assert!(matches!(
@@ -2218,7 +2218,7 @@ fn manifest_failure_does_not_hide_existing_setup_plan_failure() -> Result<()> {
         &mut database,
         &[("unsupported", "1"), ("redis", SETUP_DEFAULT_REDIS_TRACK)],
     )?;
-    let catalog = super::ManagedResourceRuntimeCatalog::production()?;
+    let catalog = RuntimeCatalog::production()?;
     let installs = super::missing_desired_resource_installs(&database, &catalog)?;
     drop(database);
     let client: Arc<dyn resources::ResourceHttpClient + Send + Sync> =
@@ -2231,9 +2231,9 @@ fn manifest_failure_does_not_hide_existing_setup_plan_failure() -> Result<()> {
     let result = super::install_missing_desired_resource_tracks_blocking(
         paths,
         catalog.install_options,
-        Some(client),
+        client,
         installs,
-        crate::jobs::DaemonDownloadProgress::disabled(),
+        crate::jobs::DaemonDownloadProgress::default(),
     );
     let Err(DaemonError::ManagedResourceDefaultInstallFailures { failures }) = result else {
         bail!("expected existing and manifest failures to be aggregated");
@@ -2265,7 +2265,7 @@ async fn system_reconciliation_upserts_and_installs_caddy_for_existing_state() -
 
     seed_setup_default_cached_fixture(&paths, tempdir.path(), &[caddy_fixture])?;
     let mut database = Database::open(&paths)?;
-    let mut catalog = super::ManagedResourceRuntimeCatalog::production()?;
+    let mut catalog = RuntimeCatalog::production()?;
     catalog.install_options.manifest_url = OFFLINE_TEST_MANIFEST_URL.to_string();
 
     super::reconcile_system_resources_with_catalog(&paths, &mut database, &catalog).await?;
@@ -2297,14 +2297,14 @@ async fn system_reconciliation_job_records_missing_gateway_when_caddy_install_fa
 
     seed_setup_default_cached_fixture(&paths, tempdir.path(), &[])?;
 
-    let mut catalog = super::ManagedResourceRuntimeCatalog::production()?;
+    let mut catalog = RuntimeCatalog::production()?;
     catalog.install_options.manifest_url = OFFLINE_TEST_MANIFEST_URL.to_string();
     let result = crate::jobs::run_background_reconciliation_job(
         paths.clone(),
         &gateway_listeners,
         ReconciliationQueue::new(),
         ReconciliationScope::System,
-        Some(&catalog),
+        &catalog,
     )
     .await;
     let Err(DaemonError::ManagedResourceDefaultInstallFailures { failures }) = result else {
@@ -2371,7 +2371,7 @@ async fn system_reconciliation_rejects_incomplete_php_default_pair_without_parti
             ("php", SETUP_DEFAULT_PHP_TRACK),
         ],
     )?;
-    let mut catalog = super::ManagedResourceRuntimeCatalog::production()?;
+    let mut catalog = RuntimeCatalog::production()?;
     catalog.install_options.manifest_url = OFFLINE_TEST_MANIFEST_URL.to_string();
 
     let result =
@@ -2428,14 +2428,14 @@ async fn system_reconciliation_job_fails_unsupported_manifest_track_without_part
     record_desired_setup_tracks(&mut database, &[("mysql", unsupported_track)])?;
     drop(database);
 
-    let mut catalog = super::ManagedResourceRuntimeCatalog::production()?;
+    let mut catalog = RuntimeCatalog::production()?;
     catalog.install_options.manifest_url = OFFLINE_TEST_MANIFEST_URL.to_string();
     let result = crate::jobs::run_background_reconciliation_job(
         paths.clone(),
         &gateway_listeners,
         ReconciliationQueue::new(),
         ReconciliationScope::System,
-        Some(&catalog),
+        &catalog,
     )
     .await;
     let Err(DaemonError::SystemReconciliationFailures { failures }) = result else {
@@ -2507,7 +2507,7 @@ async fn system_reconciliation_continues_independent_setup_defaults_after_failur
             ("unsupported", unsupported_track),
         ],
     )?;
-    let mut catalog = super::ManagedResourceRuntimeCatalog::production()?;
+    let mut catalog = RuntimeCatalog::production()?;
     catalog.install_options.manifest_url = OFFLINE_TEST_MANIFEST_URL.to_string();
 
     let result =
@@ -2617,7 +2617,7 @@ async fn demanded_resource_reassigns_persisted_port_when_non_pv_listener_occupie
     let stale_dashboard_port = seed_mailpit_runtime_port(&paths, FAKE_MAILPIT_TRACK, "dashboard")?;
     let _stale_dashboard_guard = TcpListener::bind(("127.0.0.1", stale_dashboard_port))?;
 
-    let result = reconcile_project_env_with_fake_runtime_catalog(&paths, &project.id).await;
+    let result = reconcile_with_mailpit(&paths, &project.id).await;
     let reassign_snapshot = {
         let database = Database::open(&paths)?;
 
@@ -2681,7 +2681,7 @@ async fn rustfs_reconciliation_creates_bucket_and_renders_env() -> Result<()> {
     seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
     reserve_available_rustfs_ports(&paths)?;
 
-    reconcile_project_env_with_rustfs_runtime_catalog(&paths, &project.id).await?;
+    reconcile_with_rustfs(&paths, &project.id).await?;
     let snapshot = {
         let database = Database::open(&paths)?;
         let allocations = database.resource_allocations(&project.id, "rustfs")?;
@@ -2726,7 +2726,7 @@ async fn rustfs_ready_allocation_reconciliation_repairs_missing_bucket_and_prese
     seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
     reserve_available_rustfs_ports(&paths)?;
 
-    reconcile_project_env_with_rustfs_runtime_catalog(&paths, &project.id).await?;
+    reconcile_with_rustfs(&paths, &project.id).await?;
     let (bucket, allocation_env_before) = {
         let database = Database::open(&paths)?;
         let allocations = database.resource_allocations(&project.id, "rustfs")?;
@@ -2743,7 +2743,7 @@ async fn rustfs_ready_allocation_reconciliation_repairs_missing_bucket_and_prese
         .send()
         .await?;
 
-    reconcile_project_env_with_rustfs_runtime_catalog(&paths, &project.id).await?;
+    reconcile_with_rustfs(&paths, &project.id).await?;
     let snapshot = {
         let database = Database::open(&paths)?;
         let allocations = database.resource_allocations(&project.id, "rustfs")?;
@@ -2794,7 +2794,7 @@ async fn rustfs_port_reassignment_renders_current_endpoint_for_ready_allocation(
         &[("api", api_port), ("console", console_port)],
     )?;
 
-    crate::project_env::reconcile_project_env_with_catalog(&paths, &project.id, &catalog).await?;
+    reconcile_project_env(&paths, &project.id, &catalog).await?;
     let (bucket, initial_endpoint) = {
         let database = Database::open(&paths)?;
         let track = database.managed_resource_track("rustfs", RUSTFS_TRACK)?;
@@ -2821,7 +2821,7 @@ async fn rustfs_port_reassignment_renders_current_endpoint_for_ready_allocation(
     let _port_guards =
         bind_loopback_ports_when_available([initial_api_port, initial_console_port]).await?;
 
-    crate::project_env::reconcile_project_env_with_catalog(&paths, &project.id, &catalog).await?;
+    reconcile_project_env(&paths, &project.id, &catalog).await?;
     let snapshot = {
         let database = Database::open(&paths)?;
         let track = database.managed_resource_track("rustfs", RUSTFS_TRACK)?;
@@ -2901,7 +2901,7 @@ async fn rustfs_allocation_failure_preserves_project_env_and_records_failed_runt
     seed_auth_rejecting_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
     reserve_available_rustfs_ports(&paths)?;
 
-    let result = reconcile_project_env_with_rustfs_runtime_catalog(&paths, &project.id).await;
+    let result = reconcile_with_rustfs(&paths, &project.id).await;
     let snapshot = {
         let database = Database::open(&paths)?;
 
@@ -2975,11 +2975,8 @@ async fn failed_ready_allocation_rechecks_block_unrelated_resource_env_refresh()
         seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
         seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
         reserve_available_rustfs_ports(&paths)?;
-        let mut catalog = super::rustfs_runtime_catalog(OFFLINE_TEST_MANIFEST_URL)?;
-        catalog.adapters.insert(
-            "mailpit",
-            Box::new(super::fake::FakeMailpitRuntimeAdapter::new()?),
-        );
+        let catalog = super::rustfs_runtime_catalog(OFFLINE_TEST_MANIFEST_URL)?
+            .with_adapter(super::fake::FakeMailpitRuntimeAdapter::new()?);
         let mut database = Database::open(&paths)?;
         let capture = || -> Result<_> {
             let database = Database::open(&paths)?;
@@ -3025,12 +3022,12 @@ async fn failed_ready_allocation_rechecks_block_unrelated_resource_env_refresh()
         };
         let verification: Result<_> = async {
             write_project_config(&broken, &format!("{config}    retired: {{}}\n"))?;
-            crate::project_env::reconcile_project_env_with_catalog(&paths, &broken.id, &catalog).await?;
+            reconcile_project_env(&paths, &broken.id, &catalog).await?;
             write_project_config(&broken, config)?;
-            crate::project_env::reconcile_project_env_with_catalog(&paths, &broken.id, &catalog).await?;
-            crate::project_env::reconcile_project_env_with_catalog(&paths, &healthy.id, &catalog).await?;
+            reconcile_project_env(&paths, &broken.id, &catalog).await?;
+            reconcile_project_env(&paths, &healthy.id, &catalog).await?;
             if let Some(project) = &already_failing {
-                crate::project_env::reconcile_project_env_with_catalog(&paths, &project.id, &catalog).await?;
+                reconcile_project_env(&paths, &project.id, &catalog).await?;
             }
             let already_failing_initial = already_failing.as_ref().map(|project| -> Result<_> {
                 Ok((database.resource_allocations(&project.id, "rustfs")?, read_dotenv(project)?, database.project_env_observed_state(&project.id)?))
@@ -3050,11 +3047,11 @@ async fn failed_ready_allocation_rechecks_block_unrelated_resource_env_refresh()
             }
             let before_ids = database.recent_jobs()?.into_iter().map(|job| job.id).collect();
             let result = if mode == "project" {
-                crate::project_env::reconcile_project_env_with_catalog(&paths, &broken.id, &catalog)
+                reconcile_project_env(&paths, &broken.id, &catalog)
                     .await.map(|_| ())
             } else {
                 crate::jobs::run_background_reconciliation_job(paths.clone(), &gateway_listeners, ReconciliationQueue::new(),
-                    ReconciliationScope::resource("rustfs", RUSTFS_TRACK)?, Some(&catalog)).await
+                    ReconciliationScope::resource("rustfs", RUSTFS_TRACK)?, &catalog).await
             };
             let failure = capture()?;
             let failure_job = if mode == "project" { None } else {
@@ -3124,7 +3121,7 @@ async fn failed_ready_allocation_rechecks_block_unrelated_resource_env_refresh()
                 return Ok(phase_checks);
             }
             if mode == "project" {
-                crate::project_env::reconcile_project_env_with_catalog(&paths, &healthy.id, &catalog).await?;
+                reconcile_project_env(&paths, &healthy.id, &catalog).await?;
             }
             let before_mailpit = capture()?;
             phase_checks.push(("healthy same-track verification restores runtime only", before_mailpit.4.as_ref().is_some_and(|state| state.status == RuntimeObservedStatus::Running)
@@ -3153,7 +3150,7 @@ async fn failed_ready_allocation_rechecks_block_unrelated_resource_env_refresh()
             write_project_config(&broken, &config.replace("REVISION: initial", "REVISION: changed"))?;
             let before_ids = database.recent_jobs()?.into_iter().map(|job| job.id).collect();
             crate::jobs::run_background_reconciliation_job(paths.clone(), &gateway_listeners, ReconciliationQueue::new(),
-                ReconciliationScope::resource("mailpit", FAKE_MAILPIT_TRACK)?, Some(&catalog)).await?;
+                ReconciliationScope::resource("mailpit", FAKE_MAILPIT_TRACK)?, &catalog).await?;
             let mailpit = capture()?;
             let mailpit_job = capture_job(&before_ids, "resource:mailpit:1.0")?;
             phase_checks.extend([
@@ -3177,7 +3174,7 @@ async fn failed_ready_allocation_rechecks_block_unrelated_resource_env_refresh()
             seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
             let before_ids = database.recent_jobs()?.into_iter().map(|job| job.id).collect();
             crate::jobs::run_background_reconciliation_job(paths.clone(), &gateway_listeners, ReconciliationQueue::new(),
-                ReconciliationScope::resource("rustfs", RUSTFS_TRACK)?, Some(&catalog)).await?;
+                ReconciliationScope::resource("rustfs", RUSTFS_TRACK)?, &catalog).await?;
             let repaired = capture()?;
             let repaired_job = capture_job(&before_ids, "resource:rustfs:1.0")?;
             let mut repaired_allocations = initial.0.clone();
@@ -3223,7 +3220,7 @@ async fn rustfs_runtime_receives_private_credentials_without_persisting_them() -
     seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
     reserve_available_rustfs_ports(&paths)?;
 
-    reconcile_project_env_with_rustfs_runtime_catalog(&paths, &project.id).await?;
+    reconcile_with_rustfs(&paths, &project.id).await?;
     // The fake checks every request's signature against the keys it was started with, so the
     // allocation succeeding proves PV passed the runtime its recorded keys.
     let first_snapshot = rustfs_runtime_credential_snapshot(&paths, &project.id)?;
@@ -3236,7 +3233,7 @@ async fn rustfs_runtime_receives_private_credentials_without_persisting_them() -
   APP_URL: "${url}"
 "#,
     )?;
-    reconcile_project_env_with_rustfs_runtime_catalog(&paths, &project.id).await?;
+    reconcile_with_rustfs(&paths, &project.id).await?;
     reserve_available_rustfs_ports(&paths)?;
 
     write_project_config(
@@ -3257,7 +3254,7 @@ async fn rustfs_runtime_receives_private_credentials_without_persisting_them() -
         AWS_URL: "${url}"
 "#,
     )?;
-    reconcile_project_env_with_rustfs_runtime_catalog(&paths, &project.id).await?;
+    reconcile_with_rustfs(&paths, &project.id).await?;
     let restarted_snapshot = rustfs_runtime_credential_snapshot(&paths, &project.id)?;
     assert_runtime_metadata_omits_credentials(&restarted_snapshot)?;
     assert_rustfs_runtime_uses_supported_arguments(&restarted_snapshot);
@@ -3300,13 +3297,13 @@ async fn adopted_resource_keeps_the_short_readiness_timeout() -> Result<()> {
     let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
     seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
     seed_mailpit_runtime_ports(&paths, FAKE_MAILPIT_TRACK)?;
-    reconcile_project_env_with_fake_runtime_catalog(&paths, &project.id).await?;
+    reconcile_with_mailpit(&paths, &project.id).await?;
 
     // Keep the process spec identical but request a route the running fake does not serve.
     let catalog = super::fake_unready_runtime_catalog(OFFLINE_TEST_MANIFEST_URL)?;
     let clock = clock::install_fake_for_test();
     let (result, advanced) = tokio::join!(
-        crate::project_env::reconcile_project_env_with_catalog(&paths, &project.id, &catalog),
+        reconcile_project_env(&paths, &project.id, &catalog),
         clock.advance_when_waiting(&RESOURCE_READINESS_TIMEOUT),
     );
     advanced?;
@@ -3454,8 +3451,7 @@ async fn demanded_resource_cleans_runtime_files_when_process_exits_after_readine
     seed_fast_exit_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
     seed_mailpit_runtime_ports(&paths, FAKE_MAILPIT_TRACK)?;
 
-    let result =
-        reconcile_project_env_with_fast_exit_fake_runtime_catalog(&paths, &project.id).await;
+    let result = reconcile_with_mailpit(&paths, &project.id).await;
     if let Err(error) = &result
         && !matches!(
             error.downcast_ref::<DaemonError>(),
@@ -3533,7 +3529,7 @@ async fn system_reconciliation_preserves_removed_demanded_tracks() -> Result<()>
             &mut database,
             &catalog,
             &demands,
-            DaemonDownloadProgress::disabled(),
+            DaemonDownloadProgress::default(),
         )
         .await;
 
@@ -3583,7 +3579,7 @@ async fn demanded_removed_track_fails_without_starting_runtime() -> Result<()> {
     }
     seed_mailpit_runtime_ports(&paths, FAKE_MAILPIT_TRACK)?;
 
-    let result = reconcile_project_env_with_fake_runtime_catalog(&paths, &project.id).await;
+    let result = reconcile_with_mailpit(&paths, &project.id).await;
     let failure_snapshot = {
         let database = Database::open(&paths)?;
         let runtime_states = database.runtime_observed_states()?;
@@ -3605,7 +3601,7 @@ async fn demanded_removed_track_fails_without_starting_runtime() -> Result<()> {
   APP_URL: "${url}"
 "#,
         )?;
-        let _cleanup = reconcile_project_env_with_fake_runtime_catalog(&paths, &project.id).await;
+        let _cleanup = reconcile_with_mailpit(&paths, &project.id).await;
     }
 
     assert!(
@@ -3641,7 +3637,7 @@ async fn demand_change_stops_previous_runtime_when_new_runtime_readiness_fails()
     seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
     seed_mailpit_runtime_ports(&paths, FAKE_MAILPIT_TRACK)?;
 
-    reconcile_project_env_with_fake_runtime_catalog(&paths, &project.id).await?;
+    reconcile_with_mailpit(&paths, &project.id).await?;
 
     write_project_config(
         &project,
@@ -3712,16 +3708,11 @@ async fn demanded_resource_uses_async_readiness_and_allocation_hooks() -> Result
     let mut runtimes = ManagedResourceFixtureGuard::new(&paths)?;
     seed_fake_sql_artifact(&paths, "mysql", FAKE_SQL_TRACK)?;
     let hook_events = Arc::new(Mutex::new(Vec::new()));
-    let catalog = super::ManagedResourceRuntimeCatalog::with_adapter(
-        super::ManagedResourceInstallOptions {
-            manifest_url: resources::default_artifact_manifest_url().to_string(),
-            target_platform: resources::TargetPlatform::current()?,
-        },
-        AsyncSqlHookRuntimeAdapter::new(Arc::clone(&hook_events))?,
-    );
+    let catalog = RuntimeCatalog::for_manifest(resources::default_artifact_manifest_url())?
+        .with_adapter(AsyncSqlHookRuntimeAdapter::new(Arc::clone(&hook_events))?);
     let database = Database::open(&paths)?;
 
-    crate::project_env::reconcile_project_env_with_catalog(&paths, &project.id, &catalog).await?;
+    reconcile_project_env(&paths, &project.id, &catalog).await?;
     let started_snapshot = (
         read_dotenv(&project)?,
         database.resource_allocations(&project.id, "mysql")?,
@@ -3735,7 +3726,7 @@ async fn demanded_resource_uses_async_readiness_and_allocation_hooks() -> Result
   APP_URL: "${url}"
 "#,
     )?;
-    crate::project_env::reconcile_project_env_with_catalog(&paths, &project.id, &catalog).await?;
+    reconcile_project_env(&paths, &project.id, &catalog).await?;
     runtimes.cleanup().await?;
 
     assert_with_normalized_runtime(
@@ -3769,13 +3760,10 @@ async fn resource_readiness_slots_include_start_and_poll_during_preparation() ->
     }
     let gate = Arc::new(ReadinessWaveGate::with_gated_preparation("8.4"));
     let allocation_events = Arc::new(Mutex::new(Vec::new()));
-    let catalog = super::ManagedResourceRuntimeCatalog::with_adapter(
-        super::ManagedResourceInstallOptions {
-            manifest_url: resources::default_artifact_manifest_url().to_owned(),
-            target_platform: resources::TargetPlatform::current()?,
-        },
-        GatedSqlRuntimeAdapter::new(Arc::clone(&gate), Arc::clone(&allocation_events))?,
-    );
+    let catalog =
+        RuntimeCatalog::for_manifest(resources::default_artifact_manifest_url())?.with_adapter(
+            GatedSqlRuntimeAdapter::new(Arc::clone(&gate), Arc::clone(&allocation_events))?,
+        );
     let plan = crate::project_env::ProjectResourcePlan {
         resources: tracks
             .into_iter()
@@ -3870,13 +3858,13 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
     }
     let cancelled_gate = Arc::new(ReadinessWaveGate::new());
     let allocation_events = Arc::new(Mutex::new(Vec::new()));
-    let cancelled_catalog = super::ManagedResourceRuntimeCatalog::with_adapter(
-        super::ManagedResourceInstallOptions {
-            manifest_url: resources::default_artifact_manifest_url().to_owned(),
-            target_platform: resources::TargetPlatform::current()?,
-        },
-        GatedSqlRuntimeAdapter::new(Arc::clone(&cancelled_gate), Arc::clone(&allocation_events))?,
-    );
+    let cancelled_catalog = RuntimeCatalog::for_manifest(
+        resources::default_artifact_manifest_url(),
+    )?
+    .with_adapter(GatedSqlRuntimeAdapter::new(
+        Arc::clone(&cancelled_gate),
+        Arc::clone(&allocation_events),
+    )?);
     let plan = crate::project_env::ProjectResourcePlan {
         resources: vec![
             ProjectManagedResourceInput {
@@ -3963,13 +3951,8 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
     let mut adapter =
         GatedSqlRuntimeAdapter::new(Arc::clone(&gate), Arc::clone(&allocation_events))?;
     adapter.allocation_gate = Some(Arc::clone(&allocation_gate));
-    let catalog = super::ManagedResourceRuntimeCatalog::with_adapter(
-        super::ManagedResourceInstallOptions {
-            manifest_url: resources::default_artifact_manifest_url().to_owned(),
-            target_platform: resources::TargetPlatform::current()?,
-        },
-        adapter,
-    );
+    let catalog = RuntimeCatalog::for_manifest(resources::default_artifact_manifest_url())?
+        .with_adapter(adapter);
     let mut context = super::ResourceTrackReconciliationContext {
         catalog: &catalog,
         supervisor: &supervisor,
@@ -4091,7 +4074,7 @@ async fn redis_reconciliation_marks_prefix_allocation_ready_and_renders_env() ->
     seed_redis_fixture_artifact(&paths, REDIS_TRACK)?;
     seed_redis_runtime_port(&paths)?;
 
-    crate::project_env::reconcile_project_env(&paths, &project.id).await?;
+    reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
     let snapshot = {
         let database = Database::open(&paths)?;
 
@@ -4110,7 +4093,7 @@ async fn redis_reconciliation_marks_prefix_allocation_ready_and_renders_env() ->
   APP_URL: "${url}"
 "#,
     )?;
-    crate::project_env::reconcile_project_env(&paths, &project.id).await?;
+    reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
     runtimes.cleanup().await?;
 
     assert_with_normalized_runtime(
@@ -4299,7 +4282,7 @@ async fn redis_port_reassignment_refreshes_ready_allocation_env() -> Result<()> 
     let replacement_port = pv_fake::port()?;
     let catalog = reassignment_catalog(RedisRuntimeAdapter::new(), &[("redis", replacement_port)])?;
 
-    crate::project_env::reconcile_project_env_with_catalog(&paths, &project.id, &catalog).await?;
+    reconcile_project_env(&paths, &project.id, &catalog).await?;
     let prefix = {
         let database = Database::open(&paths)?;
         let track = database.managed_resource_track("redis", REDIS_TRACK)?;
@@ -4322,7 +4305,7 @@ async fn redis_port_reassignment_refreshes_ready_allocation_env() -> Result<()> 
     stop_recorded_redis_runtime(&paths).await?;
     let redis_port_guard = bind_loopback_port_when_available(initial_port).await?;
 
-    crate::project_env::reconcile_project_env_with_catalog(&paths, &project.id, &catalog).await?;
+    reconcile_project_env(&paths, &project.id, &catalog).await?;
     let snapshot = {
         let database = Database::open(&paths)?;
         let track = database.managed_resource_track("redis", REDIS_TRACK)?;
@@ -4369,7 +4352,7 @@ async fn redis_port_reassignment_refreshes_ready_allocation_env() -> Result<()> 
   APP_URL: "${url}"
 "#,
     )?;
-    crate::project_env::reconcile_project_env(&paths, &project.id).await?;
+    reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
     runtimes.cleanup().await?;
 
     assert_with_normalized_runtime(
@@ -4385,7 +4368,7 @@ async fn redis_port_reassignment_refreshes_ready_allocation_env() -> Result<()> 
 fn reassignment_catalog(
     adapter: impl ManagedResourceRuntimeAdapter + 'static,
     ports: &[(&'static str, u16)],
-) -> Result<ManagedResourceRuntimeCatalog> {
+) -> Result<RuntimeCatalog> {
     let ports = ports
         .iter()
         .map(|&(name, preferred_port)| ManagedResourcePortSpec {
@@ -4394,16 +4377,14 @@ fn reassignment_catalog(
         })
         .collect::<Box<[_]>>();
 
-    Ok(ManagedResourceRuntimeCatalog::with_adapter(
-        ManagedResourceInstallOptions {
-            manifest_url: resources::default_artifact_manifest_url().to_string(),
-            target_platform: TargetPlatform::current()?,
-        },
-        ReassignmentAdapter {
-            adapter,
-            ports: Box::leak(ports),
-        },
-    ))
+    Ok(
+        RuntimeCatalog::for_manifest(resources::default_artifact_manifest_url())?.with_adapter(
+            ReassignmentAdapter {
+                adapter,
+                ports: Box::leak(ports),
+            },
+        ),
+    )
 }
 
 struct ReassignmentAdapter<Adapter> {
@@ -4461,51 +4442,15 @@ impl<Adapter: ManagedResourceRuntimeAdapter> ManagedResourceRuntimeAdapter
     }
 }
 
-async fn reconcile_project_env_with_fake_runtime_catalog(
-    paths: &PvPaths,
-    project_id: &str,
-) -> Result<()> {
-    reconcile_project_env_with_fake_runtime_catalog_and_manifest_url(
-        paths,
-        project_id,
-        resources::default_artifact_manifest_url(),
-    )
-    .await
-}
-
-async fn reconcile_project_env_with_fake_runtime_catalog_and_manifest_url(
-    paths: &PvPaths,
-    project_id: &str,
-    manifest_url: &str,
-) -> Result<()> {
-    let catalog = super::fake_runtime_catalog(manifest_url)?;
-
-    crate::project_env::reconcile_project_env_with_catalog(paths, project_id, &catalog).await?;
-
+async fn reconcile_with_mailpit(paths: &PvPaths, project_id: &str) -> Result<()> {
+    let catalog = super::fake_runtime_catalog(resources::default_artifact_manifest_url())?;
+    reconcile_project_env(paths, project_id, &catalog).await?;
     Ok(())
 }
 
-async fn reconcile_project_env_with_rustfs_runtime_catalog(
-    paths: &PvPaths,
-    project_id: &str,
-) -> Result<()> {
-    reconcile_project_env_with_rustfs_runtime_catalog_and_manifest_url(
-        paths,
-        project_id,
-        resources::default_artifact_manifest_url(),
-    )
-    .await
-}
-
-async fn reconcile_project_env_with_rustfs_runtime_catalog_and_manifest_url(
-    paths: &PvPaths,
-    project_id: &str,
-    manifest_url: &str,
-) -> Result<()> {
-    let catalog = super::rustfs_runtime_catalog(manifest_url)?;
-
-    crate::project_env::reconcile_project_env_with_catalog(paths, project_id, &catalog).await?;
-
+async fn reconcile_with_rustfs(paths: &PvPaths, project_id: &str) -> Result<()> {
+    let catalog = super::rustfs_runtime_catalog(resources::default_artifact_manifest_url())?;
+    reconcile_project_env(paths, project_id, &catalog).await?;
     Ok(())
 }
 
@@ -4516,24 +4461,7 @@ async fn reconcile_project_env_with_unready_fake_runtime_catalog(
     let catalog = super::fake_unready_runtime_catalog(resources::default_artifact_manifest_url())?;
     clock::install_fake_for_test().advance_when_waiting_in_background(&RESOURCE_STARTUP_TIMEOUT);
 
-    crate::project_env::reconcile_project_env_with_catalog(paths, project_id, &catalog).await?;
-
-    Ok(())
-}
-
-async fn reconcile_project_env_with_fast_exit_fake_runtime_catalog(
-    paths: &PvPaths,
-    project_id: &str,
-) -> Result<()> {
-    let catalog = super::ManagedResourceRuntimeCatalog::with_adapter(
-        super::ManagedResourceInstallOptions {
-            manifest_url: resources::default_artifact_manifest_url().to_string(),
-            target_platform: resources::TargetPlatform::current()?,
-        },
-        super::fake::FakeMailpitRuntimeAdapter::new()?,
-    );
-
-    crate::project_env::reconcile_project_env_with_catalog(paths, project_id, &catalog).await?;
+    reconcile_project_env(paths, project_id, &catalog).await?;
 
     Ok(())
 }
@@ -4546,7 +4474,7 @@ async fn reconcile_project_env_with_unready_postgres_runtime_catalog(
     let catalog = super::postgres_runtime_catalog(resources::default_artifact_manifest_url())?;
     let fake_clock = clock::install_fake_for_test();
     let (result, timeout) = tokio::join!(
-        crate::project_env::reconcile_project_env_with_catalog(paths, project_id, &catalog),
+        reconcile_project_env(paths, project_id, &catalog),
         real::timeout(Duration::from_secs(5), async {
             // The fake logs startup only after installing its graceful signal handlers.
             while !fake

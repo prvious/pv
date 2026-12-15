@@ -14,7 +14,7 @@ use state::{
 use crate::DaemonError;
 use crate::gateway::{gateway_readiness_check, worker_readiness_check};
 use crate::hooks::DaemonHooks;
-use crate::managed_resources::{ManagedResourceReadiness, ManagedResourceRuntimeCatalog};
+use crate::managed_resources::{ManagedResourceReadiness, RuntimeCatalog};
 use crate::project_env::{project_tls_artifact_exists, project_tls_files_are_current};
 use crate::reconciliation::ReconciliationScope;
 use crate::supervisor::{ProcessSupervisor, ReadinessCheck, probe_readiness_once};
@@ -276,20 +276,15 @@ fn runtime_retry_delay(attempts: usize) -> Duration {
 /// listeners.
 pub(crate) async fn scan_runtime_health(
     paths: PvPaths,
-    runtime_catalog: Option<Arc<ManagedResourceRuntimeCatalog>>,
+    runtime_catalog: Arc<RuntimeCatalog>,
     hooks: Option<DaemonHooks>,
     gateway_ports: (u16, u16),
 ) -> Result<RuntimeHealthScan, DaemonError> {
-    let runtime_catalog = match runtime_catalog {
-        Some(runtime_catalog) => runtime_catalog,
-        None => Arc::new(ManagedResourceRuntimeCatalog::production()?),
-    };
     let collect_paths = paths.clone();
-    let collect_catalog = Arc::clone(&runtime_catalog);
     let collected = tokio::task::spawn_blocking(move || {
         collect_runtime_health_probes(
             &collect_paths,
-            &collect_catalog,
+            &runtime_catalog,
             hooks.as_ref(),
             gateway_ports,
         )
@@ -325,7 +320,7 @@ struct CollectedRuntimeHealth {
 
 fn collect_runtime_health_probes(
     paths: &PvPaths,
-    runtime_catalog: &ManagedResourceRuntimeCatalog,
+    runtime_catalog: &RuntimeCatalog,
     hooks: Option<&DaemonHooks>,
     (gateway_http_port, gateway_https_port): (u16, u16),
 ) -> Result<CollectedRuntimeHealth, DaemonError> {
@@ -699,7 +694,7 @@ mod tests {
     use crate::ReconciliationScope;
     use crate::gateway_config::worker_health_response;
     use crate::managed_resources::ManagedResourceReadiness;
-    use crate::managed_resources::ManagedResourceRuntimeCatalog;
+    use crate::managed_resources::RuntimeCatalog;
     use crate::{ProcessSpec, ProcessSupervisor};
 
     fn scan(healthy: bool) -> anyhow::Result<RuntimeHealthScan> {
@@ -1095,7 +1090,7 @@ mod tests {
 
         let scan = scan_runtime_health(
             paths,
-            Some(Arc::new(ManagedResourceRuntimeCatalog::without_adapters()?)),
+            Arc::new(RuntimeCatalog::without_adapters()?),
             None,
             gateway_listeners.source().ports(),
         )
@@ -1129,7 +1124,7 @@ mod tests {
 
         let scan = scan_runtime_health(
             paths,
-            Some(Arc::new(ManagedResourceRuntimeCatalog::without_adapters()?)),
+            Arc::new(RuntimeCatalog::without_adapters()?),
             None,
             gateway_listeners.source().ports(),
         )
@@ -1176,7 +1171,7 @@ mod tests {
 
         let scan = scan_runtime_health(
             paths.clone(),
-            Some(Arc::new(ManagedResourceRuntimeCatalog::without_adapters()?)),
+            Arc::new(RuntimeCatalog::without_adapters()?),
             None,
             gateway_listeners.source().ports(),
         )
@@ -1254,7 +1249,7 @@ mod tests {
 
         let scan_result = scan_runtime_health(
             paths.clone(),
-            Some(Arc::new(ManagedResourceRuntimeCatalog::without_adapters()?)),
+            Arc::new(RuntimeCatalog::without_adapters()?),
             None,
             gateway_listeners.source().ports(),
         )
@@ -1302,7 +1297,7 @@ mod tests {
         let process = supervisor.start(spec.clone()).await?;
         let unrecorded_scan = scan_runtime_health(
             paths.clone(),
-            Some(Arc::new(ManagedResourceRuntimeCatalog::without_adapters()?)),
+            Arc::new(RuntimeCatalog::without_adapters()?),
             None,
             gateway_listeners.source().ports(),
         )
@@ -1312,7 +1307,7 @@ mod tests {
 
         let replacement_scan = scan_runtime_health(
             paths.clone(),
-            Some(Arc::new(ManagedResourceRuntimeCatalog::without_adapters()?)),
+            Arc::new(RuntimeCatalog::without_adapters()?),
             None,
             gateway_listeners.source().ports(),
         )
@@ -1320,7 +1315,7 @@ mod tests {
         supervisor.record_restored_config(&spec, "sha256:v1:applied")?;
         let unapplied_scan = scan_runtime_health(
             paths.clone(),
-            Some(Arc::new(ManagedResourceRuntimeCatalog::without_adapters()?)),
+            Arc::new(RuntimeCatalog::without_adapters()?),
             None,
             gateway_listeners.source().ports(),
         )
@@ -1337,7 +1332,7 @@ mod tests {
         drop(database);
         let stale_scan_result = scan_runtime_health(
             paths.clone(),
-            Some(Arc::new(ManagedResourceRuntimeCatalog::without_adapters()?)),
+            Arc::new(RuntimeCatalog::without_adapters()?),
             None,
             gateway_listeners.source().ports(),
         )
@@ -1407,7 +1402,7 @@ mod tests {
 
         let scan = scan_runtime_health(
             paths.clone(),
-            None,
+            Arc::new(RuntimeCatalog::production()?),
             None,
             gateway_listeners.source().ports(),
         )

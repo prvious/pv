@@ -12,13 +12,13 @@ use tokio::net::TcpStream;
 #[cfg(test)]
 use tokio::sync::Mutex;
 
+#[cfg(test)]
+use super::RuntimeCatalog;
 use super::{
     ManagedResourceAllocationFuture, ManagedResourcePortSpec, ManagedResourcePreparationFuture,
     ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext,
     RESOURCE_HOST, sql,
 };
-#[cfg(test)]
-use super::{ManagedResourceInstallOptions, ManagedResourceRuntimeCatalog};
 use crate::{DaemonError, ProcessSpec, structured_log};
 
 pub(crate) const RESOURCE_NAME: &str = "mysql";
@@ -352,14 +352,9 @@ impl RecordingMysqlAdmin {
 pub(crate) fn mysql_runtime_catalog_with_recording_admin(
     manifest_url: &str,
     admin: RecordingMysqlAdmin,
-) -> Result<ManagedResourceRuntimeCatalog, DaemonError> {
-    Ok(ManagedResourceRuntimeCatalog::with_adapter(
-        ManagedResourceInstallOptions {
-            manifest_url: manifest_url.to_string(),
-            target_platform: resources::TargetPlatform::current()?,
-        },
-        MysqlRuntimeAdapter::with_recording_admin(admin)?,
-    ))
+) -> Result<RuntimeCatalog, DaemonError> {
+    Ok(RuntimeCatalog::for_manifest(manifest_url)?
+        .with_adapter(MysqlRuntimeAdapter::with_recording_admin(admin)?))
 }
 
 #[cfg(test)]

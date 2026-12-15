@@ -682,14 +682,13 @@ async fn the_health_scan_requests_system_reconciliation_for_worktree_changes() -
     let old_config = fixture.root.join("worktrees/old/pv.yml");
     state::fs::write_sensitive_file(&old_config, "document_root: public\n")?;
     let hooks = DaemonHooks::new(fixture.paths.clone());
-    let catalog = std::sync::Arc::new(
-        crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters()?,
-    );
+    let catalog =
+        std::sync::Arc::new(crate::managed_resources::RuntimeCatalog::without_adapters()?);
     let gateway_ports = test_gateway_listeners()?.source().ports();
     let scan = || {
         crate::health::scan_runtime_health(
             fixture.paths.clone(),
-            Some(catalog.clone()),
+            catalog.clone(),
             Some(hooks.clone()),
             gateway_ports,
         )
@@ -760,9 +759,7 @@ async fn the_health_scan_leaves_pending_prepares_alone_and_ordinary_links_forget
     assert!(hooks.prepare_is_blocked(&source.id, &worktree));
     let scan = crate::health::scan_runtime_health(
         fixture.paths.clone(),
-        Some(std::sync::Arc::new(
-            crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters()?,
-        )),
+        std::sync::Arc::new(crate::managed_resources::RuntimeCatalog::without_adapters()?),
         Some(hooks.clone()),
         test_gateway_listeners()?.source().ports(),
     )

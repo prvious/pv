@@ -12,11 +12,11 @@ use crate::gateway::{
 use crate::hooks::DaemonHooks;
 use crate::ipc::LocalStream;
 use crate::managed_resources::{
-    ManagedResourceRuntimeCatalog, ManagedResourceUpdateReport,
+    ManagedResourceUpdateReport, RuntimeCatalog,
     reconcile_persisted_resource_track_for_projects_with_progress,
-    reconcile_system_resources_with_catalog_and_progress, reconcile_system_resources_with_progress,
-    require_resource_restart_eligible, restart_running_resource,
-    stop_undemanded_system_resource_runtimes, verify_system_resource_installations,
+    reconcile_system_resources_with_catalog_and_progress, require_resource_restart_eligible,
+    restart_running_resource, stop_undemanded_system_resource_runtimes,
+    verify_system_resource_installations,
 };
 use crate::project_env::{
     DemandedResourceTrack, ProjectApplyOptions, ProjectApplyStage, ProjectDemand,
@@ -52,6 +52,7 @@ const STARTUP_JOBS_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Debug)]
 enum ForegroundJobEvent {
+    Heartbeat,
     RestartLog {
         message: String,
         delivered: oneshot::Sender<()>,
@@ -84,17 +85,24 @@ impl ResourceRestartProgress {
     }
 }
 
-struct CompletedUpdateJob {
-    summary: String,
-    coverage: Vec<JobDiagnosticSubject>,
-}
-
-pub(crate) struct CompletedReconciliationJob {
+pub(crate) struct JobSuccess {
     pub(crate) summary: String,
     pub(crate) coverage: Vec<JobDiagnosticSubject>,
 }
 
-impl CompletedReconciliationJob {
+impl JobSuccess {
+    fn record(
+        &self,
+        paths: &PvPaths,
+        job_id: &str,
+        kind: &str,
+        scope: &str,
+    ) -> Result<(), DaemonError> {
+        Database::open(paths)?.complete_job_with_coverage(job_id, &self.summary, &self.coverage)?;
+        structured_log::job_completed(paths, job_id, kind, scope, &self.summary);
+        Ok(())
+    }
+
     pub(crate) fn skipped_resource_restart(resource_name: &str, track: &str, state: &str) -> Self {
         Self {
             summary: format!(
@@ -138,7 +146,7 @@ struct StreamedJobCompletion<Output> {
     transport_is_open: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct DaemonDownloadProgress {
     sender: Option<Sender<ForegroundJobEvent>>,
     phase_sender: Option<watch::Sender<Vec<ReconciliationPhase>>>,
@@ -157,21 +165,7 @@ impl DaemonDownloadProgress {
         Self {
             sender: Some(sender),
             phase_sender: Some(phase_sender),
-            phase_log: None,
-            manifest_snapshot: Arc::new(OnceLock::new()),
-            install_failures: Arc::new(Mutex::new(BTreeMap::new())),
-            suppress_operation_phases: false,
-        }
-    }
-
-    pub(crate) fn disabled() -> Self {
-        Self {
-            sender: None,
-            phase_sender: None,
-            phase_log: None,
-            manifest_snapshot: Arc::new(OnceLock::new()),
-            install_failures: Arc::new(Mutex::new(BTreeMap::new())),
-            suppress_operation_phases: false,
+            ..Self::default()
         }
     }
 
@@ -384,6 +378,11 @@ fn artifact_subject(artifact: &resources::ManifestArtifact) -> String {
     )
 }
 
+enum ForegroundJob {
+    Reconcile(ReconciliationScope),
+    Update,
+}
+
 pub(crate) async fn run_job(
     paths: PvPaths,
     gateway_listeners: &GatewayListenerHolder,
@@ -391,17 +390,17 @@ pub(crate) async fn run_job(
     mut transport: DaemonTransport<LocalStream>,
     kind: &str,
     scope: &str,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    runtime_catalog: &RuntimeCatalog,
 ) -> Result<(), DaemonError> {
     let message = match (kind, scope) {
         ("reconcile", _) => match scope.parse::<ReconciliationScope>() {
             Ok(parsed_scope) => {
-                return run_reconciliation_job(
+                return run_foreground_job(
                     paths,
                     gateway_listeners,
                     queue,
                     transport,
-                    parsed_scope,
+                    ForegroundJob::Reconcile(parsed_scope),
                     runtime_catalog,
                 )
                 .await;
@@ -409,8 +408,15 @@ pub(crate) async fn run_job(
             Err(error) => error.to_string(),
         },
         ("update", "system") => {
-            return run_update_job(paths, gateway_listeners, queue, transport, runtime_catalog)
-                .await;
+            return run_foreground_job(
+                paths,
+                gateway_listeners,
+                queue,
+                transport,
+                ForegroundJob::Update,
+                runtime_catalog,
+            )
+            .await;
         }
         ("update", _) => format!("invalid update scope `{scope:.256}`; expected `system`"),
         ("restart", _) => {
@@ -443,7 +449,7 @@ async fn run_resource_restart_job(
     queue: ReconciliationQueue,
     mut transport: DaemonTransport<LocalStream>,
     resource_scope: ReconciliationScope,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    runtime_catalog: &RuntimeCatalog,
 ) -> Result<(), DaemonError> {
     let scope = resource_scope.to_string();
     let ReconciliationScope::Resource { name, track } = &resource_scope else {
@@ -508,7 +514,7 @@ async fn run_resource_restart_job(
         }
     };
 
-    let accepted = write_foreground_terminal_event(
+    let accepted = write_foreground_event(
         &mut transport,
         &DaemonResponse::accepted("job accepted", queued.job_id()),
     )
@@ -517,7 +523,7 @@ async fn run_resource_restart_job(
         wait_for_foreground_turn(queued, &mut transport, accepted.is_ok()).await;
     let job_id = running.job_id();
     let started = stream_is_open
-        && write_foreground_terminal_event(
+        && write_foreground_event(
             &mut transport,
             &DaemonEvent::JobStarted {
                 job_id,
@@ -545,7 +551,7 @@ async fn run_resource_restart_job(
     };
     let (result, stream_is_open) = if started {
         let (_phase_sender, phase_receiver) = watch::channel(Vec::new());
-        let completion = complete_streamed_output_with_heartbeat_and_events(
+        let completion = stream_progress(
             &mut transport,
             job_id,
             "Managed Resource restart still running",
@@ -559,22 +565,11 @@ async fn run_resource_restart_job(
         drop(receiver);
         (restart.await, false)
     };
-    let streamed = match result {
-        Ok(CompletedReconciliationJob { summary, coverage }) => {
+    let result = match result {
+        Ok(JobSuccess { summary, coverage }) => {
             database.complete_job_with_coverage(job_id, &summary, &coverage)?;
             structured_log::job_completed(&paths, job_id, "restart", &scope, &summary);
-            if stream_is_open {
-                write_foreground_terminal_event(
-                    &mut transport,
-                    &DaemonEvent::JobCompleted {
-                        job_id,
-                        summary: &summary,
-                    },
-                )
-                .await
-            } else {
-                Ok(())
-            }
+            Ok(summary)
         }
         Err(error) => {
             let subject = JobDiagnosticSubject::Resource {
@@ -584,19 +579,13 @@ async fn run_resource_restart_job(
             let error = error.to_string();
             database.fail_job_with_subject(job_id, &error, &subject)?;
             structured_log::job_failed(&paths, job_id, "restart", &scope, &error);
-            if stream_is_open {
-                write_foreground_terminal_event(
-                    &mut transport,
-                    &DaemonEvent::JobFailed {
-                        job_id,
-                        error: &error,
-                    },
-                )
-                .await
-            } else {
-                Ok(())
-            }
+            Err(error)
         }
+    };
+    let streamed = if stream_is_open {
+        write_job_result(&mut transport, job_id, result).await
+    } else {
+        Ok(())
     };
     running.finish();
     streamed
@@ -608,7 +597,7 @@ pub(crate) async fn run_background_reconciliation_job(
     gateway_listeners: &GatewayListenerHolder,
     queue: ReconciliationQueue,
     scope: ReconciliationScope,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    runtime_catalog: &RuntimeCatalog,
 ) -> Result<(), DaemonError> {
     run_background_reconciliation_job_with_origin(
         paths,
@@ -645,7 +634,7 @@ pub(crate) async fn run_background_reconciliation_job_with_origin(
     gateway_listeners: &GatewayListenerHolder,
     queue: ReconciliationQueue,
     scope: ReconciliationScope,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    runtime_catalog: &RuntimeCatalog,
 ) -> Result<(), BackgroundReconciliationError> {
     let Some(result) = enqueue_background_reconciliation_job(&paths, &queue, scope)? else {
         return Ok(());
@@ -688,7 +677,7 @@ pub(crate) async fn run_startup_reconciliation_job(
     paths: PvPaths,
     gateway_listeners: &GatewayListenerHolder,
     queue: ReconciliationQueue,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    runtime_catalog: &RuntimeCatalog,
     mut shutdown: oneshot::Receiver<()>,
 ) -> Result<(), BackgroundReconciliationError> {
     let mut waiting_for_jobs_lock = false;
@@ -775,7 +764,7 @@ pub(crate) async fn complete_queued_background_reconciliation_job(
     paths: &PvPaths,
     gateway_listeners: &GatewayListenerHolder,
     queued: QueuedReconciliation,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    runtime_catalog: &RuntimeCatalog,
 ) -> Result<(), BackgroundReconciliationError> {
     let running = queued.wait_for_turn().await;
 
@@ -793,7 +782,7 @@ pub(crate) async fn complete_running_background_reconciliation_job(
     paths: &PvPaths,
     gateway_listeners: &GatewayListenerHolder,
     running: RunningReconciliation,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    runtime_catalog: &RuntimeCatalog,
     shutdown: Option<&oneshot::Receiver<()>>,
 ) -> Result<(), BackgroundReconciliationError> {
     let job_id = running.job_id().to_string();
@@ -803,7 +792,7 @@ pub(crate) async fn complete_running_background_reconciliation_job(
         &job_id,
         &scope,
         runtime_catalog,
-        DaemonDownloadProgress::disabled(),
+        DaemonDownloadProgress::default(),
         running.timing(),
         ReconciliationJobOptions {
             gateway_listeners,
@@ -814,86 +803,89 @@ pub(crate) async fn complete_running_background_reconciliation_job(
     )
     .await;
 
+    running.finish();
     match completion {
-        ReconciliationJobCompletion::Succeeded(_summary) => {
-            running.finish();
-            Ok(())
-        }
+        ReconciliationJobCompletion::Succeeded(_) => Ok(()),
         ReconciliationJobCompletion::Failed {
             error,
             recording_error,
-        } => {
-            running.finish();
-            Err(BackgroundReconciliationError::Execution {
-                job_id,
-                error,
-                recording_error,
-            })
-        }
+        } => Err(BackgroundReconciliationError::Execution {
+            job_id,
+            error,
+            recording_error,
+        }),
     }
 }
 
-async fn run_reconciliation_job(
+async fn run_foreground_job(
     paths: PvPaths,
     gateway_listeners: &GatewayListenerHolder,
     queue: ReconciliationQueue,
     mut transport: DaemonTransport<LocalStream>,
-    scope: ReconciliationScope,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    job: ForegroundJob,
+    runtime_catalog: &RuntimeCatalog,
 ) -> Result<(), DaemonError> {
-    let result = match enqueue_foreground_reconciliation_job(&paths, &queue, scope) {
-        Ok(result) => result,
-        Err(DaemonError::State(
-            error @ (StateError::CoordinationLockHeld { .. } | StateError::ProjectNotFound { .. }),
-        )) => {
+    let admission = match &job {
+        ForegroundJob::Reconcile(scope) => {
+            enqueue_foreground_reconciliation_job(&paths, &queue, scope.clone())
+        }
+        ForegroundJob::Update => enqueue_update_job(&paths, &queue),
+    };
+    let queued = match admission {
+        Ok(EnqueueResult::Queued(queued)) => queued,
+        Ok(EnqueueResult::Coalesced(existing)) => {
+            match job {
+                ForegroundJob::Reconcile(_) => {
+                    write_line(
+                        &mut transport,
+                        &DaemonResponse::accepted(
+                            "reconciliation already queued or running",
+                            existing.job_id(),
+                        ),
+                    )
+                    .await?
+                }
+                ForegroundJob::Update => write_coalesced_update_response(&mut transport).await?,
+            }
+            return Ok(());
+        }
+        Err(DaemonError::State(error @ StateError::CoordinationLockHeld { .. })) => {
             write_line(&mut transport, &DaemonResponse::error(error.to_string())).await?;
-
+            return Ok(());
+        }
+        Err(DaemonError::State(error @ StateError::ProjectNotFound { .. }))
+            if matches!(job, ForegroundJob::Reconcile(_)) =>
+        {
+            write_line(&mut transport, &DaemonResponse::error(error.to_string())).await?;
             return Ok(());
         }
         Err(error) => return Err(error),
     };
 
-    match result {
-        EnqueueResult::Queued(queued) => {
-            let job_id = queued.job_id().to_string();
-            let accepted_result = write_line(
-                &mut transport,
-                &DaemonResponse::accepted("job accepted", &job_id),
-            )
-            .await
-            .map_err(DaemonError::from);
-            let stream_is_open = accepted_result.is_ok();
-            let (running, stream_is_open) =
-                wait_for_foreground_turn(queued, &mut transport, stream_is_open).await;
-            let scope = running.scope().clone();
-            let result = stream_started_reconciliation_job_with_options(
-                paths,
-                transport,
-                stream_is_open,
-                running.job_id(),
-                scope,
-                runtime_catalog,
-                ForegroundReconciliationOptions {
-                    gateway_listeners,
-                    timing: running.timing(),
-                    hooks: running.hooks(),
-                },
-            )
-            .await;
-            running.finish();
-
-            foreground_reconciliation_result(accepted_result, result)
-        }
-        EnqueueResult::Coalesced(job) => {
-            write_line(
-                &mut transport,
-                &DaemonResponse::accepted("reconciliation already queued or running", job.job_id()),
-            )
-            .await?;
-
-            Ok(())
-        }
-    }
+    let accepted = write_line(
+        &mut transport,
+        &DaemonResponse::accepted("job accepted", queued.job_id()),
+    )
+    .await
+    .map_err(DaemonError::from);
+    let (running, stream_is_open) =
+        wait_for_foreground_turn(queued, &mut transport, accepted.is_ok()).await;
+    let result = stream_foreground_job(
+        paths,
+        transport,
+        stream_is_open,
+        running.job_id(),
+        job,
+        runtime_catalog,
+        ForegroundOptions {
+            gateway_listeners,
+            timing: running.timing(),
+            hooks: running.hooks(),
+        },
+    )
+    .await;
+    running.finish();
+    foreground_reconciliation_result(accepted, result)
 }
 
 fn enqueue_foreground_reconciliation_job(
@@ -937,7 +929,7 @@ pub(crate) fn enqueue_reconciliation_job(
     queue.enqueue_mutating_with_abandon(
         paths,
         scope,
-        || start_reconciliation_job(paths, &scope_text),
+        || start_job(paths, "reconcile", &scope_text),
         move |job_id| {
             let _result = abandon_reconciliation_job(&abandon_paths, job_id);
         },
@@ -952,65 +944,11 @@ fn enqueue_startup_reconciliation_job(
 
     queue.enqueue_startup_with_abandon(
         paths,
-        || start_reconciliation_job(paths, "system"),
+        || start_job(paths, "reconcile", "system"),
         move |job_id| {
             let _result = abandon_reconciliation_job(&abandon_paths, job_id);
         },
     )
-}
-
-async fn run_update_job(
-    paths: PvPaths,
-    gateway_listeners: &GatewayListenerHolder,
-    queue: ReconciliationQueue,
-    mut transport: DaemonTransport<LocalStream>,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
-) -> Result<(), DaemonError> {
-    let result = match enqueue_update_job(&paths, &queue) {
-        Ok(result) => result,
-        Err(DaemonError::State(error @ StateError::CoordinationLockHeld { .. })) => {
-            write_line(&mut transport, &DaemonResponse::error(error.to_string())).await?;
-
-            return Ok(());
-        }
-        Err(error) => return Err(error),
-    };
-
-    match result {
-        EnqueueResult::Queued(queued) => {
-            let job_id = queued.job_id().to_string();
-            let accepted_result = write_line(
-                &mut transport,
-                &DaemonResponse::accepted("job accepted", &job_id),
-            )
-            .await
-            .map_err(DaemonError::from);
-            let stream_is_open = accepted_result.is_ok();
-            let (running, stream_is_open) =
-                wait_for_foreground_turn(queued, &mut transport, stream_is_open).await;
-            let result = stream_started_update_job(
-                paths,
-                transport,
-                stream_is_open,
-                running.job_id(),
-                runtime_catalog,
-                running.timing(),
-                ReconciliationJobOptions {
-                    hooks: running.hooks(),
-                    ..ReconciliationJobOptions::new(gateway_listeners)
-                },
-            )
-            .await;
-            running.finish();
-
-            foreground_reconciliation_result(accepted_result, result)
-        }
-        EnqueueResult::Coalesced(_job) => {
-            write_coalesced_update_response(&mut transport).await?;
-
-            Ok(())
-        }
-    }
 }
 
 async fn write_coalesced_update_response<Stream>(
@@ -1036,118 +974,11 @@ fn enqueue_update_job(
 
     queue.enqueue_system_update_with_abandon(
         paths,
-        || start_update_job(paths),
+        || start_job(paths, "update", "system"),
         move |job_id| {
             let _result = abandon_update_job(&abandon_paths, job_id);
         },
     )
-}
-
-async fn stream_started_update_job<Stream>(
-    paths: PvPaths,
-    mut transport: DaemonTransport<Stream>,
-    stream_is_open: bool,
-    job_id: &str,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
-    timing: ReconciliationJobTiming,
-    options: ReconciliationJobOptions<'_>,
-) -> Result<(), DaemonError>
-where
-    Stream: AsyncWrite + Unpin,
-{
-    let started_stream_result = if stream_is_open {
-        async {
-            write_line(
-                &mut transport,
-                &DaemonEvent::JobStarted {
-                    job_id,
-                    kind: "update",
-                    scope: "system",
-                },
-            )
-            .await?;
-            write_line(
-                &mut transport,
-                &DaemonEvent::Log {
-                    job_id,
-                    message: "Managed Resource update started",
-                },
-            )
-            .await?;
-
-            Ok::<(), DaemonError>(())
-        }
-        .await
-    } else {
-        Ok(())
-    };
-
-    let (update_result, transport_is_open) = if stream_is_open && started_stream_result.is_ok() {
-        let (event_sender, event_receiver) = channel(FOREGROUND_JOB_PROGRESS_BUFFER);
-        let (phase_sender, phase_receiver) = watch::channel(Vec::new());
-        let progress = DaemonDownloadProgress::new(event_sender, phase_sender);
-        let completion = complete_streamed_output_with_heartbeat_and_events(
-            &mut transport,
-            job_id,
-            "Managed Resource update still running",
-            complete_update_job_with_progress(
-                &paths,
-                job_id,
-                runtime_catalog,
-                progress,
-                timing,
-                options,
-            ),
-            event_receiver,
-            phase_receiver,
-        )
-        .await;
-
-        (completion.result, completion.transport_is_open)
-    } else {
-        (
-            complete_update_job_with_progress(
-                &paths,
-                job_id,
-                runtime_catalog,
-                DaemonDownloadProgress::disabled(),
-                timing,
-                options,
-            )
-            .await,
-            false,
-        )
-    };
-    let update_result = update_result.into_result();
-    started_stream_result?;
-
-    if !stream_is_open || !transport_is_open {
-        return update_result.map(|_summary| ());
-    }
-
-    match update_result {
-        Ok(summary) => {
-            write_foreground_terminal_event(
-                &mut transport,
-                &DaemonEvent::JobCompleted {
-                    job_id,
-                    summary: &summary,
-                },
-            )
-            .await
-        }
-        Err(error) => {
-            let error_message = error.to_string();
-            write_foreground_terminal_event(
-                &mut transport,
-                &DaemonEvent::JobFailed {
-                    job_id,
-                    error: &error_message,
-                },
-            )
-            .await
-        }
-    }
 }
 
 fn foreground_reconciliation_result(
@@ -1182,14 +1013,7 @@ where
                     job_id: &job_id,
                     message: FOREGROUND_JOB_QUEUE_HEARTBEAT,
                 };
-                if !matches!(
-                    clock::timeout(
-                        &FOREGROUND_JOB_STREAM_WRITE_TIMEOUT,
-                        write_line(transport, &event),
-                    )
-                    .await,
-                    Ok(Ok(()))
-                ) {
+                if write_foreground_event(transport, &event).await.is_err() {
                     stream_is_open = false;
                 }
             }
@@ -1197,60 +1021,61 @@ where
     }
 }
 
-struct ForegroundReconciliationOptions<'a> {
+struct ForegroundOptions<'a> {
     gateway_listeners: &'a GatewayListenerHolder,
     timing: ReconciliationJobTiming,
     hooks: Option<DaemonHooks>,
 }
 
-async fn stream_started_reconciliation_job_with_options<Stream>(
+async fn stream_foreground_job<Stream: AsyncWrite + Unpin>(
     paths: PvPaths,
     mut transport: DaemonTransport<Stream>,
     stream_is_open: bool,
     job_id: &str,
-    scope: ReconciliationScope,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
-    options: ForegroundReconciliationOptions<'_>,
-) -> Result<(), DaemonError>
-where
-    Stream: AsyncWrite + Unpin,
-{
-    let ForegroundReconciliationOptions {
-        gateway_listeners,
-        timing,
-        hooks,
-    } = options;
-    let scope_text = scope.to_string();
-    let started_stream_result = if stream_is_open {
+    job: ForegroundJob,
+    runtime_catalog: &RuntimeCatalog,
+    options: ForegroundOptions<'_>,
+) -> Result<(), DaemonError> {
+    let (kind, scope, message, heartbeat) = match &job {
+        ForegroundJob::Reconcile(scope) => (
+            "reconcile",
+            scope.to_string(),
+            reconciliation_started_message(scope),
+            "Reconciliation still running",
+        ),
+        ForegroundJob::Update => (
+            "update",
+            "system".to_owned(),
+            "Managed Resource update started",
+            "Managed Resource update still running",
+        ),
+    };
+    let started = if stream_is_open {
         async {
             write_line(
                 &mut transport,
                 &DaemonEvent::JobStarted {
                     job_id,
-                    kind: "reconcile",
-                    scope: &scope_text,
+                    kind,
+                    scope: &scope,
                 },
             )
             .await?;
-            let message = reconciliation_started_message(&scope);
-            write_line(&mut transport, &DaemonEvent::Log { job_id, message }).await?;
-
-            Ok::<(), DaemonError>(())
+            write_line(&mut transport, &DaemonEvent::Log { job_id, message }).await
         }
         .await
     } else {
         Ok(())
     };
 
-    let (reconciliation_result, transport_is_open) =
-        if stream_is_open && started_stream_result.is_ok() {
-            let (event_sender, event_receiver) = channel(FOREGROUND_JOB_PROGRESS_BUFFER);
-            let (phase_sender, phase_receiver) = watch::channel(Vec::new());
-            let progress = DaemonDownloadProgress::new(event_sender, phase_sender);
-            let completion = complete_streamed_output_with_heartbeat_and_events(
-                &mut transport,
-                job_id,
-                "Reconciliation still running",
+    let complete = |progress| async move {
+        let timing = options.timing;
+        let options = ReconciliationJobOptions {
+            hooks: options.hooks,
+            ..ReconciliationJobOptions::new(options.gateway_listeners)
+        };
+        match job {
+            ForegroundJob::Reconcile(scope) => {
                 complete_reconciliation_job_with_progress_outcome(
                     &paths,
                     job_id,
@@ -1258,126 +1083,66 @@ where
                     runtime_catalog,
                     progress,
                     timing,
-                    ReconciliationJobOptions {
-                        hooks,
-                        ..ReconciliationJobOptions::new(gateway_listeners)
-                    },
-                ),
-                event_receiver,
-                phase_receiver,
-            )
-            .await;
-
-            (completion.result, completion.transport_is_open)
-        } else {
-            (
-                complete_reconciliation_job_with_progress_outcome(
+                    options,
+                )
+                .await
+            }
+            ForegroundJob::Update => {
+                complete_update_job_with_progress(
                     &paths,
                     job_id,
-                    &scope,
                     runtime_catalog,
-                    DaemonDownloadProgress::disabled(),
+                    progress,
                     timing,
-                    ReconciliationJobOptions {
-                        hooks,
-                        ..ReconciliationJobOptions::new(gateway_listeners)
-                    },
+                    options,
                 )
-                .await,
-                false,
-            )
-        };
-    let reconciliation_result = reconciliation_result.into_result();
-    started_stream_result?;
-
-    if !stream_is_open || !transport_is_open {
-        return reconciliation_result.map(|_summary| ());
-    }
-
-    match reconciliation_result {
-        Ok(summary) => {
-            write_foreground_terminal_event(
-                &mut transport,
-                &DaemonEvent::JobCompleted {
-                    job_id,
-                    summary: &summary,
-                },
-            )
-            .await
-        }
-        Err(error) => {
-            let error_message = error.to_string();
-            write_foreground_terminal_event(
-                &mut transport,
-                &DaemonEvent::JobFailed {
-                    job_id,
-                    error: &error_message,
-                },
-            )
-            .await
-        }
-    }
-}
-
-#[cfg(test)]
-async fn complete_streamed_job_with_heartbeat<Stream, Completion>(
-    transport: &mut DaemonTransport<Stream>,
-    job_id: &str,
-    heartbeat_message: &'static str,
-    completion: Completion,
-) -> Result<String, DaemonError>
-where
-    Stream: AsyncWrite + Unpin,
-    Completion: Future<Output = Result<String, DaemonError>>,
-{
-    let heartbeat = clock::sleep(&FOREGROUND_JOB_HEARTBEAT_INTERVAL);
-    tokio::pin!(heartbeat);
-    tokio::pin!(completion);
-
-    loop {
-        tokio::select! {
-            result = &mut completion => return result,
-            _ = &mut heartbeat => {
-                heartbeat.set(clock::sleep(&FOREGROUND_JOB_HEARTBEAT_INTERVAL));
-                let heartbeat_event = DaemonEvent::Log {
-                    job_id,
-                    message: heartbeat_message,
-                };
-                let heartbeat_result = write_line(transport, &heartbeat_event);
-                tokio::select! {
-                    result = &mut completion => return result,
-                    _ = clock::timeout(&FOREGROUND_JOB_STREAM_WRITE_TIMEOUT, heartbeat_result) => {}
-                }
+                .await
             }
         }
+        .into_result()
+    };
+    // Admission commits the daemon to finishing the job even if the client has left.
+    if !stream_is_open || started.is_err() {
+        let result = complete(DaemonDownloadProgress::default()).await;
+        started?;
+        return result.map(drop);
     }
-}
 
-#[cfg(test)]
-async fn complete_streamed_job_with_heartbeat_and_events<Stream, Completion>(
-    transport: &mut DaemonTransport<Stream>,
-    job_id: &str,
-    heartbeat_message: &'static str,
-    completion: Completion,
-    events: Receiver<ForegroundJobEvent>,
-    phases: watch::Receiver<Vec<ReconciliationPhase>>,
-) -> StreamedJobCompletion<Result<String, DaemonError>>
-where
-    Stream: AsyncWrite + Unpin,
-    Completion: Future<Output = Result<String, DaemonError>>,
-{
-    complete_streamed_output_with_heartbeat_and_events(
-        transport,
+    let (sender, events) = channel(FOREGROUND_JOB_PROGRESS_BUFFER);
+    let (phase_sender, phases) = watch::channel(Vec::new());
+    let completion = stream_progress(
+        &mut transport,
         job_id,
-        heartbeat_message,
-        completion,
+        heartbeat,
+        complete(DaemonDownloadProgress::new(sender, phase_sender)),
         events,
         phases,
+    )
+    .await;
+    if !completion.transport_is_open {
+        return completion.result.map(drop);
+    }
+    write_job_result(
+        &mut transport,
+        job_id,
+        completion.result.map_err(|error| error.to_string()),
     )
     .await
 }
 
-async fn complete_streamed_output_with_heartbeat_and_events<Stream, Completion, Output>(
+async fn write_job_result<Stream: AsyncWrite + Unpin>(
+    transport: &mut DaemonTransport<Stream>,
+    job_id: &str,
+    result: Result<String, String>,
+) -> Result<(), DaemonError> {
+    let event = match &result {
+        Ok(summary) => DaemonEvent::JobCompleted { job_id, summary },
+        Err(error) => DaemonEvent::JobFailed { job_id, error },
+    };
+    write_foreground_event(transport, &event).await
+}
+
+async fn stream_progress<Stream, Completion, Output>(
     transport: &mut DaemonTransport<Stream>,
     job_id: &str,
     heartbeat_message: &'static str,
@@ -1396,118 +1161,82 @@ where
     let mut phases_open = true;
     let mut next_phase = 0;
 
-    loop {
-        tokio::select! {
+    let result = loop {
+        let event = tokio::select! {
             biased;
-            phase_changed = phases.changed(), if phases_open => {
-                if phase_changed.is_err() {
-                    phases_open = false;
-                    continue;
-                }
-                if !write_pending_phases(transport, job_id, &mut phases, &mut next_phase).await {
-                    phases_open = false;
-                }
+            changed = phases.changed(), if phases_open => {
+                phases_open = changed.is_ok()
+                    && write_pending_phases(transport, job_id, &mut phases, &mut next_phase).await;
+                continue;
             }
-            result = &mut completion => {
-                return finish_streamed_job(
-                    transport,
-                    job_id,
-                    &mut phases,
-                    &mut next_phase,
-                    result,
-                )
-                .await;
-            }
+            result = &mut completion => break result,
             event = events.recv(), if events_open => {
-                if let Some(ForegroundJobEvent::RestartLog { message, delivered }) = event {
-                    // Let the restart proceed only after the warning or phase was offered to
-                    // the caller. A disconnected or stalled caller never owns the restart.
-                    let result = write_foreground_terminal_event(
-                        transport, &DaemonEvent::Log { job_id, message: &message },
-                    ).await;
-                    let _result = delivered.send(());
-                    if result.is_err() {
-                        drop(events);
-                        return StreamedJobCompletion {
-                            result: completion.await,
-                            transport_is_open: false,
-                        };
-                    }
-                } else if let Some(event) = event {
-                    let write_result = write_foreground_job_event(transport, job_id, event);
-                    tokio::select! {
-                        result = &mut completion => {
-                            return finish_streamed_job(
-                                transport,
-                                job_id,
-                                &mut phases,
-                                &mut next_phase,
-                                result,
-                            )
-                            .await;
-                        }
-                        write_result = clock::timeout(&FOREGROUND_JOB_STREAM_WRITE_TIMEOUT, write_result) => {
-                            if !matches!(write_result, Ok(Ok(()))) {
-                                drop(events);
-                                return StreamedJobCompletion {
-                                    result: completion.await,
-                                    transport_is_open: false,
-                                };
-                            }
-                        }
-                    }
-                } else {
+                let Some(event) = event else {
                     events_open = false;
-                }
+                    continue;
+                };
+                event
             }
             _ = &mut heartbeat => {
                 heartbeat.set(clock::sleep(&FOREGROUND_JOB_HEARTBEAT_INTERVAL));
-                let heartbeat_event = DaemonEvent::Log {
+                ForegroundJobEvent::Heartbeat
+            }
+        };
+        let (message, acknowledgement) = match event {
+            ForegroundJobEvent::RestartLog {
+                ref message,
+                delivered,
+            } => (DaemonEvent::Log { job_id, message }, Some(delivered)),
+            ForegroundJobEvent::Heartbeat => (
+                DaemonEvent::Log {
                     job_id,
                     message: heartbeat_message,
-                };
-                let heartbeat_result = write_line(transport, &heartbeat_event);
-                tokio::select! {
-                    result = &mut completion => {
-                        return finish_streamed_job(
-                            transport,
-                            job_id,
-                            &mut phases,
-                            &mut next_phase,
-                            result,
-                        )
-                        .await;
-                    }
-                    heartbeat_result = clock::timeout(&FOREGROUND_JOB_STREAM_WRITE_TIMEOUT, heartbeat_result) => {
-                        if !matches!(heartbeat_result, Ok(Ok(()))) {
-                            drop(events);
-                            return StreamedJobCompletion {
-                                result: completion.await,
-                                transport_is_open: false,
-                            };
-                        }
-                    }
-                }
+                },
+                None,
+            ),
+            ForegroundJobEvent::DownloadProgress {
+                ref resource,
+                ref track,
+                ref artifact_version,
+                downloaded_bytes,
+                total_bytes,
+            } => (
+                DaemonEvent::DownloadProgress {
+                    job_id,
+                    resource,
+                    track,
+                    artifact_version,
+                    downloaded_bytes,
+                    total_bytes,
+                },
+                None,
+            ),
+        };
+        let write = write_foreground_event(transport, &message);
+        let write_result = if let Some(delivered) = acknowledgement {
+            // Offer the warning before allowing the restart to proceed, even if the write fails.
+            let result = write.await;
+            let _result = delivered.send(());
+            result
+        } else {
+            tokio::select! {
+                result = &mut completion => break result,
+                written = write => written,
             }
+        };
+        if write_result.is_err() {
+            // A disconnected or stalled caller never owns the job.
+            drop(events);
+            return StreamedJobCompletion {
+                result: completion.await,
+                transport_is_open: false,
+            };
         }
-    }
-}
+    };
 
-async fn finish_streamed_job<Stream, Output>(
-    transport: &mut DaemonTransport<Stream>,
-    job_id: &str,
-    phases: &mut watch::Receiver<Vec<ReconciliationPhase>>,
-    next_phase: &mut usize,
-    result: Output,
-) -> StreamedJobCompletion<Output>
-where
-    Stream: AsyncWrite + Unpin,
-{
-    let has_pending_phase = phases.borrow().len() > *next_phase;
-    if has_pending_phase {
-        write_pending_phases(transport, job_id, phases, next_phase).await;
+    if phases.borrow().len() > next_phase {
+        write_pending_phases(transport, job_id, &mut phases, &mut next_phase).await;
     }
-
     StreamedJobCompletion {
         result,
         transport_is_open: true,
@@ -1534,14 +1263,7 @@ where
             job_id,
             message: phase.as_str(),
         };
-        if !matches!(
-            clock::timeout(
-                &FOREGROUND_JOB_STREAM_WRITE_TIMEOUT,
-                write_line(transport, &event),
-            )
-            .await,
-            Ok(Ok(()))
-        ) {
+        if write_foreground_event(transport, &event).await.is_err() {
             return false;
         }
     }
@@ -1549,7 +1271,7 @@ where
     true
 }
 
-async fn write_foreground_terminal_event<Stream>(
+async fn write_foreground_event<Stream>(
     transport: &mut DaemonTransport<Stream>,
     event: &impl serde::Serialize,
 ) -> Result<(), DaemonError>
@@ -1570,54 +1292,9 @@ where
     }
 }
 
-async fn write_foreground_job_event<Stream>(
-    transport: &mut DaemonTransport<Stream>,
-    job_id: &str,
-    event: ForegroundJobEvent,
-) -> Result<(), DaemonError>
-where
-    Stream: AsyncWrite + Unpin,
-{
-    match event {
-        ForegroundJobEvent::RestartLog { .. } => {}
-        ForegroundJobEvent::DownloadProgress {
-            resource,
-            track,
-            artifact_version,
-            downloaded_bytes,
-            total_bytes,
-        } => {
-            write_line(
-                transport,
-                &DaemonEvent::DownloadProgress {
-                    job_id,
-                    resource: &resource,
-                    track: &track,
-                    artifact_version: &artifact_version,
-                    downloaded_bytes,
-                    total_bytes,
-                },
-            )
-            .await?;
-        }
-    }
-
-    Ok(())
-}
-
-fn start_reconciliation_job(paths: &PvPaths, scope: &str) -> Result<String, DaemonError> {
-    let mut database = Database::open(paths)?;
-    let job = database.start_job("reconcile", scope)?;
-    structured_log::job_started(paths, &job.id, "reconcile", scope);
-
-    Ok(job.id)
-}
-
-fn start_update_job(paths: &PvPaths) -> Result<String, DaemonError> {
-    let mut database = Database::open(paths)?;
-    let job = database.start_job("update", "system")?;
-    structured_log::job_started(paths, &job.id, "update", "system");
-
+fn start_job(paths: &PvPaths, kind: &str, scope: &str) -> Result<String, DaemonError> {
+    let job = Database::open(paths)?.start_job(kind, scope)?;
+    structured_log::job_started(paths, &job.id, kind, scope);
     Ok(job.id)
 }
 
@@ -1645,12 +1322,9 @@ fn abandon_job(
     kind: &str,
     message: &str,
 ) -> Result<(), DaemonError> {
-    let result: Result<(), DaemonError> = (|| {
-        let mut database = Database::open(paths)?;
-        database.fail_job(job_id, message)?;
-
-        Ok(())
-    })();
+    let result = Database::open(paths)
+        .and_then(|mut database| database.fail_job(job_id, message))
+        .map_err(DaemonError::from);
     if let Err(error) = &result {
         structured_log::job_abandonment_failed(paths, job_id, kind, &error.to_string());
     }
@@ -1663,13 +1337,13 @@ async fn complete_update_job(
     paths: &PvPaths,
     gateway_listeners: &GatewayListenerHolder,
     job_id: &str,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    runtime_catalog: &RuntimeCatalog,
 ) -> Result<String, DaemonError> {
     complete_update_job_with_progress(
         paths,
         job_id,
         runtime_catalog,
-        DaemonDownloadProgress::disabled(),
+        DaemonDownloadProgress::default(),
         ReconciliationJobTiming::immediate(),
         ReconciliationJobOptions::new(gateway_listeners),
     )
@@ -1680,7 +1354,7 @@ async fn complete_update_job(
 async fn complete_update_job_with_progress(
     paths: &PvPaths,
     job_id: &str,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    runtime_catalog: &RuntimeCatalog,
     progress: DaemonDownloadProgress,
     timing: ReconciliationJobTiming,
     options: ReconciliationJobOptions<'_>,
@@ -1700,28 +1374,12 @@ async fn complete_update_job_with_progress(
     let finalization_timer = phase_log.start(ReconciliationPhase::Finalization, "job");
 
     let completion = match result {
-        Ok(completed) => {
-            let mut coverage = vec![JobDiagnosticSubject::UpdateAssessment];
-            coverage.extend(completed.coverage.iter().cloned());
-            let recording_result =
-                Database::open(paths)
-                    .map_err(DaemonError::from)
-                    .and_then(|mut database| {
-                        database
-                            .complete_job_with_coverage(job_id, &completed.summary, &coverage)
-                            .map_err(DaemonError::from)
-                    });
-            match recording_result {
-                Ok(()) => {
-                    structured_log::job_completed(
-                        paths,
-                        job_id,
-                        "update",
-                        "system",
-                        &completed.summary,
-                    );
-                    ReconciliationJobCompletion::Succeeded(completed.summary)
-                }
+        Ok(mut completed) => {
+            completed
+                .coverage
+                .insert(0, JobDiagnosticSubject::UpdateAssessment);
+            match completed.record(paths, job_id, "update", "system") {
+                Ok(()) => ReconciliationJobCompletion::Succeeded(completed.summary),
                 Err(error) => {
                     structured_log::job_completion_recording_failed(
                         paths,
@@ -1738,34 +1396,14 @@ async fn complete_update_job_with_progress(
                 }
             }
         }
-        Err(failure) => {
-            let error_message = failure.error.to_string();
-            let recording_error = Database::open(paths)
-                .map_err(DaemonError::from)
-                .and_then(|mut database| {
-                    database
-                        .fail_job_with_subject(job_id, &error_message, &failure.subject)
-                        .map_err(DaemonError::from)
-                })
-                .err()
-                .map(Box::new);
-            if let Some(recording_error) = &recording_error {
-                structured_log::job_failure_recording_failed(
-                    paths,
-                    job_id,
-                    "update",
-                    "system",
-                    &error_message,
-                    &recording_error.to_string(),
-                );
-            } else {
-                structured_log::job_failed(paths, job_id, "update", "system", &error_message);
-            }
-            ReconciliationJobCompletion::Failed {
-                error: failure.error,
-                recording_error,
-            }
-        }
+        Err(failure) => record_job_failure(
+            paths,
+            job_id,
+            "update",
+            "system",
+            failure.error,
+            Some(&failure.subject),
+        ),
     };
     finalization_timer.finish(PhaseOutcome::from_succeeded(completion.is_succeeded()), &[]);
 
@@ -1774,33 +1412,18 @@ async fn complete_update_job_with_progress(
 
 async fn complete_update_job_inner(
     paths: &PvPaths,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    runtime_catalog: &RuntimeCatalog,
     progress: DaemonDownloadProgress,
     phase_log: &ReconciliationPhaseLog,
     options: ReconciliationJobOptions<'_>,
-) -> Result<CompletedUpdateJob, FailedUpdateJob> {
+) -> Result<JobSuccess, FailedUpdateJob> {
     let gateway_listeners = options.gateway_listeners;
-    let report = if runtime_catalog.is_none() {
-        let update_paths = paths.clone();
-        let update_progress = progress.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::managed_resources::update_installed_with_progress(
-                update_paths,
-                None,
-                &update_progress,
-            )
-        })
-        .await
-        .map_err(|error| {
-            FailedUpdateJob::new(error.into(), JobDiagnosticSubject::UpdateAssessment)
-        })?
-    } else {
-        crate::managed_resources::update_installed_with_progress(
-            paths.clone(),
-            runtime_catalog,
-            &progress,
-        )
-    }
+    let report = crate::managed_resources::update_installed_with_progress(
+        paths.clone(),
+        runtime_catalog,
+        progress.clone(),
+    )
+    .await
     .map_err(|error| FailedUpdateJob::new(error, JobDiagnosticSubject::UpdateAssessment))?;
 
     let blocked_tracks = report.blocked_tracks().join("; ");
@@ -1831,7 +1454,7 @@ async fn complete_update_job_inner(
         } else {
             blocked_tracks
         };
-        return Ok(CompletedUpdateJob {
+        return Ok(JobSuccess {
             summary,
             coverage: Vec::new(),
         });
@@ -1872,7 +1495,7 @@ async fn complete_update_job_inner(
         summary.push_str(&blocked_tracks);
     }
 
-    Ok(CompletedUpdateJob {
+    Ok(JobSuccess {
         summary,
         coverage: completed.coverage,
     })
@@ -1915,7 +1538,7 @@ async fn compensate_caddy_update_failure(
 
 async fn reconcile_partial_update_failure(
     paths: &PvPaths,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    runtime_catalog: &RuntimeCatalog,
     progress: DaemonDownloadProgress,
     phase_log: &ReconciliationPhaseLog,
     update_error: DaemonError,
@@ -2107,10 +1730,10 @@ async fn complete_managed_resource_reconciliation_with_progress(
     paths: &PvPaths,
     name: &crate::reconciliation::ReconciliationScopeComponent,
     track: &crate::reconciliation::ReconciliationScopeComponent,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    runtime_catalog: &RuntimeCatalog,
     progress: DaemonDownloadProgress,
     phase_log: &ReconciliationPhaseLog,
-) -> Result<CompletedReconciliationJob, DaemonError> {
+) -> Result<JobSuccess, DaemonError> {
     complete_managed_resource_reconciliation_with_options(
         paths,
         name,
@@ -2127,11 +1750,11 @@ async fn complete_managed_resource_reconciliation_with_options(
     paths: &PvPaths,
     name: &crate::reconciliation::ReconciliationScopeComponent,
     track: &crate::reconciliation::ReconciliationScopeComponent,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    runtime_catalog: &RuntimeCatalog,
     progress: DaemonDownloadProgress,
     phase_log: &ReconciliationPhaseLog,
     hooks: Option<&DaemonHooks>,
-) -> Result<CompletedReconciliationJob, DaemonError> {
+) -> Result<JobSuccess, DaemonError> {
     let dependent_projects = Database::open(paths)?
         .projects_demanding_managed_resource_track(name.as_str(), track.as_str())?;
     let strict_failures = unready_established_resource_projects(
@@ -2244,7 +1867,7 @@ async fn complete_managed_resource_reconciliation_with_options(
     }];
     coverage.extend(project_report.successful_project_coverage());
 
-    Ok(CompletedReconciliationJob { summary, coverage })
+    Ok(JobSuccess { summary, coverage })
 }
 
 /// Applies persisted environments after a resource change. Only tests exercise this path
@@ -2312,7 +1935,7 @@ async fn complete_reconciliation_job_with_progress(
     gateway_listeners: &GatewayListenerHolder,
     job_id: &str,
     scope: &ReconciliationScope,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    runtime_catalog: &RuntimeCatalog,
     progress: DaemonDownloadProgress,
     timing: ReconciliationJobTiming,
 ) -> Result<String, DaemonError> {
@@ -2376,7 +1999,7 @@ async fn complete_reconciliation_job_with_progress_outcome(
     paths: &PvPaths,
     job_id: &str,
     scope: &ReconciliationScope,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    runtime_catalog: &RuntimeCatalog,
     progress: DaemonDownloadProgress,
     timing: ReconciliationJobTiming,
     options: ReconciliationJobOptions<'_>,
@@ -2415,7 +2038,7 @@ async fn complete_reconciliation_job_with_progress_outcome(
                     &[],
                 );
             }
-            Ok(CompletedReconciliationJob {
+            Ok(JobSuccess {
                 summary: "Project was removed before background reconciliation; skipped".to_owned(),
                 coverage: Vec::new(),
             })
@@ -2472,44 +2095,17 @@ async fn complete_reconciliation_job_with_progress_outcome(
         .as_ref()
         .map_or(0, |completed| completed.coverage.len());
     let finalization_timer = phase_log.start(ReconciliationPhase::Finalization, "job");
-    let final_result = match result {
-        Ok(completed) => {
-            let completion_result = (|| {
-                let mut database = Database::open(paths)?;
-                database.complete_job_with_coverage(
-                    job_id,
-                    &completed.summary,
-                    &completed.coverage,
-                )?;
-
-                Ok::<(), DaemonError>(())
-            })();
-            match completion_result {
-                Ok(()) => {
-                    structured_log::job_completed(
-                        paths,
-                        job_id,
-                        "reconcile",
-                        &scope_text,
-                        &completed.summary,
-                    );
-
-                    ReconciliationJobCompletion::Succeeded(completed.summary)
-                }
-                Err(error) => finish_failed_reconciliation_job(
-                    paths,
-                    job_id,
-                    &scope_text,
-                    error,
-                    failure_subject.as_ref(),
-                ),
-            }
-        }
-        Err(error) => finish_failed_reconciliation_job(
+    let final_result = match result.and_then(|completed| {
+        completed.record(paths, job_id, "reconcile", &scope_text)?;
+        Ok(completed.summary)
+    }) {
+        Ok(summary) => ReconciliationJobCompletion::Succeeded(summary),
+        Err(error) => record_job_failure(
             paths,
             job_id,
+            "reconcile",
             &scope_text,
-            error,
+            Box::new(error),
             failure_subject.as_ref(),
         ),
     };
@@ -2527,50 +2123,48 @@ async fn complete_reconciliation_job_with_progress_outcome(
     final_result
 }
 
-fn finish_failed_reconciliation_job(
+fn record_job_failure(
     paths: &PvPaths,
     job_id: &str,
+    kind: &str,
     scope: &str,
-    error: DaemonError,
+    error: Box<DaemonError>,
     subject: Option<&JobDiagnosticSubject>,
 ) -> ReconciliationJobCompletion {
-    let recording_error = fail_reconciliation_job(paths, job_id, scope, &error, subject)
-        .err()
-        .map(Box::new);
-
+    let message = error.to_string();
+    let recorded = Database::open(paths).and_then(|mut database| match subject {
+        Some(subject) => database.fail_job_with_subject(job_id, &message, subject),
+        None => database.fail_job(job_id, &message),
+    });
+    let recording_error = recorded.err().map(DaemonError::from).map(Box::new);
+    if let Some(recording_error) = &recording_error {
+        if kind == "update" {
+            structured_log::job_failure_recording_failed(
+                paths,
+                job_id,
+                kind,
+                scope,
+                &message,
+                &recording_error.to_string(),
+            );
+        }
+    } else {
+        structured_log::job_failed(paths, job_id, kind, scope, &message);
+    }
     ReconciliationJobCompletion::Failed {
-        error: Box::new(error),
+        error,
         recording_error,
     }
 }
 
-fn fail_reconciliation_job(
-    paths: &PvPaths,
-    job_id: &str,
-    scope: &str,
-    error: &DaemonError,
-    subject: Option<&JobDiagnosticSubject>,
-) -> Result<(), DaemonError> {
-    let error_message = error.to_string();
-    let mut database = Database::open(paths)?;
-    if let Some(subject) = subject {
-        database.fail_job_with_subject(job_id, &error_message, subject)?;
-    } else {
-        database.fail_job(job_id, &error_message)?;
-    }
-    structured_log::job_failed(paths, job_id, "reconcile", scope, &error_message);
-
-    Ok(())
-}
-
 async fn complete_system_reconciliation_with_progress(
     paths: &PvPaths,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    runtime_catalog: &RuntimeCatalog,
     progress: DaemonDownloadProgress,
     phase_log: &ReconciliationPhaseLog,
     options: ReconciliationJobOptions<'_>,
     mut failure_subject: Option<&mut JobDiagnosticSubject>,
-) -> Result<CompletedReconciliationJob, DaemonError> {
+) -> Result<JobSuccess, DaemonError> {
     let gateway_listeners = options.gateway_listeners;
     // Worktree discovery links, moves, and unlinks Projects, so it runs before PV reads them.
     if let Some(context) = &options.hooks {
@@ -2714,7 +2308,7 @@ async fn complete_system_reconciliation_with_progress(
     let coverage =
         completed_system_reconciliation_coverage(paths, &project_report, gateway.coverage)?;
 
-    Ok(CompletedReconciliationJob { summary, coverage })
+    Ok(JobSuccess { summary, coverage })
 }
 
 #[cfg(test)]
@@ -2722,11 +2316,11 @@ async fn complete_project_reconciliation_with_progress(
     paths: &PvPaths,
     gateway_listeners: &GatewayListenerHolder,
     id: &crate::reconciliation::ReconciliationScopeComponent,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    runtime_catalog: &RuntimeCatalog,
     progress: DaemonDownloadProgress,
     phase_log: &ReconciliationPhaseLog,
     failure_subject: &mut Option<JobDiagnosticSubject>,
-) -> Result<CompletedReconciliationJob, DaemonError> {
+) -> Result<JobSuccess, DaemonError> {
     complete_project_reconciliation_with_options(
         paths,
         id,
@@ -2742,12 +2336,12 @@ async fn complete_project_reconciliation_with_progress(
 async fn complete_project_reconciliation_with_options(
     paths: &PvPaths,
     id: &crate::reconciliation::ReconciliationScopeComponent,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    runtime_catalog: &RuntimeCatalog,
     progress: DaemonDownloadProgress,
     phase_log: &ReconciliationPhaseLog,
     failure_subject: &mut Option<JobDiagnosticSubject>,
     options: ReconciliationJobOptions<'_>,
-) -> Result<CompletedReconciliationJob, DaemonError> {
+) -> Result<JobSuccess, DaemonError> {
     let gateway_listeners = options.gateway_listeners;
     let project_result = reconcile_project_env_and_missing_resources_with_progress(
         paths,
@@ -2813,7 +2407,7 @@ async fn complete_project_reconciliation_with_options(
         coverage.push(JobDiagnosticSubject::GatewayRuntime);
     }
 
-    Ok(CompletedReconciliationJob { summary, coverage })
+    Ok(JobSuccess { summary, coverage })
 }
 
 fn finish_project_phase(
@@ -2868,16 +2462,16 @@ fn usize_as_u64(value: usize) -> u64 {
 }
 
 #[cfg(test)]
-pub(crate) async fn reconcile_project_env_and_missing_resources(
+pub(crate) async fn reconcile_project_env(
     paths: &PvPaths,
     project_id: &str,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    runtime_catalog: &RuntimeCatalog,
 ) -> Result<crate::project_env::ProjectEnvReconciliationSummary, DaemonError> {
     reconcile_project_env_and_missing_resources_with_progress(
         paths,
         project_id,
         runtime_catalog,
-        DaemonDownloadProgress::disabled(),
+        DaemonDownloadProgress::default(),
         &ReconciliationPhaseLog::new(
             paths,
             "test_job",
@@ -2892,7 +2486,7 @@ pub(crate) async fn reconcile_project_env_and_missing_resources(
 async fn reconcile_project_env_and_missing_resources_with_progress(
     paths: &PvPaths,
     project_id: &str,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    runtime_catalog: &RuntimeCatalog,
     progress: DaemonDownloadProgress,
     phase_log: &ReconciliationPhaseLog,
     hooks: Option<&DaemonHooks>,
@@ -2984,31 +2578,15 @@ struct ProjectResourceInstall {
 async fn install_project_resources(
     paths: &PvPaths,
     recorded_tracks: &BTreeSet<DemandedResourceTrack>,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    runtime_catalog: &RuntimeCatalog,
     demanded_tracks: &BTreeSet<DemandedResourceTrack>,
     progress: DaemonDownloadProgress,
     requested_php_extensions: bool,
 ) -> Result<ProjectResourceInstall, DaemonError> {
-    let production_catalog;
-    let catalog = match runtime_catalog {
-        Some(catalog) => catalog,
-        None => {
-            production_catalog = ManagedResourceRuntimeCatalog::production()?;
-            &production_catalog
-        }
-    };
-    // Install what the Record Requirements pass resolved. A declared track with no runtime
-    // adapter has no artifact to install, so it is left to the apply, which decides whether
-    // to tolerate it or record and fail it exactly as it always has.
-    let declared_tracks = recorded_tracks
-        .iter()
-        .filter(|track| catalog.has_adapter(track.resource_name.as_str()))
-        .cloned()
-        .collect::<BTreeSet<_>>();
     let installed = crate::managed_resources::install_missing_resource_tracks(
         paths,
         runtime_catalog,
-        &declared_tracks,
+        recorded_tracks,
         progress.clone().suppressing_operation_phases(),
     )
     .await?;
@@ -3080,7 +2658,7 @@ impl SystemProjectReconciliationReport {
 )]
 async fn reconcile_system_projects(
     paths: &PvPaths,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    runtime_catalog: &RuntimeCatalog,
     demanded_tracks: &BTreeSet<DemandedResourceTrack>,
     project_demands: &BTreeMap<String, ProjectDemand>,
     stage: ProjectApplyStage,
@@ -3155,7 +2733,7 @@ fn discover_late_system_project_demand(
 
 fn verify_system_resources_after_project_application(
     paths: &PvPaths,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    runtime_catalog: &RuntimeCatalog,
     project_report: Option<&SystemProjectReconciliationReport>,
     progress: &DaemonDownloadProgress,
 ) -> Result<(), DaemonError> {
@@ -3183,24 +2761,19 @@ fn combined_system_reconciliation_error(mut failures: Vec<DaemonError>) -> Daemo
 
 async fn reconcile_system_resources_with_runtime_catalog_and_progress(
     paths: &PvPaths,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    runtime_catalog: &RuntimeCatalog,
     demanded_tracks: &BTreeSet<DemandedResourceTrack>,
     progress: DaemonDownloadProgress,
 ) -> Result<(), DaemonError> {
-    if let Some(catalog) = runtime_catalog {
-        let mut database = Database::open(paths)?;
-
-        return reconcile_system_resources_with_catalog_and_progress(
-            paths,
-            &mut database,
-            catalog,
-            demanded_tracks,
-            progress,
-        )
-        .await;
-    }
-
-    reconcile_system_resources_with_progress(paths, demanded_tracks, progress).await
+    let mut database = Database::open(paths)?;
+    reconcile_system_resources_with_catalog_and_progress(
+        paths,
+        &mut database,
+        runtime_catalog,
+        demanded_tracks,
+        progress,
+    )
+    .await
 }
 
 fn discover_system_project_demand(
@@ -3412,27 +2985,25 @@ mod tests {
     use crate::project_env::reconcile_project_env_from_persisted_state;
 
     #[cfg(target_os = "macos")]
-    use super::run_reconciliation_job;
+    use super::run_foreground_job;
     use super::{
         DaemonDownloadProgress, FOREGROUND_JOB_HEARTBEAT_INTERVAL, FOREGROUND_JOB_PROGRESS_BUFFER,
-        FOREGROUND_JOB_STREAM_WRITE_TIMEOUT, ForegroundJobEvent, ForegroundReconciliationOptions,
-        ReconciliationJobOptions, SystemProjectReconciliationReport, abandon_reconciliation_job,
-        complete_managed_resource_reconciliation_with_progress,
+        FOREGROUND_JOB_STREAM_WRITE_TIMEOUT, ForegroundJob, ForegroundJobEvent, ForegroundOptions,
+        ReconciliationJobOptions, RuntimeCatalog, SystemProjectReconciliationReport,
+        abandon_reconciliation_job, complete_managed_resource_reconciliation_with_progress,
         complete_project_reconciliation_with_progress, complete_reconciliation_job_with_progress,
-        complete_streamed_job_with_heartbeat, complete_streamed_job_with_heartbeat_and_events,
         complete_system_reconciliation_with_progress, complete_update_job,
         completed_system_reconciliation_coverage, discover_system_project_demand,
         enqueue_foreground_reconciliation_job, enqueue_reconciliation_job,
         enqueue_startup_reconciliation_job, enqueue_update_job, foreground_reconciliation_result,
         linked_projects, managed_resource_reconciliation_summary, reconcile_persisted_project_envs,
-        reconcile_project_env_and_missing_resources, reconcile_project_env_with_runtime_catalog,
+        reconcile_project_env, reconcile_project_env_with_runtime_catalog,
         reconcile_system_projects, record_background_reconciliation_error,
-        run_background_reconciliation_job, run_startup_reconciliation_job,
-        start_reconciliation_job, start_update_job, stop_undemanded_system_resource_runtimes,
-        stream_started_reconciliation_job_with_options, stream_started_update_job,
+        run_background_reconciliation_job, run_startup_reconciliation_job, start_job,
+        stop_undemanded_system_resource_runtimes, stream_foreground_job, stream_progress,
         unready_established_resource_projects, wait_for_foreground_turn,
         wait_for_startup_reconciliation_turn, write_coalesced_update_response,
-        write_foreground_terminal_event,
+        write_foreground_event,
     };
     use crate::project_env::{ProjectApplyOptions, ProjectApplyStage};
     use crate::reconciliation::{
@@ -3492,7 +3063,7 @@ mod tests {
             &gateway_listeners,
             ReconciliationQueue::new(),
             scope,
-            None,
+            &RuntimeCatalog::production()?,
         )
         .await;
         let recovered = supervisor.adopt_recorded(&paths.worker_runtime_metadata("8.4"))?;
@@ -3547,7 +3118,7 @@ mod tests {
             &gateway_listeners,
             ReconciliationQueue::new(),
             ReconciliationScope::project(project.id)?,
-            None,
+            &RuntimeCatalog::production()?,
         )
         .await;
         let Err(DaemonError::SystemReconciliationFailures { failures }) = result else {
@@ -3607,8 +3178,8 @@ mod tests {
             &paths,
             &gateway_listeners,
             id,
-            None,
-            super::DaemonDownloadProgress::disabled(),
+            &RuntimeCatalog::production()?,
+            super::DaemonDownloadProgress::default(),
             &phase_log,
             &mut None,
         )
@@ -3682,8 +3253,8 @@ mod tests {
             &paths,
             &gateway_listeners,
             id,
-            None,
-            super::DaemonDownloadProgress::disabled(),
+            &RuntimeCatalog::production()?,
+            super::DaemonDownloadProgress::default(),
             &phase_log,
             &mut None,
         )
@@ -3795,8 +3366,8 @@ mod tests {
             &paths,
             &gateway_listeners,
             id,
-            None,
-            super::DaemonDownloadProgress::disabled(),
+            &RuntimeCatalog::production()?,
+            super::DaemonDownloadProgress::default(),
             &phase_log,
             &mut None,
         )
@@ -3927,10 +3498,7 @@ mod tests {
         let ReconciliationScope::Resource { name, track } = &scope else {
             return Err(anyhow::anyhow!("expected resource reconciliation scope"));
         };
-        let catalog =
-            crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_url(
-                OFFLINE_TEST_MANIFEST_URL,
-            )?;
+        let catalog = RuntimeCatalog::without_adapters()?;
         let phase_log = crate::structured_log::ReconciliationPhaseLog::new(
             &paths,
             "targeted-resource-partial",
@@ -3941,8 +3509,8 @@ mod tests {
             &paths,
             name,
             track,
-            Some(&catalog),
-            super::DaemonDownloadProgress::disabled(),
+            &catalog,
+            super::DaemonDownloadProgress::default(),
             &phase_log,
         )
         .await?;
@@ -4058,8 +3626,8 @@ mod tests {
             &paths,
             name,
             track,
-            Some(&catalog),
-            super::DaemonDownloadProgress::disabled(),
+            &catalog,
+            super::DaemonDownloadProgress::default(),
             &phase_log,
         )
         .await?;
@@ -4221,8 +3789,8 @@ mod tests {
                 &paths,
                 name,
                 track,
-                Some(&catalog),
-                super::DaemonDownloadProgress::disabled(),
+                &catalog,
+                super::DaemonDownloadProgress::default(),
                 &phase_log,
             )
             .await;
@@ -4249,7 +3817,7 @@ mod tests {
             }
             drop(database);
             let resource_cleanup_result =
-                stop_undemanded_system_resource_runtimes(&paths, Some(&catalog)).await;
+                stop_undemanded_system_resource_runtimes(&paths, &catalog).await;
             let correct_error = match (&result, reject_observation) {
                 (Err(DaemonError::ReadinessTimedOut { .. }), false) => true,
                 (
@@ -4359,14 +3927,14 @@ mod tests {
             RuntimeObservedStatus::Running,
             Some("fixture mailpit readiness diagnostic"),
         )?;
-        let catalog = crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_url(OFFLINE_TEST_MANIFEST_URL)?;
+        let catalog = RuntimeCatalog::without_adapters()?;
         let scope = ReconciliationScope::resource("mailpit", MAILPIT_TEST_TRACK)?;
         run_background_reconciliation_job(
             paths.clone(),
             &gateway_listeners,
             ReconciliationQueue::new(),
             scope.clone(),
-            Some(&catalog),
+            &catalog,
         )
         .await?;
         let beta_before = database.project_env_observed_state(&projects[1].id)?;
@@ -4394,7 +3962,7 @@ mod tests {
             &gateway_listeners,
             ReconciliationQueue::new(),
             scope,
-            Some(&catalog),
+            &catalog,
         )
         .await;
         let jobs = database
@@ -4529,7 +4097,7 @@ mod tests {
                     "{result:?}"
                 );
             }
-            let catalog = crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_url(OFFLINE_TEST_MANIFEST_URL)?;
+            let catalog = RuntimeCatalog::without_adapters()?;
             let scope = ReconciliationScope::resource("mailpit", "1.0")?;
             let ReconciliationScope::Resource { name, track } = &scope else {
                 return Err(anyhow::anyhow!("expected resource scope"));
@@ -4544,8 +4112,8 @@ mod tests {
                 &paths,
                 name,
                 track,
-                Some(&catalog),
-                super::DaemonDownloadProgress::disabled(),
+                &catalog,
+                super::DaemonDownloadProgress::default(),
                 &phase_log,
             )
             .await?;
@@ -4661,7 +4229,7 @@ mod tests {
                 );
             }
 
-            let catalog = crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_url(OFFLINE_TEST_MANIFEST_URL)?;
+            let catalog = RuntimeCatalog::without_adapters()?;
             let scope = ReconciliationScope::resource("mailpit", MAILPIT_TEST_TRACK)?;
             let ReconciliationScope::Resource { name, track } = &scope else {
                 return Err(anyhow::anyhow!("expected resource scope"));
@@ -4676,8 +4244,8 @@ mod tests {
                 &paths,
                 name,
                 track,
-                Some(&catalog),
-                super::DaemonDownloadProgress::disabled(),
+                &catalog,
+                super::DaemonDownloadProgress::default(),
                 &phase_log,
             )
             .await?;
@@ -4781,7 +4349,7 @@ mod tests {
                     }],
                 )?;
             }
-            let catalog = crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_url(OFFLINE_TEST_MANIFEST_URL)?;
+            let catalog = RuntimeCatalog::without_adapters()?;
             let scope = ReconciliationScope::resource("mailpit", "1.0")?;
             let ReconciliationScope::Resource { name, track } = &scope else {
                 return Err(anyhow::anyhow!("expected resource scope"));
@@ -4849,8 +4417,8 @@ mod tests {
                     &paths,
                     name,
                     track,
-                    Some(&catalog),
-                    super::DaemonDownloadProgress::disabled(),
+                    &catalog,
+                    super::DaemonDownloadProgress::default(),
                     &phase_log,
                 )
                 .await?;
@@ -5157,11 +4725,13 @@ mod tests {
             } else {
                 None
             };
-            let catalog = crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_client(
+            let catalog = RuntimeCatalog::new(
                 OFFLINE_TEST_MANIFEST_URL,
                 LinkingProjectArtifactClient {
                     inner: MultiArtifactClient {
-                        manifest: state::fs::read_to_string(&paths.downloads().join("manifest.json"))?,
+                        manifest: state::fs::read_to_string(
+                            &paths.downloads().join("manifest.json"),
+                        )?,
                         archives: BTreeMap::new(),
                     },
                     paths: paths.clone(),
@@ -5176,7 +4746,7 @@ mod tests {
             );
 
             let job_id = if fail_env {
-                start_reconciliation_job(&paths, "system")?
+                start_job(&paths, "reconcile", "system")?
             } else {
                 "system-late-project-test".to_owned()
             };
@@ -5186,18 +4756,18 @@ mod tests {
                 "reconcile",
                 "system",
             );
-            let progress = super::DaemonDownloadProgress::disabled();
+            let progress = super::DaemonDownloadProgress::default();
             let mut streamed_error = None;
             let result = if fail_env {
                 let (client, daemon) = duplex(64 * 1024);
-                stream_started_reconciliation_job_with_options(
+                stream_foreground_job(
                     paths.clone(),
                     protocol::transport(daemon),
                     true,
                     &job_id,
-                    ReconciliationScope::System,
-                    Some(&catalog),
-                    ForegroundReconciliationOptions {
+                    ForegroundJob::Reconcile(ReconciliationScope::System),
+                    &catalog,
+                    ForegroundOptions {
                         gateway_listeners: &gateway_listeners,
                         timing: ReconciliationJobTiming::immediate(),
                         hooks: None,
@@ -5223,7 +4793,7 @@ mod tests {
             } else {
                 complete_system_reconciliation_with_progress(
                     &paths,
-                    Some(&catalog),
+                    &catalog,
                     progress,
                     &phase_log,
                     ReconciliationJobOptions::new(&gateway_listeners),
@@ -5490,7 +5060,7 @@ mod tests {
                  UPDATE test_project_env_writes SET count = count + 1;
              END;",
         )?;
-        let catalog = crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_client(
+        let catalog = RuntimeCatalog::new(
             OFFLINE_TEST_MANIFEST_URL,
             ReconfiguringProjectArtifactClient {
                 inner: MultiArtifactClient {
@@ -5510,8 +5080,8 @@ mod tests {
         );
         complete_system_reconciliation_with_progress(
             &paths,
-            Some(&catalog),
-            super::DaemonDownloadProgress::disabled(),
+            &catalog,
+            super::DaemonDownloadProgress::default(),
             &phase_log,
             ReconciliationJobOptions::new(&gateway_listeners),
             None,
@@ -5614,8 +5184,8 @@ mod tests {
 
         let result = complete_system_reconciliation_with_progress(
             &paths,
-            Some(&catalog),
-            super::DaemonDownloadProgress::disabled(),
+            &catalog,
+            super::DaemonDownloadProgress::default(),
             &phase_log,
             ReconciliationJobOptions::new(&gateway_listeners),
             None,
@@ -5730,8 +5300,7 @@ mod tests {
         }
         let smtp_address = SocketAddr::from((Ipv4Addr::LOCALHOST, smtp_port));
         drop(database);
-        reconcile_project_env_and_missing_resources(&paths, &linked.project.id, Some(&catalog))
-            .await?;
+        reconcile_project_env(&paths, &linked.project.id, &catalog).await?;
         let verification = async {
             let previous_env = state::fs::read_to_string(&project_path.join(".env"))?;
             let previous_metadata = state::fs::read_to_string(
@@ -5753,8 +5322,8 @@ mod tests {
             );
             let result = complete_system_reconciliation_with_progress(
                 &paths,
-                Some(&catalog),
-                super::DaemonDownloadProgress::disabled(),
+                &catalog,
+                super::DaemonDownloadProgress::default(),
                 &phase_log,
                 ReconciliationJobOptions::new(&gateway_listeners),
                 None,
@@ -5886,7 +5455,7 @@ mod tests {
             ))?;
             let download_attempts = Arc::new(AtomicUsize::new(0));
             let manifest_requests = Arc::new(AtomicUsize::new(0));
-            let catalog = crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_client(
+            let catalog = RuntimeCatalog::new(
                 OFFLINE_TEST_MANIFEST_URL,
                 FailingArtifactClient {
                     inner: ScriptedArtifactClient { manifest, archive },
@@ -5902,10 +5471,10 @@ mod tests {
                 "reconcile",
                 "system",
             );
-            let progress = super::DaemonDownloadProgress::disabled();
+            let progress = super::DaemonDownloadProgress::default();
             let result = complete_system_reconciliation_with_progress(
                 &paths,
-                Some(&catalog),
+                &catalog,
                 progress,
                 &phase_log,
                 ReconciliationJobOptions::new(&gateway_listeners),
@@ -6052,10 +5621,10 @@ mod tests {
                 "reconcile",
                 "system",
             );
-            let progress = super::DaemonDownloadProgress::disabled();
+            let progress = super::DaemonDownloadProgress::default();
             let result = complete_system_reconciliation_with_progress(
                 &paths,
-                Some(&catalog),
+                &catalog,
                 progress,
                 &phase_log,
                 ReconciliationJobOptions::new(&gateway_listeners),
@@ -6143,13 +5712,13 @@ mod tests {
         let paths = PvPaths::for_home(tempdir.path().join("home"));
         seed_installed_caddy(&paths)?;
         state::fs::remove_file(&paths.resources().join("caddy/2/current"))?;
-        let catalog = crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters()?;
+        let catalog = RuntimeCatalog::without_adapters()?;
 
         let result = super::verify_system_resources_after_project_application(
             &paths,
-            Some(&catalog),
+            &catalog,
             None,
-            &super::DaemonDownloadProgress::disabled(),
+            &super::DaemonDownloadProgress::default(),
         );
 
         assert!(
@@ -6219,8 +5788,8 @@ mod tests {
 
             let result = complete_system_reconciliation_with_progress(
                 &paths,
-                Some(&catalog),
-                super::DaemonDownloadProgress::disabled(),
+                &catalog,
+                super::DaemonDownloadProgress::default(),
                 &phase_log,
                 ReconciliationJobOptions::new(&gateway_listeners),
                 None,
@@ -6428,7 +5997,7 @@ mod tests {
                 crate::managed_resources::fake_runtime_catalog(OFFLINE_TEST_MANIFEST_URL)?;
             let report = reconcile_system_projects(
                 &paths,
-                Some(&catalog),
+                &catalog,
                 &demand.resource_tracks,
                 &demand.project_demands,
                 ProjectApplyStage::CompleteStagedApply,
@@ -6505,13 +6074,9 @@ mod tests {
             env_warnings: Vec::new(),
         })?;
         drop(database);
-        let catalog =
-            crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_url(
-                OFFLINE_TEST_MANIFEST_URL,
-            )?;
+        let catalog = RuntimeCatalog::without_adapters()?;
 
-        reconcile_project_env_and_missing_resources(&paths, &linked.project.id, Some(&catalog))
-            .await?;
+        reconcile_project_env(&paths, &linked.project.id, &catalog).await?;
 
         let database = Database::open(&paths)?;
         let project = database
@@ -6708,7 +6273,7 @@ mod tests {
         let staged = reconcile_project_env_with_runtime_catalog(
             &paths,
             &linked.project.id,
-            Some(&catalog),
+            &catalog,
             None,
             &BTreeSet::new(),
             ProjectApplyOptions::new(ProjectApplyStage::CompleteStagedApply),
@@ -6755,7 +6320,7 @@ mod tests {
         blocker.finish();
         let running = real::timeout(Duration::from_secs(1), update.wait_for_turn()).await?;
         let job_id = running.job_id().to_owned();
-        let catalog = crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_client(
+        let catalog = RuntimeCatalog::new(
             OFFLINE_TEST_MANIFEST_URL,
             ScriptedArtifactClient {
                 manifest: serde_json::to_string(&json!({
@@ -6768,14 +6333,18 @@ mod tests {
         )?;
         let (_client, daemon) = duplex(64);
 
-        stream_started_update_job(
+        stream_foreground_job(
             paths.clone(),
             protocol::transport(daemon),
             false,
             &job_id,
-            Some(&catalog),
-            running.timing(),
-            ReconciliationJobOptions::new(&gateway_listeners),
+            ForegroundJob::Update,
+            &catalog,
+            ForegroundOptions {
+                timing: running.timing(),
+                gateway_listeners: &gateway_listeners,
+                hooks: None,
+            },
         )
         .await?;
         running.finish();
@@ -6825,17 +6394,16 @@ mod tests {
             (system_failure.id, gateway_failure.id)
         };
         let manifest = state::fs::read_to_string(&paths.downloads().join("manifest.json"))?;
-        let catalog = crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_client(
+        let catalog = RuntimeCatalog::new(
             OFFLINE_TEST_MANIFEST_URL,
             MultiArtifactClient {
                 manifest,
                 archives: BTreeMap::new(),
             },
         )?;
-        let job_id = start_update_job(&paths)?;
+        let job_id = start_job(&paths, "update", "system")?;
 
-        let summary =
-            complete_update_job(&paths, &gateway_listeners, &job_id, Some(&catalog)).await?;
+        let summary = complete_update_job(&paths, &gateway_listeners, &job_id, &catalog).await?;
 
         assert_eq!(summary, "current");
         let database = Database::open(&paths)?;
@@ -6977,11 +6545,8 @@ mod tests {
                 resources.clear();
             }
             client.manifest = manifest.to_string();
-            let catalog = crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_client(
-                OFFLINE_TEST_MANIFEST_URL,
-                client,
-            )?;
-            let check = crate::managed_resources::update_check(paths.clone(), Some(&catalog))?;
+            let catalog = RuntimeCatalog::new(OFFLINE_TEST_MANIFEST_URL, client)?;
+            let check = crate::managed_resources::update_check(paths.clone(), &catalog)?;
             assert_eq!(check.managed_resources.len(), 4);
             for name in ["php", "frankenphp", "composer", "caddy"] {
                 let row = check
@@ -7025,7 +6590,7 @@ mod tests {
                     }
                 }
             }
-            let job_id = start_update_job(&paths)?;
+            let job_id = start_job(&paths, "update", "system")?;
             let events = update_events(paths.clone(), &job_id, &catalog, None).await;
             let cleanup = runtime_guard.cleanup().await;
             let events = events?;
@@ -7121,7 +6686,7 @@ mod tests {
             "bin/caddy",
         )?;
 
-        let catalog = crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_client(
+        let catalog = RuntimeCatalog::new(
             OFFLINE_TEST_MANIFEST_URL,
             MultiArtifactClient {
                 manifest,
@@ -7133,7 +6698,7 @@ mod tests {
             "3",
             ManagedResourceDesiredState::Installed,
         )?;
-        let job_id = start_update_job(&paths)?;
+        let job_id = start_job(&paths, "update", "system")?;
         let events = update_events(paths.clone(), &job_id, &catalog, None).await?;
         let streamed_error = events
             .iter()
@@ -7196,13 +6761,10 @@ mod tests {
         let mut caddy_guard = SeededRuntimeGuard::new(paths.clone())?;
         let (client, _total_bytes) =
             scripted_artifact_client("caddy", CADDY_TEST_TRACK, "2.11.5-pv1", "bin/caddy")?;
-        let catalog = crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_client(
-            OFFLINE_TEST_MANIFEST_URL,
-            client,
-        )?;
-        let job_id = start_update_job(&paths)?;
+        let catalog = RuntimeCatalog::new(OFFLINE_TEST_MANIFEST_URL, client)?;
+        let job_id = start_job(&paths, "update", "system")?;
 
-        let update_error = complete_update_job(&paths, &gateway_listeners, &job_id, Some(&catalog))
+        let update_error = complete_update_job(&paths, &gateway_listeners, &job_id, &catalog)
             .await
             .err()
             .ok_or_else(|| anyhow::anyhow!("Caddy update unexpectedly succeeded"))?;
@@ -7290,9 +6852,9 @@ mod tests {
             state::ManagedResourceDesiredState::Installed,
         )?;
         drop(database);
-        let job_id = start_reconciliation_job(&paths, "system")?;
+        let job_id = start_job(&paths, "reconcile", "system")?;
         let (release_sender, release_receiver) = mpsc::channel();
-        let catalog = crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_client(
+        let catalog = RuntimeCatalog::new(
             OFFLINE_TEST_MANIFEST_URL,
             HeldDownloadArtifactClient {
                 inner: resource_client,
@@ -7398,26 +6960,21 @@ mod tests {
             ManagedResourceDesiredState::Installed,
         )?;
         drop(database);
-        let job_id = start_reconciliation_job(&paths, "system")?;
-        let catalog = Arc::new(
-            crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_client(
-                OFFLINE_TEST_MANIFEST_URL,
-                held_client,
-            )?,
-        );
+        let job_id = start_job(&paths, "reconcile", "system")?;
+        let catalog = Arc::new(RuntimeCatalog::new(OFFLINE_TEST_MANIFEST_URL, held_client)?);
         let (client, daemon) = duplex(64 * 1024);
         let task_paths = paths.clone();
         let task_job_id = job_id.clone();
         let task_catalog = Arc::clone(&catalog);
         let mut task = tokio::spawn(async move {
-            stream_started_reconciliation_job_with_options(
+            stream_foreground_job(
                 task_paths,
                 protocol::transport(daemon),
                 true,
                 &task_job_id,
-                ReconciliationScope::System,
-                Some(task_catalog.as_ref()),
-                ForegroundReconciliationOptions {
+                ForegroundJob::Reconcile(ReconciliationScope::System),
+                task_catalog.as_ref(),
+                ForegroundOptions {
                     gateway_listeners: &gateway_listeners,
                     timing: ReconciliationJobTiming::immediate(),
                     hooks: None,
@@ -7476,8 +7033,8 @@ mod tests {
             state::ManagedResourceDesiredState::Installed,
         )?;
         drop(database);
-        let job_id = start_reconciliation_job(&paths, "system")?;
-        let catalog = crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_client(
+        let job_id = start_job(&paths, "reconcile", "system")?;
+        let catalog = RuntimeCatalog::new(
             OFFLINE_TEST_MANIFEST_URL,
             ScriptedArtifactClient {
                 manifest: "not valid manifest JSON".to_owned(),
@@ -7486,14 +7043,14 @@ mod tests {
         )?;
         let (client, daemon) = duplex(64 * 1024);
 
-        stream_started_reconciliation_job_with_options(
+        stream_foreground_job(
             paths.clone(),
             protocol::transport(daemon),
             true,
             &job_id,
-            ReconciliationScope::System,
-            Some(&catalog),
-            ForegroundReconciliationOptions {
+            ForegroundJob::Reconcile(ReconciliationScope::System),
+            &catalog,
+            ForegroundOptions {
                 gateway_listeners: &gateway_listeners,
                 timing: ReconciliationJobTiming::immediate(),
                 hooks: None,
@@ -7583,7 +7140,7 @@ mod tests {
         let linked = database.link_project(project_input(&project_path, "project.test", None))?;
         drop(database);
         let scope = format!("project:{}", linked.project.id).parse::<ReconciliationScope>()?;
-        let job_id = start_reconciliation_job(&paths, &scope.to_string())?;
+        let job_id = start_job(&paths, "reconcile", &scope.to_string())?;
         let (release_sender, release_receiver) = mpsc::channel();
         let catalog = crate::managed_resources::fake_runtime_catalog_with_manifest_client(
             OFFLINE_TEST_MANIFEST_URL,
@@ -7682,7 +7239,7 @@ mod tests {
             state::ManagedResourceDesiredState::Installed,
         )?;
         drop(database);
-        let job_id = start_update_job(&paths)?;
+        let job_id = start_job(&paths, "update", "system")?;
         let (release_sender, release_receiver) = mpsc::channel();
         let catalog = crate::managed_resources::fake_runtime_catalog_with_manifest_client(
             OFFLINE_TEST_MANIFEST_URL,
@@ -7745,48 +7302,11 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn streamed_job_writes_heartbeat_before_quiet_completion_finishes() -> anyhow::Result<()>
-    {
-        let clock = platform::clock::install_fake_for_test();
-        let (client, server) = duplex(1024);
-        let mut writer = protocol::transport(server);
-        let (finish_sender, finish_receiver) = oneshot::channel::<()>();
-        let task = tokio::spawn(async move {
-            complete_streamed_job_with_heartbeat(&mut writer, "job_1", "job still running", async {
-                finish_receiver.await.map_err(|_error| {
-                    crate::DaemonError::Io(io::Error::other("completion cancelled"))
-                })?;
-
-                Ok("job done".to_string())
-            })
+    async fn held_completion(finish: oneshot::Receiver<()>) -> Result<String, crate::DaemonError> {
+        finish
             .await
-        });
-
-        let mut reader = protocol::transport(client);
-        clock
-            .advance_when_waiting(&FOREGROUND_JOB_HEARTBEAT_INTERVAL)
-            .await?;
-        let line = real::timeout(Duration::from_millis(100), reader.next())
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("missing heartbeat line"))??;
-        let event = serde_json::from_str::<serde_json::Value>(&line)?;
-
-        assert_eq!(
-            event,
-            json!({
-                "type": "log",
-                "job_id": "job_1",
-                "message": "job still running",
-            })
-        );
-
-        finish_sender
-            .send(())
-            .map_err(|_error| anyhow::anyhow!("completion task dropped"))?;
-        assert_eq!(task.await??, "job done");
-
-        Ok(())
+            .map_err(|_| io::Error::other("completion cancelled"))?;
+        Ok("job done".to_owned())
     }
 
     #[tokio::test]
@@ -7797,17 +7317,11 @@ mod tests {
         let (_phase_sender, phase_receiver) = watch::channel(Vec::new());
         let (finish_sender, finish_receiver) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            complete_streamed_job_with_heartbeat_and_events(
+            stream_progress(
                 &mut writer,
                 "job_1",
                 "job still running",
-                async {
-                    finish_receiver.await.map_err(|_error| {
-                        crate::DaemonError::Io(io::Error::other("completion cancelled"))
-                    })?;
-
-                    Ok("job done".to_string())
-                },
+                held_completion(finish_receiver),
                 event_receiver,
                 phase_receiver,
             )
@@ -7861,17 +7375,11 @@ mod tests {
         let (phase_sender, phase_receiver) = watch::channel(Vec::new());
         let (finish_sender, finish_receiver) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            complete_streamed_job_with_heartbeat_and_events(
+            stream_progress(
                 &mut writer,
                 "job_1",
                 "job still running",
-                async {
-                    finish_receiver.await.map_err(|_error| {
-                        crate::DaemonError::Io(io::Error::other("completion cancelled"))
-                    })?;
-
-                    Ok("job done".to_string())
-                },
+                held_completion(finish_receiver),
                 event_receiver,
                 phase_receiver,
             )
@@ -7944,11 +7452,11 @@ mod tests {
             ]);
         });
 
-        let completion = complete_streamed_job_with_heartbeat_and_events(
+        let completion = stream_progress(
             &mut writer,
             "job_1",
             "job still running",
-            async { Ok("job done".to_string()) },
+            async { Ok::<_, crate::DaemonError>("job done".to_string()) },
             event_receiver,
             phase_receiver,
         )
@@ -8009,17 +7517,11 @@ mod tests {
         });
         let (finish_sender, finish_receiver) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            complete_streamed_job_with_heartbeat_and_events(
+            stream_progress(
                 &mut writer,
                 "job_1",
                 "job still running",
-                async {
-                    finish_receiver.await.map_err(|_error| {
-                        crate::DaemonError::Io(io::Error::other("completion cancelled"))
-                    })?;
-
-                    Ok("job done".to_string())
-                },
+                held_completion(finish_receiver),
                 event_receiver,
                 phase_receiver,
             )
@@ -8065,13 +7567,16 @@ mod tests {
         ));
         let (finish_sender, finish_receiver) = oneshot::channel::<()>();
         let mut task = tokio::spawn(async move {
-            complete_streamed_job_with_heartbeat(&mut writer, "job_1", "job still running", async {
-                finish_receiver.await.map_err(|_error| {
-                    crate::DaemonError::Io(io::Error::other("completion cancelled"))
-                })?;
-
-                Ok("job done".to_string())
-            })
+            let (_sender, events) = channel(1);
+            let (_phase_sender, phases) = watch::channel(Vec::new());
+            stream_progress(
+                &mut writer,
+                "job_1",
+                "job still running",
+                held_completion(finish_receiver),
+                events,
+                phases,
+            )
             .await
         });
 
@@ -8088,7 +7593,7 @@ mod tests {
         if outcome.is_err() {
             task.abort();
         }
-        assert_eq!(outcome???, "job done");
+        assert_eq!(outcome??.result?, "job done");
 
         Ok(())
     }
@@ -8105,17 +7610,11 @@ mod tests {
         let (phase_sender, phase_receiver) = watch::channel(Vec::new());
         let (finish_sender, finish_receiver) = oneshot::channel::<()>();
         let mut task = tokio::spawn(async move {
-            complete_streamed_job_with_heartbeat_and_events(
+            stream_progress(
                 &mut writer,
                 "job_1",
                 "job still running",
-                async {
-                    finish_receiver.await.map_err(|_error| {
-                        crate::DaemonError::Io(io::Error::other("completion cancelled"))
-                    })?;
-
-                    Ok("job done".to_string())
-                },
+                held_completion(finish_receiver),
                 event_receiver,
                 phase_receiver,
             )
@@ -8160,17 +7659,11 @@ mod tests {
         let (phase_sender, phase_receiver) = watch::channel(Vec::new());
         let (finish_sender, finish_receiver) = oneshot::channel::<()>();
         let mut task = tokio::spawn(async move {
-            complete_streamed_job_with_heartbeat_and_events(
+            stream_progress(
                 &mut writer,
                 "job_1",
                 "job still running",
-                async {
-                    finish_receiver.await.map_err(|_error| {
-                        crate::DaemonError::Io(io::Error::other("completion cancelled"))
-                    })?;
-
-                    Ok("job done".to_string())
-                },
+                held_completion(finish_receiver),
                 event_receiver,
                 phase_receiver,
             )
@@ -8207,23 +7700,17 @@ mod tests {
         let (finish_sender, finish_receiver) = oneshot::channel::<()>();
         let mut task = tokio::spawn(async move {
             let mut writer = writer;
-            let completion = complete_streamed_job_with_heartbeat_and_events(
+            let completion = stream_progress(
                 &mut writer,
                 "job_1",
                 "job still running",
-                async {
-                    finish_receiver.await.map_err(|_error| {
-                        crate::DaemonError::Io(io::Error::other("completion cancelled"))
-                    })?;
-
-                    Ok("job done".to_string())
-                },
+                held_completion(finish_receiver),
                 event_receiver,
                 phase_receiver,
             )
             .await;
             if completion.transport_is_open {
-                let _terminal_result = write_foreground_terminal_event(
+                let _terminal_result = write_foreground_event(
                     &mut writer,
                     &protocol::DaemonEvent::JobCompleted {
                         job_id: "job_1",
@@ -8272,17 +7759,11 @@ mod tests {
         let (_phase_sender, phase_receiver) = watch::channel(Vec::new());
         let (finish_sender, finish_receiver) = oneshot::channel::<()>();
         let mut task = tokio::spawn(async move {
-            complete_streamed_job_with_heartbeat_and_events(
+            stream_progress(
                 &mut writer,
                 "job_1",
                 "job still running",
-                async {
-                    finish_receiver.await.map_err(|_error| {
-                        crate::DaemonError::Io(io::Error::other("completion cancelled"))
-                    })?;
-
-                    Ok("job done".to_string())
-                },
+                held_completion(finish_receiver),
                 event_receiver,
                 phase_receiver,
             )
@@ -8679,7 +8160,7 @@ mod tests {
             &gateway_listeners,
             ReconciliationQueue::new(),
             ReconciliationScope::System,
-            None,
+            &RuntimeCatalog::production()?,
         )
         .await;
 
@@ -8711,7 +8192,7 @@ mod tests {
             paths,
             &gateway_listeners,
             ReconciliationQueue::new(),
-            None,
+            &RuntimeCatalog::production()?,
             shutdown_receiver,
         )
         .await;
@@ -8737,7 +8218,7 @@ mod tests {
             &gateway_listeners,
             ReconciliationQueue::new(),
             ReconciliationScope::project("removed-before-admission")?,
-            None,
+            &RuntimeCatalog::production()?,
         )
         .await?;
         assert!(Database::open(&paths)?.recent_jobs()?.is_empty());
@@ -8765,7 +8246,7 @@ mod tests {
                 &gateway_listeners,
                 queued_queue,
                 scope,
-                None,
+                &RuntimeCatalog::production()?,
             )
             .await
         });
@@ -8892,7 +8373,7 @@ mod tests {
                 &gateway_listeners,
                 queued_queue,
                 queued_scope,
-                None,
+                &RuntimeCatalog::production()?,
             )
             .await
         });
@@ -9017,13 +8498,13 @@ mod tests {
         let task_queue = queue.clone();
         let scope = ReconciliationScope::resource("caddy", "2")?;
         let task = tokio::spawn(async move {
-            run_reconciliation_job(
+            run_foreground_job(
                 task_paths,
                 &gateway_listeners,
                 task_queue,
                 protocol::transport(server),
-                scope,
-                None,
+                ForegroundJob::Reconcile(scope),
+                &RuntimeCatalog::production()?,
             )
             .await
         });
@@ -9111,7 +8592,7 @@ mod tests {
                 &queued_gateway_listeners,
                 queued_queue,
                 queued_scope,
-                None,
+                &RuntimeCatalog::production()?,
             )
             .await
         });
@@ -9122,7 +8603,7 @@ mod tests {
             &gateway_listeners,
             queue.clone(),
             scope,
-            None,
+            &RuntimeCatalog::production()?,
         )
         .await?;
 
@@ -9244,20 +8725,20 @@ mod tests {
         paths: PvPaths,
         job_id: &str,
         scope: ReconciliationScope,
-        catalog: &crate::managed_resources::ManagedResourceRuntimeCatalog,
+        catalog: &RuntimeCatalog,
         download: Option<HeldDownloadProgress>,
     ) -> anyhow::Result<Vec<serde_json::Value>> {
         let gateway_listeners = test_gateway_listeners()?;
         let (client, daemon) = duplex(64 * 1024);
 
-        let stream = stream_started_reconciliation_job_with_options(
+        let stream = stream_foreground_job(
             paths,
             protocol::transport(daemon),
             true,
             job_id,
-            scope,
-            Some(catalog),
-            ForegroundReconciliationOptions {
+            ForegroundJob::Reconcile(scope),
+            catalog,
+            ForegroundOptions {
                 gateway_listeners: &gateway_listeners,
                 timing: ReconciliationJobTiming::immediate(),
                 hooks: None,
@@ -9339,10 +8820,7 @@ mod tests {
         paths: &PvPaths,
         scope: ReconciliationScope,
     ) -> anyhow::Result<(Vec<serde_json::Value>, bool)> {
-        let catalog =
-            crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_url(
-                OFFLINE_TEST_MANIFEST_URL,
-            )?;
+        let catalog = RuntimeCatalog::without_adapters()?;
 
         run_reconciliation_job_with_catalog(paths, scope, &catalog).await
     }
@@ -9350,17 +8828,17 @@ mod tests {
     async fn run_reconciliation_job_with_catalog(
         paths: &PvPaths,
         scope: ReconciliationScope,
-        catalog: &crate::managed_resources::ManagedResourceRuntimeCatalog,
+        catalog: &RuntimeCatalog,
     ) -> anyhow::Result<(Vec<serde_json::Value>, bool)> {
         let gateway_listeners = test_gateway_listeners()?;
-        let job_id = start_reconciliation_job(paths, &scope.to_string())?;
+        let job_id = start_job(paths, "reconcile", &scope.to_string())?;
         let succeeded = complete_reconciliation_job_with_progress(
             paths,
             &gateway_listeners,
             &job_id,
             &scope,
-            Some(catalog),
-            DaemonDownloadProgress::disabled(),
+            catalog,
+            DaemonDownloadProgress::default(),
             ReconciliationJobTiming::immediate(),
         )
         .await
@@ -9460,20 +8938,24 @@ mod tests {
     async fn update_events(
         paths: PvPaths,
         job_id: &str,
-        catalog: &crate::managed_resources::ManagedResourceRuntimeCatalog,
+        catalog: &RuntimeCatalog,
         download: Option<HeldDownloadProgress>,
     ) -> anyhow::Result<Vec<serde_json::Value>> {
         let gateway_listeners = test_gateway_listeners()?;
         let (client, daemon) = duplex(64 * 1024);
 
-        let stream = stream_started_update_job(
+        let stream = stream_foreground_job(
             paths,
             protocol::transport(daemon),
             true,
             job_id,
-            Some(catalog),
-            ReconciliationJobTiming::immediate(),
-            ReconciliationJobOptions::new(&gateway_listeners),
+            ForegroundJob::Update,
+            catalog,
+            ForegroundOptions {
+                timing: ReconciliationJobTiming::immediate(),
+                gateway_listeners: &gateway_listeners,
+                hooks: None,
+            },
         );
 
         let (written, read) = tokio::join!(stream, collect_foreground_events(client, download));

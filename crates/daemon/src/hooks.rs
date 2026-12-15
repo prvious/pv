@@ -643,6 +643,7 @@ mod tests {
     use tokio::sync::watch;
 
     use super::DaemonHooks;
+    use crate::managed_resources::RuntimeCatalog;
     use crate::project_env::{
         ProjectApplyOptions, ProjectApplyStage, reconcile_project_env_with_runtime_catalog,
     };
@@ -693,7 +694,7 @@ mod tests {
         reconcile_project_env_with_runtime_catalog(
             &paths,
             &project.id,
-            None,
+            &RuntimeCatalog::production()?,
             None,
             &BTreeSet::new(),
             ProjectApplyOptions::new(ProjectApplyStage::CompleteStagedApply)

@@ -35,7 +35,7 @@ use state::{
     RuntimeObservedStatus, RuntimeSubject,
 };
 
-use crate::jobs::{CompletedReconciliationJob, DaemonDownloadProgress, ResourceRestartProgress};
+use crate::jobs::{DaemonDownloadProgress, JobSuccess, ResourceRestartProgress};
 use crate::project_env::DemandedResourceTrack;
 use crate::supervisor::{
     ManagedProcess, RUNTIME_READINESS_CONCURRENCY_LIMIT, StopSignal,
@@ -189,10 +189,10 @@ pub(crate) struct ManagedResourceInstallOptions {
     pub target_platform: resources::TargetPlatform,
 }
 
-pub(crate) struct ManagedResourceRuntimeCatalog {
+pub(crate) struct RuntimeCatalog {
     adapters: BTreeMap<&'static str, Box<dyn ManagedResourceRuntimeAdapter>>,
     install_options: ManagedResourceInstallOptions,
-    http_client: Option<Arc<dyn resources::ResourceHttpClient + Send + Sync>>,
+    http_client: Arc<dyn resources::ResourceHttpClient + Send + Sync>,
 }
 
 #[derive(Debug)]
@@ -227,53 +227,27 @@ impl ManagedResourceUpdateReport {
     }
 }
 
-impl ManagedResourceRuntimeCatalog {
+impl RuntimeCatalog {
     pub(crate) fn production() -> Result<Self, DaemonError> {
-        let mut adapters: BTreeMap<&'static str, Box<dyn ManagedResourceRuntimeAdapter>> =
-            BTreeMap::new();
-        adapters.insert(
-            mailpit::MailpitRuntimeAdapter::NAME,
-            Box::new(mailpit::MailpitRuntimeAdapter::new()),
-        );
-        let redis = redis::RedisRuntimeAdapter::new();
-        adapters.insert(redis.resource_name(), Box::new(redis));
-        adapters.insert("rustfs", Box::new(rustfs::RustfsRuntimeAdapter));
-        adapters.insert(
-            mysql::RESOURCE_NAME,
-            Box::new(mysql::MysqlRuntimeAdapter::new()),
-        );
-        let target_platform = resources::TargetPlatform::current()?;
-        let postgres = postgres::PostgresRuntimeAdapter::new(target_platform);
-        adapters.insert(postgres.resource_name(), Box::new(postgres));
-
-        Ok(Self {
-            adapters,
-            install_options: ManagedResourceInstallOptions {
-                manifest_url: resources::default_artifact_manifest_url().to_string(),
-                target_platform,
-            },
-            http_client: None,
-        })
+        let catalog = Self::for_manifest(resources::default_artifact_manifest_url())?;
+        let target_platform = catalog.install_options.target_platform;
+        Ok(catalog
+            .with_adapter(mailpit::MailpitRuntimeAdapter::new())
+            .with_adapter(redis::RedisRuntimeAdapter::new())
+            .with_adapter(rustfs::RustfsRuntimeAdapter)
+            .with_adapter(mysql::MysqlRuntimeAdapter::new())
+            .with_adapter(postgres::PostgresRuntimeAdapter::new(target_platform)))
     }
 
     pub(crate) fn without_adapters() -> Result<Self, DaemonError> {
-        Self::without_adapters_with_manifest_url(OFFLINE_MANIFEST_URL)
+        Self::for_manifest(OFFLINE_MANIFEST_URL)
     }
 
-    pub(crate) fn without_adapters_with_manifest_url(
-        manifest_url: impl Into<String>,
-    ) -> Result<Self, DaemonError> {
-        Ok(Self {
-            adapters: BTreeMap::new(),
-            install_options: ManagedResourceInstallOptions {
-                manifest_url: manifest_url.into(),
-                target_platform: resources::TargetPlatform::current()?,
-            },
-            http_client: None,
-        })
+    pub(crate) fn for_manifest(manifest_url: impl Into<String>) -> Result<Self, DaemonError> {
+        Self::new(manifest_url, resources::UreqResourceHttpClient::default())
     }
 
-    pub(crate) fn without_adapters_with_manifest_client(
+    pub(crate) fn new(
         manifest_url: impl Into<String>,
         client: impl resources::ResourceHttpClient + Send + Sync + 'static,
     ) -> Result<Self, DaemonError> {
@@ -283,24 +257,22 @@ impl ManagedResourceRuntimeCatalog {
                 manifest_url: manifest_url.into(),
                 target_platform: resources::TargetPlatform::current()?,
             },
-            http_client: Some(Arc::new(client)),
+            http_client: Arc::new(client),
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_adapter(
-        install_options: ManagedResourceInstallOptions,
-        adapter: impl ManagedResourceRuntimeAdapter + 'static,
-    ) -> Self {
-        let mut adapters: BTreeMap<&'static str, Box<dyn ManagedResourceRuntimeAdapter>> =
-            BTreeMap::new();
-        adapters.insert(adapter.resource_name(), Box::new(adapter));
+    fn with_adapter(mut self, adapter: impl ManagedResourceRuntimeAdapter + 'static) -> Self {
+        self.adapters
+            .insert(adapter.resource_name(), Box::new(adapter));
+        self
+    }
 
-        Self {
-            adapters,
-            install_options,
-            http_client: None,
-        }
+    fn commands(&self, paths: PvPaths) -> ManagedResourceCommands {
+        ManagedResourceCommands::new(
+            paths,
+            self.install_options.manifest_url.clone(),
+            self.install_options.target_platform,
+        )
     }
 
     fn adapter(&self, resource_name: &str) -> Option<&dyn ManagedResourceRuntimeAdapter> {
@@ -369,27 +341,7 @@ pub(crate) async fn reconcile_project_resources(
     database: &mut Database,
     project: &ProjectRecord,
     plan: &crate::project_env::ProjectResourcePlan,
-    demanded_tracks: &BTreeSet<DemandedResourceTrack>,
-) -> Result<(), DaemonError> {
-    let catalog = ManagedResourceRuntimeCatalog::production()?;
-
-    reconcile_project_resources_with_catalog(
-        paths,
-        database,
-        project,
-        plan,
-        &catalog,
-        demanded_tracks,
-    )
-    .await
-}
-
-pub(crate) async fn reconcile_project_resources_with_catalog(
-    paths: &PvPaths,
-    database: &mut Database,
-    project: &ProjectRecord,
-    plan: &crate::project_env::ProjectResourcePlan,
-    catalog: &ManagedResourceRuntimeCatalog,
+    catalog: &RuntimeCatalog,
     demanded_tracks: &BTreeSet<DemandedResourceTrack>,
 ) -> Result<(), DaemonError> {
     let supervisor = ProcessSupervisor::new(paths.clone());
@@ -416,7 +368,7 @@ pub(crate) async fn reconcile_persisted_resource_track_with_progress(
     paths: &PvPaths,
     resource_name: &str,
     track: &str,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    catalog: &RuntimeCatalog,
     progress: DaemonDownloadProgress,
 ) -> Result<(Vec<ProjectRecord>, BTreeMap<String, DaemonError>), DaemonError> {
     let projects =
@@ -425,7 +377,7 @@ pub(crate) async fn reconcile_persisted_resource_track_with_progress(
         paths,
         resource_name,
         track,
-        runtime_catalog,
+        catalog,
         &projects,
         progress,
     )
@@ -441,19 +393,12 @@ pub(crate) async fn reconcile_persisted_resource_track_for_projects_with_progres
     paths: &PvPaths,
     resource_name: &str,
     track: &str,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    catalog: &RuntimeCatalog,
     projects: &[ProjectRecord],
     progress: DaemonDownloadProgress,
 ) -> Result<(bool, BTreeMap<String, DaemonError>), DaemonError> {
     use crate::project_env::record_project_env_failure;
     use state::ResourceAllocationStatus;
-    let production_catalog;
-    let catalog = if let Some(catalog) = runtime_catalog {
-        catalog
-    } else {
-        production_catalog = ManagedResourceRuntimeCatalog::production()?;
-        &production_catalog
-    };
     let mut database = Database::open(paths)?;
     let supervisor = ProcessSupervisor::new(paths.clone());
 
@@ -492,8 +437,7 @@ pub(crate) async fn reconcile_persisted_resource_track_for_projects_with_progres
                 resource_name.to_owned(),
                 track.to_owned(),
             )]);
-            install_missing_resource_tracks(paths, Some(catalog), &scoped_track, progress.clone())
-                .await?
+            install_missing_resource_tracks(paths, catalog, &scoped_track, progress.clone()).await?
         } else {
             false
         };
@@ -660,17 +604,9 @@ pub(crate) async fn restart_running_resource(
     paths: &PvPaths,
     resource_name: &str,
     track: &str,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    catalog: &RuntimeCatalog,
     progress: ResourceRestartProgress,
-) -> Result<CompletedReconciliationJob, DaemonError> {
-    let production_catalog;
-    let catalog = match runtime_catalog {
-        Some(catalog) => catalog,
-        None => {
-            production_catalog = ManagedResourceRuntimeCatalog::production()?;
-            &production_catalog
-        }
-    };
+) -> Result<JobSuccess, DaemonError> {
     let adapter = catalog.adapter(resource_name).ok_or_else(|| {
         DaemonError::UnsupportedManagedResourceRuntime {
             resource: resource_name.to_owned(),
@@ -697,7 +633,7 @@ pub(crate) async fn restart_running_resource(
         Err(error) => return Err(error),
     };
     if let Some(state) = skipped {
-        return Ok(CompletedReconciliationJob::skipped_resource_restart(
+        return Ok(JobSuccess::skipped_resource_restart(
             resource_name,
             track,
             state,
@@ -757,7 +693,7 @@ pub(crate) async fn restart_running_resource(
     if !warnings.is_empty() {
         summary.push_str(&format!(" with warnings: {}", warnings.join("; ")));
     }
-    Ok(CompletedReconciliationJob {
+    Ok(JobSuccess {
         summary,
         coverage: vec![JobDiagnosticSubject::Resource {
             name: resource.resource_name,
@@ -766,56 +702,15 @@ pub(crate) async fn restart_running_resource(
     })
 }
 
-pub(crate) async fn reconcile_system_resources_with_progress(
-    paths: &PvPaths,
-    demanded_tracks: &BTreeSet<DemandedResourceTrack>,
-    progress: DaemonDownloadProgress,
-) -> Result<(), DaemonError> {
-    let catalog = ManagedResourceRuntimeCatalog::production()?;
-    let mut database = Database::open(paths)?;
-
-    reconcile_system_resources_with_catalog_and_progress(
-        paths,
-        &mut database,
-        &catalog,
-        demanded_tracks,
-        progress,
-    )
-    .await
-}
-
 pub(crate) fn update_check(
     paths: PvPaths,
-    catalog: Option<&ManagedResourceRuntimeCatalog>,
+    catalog: &RuntimeCatalog,
 ) -> Result<ProtocolUpdateCheck, DaemonError> {
     state::UpdateLock::require_no_update_in_progress(&paths)?;
 
-    match catalog {
-        Some(catalog) => update_check_with_catalog(paths, catalog),
-        None => {
-            let catalog = ManagedResourceRuntimeCatalog::production()?;
-
-            update_check_with_catalog(paths, &catalog)
-        }
-    }
-}
-
-fn update_check_with_catalog(
-    paths: PvPaths,
-    catalog: &ManagedResourceRuntimeCatalog,
-) -> Result<ProtocolUpdateCheck, DaemonError> {
-    let commands = ManagedResourceCommands::new(
-        paths.clone(),
-        catalog.install_options.manifest_url.clone(),
-        catalog.install_options.target_platform,
-    );
-    let check = if let Some(client) = catalog.http_client.as_deref() {
-        commands.check_updates(client)?
-    } else {
-        let client = resources::UreqResourceHttpClient::default();
-
-        commands.check_updates(&client)?
-    };
+    let check = catalog
+        .commands(paths.clone())
+        .check_updates(catalog.http_client.as_ref())?;
     for warning in check.manifest_warnings() {
         crate::structured_log::artifact_manifest_warning(&paths, warning);
     }
@@ -828,73 +723,48 @@ fn update_check_with_catalog(
     Ok(ProtocolUpdateCheck { managed_resources })
 }
 
-pub(crate) fn update_installed_with_progress(
+pub(crate) async fn update_installed_with_progress(
     paths: PvPaths,
-    catalog: Option<&ManagedResourceRuntimeCatalog>,
-    progress: &DaemonDownloadProgress,
+    catalog: &RuntimeCatalog,
+    progress: DaemonDownloadProgress,
 ) -> Result<ManagedResourceUpdateReport, DaemonError> {
-    match catalog {
-        Some(catalog) => update_installed_with_catalog(paths, catalog, progress),
-        None => {
-            let catalog = ManagedResourceRuntimeCatalog::production()?;
-
-            update_installed_with_catalog(paths, &catalog, progress)
-        }
-    }
-}
-
-fn update_installed_with_catalog(
-    paths: PvPaths,
-    catalog: &ManagedResourceRuntimeCatalog,
-    progress: &DaemonDownloadProgress,
-) -> Result<ManagedResourceUpdateReport, DaemonError> {
-    let commands = ManagedResourceCommands::new(
-        paths,
-        catalog.install_options.manifest_url.clone(),
-        catalog.install_options.target_platform,
-    );
-    let installed_count = commands.list(None)?.len();
-    let artifact_adapters = update_artifact_adapters(catalog)?;
-    let resource_adapters = artifact_adapters
-        .iter()
-        .map(|adapter| adapter as &dyn resources::ResourceAdapter)
-        .collect::<Vec<_>>();
-    let update_result = if let Some(client) = catalog.http_client.as_deref() {
-        let snapshot = progress.latest_manifest_snapshot(&commands, client)?;
-        commands.update_all_installed_from_manifest_prefetched_with_progress(
+    let commands = catalog.commands(paths);
+    let client = Arc::clone(&catalog.http_client);
+    let artifact_adapters = update_artifact_adapters(catalog);
+    tokio::task::spawn_blocking(move || {
+        let installed_count = commands.list(None)?.len();
+        let artifact_adapters = artifact_adapters?;
+        let resource_adapters = artifact_adapters
+            .iter()
+            .map(|adapter| adapter as &dyn resources::ResourceAdapter)
+            .collect::<Vec<_>>();
+        let snapshot = progress.latest_manifest_snapshot(&commands, client.as_ref())?;
+        let update_result = commands.update_all_installed_from_manifest_prefetched_with_progress(
             &resource_adapters,
             &snapshot,
-            client,
-            progress,
-        )
-    } else {
-        let client = resources::UreqResourceHttpClient::default();
-        let snapshot = progress.latest_manifest_snapshot(&commands, &client)?;
-        commands.update_all_installed_from_manifest_prefetched_with_progress(
-            &resource_adapters,
-            &snapshot,
-            &client,
-            progress,
-        )
-    };
-    let (update, failure) = match update_result {
-        Ok(update) => (update, None),
-        Err(resources::ManagedResourceCommandError::PartialUpdate { source, update }) => {
-            (update, Some((*source).into()))
-        }
-        Err(error) => return Err(error.into()),
-    };
+            client.as_ref(),
+            &progress,
+        );
+        let (update, failure) = match update_result {
+            Ok(update) => (update, None),
+            Err(resources::ManagedResourceCommandError::PartialUpdate { source, update }) => {
+                (update, Some((*source).into()))
+            }
+            Err(error) => return Err(error.into()),
+        };
 
-    Ok(ManagedResourceUpdateReport {
-        installed_count,
-        updated_count: update.installs().len(),
-        update,
-        failure,
+        Ok(ManagedResourceUpdateReport {
+            installed_count,
+            updated_count: update.installs().len(),
+            update,
+            failure,
+        })
     })
+    .await?
 }
 
 fn update_artifact_adapters(
-    catalog: &ManagedResourceRuntimeCatalog,
+    catalog: &RuntimeCatalog,
 ) -> Result<Vec<resources::RuntimeArtifactAdapter>, DaemonError> {
     let mut artifact_adapters = catalog.artifact_adapters()?;
     artifact_adapters.push(resources::caddy_adapter()?);
@@ -912,14 +782,14 @@ fn protocol_update_check_track(
 pub(crate) async fn reconcile_system_resources_with_catalog(
     paths: &PvPaths,
     database: &mut Database,
-    catalog: &ManagedResourceRuntimeCatalog,
+    catalog: &RuntimeCatalog,
 ) -> Result<(), DaemonError> {
     reconcile_system_resources_with_catalog_and_progress(
         paths,
         database,
         catalog,
         &BTreeSet::new(),
-        DaemonDownloadProgress::disabled(),
+        DaemonDownloadProgress::default(),
     )
     .await
 }
@@ -927,7 +797,7 @@ pub(crate) async fn reconcile_system_resources_with_catalog(
 pub(crate) async fn reconcile_system_resources_with_catalog_and_progress(
     paths: &PvPaths,
     database: &mut Database,
-    catalog: &ManagedResourceRuntimeCatalog,
+    catalog: &RuntimeCatalog,
     demanded_tracks: &BTreeSet<DemandedResourceTrack>,
     progress: DaemonDownloadProgress,
 ) -> Result<(), DaemonError> {
@@ -955,17 +825,10 @@ pub(crate) async fn reconcile_system_resources_with_catalog_and_progress(
 
 pub(crate) fn verify_system_resource_installations(
     paths: &PvPaths,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    catalog: &RuntimeCatalog,
     mut demanded_tracks: BTreeSet<DemandedResourceTrack>,
     progress: &DaemonDownloadProgress,
 ) -> Result<(), DaemonError> {
-    let production_catalog;
-    let catalog = if let Some(catalog) = runtime_catalog {
-        catalog
-    } else {
-        production_catalog = ManagedResourceRuntimeCatalog::production()?;
-        &production_catalog
-    };
     let database = Database::open(paths)?;
     demanded_tracks.insert(DemandedResourceTrack::new("caddy", "2"));
     let plan =
@@ -990,11 +853,7 @@ pub(crate) fn verify_system_resource_installations(
         return Err(DaemonError::ManagedResourceDefaultInstallFailures { failures });
     }
 
-    let commands = ManagedResourceCommands::new(
-        paths.clone(),
-        catalog.install_options.manifest_url.clone(),
-        catalog.install_options.target_platform,
-    );
+    let commands = catalog.commands(paths.clone());
     for installed in commands.list(None)? {
         commands.validate_installed_track(&installed)?;
     }
@@ -1007,7 +866,7 @@ pub(crate) fn verify_system_resource_installations(
 /// next system reconciliation tries again.
 pub(crate) async fn clean_up_removed_allocations(
     paths: &PvPaths,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    catalog: &RuntimeCatalog,
 ) -> Result<(), DaemonError> {
     let mut database = Database::open(paths)?;
     database.forget_reclaimed_cleanups()?;
@@ -1021,13 +880,6 @@ pub(crate) async fn clean_up_removed_allocations(
     if cleanups_by_track.is_empty() {
         return Ok(());
     }
-    let production_catalog;
-    let catalog = if let Some(catalog) = runtime_catalog {
-        catalog
-    } else {
-        production_catalog = ManagedResourceRuntimeCatalog::production()?;
-        &production_catalog
-    };
     let supervisor = ProcessSupervisor::new(paths.clone());
 
     for ((resource_name, track), cleanups) in cleanups_by_track {
@@ -1058,7 +910,7 @@ pub(crate) async fn clean_up_removed_allocations(
 async fn clean_up_track(
     paths: &PvPaths,
     database: &mut Database,
-    catalog: &ManagedResourceRuntimeCatalog,
+    catalog: &RuntimeCatalog,
     supervisor: &ProcessSupervisor,
     resource: &state::ProjectManagedResourceInput,
     cleanups: &[PendingCleanupRecord],
@@ -1110,17 +962,10 @@ async fn clean_up_track(
 
 pub(crate) async fn stop_undemanded_system_resource_runtimes(
     paths: &PvPaths,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    catalog: &RuntimeCatalog,
 ) -> Result<(), DaemonError> {
     // Post-apply usage supersedes conservative discovery demand while Projects with invalid config
     // retain their last-valid usage protection.
-    let production_catalog;
-    let catalog = if let Some(catalog) = runtime_catalog {
-        catalog
-    } else {
-        production_catalog = ManagedResourceRuntimeCatalog::production()?;
-        &production_catalog
-    };
     let mut database = Database::open(paths)?;
     let supervisor = ProcessSupervisor::new(paths.clone());
 
@@ -1131,7 +976,7 @@ pub(crate) async fn stop_undemanded_system_resource_runtimes(
 async fn install_missing_desired_resource_tracks(
     paths: &PvPaths,
     install_options: ManagedResourceInstallOptions,
-    http_client: Option<Arc<dyn resources::ResourceHttpClient + Send + Sync>>,
+    http_client: Arc<dyn resources::ResourceHttpClient + Send + Sync>,
     installs: DesiredResourceInstallPlan,
     progress: DaemonDownloadProgress,
 ) -> Result<(), DaemonError> {
@@ -1222,7 +1067,7 @@ impl DesiredResourceInstall {
 /// Tracks with no runtime adapter have no artifact to install and are skipped.
 pub(crate) async fn install_missing_resource_tracks(
     paths: &PvPaths,
-    catalog: Option<&ManagedResourceRuntimeCatalog>,
+    catalog: &RuntimeCatalog,
     tracks: &BTreeSet<DemandedResourceTrack>,
     progress: DaemonDownloadProgress,
 ) -> Result<bool, DaemonError> {
@@ -1230,14 +1075,6 @@ pub(crate) async fn install_missing_resource_tracks(
         return Ok(false);
     }
 
-    let production_catalog;
-    let catalog = match catalog {
-        Some(catalog) => catalog,
-        None => {
-            production_catalog = ManagedResourceRuntimeCatalog::production()?;
-            &production_catalog
-        }
-    };
     let tracks = tracks
         .iter()
         .filter(|track| catalog.has_adapter(track.resource_name.as_str()))
@@ -1271,14 +1108,14 @@ pub(crate) async fn install_missing_resource_tracks(
 #[cfg(test)]
 fn missing_desired_resource_installs(
     database: &Database,
-    catalog: &ManagedResourceRuntimeCatalog,
+    catalog: &RuntimeCatalog,
 ) -> Result<DesiredResourceInstallPlan, DaemonError> {
     missing_desired_resource_installs_with_demands(database, catalog, &BTreeSet::new())
 }
 
 fn missing_desired_resource_installs_with_demands(
     database: &Database,
-    catalog: &ManagedResourceRuntimeCatalog,
+    catalog: &RuntimeCatalog,
     demanded_tracks: &BTreeSet<DemandedResourceTrack>,
 ) -> Result<DesiredResourceInstallPlan, DaemonError> {
     let mut demanded_tracks = demanded_tracks.clone();
@@ -1295,7 +1132,7 @@ fn missing_desired_resource_installs_with_demands(
 
 fn missing_resource_installs(
     database: &Database,
-    catalog: &ManagedResourceRuntimeCatalog,
+    catalog: &RuntimeCatalog,
     demanded_tracks: &BTreeSet<DemandedResourceTrack>,
 ) -> Result<DesiredResourceInstallPlan, DaemonError> {
     let mut php_pair_tracks = BTreeSet::new();
@@ -1431,7 +1268,7 @@ fn missing_resource_installs(
 fn install_missing_desired_resource_tracks_blocking(
     paths: PvPaths,
     install_options: ManagedResourceInstallOptions,
-    http_client: Option<Arc<dyn resources::ResourceHttpClient + Send + Sync>>,
+    http_client: Arc<dyn resources::ResourceHttpClient + Send + Sync>,
     installs: DesiredResourceInstallPlan,
     progress: DaemonDownloadProgress,
 ) -> Result<(), DaemonError> {
@@ -1441,9 +1278,7 @@ fn install_missing_desired_resource_tracks_blocking(
         install_options.manifest_url,
         install_options.target_platform,
     );
-    let default_client = resources::UreqResourceHttpClient::default();
-    let client: &(dyn resources::ResourceHttpClient + Send + Sync) =
-        http_client.as_deref().unwrap_or(&default_client);
+    let client = http_client.as_ref();
     let DesiredResourceInstallPlan {
         installs,
         mut failures,
@@ -1762,7 +1597,7 @@ fn resolved_download_failures(
 }
 
 struct ResourceTrackReconciliationContext<'context> {
-    catalog: &'context ManagedResourceRuntimeCatalog,
+    catalog: &'context RuntimeCatalog,
     supervisor: &'context ProcessSupervisor,
 }
 
@@ -2023,7 +1858,7 @@ async fn prepare_resource_track(
 async fn finish_resource_track(
     paths: &PvPaths,
     database: &mut Database,
-    catalog: &ManagedResourceRuntimeCatalog,
+    catalog: &RuntimeCatalog,
     completed: CompletedResourceRuntime,
 ) -> Result<(), DaemonError> {
     completed.readiness.map_err(|error| {
@@ -2420,7 +2255,7 @@ fn desired_allocations(
 async fn stop_undemanded_catalog_runtimes(
     paths: &PvPaths,
     database: &mut Database,
-    catalog: &ManagedResourceRuntimeCatalog,
+    catalog: &RuntimeCatalog,
     supervisor: &ProcessSupervisor,
     demanded_tracks: &BTreeSet<DemandedResourceTrack>,
 ) -> Result<(), DaemonError> {
@@ -2548,16 +2383,9 @@ fn release_resource_track_ports(
 
 #[cfg(test)]
 #[doc(hidden)]
-pub(crate) fn fake_runtime_catalog(
-    manifest_url: &str,
-) -> Result<ManagedResourceRuntimeCatalog, DaemonError> {
-    Ok(ManagedResourceRuntimeCatalog::with_adapter(
-        ManagedResourceInstallOptions {
-            manifest_url: manifest_url.to_string(),
-            target_platform: resources::TargetPlatform::current()?,
-        },
-        fake::FakeMailpitRuntimeAdapter::new()?,
-    ))
+pub(crate) fn fake_runtime_catalog(manifest_url: &str) -> Result<RuntimeCatalog, DaemonError> {
+    Ok(RuntimeCatalog::for_manifest(manifest_url)?
+        .with_adapter(fake::FakeMailpitRuntimeAdapter::new()?))
 }
 
 #[cfg(test)]
@@ -2565,51 +2393,30 @@ pub(crate) fn fake_runtime_catalog(
 pub(crate) fn fake_runtime_catalog_with_manifest_client(
     manifest_url: &str,
     client: impl resources::ResourceHttpClient + Send + Sync + 'static,
-) -> Result<ManagedResourceRuntimeCatalog, DaemonError> {
-    let mut catalog = fake_runtime_catalog(manifest_url)?;
-    catalog.http_client = Some(Arc::new(client));
-
-    Ok(catalog)
+) -> Result<RuntimeCatalog, DaemonError> {
+    Ok(RuntimeCatalog::new(manifest_url, client)?
+        .with_adapter(fake::FakeMailpitRuntimeAdapter::new()?))
 }
 
 #[cfg(test)]
 #[doc(hidden)]
 pub(crate) fn fake_unready_runtime_catalog(
     manifest_url: &str,
-) -> Result<ManagedResourceRuntimeCatalog, DaemonError> {
-    Ok(ManagedResourceRuntimeCatalog::with_adapter(
-        ManagedResourceInstallOptions {
-            manifest_url: manifest_url.to_string(),
-            target_platform: resources::TargetPlatform::current()?,
-        },
-        fake::FakeMailpitRuntimeAdapter::unready()?,
-    ))
+) -> Result<RuntimeCatalog, DaemonError> {
+    Ok(RuntimeCatalog::for_manifest(manifest_url)?
+        .with_adapter(fake::FakeMailpitRuntimeAdapter::unready()?))
 }
 
 #[cfg(test)]
 #[doc(hidden)]
-pub(crate) fn rustfs_runtime_catalog(
-    manifest_url: &str,
-) -> Result<ManagedResourceRuntimeCatalog, DaemonError> {
-    Ok(ManagedResourceRuntimeCatalog::with_adapter(
-        ManagedResourceInstallOptions {
-            manifest_url: manifest_url.to_string(),
-            target_platform: resources::TargetPlatform::current()?,
-        },
-        rustfs::RustfsRuntimeAdapter,
-    ))
+pub(crate) fn rustfs_runtime_catalog(manifest_url: &str) -> Result<RuntimeCatalog, DaemonError> {
+    Ok(RuntimeCatalog::for_manifest(manifest_url)?.with_adapter(rustfs::RustfsRuntimeAdapter))
 }
 
 #[cfg(test)]
 #[doc(hidden)]
-pub(crate) fn postgres_runtime_catalog(
-    manifest_url: &str,
-) -> Result<ManagedResourceRuntimeCatalog, DaemonError> {
-    Ok(ManagedResourceRuntimeCatalog::with_adapter(
-        ManagedResourceInstallOptions {
-            manifest_url: manifest_url.to_string(),
-            target_platform: resources::TargetPlatform::current()?,
-        },
+pub(crate) fn postgres_runtime_catalog(manifest_url: &str) -> Result<RuntimeCatalog, DaemonError> {
+    Ok(RuntimeCatalog::for_manifest(manifest_url)?.with_adapter(
         postgres::PostgresRuntimeAdapter::new(resources::TargetPlatform::current()?),
     ))
 }

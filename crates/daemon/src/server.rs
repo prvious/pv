@@ -29,7 +29,7 @@ use crate::jobs::{
     complete_running_background_reconciliation_job, enqueue_background_reconciliation_job,
     record_background_reconciliation_error, run_job, run_startup_reconciliation_job,
 };
-use crate::managed_resources::ManagedResourceRuntimeCatalog;
+use crate::managed_resources::RuntimeCatalog;
 use crate::reconciliation::{EnqueueResult, ReconciliationQueue, ReconciliationScope};
 use crate::structured_log;
 use crate::watcher::{ProjectConfigWatcher, WatchMessage};
@@ -47,7 +47,7 @@ pub(crate) async fn serve(
     paths: PvPaths,
     listener: LocalListener,
     mut shutdown: oneshot::Receiver<()>,
-    runtime_catalog: Option<Arc<ManagedResourceRuntimeCatalog>>,
+    runtime_catalog: Arc<RuntimeCatalog>,
     gateway_listeners: Arc<GatewayListenerHolder>,
     host: HostIntegration,
     (project_config_watcher, watch_messages): (
@@ -73,7 +73,7 @@ pub(crate) async fn serve(
             startup_paths,
             &startup_gateway_listeners,
             startup_queue,
-            startup_runtime_catalog.as_deref(),
+            &startup_runtime_catalog,
             startup_shutdown_receiver,
         )
         .await
@@ -198,7 +198,7 @@ pub(crate) async fn serve(
                                                 &completion_paths,
                                                 &completion_gateway_listeners,
                                                 queued,
-                                                completion_runtime_catalog.as_deref(),
+                                                &completion_runtime_catalog,
                                             )
                                             .await;
                                             let _result = handle_background_reconciliation_result(
@@ -279,7 +279,7 @@ pub(crate) async fn serve(
                                 &task_gateway_listeners,
                                 task_queue,
                                 scope,
-                                task_runtime_catalog.as_deref(),
+                                &task_runtime_catalog,
                                 task_shutdown,
                             )
                             .await;
@@ -383,7 +383,7 @@ async fn run_debounced_reconciliation_job(
     gateway_listeners: &GatewayListenerHolder,
     queue: ReconciliationQueue,
     scope: ReconciliationScope,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    runtime_catalog: &RuntimeCatalog,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), BackgroundReconciliationError> {
     let mut waiting_for_jobs_lock = false;
@@ -534,7 +534,7 @@ async fn handle_connection(
     gateway_listeners: &GatewayListenerHolder,
     queue: ReconciliationQueue,
     stream: LocalStream,
-    runtime_catalog: Option<Arc<ManagedResourceRuntimeCatalog>>,
+    runtime_catalog: Arc<RuntimeCatalog>,
 ) -> Result<(), DaemonError> {
     let mut transport = protocol::transport(stream);
     let request = match read_request_line(&mut transport).await {
@@ -583,7 +583,7 @@ async fn handle_connection(
                 transport,
                 &kind,
                 &scope,
-                runtime_catalog.as_deref(),
+                &runtime_catalog,
             )
             .await
         }
@@ -591,7 +591,7 @@ async fn handle_connection(
             let update_paths = paths.clone();
             let update_catalog = runtime_catalog.clone();
             let update_check_result = tokio::task::spawn_blocking(move || {
-                crate::managed_resources::update_check(update_paths, update_catalog.as_deref())
+                crate::managed_resources::update_check(update_paths, &update_catalog)
             })
             .await?;
             match update_check_result {
@@ -749,7 +749,7 @@ mod tests {
     use crate::health::collect_project_tls_health_scopes;
     use crate::health::{RuntimeRecoveryBackoff, scan_runtime_health};
     use crate::jobs::BackgroundReconciliationError;
-    use crate::managed_resources::ManagedResourceRuntimeCatalog;
+    use crate::managed_resources::RuntimeCatalog;
     use crate::reconciliation::EnqueueResult;
     use crate::reconciliation::{ReconciliationQueue, ReconciliationScope};
     use protocol::transport;
@@ -777,7 +777,7 @@ mod tests {
 
         let scan = scan_runtime_health(
             paths.clone(),
-            Some(Arc::new(ManagedResourceRuntimeCatalog::without_adapters()?)),
+            Arc::new(RuntimeCatalog::without_adapters()?),
             None,
             gateway_listeners.source().ports(),
         )
@@ -903,13 +903,14 @@ mod tests {
         let task_paths = paths.clone();
         let scope = ReconciliationScope::project(project.id)?;
         let (_shutdown_sender, shutdown_receiver) = watch::channel(false);
+        let catalog = RuntimeCatalog::production()?;
         let task = tokio::spawn(async move {
             run_debounced_reconciliation_job(
                 task_paths,
                 &gateway_listeners,
                 ReconciliationQueue::new(),
                 scope,
-                None,
+                &catalog,
                 shutdown_receiver,
             )
             .await
@@ -944,13 +945,14 @@ mod tests {
         let task_paths = paths.clone();
         let scope = ReconciliationScope::project(project.id)?;
         let (shutdown_sender, shutdown_receiver) = watch::channel(false);
+        let catalog = RuntimeCatalog::production()?;
         let task = tokio::spawn(async move {
             run_debounced_reconciliation_job(
                 task_paths,
                 &gateway_listeners,
                 ReconciliationQueue::new(),
                 scope,
-                None,
+                &catalog,
                 shutdown_receiver,
             )
             .await

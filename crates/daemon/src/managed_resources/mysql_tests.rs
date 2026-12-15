@@ -92,8 +92,7 @@ async fn mysql_reconciliation_creates_database_allocation_and_renders_env() -> R
     // A failed import must not stop the allocation that follows it.
     for zones in ["unavailable", "empty", "populated"] {
         admin.fail_time_zone_import(zones == "unavailable").await;
-        crate::project_env::reconcile_project_env_with_catalog(&paths, &project.id, &catalog)
-            .await?;
+        crate::jobs::reconcile_project_env(&paths, &project.id, &catalog).await?;
         operations.push((zones, admin.take_operations().await));
     }
     let snapshot = {

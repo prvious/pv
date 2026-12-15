@@ -28,7 +28,7 @@ use std::future::Future;
 use std::io;
 use std::sync::Arc;
 
-use managed_resources::ManagedResourceRuntimeCatalog;
+use managed_resources::RuntimeCatalog;
 use serde::Serialize;
 use state::{Database, PvPaths, StateError};
 use tokio::runtime::Runtime;
@@ -86,7 +86,7 @@ pub struct RunningDaemon {
 
 impl RunningDaemon {
     pub async fn start(paths: PvPaths, host: HostIntegration) -> Result<Self, DaemonError> {
-        Self::start_with_runtime_catalog(paths, host, None).await
+        Self::start_with_runtime_catalog(paths, host, RuntimeCatalog::production()?).await
     }
 
     #[doc(hidden)]
@@ -94,12 +94,7 @@ impl RunningDaemon {
         paths: PvPaths,
         host: HostIntegration,
     ) -> Result<Self, DaemonError> {
-        Self::start_with_runtime_catalog(
-            paths,
-            host,
-            Some(ManagedResourceRuntimeCatalog::without_adapters()?),
-        )
-        .await
+        Self::start_with_runtime_catalog(paths, host, RuntimeCatalog::without_adapters()?).await
     }
 
     #[doc(hidden)]
@@ -109,23 +104,14 @@ impl RunningDaemon {
         manifest_url: impl Into<String>,
         client: impl resources::ResourceHttpClient + Send + Sync + 'static,
     ) -> Result<Self, DaemonError> {
-        Self::start_with_runtime_catalog(
-            paths,
-            host,
-            Some(
-                ManagedResourceRuntimeCatalog::without_adapters_with_manifest_client(
-                    manifest_url,
-                    client,
-                )?,
-            ),
-        )
-        .await
+        Self::start_with_runtime_catalog(paths, host, RuntimeCatalog::new(manifest_url, client)?)
+            .await
     }
 
     async fn start_with_runtime_catalog(
         paths: PvPaths,
         host: HostIntegration,
-        runtime_catalog: Option<ManagedResourceRuntimeCatalog>,
+        runtime_catalog: RuntimeCatalog,
     ) -> Result<Self, DaemonError> {
         let _runtime_lifecycle_lock = state::RuntimeLifecycleLock::acquire_shared(&paths)?;
         match Self::start_with_runtime_catalog_inner(paths.clone(), host, runtime_catalog).await {
@@ -141,7 +127,7 @@ impl RunningDaemon {
     async fn start_with_runtime_catalog_inner(
         paths: PvPaths,
         host: HostIntegration,
-        runtime_catalog: Option<ManagedResourceRuntimeCatalog>,
+        runtime_catalog: RuntimeCatalog,
     ) -> Result<Self, DaemonError> {
         runtime_stop::require_previous_daemon_exited(&paths)?;
         let mut database = Database::open(&paths)?;
@@ -170,7 +156,7 @@ impl RunningDaemon {
         structured_log::daemon_started(&paths);
         let (shutdown, shutdown_receiver) = oneshot::channel();
         let server_paths = paths.clone();
-        let runtime_catalog = runtime_catalog.map(Arc::new);
+        let runtime_catalog = Arc::new(runtime_catalog);
         let task = tokio::spawn(async move {
             // Held open so no other connection closes last while the daemon runs. The last close
             // checkpoints the WAL under an exclusive lock, and a slow fsync there outlasts other
@@ -270,7 +256,7 @@ pub fn run_blocking(paths: PvPaths, host: HostIntegration) -> Result<(), DaemonE
     let runtime = build_runtime()?;
 
     runtime.block_on(async {
-        let daemon = RunningDaemon::start_with_runtime_catalog(paths.clone(), host, None).await?;
+        let daemon = RunningDaemon::start(paths.clone(), host).await?;
         let daemon = publish_started_daemon(&paths, daemon).await?;
         drop(admission.take());
         // Keep the identity record through runtime teardown and OS process exit.
@@ -506,13 +492,7 @@ mod tests {
         let paths = PvPaths::for_home(tempdir.path().join("home"));
         state::fs::ensure_layout(&paths)?;
         state::fs::ensure_user_dir(&paths.daemon_process_record())?;
-        let error = match RunningDaemon::start_with_runtime_catalog(
-            paths.clone(),
-            test_host()?,
-            None,
-        )
-        .await
-        {
+        let error = match RunningDaemon::start(paths.clone(), test_host()?).await {
             Ok(daemon) => {
                 daemon.shutdown().await?;
                 return Err(anyhow::anyhow!("startup unexpectedly succeeded"));

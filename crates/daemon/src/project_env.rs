@@ -22,7 +22,7 @@ use state::{
 use crate::DaemonError;
 
 use crate::hooks::DaemonHooks;
-use crate::managed_resources::ManagedResourceRuntimeCatalog;
+use crate::managed_resources::RuntimeCatalog;
 use crate::structured_log;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -192,20 +192,10 @@ impl ProjectEnvReconciliationSummary {
     }
 }
 
-/// Applies one Project the way a Project job does: record its requirements, install them, then
-/// complete the staged apply.
-#[cfg(test)]
-pub(crate) async fn reconcile_project_env(
-    paths: &PvPaths,
-    project_id: &str,
-) -> Result<ProjectEnvReconciliationSummary, DaemonError> {
-    crate::jobs::reconcile_project_env_and_missing_resources(paths, project_id, None).await
-}
-
 pub(crate) async fn reconcile_project_env_with_runtime_catalog(
     paths: &PvPaths,
     project_id: &str,
-    catalog: Option<&ManagedResourceRuntimeCatalog>,
+    catalog: &RuntimeCatalog,
     discovered_demand: Option<&ProjectDemand>,
     demanded_tracks: &BTreeSet<DemandedResourceTrack>,
     options: ProjectApplyOptions<'_>,
@@ -326,16 +316,6 @@ pub(crate) fn reconcile_project_env_from_persisted_state(
             Err(reconciliation)
         }
     }
-}
-
-/// [`reconcile_project_env`] with a runtime catalog.
-#[cfg(test)]
-pub(crate) async fn reconcile_project_env_with_catalog(
-    paths: &PvPaths,
-    project_id: &str,
-    catalog: &ManagedResourceRuntimeCatalog,
-) -> Result<ProjectEnvReconciliationSummary, DaemonError> {
-    crate::jobs::reconcile_project_env_and_missing_resources(paths, project_id, Some(catalog)).await
 }
 
 pub(crate) fn validate_project_config_for_gateway(
@@ -480,7 +460,7 @@ async fn reconcile_loaded_project(
     paths: &PvPaths,
     database: &mut Database,
     project: &ProjectRecord,
-    catalog: Option<&ManagedResourceRuntimeCatalog>,
+    catalog: &RuntimeCatalog,
     discovered_demand: Option<&ProjectDemand>,
     demanded_tracks: &BTreeSet<DemandedResourceTrack>,
     options: ProjectApplyOptions<'_>,
@@ -598,26 +578,15 @@ async fn reconcile_loaded_project(
             }
             apply_project_resource_plan(database, &candidate_project.id, &plan)?;
 
-            if let Some(catalog) = catalog {
-                crate::managed_resources::reconcile_project_resources_with_catalog(
-                    paths,
-                    database,
-                    &candidate_project,
-                    &plan,
-                    catalog,
-                    demanded_tracks,
-                )
-                .await?;
-            } else {
-                crate::managed_resources::reconcile_project_resources(
-                    paths,
-                    database,
-                    &candidate_project,
-                    &plan,
-                    demanded_tracks,
-                )
-                .await?;
-            }
+            crate::managed_resources::reconcile_project_resources(
+                paths,
+                database,
+                &candidate_project,
+                &plan,
+                catalog,
+                demanded_tracks,
+            )
+            .await?;
         }
 
         let runtime_warnings = resolved_php_runtime
@@ -1020,17 +989,8 @@ pub fn resolve_project_php_extensions(
 fn ensure_planned_artifacts_installed(
     database: &Database,
     plan: &ProjectResourcePlan,
-    runtime_catalog: Option<&ManagedResourceRuntimeCatalog>,
+    catalog: &RuntimeCatalog,
 ) -> Result<(), DaemonError> {
-    let production_catalog;
-    let catalog = match runtime_catalog {
-        Some(catalog) => catalog,
-        None => {
-            production_catalog = ManagedResourceRuntimeCatalog::production()?;
-            &production_catalog
-        }
-    };
-
     for resource in &plan.resources {
         if !catalog.has_adapter(&resource.resource_name) {
             continue;
