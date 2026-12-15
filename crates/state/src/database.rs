@@ -318,10 +318,14 @@ pub struct ManagedResourceTrackRecord {
 }
 
 impl ManagedResourceTrackRecord {
+    pub fn key(&self) -> (&str, &str) {
+        (&self.resource_name, &self.track)
+    }
+
     pub fn find<'a>(tracks: &'a [Self], resource_name: &str, track: &str) -> Option<&'a Self> {
         tracks
             .iter()
-            .find(|record| record.resource_name == resource_name && record.track == track)
+            .find(|record| record.key() == (resource_name, track))
     }
 
     pub fn has_desired_artifact(&self) -> bool {
@@ -530,7 +534,7 @@ impl std::fmt::Display for ResourceTrack {
 }
 
 impl ResourceTrack {
-    fn key(&self) -> (&str, &str) {
+    pub fn key(&self) -> (&str, &str) {
         (&self.resource_name, &self.track)
     }
 

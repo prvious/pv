@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use platform::clock;
-use state::{Database, JobRecord, JobsLock, PvPaths};
+use state::{Database, JobRecord, JobsLock, PvPaths, ResourceTrack};
 use thiserror::Error;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -13,22 +13,24 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use crate::hooks::DaemonHooks;
 use crate::structured_log;
 use crate::watcher::ProjectConfigWatcher;
-use crate::{DaemonError, Result};
+use crate::{DaemonError, Result as DaemonResult};
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum ReconciliationScope {
     System,
-    Project {
-        id: ReconciliationScopeComponent,
-    },
-    Resource {
-        name: ReconciliationScopeComponent,
-        track: ReconciliationScopeComponent,
-    },
+    Project(ScopeValue<String>),
+    Resource(ScopeValue<ResourceTrack>),
 }
 
+/// Only the scope constructors can admit a value into the queue.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct ReconciliationScopeComponent(String);
+pub struct ScopeValue<T>(T);
+
+impl<T> ScopeValue<T> {
+    pub(crate) fn get(&self) -> &T {
+        &self.0
+    }
+}
 
 pub(crate) enum EnqueueResult {
     Queued(QueuedReconciliation),
@@ -50,7 +52,7 @@ pub(crate) enum QueueRequest {
 }
 
 impl QueueRequest {
-    pub(crate) fn foreground(kind: &str, scope: &str) -> std::result::Result<Self, String> {
+    pub(crate) fn foreground(kind: &str, scope: &str) -> Result<Self, String> {
         match (kind, scope) {
             ("reconcile", _) => scope
                 .parse()
@@ -61,10 +63,14 @@ impl QueueRequest {
                 "invalid update scope `{scope:.256}`; expected `system`"
             )),
             ("restart", _) => {
-                if let Ok(resource) = scope.parse()
-                    && matches!(&resource, ReconciliationScope::Resource { name, .. } if matches!(name.as_str(), "postgres" | "mysql" | "redis" | "mailpit" | "rustfs" | "php"))
+                if let Ok(scope) = scope.parse()
+                    && let ReconciliationScope::Resource(resource) = &scope
+                    && matches!(
+                        resource.0.resource_name.as_str(),
+                        "postgres" | "mysql" | "redis" | "mailpit" | "rustfs" | "php"
+                    )
                 {
-                    return Ok(Self::RestartResource(resource));
+                    return Ok(Self::RestartResource(scope));
                 }
                 Err(format!(
                     "unsupported daemon job `{kind}` with scope `{scope:.256}`"
@@ -181,7 +187,7 @@ impl ReconciliationQueue {
         }
     }
 
-    pub(crate) fn enqueue(self: &Arc<Self>, request: QueueRequest) -> Result<EnqueueResult> {
+    pub(crate) fn enqueue(self: &Arc<Self>, request: QueueRequest) -> DaemonResult<EnqueueResult> {
         self.enqueue_with(request, |kind, scope| {
             Ok(Database::open(&self.paths)?.start_job(kind, scope)?)
         })
@@ -190,8 +196,8 @@ impl ReconciliationQueue {
     pub(crate) fn enqueue_with(
         self: &Arc<Self>,
         request: QueueRequest,
-        create_job: impl FnOnce(&str, &str) -> Result<JobRecord>,
-    ) -> Result<EnqueueResult> {
+        create_job: impl FnOnce(&str, &str) -> DaemonResult<JobRecord>,
+    ) -> DaemonResult<EnqueueResult> {
         let mut state = self.state();
         // A running reconciliation may have read stale inputs, so keep one trailing job.
         // Coalesce active restarts too, so a duplicate cannot restart the same service twice.
@@ -365,29 +371,29 @@ impl ReconciliationJob {
 }
 
 impl ReconciliationScope {
-    pub fn project(
-        id: impl Into<String>,
-    ) -> std::result::Result<Self, ReconciliationScopeParseError> {
-        let id = ReconciliationScopeComponent(id.into());
-        id.check("id", 2, || format!("project:{id}"))?;
-        Ok(Self::Project { id })
+    pub fn project(id: impl Into<String>) -> Result<Self, ReconciliationScopeParseError> {
+        let id = id.into();
+        ReconciliationScopeParseError::check(&id, "id", 2, || format!("project:{id}"))?;
+        Ok(Self::Project(ScopeValue(id)))
     }
 
     pub fn resource(
         name: impl Into<String>,
         track: impl Into<String>,
-    ) -> std::result::Result<Self, ReconciliationScopeParseError> {
-        let name = ReconciliationScopeComponent(name.into());
-        let track = ReconciliationScopeComponent(track.into());
+    ) -> Result<Self, ReconciliationScopeParseError> {
+        let resource = ResourceTrack::new(name, track);
+        let (name, track) = resource.key();
         let scope = || format!("resource:{name}:{track}");
-        name.check("name", 3, scope)?;
-        track.check("track", 3, scope)?;
-        Ok(Self::Resource { name, track })
+        ReconciliationScopeParseError::check(name, "name", 3, scope)?;
+        ReconciliationScopeParseError::check(track, "track", 3, scope)?;
+        Ok(Self::Resource(ScopeValue(resource)))
     }
 
     pub(crate) fn effective(&self) -> &Self {
         match self {
-            Self::Resource { name, .. } if matches!(name.as_str(), "php" | "frankenphp") => {
+            Self::Resource(ScopeValue(resource))
+                if matches!(resource.resource_name.as_str(), "php" | "frankenphp") =>
+            {
                 &Self::System
             }
             scope => scope,
@@ -395,34 +401,25 @@ impl ReconciliationScope {
     }
 }
 
-impl ReconciliationScopeComponent {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
+impl ReconciliationScopeParseError {
     fn check(
-        &self,
+        value: &str,
         component: &'static str,
         expected: usize,
         scope: impl FnOnce() -> String,
-    ) -> std::result::Result<(), ReconciliationScopeParseError> {
-        if self.0.is_empty() {
-            return Err(ReconciliationScopeParseError::EmptyComponent {
+    ) -> Result<(), Self> {
+        if value.is_empty() {
+            return Err(Self::EmptyComponent {
                 scope: scope(),
                 component,
             });
         }
-        if self.0.contains(':') {
-            return Err(ReconciliationScopeParseError::wrong_count(
-                scope(),
-                expected,
-            ));
+        if value.contains(':') {
+            return Err(Self::wrong_count(scope(), expected));
         }
         Ok(())
     }
-}
 
-impl ReconciliationScopeParseError {
     fn wrong_count(scope: String, expected: usize) -> Self {
         Self::InvalidComponentCount {
             actual: scope.split(':').count(),
@@ -432,18 +429,15 @@ impl ReconciliationScopeParseError {
     }
 }
 
-impl fmt::Display for ReconciliationScopeComponent {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
 impl fmt::Display for ReconciliationScope {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::System => formatter.write_str("system"),
-            Self::Project { id } => write!(formatter, "project:{id}"),
-            Self::Resource { name, track } => write!(formatter, "resource:{name}:{track}"),
+            Self::Project(ScopeValue(id)) => write!(formatter, "project:{id}"),
+            Self::Resource(ScopeValue(resource)) => {
+                let (name, track) = resource.key();
+                write!(formatter, "resource:{name}:{track}")
+            }
         }
     }
 }
@@ -451,7 +445,7 @@ impl fmt::Display for ReconciliationScope {
 impl FromStr for ReconciliationScope {
     type Err = ReconciliationScopeParseError;
 
-    fn from_str(scope: &str) -> std::result::Result<Self, Self::Err> {
+    fn from_str(scope: &str) -> Result<Self, Self::Err> {
         let mut parts = scope.split(':');
         match (parts.next(), parts.next(), parts.next()) {
             (Some("system"), None, _) => Ok(Self::System),
@@ -615,7 +609,7 @@ pub(crate) mod tests {
 
     #[test]
     fn scope_parser_and_constructors_reject_ambiguous_components() {
-        let parse = |scope: &str| scope.parse::<ReconciliationScope>();
+        let parse = str::parse::<ReconciliationScope>;
         assert_debug_snapshot!([
             parse("resource:mysql:8.4"),
             parse("project:"),

@@ -16,10 +16,9 @@ use crate::{
     DaemonError, ProcessSpec, ReadinessCheck,
     jobs::tests::{background_job, download_progress, reconcile_project_env},
     managed_resources::{
-        MailpitRuntimeAdapter, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext,
-        RESOURCE_READINESS_TIMEOUT, RESOURCE_STARTUP_TIMEOUT, RESOURCE_STOP_GRACE_PERIOD,
-        RuntimeCatalog, clean_up_removed_allocations,
-        install_missing_desired_resource_tracks_blocking,
+        InstallPlan, InstallScope, MailpitRuntimeAdapter, ManagedResourceRuntimeAdapter,
+        ManagedResourceRuntimeContext, RESOURCE_READINESS_TIMEOUT, RESOURCE_STARTUP_TIMEOUT,
+        RESOURCE_STOP_GRACE_PERIOD, RuntimeCatalog, clean_up_removed_allocations,
         mysql_tests::{RecordingMysqlAdmin, seed_mysql_fixture_artifact},
         reconcile_persisted_resource_track, reconcile_project_resources,
         reconcile_system_resources,
@@ -712,8 +711,7 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
         let (_, failures) = reconcile_persisted_resource_track(
             &paths,
             &mut database,
-            name,
-            track,
+            &ResourceTrack::new(name, track),
             &catalog,
             &[project],
             download_progress(&paths),
@@ -1314,18 +1312,13 @@ fn setup_default_download_failures_follow_original_plan_order() -> Result<()> {
     // MySQL 9.9 fails selection before the other tracks fail to download.
     let mut tracks = fixtures.map(setup_key).to_vec();
     tracks.push(("mysql", "9.9"));
-    let (catalog, installs) = setup_plan(&paths, &tracks)?;
+    let (catalog, plan) = setup_plan(&paths, &tracks)?;
     let mut client = ScriptedClient::default().with_text(&manifest);
     for _ in &fixtures {
         client = client.with_download_status(404);
     }
     let progress = download_progress(&paths);
-    let result = install_missing_desired_resource_tracks_blocking(
-        catalog.commands(paths.clone()),
-        &client,
-        installs,
-        progress.clone(),
-    );
+    let result = plan.apply_blocking(catalog.commands(paths.clone()), &client, progress.clone());
     let Err(DaemonError::ManagedResourceDefaultInstallFailures { failures }) = result else {
         bail!("expected setup default download failures");
     };
@@ -1368,16 +1361,12 @@ fn setup_plan_keeps_unsupported_tracks_and_only_fetches_a_manifest_for_supported
 {
     let run = |tracks: &[(&str, &str)], requests| -> Result<DaemonError> {
         let (_tempdir, paths) = test_home()?;
-        let (catalog, installs) = setup_plan(&paths, tracks)?;
+        let (catalog, plan) = setup_plan(&paths, tracks)?;
         let client = ScriptedClient::default();
         let progress = download_progress(&paths);
-        let error = install_missing_desired_resource_tracks_blocking(
-            catalog.commands(paths),
-            &client,
-            installs,
-            progress,
-        )
-        .unwrap_err();
+        let error = plan
+            .apply_blocking(catalog.commands(paths), &client, progress)
+            .unwrap_err();
         assert_eq!(client.text_request_count(), requests);
         assert_eq!(client.byte_request_count(), 0);
         Ok(error)
@@ -2069,24 +2058,21 @@ mailpit:
 
 #[tokio::test]
 async fn system_reconciliation_preserves_removed_demanded_tracks() -> Result<()> {
-    for (resource_name, demanded_resource) in [
-        ("mailpit", "mailpit"),
-        ("php", "frankenphp"),
-        ("frankenphp", "php"),
+    let track = |name| ResourceTrack::new(name, "1.0");
+    let pair = ["php", "frankenphp"].map(track);
+    for (removed, demanded, reported) in [
+        (vec![track("mailpit")], vec![track("mailpit")], "mailpit"),
+        (vec![track("php")], vec![track("frankenphp")], "php"),
+        (vec![track("frankenphp")], vec![track("php")], "frankenphp"),
+        (pair.to_vec(), pair.to_vec(), "frankenphp"),
     ] {
         let (_tempdir, paths) = test_home()?;
         cache_setup_defaults(&paths, &[DEFAULT_CADDY])?;
         let mut database = Database::open(&paths)?;
-        let before = database
-            .record_managed_resource_tracks_removal_intent(
-                &[ResourceTrack::new(resource_name, "1.0")],
-                false,
-                true,
-            )?
-            .pop()
-            .unwrap();
+        let before =
+            database.record_managed_resource_tracks_removal_intent(&removed, false, true)?;
         let catalog = RuntimeCatalog::without_adapters()?.with_adapter(MailpitRuntimeAdapter);
-        let demands = BTreeSet::from([ResourceTrack::new(demanded_resource, "1.0")]);
+        let demands = BTreeSet::from_iter(demanded);
 
         let result =
             reconcile_system_resources(&paths, &catalog, &demands, download_progress(&paths)).await;
@@ -2094,12 +2080,14 @@ async fn system_reconciliation_preserves_removed_demanded_tracks() -> Result<()>
         assert!(matches!(
             result,
             Err(DaemonError::ManagedResourceTrackRemoved { resource, track })
-                if resource == resource_name && track == "1.0"
+                if resource == reported && track == "1.0"
         ));
-        assert_eq!(
-            database.managed_resource_track(resource_name, "1.0")?,
-            before
-        );
+        for record in before {
+            assert_eq!(
+                database.managed_resource_track(&record.resource_name, &record.track)?,
+                record
+            );
+        }
         assert!(database.assigned_ports()?.is_empty());
         assert!(database.runtime_observed_states()?.is_empty());
         let caddy = database.managed_resource_track("caddy", "2")?;
@@ -2372,8 +2360,7 @@ async fn reconcile_track(
     let (_, failures) = reconcile_persisted_resource_track(
         paths,
         &mut database,
-        name,
-        track,
+        &ResourceTrack::new(name, track),
         catalog,
         &projects,
         download_progress(paths),
@@ -2587,14 +2574,11 @@ fn desired_setup_tracks(paths: &PvPaths, tracks: &[(&str, &str)]) -> Result<Data
     Ok(database)
 }
 
-fn setup_plan(
-    paths: &PvPaths,
-    tracks: &[(&str, &str)],
-) -> Result<(RuntimeCatalog, super::DesiredResourceInstallPlan)> {
+fn setup_plan(paths: &PvPaths, tracks: &[(&str, &str)]) -> Result<(RuntimeCatalog, InstallPlan)> {
     let database = desired_setup_tracks(paths, tracks)?;
     let mut catalog = RuntimeCatalog::production()?;
     catalog.manifest_url = MANIFEST_URL.to_owned();
-    let installs = super::missing_desired_resource_installs(&database, &catalog, BTreeSet::new())?;
+    let installs = InstallScope::System.plan(&database, &catalog, BTreeSet::new())?;
     Ok((catalog, installs))
 }
 
@@ -2612,7 +2596,7 @@ fn assert_setup_installs(
     let tracks = database.managed_resource_tracks()?;
     assert_eq!(tracks.len(), installed.len() + pending.len(), "{tracks:?}");
     for track in tracks {
-        let key = (track.resource_name.as_str(), track.track.as_str());
+        let key = track.key();
         assert_eq!(
             track.desired_state,
             ManagedResourceDesiredState::Installed,

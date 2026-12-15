@@ -257,7 +257,7 @@ async fn reconcile_project(
             let required = plan
                 .iter()
                 .filter(|(resource, _)| catalog.has_adapter(&resource.resource_name))
-                .map(|(resource, _)| (resource.resource_name.as_str(), resource.track.as_str()));
+                .map(|(resource, _)| resource.key());
             require_project_artifacts(database, required).map_err(installation_failure)?;
             // The shims run standalone PHP, so their overlay names the standalone build's modules.
             if let Some(runtime) = &php_runtime

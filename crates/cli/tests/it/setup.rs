@@ -1267,7 +1267,7 @@ fn assert_setup_tracks(paths: &PvPaths, expected: &[(&str, &str)]) -> anyhow::Re
                 ManagedResourceDesiredState::Installed,
                 "{record:?}"
             );
-            (record.resource_name.as_str(), record.track.as_str())
+            record.key()
         })
         .collect::<Vec<_>>();
     assert_eq!(tracks, expected);

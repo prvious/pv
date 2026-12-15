@@ -28,6 +28,7 @@ use state::{
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 
+use self::ProjectGatewayOutcome::{Evaluated, PromoteSystem, Unchanged};
 use self::RuntimeTransactionError::{PreservePending, Rollback};
 use crate::gateway_config::{
     ConfigEntry, GATEWAY_HEALTH_HOSTNAME, GATEWAY_HEALTH_RESPONSE, GATEWAY_HTTPS_LISTENER,
@@ -44,7 +45,7 @@ use crate::project_env::{
 use crate::structured_log::{
     self, PhaseOutcome, ReconciliationPhase, ReconciliationPhaseLog, usize_as_u64,
 };
-use crate::supervisor::ConfigUpdate::{Applied, Pending, Restored};
+use crate::supervisor::ConfigUpdate::{self, Applied, Pending, Restored};
 use crate::supervisor::{
     ManagedProcess, READINESS_PROBE_TIMEOUT, RUNTIME_READINESS_CONCURRENCY_LIMIT,
     RecordedConfigFingerprint, runtime_exited_before_readiness_error,
@@ -123,11 +124,9 @@ impl RuntimeProject {
 }
 
 #[derive(Debug)]
-pub enum ProjectGatewayReconciliationOutcome {
-    Reconciled {
-        summary: String,
-        gateway_evaluated: bool,
-    },
+pub enum ProjectGatewayOutcome {
+    Evaluated(String),
+    Unchanged(&'static str),
     PromoteSystem,
 }
 
@@ -170,45 +169,52 @@ pub async fn reconcile_project_gateway_runtimes(
     listeners: &GatewayListenerHolder,
     project_id: &str,
     phase_log: &ReconciliationPhaseLog,
-) -> Result<ProjectGatewayReconciliationOutcome> {
+) -> Result<ProjectGatewayOutcome> {
     let Some(gateway_spec) = installed_gateway_spec(paths)? else {
-        let JobSuccess { summary, .. } =
-            reconcile_gateway_runtimes(paths, listeners, phase_log).await?;
-
-        return Ok(ProjectGatewayReconciliationOutcome::Reconciled {
-            summary,
-            gateway_evaluated: true,
-        });
+        let gateway = reconcile_gateway_runtimes(paths, listeners, phase_log).await?;
+        return Ok(Evaluated(gateway.summary));
     };
     let Some(mut targeted) = plan_gateway_projects(paths, GatewayScope::Project(project_id))
         .map_err(|error| record_primary_error(paths, RuntimeSubject::Gateway, error))?
     else {
-        return Ok(ProjectGatewayReconciliationOutcome::PromoteSystem);
+        return Ok(PromoteSystem);
     };
     let Some(target_active_impact) =
         verified_active_project_gateway_impact(paths, &gateway_spec, &targeted, project_id)?
     else {
-        return Ok(ProjectGatewayReconciliationOutcome::PromoteSystem);
+        return Ok(PromoteSystem);
     };
     if failed_worker_outside_target(paths, &target_active_impact)? {
-        return Ok(ProjectGatewayReconciliationOutcome::PromoteSystem);
+        return Ok(PromoteSystem);
     }
     if !target_active_impact.gateway_required {
         let readiness = gateway_readiness_plan(paths, listeners.source());
         if !readiness.check.is_ready(&READINESS_PROBE_TIMEOUT).await {
-            return Ok(ProjectGatewayReconciliationOutcome::PromoteSystem);
+            return Ok(PromoteSystem);
         }
         record_runtime_reconciled(paths, RuntimeSubject::Gateway)?;
 
-        return Ok(skipped_project_gateway_outcome(phase_log));
+        phase_log.skipped(
+            ReconciliationPhase::Workers,
+            "target_project",
+            &[("worker_count", 0), ("project_count", 0)],
+        );
+        phase_log.skipped(
+            ReconciliationPhase::Gateway,
+            "target_project",
+            &[("project_count", 0)],
+        );
+        return Ok(Unchanged(
+            "Gateway runtime unchanged; Project has no route changes",
+        ));
     }
     if !complete_targeted_runtime_plan(paths, project_id, &mut targeted)? {
-        return Ok(ProjectGatewayReconciliationOutcome::PromoteSystem);
+        return Ok(PromoteSystem);
     }
     let Some(active_impact) =
         verified_active_project_gateway_impact(paths, &gateway_spec, &targeted, project_id)?
     else {
-        return Ok(ProjectGatewayReconciliationOutcome::PromoteSystem);
+        return Ok(PromoteSystem);
     };
     let worker_timer = phase_log.start(ReconciliationPhase::Workers, "target_project");
 
@@ -268,15 +274,10 @@ pub async fn reconcile_project_gateway_runtimes(
         ],
     );
 
-    let summary = if gateway_required {
-        GATEWAY_RUNTIME_RECONCILED.to_owned()
+    Ok(if gateway_required {
+        Evaluated(GATEWAY_RUNTIME_RECONCILED.to_owned())
     } else {
-        "Gateway runtime unchanged; Project has no routes".to_owned()
-    };
-
-    Ok(ProjectGatewayReconciliationOutcome::Reconciled {
-        summary,
-        gateway_evaluated: gateway_required,
+        Unchanged("Gateway runtime unchanged; Project has no routes")
     })
 }
 
@@ -705,13 +706,13 @@ async fn restart_php_worker(
     })?;
     // Restart from the existing worker config, keeping the routes already pointed at it.
     let fingerprint = runtime_config_fingerprint(&config.root, &config.fragments);
-    start_runtime(
+    RuntimeActivation {
         paths,
-        &spec,
-        &worker_readiness_plan(paths, &worker),
-        &fingerprint,
-        None,
-    )
+        spec: &spec,
+        readiness: &worker_readiness_plan(paths, &worker),
+        fingerprint: &fingerprint,
+    }
+    .start(None)
     .await
     .map_err(|failure| match failure {
         Rollback { error, .. } | PreservePending(error) => error,
@@ -1386,25 +1387,6 @@ fn complete_targeted_runtime_plan(
     Ok(true)
 }
 
-fn skipped_project_gateway_outcome(
-    phase_log: &ReconciliationPhaseLog,
-) -> ProjectGatewayReconciliationOutcome {
-    phase_log.skipped(
-        ReconciliationPhase::Workers,
-        "target_project",
-        &[("worker_count", 0), ("project_count", 0)],
-    );
-    phase_log.skipped(
-        ReconciliationPhase::Gateway,
-        "target_project",
-        &[("project_count", 0)],
-    );
-    ProjectGatewayReconciliationOutcome::Reconciled {
-        summary: "Gateway runtime unchanged; Project has no route changes".to_owned(),
-        gateway_evaluated: false,
-    }
-}
-
 fn verified_active_project_gateway_impact<'a>(
     paths: &PvPaths,
     gateway_spec: &ProcessSpec,
@@ -2060,6 +2042,12 @@ async fn reconcile_runtime(
     }
 
     let promoted = promote_runtime_config_tree(paths, &spec, &desired).await?;
+    let activation = RuntimeActivation {
+        paths,
+        spec: &spec,
+        readiness: &readiness,
+        fingerprint: &desired.fingerprint,
+    };
     let mut previous_fingerprint = None;
     let result = match supervisor::verify_ownership(paths, &spec) {
         Ok(Some(runtime))
@@ -2069,18 +2057,9 @@ async fn reconcile_runtime(
                 }) =>
         {
             previous_fingerprint = runtime.applied_config_fingerprint().map(str::to_owned);
-            reload_runtime(paths, &spec, &readiness, &desired.fingerprint).await
+            activation.reload().await
         }
-        Ok(_) => {
-            start_runtime(
-                paths,
-                &spec,
-                &readiness,
-                &desired.fingerprint,
-                gateway_listeners,
-            )
-            .await
-        }
+        Ok(_) => activation.start(gateway_listeners).await,
         Err(error) => Err(error.into()),
     };
 
@@ -2095,9 +2074,7 @@ async fn reconcile_runtime(
             let rollback = promoted.rollback().and_then(|()| {
                 if restore_marker {
                     // A rejected or undelivered load leaves Caddy on its previous config.
-                    let recorded =
-                        Restored(previous_fingerprint.as_deref()).record(paths, &spec)?;
-                    require_owned(&spec, recorded)?;
+                    activation.record(Restored(previous_fingerprint.as_deref()))?;
                 }
                 Ok(())
             });
@@ -2124,189 +2101,160 @@ fn runtime_config_uses_admin_endpoint(config: &str, endpoint: &Utf8Path) -> bool
     config.lines().any(|line| line.trim() == expected)
 }
 
-async fn load_runtime_config(
-    admin_endpoint: &Utf8Path,
-    content: Vec<u8>,
-) -> std::result::Result<(), RuntimeTransactionError> {
-    match load_caddyfile(admin_endpoint, content).await {
-        Ok(()) => Ok(()),
-        Err(
-            error @ CaddyAdminError::RequestOutcomeUnknown {
-                operation: CaddyAdminOperation::Load,
-                ..
-            },
-        ) => Err(PreservePending(error.into())),
-        Err(error) => Err(Rollback {
-            error: error.into(),
-            restore_marker: true,
-        }),
-    }
+struct RuntimeActivation<'a> {
+    paths: &'a PvPaths,
+    spec: &'a ProcessSpec,
+    readiness: &'a RuntimeReadinessPlan,
+    fingerprint: &'a str,
 }
 
-async fn reload_runtime(
-    paths: &PvPaths,
-    spec: &ProcessSpec,
-    readiness: &RuntimeReadinessPlan,
-    desired_fingerprint: &str,
-) -> std::result::Result<(), RuntimeTransactionError> {
-    require_owned(spec, supervisor::verify_ownership(paths, spec)?.is_some())?;
-    let active_content =
-        pv_fs::read_bytes(&spec.config_path).map_err(|error| DaemonError::from(error.source))?;
-    require_owned(spec, Pending(desired_fingerprint).record(paths, spec)?)?;
-    load_runtime_config(&readiness.admin_endpoint, active_content).await?;
-    verify_runtime_ownership(paths, spec).map_err(PreservePending)?;
+type ActivationResult = std::result::Result<(), RuntimeTransactionError>;
 
-    // Caddy ignores an identical /load. If the accepted config is unready, preserve the
-    // pending marker so the next reconciliation replaces this runtime.
-    readiness
-        .check
-        .wait_while(
-            &RUNTIME_RELOAD_READINESS_TIMEOUT,
-            || verify_runtime_ownership(paths, spec),
-            |check| format!("{check:?}"),
-        )
-        .await
-        .map_err(PreservePending)?;
-    verify_runtime_ownership(paths, spec).map_err(PreservePending)?;
-    record_applied_runtime_config(paths, spec, desired_fingerprint)
-}
-
-async fn start_runtime(
-    paths: &PvPaths,
-    spec: &ProcessSpec,
-    readiness: &RuntimeReadinessPlan,
-    desired_fingerprint: &str,
-    gateway_listeners: Option<&GatewayListenerHolder>,
-) -> std::result::Result<(), RuntimeTransactionError> {
-    // Whatever monitor the subject still has, including one a cancelled start left with no record.
-    let stopped_own_runtime = supervisor::stop_subject(paths, &spec.metadata_path).await?;
-    // The Gateway's listeners are verified PV sockets, so only a worker's port can be foreign.
-    if gateway_listeners.is_none()
-        && !stopped_own_runtime
-        && foreign_listener_is_ready(&readiness.check).await
-    {
-        return Err(DaemonError::unexpected(format!(
-            "runtime `{}` is listening but no PV-owned process could be verified",
-            spec.name
-        ))
-        .into());
+impl RuntimeActivation<'_> {
+    fn record(&self, update: ConfigUpdate<'_>) -> Result<()> {
+        require_owned(self.spec, update.record(self.paths, self.spec)?)
     }
 
-    fs::remove_file_if_exists(&readiness.admin_endpoint).map_err(DaemonError::from)?;
-    let process = match gateway_listeners {
-        // Bound only now, once the previous Gateway has released the ports.
-        Some(holder) => {
-            let listeners = holder.for_start()?;
-            supervisor::start_gateway(paths, spec, &listeners).await?
-        }
-        None => supervisor::start(paths, spec).await?,
-    };
-    let ready = async {
-        if !Pending(desired_fingerprint).record(paths, spec)? {
-            // A runtime that exits right after it starts is no longer PV's to mark.
-            return Err(if process.has_exited()? {
-                runtime_exited_before_readiness_error(&spec.name)
-            } else {
-                CaddyAdminError::runtime_ownership_changed(&spec.name).into()
+    fn commit(&self) -> ActivationResult {
+        self.record(Applied(self.fingerprint))
+            .map_err(PreservePending)
+    }
+
+    async fn reload(&self) -> ActivationResult {
+        let (paths, spec) = (self.paths, self.spec);
+        require_owned(spec, supervisor::verify_ownership(paths, spec)?.is_some())?;
+        let content = pv_fs::read_bytes(&spec.config_path)
+            .map_err(|error| DaemonError::from(error.source))?;
+        self.record(Pending(self.fingerprint))?;
+        if let Err(error) = load_caddyfile(&self.readiness.admin_endpoint, content).await {
+            return Err(match error {
+                CaddyAdminError::RequestOutcomeUnknown {
+                    operation: CaddyAdminOperation::Load,
+                    ..
+                } => PreservePending(error.into()),
+                _ => Rollback {
+                    error: error.into(),
+                    restore_marker: true,
+                },
             });
         }
-        wait_for_fresh_runtime(paths, spec, readiness, &process)
+        // Caddy ignores an identical /load. An accepted but unready config must be
+        // replaced on the next reconciliation, even if ownership changes.
+        self.verify().map_err(PreservePending)?;
+        self.wait_for_service(&RUNTIME_RELOAD_READINESS_TIMEOUT)
             .await
-            .inspect_err(|error| {
+            .map_err(PreservePending)?;
+        self.verify().map_err(PreservePending)?;
+        self.commit()
+    }
+
+    async fn start(&self, gateway_listeners: Option<&GatewayListenerHolder>) -> ActivationResult {
+        let (paths, spec, readiness) = (self.paths, self.spec, self.readiness);
+        // Whatever monitor the subject still has, including one a cancelled start left with no record.
+        let stopped_own_runtime = supervisor::stop_subject(paths, &spec.metadata_path).await?;
+        // The Gateway's listeners are verified PV sockets, so only a worker's port can be foreign.
+        if gateway_listeners.is_none()
+            && !stopped_own_runtime
+            && foreign_listener_is_ready(&readiness.check).await
+        {
+            return Err(DaemonError::unexpected(format!(
+                "runtime `{}` is listening but no PV-owned process could be verified",
+                spec.name
+            ))
+            .into());
+        }
+
+        fs::remove_file_if_exists(&readiness.admin_endpoint).map_err(DaemonError::from)?;
+        let process = match gateway_listeners {
+            // Bound only now, once the previous Gateway has released the ports.
+            Some(holder) => {
+                let listeners = holder.for_start()?;
+                supervisor::start_gateway(paths, spec, &listeners).await?
+            }
+            None => supervisor::start(paths, spec).await?,
+        };
+        let ready = async {
+            if !Pending(self.fingerprint).record(paths, spec)? {
+                // A runtime that exits right after it starts is no longer PV's to mark.
+                return Err(if process.has_exited()? {
+                    runtime_exited_before_readiness_error(&spec.name)
+                } else {
+                    CaddyAdminError::runtime_ownership_changed(&spec.name).into()
+                });
+            }
+            self.wait_for_start(&process).await.inspect_err(|error| {
                 record_runtime_readiness_diagnostics(paths, spec, &process, error)
             })?;
-        if process.has_exited()? {
-            return Err(runtime_exited_before_readiness_error(&spec.name));
+            if process.has_exited()? {
+                return Err(runtime_exited_before_readiness_error(&spec.name));
+            }
+            Ok(())
         }
-        Ok(())
+        .await;
+        if let Err(error) = ready {
+            return Err(self.cleanup_failed_start(process, error).await);
+        }
+        self.commit()
     }
-    .await;
-    if let Err(error) = ready {
-        return Err(cleanup_fresh_runtime(paths, spec, process, desired_fingerprint, error).await);
-    }
-    record_applied_runtime_config(paths, spec, desired_fingerprint)
-}
 
-async fn wait_for_fresh_runtime(
-    paths: &PvPaths,
-    spec: &ProcessSpec,
-    readiness: &RuntimeReadinessPlan,
-    process: &ManagedProcess,
-) -> Result<()> {
-    // The admin and service probes each get their own start budget.
-    let admin_readiness = async {
-        wait_until_ready(&readiness.admin_endpoint, &RUNTIME_ADMIN_READINESS_TIMEOUT)
+    async fn wait_for_service(&self, budget: &Limit) -> Result<()> {
+        self.readiness
+            .check
+            .wait_while(budget, || self.verify(), |check| format!("{check:?}"))
+            .await
+    }
+
+    async fn wait_for_start(&self, process: &ManagedProcess) -> Result<()> {
+        // The admin and service probes each get their own start budget.
+        let admin = async {
+            wait_until_ready(
+                &self.readiness.admin_endpoint,
+                &RUNTIME_ADMIN_READINESS_TIMEOUT,
+            )
             .await
             .map_err(DaemonError::from)
-    };
-    wait_for_started_runtime_readiness(
-        process,
-        &spec.name,
-        admin_readiness,
-        OWNED_READINESS_POLL_INTERVAL,
-    )
-    .await?;
-    let service_readiness = readiness.check.wait_while(
-        &RUNTIME_START_READINESS_TIMEOUT,
-        || verify_runtime_ownership(paths, spec),
-        |check| format!("{check:?}"),
-    );
-    wait_for_started_runtime_readiness(
-        process,
-        &spec.name,
-        service_readiness,
-        OWNED_READINESS_POLL_INTERVAL,
-    )
-    .await
-}
+        };
+        let name = &self.spec.name;
+        wait_for_started_runtime_readiness(process, name, admin, OWNED_READINESS_POLL_INTERVAL)
+            .await?;
+        let service = self.wait_for_service(&RUNTIME_START_READINESS_TIMEOUT);
+        wait_for_started_runtime_readiness(process, name, service, OWNED_READINESS_POLL_INTERVAL)
+            .await
+    }
 
-fn record_applied_runtime_config(
-    paths: &PvPaths,
-    spec: &ProcessSpec,
-    fingerprint: &str,
-) -> std::result::Result<(), RuntimeTransactionError> {
-    Applied(fingerprint)
-        .record(paths, spec)
-        .and_then(|recorded| require_owned(spec, recorded))
-        .map_err(PreservePending)
-}
-
-async fn cleanup_fresh_runtime(
-    paths: &PvPaths,
-    spec: &ProcessSpec,
-    process: ManagedProcess,
-    desired_fingerprint: &str,
-    readiness_error: DaemonError,
-) -> RuntimeTransactionError {
-    if let Err(cleanup_error) = process.stop(Duration::from_secs(1)).await {
-        match Pending(desired_fingerprint).record(paths, spec) {
-            Ok(true) => {
-                // Keep the promoted config and marked runtime metadata when the process may still
-                // be alive. The next reconciliation replaces it without a disk/runtime split.
-                return PreservePending(runtime_cleanup_failed_error(
-                    &spec.name,
-                    readiness_error,
-                    cleanup_error,
-                ));
+    fn verify(&self) -> Result<()> {
+        match supervisor::verify_ownership(self.paths, self.spec) {
+            Ok(runtime) => require_owned(self.spec, runtime.is_some()),
+            Err(error) => Err(CaddyAdminError::TaskFailed {
+                operation: CaddyAdminOperation::Readiness,
+                reason: error.to_string(),
             }
-            Ok(false) => {}
-            Err(replacement_error) => {
-                return PreservePending(runtime_cleanup_failed_error(
-                    &spec.name,
-                    readiness_error,
-                    runtime_cleanup_failed_error(&spec.name, cleanup_error, replacement_error),
-                ));
-            }
+            .into()),
         }
     }
 
-    match fs::remove_file_if_exists(&spec.metadata_path) {
-        Ok(()) => readiness_error,
-        Err(cleanup_error) => {
-            runtime_cleanup_failed_error(&spec.name, readiness_error, cleanup_error.into())
+    async fn cleanup_failed_start(
+        &self,
+        process: ManagedProcess,
+        readiness_error: DaemonError,
+    ) -> RuntimeTransactionError {
+        let (paths, spec) = (self.paths, self.spec);
+        let failed = |error, cleanup| runtime_cleanup_failed_error(&spec.name, error, cleanup);
+        if let Err(stop) = process.stop(Duration::from_secs(1)).await {
+            // A process that may still be alive needs its promoted config and marker.
+            // Only confirmed ownership loss lets us undo the promotion after a failed stop.
+            match Pending(self.fingerprint).record(paths, spec) {
+                Ok(false) => {}
+                Ok(true) => return PreservePending(failed(readiness_error, stop)),
+                Err(mark) => return PreservePending(failed(readiness_error, failed(stop, mark))),
+            }
         }
+        match fs::remove_file_if_exists(&spec.metadata_path) {
+            Ok(()) => readiness_error,
+            Err(error) => failed(readiness_error, error.into()),
+        }
+        .into()
     }
-    .into()
 }
 
 #[derive(Debug)]
@@ -2332,17 +2280,6 @@ fn require_owned(spec: &ProcessSpec, owned: bool) -> Result<()> {
         Ok(())
     } else {
         Err(CaddyAdminError::runtime_ownership_changed(&spec.name).into())
-    }
-}
-
-fn verify_runtime_ownership(paths: &PvPaths, spec: &ProcessSpec) -> Result<()> {
-    match supervisor::verify_ownership(paths, spec) {
-        Ok(runtime) => require_owned(spec, runtime.is_some()),
-        Err(error) => Err(CaddyAdminError::TaskFailed {
-            operation: CaddyAdminOperation::Readiness,
-            reason: error.to_string(),
-        }
-        .into()),
     }
 }
 

@@ -294,12 +294,12 @@ impl RuntimeCatalog {
 pub(crate) async fn reconcile_persisted_resource_track(
     paths: &PvPaths,
     database: &mut Database,
-    resource_name: &str,
-    track: &str,
+    resource: &ResourceTrack,
     catalog: &RuntimeCatalog,
     projects: &[ProjectRecord],
     progress: DaemonDownloadProgress,
 ) -> Result<(bool, BTreeMap<String, DaemonError>)> {
+    let (resource_name, track) = resource.key();
     if projects.is_empty() {
         let records = database.managed_resource_tracks()?;
         if let Some(track_record) = ManagedResourceTrackRecord::find(&records, resource_name, track)
@@ -319,29 +319,19 @@ pub(crate) async fn reconcile_persisted_resource_track(
 
     let mut project_failures = BTreeMap::new();
     let result = async {
-        let resource = ResourceTrack::new(resource_name, track);
-        let installed = install_missing_resource_tracks(
-            paths,
-            catalog,
-            &BTreeSet::from([resource.clone()]),
-            progress,
-        )
-        .await?;
-        let Some(context) = reconcile_resource_track(paths, database, catalog, &resource).await?
+        let installed =
+            install_missing_resource_tracks(paths, catalog, [resource], progress).await?;
+        let Some(context) = reconcile_resource_track(paths, database, catalog, resource).await?
         else {
             return Ok(installed);
         };
 
         let adapter = catalog.require_adapter(resource_name)?;
         for project in projects {
-            let allocations = database
-                .resource_allocations(&project.id, resource_name)?
-                .into_iter()
-                .filter(|allocation| {
-                    allocation.track == track
-                        && allocation.status != ResourceAllocationStatus::Inactive
-                })
-                .collect::<Vec<_>>();
+            let mut allocations = database.resource_allocations(&project.id, resource_name)?;
+            allocations.retain(|allocation| {
+                allocation.track == track && allocation.status != ResourceAllocationStatus::Inactive
+            });
             match apply_allocations(paths, database, adapter, &context, &allocations).await {
                 Ok(()) => {}
                 Err(error @ DaemonError::ProjectAllocationFailureRecordingFailed { .. }) => {
@@ -414,9 +404,9 @@ async fn apply_allocations(
 pub(crate) fn require_resource_restart_eligible(
     paths: &PvPaths,
     database: &Database,
-    resource_name: &str,
-    track: &str,
+    resource: &ResourceTrack,
 ) -> Result<ManagedResourceRuntimeContext> {
+    let (resource_name, track) = resource.key();
     let records = database.managed_resource_tracks()?;
     let context = ManagedResourceTrackRecord::installed(&records, resource_name, track)
         .and_then(|record| ManagedResourceRuntimeContext::from_track(paths, record))
@@ -436,15 +426,14 @@ pub(crate) fn require_resource_restart_eligible(
 
 pub(crate) async fn restart_running_resource(
     paths: &PvPaths,
-    resource_name: &str,
-    track: &str,
+    resource: &ResourceTrack,
     catalog: &RuntimeCatalog,
     progress: ResourceRestartProgress,
 ) -> Result<JobSuccess> {
+    let (resource_name, track) = resource.key();
     let adapter = catalog.require_adapter(resource_name)?;
     let mut database = Database::open(paths)?;
-    let resource = ResourceTrack::new(resource_name, track);
-    let runtime_subject = runtime_subject(&resource);
+    let runtime_subject = runtime_subject(resource);
     let skipped = |state| {
         Ok(JobSuccess::skipped_resource_restart(
             resource_name,
@@ -452,20 +441,19 @@ pub(crate) async fn restart_running_resource(
             state,
         ))
     };
-    let mut context =
-        match require_resource_restart_eligible(paths, &database, resource_name, track) {
-            Ok(context) => context,
-            Err(DaemonError::ManagedResourceCommand(
-                ManagedResourceCommandError::TrackNotInstalled { .. },
-            )) => return skipped("installed"),
-            Err(DaemonError::ManagedResourceNotRunning { .. })
-                if runtime_subject.status_in(&database.runtime_observed_states()?)
-                    == Some(RuntimeObservedStatus::Stopped) =>
-            {
-                return skipped("running");
-            }
-            Err(error) => return Err(error),
-        };
+    let mut context = match require_resource_restart_eligible(paths, &database, resource) {
+        Ok(context) => context,
+        Err(DaemonError::ManagedResourceCommand(
+            ManagedResourceCommandError::TrackNotInstalled { .. },
+        )) => return skipped("installed"),
+        Err(DaemonError::ManagedResourceNotRunning { .. })
+            if runtime_subject.status_in(&database.runtime_observed_states()?)
+                == Some(RuntimeObservedStatus::Stopped) =>
+        {
+            return skipped("running");
+        }
+        Err(error) => return Err(error),
+    };
     context.ports = assign_named_ports(&mut database, adapter, resource_name, track)?;
     let spec = adapter.build_process_spec(paths, &context)?;
     let readiness = adapter.readiness(&context)?;
@@ -497,7 +485,7 @@ pub(crate) async fn restart_running_resource(
         .map_err(|error| runtime_start_error(paths, resource_name, track, error))
     }
     .await;
-    result.map_err(|error| record_resource_runtime_failure(&mut database, &resource, error))?;
+    result.map_err(|error| record_resource_runtime_failure(&mut database, resource, error))?;
     if resource_name == "postgres" {
         warnings.extend(postgres::warn_on_unapplied_settings(&context, &progress).await);
     }
@@ -512,7 +500,7 @@ pub(crate) async fn restart_running_resource(
     }
     Ok(JobSuccess {
         summary,
-        coverage: vec![JobDiagnosticSubject::Resource(resource)],
+        coverage: vec![JobDiagnosticSubject::Resource(resource.clone())],
     })
 }
 
@@ -587,8 +575,8 @@ pub(crate) async fn reconcile_system_resources(
     let demand = track_keys(demanded_tracks);
     stop_undemanded_catalog_runtimes(paths, &mut database, catalog, &demand).await?;
 
-    let installs = missing_desired_resource_installs(&database, catalog, demand)?;
-    install_missing_desired_resource_tracks(paths, catalog, installs, progress).await?;
+    let plan = InstallScope::System.plan(&database, catalog, demand)?;
+    plan.apply(paths, catalog, progress).await?;
     Ok(())
 }
 
@@ -601,7 +589,7 @@ pub(crate) fn verify_system_resource_installations(
 ) -> Result<()> {
     let mut demand = track_keys(demanded_tracks);
     demand.insert(("caddy", "2"));
-    let plan = missing_desired_resource_installs(database, catalog, demand)?;
+    let plan = InstallScope::System.plan(database, catalog, demand)?;
     let mut failures = Vec::new();
     for install in plan.installs {
         let label = install.label();
@@ -720,30 +708,12 @@ pub(crate) async fn stop_undemanded_system_resource_runtimes(
     stop_undemanded_catalog_runtimes(paths, &mut database, catalog, &BTreeSet::new()).await
 }
 
-async fn install_missing_desired_resource_tracks(
-    paths: &PvPaths,
-    catalog: &RuntimeCatalog,
-    plan: DesiredResourceInstallPlan,
-    progress: DaemonDownloadProgress,
-) -> Result<bool> {
-    if plan.installs.is_empty() && plan.failures.is_empty() {
-        return Ok(false);
-    }
-    let commands = catalog.commands(paths.clone());
-    let client = catalog.http_client.clone();
-    tokio::task::spawn_blocking(move || {
-        install_missing_desired_resource_tracks_blocking(commands, client.as_ref(), plan, progress)
-    })
-    .await??;
-    Ok(true)
-}
-
-enum DesiredResourceInstall {
+enum PlannedInstall {
     PhpPair(String),
     Artifact(ResourceAdapter, String),
 }
 
-impl DesiredResourceInstall {
+impl PlannedInstall {
     fn label(&self) -> String {
         match self {
             Self::PhpPair(track) => format!("php/frankenphp {track}"),
@@ -767,212 +737,217 @@ impl DesiredResourceInstall {
     }
 }
 
-struct DesiredResourceInstallPlan {
-    installs: Vec<DesiredResourceInstall>,
+struct InstallPlan {
+    installs: Vec<PlannedInstall>,
     failures: Vec<(String, DaemonError)>,
 }
 
 /// Installs the missing artifacts of the named Managed Resource tracks, and reports whether any
 /// install ran. Unlike the system pass this records no defaults and stops no runtimes.
 /// Tracks with no runtime adapter have no artifact to install and are skipped.
-pub(crate) async fn install_missing_resource_tracks(
+pub(crate) async fn install_missing_resource_tracks<'a>(
     paths: &PvPaths,
     catalog: &RuntimeCatalog,
-    tracks: &BTreeSet<ResourceTrack>,
+    tracks: impl IntoIterator<Item = &'a ResourceTrack>,
     progress: DaemonDownloadProgress,
 ) -> Result<bool> {
     let tracks = track_keys(
         tracks
-            .iter()
+            .into_iter()
             .filter(|track| catalog.has_adapter(&track.resource_name)),
     );
     if tracks.is_empty() {
         return Ok(false);
     }
 
-    let records = Database::open(paths)?.managed_resource_tracks()?;
-    let installs = missing_resource_installs(&records, catalog, tracks)?;
-    install_missing_desired_resource_tracks(paths, catalog, installs, progress).await
+    let plan = InstallScope::Requested.plan(&Database::open(paths)?, catalog, tracks)?;
+    plan.apply(paths, catalog, progress).await
 }
 
 fn track_keys<'a>(
     tracks: impl IntoIterator<Item = &'a ResourceTrack>,
 ) -> BTreeSet<(&'a str, &'a str)> {
-    tracks
-        .into_iter()
-        .map(|track| (track.resource_name.as_str(), track.track.as_str()))
-        .collect()
+    tracks.into_iter().map(ResourceTrack::key).collect()
 }
 
-fn missing_desired_resource_installs(
-    database: &Database,
-    catalog: &RuntimeCatalog,
-    demand: BTreeSet<(&str, &str)>,
-) -> Result<DesiredResourceInstallPlan> {
-    let records = database.managed_resource_tracks()?;
-    let mut required = demand;
-    for record in &records {
-        if record.desired_state == ManagedResourceDesiredState::Installed {
-            required.insert((record.resource_name.as_str(), record.track.as_str()));
-        }
-    }
-    missing_resource_installs(&records, catalog, required)
+enum InstallScope {
+    System,
+    Requested,
 }
 
-fn missing_resource_installs<'a>(
-    records: &'a [ManagedResourceTrackRecord],
-    catalog: &RuntimeCatalog,
-    mut demanded_tracks: BTreeSet<(&'a str, &'a str)>,
-) -> Result<DesiredResourceInstallPlan> {
-    let mut installs = Vec::new();
-    let mut php_pair_tracks = BTreeSet::new();
-    let mut composer = None;
-    let mut runtimes = Vec::new();
-    let mut failures = Vec::new();
-
-    for record in records {
-        if record.has_desired_artifact() {
-            demanded_tracks.remove(&(record.resource_name.as_str(), record.track.as_str()));
-        }
-    }
-    for (resource_name, track) in demanded_tracks {
-        let php_pair = matches!(resource_name, "php" | "frankenphp");
-        if let Some(removed) = records.iter().find(|record| {
-            record.track == track
-                && record.desired_state == ManagedResourceDesiredState::Removed
-                && (record.resource_name == resource_name
-                    || (php_pair && matches!(record.resource_name.as_str(), "php" | "frankenphp")))
-        }) {
-            let label = format!("{} {track}", removed.resource_name);
-            if !failures.iter().any(|(existing, _)| existing == &label) {
-                failures.push((
-                    label,
-                    DaemonError::ManagedResourceTrackRemoved {
-                        resource: removed.resource_name.clone(),
-                        track: track.to_owned(),
-                    },
-                ));
+impl InstallScope {
+    fn plan(
+        self,
+        database: &Database,
+        catalog: &RuntimeCatalog,
+        demand: BTreeSet<(&str, &str)>,
+    ) -> Result<InstallPlan> {
+        let records = database.managed_resource_tracks()?;
+        let mut required = demand;
+        // Removing either half blocks the pair. Report the first removal in database order.
+        let family = |name| if name == "frankenphp" { "php" } else { name };
+        let mut removed = BTreeMap::new();
+        for record in &records {
+            let key @ (name, track) = record.key();
+            if record.has_desired_artifact() {
+                required.remove(&key);
+            } else if record.desired_state == ManagedResourceDesiredState::Removed {
+                removed.entry((family(name), track)).or_insert(name);
+            } else if matches!(self, Self::System) {
+                required.insert(key);
             }
-            continue;
         }
-        let runtime = |adapter| DesiredResourceInstall::Artifact(adapter, track.to_owned());
-        match resource_name {
-            "caddy" => installs.push(runtime(resources::caddy_adapter()?)),
-            "php" | "frankenphp" => {
-                php_pair_tracks.insert(track.to_owned());
-            }
-            "composer" if track == resources::COMPOSER_TRACK => {
-                composer = Some(runtime(resources::composer_adapter()?));
-            }
-            "composer" => failures.push((
-                format!("composer {track}"),
-                DaemonError::unexpected(format!(
-                    "Composer setup default expected track `2`, got `{track}`"
-                )),
-            )),
-            _ => match catalog.artifact_adapter(resource_name) {
-                Ok(adapter) => runtimes.push(runtime(adapter)),
-                Err(error) => failures.push((format!("{resource_name} {track}"), error)),
-            },
-        }
-    }
+        let mut installs = Vec::new();
+        let mut php_pair_tracks = BTreeSet::new();
+        let mut composer = None;
+        let mut runtimes = Vec::new();
+        let mut failures = Vec::new();
 
-    // Setup commits Caddy, then PHP pairs in track order, then Composer and the runtimes.
-    installs.extend(
-        php_pair_tracks
-            .into_iter()
-            .map(DesiredResourceInstall::PhpPair),
-    );
-    installs.extend(composer);
-    installs.extend(runtimes);
-    Ok(DesiredResourceInstallPlan { installs, failures })
-}
-
-fn install_missing_desired_resource_tracks_blocking(
-    commands: ManagedResourceCommands,
-    client: &(dyn resources::ResourceHttpClient + Sync),
-    installs: DesiredResourceInstallPlan,
-    progress: DaemonDownloadProgress,
-) -> Result<()> {
-    let DesiredResourceInstallPlan {
-        installs,
-        mut failures,
-    } = installs;
-    if installs.is_empty() {
-        return finish_desired_resource_install_failures(failures);
-    }
-    for install in &installs {
-        progress.set_install_failure(install.label(), None);
-    }
-    let manifest_snapshot =
-        match progress.manifest_snapshot(ManifestPolicy::AllowCached, &commands, client) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                for install in &installs {
-                    progress.set_install_failure(install.label(), Some(error.to_string()));
+        for (resource_name, track) in required {
+            if let Some(&removed) = removed.get(&(family(resource_name), track)) {
+                let label = format!("{removed} {track}");
+                if !failures.iter().any(|(existing, _)| existing == &label) {
+                    failures.push((
+                        label,
+                        DaemonError::ManagedResourceTrackRemoved {
+                            resource: removed.to_owned(),
+                            track: track.to_owned(),
+                        },
+                    ));
                 }
-                failures.push(("artifact manifest".to_owned(), error));
-                return finish_desired_resource_install_failures(failures);
-            }
-        };
-    // Keep resolution failures in their slots. A later track may fail before
-    // an earlier one finishes downloading, but reports follow the plan.
-    let resolved = installs
-        .iter()
-        .map(|install| {
-            let label = install.label();
-            let result = install
-                .resolve(&commands, manifest_snapshot)
-                .inspect_err(|error| {
-                    progress.set_install_failure(label.clone(), Some(error.to_string()));
-                });
-            (label, result)
-        })
-        .collect::<Vec<_>>();
-    let batch = commands.prefetch_installs(
-        resolved
-            .iter()
-            .filter_map(|(_, result)| result.as_ref().ok()),
-        client,
-        &progress,
-    );
-    for (label, result) in resolved {
-        let install = match result {
-            Ok(install) => install,
-            Err(error) => {
-                failures.push((label, error));
                 continue;
             }
-        };
-        if let Err(errors) = batch.install(install, &progress) {
-            let mut causes = Vec::new();
-            for failure in errors {
-                let error = DaemonError::from(*failure.error);
-                causes.push(if failure.label == label {
-                    error.to_string()
-                } else {
-                    format!("{}: {error}", failure.label)
-                });
-                failures.push((failure.label, error));
+            let runtime = |adapter| PlannedInstall::Artifact(adapter, track.to_owned());
+            match resource_name {
+                "caddy" => installs.push(runtime(resources::caddy_adapter()?)),
+                "php" | "frankenphp" => {
+                    php_pair_tracks.insert(track.to_owned());
+                }
+                "composer" if track == resources::COMPOSER_TRACK => {
+                    composer = Some(runtime(resources::composer_adapter()?));
+                }
+                "composer" => failures.push((
+                    format!("composer {track}"),
+                    DaemonError::unexpected(format!(
+                        "Composer setup default expected track `2`, got `{track}`"
+                    )),
+                )),
+                _ => match catalog.artifact_adapter(resource_name) {
+                    Ok(adapter) => runtimes.push(runtime(adapter)),
+                    Err(error) => failures.push((format!("{resource_name} {track}"), error)),
+                },
             }
-            progress.set_install_failure(label, Some(causes.join("; ")));
         }
+
+        // Setup commits Caddy, then PHP pairs in track order, then Composer and the runtimes.
+        installs.extend(php_pair_tracks.into_iter().map(PlannedInstall::PhpPair));
+        installs.extend(composer);
+        installs.extend(runtimes);
+        Ok(InstallPlan { installs, failures })
     }
-    finish_desired_resource_install_failures(failures)
 }
 
-fn finish_desired_resource_install_failures(
-    mut failures: Vec<(String, DaemonError)>,
-) -> Result<()> {
-    match failures.len() {
-        0 => Ok(()),
-        1 => Err(failures.remove(0).1),
-        _ => Err(DaemonError::ManagedResourceDefaultInstallFailures {
-            failures: failures
-                .into_iter()
-                .map(|(label, error)| format!("{label}: {error}"))
-                .collect(),
-        }),
+impl InstallPlan {
+    async fn apply(
+        self,
+        paths: &PvPaths,
+        catalog: &RuntimeCatalog,
+        progress: DaemonDownloadProgress,
+    ) -> Result<bool> {
+        if self.installs.is_empty() && self.failures.is_empty() {
+            return Ok(false);
+        }
+        let commands = catalog.commands(paths.clone());
+        let client = catalog.http_client.clone();
+        tokio::task::spawn_blocking(move || {
+            self.apply_blocking(commands, client.as_ref(), progress)
+        })
+        .await??;
+        Ok(true)
+    }
+
+    fn apply_blocking(
+        mut self,
+        commands: ManagedResourceCommands,
+        client: &(dyn resources::ResourceHttpClient + Sync),
+        progress: DaemonDownloadProgress,
+    ) -> Result<()> {
+        if self.installs.is_empty() {
+            return self.finish();
+        }
+        for install in &self.installs {
+            progress.set_install_failure(install.label(), None);
+        }
+        let manifest_snapshot =
+            match progress.manifest_snapshot(ManifestPolicy::AllowCached, &commands, client) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    for install in &self.installs {
+                        progress.set_install_failure(install.label(), Some(error.to_string()));
+                    }
+                    self.failures.push(("artifact manifest".to_owned(), error));
+                    return self.finish();
+                }
+            };
+        // Keep resolution failures in their slots. A later track may fail before
+        // an earlier one finishes downloading, but reports follow the plan.
+        let resolved = self
+            .installs
+            .iter()
+            .map(|install| {
+                let label = install.label();
+                let result = install
+                    .resolve(&commands, manifest_snapshot)
+                    .inspect_err(|error| {
+                        progress.set_install_failure(label.clone(), Some(error.to_string()));
+                    });
+                (label, result)
+            })
+            .collect::<Vec<_>>();
+        let batch = commands.prefetch_installs(
+            resolved
+                .iter()
+                .filter_map(|(_, result)| result.as_ref().ok()),
+            client,
+            &progress,
+        );
+        for (label, result) in resolved {
+            let install = match result {
+                Ok(install) => install,
+                Err(error) => {
+                    self.failures.push((label, error));
+                    continue;
+                }
+            };
+            if let Err(errors) = batch.install(install, &progress) {
+                let mut causes = Vec::new();
+                for failure in errors {
+                    let error = DaemonError::from(*failure.error);
+                    causes.push(if failure.label == label {
+                        error.to_string()
+                    } else {
+                        format!("{}: {error}", failure.label)
+                    });
+                    self.failures.push((failure.label, error));
+                }
+                progress.set_install_failure(label, Some(causes.join("; ")));
+            }
+        }
+        self.finish()
+    }
+
+    fn finish(mut self) -> Result<()> {
+        match self.failures.len() {
+            0 => Ok(()),
+            1 => Err(self.failures.remove(0).1),
+            _ => Err(DaemonError::ManagedResourceDefaultInstallFailures {
+                failures: self
+                    .failures
+                    .into_iter()
+                    .map(|(label, error)| format!("{label}: {error}"))
+                    .collect(),
+            }),
+        }
     }
 }
 
@@ -1090,60 +1065,55 @@ async fn prepare_resource_track(
     resource: &ResourceTrack,
     allocations: Vec<ResourceAllocationRecord>,
 ) -> Result<Option<impl Future<Output = CompletedResourceRuntime> + use<>>> {
+    let ResourceTrack {
+        resource_name,
+        track,
+    } = resource;
     let records = database.managed_resource_tracks()?;
-    let Some(adapter) = catalog.adapter(&resource.resource_name) else {
-        if ManagedResourceTrackRecord::find(&records, &resource.resource_name, &resource.track)
+    let Some(adapter) = catalog.adapter(resource_name) else {
+        if ManagedResourceTrackRecord::find(&records, resource_name, track)
             .is_some_and(|record| !record.env.is_empty())
         {
             return Ok(None);
         }
 
         return Err(DaemonError::UnsupportedManagedResourceRuntime {
-            resource: resource.resource_name.clone(),
+            resource: resource_name.clone(),
         });
     };
     // The Resources phase installs every artifact, so a missing one here is a failure.
-    let Some(base) = artifact_track(&records, &resource.resource_name, &resource.track)?
-        .and_then(|track| ManagedResourceRuntimeContext::from_track(paths, track))
-    else {
-        return Err(DaemonError::ManagedResourceArtifactMissing {
-            resource: resource.resource_name.clone(),
-            track: resource.track.clone(),
-        });
-    };
+    let record = artifact_track(&records, resource_name, track)?;
     let mut attempt = 0;
 
     loop {
         attempt += 1;
-        let ports =
-            assign_named_ports(database, adapter, &resource.resource_name, &resource.track)?;
-        if ports_occupied_without_recorded_runtime(paths, resource, &ports).await?
+        let Some(mut context) =
+            record.and_then(|record| ManagedResourceRuntimeContext::from_track(paths, record))
+        else {
+            return Err(DaemonError::ManagedResourceArtifactMissing {
+                resource: resource_name.clone(),
+                track: track.clone(),
+            });
+        };
+        context.ports = assign_named_ports(database, adapter, resource_name, track)?;
+        if ports_occupied_without_recorded_runtime(paths, resource, &context.ports).await?
             && attempt < RESOURCE_START_ATTEMPTS
         {
-            cleanup_resource_runtime(paths, database, &resource.resource_name, &resource.track)?;
-
+            cleanup_resource_runtime(paths, database, resource_name, track)?;
             continue;
         }
-        let mut context = ManagedResourceRuntimeContext {
-            ports,
-            ..base.clone()
-        };
         context.env = adapter.resource_env(&context)?;
-        database.record_managed_resource_track_env_context(
-            &resource.resource_name,
-            &resource.track,
-            &context.env,
-        )?;
+        database.record_managed_resource_track_env_context(resource_name, track, &context.env)?;
         let spec = adapter.build_process_spec(paths, &context)?;
         let readiness = adapter.readiness(&context)?;
-        match start_or_adopt_runtime(
+        let start = start_or_adopt_runtime(
             paths,
             spec,
             readiness,
             Some(adapter.prepare_runtime(paths, &context)),
         )
-        .await
-        {
+        .await;
+        match start {
             Ok(readiness) => {
                 return Ok(Some(async move {
                     CompletedResourceRuntime {
@@ -1156,21 +1126,9 @@ async fn prepare_resource_track(
             Err(DaemonError::NonPvManagedResourceRuntimeListener { .. })
                 if attempt < RESOURCE_START_ATTEMPTS =>
             {
-                cleanup_resource_runtime(
-                    paths,
-                    database,
-                    &resource.resource_name,
-                    &resource.track,
-                )?;
+                cleanup_resource_runtime(paths, database, resource_name, track)?;
             }
-            Err(error) => {
-                return Err(runtime_start_error(
-                    paths,
-                    &resource.resource_name,
-                    &resource.track,
-                    error,
-                ));
-            }
+            Err(error) => return Err(runtime_start_error(paths, resource_name, track, error)),
         }
     }
 }
@@ -1382,10 +1340,7 @@ async fn stop_undemanded_catalog_runtimes(
         let prune_postgres_config = track.resource_name == "postgres"
             && track.desired_state == ManagedResourceDesiredState::Removed
             && track.removal_prune;
-        if !prune_postgres_config
-            && (track.usage_count > 0
-                || demanded.contains(&(track.resource_name.as_str(), track.track.as_str())))
-        {
+        if !prune_postgres_config && (track.usage_count > 0 || demanded.contains(&track.key())) {
             continue;
         }
 

@@ -14,10 +14,9 @@ use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::Utf8TempDir;
 use config::{ConfigError, ProjectConfigFile};
 use daemon::gateway::{
-    CONFIG_VALIDATION_TIMEOUT, ProjectGatewayReconciliationOutcome,
-    RUNTIME_ADMIN_READINESS_TIMEOUT, RUNTIME_RELOAD_READINESS_TIMEOUT,
-    RUNTIME_START_READINESS_TIMEOUT, build_runtime_plan, gateway_process_spec,
-    reconcile_project_gateway_runtimes, validate_config, worker_process_spec,
+    CONFIG_VALIDATION_TIMEOUT, ProjectGatewayOutcome, RUNTIME_ADMIN_READINESS_TIMEOUT,
+    RUNTIME_RELOAD_READINESS_TIMEOUT, RUNTIME_START_READINESS_TIMEOUT, build_runtime_plan,
+    gateway_process_spec, reconcile_project_gateway_runtimes, validate_config, worker_process_spec,
 };
 use daemon::gateway_config::{
     GatewayUpstream, render_gateway_project_config, render_php_worker_project_config,
@@ -193,10 +192,7 @@ impl TestGateway {
         reconcile_installed_gateway(&self.paths, &self.listeners).await
     }
 
-    async fn target_project(
-        &self,
-        id: &str,
-    ) -> daemon::Result<ProjectGatewayReconciliationOutcome> {
+    async fn target_project(&self, id: &str) -> daemon::Result<ProjectGatewayOutcome> {
         let log = ReconciliationPhaseLog::new(
             &self.paths,
             "targeted-gateway-test",
@@ -210,7 +206,7 @@ impl TestGateway {
         assert!(
             matches!(
                 self.target_project(id).await?,
-                ProjectGatewayReconciliationOutcome::Reconciled { .. }
+                ProjectGatewayOutcome::Evaluated(_) | ProjectGatewayOutcome::Unchanged(_)
             ),
             "unexpected promotion for {id}"
         );
@@ -221,7 +217,7 @@ impl TestGateway {
         assert!(
             matches!(
                 self.target_project(id).await?,
-                ProjectGatewayReconciliationOutcome::PromoteSystem
+                ProjectGatewayOutcome::PromoteSystem
             ),
             "expected system reconciliation for {id}"
         );
