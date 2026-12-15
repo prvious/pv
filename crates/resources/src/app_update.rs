@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use crate::manifest::{RawPlatform, download_url, read_entry_header, read_json};
+use crate::manifest::{download_url, read_json, read_platform};
 use crate::{PublishedAt, PvVersion, Sha256Digest, TargetPlatform};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -157,8 +157,39 @@ impl From<serde_json::Error> for AppUpdateManifestError {
 impl AppUpdateManifest {
     pub fn parse(json: &str) -> Result<Self> {
         let mut warnings = Vec::new();
-        let raw = read_json(json, "manifest", &mut warnings)?;
-        Self::from_raw(raw, warnings)
+        let raw: RawManifest<&RawValue> = read_json(json, "manifest", &mut warnings)?;
+        if raw.schema_version != SUPPORTED_SCHEMA_VERSION {
+            return Err(AppUpdateManifestError::UnsupportedManifestSchema {
+                schema_version: raw.schema_version,
+                supported_schema_version: SUPPORTED_SCHEMA_VERSION,
+            });
+        }
+
+        if raw.channel != STABLE_CHANNEL {
+            return Err(AppUpdateManifestError::UnsupportedChannel {
+                channel: raw.channel,
+            });
+        }
+
+        let version = parse_version(&raw.version)?;
+        let minimum_pv_version = parse_version(&raw.minimum_pv_version)?;
+        let current_pv_version = current_version()?;
+        if minimum_pv_version > current_pv_version {
+            return Err(AppUpdateManifestError::RequiresNewerPv {
+                minimum_pv_version: minimum_pv_version.as_str().to_string(),
+                current_pv_version: current_pv_version.as_str().to_string(),
+            });
+        }
+
+        validate_published_at(&raw.published_at)?;
+        let assets = parse_assets(raw.assets, &mut warnings)?;
+
+        Ok(Self {
+            version,
+            minimum_pv_version,
+            assets,
+            warnings,
+        })
     }
 
     /// Validates a manifest for publication, including unfamiliar entries and fields.
@@ -197,41 +228,6 @@ impl AppUpdateManifest {
 
     pub fn assets(&self) -> &[AppUpdateAsset] {
         &self.assets
-    }
-
-    fn from_raw(raw: RawManifest<Box<RawValue>>, mut warnings: Vec<String>) -> Result<Self> {
-        if raw.schema_version != SUPPORTED_SCHEMA_VERSION {
-            return Err(AppUpdateManifestError::UnsupportedManifestSchema {
-                schema_version: raw.schema_version,
-                supported_schema_version: SUPPORTED_SCHEMA_VERSION,
-            });
-        }
-
-        if raw.channel != STABLE_CHANNEL {
-            return Err(AppUpdateManifestError::UnsupportedChannel {
-                channel: raw.channel,
-            });
-        }
-
-        let version = parse_version(&raw.version)?;
-        let minimum_pv_version = parse_version(&raw.minimum_pv_version)?;
-        let current_pv_version = current_version()?;
-        if minimum_pv_version > current_pv_version {
-            return Err(AppUpdateManifestError::RequiresNewerPv {
-                minimum_pv_version: minimum_pv_version.as_str().to_string(),
-                current_pv_version: current_pv_version.as_str().to_string(),
-            });
-        }
-
-        validate_published_at(&raw.published_at)?;
-        let assets = parse_assets(raw.assets, &mut warnings)?;
-
-        Ok(Self {
-            version,
-            minimum_pv_version,
-            assets,
-            warnings,
-        })
     }
 }
 
@@ -324,7 +320,7 @@ impl PrivilegedHelperUpdateAsset {
 }
 
 fn parse_assets(
-    raw_assets: Vec<Box<RawValue>>,
+    raw_assets: Vec<&RawValue>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<AppUpdateAsset>> {
     if raw_assets.is_empty() {
@@ -335,11 +331,7 @@ fn parse_assets(
     let mut assets = Vec::new();
     for (index, asset) in raw_assets.into_iter().enumerate() {
         let path = format!("manifest.assets.{index}");
-        let RawPlatform { platform } = read_entry_header(&asset)?;
-        let Ok(platform) = TargetPlatform::new(&platform) else {
-            warnings.push(format!(
-                "skipping unknown platform `{platform}` at `{path}`"
-            ));
+        let Some(platform) = read_platform(asset, &path, warnings, TargetPlatform::new)? else {
             continue;
         };
         if !seen_platforms.insert(platform) {

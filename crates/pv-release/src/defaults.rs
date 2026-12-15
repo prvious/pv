@@ -4,10 +4,7 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
-#[derive(Clone, Debug, Default)]
-pub struct ManifestDefaults {
-    default_tracks: BTreeMap<ResourceName, TrackName>,
-}
+pub(crate) type ManifestDefaults = BTreeMap<ResourceName, TrackName>;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,54 +19,33 @@ struct RawResourceDefault {
     default_track: String,
 }
 
-impl ManifestDefaults {
-    pub fn empty() -> Self {
-        Self::default()
-    }
+pub(crate) fn load_defaults(path: &Utf8Path) -> crate::Result<ManifestDefaults> {
+    let content =
+        pv_fs::read_to_string(path).map_err(|error| invalid_default_tracks(path, error.source))?;
+    let raw: RawManifestDefaults =
+        toml::from_str(&content).map_err(|error| invalid_default_tracks(path, error))?;
+    let mut default_tracks = BTreeMap::new();
 
-    pub fn load(path: &Utf8Path) -> crate::Result<Self> {
-        let content = read_to_string(path)?;
-        Self::from_toml(path, &content)
-    }
+    for resource in raw.resource {
+        let name = ResourceName::new(resource.name)
+            .map_err(|error| invalid_default_tracks(path, error))?;
+        let default_track = TrackName::new(resource.default_track)
+            .map_err(|error| invalid_default_tracks(path, error))?;
 
-    pub fn default_track_for(&self, resource: &ResourceName) -> Option<&TrackName> {
-        self.default_tracks.get(resource)
-    }
-
-    pub(crate) fn entries(&self) -> impl Iterator<Item = (&ResourceName, &TrackName)> + '_ {
-        self.default_tracks.iter()
-    }
-
-    pub fn from_toml(path: &Utf8Path, content: &str) -> crate::Result<Self> {
-        let raw: RawManifestDefaults =
-            toml::from_str(content).map_err(|error| invalid_default_tracks(path, error))?;
-        let mut default_tracks = BTreeMap::new();
-
-        for resource in raw.resource {
-            let name = ResourceName::new(resource.name)
-                .map_err(|error| invalid_default_tracks(path, error))?;
-            let default_track = TrackName::new(resource.default_track)
-                .map_err(|error| invalid_default_tracks(path, error))?;
-
-            match default_tracks.entry(name) {
-                Entry::Vacant(entry) => {
-                    entry.insert(default_track);
-                }
-                Entry::Occupied(entry) => {
-                    return Err(invalid_default_tracks(
-                        path,
-                        format!("duplicate default metadata for resource `{}`", entry.key()),
-                    ));
-                }
+        match default_tracks.entry(name) {
+            Entry::Vacant(entry) => {
+                entry.insert(default_track);
+            }
+            Entry::Occupied(entry) => {
+                return Err(invalid_default_tracks(
+                    path,
+                    format!("duplicate default metadata for resource `{}`", entry.key()),
+                ));
             }
         }
-
-        Ok(Self { default_tracks })
     }
-}
 
-fn read_to_string(path: &Utf8Path) -> crate::Result<String> {
-    pv_fs::read_to_string(path).map_err(|error| invalid_default_tracks(path, error.source))
+    Ok(default_tracks)
 }
 
 fn invalid_default_tracks(path: &Utf8Path, reason: impl ToString) -> crate::ReleaseError {

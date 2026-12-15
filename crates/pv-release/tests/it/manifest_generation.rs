@@ -3,7 +3,7 @@ use anyhow::Result;
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use insta::{assert_debug_snapshot, assert_snapshot};
-use pv_release::manifest::generate_manifest_file_with_defaults;
+use pv_release::manifest::ManifestRequest;
 use resources::ArtifactManifest;
 use serde_json::{Value, json};
 
@@ -27,16 +27,17 @@ pub(super) fn generate_manifest(
         fs_err::write(&path, contents).unwrap();
         path
     });
-    let output = root.join("dist/manifest.json");
-    generate_manifest_file_with_defaults(
-        &records,
-        &revoked,
-        defaults.as_deref(),
-        &output,
-        "https://artifacts.example.test",
-    )
-    .inspect_err(|_| assert!(!output.exists()))?;
-    Ok(fs_err::read_to_string(output).unwrap())
+    let request = ManifestRequest {
+        records,
+        revocations: revoked,
+        defaults,
+        output: root.join("dist/manifest.json"),
+        base_url: "https://artifacts.example.test".to_owned(),
+    };
+    request
+        .generate()
+        .inspect_err(|_| assert!(!request.output.exists()))?;
+    Ok(fs_err::read_to_string(request.output).unwrap())
 }
 
 #[test]

@@ -499,32 +499,33 @@ pub fn write_app_release_record(request: WriteAppReleaseRecordRequest) -> crate:
     write(&request.record, &json)
 }
 
-pub fn generate_app_manifest_file(
-    records: &Utf8Path,
-    output: &Utf8Path,
-    base_url: &str,
-) -> crate::Result<()> {
-    let records = load_app_release_records(records)?;
-    let (manifest, _) = generate_app_manifest(&records, base_url)?;
-
-    write(output, &manifest)
+#[derive(Debug, clap::Args)]
+pub(crate) struct AppOutput {
+    #[arg(long)]
+    records: Utf8PathBuf,
+    #[arg(long)]
+    output: Utf8PathBuf,
+    #[arg(long)]
+    base_url: String,
 }
 
-pub fn generate_app_installer_file(
-    records: &Utf8Path,
-    output: &Utf8Path,
-    base_url: &str,
-) -> crate::Result<()> {
-    let records = load_app_release_records(records)?;
-    if records.is_empty() {
-        return Err(crate::ReleaseError::GeneratedAppInstallerInvalid {
-            reason: "app release records must not be empty".to_string(),
-        });
+impl AppOutput {
+    pub(crate) fn write_manifest(&self) -> crate::Result<()> {
+        let records = load_app_release_records(&self.records)?;
+        let (manifest, _) = generate_app_manifest(&records, &self.base_url)?;
+        write(&self.output, &manifest)
     }
-    let (_, manifest) = generate_app_manifest(&records, base_url)?;
-    let installer = generate_app_installer_script(&manifest);
 
-    write(output, &installer)
+    pub(crate) fn write_installer(&self) -> crate::Result<()> {
+        let records = load_app_release_records(&self.records)?;
+        if records.is_empty() {
+            return Err(crate::ReleaseError::GeneratedAppInstallerInvalid {
+                reason: "app release records must not be empty".to_string(),
+            });
+        }
+        let (_, manifest) = generate_app_manifest(&records, &self.base_url)?;
+        write(&self.output, &generate_app_installer_script(&manifest))
+    }
 }
 
 pub(crate) fn generate_app_manifest(

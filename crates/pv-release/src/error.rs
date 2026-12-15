@@ -33,11 +33,8 @@ pub enum ReleaseError {
         path: String,
     },
 
-    #[error("revocation `{revocation}` references missing artifact `{identity}`")]
-    RevocationTargetMissing {
-        revocation: String,
-        identity: String,
-    },
+    #[error("revocation `{identity}` references missing artifact `{identity}`")]
+    RevocationTargetMissing { identity: String },
 
     #[error("revocation `{revocation}` has invalid replacement `{replacement}`: {reason}")]
     RevocationReplacementInvalid {

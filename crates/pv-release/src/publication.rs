@@ -5,7 +5,7 @@ use resources::{ArtifactPlatform, ResourceName, ResourcesError, TargetPlatform, 
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::defaults::ManifestDefaults;
+use crate::defaults::load_defaults;
 use crate::record::{ReleaseRecord, load_revocation_records, map_release_records};
 
 #[derive(Debug, clap::Args)]
@@ -84,7 +84,7 @@ pub fn prepare_publication(
 
     let candidate_records = load_release_record_files(&request.candidate_records)?;
     let published_records = load_release_record_files(&request.published_records)?;
-    let defaults = ManifestDefaults::load(&request.defaults)?;
+    let defaults = load_defaults(&request.defaults)?;
     let mut uploads = Vec::new();
     let mut record_paths = Vec::new();
     let mut archives = BTreeMap::new();
@@ -136,7 +136,7 @@ pub fn prepare_publication(
             .insert(record.platform);
     }
     validate_platforms(
-        defaults.entries(),
+        defaults.iter(),
         &required_native_platforms,
         "default resource",
         |name, track, expected| {

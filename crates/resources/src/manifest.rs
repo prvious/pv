@@ -7,7 +7,6 @@ use crate::php_extensions::{PhpExtensionLoadKind, validate_extension_path};
 use crate::platform::{ArtifactPlatform, TargetPlatform};
 use crate::registry;
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -81,10 +80,11 @@ pub struct ManifestSelection<'a> {
 }
 
 #[derive(Debug, Deserialize)]
-struct RawManifest {
+struct RawManifest<'a> {
     schema_version: u64,
     minimum_pv_version: String,
-    resources: Vec<Box<RawValue>>,
+    #[serde(borrow)]
+    resources: Vec<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -93,21 +93,23 @@ struct RawResourceName {
 }
 
 #[derive(Debug, Deserialize)]
-struct RawResource {
+struct RawResource<'a> {
     name: String,
     default_track: String,
-    tracks: Vec<RawTrack>,
+    #[serde(borrow)]
+    tracks: Vec<RawTrack<'a>>,
 }
 
 #[derive(Debug, Deserialize)]
-struct RawTrack {
+struct RawTrack<'a> {
     name: String,
-    artifacts: Vec<Box<RawValue>>,
+    #[serde(borrow)]
+    artifacts: Vec<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
-pub(super) struct RawPlatform {
-    pub(super) platform: String,
+struct RawPlatform {
+    platform: String,
 }
 
 #[derive(Deserialize)]
@@ -185,12 +187,25 @@ struct RawSourceInput {
     _source_sha256: Option<String>,
 }
 
-pub(super) fn read_entry_header<T: DeserializeOwned>(entry: &RawValue) -> serde_json::Result<T> {
-    serde_json::from_str(entry.get())
+// An unknown platform can have an unfamiliar body. Read only its name until we know it.
+pub(super) fn read_platform<T>(
+    entry: &RawValue,
+    path: &str,
+    warnings: &mut Vec<String>,
+    parse: fn(&str) -> Result<T>,
+) -> serde_json::Result<Option<T>> {
+    let RawPlatform { platform } = serde_json::from_str(entry.get())?;
+    let Ok(known) = parse(&platform) else {
+        warnings.push(format!(
+            "skipping unknown platform `{platform}` at `{path}`"
+        ));
+        return Ok(None);
+    };
+    Ok(Some(known))
 }
 
-pub(super) fn read_json<T: DeserializeOwned>(
-    json: &str,
+pub(super) fn read_json<'de, T: Deserialize<'de>>(
+    json: &'de str,
     path: &str,
     warnings: &mut Vec<String>,
 ) -> serde_json::Result<T> {
@@ -213,12 +228,6 @@ impl From<serde_json::Error> for ResourcesError {
 impl ArtifactManifest {
     pub fn parse(json: &str) -> Result<Self> {
         Self::parse_metadata(json, Some(&PvVersion::current()?))
-    }
-
-    fn parse_metadata(json: &str, current_pv_version: Option<&PvVersion>) -> Result<Self> {
-        let mut warnings = Vec::new();
-        let raw = read_json(json, "manifest", &mut warnings)?;
-        Self::from_raw(raw, current_pv_version, warnings)
     }
 
     /// Validates a manifest for publication independently of the publishing tool's version.
@@ -315,11 +324,9 @@ impl ArtifactManifest {
         })
     }
 
-    fn from_raw(
-        raw: RawManifest,
-        current_pv_version: Option<&PvVersion>,
-        mut warnings: Vec<String>,
-    ) -> Result<Self> {
+    fn parse_metadata(json: &str, current_pv_version: Option<&PvVersion>) -> Result<Self> {
+        let mut warnings = Vec::new();
+        let raw: RawManifest = read_json(json, "manifest", &mut warnings)?;
         if raw.schema_version != SUPPORTED_SCHEMA_VERSION {
             return Err(ResourcesError::UnsupportedManifestSchema {
                 schema_version: raw.schema_version,
@@ -340,7 +347,7 @@ impl ArtifactManifest {
         let mut resources = Vec::new();
         for (index, resource) in raw.resources.into_iter().enumerate() {
             let path = format!("manifest.resources.{index}");
-            let RawResourceName { name } = read_entry_header(&resource)?;
+            let RawResourceName { name } = serde_json::from_str(resource.get())?;
             let descriptor = match registry::resolve(&name) {
                 Ok(descriptor) => descriptor,
                 Err(ResourcesError::UnknownResource { .. }) => {
@@ -395,13 +402,13 @@ impl ArtifactManifest {
 
 impl ManifestResource {
     fn from_raw(
-        raw: RawResource,
+        raw: RawResource<'_>,
         path: &str,
         artifact_pv_version: Option<&PvVersion>,
         warnings: &mut Vec<String>,
     ) -> Result<Self> {
-        let name = ResourceName::new(raw.name.clone())?;
-        let default_track = TrackName::concrete(raw.default_track.clone())?;
+        let name = ResourceName::new(raw.name)?;
+        let default_track = TrackName::concrete(raw.default_track)?;
         let mut seen_tracks = BTreeSet::new();
         let tracks = raw
             .tracks
@@ -410,10 +417,7 @@ impl ManifestResource {
             .map(|(index, track)| {
                 if !seen_tracks.insert(track.name.clone()) {
                     return Err(ResourcesError::InvalidManifest {
-                        reason: format!(
-                            "duplicate track `{}` for resource `{}`",
-                            track.name, raw.name
-                        ),
+                        reason: format!("duplicate track `{}` for resource `{name}`", track.name),
                     });
                 }
 
@@ -455,19 +459,16 @@ impl ManifestResource {
 
 impl ManifestTrack {
     fn from_raw(
-        raw: RawTrack,
+        raw: RawTrack<'_>,
         resource: &ResourceName,
         path: &str,
         artifact_pv_version: Option<&PvVersion>,
         warnings: &mut Vec<String>,
     ) -> Result<Self> {
-        let name = TrackName::concrete(raw.name.clone())?;
+        let name = TrackName::concrete(raw.name)?;
         if raw.artifacts.is_empty() {
             return Err(ResourcesError::InvalidManifest {
-                reason: format!(
-                    "resource `{resource}` track `{}` has no artifacts",
-                    raw.name
-                ),
+                reason: format!("resource `{resource}` track `{name}` has no artifacts"),
             });
         }
 
@@ -476,18 +477,11 @@ impl ManifestTrack {
         let mut blocked_artifacts = Vec::new();
         for (index, artifact) in raw.artifacts.into_iter().enumerate() {
             let path = format!("{path}.artifacts.{index}");
-            let RawPlatform { platform } = read_entry_header(&artifact)?;
-            let platform = match ArtifactPlatform::new(&platform) {
-                Ok(platform) => platform,
-                Err(ResourcesError::UnsupportedPlatform { platform }) => {
-                    warnings.push(format!(
-                        "skipping unknown platform `{platform}` at `{path}`"
-                    ));
-                    continue;
-                }
-                Err(error) => return Err(error),
+            let Some(platform) = read_platform(artifact, &path, warnings, ArtifactPlatform::new)?
+            else {
+                continue;
             };
-            let compatibility: RawArtifactCompatibility = read_entry_header(&artifact)?;
+            let compatibility: RawArtifactCompatibility = serde_json::from_str(artifact.get())?;
             let artifact_version = ArtifactVersion::new(compatibility.artifact_version)?;
             let minimum_pv_version = compatibility
                 .minimum_pv_version

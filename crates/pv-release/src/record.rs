@@ -5,13 +5,14 @@ use crate::validation::{
     validate_relative_path,
 };
 use camino::{Utf8Path, Utf8PathBuf};
+use indexmap::IndexMap;
 use resources::php_extensions::{PhpExtensionLoadKind, valid_extension_name};
 use resources::{
     ArtifactPlatform, ArtifactVersion, PHP_EXTENSION_METADATA_PATH, PublishedAt, PvVersion,
     ResourceName, ResourcesError, Sha256Digest, TrackName,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug)]
 pub struct ReleaseRecord {
@@ -39,6 +40,9 @@ pub struct PhpExtensionRecord {
     pub(crate) load_kind: String,
     pub(crate) path: String,
 }
+
+/// File order determines the first invalid target or replacement reported to the publisher.
+pub type Revocations = IndexMap<String, RevocationRecord>;
 
 #[derive(Debug)]
 pub struct RevocationRecord {
@@ -305,22 +309,11 @@ impl RevocationRecord {
         })
     }
 
-    pub fn target_key(&self) -> String {
+    pub(crate) fn key(&self, version: &ArtifactVersion) -> String {
         format!(
-            "{}:{}:{}:{}",
-            self.resource, self.track, self.artifact_version, self.platform
+            "{}:{}:{version}:{}",
+            self.resource, self.track, self.platform
         )
-    }
-
-    pub fn replacement_key(&self) -> Option<String> {
-        self.replacement_artifact_version
-            .as_ref()
-            .map(|replacement| {
-                format!(
-                    "{}:{}:{}:{}",
-                    self.resource, self.track, replacement, self.platform
-                )
-            })
     }
 }
 
@@ -382,15 +375,13 @@ pub(crate) fn map_release_records<T>(
     Ok(records)
 }
 
-pub fn load_revocation_records(root: &Utf8Path) -> crate::Result<Vec<RevocationRecord>> {
-    let mut records = Vec::<RevocationRecord>::new();
-    let mut seen = BTreeMap::<_, usize>::new();
+pub fn load_revocation_records(root: &Utf8Path) -> crate::Result<Revocations> {
+    let mut records = Revocations::new();
 
     for path in json_files(root)? {
         let record = RevocationRecord::from_json(&path, &read_to_string(&path)?)?;
-        let identity = record.target_key();
-        if let Some(&index) = seen.get(&identity) {
-            let previous = &records[index];
+        let identity = record.key(&record.artifact_version);
+        if let Some(previous) = records.get(&identity) {
             // Compare instants, but preserve the original offset in the manifest.
             return Err(
                 if previous.reason == record.reason
@@ -403,8 +394,7 @@ pub fn load_revocation_records(root: &Utf8Path) -> crate::Result<Vec<RevocationR
                 },
             );
         }
-        seen.insert(identity, records.len());
-        records.push(record);
+        records.insert(identity, record);
     }
 
     Ok(records)

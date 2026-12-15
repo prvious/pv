@@ -3461,6 +3461,7 @@ dependencies = [
  "data-encoding",
  "flate2",
  "fs-err",
+ "indexmap",
  "insta",
  "platform",
  "pv-fs",

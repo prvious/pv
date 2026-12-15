@@ -1,6 +1,6 @@
 //! Runs scripts committed inside release workflows, with only their external calls replaced.
 
-use crate::{read_optional_file, write_file};
+use crate::write_file;
 use anyhow::{Context, Result};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
@@ -115,7 +115,7 @@ curl() {
             .env("R2_PUBLIC_BASE_URL", "https://downloads.prvious.test/")
             .env("GITHUB_STEP_SUMMARY", &summary)
             .output()?;
-        let success_summary = read_optional_file(&summary)?
+        let success_summary = pv_fs::read_optional_to_string(&summary)?
             .unwrap_or_default()
             .contains("Published PV 0.2.9");
         outcomes.push(format!(

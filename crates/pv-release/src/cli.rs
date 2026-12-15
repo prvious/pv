@@ -4,11 +4,13 @@ use clap::{Parser, Subcommand};
 use resources::ArtifactPlatform;
 use std::io::{self, Write};
 
-use crate::app::WriteAppReleaseRecordRequest;
+use crate::app::{AppOutput, WriteAppReleaseRecordRequest};
 use crate::app_publication::AppPublicationRequest;
 use crate::files::digest_and_size;
+use crate::fixture::Fixtures;
+use crate::manifest::ManifestRequest;
 use crate::publication::PublicationRequest;
-use crate::recipe::BackingRecipeKind;
+use crate::recipe::BackingRecipes;
 use crate::record::{
     BuildProvenance, PhpExtensionRecord, Provenance, ReleaseRecordJson, SourceInput,
 };
@@ -23,18 +25,7 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    GenerateManifest {
-        #[arg(long)]
-        records: Utf8PathBuf,
-        #[arg(long)]
-        revocations: Utf8PathBuf,
-        #[arg(long)]
-        defaults: Option<Utf8PathBuf>,
-        #[arg(long)]
-        output: Utf8PathBuf,
-        #[arg(long)]
-        base_url: String,
-    },
+    GenerateManifest(ManifestRequest),
     GenerateAppManifest(AppOutput),
     GenerateAppInstaller(AppOutput),
     StagePublication {
@@ -44,22 +35,7 @@ enum Command {
         required_native_platforms: Vec<String>,
     },
     StageAppPublication(AppPublicationRequest),
-    GenerateRecipeFixtures {
-        #[arg(long)]
-        php: Utf8PathBuf,
-        #[arg(long)]
-        composer: Utf8PathBuf,
-        #[command(flatten)]
-        backing: BackingRecipes,
-        #[arg(long)]
-        archives: Utf8PathBuf,
-        #[arg(long)]
-        records: Utf8PathBuf,
-        #[arg(long)]
-        pv_commit: String,
-        #[arg(long)]
-        build_run_id: String,
-    },
+    GenerateRecipeFixtures(Fixtures),
     ValidateArchive {
         #[arg(long)]
         archive: Utf8PathBuf,
@@ -89,28 +65,11 @@ enum Command {
 pub fn run() -> anyhow::Result<()> {
     let args = Args::parse();
     match args.command {
-        Command::GenerateManifest {
-            records,
-            revocations,
-            defaults,
-            output,
-            base_url,
-        } => crate::manifest::generate_manifest_file_with_defaults(
-            &records,
-            &revocations,
-            defaults.as_deref(),
-            &output,
-            &base_url,
-        )
-        .with_context(|| format!("failed to generate manifest at `{output}`")),
-        Command::GenerateAppManifest(args) => {
-            crate::app::generate_app_manifest_file(&args.records, &args.output, &args.base_url)
-                .map_err(anyhow::Error::from)
-        }
-        Command::GenerateAppInstaller(args) => {
-            crate::app::generate_app_installer_file(&args.records, &args.output, &args.base_url)
-                .map_err(anyhow::Error::from)
-        }
+        Command::GenerateManifest(request) => request
+            .generate()
+            .with_context(|| format!("failed to generate manifest at `{}`", request.output)),
+        Command::GenerateAppManifest(output) => output.write_manifest().map_err(Into::into),
+        Command::GenerateAppInstaller(output) => output.write_installer().map_err(Into::into),
         Command::StagePublication {
             request,
             required_native_platforms,
@@ -129,24 +88,12 @@ pub fn run() -> anyhow::Result<()> {
             crate::app_publication::stage_app_publication(&request)
                 .context("failed to stage app publication")
         }
-        Command::GenerateRecipeFixtures {
-            php,
-            composer,
-            backing,
-            archives,
-            records,
-            pv_commit,
-            build_run_id,
-        } => crate::fixture::generate_recipe_fixtures_with_backing(
-            &php,
-            &composer,
-            &backing.into_paths().collect::<Vec<_>>(),
-            &archives,
-            &records,
-            &pv_commit,
-            &build_run_id,
-        )
-        .with_context(|| format!("failed to generate recipe fixtures under `{records}`")),
+        Command::GenerateRecipeFixtures(fixtures) => fixtures.generate().with_context(|| {
+            format!(
+                "failed to generate recipe fixtures under `{}`",
+                fixtures.records
+            )
+        }),
         Command::ValidateArchive {
             archive,
             record,
@@ -159,7 +106,7 @@ pub fn run() -> anyhow::Result<()> {
         .with_context(|| format!("failed to validate archive `{archive}`")),
         Command::WriteReleaseRecord(request) => request.write(),
         Command::WriteAppReleaseRecord(request) => {
-            crate::app::write_app_release_record(request).map_err(anyhow::Error::from)
+            crate::app::write_app_release_record(request).map_err(Into::into)
         }
         Command::PrintRecipeEnv {
             php,
@@ -176,16 +123,6 @@ pub fn run() -> anyhow::Result<()> {
                 .context("failed to write recipe environment to stdout")
         }
     }
-}
-
-#[derive(Debug, clap::Args)]
-struct AppOutput {
-    #[arg(long)]
-    records: Utf8PathBuf,
-    #[arg(long)]
-    output: Utf8PathBuf,
-    #[arg(long)]
-    base_url: String,
 }
 
 #[derive(Debug, clap::Args)]
@@ -228,37 +165,6 @@ struct WriteReleaseRecord {
     php_extensions: Vec<String>,
     #[arg(long = "source-input", num_args = 3, value_names = ["NAME", "URL", "SHA256"])]
     source_inputs: Vec<String>,
-}
-
-#[derive(Debug, clap::Args)]
-struct BackingRecipes {
-    #[arg(long)]
-    redis: Option<Utf8PathBuf>,
-    #[arg(long)]
-    mysql: Option<Utf8PathBuf>,
-    #[arg(long)]
-    postgres: Option<Utf8PathBuf>,
-    #[arg(long)]
-    mailpit: Option<Utf8PathBuf>,
-    #[arg(long)]
-    caddy: Option<Utf8PathBuf>,
-    #[arg(long)]
-    rustfs: Option<Utf8PathBuf>,
-}
-
-impl BackingRecipes {
-    fn into_paths(self) -> impl Iterator<Item = (BackingRecipeKind, Utf8PathBuf)> {
-        [
-            (BackingRecipeKind::REDIS, self.redis),
-            (BackingRecipeKind::MYSQL, self.mysql),
-            (BackingRecipeKind::POSTGRES, self.postgres),
-            (BackingRecipeKind::MAILPIT, self.mailpit),
-            (BackingRecipeKind::CADDY, self.caddy),
-            (BackingRecipeKind::RUSTFS, self.rustfs),
-        ]
-        .into_iter()
-        .filter_map(|(kind, path)| path.map(|path| (kind, path)))
-    }
 }
 
 impl WriteReleaseRecord {
@@ -322,18 +228,23 @@ fn print_recipe_env(
     track: &str,
     platform: &str,
 ) -> anyhow::Result<String> {
-    let mut backing = backing.into_paths();
-    let (kind, path, env) = match (php, composer, backing.next(), backing.next()) {
+    let mut backing = backing.paths();
+    let (kind, path, env) = match (
+        php.as_deref(),
+        composer.as_deref(),
+        backing.next(),
+        backing.next(),
+    ) {
         (Some(path), None, None, _) => {
-            let env = crate::recipe::php_recipe_env(&path, resource, track, platform);
+            let env = crate::recipe::php_recipe_env(path, resource, track, platform);
             ("PHP recipe", path, env)
         }
         (None, Some(path), None, _) => {
-            let env = crate::recipe::composer_recipe_env(&path, resource, track, platform);
+            let env = crate::recipe::composer_recipe_env(path, resource, track, platform);
             ("Composer recipe", path, env)
         }
         (None, None, Some((kind, path)), None) => {
-            let env = crate::recipe::backing_recipe_env(&path, kind, resource, track, platform);
+            let env = crate::recipe::backing_recipe_env(path, kind, resource, track, platform);
             (kind.label, path, env)
         }
         _ => anyhow::bail!("print-recipe-env requires exactly one recipe metadata path"),

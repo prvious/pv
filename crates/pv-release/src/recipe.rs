@@ -19,17 +19,36 @@ pub struct BackingRecipeKind {
     pub(crate) label: &'static str,
 }
 
-impl BackingRecipeKind {
-    pub const REDIS: Self = Self::new("redis", "Redis recipe");
-    pub const MYSQL: Self = Self::new("mysql", "MySQL recipe");
-    pub const POSTGRES: Self = Self::new("postgres", "Postgres recipe");
-    pub const MAILPIT: Self = Self::new("mailpit", "Mailpit recipe");
-    pub const RUSTFS: Self = Self::new("rustfs", "RustFS recipe");
-    pub const CADDY: Self = Self::new("caddy", "Caddy recipe");
+// The flag name is also the resource key in the recipe. Fixture generation and
+// single-recipe selection must use the same keys in the same order.
+macro_rules! backing_recipes {
+    ($($kind:ident: $name:ident => $label:literal),+ $(,)?) => {
+        impl BackingRecipeKind {
+            $(pub const $kind: Self = Self { resource: stringify!($name), label: $label };)+
+        }
 
-    const fn new(resource: &'static str, label: &'static str) -> Self {
-        Self { resource, label }
-    }
+        #[derive(Debug, clap::Args)]
+        pub(crate) struct BackingRecipes {
+            $(#[arg(long)] $name: Option<Utf8PathBuf>,)+
+        }
+
+        impl BackingRecipes {
+            pub(crate) fn paths(&self) -> impl Iterator<Item = (BackingRecipeKind, &Utf8Path)> {
+                [$( (BackingRecipeKind::$kind, self.$name.as_deref()), )+]
+                    .into_iter()
+                    .filter_map(|(kind, path)| path.map(|path| (kind, path)))
+            }
+        }
+    };
+}
+
+backing_recipes! {
+    REDIS: redis => "Redis recipe",
+    MYSQL: mysql => "MySQL recipe",
+    POSTGRES: postgres => "Postgres recipe",
+    MAILPIT: mailpit => "Mailpit recipe",
+    CADDY: caddy => "Caddy recipe",
+    RUSTFS: rustfs => "RustFS recipe",
 }
 
 #[derive(Clone, Debug)]

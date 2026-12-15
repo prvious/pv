@@ -24,7 +24,6 @@ use resources::testing::{TarEntry, archive_bytes};
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::fs::Permissions;
-use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output};
 
@@ -72,14 +71,6 @@ fn snapshot_settings(root: &Utf8Path) -> Settings {
     let mut settings = Settings::clone_current();
     settings.add_filter(root.as_str(), "<tempdir>");
     settings
-}
-
-fn read_optional_file(path: &Utf8Path) -> Result<Option<String>> {
-    match fs_err::read_to_string(path) {
-        Ok(content) => Ok(Some(content)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
 }
 
 fn sha256(bytes: &[u8]) -> String {

@@ -6,73 +6,61 @@ use flate2::write::GzEncoder;
 use tar::{Builder, Header};
 
 use crate::recipe::{
-    BackingRecipe, BackingRecipeKind, ComposerRecipe, PhpRecipe, PhpRecipeResource, RecipeArtifact,
+    BackingRecipe, BackingRecipes, ComposerRecipe, PhpRecipe, PhpRecipeResource, RecipeArtifact,
     RecipeHeader,
 };
 
 const PUBLISHED_AT: &str = "2026-01-01T00:00:00Z";
 
-pub fn generate_recipe_fixtures_with_backing(
-    php: &Utf8Path,
-    composer: &Utf8Path,
-    backing_recipes: &[(BackingRecipeKind, Utf8PathBuf)],
-    archives: &Utf8Path,
-    records: &Utf8Path,
-    pv_commit: &str,
-    build_run_id: &str,
-) -> crate::Result<()> {
-    let php = PhpRecipe::load(php)?;
-    let composer = ComposerRecipe::load(composer)?;
+#[derive(Debug, clap::Args)]
+pub(crate) struct Fixtures {
+    #[arg(long)]
+    php: Utf8PathBuf,
+    #[arg(long)]
+    composer: Utf8PathBuf,
+    #[command(flatten)]
+    backing: BackingRecipes,
+    #[arg(long)]
+    archives: Utf8PathBuf,
+    #[arg(long)]
+    pub(crate) records: Utf8PathBuf,
+    #[arg(long)]
+    pv_commit: String,
+    #[arg(long)]
+    build_run_id: String,
+}
 
-    let fixtures = Fixtures {
-        archives,
-        records,
-        pv_commit,
-        build_run_id,
-    };
-    for track in &php.tracks {
-        for &platform in &php.header.platforms {
-            let cli = php.artifact(PhpRecipeResource::Php, track, platform);
-            let server = php.artifact(PhpRecipeResource::Frankenphp, track, platform);
-            let sources = vec![source_input(&server), source_input(&cli)];
-            fixtures.write(cli, &["bin/php"], Vec::new())?;
-            fixtures.write(server, &["bin/frankenphp"], sources)?;
-        }
-    }
-    fixtures.write(composer.artifact(), &["composer.phar"], Vec::new())?;
-
-    for (kind, path) in backing_recipes {
-        let recipe = BackingRecipe::load(path, *kind)?;
-        for track in &recipe.tracks {
-            for &platform in &recipe.header.platforms {
-                fixtures.write(
-                    recipe.artifact(track, platform),
-                    &recipe.payload_paths,
-                    Vec::new(),
-                )?;
+impl Fixtures {
+    pub(crate) fn generate(&self) -> crate::Result<()> {
+        let php = PhpRecipe::load(&self.php)?;
+        let composer = ComposerRecipe::load(&self.composer)?;
+        for track in &php.tracks {
+            for &platform in &php.header.platforms {
+                let cli = php.artifact(PhpRecipeResource::Php, track, platform);
+                let server = php.artifact(PhpRecipeResource::Frankenphp, track, platform);
+                let sources = vec![source_input(&server), source_input(&cli)];
+                self.write(cli, &["bin/php"], Vec::new())?;
+                self.write(server, &["bin/frankenphp"], sources)?;
             }
         }
+        self.write(composer.artifact(), &["composer.phar"], Vec::new())?;
+
+        for (kind, path) in self.backing.paths() {
+            let recipe = BackingRecipe::load(path, kind)?;
+            for track in &recipe.tracks {
+                for &platform in &recipe.header.platforms {
+                    self.write(
+                        recipe.artifact(track, platform),
+                        &recipe.payload_paths,
+                        Vec::new(),
+                    )?;
+                }
+            }
+        }
+
+        Ok(())
     }
 
-    Ok(())
-}
-
-fn source_input(artifact: &RecipeArtifact<'_>) -> SourceInput {
-    SourceInput {
-        name: artifact.resource.to_string(),
-        source_url: artifact.source.url.clone(),
-        source_sha256: artifact.source.sha256.as_str().to_string(),
-    }
-}
-
-struct Fixtures<'a> {
-    archives: &'a Utf8Path,
-    records: &'a Utf8Path,
-    pv_commit: &'a str,
-    build_run_id: &'a str,
-}
-
-impl Fixtures<'_> {
     fn write(
         &self,
         artifact: RecipeArtifact<'_>,
@@ -115,12 +103,20 @@ impl Fixtures<'_> {
                 source_sha256: artifact.source.sha256.as_str().to_string(),
                 source_inputs,
                 recipe: recipe_provenance_path(&header.path),
-                pv_commit: self.pv_commit.to_string(),
-                build_run_id: self.build_run_id.to_string(),
+                pv_commit: self.pv_commit.clone(),
+                build_run_id: self.build_run_id.clone(),
             },
         };
         write(&record_path, &record.to_json(&record_path)?)?;
         crate::archive::validate_archive_for_record_file(&archive, &record_path, None)
+    }
+}
+
+fn source_input(artifact: &RecipeArtifact<'_>) -> SourceInput {
+    SourceInput {
+        name: artifact.resource.to_string(),
+        source_url: artifact.source.url.clone(),
+        source_sha256: artifact.source.sha256.as_str().to_string(),
     }
 }
 
