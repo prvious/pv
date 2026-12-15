@@ -2,177 +2,28 @@
 
 use std::io::{self, BufRead as _, Write as _};
 use std::os::unix::net::UnixListener;
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::support::diagnostics::{DiagnosticEnvironment, diagnostic_home};
 use crate::support::{run_pv, seed_openssl_ca, seed_worktree_discovery, tempdir_settings};
-use camino::{Utf8Path, Utf8PathBuf};
-use camino_tempfile::tempdir;
-use cli::Environment;
+use camino::Utf8Path;
 use insta::{Settings, assert_debug_snapshot, assert_snapshot};
 use platform::{
-    DaemonRegistrationConfig, HELPER_PROTOCOL_VERSION, KeychainCertificate, KeychainTrustResult,
-    PRIVILEGED_HELPER_VERSION, PrivilegedHelperStatus, ResolverConfig, ResolverFileState,
-    SYSTEM_RESOLVER_TEST_PATH,
+    HELPER_PROTOCOL_VERSION, KeychainTrustResult, ResolverFileState, SYSTEM_RESOLVER_TEST_PATH,
 };
-use state::testing::{project_input, test_home};
+use pv_fake::write_fixture;
+use state::testing::project_input;
 use state::{
     Database, PortRequest, ProjectEnvObservedStatus, PvPaths, RuntimeObservedStatus,
     RuntimeSubject, WorktreeDiscoveryStatus,
 };
 
-#[derive(Debug)]
-struct TestEnvironment {
-    home: PathBuf,
-    current_dir: PathBuf,
-    daemon_registration_path: PathBuf,
-    resolver: std::cell::RefCell<ResolverFileState>,
-    trusted_certificates: std::cell::RefCell<Vec<KeychainCertificate>>,
-    helper_status: std::cell::RefCell<Option<PrivilegedHelperStatus>>,
-    helper_authentication_error: std::cell::Cell<bool>,
-    openssl_ca_directory: Utf8PathBuf,
-    inspect_openssl_ca: std::cell::Cell<bool>,
-    custom_macos_ca_trust: std::cell::Cell<bool>,
-    terminal_width: std::cell::Cell<Option<usize>>,
-}
-
-impl TestEnvironment {
-    fn new(home: &Utf8Path) -> Self {
-        Self {
-            home: home.as_std_path().to_path_buf(),
-            current_dir: home.as_std_path().to_path_buf(),
-            daemon_registration_path: home
-                .join("Library/LaunchAgents/com.prvious.pv.daemon.plist")
-                .as_std_path()
-                .to_path_buf(),
-            resolver: std::cell::RefCell::new(ResolverFileState::Missing {
-                path: SYSTEM_RESOLVER_TEST_PATH.into(),
-            }),
-            trusted_certificates: std::cell::RefCell::new(Vec::new()),
-            helper_status: std::cell::RefCell::new(Some(PrivilegedHelperStatus {
-                version: PRIVILEGED_HELPER_VERSION.to_string(),
-                protocol_version: HELPER_PROTOCOL_VERSION,
-                owner_uid: 501,
-            })),
-            helper_authentication_error: std::cell::Cell::new(false),
-            openssl_ca_directory: home.join("etc/ssl/certs"),
-            inspect_openssl_ca: std::cell::Cell::new(false),
-            custom_macos_ca_trust: std::cell::Cell::new(false),
-            terminal_width: std::cell::Cell::new(None),
-        }
-    }
-
-    fn launch_agent_path_utf8(&self) -> anyhow::Result<camino::Utf8PathBuf> {
-        camino::Utf8PathBuf::from_path_buf(self.daemon_registration_path.clone())
-            .map_err(|path| anyhow::anyhow!("launch agent path is not UTF-8: {}", path.display()))
-    }
-
-    fn set_helper_missing(&self) {
-        self.helper_status.replace(None);
-    }
-
-    fn set_helper_status(&self, version: &str, protocol_version: u32) {
-        self.helper_status.replace(Some(PrivilegedHelperStatus {
-            version: version.to_string(),
-            protocol_version,
-            owner_uid: 501,
-        }));
-    }
-
-    fn set_helper_authentication_error(&self) {
-        self.helper_authentication_error.set(true);
-    }
-}
-
-impl Environment for TestEnvironment {
-    /// Another web server holds port 80.
-    fn inspect_low_ports(&self) -> Result<platform::LowPortInspection, platform::PlatformError> {
-        Ok(platform::LowPortInspection {
-            ports: vec![
-                platform::LowPortState {
-                    port: 80,
-                    available: false,
-                    owners: vec![platform::PortOwner {
-                        pid: 4242,
-                        command: "nginx".to_owned(),
-                    }],
-                },
-                platform::LowPortState {
-                    port: 443,
-                    available: true,
-                    owners: Vec::new(),
-                },
-            ],
-        })
-    }
-
-    fn home_dir(&self) -> Option<PathBuf> {
-        Some(self.home.clone())
-    }
-
-    fn current_dir(&self) -> io::Result<PathBuf> {
-        Ok(self.current_dir.clone())
-    }
-
-    fn current_exe(&self) -> io::Result<PathBuf> {
-        Ok(PathBuf::from("/bin/pv"))
-    }
-
-    fn stdout_is_terminal(&self) -> bool {
-        self.terminal_width.get().is_some()
-    }
-
-    fn terminal_width(&self) -> Option<usize> {
-        self.terminal_width.get()
-    }
-
-    fn daemon_registration_path(&self) -> PathBuf {
-        self.daemon_registration_path.clone()
-    }
-
-    fn inspect_system_resolver(&self, _expected: Option<&ResolverConfig>) -> ResolverFileState {
-        self.resolver.borrow().clone()
-    }
-
-    fn openssl_ca_directory(&self) -> Option<&Utf8Path> {
-        self.inspect_openssl_ca
-            .get()
-            .then_some(&self.openssl_ca_directory)
-    }
-
-    fn has_custom_macos_ca_trust(
-        &self,
-        _certificate: &Utf8Path,
-    ) -> Result<bool, platform::PlatformError> {
-        Ok(self.custom_macos_ca_trust.get())
-    }
-
-    fn trusted_ca_certificates(&self) -> Result<Vec<KeychainCertificate>, platform::PlatformError> {
-        Ok(self.trusted_certificates.borrow().clone())
-    }
-
-    fn privileged_helper_status(&self) -> Result<PrivilegedHelperStatus, platform::PlatformError> {
-        if self.helper_authentication_error.get() {
-            return Err(platform::PlatformError::PrivilegedHelperAuthentication(
-                "peer UID 502 does not match installing UID 501".to_string(),
-            ));
-        }
-
-        self.helper_status
-            .borrow()
-            .clone()
-            .ok_or(platform::PlatformError::PrivilegedHelperUnavailable)
-    }
-}
-
 #[test]
 fn doctor_passes_when_required_checks_pass() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::new(&home);
+    let (tempdir, paths, environment) = diagnostic_home()?;
+
     seed_required_checks(&paths, &environment, true)?;
     let health_server = spawn_health_server(&paths.daemon_socket())?;
 
@@ -198,11 +49,10 @@ fn doctor_passes_when_required_checks_pass() -> anyhow::Result<()> {
 
 #[test]
 fn doctor_accepts_helper_only_version_from_active_release_metadata() -> anyhow::Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    let environment = TestEnvironment::new(paths.home());
+    let (_tempdir, paths, environment) = diagnostic_home()?;
     seed_required_checks(&paths, &environment, true)?;
     environment.set_helper_status("5.1.0", HELPER_PROTOCOL_VERSION);
-    write_file(
+    write_fixture(
         &paths
             .app_release_helper(env!("CARGO_PKG_VERSION"))
             .with_file_name("pv-helper.json"),
@@ -225,10 +75,8 @@ fn doctor_accepts_helper_only_version_from_active_release_metadata() -> anyhow::
 
 #[test]
 fn doctor_fails_with_repair_commands() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::new(&home);
+    let (tempdir, paths, environment) = diagnostic_home()?;
+
     seed_required_checks(&paths, &environment, true)?;
     let mut database = Database::open(&paths)?;
     let job = database.start_job("reconcile", "system")?;
@@ -252,10 +100,8 @@ fn doctor_fails_with_repair_commands() -> anyhow::Result<()> {
 
 #[test]
 fn doctor_on_a_terminal_groups_checks_with_repair_hints() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::new(&home);
+    let (tempdir, paths, environment) = diagnostic_home()?;
+
     seed_required_checks(&paths, &environment, true)?;
     // Wide enough that no detail wraps, so wrap points never depend on how
     // long this machine's temp path is.
@@ -287,12 +133,10 @@ fn doctor_on_a_terminal_groups_checks_with_repair_hints() -> anyhow::Result<()> 
 
 #[test]
 fn doctor_fails_when_daemon_socket_is_stale() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::new(&home);
+    let (tempdir, paths, environment) = diagnostic_home()?;
+
     seed_required_checks(&paths, &environment, true)?;
-    write_file(&paths.daemon_socket(), "")?;
+    write_fixture(&paths.daemon_socket(), "")?;
 
     let output = run_pv(&["doctor"], &environment)?;
 
@@ -309,7 +153,7 @@ fn doctor_fails_when_daemon_socket_is_stale() -> anyhow::Result<()> {
 
 #[test]
 fn doctor_fails_one_check_and_continues_the_others() -> anyhow::Result<()> {
-    type BreakCheck = fn(&TestEnvironment, &PvPaths) -> anyhow::Result<()>;
+    type BreakCheck = fn(&DiagnosticEnvironment, &PvPaths) -> anyhow::Result<()>;
     let cases: [(&'static str, BreakCheck); 9] = [
         (
             "doctor_fails_when_system_resolver_is_missing",
@@ -392,10 +236,8 @@ fn doctor_fails_one_check_and_continues_the_others() -> anyhow::Result<()> {
     ];
 
     for (name, break_check) in cases {
-        let tempdir = tempdir()?;
-        let home = tempdir.path().join("home");
-        let paths = PvPaths::for_home(home.clone());
-        let environment = TestEnvironment::new(&home);
+        let (tempdir, paths, environment) = diagnostic_home()?;
+
         seed_required_checks(&paths, &environment, true)?;
         break_check(&environment, &paths)?;
         let health_server = spawn_health_server(&paths.daemon_socket())?;
@@ -416,10 +258,8 @@ fn doctor_fails_one_check_and_continues_the_others() -> anyhow::Result<()> {
 
 #[test]
 fn doctor_warnings_do_not_fail() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::new(&home);
+    let (tempdir, paths, environment) = diagnostic_home()?;
+
     seed_required_checks(&paths, &environment, false)?;
     let mut database = Database::open(&paths)?;
     // A fixed checkout with spaces makes the wrapped report independent of TMPDIR.
@@ -494,10 +334,7 @@ fn doctor_warnings_do_not_fail() -> anyhow::Result<()> {
 
 #[test]
 fn doctor_is_read_only() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::new(&home);
+    let (tempdir, paths, environment) = diagnostic_home()?;
 
     let output = run_pv(&["doctor"], &environment)?;
 
@@ -511,34 +348,17 @@ fn doctor_is_read_only() -> anyhow::Result<()> {
 
 fn seed_required_checks(
     paths: &PvPaths,
-    environment: &TestEnvironment,
+    environment: &DiagnosticEnvironment,
     include_manifest_cache: bool,
 ) -> anyhow::Result<()> {
     Database::open(paths)?.assign_port(PortRequest::dns(35353, 35353, 35353), |_port| true)?;
 
-    let launch_agent = DaemonRegistrationConfig::new(
-        "/bin/pv",
-        paths.daemon_registration_stdout_log(),
-        paths.daemon_registration_stderr_log(),
-    );
-    platform::write_daemon_registration_file(
-        &environment.launch_agent_path_utf8()?,
-        &launch_agent,
-    )?;
+    environment.seed_launch_agent(paths)?;
     environment.resolver.replace(ResolverFileState::Current {
         path: SYSTEM_RESOLVER_TEST_PATH.into(),
         port: 35353,
     });
-    let ca = platform::generate_local_ca()?;
-    state::fs::write_sensitive_file(&paths.ca_certificate(), &ca.certificate_pem)?;
-    state::fs::write_sensitive_file(&paths.ca_private_key(), &ca.private_key_pem)?;
-    environment
-        .trusted_certificates
-        .borrow_mut()
-        .push(KeychainCertificate {
-            metadata: ca.metadata,
-            trust: KeychainTrustResult::TrustRoot,
-        });
+    environment.seed_trusted_ca(paths)?;
     let release_helper = paths.app_release_helper(env!("CARGO_PKG_VERSION"));
     state::fs::write_sensitive_file(&release_helper, "pv helper\n")?;
     state::fs::write_sensitive_file(
@@ -600,15 +420,6 @@ fn join_health_server(handle: thread::JoinHandle<anyhow::Result<()>>) -> anyhow:
     handle
         .join()
         .map_err(|error| anyhow::anyhow!("health server thread panicked: {error:?}"))?
-}
-
-fn write_file(path: &Utf8Path, contents: &str) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs_err::create_dir_all(parent)?;
-    }
-    fs_err::write(path, contents)?;
-
-    Ok(())
 }
 
 fn assert_doctor_snapshot(name: &'static str, tempdir: &Utf8Path, snapshot: impl std::fmt::Debug) {

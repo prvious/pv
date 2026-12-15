@@ -21,8 +21,8 @@ use platform::{
     DAEMON_REGISTRATION_LABEL, DaemonRegistrationConfig, HELPER_PROTOCOL_VERSION,
     KeychainCertificate, KeychainTrustResult, LocalCaMetadata, LowPortInspection, LowPortState,
     PRIVILEGED_HELPER_VERSION, PrivilegedHelperStatus, ResolverConfig, ResolverFileState,
-    generate_local_ca,
 };
+use pv_fake::{seed_local_ca, write_fixture};
 use resources::testing::ScriptedClient;
 use resources::{
     ManagedResourceCommands, NoDownloadProgress, ResourceHttpClient, ResourcesError,
@@ -70,7 +70,7 @@ fn disable_and_prune_preserve_postgres_data_when_shutdown_is_unproven() -> anyho
         let data = fixture.paths.resource_data_dir("postgres", "18");
         let lock = data.join("postmaster.pid");
         let database_file = data.join("PG_VERSION");
-        write_file(&database_file, "18\n")?;
+        write_fixture(&database_file, "18\n")?;
 
         let (lock_contents, reservation) = if has_postmaster_lock {
             let contents = format!(
@@ -78,7 +78,7 @@ fn disable_and_prune_preserve_postgres_data_when_shutdown_is_unproven() -> anyho
                 std::process::id(),
                 platform::current_boot_time_secs()?
             );
-            write_file(&lock, &contents)?;
+            write_fixture(&lock, &contents)?;
             (Some(contents), None)
         } else {
             (
@@ -353,7 +353,7 @@ impl Environment for TestEnvironment {
         let path = Utf8Path::from_path(&self.resolver_path).ok_or_else(|| {
             platform::PlatformError::SystemIntegration("resolver path is not UTF-8".to_owned())
         })?;
-        write_file(path, &ResolverConfig::new(port).render())
+        write_fixture(path, &ResolverConfig::new(port).render())
             .map_err(|error| platform::PlatformError::SystemIntegration(error.to_string()))?;
         lock(&self.operations).push("apply resolver".to_owned());
 
@@ -604,8 +604,10 @@ fn assert_setup_preserves_resource_intent(
             database
                 .record_managed_resource_track_installed(resource, track, &version, &release)?;
             match resource.as_str() {
-                "php" => write_file(&release.join("bin/php"), "fixture executable\n")?,
-                "composer" => write_file(&release.join("composer.phar"), "fixture executable\n")?,
+                "php" => write_fixture(&release.join("bin/php"), "fixture executable\n")?,
+                "composer" => {
+                    write_fixture(&release.join("composer.phar"), "fixture executable\n")?
+                }
                 _ => {}
             }
         }
@@ -736,7 +738,7 @@ fn setup_daemon_installing_php(fixture: &Fixture, track: &str) -> anyhow::Result
         let executable = paths.resources().join(format!(
             "{resource}/{track}/releases/{track}.0-pv1/bin/{executable}"
         ));
-        write_file(&executable, "fixture executable\n")?;
+        write_fixture(&executable, "fixture executable\n")?;
     }
     let selector = TrackSelector::parse(track)?;
     let environment = Arc::clone(&fixture.environment);
@@ -1010,13 +1012,11 @@ fn setup_non_interactive_fails_before_shell_profile_mutation() -> anyhow::Result
     let fixture = Fixture::new_with_shell(tempdir.path(), "/bin/zsh");
     let profile_path = fixture.paths.home().join(".zprofile");
     let resolver_config = ResolverConfig::new(35353).render();
-    let generated = generate_local_ca()?;
 
     seed_online_setup_manifest(&fixture)?;
-    write_file(&fixture.system_resolver_path, &resolver_config)?;
-    write_file(&fixture.paths.ca_certificate(), &generated.certificate_pem)?;
-    write_file(&fixture.paths.ca_private_key(), &generated.private_key_pem)?;
-    write_file(&profile_path, "export EXISTING=1\n")?;
+    write_fixture(&fixture.system_resolver_path, &resolver_config)?;
+    let generated = seed_local_ca(&fixture.paths)?;
+    write_fixture(&profile_path, "export EXISTING=1\n")?;
     lock(&fixture.environment.certificates).push(KeychainCertificate {
         metadata: generated.metadata,
         trust: KeychainTrustResult::TrustRoot,
@@ -1060,7 +1060,7 @@ fn uninstall_preserves_user_data_by_default() -> anyhow::Result<()> {
     seed_uninstall_files(&fixture.paths)?;
     let project_path = tempdir.path().join("project-outside-pv");
     let project_env_path = project_path.join(".env");
-    write_file(
+    write_fixture(
         &project_env_path,
         "APP_NAME=user-project\n# >>> PV MANAGED\nAPP_URL=https://project.test\n# <<< PV MANAGED\n",
     )?;
@@ -1272,7 +1272,7 @@ fn uninstall_prune_requires_confirmation_without_force() -> anyhow::Result<()> {
     let fixture = Fixture::new(tempdir.path());
 
     state::fs::ensure_layout(&fixture.paths)?;
-    write_file(&fixture.paths.logs().join("daemon.log"), "keep me\n")?;
+    write_fixture(&fixture.paths.logs().join("daemon.log"), "keep me\n")?;
 
     let output = run_pv(&["uninstall", "--prune"], fixture.environment.as_ref())?;
 
@@ -1331,7 +1331,7 @@ fn setup_yes_creates_and_uninstall_removes_shell_profile_block() -> anyhow::Resu
     let daemon = DaemonFixture::start(&fixture.paths)?;
     let profile_path = fixture.paths.home().join(".zprofile");
 
-    write_file(&profile_path, "export EXISTING=1\n\n")?;
+    write_fixture(&profile_path, "export EXISTING=1\n\n")?;
 
     let setup = run_pv(&["setup", "--yes"], fixture.environment.as_ref())?;
     let _daemon_requests = daemon.finish()?;
@@ -1386,7 +1386,7 @@ fn setup_continues_after_declining_shell_profile_edit() -> anyhow::Result<()> {
     let fixture = Fixture::new_with_shell(tempdir.path(), "/bin/fish");
     let profile_path = fixture.paths.home().join(".config/fish/config.fish");
     let original_profile = "set -gx EXISTING 1\n";
-    write_file(&profile_path, original_profile)?;
+    write_fixture(&profile_path, original_profile)?;
     seed_online_setup_manifest(&fixture)?;
     fixture.environment.set_helper_missing();
     fixture.environment.set_terminal_surfaces(true, true, 200);
@@ -1415,7 +1415,7 @@ fn setup_and_uninstall_on_a_terminal_render_flows() -> anyhow::Result<()> {
     let fixture = Fixture::new_with_shell(tempdir.path(), "/bin/zsh");
     seed_online_setup_manifest(&fixture)?;
     let daemon = DaemonFixture::start(&fixture.paths)?;
-    write_file(
+    write_fixture(
         &fixture.paths.home().join(".zprofile"),
         "export EXISTING=1\n",
     )?;
@@ -1446,7 +1446,7 @@ fn setup_stops_at_a_failed_required_step_on_both_surfaces() -> anyhow::Result<()
     let tempdir = tempdir()?;
     let fixture = Fixture::new(tempdir.path());
     seed_online_setup_manifest(&fixture)?;
-    write_file(&fixture.system_resolver_path, "nameserver 192.0.2.1\n")?;
+    write_fixture(&fixture.system_resolver_path, "nameserver 192.0.2.1\n")?;
 
     let plain = run_pv(&["setup", "--no-path"], fixture.environment.as_ref())?;
     script_setup_manifest(&fixture)?;
@@ -1665,13 +1665,13 @@ fn spawn_daemon_fixture_thread(
 }
 
 fn seed_uninstall_files(paths: &PvPaths) -> anyhow::Result<()> {
-    write_file(&paths.logs().join("daemon.log"), "log\n")?;
-    write_file(&paths.composer().join("cache.txt"), "composer\n")?;
-    write_file(&paths.resources().join("mysql/data.txt"), "resource data\n")?;
-    write_file(&paths.bin().join("pv"), "binary\n")?;
-    write_file(&paths.run().join("runtime.json"), "{}\n")?;
-    write_file(&paths.config().join("generated.txt"), "generated\n")?;
-    write_file(&paths.downloads().join("artifact.tar"), "download\n")?;
+    write_fixture(&paths.logs().join("daemon.log"), "log\n")?;
+    write_fixture(&paths.composer().join("cache.txt"), "composer\n")?;
+    write_fixture(&paths.resources().join("mysql/data.txt"), "resource data\n")?;
+    write_fixture(&paths.bin().join("pv"), "binary\n")?;
+    write_fixture(&paths.run().join("runtime.json"), "{}\n")?;
+    write_fixture(&paths.config().join("generated.txt"), "generated\n")?;
+    write_fixture(&paths.downloads().join("artifact.tar"), "download\n")?;
 
     Ok(())
 }
@@ -1698,7 +1698,7 @@ fn seed_bundled_helper_metadata(fixture: &Fixture) -> anyhow::Result<()> {
     let path = Utf8Path::from_path(&fixture.environment.current_exe)
         .ok_or_else(|| anyhow::anyhow!("test executable path is not UTF-8"))?
         .with_file_name("pv-helper.json");
-    write_file(
+    write_fixture(
         &path,
         "{\n  \"version\": \"5.0.0\",\n  \"protocol_version\": 5,\n  \"sha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n}\n",
     )
@@ -1881,12 +1881,6 @@ fn accept_with_timeout(
 
 fn write_daemon_line(stream: &mut UnixStream, value: serde_json::Value) -> io::Result<()> {
     writeln!(stream, "{value}")
-}
-
-fn write_file(path: &Utf8Path, content: &str) -> anyhow::Result<()> {
-    state::fs::write_sensitive_file(path, content)?;
-
-    Ok(())
 }
 
 fn assert_no_managed_resource_tracks(paths: &PvPaths) -> anyhow::Result<()> {

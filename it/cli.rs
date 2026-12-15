@@ -5,8 +5,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(target_os = "macos")]
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixListener;
-use std::process::ExitStatus;
-use std::process::{Child, Stdio};
+use std::process::{Child, Output, Stdio};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -40,32 +39,28 @@ use support::{create_laravel_init_fixture, run_pv_in};
 mod real_artifact_resource_matrix;
 mod support;
 
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 struct CommandOutput {
     code: Option<i32>,
     stdout: String,
     stderr: String,
 }
 
-fn run_pv(args: &[&str]) -> Result<CommandOutput> {
-    run_pv_with_env(args, &[])
-}
-
-fn run_pv_with_env(args: &[&str], env: &[(&str, &str)]) -> Result<CommandOutput> {
-    let mut command = Command::cargo_bin("pv")?;
-    command.env_remove("NO_COLOR");
-
-    for (key, value) in env {
-        command.env(key, value);
-    }
-
-    let output = command.args(args).output()?;
-
+fn command_output(output: Output) -> Result<CommandOutput> {
     Ok(CommandOutput {
-        code: status_code(output.status),
+        code: output.status.code(),
         stdout: String::from_utf8(output.stdout)?,
         stderr: String::from_utf8(output.stderr)?,
     })
+}
+
+fn run_pv(args: &[&str]) -> Result<CommandOutput> {
+    command_output(
+        Command::cargo_bin("pv")?
+            .env_remove("NO_COLOR")
+            .args(args)
+            .output()?,
+    )
 }
 
 fn run_pv_in_dir_with_home(
@@ -73,34 +68,7 @@ fn run_pv_in_dir_with_home(
     current_dir: &Utf8Path,
     home: &Utf8Path,
 ) -> Result<CommandOutput> {
-    let output = run_pv_in(args, current_dir, home)?;
-
-    Ok(CommandOutput {
-        code: status_code(output.status),
-        stdout: String::from_utf8(output.stdout)?,
-        stderr: String::from_utf8(output.stderr)?,
-    })
-}
-
-fn run_pv_without_env(args: &[&str], env: &[&str]) -> Result<CommandOutput> {
-    let mut command = Command::cargo_bin("pv")?;
-    command.env_remove("NO_COLOR");
-
-    for key in env {
-        command.env_remove(key);
-    }
-
-    let output = command.args(args).output()?;
-
-    Ok(CommandOutput {
-        code: status_code(output.status),
-        stdout: String::from_utf8(output.stdout)?,
-        stderr: String::from_utf8(output.stderr)?,
-    })
-}
-
-fn status_code(status: ExitStatus) -> Option<i32> {
-    status.code()
+    command_output(run_pv_in(args, current_dir, home)?)
 }
 
 #[test]
@@ -231,48 +199,38 @@ async fn hidden_monitor_commands_run_a_runtime_until_released() -> Result<()> {
 #[test]
 fn env_zsh_output_is_shell_startup_safe() -> Result<()> {
     let output = run_pv(&["env", "--shell", "zsh"])?;
-    let bash = run_pv(&["env", "--shell", "bash"])?;
-
-    // POSIX shells share one script.
-    assert_eq!(bash.stdout, output.stdout);
+    let detected = Command::cargo_bin("pv")?
+        .env_remove("NO_COLOR")
+        .env("SHELL", "/bin/zsh")
+        .arg("env")
+        .output()?;
+    assert_eq!(command_output(detected)?, output);
+    assert_eq!(run_pv(&["env", "--shell", "bash"])?, output);
     assert_debug_snapshot!(output);
-
     Ok(())
 }
 
 #[test]
 fn env_fish_output_is_idempotent() -> Result<()> {
     let output = run_pv(&["env", "--shell", "fish"])?;
-
     assert_debug_snapshot!(output);
-
     Ok(())
 }
 
 #[test]
-fn env_detects_shell_from_environment() -> Result<()> {
-    let output = run_pv_with_env(&["env"], &[("SHELL", "/bin/zsh")])?;
-
-    assert_debug_snapshot!(output);
-
-    Ok(())
-}
-
-#[test]
-fn env_reports_missing_detected_shell() -> Result<()> {
-    let output = run_pv_without_env(&["env"], &["SHELL"])?;
-
-    assert_debug_snapshot!(output);
-
-    Ok(())
-}
-
-#[test]
-fn env_reports_unsupported_detected_shell() -> Result<()> {
-    let output = run_pv_with_env(&["env"], &[("SHELL", "/bin/tcsh")])?;
-
-    assert_debug_snapshot!(output);
-
+fn env_rejects_missing_or_unsupported_shells() -> Result<()> {
+    for (name, shell) in [
+        ("env_reports_missing_detected_shell", None),
+        ("env_reports_unsupported_detected_shell", Some("/bin/tcsh")),
+    ] {
+        let mut command = Command::cargo_bin("pv")?;
+        command.env_remove("NO_COLOR").env_remove("SHELL");
+        if let Some(shell) = shell {
+            command.env("SHELL", shell);
+        }
+        let output = command_output(command.arg("env").output()?)?;
+        assert_debug_snapshot!(name, output);
+    }
     Ok(())
 }
 
@@ -416,8 +374,8 @@ async fn project_link_during_daemon_prepare_stays_ordinary_after_prepare_finishe
     fs_err::write(source_path.join("pv.yml"), "serve: false\n")?;
     let source = Database::open(&paths)?
         .link_project_with_mode(
-            state::testing::project_input(&source_path, "source.test", None),
-            state::ProjectMode::ResourceOnly,
+            project_input(&source_path, "source.test", None),
+            ProjectMode::ResourceOnly,
         )?
         .project;
     fs_err::write(entry.join("gitdir"), format!("{project}/.git\n"))?;
@@ -432,11 +390,7 @@ async fn project_link_during_daemon_prepare_stays_ordinary_after_prepare_finishe
         ),
     )?;
     approve_project_hooks(&project, &home)?;
-    pv_fake::seed_dns_port(&paths)?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), test_host()?)
-            .await?;
-    let outcome = async {
+    with_daemon(&paths, async {
         real::timeout(Duration::from_secs(20), async {
             while !project.join("daemon-started").exists() {
                 clock::poll(Duration::from_millis(25)).await;
@@ -444,16 +398,7 @@ async fn project_link_during_daemon_prepare_stays_ordinary_after_prepare_finishe
         })
         .await?;
         // Keep the daemon prepare held while startup's unrelated reconciliation drains.
-        real::timeout(Duration::from_secs(20), async {
-            while Database::open(&paths)?
-                .job("job_000001")?
-                .is_some_and(|job| job.status == JobStatus::Running)
-            {
-                clock::poll(Duration::from_millis(25)).await;
-            }
-            Ok::<(), anyhow::Error>(())
-        })
-        .await??;
+        wait_for_finished_job(&paths, "job_000001").await?;
         let terminal_project = project.clone();
         let terminal_home = home.clone();
         let output = tokio::task::spawn_blocking(move || {
@@ -492,18 +437,7 @@ async fn project_link_during_daemon_prepare_stays_ordinary_after_prepare_finishe
         .await??;
         for _ in 0..2 {
             let accepted = daemon::submit_job(paths.clone(), "reconcile", "system").await?;
-            real::timeout(Duration::from_secs(20), async {
-                loop {
-                    if Database::open(&paths)?
-                        .job(&accepted.id)?
-                        .is_some_and(|job| job.status != JobStatus::Running)
-                    {
-                        break Ok::<(), anyhow::Error>(());
-                    }
-                    clock::poll(Duration::from_millis(25)).await;
-                }
-            })
-            .await??;
+            wait_for_finished_job(&paths, &accepted.id).await?;
         }
         let database = Database::open(&paths)?;
         assert_eq!(
@@ -517,27 +451,16 @@ async fn project_link_during_daemon_prepare_stays_ordinary_after_prepare_finishe
         assert_eq!(database.projects()?.len(), 2);
         assert!(database.project_by_id(&source.id)?.is_some());
         let discovered = database.discovered_projects()?;
-        let mut settings = insta::Settings::clone_current();
-        settings.add_filter(r"job_[0-9]+", "<reconciliation-job>");
-        settings.bind(|| {
-            with_tempdir(&root, || {
-                assert_debug_snapshot!((
-                    output,
-                    discovered,
-                    project.join("unexpected-daemon-setup").exists()
-                ))
-            })
+        with_reconciliation(&root, || {
+            assert_debug_snapshot!((
+                output,
+                discovered,
+                project.join("unexpected-daemon-setup").exists()
+            ))
         });
-        Ok::<(), anyhow::Error>(())
-    }
-    .await;
-    match (outcome, daemon.shutdown().await) {
-        (outcome, Ok(())) => outcome,
-        (Ok(()), Err(error)) => Err(error.into()),
-        (Err(original), Err(cleanup)) => Err(anyhow::anyhow!(
-            "{original:#}; daemon shutdown also failed: {cleanup}"
-        )),
-    }
+        Ok(())
+    })
+    .await
 }
 
 #[test]
@@ -730,7 +653,7 @@ impl HookCliProcess {
             pipe.read_to_string(&mut stderr)?;
         }
         Ok(CommandOutput {
-            code: status_code(status),
+            code: status.code(),
             stdout,
             stderr,
         })
@@ -902,100 +825,92 @@ fn project_link_refuses_a_discovered_project_until_its_first_apply_without_readi
 }
 
 #[test]
-fn project_link_keeps_a_worktree_that_discovery_links_during_prepare() -> Result<()> {
-    let directory = tempdir()?;
-    let home = directory.path().join("home");
-    let source = directory.path().join("source");
-    let project = directory.path().join("worktree");
-    fs_err::create_dir_all(&source)?;
-    fs_err::create_dir_all(&project)?;
-    fs_err::write(source.join("pv.yml"), "serve: false\n")?;
-    fs_err::write(
-        project.join("pv.yml"),
-        "hooks:\n  prepare:\n    - touch started; count=0; while test ! -f continue && test \"$count\" -lt 1500; do sleep 0.1; count=$((count + 1)); done\n  setup:\n    - touch unexpected-setup\n",
-    )?;
-    run_hook_pv(&["link", "--skip-hooks"], &source, &home)?;
-    let task_home = home.clone();
-    let task_project = project.clone();
-    let command = thread::Builder::new()
-        .name("link-during-discovery".to_string())
-        .spawn(move || run_hook_pv(&["link"], &task_project, &task_home))?;
-    wait_for_hook_fixture(&project.join("started"))?;
-    // Discovery links the worktree while the terminal prepare is still running.
-    let paths = PvPaths::for_home(&home);
-    let mut database = Database::open(&paths)?;
-    let source = database.projects()?.remove(0);
-    let linked = database.link_discovered_project(LinkDiscoveredProjectInput {
-        source_project_id: source.id,
-        worktree_id: "racetree".to_string(),
-        worktree_name: "worktree".to_string(),
-        path: state::fs::canonicalize(&project)?,
-        config_path: state::fs::canonicalize(&project)?.join("pv.yml"),
-        mode: ProjectMode::Served,
-    })?;
-    fs_err::write(project.join("continue"), "go")?;
-    let refused = command
-        .join()
-        .map_err(|_| anyhow::anyhow!("fixture CLI panicked"))??;
-    assert_ne!(refused.code, Some(0));
-    assert_eq!(database.project_by_id(&linked.id)?, Some(linked));
-    assert!(!project.join("unexpected-setup").exists());
-    with_tempdir(directory.path(), || assert_debug_snapshot!(refused));
-    Ok(())
-}
+fn project_link_handles_discovery_during_terminal_prepare() -> Result<()> {
+    for applied in [false, true] {
+        let (directory, paths) = test_home()?;
+        let home = paths.home();
+        let source = directory.path().join("source");
+        let project = directory.path().join("worktree");
+        fs_err::create_dir_all(&source)?;
+        fs_err::create_dir_all(&project)?;
+        fs_err::write(source.join("pv.yml"), "serve: false\n")?;
+        let (mode, config, setup) = if applied {
+            (
+                ProjectMode::ResourceOnly,
+                "serve: false\n",
+                "printf '%s' \"$PV_SOURCE_PATH\" > source-path",
+            )
+        } else {
+            (ProjectMode::Served, "", "touch unexpected-setup")
+        };
+        let prepare = "touch started; count=0; while test ! -f continue && test \"$count\" -lt 1500; do sleep 0.1; count=$((count + 1)); done";
+        fs_err::write(
+            project.join("pv.yml"),
+            format!("{config}hooks:\n  prepare:\n    - {prepare}\n  setup:\n    - {setup}\n"),
+        )?;
+        run_hook_pv(&["link", "--skip-hooks"], &source, home)?;
+        let task_home = home.to_owned();
+        let task_project = project.clone();
+        let command = thread::Builder::new()
+            .name("link-during-discovery".to_string())
+            .spawn(move || run_hook_pv(&["link"], &task_project, &task_home))?;
+        wait_for_hook_fixture(&project.join("started"))?;
 
-#[test]
-fn project_link_gives_an_adopted_worktree_its_source_path() -> Result<()> {
-    let directory = tempdir()?;
-    let home = directory.path().join("home");
-    let source = directory.path().join("source");
-    let project = directory.path().join("worktree");
-    fs_err::create_dir_all(&source)?;
-    fs_err::create_dir_all(&project)?;
-    fs_err::write(source.join("pv.yml"), "serve: false\n")?;
-    fs_err::write(
-        project.join("pv.yml"),
-        "serve: false\nhooks:\n  prepare:\n    - touch started; count=0; while test ! -f continue && test \"$count\" -lt 1500; do sleep 0.1; count=$((count + 1)); done\n  setup:\n    - printf '%s' \"$PV_SOURCE_PATH\" > source-path\n",
-    )?;
-    run_hook_pv(&["link", "--skip-hooks"], &source, &home)?;
-    let task_home = home.clone();
-    let task_project = project.clone();
-    let command = thread::Builder::new()
-        .name("link-adopts-worktree".to_string())
-        .spawn(move || run_hook_pv(&["link"], &task_project, &task_home))?;
-    wait_for_hook_fixture(&project.join("started"))?;
-    // Discovery links the worktree and finishes its daemon work while the terminal prepare runs.
-    let paths = PvPaths::for_home(&home);
-    let mut database = Database::open(&paths)?;
-    let source = database.projects()?.remove(0);
-    let linked = database.link_discovered_project(LinkDiscoveredProjectInput {
-        source_project_id: source.id,
-        worktree_id: "adopted".to_string(),
-        worktree_name: "worktree".to_string(),
-        path: state::fs::canonicalize(&project)?,
-        config_path: state::fs::canonicalize(&project)?.join("pv.yml"),
-        mode: ProjectMode::ResourceOnly,
-    })?;
-    state::testing::transaction(&mut database, |transaction| {
-        transaction.execute(
+        // Discovery links the worktree while the terminal prepare is still running.
+        let mut database = Database::open(&paths)?;
+        let source = database.projects()?.remove(0);
+        let path = state::fs::canonicalize(&project)?;
+        let linked = database.link_discovered_project(LinkDiscoveredProjectInput {
+            source_project_id: source.id,
+            worktree_id: "racetree".to_string(),
+            worktree_name: "worktree".to_string(),
+            config_path: path.join("pv.yml"),
+            path,
+            mode,
+        })?;
+        // A worktree whose first Apply finished before prepare returns can be adopted.
+        let server = if applied {
+            state::testing::transaction(&mut database, |transaction| {
+                transaction.execute(
             "UPDATE projects SET first_reconciled_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
             [&linked.id],
         )?;
-        Ok(())
-    })?;
-    let server = fake_link_reconciliation(&paths, &project, LinkJobOutcome::Succeeded)?;
-    fs_err::write(project.join("continue"), "go")?;
-    let output = command
-        .join()
-        .map_err(|_| anyhow::anyhow!("fixture CLI panicked"))??;
-    server
-        .join()
-        .map_err(|_| anyhow::anyhow!("fixture daemon panicked"))??;
-    assert_eq!(output.code, Some(0), "{output:?}");
-    assert_eq!(
-        state::fs::read_to_string(&project.join("source-path"))?,
-        state::fs::canonicalize(&source.path)?.as_str()
-    );
+                Ok(())
+            })?;
+
+            Some(fake_link_reconciliation(
+                &paths,
+                &project,
+                LinkJobOutcome::Succeeded,
+            )?)
+        } else {
+            None
+        };
+        fs_err::write(project.join("continue"), "go")?;
+        let output = command
+            .join()
+            .map_err(|_| anyhow::anyhow!("fixture CLI panicked"))??;
+        if let Some(server) = server {
+            server
+                .join()
+                .map_err(|_| anyhow::anyhow!("fixture daemon panicked"))??;
+            assert_eq!(output.code, Some(0), "{output:?}");
+            assert_eq!(
+                state::fs::read_to_string(&project.join("source-path"))?,
+                state::fs::canonicalize(&source.path)?.as_str()
+            );
+        } else {
+            assert_ne!(output.code, Some(0));
+            assert_eq!(database.project_by_id(&linked.id)?, Some(linked));
+            assert!(!project.join("unexpected-setup").exists());
+            with_tempdir(directory.path(), || {
+                assert_debug_snapshot!(
+                    "project_link_keeps_a_worktree_that_discovery_links_during_prepare",
+                    output
+                )
+            });
+        }
+    }
     Ok(())
 }
 
@@ -1140,11 +1055,7 @@ async fn project_link_skip_hooks_still_runs_discovered_first_setup_in_the_daemon
     let initial = database.link_discovered_project(input.clone())?;
     database.unlink_project(&initial.id)?;
     drop(database);
-    pv_fake::seed_dns_port(&paths)?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), test_host()?)
-            .await?;
-    let outcome = async {
+    with_daemon(&paths, async {
         wait_for_finished_job(&paths, "job_000001").await?;
         let linked = Database::open(&paths)?.link_discovered_project(input)?;
         let task_project = project.clone();
@@ -1201,22 +1112,25 @@ async fn project_link_skip_hooks_still_runs_discovered_first_setup_in_the_daemon
                 .count(),
             1
         );
-        let mut settings = insta::Settings::clone_current();
-        settings.add_filter(r"job_[0-9]+", "<reconciliation-job>");
-        settings.bind(|| {
-            with_tempdir(&root, || {
-                assert_debug_snapshot!((refused, skipped, setup_count))
-            })
+        with_reconciliation(&root, || {
+            assert_debug_snapshot!((refused, skipped, setup_count))
         });
-        Ok::<(), anyhow::Error>(())
-    }
-    .await;
-    match (outcome, daemon.shutdown().await) {
+        Ok(())
+    })
+    .await
+}
+
+async fn with_daemon<T>(paths: &PvPaths, run: impl Future<Output = Result<T>>) -> Result<T> {
+    pv_fake::seed_dns_port(paths)?;
+    let daemon =
+        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), test_host()?)
+            .await?;
+    match (run.await, daemon.shutdown().await) {
         (outcome, Ok(())) => outcome,
-        (Ok(()), Err(error)) => Err(error.into()),
-        (Err(original), Err(cleanup)) => Err(anyhow::anyhow!(
-            "{original:#}; daemon shutdown also failed: {cleanup}"
-        )),
+        (Ok(_), Err(error)) => Err(error.into()),
+        (Err(original), Err(cleanup)) => {
+            Err(original.context(format!("daemon shutdown also failed: {cleanup:#}")))
+        }
     }
 }
 
@@ -1268,11 +1182,13 @@ fn run_unapproved_hook_pv(
         .timeout(Duration::from_secs(20))
         .args(args)
         .output()?;
-    Ok(CommandOutput {
-        code: status_code(output.status),
-        stdout: String::from_utf8(output.stdout)?,
-        stderr: String::from_utf8(output.stderr)?,
-    })
+    command_output(output)
+}
+
+fn with_reconciliation(directory: &Utf8Path, assert: impl FnOnce()) {
+    let mut settings = insta::Settings::clone_current();
+    settings.add_filter(r"job_[0-9]+", "<reconciliation-job>");
+    settings.bind(|| with_tempdir(directory, assert));
 }
 
 fn with_tempdir(directory: &Utf8Path, assert: impl FnOnce()) {
@@ -1380,129 +1296,110 @@ fn project_link_accepts_relative_path_arguments() -> Result<()> {
 }
 
 #[test]
-fn project_init_prints_detected_laravel_config_without_writing() -> Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("Acme Store");
-    create_laravel_init_fixture(&project)?;
-
-    let output = run_pv_in_dir_with_home(&["init", "--print"], &project, &home)?;
-
-    assert_eq!(output.code, Some(0));
-    assert!(output.stderr.is_empty());
-    assert!(!path_exists(&project.join("pv.yml"))?);
-    assert!(!path_exists(&project.join("pv.yaml"))?);
-    assert!(!output.stdout.contains("Vite config"));
-    with_tempdir(tempdir.path(), || assert_debug_snapshot!(output));
-
+fn project_init_leaves_config_untouched_on_preview_or_error() -> Result<()> {
+    for (case, args, preferred, alternate) in [
+        (
+            "project_init_prints_detected_laravel_config_without_writing",
+            &["init", "--print"][..],
+            None,
+            None,
+        ),
+        (
+            "project_init_requires_yes_or_print_when_non_interactive",
+            &["init"],
+            None,
+            None,
+        ),
+        (
+            "project_init_rejects_conflicting_config_files_without_writing",
+            &["init", "--yes"],
+            Some("php: 8.3\n"),
+            Some("php: 8.4\n"),
+        ),
+        (
+            "project_init_rejects_invalid_existing_config_without_writing",
+            &["init", "--yes"],
+            Some("unexpected: true\n"),
+            None,
+        ),
+    ] {
+        let (tempdir, paths) = test_home()?;
+        let project = tempdir.path().join("Acme Store");
+        create_laravel_init_fixture(&project)?;
+        let configs = [("pv.yml", preferred), ("pv.yaml", alternate)];
+        for (file, content) in configs {
+            if let Some(content) = content {
+                fs_err::write(project.join(file), content)?;
+            }
+        }
+        let output = run_pv_in_dir_with_home(args, &project, paths.home())?;
+        for (file, content) in configs {
+            let path = project.join(file);
+            if let Some(content) = content {
+                assert_eq!(fs_err::read_to_string(&path)?, content, "{case}");
+            } else {
+                assert!(
+                    !state::fs::path_entry_exists(&path)?,
+                    "{case}: unexpected {path}"
+                );
+            }
+        }
+        with_tempdir(tempdir.path(), || assert_debug_snapshot!(case, output));
+    }
     Ok(())
 }
 
 #[test]
-fn project_init_yes_writes_detected_laravel_config() -> Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("Acme Store");
-    create_laravel_init_fixture(&project)?;
-
-    let output = run_pv_in_dir_with_home(&["init", "--yes"], &project, &home)?;
-    let config = fs_err::read_to_string(project.join("pv.yml"))?;
-
-    assert_eq!(output.code, Some(0));
-    assert!(output.stderr.is_empty());
-    with_tempdir(tempdir.path(), || assert_debug_snapshot!((output, config)));
-
-    Ok(())
-}
-
-#[test]
-fn project_init_requires_yes_or_print_when_non_interactive() -> Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("Acme Store");
-    create_laravel_init_fixture(&project)?;
-
-    let output = run_pv_in_dir_with_home(&["init"], &project, &home)?;
-
-    assert!(!path_exists(&project.join("pv.yml"))?);
-    assert!(!path_exists(&project.join("pv.yaml"))?);
-    assert_debug_snapshot!(output);
-
-    Ok(())
-}
-
-#[test]
-fn project_init_accepts_relative_target_path_arguments() -> Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let parent = tempdir.path().join("parent");
-    let project = parent.join("Acme Store");
-    let work = parent.join("work");
-    create_laravel_init_fixture(&project)?;
-    fs_err::create_dir_all(&work)?;
-
-    let output = run_pv_in_dir_with_home(&["init", "../Acme Store", "--yes"], &work, &home)?;
-    let config = fs_err::read_to_string(project.join("pv.yml"))?;
-
-    with_tempdir(tempdir.path(), || assert_debug_snapshot!((output, config)));
-
-    Ok(())
-}
-
-#[test]
-fn project_init_updates_existing_pv_yaml_without_creating_pv_yml() -> Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("Acme Store");
-    create_laravel_init_fixture(&project)?;
-    fs_err::write(
-        project.join("pv.yaml"),
-        "php: 8.3\nenv:\n  USER_VALUE: preserved\n",
-    )?;
-
-    let output = run_pv_in_dir_with_home(&["init", "--yes"], &project, &home)?;
-    let config = fs_err::read_to_string(project.join("pv.yaml"))?;
-
-    assert!(!path_exists(&project.join("pv.yml"))?);
-    with_tempdir(tempdir.path(), || assert_debug_snapshot!((output, config)));
-
-    Ok(())
-}
-
-#[test]
-fn project_init_rejects_conflicting_config_files_without_writing() -> Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("Acme Store");
-    create_laravel_init_fixture(&project)?;
-    let preferred = "php: 8.3\n";
-    let alternate = "php: 8.4\n";
-    fs_err::write(project.join("pv.yml"), preferred)?;
-    fs_err::write(project.join("pv.yaml"), alternate)?;
-
-    let output = run_pv_in_dir_with_home(&["init", "--yes"], &project, &home)?;
-
-    assert_eq!(fs_err::read_to_string(project.join("pv.yml"))?, preferred);
-    assert_eq!(fs_err::read_to_string(project.join("pv.yaml"))?, alternate);
-    with_tempdir(tempdir.path(), || assert_debug_snapshot!(output));
-
-    Ok(())
-}
-
-#[test]
-fn project_init_rejects_invalid_existing_config_without_writing() -> Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("Acme Store");
-    create_laravel_init_fixture(&project)?;
-    let config = "unexpected: true\n";
-    fs_err::write(project.join("pv.yml"), config)?;
-
-    let output = run_pv_in_dir_with_home(&["init", "--yes"], &project, &home)?;
-
-    assert_eq!(fs_err::read_to_string(project.join("pv.yml"))?, config);
-    with_tempdir(tempdir.path(), || assert_debug_snapshot!(output));
-
+fn project_init_writes_to_the_selected_config() -> Result<()> {
+    for (case, relative, file) in [
+        (
+            "project_init_yes_writes_detected_laravel_config",
+            false,
+            "pv.yml",
+        ),
+        (
+            "project_init_accepts_relative_target_path_arguments",
+            true,
+            "pv.yml",
+        ),
+        (
+            "project_init_updates_existing_pv_yaml_without_creating_pv_yml",
+            false,
+            "pv.yaml",
+        ),
+    ] {
+        let (tempdir, paths) = test_home()?;
+        let parent = if relative {
+            tempdir.path().join("parent")
+        } else {
+            tempdir.path().to_owned()
+        };
+        let project = parent.join("Acme Store");
+        create_laravel_init_fixture(&project)?;
+        if file == "pv.yaml" {
+            fs_err::write(
+                project.join(file),
+                "php: 8.3\nenv:\n  USER_VALUE: preserved\n",
+            )?;
+        }
+        let output = if relative {
+            let work = parent.join("work");
+            fs_err::create_dir_all(&work)?;
+            run_pv_in_dir_with_home(&["init", "../Acme Store", "--yes"], &work, paths.home())?
+        } else {
+            run_pv_in_dir_with_home(&["init", "--yes"], &project, paths.home())?
+        };
+        let config = fs_err::read_to_string(project.join(file))?;
+        let other = if file == "pv.yml" {
+            "pv.yaml"
+        } else {
+            "pv.yml"
+        };
+        assert!(!state::fs::path_entry_exists(&project.join(other))?);
+        with_tempdir(tempdir.path(), || {
+            assert_debug_snapshot!(case, (output, config))
+        });
+    }
     Ok(())
 }
 
@@ -1528,68 +1425,110 @@ fn project_list_shows_project_and_mode_for_served_and_resource_only_projects() -
 }
 
 #[test]
-fn project_list_reports_invalid_linked_config() -> Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("Acme Store");
-    fs_err::create_dir_all(&project)?;
-    fs_err::write(project.join("pv.yml"), "php: 8.4\n")?;
-
-    let link = run_pv_in_dir_with_home(&["link"], &project, &home)?;
-    fs_err::write(project.join("pv.yml"), "unexpected: true\n")?;
-    let list = run_pv_in_dir_with_home(&["list"], &project, &home)?;
-
-    with_tempdir(tempdir.path(), || assert_debug_snapshot!((link, list)));
-
+fn project_list_reports_config_errors_after_linking() -> Result<()> {
+    for (case, initial, invalid) in [
+        (
+            "project_list_reports_invalid_linked_config",
+            "php: 8.4\n",
+            "unexpected: true\n",
+        ),
+        (
+            "project_list_reports_env_shape_validation_errors",
+            "env:\n  APP_URL: \"${url}\"\n",
+            r#"mysql:
+  env:
+    DB_HOST: "${host}"
+redis:
+  env:
+    DB_HOST: "${host}"
+"#,
+        ),
+    ] {
+        let (tempdir, paths) = test_home()?;
+        let project = tempdir.path().join("Acme Store");
+        fs_err::create_dir_all(&project)?;
+        let config = project.join("pv.yml");
+        fs_err::write(&config, initial)?;
+        let link = run_pv_in_dir_with_home(&["link"], &project, paths.home())?;
+        fs_err::write(&config, invalid)?;
+        let list = run_pv_in_dir_with_home(&["list"], &project, paths.home())?;
+        with_tempdir(tempdir.path(), || {
+            assert_debug_snapshot!(case, (link, list))
+        });
+    }
     Ok(())
 }
 
 #[test]
 fn project_list_reports_env_observed_status() -> Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("Acme Store");
-    fs_err::create_dir_all(&project)?;
-    fs_err::write(project.join("pv.yml"), "env:\n  APP_URL: \"${url}\"\n")?;
+    for has_mappings in [true, false] {
+        let (tempdir, paths) = test_home()?;
+        let project = tempdir.path().join("Acme Store");
+        fs_err::create_dir_all(&project)?;
+        if has_mappings {
+            fs_err::write(project.join("pv.yml"), "env:\n  APP_URL: \"${url}\"\n")?;
+        }
+        let run = |command| run_pv_in_dir_with_home(&[command], &project, paths.home());
+        let link = run("link")?;
+        let initial = run("list")?;
+        let mut database = Database::open(&paths)?;
+        let [linked_project] = database
+            .projects()?
+            .try_into()
+            .expect("expected one linked Project");
+        database.record_project_env_observed_snapshot(
+            &linked_project.id,
+            ProjectEnvObservedStatus::Pending,
+            Some("Project env reconciliation pending"),
+            &[],
+        )?;
+        let list_pending = run("list")?;
+        database.record_project_env_observed_snapshot(
+            &linked_project.id,
+            ProjectEnvObservedStatus::Rendered,
+            Some("rendered Project env"),
+            &[],
+        )?;
+        let list_rendered = run("list")?;
+        database.record_project_env_observed_snapshot(
+            &linked_project.id,
+            ProjectEnvObservedStatus::Warning,
+            Some("rendered with warnings"),
+            &[ProjectEnvObservedWarningInput {
+                kind: "duplicate_key".to_string(),
+                message: "APP_URL already exists outside the PV block".to_string(),
+            }],
+        )?;
+        let list_warning = run("list")?;
+        database.record_project_env_observed_snapshot(
+            &linked_project.id,
+            ProjectEnvObservedStatus::Failed,
+            Some("Project config error: duplicate rendered Project env key `DATABASE_URL`"),
+            &[],
+        )?;
+        let list_failed = run("list")?;
 
-    let link = run_pv_in_dir_with_home(&["link"], &project, &home)?;
-    let list_pending = run_pv_in_dir_with_home(&["list"], &project, &home)?;
-    let paths = PvPaths::for_home(home.clone());
-    let mut database = Database::open(&paths)?;
-    let linked_project = database
-        .projects()?
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("missing linked project"))?;
-    database.record_project_env_observed_snapshot(
-        &linked_project.id,
-        ProjectEnvObservedStatus::Rendered,
-        Some("rendered Project env"),
-        &[],
-    )?;
-    let list_rendered = run_pv_in_dir_with_home(&["list"], &project, &home)?;
-    database.record_project_env_observed_snapshot(
-        &linked_project.id,
-        ProjectEnvObservedStatus::Warning,
-        Some("rendered with warnings"),
-        &[ProjectEnvObservedWarningInput {
-            kind: "duplicate_key".to_string(),
-            message: "APP_URL already exists outside the PV block".to_string(),
-        }],
-    )?;
-    let list_warning = run_pv_in_dir_with_home(&["list"], &project, &home)?;
-    database.record_project_env_observed_snapshot(
-        &linked_project.id,
-        ProjectEnvObservedStatus::Failed,
-        Some("Project config error: duplicate rendered Project env key `DATABASE_URL`"),
-        &[],
-    )?;
-    let list_failed = run_pv_in_dir_with_home(&["list"], &project, &home)?;
-
-    with_tempdir(tempdir.path(), || {
-        assert_debug_snapshot!((link, list_pending, list_rendered, list_warning, list_failed))
-    });
-
+        with_tempdir(tempdir.path(), || {
+            if has_mappings {
+                assert_eq!(initial, list_pending);
+                assert_debug_snapshot!((
+                    link,
+                    list_pending,
+                    list_rendered,
+                    list_warning,
+                    list_failed
+                ))
+            } else {
+                for stale in [list_pending, list_rendered, list_warning, list_failed] {
+                    assert_eq!(stale, initial);
+                }
+                assert_debug_snapshot!(
+                    "project_list_clears_stale_env_status_without_mappings",
+                    (link, initial)
+                );
+            }
+        });
+    }
     Ok(())
 }
 
@@ -1607,11 +1546,10 @@ fn project_list_reports_ignored_php_extensions() -> Result<()> {
     let link = run_pv_in_dir_with_home(&["link"], &project, &home)?;
     let paths = PvPaths::for_home(home.clone());
     let mut database = Database::open(&paths)?;
-    let linked_project = database
+    let [linked_project] = database
         .projects()?
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("missing linked project"))?;
+        .try_into()
+        .expect("expected one linked Project");
     database.record_project_env_observed_snapshot(
         &linked_project.id,
         ProjectEnvObservedStatus::Warning,
@@ -1633,97 +1571,6 @@ fn project_list_reports_ignored_php_extensions() -> Result<()> {
     with_tempdir(tempdir.path(), || assert_debug_snapshot!((link, list)));
 
     Ok(())
-}
-
-#[test]
-fn project_list_clears_stale_env_status_without_mappings() -> Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("Acme Store");
-    fs_err::create_dir_all(&project)?;
-
-    let link = run_pv_in_dir_with_home(&["link"], &project, &home)?;
-    let paths = PvPaths::for_home(home.clone());
-    let mut database = Database::open(&paths)?;
-    let linked_project = database
-        .projects()?
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("missing linked project"))?;
-    let list_initial = run_pv_in_dir_with_home(&["list"], &project, &home)?;
-
-    database.record_project_env_observed_snapshot(
-        &linked_project.id,
-        ProjectEnvObservedStatus::Pending,
-        Some("Project env reconciliation pending"),
-        &[],
-    )?;
-    let list_stale_pending = run_pv_in_dir_with_home(&["list"], &project, &home)?;
-
-    database.record_project_env_observed_snapshot(
-        &linked_project.id,
-        ProjectEnvObservedStatus::Warning,
-        Some("rendered with warnings"),
-        &[ProjectEnvObservedWarningInput {
-            kind: "duplicate_key".to_string(),
-            message: "APP_URL already exists outside the PV block".to_string(),
-        }],
-    )?;
-    let list_stale_warning = run_pv_in_dir_with_home(&["list"], &project, &home)?;
-
-    database.record_project_env_observed_snapshot(
-        &linked_project.id,
-        ProjectEnvObservedStatus::Failed,
-        Some("Project config error: missing Project env context"),
-        &[],
-    )?;
-    let list_stale_failed = run_pv_in_dir_with_home(&["list"], &project, &home)?;
-
-    with_tempdir(tempdir.path(), || {
-        assert_debug_snapshot!((
-            link,
-            list_initial,
-            list_stale_pending,
-            list_stale_warning,
-            list_stale_failed
-        ));
-    });
-
-    Ok(())
-}
-
-#[test]
-fn project_list_reports_env_shape_validation_errors() -> Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("Acme Store");
-    fs_err::create_dir_all(&project)?;
-    fs_err::write(project.join("pv.yml"), "env:\n  APP_URL: \"${url}\"\n")?;
-
-    let link = run_pv_in_dir_with_home(&["link"], &project, &home)?;
-    fs_err::write(
-        project.join("pv.yml"),
-        r#"mysql:
-  env:
-    DB_HOST: "${host}"
-redis:
-  env:
-    DB_HOST: "${host}"
-"#,
-    )?;
-    let list = run_pv_in_dir_with_home(&["list"], &project, &home)?;
-
-    with_tempdir(tempdir.path(), || assert_debug_snapshot!((link, list)));
-
-    Ok(())
-}
-
-fn path_exists(path: &Utf8Path) -> Result<bool> {
-    match fs_err::symlink_metadata(path) {
-        Ok(_metadata) => Ok(true),
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(source) => Err(source.into()),
-    }
 }
 
 /// A coding agent's sandbox lets commands write only inside the workspace and can refuse Unix
@@ -1792,11 +1639,7 @@ async fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_th
     let etc_dir = paths.resources().join("php/8.4/etc");
     state::fs::ensure_user_dir(&etc_dir.join("conf.d"))?;
     state::fs::write_sensitive_file(&etc_dir.join("php.ini"), "")?;
-    pv_fake::seed_dns_port(&paths)?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), test_host()?)
-            .await?;
-    let outcome = async {
+    let project = with_daemon(&paths, async {
         wait_for_finished_job(&paths, "job_000001").await?;
         let project = Database::open(&paths)?
             .link_project(project_input(&workspace, "workspace.test", Some("8.4")))?
@@ -1817,16 +1660,9 @@ async fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_th
             ["redis"],
             "{completed:?}"
         );
-        Ok::<_, anyhow::Error>(project)
-    }
-    .await;
-    let project = match (outcome, daemon.shutdown().await) {
-        (outcome, Ok(())) => outcome,
-        (Ok(_), Err(error)) => Err(error.into()),
-        (Err(original), Err(cleanup)) => {
-            Err(original.context(format!("daemon shutdown also failed: {cleanup:#}")))
-        }
-    }?;
+        Ok(project)
+    })
+    .await?;
     let recorded = Database::open(&paths)?.record_worktree_discovery(
         &project.id,
         &workspace,
@@ -1851,11 +1687,7 @@ async fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_th
             .args(["-p", &profile, env!("CARGO_BIN_EXE_pv")])
             .args(args)
             .output()?;
-        Ok(CommandOutput {
-            code: output.status.code(),
-            stdout: String::from_utf8(output.stdout)?,
-            stderr: String::from_utf8(output.stderr)?,
-        })
+        command_output(output)
     };
 
     let shim = sandboxed(&["shim:php", "-v"])?;

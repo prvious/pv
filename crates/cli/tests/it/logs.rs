@@ -2,17 +2,15 @@ use std::collections::BTreeMap;
 use std::process::ExitCode;
 
 use crate::file_events;
-use crate::support::{TestEnvironment, run_pv};
-use camino::Utf8Path;
-use camino_tempfile::tempdir;
+use crate::support::{cli_home, run_pv};
 use insta::assert_debug_snapshot;
+use pv_fake::write_fixture;
 use state::{Database, ManagedResourceTrackInstallInput, PvPaths};
 
 #[test]
 fn logs_without_daemon_logs_suggests_setup_on_a_terminal() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let environment = TestEnvironment::at(&home).on_terminal(80);
+    let (_tempdir, _paths, environment) = cli_home()?;
+    let environment = environment.on_terminal(80);
 
     let output = run_pv(&["logs", "--no-color"], &environment)?;
 
@@ -23,13 +21,10 @@ fn logs_without_daemon_logs_suggests_setup_on_a_terminal() -> anyhow::Result<()>
 
 #[test]
 fn logs_defaults_to_daemon_sources() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::at(&home);
-    write_log(&paths.logs().join("daemon.log"), "daemon one\ndaemon two\n")?;
-    write_log(&paths.daemon_registration_stdout_log(), "stdout one\n")?;
-    write_log(&paths.daemon_registration_stderr_log(), "stderr one\n")?;
+    let (_tempdir, paths, environment) = cli_home()?;
+    write_fixture(&paths.logs().join("daemon.log"), "daemon one\ndaemon two\n")?;
+    write_fixture(&paths.daemon_registration_stdout_log(), "stdout one\n")?;
+    write_fixture(&paths.daemon_registration_stderr_log(), "stderr one\n")?;
 
     let output = run_pv(&["logs", "-n", "1"], &environment)?;
 
@@ -45,11 +40,8 @@ fn logs_defaults_to_daemon_sources() -> anyhow::Result<()> {
 
 #[test]
 fn logs_all_prefixes_initial_tail_when_only_one_file_exists() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::at(&home);
-    write_log(&paths.logs().join("daemon.log"), "daemon ready\n")?;
+    let (_tempdir, paths, environment) = cli_home()?;
+    write_fixture(&paths.logs().join("daemon.log"), "daemon ready\n")?;
 
     let output = run_pv(&["logs", "--all"], &environment)?;
 
@@ -61,15 +53,12 @@ fn logs_all_prefixes_initial_tail_when_only_one_file_exists() -> anyhow::Result<
 #[tokio::test]
 async fn logs_tails_across_daemon_log_rotation_in_order() -> anyhow::Result<()> {
     platform::clock::install_fake_for_test();
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(&home);
-    let environment = TestEnvironment::at(&home);
+    let (_tempdir, paths, environment) = cli_home()?;
     let older_archive = paths.logs().join("daemon-20000101-000000-000.log");
-    write_log(&older_archive, "{\"event\":\"older_archive\"}\n")?;
+    write_fixture(&older_archive, "{\"event\":\"older_archive\"}\n")?;
     let marker = "{\"event\":\"before_rotation\"}";
     let padding = " ".repeat(10 * 1024 * 1024 - marker.len() - 2);
-    write_log(&paths.daemon_log(), &format!("{marker}{padding}\n"))?;
+    write_fixture(&paths.daemon_log(), &format!("{marker}{padding}\n"))?;
     let original = state::fs::open_read_file(&paths.daemon_log())?
         .ok_or_else(|| anyhow::anyhow!("missing log fixture"))?;
     pv_fake::seed_dns_port(&paths)?;
@@ -119,9 +108,7 @@ async fn logs_tails_across_daemon_log_rotation_in_order() -> anyhow::Result<()> 
 
 #[test]
 fn logs_rejects_negative_lines() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let environment = TestEnvironment::at(&home);
+    let (_tempdir, _paths, environment) = cli_home()?;
 
     let output = run_pv(&["logs", "-n", "-1"], &environment)?;
 
@@ -132,9 +119,7 @@ fn logs_rejects_negative_lines() -> anyhow::Result<()> {
 
 #[test]
 fn logs_reports_missing_selected_source() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let environment = TestEnvironment::at(&home);
+    let (_tempdir, _paths, environment) = cli_home()?;
 
     let output = run_pv(&["logs", "--gateway"], &environment)?;
 
@@ -145,20 +130,17 @@ fn logs_reports_missing_selected_source() -> anyhow::Result<()> {
 
 #[test]
 fn logs_gateway_moves_from_combined_fallback_to_split_logs() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::at(&home);
-    write_log(&paths.gateway_log(), "gateway one\ngateway two\n")?;
+    let (_tempdir, paths, environment) = cli_home()?;
+    write_fixture(&paths.gateway_log(), "gateway one\ngateway two\n")?;
 
     let combined = run_pv(&["logs", "--gateway", "-n", "1"], &environment)?;
 
-    write_log(&paths.gateway_supervisor_log(), "supervisor diagnostic\n")?;
+    write_fixture(&paths.gateway_supervisor_log(), "supervisor diagnostic\n")?;
 
     let supervisor_only = run_pv(&["logs", "--gateway", "-n", "1"], &environment)?;
 
-    write_log(&paths.gateway_access_log(), "access request\n")?;
-    write_log(&paths.gateway_error_log(), "caddy error\n")?;
+    write_fixture(&paths.gateway_access_log(), "access request\n")?;
+    write_fixture(&paths.gateway_error_log(), "caddy error\n")?;
 
     let split = run_pv(&["logs", "--gateway", "-n", "1"], &environment)?;
 
@@ -169,28 +151,25 @@ fn logs_gateway_moves_from_combined_fallback_to_split_logs() -> anyhow::Result<(
 
 #[test]
 fn logs_gateway_tails_plain_rotated_access_and_error_logs() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::at(&home);
+    let (_tempdir, paths, environment) = cli_home()?;
     let gateway_logs = paths.logs().join("gateway");
-    write_log(
+    write_fixture(
         &gateway_logs.join("access-20260827-120000-size.log"),
         "access plain old\naccess plain recent\n",
     )?;
-    write_log(
+    write_fixture(
         &gateway_logs.join("access.log.1"),
         "access generic rotated\n",
     )?;
-    write_log(
+    write_fixture(
         &paths.gateway_access_log(),
         "access active old\naccess active latest\n",
     )?;
-    write_log(
+    write_fixture(
         &gateway_logs.join("error-20260827-120000-size.log"),
         "error plain oldest\nerror plain middle\nerror plain recent\n",
     )?;
-    write_log(
+    write_fixture(
         &paths.gateway_error_log(),
         "error active old\nerror active latest\n",
     )?;
@@ -204,17 +183,14 @@ fn logs_gateway_tails_plain_rotated_access_and_error_logs() -> anyhow::Result<()
 
 #[test]
 fn logs_worker_latest_uses_manifest_default_track() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::at(&home);
+    let (_tempdir, paths, environment) = cli_home()?;
     let mut database = Database::open(&paths)?;
     database.record_global_php_default_track("8.3")?;
-    write_file(
+    write_fixture(
         &paths.downloads().join("manifest.json"),
         &manifest_with_default_track("php", ["8.3", "8.4"], "8.4"),
     )?;
-    write_log(&paths.worker_log("8.4"), "worker ready\n")?;
+    write_fixture(&paths.worker_log("8.4"), "worker ready\n")?;
 
     let output = run_pv(&["logs", "--worker", "latest"], &environment)?;
 
@@ -225,10 +201,7 @@ fn logs_worker_latest_uses_manifest_default_track() -> anyhow::Result<()> {
 
 #[test]
 fn logs_resource_alias_requires_track_when_ambiguous() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::at(&home);
+    let (_tempdir, paths, environment) = cli_home()?;
     seed_installed_track(&paths, "postgres", "15")?;
     seed_installed_track(&paths, "postgres", "16")?;
 
@@ -241,17 +214,14 @@ fn logs_resource_alias_requires_track_when_ambiguous() -> anyhow::Result<()> {
 
 #[test]
 fn logs_resource_latest_resolves_manifest_default_track() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::at(&home);
+    let (_tempdir, paths, environment) = cli_home()?;
     seed_installed_track(&paths, "postgres", "15")?;
     seed_installed_track(&paths, "postgres", "16")?;
-    write_file(
+    write_fixture(
         &paths.downloads().join("manifest.json"),
         &manifest_with_default_track("postgres", ["15", "16"], "16"),
     )?;
-    write_log(&paths.resource_log("postgres", "16"), "postgres ready\n")?;
+    write_fixture(&paths.resource_log("postgres", "16"), "postgres ready\n")?;
 
     let output = run_pv(
         &["logs", "--resource", "pg", "--track", "latest"],
@@ -265,10 +235,7 @@ fn logs_resource_latest_resolves_manifest_default_track() -> anyhow::Result<()> 
 
 #[test]
 fn logs_resource_filters_canonical_resources_and_aliases() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::at(&home);
+    let (_tempdir, paths, environment) = cli_home()?;
     let resources = [
         ("mysql", "mysql", "8.0", "mysql ready"),
         ("postgres", "postgres", "16", "postgres ready"),
@@ -281,7 +248,7 @@ fn logs_resource_filters_canonical_resources_and_aliases() -> anyhow::Result<()>
     ];
     for (_selector, resource_name, track, message) in resources {
         seed_installed_track(&paths, resource_name, track)?;
-        write_log(
+        write_fixture(
             &paths.resource_log(resource_name, track),
             &format!("{message}\n"),
         )?;
@@ -296,19 +263,6 @@ fn logs_resource_filters_canonical_resources_and_aliases() -> anyhow::Result<()>
     }
 
     assert_debug_snapshot!(outputs);
-
-    Ok(())
-}
-
-fn write_log(path: &Utf8Path, content: &str) -> anyhow::Result<()> {
-    write_file(path, content)
-}
-
-fn write_file(path: &Utf8Path, content: &str) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs_err::create_dir_all(parent)?;
-    }
-    fs_err::write(path, content)?;
 
     Ok(())
 }

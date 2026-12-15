@@ -8,17 +8,15 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener as AsyncUnixListener;
 use tokio::sync::oneshot;
 
-use super::RunOutput;
-
 const REQUEST_GUARD: Duration = Duration::from_secs(30);
 
 /// Handles one request and response line per connection until the CLI finishes.
-pub(crate) fn run_with_daemon_fixture<Request: Send>(
+pub(crate) fn run_with_daemon_fixture<Request: Send, Output: std::fmt::Debug>(
     listener: UnixListener,
     expected_requests: usize,
-    command: impl FnOnce() -> Result<RunOutput>,
+    command: impl FnOnce() -> Result<Output>,
     mut handle_request: impl FnMut(&str) -> Result<(Request, String)> + Send,
-) -> Result<(RunOutput, Vec<Request>)> {
+) -> Result<(Output, Vec<Request>)> {
     listener.set_nonblocking(true)?;
     thread::scope(|scope| {
         let (command_running, mut command_done) = oneshot::channel::<()>();

@@ -8,23 +8,21 @@ use crate::support::{run_pv, tempdir_settings};
 #[cfg(target_os = "macos")]
 use crate::support::{seed_openssl_ca, seed_rotated_openssl_ca};
 use camino::{Utf8Path, Utf8PathBuf};
-use camino_tempfile::tempdir;
 use cli::Environment;
 use insta::assert_debug_snapshot;
 #[cfg(target_os = "macos")]
 use platform::HELPER_PROTOCOL_VERSION;
 use platform::{
     KeychainCertificate, KeychainTrustResult, LocalCaMetadata, PlatformError, TrustDomainState,
-    generate_local_ca,
 };
-use state::PvPaths;
+use pv_fake::{seed_local_ca, write_fixture};
+use state::testing::test_home;
 
 #[derive(Debug)]
 struct TestEnvironment {
     home: PathBuf,
     browser_databases: Vec<Utf8PathBuf>,
     trusted_browsers: RefCell<BTreeSet<Utf8PathBuf>>,
-    current_dir: RefCell<PathBuf>,
     certificates: RefCell<Vec<KeychainCertificate>>,
     keychain_error: Option<String>,
     operations: RefCell<Vec<String>>,
@@ -36,12 +34,11 @@ struct TestEnvironment {
 }
 
 impl TestEnvironment {
-    fn new(home: &Utf8Path, current_dir: &Utf8Path) -> Self {
+    fn new(home: &Utf8Path) -> Self {
         Self {
             home: home.as_std_path().to_path_buf(),
             browser_databases: Vec::new(),
             trusted_browsers: RefCell::new(BTreeSet::new()),
-            current_dir: RefCell::new(current_dir.as_std_path().to_path_buf()),
             certificates: RefCell::new(Vec::new()),
             keychain_error: None,
             operations: RefCell::new(Vec::new()),
@@ -124,7 +121,7 @@ impl Environment for TestEnvironment {
     }
 
     fn current_dir(&self) -> io::Result<PathBuf> {
-        Ok(self.current_dir.borrow().clone())
+        Ok(self.home.clone())
     }
 
     fn current_exe(&self) -> io::Result<PathBuf> {
@@ -208,11 +205,8 @@ impl Environment for TestEnvironment {
 
 #[test]
 fn ca_trust_generates_local_ca_and_trusts_system_keychain() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("work");
-    let environment = TestEnvironment::new(&home, &current_dir);
-    let paths = pv_paths(&home);
+    let (tempdir, paths) = test_home()?;
+    let environment = TestEnvironment::new(paths.home());
 
     let output = run_pv(&["ca:trust"], &environment)?;
     let certificate = state::fs::read_to_string(&paths.ca_certificate())?;
@@ -239,14 +233,9 @@ fn ca_trust_generates_local_ca_and_trusts_system_keychain() -> anyhow::Result<()
 
 #[test]
 fn ca_trust_reuses_existing_current_local_ca() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("work");
-    let environment = TestEnvironment::new(&home, &current_dir);
-    let paths = pv_paths(&home);
-    let generated = generate_local_ca()?;
-    write_file(&paths.ca_certificate(), &generated.certificate_pem)?;
-    write_file(&paths.ca_private_key(), &generated.private_key_pem)?;
+    let (_tempdir, paths) = test_home()?;
+    let environment = TestEnvironment::new(paths.home());
+    let generated = seed_local_ca(&paths)?;
 
     let output = run_pv(&["ca:trust"], &environment)?;
     let certificate_after = state::fs::read_to_string(&paths.ca_certificate())?;
@@ -262,19 +251,15 @@ fn ca_trust_reuses_existing_current_local_ca() -> anyhow::Result<()> {
 #[cfg(target_os = "macos")]
 #[test]
 fn ca_trust_repairs_missing_openssl_ca_by_fingerprint() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = pv_paths(&home);
-    let ca = generate_local_ca()?;
-    write_file(&paths.ca_certificate(), &ca.certificate_pem)?;
-    write_file(&paths.ca_private_key(), &ca.private_key_pem)?;
+    let (_tempdir, paths) = test_home()?;
+    let ca = seed_local_ca(&paths)?;
     let fingerprint = ca.metadata.fingerprint.clone();
     let mut environment =
-        TestEnvironment::new(&home, tempdir.path()).with_certificate(KeychainCertificate {
+        TestEnvironment::new(paths.home()).with_certificate(KeychainCertificate {
             metadata: ca.metadata,
             trust: KeychainTrustResult::TrustRoot,
         });
-    environment.openssl_ca_directory = Some(home.join("etc/ssl/certs"));
+    environment.openssl_ca_directory = Some(paths.home().join("etc/ssl/certs"));
 
     let output = run_pv(&["ca:trust"], &environment)?;
 
@@ -288,20 +273,15 @@ fn ca_trust_repairs_missing_openssl_ca_by_fingerprint() -> anyhow::Result<()> {
 
 #[test]
 fn ca_trust_and_untrust_on_a_terminal_report_trust_state() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("work");
-    let paths = pv_paths(&home);
-    let generated = generate_local_ca()?;
-    write_file(&paths.ca_certificate(), &generated.certificate_pem)?;
-    write_file(&paths.ca_private_key(), &generated.private_key_pem)?;
-    let current_environment = TestEnvironment::new(&home, &current_dir)
+    let (tempdir, paths) = test_home()?;
+    let generated = seed_local_ca(&paths)?;
+    let current_environment = TestEnvironment::new(paths.home())
         .with_certificate(KeychainCertificate {
             metadata: generated.metadata.clone(),
             trust: KeychainTrustResult::TrustRoot,
         })
         .on_terminal(120);
-    let untrusted_environment = TestEnvironment::new(&home, &current_dir).on_terminal(120);
+    let untrusted_environment = TestEnvironment::new(paths.home()).on_terminal(120);
 
     let current = run_pv(&["ca:trust", "--no-color"], &current_environment)?;
     let untrusted = run_pv(&["ca:trust", "--no-color"], &untrusted_environment)?;
@@ -319,13 +299,10 @@ fn ca_trust_and_untrust_on_a_terminal_report_trust_state() -> anyhow::Result<()>
 
 #[test]
 fn ca_trust_repairs_malformed_local_ca_files() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("work");
-    let environment = TestEnvironment::new(&home, &current_dir);
-    let paths = pv_paths(&home);
-    write_file(&paths.ca_certificate(), "not a certificate\n")?;
-    write_file(&paths.ca_private_key(), "not a private key\n")?;
+    let (_tempdir, paths) = test_home()?;
+    let environment = TestEnvironment::new(paths.home());
+    write_fixture(&paths.ca_certificate(), "not a certificate\n")?;
+    write_fixture(&paths.ca_private_key(), "not a private key\n")?;
 
     let output = run_pv(&["ca:trust"], &environment)?;
     let certificate_after = state::fs::read_to_string(&paths.ca_certificate())?;
@@ -340,18 +317,12 @@ fn ca_trust_repairs_malformed_local_ca_files() -> anyhow::Result<()> {
 
 #[test]
 fn ca_trust_handles_denied_system_ca() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("work");
-    let paths = pv_paths(&home);
-    let generated = generate_local_ca()?;
-    write_file(&paths.ca_certificate(), &generated.certificate_pem)?;
-    write_file(&paths.ca_private_key(), &generated.private_key_pem)?;
-    let environment =
-        TestEnvironment::new(&home, &current_dir).with_certificate(KeychainCertificate {
-            metadata: generated.metadata.clone(),
-            trust: KeychainTrustResult::Deny,
-        });
+    let (_tempdir, paths) = test_home()?;
+    let generated = seed_local_ca(&paths)?;
+    let environment = TestEnvironment::new(paths.home()).with_certificate(KeychainCertificate {
+        metadata: generated.metadata.clone(),
+        trust: KeychainTrustResult::Deny,
+    });
 
     let output = run_pv(&["ca:trust"], &environment)?;
 
@@ -384,28 +355,23 @@ fn ca_trust_handles_denied_system_ca() -> anyhow::Result<()> {
 #[cfg(target_os = "macos")]
 #[test]
 fn ca_status_reports_local_and_system_trust_without_creating_files() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("work");
-    let paths = pv_paths(&home);
-    let missing_environment = TestEnvironment::new(&home, &current_dir);
+    let (tempdir, paths) = test_home()?;
+    let missing_environment = TestEnvironment::new(paths.home());
 
     let missing = run_pv(&["ca:status"], &missing_environment)?;
     let certificate_after_missing = state::fs::read_optional_to_string(&paths.ca_certificate())?;
     let key_after_missing = state::fs::read_optional_to_string(&paths.ca_private_key())?;
 
-    let generated = generate_local_ca()?;
-    write_file(&paths.ca_certificate(), &generated.certificate_pem)?;
-    write_file(&paths.ca_private_key(), &generated.private_key_pem)?;
+    let generated = seed_local_ca(&paths)?;
     let current_environment =
-        TestEnvironment::new(&home, &current_dir).with_certificate(KeychainCertificate {
+        TestEnvironment::new(paths.home()).with_certificate(KeychainCertificate {
             metadata: generated.metadata.clone(),
             trust: KeychainTrustResult::TrustRoot,
         });
     let current = run_pv(&["ca:status"], &current_environment)?;
     let current_on_terminal = run_pv(
         &["ca:status", "--no-color"],
-        &TestEnvironment::new(&home, &current_dir)
+        &TestEnvironment::new(paths.home())
             .with_certificate(KeychainCertificate {
                 metadata: generated.metadata.clone(),
                 trust: KeychainTrustResult::TrustRoot,
@@ -416,7 +382,7 @@ fn ca_status_reports_local_and_system_trust_without_creating_files() -> anyhow::
     )?;
 
     let unreadable_environment =
-        TestEnvironment::new(&home, &current_dir).with_keychain_error("fixture keychain failure");
+        TestEnvironment::new(paths.home()).with_keychain_error("fixture keychain failure");
     let unreadable = run_pv(&["ca:status"], &unreadable_environment)?;
 
     assert_eq!(missing.exit_code, ExitCode::SUCCESS);
@@ -434,18 +400,13 @@ fn ca_status_reports_local_and_system_trust_without_creating_files() -> anyhow::
 
 #[test]
 fn ca_untrust_removes_system_trust_and_keeps_local_ca_files() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("work");
-    let paths = pv_paths(&home);
-    let generated = generate_local_ca()?;
-    write_file(&paths.ca_certificate(), &generated.certificate_pem)?;
-    write_file(&paths.ca_private_key(), &generated.private_key_pem)?;
-    let trusted = TestEnvironment::new(&home, &current_dir).with_certificate(KeychainCertificate {
+    let (tempdir, paths) = test_home()?;
+    let generated = seed_local_ca(&paths)?;
+    let trusted = TestEnvironment::new(paths.home()).with_certificate(KeychainCertificate {
         metadata: generated.metadata.clone(),
         trust: KeychainTrustResult::TrustRoot,
     });
-    let untrusted = TestEnvironment::new(&home, &current_dir);
+    let untrusted = TestEnvironment::new(paths.home());
 
     let removed = run_pv(&["ca:untrust"], &trusted)?;
     let absent = run_pv(&["ca:untrust"], &untrusted)?;
@@ -474,11 +435,9 @@ fn ca_untrust_removes_system_trust_and_keeps_local_ca_files() -> anyhow::Result<
 #[cfg(target_os = "macos")]
 #[test]
 fn ca_untrust_removes_rotated_openssl_cas_already_absent_from_keychain() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = pv_paths(&home);
-    let mut environment = TestEnvironment::new(&home, tempdir.path());
-    let directory = home.join("etc/ssl/certs");
+    let (_tempdir, paths) = test_home()?;
+    let mut environment = TestEnvironment::new(paths.home());
+    let directory = paths.home().join("etc/ssl/certs");
     let [current, stale, foreign, symlink] = seed_rotated_openssl_ca(&directory, &paths)?;
     let foreign_pem = state::fs::read_to_string(&foreign)?;
     environment.openssl_ca_directory = Some(directory);
@@ -496,16 +455,12 @@ fn ca_untrust_removes_rotated_openssl_cas_already_absent_from_keychain() -> anyh
 #[cfg(target_os = "macos")]
 #[test]
 fn ca_untrust_skips_old_helper_when_ca_trust_is_absent() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = pv_paths(&home);
-    let mut environment = TestEnvironment::new(&home, tempdir.path());
-    let directory = home.join("etc/ssl/certs");
+    let (_tempdir, paths) = test_home()?;
+    let mut environment = TestEnvironment::new(paths.home());
+    let directory = paths.home().join("etc/ssl/certs");
     environment.openssl_ca_directory = Some(directory.clone());
     environment.helper_protocol_version = HELPER_PROTOCOL_VERSION - 1;
-    let generated = generate_local_ca()?;
-    write_file(&paths.ca_certificate(), &generated.certificate_pem)?;
-    write_file(&paths.ca_private_key(), &generated.private_key_pem)?;
+    let generated = seed_local_ca(&paths)?;
 
     let entry = seed_openssl_ca(&directory, &paths.ca_certificate())?;
     let present = run_pv(&["ca:untrust"], &environment)?;
@@ -524,16 +479,6 @@ fn ca_untrust_skips_old_helper_when_ca_trust_is_absent() -> anyhow::Result<()> {
     let absent = run_pv(&["ca:untrust"], &environment)?;
     assert_eq!(absent.exit_code, ExitCode::SUCCESS, "{absent:?}");
     assert!(environment.operations.borrow().is_empty());
-    Ok(())
-}
-
-fn pv_paths(home: &Utf8Path) -> PvPaths {
-    PvPaths::for_home(home.to_path_buf())
-}
-
-fn write_file(path: &Utf8Path, content: &str) -> anyhow::Result<()> {
-    state::fs::write_sensitive_file(path, content)?;
-
     Ok(())
 }
 
@@ -556,12 +501,11 @@ fn with_normalized_tempdir(tempdir: &Utf8Path, assertion: impl FnOnce()) {
 
 #[test]
 fn linux_ca_trust_follows_the_local_ca_into_browser_databases() -> anyhow::Result<()> {
-    let directory = tempdir()?;
-    let home = directory.path().join("home");
-    let mut environment = TestEnvironment::new(&home, directory.path());
+    let (directory, paths) = test_home()?;
+    let mut environment = TestEnvironment::new(paths.home());
     environment.browser_databases = vec![
-        home.join(".pki/nssdb"),
-        home.join(".mozilla/firefox/default"),
+        paths.home().join(".pki/nssdb"),
+        paths.home().join(".mozilla/firefox/default"),
     ];
 
     let before_setup = run_pv(&["ca:status"], &environment)?;

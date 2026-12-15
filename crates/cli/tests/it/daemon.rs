@@ -17,6 +17,7 @@ use daemon::{DAEMON_EXIT_GRACE, ProcessSupervisor, StopSignal};
 use insta::assert_debug_snapshot;
 use platform::clock::{self, real};
 use platform::{DAEMON_REGISTRATION_LABEL, DaemonRegistrationConfig};
+use pv_fake::write_fixture;
 use serde_json::json;
 use state::PvPaths;
 
@@ -234,7 +235,7 @@ fn daemon_restart_replaces_stale_pv_owned_launch_agent() -> anyhow::Result<()> {
         paths.logs().join("launchd.out.log"),
         paths.logs().join("launchd.err.log"),
     );
-    write_file(&daemon_registration_path, &stale.render()?)?;
+    write_fixture(&daemon_registration_path, &stale.render()?)?;
     let (output, _daemon_requests) = run_with_daemon(&paths, "daemon:restart", &environment, 2)?;
     let plist_after_restart = state::fs::read_to_string(&daemon_registration_path)?;
     let parsed = DaemonRegistrationConfig::parse(&plist_after_restart);
@@ -345,7 +346,7 @@ fn daemon_disable_removes_only_pv_owned_launch_agent() -> anyhow::Result<()> {
             paths.logs().join("launchd.out.log"),
             paths.logs().join("launchd.err.log"),
         );
-        write_file(&daemon_registration_path, &config.render()?)?;
+        write_fixture(&daemon_registration_path, &config.render()?)?;
 
         let output = run_pv(&["daemon:disable"], &environment)?;
         let plist_after_disable = state::fs::read_optional_to_string(&daemon_registration_path)?;
@@ -465,7 +466,7 @@ fn daemon_disable_waits_for_process_death_after_its_socket_is_gone() -> anyhow::
         paths.logs().join("out"),
         paths.logs().join("err"),
     );
-    write_file(&daemon_registration_path, &config.render()?)?;
+    write_fixture(&daemon_registration_path, &config.render()?)?;
     let mut daemon_spec = gateway_spec(&paths);
     daemon_spec.command = paths.bin().join("releases/fixture/pv");
     daemon_spec.arguments = vec!["daemon:run".to_owned()];
@@ -643,7 +644,7 @@ fn daemon_replacement_waits_for_delayed_exit_before_bootstrap() -> anyhow::Resul
             paths.logs().join("out"),
             paths.logs().join("err"),
         );
-        write_file(&daemon_registration_path, &stale.render()?)?;
+        write_fixture(&daemon_registration_path, &stale.render()?)?;
         let mut spec = gateway_spec(&paths);
         spec.command = paths.bin().join("releases/fixture/pv");
         spec.arguments = vec!["daemon:run".to_owned()];
@@ -730,7 +731,7 @@ fn daemon_disable_keeps_foreign_runtime_records_and_owned_plist() -> anyhow::Res
         paths.logs().join("out"),
         paths.logs().join("err"),
     );
-    write_file(&daemon_registration_path, &config.render()?)?;
+    write_fixture(&daemon_registration_path, &config.render()?)?;
     let mut fixture = RuntimeFixture::start(&paths, gateway_spec(&paths))?;
     let monitor_record = ForeignMonitorRecord::write(&paths, "gateway")?;
     let output = run_pv(&["daemon:disable"], &environment)?;
@@ -819,7 +820,7 @@ fn daemon_disable_refuses_non_pv_owned_launch_agent() -> anyhow::Result<()> {
         TestEnvironment::new(&home, &current_dir, &current_exe, &daemon_registration_path);
     let conflict =
         "<plist><dict><key>Label</key><string>com.prvious.pv.daemon</string></dict></plist>\n";
-    write_file(&daemon_registration_path, conflict)?;
+    write_fixture(&daemon_registration_path, conflict)?;
 
     let output = run_pv(&["daemon:disable"], &environment)?;
     let plist_after_disable = state::fs::read_to_string(&daemon_registration_path)?;
@@ -831,12 +832,6 @@ fn daemon_disable_refuses_non_pv_owned_launch_agent() -> anyhow::Result<()> {
 
     tempdir_settings(tempdir.path())
         .bind(|| assert_debug_snapshot!((output, environment.operations(), plist_after_disable)));
-
-    Ok(())
-}
-
-fn write_file(path: &Utf8Path, content: &str) -> anyhow::Result<()> {
-    state::fs::write_sensitive_file(path, content)?;
 
     Ok(())
 }

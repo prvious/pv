@@ -3,7 +3,9 @@ use std::io;
 use std::path::PathBuf;
 
 use camino::Utf8Path;
+use camino_tempfile::Utf8TempDir;
 use cli::{Answer, Environment, Prompt};
+use state::{PvPaths, testing::test_home};
 
 use super::prompts::{ScriptedPrompts, Step};
 
@@ -15,6 +17,12 @@ pub(crate) struct TestEnvironment {
     interactive: bool,
     pub(crate) prompts: ScriptedPrompts,
     pub(crate) terminal_width: Cell<Option<usize>>,
+}
+
+pub(crate) fn cli_home() -> io::Result<(Utf8TempDir, PvPaths, TestEnvironment)> {
+    let (directory, paths) = test_home()?;
+    let environment = TestEnvironment::at(paths.home());
+    Ok((directory, paths, environment))
 }
 
 impl TestEnvironment {

@@ -1,5 +1,6 @@
-#[cfg(target_os = "macos")]
 pub(crate) mod daemon_fixture;
+#[cfg(target_os = "macos")]
+pub(crate) mod diagnostics;
 mod environment;
 pub(crate) mod php_cli;
 pub(crate) mod prompts;
@@ -11,7 +12,7 @@ use std::process::ExitCode;
 
 use camino::Utf8Path;
 use cli::{Environment, run_with_environment};
-pub(crate) use environment::TestEnvironment;
+pub(crate) use environment::{TestEnvironment, cli_home};
 use insta::Settings;
 #[cfg(target_os = "macos")]
 use state::{

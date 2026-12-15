@@ -1,77 +1,21 @@
 #![cfg(target_os = "macos")]
 
-use std::cell::{Cell, RefCell};
-use std::io;
-use std::path::PathBuf;
 use std::process::ExitCode;
 
-use camino::Utf8Path;
-use camino_tempfile::tempdir;
-use cli::Environment;
+use crate::support::diagnostics::diagnostic_home;
 use insta::assert_debug_snapshot;
 use platform::{ResolverFileState, SYSTEM_RESOLVER_TEST_PATH};
-use state::{Database, PortRequest, PvPaths};
+use state::{Database, PortRequest};
 
 use crate::support::run_pv;
 
-#[derive(Debug)]
-struct TestEnvironment {
-    home: PathBuf,
-    resolver: RefCell<ResolverFileState>,
-    terminal_width: Cell<Option<usize>>,
-}
-
-impl TestEnvironment {
-    fn new(home: &Utf8Path) -> Self {
-        Self {
-            home: home.as_std_path().to_path_buf(),
-            resolver: RefCell::new(ResolverFileState::Missing {
-                path: SYSTEM_RESOLVER_TEST_PATH.into(),
-            }),
-            terminal_width: Cell::new(None),
-        }
-    }
-}
-
-impl Environment for TestEnvironment {
-    fn home_dir(&self) -> Option<PathBuf> {
-        Some(self.home.clone())
-    }
-
-    fn current_dir(&self) -> io::Result<PathBuf> {
-        Ok(self.home.clone())
-    }
-
-    fn current_exe(&self) -> io::Result<PathBuf> {
-        Ok(PathBuf::from("/bin/pv"))
-    }
-
-    fn stdout_is_terminal(&self) -> bool {
-        self.terminal_width.get().is_some()
-    }
-
-    fn terminal_width(&self) -> Option<usize> {
-        self.terminal_width.get()
-    }
-
-    fn inspect_system_resolver(
-        &self,
-        _expected: Option<&platform::ResolverConfig>,
-    ) -> ResolverFileState {
-        self.resolver.borrow().clone()
-    }
-}
-
 #[test]
 fn dns_status_reports_the_dns_port_and_the_system_resolver() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let environment = TestEnvironment::new(&home);
+    let (_tempdir, paths, environment) = diagnostic_home()?;
     let set_resolver = |state| *environment.resolver.borrow_mut() = state;
 
     let unassigned = run_pv(&["dns:status"], &environment)?;
-    Database::open(&PvPaths::for_home(home.clone()))?
-        .assign_port(PortRequest::dns(35353, 35353, 35353), |_port| true)?;
+    Database::open(&paths)?.assign_port(PortRequest::dns(35353, 35353, 35353), |_port| true)?;
     let missing = run_pv(&["dns:status"], &environment)?;
     set_resolver(ResolverFileState::Current {
         path: SYSTEM_RESOLVER_TEST_PATH.into(),

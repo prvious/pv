@@ -2717,7 +2717,7 @@ mod tests {
     use serde_json::json;
     use state::testing::{php_runtime_input, project_input, rendered_project, test_home};
     use state::{
-        Database, JobDiagnosticSubject, JobRecord, JobStatus, JobsLock, LinkProjectInput,
+        Database, JobDiagnosticSubject, JobRecord, JobStatus, JobsLock,
         ManagedResourceDesiredState, PortRequest, ProjectEnvObservedStateRecord,
         ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, ProjectMode,
         ProjectPhpRuntimeInput, ProjectReconciliationStateInput, ProjectRecord, PvPaths,
@@ -3798,9 +3798,8 @@ mod tests {
     -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
         for (fail_install, fail_env) in [(false, false), (true, false), (true, true)] {
-            let (tempdir, paths) = test_home()?;
+            let (tempdir, paths, mut caddy_guard) = RuntimeGuard::home()?;
             let php_cache = seed_cached_php_pair(&paths)?;
-            let mut caddy_guard = RuntimeGuard::new(&paths)?;
             pv_fake::seed_local_ca(&paths)?;
             if fail_install {
                 state::fs::remove_file(&php_cache)?;
@@ -3831,30 +3830,22 @@ mod tests {
             } else {
                 None
             };
-            let catalog = RuntimeCatalog::new(
-                OFFLINE_TEST_MANIFEST_URL,
-                LinkingProjectArtifactClient {
-                    inner: ScriptedClient::serving(
-                        state::fs::read_to_string(&paths.downloads().join("manifest.json"))?,
-                        [],
-                    ),
-                    paths: paths.clone(),
-                    project: project_input(&project_path, "late.test", None),
-                },
-            )?;
+            let late = project_input(&project_path, "late.test", None);
+            let link_paths = paths.clone();
+            let manifest = state::fs::read_to_string(&paths.downloads().join("manifest.json"))?;
+            let catalog = refreshing_catalog(manifest, move || {
+                Database::open(&link_paths)?.link_project(late.clone())?;
+                Ok(())
+            })?;
             assert!(
                 Database::open(&paths)?
-                    .projects()?
-                    .iter()
-                    .all(|project| project.path != project_path)
+                    .project_by_path(&project_path)?
+                    .is_none()
             );
 
-            let job_id = if fail_env {
-                start_job(&paths, "reconcile", "system")?
-            } else {
-                "system-late-project-test".to_owned()
-            };
+            let job_id;
             if let Some(env_project) = env_project {
+                job_id = start_job(&paths, "reconcile", "system")?;
                 let events = foreground_events(
                     paths.clone(),
                     &job_id,
@@ -3865,10 +3856,7 @@ mod tests {
                 .await?;
                 let job = failed_job(&paths, &job_id, &events)?;
                 assert_snapshot!(job.error.unwrap(), @r#"System reconciliation failed: Managed Resource default installs failed: php/frankenphp 8.5: php 8.5: Managed Resource command failed: HTTP request failed for `https://artifacts.example.test/php-8.5.0-pv1-any.tar.gz`: missing scripted archive; invalid-env: Project config error: malformed PV-managed .env block: start marker without end marker; late.test: Project application stopped after resource installation failed"#);
-                assert_eq!(
-                    state::fs::read_to_string(&env_project.path.join(".env"))?,
-                    malformed_env
-                );
+                assert_eq!(read_dotenv(&env_project)?, malformed_env);
                 assert_eq!(
                     Database::open(&paths)?
                         .project_env_observed_state(&env_project.id)?
@@ -3876,6 +3864,7 @@ mod tests {
                     Some(ProjectEnvObservedStatus::Failed)
                 );
             } else {
+                job_id = "system-late-project-test".to_owned();
                 let result = reconcile_system(&paths, &gateway_listeners, &catalog, &job_id).await;
                 if fail_install {
                     let message = installation_failure(result, "late.test", "php", PHP_TEST_TRACK);
@@ -3892,65 +3881,48 @@ mod tests {
                     .is_some()
             );
             let project = database
-                .projects()?
-                .into_iter()
-                .find(|project| project.path == project_path)
-                .ok_or_else(|| anyhow::anyhow!("expected late Project"))?;
+                .project_by_path(&project_path)?
+                .expect("late Project");
             let phases = reconciliation_phase_events(&paths, &job_id)?;
-            let expected = if fail_install {
-                [
-                    "resources/desired_resources/succeeded",
-                    "resources/desired_resources/failed",
-                    "project_apply/linked_projects/failed",
-                ]
-            } else {
-                [
-                    "resources/desired_resources/succeeded",
-                    "resources/desired_resources/succeeded",
-                    "project_apply/linked_projects/succeeded",
-                ]
-            };
+            let outcome = if fail_install { "failed" } else { "succeeded" };
+            let expected = [
+                "resources/desired_resources/succeeded".to_owned(),
+                format!("resources/desired_resources/{outcome}"),
+                format!("project_apply/linked_projects/{outcome}"),
+            ];
             assert_eq!(
                 project_resource_phases(&phases, &project.id),
                 expected,
                 "phases were {:?}",
                 job_phase_outcomes(&phases)
             );
+            let status = database
+                .project_env_observed_state(&project.id)?
+                .unwrap()
+                .status;
             if fail_install {
                 assert!(database.managed_resource_tracks()?.iter().all(|track| {
                     track.resource_name != "php" || track.current_artifact_path.is_none()
                 }));
-                assert_eq!(
-                    database
-                        .project_env_observed_state(&project.id)?
-                        .map(|state| state.status),
-                    Some(ProjectEnvObservedStatus::Failed)
-                );
+                assert_eq!(status, ProjectEnvObservedStatus::Failed);
                 assert!(!state::fs::path_exists(&project_path.join(".env")));
-                caddy_guard.cleanup().await?;
-                continue;
+            } else {
+                assert_eq!(status, ProjectEnvObservedStatus::Rendered);
+                for resource in ["php", "frankenphp"] {
+                    assert!(
+                        database
+                            .managed_resource_track(resource, PHP_TEST_TRACK)?
+                            .current_artifact_path
+                            .is_some(),
+                        "late Project must install {resource}"
+                    );
+                }
+                assert_snapshot!(read_dotenv(&project)?, @r"
+                # >>> PV MANAGED
+                APP_NAME=late
+                # <<< PV MANAGED
+                ");
             }
-            for resource in ["php", "frankenphp"] {
-                assert!(
-                    database
-                        .managed_resource_track(resource, PHP_TEST_TRACK)?
-                        .current_artifact_path
-                        .is_some(),
-                    "late Project must install {resource}"
-                );
-            }
-            assert_eq!(
-                database
-                    .project_env_observed_state(&project.id)?
-                    .map(|state| state.status),
-                Some(ProjectEnvObservedStatus::Rendered)
-            );
-            let rendered_env = state::fs::read_to_string(&project_path.join(".env"))?;
-            assert_snapshot!(rendered_env, @r"
-            # >>> PV MANAGED
-            APP_NAME=late
-            # <<< PV MANAGED
-            ");
             caddy_guard.cleanup().await?;
         }
         Ok(())
@@ -3960,54 +3932,26 @@ mod tests {
     async fn system_reconciliation_pins_discovered_php_track_across_manifest_refresh()
     -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        let (tempdir, paths) = test_home()?;
+        let (tempdir, paths, mut caddy_guard) = RuntimeGuard::home()?;
+        let config = "serve: true\nphp:\n  version: latest\n  extensions: [redis]\nenv:\n  APP_NAME: project\n";
         let project_path = tempdir.path().join("project");
-        let config_path = project_path.join("pv.yml");
-
-        write_fixture(
-            &config_path,
-            "serve: true\nphp:\n  version: latest\n  extensions: [redis]\nenv:\n  APP_NAME: project\n",
-        )?;
+        let config_path = link_project(&paths, &project_path, "project.test", config)?.config_path;
         seed_cached_php_pair(&paths)?;
         let cached_manifest_path = paths.downloads().join("manifest.json");
         let cached_manifest = state::fs::read_to_string(&cached_manifest_path)?;
         let mut refreshed_manifest = serde_json::from_str::<serde_json::Value>(&cached_manifest)?;
-        let resources = refreshed_manifest
-            .get_mut("resources")
-            .and_then(serde_json::Value::as_array_mut)
-            .ok_or_else(|| anyhow::anyhow!("expected manifest resources"))?;
-        for resource in resources {
-            let resource = resource
-                .as_object_mut()
-                .ok_or_else(|| anyhow::anyhow!("expected manifest resource object"))?;
-            let resource_name = resource
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("expected manifest resource name"))?;
-            if !matches!(resource_name, "php" | "frankenphp") {
+        for resource in refreshed_manifest["resources"].as_array_mut().unwrap() {
+            if !matches!(resource["name"].as_str().unwrap(), "php" | "frankenphp") {
                 continue;
             }
-            let tracks = resource
-                .get_mut("tracks")
-                .and_then(serde_json::Value::as_array_mut)
-                .ok_or_else(|| anyhow::anyhow!("expected manifest tracks"))?;
-            let mut previous_track = tracks
-                .first()
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("expected manifest track"))?;
-            let track_name = previous_track
-                .get_mut("name")
-                .ok_or_else(|| anyhow::anyhow!("expected manifest track name"))?;
-            *track_name = json!("8.4");
+            let tracks = resource["tracks"].as_array_mut().unwrap();
+            let mut previous_track = tracks[0].clone();
+            previous_track["name"] = json!("8.4");
             tracks.push(previous_track);
-            resource.insert("default_track".to_owned(), json!("8.4"));
+            resource["default_track"] = json!("8.4");
         }
         let refreshed_manifest = serde_json::to_string_pretty(&refreshed_manifest)?;
         seed_installed_caddy(&paths)?;
-        let mut caddy_guard = RuntimeGuard::new(&paths)?;
-        let mut database = Database::open(&paths)?;
-        database.link_project(project_input(&project_path, "project.test", None))?;
-        drop(database);
         let write_counter = Connection::open(paths.db().as_std_path())?;
         write_counter.execute_batch(
             "CREATE TABLE test_project_env_writes (count INTEGER NOT NULL);
@@ -4025,14 +3969,9 @@ mod tests {
                  UPDATE test_project_env_writes SET count = count + 1;
              END;",
         )?;
-        let catalog = RuntimeCatalog::new(
-            OFFLINE_TEST_MANIFEST_URL,
-            ReconfiguringProjectArtifactClient {
-                inner: ScriptedClient::serving(refreshed_manifest.clone(), []),
-                config_path,
-                config: "serve: false\nphp:\n  version: latest\n  extensions: [redis]\nenv:\n  APP_NAME: project\n".to_owned(),
-            },
-        )?;
+        let catalog = refreshing_catalog(refreshed_manifest.clone(), move || {
+            write_fixture(&config_path, &config.replace("serve: true", "serve: false"))
+        })?;
 
         reconcile_system(
             &paths,
@@ -4043,12 +3982,7 @@ mod tests {
         .await?;
 
         let database = Database::open(&paths)?;
-        let project = database
-            .projects()?
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("expected linked project"))?;
-
+        let project = database.project_by_path(&project_path)?.unwrap();
         assert_eq!(project.php_runtime.track.as_deref(), Some(PHP_TEST_TRACK));
         assert_eq!(project.mode, ProjectMode::ResourceOnly);
         let installed_php_tracks = database
@@ -4074,9 +4008,7 @@ mod tests {
             state::fs::read_to_string(&cached_manifest_path)?,
             refreshed_manifest
         );
-        assert!(
-            state::fs::read_to_string(&project.path.join(".env"))?.contains("APP_NAME=project")
-        );
+        assert!(read_dotenv(&project)?.contains("APP_NAME=project"));
         let observed_writes =
             write_counter.query_row("SELECT count FROM test_project_env_writes", [], |row| {
                 row.get::<_, i64>(0)
@@ -4382,27 +4314,21 @@ mod tests {
             )?;
             let manifest = manifest(&[artifact.resource]);
             write_fixture(&paths.downloads().join("manifest.json"), &manifest)?;
-            let project_path = tempdir.path().join("project");
-            let config_path = project_path.join("pv.yml");
-            write_fixture(&config_path, "serve: false\nmailpit:\n  version: \"1.0\"\n")?;
-            let linked = Database::open(&paths)?.link_project(project_input(
-                &project_path,
+            let project = link_project(
+                &paths,
+                &tempdir.path().join("project"),
                 "project.test",
-                None,
-            ))?;
-            let catalog = RuntimeCatalog::new(
-                OFFLINE_TEST_MANIFEST_URL,
-                ReconfiguringProjectArtifactClient {
-                    inner: ScriptedClient::serving(manifest, []),
-                    config_path,
-                    config: if replacement {
-                        "serve: false\nmailpit:\n  version: \"1.1\"\n".to_owned()
-                    } else {
-                        "serve: false\nenv:\n  APP_NAME: current\n".to_owned()
-                    },
-                },
-            )?
-            .with_adapter(MailpitRuntimeAdapter);
+                "serve: false\nmailpit:\n  version: \"1.0\"\n",
+            )?;
+            let config_path = project.config_path.clone();
+            let config = if replacement {
+                "serve: false\nmailpit:\n  version: \"1.1\"\n"
+            } else {
+                "serve: false\nenv:\n  APP_NAME: current\n"
+            };
+            let catalog =
+                refreshing_catalog(manifest, move || write_fixture(&config_path, config))?
+                    .with_adapter(MailpitRuntimeAdapter);
             let result = reconcile_system(
                 &paths,
                 &gateway_listeners,
@@ -4412,11 +4338,7 @@ mod tests {
             .await
             .map(|_| ());
             let database = Database::open(&paths)?;
-            assert!(
-                database
-                    .project_managed_resources(&linked.project.id)?
-                    .is_empty()
-            );
+            assert!(database.project_managed_resources(&project.id)?.is_empty());
             assert!(database.managed_resource_tracks()?.iter().all(|track| {
                 track.resource_name != "mailpit" || track.current_artifact_path.is_none()
             }));
@@ -4425,22 +4347,22 @@ mod tests {
                 assert_snapshot!(message, @r#"System reconciliation failed: Managed Resource default installs failed: mailpit 1.1: installation is still pending; project.test: Project application stopped after resource installation failed"#);
                 assert_eq!(
                     database
-                        .project_env_observed_state(&linked.project.id)?
+                        .project_env_observed_state(&project.id)?
                         .map(|state| state.status),
                     Some(ProjectEnvObservedStatus::Failed)
                 );
-                assert!(!state::fs::path_exists(&linked.project.path.join(".env")));
+                assert!(!state::fs::path_exists(&project.path.join(".env")));
                 caddy_guard.cleanup().await?;
                 continue;
             }
             result?;
             assert_eq!(
                 database
-                    .project_env_observed_state(&linked.project.id)?
+                    .project_env_observed_state(&project.id)?
                     .map(|state| state.status),
                 Some(ProjectEnvObservedStatus::Rendered)
             );
-            let env = state::fs::read_to_string(&linked.project.path.join(".env"))?;
+            let env = read_dotenv(&project)?;
             assert_snapshot!(env, @r"
             # >>> PV MANAGED
             APP_NAME=current
@@ -4479,10 +4401,9 @@ mod tests {
     -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
         for fail_gateway in [false, true] {
-            let (tempdir, paths) = test_home()?;
+            let (tempdir, paths, mut caddy_guard) = RuntimeGuard::home()?;
             seed_cached_php_pair(&paths)?;
             seed_installed_caddy(&paths)?;
-            let mut caddy_guard = RuntimeGuard::new(&paths)?;
             seed_installed_mailpit(&paths)?;
             if fail_gateway {
                 let caddy_path = paths.resources().join("caddy/2/current/bin/caddy");
@@ -4490,28 +4411,22 @@ mod tests {
                 set_executable(&caddy_path)?;
             }
             let manifest = state::fs::read_to_string(&paths.downloads().join("manifest.json"))?;
-            let project_path = tempdir.path().join("project");
-            let config_path = project_path.join("pv.yml");
-            write_fixture(
-                &config_path,
+            let linked = link_project(
+                &paths,
+                &tempdir.path().join("project"),
+                "project.test",
                 "php:\n  version: \"8.5\"\nmailpit:\n  version: \"1.0\"\n",
             )?;
-            let mut database = Database::open(&paths)?;
-            let linked =
-                database.link_project(project_input(&project_path, "project.test", None))?;
-            drop(database);
             // A monitor record the undemanded runtime's stop cannot read.
             let broken_monitor =
                 paths.monitor_dir(&format!("resources/mailpit/{MAILPIT_TEST_TRACK}"));
             write_fixture(&broken_monitor.join("monitor.json"), "not JSON")?;
-            let catalog = RuntimeCatalog::new(
-                OFFLINE_TEST_MANIFEST_URL,
-                ReconfiguringProjectArtifactClient {
-                    inner: ScriptedClient::serving(manifest, []),
-                    config_path,
-                    config: "serve: false\nenv:\n  APP_NAME: applied\n".to_owned(),
-                },
-            )?
+            let catalog = refreshing_catalog(manifest, move || {
+                write_fixture(
+                    &linked.config_path,
+                    "serve: false\nenv:\n  APP_NAME: applied\n",
+                )
+            })?
             .with_adapter(MailpitRuntimeAdapter);
             let job_id = "system-cleanup-failure-test";
             let result = reconcile_system(&paths, &gateway_listeners, &catalog, job_id).await;
@@ -4538,7 +4453,7 @@ mod tests {
             }
             let database = Database::open(&paths)?;
             let project = database
-                .project_by_id(&linked.project.id)?
+                .project_by_id(&linked.id)?
                 .ok_or_else(|| anyhow::anyhow!("expected linked project"))?;
             assert_eq!(project.mode, ProjectMode::ResourceOnly);
             assert!(database.project_managed_resources(&project.id)?.is_empty());
@@ -7252,20 +7167,15 @@ mod tests {
         }
     }
 
-    struct LinkingProjectArtifactClient {
+    // Simulate the project changing between demand discovery and application.
+    struct RefreshingClient<F> {
         inner: ScriptedClient,
-        paths: PvPaths,
-        project: LinkProjectInput,
+        on_refresh: F,
     }
 
-    impl ResourceHttpClient for LinkingProjectArtifactClient {
+    impl<F: Fn() -> anyhow::Result<()>> ResourceHttpClient for RefreshingClient<F> {
         fn get_text(&self, url: &str) -> resources::Result<String> {
-            Database::open(&self.paths)
-                .and_then(|mut database| database.link_project(self.project.clone()))
-                .map_err(|error| ResourcesError::Filesystem {
-                    path: self.paths.db().to_string(),
-                    reason: error.to_string(),
-                })?;
+            (self.on_refresh)().expect("change Project during manifest refresh");
             self.inner.get_text(url)
         }
 
@@ -7274,26 +7184,17 @@ mod tests {
         }
     }
 
-    struct ReconfiguringProjectArtifactClient {
-        inner: ScriptedClient,
-        config_path: Utf8PathBuf,
-        config: String,
-    }
-
-    impl ResourceHttpClient for ReconfiguringProjectArtifactClient {
-        fn get_text(&self, url: &str) -> resources::Result<String> {
-            write_fixture(&self.config_path, &self.config).map_err(|error| {
-                ResourcesError::Filesystem {
-                    path: self.config_path.to_string(),
-                    reason: error.to_string(),
-                }
-            })?;
-            self.inner.get_text(url)
-        }
-
-        fn download(&self, url: &str, writer: &mut dyn Write) -> resources::Result<()> {
-            self.inner.download(url, writer)
-        }
+    fn refreshing_catalog(
+        manifest: String,
+        on_refresh: impl Fn() -> anyhow::Result<()> + Send + Sync + 'static,
+    ) -> Result<RuntimeCatalog, DaemonError> {
+        RuntimeCatalog::new(
+            OFFLINE_TEST_MANIFEST_URL,
+            RefreshingClient {
+                inner: ScriptedClient::serving(manifest, []),
+                on_refresh,
+            },
+        )
     }
 
     #[expect(

@@ -1,99 +1,23 @@
 #![cfg(target_os = "macos")]
 
 use std::collections::BTreeMap;
-use std::io;
-use std::path::PathBuf;
 use std::process::ExitCode;
 
+use crate::support::diagnostics::diagnostic_home;
 use crate::support::{run_pv, seed_worktree_discovery, tempdir_settings};
-use camino::{Utf8Path, Utf8PathBuf};
-use camino_tempfile::tempdir;
-use cli::Environment;
+use camino::Utf8Path;
 use insta::{Settings, assert_debug_snapshot, assert_snapshot};
-use platform::KeychainCertificate;
-use platform::{DaemonRegistrationConfig, KeychainTrustResult};
+use pv_fake::write_fixture;
+use state::testing::project_input;
 use state::{
-    Database, JobDiagnosticSubject, LinkProjectInput, ManagedResourceTrackInstallInput,
-    PortRequest, ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, PvPaths,
-    RuntimeObservedStatus, RuntimeSubject, WorktreeDiscoveryStatus,
+    Database, JobDiagnosticSubject, ManagedResourceTrackInstallInput, PortRequest,
+    ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, PvPaths, RuntimeObservedStatus,
+    RuntimeSubject, WorktreeDiscoveryStatus,
 };
-
-#[derive(Debug)]
-struct TestEnvironment {
-    home: PathBuf,
-    current_dir: PathBuf,
-    daemon_registration_path: PathBuf,
-    trusted_certificates: Vec<KeychainCertificate>,
-    terminal_width: Option<usize>,
-    openssl_ca_directory: Option<Utf8PathBuf>,
-}
-
-impl TestEnvironment {
-    fn new(home: &Utf8Path) -> Self {
-        Self {
-            home: home.as_std_path().to_path_buf(),
-            current_dir: home.as_std_path().to_path_buf(),
-            daemon_registration_path: home
-                .join("Library/LaunchAgents/com.prvious.pv.daemon.plist")
-                .as_std_path()
-                .to_path_buf(),
-            trusted_certificates: Vec::new(),
-            terminal_width: None,
-            openssl_ca_directory: None,
-        }
-    }
-
-    fn on_terminal(mut self, width: usize) -> Self {
-        self.terminal_width = Some(width);
-        self
-    }
-
-    fn with_trusted_certificate(mut self, certificate: KeychainCertificate) -> Self {
-        self.trusted_certificates.push(certificate);
-        self
-    }
-}
-
-impl Environment for TestEnvironment {
-    fn home_dir(&self) -> Option<PathBuf> {
-        Some(self.home.clone())
-    }
-
-    fn current_dir(&self) -> io::Result<PathBuf> {
-        Ok(self.current_dir.clone())
-    }
-
-    fn current_exe(&self) -> io::Result<PathBuf> {
-        Ok(PathBuf::from("/bin/pv"))
-    }
-
-    fn stdout_is_terminal(&self) -> bool {
-        self.terminal_width.is_some()
-    }
-
-    fn terminal_width(&self) -> Option<usize> {
-        self.terminal_width
-    }
-
-    fn daemon_registration_path(&self) -> PathBuf {
-        self.daemon_registration_path.clone()
-    }
-
-    fn openssl_ca_directory(&self) -> Option<&Utf8Path> {
-        self.openssl_ca_directory.as_deref()
-    }
-
-    fn trusted_ca_certificates(&self) -> Result<Vec<KeychainCertificate>, platform::PlatformError> {
-        Ok(self.trusted_certificates.clone())
-    }
-}
 
 #[test]
 fn status_reports_disabled_daemon_without_setup() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::new(&home);
+    let (tempdir, paths, environment) = diagnostic_home()?;
 
     let output = run_pv(&["status"], &environment)?;
 
@@ -106,8 +30,8 @@ fn status_reports_disabled_daemon_without_setup() -> anyhow::Result<()> {
         output,
     );
 
-    let terminal = TestEnvironment::new(&home).on_terminal(100);
-    let terminal_output = run_pv(&["status", "--no-color"], &terminal)?;
+    environment.terminal_width.set(Some(100));
+    let terminal_output = run_pv(&["status", "--no-color"], &environment)?;
     assert_eq!(terminal_output.exit_code, ExitCode::SUCCESS);
     assert!(terminal_output.stderr.is_empty());
     status_settings(tempdir.path()).bind(|| {
@@ -122,12 +46,10 @@ fn status_reports_disabled_daemon_without_setup() -> anyhow::Result<()> {
 
 #[test]
 fn status_fails_when_openssl_ca_is_missing() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(home.clone());
-    let mut environment =
-        TestEnvironment::new(&home).with_trusted_certificate(seed_current_local_ca(&paths)?);
-    environment.openssl_ca_directory = Some(home.join("etc/ssl/certs"));
+    let (tempdir, paths, environment) = diagnostic_home()?;
+
+    environment.seed_trusted_ca(&paths)?;
+    environment.inspect_openssl_ca.set(true);
 
     let output = run_pv(&["status"], &environment)?;
     let json = run_pv(&["status", "--json"], &environment)?;
@@ -144,12 +66,10 @@ fn status_fails_when_openssl_ca_is_missing() -> anyhow::Result<()> {
 
 #[test]
 fn status_reports_current_launch_agent_with_stale_socket_as_down() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::new(&home);
-    seed_current_launch_agent(&paths, &environment)?;
-    write_file(&paths.daemon_socket(), "")?;
+    let (tempdir, paths, environment) = diagnostic_home()?;
+
+    environment.seed_launch_agent(&paths)?;
+    write_fixture(&paths.daemon_socket(), "")?;
 
     let output = run_pv(&["status"], &environment)?;
 
@@ -166,10 +86,8 @@ fn status_reports_current_launch_agent_with_stale_socket_as_down() -> anyhow::Re
 
 #[test]
 fn status_tracks_failure_repair_and_identical_recurrence() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::new(&home);
+    let (tempdir, paths, environment) = diagnostic_home()?;
+
     let mut database = Database::open(&paths)?;
     let job = database.start_job("reconcile", "project:acme")?;
     database.fail_job(&job.id, "Gateway failed to start")?;
@@ -210,11 +128,9 @@ fn status_tracks_failure_repair_and_identical_recurrence() -> anyhow::Result<()>
 
 #[test]
 fn status_reports_dns_repair_required_as_failure() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(home.clone());
-    let trusted_certificate = seed_current_local_ca(&paths)?;
-    let environment = TestEnvironment::new(&home).with_trusted_certificate(trusted_certificate);
+    let (tempdir, paths, environment) = diagnostic_home()?;
+
+    environment.seed_trusted_ca(&paths)?;
     // PV has a DNS port, and the test environment's system resolver is missing.
     Database::open(&paths)?.assign_port(PortRequest::dns(35353, 35353, 35353), |_port| true)?;
 
@@ -265,20 +181,11 @@ fn status_exit_code_follows_project_env_and_worktree_discovery() -> anyhow::Resu
     ];
 
     for (name, status, message, worktree_discovery, exit_code) in cases {
-        let tempdir = tempdir()?;
-        let home = tempdir.path().join("home");
+        let (tempdir, paths, environment) = diagnostic_home()?;
         let project_path = tempdir.path().join("project");
-        let paths = PvPaths::for_home(home.clone());
-        let environment = TestEnvironment::new(&home);
         let mut database = Database::open(&paths)?;
         let project = database
-            .link_project(LinkProjectInput {
-                path: project_path.clone(),
-                original_path: project_path.clone(),
-                primary_hostname: "app.test".to_string(),
-                config_path: project_path.join("pv.toml"),
-                desired_php_track: Some("8.4".to_string()),
-            })?
+            .link_project(project_input(&project_path, "app.test", Some("8.4")))?
             .project;
         database.record_project_env_observed_snapshot(&project.id, status, message, &[])?;
         if let Some(discovery) = worktree_discovery {
@@ -291,12 +198,10 @@ fn status_exit_code_follows_project_env_and_worktree_discovery() -> anyhow::Resu
         assert!(output.stderr.is_empty(), "{name}");
         assert_status_snapshot(name, tempdir.path(), output);
         if worktree_discovery.is_some() {
-            let decorated = run_pv(&["status", "--no-color"], &environment.on_terminal(160))?;
+            environment.terminal_width.set(Some(160));
+            let decorated = run_pv(&["status", "--no-color"], &environment)?;
             // JSON stays plain even when stdout is a terminal.
-            let json = run_pv(
-                &["status", "--json"],
-                &TestEnvironment::new(&home).on_terminal(160),
-            )?;
+            let json = run_pv(&["status", "--json"], &environment)?;
             assert_eq!(decorated.exit_code, exit_code, "{name}");
             assert_eq!(json.exit_code, exit_code, "{name}");
             let json: serde_json::Value = serde_json::from_str(&json.stdout)?;
@@ -314,20 +219,11 @@ fn status_exit_code_follows_project_env_and_worktree_discovery() -> anyhow::Resu
 
 #[test]
 fn status_prefers_ignored_php_extension_over_other_project_env_warnings() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
+    let (tempdir, paths, environment) = diagnostic_home()?;
     let project_path = tempdir.path().join("project");
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::new(&home);
     let mut database = Database::open(&paths)?;
     let project = database
-        .link_project(LinkProjectInput {
-            path: project_path.clone(),
-            original_path: project_path.clone(),
-            primary_hostname: "app.test".to_string(),
-            config_path: project_path.join("pv.toml"),
-            desired_php_track: Some("8.4".to_string()),
-        })?
+        .link_project(project_input(&project_path, "app.test", Some("8.4")))?
         .project;
     database.record_project_env_observed_snapshot(
         &project.id,
@@ -367,10 +263,8 @@ fn status_prefers_ignored_php_extension_over_other_project_env_warnings() -> any
 
 #[test]
 fn status_reports_runtime_and_resource_states() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::new(&home);
+    let (tempdir, paths, environment) = diagnostic_home()?;
+
     seed_resource_state(&paths)?;
 
     let output = run_pv(&["status"], &environment)?;
@@ -388,10 +282,8 @@ fn status_reports_runtime_and_resource_states() -> anyhow::Result<()> {
 
 #[test]
 fn status_on_a_terminal_renders_sections_and_a_resource_table() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::new(&home).on_terminal(120);
+    let (tempdir, paths, environment) = diagnostic_home()?;
+    environment.terminal_width.set(Some(120));
     seed_resource_state(&paths)?;
 
     let output = run_pv(&["status", "--no-color"], &environment)?;
@@ -407,10 +299,8 @@ fn status_on_a_terminal_renders_sections_and_a_resource_table() -> anyhow::Resul
 
 #[test]
 fn status_json_redacts_secret_context() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::new(&home);
+    let (tempdir, paths, environment) = diagnostic_home()?;
+
     seed_resource_state(&paths)?;
 
     let output = run_pv(&["status", "--json"], &environment)?;
@@ -524,39 +414,6 @@ fn seed_resource_state(paths: &PvPaths) -> anyhow::Result<()> {
     )?;
     let job = database.start_job("reconcile", "resource:redis:7")?;
     database.fail_job(&job.id, "Redis failed readiness")?;
-
-    Ok(())
-}
-
-fn seed_current_local_ca(paths: &PvPaths) -> anyhow::Result<KeychainCertificate> {
-    let ca = platform::generate_local_ca()?;
-    write_file(&paths.ca_certificate(), &ca.certificate_pem)?;
-    write_file(&paths.ca_private_key(), &ca.private_key_pem)?;
-
-    Ok(KeychainCertificate {
-        metadata: ca.metadata,
-        trust: KeychainTrustResult::TrustRoot,
-    })
-}
-
-fn seed_current_launch_agent(paths: &PvPaths, environment: &TestEnvironment) -> anyhow::Result<()> {
-    let launch_agent = DaemonRegistrationConfig::new(
-        "/bin/pv",
-        paths.daemon_registration_stdout_log(),
-        paths.daemon_registration_stderr_log(),
-    );
-    let path = Utf8Path::from_path(&environment.daemon_registration_path)
-        .ok_or_else(|| anyhow::anyhow!("launch agent path is not UTF-8"))?;
-    platform::write_daemon_registration_file(path, &launch_agent)?;
-
-    Ok(())
-}
-
-fn write_file(path: &Utf8Path, contents: &str) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs_err::create_dir_all(parent)?;
-    }
-    fs_err::write(path, contents)?;
 
     Ok(())
 }
