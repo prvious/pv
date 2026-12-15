@@ -1,4 +1,3 @@
-use std::fmt::Write as _;
 use std::io::{self, BufRead as _, BufReader, Write as _};
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::net::UnixStream as StdUnixStream;
@@ -182,7 +181,7 @@ pub async fn start_monitor_with_listeners(
     remove_monitor_dir(paths, &subject)?;
     let request = StartRequest {
         version: PROTOCOL_VERSION,
-        instance: new_instance()?,
+        instance: crate::random_hex().map_err(io::Error::other)?,
         start,
     };
     let (controller_end, monitor_end) = StdUnixStream::pair()?;
@@ -1358,17 +1357,6 @@ fn remove_monitor_dir(paths: &PvPaths, subject: &str) -> Result<(), DaemonError>
         }
         result => Ok(result?),
     }
-}
-
-fn new_instance() -> Result<String, DaemonError> {
-    let mut bytes = [0_u8; 16];
-    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
-    let mut instance = String::with_capacity(32);
-    for byte in bytes {
-        let _write_result = write!(instance, "{byte:02x}");
-    }
-
-    Ok(instance)
 }
 
 fn reservation_error(subject: &str, error: StateError) -> DaemonError {

@@ -2069,28 +2069,48 @@ async fn demanded_resource_reassigns_persisted_port_when_non_pv_listener_occupie
 }
 
 #[tokio::test]
-async fn rustfs_reconciliation_creates_and_repairs_bucket_and_preserves_env() -> Result<()> {
+async fn rustfs_repairs_the_bucket_and_refreshes_endpoints_after_port_reassignment() -> Result<()> {
     let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project_with_rustfs_bucket_env(&paths, &tempdir.path().join("project"))?;
     seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
-    reserve_available_rustfs_ports(&paths)?;
-
-    reconcile_with_rustfs(&paths, &project.id).await?;
+    let saved = reserve_available_rustfs_ports(&paths)?;
+    let [api, console] = pv_fake::ports()?;
+    let catalog =
+        RuntimeCatalog::without_adapters()?.with_adapter(RustfsRuntimeAdapter::new(api, console));
     let database = Database::open(&paths)?;
-    let initial = database.resource_allocations(&project.id, "rustfs")?;
-    let [allocation] = initial.as_slice() else {
-        bail!("expected one RustFS allocation: {initial:?}");
+    let check_ports = |expected: [u16; 2]| -> Result<_> {
+        let track = database.managed_resource_track("rustfs", RUSTFS_TRACK)?;
+        let ports = database.assigned_ports()?;
+        assert_eq!(
+            ports
+                .iter()
+                .map(|assignment| assignment.port)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let endpoint = format!("http://127.0.0.1:{}", expected[0]);
+        assert_eq!(track.env["endpoint"], endpoint);
+        let dotenv = read_dotenv(&project)?;
+        for key in ["S3_ENDPOINT", "AWS_ENDPOINT", "AWS_URL"] {
+            let expected = format!("{key}={endpoint}");
+            assert!(dotenv.lines().any(|line| line == expected), "{dotenv}");
+        }
+        Ok((dotenv, track, ports))
     };
-    let bucket = &allocation.generated_name;
+
+    reconcile_project_env(&paths, &project.id, &catalog).await?;
+    let (dotenv, track, ports) = check_ports(saved)?;
+    let initial = database.resource_allocations(&project.id, "rustfs")?;
+    let bucket = &initial[0].generated_name;
     assert_runtime_snapshot(
         tempdir.path(),
         "rustfs_reconciliation_creates_bucket_and_renders_env",
         (
-            read_dotenv(&project)?,
-            database.managed_resource_track("rustfs", RUSTFS_TRACK)?,
+            dotenv,
+            track,
             rustfs_bucket_exists(&paths, bucket).await?,
             &initial,
-            database.assigned_ports()?,
+            ports,
             database.runtime_observed_states()?,
         ),
     );
@@ -2101,13 +2121,10 @@ async fn rustfs_reconciliation_creates_and_repairs_bucket_and_preserves_env() ->
         .bucket(bucket)
         .send()
         .await?;
-    reconcile_with_rustfs(&paths, &project.id).await?;
+    reconcile_project_env(&paths, &project.id, &catalog).await?;
     let repaired = database.resource_allocations(&project.id, "rustfs")?;
-    let [after] = repaired.as_slice() else {
-        bail!("expected one repaired RustFS allocation: {repaired:?}");
-    };
-    assert_eq!(allocation.env, after.env);
-    assert_eq!(allocation.generated_name, after.generated_name);
+    assert_eq!(repaired[0].env, initial[0].env);
+    assert_eq!(&repaired[0].generated_name, bucket);
     assert_runtime_snapshot(
         tempdir.path(),
         "rustfs_ready_allocation_reconciliation_repairs_missing_bucket_and_preserves_env",
@@ -2117,100 +2134,26 @@ async fn rustfs_reconciliation_creates_and_repairs_bucket_and_preserves_env() ->
             rustfs_bucket_exists(&paths, bucket).await?,
         ),
     );
-    runtimes.cleanup().await
-}
 
-#[tokio::test]
-async fn rustfs_port_reassignment_renders_current_endpoint_for_ready_allocation() -> Result<()> {
-    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-    let project = link_project_with_rustfs_bucket_env(&paths, &tempdir.path().join("project"))?;
-    seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
-    let [initial_api_port, initial_console_port] = reserve_available_rustfs_ports(&paths)?;
-    let [api_port, console_port] = pv_fake::ports()?;
-    let catalog = RuntimeCatalog::without_adapters()?
-        .with_adapter(RustfsRuntimeAdapter::new(api_port, console_port));
-
-    reconcile_project_env(&paths, &project.id, &catalog).await?;
-    let (bucket, initial_endpoint) = {
-        let database = Database::open(&paths)?;
-        let track = database.managed_resource_track("rustfs", RUSTFS_TRACK)?;
-        let allocations = database.resource_allocations(&project.id, "rustfs")?;
-        let Some(allocation) = allocations.first() else {
-            bail!("RustFS reconciliation did not record an allocation");
-        };
-
-        let endpoint = required_env_value(&track.env, "endpoint")?;
-        assert_eq!(endpoint, format!("http://127.0.0.1:{initial_api_port}"));
-        assert_eq!(
-            database
-                .assigned_ports()?
-                .into_iter()
-                .map(|assignment| assignment.port)
-                .collect::<Vec<_>>(),
-            [initial_api_port, initial_console_port],
-            "RustFS should keep its saved API and console ports while they are available"
-        );
-
-        (allocation.generated_name.clone(), endpoint)
-    };
     stop_recorded_runtime(&paths, "rustfs", RUSTFS_TRACK).await?;
-    let _port_guards = occupy_ports(&[initial_api_port, initial_console_port]).await?;
-
+    let _occupied = occupy_ports(&saved).await?;
     reconcile_project_env(&paths, &project.id, &catalog).await?;
-    let snapshot = {
-        let database = Database::open(&paths)?;
-        let track = database.managed_resource_track("rustfs", RUSTFS_TRACK)?;
-        let current_endpoint = required_env_value(&track.env, "endpoint")?;
-        let allocations = database.resource_allocations(&project.id, "rustfs")?;
-        let Some(allocation) = allocations.first() else {
-            bail!("RustFS reconciliation did not preserve an allocation");
-        };
-        let dotenv = read_dotenv(&project)?;
-        let assigned_ports = database.assigned_ports()?;
-
-        assert_eq!(allocation.generated_name, bucket);
-        assert_ne!(
-            initial_endpoint, current_endpoint,
-            "test setup should force RustFS onto a new API endpoint"
-        );
-        assert_eq!(current_endpoint, format!("http://127.0.0.1:{api_port}"));
-        assert_eq!(
-            assigned_ports
-                .iter()
-                .map(|assignment| assignment.port)
-                .collect::<Vec<_>>(),
-            [api_port, console_port],
-            "RustFS should move both assignments off the occupied ports"
-        );
-        assert!(
-            !allocation.env.contains_key("endpoint"),
-            "Ready allocation env should not persist resource-level endpoint values"
-        );
-        for name in ["S3_ENDPOINT", "AWS_ENDPOINT", "AWS_URL"] {
-            assert!(
-                dotenv.contains(&format!("{name}={current_endpoint}")),
-                "{name} must use the current RustFS endpoint"
-            );
-        }
-
-        (
-            dotenv,
-            track,
-            allocations,
-            assigned_ports,
-            database.runtime_observed_states()?,
-        )
-    };
-
-    runtimes.cleanup().await?;
-
+    let (dotenv, track, ports) = check_ports([api, console])?;
+    let moved = database.resource_allocations(&project.id, "rustfs")?;
+    assert_eq!(moved[0].env, initial[0].env);
+    assert_eq!(&moved[0].generated_name, bucket);
     assert_runtime_snapshot(
         tempdir.path(),
         "rustfs_port_reassignment_renders_current_endpoint_for_ready_allocation",
-        snapshot,
+        (
+            dotenv,
+            track,
+            moved,
+            ports,
+            database.runtime_observed_states()?,
+        ),
     );
-
-    Ok(())
+    runtimes.cleanup().await
 }
 
 #[tokio::test]
@@ -2223,299 +2166,253 @@ async fn rustfs_allocation_failure_preserves_project_env_and_records_failed_runt
     reserve_available_rustfs_ports(&paths)?;
 
     let result = reconcile_with_rustfs(&paths, &project.id).await;
-    let snapshot = {
-        let database = Database::open(&paths)?;
-
+    let database = Database::open(&paths)?;
+    assert_runtime_snapshot(
+        tempdir.path(),
+        "rustfs_allocation_failure_preserves_project_env_and_records_failed_runtime",
         (
             format!("{result:#?}"),
             read_dotenv(&project)?,
             database.resource_allocations(&project.id, "rustfs")?,
             database.runtime_observed_states()?,
             database.project_env_observed_state(&project.id)?,
-        )
-    };
-    assert!(
-        result.is_err(),
-        "expected RustFS allocation failure, got {result:#?}"
+        ),
     );
-    assert!(
-        snapshot
-            .2
-            .iter()
-            .all(|allocation| allocation.status != ResourceAllocationStatus::Ready),
-        "allocation failure should not mark RustFS allocations Ready"
-    );
-    assert!(
-        snapshot
-            .3
-            .iter()
-            .any(|state| state.status == RuntimeObservedStatus::Failed),
-        "allocation failure should record a failed RustFS runtime"
-    );
-    assert_runtime_snapshot(
-        tempdir.path(),
-        "rustfs_allocation_failure_preserves_project_env_and_records_failed_runtime",
-        snapshot,
-    );
-    runtimes.cleanup().await?;
-
-    Ok(())
+    runtimes.cleanup().await
 }
 
 #[tokio::test]
 async fn failed_ready_allocation_rechecks_block_unrelated_resource_env_refresh() -> Result<()> {
     let gateway_listeners = test_gateway_listeners()?;
-    let mut checks = Vec::new();
     for mode in ["targeted", "project", "recording"] {
         let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
         let config = "serve: false\nenv:\n  REVISION: initial\nmailpit:\n  version: '1.0'\n  env:\n    MAIL_HOST: '${smtp_host}'\nrustfs:\n  version: '1.0'\n  allocations:\n    uploads:\n      env:\n        BUCKET: '${bucket}'\n";
-        let broken = link_project(
-            &paths,
-            &tempdir.path().join("broken"),
-            "broken.test",
-            config,
-        )?;
-        let healthy = link_project(
-            &paths,
-            &tempdir.path().join("healthy"),
-            "healthy.test",
+        let link = |name: &str, yaml: &str| {
+            link_project(
+                &paths,
+                &tempdir.path().join(name),
+                &format!("{name}.test"),
+                yaml,
+            )
+        };
+        let broken = link("broken", config)?;
+        let healthy = link(
+            "healthy",
             "serve: false\nmailpit:\n  version: '1.0'\n  env:\n    MAIL_HOST: '${smtp_host}'\nrustfs:\n  version: '1.0'\n  env:\n    ENDPOINT: '${endpoint}'\n",
         )?;
-        let already_failing = if mode == "recording" {
-            Some(link_project(
-                &paths,
-                &tempdir.path().join("already-failing"),
-                "already-failing.test",
-                config,
-            )?)
-        } else {
-            None
-        };
         seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
         seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
         reserve_available_rustfs_ports(&paths)?;
         let catalog = super::rustfs_runtime_catalog(super::OFFLINE_MANIFEST_URL)?
             .with_adapter(super::MailpitRuntimeAdapter);
-        let mut database = Database::open(&paths)?;
-        let capture = || -> Result<_> {
-            let database = Database::open(&paths)?;
+        let database = Database::open(&paths)?;
+        let capture = |project: &ProjectRecord| -> Result<_> {
             Ok((
-                database.resource_allocations(&broken.id, "rustfs")?,
-                read_dotenv(&broken)?,
-                database.project_env_observed_state(&broken.id)?,
-                database.project_env_observed_state(&healthy.id)?,
-                database
-                    .runtime_observed_states()?
-                    .into_iter()
-                    .find(|state| {
-                        state.subject == RuntimeSubject::resource("rustfs", RUSTFS_TRACK)
-                    }),
+                database.resource_allocations(&project.id, "rustfs")?,
+                read_dotenv(project)?,
+                database.project_env_observed_state(&project.id)?.unwrap(),
             ))
         };
-        let capture_job = |previous_ids: &BTreeSet<String>, scope: &str| -> Result<_> {
-            let mut database = Database::open(&paths)?;
-            let jobs = database
-                .recent_jobs()?
-                .into_iter()
-                .filter(|job| !previous_ids.contains(&job.id))
-                .collect::<Vec<_>>();
+        let check_allocations =
+            |initial: &[ResourceAllocationRecord], actual: &[ResourceAllocationRecord], active| {
+                let mut expected = initial.to_vec();
+                for (old, new) in expected.iter_mut().zip(actual) {
+                    assert!(!old.env.is_empty());
+                    if old.allocation_name == "uploads" {
+                        assert_eq!(old.status, ResourceAllocationStatus::Ready);
+                        old.status = active;
+                    } else {
+                        assert_eq!(old.status, ResourceAllocationStatus::Inactive);
+                    }
+                    old.updated_at.clone_from(&new.updated_at);
+                }
+                assert_eq!(actual, expected);
+            };
+        let run = async |resource: &str, projects: &[&ProjectRecord]| -> Result<_> {
+            let before = database.recent_jobs()?;
+            let result = crate::jobs::run_background_reconciliation_job(
+                paths.clone(),
+                &gateway_listeners,
+                ReconciliationQueue::new(),
+                ReconciliationScope::resource(resource, "1.0")?,
+                &catalog,
+            )
+            .await;
+            let mut jobs = database.recent_jobs()?;
+            jobs.retain(|job| !before.iter().any(|old| old.id == job.id));
             let [job] = jobs.as_slice() else {
-                bail!("expected one new {scope} job: {jobs:#?}");
+                bail!("expected one new job: {jobs:#?}")
             };
-            if job.scope != scope {
-                bail!("expected {scope} job, got {}", job.scope);
-            }
-            let coverage = successful_subjects(&mut database, &job.id)?;
-            Ok((job.status, job.error.clone(), coverage))
-        };
-        let verification: Result<_> = async {
-            write_project_config(&broken, &format!("{config}    retired: {{}}\n"))?;
-            reconcile_project_env(&paths, &broken.id, &catalog).await?;
-            write_project_config(&broken, config)?;
-            reconcile_project_env(&paths, &broken.id, &catalog).await?;
-            reconcile_project_env(&paths, &healthy.id, &catalog).await?;
-            if let Some(project) = &already_failing {
-                reconcile_project_env(&paths, &project.id, &catalog).await?;
-            }
-            let already_failing_initial = already_failing.as_ref().map(|project| -> Result<_> {
-                Ok((database.resource_allocations(&project.id, "rustfs")?, read_dotenv(project)?, database.project_env_observed_state(&project.id)?))
-            }).transpose()?;
-            let healthy_env = read_dotenv(&healthy)?;
-            let initial = capture()?;
-            let bucket = initial.0.iter().find(|allocation| allocation.allocation_name == "uploads")
-                .ok_or_else(|| anyhow!("missing uploads allocation"))?.generated_name.clone();
-            stop_recorded_runtime(&paths, "rustfs", RUSTFS_TRACK).await?;
-            seed_auth_rejecting_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
-            if mode == "recording" {
-                state::testing::transaction(&mut database, |transaction| transaction.execute_batch(&format!(
-                    "CREATE TRIGGER reject_readiness_invalidation BEFORE UPDATE OF status ON resource_allocations
-                     WHEN OLD.project_id = '{}' AND OLD.status = 'ready' AND NEW.status = 'desired'
-                     BEGIN SELECT RAISE(FAIL, 'fixture rejected allocation readiness invalidation'); END;", broken.id
-                )))?;
-            }
-            let before_ids = database.recent_jobs()?.into_iter().map(|job| job.id).collect();
-            let result = if mode == "project" {
-                reconcile_project_env(&paths, &broken.id, &catalog)
-                    .await.map(|_| ())
+            assert_eq!(job.scope, format!("resource:{resource}:1.0"));
+            let mut subjects = BTreeSet::new();
+            if let Err(error) = &result {
+                assert_eq!(job.status, JobStatus::Failed);
+                assert_eq!(job.error, Some(error.to_string()));
             } else {
-                crate::jobs::run_background_reconciliation_job(paths.clone(), &gateway_listeners, ReconciliationQueue::new(),
-                    ReconciliationScope::resource("rustfs", RUSTFS_TRACK)?, &catalog).await
-            };
-            let failure = capture()?;
-            let failure_job = if mode == "project" { None } else {
-                Some(capture_job(&before_ids, "resource:rustfs:1.0")?)
-            };
-            let failure_display = result.as_ref().err().map(ToString::to_string);
-            let original_reason = format!("RustFS admin error: failed to create bucket `{bucket}`; service error");
-            let exact_error = match &result {
-                Err(DaemonError::ProjectAllocationFailureRecordingFailed { project_id, allocation, recording }) if mode == "recording" => {
-                    project_id == &broken.id
-                        && matches!(allocation.as_ref(), DaemonError::UnexpectedProtocolResponse { reason } if reason == &original_reason)
-                        && matches!(recording.as_ref(), DaemonError::State(StateError::Sqlite(error)) if error.to_string() == "fixture rejected allocation readiness invalidation")
-                        && failure_display.as_deref() == Some(format!("Project `{}` Managed Resource allocation failed with `daemon protocol error: {original_reason}`; additionally failed to record the Project failure: state error: SQLite error: fixture rejected allocation readiness invalidation", broken.id).as_str())
-                }
-                Err(DaemonError::UnexpectedProtocolResponse { reason }) if mode == "project" => reason == &original_reason,
-                Ok(()) if mode == "targeted" => true,
-                _ => false,
-            };
-            let expected_message = if mode == "recording" { failure_display.clone() } else {
-                Some(format!("daemon protocol error: {original_reason}"))
-            };
-            let mut phase_checks = vec![
-                ("original typed error", exact_error),
-                ("initial verified allocation and inactive history", initial.0.len() == 2 && initial.0.iter().all(|allocation| !allocation.env.is_empty() && allocation.status == if allocation.allocation_name == "uploads" { ResourceAllocationStatus::Ready } else { ResourceAllocationStatus::Inactive })),
-                ("failed check preserves env", failure.1 == initial.1),
-                ("failed check records original Project failure", failure.2.as_ref().is_some_and(|state| state.status == ProjectEnvObservedStatus::Failed && state.message == expected_message)),
-                ("truthful runtime status", failure.4.as_ref().is_some_and(|state| state.status == if mode == "project" { RuntimeObservedStatus::Failed } else { RuntimeObservedStatus::Running })),
-            ];
-            let mut expected_allocations = initial.0.clone();
-            for (expected, actual) in expected_allocations.iter_mut().zip(&failure.0) {
-                if expected.status == ResourceAllocationStatus::Ready && mode != "recording" {
-                    expected.status = ResourceAllocationStatus::Desired;
-                }
-                expected.updated_at.clone_from(&actual.updated_at);
-            }
-            phase_checks.push(("failed check invalidates only active readiness", failure.0 == expected_allocations));
-            if let Some((status, error, coverage)) = failure_job {
-                if mode == "recording" {
-                    phase_checks.push(("recording failure is fatal without success coverage", status == JobStatus::Failed && error == failure_display && coverage.is_empty()));
-                } else {
-                    phase_checks.push(("partial allocation failure has exact healthy coverage", status == JobStatus::Succeeded && coverage == BTreeSet::from([
-                        ("resource".to_owned(), "rustfs:1.0".to_owned()), ("project".to_owned(), healthy.id.clone()),
-                    ])));
+                assert_eq!(job.status, JobStatus::Succeeded);
+                subjects.insert(("resource".to_owned(), format!("{resource}:1.0")));
+                for project in projects {
+                    subjects.insert(("project".to_owned(), project.id.clone()));
                 }
             }
-            if mode == "recording" {
-                let (Some(project), Some((initial_allocations, initial_env, initial_observed))) = (&already_failing, &already_failing_initial) else {
-                    bail!("expected earlier allocation failure fixture");
-                };
-                let [initial_allocation] = initial_allocations.as_slice() else {
-                    bail!("expected one earlier Ready allocation");
-                };
-                let allocations = database.resource_allocations(&project.id, "rustfs")?;
-                let observed = database.project_env_observed_state(&project.id)?;
-                let mut expected_allocations = initial_allocations.clone();
-                for (expected, actual) in expected_allocations.iter_mut().zip(&allocations) {
-                    expected.status = ResourceAllocationStatus::Desired;
-                    expected.updated_at.clone_from(&actual.updated_at);
-                }
-                phase_checks.extend([
-                    ("earlier Project initially verified its allocation", initial_allocation.status == ResourceAllocationStatus::Ready && !initial_allocation.env.is_empty() && initial_observed.as_ref().is_some_and(|state| state.status == ProjectEnvObservedStatus::Rendered)),
-                    ("earlier ordinary failure invalidates its own readiness", allocations == expected_allocations),
-                    ("earlier ordinary failure retains its own cause", observed.as_ref().is_some_and(|state| state.status == ProjectEnvObservedStatus::Failed && state.message == Some(format!("daemon protocol error: RustFS admin error: failed to create bucket `{}`; service error", initial_allocation.generated_name)))),
-                    ("earlier ordinary failure preserves its env", read_dotenv(project)? == *initial_env),
-                    ("scoped fatal preserves healthy observation and env", failure.3 == initial.3 && read_dotenv(&healthy)? == healthy_env),
-                ]);
-                return Ok(phase_checks);
-            }
-            if mode == "project" {
-                reconcile_project_env(&paths, &healthy.id, &catalog).await?;
-            }
-            let before_mailpit = capture()?;
-            phase_checks.push(("healthy same-track verification restores runtime only", before_mailpit.4.as_ref().is_some_and(|state| state.status == RuntimeObservedStatus::Running)
-                && before_mailpit.3.as_ref().is_some_and(|state| state.status == ProjectEnvObservedStatus::Rendered)));
-            state::testing::transaction(&mut database, |transaction| {
-                transaction.execute_batch(&format!(
-                    "CREATE TRIGGER reject_unrelated_allocation_insert
-                     BEFORE INSERT ON resource_allocations
-                     WHEN NEW.project_id = '{broken_id}' AND NEW.resource_name = 'rustfs'
-                     BEGIN SELECT RAISE(FAIL, 'fixture rejected unrelated RustFS allocation write'); END;
-                     CREATE TRIGGER reject_unrelated_allocation_update
-                     BEFORE UPDATE ON resource_allocations
-                     WHEN OLD.project_id = '{broken_id}' AND OLD.resource_name = 'rustfs'
-                     BEGIN SELECT RAISE(FAIL, 'fixture rejected unrelated RustFS allocation write'); END;
-                     CREATE TRIGGER reject_unrelated_observation_insert
-                     BEFORE INSERT ON observed_states
-                     WHEN NEW.subject_kind = 'project_env' AND NEW.subject_id = '{broken_id}'
-                     BEGIN SELECT RAISE(FAIL, 'fixture rejected unrelated Project observation write'); END;
-                     CREATE TRIGGER reject_unrelated_observation_update
-                     BEFORE UPDATE ON observed_states
-                     WHEN OLD.subject_kind = 'project_env' AND OLD.subject_id = '{broken_id}'
-                     BEGIN SELECT RAISE(FAIL, 'fixture rejected unrelated Project observation write'); END;",
-                    broken_id = broken.id,
-                ))
-            })?;
-            write_project_config(&broken, &config.replace("REVISION: initial", "REVISION: changed"))?;
-            let before_ids = database.recent_jobs()?.into_iter().map(|job| job.id).collect();
-            crate::jobs::run_background_reconciliation_job(paths.clone(), &gateway_listeners, ReconciliationQueue::new(),
-                ReconciliationScope::resource("mailpit", FAKE_MAILPIT_TRACK)?, &catalog).await?;
-            let mailpit = capture()?;
-            let mailpit_job = capture_job(&before_ids, "resource:mailpit:1.0")?;
-            phase_checks.extend([
-                ("unrelated refresh preserves failed Project and last valid env", mailpit.1 == initial.1 && mailpit.2 == before_mailpit.2),
-                ("unrelated refresh leaves allocations untouched", mailpit.0 == before_mailpit.0),
-                ("unrelated refresh covers only verified subjects", mailpit_job.0 == JobStatus::Succeeded && mailpit_job.2 == BTreeSet::from([
-                    ("resource".to_owned(), "mailpit:1.0".to_owned()), ("project".to_owned(), healthy.id.clone()),
-                ])),
-            ]);
-            state::testing::transaction(&mut database, |transaction| {
-                transaction.execute_batch(
-                    "DROP TRIGGER reject_unrelated_allocation_insert;
-                     DROP TRIGGER reject_unrelated_allocation_update;
-                     DROP TRIGGER reject_unrelated_observation_insert;
-                     DROP TRIGGER reject_unrelated_observation_update;",
-                )
-            })?;
-            stop_recorded_runtime(&paths, "rustfs", RUSTFS_TRACK).await?;
-            // The fake keeps buckets in memory, so the restarted runtime has lost the bucket and
-            // this reconciliation must repair it.
-            seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
-            let before_ids = database.recent_jobs()?.into_iter().map(|job| job.id).collect();
-            crate::jobs::run_background_reconciliation_job(paths.clone(), &gateway_listeners, ReconciliationQueue::new(),
-                ReconciliationScope::resource("rustfs", RUSTFS_TRACK)?, &catalog).await?;
-            let repaired = capture()?;
-            let repaired_job = capture_job(&before_ids, "resource:rustfs:1.0")?;
-            let mut repaired_allocations = initial.0.clone();
-            for (expected, actual) in repaired_allocations.iter_mut().zip(&repaired.0) {
-                expected.updated_at.clone_from(&actual.updated_at);
-            }
-            phase_checks.extend([
-                ("real repair preserves allocation identity and env", repaired.0 == repaired_allocations && rustfs_bucket_exists(&paths, &bucket).await?),
-                ("real repair renders pending env change", repaired.1 == initial.1.replace("REVISION=initial", "REVISION=changed") && repaired.2.as_ref().is_some_and(|state| state.status == ProjectEnvObservedStatus::Rendered)),
-                ("real repair covers both verified Projects", repaired_job.0 == JobStatus::Succeeded && repaired_job.2 == BTreeSet::from([
-                    ("resource".to_owned(), "rustfs:1.0".to_owned()), ("project".to_owned(), healthy.id.clone()), ("project".to_owned(), broken.id.clone()),
-                ])),
-            ]);
-            Ok(phase_checks)
-        }.await;
-        let cleanup_result = runtimes.cleanup().await;
-        let phase_checks = match (verification, cleanup_result) {
-            (Ok(phase_checks), Ok(())) => phase_checks,
-            (Err(operation_error), Ok(())) => return Err(operation_error),
-            (Ok(_), Err(cleanup_error)) => return Err(cleanup_error),
-            (Err(operation_error), Err(cleanup_error)) => {
-                bail!(
-                    "operation failed: {operation_error:#}; fixture cleanup failed: {cleanup_error:#}"
-                )
-            }
+            assert_eq!(
+                successful_subjects(&mut Database::open(&paths)?, &job.id)?,
+                subjects
+            );
+            Ok(result)
         };
-        checks.extend(
-            phase_checks
-                .into_iter()
-                .map(|(check, passed)| (mode, check, passed)),
+
+        write_project_config(&broken, &format!("{config}    retired: {{}}\n"))?;
+        reconcile_project_env(&paths, &broken.id, &catalog).await?;
+        write_project_config(&broken, config)?;
+        reconcile_project_env(&paths, &broken.id, &catalog).await?;
+        reconcile_project_env(&paths, &healthy.id, &catalog).await?;
+        let earlier = if mode == "recording" {
+            let project = link("already-failing", config)?;
+            reconcile_project_env(&paths, &project.id, &catalog).await?;
+            let initial = capture(&project)?;
+            assert_eq!(initial.0.len(), 1);
+            assert_eq!(initial.2.status, ProjectEnvObservedStatus::Rendered);
+            Some((project, initial))
+        } else {
+            None
+        };
+        let healthy_initial = capture(&healthy)?;
+        let (initial, dotenv, _) = capture(&broken)?;
+        assert_eq!(initial.len(), 2);
+        assert_eq!(initial[1].allocation_name, "uploads");
+        let bucket = &initial[1].generated_name;
+        let reason = |bucket: &str| {
+            format!("RustFS admin error: failed to create bucket `{bucket}`; service error")
+        };
+        stop_recorded_runtime(&paths, "rustfs", RUSTFS_TRACK).await?;
+        seed_auth_rejecting_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
+        let execute = |sql: &str| -> Result<()> {
+            state::testing::transaction(&mut Database::open(&paths)?, |transaction| {
+                transaction.execute_batch(sql)
+            })?;
+            Ok(())
+        };
+        let mut message = format!("daemon protocol error: {}", reason(bucket));
+        if mode == "project" {
+            let error = reconcile_project_env(&paths, &broken.id, &catalog)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, DaemonError::UnexpectedProtocolResponse { reason: cause } if cause == reason(bucket))
+            );
+            assert_runtime_status_for_resource(
+                &database.runtime_observed_states()?,
+                "rustfs",
+                RUSTFS_TRACK,
+                RuntimeObservedStatus::Failed,
+            );
+        } else if mode == "recording" {
+            let rejected = "fixture rejected allocation readiness invalidation";
+            execute(&format!(
+                "CREATE TRIGGER reject_readiness_invalidation BEFORE UPDATE OF status ON resource_allocations
+                 WHEN OLD.project_id = '{}' AND OLD.status = 'ready' AND NEW.status = 'desired'
+                 BEGIN SELECT RAISE(FAIL, '{rejected}'); END;", broken.id
+            ))?;
+            let error = run("rustfs", &[]).await?.unwrap_err();
+            message = format!(
+                "Project `{}` Managed Resource allocation failed with `{message}`; additionally failed to record the Project failure: state error: SQLite error: {rejected}",
+                broken.id
+            );
+            assert_eq!(error.to_string(), message);
+            let DaemonError::ProjectAllocationFailureRecordingFailed {
+                project_id,
+                allocation,
+                recording,
+            } = error
+            else {
+                panic!("{error:?}")
+            };
+            assert_eq!(project_id, broken.id);
+            assert!(
+                matches!(*allocation, DaemonError::UnexpectedProtocolResponse { reason: cause } if cause == reason(bucket))
+            );
+            assert!(
+                matches!(*recording, DaemonError::State(StateError::Sqlite(error)) if error.to_string() == rejected)
+            );
+        } else {
+            run("rustfs", &[&healthy]).await??;
+        }
+
+        let (failed, env, observation) = capture(&broken)?;
+        assert_eq!(env, dotenv);
+        assert_eq!(observation.status, ProjectEnvObservedStatus::Failed);
+        assert_eq!(observation.message, Some(message));
+        if mode == "project" {
+            reconcile_project_env(&paths, &healthy.id, &catalog).await?;
+        }
+        assert_runtime_status_for_resource(
+            &database.runtime_observed_states()?,
+            "rustfs",
+            RUSTFS_TRACK,
+            RuntimeObservedStatus::Running,
         );
+        if let Some((project, (ready, saved_env, _))) = earlier {
+            check_allocations(&initial, &failed, ResourceAllocationStatus::Ready);
+            let (allocations, env, observation) = capture(&project)?;
+            check_allocations(&ready, &allocations, ResourceAllocationStatus::Desired);
+            assert_eq!(observation.status, ProjectEnvObservedStatus::Failed);
+            assert_eq!(
+                observation.message,
+                Some(format!(
+                    "daemon protocol error: {}",
+                    reason(&ready[0].generated_name)
+                ))
+            );
+            assert_eq!(env, saved_env);
+            assert_eq!(capture(&healthy)?, healthy_initial);
+            runtimes.cleanup().await?;
+            continue;
+        }
+
+        check_allocations(&initial, &failed, ResourceAllocationStatus::Desired);
+        assert_eq!(
+            capture(&healthy)?.2.status,
+            ProjectEnvObservedStatus::Rendered
+        );
+        let before_mailpit = capture(&broken)?;
+        assert_eq!(before_mailpit.1, dotenv);
+        // Even an upsert that writes the old values would be an unrelated change.
+        for (action, row) in [("INSERT", "NEW"), ("UPDATE", "OLD")] {
+            execute(&format!(
+                "CREATE TRIGGER reject_allocation_{action} BEFORE {action} ON resource_allocations
+                 WHEN {row}.project_id = '{id}' AND {row}.resource_name = 'rustfs'
+                 BEGIN SELECT RAISE(FAIL, 'unrelated RustFS allocation write'); END;
+                 CREATE TRIGGER reject_observation_{action} BEFORE {action} ON observed_states
+                 WHEN {row}.subject_kind = 'project_env' AND {row}.subject_id = '{id}'
+                 BEGIN SELECT RAISE(FAIL, 'unrelated Project observation write'); END;",
+                id = broken.id,
+            ))?;
+        }
+        write_project_config(
+            &broken,
+            &config.replace("REVISION: initial", "REVISION: changed"),
+        )?;
+        run("mailpit", &[&healthy]).await??;
+        assert_eq!(capture(&broken)?, before_mailpit);
+        execute(
+            "DROP TRIGGER reject_allocation_insert;
+                 DROP TRIGGER reject_allocation_update;
+                 DROP TRIGGER reject_observation_insert;
+                 DROP TRIGGER reject_observation_update;",
+        )?;
+        stop_recorded_runtime(&paths, "rustfs", RUSTFS_TRACK).await?;
+        // The fake keeps buckets in memory, so the restarted runtime has lost the bucket and
+        // this reconciliation must repair it.
+        seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
+        run("rustfs", &[&healthy, &broken]).await??;
+        let (repaired, env, observation) = capture(&broken)?;
+        check_allocations(&initial, &repaired, ResourceAllocationStatus::Ready);
+        assert!(rustfs_bucket_exists(&paths, bucket).await?);
+        assert_eq!(env, dotenv.replace("REVISION=initial", "REVISION=changed"));
+        assert_eq!(observation.status, ProjectEnvObservedStatus::Rendered);
+        runtimes.cleanup().await?;
     }
-    assert!(checks.iter().all(|(_, _, passed)| *passed), "{checks:#?}");
     Ok(())
 }
 
@@ -2539,23 +2436,19 @@ async fn rustfs_runtime_receives_private_credentials_without_persisting_them() -
     reconcile_with_rustfs(&paths, &project.id).await?;
     let restarted_snapshot = rustfs_runtime_credential_snapshot(&paths)?;
     assert_eq!(
-        first_snapshot.recorded_access_key, restarted_snapshot.recorded_access_key,
-        "RustFS access key should remain stable from recorded context"
+        first_snapshot.recorded_access_key,
+        restarted_snapshot.recorded_access_key
     );
     assert_eq!(
-        first_snapshot.recorded_secret_key, restarted_snapshot.recorded_secret_key,
-        "RustFS secret key should remain stable from recorded context"
+        first_snapshot.recorded_secret_key,
+        restarted_snapshot.recorded_secret_key
     );
-
-    runtimes.cleanup().await?;
-
     assert_runtime_snapshot(
         tempdir.path(),
         "rustfs_runtime_receives_private_credentials_without_persisting_them",
         (first_snapshot, restarted_snapshot),
     );
-
-    Ok(())
+    runtimes.cleanup().await
 }
 
 #[tokio::test]

@@ -770,14 +770,10 @@ fn copy_source_env_file(
 }
 
 fn write_new_worktree_id(entry_dir: &Utf8Path) -> Result<String, DaemonError> {
-    let mut bytes = [0_u8; 16];
-    getrandom::fill(&mut bytes).map_err(|source| DaemonError::UnexpectedProtocolResponse {
-        reason: format!("failed to generate a worktree ID: {source}"),
-    })?;
-    let worktree_id = bytes
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    let worktree_id =
+        crate::random_hex().map_err(|source| DaemonError::UnexpectedProtocolResponse {
+            reason: format!("failed to generate a worktree ID: {source}"),
+        })?;
     match state::fs::write_new_file(
         &entry_dir.join(WORKTREE_ID_FILE),
         &format!("{worktree_id}\n"),

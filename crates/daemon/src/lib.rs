@@ -80,6 +80,12 @@ pub use supervisor::{
 };
 pub use worktrees::hook_approval_folder;
 
+fn random_hex() -> Result<String, getrandom::Error> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes)?;
+    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
+}
+
 #[derive(Debug)]
 pub struct RunningDaemon {
     paths: PvPaths,

@@ -16,7 +16,7 @@ use tokio::sync::Mutex;
 use super::{
     ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_HOST, RuntimeCatalog,
     mysql::{MysqlAdmin, MysqlRuntimeAdapter, TIME_ZONE_QUERY, TimeZoneTables, ZONEINFO},
-    sql::{SqlEngine, create_database_statement, drop_database_statement, sql_env},
+    sql::{DatabaseAction, SqlEngine, sql_env},
     tests::runtime_settings,
 };
 use crate::{
@@ -271,23 +271,16 @@ impl MysqlAdmin for RecordingMysqlAdmin {
         self.0.lock().await.ensure_time_zones(artifact_path).await
     }
 
-    async fn create_database_if_missing(
+    async fn execute(
         &self,
         _port: u16,
+        action: DatabaseAction,
         database: &str,
     ) -> Result<(), DaemonError> {
-        self.0.lock().await.record(
-            database,
-            create_database_statement(SqlEngine::Mysql, database)?,
-        );
-        Ok(())
-    }
-
-    async fn drop_database_if_exists(&self, _port: u16, database: &str) -> Result<(), DaemonError> {
-        self.0.lock().await.record(
-            database,
-            drop_database_statement(SqlEngine::Mysql, database)?,
-        );
+        self.0
+            .lock()
+            .await
+            .record(database, action.statement(SqlEngine::Mysql, database)?);
         Ok(())
     }
 }

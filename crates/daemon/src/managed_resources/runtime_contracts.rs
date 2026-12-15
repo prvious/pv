@@ -22,7 +22,7 @@ use state::testing::test_home;
 use state::{Database, PvPaths};
 
 use super::mysql_tests::RecordingMysqlAdmin;
-use super::sql::{self, SqlEngine};
+use super::sql::{self, DatabaseAction, SqlEngine};
 use super::{ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, start_or_adopt_runtime};
 use crate::test_host::RuntimeGuard;
 use crate::{DaemonError, ProcessSupervisor};
@@ -350,15 +350,21 @@ async fn postgres_contract(
 
     run_contract(paths, &adapter, context.clone(), async {
         let database = "pv_contract";
-        sql::create_database_if_missing(SqlEngine::Postgres, port, database).await?;
+        DatabaseAction::Create
+            .execute(SqlEngine::Postgres, port, database)
+            .await?;
         // Keep an admin client connected through PV's monitored stop (#391).
         let pool = PgPool::connect_with(sql::postgres_options(port)).await?;
         let kept = "pv_contract_kept";
         let attempts = match artifact {
             Artifact::Fake => {
                 // Reconciliation must find the existing database and leave its neighbor alone.
-                sql::create_database_if_missing(SqlEngine::Postgres, port, database).await?;
-                sql::create_database_if_missing(SqlEngine::Postgres, port, kept).await?;
+                DatabaseAction::Create
+                    .execute(SqlEngine::Postgres, port, database)
+                    .await?;
+                DatabaseAction::Create
+                    .execute(SqlEngine::Postgres, port, kept)
+                    .await?;
                 2
             }
             Artifact::Real => 1,
@@ -399,7 +405,9 @@ async fn real_mysql_deletes_allocations(
 
     run_contract(paths, &adapter, context.clone(), async {
         let deleted = "pv_contract";
-        sql::create_database_if_missing(SqlEngine::Mysql, port, deleted).await?;
+        DatabaseAction::Create
+            .execute(SqlEngine::Mysql, port, deleted)
+            .await?;
         let pool = MySqlPool::connect(&adapter.resource_env(&context)?["url"]).await?;
         let mut database = Database::open(paths)?;
         adapter
@@ -419,7 +427,7 @@ async fn real_mysql_deletes_allocations(
             .execute(&mut *transaction)
             .await?;
         let (create, drop) = tokio::join!(
-            sql::create_database_if_missing(SqlEngine::Mysql, port, deleted),
+            DatabaseAction::Create.execute(SqlEngine::Mysql, port, deleted),
             adapter.delete_allocation(&context, deleted),
         );
         for (operation, held) in [("create", create), ("drop", drop)] {

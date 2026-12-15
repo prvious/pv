@@ -6,7 +6,7 @@ use camino::Utf8Path;
 use sqlx::MySqlConnection;
 use state::{Database, EnvContextValues, PvPaths, ResourceAllocationRecord};
 
-use super::sql::SqlEngine;
+use super::sql::{DatabaseAction, SqlEngine};
 use super::{
     ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext,
     RESOURCE_HOST, sql,
@@ -176,7 +176,11 @@ impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
             allocations,
             SqlEngine::Mysql,
             port,
-            |name| async move { self.admin.create_database_if_missing(port, &name).await },
+            |name| async move {
+                self.admin
+                    .execute(port, DatabaseAction::Create, &name)
+                    .await
+            },
         )
         .await
     }
@@ -189,7 +193,7 @@ impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
         let port = context.required_port(MYSQL_PORT_NAME)?;
 
         self.admin
-            .drop_database_if_exists(port, generated_name)
+            .execute(port, DatabaseAction::Drop, generated_name)
             .await
     }
 }
@@ -202,12 +206,12 @@ pub(super) trait MysqlAdmin: Send + Sync {
         port: u16,
         artifact_path: &Utf8Path,
     ) -> Result<(), DaemonError>;
-    async fn create_database_if_missing(
+    async fn execute(
         &self,
         port: u16,
+        action: DatabaseAction,
         database: &str,
     ) -> Result<(), DaemonError>;
-    async fn drop_database_if_exists(&self, port: u16, database: &str) -> Result<(), DaemonError>;
 }
 
 struct SqlxAdmin;
@@ -229,16 +233,13 @@ impl MysqlAdmin for SqlxAdmin {
             .await
     }
 
-    async fn create_database_if_missing(
+    async fn execute(
         &self,
         port: u16,
+        action: DatabaseAction,
         database: &str,
     ) -> Result<(), DaemonError> {
-        sql::create_database_if_missing(SqlEngine::Mysql, port, database).await
-    }
-
-    async fn drop_database_if_exists(&self, port: u16, database: &str) -> Result<(), DaemonError> {
-        sql::drop_database_if_exists(SqlEngine::Mysql, port, database).await
+        action.execute(SqlEngine::Mysql, port, database).await
     }
 }
 

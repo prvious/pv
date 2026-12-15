@@ -305,23 +305,8 @@ fn required_env_value(env: &EnvContextValues, key: &str) -> Result<String, Daemo
 }
 
 fn generated_secret_key() -> Result<String, DaemonError> {
-    let mut bytes = [0_u8; 16];
-    getrandom::fill(&mut bytes)
-        .map_err(|source| rustfs_admin_error("failed to generate RustFS secret key", source))?;
-
-    Ok(hex_lower(bytes))
-}
-
-fn hex_lower(bytes: impl IntoIterator<Item = u8>) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-
-    let mut encoded = String::with_capacity(32);
-    for byte in bytes {
-        encoded.push(HEX[(byte >> 4) as usize] as char);
-        encoded.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-
-    encoded
+    crate::random_hex()
+        .map_err(|source| rustfs_admin_error("failed to generate RustFS secret key", source))
 }
 
 fn rustfs_admin_error(context: impl Into<String>, source: impl std::fmt::Display) -> DaemonError {

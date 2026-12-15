@@ -73,59 +73,59 @@ pub(super) async fn mysql_ddl_connection(port: u16) -> Result<MySqlConnection, D
     Ok(connection)
 }
 
-pub(crate) async fn create_database_if_missing(
-    engine: SqlEngine,
-    port: u16,
-    database: &str,
-) -> Result<(), DaemonError> {
-    let statement = create_database_statement(engine, database)?;
-
-    match engine {
-        SqlEngine::Mysql => {
-            sqlx::query(sqlx::AssertSqlSafe(statement))
-                .execute(&mut mysql_ddl_connection(port).await?)
-                .await?;
-        }
-        SqlEngine::Postgres => {
-            let pool = PgPool::connect_with(postgres_options(port)).await?;
-            let exists = sqlx::query("SELECT 1 FROM pg_database WHERE datname = $1")
-                .bind(database)
-                .fetch_optional(&pool)
-                .await?;
-
-            if exists.is_none() {
-                sqlx::query(sqlx::AssertSqlSafe(statement))
-                    .execute(&pool)
-                    .await?;
-            }
-        }
-    }
-
-    Ok(())
+#[derive(Clone, Copy)]
+pub(super) enum DatabaseAction {
+    Create,
+    Drop,
 }
 
-pub(crate) async fn drop_database_if_exists(
-    engine: SqlEngine,
-    port: u16,
-    database: &str,
-) -> Result<(), DaemonError> {
-    let statement = drop_database_statement(engine, database)?;
-
-    match engine {
-        SqlEngine::Mysql => {
-            sqlx::query(sqlx::AssertSqlSafe(statement))
-                .execute(&mut mysql_ddl_connection(port).await?)
-                .await?;
+impl DatabaseAction {
+    pub(super) fn statement(self, engine: SqlEngine, name: &str) -> Result<String, DaemonError> {
+        if !state::identity::is_ascii_word(name) {
+            return Err(DaemonError::InvalidSqlIdentifier {
+                identifier: name.to_owned(),
+            });
         }
-        SqlEngine::Postgres => {
-            let pool = PgPool::connect_with(postgres_options(port)).await?;
-            sqlx::query(sqlx::AssertSqlSafe(statement))
-                .execute(&pool)
-                .await?;
-        }
+        Ok(match (engine, self) {
+            (SqlEngine::Mysql, Self::Create) => format!("CREATE DATABASE IF NOT EXISTS `{name}`"),
+            (SqlEngine::Mysql, Self::Drop) => format!("DROP DATABASE IF EXISTS `{name}`"),
+            (SqlEngine::Postgres, Self::Create) => format!(r#"CREATE DATABASE "{name}""#),
+            // End open sessions, such as a running app's, which would otherwise block the drop.
+            (SqlEngine::Postgres, Self::Drop) => {
+                format!(r#"DROP DATABASE IF EXISTS "{name}" WITH (FORCE)"#)
+            }
+        })
     }
 
-    Ok(())
+    pub(super) async fn execute(
+        self,
+        engine: SqlEngine,
+        port: u16,
+        name: &str,
+    ) -> Result<(), DaemonError> {
+        let statement = sqlx::AssertSqlSafe(self.statement(engine, name)?);
+        match engine {
+            SqlEngine::Mysql => {
+                sqlx::query(statement)
+                    .execute(&mut mysql_ddl_connection(port).await?)
+                    .await?;
+            }
+            SqlEngine::Postgres => {
+                let pool = PgPool::connect_with(postgres_options(port)).await?;
+                if matches!(self, Self::Create)
+                    && sqlx::query("SELECT 1 FROM pg_database WHERE datname = $1")
+                        .bind(name)
+                        .fetch_optional(&pool)
+                        .await?
+                        .is_some()
+                {
+                    return Ok(());
+                }
+                sqlx::query(statement).execute(&pool).await?;
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(super) async fn reconcile_database_allocations<
@@ -178,52 +178,9 @@ pub(crate) fn postgres_options(port: u16) -> PgConnectOptions {
         .application_name("pv")
 }
 
-pub(super) fn create_database_statement(
-    engine: SqlEngine,
-    database: &str,
-) -> Result<String, DaemonError> {
-    let identifier = quote_database_identifier(engine, database)?;
-    let statement = match engine {
-        SqlEngine::Mysql => format!("CREATE DATABASE IF NOT EXISTS {identifier}"),
-        SqlEngine::Postgres => format!("CREATE DATABASE {identifier}"),
-    };
-
-    Ok(statement)
-}
-
-pub(super) fn drop_database_statement(
-    engine: SqlEngine,
-    database: &str,
-) -> Result<String, DaemonError> {
-    let identifier = quote_database_identifier(engine, database)?;
-    let statement = match engine {
-        SqlEngine::Mysql => format!("DROP DATABASE IF EXISTS {identifier}"),
-        // `WITH (FORCE)` ends other sessions on the database, such as a running app's, which
-        // would otherwise make the drop fail.
-        SqlEngine::Postgres => format!("DROP DATABASE IF EXISTS {identifier} WITH (FORCE)"),
-    };
-
-    Ok(statement)
-}
-
-fn quote_database_identifier(engine: SqlEngine, identifier: &str) -> Result<String, DaemonError> {
-    let quote = match engine {
-        SqlEngine::Mysql => '`',
-        SqlEngine::Postgres => '"',
-    };
-
-    if !state::identity::is_ascii_word(identifier) {
-        return Err(DaemonError::InvalidSqlIdentifier {
-            identifier: identifier.to_string(),
-        });
-    }
-
-    Ok(format!("{quote}{identifier}{quote}"))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{SqlEngine, create_database_if_missing, postgres_options};
+    use super::{DatabaseAction, SqlEngine, postgres_options};
     use crate::{DaemonError, test_host::run_test_with_env};
     use anyhow::Result;
     use sqlx::postgres::PgSslMode;
@@ -253,9 +210,13 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_unsafe_database_identifier_before_connecting() {
-        let result = create_database_if_missing(SqlEngine::Mysql, 3306, "bad-name").await;
-        assert!(
-            matches!(result, Err(DaemonError::InvalidSqlIdentifier { identifier }) if identifier == "bad-name")
-        );
+        for engine in [SqlEngine::Mysql, SqlEngine::Postgres] {
+            for action in [DatabaseAction::Create, DatabaseAction::Drop] {
+                let result = action.execute(engine, 0, "bad-name").await;
+                assert!(
+                    matches!(result, Err(DaemonError::InvalidSqlIdentifier { identifier }) if identifier == "bad-name")
+                );
+            }
+        }
     }
 }
