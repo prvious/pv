@@ -63,9 +63,6 @@ pub enum ResourcesError {
         max: usize,
     },
 
-    #[error("Managed Resource `{resource}` is missing a concrete track")]
-    MissingConcreteTrack { resource: String },
-
     #[error("invalid artifact revocation state: {reason}")]
     InvalidRevocationState { reason: &'static str },
 

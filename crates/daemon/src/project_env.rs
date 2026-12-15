@@ -5,8 +5,8 @@ use config::{
     ResourceEnvContext,
 };
 use resources::{
-    ArtifactManifest, ArtifactManifestCache, ConcreteTrackName, PhpExtensionResolution,
-    ResourceName, TrackSelector, ensure_php_runtime_overlay, generated_allocation_name,
+    ArtifactManifest, ArtifactManifestCache, PhpExtensionResolution, ResourceName, TrackName,
+    TrackSelector, ensure_php_runtime_overlay, generated_allocation_name,
     read_php_extension_metadata, resolve_persisted_php_extension_modules,
     resolve_php_extension_catalogs,
 };
@@ -66,11 +66,7 @@ pub(crate) enum ProjectApplyStage<'a> {
     CompleteStagedApply(Option<&'a DaemonHooks>),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ProjectResourcePlan {
-    pub(crate) resources: Vec<ResourceTrack>,
-    pub(crate) allocations: BTreeMap<String, Vec<ResourceAllocationInput>>,
-}
+pub(crate) type PlannedResource = (ResourceTrack, Vec<ResourceAllocationInput>);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ProjectDemand {
@@ -180,9 +176,8 @@ fn current_project_demand(
     let resource_tracks =
         recorded_demand_tracks(&plan, php_track.as_ref().map(|php| php.track.as_str()));
     let resource_selections = plan
-        .resources
         .into_iter()
-        .map(|resource| {
+        .map(|(resource, _)| {
             let version_selector = file
                 .config
                 .resources
@@ -211,7 +206,7 @@ fn plan_project(
     project: &ProjectRecord,
     file: &ProjectConfigFile,
     discovery: Option<&ProjectDemand>,
-) -> Result<(ProjectResourcePlan, Option<ProjectPhpTrackDemand>), DaemonError> {
+) -> Result<(Vec<PlannedResource>, Option<ProjectPhpTrackDemand>), DaemonError> {
     let plan = validate_project_config_and_plan(paths, database, project, file, discovery)?;
     let php = maybe_resolve_project_php_track(
         paths,
@@ -420,10 +415,13 @@ async fn reconcile_loaded_project(
 /// The resource tracks a Record Requirements pass resolves from the current config:
 /// declared backing resources plus the PHP pair when the Project configures PHP.
 fn recorded_demand_tracks(
-    plan: &ProjectResourcePlan,
+    plan: &[PlannedResource],
     php_track: Option<&str>,
 ) -> BTreeSet<ResourceTrack> {
-    let mut tracks = plan.resources.iter().cloned().collect::<BTreeSet<_>>();
+    let mut tracks = plan
+        .iter()
+        .map(|(track, _)| track.clone())
+        .collect::<BTreeSet<_>>();
     if let Some(track) = php_track {
         tracks.insert(ResourceTrack::new("php", track));
         tracks.insert(ResourceTrack::new("frankenphp", track));
@@ -637,15 +635,15 @@ fn selected_project_php_track(
     php: Option<&config::PhpConfig>,
 ) -> Result<String, DaemonError> {
     let selector = php.and_then(config::PhpConfig::version_selector);
-    let stored_selector = if selector.is_some()
+    let fallback = if selector.is_some()
         || (!paths.downloads().join("manifest.json").exists() && global_version_selector.is_none())
     {
         project.php_runtime.track.as_deref()
     } else {
-        None
+        global_version_selector
     };
     let resolved =
-        resolve_project_php_track(paths, selector, stored_selector, global_version_selector);
+        resolved_project_resource_track(paths, &ResourceName::new("php")?, selector, fallback);
     if let Err(error) = &resolved
         && selector.is_none()
         && global_version_selector.is_none()
@@ -658,7 +656,7 @@ fn selected_project_php_track(
                 project.slug
             ),
         );
-        return Ok(ConcreteTrackName::new(previous_track)?.as_str().to_owned());
+        return Ok(TrackName::concrete(previous_track)?.to_string());
     }
     resolved
 }
@@ -726,10 +724,10 @@ pub fn resolve_project_php_extensions(
 /// an adapter have nothing to install and are left to the apply itself.
 fn ensure_planned_artifacts_installed(
     database: &Database,
-    plan: &ProjectResourcePlan,
+    plan: &[PlannedResource],
     catalog: &RuntimeCatalog,
 ) -> Result<(), DaemonError> {
-    for resource in &plan.resources {
+    for (resource, _) in plan {
         if !catalog.has_adapter(&resource.resource_name) {
             continue;
         }
@@ -782,7 +780,7 @@ fn validate_project_config_and_plan(
     project: &ProjectRecord,
     config_file: &ProjectConfigFile,
     discovered_demand: Option<&ProjectDemand>,
-) -> Result<ProjectResourcePlan, DaemonError> {
+) -> Result<Vec<PlannedResource>, DaemonError> {
     if project.mode == ProjectMode::Served && config_file.config.serve {
         database
             .validate_project_primary_hostname(&project.id, served_project_hostname(project)?)?;
@@ -868,9 +866,8 @@ fn project_resource_plan(
     project: &ProjectRecord,
     config: &ProjectConfig,
     discovered_demand: Option<&ProjectDemand>,
-) -> Result<ProjectResourcePlan, DaemonError> {
+) -> Result<Vec<PlannedResource>, DaemonError> {
     let mut resources = Vec::new();
-    let mut allocation_plans = BTreeMap::new();
     let existing_resource_tracks = database
         .project_managed_resources(&project.id)?
         .into_iter()
@@ -897,48 +894,22 @@ fn project_resource_plan(
             )?
         };
 
-        resources.push(ResourceTrack::new(resource.clone(), track.clone()));
-
-        let existing_allocations = database
+        let mut existing_names = database
             .resource_allocations(&project.id, resource)?
             .into_iter()
-            .map(|allocation| (allocation.allocation_name.clone(), allocation))
+            .map(|record| (record.allocation_name, record.generated_name))
             .collect::<BTreeMap<_, _>>();
         let mut allocations = Vec::new();
-        for allocation in resource_config.allocations.keys() {
-            let generated_name =
-                allocation_generated_name(resource, project, allocation, &existing_allocations)?;
-
-            allocations.push(ResourceAllocationInput::new(
-                allocation.clone(),
-                generated_name,
-            ));
+        for name in resource_config.allocations.keys() {
+            let generated = match existing_names.remove(name) {
+                Some(existing) => existing,
+                None => generated_allocation_name(resource, &project.slug, name)?,
+            };
+            allocations.push(ResourceAllocationInput::new(name.clone(), generated));
         }
-
-        allocation_plans.insert(resource.clone(), allocations);
+        resources.push((ResourceTrack::new(resource, track), allocations));
     }
-
-    Ok(ProjectResourcePlan {
-        resources,
-        allocations: allocation_plans,
-    })
-}
-
-fn allocation_generated_name(
-    resource: &str,
-    project: &ProjectRecord,
-    allocation: &str,
-    existing_allocations: &BTreeMap<String, ResourceAllocationRecord>,
-) -> Result<String, DaemonError> {
-    if let Some(existing) = existing_allocations.get(allocation) {
-        return Ok(existing.generated_name.clone());
-    }
-
-    Ok(generated_allocation_name(
-        resource,
-        &project.slug,
-        allocation,
-    )?)
+    Ok(resources)
 }
 
 fn resolved_project_resource_track(
@@ -947,49 +918,16 @@ fn resolved_project_resource_track(
     selector: Option<&str>,
     existing_track: Option<&str>,
 ) -> Result<String, DaemonError> {
-    let selector = selector
-        .map(|selector| TrackSelector::parse(selector.to_string()))
-        .transpose()?
-        .unwrap_or(TrackSelector::Latest);
-    let track = match selector {
-        TrackSelector::Latest => match existing_track {
-            Some(track) => track.to_string(),
-            None => load_cached_artifact_manifest(paths)?
-                .resolve_track(resource_name, TrackSelector::Latest)?
-                .as_str()
-                .to_string(),
-        },
-        TrackSelector::Track(track) => track.as_str().to_string(),
-    };
-    let concrete_track = ConcreteTrackName::new(track)?;
-
-    Ok(concrete_track.as_str().to_string())
-}
-
-pub(crate) fn resolve_project_php_track(
-    paths: &PvPaths,
-    config_selector: Option<&str>,
-    stored_selector: Option<&str>,
-    global_selector: Option<&str>,
-) -> Result<String, DaemonError> {
-    let selector = config_selector.map(TrackSelector::parse).transpose()?;
-    let track = match selector {
-        Some(TrackSelector::Latest) => match stored_selector {
-            Some(track) => track.to_string(),
-            None => default_project_php_track(paths)?,
-        },
-        Some(TrackSelector::Track(track)) => track.as_str().to_owned(),
-        None => match stored_selector {
-            Some(track) => track.to_string(),
-            None => match global_selector {
-                Some(track) => track.to_string(),
-                None => default_project_php_track(paths)?,
-            },
-        },
-    };
-    let track = ConcreteTrackName::new(track)?;
-
-    Ok(track.as_str().to_owned())
+    match (
+        selector.map(TrackSelector::parse).transpose()?,
+        existing_track,
+    ) {
+        (Some(TrackSelector::Track(track)), _) => Ok(track.to_string()),
+        (_, Some(track)) => Ok(TrackName::concrete(track)?.to_string()),
+        (_, None) => Ok(load_cached_artifact_manifest(paths)?
+            .resolve_track(resource_name, TrackSelector::Latest)?
+            .to_string()),
+    }
 }
 
 fn load_cached_artifact_manifest(paths: &PvPaths) -> Result<ArtifactManifest, DaemonError> {
@@ -1000,28 +938,16 @@ fn load_cached_artifact_manifest(paths: &PvPaths) -> Result<ArtifactManifest, Da
     Ok(manifest)
 }
 
-fn default_project_php_track(paths: &PvPaths) -> Result<String, DaemonError> {
-    let manifest = load_cached_artifact_manifest(paths)?;
-    let php = ResourceName::new("php")?;
-    let track = manifest.resolve_track(&php, TrackSelector::Latest)?;
-
-    Ok(track.as_str().to_owned())
-}
-
 fn apply_project_resource_plan(
     database: &mut Database,
     project_id: &str,
-    plan: &ProjectResourcePlan,
+    plan: &[PlannedResource],
 ) -> Result<(), DaemonError> {
     let existing_resources = database.project_managed_resources(project_id)?;
 
-    database.replace_project_managed_resources(project_id, &plan.resources)?;
-
-    for resource in &plan.resources {
-        let Some(allocation_plan) = plan.allocations.get(&resource.resource_name) else {
-            continue;
-        };
-
+    database
+        .replace_project_managed_resources(project_id, plan.iter().map(|(resource, _)| resource))?;
+    for (resource, allocation_plan) in plan {
         database.replace_project_resource_allocations(
             project_id,
             &resource.resource_name,
@@ -1032,8 +958,8 @@ fn apply_project_resource_plan(
 
     for existing in existing_resources {
         if plan
-            .allocations
-            .contains_key(existing.resource_name.as_str())
+            .iter()
+            .any(|(resource, _)| resource.resource_name == existing.resource_name)
         {
             continue;
         }
@@ -1120,19 +1046,17 @@ fn project_env_context_for_plan(
     database: &Database,
     project: &ProjectRecord,
     config: &ProjectConfig,
-    plan: &ProjectResourcePlan,
+    plan: &[PlannedResource],
 ) -> Result<ProjectEnvContext, DaemonError> {
     let mut resources = BTreeMap::new();
 
-    for resource in &plan.resources {
+    for (resource, allocation_plan) in plan {
         let allocations = planned_allocation_contexts(
             database,
             &project.id,
             &resource.resource_name,
             &resource.track,
-            plan.allocations
-                .get(&resource.resource_name)
-                .map(Vec::as_slice),
+            allocation_plan,
         )?;
         let track = database.managed_resource_track(&resource.resource_name, &resource.track)?;
         if track.env.is_empty() {
@@ -1152,30 +1076,17 @@ fn project_env_context_for_plan(
         );
     }
 
-    let serves_http = project.mode == ProjectMode::Served && config.serve;
-    Ok(ProjectEnvContext {
-        primary_hostname: if serves_http {
-            served_project_hostname(project)?.to_string()
-        } else {
-            String::new()
-        },
-        tls_ca_path: if serves_http {
-            paths.ca_certificate().to_string()
-        } else {
-            String::new()
-        },
-        tls_cert_path: if serves_http {
-            paths.project_tls_certificate(&project.id).to_string()
-        } else {
-            String::new()
-        },
-        tls_key_path: if serves_http {
-            paths.project_tls_private_key(&project.id).to_string()
-        } else {
-            String::new()
-        },
+    let hostname = if project.mode == ProjectMode::Served && config.serve {
+        Some(served_project_hostname(project)?)
+    } else {
+        None
+    };
+    Ok(ProjectEnvContext::for_project(
+        paths,
+        &project.id,
+        hostname,
         resources,
-    })
+    ))
 }
 
 fn planned_allocation_contexts(
@@ -1183,42 +1094,26 @@ fn planned_allocation_contexts(
     project_id: &str,
     resource_name: &str,
     track: &str,
-    allocation_plan: Option<&[ResourceAllocationInput]>,
+    allocation_plan: &[ResourceAllocationInput],
 ) -> Result<BTreeMap<String, AllocationEnvContext>, DaemonError> {
-    let Some(allocation_plan) = allocation_plan else {
-        return Ok(BTreeMap::new());
-    };
-    let existing_allocations = database
+    let ready = database
         .resource_allocations(project_id, resource_name)?
         .into_iter()
-        .map(|allocation| (allocation.allocation_name.clone(), allocation))
+        .filter(|record| record.track == track && record.status == ResourceAllocationStatus::Ready)
+        .map(ResourceAllocationRecord::into_env_context)
         .collect::<BTreeMap<_, _>>();
     let mut allocations = BTreeMap::new();
-
     for allocation in allocation_plan {
-        let Some(existing) = existing_allocations.get(&allocation.allocation_name) else {
+        let name = &allocation.allocation_name;
+        let Some(context) = ready.get(name) else {
             return Err(config::ConfigError::MissingAllocationEnvContext {
                 resource: resource_name.to_string(),
-                allocation: allocation.allocation_name.clone(),
+                allocation: name.clone(),
             }
             .into());
         };
-        if existing.track != track || existing.status != ResourceAllocationStatus::Ready {
-            return Err(config::ConfigError::MissingAllocationEnvContext {
-                resource: resource_name.to_string(),
-                allocation: allocation.allocation_name.clone(),
-            }
-            .into());
-        }
-        allocations.insert(
-            allocation.allocation_name.clone(),
-            AllocationEnvContext {
-                generated_name: existing.generated_name.clone(),
-                values: existing.env.clone(),
-            },
-        );
+        allocations.insert(name.clone(), context.clone());
     }
-
     Ok(allocations)
 }
 

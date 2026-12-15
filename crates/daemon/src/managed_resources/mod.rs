@@ -28,11 +28,12 @@ use resources::{ManagedResourceCommandError, ManagedResourceCommands, ResourceAd
 use state::{
     Database, EnvContextValues, JobDiagnosticSubject, ManagedResourceDesiredState,
     ManagedResourceTrackRecord, PendingCleanupRecord, PortOwner, PortRequest, ProjectRecord,
-    PvPaths, RUNTIME_PORT_FALLBACK_END, RUNTIME_PORT_FALLBACK_START, ResourceAllocationRecord,
-    ResourceTrack, RuntimeObservedStatus, RuntimeSubject,
+    PvPaths, RUNTIME_PORT_FALLBACK_END, RUNTIME_PORT_FALLBACK_START, ResourceAllocationInput,
+    ResourceAllocationRecord, ResourceTrack, RuntimeObservedStatus, RuntimeSubject,
 };
 
 use crate::jobs::{DaemonDownloadProgress, JobSuccess, ResourceRestartProgress};
+use crate::project_env::PlannedResource;
 use crate::supervisor::{
     ManagedProcess, RUNTIME_READINESS_CONCURRENCY_LIMIT, StopSignal,
     runtime_exited_before_readiness_error, stop_policy, wait_for_started_runtime_readiness,
@@ -355,13 +356,13 @@ pub(crate) async fn reconcile_project_resources(
     paths: &PvPaths,
     database: &mut Database,
     project: &ProjectRecord,
-    plan: &crate::project_env::ProjectResourcePlan,
+    plan: &[PlannedResource],
     catalog: &RuntimeCatalog,
     demanded_tracks: &BTreeSet<ResourceTrack>,
 ) -> Result<(), DaemonError> {
     let supervisor = ProcessSupervisor::new(paths.clone());
     let mut demanded_tracks = demanded_tracks.clone();
-    demanded_tracks.extend(plan.resources.iter().cloned());
+    demanded_tracks.extend(plan.iter().map(|(track, _)| track.clone()));
 
     stop_undemanded_catalog_runtimes(paths, database, catalog, &supervisor, &demanded_tracks)
         .await?;
@@ -1604,18 +1605,18 @@ async fn reconcile_resource_tracks(
     database: &mut Database,
     reconciliation: &mut ResourceTrackReconciliationContext<'_>,
     project: &ProjectRecord,
-    plan: &crate::project_env::ProjectResourcePlan,
+    plan: &[PlannedResource],
 ) -> Result<(), DaemonError> {
     let mut pending = FuturesUnordered::new();
     let mut ready = VecDeque::new();
     let mut failures = Vec::new();
-    for resource in &plan.resources {
+    for (resource, requested) in plan {
         if pending.len() == RUNTIME_READINESS_CONCURRENCY_LIMIT
             && let Some(runtime) = pending.next().await
         {
             ready.push_back(runtime);
         }
-        let allocations = match desired_allocations(database, project, plan, resource) {
+        let allocations = match desired_allocations(database, project, resource, requested) {
             Ok(allocations) => allocations,
             Err(error) => {
                 failures.push((resource.clone(), error));
@@ -2160,12 +2161,9 @@ fn cleanup_started_runtime_files(spec: &ProcessSpec) -> Result<(), DaemonError> 
 fn desired_allocations(
     database: &Database,
     project: &ProjectRecord,
-    plan: &crate::project_env::ProjectResourcePlan,
     resource: &ResourceTrack,
+    allocation_plan: &[ResourceAllocationInput],
 ) -> Result<Vec<ResourceAllocationRecord>, DaemonError> {
-    let Some(allocation_plan) = plan.allocations.get(&resource.resource_name) else {
-        return Ok(Vec::new());
-    };
     let desired_names = allocation_plan
         .iter()
         .map(|allocation| allocation.allocation_name.as_str())

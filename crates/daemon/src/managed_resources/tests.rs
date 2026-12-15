@@ -2981,13 +2981,7 @@ async fn resource_readiness_slots_include_start_and_poll_during_preparation() ->
     let gate = Arc::new(ReadinessWaveGate::with_gated_preparation("8.4"));
     let adapter = SqlFixture::gated(&gate);
     let catalog = RuntimeCatalog::without_adapters()?.with_adapter(adapter.clone());
-    let plan = crate::project_env::ProjectResourcePlan {
-        resources: tracks
-            .into_iter()
-            .map(|track| ResourceTrack::new("mysql", track))
-            .collect(),
-        allocations: BTreeMap::new(),
-    };
+    let plan = tracks.map(|track| (ResourceTrack::new("mysql", track), Vec::new()));
     let supervisor = ProcessSupervisor::new(paths.clone());
     let mut database = Database::open(&paths)?;
     let mut context = super::ResourceTrackReconciliationContext {
@@ -3044,14 +3038,11 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
     let cancelled_gate = Arc::new(ReadinessWaveGate::new());
     let adapter = SqlFixture::gated(&cancelled_gate);
     let cancelled_catalog = RuntimeCatalog::without_adapters()?.with_adapter(adapter.clone());
-    let plan = crate::project_env::ProjectResourcePlan {
-        resources: vec![
-            ResourceTrack::new("unsupported", "1"),
-            ResourceTrack::new("mysql", ready_tracks[0]),
-            ResourceTrack::new("mysql", ready_tracks[1]),
-        ],
-        allocations: BTreeMap::new(),
-    };
+    let plan = [
+        (ResourceTrack::new("unsupported", "1"), Vec::new()),
+        (ResourceTrack::new("mysql", ready_tracks[0]), Vec::new()),
+        (ResourceTrack::new("mysql", ready_tracks[1]), Vec::new()),
+    ];
     let supervisor = ProcessSupervisor::new(paths.clone());
     let mut database = Database::open(&paths)?;
     {

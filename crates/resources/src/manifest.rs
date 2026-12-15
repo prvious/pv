@@ -407,8 +407,7 @@ impl ManifestResource {
         warnings: &mut Vec<String>,
     ) -> Result<Self> {
         let name = ResourceName::new(raw.name.clone())?;
-        reject_reserved_track_name(&raw.default_track)?;
-        let default_track = TrackName::new(raw.default_track.clone())?;
+        let default_track = TrackName::concrete(raw.default_track.clone())?;
         let mut seen_tracks = BTreeSet::new();
         let tracks = raw
             .tracks
@@ -468,8 +467,7 @@ impl ManifestTrack {
         artifact_pv_version: Option<&PvVersion>,
         warnings: &mut Vec<String>,
     ) -> Result<Self> {
-        reject_reserved_track_name(&raw.name)?;
-        let name = TrackName::new(raw.name.clone())?;
+        let name = TrackName::concrete(raw.name.clone())?;
         if raw.artifacts.is_empty() {
             return Err(ResourcesError::InvalidManifest {
                 reason: format!(
@@ -968,15 +966,5 @@ impl ManifestSchemaVersion {
         match self {
             Self::V1 => 1,
         }
-    }
-}
-
-fn reject_reserved_track_name(name: &str) -> Result<()> {
-    if TrackSelector::is_reserved_alias(name) {
-        Err(ResourcesError::ReservedTrackName {
-            name: name.to_string(),
-        })
-    } else {
-        Ok(())
     }
 }

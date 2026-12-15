@@ -1526,13 +1526,7 @@ fn validate_uninstall_request(
     track: &TrackName,
 ) -> ManagedResourceCommandResult<()> {
     registry::resolve_canonical(resource_name.as_str())?;
-    if TrackSelector::is_reserved_alias(track.as_str()) {
-        return Err(ResourcesError::ReservedTrackName {
-            name: track.as_str().to_string(),
-        }
-        .into());
-    }
-
+    track.ensure_concrete()?;
     Ok(())
 }
 

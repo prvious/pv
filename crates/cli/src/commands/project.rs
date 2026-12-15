@@ -1,17 +1,13 @@
 use std::process::ExitCode;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use config::{
-    AllocationEnvContext, ConfigError, ProjectConfig, ProjectConfigFile, ProjectEnvContext,
-    ProjectHooks, ResourceEnvContext,
-};
+use config::{ConfigError, ProjectConfig, ProjectConfigFile, ProjectEnvContext, ProjectHooks};
 use daemon::DaemonError;
-use resources::{ArtifactManifestCache, ConcreteTrackName, ResourceName, TrackSelector};
+use resources::TrackSelector;
 use serde::Serialize;
 use state::{
     Database, LinkProjectInput, LinkProjectStatus, ProjectEnvObservedStateRecord,
-    ProjectEnvObservedStatus, ProjectEnvStateContext, ProjectMode, ProjectRecord, PvPaths,
-    RuntimeLifecycleLock, StateError,
+    ProjectEnvObservedStatus, ProjectMode, ProjectRecord, RuntimeLifecycleLock, StateError,
 };
 
 use super::project_hooks::{self, LinkHookRun};
@@ -37,14 +33,18 @@ pub(crate) fn link(
     if config_file.exists {
         validate_project_env_block(&project_path, &config_file.config)?;
     }
-    let desired_php_track = resolved_project_php_track(
-        &paths,
-        config_file
-            .config
-            .php
-            .as_ref()
-            .and_then(|php| php.version_selector()),
-    )?;
+    let desired_php_track = match config_file
+        .config
+        .php
+        .as_ref()
+        .and_then(config::PhpConfig::version_selector)
+        .map(TrackSelector::parse)
+        .transpose()?
+    {
+        None => None,
+        Some(TrackSelector::Latest) => Some(super::cached_default_track(&paths, "php")?),
+        Some(TrackSelector::Track(track)) => Some(track.to_string()),
+    };
     let mut database = Database::open(&paths)?;
     let existing = database.project_by_path(&project_path)?;
     if let Some(port) = config_file.config.active_proxy_port() {
@@ -339,31 +339,6 @@ fn linked_hostname(project: &ProjectRecord) -> String {
         .unwrap_or_else(|| format!("{}.test", project.slug))
 }
 
-fn resolved_project_php_track(
-    paths: &PvPaths,
-    selector: Option<&str>,
-) -> Result<Option<String>, ExecuteError> {
-    let Some(selector) = selector else {
-        return Ok(None);
-    };
-    let selector = TrackSelector::parse(selector)?;
-    let track = match selector {
-        TrackSelector::Latest => {
-            let manifest = ArtifactManifestCache::new(paths.downloads()).load_cached()?;
-            let php = ResourceName::new("php")?;
-
-            manifest
-                .resolve_track(&php, TrackSelector::Latest)?
-                .as_str()
-                .to_owned()
-        }
-        TrackSelector::Track(track) => track.as_str().to_owned(),
-    };
-    let track = ConcreteTrackName::new(track)?;
-
-    Ok(Some(track.as_str().to_owned()))
-}
-
 pub(crate) fn unlink(
     args: UnlinkArgs,
     environment: &impl Environment,
@@ -459,10 +434,12 @@ pub(crate) fn env(
     }
     config::validate_project_env_shape(&config_file.config)?;
 
-    let context = project_env_context(
+    let state = database.project_env_context(&project.id)?;
+    let context = ProjectEnvContext::for_project(
         &paths,
-        database.project_env_context(&project.id)?,
-        serves_http,
+        &state.project_id,
+        serves_http.then_some(state.primary_hostname.as_deref().unwrap_or_default()),
+        state.resources,
     );
     let rendered = config::render_project_env(&config_file.config, &context)?;
     if config_file.config.has_env_mappings() {
@@ -698,63 +675,6 @@ fn select_project(
     let index = prompt::select(environment, &streams.out, "Select a Project", &choices, 0)?;
 
     Ok(projects.swap_remove(index))
-}
-
-fn project_env_context(
-    paths: &PvPaths,
-    context: ProjectEnvStateContext,
-    serves_http: bool,
-) -> ProjectEnvContext {
-    let project_id = context.project_id;
-
-    ProjectEnvContext {
-        primary_hostname: if serves_http {
-            context.primary_hostname.unwrap_or_default()
-        } else {
-            String::new()
-        },
-        tls_ca_path: if serves_http {
-            paths.ca_certificate().to_string()
-        } else {
-            String::new()
-        },
-        tls_cert_path: if serves_http {
-            paths.project_tls_certificate(&project_id).to_string()
-        } else {
-            String::new()
-        },
-        tls_key_path: if serves_http {
-            paths.project_tls_private_key(&project_id).to_string()
-        } else {
-            String::new()
-        },
-        resources: context
-            .resources
-            .into_iter()
-            .map(|(resource_name, resource)| {
-                (
-                    resource_name,
-                    ResourceEnvContext {
-                        track: resource.track,
-                        values: resource.values,
-                        allocations: resource
-                            .allocations
-                            .into_iter()
-                            .map(|(allocation_name, allocation)| {
-                                (
-                                    allocation_name,
-                                    AllocationEnvContext {
-                                        generated_name: allocation.generated_name,
-                                        values: allocation.values,
-                                    },
-                                )
-                            })
-                            .collect(),
-                    },
-                )
-            })
-            .collect(),
-    }
 }
 
 fn validate_project_env_block(

@@ -40,8 +40,7 @@ pub use endpoint::{
 pub use error::{ResourcesError, Result};
 pub use http::{ResourceHttpClient, UreqResourceHttpClient};
 pub use identity::{
-    ArtifactVersion, ConcreteTrackName, PublishedAt, PvVersion, ResourceName, Sha256Digest,
-    TrackName, TrackSelector,
+    ArtifactVersion, PublishedAt, PvVersion, ResourceName, Sha256Digest, TrackName, TrackSelector,
 };
 pub use install::{ArtifactInstall, ArtifactInstaller, ResourceAdapter};
 pub use manifest::{

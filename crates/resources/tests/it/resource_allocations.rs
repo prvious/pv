@@ -1,7 +1,7 @@
 use anyhow::{Result, anyhow};
 use insta::assert_debug_snapshot;
 use resources::registry;
-use resources::{ConcreteTrackName, ResourceName, ResourcesError, generated_allocation_name};
+use resources::{ResourcesError, generated_allocation_name};
 
 #[derive(Debug)]
 #[expect(
@@ -89,24 +89,6 @@ fn unsupported_resource_allocations_report_canonical_resource_names() -> Result<
 }
 
 #[test]
-fn concrete_track_names_reject_latest_and_missing_tracks() -> Result<()> {
-    let mysql = ResourceName::new("mysql")?;
-    let concrete = ConcreteTrackName::required(&mysql, Some("8.0"))?;
-
-    assert_eq!(concrete.as_str(), "8.0");
-    assert_eq!(concrete.track_name().as_str(), "8.0");
-
-    let errors = vec![
-        concrete_track_error(ConcreteTrackName::new("latest"))?,
-        concrete_track_error(ConcreteTrackName::required(&mysql, None))?,
-    ];
-
-    assert_debug_snapshot!(errors);
-
-    Ok(())
-}
-
-#[test]
 fn placeholder_contracts_are_resource_specific_and_alias_aware() -> Result<()> {
     let contracts = [
         "php",
@@ -143,15 +125,6 @@ fn allocation_error(
 ) -> Result<ResourcesError> {
     match generated_allocation_name(resource, project_slug, allocation) {
         Ok(name) => Err(anyhow!("expected allocation error, got {name:?}")),
-        Err(error) => Ok(error),
-    }
-}
-
-fn concrete_track_error(
-    result: std::result::Result<ConcreteTrackName, ResourcesError>,
-) -> Result<ResourcesError> {
-    match result {
-        Ok(track) => Err(anyhow!("expected concrete track error, got {track:?}")),
         Err(error) => Ok(error),
     }
 }

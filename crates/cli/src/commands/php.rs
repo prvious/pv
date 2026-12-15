@@ -3,8 +3,8 @@ use std::ffi::OsString;
 use std::process::ExitCode;
 
 use resources::{
-    ArtifactManifestCache, ConcreteTrackName, ManagedResourceUninstallOptions, ResourceAdapter,
-    ResourceName, TrackName, TrackSelector,
+    ArtifactManifestCache, ManagedResourceUninstallOptions, ResourceAdapter, ResourceName,
+    TrackName, TrackSelector,
 };
 use serde::Serialize;
 use state::{
@@ -419,7 +419,7 @@ fn project_shim_track(
         }
         (None, None) => default_shim_track(paths, database)?,
     };
-    Ok(ConcreteTrackName::new(track)?.as_str().to_owned())
+    Ok(TrackName::concrete(track)?.to_string())
 }
 
 fn default_shim_track(paths: &PvPaths, database: &Database) -> Result<String, ExecuteError> {

@@ -1,6 +1,11 @@
 use std::collections::BTreeMap;
 
 use camino::Utf8Path;
+use state::PvPaths;
+pub use state::{
+    ProjectEnvAllocationContext as AllocationEnvContext,
+    ProjectEnvResourceContext as ResourceEnvContext,
+};
 
 use crate::{ConfigError, ProjectConfig};
 
@@ -18,17 +23,27 @@ pub struct ProjectEnvContext {
     pub resources: BTreeMap<String, ResourceEnvContext>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ResourceEnvContext {
-    pub track: String,
-    pub values: BTreeMap<String, String>,
-    pub allocations: BTreeMap<String, AllocationEnvContext>,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct AllocationEnvContext {
-    pub generated_name: String,
-    pub values: BTreeMap<String, String>,
+impl ProjectEnvContext {
+    pub fn for_project(
+        paths: &PvPaths,
+        project_id: &str,
+        served_hostname: Option<&str>,
+        resources: BTreeMap<String, ResourceEnvContext>,
+    ) -> Self {
+        let Some(hostname) = served_hostname else {
+            return Self {
+                resources,
+                ..Self::default()
+            };
+        };
+        Self {
+            primary_hostname: hostname.to_owned(),
+            tls_ca_path: paths.ca_certificate().to_string(),
+            tls_cert_path: paths.project_tls_certificate(project_id).to_string(),
+            tls_key_path: paths.project_tls_private_key(project_id).to_string(),
+            resources,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

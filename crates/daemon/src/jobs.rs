@@ -2692,7 +2692,7 @@ pub(crate) fn record_background_reconciliation_error(
 
 #[cfg(test)]
 mod tests {
-    use crate::test_host::{RuntimeGuard, link_project, test_gateway_listeners};
+    use crate::test_host::{RuntimeGuard, link_project, read_dotenv, test_gateway_listeners};
 
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
@@ -2718,10 +2718,11 @@ mod tests {
     use state::testing::{php_runtime_input, project_input, rendered_project, test_home};
     use state::{
         Database, JobDiagnosticSubject, JobRecord, JobStatus, JobsLock, LinkProjectInput,
-        ManagedResourceDesiredState, PortRequest, ProjectEnvObservedStatus,
-        ProjectEnvObservedWarningInput, ProjectMode, ProjectPhpRuntimeInput,
-        ProjectReconciliationStateInput, ProjectRecord, PvPaths, ResourceAllocationInput,
-        ResourceTrack, RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock,
+        ManagedResourceDesiredState, PortRequest, ProjectEnvObservedStateRecord,
+        ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, ProjectMode,
+        ProjectPhpRuntimeInput, ProjectReconciliationStateInput, ProjectRecord, PvPaths,
+        ResourceAllocationInput, ResourceTrack, RuntimeObservedStatus, RuntimeSubject, StateError,
+        UpdateLock,
     };
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, ReadBuf, duplex};
     use tokio::net::UnixStream;
@@ -3112,25 +3113,14 @@ mod tests {
     -> anyhow::Result<()> {
         let (tempdir, paths) = test_home()?;
         let mut database = Database::open(&paths)?;
-        let project_config = r#"mailpit:
-  version: "1.0"
-  env:
-    MAIL_HOST: "${smtp_host}"
-"#;
-        let mut projects = Vec::new();
+        let projects = mailpit_projects(tempdir.path(), &mut database)?;
+        let [acme, beta, unrelated] = &projects;
         let mut settings = Settings::clone_current();
         settings.add_filter(&regex::escape(tempdir.path().as_str()), "<tempdir>");
-        for name in ["acme", "beta", "unrelated"] {
-            let project = link_project(
-                &paths,
-                &tempdir.path().join(name),
-                &format!("{name}.test"),
-                project_config,
-            )?;
-            settings.add_filter(&project.id, format!("<{name}>"));
-            projects.push(project);
+        for project in &projects {
+            settings.add_filter(&project.id, format!("<{}>", project.slug));
         }
-        let statuses = |database: &Database, projects: &[ProjectRecord]| {
+        let statuses = |database: &Database| {
             projects
                 .iter()
                 .map(|project| {
@@ -3140,17 +3130,10 @@ mod tests {
                 })
                 .collect::<Result<Vec<_>, StateError>>()
         };
-        let desired_resource = ResourceTrack::new("mailpit", MAILPIT_TEST_TRACK);
-        for project in &projects[..2] {
-            database.replace_project_managed_resources(
-                &project.id,
-                std::slice::from_ref(&desired_resource),
-            )?;
-        }
         ready_mailpit(&mut database)?;
         record_installed_php(&paths, &mut database)?;
         database.replace_project_php_runtime(
-            &projects[1].id,
+            &beta.id,
             Some(&ProjectPhpRuntimeInput {
                 track: PHP_TEST_TRACK.to_owned(),
                 requested_extensions: vec!["unsupported_fixture".to_owned()],
@@ -3159,11 +3142,11 @@ mod tests {
             }),
         )?;
         let persisted_php_runtime = database
-            .project_by_id(&projects[1].id)?
+            .project_by_id(&beta.id)?
             .ok_or_else(|| anyhow::anyhow!("expected Beta Project"))?
             .php_runtime;
         database.record_project_env_observed_snapshot(
-            &projects[1].id,
+            &beta.id,
             ProjectEnvObservedStatus::Warning,
             Some("Project runtime has warnings"),
             &[
@@ -3177,56 +3160,44 @@ mod tests {
                 },
             ],
         )?;
-        drop(database);
-
-        write_fixture(
-            &projects[1].config_path,
-            r#"mailpit:
-  version: "1.1"
-  env:
-    MAIL_HOST: "${smtp_host}"
-"#,
-        )?;
+        write_fixture(&beta.config_path, &MAILPIT_CONFIG.replace("1.0", "1.1"))?;
         let catalog = RuntimeCatalog::without_adapters()?;
 
         let partial = reconcile_mailpit(&paths, &catalog, "targeted-resource-partial").await?;
-        let database = Database::open(&paths)?;
-        let partial_statuses = statuses(&database, &projects)?;
+        let partial_statuses = statuses(&database)?;
         let persisted_beta_demand = database
-            .project_managed_resources(&projects[1].id)?
+            .project_managed_resources(&beta.id)?
             .into_iter()
             .map(|resource| (resource.resource_name, resource.track))
             .collect::<Vec<_>>();
-        drop(database);
         let partial_snapshot = (
             partial.summary,
             partial.coverage,
             partial_statuses,
             persisted_beta_demand,
-            state::fs::read_to_string(&projects[0].path.join(".env"))?,
-            state::fs::path_entry_exists(&projects[1].path.join(".env"))?,
-            state::fs::path_entry_exists(&projects[2].path.join(".env"))?,
+            read_dotenv(acme)?,
+            state::fs::path_entry_exists(&beta.path.join(".env"))?,
+            state::fs::path_entry_exists(&unrelated.path.join(".env"))?,
         );
 
         write_fixture(
-            &projects[1].config_path,
+            &beta.config_path,
             &format!(
-                "php:\n  version: \"8.5\"\n  extensions: [unsupported_fixture]\n{project_config}"
+                "php:\n  version: \"8.5\"\n  extensions: [unsupported_fixture]\n{MAILPIT_CONFIG}"
             ),
         )?;
-        write_fixture(&projects[1].path.join(".env"), "EXISTING=beta\n")?;
+        write_fixture(&beta.path.join(".env"), "EXISTING=beta\n")?;
         let success = reconcile_mailpit(&paths, &catalog, "targeted-resource-success").await?;
-        let database = Database::open(&paths)?;
-        let success_statuses = statuses(&database, &projects)?;
+        let success_statuses = statuses(&database)?;
         assert_eq!(
             database
-                .project_by_id(&projects[1].id)?
+                .project_by_id(&beta.id)?
                 .ok_or_else(|| anyhow::anyhow!("expected Beta Project"))?
                 .php_runtime,
             persisted_php_runtime
         );
         let warnings = database
-            .project_env_observed_state(&projects[1].id)?
+            .project_env_observed_state(&beta.id)?
             .ok_or_else(|| anyhow::anyhow!("expected recovered Beta observation"))?
             .warnings
             .into_iter()
@@ -3243,9 +3214,9 @@ mod tests {
             success.summary,
             success.coverage,
             success_statuses,
-            state::fs::read_to_string(&projects[0].path.join(".env"))?,
-            state::fs::read_to_string(&projects[1].path.join(".env"))?,
-            state::fs::path_entry_exists(&projects[2].path.join(".env"))?,
+            read_dotenv(acme)?,
+            read_dotenv(beta)?,
+            state::fs::path_entry_exists(&unrelated.path.join(".env"))?,
         );
 
         settings.bind(|| {
@@ -3259,7 +3230,6 @@ mod tests {
     #[tokio::test]
     async fn targeted_resource_track_failure_records_dependent_project_failures()
     -> anyhow::Result<()> {
-        let mut outcomes = Vec::new();
         for reject_observation in [false, true] {
             let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
             seed_installed_mailpit(&paths)?;
@@ -3269,35 +3239,18 @@ mod tests {
             )?;
             let mut database = Database::open(&paths)?;
             seed_mailpit_ports(&mut database, MAILPIT_TEST_TRACK)?;
-            let mut projects = Vec::new();
-            let previous_env =
-                "USER_VALUE=kept\n# >>> PV MANAGED\nMAIL_HOST=previous\n# <<< PV MANAGED\n";
-            for name in ["acme", "beta", "unrelated"] {
-                let project_path = tempdir.path().join(name);
-                let config_path = project_path.join("pv.yml");
-                write_fixture(
-                    &config_path,
-                    "mailpit:\n  version: \"1.0\"\n  env:\n    MAIL_HOST: \"${smtp_host}\"\n",
-                )?;
-                write_fixture(&project_path.join(".env"), previous_env)?;
-                let project = database
-                    .link_project(project_input(&project_path, &format!("{name}.test"), None))?
-                    .project;
+            let projects = mailpit_projects(tempdir.path(), &mut database)?;
+            for project in &projects {
+                write_fixture(&project.path.join(".env"), PREVIOUS_ENV)?;
                 database.record_project_env_observed_snapshot(
                     &project.id,
                     ProjectEnvObservedStatus::Rendered,
                     Some("last valid env"),
                     &[],
                 )?;
-                if name != "unrelated" {
-                    database.replace_project_managed_resources(
-                        &project.id,
-                        &[ResourceTrack::new("mailpit", MAILPIT_TEST_TRACK)],
-                    )?;
-                }
-                projects.push(project);
             }
-            let unrelated_before = database.project_env_observed_state(&projects[2].id)?;
+            let unrelated = &projects[2];
+            let unrelated_before = database.project_env_observed_state(&unrelated.id)?;
             if reject_observation {
                 Connection::open(paths.db().as_std_path())?.execute_batch(
                     "CREATE TRIGGER reject_project_failure BEFORE INSERT ON observed_states
@@ -3310,95 +3263,59 @@ mod tests {
                 &crate::managed_resources::RESOURCE_STARTUP_TIMEOUT,
             );
 
-            let result = reconcile_mailpit(&paths, &catalog, "fatal-track").await;
-            let observations = projects
-                .iter()
-                .map(|project| database.project_env_observed_state(&project.id))
-                .collect::<Result<Vec<_>, _>>()?;
-            let files_preserved = projects
-                .iter()
-                .map(|project| state::fs::read_to_string(&project.path.join(".env")))
-                .collect::<Result<Vec<_>, _>>()?
-                .iter()
-                .all(|content| content == previous_env);
-            let runtime_failed = database.runtime_observed_states()?.iter().any(|observed| {
+            let Err(error) = reconcile_mailpit(&paths, &catalog, "fatal-track").await else {
+                anyhow::bail!("expected Mailpit readiness failure");
+            };
+            if reject_observation {
+                let DaemonError::ProjectEnvFailureRecordingFailed {
+                    project_id,
+                    reconciliation,
+                    recording,
+                } = error
+                else {
+                    anyhow::bail!("expected failure recording error, got {error:?}");
+                };
+                assert!(projects[..2].iter().any(|project| project.id == project_id));
+                assert!(matches!(
+                    *reconciliation,
+                    DaemonError::ReadinessTimedOut { .. }
+                ));
+                assert!(
+                    matches!(*recording, DaemonError::State(StateError::Sqlite(SqliteError::SqliteFailure(_, Some(ref message)))) if message == "fixture rejected Project failure observation"),
+                    "{recording:?}"
+                );
+            } else {
+                assert!(
+                    matches!(error, DaemonError::ReadinessTimedOut { .. }),
+                    "{error:?}"
+                );
+                for project in &projects[..2] {
+                    let observed = database.project_env_observed_state(&project.id)?.unwrap();
+                    assert_eq!(observed.status, ProjectEnvObservedStatus::Failed);
+                    assert_eq!(observed.message, Some(error.to_string()));
+                }
+            }
+            for project in &projects {
+                assert_eq!(read_dotenv(project)?, PREVIOUS_ENV);
+            }
+            assert_eq!(
+                database.project_env_observed_state(&unrelated.id)?,
+                unrelated_before
+            );
+            assert!(database.runtime_observed_states()?.iter().any(|observed| {
                 observed.subject == RuntimeSubject::resource("mailpit", MAILPIT_TEST_TRACK)
                     && observed.status == RuntimeObservedStatus::Failed
-            });
+            }));
             for project in &projects[..2] {
                 database.replace_project_managed_resources(&project.id, &[])?;
             }
             drop(database);
-            let resource_cleanup_result =
-                stop_undemanded_system_resource_runtimes(&paths, &catalog).await;
-            let correct_error = match (&result, reject_observation) {
-                (Err(DaemonError::ReadinessTimedOut { .. }), false) => true,
-                (
-                    Err(DaemonError::ProjectEnvFailureRecordingFailed {
-                        project_id,
-                        reconciliation,
-                        recording,
-                    }),
-                    true,
-                ) => {
-                    projects[..2]
-                        .iter()
-                        .any(|project| &project.id == project_id)
-                        && matches!(
-                            reconciliation.as_ref(),
-                            DaemonError::ReadinessTimedOut { .. }
-                        )
-                        && matches!(recording.as_ref(), DaemonError::State(StateError::Sqlite(SqliteError::SqliteFailure(_, Some(message)))) if message == "fixture rejected Project failure observation")
-                }
-                _ => false,
-            };
-            let dependents_failed = reject_observation
-                || observations[..2].iter().all(|observed| {
-                    observed.as_ref().is_some_and(|observed| {
-                        observed.status == ProjectEnvObservedStatus::Failed
-                            && observed.message == result.as_ref().err().map(ToString::to_string)
-                    })
-                });
-            let outcome = (
-                format!(
-                    "reject_observation={reject_observation}, error={:?}",
-                    result.as_ref().err()
-                ),
-                [
-                    correct_error,
-                    dependents_failed,
-                    files_preserved,
-                    runtime_failed,
-                    observations[2] == unrelated_before,
-                    resource_cleanup_result.is_ok(),
-                    !state::fs::path_entry_exists(
-                        &paths.resource_runtime_metadata("mailpit", MAILPIT_TEST_TRACK),
-                    )?,
-                ],
-            );
-            let outcome_passed = outcome.1.iter().all(|passed| *passed);
-            let guard_cleanup_result = runtime_guard.cleanup().await;
-            if !outcome_passed {
-                anyhow::bail!(
-                    "fatal track outcome: {outcome:#?}; resource cleanup: {resource_cleanup_result:?}; guard cleanup: {guard_cleanup_result:?}"
-                );
-            }
-            match (resource_cleanup_result, guard_cleanup_result) {
-                (Ok(()), Ok(())) => {}
-                (Err(resource_error), Ok(())) => return Err(resource_error.into()),
-                (Ok(()), Err(guard_error)) => return Err(guard_error),
-                (Err(resource_error), Err(guard_error)) => anyhow::bail!(
-                    "resource cleanup failed: {resource_error}; guard cleanup failed: {guard_error}"
-                ),
-            }
-            outcomes.push(outcome);
+            stop_undemanded_system_resource_runtimes(&paths, &catalog).await?;
+            assert!(!state::fs::path_entry_exists(
+                &paths.resource_runtime_metadata("mailpit", MAILPIT_TEST_TRACK)
+            )?);
+            runtime_guard.cleanup().await?;
         }
-        assert!(
-            outcomes
-                .iter()
-                .all(|(_, checks)| checks.iter().all(|passed| *passed)),
-            "fatal track outcomes: {outcomes:#?}"
-        );
         Ok(())
     }
 
@@ -3408,60 +3325,49 @@ mod tests {
         let gateway_listeners = test_gateway_listeners()?;
         let (tempdir, paths) = test_home()?;
         let mut database = Database::open(&paths)?;
-        let config = "mailpit:\n  version: '1.0'\n  env:\n    MAIL_HOST: '${smtp_host}'\n";
-        let mut projects = Vec::new();
-        for name in ["acme", "beta"] {
-            let project_path = tempdir.path().join(name);
-            let config_path = project_path.join("pv.yml");
-            write_fixture(&config_path, config)?;
-            let project = database
-                .link_project(project_input(&project_path, &format!("{name}.test"), None))?
-                .project;
-            database.replace_project_managed_resources(
-                &project.id,
-                &[ResourceTrack::new("mailpit", MAILPIT_TEST_TRACK)],
-            )?;
-            projects.push(project);
-        }
+        let [acme, beta, unrelated] = mailpit_projects(tempdir.path(), &mut database)?;
         ready_mailpit(&mut database)?;
         let catalog = RuntimeCatalog::without_adapters()?;
         let scope = ReconciliationScope::resource("mailpit", MAILPIT_TEST_TRACK)?;
-        run_background_reconciliation_job(
-            paths.clone(),
-            &gateway_listeners,
-            ReconciliationQueue::new(),
-            scope.clone(),
-            &catalog,
-        )
-        .await?;
-        let beta_before = database.project_env_observed_state(&projects[1].id)?;
-        let beta_env = state::fs::read_to_string(&projects[1].path.join(".env"))?;
+        let run = || {
+            run_background_reconciliation_job(
+                paths.clone(),
+                &gateway_listeners,
+                ReconciliationQueue::new(),
+                scope.clone(),
+                &catalog,
+            )
+        };
+        run().await?;
+        let beta_before = database.project_env_observed_state(&beta.id)?.unwrap();
+        assert_eq!(beta_before.status, ProjectEnvObservedStatus::Rendered);
+        let beta_env = read_dotenv(&beta)?;
         let previous_ids = database
             .recent_jobs()?
             .into_iter()
             .map(|job| job.id)
             .collect::<BTreeSet<_>>();
-        write_fixture(
-            &projects[0].path.join(".env"),
-            "USER_VALUE=kept\n# >>> PV MANAGED\nMAIL_HOST=previous\n# <<< PV MANAGED\n",
-        )?;
-        Connection::open(paths.db().as_std_path())?.execute_batch(&format!(
+        write_fixture(&acme.path.join(".env"), PREVIOUS_ENV)?;
+        let connection = Connection::open(paths.db().as_std_path())?;
+        connection.execute_batch(&format!(
             "CREATE TRIGGER corrupt_later_project BEFORE INSERT ON observed_states
              WHEN NEW.subject_kind = 'project_env' AND NEW.subject_id = '{}' AND NEW.status = 'rendered'
              BEGIN UPDATE projects SET path = X'00' WHERE id = '{}'; END;
              CREATE TRIGGER reject_later_project_failure BEFORE INSERT ON observed_states
              WHEN NEW.subject_kind = 'project_env' AND NEW.subject_id = '{}' AND NEW.status = 'failed'
              BEGIN SELECT RAISE(FAIL, 'fixture rejected Project lookup failure observation'); END;",
-            projects[0].id, projects[1].id, projects[1].id,
+            acme.id, beta.id, beta.id,
         ))?;
-        let result = run_background_reconciliation_job(
-            paths.clone(),
-            &gateway_listeners,
-            ReconciliationQueue::new(),
-            scope,
-            &catalog,
-        )
-        .await;
+        let error = run().await.unwrap_err();
+        assert!(
+            matches!(&error,
+                DaemonError::ProjectEnvFailureRecordingFailed { project_id, reconciliation, recording }
+                if project_id == &beta.id
+                    && matches!(reconciliation.as_ref(), DaemonError::State(StateError::Sqlite(SqliteError::InvalidColumnType(1, column, _))) if column == "path")
+                    && matches!(recording.as_ref(), DaemonError::State(StateError::Sqlite(error)) if error.to_string() == "fixture rejected Project lookup failure observation")
+            ),
+            "{error:?}"
+        );
         let jobs = database
             .recent_jobs()?
             .into_iter()
@@ -3472,58 +3378,22 @@ mod tests {
                 "expected one new reconciliation job: {jobs:#?}"
             ));
         };
-        let coverage = state::testing::transaction(&mut database, |transaction| {
-            let mut statement = transaction.prepare("SELECT subject_kind, subject_id FROM job_diagnostic_outcomes WHERE job_id = ?1 AND outcome = 'success' ORDER BY subject_kind, subject_id")?;
-            statement
-                .query_map([&job.id], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })?
-                .collect::<rusqlite::Result<BTreeSet<_>>>()
-        })?;
-        let error_message = result.as_ref().err().map(ToString::to_string);
-        let exact_error = matches!(&result,
-            Err(DaemonError::ProjectEnvFailureRecordingFailed { project_id, reconciliation, recording })
-            if project_id == &projects[1].id
-                && matches!(reconciliation.as_ref(), DaemonError::State(StateError::Sqlite(SqliteError::InvalidColumnType(1, column, _))) if column == "path")
-                && matches!(recording.as_ref(), DaemonError::State(StateError::Sqlite(error)) if error.to_string() == "fixture rejected Project lookup failure observation")
+        assert_eq!(job.kind, "reconcile");
+        assert_eq!(job.scope, "resource:mailpit:1.0");
+        assert_eq!(job.status, JobStatus::Failed);
+        assert_eq!(job.error, Some(error.to_string()));
+        let covered: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM job_diagnostic_outcomes WHERE job_id = ?1 AND outcome = 'success'",
+            [&job.id], |row| row.get(0)
+        )?;
+        assert_eq!(covered, 0);
+        assert_eq!(
+            database.project_env_observed_state(&beta.id)?,
+            Some(beta_before)
         );
-        let checks = [
-            (
-                "initial real reconciliation verifies Beta",
-                beta_before
-                    .as_ref()
-                    .is_some_and(|observed| observed.status == ProjectEnvObservedStatus::Rendered),
-            ),
-            ("lookup and recording errors are both typed", exact_error),
-            (
-                "actual reconciliation job fails with the returned error",
-                job.kind == "reconcile"
-                    && job.scope == "resource:mailpit:1.0"
-                    && job.status == JobStatus::Failed
-                    && job.error == error_message,
-            ),
-            (
-                "fatal job records no successful coverage",
-                coverage.is_empty(),
-            ),
-            (
-                "unrecordable Project keeps its prior observation",
-                database.project_env_observed_state(&projects[1].id)? == beta_before,
-            ),
-            (
-                "unrecordable Project keeps its env",
-                state::fs::read_to_string(&projects[1].path.join(".env"))? == beta_env,
-            ),
-            (
-                "earlier Project completes its env work",
-                state::fs::read_to_string(&projects[0].path.join(".env"))?
-                    == "USER_VALUE=kept\n# >>> PV MANAGED\nMAIL_HOST=127.0.0.1\n# <<< PV MANAGED\n",
-            ),
-        ];
-        assert!(
-            checks.iter().all(|(_, passed)| *passed),
-            "result={result:#?}, job={job:#?}, coverage={coverage:#?}, checks={checks:#?}"
-        );
+        assert_eq!(read_dotenv(&beta)?, beta_env);
+        assert_eq!(read_dotenv(&acme)?, REFRESHED_ENV);
+        assert_eq!(database.project_env_observed_state(&unrelated.id)?, None);
         Ok(())
     }
 
@@ -3555,9 +3425,7 @@ mod tests {
             };
             write_fixture(
                 &config_path,
-                &format!(
-                    "{serving}{php_config}mailpit:\n  version: \"1.0\"\n  env:\n    MAIL_HOST: \"${{smtp_host}}\"\n"
-                ),
+                &format!("{serving}{php_config}{MAILPIT_CONFIG}"),
             )?;
             let mut database = Database::open(&paths)?;
             let project = database
@@ -3601,30 +3469,15 @@ mod tests {
                 Some(DaemonError::ProjectEnvDependenciesNotApplied { .. }) if !ready => {}
                 other => anyhow::bail!("{mode:?} {php_config:?} installed={installed}: {other:?}"),
             }
-            let catalog = RuntimeCatalog::without_adapters()?;
-
-            let completion = reconcile_mailpit(&paths, &catalog, "php-dependency").await?;
-            assert_eq!(
-                completion
-                    .coverage
-                    .contains(&JobDiagnosticSubject::Project {
-                        id: project.id.clone()
-                    }),
+            assert_mailpit_refresh(
+                &paths,
+                &database,
+                &project,
                 ready,
-                "{mode:?} {php_config:?}, installed={installed}"
-            );
-            let observed = database
-                .project_env_observed_state(&project.id)?
-                .ok_or_else(|| anyhow::anyhow!("expected Project observation"))?;
-            assert_eq!(
-                observed.status,
-                if ready {
-                    ProjectEnvObservedStatus::Rendered
-                } else {
-                    ProjectEnvObservedStatus::Failed
-                }
-            );
-
+                if ready { REFRESHED_ENV } else { previous_env },
+                &format!("{mode:?} {php_config:?} installed={installed}"),
+            )
+            .await?;
             if mode == resource_only {
                 assert_eq!(
                     database
@@ -3633,14 +3486,6 @@ mod tests {
                     Some(project.php_runtime)
                 );
             }
-            assert_eq!(
-                state::fs::read_to_string(&project.path.join(".env"))?,
-                if ready {
-                    "USER_VALUE=kept\n# >>> PV MANAGED\nMAIL_HOST=127.0.0.1\n# <<< PV MANAGED\n"
-                } else {
-                    previous_env
-                }
-            );
         }
 
         Ok(())
@@ -3695,10 +3540,6 @@ mod tests {
                     &[ResourceAllocationInput::new("app", generated)],
                 )?;
             }
-            let catalog = RuntimeCatalog::without_adapters()?;
-
-            let previous_env =
-                "USER_VALUE=kept\n# >>> PV MANAGED\nMAIL_HOST=previous\n# <<< PV MANAGED\n";
             for (status, status_name) in [
                 (None, "missing"),
                 (Some(RuntimeObservedStatus::Failed), "failed"),
@@ -3724,7 +3565,7 @@ mod tests {
                     )?;
                 }
                 let resource_observations = database.runtime_observed_states()?;
-                write_fixture(&project_path.join(".env"), previous_env)?;
+                write_fixture(&project_path.join(".env"), PREVIOUS_ENV)?;
                 // The first refusal should be recorded. Subsequent refusals must retain an
                 // existing failure until all dependencies recover.
                 let prior_message = status.map(|_| "previous dependency failure");
@@ -3743,8 +3584,6 @@ mod tests {
                     MAILPIT_TEST_TRACK,
                 )?
                 .remove(&project.id);
-                let completion =
-                    reconcile_mailpit(&paths, &catalog, "dependency-readiness").await?;
                 let healthy = status == Some(RuntimeObservedStatus::Running);
                 let case = format!("mappings={with_mappings}, status={status_name}");
                 match &failure {
@@ -3784,37 +3623,20 @@ mod tests {
                     }
                     _ => anyhow::bail!("{case}: {failure:?}"),
                 }
-                let mut expected_coverage = vec![JobDiagnosticSubject::Resource {
-                    name: "mailpit".to_owned(),
-                    track: "1.0".to_owned(),
-                }];
-                if healthy {
-                    expected_coverage.push(JobDiagnosticSubject::Project {
-                        id: project.id.clone(),
-                    });
-                }
                 let expected_env = match (healthy, with_mappings) {
-                    (true, true) => {
-                        previous_env.replace("MAIL_HOST=previous", "MAIL_HOST=127.0.0.1")
-                    }
-                    (true, false) => previous_env.replace("MAIL_HOST=previous\n", ""),
-                    (false, _) => previous_env.to_owned(),
+                    (true, true) => REFRESHED_ENV,
+                    (true, false) => "USER_VALUE=kept\n# >>> PV MANAGED\n# <<< PV MANAGED\n",
+                    (false, _) => PREVIOUS_ENV,
                 };
-                let observed = database
-                    .project_env_observed_state(&project.id)?
-                    .ok_or_else(|| anyhow::anyhow!("expected Project observation"))?;
-                assert_eq!(completion.coverage, expected_coverage, "{case}");
-                let expected_status = if healthy {
-                    ProjectEnvObservedStatus::Rendered
-                } else {
-                    ProjectEnvObservedStatus::Failed
-                };
-                assert_eq!(observed.status, expected_status, "{case}");
-                assert_eq!(
-                    state::fs::read_to_string(&project.path.join(".env"))?,
+                let observed = assert_mailpit_refresh(
+                    &paths,
+                    &database,
+                    &project,
+                    healthy,
                     expected_env,
-                    "{case}"
-                );
+                    &case,
+                )
+                .await?;
                 assert_eq!(
                     database.runtime_observed_states()?,
                     resource_observations,
@@ -6764,6 +6586,64 @@ mod tests {
             ReconciliationJobOptions::new(listeners),
         )
         .await
+    }
+
+    const MAILPIT_CONFIG: &str =
+        "mailpit:\n  version: \"1.0\"\n  env:\n    MAIL_HOST: \"${smtp_host}\"\n";
+    const PREVIOUS_ENV: &str =
+        "USER_VALUE=kept\n# >>> PV MANAGED\nMAIL_HOST=previous\n# <<< PV MANAGED\n";
+    const REFRESHED_ENV: &str =
+        "USER_VALUE=kept\n# >>> PV MANAGED\nMAIL_HOST=127.0.0.1\n# <<< PV MANAGED\n";
+
+    // All three configs mention Mailpit, but only the first two have applied demand.
+    fn mailpit_projects(
+        root: &Utf8Path,
+        database: &mut Database,
+    ) -> anyhow::Result<[ProjectRecord; 3]> {
+        let mut link = |name: &str| -> anyhow::Result<ProjectRecord> {
+            let path = root.join(name);
+            write_fixture(&path.join("pv.yml"), MAILPIT_CONFIG)?;
+            Ok(database
+                .link_project(project_input(&path, &format!("{name}.test"), None))?
+                .project)
+        };
+        let projects = [link("acme")?, link("beta")?, link("unrelated")?];
+        for project in &projects[..2] {
+            database.replace_project_managed_resources(
+                &project.id,
+                &[ResourceTrack::new("mailpit", MAILPIT_TEST_TRACK)],
+            )?;
+        }
+        Ok(projects)
+    }
+
+    async fn assert_mailpit_refresh(
+        paths: &PvPaths,
+        database: &Database,
+        project: &ProjectRecord,
+        ready: bool,
+        expected_env: &str,
+        case: &str,
+    ) -> anyhow::Result<ProjectEnvObservedStateRecord> {
+        let catalog = RuntimeCatalog::without_adapters()?;
+        let completion = reconcile_mailpit(paths, &catalog, "dependency-readiness").await?;
+        let mut coverage = vec![JobDiagnosticSubject::Resource {
+            name: "mailpit".to_owned(),
+            track: MAILPIT_TEST_TRACK.to_owned(),
+        }];
+        let status = if ready {
+            coverage.push(JobDiagnosticSubject::Project {
+                id: project.id.clone(),
+            });
+            ProjectEnvObservedStatus::Rendered
+        } else {
+            ProjectEnvObservedStatus::Failed
+        };
+        let observed = database.project_env_observed_state(&project.id)?.unwrap();
+        assert_eq!(completion.coverage, coverage, "{case}");
+        assert_eq!(observed.status, status, "{case}");
+        assert_eq!(read_dotenv(project)?, expected_env, "{case}");
+        Ok(observed)
     }
 
     fn ready_mailpit(database: &mut Database) -> anyhow::Result<()> {

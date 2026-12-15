@@ -30,9 +30,6 @@ identity!(ResourceName, "resource name");
 identity!(TrackName, "track");
 identity!(ArtifactVersion, "artifact version");
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ConcreteTrackName(TrackName);
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct Sha256Digest(String);
 
@@ -53,32 +50,20 @@ pub enum TrackSelector {
     Track(TrackName),
 }
 
-impl ConcreteTrackName {
-    pub fn new(value: impl Into<String>) -> Result<Self> {
-        let value = value.into();
-        if TrackSelector::is_reserved_alias(&value) {
-            return Err(ResourcesError::ReservedTrackName { name: value });
-        }
-
-        TrackName::new(value).map(Self)
+impl TrackName {
+    pub fn concrete(value: impl Into<String>) -> Result<Self> {
+        let track = Self::new(value)?;
+        track.ensure_concrete()?;
+        Ok(track)
     }
 
-    pub fn required(resource_name: &ResourceName, value: Option<&str>) -> Result<Self> {
-        let Some(value) = value else {
-            return Err(ResourcesError::MissingConcreteTrack {
-                resource: resource_name.as_str().to_string(),
+    pub(crate) fn ensure_concrete(&self) -> Result<()> {
+        if TrackSelector::is_reserved_alias(self.as_str()) {
+            return Err(ResourcesError::ReservedTrackName {
+                name: self.to_string(),
             });
-        };
-
-        Self::new(value)
-    }
-
-    pub fn as_str(&self) -> &str {
-        self.0.as_str()
-    }
-
-    pub fn track_name(&self) -> &TrackName {
-        &self.0
+        }
+        Ok(())
     }
 }
 
@@ -153,12 +138,6 @@ impl PvVersion {
 
     pub fn as_str(&self) -> &str {
         &self.raw
-    }
-}
-
-impl fmt::Display for ConcreteTrackName {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
     }
 }
 

@@ -560,6 +560,18 @@ pub struct RetiredResourceAllocationRecord {
     pub generated_name: String,
 }
 
+impl ResourceAllocationRecord {
+    pub fn into_env_context(self) -> (String, ProjectEnvAllocationContext) {
+        (
+            self.allocation_name,
+            ProjectEnvAllocationContext {
+                generated_name: self.generated_name,
+                values: self.env,
+            },
+        )
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectEnvStateContext {
     pub project_id: String,
@@ -567,14 +579,14 @@ pub struct ProjectEnvStateContext {
     pub resources: BTreeMap<String, ProjectEnvResourceContext>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ProjectEnvResourceContext {
     pub track: String,
     pub values: EnvContextValues,
     pub allocations: BTreeMap<String, ProjectEnvAllocationContext>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ProjectEnvAllocationContext {
     pub generated_name: String,
     pub values: EnvContextValues,
@@ -1688,12 +1700,23 @@ impl Database {
         Ok(())
     }
 
-    pub fn replace_project_managed_resources(
+    pub fn replace_project_managed_resources<'a>(
         &mut self,
         project_id: &str,
-        requirements: &[ResourceTrack],
+        requirements: impl IntoIterator<Item = &'a ResourceTrack>,
     ) -> Result<Vec<ProjectManagedResourceRecord>, StateError> {
-        validate_project_managed_resource_inputs(requirements)?;
+        let requirements = requirements.into_iter().collect::<Vec<_>>();
+        let mut desired_resources = BTreeSet::new();
+        for requirement in &requirements {
+            validate_resource_track(&requirement.resource_name, &requirement.track)?;
+            if !desired_resources.insert(requirement.resource_name.as_str()) {
+                return Err(StateError::InvalidManagedResourceIdentity {
+                    kind: "name",
+                    value: requirement.resource_name.clone(),
+                });
+            }
+        }
+
         let transaction = self.begin_write()?;
         ensure_project_exists_in_transaction(&transaction, project_id)?;
         let updated_at = timestamp()?;
@@ -1721,10 +1744,6 @@ impl Database {
             )?;
         }
 
-        let desired_resources = requirements
-            .iter()
-            .map(|requirement| requirement.resource_name.as_str())
-            .collect::<BTreeSet<_>>();
         let existing_resources =
             project_managed_resource_names_in_transaction(&transaction, project_id)?;
         for resource_name in existing_resources {
@@ -3217,24 +3236,6 @@ fn ensure_project_exists_in_transaction(
     Ok(())
 }
 
-fn validate_project_managed_resource_inputs(
-    requirements: &[ResourceTrack],
-) -> Result<(), StateError> {
-    let mut resource_names = BTreeSet::new();
-
-    for requirement in requirements {
-        validate_resource_track(&requirement.resource_name, &requirement.track)?;
-        if !resource_names.insert(requirement.resource_name.as_str()) {
-            return Err(StateError::InvalidManagedResourceIdentity {
-                kind: "name",
-                value: requirement.resource_name.clone(),
-            });
-        }
-    }
-
-    Ok(())
-}
-
 fn read_tracks(
     connection: &Connection,
     tracks: &[ResourceTrack],
@@ -3419,12 +3420,12 @@ fn resource_allocations_for_project_resource_in_connection(
         .collect()
 }
 
-fn ready_resource_allocations_for_project_resource_track_in_connection(
+fn ready_allocation_env_contexts(
     connection: &Connection,
     project_id: &str,
     resource_name: &str,
     track: &str,
-) -> Result<Vec<ResourceAllocationRecord>, StateError> {
+) -> Result<BTreeMap<String, ProjectEnvAllocationContext>, StateError> {
     let mut statement = connection.prepare(
         "SELECT id, project_id, resource_name, track, allocation_name, generated_name, env_json, status, created_at, updated_at
         FROM resource_allocations
@@ -3442,7 +3443,7 @@ fn ready_resource_allocations_for_project_resource_track_in_connection(
                 track,
                 ResourceAllocationStatus::Ready.as_str()
             ],
-            resource_allocation_from_row,
+            |row| resource_allocation_from_row(row).map(ResourceAllocationRecord::into_env_context),
         )?
         .collect()
 }
@@ -3496,33 +3497,6 @@ fn resource_allocation_by_key(
         resource: resource_name.to_string(),
         allocation: allocation_name.to_string(),
     })
-}
-
-fn ready_allocation_env_contexts(
-    connection: &Connection,
-    project_id: &str,
-    resource_name: &str,
-    track: &str,
-) -> Result<BTreeMap<String, ProjectEnvAllocationContext>, StateError> {
-    let allocations = ready_resource_allocations_for_project_resource_track_in_connection(
-        connection,
-        project_id,
-        resource_name,
-        track,
-    )?;
-    let mut contexts = BTreeMap::new();
-
-    for allocation in allocations {
-        contexts.insert(
-            allocation.allocation_name,
-            ProjectEnvAllocationContext {
-                generated_name: allocation.generated_name,
-                values: allocation.env,
-            },
-        );
-    }
-
-    Ok(contexts)
 }
 
 fn project_env_observed_warnings_in_connection(
