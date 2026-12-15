@@ -7,11 +7,11 @@ use std::process::ExitCode;
 
 #[cfg(target_os = "macos")]
 use crate::support::prompts::Step;
-use crate::support::{TestEnvironment, acme_project, register_project, run_pv, tempdir_settings};
+use crate::support::{TestEnvironment, register_project, run_pv, tempdir_settings};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use insta::assert_debug_snapshot;
-use pv_fake::write_fixture;
+use pv_fake::{acme_project, write_fixture};
 
 const ESCAPE: char = '\u{1b}';
 

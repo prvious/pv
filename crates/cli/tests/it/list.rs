@@ -2,12 +2,10 @@ use std::collections::BTreeMap;
 use std::process::ExitCode;
 
 use crate::support::resource_cli::{REPORT_TRACKS, seed_installed_tracks};
-use crate::support::{
-    RunOutput, TestEnvironment, acme_project, cli_home, run_pv, tempdir_settings,
-};
+use crate::support::{RunOutput, TestEnvironment, cli_home, run_pv, tempdir_settings};
 use camino::Utf8Path;
 use insta::{assert_debug_snapshot, assert_snapshot};
-use pv_fake::write_fixture;
+use pv_fake::{acme_project, write_fixture};
 use state::testing::{project_input, test_home};
 use state::{
     Database, PortRequest, ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, ProjectMode,

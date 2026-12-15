@@ -4,9 +4,7 @@ use std::process::ExitCode;
 
 use crate::support::daemon_fixture::{self, health_response};
 use crate::support::diagnostics::{DiagnosticEnvironment, diagnostic_home};
-use crate::support::{
-    RunOutput, run_pv, seed_openssl_ca, seed_worktree_discovery, tempdir_settings,
-};
+use crate::support::{RunOutput, seed_openssl_ca, seed_worktree_discovery, tempdir_settings};
 use camino::Utf8Path;
 use camino_tempfile::Utf8TempDir;
 use insta::{Settings, assert_debug_snapshot, assert_snapshot};
@@ -51,7 +49,7 @@ fn doctor_fails_with_repair_commands() -> anyhow::Result<()> {
         Some(port_conflict),
     )?;
 
-    let output = run_pv(&["doctor"], &environment)?;
+    let output = environment.run_read_only(&["doctor"])?;
 
     assert_doctor_snapshot("doctor_fails_with_repair_commands", tempdir.path(), output);
 
@@ -73,7 +71,7 @@ fn doctor_on_a_terminal_groups_checks_with_repair_hints() -> anyhow::Result<()> 
         RuntimeObservedStatus::Degraded,
         Some("Gateway restarted twice"),
     )?;
-    let failing = run_pv(&["doctor", "--no-color"], &environment)?;
+    let failing = environment.run_read_only(&["doctor", "--no-color"])?;
 
     assert_eq!(healthy.exit_code, ExitCode::SUCCESS);
     assert_eq!(failing.exit_code, ExitCode::FAILURE);
@@ -92,7 +90,7 @@ fn doctor_fails_when_daemon_socket_is_stale() -> anyhow::Result<()> {
     let (tempdir, paths, environment) = configured_home(PRIVILEGED_HELPER_VERSION)?;
     write_fixture(&paths.daemon_socket(), "")?;
 
-    let output = run_pv(&["doctor"], &environment)?;
+    let output = environment.run_read_only(&["doctor"])?;
 
     assert_doctor_snapshot(
         "doctor_fails_when_daemon_socket_is_stale",
@@ -278,7 +276,7 @@ fn doctor_warnings_do_not_fail() -> anyhow::Result<()> {
 fn doctor_is_read_only() -> anyhow::Result<()> {
     let (tempdir, paths, environment) = diagnostic_home()?;
 
-    let output = run_pv(&["doctor"], &environment)?;
+    let output = environment.run_read_only(&["doctor"])?;
 
     assert!(!paths.root().exists());
     assert_doctor_snapshot("doctor_is_read_only", tempdir.path(), output);
@@ -318,7 +316,12 @@ fn with_healthy_daemon(
     environment: &DiagnosticEnvironment,
     args: &[&str],
 ) -> anyhow::Result<RunOutput> {
-    daemon_fixture::run(paths, environment, args, [health_response()])
+    daemon_fixture::serve(
+        paths,
+        1,
+        || environment.run_read_only(args),
+        |_| Ok(health_response()),
+    )
 }
 
 fn assert_doctor_snapshot(name: &'static str, tempdir: &Utf8Path, snapshot: impl std::fmt::Debug) {

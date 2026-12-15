@@ -28,7 +28,7 @@ s3s = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 socket2 = { workspace = true }
-state = { path = "../state" }
+state = { path = "../state", features = ["test-support"] }
 time = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }

@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use crate::support::diagnostics::diagnostic_home;
 use crate::support::resource_cli::{REPORT_TRACKS, seed_installed_tracks};
-use crate::support::{run_pv, seed_worktree_discovery, tempdir_settings};
+use crate::support::{seed_worktree_discovery, tempdir_settings};
 use camino::Utf8Path;
 use insta::{Settings, assert_debug_snapshot, assert_snapshot};
 use pv_fake::write_fixture;
@@ -19,7 +19,7 @@ use state::{
 fn status_reports_disabled_daemon_without_setup() -> anyhow::Result<()> {
     let (tempdir, paths, environment) = diagnostic_home()?;
 
-    let output = run_pv(&["status"], &environment)?;
+    let output = environment.run_read_only(&["status"])?;
 
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
     assert!(output.stderr.is_empty());
@@ -31,7 +31,7 @@ fn status_reports_disabled_daemon_without_setup() -> anyhow::Result<()> {
     );
 
     environment.terminal_width.set(Some(100));
-    let terminal_output = run_pv(&["status", "--no-color"], &environment)?;
+    let terminal_output = environment.run_read_only(&["status", "--no-color"])?;
     assert_eq!(terminal_output.exit_code, ExitCode::SUCCESS);
     assert!(terminal_output.stderr.is_empty());
     status_settings(tempdir.path()).bind(|| {
@@ -51,8 +51,8 @@ fn status_fails_when_openssl_ca_is_missing() -> anyhow::Result<()> {
     environment.seed_trusted_ca(&paths)?;
     environment.inspect_openssl_ca.set(true);
 
-    let output = run_pv(&["status"], &environment)?;
-    let json = run_pv(&["status", "--json"], &environment)?;
+    let output = environment.run_read_only(&["status"])?;
+    let json = environment.run_read_only(&["status", "--json"])?;
 
     assert_eq!(output.exit_code, ExitCode::FAILURE);
     assert_eq!(json.exit_code, ExitCode::FAILURE);
@@ -71,7 +71,7 @@ fn status_reports_current_launch_agent_with_stale_socket_as_down() -> anyhow::Re
     environment.seed_launch_agent(&paths)?;
     write_fixture(&paths.daemon_socket(), "")?;
 
-    let output = run_pv(&["status"], &environment)?;
+    let output = environment.run_read_only(&["status"])?;
 
     assert_eq!(output.exit_code, ExitCode::FAILURE);
     assert!(output.stderr.is_empty());
@@ -92,7 +92,7 @@ fn status_tracks_failure_repair_and_identical_recurrence() -> anyhow::Result<()>
     let job = database.start_job("reconcile", "project:acme")?;
     database.fail_job(&job.id, "Gateway failed to start")?;
 
-    let failed = run_pv(&["status"], &environment)?;
+    let failed = environment.run_read_only(&["status"])?;
 
     let repair = database.start_job("reconcile", "system")?;
     database.finish_job(
@@ -103,11 +103,11 @@ fn status_tracks_failure_repair_and_identical_recurrence() -> anyhow::Result<()>
             JobDiagnosticSubject::Project("acme".to_owned()),
         ],
     )?;
-    let healthy = run_pv(&["status"], &environment)?;
+    let healthy = environment.run_read_only(&["status"])?;
 
     let recurrence = database.start_job("reconcile", "project:acme")?;
     database.fail_job(&recurrence.id, "Gateway failed to start")?;
-    let recurring = run_pv(&["status"], &environment)?;
+    let recurring = environment.run_read_only(&["status"])?;
 
     assert_eq!(failed.exit_code, ExitCode::FAILURE);
     assert_eq!(healthy.exit_code, ExitCode::SUCCESS);
@@ -132,7 +132,7 @@ fn status_reports_dns_repair_required_as_failure() -> anyhow::Result<()> {
     // PV has a DNS port, and the test environment's system resolver is missing.
     Database::open(&paths)?.assign_port(PortRequest::dns(35353), |_port| true)?;
 
-    let output = run_pv(&["status"], &environment)?;
+    let output = environment.run_read_only(&["status"])?;
 
     assert_eq!(output.exit_code, ExitCode::FAILURE);
     assert!(output.stderr.is_empty());
@@ -190,16 +190,16 @@ fn status_exit_code_follows_project_env_and_worktree_discovery() -> anyhow::Resu
             seed_worktree_discovery(&mut database, &project, discovery)?;
         }
 
-        let output = run_pv(&["status"], &environment)?;
+        let output = environment.run_read_only(&["status"])?;
 
         assert_eq!(output.exit_code, exit_code, "{name}");
         assert!(output.stderr.is_empty(), "{name}");
         assert_status_snapshot(name, tempdir.path(), output);
         if worktree_discovery.is_some() {
             environment.terminal_width.set(Some(160));
-            let decorated = run_pv(&["status", "--no-color"], &environment)?;
+            let decorated = environment.run_read_only(&["status", "--no-color"])?;
             // JSON stays plain even when stdout is a terminal.
-            let json = run_pv(&["status", "--json"], &environment)?;
+            let json = environment.run_read_only(&["status", "--json"])?;
             assert_eq!(decorated.exit_code, exit_code, "{name}");
             assert_eq!(json.exit_code, exit_code, "{name}");
             let json: serde_json::Value = serde_json::from_str(&json.stdout)?;
@@ -243,8 +243,8 @@ fn status_prefers_ignored_php_extension_over_other_project_env_warnings() -> any
         ],
     )?;
 
-    let plain = run_pv(&["status"], &environment)?;
-    let json = run_pv(&["status", "--json"], &environment)?;
+    let plain = environment.run_read_only(&["status"])?;
+    let json = environment.run_read_only(&["status", "--json"])?;
 
     assert_eq!(plain.exit_code, ExitCode::SUCCESS);
     assert!(plain.stderr.is_empty());
@@ -265,10 +265,10 @@ fn status_reports_runtime_and_resource_states() -> anyhow::Result<()> {
 
     seed_resource_state(&paths)?;
 
-    let plain = run_pv(&["status"], &environment)?;
-    let json = run_pv(&["status", "--json"], &environment)?;
+    let plain = environment.run_read_only(&["status"])?;
+    let json = environment.run_read_only(&["status", "--json"])?;
     environment.terminal_width.set(Some(120));
-    let terminal = run_pv(&["status", "--no-color"], &environment)?;
+    let terminal = environment.run_read_only(&["status", "--no-color"])?;
     for output in [&plain, &json, &terminal] {
         assert_eq!(output.exit_code, ExitCode::FAILURE);
         assert!(output.stderr.is_empty());

@@ -2,6 +2,7 @@ use std::process::ExitCode;
 
 use camino::Utf8Path;
 use insta::{assert_debug_snapshot, assert_snapshot};
+use pv_fake::acme_project;
 use resources::testing::{
     FixtureArtifact, manifest_resource, manifest_track, manifest_with_resources, single_track,
 };
@@ -12,7 +13,7 @@ use crate::support::resource_cli::{
     ScriptedClient, outside_project, prepare_existing_release, record_installed_artifact,
     resource_records,
 };
-use crate::support::{TestEnvironment, acme_project, register_project, run_pv, tempdir_settings};
+use crate::support::{TestEnvironment, register_project, run_pv, tempdir_settings};
 
 fn composer_artifact() -> FixtureArtifact {
     FixtureArtifact::new("composer", "2.8.1-pv1", "any")

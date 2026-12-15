@@ -1,24 +1,18 @@
 use std::process::ExitCode;
 
 use crate::support::{
-    TestEnvironment, acme_project, register_project, register_project_with_mode, run_pv,
-    tempdir_settings,
+    TestEnvironment, register_project, register_project_with_mode, run_pv, tempdir_settings,
 };
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use insta::assert_debug_snapshot;
+use pv_fake::{acme_project, write_fixture};
 use state::testing::env_context;
 use state::{Database, ProjectMode, ProjectRecord, PvPaths, ResourceTrack};
 
 #[test]
 fn project_env_renders_current_project_values_to_stdout() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let project = tempdir.path().join("acme");
-    let nested = project.join("nested");
-    fs_err::create_dir_all(&nested)?;
-    fs_err::write(
-        project.join("pv.yml"),
+    let (tempdir, paths, project) = acme_project(
         r#"env:
   APP_URL: "${url}"
   APP_ENV: local
@@ -27,8 +21,9 @@ fn project_env_renders_current_project_values_to_stdout() -> anyhow::Result<()> 
   PV_TLS_CA: "${tls.ca}"
 "#,
     )?;
-    let project_record = register_project(&home, &project, "acme.test")?;
-    let environment = TestEnvironment::new(&home, &project_record.path.join("nested"));
+    fs_err::create_dir_all(project.join("nested"))?;
+    let project_record = register_project(paths.home(), &project, "acme.test")?;
+    let environment = TestEnvironment::new(paths.home(), &project_record.path.join("nested"));
 
     let output = run_pv(&["project:env"], &environment)?;
 
@@ -121,27 +116,20 @@ env:
 
 #[test]
 fn project_env_rejects_bare_slug_hostname_ambiguity() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let resource_only = tempdir.path().join("acme");
+    let (tempdir, paths, resource_only) =
+        acme_project("serve: false\nenv:\n  PROJECT_KIND: resource\n")?;
     let served = tempdir.path().join("web");
     let outside = tempdir.path().join("outside");
-    fs_err::create_dir_all(&resource_only)?;
-    fs_err::create_dir_all(&served)?;
     fs_err::create_dir_all(&outside)?;
-    fs_err::write(
-        resource_only.join("pv.yml"),
-        "serve: false\nenv:\n  PROJECT_KIND: resource\n",
-    )?;
-    fs_err::write(served.join("pv.yml"), "env:\n  PROJECT_KIND: served\n")?;
+    write_fixture(&served.join("pv.yml"), "env:\n  PROJECT_KIND: served\n")?;
     register_project_with_mode(
-        &home,
+        paths.home(),
         &resource_only,
         "ignored.test",
         ProjectMode::ResourceOnly,
     )?;
-    register_project_with_mode(&home, &served, "acme.test", ProjectMode::Served)?;
-    let environment = TestEnvironment::new(&home, &outside);
+    register_project(paths.home(), &served, "acme.test")?;
+    let environment = TestEnvironment::new(paths.home(), &outside);
 
     let ambiguous = run_pv(&["project:env", "acme"], &environment)?;
     let explicit_hostname = run_pv(&["project:env", "acme.test"], &environment)?;

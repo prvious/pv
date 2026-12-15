@@ -23,7 +23,7 @@ use daemon::gateway::{build_runtime_plan, worker_process_spec};
 use daemon::{MonitorCleanup, MonitorExit, MonitorStart, MonitorStop, StopSignal};
 use insta::assert_debug_snapshot;
 use platform::clock::{self, real};
-use pv_fake::{ChildGuard, laravel_project, register_worktree, write_fixture};
+use pv_fake::{ChildGuard, acme_project, laravel_project, register_worktree, write_fixture};
 use serde_json::{Value, json};
 use state::MonitorReservation;
 #[cfg(target_os = "macos")]
@@ -35,7 +35,7 @@ use state::{
 use state::{JobRecord, JobStatus, LinkDiscoveredProjectInput, ProjectMode};
 #[cfg(target_os = "macos")]
 use state::{WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus};
-use support::{PREPARE_HOOK, hook_project, run_pv_in};
+use support::{PREPARE_HOOK, run_pv_in};
 
 mod real_artifact_resource_matrix;
 mod support;
@@ -99,11 +99,11 @@ fn daemon_run_is_hidden_from_top_level_help() -> Result<()> {
 
 #[test]
 fn hooks_trust_without_a_terminal_never_approves_or_links() -> Result<()> {
-    let (directory, home, project) = hook_project(
+    let (directory, paths, project) = acme_project(
         "serve: false\nhooks:\n  prepare:\n    - touch prepared\n  setup:\n    - touch set-up\n",
     )?;
-    let output = run_with_home(&["hooks:trust"], &project, &home)?;
-    let database = Database::open(&PvPaths::for_home(&home))?;
+    let output = run_with_home(&["hooks:trust"], &project, paths.home())?;
+    let database = Database::open(&paths)?;
     let folder = state::fs::canonicalize(&project)?;
     let commands = vec!["touch prepared".to_owned(), "touch set-up".to_owned()];
     assert_eq!(
@@ -120,17 +120,16 @@ fn hooks_trust_without_a_terminal_never_approves_or_links() -> Result<()> {
 
 #[test]
 fn hooks_trust_validates_config_and_handles_empty_hooks() -> Result<()> {
-    let directory = tempdir()?;
+    let (directory, paths) = test_home()?;
     let project = directory.path().join("acme");
-    let home = directory.path().join("home");
     fs_err::create_dir_all(&project)?;
-    let missing = run_with_home(&["hooks:trust"], &project, &home)?;
+    let missing = run_with_home(&["hooks:trust"], &project, paths.home())?;
     fs_err::write(project.join("pv.yml"), "serve: false\nhooks: invalid\n")?;
-    let invalid = run_with_home(&["hooks:trust"], &project, &home)?;
+    let invalid = run_with_home(&["hooks:trust"], &project, paths.home())?;
     fs_err::write(project.join("pv.yml"), "serve: false\n")?;
-    let empty = run_with_home(&["hooks:trust"], &project, &home)?;
-    let automatic = run_with_home(&["hooks:trust", "--yes"], &project, &home)?;
-    assert!(!PvPaths::for_home(&home).db().exists());
+    let empty = run_with_home(&["hooks:trust"], &project, paths.home())?;
+    let automatic = run_with_home(&["hooks:trust", "--yes"], &project, paths.home())?;
+    assert!(!paths.db().exists());
     with_tempdir(directory.path(), || {
         assert_debug_snapshot!((missing, invalid, empty, automatic))
     });
@@ -139,9 +138,9 @@ fn hooks_trust_validates_config_and_handles_empty_hooks() -> Result<()> {
 
 #[test]
 fn hooks_trust_refuses_an_active_update() -> Result<()> {
-    let (directory, home, project) = hook_project("serve: false\n")?;
-    let _lock = UpdateLock::acquire(&PvPaths::for_home(&home))?;
-    let output = run_with_home(&["hooks:trust"], &project, &home)?;
+    let (directory, paths, project) = acme_project("serve: false\n")?;
+    let _lock = UpdateLock::acquire(&paths)?;
+    let output = run_with_home(&["hooks:trust"], &project, paths.home())?;
     with_tempdir(directory.path(), || assert_debug_snapshot!(output));
     Ok(())
 }
@@ -231,8 +230,7 @@ fn completions_generate_scripts() -> Result<()> {
 
 #[test]
 fn project_link_list_and_unlink_use_injected_home() -> Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
+    let (tempdir, paths) = test_home()?;
     let project = tempdir.path().join("Acme Store");
     fs_err::create_dir_all(project.join("public"))?;
     fs_err::write(
@@ -240,10 +238,10 @@ fn project_link_list_and_unlink_use_injected_home() -> Result<()> {
         "php: 8.4\nenv:\n  APP_URL: \"${url}\"\n",
     )?;
 
-    let link = run_with_home(&["link"], &project, &home)?;
-    let list_after_link = run_with_home(&["list"], &project, &home)?;
-    let unlink = run_with_home(&["unlink", "acme-store.test"], &project, &home)?;
-    let list_after_unlink = run_with_home(&["list"], &project, &home)?;
+    let link = run_with_home(&["link"], &project, paths.home())?;
+    let list_after_link = run_with_home(&["list"], &project, paths.home())?;
+    let unlink = run_with_home(&["unlink", "acme-store.test"], &project, paths.home())?;
+    let list_after_unlink = run_with_home(&["list"], &project, paths.home())?;
 
     with_tempdir(tempdir.path(), || {
         assert_debug_snapshot!((link, list_after_link, unlink, list_after_unlink))
@@ -254,11 +252,11 @@ fn project_link_list_and_unlink_use_injected_home() -> Result<()> {
 
 #[test]
 fn project_link_runs_prepare_and_warns_about_setup_without_a_daemon() -> Result<()> {
-    let (directory, home, project) = hook_project(
+    let (directory, paths, project) = acme_project(
         "serve: false\nhooks:\n  prepare:\n    - printf 'prepare output\\n'\n    - printf prepared > prepared\n  setup:\n    - printf setup > setup\n",
     )?;
-    let output = run_approved(&["link"], &project, &home)?;
-    let database = Database::open(&PvPaths::for_home(&home))?;
+    let output = run_approved(&["link"], &project, paths.home())?;
+    let database = Database::open(&paths)?;
     assert!(state::fs::path_entry_exists(&project.join("prepared"))?);
     assert!(!state::fs::path_entry_exists(&project.join("setup"))?);
     let jobs = database
@@ -274,15 +272,14 @@ fn project_link_runs_prepare_and_warns_about_setup_without_a_daemon() -> Result<
 fn project_link_prepare_failure_preserves_existing_state_and_skip_hooks_bypasses_execution()
 -> Result<()> {
     let source = "serve: false\nhooks:\n  prepare:\n    - printf 'prepare failed\\n'; exit 7\n  setup:\n    - printf setup > setup\n";
-    let (directory, home, project) = hook_project(source)?;
-    let first = run_approved(&["link"], &project, &home)?;
-    let paths = PvPaths::for_home(&home);
+    let (directory, paths, project) = acme_project(source)?;
+    let first = run_approved(&["link"], &project, paths.home())?;
     assert!(Database::open(&paths)?.projects()?.is_empty());
     assert!(Database::open(&paths)?.recent_jobs()?.is_empty());
-    let skipped = run_approved(&["link", "--skip-hooks"], &project, &home)?;
+    let skipped = run_approved(&["link", "--skip-hooks"], &project, paths.home())?;
     let before = Database::open(&paths)?.projects()?;
     fs_err::write(project.join("pv.yml"), format!("php: 8.4\n{source}"))?;
-    let relink = run_approved(&["link"], &project, &home)?;
+    let relink = run_approved(&["link"], &project, paths.home())?;
     let database = Database::open(&paths)?;
     assert_eq!(database.projects()?, before);
     assert!(!state::fs::path_entry_exists(&project.join("setup"))?);
@@ -295,17 +292,16 @@ fn project_link_prepare_failure_preserves_existing_state_and_skip_hooks_bypasses
 
 #[test]
 fn project_link_refuses_queued_daemon_hooks_unless_skipped() -> Result<()> {
-    let (directory, home, project) =
-        hook_project("serve: false\nhooks:\n  prepare:\n    - printf ran > ran\n")?;
-    run_approved(&["link", "--skip-hooks"], &project, &home)?;
-    let paths = PvPaths::for_home(&home);
+    let (directory, paths, project) =
+        acme_project("serve: false\nhooks:\n  prepare:\n    - printf ran > ran\n")?;
+    run_approved(&["link", "--skip-hooks"], &project, paths.home())?;
     let mut database = Database::open(&paths)?;
     let linked = database.projects()?.remove(0);
     let job = database.start_job("hooks", &format!("project:{}", linked.id))?;
-    let refused = run_approved(&["link"], &project, &home)?;
+    let refused = run_approved(&["link"], &project, paths.home())?;
     fs_err::write(project.join("pv.yml"), "serve: false\n")?;
-    let without_hooks = run_approved(&["link"], &project, &home)?;
-    let skipped = run_approved(&["link", "--skip-hooks"], &project, &home)?;
+    let without_hooks = run_approved(&["link"], &project, paths.home())?;
+    let skipped = run_approved(&["link", "--skip-hooks"], &project, paths.home())?;
     assert!(!state::fs::path_entry_exists(&project.join("ran"))?);
     assert_eq!(
         database.job(&job.id)?.map(|job| job.status),
@@ -642,8 +638,7 @@ fn project_link_without_setup_returns_while_the_accepted_job_is_running() -> Res
 #[test]
 fn project_link_refuses_a_discovered_project_until_its_first_apply_without_reading_the_queue()
 -> Result<()> {
-    let directory = tempdir()?;
-    let home = directory.path().join("home");
+    let (directory, paths) = test_home()?;
     let source = directory.path().join("source");
     let project = directory.path().join("worktree");
     fs_err::create_dir_all(&source)?;
@@ -653,21 +648,20 @@ fn project_link_refuses_a_discovered_project_until_its_first_apply_without_readi
         project.join("pv.yml"),
         "serve: false\nhooks:\n  prepare:\n    - touch unexpected-prepare\n  setup:\n    - touch unexpected-setup\n",
     )?;
-    run_approved(&["link", "--skip-hooks"], &source, &home)?;
-    let paths = PvPaths::for_home(&home);
+    run_approved(&["link", "--skip-hooks"], &source, paths.home())?;
     let mut database = Database::open(&paths)?;
     let source = database.projects()?.remove(0);
     let path = state::fs::canonicalize(&project)?;
     let input = worktree_input(&source, "heldtree", &path, ProjectMode::ResourceOnly);
     let linked = database.link_discovered_project(input)?;
     assert!(database.recent_jobs()?.is_empty());
-    let refused = run_approved(&["link"], &project, &home)?;
+    let refused = run_approved(&["link"], &project, paths.home())?;
     assert_eq!(database.project_by_id(&linked.id)?, Some(linked));
     assert!(database.recent_jobs()?.is_empty());
     // A Project without hooks can relink before its first successful reconciliation.
     fs_err::write(project.join("pv.yml"), "serve: false\n")?;
-    let edited = run_approved(&["link"], &project, &home)?;
-    let skipped = run_approved(&["link", "--skip-hooks"], &project, &home)?;
+    let edited = run_approved(&["link"], &project, paths.home())?;
+    let skipped = run_approved(&["link", "--skip-hooks"], &project, paths.home())?;
     assert!(!project.join("unexpected-prepare").exists());
     assert!(!project.join("unexpected-setup").exists());
     with_tempdir(directory.path(), || {
@@ -764,10 +758,10 @@ fn project_link_shows_hidden_characters_in_unapproved_commands() -> Result<()> {
     // On a terminal, the carriage return and erase-line sequence would hide the real command.
     // The next two differ only in a literal `\u{a}` against a real newline, and the last two hide
     // a zero-width space and a Cyrillic `е` in what looks like `./bin/setup`.
-    let (directory, home, project) = hook_project(
+    let (directory, paths, project) = acme_project(
         "serve: false\nhooks:\n  prepare:\n    - \"touch hidden # \\e[2K\\recho safe-looking-hook\"\n    - 'true # \\u{a}exit 73'\n    - \"true # \\nexit 73\"\n    - \"./bin/\\u200bsetup\"\n    - \"./bin/s\\u0435tup\"\n",
     )?;
-    let output = run_with_home(&["link"], &project, &home)?;
+    let output = run_with_home(&["link"], &project, paths.home())?;
     assert!(!project.join("hidden").exists());
     with_tempdir(directory.path(), || assert_debug_snapshot!(output));
     Ok(())
@@ -775,21 +769,18 @@ fn project_link_shows_hidden_characters_in_unapproved_commands() -> Result<()> {
 
 #[test]
 fn project_link_skips_hooks_until_every_command_is_approved() -> Result<()> {
-    let (directory, home, project) = hook_project(PREPARE_HOOK)?;
+    let (directory, paths, project) = acme_project(PREPARE_HOOK)?;
     // Without a terminal nothing is approved, but linking doesn't wait.
-    let unapproved = run_with_home(&["link"], &project, &home)?;
+    let unapproved = run_with_home(&["link"], &project, paths.home())?;
     assert!(!project.join("prepared").exists());
-    assert_eq!(
-        Database::open(&PvPaths::for_home(&home))?.projects()?.len(),
-        1
-    );
-    approve_project_hooks(&project, &home)?;
+    assert_eq!(Database::open(&paths)?.projects()?.len(), 1);
+    approve_project_hooks(&project, paths.home())?;
     // One new command keeps both lists from running, and only it is listed.
     fs_err::write(
         project.join("pv.yml"),
         "serve: false\nhooks:\n  prepare:\n    - touch prepared\n  setup:\n    - touch set-up\n",
     )?;
-    let changed = run_with_home(&["link"], &project, &home)?;
+    let changed = run_with_home(&["link"], &project, paths.home())?;
     assert!(!project.join("prepared").exists());
     with_tempdir(directory.path(), || {
         assert_debug_snapshot!((unapproved, changed))
@@ -1097,8 +1088,7 @@ fn fake_link_reconciliation(
 
 #[test]
 fn project_link_accepts_relative_path_arguments() -> Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
+    let (tempdir, paths) = test_home()?;
     let parent = tempdir.path().join("parent");
     let project = parent.join("Acme Store");
     let work = parent.join("work");
@@ -1106,8 +1096,8 @@ fn project_link_accepts_relative_path_arguments() -> Result<()> {
     fs_err::create_dir_all(&work)?;
     fs_err::write(project.join("pv.yml"), "php: 8.4\n")?;
 
-    let link = run_with_home(&["link", "../Acme Store"], &work, &home)?;
-    let list = run_with_home(&["list"], &work, &home)?;
+    let link = run_with_home(&["link", "../Acme Store"], &work, paths.home())?;
+    let list = run_with_home(&["list"], &work, paths.home())?;
 
     with_tempdir(tempdir.path(), || assert_debug_snapshot!((link, list)));
 
@@ -1222,17 +1212,16 @@ fn project_init_writes_to_the_selected_config() -> Result<()> {
 
 #[test]
 fn project_list_shows_project_and_mode_for_served_and_resource_only_projects() -> Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
+    let (tempdir, paths) = test_home()?;
     let served = tempdir.path().join("Zulu Web");
     let resource_only = tempdir.path().join("Beta Data");
     fs_err::create_dir_all(&served)?;
     fs_err::create_dir_all(&resource_only)?;
     fs_err::write(resource_only.join("pv.yml"), "serve: false\n")?;
 
-    let link_served = run_with_home(&["link", "--hostname", "alpha"], &served, &home)?;
-    let link_resource_only = run_with_home(&["link"], &resource_only, &home)?;
-    let list = run_with_home(&["list"], &resource_only, &home)?;
+    let link_served = run_with_home(&["link", "--hostname", "alpha"], &served, paths.home())?;
+    let link_resource_only = run_with_home(&["link"], &resource_only, paths.home())?;
+    let list = run_with_home(&["list"], &resource_only, paths.home())?;
 
     with_tempdir(tempdir.path(), || {
         assert_debug_snapshot!((link_served, link_resource_only, list))

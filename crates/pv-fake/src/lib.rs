@@ -31,7 +31,7 @@ mod tcp_holder;
 pub use events::{Event, EventKind};
 pub use gateway::write_gateway_control;
 pub use install::{
-    InstalledFake, binary, example_binary, install, install_monitor, install_with,
+    InstalledFake, acme_project, binary, example_binary, install, install_monitor, install_with,
     install_with_settings, laravel_project, lifeline_fd, real_artifact_manifest_url,
     register_worktree, seed_local_ca, write_fixture,
 };

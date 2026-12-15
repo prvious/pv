@@ -1,5 +1,4 @@
 pub(crate) mod daemon_fixture;
-#[cfg(target_os = "macos")]
 pub(crate) mod diagnostics;
 mod environment;
 pub(crate) mod linux;
@@ -11,24 +10,15 @@ pub(crate) mod runtime;
 
 use std::process::ExitCode;
 
-use camino::{Utf8Path, Utf8PathBuf};
-use camino_tempfile::Utf8TempDir;
+use camino::Utf8Path;
 use cli::{Environment, run_with_environment};
 use config::ProjectConfigFile;
 pub(crate) use environment::{ExecCall, TestEnvironment, cli_home};
 use insta::Settings;
 use platform::{KeychainCertificate, KeychainTrustResult, LocalCaMetadata, PlatformError};
-use state::testing::test_home;
 use state::{Database, LinkProjectInput, ProjectMode, ProjectRecord, PvPaths};
 #[cfg(target_os = "macos")]
 use state::{WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus};
-
-pub(crate) fn acme_project(config: &str) -> anyhow::Result<(Utf8TempDir, PvPaths, Utf8PathBuf)> {
-    let (directory, paths) = test_home()?;
-    let project = directory.path().join("acme");
-    pv_fake::write_fixture(&project.join("pv.yml"), config)?;
-    Ok((directory, paths, project))
-}
 
 pub(crate) fn register_project(
     home: &Utf8Path,
@@ -202,7 +192,7 @@ pub(crate) fn seed_openssl_ca(
 #[cfg(target_os = "macos")]
 pub(crate) fn seed_rotated_openssl_ca(
     directory: &camino::Utf8Path,
-    paths: &state::PvPaths,
+    paths: &PvPaths,
 ) -> anyhow::Result<[camino::Utf8PathBuf; 4]> {
     let current = platform::generate_local_ca()?;
     let old = platform::generate_local_ca()?;

@@ -14,10 +14,10 @@ use camino_tempfile::tempdir;
 use insta::assert_snapshot;
 use platform::clock::{self, real};
 use portable_pty::{Child, CommandBuilder, PtySize, SlavePty, native_pty_system};
-use pv_fake::{laravel_project, register_worktree};
-use state::testing::project_input;
+use pv_fake::{acme_project, laravel_project, register_worktree};
+use state::testing::{project_input, test_home};
 use state::{Database, ProjectMode, PvPaths};
-use support::{PREPARE_HOOK, hook_project, run_pv_in};
+use support::{PREPARE_HOOK, run_pv_in};
 
 mod support;
 
@@ -166,10 +166,10 @@ fn prune_confirmation_declines_with_n_or_the_default_answer() -> Result<()> {
 
 #[test]
 fn link_shows_hooks_to_approve_when_stdout_is_redirected() -> Result<()> {
-    let (_tempdir, home, project) = hook_project(PREPARE_HOOK)?;
+    let (_tempdir, paths, project) = acme_project(PREPARE_HOOK)?;
     let mut command = CommandBuilder::new("/bin/sh");
     command.args(["-c", "exec \"$0\" link > out.log", env!("CARGO_BIN_EXE_pv")]);
-    let mut session = Session::spawn_command(command, &project, &home)?;
+    let mut session = Session::spawn_command(command, &project, paths.home())?;
 
     session.wait_for(CONFIRM_HINT)?;
     // The list is on the prompt's terminal, not in the redirected output.
@@ -185,8 +185,8 @@ fn link_shows_hooks_to_approve_when_stdout_is_redirected() -> Result<()> {
 #[test]
 fn link_asks_once_to_approve_hooks_and_remembers_the_answer() -> Result<()> {
     for (key, approved) in [("y", true), ("n", false)] {
-        let (tempdir, home, project) = hook_project(PREPARE_HOOK)?;
-        let mut session = Session::spawn(&["link"], &project, &home)?;
+        let (tempdir, paths, project) = acme_project(PREPARE_HOOK)?;
+        let mut session = Session::spawn(&["link"], &project, paths.home())?;
 
         session.wait_for(CONFIRM_HINT)?;
         if approved {
@@ -197,7 +197,7 @@ fn link_asks_once_to_approve_hooks_and_remembers_the_answer() -> Result<()> {
         assert_eq!(session.wait_for_exit()?, 0);
         assert_eq!(project.join("prepared").exists(), approved);
         // Without a terminal, an approved command runs and a declined one is skipped again.
-        let relink = run_pv_in(&["link"], &project, &home)?;
+        let relink = run_pv_in(&["link"], &project, paths.home())?;
         assert!(relink.status.success());
         assert_eq!(
             String::from_utf8(relink.stdout)?.contains("Running prepare: touch prepared"),
@@ -218,15 +218,15 @@ fn hooks_trust_approves_exact_commands_without_running_or_linking() -> Result<()
     );
     let _settings = settings.bind_to_scope();
     let config = "serve: false\nhooks:\n  prepare:\n    - touch prepared\n  setup:\n    - \"touch set-up # \\e[2K\\rhidden\"\n";
-    let (directory, home, project) = hook_project(config)?;
-    let mut session = Session::spawn(&["hooks:trust"], &project, &home)?;
+    let (directory, paths, project) = acme_project(config)?;
+    let mut session = Session::spawn(&["hooks:trust"], &project, paths.home())?;
     session.wait_for(CONFIRM_HINT)?;
     assert_screen_snapshot("hooks_trust_approval_prompt", directory.path(), &session);
     session.press("y")?;
     session.wait_for("no hooks were run")?;
     assert_eq!(session.wait_for_exit()?, 0);
     assert!(session.cursor_visible());
-    let mut database = Database::open(&PvPaths::for_home(&home))?;
+    let mut database = Database::open(&paths)?;
     let folder = state::fs::canonicalize(&project)?;
     let commands = vec![
         "touch prepared".to_owned(),
@@ -262,7 +262,7 @@ fn hooks_trust_approves_exact_commands_without_running_or_linking() -> Result<()
         project.join("pv.yml"),
         "serve: false\nhooks:\n  setup:\n    - touch prepared\n    - touch edited\n",
     )?;
-    let mut edited = Session::spawn(&["hooks:trust"], &project, &home)?;
+    let mut edited = Session::spawn(&["hooks:trust"], &project, paths.home())?;
     edited.wait_for(CONFIRM_HINT)?;
     assert_screen_snapshot("hooks_trust_edited_command", directory.path(), &edited);
     edited.press("y")?;
@@ -281,7 +281,7 @@ fn hooks_trust_approves_exact_commands_without_running_or_linking() -> Result<()
         project.join("pv.yml"),
         "serve: false\nhooks:\n  prepare:\n    - touch edited\n    - touch prepared\n",
     )?;
-    let repeated = run_pv_in(&["hooks:trust"], &project, &home)?;
+    let repeated = run_pv_in(&["hooks:trust"], &project, paths.home())?;
     assert!(repeated.status.success());
     assert!(repeated.stderr.is_empty());
     assert_eq!(
@@ -294,8 +294,8 @@ fn hooks_trust_approves_exact_commands_without_running_or_linking() -> Result<()
 #[test]
 fn hooks_trust_decline_default_and_cancellation_save_no_approvals() -> Result<()> {
     for (key, exit_code) in [("n", 0), (ENTER, 0), (ESCAPE, 130), (CTRL_C, 130)] {
-        let (_directory, home, project) = hook_project(PREPARE_HOOK)?;
-        let mut session = Session::spawn(&["hooks:trust"], &project, &home)?;
+        let (_directory, paths, project) = acme_project(PREPARE_HOOK)?;
+        let mut session = Session::spawn(&["hooks:trust"], &project, paths.home())?;
         session.wait_for(CONFIRM_HINT)?;
         session.press(key)?;
         session.wait_for(if exit_code == 130 {
@@ -305,7 +305,7 @@ fn hooks_trust_decline_default_and_cancellation_save_no_approvals() -> Result<()
         })?;
         assert_eq!(session.wait_for_exit()?, exit_code);
         assert!(session.cursor_visible());
-        let database = Database::open(&PvPaths::for_home(&home))?;
+        let database = Database::open(&paths)?;
         let commands = vec!["touch prepared".to_owned()];
         assert_eq!(
             database.unapproved_hook_commands(&state::fs::canonicalize(&project)?, &commands)?,
@@ -364,17 +364,16 @@ fn hooks_trust_worktree_uses_its_main_checkout_project_folder() -> Result<()> {
 
 #[test]
 fn open_picker_lists_served_projects_and_escape_cancels() -> Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
+    let (tempdir, paths) = test_home()?;
     let outside = tempdir.path().join("outside");
     fs_err::create_dir_all(&outside)?;
     for (directory, hostname) in [("zeta-project", "zeta"), ("alpha-project", "alpha")] {
         let project = tempdir.path().join(directory);
         fs_err::create_dir_all(&project)?;
-        let link = run_pv_in(&["link", "--hostname", hostname], &project, &home)?;
+        let link = run_pv_in(&["link", "--hostname", hostname], &project, paths.home())?;
         assert!(link.status.success());
     }
-    let mut session = Session::spawn(&["open"], &outside, &home)?;
+    let mut session = Session::spawn(&["open"], &outside, paths.home())?;
 
     session.wait_for(SELECT_HINT)?;
     session.press("j")?;
@@ -394,17 +393,16 @@ fn open_picker_lists_served_projects_and_escape_cancels() -> Result<()> {
 
 #[test]
 fn linked_project_uses_full_https_url_and_grouped_list_report() -> Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
+    let (tempdir, paths) = test_home()?;
     let project = tempdir.path().join("acme");
     fs_err::create_dir_all(&project)?;
 
-    let mut link = Session::spawn(&["link", "--hostname", "acme"], &project, &home)?;
+    let mut link = Session::spawn(&["link", "--hostname", "acme"], &project, paths.home())?;
     link.wait_for("Start it with `pv setup`")?;
     assert_eq!(link.wait_for_exit()?, 0);
     assert_screen_snapshot("link_full_https_url", tempdir.path(), &link);
 
-    let mut list = Session::spawn(&["list", "--no-color"], &project, &home)?;
+    let mut list = Session::spawn(&["list", "--no-color"], &project, paths.home())?;
     list.wait_for("1 linked")?;
     assert_eq!(list.wait_for_exit()?, 0);
     assert_screen_snapshot("list_grouped_report", tempdir.path(), &list);
@@ -428,12 +426,11 @@ fn init_yes_reports_written_config_before_detection_details() -> Result<()> {
 
 #[test]
 fn human_output_on_a_real_terminal_is_decorated_and_honors_no_color() -> Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
+    let (tempdir, paths) = test_home()?;
 
-    let mut colored = Session::spawn(&["jobs"], tempdir.path(), &home)?;
+    let mut colored = Session::spawn(&["jobs"], tempdir.path(), paths.home())?;
     colored.wait_for("No recent daemon jobs")?;
-    let mut uncolored = Session::spawn(&["jobs", "--no-color"], tempdir.path(), &home)?;
+    let mut uncolored = Session::spawn(&["jobs", "--no-color"], tempdir.path(), paths.home())?;
     uncolored.wait_for("No recent daemon jobs")?;
 
     assert_eq!(colored.wait_for_exit()?, 0);

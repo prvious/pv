@@ -1,8 +1,9 @@
 use std::process::ExitCode;
 
-use crate::support::{TestEnvironment, acme_project, run_pv, tempdir_settings};
+use crate::support::{TestEnvironment, run_pv, tempdir_settings};
 use camino_tempfile::Utf8TempDir;
 use insta::assert_debug_snapshot;
+use pv_fake::acme_project;
 use state::testing::{project_input, worktree_input};
 use state::{Database, ProjectMode, ProjectRecord, PvPaths};
 

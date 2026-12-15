@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::process::ExitCode;
 
-use crate::support::{TestEnvironment, acme_project, register_project, run_pv};
+use crate::support::{TestEnvironment, register_project, run_pv};
+use pv_fake::acme_project;
 use state::{Database, ResourceTrack, RuntimeObservedStatus, RuntimeSubject};
 
 #[test]

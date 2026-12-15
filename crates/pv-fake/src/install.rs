@@ -2,9 +2,10 @@ use std::io::Write;
 
 use anyhow::{Context, Result, bail};
 use camino::{Utf8Path, Utf8PathBuf};
-use camino_tempfile::NamedUtf8TempFile;
+use camino_tempfile::{NamedUtf8TempFile, Utf8TempDir};
 use platform::GeneratedLocalCa;
 use state::PvPaths;
+use state::testing::test_home;
 
 use crate::events::{Event, read_events};
 use crate::{
@@ -21,6 +22,13 @@ pub fn write_fixture(path: &Utf8Path, content: &str) -> Result<()> {
     file.persist(path)
         .with_context(|| format!("publishing {path}"))?;
     Ok(())
+}
+
+pub fn acme_project(config: &str) -> Result<(Utf8TempDir, PvPaths, Utf8PathBuf)> {
+    let (directory, paths) = test_home()?;
+    let project = directory.path().join("acme");
+    write_fixture(&project.join("pv.yml"), config)?;
+    Ok((directory, paths, project))
 }
 
 /// A minimal Laravel project with Vite and managed resource environment keys.

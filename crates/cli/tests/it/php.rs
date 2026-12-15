@@ -8,7 +8,7 @@ use cli::run_with_environment;
 use config::ProjectConfigFile;
 use insta::{assert_debug_snapshot, assert_snapshot};
 use platform::clock::{self, real};
-use pv_fake::write_fixture;
+use pv_fake::{acme_project, write_fixture};
 use resources::TargetPlatform;
 use resources::testing::{
     manifest_resource, manifest_track, manifest_with_resources, single_track,
@@ -25,7 +25,7 @@ use crate::support::resource_cli::{
     ClosedStderr, ScriptedClient, outside_project, release_path, resource_records,
 };
 use crate::support::start_offline_daemon;
-use crate::support::{ExecCall, TestEnvironment, acme_project, prompts::Step};
+use crate::support::{ExecCall, TestEnvironment, prompts::Step};
 use crate::support::{register_project, register_project_with_mode, run_pv, tempdir_settings};
 
 fn linked_project(config: &str) -> anyhow::Result<(Utf8TempDir, PvPaths, ProjectRecord)> {
