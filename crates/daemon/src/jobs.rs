@@ -1725,44 +1725,19 @@ fn unready_established_resource_projects(
     Ok(failures)
 }
 
-#[cfg(test)]
-async fn complete_managed_resource_reconciliation_with_progress(
-    paths: &PvPaths,
-    name: &crate::reconciliation::ReconciliationScopeComponent,
-    track: &crate::reconciliation::ReconciliationScopeComponent,
-    runtime_catalog: &RuntimeCatalog,
-    progress: DaemonDownloadProgress,
-    phase_log: &ReconciliationPhaseLog,
-) -> Result<JobSuccess, DaemonError> {
-    complete_managed_resource_reconciliation_with_options(
-        paths,
-        name,
-        track,
-        runtime_catalog,
-        progress,
-        phase_log,
-        None,
-    )
-    .await
-}
-
 async fn complete_managed_resource_reconciliation_with_options(
     paths: &PvPaths,
-    name: &crate::reconciliation::ReconciliationScopeComponent,
-    track: &crate::reconciliation::ReconciliationScopeComponent,
+    name: &str,
+    track: &str,
     runtime_catalog: &RuntimeCatalog,
     progress: DaemonDownloadProgress,
     phase_log: &ReconciliationPhaseLog,
     hooks: Option<&DaemonHooks>,
 ) -> Result<JobSuccess, DaemonError> {
-    let dependent_projects = Database::open(paths)?
-        .projects_demanding_managed_resource_track(name.as_str(), track.as_str())?;
-    let strict_failures = unready_established_resource_projects(
-        paths,
-        &dependent_projects,
-        name.as_str(),
-        track.as_str(),
-    )?;
+    let dependent_projects =
+        Database::open(paths)?.projects_demanding_managed_resource_track(name, track)?;
+    let strict_failures =
+        unready_established_resource_projects(paths, &dependent_projects, name, track)?;
     let mut skip_projects: BTreeSet<String> = BTreeSet::new();
     if !strict_failures.is_empty() {
         let mut database = Database::open(paths)?;
@@ -1793,14 +1768,12 @@ async fn complete_managed_resource_reconciliation_with_options(
     finish_project_phase(record_timer, &record_result);
     record_result?;
 
-    let resources_timer = phase_log.start(
-        ReconciliationPhase::Resources,
-        format!("{}:{}", name.as_str(), track.as_str()),
-    );
+    let resources_timer =
+        phase_log.start(ReconciliationPhase::Resources, format!("{name}:{track}"));
     let resources_result = reconcile_persisted_resource_track_for_projects_with_progress(
         paths,
-        name.as_str(),
-        track.as_str(),
+        name,
+        track,
         runtime_catalog,
         &dependent_projects,
         progress.clone().suppressing_operation_phases(),
@@ -1859,11 +1832,10 @@ async fn complete_managed_resource_reconciliation_with_options(
                 source: Box::new(error),
             });
     }
-    let summary =
-        managed_resource_reconciliation_summary(name.as_str(), track.as_str(), &project_report);
+    let summary = managed_resource_reconciliation_summary(name, track, &project_report);
     let mut coverage = vec![JobDiagnosticSubject::Resource {
-        name: name.as_str().to_owned(),
-        track: track.as_str().to_owned(),
+        name: name.to_owned(),
+        track: track.to_owned(),
     }];
     coverage.extend(project_report.successful_project_coverage());
 
@@ -2064,8 +2036,8 @@ async fn complete_reconciliation_job_with_progress_outcome(
             ReconciliationScope::Resource { name, track } => {
                 complete_managed_resource_reconciliation_with_options(
                     paths,
-                    name,
-                    track,
+                    name.as_str(),
+                    track.as_str(),
                     runtime_catalog,
                     progress,
                     &phase_log,
@@ -2076,7 +2048,7 @@ async fn complete_reconciliation_job_with_progress_outcome(
             ReconciliationScope::Project { id } => {
                 complete_project_reconciliation_with_options(
                     paths,
-                    id,
+                    id.as_str(),
                     runtime_catalog,
                     progress,
                     &phase_log,
@@ -2311,31 +2283,9 @@ async fn complete_system_reconciliation_with_progress(
     Ok(JobSuccess { summary, coverage })
 }
 
-#[cfg(test)]
-async fn complete_project_reconciliation_with_progress(
-    paths: &PvPaths,
-    gateway_listeners: &GatewayListenerHolder,
-    id: &crate::reconciliation::ReconciliationScopeComponent,
-    runtime_catalog: &RuntimeCatalog,
-    progress: DaemonDownloadProgress,
-    phase_log: &ReconciliationPhaseLog,
-    failure_subject: &mut Option<JobDiagnosticSubject>,
-) -> Result<JobSuccess, DaemonError> {
-    complete_project_reconciliation_with_options(
-        paths,
-        id,
-        runtime_catalog,
-        progress,
-        phase_log,
-        failure_subject,
-        ReconciliationJobOptions::new(gateway_listeners),
-    )
-    .await
-}
-
 async fn complete_project_reconciliation_with_options(
     paths: &PvPaths,
-    id: &crate::reconciliation::ReconciliationScopeComponent,
+    id: &str,
     runtime_catalog: &RuntimeCatalog,
     progress: DaemonDownloadProgress,
     phase_log: &ReconciliationPhaseLog,
@@ -2345,7 +2295,7 @@ async fn complete_project_reconciliation_with_options(
     let gateway_listeners = options.gateway_listeners;
     let project_result = reconcile_project_env_and_missing_resources_with_progress(
         paths,
-        id.as_str(),
+        id,
         runtime_catalog,
         progress.clone(),
         phase_log,
@@ -2370,13 +2320,9 @@ async fn complete_project_reconciliation_with_options(
             };
         }
     };
-    let gateway_outcome = reconcile_project_gateway_runtimes_with_phase_log(
-        paths,
-        gateway_listeners,
-        id.as_str(),
-        phase_log,
-    )
-    .await?;
+    let gateway_outcome =
+        reconcile_project_gateway_runtimes_with_phase_log(paths, gateway_listeners, id, phase_log)
+            .await?;
     let (gateway_summary, gateway_evaluated) = match gateway_outcome {
         ProjectGatewayReconciliationOutcome::Reconciled {
             summary,
@@ -2400,9 +2346,7 @@ async fn complete_project_reconciliation_with_options(
     } else {
         format!("{}; {gateway_summary}", project_env_summary.as_str())
     };
-    let mut coverage = vec![JobDiagnosticSubject::Project {
-        id: id.as_str().to_owned(),
-    }];
+    let mut coverage = vec![JobDiagnosticSubject::Project { id: id.to_owned() }];
     if gateway_evaluated {
         coverage.push(JobDiagnosticSubject::GatewayRuntime);
     }
@@ -2964,10 +2908,14 @@ mod tests {
         ProjectPhpRuntimeInput, ProjectReconciliationStateInput, PvPaths, ResourceAllocationInput,
         RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock,
     };
-    use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf, duplex};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, ReadBuf, duplex};
     #[cfg(target_os = "macos")]
     use tokio::net::UnixStream;
-    use tokio::sync::{mpsc::channel, oneshot, watch};
+    use tokio::sync::{
+        mpsc::{Sender, channel},
+        oneshot, watch,
+    };
+    use tokio::task::JoinHandle;
 
     use crate::artifact_fixture::{TestArtifact, manifest, manifest_artifact, write_stub};
     use crate::gateway::reconcile_gateway_runtimes;
@@ -2978,9 +2926,10 @@ mod tests {
     use super::{
         DaemonDownloadProgress, FOREGROUND_JOB_HEARTBEAT_INTERVAL, FOREGROUND_JOB_PROGRESS_BUFFER,
         FOREGROUND_JOB_STREAM_WRITE_TIMEOUT, ForegroundJob, ForegroundJobEvent, ForegroundOptions,
-        ReconciliationJobOptions, RuntimeCatalog, SystemProjectReconciliationReport,
-        abandon_reconciliation_job, complete_managed_resource_reconciliation_with_progress,
-        complete_project_reconciliation_with_progress, complete_reconciliation_job_with_progress,
+        JobSuccess, ReconciliationJobOptions, RuntimeCatalog, StreamedJobCompletion,
+        SystemProjectReconciliationReport, abandon_reconciliation_job,
+        complete_managed_resource_reconciliation_with_options,
+        complete_project_reconciliation_with_options, complete_reconciliation_job_with_progress,
         complete_system_reconciliation_with_progress, complete_update_job,
         completed_system_reconciliation_coverage, discover_system_project_demand,
         enqueue_foreground_reconciliation_job, enqueue_reconciliation_job,
@@ -2998,7 +2947,8 @@ mod tests {
     use crate::reconciliation::{
         EnqueueResult, ReconciliationJobTiming, ReconciliationQueue, ReconciliationScope,
     };
-    use crate::{DaemonError, ProcessSupervisor};
+    use crate::structured_log::{ReconciliationPhase, ReconciliationPhaseLog};
+    use crate::{DaemonError, GatewayListenerHolder, ProcessSupervisor};
 
     const OFFLINE_TEST_MANIFEST_URL: &str = "https://127.0.0.1:9/manifest.json";
     const CADDY_TEST_TRACK: &str = "2";
@@ -3152,25 +3102,11 @@ mod tests {
             .link_project(project_input(&uncertain_path, "uncertain.test", None))?
             .project;
         drop(database);
-        let scope = ReconciliationScope::project(project.id.clone())?;
-        let ReconciliationScope::Project { id } = &scope else {
-            return Err(anyhow::anyhow!("expected Project scope"));
-        };
-        let phase_log = crate::structured_log::ReconciliationPhaseLog::new(
-            &paths,
-            "resource-only-project-test",
-            "reconcile",
-            &scope.to_string(),
-        );
-
-        let completed = complete_project_reconciliation_with_progress(
+        let completed = reconcile_linked_project(
             &paths,
             &gateway_listeners,
-            id,
-            &RuntimeCatalog::production()?,
-            super::DaemonDownloadProgress::default(),
-            &phase_log,
-            &mut None,
+            &project.id,
+            "resource-only-project-test",
         )
         .await?;
 
@@ -3228,24 +3164,11 @@ mod tests {
         )?;
         drop(database);
 
-        let scope = ReconciliationScope::project(project.id.clone())?;
-        let ReconciliationScope::Project { id } = &scope else {
-            return Err(anyhow::anyhow!("expected Project scope"));
-        };
-        let phase_log = crate::structured_log::ReconciliationPhaseLog::new(
-            &paths,
-            "targeted-skip-gateway-test",
-            "reconcile",
-            &scope.to_string(),
-        );
-        let completed = complete_project_reconciliation_with_progress(
+        let completed = reconcile_linked_project(
             &paths,
             &gateway_listeners,
-            id,
-            &RuntimeCatalog::production()?,
-            super::DaemonDownloadProgress::default(),
-            &phase_log,
-            &mut None,
+            &project.id,
+            "targeted-skip-gateway-test",
         )
         .await?;
 
@@ -3274,11 +3197,11 @@ mod tests {
             Some("previous gateway failure"),
         )?;
         drop(database);
-        let failed_probe_phase_log = crate::structured_log::ReconciliationPhaseLog::new(
+        let failed_probe_phase_log = ReconciliationPhaseLog::new(
             &paths,
             "targeted-skip-gateway-failed-probe",
             "reconcile",
-            &scope.to_string(),
+            &format!("project:{}", project.id),
         );
         let outcome = crate::gateway::reconcile_project_gateway_runtimes_with_phase_log(
             &paths,
@@ -3340,25 +3263,11 @@ mod tests {
         )?;
         seed_installed_caddy(&paths)?;
         let mut caddy_guard = RuntimeGuard::new(&paths)?;
-        let scope = ReconciliationScope::project(target.id.clone())?;
-        let ReconciliationScope::Project { id } = &scope else {
-            return Err(anyhow::anyhow!("expected Project scope"));
-        };
-        let phase_log = crate::structured_log::ReconciliationPhaseLog::new(
-            &paths,
-            "project-system-promotion-test",
-            "reconcile",
-            &scope.to_string(),
-        );
-
-        let completed = complete_project_reconciliation_with_progress(
+        let completed = reconcile_linked_project(
             &paths,
             &gateway_listeners,
-            id,
-            &RuntimeCatalog::production()?,
-            super::DaemonDownloadProgress::default(),
-            &phase_log,
-            &mut None,
+            &target.id,
+            "project-system-promotion-test",
         )
         .await?;
         let database = Database::open(&paths)?;
@@ -3483,26 +3392,9 @@ mod tests {
     MAIL_HOST: "${smtp_host}"
 "#,
         )?;
-        let scope = ReconciliationScope::resource("mailpit", MAILPIT_TEST_TRACK)?;
-        let ReconciliationScope::Resource { name, track } = &scope else {
-            return Err(anyhow::anyhow!("expected resource reconciliation scope"));
-        };
         let catalog = RuntimeCatalog::without_adapters()?;
-        let phase_log = crate::structured_log::ReconciliationPhaseLog::new(
-            &paths,
-            "targeted-resource-partial",
-            "reconcile",
-            &scope.to_string(),
-        );
-        let partial = complete_managed_resource_reconciliation_with_progress(
-            &paths,
-            name,
-            track,
-            &catalog,
-            super::DaemonDownloadProgress::default(),
-            &phase_log,
-        )
-        .await?;
+
+        let partial = reconcile_mailpit(&paths, &catalog, "targeted-resource-partial").await?;
         let database = Database::open(&paths)?;
         let partial_statuses = projects
             .iter()
@@ -3605,21 +3497,8 @@ mod tests {
             allocation_statuses,
             state::fs::read_to_string(&projects[1].path.join(".env"))?,
         );
-        let phase_log = crate::structured_log::ReconciliationPhaseLog::new(
-            &paths,
-            "targeted-resource-success",
-            "reconcile",
-            &scope.to_string(),
-        );
-        let success = complete_managed_resource_reconciliation_with_progress(
-            &paths,
-            name,
-            track,
-            &catalog,
-            super::DaemonDownloadProgress::default(),
-            &phase_log,
-        )
-        .await?;
+
+        let success = reconcile_mailpit(&paths, &catalog, "targeted-resource-success").await?;
         let database = Database::open(&paths)?;
         let success_statuses = projects
             .iter()
@@ -3759,28 +3638,11 @@ mod tests {
             }
             let catalog =
                 crate::managed_resources::fake_unready_runtime_catalog(OFFLINE_TEST_MANIFEST_URL)?;
-            platform::clock::install_fake_for_test().advance_when_waiting_in_background(
+            clock::install_fake_for_test().advance_when_waiting_in_background(
                 &crate::managed_resources::RESOURCE_STARTUP_TIMEOUT,
             );
-            let scope = ReconciliationScope::resource("mailpit", MAILPIT_TEST_TRACK)?;
-            let ReconciliationScope::Resource { name, track } = &scope else {
-                return Err(anyhow::anyhow!("expected resource scope"));
-            };
-            let phase_log = crate::structured_log::ReconciliationPhaseLog::new(
-                &paths,
-                "fatal-track",
-                "reconcile",
-                &scope.to_string(),
-            );
-            let result = complete_managed_resource_reconciliation_with_progress(
-                &paths,
-                name,
-                track,
-                &catalog,
-                super::DaemonDownloadProgress::default(),
-                &phase_log,
-            )
-            .await;
+
+            let result = reconcile_mailpit(&paths, &catalog, "fatal-track").await;
             let observations = projects
                 .iter()
                 .map(|project| database.project_env_observed_state(&project.id))
@@ -4018,29 +3880,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn targeted_resource_scope_refuses_unapplied_php_identity() -> anyhow::Result<()> {
-        for (php_config, applied) in [
-            ("php: \"8.5\"\n", true),
-            ("php: latest\n", true),
-            ("php: \"8.4\"\n", false),
-            ("php:\n  version: \"8.5\"\n  extensions: [redis]\n", false),
-            ("", false),
+    async fn targeted_resource_scope_requires_applied_php() -> anyhow::Result<()> {
+        let resource_only = ProjectMode::ResourceOnly;
+        let served = ProjectMode::Served;
+        for (mode, php_config, installed, ready) in [
+            (resource_only, "php: \"8.5\"\n", false, true),
+            (resource_only, "php: latest\n", false, true),
+            (resource_only, "php: \"8.4\"\n", false, false),
+            (
+                resource_only,
+                "php:\n  version: \"8.5\"\n  extensions: [redis]\n",
+                false,
+                false,
+            ),
+            (resource_only, "", false, false),
+            (served, "php: \"8.5\"\n", false, false),
+            (served, "php: \"8.5\"\n", true, true),
         ] {
             let tempdir = tempdir()?;
             let paths = PvPaths::for_home(tempdir.path().join("home"));
             let project_path = tempdir.path().join("project");
             let config_path = project_path.join("pv.yml");
+            let serving = if mode == resource_only {
+                "serve: false\n"
+            } else {
+                ""
+            };
             write_fixture(
                 &config_path,
                 &format!(
-                    "serve: false\n{php_config}mailpit:\n  version: \"1.0\"\n  env:\n    MAIL_HOST: \"${{smtp_host}}\"\n"
+                    "{serving}{php_config}mailpit:\n  version: \"1.0\"\n  env:\n    MAIL_HOST: \"${{smtp_host}}\"\n"
                 ),
             )?;
             let mut database = Database::open(&paths)?;
             let project = database
                 .link_project_with_mode(
-                    project_input(&project_path, "project.test", Some("8.5")),
-                    ProjectMode::ResourceOnly,
+                    project_input(&project_path, "project.test", Some(PHP_TEST_TRACK)),
+                    mode,
                 )?
                 .project;
             database.replace_project_managed_resources(
@@ -4050,6 +3926,36 @@ mod tests {
                     track: "1.0".to_owned(),
                 }],
             )?;
+
+            if mode == served {
+                database.replace_project_php_runtime(
+                    &project.id,
+                    Some(&ProjectPhpRuntimeInput {
+                        track: PHP_TEST_TRACK.to_owned(),
+                        requested_extensions: Vec::new(),
+                        loaded_extensions: Vec::new(),
+                        ignored_extensions: Vec::new(),
+                    }),
+                )?;
+                if installed {
+                    database.record_managed_resource_track_installed(
+                        "php",
+                        PHP_TEST_TRACK,
+                        PHP_TEST_ARTIFACT_VERSION,
+                        &paths
+                            .resources()
+                            .join("php/8.5/releases")
+                            .join(PHP_TEST_ARTIFACT_VERSION),
+                    )?;
+                }
+            } else {
+                database.record_project_env_observed_snapshot(
+                    &project.id,
+                    ProjectEnvObservedStatus::Failed,
+                    Some("previous PHP application failed"),
+                    &[],
+                )?;
+            }
             database.record_managed_resource_track_env_context(
                 "mailpit",
                 "1.0",
@@ -4063,17 +3969,11 @@ mod tests {
                 RuntimeObservedStatus::Running,
                 Some("fixture mailpit readiness diagnostic"),
             )?;
-            database.record_project_env_observed_snapshot(
-                &project.id,
-                ProjectEnvObservedStatus::Failed,
-                Some("previous PHP application failed"),
-                &[],
-            )?;
             let previous_env = "USER_VALUE=kept\n";
             write_fixture(&project.path.join(".env"), previous_env)?;
             let result =
                 reconcile_project_env_from_persisted_state(&paths, &mut database, &project.id);
-            if applied {
+            if ready {
                 assert!(result.is_ok(), "{result:?}");
             } else {
                 assert!(
@@ -4085,178 +3985,40 @@ mod tests {
                 );
             }
             let catalog = RuntimeCatalog::without_adapters()?;
-            let scope = ReconciliationScope::resource("mailpit", "1.0")?;
-            let ReconciliationScope::Resource { name, track } = &scope else {
-                return Err(anyhow::anyhow!("expected resource scope"));
-            };
-            let phase_log = crate::structured_log::ReconciliationPhaseLog::new(
-                &paths,
-                "php-dependency",
-                "reconcile",
-                &scope.to_string(),
-            );
-            let completion = complete_managed_resource_reconciliation_with_progress(
-                &paths,
-                name,
-                track,
-                &catalog,
-                super::DaemonDownloadProgress::default(),
-                &phase_log,
-            )
-            .await?;
+
+            let completion = reconcile_mailpit(&paths, &catalog, "php-dependency").await?;
             assert_eq!(
                 completion
                     .coverage
                     .contains(&JobDiagnosticSubject::Project {
                         id: project.id.clone()
                     }),
-                applied
+                ready,
+                "{mode:?} {php_config:?}, installed={installed}"
             );
             let observed = database
                 .project_env_observed_state(&project.id)?
                 .ok_or_else(|| anyhow::anyhow!("expected Project observation"))?;
             assert_eq!(
                 observed.status,
-                if applied {
+                if ready {
                     ProjectEnvObservedStatus::Rendered
                 } else {
                     ProjectEnvObservedStatus::Failed
                 }
             );
-            assert_eq!(
-                database
-                    .project_by_id(&project.id)?
-                    .map(|project| project.php_runtime),
-                Some(project.php_runtime)
-            );
-            if !applied {
+
+            if mode == resource_only {
                 assert_eq!(
-                    state::fs::read_to_string(&project.path.join(".env"))?,
-                    previous_env
+                    database
+                        .project_by_id(&project.id)?
+                        .map(|project| project.php_runtime),
+                    Some(project.php_runtime)
                 );
             }
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn targeted_resource_scope_refuses_served_project_without_installed_php()
-    -> anyhow::Result<()> {
-        for installed in [false, true] {
-            let tempdir = tempdir()?;
-            let paths = PvPaths::for_home(tempdir.path().join("home"));
-            let project_path = tempdir.path().join("project");
-            let config_path = project_path.join("pv.yml");
-            write_fixture(
-                &config_path,
-                "php: \"8.5\"\nmailpit:\n  version: \"1.0\"\n  env:\n    MAIL_HOST: \"${smtp_host}\"\n",
-            )?;
-            let mut database = Database::open(&paths)?;
-            let project = database
-                .link_project(project_input(
-                    &project_path,
-                    "project.test",
-                    Some(PHP_TEST_TRACK),
-                ))?
-                .project;
-            database.replace_project_managed_resources(
-                &project.id,
-                &[ProjectManagedResourceInput {
-                    resource_name: "mailpit".to_owned(),
-                    track: MAILPIT_TEST_TRACK.to_owned(),
-                }],
-            )?;
-            database.replace_project_php_runtime(
-                &project.id,
-                Some(&ProjectPhpRuntimeInput {
-                    track: PHP_TEST_TRACK.to_owned(),
-                    requested_extensions: Vec::new(),
-                    loaded_extensions: Vec::new(),
-                    ignored_extensions: Vec::new(),
-                }),
-            )?;
-            if installed {
-                database.record_managed_resource_track_installed(
-                    "php",
-                    PHP_TEST_TRACK,
-                    PHP_TEST_ARTIFACT_VERSION,
-                    &paths
-                        .resources()
-                        .join("php/8.5/releases")
-                        .join(PHP_TEST_ARTIFACT_VERSION),
-                )?;
-            }
-            database.record_managed_resource_track_env_context(
-                "mailpit",
-                MAILPIT_TEST_TRACK,
-                &BTreeMap::from([("smtp_host".to_owned(), "127.0.0.1".to_owned())]),
-            )?;
-            database.record_runtime_observed_snapshot(
-                RuntimeSubject::Resource {
-                    name: "mailpit".to_owned(),
-                    track: MAILPIT_TEST_TRACK.to_owned(),
-                },
-                RuntimeObservedStatus::Running,
-                Some("fixture mailpit readiness diagnostic"),
-            )?;
-            let previous_env = "USER_VALUE=kept\n";
-            write_fixture(&project.path.join(".env"), previous_env)?;
-
-            let result =
-                reconcile_project_env_from_persisted_state(&paths, &mut database, &project.id);
-            if installed {
-                assert!(result.is_ok(), "{result:?}");
-            } else {
-                assert!(
-                    matches!(
-                        result,
-                        Err(DaemonError::ProjectEnvDependenciesNotApplied { .. })
-                    ),
-                    "{result:?}"
-                );
-            }
-
-            let catalog = RuntimeCatalog::without_adapters()?;
-            let scope = ReconciliationScope::resource("mailpit", MAILPIT_TEST_TRACK)?;
-            let ReconciliationScope::Resource { name, track } = &scope else {
-                return Err(anyhow::anyhow!("expected resource scope"));
-            };
-            let phase_log = crate::structured_log::ReconciliationPhaseLog::new(
-                &paths,
-                "installed-php",
-                "reconcile",
-                &scope.to_string(),
-            );
-            let completion = complete_managed_resource_reconciliation_with_progress(
-                &paths,
-                name,
-                track,
-                &catalog,
-                super::DaemonDownloadProgress::default(),
-                &phase_log,
-            )
-            .await?;
-            assert_eq!(
-                completion
-                    .coverage
-                    .contains(&JobDiagnosticSubject::Project {
-                        id: project.id.clone()
-                    }),
-                installed
-            );
-            assert_eq!(
-                database
-                    .project_env_observed_state(&project.id)?
-                    .map(|observed| observed.status),
-                Some(if installed {
-                    ProjectEnvObservedStatus::Rendered
-                } else {
-                    ProjectEnvObservedStatus::Failed
-                })
-            );
             assert_eq!(
                 state::fs::read_to_string(&project.path.join(".env"))?,
-                if installed {
+                if ready {
                     "USER_VALUE=kept\n# >>> PV MANAGED\nMAIL_HOST=127.0.0.1\n# <<< PV MANAGED\n"
                 } else {
                     previous_env
@@ -4337,16 +4099,7 @@ mod tests {
                 )?;
             }
             let catalog = RuntimeCatalog::without_adapters()?;
-            let scope = ReconciliationScope::resource("mailpit", "1.0")?;
-            let ReconciliationScope::Resource { name, track } = &scope else {
-                return Err(anyhow::anyhow!("expected resource scope"));
-            };
-            let phase_log = crate::structured_log::ReconciliationPhaseLog::new(
-                &paths,
-                "dependency-readiness",
-                "reconcile",
-                &scope.to_string(),
-            );
+
             let previous_env =
                 "USER_VALUE=kept\n# >>> PV MANAGED\nMAIL_HOST=previous\n# <<< PV MANAGED\n";
             for (status, status_name) in [
@@ -4400,15 +4153,8 @@ mod tests {
                     &mut Database::open(&paths)?,
                     &project.id,
                 );
-                let completion = complete_managed_resource_reconciliation_with_progress(
-                    &paths,
-                    name,
-                    track,
-                    &catalog,
-                    super::DaemonDownloadProgress::default(),
-                    &phase_log,
-                )
-                .await?;
+                let completion =
+                    reconcile_mailpit(&paths, &catalog, "dependency-readiness").await?;
                 let healthy = status == Some(RuntimeObservedStatus::Running);
                 let correct_result = match (&result, status) {
                     (
@@ -4737,13 +4483,6 @@ mod tests {
             } else {
                 "system-late-project-test".to_owned()
             };
-            let phase_log = crate::structured_log::ReconciliationPhaseLog::new(
-                &paths,
-                &job_id,
-                "reconcile",
-                "system",
-            );
-            let progress = super::DaemonDownloadProgress::default();
             let mut streamed_error = None;
             let result = if fail_env {
                 let (client, daemon) = duplex(64 * 1024);
@@ -4778,16 +4517,9 @@ mod tests {
                 assert_eq!(streamed_error, job.error);
                 Ok(())
             } else {
-                complete_system_reconciliation_with_progress(
-                    &paths,
-                    &catalog,
-                    progress,
-                    &phase_log,
-                    ReconciliationJobOptions::new(&gateway_listeners),
-                    None,
-                )
-                .await
-                .map(|_| ())
+                reconcile_system(&paths, &gateway_listeners, &catalog, &job_id)
+                    .await
+                    .map(|_| ())
             };
             let database = Database::open(&paths)?;
             assert!(
@@ -5059,19 +4791,11 @@ mod tests {
             },
         )?;
 
-        let phase_log = crate::structured_log::ReconciliationPhaseLog::new(
+        reconcile_system(
             &paths,
-            "system-demand-discovery-test",
-            "reconcile",
-            "system",
-        );
-        complete_system_reconciliation_with_progress(
-            &paths,
+            &gateway_listeners,
             &catalog,
-            super::DaemonDownloadProgress::default(),
-            &phase_log,
-            ReconciliationJobOptions::new(&gateway_listeners),
-            None,
+            "system-demand-discovery-test",
         )
         .await?;
 
@@ -5162,20 +4886,11 @@ mod tests {
                 archives: BTreeMap::new(),
             },
         )?;
-        let phase_log = crate::structured_log::ReconciliationPhaseLog::new(
+        let result = reconcile_system(
             &paths,
-            "system-install-failure-test",
-            "reconcile",
-            "system",
-        );
-
-        let result = complete_system_reconciliation_with_progress(
-            &paths,
+            &gateway_listeners,
             &catalog,
-            super::DaemonDownloadProgress::default(),
-            &phase_log,
-            ReconciliationJobOptions::new(&gateway_listeners),
-            None,
+            "system-install-failure-test",
         )
         .await;
 
@@ -5301,19 +5016,11 @@ mod tests {
             )?;
             Database::open(&paths)?.link_project(project_input(&ready_path, "ready.test", None))?;
             write_fixture(&config_path, &config.replace("1.0", "1.1"))?;
-            let phase_log = crate::structured_log::ReconciliationPhaseLog::new(
+            let result = reconcile_system(
                 &paths,
-                "system-replacement-failure-test",
-                "reconcile",
-                "system",
-            );
-            let result = complete_system_reconciliation_with_progress(
-                &paths,
+                &gateway_listeners,
                 &catalog,
-                super::DaemonDownloadProgress::default(),
-                &phase_log,
-                ReconciliationJobOptions::new(&gateway_listeners),
-                None,
+                "system-replacement-failure-test",
             )
             .await;
             let database = Database::open(&paths)?;
@@ -5452,23 +5159,9 @@ mod tests {
                 },
             )?;
             let job_id = "system-recovered-download-test";
-            let phase_log = crate::structured_log::ReconciliationPhaseLog::new(
-                &paths,
-                job_id,
-                "reconcile",
-                "system",
-            );
-            let progress = super::DaemonDownloadProgress::default();
-            let result = complete_system_reconciliation_with_progress(
-                &paths,
-                &catalog,
-                progress,
-                &phase_log,
-                ReconciliationJobOptions::new(&gateway_listeners),
-                None,
-            )
-            .await
-            .map(|_| ());
+            let result = reconcile_system(&paths, &gateway_listeners, &catalog, job_id)
+                .await
+                .map(|_| ());
             if download_failures == 1 {
                 // The retry is a second timed Resources phase that runs before Project Apply,
                 // and it suppresses nested operation records so artifact work is counted only
@@ -5602,20 +5295,11 @@ mod tests {
                     },
                 },
             )?;
-            let phase_log = crate::structured_log::ReconciliationPhaseLog::new(
+            let result = reconcile_system(
                 &paths,
-                "system-current-demand-test",
-                "reconcile",
-                "system",
-            );
-            let progress = super::DaemonDownloadProgress::default();
-            let result = complete_system_reconciliation_with_progress(
-                &paths,
+                &gateway_listeners,
                 &catalog,
-                progress,
-                &phase_log,
-                ReconciliationJobOptions::new(&gateway_listeners),
-                None,
+                "system-current-demand-test",
             )
             .await
             .map(|_| ());
@@ -5705,7 +5389,7 @@ mod tests {
             &paths,
             &catalog,
             None,
-            &super::DaemonDownloadProgress::default(),
+            &DaemonDownloadProgress::default(),
         );
 
         assert!(
@@ -5766,22 +5450,7 @@ mod tests {
                 },
             )?;
             let job_id = "system-cleanup-failure-test";
-            let phase_log = crate::structured_log::ReconciliationPhaseLog::new(
-                &paths,
-                job_id,
-                "reconcile",
-                "system",
-            );
-
-            let result = complete_system_reconciliation_with_progress(
-                &paths,
-                &catalog,
-                super::DaemonDownloadProgress::default(),
-                &phase_log,
-                ReconciliationJobOptions::new(&gateway_listeners),
-                None,
-            )
-            .await;
+            let result = reconcile_system(&paths, &gateway_listeners, &catalog, job_id).await;
 
             let error = result
                 .err()
@@ -7296,36 +6965,68 @@ mod tests {
         Ok("job done".to_owned())
     }
 
+    fn download_progress_event() -> ForegroundJobEvent {
+        ForegroundJobEvent::DownloadProgress {
+            resource: "redis".to_string(),
+            track: "8.8".to_string(),
+            artifact_version: "8.8.1-pv1".to_string(),
+            downloaded_bytes: 42,
+            total_bytes: 100,
+        }
+    }
+
+    struct StreamingJob {
+        events: Sender<ForegroundJobEvent>,
+        phases: watch::Sender<Vec<ReconciliationPhase>>,
+        finish: oneshot::Sender<()>,
+        task: JoinHandle<StreamedJobCompletion<Result<String, DaemonError>>>,
+    }
+
+    impl StreamingJob {
+        fn start(server: DuplexStream) -> Self {
+            let (events, event_receiver) = channel(FOREGROUND_JOB_PROGRESS_BUFFER);
+            let (phases, phase_receiver) = watch::channel(Vec::new());
+            let (finish, finish_receiver) = oneshot::channel();
+            let task = tokio::spawn(async move {
+                stream_progress(
+                    &mut protocol::transport(server),
+                    "job_1",
+                    "job still running",
+                    held_completion(finish_receiver),
+                    event_receiver,
+                    phase_receiver,
+                )
+                .await
+            });
+            Self {
+                events,
+                phases,
+                finish,
+                task,
+            }
+        }
+
+        fn phase(&self, phase: ReconciliationPhase) {
+            self.phases.send_modify(|phases| phases.push(phase));
+        }
+
+        async fn complete(mut self) -> anyhow::Result<bool> {
+            self.finish.send(()).expect("completion task dropped");
+            let outcome = real::timeout(Duration::from_millis(300), &mut self.task).await;
+            if outcome.is_err() {
+                self.task.abort();
+            }
+            let completion = outcome??;
+            assert_eq!(completion.result?, "job done");
+            Ok(completion.transport_is_open)
+        }
+    }
+
     #[tokio::test]
     async fn streamed_job_writes_download_progress_events() -> anyhow::Result<()> {
         let (client, server) = duplex(1024);
-        let mut writer = protocol::transport(server);
-        let (event_sender, event_receiver) = channel(FOREGROUND_JOB_PROGRESS_BUFFER);
-        let (_phase_sender, phase_receiver) = watch::channel(Vec::new());
-        let (finish_sender, finish_receiver) = oneshot::channel::<()>();
-        let task = tokio::spawn(async move {
-            stream_progress(
-                &mut writer,
-                "job_1",
-                "job still running",
-                held_completion(finish_receiver),
-                event_receiver,
-                phase_receiver,
-            )
-            .await
-        });
-
-        event_sender
-            .send(ForegroundJobEvent::DownloadProgress {
-                resource: "redis".to_string(),
-                track: "8.8".to_string(),
-                artifact_version: "8.8.1-pv1".to_string(),
-                downloaded_bytes: 42,
-                total_bytes: 100,
-            })
-            .await
-            .map_err(|_error| anyhow::anyhow!("progress receiver dropped"))?;
-
+        let job = StreamingJob::start(server);
+        job.events.send(download_progress_event()).await?;
         let mut reader = protocol::transport(client);
         let line = real::timeout(Duration::from_millis(100), reader.next())
             .await?
@@ -7345,44 +7046,22 @@ mod tests {
             })
         );
 
-        finish_sender
-            .send(())
-            .map_err(|_error| anyhow::anyhow!("completion task dropped"))?;
-        assert_eq!(task.await?.result?, "job done");
-
+        assert!(job.complete().await?);
         Ok(())
     }
 
     #[tokio::test]
     async fn streamed_job_writes_ordered_phases_and_heartbeat() -> anyhow::Result<()> {
-        let clock = platform::clock::install_fake_for_test();
+        let clock = clock::install_fake_for_test();
         let (client, server) = duplex(1024);
-        let mut writer = protocol::transport(server);
-        let (_event_sender, event_receiver) = channel(FOREGROUND_JOB_PROGRESS_BUFFER);
-        let (phase_sender, phase_receiver) = watch::channel(Vec::new());
-        let (finish_sender, finish_receiver) = oneshot::channel::<()>();
-        let task = tokio::spawn(async move {
-            stream_progress(
-                &mut writer,
-                "job_1",
-                "job still running",
-                held_completion(finish_receiver),
-                event_receiver,
-                phase_receiver,
-            )
-            .await
-        });
+        let job = StreamingJob::start(server);
         let mut reader = protocol::transport(client);
 
-        phase_sender.send_modify(|phases| {
-            phases.push(crate::structured_log::ReconciliationPhase::DemandDiscovery);
-        });
+        job.phase(ReconciliationPhase::DemandDiscovery);
         let discovery = real::timeout(Duration::from_millis(100), reader.next())
             .await?
             .ok_or_else(|| anyhow::anyhow!("missing demand discovery phase"))??;
-        phase_sender.send_modify(|phases| {
-            phases.push(crate::structured_log::ReconciliationPhase::Resources);
-        });
+        job.phase(ReconciliationPhase::Resources);
         let resources = real::timeout(Duration::from_millis(100), reader.next())
             .await?
             .ok_or_else(|| anyhow::anyhow!("missing resources phase"))??;
@@ -7417,11 +7096,7 @@ mod tests {
             ]
         );
 
-        finish_sender
-            .send(())
-            .map_err(|_error| anyhow::anyhow!("completion task dropped"))?;
-        assert_eq!(task.await?.result?, "job done");
-
+        assert!(job.complete().await?);
         Ok(())
     }
 
@@ -7433,9 +7108,9 @@ mod tests {
         let (phase_sender, phase_receiver) = watch::channel(Vec::new());
         phase_sender.send_modify(|phases| {
             phases.extend([
-                crate::structured_log::ReconciliationPhase::DemandDiscovery,
-                crate::structured_log::ReconciliationPhase::Resources,
-                crate::structured_log::ReconciliationPhase::Finalization,
+                ReconciliationPhase::DemandDiscovery,
+                ReconciliationPhase::Resources,
+                ReconciliationPhase::Finalization,
             ]);
         });
 
@@ -7500,7 +7175,7 @@ mod tests {
         }
         let (phase_sender, phase_receiver) = watch::channel(Vec::new());
         phase_sender.send_modify(|phases| {
-            phases.push(crate::structured_log::ReconciliationPhase::Install);
+            phases.push(ReconciliationPhase::Install);
         });
         let (finish_sender, finish_receiver) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
@@ -7544,141 +7219,51 @@ mod tests {
         Ok(())
     }
 
+    // A one-byte pipe cannot hold a full event. Seeing its first byte proves that
+    // the writer reached the pipe, and leaving the rest unread keeps it blocked.
+    async fn wait_for_blocked_write(client: &mut DuplexStream) -> anyhow::Result<()> {
+        real::timeout(Duration::from_secs(1), client.read_u8()).await??;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn streamed_job_completion_wins_when_heartbeat_write_blocks() -> anyhow::Result<()> {
-        let clock = platform::clock::install_fake_for_test();
-        let (blocked_write_sender, blocked_write_receiver) = oneshot::channel();
-        let mut writer = protocol::transport(InitiallyWritableStream::with_blocked_write_signal(
-            0,
-            blocked_write_sender,
-        ));
-        let (finish_sender, finish_receiver) = oneshot::channel::<()>();
-        let mut task = tokio::spawn(async move {
-            let (_sender, events) = channel(1);
-            let (_phase_sender, phases) = watch::channel(Vec::new());
-            stream_progress(
-                &mut writer,
-                "job_1",
-                "job still running",
-                held_completion(finish_receiver),
-                events,
-                phases,
-            )
-            .await
-        });
-
+        let clock = clock::install_fake_for_test();
+        let (mut client, server) = duplex(1);
+        let job = StreamingJob::start(server);
         clock
             .advance_when_waiting(&FOREGROUND_JOB_HEARTBEAT_INTERVAL)
             .await?;
-        real::timeout(Duration::from_millis(100), blocked_write_receiver)
-            .await?
-            .map_err(|_error| anyhow::anyhow!("heartbeat writer dropped"))?;
-        finish_sender
-            .send(())
-            .map_err(|_error| anyhow::anyhow!("completion task dropped"))?;
-        let outcome = real::timeout(Duration::from_millis(300), &mut task).await;
-        if outcome.is_err() {
-            task.abort();
-        }
-        assert_eq!(outcome??.result?, "job done");
-
+        wait_for_blocked_write(&mut client).await?;
+        assert!(job.complete().await?);
         Ok(())
     }
 
     #[tokio::test]
     async fn streamed_job_completion_wins_when_download_progress_write_blocks() -> anyhow::Result<()>
     {
-        let (blocked_write_sender, blocked_write_receiver) = oneshot::channel();
-        let mut writer = protocol::transport(InitiallyWritableStream::with_blocked_write_signal(
-            0,
-            blocked_write_sender,
-        ));
-        let (event_sender, event_receiver) = channel(FOREGROUND_JOB_PROGRESS_BUFFER);
-        let (phase_sender, phase_receiver) = watch::channel(Vec::new());
-        let (finish_sender, finish_receiver) = oneshot::channel::<()>();
-        let mut task = tokio::spawn(async move {
-            stream_progress(
-                &mut writer,
-                "job_1",
-                "job still running",
-                held_completion(finish_receiver),
-                event_receiver,
-                phase_receiver,
-            )
-            .await
-        });
-
-        event_sender
-            .send(ForegroundJobEvent::DownloadProgress {
-                resource: "redis".to_string(),
-                track: "8.8".to_string(),
-                artifact_version: "8.8.1-pv1".to_string(),
-                downloaded_bytes: 42,
-                total_bytes: 100,
-            })
-            .await
-            .map_err(|_error| anyhow::anyhow!("progress receiver dropped"))?;
-        real::timeout(Duration::from_millis(100), blocked_write_receiver)
-            .await?
-            .map_err(|_error| anyhow::anyhow!("progress writer dropped"))?;
-        phase_sender.send_modify(|phases| {
-            phases.push(crate::structured_log::ReconciliationPhase::Install);
-        });
-        finish_sender
-            .send(())
-            .map_err(|_error| anyhow::anyhow!("completion task dropped"))?;
-        let outcome = real::timeout(Duration::from_millis(300), &mut task).await;
-        if outcome.is_err() {
-            task.abort();
-        }
-        let completion = outcome??;
-
-        assert_eq!(completion.result?, "job done");
-        assert!(completion.transport_is_open);
-
+        let (mut client, server) = duplex(1);
+        let job = StreamingJob::start(server);
+        job.events.send(download_progress_event()).await?;
+        wait_for_blocked_write(&mut client).await?;
+        job.phase(ReconciliationPhase::Install);
+        assert!(job.complete().await?);
         Ok(())
     }
 
     #[tokio::test]
     async fn slow_phase_subscriber_does_not_cancel_completion() -> anyhow::Result<()> {
-        let mut writer = protocol::transport(PendingStream);
-        let (_event_sender, event_receiver) = channel(FOREGROUND_JOB_PROGRESS_BUFFER);
-        let (phase_sender, phase_receiver) = watch::channel(Vec::new());
-        let (finish_sender, finish_receiver) = oneshot::channel::<()>();
-        let mut task = tokio::spawn(async move {
-            stream_progress(
-                &mut writer,
-                "job_1",
-                "job still running",
-                held_completion(finish_receiver),
-                event_receiver,
-                phase_receiver,
-            )
-            .await
-        });
-
-        phase_sender.send_modify(|phases| {
-            phases.push(crate::structured_log::ReconciliationPhase::Resources);
-        });
-        clock::poll(Duration::from_millis(20)).await;
-        finish_sender
-            .send(())
-            .map_err(|_error| anyhow::anyhow!("completion task dropped"))?;
-        let outcome = real::timeout(Duration::from_millis(300), &mut task).await;
-        if outcome.is_err() {
-            task.abort();
-        }
-        let completion = outcome??;
-
-        assert_eq!(completion.result?, "job done");
-        assert!(completion.transport_is_open);
-
+        let (mut client, server) = duplex(1);
+        let job = StreamingJob::start(server);
+        job.phase(ReconciliationPhase::Resources);
+        wait_for_blocked_write(&mut client).await?;
+        assert!(job.complete().await?);
         Ok(())
     }
 
     #[tokio::test]
     async fn stalled_phase_progress_does_not_close_job_stream() -> anyhow::Result<()> {
-        let clock = platform::clock::install_fake_for_test();
+        let clock = clock::install_fake_for_test();
         let (client, server) = duplex(1024);
         let (stalled_sender, stalled_receiver) = oneshot::channel();
         let writer = protocol::transport(StalledFirstWriteStream::new(server, stalled_sender));
@@ -7711,7 +7296,7 @@ mod tests {
         });
 
         phase_sender.send_modify(|phases| {
-            phases.push(crate::structured_log::ReconciliationPhase::Install);
+            phases.push(ReconciliationPhase::Install);
         });
         real::timeout(Duration::from_millis(100), stalled_receiver)
             .await
@@ -7741,127 +7326,14 @@ mod tests {
 
     #[tokio::test]
     async fn streamed_job_ignores_download_progress_write_errors() -> anyhow::Result<()> {
-        let mut writer = protocol::transport(FailingWriteStream::default());
-        let (event_sender, event_receiver) = channel(FOREGROUND_JOB_PROGRESS_BUFFER);
-        let (_phase_sender, phase_receiver) = watch::channel(Vec::new());
-        let (finish_sender, finish_receiver) = oneshot::channel::<()>();
-        let mut task = tokio::spawn(async move {
-            stream_progress(
-                &mut writer,
-                "job_1",
-                "job still running",
-                held_completion(finish_receiver),
-                event_receiver,
-                phase_receiver,
-            )
-            .await
-        });
-
-        event_sender
-            .send(ForegroundJobEvent::DownloadProgress {
-                resource: "redis".to_string(),
-                track: "8.8".to_string(),
-                artifact_version: "8.8.1-pv1".to_string(),
-                downloaded_bytes: 42,
-                total_bytes: 100,
-            })
-            .await
-            .map_err(|_error| anyhow::anyhow!("progress receiver dropped"))?;
-        clock::poll(Duration::from_millis(20)).await;
-        finish_sender
-            .send(())
-            .map_err(|_error| anyhow::anyhow!("completion task dropped"))?;
-        let outcome = real::timeout(Duration::from_millis(300), &mut task).await;
-        if outcome.is_err() {
-            task.abort();
-        }
-        assert_eq!((outcome??).result?, "job done");
-
+        let (client, server) = duplex(1);
+        let job = StreamingJob::start(server);
+        drop(client);
+        job.events.send(download_progress_event()).await?;
+        // Only the failed write can close the receiver before completion.
+        real::timeout(Duration::from_secs(1), job.events.closed()).await?;
+        assert!(!job.complete().await?);
         Ok(())
-    }
-
-    struct PendingStream;
-
-    impl AsyncRead for PendingStream {
-        fn poll_read(
-            self: Pin<&mut Self>,
-            _context: &mut Context<'_>,
-            _buffer: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            Poll::Pending
-        }
-    }
-
-    impl AsyncWrite for PendingStream {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _context: &mut Context<'_>,
-            _buffer: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            Poll::Pending
-        }
-
-        fn poll_flush(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn poll_shutdown(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    struct InitiallyWritableStream {
-        remaining_writes: usize,
-        blocked_write_sender: Option<oneshot::Sender<()>>,
-    }
-
-    impl InitiallyWritableStream {
-        fn with_blocked_write_signal(
-            remaining_writes: usize,
-            blocked_write_sender: oneshot::Sender<()>,
-        ) -> Self {
-            Self {
-                remaining_writes,
-                blocked_write_sender: Some(blocked_write_sender),
-            }
-        }
-    }
-
-    impl AsyncRead for InitiallyWritableStream {
-        fn poll_read(
-            self: Pin<&mut Self>,
-            _context: &mut Context<'_>,
-            _buffer: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            Poll::Pending
-        }
-    }
-
-    impl AsyncWrite for InitiallyWritableStream {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            _context: &mut Context<'_>,
-            buffer: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            if self.remaining_writes == 0 {
-                if let Some(sender) = self.blocked_write_sender.take() {
-                    let _send_result = sender.send(());
-                }
-
-                return Poll::Pending;
-            }
-
-            self.remaining_writes -= 1;
-            Poll::Ready(Ok(buffer.len()))
-        }
-
-        fn poll_flush(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn poll_shutdown(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
     }
 
     /// Stalls the first write, as a client that stopped reading would: its bytes are dropped and
@@ -7916,53 +7388,6 @@ mod tests {
             }
 
             Pin::new(&mut self.inner).poll_flush(context)
-        }
-
-        fn poll_shutdown(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    #[derive(Default)]
-    struct FailingWriteStream {
-        failed_write_sender: Option<oneshot::Sender<()>>,
-    }
-
-    impl FailingWriteStream {
-        fn with_signal(failed_write_sender: oneshot::Sender<()>) -> Self {
-            Self {
-                failed_write_sender: Some(failed_write_sender),
-            }
-        }
-    }
-
-    impl AsyncRead for FailingWriteStream {
-        fn poll_read(
-            self: Pin<&mut Self>,
-            _context: &mut Context<'_>,
-            _buffer: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            Poll::Pending
-        }
-    }
-
-    impl AsyncWrite for FailingWriteStream {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            _context: &mut Context<'_>,
-            _buffer: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            if let Some(sender) = self.failed_write_sender.take() {
-                let _send_result = sender.send(());
-            }
-            Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "stream closed",
-            )))
-        }
-
-        fn poll_flush(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
         }
 
         fn poll_shutdown(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -8385,7 +7810,7 @@ mod tests {
 
     #[tokio::test]
     async fn queued_foreground_job_streams_heartbeats_until_its_turn() -> anyhow::Result<()> {
-        let clock = platform::clock::install_fake_for_test();
+        let clock = clock::install_fake_for_test();
         let tempdir = tempdir()?;
         let paths = PvPaths::for_home(tempdir.path().join("home"));
         let queue = ReconciliationQueue::new();
@@ -8432,7 +7857,7 @@ mod tests {
 
     #[tokio::test]
     async fn queued_foreground_job_continues_after_heartbeat_write_fails() -> anyhow::Result<()> {
-        let clock = platform::clock::install_fake_for_test();
+        let clock = clock::install_fake_for_test();
         let tempdir = tempdir()?;
         let paths = PvPaths::for_home(tempdir.path().join("home"));
         let queue = ReconciliationQueue::new();
@@ -8444,19 +7869,17 @@ mod tests {
             ReconciliationScope::System,
         )?)?;
         let waiting_job_id = waiting.job_id().to_string();
-        let (failed_write_sender, failed_write_receiver) = oneshot::channel();
+        let (mut client, server) = duplex(1);
         let task = tokio::spawn(async move {
-            let mut transport =
-                protocol::transport(FailingWriteStream::with_signal(failed_write_sender));
+            let mut transport = protocol::transport(server);
             wait_for_foreground_turn(waiting, &mut transport, true).await
         });
 
         clock
             .advance_when_waiting(&FOREGROUND_JOB_HEARTBEAT_INTERVAL)
             .await?;
-        real::timeout(Duration::from_millis(100), failed_write_receiver)
-            .await?
-            .map_err(|_error| anyhow::anyhow!("queued heartbeat writer dropped"))?;
+        wait_for_blocked_write(&mut client).await?;
+        drop(client);
         running.finish();
         let (waiting_running, stream_is_open) = task.await?;
 
@@ -8473,7 +7896,7 @@ mod tests {
         /// Admitting the job and writing each line can take hundreds of milliseconds on a busy
         /// runner; only a hang reaches this.
         const LINE_TIMEOUT: Duration = Duration::from_secs(10);
-        let clock = platform::clock::install_fake_for_test();
+        let clock = clock::install_fake_for_test();
         let gateway_listeners = test_gateway_listeners()?;
         let tempdir = tempdir()?;
         let paths = PvPaths::for_home(tempdir.path().join("home"));
@@ -8666,6 +8089,59 @@ mod tests {
         running.finish();
 
         Ok(())
+    }
+
+    async fn reconcile_linked_project(
+        paths: &PvPaths,
+        listeners: &GatewayListenerHolder,
+        id: &str,
+        job: &str,
+    ) -> Result<JobSuccess, DaemonError> {
+        complete_project_reconciliation_with_options(
+            paths,
+            id,
+            &RuntimeCatalog::production()?,
+            DaemonDownloadProgress::default(),
+            &ReconciliationPhaseLog::new(paths, job, "reconcile", &format!("project:{id}")),
+            &mut None,
+            ReconciliationJobOptions::new(listeners),
+        )
+        .await
+    }
+
+    async fn reconcile_mailpit(
+        paths: &PvPaths,
+        catalog: &RuntimeCatalog,
+        job: &str,
+    ) -> Result<JobSuccess, DaemonError> {
+        let scope = ReconciliationScope::resource("mailpit", MAILPIT_TEST_TRACK)?;
+        complete_managed_resource_reconciliation_with_options(
+            paths,
+            "mailpit",
+            MAILPIT_TEST_TRACK,
+            catalog,
+            DaemonDownloadProgress::default(),
+            &ReconciliationPhaseLog::new(paths, job, "reconcile", &scope.to_string()),
+            None,
+        )
+        .await
+    }
+
+    async fn reconcile_system(
+        paths: &PvPaths,
+        listeners: &GatewayListenerHolder,
+        catalog: &RuntimeCatalog,
+        job: &str,
+    ) -> Result<JobSuccess, DaemonError> {
+        complete_system_reconciliation_with_progress(
+            paths,
+            catalog,
+            DaemonDownloadProgress::default(),
+            &ReconciliationPhaseLog::new(paths, job, "reconcile", "system"),
+            ReconciliationJobOptions::new(listeners),
+            None,
+        )
+        .await
     }
 
     fn link_background_test_project(
