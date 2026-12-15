@@ -48,8 +48,8 @@ use crate::supervisor::{
     wait_for_started_runtime_readiness,
 };
 use crate::{
-    CaddyAdminClient, CaddyAdminEndpoint, CaddyAdminError, CaddyAdminOperation, DaemonError,
-    GatewayListenerHolder, ProcessSpec, ProcessSupervisor, ReadinessCheck, StopSignal,
+    CaddyAdminError, CaddyAdminOperation, DaemonError, GatewayListenerHolder, ProcessSpec,
+    ProcessSupervisor, ReadinessCheck, StopSignal, load_caddyfile, wait_until_ready,
 };
 
 const PHP_INI_ENVIRONMENT_KEYS: [&str; 2] = ["PHPRC", "PHP_INI_SCAN_DIR"];
@@ -971,20 +971,20 @@ fn gateway_readiness_plan(paths: &PvPaths, source: GatewayListenerSource) -> Run
     let (http_port, https_port) = source.ports();
     RuntimeReadinessPlan {
         check: gateway_readiness_check(http_port, https_port, &paths.ca_certificate()),
-        admin_endpoint: CaddyAdminEndpoint::new(paths.gateway_admin_socket()),
+        admin_endpoint: paths.gateway_admin_socket(),
     }
 }
 
 fn worker_readiness_plan(paths: &PvPaths, worker: &PhpWorkerRuntimePlan) -> RuntimeReadinessPlan {
     RuntimeReadinessPlan {
         check: worker_readiness_check(worker.port),
-        admin_endpoint: CaddyAdminEndpoint::new(paths.worker_admin_socket(&worker.runtime_key)),
+        admin_endpoint: paths.worker_admin_socket(&worker.runtime_key),
     }
 }
 
 struct RuntimeReadinessPlan {
     check: ReadinessCheck,
-    admin_endpoint: CaddyAdminEndpoint,
+    admin_endpoint: Utf8PathBuf,
 }
 
 /// Asks the Gateway for its health route over HTTP and HTTPS, which must present a certificate from
@@ -2534,7 +2534,11 @@ async fn reconcile_runtime(
             });
             return Err(match rollback {
                 Ok(()) => *error,
-                Err(rollback_error) => runtime_config_rollback_failed_error(*error, rollback_error),
+                Err(rollback_error) => CaddyAdminError::rollback_failed(
+                    CaddyAdminOperation::Readiness,
+                    *error,
+                    rollback_error,
+                ),
             });
         }
     };
@@ -2545,18 +2549,17 @@ async fn reconcile_runtime(
     outcome
 }
 
-fn runtime_config_uses_admin_endpoint(config: &str, endpoint: &CaddyAdminEndpoint) -> bool {
-    let expected = format!("admin \"unix/{}|0600\"", endpoint.path());
+fn runtime_config_uses_admin_endpoint(config: &str, endpoint: &Utf8Path) -> bool {
+    let expected = format!("admin \"unix/{endpoint}|0600\"");
 
     config.lines().any(|line| line.trim() == expected)
 }
 
 async fn load_runtime_config(
-    client: CaddyAdminClient,
-    admin_endpoint: &CaddyAdminEndpoint,
+    admin_endpoint: &Utf8Path,
     content: Vec<u8>,
 ) -> Result<(), RuntimeTransactionError> {
-    match client.load_caddyfile(admin_endpoint, content).await {
+    match load_caddyfile(admin_endpoint, content).await {
         Ok(()) => Ok(()),
         Err(
             error @ CaddyAdminError::RequestOutcomeUnknown {
@@ -2581,13 +2584,12 @@ async fn reload_runtime(
     }
 
     let active_content = read_config_bytes(&spec.config_path)?;
-    let client = CaddyAdminClient::new();
     if !supervisor.mark_replacement_required(spec, desired_fingerprint)? {
         return Err(RuntimeTransactionError::new(
             CaddyAdminError::runtime_ownership_changed(spec.name.clone()).into(),
         ));
     }
-    load_runtime_config(client, &readiness.admin_endpoint, active_content).await?;
+    load_runtime_config(&readiness.admin_endpoint, active_content).await?;
     verify_runtime_ownership(supervisor, spec)
         .map_err(RuntimeTransactionError::pending_preserve)?;
 
@@ -2637,9 +2639,9 @@ async fn start_runtime(
         ));
     }
 
-    fs::remove_file_if_exists(readiness.admin_endpoint.path())
+    fs::remove_file_if_exists(&readiness.admin_endpoint)
         .map_err(|error| RuntimeTransactionError::new(error.into()))?;
-    let mut process = match gateway_listeners {
+    let process = match gateway_listeners {
         // Bound only now, once the previous Gateway has released the ports.
         Some(holder) => {
             let listeners = holder.for_start().map_err(RuntimeTransactionError::new)?;
@@ -2663,8 +2665,8 @@ async fn start_runtime(
         );
     }
 
-    if let Err(error) = wait_for_fresh_runtime(supervisor, spec, readiness, &mut process).await {
-        record_runtime_readiness_diagnostics(paths, spec, &mut process, &error);
+    if let Err(error) = wait_for_fresh_runtime(supervisor, spec, readiness, &process).await {
+        record_runtime_readiness_diagnostics(paths, spec, &process, &error);
         return Err(
             cleanup_fresh_runtime(supervisor, spec, process, desired_fingerprint, error).await,
         );
@@ -2681,12 +2683,11 @@ async fn wait_for_fresh_runtime(
     supervisor: &ProcessSupervisor,
     spec: &ProcessSpec,
     readiness: &RuntimeReadinessPlan,
-    process: &mut ManagedProcess,
+    process: &ManagedProcess,
 ) -> Result<(), DaemonError> {
     // The admin and service probes each get their own start budget.
     let admin_readiness = async {
-        CaddyAdminClient::new()
-            .wait_until_ready(&readiness.admin_endpoint, &RUNTIME_ADMIN_READINESS_TIMEOUT)
+        wait_until_ready(&readiness.admin_endpoint, &RUNTIME_ADMIN_READINESS_TIMEOUT)
             .await
             .map_err(DaemonError::from)
     };
@@ -2822,23 +2823,6 @@ fn verify_runtime_ownership(
     }
 }
 
-fn daemon_error_as_caddy_admin(error: DaemonError) -> CaddyAdminError {
-    daemon_error_as_caddy_admin_for_operation(error, CaddyAdminOperation::Readiness)
-}
-
-fn daemon_error_as_caddy_admin_for_operation(
-    error: DaemonError,
-    operation: CaddyAdminOperation,
-) -> CaddyAdminError {
-    match error {
-        DaemonError::CaddyAdmin(error) => error,
-        error => CaddyAdminError::TaskFailed {
-            operation,
-            reason: error.to_string(),
-        },
-    }
-}
-
 async fn foreign_listener_is_ready(readiness: &ReadinessCheck) -> bool {
     // A foreign process wouldn't answer a worker's health route, so only ask whether its port is
     // taken.
@@ -2866,24 +2850,19 @@ async fn foreign_listener_is_ready(readiness: &ReadinessCheck) -> bool {
 fn record_runtime_readiness_diagnostics(
     paths: &PvPaths,
     spec: &ProcessSpec,
-    process: &mut ManagedProcess,
+    process: &ManagedProcess,
     error: &DaemonError,
 ) {
-    let process_exited = runtime_process_exit_state(process);
-
+    let process_exited = match process.has_exited() {
+        Ok(exited) => exited.to_string(),
+        Err(error) => format!("unknown: {error}"),
+    };
     structured_log::runtime_readiness_diagnostics(
         paths,
         &spec.name,
         &error.to_string(),
         &process_exited,
     );
-}
-
-fn runtime_process_exit_state(process: &mut ManagedProcess) -> String {
-    match process.has_exited() {
-        Ok(exited) => exited.to_string(),
-        Err(error) => format!("unknown: {error}"),
-    }
 }
 
 fn gateway_project_routes(plan: &RuntimePlan) -> impl Iterator<Item = GatewayProjectRoute> {
@@ -3339,16 +3318,6 @@ fn read_directory_paths(
     }
 
     Ok(paths)
-}
-
-fn runtime_config_rollback_failed_error(
-    original: DaemonError,
-    rollback: DaemonError,
-) -> DaemonError {
-    DaemonError::CaddyAdmin(CaddyAdminError::rollback_failed(
-        daemon_error_as_caddy_admin(original),
-        daemon_error_as_caddy_admin_for_operation(rollback, CaddyAdminOperation::Rollback),
-    ))
 }
 
 fn runtime_cleanup_failed_error(

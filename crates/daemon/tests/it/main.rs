@@ -4,8 +4,8 @@
 
 // The shared host imports these from the crate root.
 use daemon::{
-    DaemonError, DnsRepair, GatewayListenerHolder, HostIntegration, ReconciliationPhaseLog,
-    gateway, stop_recorded_runtimes,
+    DaemonError, DnsRepair, GatewayListenerHolder, HostIntegration, ProcessSpec,
+    ReconciliationPhaseLog, gateway, stop_recorded_runtimes,
 };
 use pv_fake::file_events;
 use resources::testing::{FixtureArtifact, manifest_resource, manifest_track};
@@ -46,4 +46,8 @@ fn catalog_resource(name: &str, default_track: &str, tracks: &[(&str, &str)]) ->
         })
         .collect();
     manifest_resource(name, default_track, tracks)
+}
+
+fn shell_single_quoted(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
 }

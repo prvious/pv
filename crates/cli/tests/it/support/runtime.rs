@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use camino::Utf8PathBuf;
-use daemon::{AdoptedProcess, ManagedProcess, ProcessSpec, ProcessSupervisor};
+use daemon::{ManagedProcess, OwnedRuntime, ProcessSpec, ProcessSupervisor};
 use platform::clock::{self, real};
 use pv_fake::{EventKind, FakeSettings, Persona};
 use state::{PvPaths, fs};
@@ -13,7 +13,7 @@ use state::{PvPaths, fs};
 pub struct RuntimeFixture {
     spec: ProcessSpec,
     process: Option<ManagedProcess>,
-    ownership: Option<AdoptedProcess>,
+    ownership: Option<OwnedRuntime>,
     descendant_pid: Option<u32>,
 }
 

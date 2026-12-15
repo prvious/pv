@@ -18,7 +18,7 @@ use daemon::gateway_config::{
     render_php_worker_config, render_php_worker_project_config,
 };
 use daemon::{
-    CaddyAdminClient, CaddyAdminEndpoint, ProcessSupervisor, ReadinessCheck, wait_for_readiness,
+    ProcessSupervisor, ReadinessCheck, load_caddyfile, wait_for_readiness, wait_until_ready,
 };
 use platform::GatewayListenerSource;
 use platform::clock::Limit;
@@ -121,7 +121,7 @@ async fn gateway_contract(paths: &PvPaths, executable: &Utf8Path) -> Result<()> 
     let config_path = paths.gateway_root_config();
     state::fs::write_sensitive_file(&config_path, &config)?;
     let command = CaddyCliCommand::caddy(executable);
-    let endpoint = CaddyAdminEndpoint::new(paths.gateway_admin_socket());
+    let endpoint = paths.gateway_admin_socket();
     let identity = gateway_readiness_check(http_port, https_port, &paths.ca_certificate());
 
     validate_rendered_config(executable, &command, &config_path)?;
@@ -129,9 +129,7 @@ async fn gateway_contract(paths: &PvPaths, executable: &Utf8Path) -> Result<()> 
         .start_gateway(gateway_process_spec(paths, &command), &listeners)
         .await?;
     let serving = async {
-        CaddyAdminClient::new()
-            .wait_until_ready(&endpoint, &READINESS)
-            .await?;
+        wait_until_ready(&endpoint, &READINESS).await?;
         wait_for_readiness(identity.clone(), &READINESS).await?;
 
         state::fs::write_sensitive_file(
@@ -144,9 +142,7 @@ async fn gateway_contract(paths: &PvPaths, executable: &Utf8Path) -> Result<()> 
                 GatewayUpstream::Php(worker_port),
             )?,
         )?;
-        CaddyAdminClient::new()
-            .load_caddyfile(&endpoint, config.as_bytes())
-            .await?;
+        load_caddyfile(&endpoint, config.as_bytes()).await?;
         wait_for_readiness(identity, &RELOAD).await?;
         ensure_ports_closed(&[default_http_port, default_https_port])?;
         Ok::<(), anyhow::Error>(())
@@ -192,7 +188,7 @@ async fn worker_contract(paths: &PvPaths, artifact_root: &Utf8Path, php_track: &
             root: project_root.clone(),
         }],
     };
-    let endpoint = CaddyAdminEndpoint::new(paths.worker_admin_socket(&runtime_key));
+    let endpoint = paths.worker_admin_socket(&runtime_key);
 
     validate_rendered_config(&executable, &command, &config_path)?;
     let process = ProcessSupervisor::new(paths.clone())
@@ -204,18 +200,14 @@ async fn worker_contract(paths: &PvPaths, artifact_root: &Utf8Path, php_track: &
         )?)
         .await?;
     let serving = async {
-        CaddyAdminClient::new()
-            .wait_until_ready(&endpoint, &READINESS)
-            .await?;
+        wait_until_ready(&endpoint, &READINESS).await?;
         wait_for_readiness(worker_identity(port), &READINESS).await?;
 
         state::fs::write_sensitive_file(
             &fragment_path,
             &render_php_worker_project_config("contract.test", &project_root, moved_port)?,
         )?;
-        CaddyAdminClient::new()
-            .load_caddyfile(&endpoint, worker_config(moved_port)?.as_bytes())
-            .await?;
+        load_caddyfile(&endpoint, worker_config(moved_port)?.as_bytes()).await?;
         wait_for_readiness(worker_identity(moved_port), &RELOAD).await?;
         Ok::<(), anyhow::Error>(())
     }

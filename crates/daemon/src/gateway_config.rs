@@ -242,7 +242,11 @@ where
         Ok(fragments) => fragments,
         Err(error) => {
             if let Err(restore_error) = root.rollback() {
-                return Err(rollback_failed_error(error, restore_error));
+                return Err(CaddyAdminError::rollback_failed(
+                    CaddyAdminOperation::Load,
+                    error,
+                    restore_error,
+                ));
             }
 
             return Err(error);
@@ -304,7 +308,11 @@ impl PromotedConfigTree {
         match (fragments, root) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
-            (Err(error), Err(restore_error)) => Err(rollback_failed_error(error, restore_error)),
+            (Err(error), Err(restore_error)) => Err(CaddyAdminError::rollback_failed(
+                CaddyAdminOperation::Load,
+                error,
+                restore_error,
+            )),
         }
     }
 }
@@ -376,7 +384,11 @@ impl PromotedConfig {
         }
         if let Err(error) = rename_config(candidate_path, active_path) {
             if active_existed && let Err(restore_error) = rename_config(&backup_path, active_path) {
-                return Err(rollback_failed_error(error, restore_error));
+                return Err(CaddyAdminError::rollback_failed(
+                    CaddyAdminOperation::Load,
+                    error,
+                    restore_error,
+                ));
             }
             return Err(error);
         }
@@ -625,26 +637,6 @@ fn write_candidate_config(path: &Utf8Path, content: &str) -> Result<(), DaemonEr
 )]
 fn rename_config(from: &Utf8Path, to: &Utf8Path) -> Result<(), DaemonError> {
     Ok(std::fs::rename(from, to)?)
-}
-
-fn rollback_failed_error(original: DaemonError, rollback: DaemonError) -> DaemonError {
-    DaemonError::CaddyAdmin(CaddyAdminError::rollback_failed(
-        daemon_error_as_caddy_admin(original, CaddyAdminOperation::Load),
-        daemon_error_as_caddy_admin(rollback, CaddyAdminOperation::Rollback),
-    ))
-}
-
-fn daemon_error_as_caddy_admin(
-    error: DaemonError,
-    operation: CaddyAdminOperation,
-) -> CaddyAdminError {
-    match error {
-        DaemonError::CaddyAdmin(error) => error,
-        error => CaddyAdminError::TaskFailed {
-            operation,
-            reason: error.to_string(),
-        },
-    }
 }
 
 #[cfg(test)]

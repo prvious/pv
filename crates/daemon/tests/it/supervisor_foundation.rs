@@ -3,8 +3,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use crate::host::{IDLE_SHELL_LOOP, process_spec, wait_for_process_exit};
+use crate::shell_single_quoted;
 use anyhow::{Context, Result, anyhow, ensure};
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use daemon::{MonitorStop, StopSignal};
 use daemon::{
@@ -13,7 +15,6 @@ use daemon::{
 use insta::{Settings, assert_debug_snapshot};
 use platform::clock::{self, Limit, real};
 use pv_fake::Persona;
-use rustix::process::{Pid, test_kill_process};
 use rustls::pki_types::PrivateKeyDer;
 use serde_json::json;
 use state::PvPaths;
@@ -26,10 +27,6 @@ use crate::monitor::{
     monitor_clock, postgres_stop_fixture, wait_for_fake_signal, wait_for_postgres_to_serve,
 };
 
-/// Keeps a shell alive until it is stopped, but for 150 s at most, so a test that dies before
-/// stopping it leaves nothing running for long. That outlasts the CI profile's 120 s limit on a
-/// test, so a stalled test can't pass because its fixture exited on its own.
-const IDLE_SHELL_LOOP: &str = "i=0; while [ $i -lt 150 ]; do sleep 1; i=$((i + 1)); done";
 const READINESS: Limit = Limit::new("test readiness", Duration::from_secs(5));
 
 #[tokio::test]
@@ -336,8 +333,7 @@ async fn supervisor_captures_logs_and_runtime_metadata_then_stops_child() -> Res
         .await?;
 
     let log = wait_for_file_contains(process.log_path(), "runtime ready").await?;
-    let mut metadata: serde_json::Value =
-        serde_json::from_str(&state::fs::read_to_string(process.metadata_path())?)?;
+    let mut metadata = runtime_metadata(process.metadata_path())?;
     let pid = process.pid();
     assert!(pid > 0);
     metadata["pid"] = json!("<pid>");
@@ -348,11 +344,7 @@ async fn supervisor_captures_logs_and_runtime_metadata_then_stops_child() -> Res
 
     process.stop(Duration::from_secs(1)).await?;
 
-    with_normalized_process_values(|| {
-        assert_debug_snapshot!(("<pid>", log, metadata));
-        Ok::<(), anyhow::Error>(())
-    })?;
-
+    assert_debug_snapshot!(("<pid>", log, metadata));
     Ok(())
 }
 
@@ -443,12 +435,7 @@ async fn supervisor_verifies_and_adopts_owned_runtime_metadata() -> Result<()> {
     let owned = supervisor
         .verify_ownership(&spec)?
         .ok_or_else(|| anyhow!("runtime was not verified as PV-owned"))?;
-    let adopted = supervisor
-        .adopt(&spec)?
-        .ok_or_else(|| anyhow!("runtime was not adopted"))?;
-
     assert_eq!(owned.pid(), process.pid());
-    assert_eq!(adopted.pid(), process.pid());
     assert!(supervisor.record_applied_config(&spec, "sha256:v1:applied")?);
     let applied = supervisor
         .verify_ownership(&spec)?
@@ -480,7 +467,6 @@ async fn supervisor_verifies_and_adopts_owned_runtime_metadata() -> Result<()> {
         .verify_ownership(&spec)?
         .ok_or_else(|| anyhow!("replacement-required runtime lost ownership"))?;
     assert!(replacement.replacement_required());
-    assert!(supervisor.adopt(&spec)?.is_some());
     let replacement = supervisor
         .adopt_recorded(&spec.metadata_path)?
         .ok_or_else(|| anyhow!("replacement-required runtime was not adoptable by its record"))?;
@@ -500,7 +486,7 @@ async fn supervisor_verifies_and_adopts_owned_runtime_metadata() -> Result<()> {
 
     process.stop(Duration::from_secs(1)).await?;
 
-    assert!(supervisor.adopt(&spec)?.is_none());
+    assert!(supervisor.verify_ownership(&spec)?.is_none());
 
     Ok(())
 }
@@ -570,7 +556,7 @@ printf '%s' "${{PHP_INI_SCAN_DIR-}}" > {}
     )?;
     set_executable(&runtime)?;
     let spec = process_spec(&paths, "env-runtime", runtime.clone(), Vec::new());
-    let mut process = ProcessSupervisor::new(paths).start(spec).await?;
+    let process = ProcessSupervisor::new(paths).start(spec).await?;
 
     let readiness = real::timeout(Duration::from_secs(30), async {
         while !ready.exists() {
@@ -740,21 +726,6 @@ fn set_executable(path: &Utf8Path) -> Result<()> {
     Ok(())
 }
 
-async fn wait_for_process_exit(pid: u32) -> Result<()> {
-    let raw_pid = i32::try_from(pid)?;
-    let pid = Pid::from_raw(raw_pid).ok_or_else(|| anyhow!("invalid process id {raw_pid}"))?;
-
-    for _attempt in 0..50 {
-        if test_kill_process(pid).is_err() {
-            return Ok(());
-        }
-
-        clock::poll(Duration::from_millis(20)).await;
-    }
-
-    Err(anyhow!("process {pid:?} was still running"))
-}
-
 async fn wait_for_path(path: &camino::Utf8Path) -> Result<()> {
     for _attempt in 0..50 {
         if path.exists() {
@@ -769,32 +740,4 @@ async fn wait_for_path(path: &camino::Utf8Path) -> Result<()> {
 
 fn runtime_metadata(path: &Utf8Path) -> Result<serde_json::Value> {
     Ok(serde_json::from_str(&state::fs::read_to_string(path)?)?)
-}
-
-fn with_normalized_process_values(assertion: impl FnOnce() -> Result<()>) -> Result<()> {
-    Settings::clone_current().bind(assertion)
-}
-
-fn process_spec(
-    paths: &PvPaths,
-    name: &str,
-    command: impl Into<Utf8PathBuf>,
-    arguments: Vec<String>,
-) -> ProcessSpec {
-    ProcessSpec {
-        name: name.to_string(),
-        command: command.into(),
-        arguments,
-        private_environment: Default::default(),
-        config_path: paths.config().join(format!("{name}.json")),
-        config_fingerprint: None,
-        log_path: paths.logs().join(format!("{name}.log")),
-        metadata_path: paths.run().join(format!("{name}.json")),
-        resource_name: name.to_string(),
-        track: "test".to_string(),
-    }
-}
-
-fn shell_single_quoted(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\"'\"'"))
 }

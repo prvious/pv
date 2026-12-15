@@ -1,5 +1,8 @@
 use crate::catalog_resource;
-use crate::host::{RuntimeGuard, reconcile_installed_gateway};
+use crate::host::{
+    RuntimeGuard, process_is_alive, reconcile_installed_gateway, wait_for_process_exit,
+};
+use crate::shell_single_quoted;
 use anyhow::{Context, Error, Result, bail, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
@@ -21,7 +24,6 @@ use platform::clock::{self, Limit, real};
 use pv_fake::{FakeSettings, GatewayListeners, Persona, write_fixture};
 use resources::testing::manifest_with_resources;
 use resources::{PHP_TRACK_DEFAULT_INI, ResourcesError, php_track_defaults};
-use rustix::process::{Pid, test_kill_process};
 use serde_json::{Value, json};
 use state::testing::{php_runtime_input, project_input, relink_input, rendered_project, test_home};
 use state::{
@@ -1871,7 +1873,7 @@ async fn gateway_reconciliation_replaces_legacy_admin_off_process_before_admin_c
     legacy_spec.resource_name = "gateway".to_owned();
     legacy_spec.track = "core".to_owned();
     let supervisor = ProcessSupervisor::new(paths.clone());
-    let mut legacy_process = supervisor.start(legacy_spec).await?;
+    let legacy_process = supervisor.start(legacy_spec).await?;
     assert!(
         supervisor
             .adopt_recorded(&paths.gateway_runtime_metadata(),)?
@@ -3824,10 +3826,6 @@ fn fake_admin_current_bytes(config_path: &Utf8Path) -> Result<Vec<u8>> {
     Ok(fs_err::read(path)?)
 }
 
-fn shell_single_quoted(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\"'\"'"))
-}
-
 fn seed_worker_port(database: &mut Database, key: &str) -> Result<u16> {
     let port = pv_fake::port()?;
     Ok(database
@@ -3980,24 +3978,6 @@ async fn stop_recorded_runtime_preserving_files(
     Ok(())
 }
 
-async fn wait_for_process_exit(pid: u32) -> Result<()> {
-    let raw_pid = i32::try_from(pid)?;
-    let process =
-        Pid::from_raw(raw_pid).ok_or_else(|| anyhow::anyhow!("invalid process id {pid}"))?;
-
-    for _attempt in 0..50 {
-        match test_kill_process(process) {
-            Err(rustix::io::Errno::SRCH) => return Ok(()),
-            Ok(()) => {}
-            Err(error) => bail!("failed to inspect process {pid}: {error}"),
-        }
-
-        clock::poll(Duration::from_millis(20)).await;
-    }
-
-    Err(anyhow::anyhow!("process {process:?} was still running"))
-}
-
 fn metadata_pid(metadata: &serde_json::Value) -> Result<u32> {
     let pid = metadata["pid"]
         .as_u64()
@@ -4018,18 +3998,6 @@ fn runtime_metadata_pid(path: &Utf8Path) -> Result<Option<u32>> {
 fn required_runtime_metadata_pid(path: &Utf8Path) -> Result<u32> {
     runtime_metadata_pid(path)?
         .ok_or_else(|| anyhow::anyhow!("expected runtime metadata at {path}"))
-}
-
-fn process_is_alive(pid: u32) -> Result<bool> {
-    let raw_pid = i32::try_from(pid)?;
-    let process =
-        Pid::from_raw(raw_pid).ok_or_else(|| anyhow::anyhow!("invalid process id {pid}"))?;
-
-    match test_kill_process(process) {
-        Ok(()) => Ok(true),
-        Err(rustix::io::Errno::SRCH) => Ok(false),
-        Err(error) => bail!("failed to inspect process {pid}: {error}"),
-    }
 }
 
 fn assert_runtime_plan_snapshot(name: &str, plan: daemon::gateway::RuntimePlan) {

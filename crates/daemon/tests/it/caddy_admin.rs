@@ -1,217 +1,119 @@
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::Duration;
 
-use anyhow::{Error, Result, anyhow, bail};
+use anyhow::{Error, Result, bail};
+use camino::Utf8PathBuf;
 use camino_tempfile::tempdir;
 use daemon::{
-    CADDY_ADMIN_REQUEST_TIMEOUT, CaddyAdminClient, CaddyAdminEndpoint, CaddyAdminError,
-    CaddyAdminOperation, MAX_RESPONSE_DETAIL_BYTES,
+    CADDY_ADMIN_REQUEST_TIMEOUT, CaddyAdminError, CaddyAdminOperation, MAX_RESPONSE_DETAIL_BYTES,
+    load_caddyfile, wait_until_ready,
 };
+use hyper::Request;
 use platform::clock::Limit;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 const READINESS: Limit = Limit::new("admin readiness", Duration::from_secs(5));
 
-#[derive(Debug)]
-struct RecordedRequest {
-    method: String,
-    target: String,
-    host: Option<String>,
-    content_type: Option<String>,
-    body: Vec<u8>,
-}
-
-#[tokio::test]
-async fn load_caddyfile_sends_exact_request_and_accepts_success() -> Result<()> {
-    let (endpoint, server) = spawn_response_server(vec![http_response(204, b"")])?;
-    let body = b"{
-    apps {}
-}\n";
-
-    CaddyAdminClient::new()
-        .load_caddyfile(&endpoint, body)
-        .await?;
-    let requests = server.await??;
-    let request = requests
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("fixture did not receive a request"))?;
-
-    assert_eq!(request.method, "POST");
-    assert_eq!(request.target, "/load");
-    assert_eq!(request.host.as_deref(), Some("localhost"));
-    assert_eq!(request.content_type.as_deref(), Some("text/caddyfile"));
-    assert_eq!(request.body, body);
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn load_caddyfile_accepts_complete_adapter_warnings() -> Result<()> {
-    for warnings in [
-        br#"[{"file":"Caddyfile","line":2,"message":"Caddyfile input is not formatted; run 'caddy fmt --overwrite' to fix inconsistencies"}]"#.as_slice(),
-        br#"{"warnings":[{"file":"Caddyfile","line":2,"message":"Caddyfile input is not formatted; run 'caddy fmt --overwrite' to fix inconsistencies"}]}"#.as_slice(),
-    ] {
-        let (endpoint, server) = spawn_response_server(vec![http_response(200, warnings)])?;
-
-        CaddyAdminClient::new()
-            .load_caddyfile(&endpoint, b"candidate\n")
-            .await?;
-        let requests = server.await??;
-
-        assert_eq!(requests.len(), 1);
+/// Every load gets exactly one request, even if the result leaves its outcome unknown.
+async fn load_response(response: Vec<u8>) -> Result<(), CaddyAdminError> {
+    let (endpoint, server) = spawn_response_server(vec![response]).unwrap();
+    let body = b"{\n    apps {}\n}\n";
+    let result = load_caddyfile(&endpoint, body).await;
+    let requests = server.await.unwrap().unwrap();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.method(), "POST");
+    assert_eq!(request.uri(), "/load");
+    assert_eq!(request.headers()["host"], "localhost");
+    assert_eq!(request.headers()["content-type"], "text/caddyfile");
+    assert_eq!(request.body(), body);
+    if let Err(CaddyAdminError::RequestOutcomeUnknown {
+        endpoint: actual,
+        operation,
+        ..
+    }) = &result
+    {
+        assert_eq!(actual, &endpoint);
+        assert_eq!(*operation, CaddyAdminOperation::Load);
     }
-    Ok(())
+    result
 }
 
 #[tokio::test]
-async fn load_caddyfile_rejects_error_reported_with_success_status() -> Result<()> {
-    for (name, body) in [
-        (
-            "after adapter warnings",
-            &br#"[{"file":"Caddyfile","line":2,"message":"Caddyfile input is not formatted"}]{"error":"loading config: listener unavailable"}
-"#[..],
-        ),
-        (
-            "after FrankenPHP adapter warnings",
-            &br#"{"warnings":[{"file":"Caddyfile","line":2,"message":"Caddyfile input is not formatted"}]}{"error":"loading config: listener unavailable"}
-"#[..],
-        ),
-        (
-            "without adapter warnings",
-            &br#"{"error":"loading config: listener unavailable"}
-"#[..],
-        ),
-    ] {
-        let (endpoint, server) = spawn_response_server(vec![http_response(200, body)])?;
-
-        let result = CaddyAdminClient::new()
-            .load_caddyfile(&endpoint, b"candidate\n")
-            .await;
-        let requests = server.await??;
-
-        assert_eq!(requests.len(), 1, "{name}");
+async fn load_caddyfile_checks_for_api_errors_after_adapter_warnings() -> Result<()> {
+    load_response(http_response(204, b"")).await?;
+    let warnings =
+        r#"[{"file":"Caddyfile","line":2,"message":"Caddyfile input is not formatted"}]"#;
+    let frankenphp = format!(r#"{{"warnings":{warnings}}}"#);
+    for prefix in ["", warnings, &frankenphp] {
+        load_response(http_response(200, prefix.as_bytes())).await?;
+        let body = format!("{prefix}{{\"error\":\"loading config: listener unavailable\"}}\n");
+        let error = load_response(http_response(200, body.as_bytes()))
+            .await
+            .unwrap_err();
         assert!(
             matches!(
-                &result,
-                Err(CaddyAdminError::LoadReportedFailure {
-                    status: 200,
-                    detail,
-                    ..
-                }) if detail == "loading config: listener unavailable"
+                &error,
+                CaddyAdminError::LoadReportedFailure { status: 200, detail, .. }
+                    if detail == "loading config: listener unavailable"
             ),
-            "{name}: {result:?}"
+            "{error:?}"
         );
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn load_caddyfile_does_not_trust_an_error_before_the_complete_body() -> Result<()> {
-    let body = br#"[{"message":"Caddyfile input is not formatted"}]{"error":"load failed"}garbage"#;
-    let (endpoint, server) = spawn_response_server(vec![http_response(200, body)])?;
-
-    let result = CaddyAdminClient::new()
-        .load_caddyfile(&endpoint, b"candidate\n")
-        .await;
-    let requests = server.await??;
-
-    assert_eq!(requests.len(), 1);
-    assert!(matches!(
-        result,
-        Err(CaddyAdminError::RequestOutcomeUnknown {
-            operation: CaddyAdminOperation::Load,
-            ..
-        })
-    ));
-    Ok(())
-}
-
-#[tokio::test]
-async fn load_caddyfile_does_not_accept_an_incomplete_success_body() -> Result<()> {
-    let temp_dir = tempdir()?;
-    let socket_path = temp_dir.path().join("admin.sock");
-    let listener = UnixListener::bind(&socket_path)?;
-    let endpoint = CaddyAdminEndpoint::new(socket_path);
-    let server = tokio::task::spawn_blocking(move || -> Result<()> {
-        let _temp_dir = temp_dir;
-        let (mut stream, _) = listener.accept()?;
-        let _request = read_request(&mut stream)?;
+async fn load_caddyfile_requires_a_complete_success_response() {
+    let warnings =
+        br#"[{"message":"Caddyfile input is not formatted"}]{"error":"load failed"}garbage"#;
+    for response in [
+        http_response(200, warnings),
         // Hanging up before the promised 128 bytes leaves the body incomplete.
-        stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 128\r\nConnection: close\r\n\r\n[")?;
-
-        Ok(())
-    });
-
-    let result = CaddyAdminClient::new()
-        .load_caddyfile(&endpoint, b"candidate\n")
-        .await;
-    server.await??;
-
-    assert!(matches!(
-        result,
-        Err(CaddyAdminError::RequestOutcomeUnknown {
-            operation: CaddyAdminOperation::Load,
-            ..
-        })
-    ));
-    Ok(())
+        b"HTTP/1.1 200 OK\r\nContent-Length: 128\r\nConnection: close\r\n\r\n[".to_vec(),
+        b"not-an-http-response".to_vec(),
+        http_response(200, &vec![b' '; 64 * 1024 + 1]),
+    ] {
+        let result = load_response(response).await;
+        assert!(
+            matches!(result, Err(CaddyAdminError::RequestOutcomeUnknown { .. })),
+            "{result:?}"
+        );
+    }
 }
 
 #[tokio::test]
-async fn load_caddyfile_preserves_rejection_status_when_the_body_is_incomplete() -> Result<()> {
-    let response = b"HTTP/1.1 422 Unprocessable Entity\r\nContent-Length: 128\r\nConnection: close\r\n\r\nrejected";
-    let (endpoint, server) = spawn_response_server(vec![response.to_vec()])?;
-
-    let result = CaddyAdminClient::new()
-        .load_caddyfile(&endpoint, b"candidate\n")
-        .await;
-    let requests = server.await??;
-
-    assert_eq!(requests.len(), 1);
+async fn load_caddyfile_preserves_rejections_and_bounds_the_detail() {
+    let truncated = b"HTTP/1.1 422 Unprocessable Entity\r\nContent-Length: 128\r\nConnection: close\r\n\r\nrejected";
     assert!(matches!(
-        result,
+        load_response(truncated.to_vec()).await,
         Err(CaddyAdminError::LoadRejected { status: 422, .. })
     ));
-    Ok(())
-}
 
-#[tokio::test]
-async fn load_caddyfile_maps_rejection_and_caps_response_detail() -> Result<()> {
-    let response_body = vec![b'x'; MAX_RESPONSE_DETAIL_BYTES + 128];
-    let (endpoint, server) = spawn_response_server(vec![http_response(422, &response_body)])?;
-
-    let result = CaddyAdminClient::new()
-        .load_caddyfile(&endpoint, b"candidate\n")
-        .await;
-    let requests = server.await??;
-    assert_eq!(requests.len(), 1);
-
+    let body = vec![b'x'; MAX_RESPONSE_DETAIL_BYTES + 128];
+    let result = load_response(http_response(422, &body)).await;
     let Err(CaddyAdminError::LoadRejected { status, detail, .. }) = result else {
-        bail!("expected a typed load rejection, got {result:?}");
+        panic!("expected a typed load rejection, got {result:?}");
     };
     assert_eq!(status, 422);
-    assert_eq!(detail.len(), MAX_RESPONSE_DETAIL_BYTES + 3);
-    assert!(detail.ends_with("..."));
-
-    Ok(())
+    assert_eq!(
+        detail,
+        format!("{}...", "x".repeat(MAX_RESPONSE_DETAIL_BYTES))
+    );
 }
 
 #[tokio::test]
 async fn load_caddyfile_distinguishes_connection_failure() -> Result<()> {
     let temp_dir = tempdir()?;
-    let endpoint = CaddyAdminEndpoint::new(temp_dir.path().join("missing.sock"));
+    let endpoint = temp_dir.path().join("missing.sock");
 
-    let result = CaddyAdminClient::new()
-        .load_caddyfile(&endpoint, b"candidate\n")
-        .await;
+    let result = load_caddyfile(&endpoint, b"candidate\n").await;
 
     let Err(CaddyAdminError::RequestNotSent {
         endpoint: actual,
-        operation: daemon::CaddyAdminOperation::Load,
+        operation: CaddyAdminOperation::Load,
         reason,
     }) = result
     else {
@@ -229,9 +131,8 @@ async fn load_caddyfile_distinguishes_connection_failure() -> Result<()> {
 #[tokio::test]
 async fn load_caddyfile_has_a_bounded_request_timeout() -> Result<()> {
     let temp_dir = tempdir()?;
-    let socket_path = temp_dir.path().join("admin.sock");
-    let listener = UnixListener::bind(&socket_path)?;
-    let endpoint = CaddyAdminEndpoint::new(socket_path);
+    let endpoint = temp_dir.path().join("admin.sock");
+    let listener = UnixListener::bind(&endpoint)?;
     let (request_received, request_seen) = oneshot::channel();
     let server = tokio::task::spawn_blocking(move || -> Result<()> {
         let _temp_dir = temp_dir;
@@ -246,13 +147,7 @@ async fn load_caddyfile_has_a_bounded_request_timeout() -> Result<()> {
 
     let clock = platform::clock::install_fake_for_test();
     let (result, ()) = tokio::try_join!(
-        async {
-            Ok::<_, Error>(
-                CaddyAdminClient::new()
-                    .load_caddyfile(&endpoint, b"candidate\n")
-                    .await,
-            )
-        },
+        async { Ok::<_, Error>(load_caddyfile(&endpoint, b"candidate\n").await) },
         async {
             request_seen.await?;
             clock
@@ -275,55 +170,22 @@ async fn load_caddyfile_has_a_bounded_request_timeout() -> Result<()> {
 }
 
 #[tokio::test]
-async fn load_caddyfile_maps_an_unclassified_transport_failure_to_unknown() -> Result<()> {
-    let temp_dir = tempdir()?;
-    let socket_path = temp_dir.path().join("admin.sock");
-    let listener = UnixListener::bind(&socket_path)?;
-    let endpoint = CaddyAdminEndpoint::new(socket_path);
-    let server = tokio::task::spawn_blocking(move || -> Result<()> {
-        let _temp_dir = temp_dir;
-        let (mut stream, _) = listener.accept()?;
-        let _request = read_request(&mut stream)?;
-        stream.write_all(b"not-an-http-response")?;
-        Ok(())
-    });
-
-    let result = CaddyAdminClient::new()
-        .load_caddyfile(&endpoint, b"candidate\n")
-        .await;
-    server.await??;
-
-    assert!(matches!(
-        result,
-        Err(CaddyAdminError::RequestOutcomeUnknown {
-            endpoint: actual,
-            operation: daemon::CaddyAdminOperation::Load,
-            ..
-        }) if actual == endpoint
-    ));
-
-    Ok(())
-}
-
-#[tokio::test]
 async fn wait_until_ready_uses_config_endpoint_until_admin_is_ready() -> Result<()> {
     let (endpoint, server) = spawn_response_server(vec![
         http_response(503, b"starting"),
         http_response(200, b"{}"),
     ])?;
 
-    CaddyAdminClient::new()
-        .wait_until_ready(&endpoint, &READINESS)
-        .await?;
+    wait_until_ready(&endpoint, &READINESS).await?;
     let requests = server.await??;
 
     assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0].method, "GET");
-    assert_eq!(requests[0].target, "/config/");
-    assert_eq!(requests[0].host.as_deref(), Some("localhost"));
-    assert_eq!(requests[1].method, "GET");
-    assert_eq!(requests[1].target, "/config/");
-    assert_eq!(requests[1].host.as_deref(), Some("localhost"));
+    for request in requests {
+        assert_eq!(request.method(), "GET");
+        assert_eq!(request.uri(), "/config/");
+        assert_eq!(request.headers()["host"], "localhost");
+        assert!(request.body().is_empty());
+    }
 
     Ok(())
 }
@@ -334,13 +196,7 @@ async fn wait_until_ready_reports_a_bounded_readiness_timeout() -> Result<()> {
 
     let clock = platform::clock::install_fake_for_test();
     let (result, requests) = tokio::try_join!(
-        async {
-            Ok::<_, Error>(
-                CaddyAdminClient::new()
-                    .wait_until_ready(&endpoint, &READINESS)
-                    .await,
-            )
-        },
+        async { Ok::<_, Error>(wait_until_ready(&endpoint, &READINESS).await) },
         async {
             // The fixture answers once; every later request fails to connect.
             let requests = server.await??;
@@ -364,13 +220,14 @@ async fn wait_until_ready_reports_a_bounded_readiness_timeout() -> Result<()> {
     Ok(())
 }
 
+type RecordedRequest = Request<Vec<u8>>;
+
 fn spawn_response_server(
     responses: Vec<Vec<u8>>,
-) -> Result<(CaddyAdminEndpoint, JoinHandle<Result<Vec<RecordedRequest>>>)> {
+) -> Result<(Utf8PathBuf, JoinHandle<Result<Vec<RecordedRequest>>>)> {
     let temp_dir = tempdir()?;
-    let socket_path = temp_dir.path().join("admin.sock");
-    let listener = UnixListener::bind(&socket_path)?;
-    let endpoint = CaddyAdminEndpoint::new(socket_path);
+    let endpoint = temp_dir.path().join("admin.sock");
+    let listener = UnixListener::bind(&endpoint)?;
     let server = tokio::task::spawn_blocking(move || -> Result<Vec<RecordedRequest>> {
         let _temp_dir = temp_dir;
         let mut requests = Vec::with_capacity(responses.len());
@@ -389,77 +246,28 @@ fn spawn_response_server(
 }
 
 fn read_request(stream: &mut UnixStream) -> Result<RecordedRequest> {
-    const MAX_REQUEST_HEADER_BYTES: usize = 64 * 1024;
-
-    let mut request_bytes = Vec::new();
-    let header_end = loop {
-        let mut buffer = [0_u8; 1024];
-        let bytes_read = stream.read(&mut buffer)?;
-        if bytes_read == 0 {
-            bail!("fixture connection closed before request headers");
+    let mut reader = BufReader::new(stream);
+    let mut lines = reader.by_ref().take(64 * 1024).lines();
+    let first = lines.next().unwrap()?;
+    let mut parts = first.split_whitespace();
+    let mut builder = Request::builder()
+        .method(parts.next().unwrap())
+        .uri(parts.next().unwrap());
+    loop {
+        let line = lines.next().unwrap()?;
+        if line.is_empty() {
+            break;
         }
-        request_bytes.extend_from_slice(&buffer[..bytes_read]);
-
-        if let Some(position) = request_bytes
-            .windows(4)
-            .position(|window| window == b"\r\n\r\n")
-        {
-            break position + 4;
-        }
-        if request_bytes.len() > MAX_REQUEST_HEADER_BYTES {
-            bail!("fixture request headers exceeded the test limit");
-        }
-    };
-
-    let header = std::str::from_utf8(&request_bytes[..header_end])?;
-    let mut lines = header.split("\r\n");
-    let request_line = lines
-        .next()
-        .ok_or_else(|| anyhow!("fixture request did not include a request line"))?;
-    let mut request_line_parts = request_line.split_whitespace();
-    let method = request_line_parts
-        .next()
-        .ok_or_else(|| anyhow!("fixture request did not include a method"))?
-        .to_owned();
-    let target = request_line_parts
-        .next()
-        .ok_or_else(|| anyhow!("fixture request did not include a target"))?
-        .to_owned();
-
-    let mut content_length = 0_usize;
-    let mut host = None;
-    let mut content_type = None;
-    for line in lines {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        if name.eq_ignore_ascii_case("content-length") {
-            content_length = value.trim().parse()?;
-        } else if name.eq_ignore_ascii_case("host") {
-            host = Some(value.trim().to_owned());
-        } else if name.eq_ignore_ascii_case("content-type") {
-            content_type = Some(value.trim().to_owned());
-        }
+        let (key, value) = line.split_once(':').unwrap();
+        builder = builder.header(key, value.trim());
     }
-
-    let mut body = request_bytes[header_end..].to_vec();
-    while body.len() < content_length {
-        let mut buffer = [0_u8; 1024];
-        let bytes_read = stream.read(&mut buffer)?;
-        if bytes_read == 0 {
-            bail!("fixture connection closed before request body");
-        }
-        body.extend_from_slice(&buffer[..bytes_read]);
+    let mut request = builder.body(Vec::new())?;
+    if let Some(length) = request.headers().get("content-length") {
+        let length = length.to_str()?.parse()?;
+        request.body_mut().resize(length, 0);
+        reader.read_exact(request.body_mut())?;
     }
-    body.truncate(content_length);
-
-    Ok(RecordedRequest {
-        method,
-        target,
-        host,
-        content_type,
-        body,
-    })
+    Ok(request)
 }
 
 fn http_response(status: u16, body: &[u8]) -> Vec<u8> {

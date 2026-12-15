@@ -1,18 +1,21 @@
 use std::io::Write as _;
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::Utf8TempDir;
+use platform::clock;
 use platform::{GatewayListenerSource, GeneratedLocalCa, sign_project_certificate};
 use pv_fake::write_fixture;
+use rustix::process::{Pid, test_kill_process};
 use serde_json::json;
 use state::testing::{project_input, test_home};
 use state::{Database, ProjectRecord, PvPaths, fs};
-use time::{Duration, OffsetDateTime};
+use time::OffsetDateTime;
 
 use crate::{
-    DaemonError, DnsRepair, GatewayListenerHolder, HostIntegration, ReconciliationPhaseLog,
-    gateway, stop_recorded_runtimes,
+    DaemonError, DnsRepair, GatewayListenerHolder, HostIntegration, ProcessSpec,
+    ReconciliationPhaseLog, gateway, stop_recorded_runtimes,
 };
 
 /// The daemon's host for a test: two test ports for the Gateway instead of ports 80 and 443, and
@@ -165,8 +168,8 @@ pub(crate) fn write_project_certificate(
         served_project_hostname(project)?,
         &local_ca.certificate_pem,
         &local_ca.private_key_pem,
-        now - Duration::days(1),
-        now + Duration::days(remaining_days),
+        now - time::Duration::days(1),
+        now + time::Duration::days(remaining_days),
     )?;
     write_fixture(
         &paths.project_tls_certificate(&project.id),
@@ -185,4 +188,52 @@ pub(crate) fn served_project_hostname(project: &ProjectRecord) -> Result<&str> {
         .primary_hostname
         .as_deref()
         .ok_or_else(|| anyhow!("expected Project `{}` to have a hostname", project.slug))
+}
+
+/// Keeps a shell alive until it is stopped, but for 150 s at most, so a test that dies before
+/// stopping it leaves nothing running for long. That outlasts the CI profile's 120 s limit on a
+/// test, so a stalled test can't pass because its fixture exited on its own.
+pub(crate) const IDLE_SHELL_LOOP: &str =
+    "i=0; while [ $i -lt 150 ]; do sleep 1; i=$((i + 1)); done";
+
+pub(crate) fn process_spec(
+    paths: &PvPaths,
+    name: &str,
+    command: impl Into<Utf8PathBuf>,
+    arguments: Vec<String>,
+) -> ProcessSpec {
+    ProcessSpec {
+        name: name.to_string(),
+        command: command.into(),
+        arguments,
+        private_environment: Default::default(),
+        config_path: paths.config().join(format!("{name}.json")),
+        config_fingerprint: None,
+        log_path: paths.logs().join(format!("{name}.log")),
+        metadata_path: paths.run().join(format!("{name}.json")),
+        resource_name: name.to_string(),
+        track: "test".to_string(),
+    }
+}
+
+pub(crate) fn pid_of(pid: u32) -> Result<Pid> {
+    Pid::from_raw(i32::try_from(pid)?).ok_or_else(|| anyhow!("invalid pid {pid}"))
+}
+
+pub(crate) fn process_is_alive(pid: u32) -> Result<bool> {
+    match test_kill_process(pid_of(pid)?) {
+        Ok(()) => Ok(true),
+        Err(rustix::io::Errno::SRCH) => Ok(false),
+        Err(error) => Err(anyhow!("failed to inspect process {pid}: {error}")),
+    }
+}
+
+pub(crate) async fn wait_for_process_exit(pid: u32) -> Result<()> {
+    for _attempt in 0..50 {
+        if !process_is_alive(pid)? {
+            return Ok(());
+        }
+        clock::poll(Duration::from_millis(20)).await;
+    }
+    Err(anyhow!("process {pid} was still running"))
 }

@@ -147,11 +147,6 @@ pub struct OwnedRuntime {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AdoptedProcess {
-    owned: OwnedRuntime,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ReadinessCheck {
     Tcp {
         host: String,
@@ -461,14 +456,10 @@ impl ProcessSupervisor {
         // The installed artifact changed under a live runtime: prove the prior recording
         // against its recorded spec so old applied fingerprints stay readable. Live
         // ownership decisions still use verify_ownership against the current spec.
-        let Some(adopted) = self.adopt_recorded(&spec.metadata_path)? else {
-            return Ok(None);
-        };
-
-        Ok(adopted
-            .into_owned()
-            .applied_config_fingerprint()
-            .map(|fingerprint| RecordedConfigFingerprint::Applied(fingerprint.to_owned())))
+        Ok(self
+            .adopt_recorded(&spec.metadata_path)?
+            .and_then(|runtime| runtime.applied_config_fingerprint)
+            .map(RecordedConfigFingerprint::Applied))
     }
 
     pub fn mark_replacement_required(
@@ -532,25 +523,17 @@ impl ProcessSupervisor {
         Ok(true)
     }
 
-    pub fn adopt(&self, spec: &ProcessSpec) -> Result<Option<AdoptedProcess>, DaemonError> {
-        Ok(self
-            .verify_ownership(spec)?
-            .map(|owned| AdoptedProcess { owned }))
-    }
-
     /// The runtime recorded at `metadata_path`, if its monitor still runs it, whatever its
     /// current spec.
     pub fn adopt_recorded(
         &self,
         metadata_path: &Utf8Path,
-    ) -> Result<Option<AdoptedProcess>, DaemonError> {
+    ) -> Result<Option<OwnedRuntime>, DaemonError> {
         let Some(metadata) = runtime_metadata_for_adoption(metadata_path)? else {
             return Ok(None);
         };
 
-        Ok(self
-            .owned_runtime(metadata_path, metadata)?
-            .map(|owned| AdoptedProcess { owned }))
+        self.owned_runtime(metadata_path, metadata)
     }
 
     fn owned_runtime(
@@ -567,11 +550,12 @@ impl ProcessSupervisor {
             pid: metadata.pid,
             subject,
             instance,
-            command: metadata.command.as_str().into(),
+            command: metadata.command.into(),
             replacement_required: metadata.replacement_required,
-            applied_config_fingerprint: match metadata.recorded_config_fingerprint() {
-                Some(RecordedConfigFingerprint::Applied(fingerprint)) => Some(fingerprint),
-                Some(RecordedConfigFingerprint::Pending) | None => None,
+            applied_config_fingerprint: if metadata.replacement_required {
+                None
+            } else {
+                metadata.applied_config_fingerprint
             },
             desired_config_fingerprint: metadata.desired_config_fingerprint,
         }))
@@ -610,7 +594,7 @@ impl ManagedProcess {
 
     /// Whether the runtime has exited. An identity lookup never finds an exited process, so a
     /// changed identity is enough; the monitor keeps the exit status.
-    pub fn has_exited(&mut self) -> Result<bool, DaemonError> {
+    pub fn has_exited(&self) -> Result<bool, DaemonError> {
         let Some(start_identity) = self.start_identity else {
             return Ok(true);
         };
@@ -638,31 +622,26 @@ impl ManagedProcess {
     }
 }
 
-pub(crate) async fn wait_for_started_runtime_readiness<Readiness>(
-    process: &mut ManagedProcess,
+pub(crate) async fn wait_for_started_runtime_readiness(
+    process: &ManagedProcess,
     runtime_name: &str,
-    readiness: Readiness,
+    readiness: impl Future<Output = Result<(), DaemonError>>,
     process_exit_poll_interval: Duration,
-) -> Result<(), DaemonError>
-where
-    Readiness: Future<Output = Result<(), DaemonError>>,
-{
+) -> Result<(), DaemonError> {
     tokio::pin!(readiness);
-
     loop {
-        tokio::select! {
-            result = &mut readiness => {
-                if result.is_err() && process.has_exited()? {
-                    return Err(runtime_exited_before_readiness_error(runtime_name));
-                }
-
-                return result;
-            }
-            () = clock::poll(process_exit_poll_interval) => {
-                if process.has_exited()? {
-                    return Err(runtime_exited_before_readiness_error(runtime_name));
-                }
-            }
+        let failure = tokio::select! {
+            result = &mut readiness => match result {
+                Ok(()) => return Ok(()),
+                Err(error) => Some(error),
+            },
+            () = clock::poll(process_exit_poll_interval) => None,
+        };
+        if process.has_exited()? {
+            return Err(runtime_exited_before_readiness_error(runtime_name));
+        }
+        if let Some(error) = failure {
+            return Err(error);
         }
     }
 }
@@ -710,48 +689,34 @@ impl OwnedRuntime {
         Ok(monitor::live_runtime(&self.paths, &self.subject)?
             .is_some_and(|live| live.instance == self.instance && live.runtime_pid == self.pid))
     }
-}
-
-impl AdoptedProcess {
-    pub fn pid(&self) -> u32 {
-        self.owned.pid()
-    }
-
-    pub(crate) fn into_owned(self) -> OwnedRuntime {
-        self.owned
-    }
 
     pub(crate) fn uses_current_artifact(&self, artifact_root: &Utf8Path) -> bool {
-        !self.owned.replacement_required() && self.owned.command.starts_with(artifact_root)
-    }
-
-    pub(crate) fn has_applied_desired_config(&self) -> bool {
-        self.owned.has_applied_desired_config()
+        !self.replacement_required() && self.command.starts_with(artifact_root)
     }
 
     pub(crate) fn has_unapplied_config_change(&self) -> bool {
-        self.owned.desired_config_fingerprint != self.owned.applied_config_fingerprint
+        self.desired_config_fingerprint != self.applied_config_fingerprint
     }
 
     /// Kills a still-matching test process group and synchronously verifies that no live member
     /// remains. Its monitor reaps the leader and keeps the exit until released.
     #[doc(hidden)]
     pub fn kill_and_wait_for_test(&self, timeout: Duration) -> Result<(), DaemonError> {
-        if !self.owned.matches_live()? {
-            if !process_group_has_exited(self.owned.pid)? {
+        if !self.matches_live()? {
+            if !process_group_has_exited(self.pid)? {
                 return Err(io::Error::other(format!(
                     "process {} remained after its recorded identity stopped matching",
-                    self.owned.pid
+                    self.pid
                 ))
                 .into());
             }
             return Ok(());
         }
 
-        signal_process_group(self.owned.pid, ProcessSignal::Kill)?;
+        signal_process_group(self.pid, ProcessSignal::Kill)?;
         let deadline = Deadline::after(&Limit::new("test process group kill", timeout));
         loop {
-            if process_group_has_exited(self.owned.pid)? {
+            if process_group_has_exited(self.pid)? {
                 return Ok(());
             }
             if deadline.is_expired() {
@@ -759,7 +724,7 @@ impl AdoptedProcess {
                     io::ErrorKind::TimedOut,
                     format!(
                         "process group {} did not exit and reap after kill signal",
-                        self.owned.pid
+                        self.pid
                     ),
                 )
                 .into());
@@ -769,19 +734,11 @@ impl AdoptedProcess {
     }
 
     pub async fn stop(self, grace_period: Duration) -> Result<(), DaemonError> {
-        self.stop_with(StopSignal::Terminate, grace_period).await
-    }
-
-    pub async fn stop_with(
-        self,
-        signal: StopSignal,
-        grace_period: Duration,
-    ) -> Result<(), DaemonError> {
         stop_monitored_runtime(
-            &self.owned.paths,
-            &self.owned.subject,
-            &self.owned.instance,
-            monitor_stop(signal, grace_period),
+            &self.paths,
+            &self.subject,
+            &self.instance,
+            monitor_stop(StopSignal::Terminate, grace_period),
             structured_log::runtime_exited,
         )
         .await
@@ -795,40 +752,56 @@ pub async fn wait_for_readiness(check: ReadinessCheck, budget: &Limit) -> Result
 pub(crate) async fn wait_for_readiness_while(
     check: &ReadinessCheck,
     budget: &Limit,
-    mut before_probe: impl FnMut() -> Result<(), DaemonError>,
+    before_probe: impl FnMut() -> Result<(), DaemonError>,
     describe: impl FnOnce(&ReadinessCheck) -> String,
 ) -> Result<(), DaemonError> {
+    poll_readiness(
+        budget,
+        &READINESS_PROBE_TIMEOUT,
+        READINESS_POLL_INTERVAL,
+        before_probe,
+        || async {
+            probe_readiness_once(check)
+                .await
+                .map_err(|error| error.to_string())
+        },
+        |last_error| DaemonError::ReadinessTimedOut {
+            check: describe(check),
+            timeout_ms: budget.duration().as_millis(),
+            last_error,
+        },
+    )
+    .await
+}
+
+/// Probe at least once. If the remaining budget cuts off a retry, keep the last completed error.
+pub(crate) async fn poll_readiness<E, F: Future<Output = Result<(), String>>>(
+    budget: &Limit,
+    probe_limit: &Limit,
+    interval: Duration,
+    mut before_probe: impl FnMut() -> Result<(), E>,
+    mut probe: impl FnMut() -> F,
+    timed_out: impl FnOnce(Option<String>) -> E,
+) -> Result<(), E> {
     let deadline = Deadline::after(budget);
     let mut last_error = None;
-
-    // Probe at least once, even when the budget passed before the first probe could start.
     loop {
         before_probe()?;
-        match deadline
-            .timeout(&READINESS_PROBE_TIMEOUT, probe_readiness_once(check))
-            .await
-        {
+        match deadline.timeout(probe_limit, probe()).await {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(error)) => {
-                last_error = Some(error.to_string());
-                clock::poll(READINESS_POLL_INTERVAL).await;
+                last_error = Some(error);
+                clock::poll(interval).await;
             }
-            // A probe the budget cut short says less than the failure before it.
             Err(elapsed) if last_error.is_none() || !deadline.is_expired() => {
-                last_error = Some(elapsed.to_string());
+                last_error = Some(elapsed.to_string())
             }
-            Err(_elapsed) => {}
+            Err(_) => {}
         }
         if deadline.is_expired() {
-            break;
+            return Err(timed_out(last_error));
         }
     }
-
-    Err(DaemonError::ReadinessTimedOut {
-        check: describe(check),
-        timeout_ms: budget.duration().as_millis(),
-        last_error,
-    })
 }
 
 impl ReadinessCheck {
@@ -1482,31 +1455,22 @@ mod bounded_readiness_tests {
 mod tests {
     use std::time::Duration;
 
-    use anyhow::{Result, anyhow, bail};
-    use camino::Utf8PathBuf;
-    use platform::clock;
-    use rustix::process::{Pid, test_kill_process};
+    use crate::test_host::{IDLE_SHELL_LOOP, process_spec, wait_for_process_exit};
+    use anyhow::Result;
     use state::testing::test_home;
 
-    use super::{ProcessSpec, ProcessSupervisor, RecordedConfigFingerprint, monitor_subject};
+    use super::{ProcessSupervisor, RecordedConfigFingerprint, monitor_subject};
     use crate::StopSignal;
     use crate::monitor::{self, MonitorStart, MonitorStop};
-    use state::PvPaths;
-
-    /// Keeps a shell alive until it is stopped, but for 150 s at most, so a test that dies before
-    /// stopping it leaves nothing running for long. That outlasts the CI profile's 120 s limit on
-    /// a test, so a stalled test can't pass because its fixture exited on its own.
-    const IDLE_SHELL_LOOP: &str = "i=0; while [ $i -lt 150 ]; do sleep 1; i=$((i + 1)); done";
-
     #[tokio::test]
     async fn start_replaces_a_monitor_left_without_a_record() -> Result<()> {
         let (_tempdir, paths) = test_home()?;
         state::fs::ensure_layout(&paths)?;
         pv_fake::install_monitor(&paths)?;
-        let spec = descendant_spec(
+        let spec = process_spec(
             &paths,
             "orphaned",
-            "/bin/sh".into(),
+            "/bin/sh",
             vec!["-c".to_owned(), IDLE_SHELL_LOOP.to_owned()],
         );
         // As a start cancelled after its monitor began, before the runtime's record was written.
@@ -1530,12 +1494,12 @@ mod tests {
         let supervisor = ProcessSupervisor::new(paths.clone());
 
         let process = supervisor.start(spec.clone()).await?;
-        let orphan_exited = wait_for_test_process_exit(orphan.runtime_pid).await?;
+        let orphan_exited = wait_for_process_exit(orphan.runtime_pid).await;
         let owned = supervisor.verify_ownership(&spec)?;
         let replacement_pid = process.pid();
         process.stop(Duration::from_secs(5)).await?;
 
-        assert!(orphan_exited);
+        orphan_exited?;
         assert_ne!(replacement_pid, orphan.runtime_pid);
         assert_eq!(owned.map(|owned| owned.pid()), Some(replacement_pid));
 
@@ -1548,12 +1512,7 @@ mod tests {
         state::fs::ensure_layout(&paths)?;
         pv_fake::install_monitor(&paths)?;
         let supervisor = ProcessSupervisor::new(paths.clone());
-        let spec = descendant_spec(
-            &paths,
-            "prior-proof",
-            "/bin/sleep".into(),
-            vec!["60".to_string()],
-        );
+        let spec = process_spec(&paths, "prior-proof", "/bin/sleep", vec!["60".to_string()]);
         let process = supervisor.start(spec.clone()).await?;
         assert!(supervisor.record_applied_config(&spec, "sha256:v1:applied")?);
 
@@ -1579,46 +1538,5 @@ mod tests {
         );
 
         Ok(())
-    }
-
-    fn descendant_spec(
-        paths: &PvPaths,
-        name: &str,
-        command: Utf8PathBuf,
-        arguments: Vec<String>,
-    ) -> ProcessSpec {
-        ProcessSpec {
-            name: name.to_string(),
-            command,
-            arguments,
-            private_environment: Default::default(),
-            config_path: paths.config().join(format!("{name}.json")),
-            config_fingerprint: None,
-            log_path: paths.logs().join(format!("{name}.log")),
-            metadata_path: paths.run().join(format!("{name}-metadata.json")),
-            resource_name: name.to_string(),
-            track: "test".to_string(),
-        }
-    }
-
-    async fn wait_for_test_process_exit(pid: u32) -> Result<bool> {
-        let pid = test_pid(pid)?;
-        for _attempt in 0..50 {
-            match test_kill_process(pid) {
-                Err(rustix::io::Errno::SRCH) => return Ok(true),
-                Ok(()) => {}
-                Err(error) => bail!("failed to inspect process {pid}: {error}"),
-            }
-
-            clock::poll(Duration::from_millis(20)).await;
-        }
-
-        Ok(false)
-    }
-
-    fn test_pid(pid: u32) -> Result<Pid> {
-        let raw_pid = i32::try_from(pid)?;
-
-        Pid::from_raw(raw_pid).ok_or_else(|| anyhow!("invalid process id {raw_pid}"))
     }
 }

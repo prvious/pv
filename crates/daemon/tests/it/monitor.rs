@@ -10,6 +10,7 @@ use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::process::CommandExt as _;
 use std::time::Duration;
 
+use crate::host::{pid_of, process_is_alive};
 use anyhow::{Result, anyhow, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
@@ -19,9 +20,9 @@ use daemon::{
 };
 use insta::{Settings, assert_snapshot};
 use platform::clock;
-use pv_fake::{EventKind, FakeSettings, InstalledFake, Persona, Scenario};
+use pv_fake::{Event, EventKind, FakeSettings, InstalledFake, Persona, Scenario};
 use rustix::io::{FdFlags, fcntl_setfd};
-use rustix::process::{Pid, Signal, kill_process, kill_process_group, test_kill_process};
+use rustix::process::{Signal, kill_process, kill_process_group};
 use sqlx::{Connection, PgConnection};
 use state::testing::test_home;
 use state::{MonitorReservation, PvPaths, StateError};
@@ -54,7 +55,7 @@ const POSTGRES_STOP: MonitorStop = MonitorStop {
 #[tokio::test]
 async fn monitor_runs_a_runtime_through_stop_and_release() -> Result<()> {
     let harness = Harness::new()?;
-    let fake = harness.fake(Persona::LongRunning)?;
+    let fake = harness.fake()?;
 
     let started = harness
         .start(harness.start_for(fake.executable(), &[])?)
@@ -127,7 +128,7 @@ async fn stopping_the_gateway_waits_for_a_monitor_still_starting() -> Result<()>
 #[tokio::test]
 async fn monitor_requests_follow_the_frozen_contract() -> Result<()> {
     let harness = Harness::new()?;
-    let fake = harness.fake(Persona::LongRunning)?;
+    let fake = harness.fake()?;
     harness
         .start(harness.start_for(fake.executable(), &[])?)
         .await?;
@@ -182,7 +183,7 @@ async fn gate_death_before_exec_is_a_startup_failure() -> Result<()> {
         pauses: vec![MonitorPause::GateAfterPermission],
         ..MonitorHooks::default()
     })?;
-    let fake = harness.fake(Persona::LongRunning)?;
+    let fake = harness.fake()?;
     let start = harness.start_for(fake.executable(), &[])?;
 
     let (started, killed) = tokio::join!(harness.start(start), async {
@@ -346,15 +347,7 @@ async fn monitor_escalates_postgres_shutdown_only_after_each_grace_period() -> R
 
         assert_eq!(stopped.exit, Some(expected_exit));
         assert_eq!(stopped.cleanup, MonitorCleanup::Complete);
-        let signals: Vec<_> = fake
-            .events()?
-            .into_iter()
-            .filter_map(|event| match event.kind {
-                EventKind::Signal { signal } => Some(signal),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(signals, expected_signals);
+        assert_eq!(signals(&fake)?, expected_signals);
     }
 
     Ok(())
@@ -424,14 +417,10 @@ async fn monitor_cleans_up_a_killed_group_whose_member_is_still_exiting() -> Res
     let started = harness
         .start(harness.start_for(fake.executable(), &[])?)
         .await?;
-    wait_until(|| {
-        Ok(fake
-            .events()?
-            .iter()
-            .any(|event| matches!(event.kind, EventKind::DescendantResident)))
+    wait_for_event(&fake, |event| {
+        matches!(event.kind, EventKind::DescendantResident).then_some(())
     })
     .await?;
-
     kill_process_group(pid_of(started.runtime_pid)?, Signal::KILL)?;
     let cleaned = harness
         .wait_for_state(|state| state.cleanup != MonitorCleanup::Pending)
@@ -451,7 +440,7 @@ async fn monitor_keeps_its_records_when_group_cleanup_is_unproven() -> Result<()
         unknown_group_check: true,
         ..MonitorHooks::default()
     })?;
-    let fake = harness.fake(Persona::LongRunning)?;
+    let fake = harness.fake()?;
     let started = harness
         .start(harness.start_for(fake.executable(), &[])?)
         .await?;
@@ -504,7 +493,7 @@ async fn monitor_death_during_startup_starts_nothing_and_is_recovered() -> Resul
 #[tokio::test]
 async fn recovery_refuses_a_live_monitor_and_stops_a_killed_monitors_runtime() -> Result<()> {
     let harness = Harness::new()?;
-    let fake = harness.fake(Persona::LongRunning)?;
+    let fake = harness.fake()?;
     let started = harness
         .start(harness.start_for(fake.executable(), &[])?)
         .await?;
@@ -521,13 +510,9 @@ async fn recovery_refuses_a_live_monitor_and_stops_a_killed_monitors_runtime() -
         Err(DaemonError::MonitorUnavailable { .. })
     ));
     // launchd reaps the orphaned runtime.
-    wait_until(|| Ok(!process_exists(started.runtime_pid)?)).await?;
+    wait_until(|| Ok(!process_is_alive(started.runtime_pid)?)).await?;
 
-    assert!(
-        fake.events()?.iter().any(
-            |event| matches!(&event.kind, EventKind::Signal { signal } if signal == "SIGTERM")
-        )
-    );
+    assert_eq!(signals(&fake)?, ["SIGTERM"]);
     assert!(!state::fs::path_exists(&harness.monitor_dir()));
 
     Ok(())
@@ -584,7 +569,7 @@ async fn recovery_never_signals_a_changed_foreign_or_previous_boot_runtime() -> 
         &harness.tempdir.path().join("corrupt-monitor.json"),
     )?;
     daemon::recover_monitor(&harness.paths, SUBJECT).await?;
-    let fake = harness.fake(Persona::LongRunning)?;
+    let fake = harness.fake()?;
     harness
         .start(harness.start_for(fake.executable(), &[])?)
         .await?;
@@ -616,7 +601,7 @@ async fn concurrent_spawns_never_inherit_the_reservation() -> Result<()> {
         pauses: vec![MonitorPause::BeforePublication],
         ..MonitorHooks::default()
     })?;
-    let fake = harness.fake(Persona::LongRunning)?;
+    let fake = harness.fake()?;
     let start = harness.start_for(fake.executable(), &[])?;
 
     let (started, bystander) = tokio::join!(harness.start(start), async {
@@ -668,12 +653,8 @@ async fn closed_lifeline_stops_the_runtime_and_releases_the_monitor() -> Result<
     wait_until(|| Ok(!state::fs::path_exists(&harness.monitor_dir()))).await?;
     wait_until(|| harness.reservation_is_free()).await?;
 
-    assert!(
-        fake.events()?.iter().any(
-            |event| matches!(&event.kind, EventKind::Signal { signal } if signal == "SIGTERM")
-        )
-    );
-    assert!(!process_exists(started.runtime_pid)?);
+    assert_eq!(signals(&fake)?, ["SIGTERM"]);
+    assert!(!process_is_alive(started.runtime_pid)?);
 
     Ok(())
 }
@@ -698,7 +679,7 @@ async fn overlong_socket_paths_are_rejected_before_anything_starts() -> Result<(
 #[tokio::test]
 async fn symlinked_logs_are_rejected_before_the_runtime_starts() -> Result<()> {
     let harness = Harness::new()?;
-    let fake = harness.fake(Persona::LongRunning)?;
+    let fake = harness.fake()?;
     let target = harness.tempdir.path().join("elsewhere.log");
     state::fs::write_sensitive_file(&target, "")?;
     let start = harness.start_for(fake.executable(), &[])?;
@@ -748,7 +729,7 @@ async fn kill_monitor_at(
         pauses: vec![point],
         ..MonitorHooks::default()
     })?;
-    let fake = harness.fake(Persona::LongRunning)?;
+    let fake = harness.fake()?;
     let start = harness.start_for(fake.executable(), &[])?;
 
     let (started, killed) = tokio::join!(harness.start(start), async {
@@ -809,8 +790,11 @@ impl Harness {
         })
     }
 
-    fn fake(&self, persona: Persona) -> Result<InstalledFake> {
-        pv_fake::install(&self.paths.root().join("runtime/bin/runtime"), persona)
+    fn fake(&self) -> Result<InstalledFake> {
+        pv_fake::install(
+            &self.paths.root().join("runtime/bin/runtime"),
+            Persona::LongRunning,
+        )
     }
 
     async fn start(&self, start: MonitorStart) -> Result<MonitorState, DaemonError> {
@@ -933,20 +917,37 @@ impl Harness {
     }
 }
 
-/// Waits for the fake to record its start, and returns its pid.
-async fn wait_for_fake_start(fake: &InstalledFake) -> Result<u32> {
+fn signals(fake: &InstalledFake) -> Result<Vec<String>> {
+    Ok(fake
+        .events()?
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            EventKind::Signal { signal } => Some(signal),
+            _ => None,
+        })
+        .collect())
+}
+
+async fn wait_for_event<T>(fake: &InstalledFake, select: impl Fn(Event) -> Option<T>) -> Result<T> {
     for _attempt in 0..WAIT_ATTEMPTS {
-        let started = fake
-            .events()?
-            .into_iter()
-            .find(|event| matches!(event.kind, EventKind::Started { .. }));
-        if let Some(event) = started {
-            return Ok(u32::try_from(event.pid)?);
+        if let Some(value) = fake.events()?.into_iter().find_map(&select) {
+            return Ok(value);
         }
         clock::poll(POLL_INTERVAL).await;
     }
+    bail!(
+        "fake {} never recorded the expected event: {:?}",
+        fake.executable(),
+        fake.events()?
+    )
+}
 
-    Err(anyhow!("fake {} never started", fake.executable()))
+async fn wait_for_fake_start(fake: &InstalledFake) -> Result<u32> {
+    let pid = wait_for_event(fake, |event| {
+        matches!(event.kind, EventKind::Started { .. }).then_some(event.pid)
+    })
+    .await?;
+    Ok(pid.try_into()?)
 }
 
 pub(super) fn postgres_stop_fixture(
@@ -1008,32 +1009,16 @@ pub(super) fn monitor_clock(paths: &PvPaths) -> Result<Utf8PathBuf> {
 }
 
 pub(super) async fn wait_for_postgres_to_serve(fake: &InstalledFake) -> Result<SocketAddr> {
-    for _attempt in 0..WAIT_ATTEMPTS {
-        if let Some(address) = fake
-            .events()?
-            .into_iter()
-            .find_map(|event| match event.kind {
-                EventKind::TcpReady { address } => Some(address),
-                _ => None,
-            })
-        {
-            return Ok(address);
-        }
-        clock::poll(POLL_INTERVAL).await;
-    }
-
-    Err(anyhow!(
-        "fake {} never opened its listener",
-        fake.executable()
-    ))
+    wait_for_event(fake, |event| match event.kind {
+        EventKind::TcpReady { address } => Some(address),
+        _ => None,
+    })
+    .await
 }
 
 pub(super) async fn wait_for_fake_signal(fake: &InstalledFake, expected: &str) -> Result<()> {
-    wait_until(|| {
-        Ok(fake
-            .events()?
-            .iter()
-            .any(|event| matches!(&event.kind, EventKind::Signal { signal } if signal == expected)))
+    wait_for_event(fake, |event| {
+        matches!(event.kind, EventKind::Signal { signal } if signal == expected).then_some(())
     })
     .await
 }
@@ -1066,18 +1051,6 @@ fn kill(pid: u32, signal: Signal) -> Result<()> {
     kill_process(pid_of(pid)?, signal)?;
 
     Ok(())
-}
-
-fn process_exists(pid: u32) -> Result<bool> {
-    match test_kill_process(pid_of(pid)?) {
-        Ok(()) => Ok(true),
-        Err(rustix::io::Errno::SRCH) => Ok(false),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn pid_of(pid: u32) -> Result<Pid> {
-    Pid::from_raw(i32::try_from(pid)?).ok_or_else(|| anyhow!("pid {pid} is not positive"))
 }
 
 struct ChildGuard(std::process::Child);

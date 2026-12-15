@@ -1735,7 +1735,7 @@ async fn start_or_adopt_runtime(
     readiness: ManagedResourceReadiness,
     prepare: impl Future<Output = Result<(), DaemonError>>,
 ) -> Result<PendingManagedResourceReadiness, DaemonError> {
-    if supervisor.adopt(&spec)?.is_some() {
+    if supervisor.verify_ownership(&spec)?.is_some() {
         return Ok(PendingManagedResourceReadiness {
             spec,
             stop_signal,
@@ -1774,41 +1774,37 @@ struct PendingManagedResourceReadiness {
 }
 
 impl PendingManagedResourceReadiness {
-    async fn wait(mut self) -> Result<(), DaemonError> {
-        let Some(mut process) = self.process.take() else {
+    async fn wait(self) -> Result<(), DaemonError> {
+        let Some(process) = self.process else {
             return wait_for_managed_resource_readiness(
                 &self.readiness,
                 &RESOURCE_READINESS_TIMEOUT,
             )
             .await;
         };
-        if let Err(error) = wait_for_started_runtime_readiness(
-            &mut process,
+        let error = match wait_for_started_runtime_readiness(
+            &process,
             &self.spec.name,
             wait_for_managed_resource_readiness(&self.readiness, &RESOURCE_STARTUP_TIMEOUT),
             RESOURCE_PROCESS_EXIT_POLL_INTERVAL,
         )
         .await
         {
-            process
-                .stop_with(self.stop_signal, RESOURCE_STOP_GRACE_PERIOD)
-                .await?;
-            cleanup_started_runtime_files(&self.spec)?;
-
-            return Err(error);
-        }
-        clock::poll(RESOURCE_PROCESS_EXIT_POLL_INTERVAL).await;
-        if process.has_exited()? {
-            // Releases the monitor, which logs the exit it holds.
-            process
-                .stop_with(self.stop_signal, RESOURCE_STOP_GRACE_PERIOD)
-                .await?;
-            cleanup_started_runtime_files(&self.spec)?;
-
-            return Err(runtime_exited_before_readiness_error(&self.spec.name));
-        }
-
-        Ok(())
+            Err(error) => error,
+            Ok(()) => {
+                clock::poll(RESOURCE_PROCESS_EXIT_POLL_INTERVAL).await;
+                if !process.has_exited()? {
+                    return Ok(());
+                }
+                runtime_exited_before_readiness_error(&self.spec.name)
+            }
+        };
+        // Release the monitor even when the process has already exited.
+        process
+            .stop_with(self.stop_signal, RESOURCE_STOP_GRACE_PERIOD)
+            .await?;
+        cleanup_started_runtime_files(&self.spec)?;
+        Err(error)
     }
 }
 

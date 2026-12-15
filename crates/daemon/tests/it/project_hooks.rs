@@ -2,14 +2,13 @@ use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
+use crate::host::process_is_alive;
 use anyhow::{Context, Result, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
 use insta::assert_debug_snapshot;
 use platform::clock::{self, real};
 use pv_fake::{EventKind, FakeSettings, InstalledFake, Pause, Persona, register_worktree};
-use rustix::io::Errno;
-use rustix::process::{Pid, test_kill_process};
 use state::testing::project_input;
 use state::{
     Database, JobRecord, JobStatus, ProjectEnvObservedStatus, ProjectRecord, PvPaths,
@@ -628,10 +627,9 @@ async fn removed_worktree_stops_its_hook_before_removing_the_project_and_logs() 
     let daemon = fixture.start().await?;
     shutdown_after(daemon, &fixture.paths, async {
         file_exists(&path.join("started")).await?;
-        let process = state::fs::read_to_string(&path.join("pid"))?
+        let pid = state::fs::read_to_string(&path.join("pid"))?
             .trim()
-            .parse::<i32>()?;
-        let process = Pid::from_raw(process).ok_or_else(|| anyhow!("invalid hook PID"))?;
+            .parse()?;
         let project = Database::open(&fixture.paths)?
             .discovered_projects()?
             .remove(0);
@@ -648,7 +646,7 @@ async fn removed_worktree_stops_its_hook_before_removing_the_project_and_logs() 
                 .then_some(()))
         })
         .await?;
-        assert_eq!(test_kill_process(process), Err(Errno::SRCH));
+        assert!(!process_is_alive(pid)?);
         let job = Database::open(&fixture.paths)?
             .job(&setup_job.id)?
             .ok_or_else(|| anyhow!("setup job missing"))?;
@@ -813,7 +811,7 @@ async fn allocation_cleanup_observes_a_stopped_hook_before_dropping_its_database
         let allocation = Database::open(&fixture.paths)?.resource_allocations(&project.id, "postgres")?.remove(0);
         let database_file = fixture.paths.resource_data_dir("postgres", "18").join("databases").join(allocation.generated_name);
         assert!(database_file.exists());
-        let process = Pid::from_raw(state::fs::read_to_string(&path.join("pid"))?.trim().parse::<i32>()?).ok_or_else(|| anyhow!("invalid hook PID"))?;
+        let pid = state::fs::read_to_string(&path.join("pid"))?.trim().parse()?;
         let release_validation = fixture.root.join("release-cleanup-gateway");
         let caddy = pv_fake::install_with_settings(fixture._caddy.executable(), Persona::Caddy, FakeSettings {
             validate_pause: Some(Pause { until: release_validation.clone() }), ..FakeSettings::default()
@@ -823,7 +821,7 @@ async fn allocation_cleanup_observes_a_stopped_hook_before_dropping_its_database
         // Gateway validation holds the job before allocation cleanup. The backing database
         // still exists, and its migration's process must already be gone.
         assert!(database_file.exists());
-        assert_eq!(test_kill_process(process), Err(Errno::SRCH));
+        assert!(!process_is_alive(pid)?);
         assert_eq!(Database::open(&fixture.paths)?.pending_cleanups()?.len(), 1);
         // Stopping the undemanded track released its assignment. Give cleanup its own port.
         pv_fake::seed_resource_port(&mut Database::open(&fixture.paths)?, "postgres", "18", "postgres")?;
