@@ -16,9 +16,9 @@ use crate::managed_resources::{
     stop_undemanded_system_resource_runtimes, verify_system_resource_installations,
 };
 use crate::project_env::{
-    ProjectApplyStage, ProjectDemand, ProjectEnvReconciliationSummary, check_applied_dependencies,
-    discover_project_demand, reconcile_project_env_with_runtime_catalog,
-    record_project_env_failure,
+    ProjectApplyStage, ProjectEnvReconciliationSummary, ProjectSelections,
+    check_applied_dependencies, discover_project_demand,
+    reconcile_project_env_with_runtime_catalog, record_project_env_failure,
 };
 use crate::reconciliation::{
     EnqueueResult, QueueRequest, QueuedReconciliation, ReconciliationQueue, ReconciliationScope,
@@ -1638,10 +1638,10 @@ fn finish_demand_discovery_phase(
     let (outcome, project_count, fallback_count) = match result {
         Ok(report) if report.fallback_count > 0 => (
             PhaseOutcome::Fallback,
-            report.project_demands.len(),
+            report.project_selections.len(),
             report.fallback_count,
         ),
-        Ok(report) => (PhaseOutcome::Succeeded, report.project_demands.len(), 0),
+        Ok(report) => (PhaseOutcome::Succeeded, report.project_selections.len(), 0),
         Err(_) => (PhaseOutcome::Failed, 0, 0),
     };
     timer.finish(
@@ -1807,11 +1807,12 @@ struct SystemProjectReconciliationReport {
     failures: Vec<DaemonError>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Debug, Default)]
 struct SystemProjectDemandReport {
     fallback_count: usize,
     resource_tracks: BTreeSet<ResourceTrack>,
-    project_demands: BTreeMap<String, ProjectDemand>,
+    // Keep a key even after fallback so the second pass only discovers new Projects.
+    project_selections: BTreeMap<String, Option<ProjectSelections>>,
 }
 
 impl SystemProjectReconciliationReport {
@@ -1854,7 +1855,10 @@ async fn reconcile_system_projects(
             paths,
             &project.id,
             runtime_catalog,
-            demand.project_demands.get(&project.id),
+            demand
+                .project_selections
+                .get(&project.id)
+                .and_then(Option::as_ref),
             &demand.resource_tracks,
             stage,
         )
@@ -1880,15 +1884,14 @@ impl SystemProjectDemandReport {
         let database = Database::open(paths)?;
         let mut added_resources = false;
         for project in database.projects()? {
-            if self.project_demands.contains_key(&project.id) {
+            if self.project_selections.contains_key(&project.id) {
                 continue;
             }
-            let demand = discover_project_demand(paths, &database, &project)?;
-            added_resources |= !demand.resource_tracks.is_empty();
-            self.fallback_count += usize::from(demand.used_persisted_state);
-            self.resource_tracks
-                .extend(demand.resource_tracks.iter().cloned());
-            self.project_demands.insert(project.id, demand);
+            let (tracks, selections) = discover_project_demand(paths, &database, &project)?;
+            added_resources |= !tracks.is_empty();
+            self.fallback_count += usize::from(selections.is_none());
+            self.resource_tracks.extend(tracks);
+            self.project_selections.insert(project.id, selections);
         }
         Ok(added_resources)
     }
@@ -1909,8 +1912,8 @@ fn verify_system_resources_after_project_application(
         {
             continue;
         }
-        demanded_tracks
-            .extend(discover_project_demand(paths, &database, &project)?.resource_tracks);
+        let (tracks, _) = discover_project_demand(paths, &database, &project)?;
+        demanded_tracks.extend(tracks);
     }
     verify_system_resource_installations(paths, runtime_catalog, demanded_tracks, progress)
 }
@@ -2131,7 +2134,7 @@ pub(crate) mod tests {
         stream_progress, unready_established_resource_projects, wait_for_background_turn,
         wait_for_foreground_turn, write_job_result,
     };
-    use crate::project_env::ProjectApplyStage;
+    use crate::project_env::{ProjectApplyStage, discover_project_demand};
     use crate::reconciliation::tests::queued;
     use crate::reconciliation::{
         EnqueueResult, QueueRequest, QueuedReconciliation, ReconciliationQueue, ReconciliationScope,
@@ -2380,18 +2383,12 @@ pub(crate) mod tests {
     -> anyhow::Result<()> {
         let (tempdir, paths, mut database) = test_database()?;
         let projects = mailpit_projects(tempdir.path(), &mut database)?;
-        let [acme, beta, unrelated] = &projects;
+        let [_, beta, _] = &projects;
         let mut settings = Settings::clone_current();
         settings.add_filter(&regex::escape(tempdir.path().as_str()), "<tempdir>");
         for project in &projects {
             settings.add_filter(&project.id, format!("<{}>", project.slug));
         }
-        let statuses = |database: &Database| {
-            projects
-                .iter()
-                .map(|project| env_status(database, project))
-                .collect::<Result<Vec<_>, StateError>>()
-        };
         ready_mailpit(&mut database)?;
         record_installed_php(&paths, &mut database)?;
         database.replace_project_php_runtime(
@@ -2422,22 +2419,25 @@ pub(crate) mod tests {
         write_fixture(&beta.config_path, &MAILPIT_CONFIG.replace("1.0", "1.1"))?;
         let catalog = RuntimeCatalog::without_adapters()?;
 
-        let partial = reconcile_mailpit(&paths, &catalog, "targeted-resource-partial").await?;
-        let partial_statuses = statuses(&database)?;
-        let persisted_beta_demand = database
-            .project_managed_resources(&beta.id)?
-            .into_iter()
-            .map(|resource| (resource.resource_name, resource.track))
-            .collect::<Vec<_>>();
-        let partial_snapshot = (
-            partial.summary,
-            partial.coverage,
-            partial_statuses,
-            persisted_beta_demand,
-            read_dotenv(acme)?,
-            state::fs::path_entry_exists(&beta.path.join(".env"))?,
-            state::fs::path_entry_exists(&unrelated.path.join(".env"))?,
-        );
+        let capture = |job: JobSuccess| -> anyhow::Result<_> {
+            let mut lines = vec![job.summary, format!("Coverage: {:?}", job.coverage)];
+            for project in &projects {
+                let resources = database.project_managed_resources(&project.id)?;
+                let dotenv = state::fs::path_entry_exists(&project.path.join(".env"))?
+                    .then(|| read_dotenv(project))
+                    .transpose()?;
+                lines.push(format!("{}: {resources:?}, env={dotenv:?}", project.slug));
+                if let Some(state) = database.project_env_observed_state(&project.id)? {
+                    lines.push(format!("  {:?}: {:?}", state.status, state.message));
+                    for warning in state.warnings {
+                        lines.push(format!("  {}: {}", warning.kind, warning.message));
+                    }
+                }
+            }
+            Ok(lines.join("\n"))
+        };
+        let partial_snapshot =
+            capture(reconcile_mailpit(&paths, &catalog, "targeted-resource-partial").await?)?;
 
         write_fixture(
             &beta.config_path,
@@ -2446,38 +2446,16 @@ pub(crate) mod tests {
             ),
         )?;
         write_fixture(&beta.path.join(".env"), "EXISTING=beta\n")?;
-        let success = reconcile_mailpit(&paths, &catalog, "targeted-resource-success").await?;
-        let success_statuses = statuses(&database)?;
+        let success_snapshot =
+            capture(reconcile_mailpit(&paths, &catalog, "targeted-resource-success").await?)?;
         assert_eq!(
             database.require_project(&beta.id)?.php_runtime,
             persisted_php_runtime
         );
-        let warnings = database
-            .project_env_observed_state(&beta.id)?
-            .context("expected recovered Beta observation")?
-            .warnings
-            .into_iter()
-            .map(|warning| (warning.kind, warning.message))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            warnings,
-            vec![(
-                "ignored_php_extension".to_owned(),
-                "ignored unsupported PHP extension `unsupported_fixture`".to_owned()
-            )]
-        );
-        let success_snapshot = (
-            success.summary,
-            success.coverage,
-            success_statuses,
-            read_dotenv(acme)?,
-            read_dotenv(beta)?,
-            state::fs::path_entry_exists(&unrelated.path.join(".env"))?,
-        );
 
         settings.bind(|| {
-            assert_debug_snapshot!("targeted_resource_scope_partial_failure", partial_snapshot);
-            assert_debug_snapshot!("targeted_resource_scope_success", success_snapshot);
+            assert_snapshot!("targeted_resource_scope_partial_failure", partial_snapshot);
+            assert_snapshot!("targeted_resource_scope_success", success_snapshot);
         });
 
         Ok(())
@@ -3501,21 +3479,21 @@ pub(crate) mod tests {
             ResourceTrack::new("redis", "8.0"),
         ]);
         assert_eq!(demand.fallback_count, 1);
-        assert_eq!(demand.project_demands.len(), 3);
+        assert_eq!(demand.project_selections.len(), 3);
         assert_eq!(demand.resource_tracks, &shared | &persisted);
         assert_eq!(database.projects()?, projects);
         assert_eq!(database.managed_resource_tracks()?, tracks);
         for project in projects {
-            let discovered = &demand.project_demands[&project.id];
+            let (tracks, selections) = discover_project_demand(&paths, &database, &project)?;
+            assert_eq!(demand.project_selections[&project.id], selections);
             let resources = database.project_managed_resources(&project.id)?;
             assert!(database.project_env_observed_state(&project.id)?.is_none());
-            assert!(discovered.php_track.is_none());
-            assert_eq!(discovered.used_persisted_state, project.id == invalid.id);
+            assert_eq!(selections.is_none(), project.id == invalid.id);
             if project.id == invalid.id {
-                assert_eq!(discovered.resource_tracks, persisted);
+                assert_eq!(tracks, persisted);
                 assert_eq!(resources, previous);
             } else {
-                assert_eq!(discovered.resource_tracks, shared);
+                assert_eq!(tracks, shared);
                 assert!(resources.is_empty());
             }
         }

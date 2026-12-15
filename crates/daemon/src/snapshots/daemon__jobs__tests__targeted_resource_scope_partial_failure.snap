@@ -2,33 +2,10 @@
 source: crates/daemon/src/jobs.rs
 expression: partial_snapshot
 ---
-(
-    "Managed Resource mailpit track 1.0 reconciled; Project env reconciled for 1 of 2 Projects; failures: beta.test: Project `<beta>` env dependencies cannot be refreshed: serving mode, resource tracks, or allocation identities differ from their last applied state",
-    [
-        Resource {
-            name: "mailpit",
-            track: "1.0",
-        },
-        Project {
-            id: "<acme>",
-        },
-    ],
-    [
-        Some(
-            Rendered,
-        ),
-        Some(
-            Failed,
-        ),
-        None,
-    ],
-    [
-        (
-            "mailpit",
-            "1.0",
-        ),
-    ],
-    "# >>> PV MANAGED\nMAIL_HOST=127.0.0.1\n# <<< PV MANAGED\n",
-    false,
-    false,
-)
+Managed Resource mailpit track 1.0 reconciled; Project env reconciled for 1 of 2 Projects; failures: beta.test: Project `<beta>` env dependencies cannot be refreshed: serving mode, resource tracks, or allocation identities differ from their last applied state
+Coverage: [Resource { name: "mailpit", track: "1.0" }, Project { id: "<acme>" }]
+acme: [ResourceTrack { resource_name: "mailpit", track: "1.0" }], env=Some("# >>> PV MANAGED\nMAIL_HOST=127.0.0.1\n# <<< PV MANAGED\n")
+  Rendered: Some("rendered Project env")
+beta: [ResourceTrack { resource_name: "mailpit", track: "1.0" }], env=None
+  Failed: Some("Project `<beta>` env dependencies cannot be refreshed: serving mode, resource tracks, or allocation identities differ from their last applied state")
+unrelated: [], env=None

@@ -31,12 +31,12 @@ use resources::{
 use state::{
     Database, EnvContextValues, JobDiagnosticSubject, ManagedResourceDesiredState,
     ManagedResourceTrackRecord, PendingCleanupRecord, PortAssignment, PortRequest, ProjectRecord,
-    PvPaths, RUNTIME_PORTS, ResourceAllocationInput, ResourceAllocationRecord, ResourceTrack,
-    RuntimeObservedStatus, RuntimeSubject,
+    PvPaths, RUNTIME_PORTS, ResourceAllocationInput, ResourceAllocationRecord,
+    ResourceAllocationStatus, ResourceTrack, RuntimeObservedStatus, RuntimeSubject,
 };
 
 use crate::jobs::{DaemonDownloadProgress, JobSuccess, ResourceRestartProgress};
-use crate::project_env::PlannedResource;
+use crate::project_env::{PlannedResource, record_project_env_failure};
 use crate::supervisor::{
     RUNTIME_READINESS_CONCURRENCY_LIMIT, runtime_exited_before_readiness_error,
     wait_for_started_runtime_readiness,
@@ -368,8 +368,6 @@ pub(crate) async fn reconcile_persisted_resource_track(
     projects: &[ProjectRecord],
     progress: DaemonDownloadProgress,
 ) -> Result<(bool, BTreeMap<String, DaemonError>), DaemonError> {
-    use crate::project_env::record_project_env_failure;
-    use state::ResourceAllocationStatus;
     let mut database = Database::open(paths)?;
 
     if projects.is_empty() {
@@ -390,89 +388,84 @@ pub(crate) async fn reconcile_persisted_resource_track(
     }
 
     let mut project_failures = BTreeMap::new();
-    let result: Result<bool, DaemonError> = async {
+    let result = async {
         let resource = ResourceTrack::new(resource_name, track);
         let installed = install_missing_resource_tracks(
             paths,
             catalog,
             &BTreeSet::from([resource.clone()]),
-            progress.clone(),
+            progress,
         )
         .await?;
-
-        if let Some(runtime_context) =
+        let Some(context) =
             reconcile_resource_track(paths, &mut database, catalog, &resource).await?
-        {
-            let adapter = catalog.require_adapter(resource_name)?;
-            for project in projects {
-                let allocations = database
-                    .resource_allocations(&project.id, resource_name)?
-                    .into_iter()
-                    .filter(|allocation| {
-                        allocation.track == track
-                            && allocation.status != ResourceAllocationStatus::Inactive
-                    })
-                    .collect::<Vec<_>>();
-                if let Err(error) = adapter
-                    .reconcile_allocations(paths, &mut database, &runtime_context, &allocations)
-                    .await
-                {
-                    let error = record_allocation_reconciliation_failure(
-                        &mut database,
-                        &allocations,
-                        error,
-                    );
-                    if matches!(
-                        &error,
-                        DaemonError::ProjectAllocationFailureRecordingFailed { .. }
-                    ) {
-                        return Err(error);
-                    }
+        else {
+            return Ok(installed);
+        };
+
+        let adapter = catalog.require_adapter(resource_name)?;
+        for project in projects {
+            let allocations = database
+                .resource_allocations(&project.id, resource_name)?
+                .into_iter()
+                .filter(|allocation| {
+                    allocation.track == track
+                        && allocation.status != ResourceAllocationStatus::Inactive
+                })
+                .collect::<Vec<_>>();
+            match apply_allocations(paths, &mut database, adapter, &context, &allocations).await {
+                Ok(()) => {}
+                Err(error @ DaemonError::ProjectAllocationFailureRecordingFailed { .. }) => {
+                    return Err(error);
+                }
+                Err(error) => {
                     project_failures.insert(project.id.clone(), error);
                 }
             }
         }
-
         Ok(installed)
     }
     .await;
 
-    match result {
-        Ok(installed) => Ok((installed, project_failures)),
-        Err(reconciliation) => {
-            for project in projects {
-                let message = if let Some(error) = project_failures.get(&project.id) {
-                    error.to_string()
-                } else {
-                    if let DaemonError::ProjectAllocationFailureRecordingFailed {
-                        project_id, ..
-                    } = &reconciliation
-                        && project_id != &project.id
-                    {
-                        continue;
-                    }
-                    reconciliation.to_string()
-                };
-                if let Err(recording) =
-                    record_project_env_failure(&mut database, &project.id, &message)
-                {
-                    return Err(DaemonError::ProjectEnvFailureRecordingFailed {
-                        project_id: project.id.clone(),
-                        reconciliation: Box::new(reconciliation),
-                        recording: Box::new(recording),
-                    });
-                }
-            }
-            Err(reconciliation)
+    let reconciliation = match result {
+        Ok(installed) => return Ok((installed, project_failures)),
+        Err(error) => error,
+    };
+    for project in projects {
+        // A failure to invalidate one Project stops the pass. Keep any earlier
+        // Project failures and leave the other observations alone.
+        let error = project_failures.get(&project.id).unwrap_or(&reconciliation);
+        if let DaemonError::ProjectAllocationFailureRecordingFailed { project_id, .. } = error
+            && project_id != &project.id
+        {
+            continue;
+        }
+        if let Err(recording) =
+            record_project_env_failure(&mut database, &project.id, &error.to_string())
+        {
+            return Err(DaemonError::ProjectEnvFailureRecordingFailed {
+                project_id: project.id.clone(),
+                reconciliation: Box::new(reconciliation),
+                recording: Box::new(recording),
+            });
         }
     }
+    Err(reconciliation)
 }
 
-fn record_allocation_reconciliation_failure(
+async fn apply_allocations(
+    paths: &PvPaths,
     database: &mut Database,
+    adapter: &dyn ManagedResourceRuntimeAdapter,
+    context: &ManagedResourceRuntimeContext,
     allocations: &[ResourceAllocationRecord],
-    error: DaemonError,
-) -> DaemonError {
+) -> Result<(), DaemonError> {
+    let Err(error) = adapter
+        .reconcile_allocations(paths, database, context, allocations)
+        .await
+    else {
+        return Ok(());
+    };
     if let Some(allocation) = allocations.first()
         && let Err(recording) = database.invalidate_project_resource_allocation_readiness(
             &allocation.project_id,
@@ -480,13 +473,13 @@ fn record_allocation_reconciliation_failure(
             &allocation.track,
         )
     {
-        return DaemonError::ProjectAllocationFailureRecordingFailed {
+        return Err(DaemonError::ProjectAllocationFailureRecordingFailed {
             project_id: allocation.project_id.clone(),
             allocation: Box::new(error),
             recording: Box::new(recording.into()),
-        };
+        });
     }
-    error
+    Err(error)
 }
 
 pub(crate) fn require_resource_restart_eligible(
@@ -705,7 +698,7 @@ pub(crate) fn verify_system_resource_installations(
             .chain(
                 plan.failures
                     .iter()
-                    .map(DesiredResourceInstallFailure::message),
+                    .map(|(label, error)| format!("{label}: {error}")),
             )
             .collect();
         return Err(DaemonError::ManagedResourceDefaultInstallFailures { failures });
@@ -838,56 +831,43 @@ async fn install_missing_desired_resource_tracks(
     Ok(true)
 }
 
-#[derive(Debug)]
 enum DesiredResourceInstall {
-    PhpPair {
-        track: String,
-    },
-    Runtime {
-        adapter: ResourceAdapter,
-        requested: ResourceTrack,
-    },
-}
-
-#[derive(Debug, Default)]
-struct DesiredResourceInstallPlan {
-    installs: Vec<DesiredResourceInstall>,
-    failures: Vec<DesiredResourceInstallFailure>,
-}
-
-impl DesiredResourceInstallPlan {
-    fn is_empty(&self) -> bool {
-        self.installs.is_empty() && self.failures.is_empty()
-    }
-}
-
-#[derive(Debug)]
-struct DesiredResourceInstallFailure {
-    order: usize,
-    label: String,
-    error: DaemonError,
-}
-
-impl DesiredResourceInstallFailure {
-    fn new(order: usize, label: String, error: DaemonError) -> Self {
-        Self {
-            order,
-            label,
-            error,
-        }
-    }
-
-    fn message(&self) -> String {
-        format!("{}: {}", self.label, self.error)
-    }
+    PhpPair(String),
+    Artifact(ResourceAdapter, String),
 }
 
 impl DesiredResourceInstall {
     fn label(&self) -> String {
         match self {
-            Self::PhpPair { track } => format!("php/frankenphp {track}"),
-            Self::Runtime { requested, .. } => requested.to_string(),
+            Self::PhpPair(track) => format!("php/frankenphp {track}"),
+            Self::Artifact(adapter, track) => format!("{} {track}", adapter.resource_name()),
         }
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        commands: &ManagedResourceCommands,
+        manifest: &'a resources::ArtifactManifestRefresh,
+    ) -> Result<ResolvedInstall<'a>, DaemonError> {
+        Ok(match self {
+            Self::PhpPair(track) => {
+                commands.resolve_install_php_pair(&TrackName::new(track)?, manifest)?
+            }
+            Self::Artifact(adapter, track) => {
+                commands.resolve_install_artifact(adapter, &TrackName::new(track)?, manifest)?
+            }
+        })
+    }
+}
+
+struct DesiredResourceInstallPlan {
+    installs: Vec<DesiredResourceInstall>,
+    failures: Vec<(String, DaemonError)>,
+}
+
+impl DesiredResourceInstallPlan {
+    fn is_empty(&self) -> bool {
+        self.installs.is_empty() && self.failures.is_empty()
     }
 }
 
@@ -959,12 +939,8 @@ fn missing_resource_installs(
                     || (php_pair && matches!(record.resource_name.as_str(), "php" | "frankenphp")))
         }) {
             let label = format!("{} {track}", removed.resource_name);
-            if !failures
-                .iter()
-                .any(|failure: &DesiredResourceInstallFailure| failure.label == label)
-            {
-                failures.push(DesiredResourceInstallFailure::new(
-                    failures.len(),
+            if !failures.iter().any(|(existing, _)| existing == &label) {
+                failures.push((
                     label,
                     DaemonError::ManagedResourceTrackRemoved {
                         resource: removed.resource_name.clone(),
@@ -974,10 +950,7 @@ fn missing_resource_installs(
             }
             continue;
         }
-        let runtime = |adapter| DesiredResourceInstall::Runtime {
-            adapter,
-            requested: requested.clone(),
-        };
+        let runtime = |adapter| DesiredResourceInstall::Artifact(adapter, track.clone());
         match resource_name.as_str() {
             "caddy" => installs.push(runtime(resources::caddy_adapter()?)),
             "php" | "frankenphp" => {
@@ -996,11 +969,7 @@ fn missing_resource_installs(
                 };
                 match adapter {
                     Ok(adapter) => runtimes.push(runtime(adapter)),
-                    Err(error) => failures.push(DesiredResourceInstallFailure::new(
-                        failures.len(),
-                        requested.to_string(),
-                        error,
-                    )),
+                    Err(error) => failures.push((requested.to_string(), error)),
                 }
             }
         }
@@ -1010,7 +979,7 @@ fn missing_resource_installs(
     installs.extend(
         php_pair_tracks
             .into_iter()
-            .map(|track| DesiredResourceInstall::PhpPair { track }),
+            .map(DesiredResourceInstall::PhpPair),
     );
     installs.extend(composer);
     installs.extend(runtimes);
@@ -1040,37 +1009,39 @@ fn install_missing_desired_resource_tracks_blocking(
                 for install in &installs {
                     progress.set_install_failure(install.label(), Some(error.to_string()));
                 }
-                if failures.is_empty() {
-                    return Err(error);
-                }
-                failures.push(DesiredResourceInstallFailure::new(
-                    failures.len(),
-                    "artifact manifest".to_owned(),
-                    error,
-                ));
-
+                failures.push(("artifact manifest".to_owned(), error));
                 return finish_desired_resource_install_failures(failures);
             }
         };
-    let mut resolved_installs = Vec::new();
-    let first_install_order = failures.len();
-    for (index, install) in installs.iter().enumerate() {
-        let order = first_install_order + index;
-        let label = install.label();
-        match resolve_desired_resource_install(&commands, &manifest_snapshot, install) {
-            Ok(install) => resolved_installs.push((order, label, install)),
-            Err(error) => {
-                progress.set_install_failure(label.clone(), Some(error.to_string()));
-                failures.push(DesiredResourceInstallFailure::new(order, label, error));
-            }
-        }
-    }
+    // Keep resolution failures in their slots. A later track may fail before
+    // an earlier one finishes downloading, but reports follow the plan.
+    let resolved = installs
+        .iter()
+        .map(|install| {
+            let label = install.label();
+            let result = install
+                .resolve(&commands, &manifest_snapshot)
+                .inspect_err(|error| {
+                    progress.set_install_failure(label.clone(), Some(error.to_string()));
+                });
+            (label, result)
+        })
+        .collect::<Vec<_>>();
     let batch = commands.prefetch_installs(
-        resolved_installs.iter().map(|(_, _, install)| install),
+        resolved
+            .iter()
+            .filter_map(|(_, result)| result.as_ref().ok()),
         client,
         &progress,
     );
-    for (order, label, install) in resolved_installs {
+    for (label, result) in resolved {
+        let install = match result {
+            Ok(install) => install,
+            Err(error) => {
+                failures.push((label, error));
+                continue;
+            }
+        };
         if let Err(errors) = batch.install(install, &progress) {
             let mut causes = Vec::new();
             for failure in errors {
@@ -1080,11 +1051,7 @@ fn install_missing_desired_resource_tracks_blocking(
                 } else {
                     format!("{}: {error}", failure.label)
                 });
-                failures.push(DesiredResourceInstallFailure::new(
-                    order,
-                    failure.label,
-                    error,
-                ));
+                failures.push((failure.label, error));
             }
             progress.set_install_failure(label, Some(causes.join("; ")));
         }
@@ -1093,47 +1060,17 @@ fn install_missing_desired_resource_tracks_blocking(
 }
 
 fn finish_desired_resource_install_failures(
-    mut failures: Vec<DesiredResourceInstallFailure>,
+    mut failures: Vec<(String, DaemonError)>,
 ) -> Result<(), DaemonError> {
-    failures.sort_by_key(|failure| failure.order);
     match failures.len() {
         0 => Ok(()),
-        1 => Err(failures.remove(0).error),
+        1 => Err(failures.remove(0).1),
         _ => Err(DaemonError::ManagedResourceDefaultInstallFailures {
             failures: failures
                 .into_iter()
-                .map(|failure| failure.message())
+                .map(|(label, error)| format!("{label}: {error}"))
                 .collect(),
         }),
-    }
-}
-
-fn resolve_desired_resource_install<'a>(
-    commands: &ManagedResourceCommands,
-    manifest: &'a resources::ArtifactManifestRefresh,
-    install: &'a DesiredResourceInstall,
-) -> Result<ResolvedInstall<'a>, DaemonError> {
-    match install {
-        DesiredResourceInstall::PhpPair { track } => {
-            let track = TrackName::new(track)?;
-            Ok(commands.resolve_install_php_pair(&track, manifest)?)
-        }
-        DesiredResourceInstall::Runtime {
-            adapter,
-            requested:
-                ResourceTrack {
-                    resource_name,
-                    track,
-                },
-        } => {
-            if adapter.resource_name().as_str() != resource_name {
-                return Err(DaemonError::unexpected(format!(
-                    "runtime adapter resolved `{}` while reconciling `{resource_name}`",
-                    adapter.resource_name()
-                )));
-            }
-            Ok(commands.resolve_install_artifact(adapter, &TrackName::new(track)?, manifest)?)
-        }
     }
 }
 
@@ -1347,16 +1284,7 @@ async fn finish_resource_track(
         runtime_start_error(paths, &context.resource_name, &context.track, error)
     })?;
     let adapter = catalog.require_adapter(&context.resource_name)?;
-    if let Err(error) = adapter
-        .reconcile_allocations(paths, database, &context, &allocations)
-        .await
-    {
-        return Err(record_allocation_reconciliation_failure(
-            database,
-            &allocations,
-            error,
-        ));
-    }
+    apply_allocations(paths, database, adapter, &context, &allocations).await?;
     database.record_runtime_observed_snapshot(
         RuntimeSubject::resource(&context.resource_name, &context.track),
         RuntimeObservedStatus::Running,

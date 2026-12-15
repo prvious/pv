@@ -1500,7 +1500,10 @@ fn setup_default_download_failures_follow_original_plan_order() -> Result<()> {
         DEFAULT_REDIS,
     ];
     let (manifest, _archives) = remote_setup_default_fixtures(tempdir.path(), &fixtures)?;
-    let (catalog, installs) = setup_plan(&paths, &fixtures.map(SetupDefault::key))?;
+    // MySQL 9.9 fails selection before the other tracks fail to download.
+    let mut tracks = fixtures.map(SetupDefault::key).to_vec();
+    tracks.push(("mysql", "9.9"));
+    let (catalog, installs) = setup_plan(&paths, &tracks)?;
     let mut client = ScriptedClient::default().with_text(&manifest);
     for _ in &fixtures {
         client = client.with_download_status(404);
@@ -1522,6 +1525,7 @@ fn setup_default_download_failures_follow_original_plan_order() -> Result<()> {
         "php 8.5: Managed Resource command failed: HTTP status 404 for `https://artifacts.example.test/php-8.5.0-pv1-any.tar.gz`",
         "frankenphp 8.5: Managed Resource command failed: HTTP status 404 for `https://artifacts.example.test/frankenphp-8.5.0-pv1-any.tar.gz`",
         "mysql 8.4: Managed Resource command failed: HTTP status 404 for `https://artifacts.example.test/mysql-8.4.0-pv1-any.tar.gz`",
+        "mysql 9.9: Managed Resource command failed: artifact manifest resource `mysql` has no track `9.9`",
         "redis 8.8: Managed Resource command failed: HTTP status 404 for `https://artifacts.example.test/redis-8.8.0-pv1-any.tar.gz`",
     ]
     "###);
@@ -1536,6 +1540,7 @@ fn setup_default_download_failures_follow_original_plan_order() -> Result<()> {
         "caddy 2: Managed Resource command failed: HTTP status 404 for `https://artifacts.example.test/caddy-2.11.4-pv1-any.tar.gz`",
         "php/frankenphp 8.5: php 8.5: Managed Resource command failed: HTTP status 404 for `https://artifacts.example.test/php-8.5.0-pv1-any.tar.gz`; frankenphp 8.5: Managed Resource command failed: HTTP status 404 for `https://artifacts.example.test/frankenphp-8.5.0-pv1-any.tar.gz`",
         "mysql 8.4: Managed Resource command failed: HTTP status 404 for `https://artifacts.example.test/mysql-8.4.0-pv1-any.tar.gz`",
+        "mysql 9.9: Managed Resource command failed: artifact manifest resource `mysql` has no track `9.9`",
         "redis 8.8: Managed Resource command failed: HTTP status 404 for `https://artifacts.example.test/redis-8.8.0-pv1-any.tar.gz`",
     ]
     "#);

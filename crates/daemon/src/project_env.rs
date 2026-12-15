@@ -68,24 +68,20 @@ pub(crate) enum ProjectApplyStage<'a> {
 
 pub(crate) type PlannedResource = (ResourceTrack, Vec<ResourceAllocationInput>);
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ProjectDemand {
-    pub(crate) resource_tracks: BTreeSet<ResourceTrack>,
-    resource_selections: BTreeMap<String, ProjectResourceTrackDemand>,
-    pub(crate) php_track: Option<ProjectPhpTrackDemand>,
-    /// A failed discovery keeps the last applied tracks alive, but cannot promise the
-    /// Resources phase installed the PHP pair the current config will select.
-    pub(crate) used_persisted_state: bool,
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct ProjectSelections {
+    resources: BTreeMap<String, ProjectResourceTrackDemand>,
+    php_track: Option<ProjectPhpTrackDemand>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 struct ProjectResourceTrackDemand {
     version_selector: Option<String>,
     track: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ProjectPhpTrackDemand {
+struct ProjectPhpTrackDemand {
     php_configured: bool,
     selector: String,
     track: String,
@@ -102,7 +98,7 @@ pub(crate) async fn reconcile_project_env_with_runtime_catalog(
     paths: &PvPaths,
     project_id: &str,
     catalog: &RuntimeCatalog,
-    discovered_demand: Option<&ProjectDemand>,
+    discovered_demand: Option<&ProjectSelections>,
     demanded_tracks: &BTreeSet<ResourceTrack>,
     stage: ProjectApplyStage<'_>,
 ) -> Result<ProjectEnvReconciliationSummary, DaemonError> {
@@ -159,44 +155,53 @@ pub(crate) fn discover_project_demand(
     paths: &PvPaths,
     database: &Database,
     project: &ProjectRecord,
-) -> Result<ProjectDemand, DaemonError> {
-    // On a config error, preserve last-applied demand until Project Apply can report it.
-    current_project_demand(paths, database, project)
-        .or_else(|_| persisted_project_demand(database, project))
+) -> Result<(BTreeSet<ResourceTrack>, Option<ProjectSelections>), DaemonError> {
+    // A failed discovery keeps the last applied tracks alive, but cannot pin
+    // selections or promise that Resources installed the current PHP pair.
+    let Ok(selections) = current_project_selections(paths, database, project) else {
+        let persisted = database.project_managed_resources(&project.id)?;
+        return Ok((
+            demand_tracks(persisted, project.php_runtime.track.as_deref()),
+            None,
+        ));
+    };
+    let resources = selections
+        .resources
+        .iter()
+        .map(|(name, selected)| ResourceTrack::new(name, &selected.track));
+    let tracks = demand_tracks(
+        resources,
+        selections.php_track.as_ref().map(|php| php.track.as_str()),
+    );
+    Ok((tracks, Some(selections)))
 }
 
-fn current_project_demand(
+fn current_project_selections(
     paths: &PvPaths,
     database: &Database,
     project: &ProjectRecord,
-) -> Result<ProjectDemand, DaemonError> {
-    let file = ProjectConfigFile::read_from_root(&project.path)?;
+) -> Result<ProjectSelections, DaemonError> {
+    let mut file = ProjectConfigFile::read_from_root(&project.path)?;
     let candidate = project_with_config_mode(project, &file.config);
     let (plan, php_track) = plan_project(paths, database, &candidate, &file, None)?;
-    let resource_tracks =
-        recorded_demand_tracks(&plan, php_track.as_ref().map(|php| php.track.as_str()));
-    let resource_selections = plan
-        .into_iter()
-        .map(|(resource, _)| {
-            let version_selector = file
-                .config
-                .resources
-                .get(&resource.resource_name)
-                .and_then(|config| config.track.clone());
-            (
-                resource.resource_name,
-                ProjectResourceTrackDemand {
-                    version_selector,
-                    track: resource.track,
-                },
-            )
-        })
-        .collect();
-    Ok(ProjectDemand {
-        resource_tracks,
-        resource_selections,
+    let mut resources = BTreeMap::new();
+    for (resource, _) in plan {
+        let version_selector = file
+            .config
+            .resources
+            .remove(&resource.resource_name)
+            .and_then(|config| config.track);
+        resources.insert(
+            resource.resource_name,
+            ProjectResourceTrackDemand {
+                version_selector,
+                track: resource.track,
+            },
+        );
+    }
+    Ok(ProjectSelections {
+        resources,
         php_track,
-        used_persisted_state: false,
     })
 }
 
@@ -205,7 +210,7 @@ fn plan_project(
     database: &Database,
     project: &ProjectRecord,
     file: &ProjectConfigFile,
-    discovery: Option<&ProjectDemand>,
+    discovery: Option<&ProjectSelections>,
 ) -> Result<(Vec<PlannedResource>, Option<ProjectPhpTrackDemand>), DaemonError> {
     let plan = validate_project_config_and_plan(paths, database, project, file, discovery)?;
     let php = maybe_resolve_project_php_track(
@@ -218,33 +223,12 @@ fn plan_project(
     Ok((plan, php))
 }
 
-fn persisted_project_demand(
-    database: &Database,
-    project: &ProjectRecord,
-) -> Result<ProjectDemand, DaemonError> {
-    let mut resource_tracks = database
-        .project_managed_resources(&project.id)?
-        .into_iter()
-        .collect::<BTreeSet<_>>();
-    if let Some(track) = &project.php_runtime.track {
-        resource_tracks.insert(ResourceTrack::new("php", track.clone()));
-        resource_tracks.insert(ResourceTrack::new("frankenphp", track.clone()));
-    }
-
-    Ok(ProjectDemand {
-        resource_tracks,
-        resource_selections: BTreeMap::new(),
-        php_track: None,
-        used_persisted_state: true,
-    })
-}
-
 async fn reconcile_loaded_project(
     paths: &PvPaths,
     database: &mut Database,
     project: &ProjectRecord,
     catalog: &RuntimeCatalog,
-    discovered_demand: Option<&ProjectDemand>,
+    discovered_demand: Option<&ProjectSelections>,
     demanded_tracks: &BTreeSet<ResourceTrack>,
     stage: ProjectApplyStage<'_>,
 ) -> Result<ProjectEnvReconciliationSummary, DaemonError> {
@@ -265,7 +249,7 @@ async fn reconcile_loaded_project(
             discovered_demand,
         )?;
         // Only successful system discovery includes the PHP pair in the Resources phase.
-        if discovered_demand.is_some_and(|demand| !demand.used_persisted_state)
+        if discovered_demand.is_some()
             && let Some(php) = &php
         {
             require_project_artifacts(
@@ -363,7 +347,7 @@ async fn reconcile_loaded_project(
         return Ok(ProjectEnvReconciliationSummary {
             message: "project requirements recorded",
             requested_php_extensions,
-            recorded_tracks: recorded_demand_tracks(&plan, php_track),
+            recorded_tracks: demand_tracks(plan.into_iter().map(|(track, _)| track), php_track),
         });
     };
     let runtime_warnings = resolved_php_runtime
@@ -414,16 +398,11 @@ async fn reconcile_loaded_project(
     })
 }
 
-/// The resource tracks a Record Requirements pass resolves from the current config:
-/// declared backing resources plus the PHP pair when the Project configures PHP.
-fn recorded_demand_tracks(
-    plan: &[PlannedResource],
+fn demand_tracks(
+    resources: impl IntoIterator<Item = ResourceTrack>,
     php_track: Option<&str>,
 ) -> BTreeSet<ResourceTrack> {
-    let mut tracks = plan
-        .iter()
-        .map(|(track, _)| track.clone())
-        .collect::<BTreeSet<_>>();
+    let mut tracks = BTreeSet::from_iter(resources);
     if let Some(track) = php_track {
         tracks.insert(ResourceTrack::new("php", track));
         tracks.insert(ResourceTrack::new("frankenphp", track));
@@ -763,7 +742,7 @@ fn validate_project_config_and_plan(
     database: &Database,
     project: &ProjectRecord,
     config_file: &ProjectConfigFile,
-    discovered_demand: Option<&ProjectDemand>,
+    discovered_demand: Option<&ProjectSelections>,
 ) -> Result<Vec<PlannedResource>, DaemonError> {
     if project.mode == ProjectMode::Served && config_file.config.serve {
         database.validate_project_primary_hostname(&project.id, project.served_hostname()?)?;
@@ -840,7 +819,7 @@ fn project_resource_plan(
     database: &Database,
     project: &ProjectRecord,
     config: &ProjectConfig,
-    discovered_demand: Option<&ProjectDemand>,
+    discovered_demand: Option<&ProjectSelections>,
 ) -> Result<Vec<PlannedResource>, DaemonError> {
     let mut resources = Vec::new();
     let existing_resource_tracks = database
@@ -853,7 +832,7 @@ fn project_resource_plan(
         let resource_name = ResourceName::new(resource.clone())?;
         let existing_track = existing_resource_tracks.get(resource);
         let discovered_track = discovered_demand
-            .and_then(|demand| demand.resource_selections.get(resource))
+            .and_then(|demand| demand.resources.get(resource))
             .filter(|selection| {
                 selection.version_selector.as_deref().unwrap_or("latest")
                     == resource_config.track.as_deref().unwrap_or("latest")

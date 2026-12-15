@@ -574,47 +574,29 @@ async fn project_env_reconciliation_uses_project_root_not_config_path_for_dotenv
     )?;
     write_fixture(&stored_config_path, "env:\n  APP_NAME: stale-config-path\n")?;
 
-    let mut database = Database::open(&paths)?;
-    let project = database.link_project(LinkProjectInput {
-        path: project_root.clone(),
-        original_path: original_path.clone(),
-        primary_hostname: "acme.test".to_owned(),
-        config_path: stored_config_path.clone(),
-        desired_php_track: None,
-    })?;
-    drop(database);
+    let project = Database::open(&paths)?
+        .link_project(LinkProjectInput {
+            original_path: original_path.clone(),
+            config_path: stored_config_path.clone(),
+            ..project_input(&project_root, "acme.test", None)
+        })?
+        .project;
 
-    let lines = run_project_reconciliation(&paths, &project.project).await?;
+    let lines = run_project_reconciliation(&paths, &project).await?;
     let database = Database::open(&paths)?;
 
     assert_project_snapshot(
-        &project.project,
+        &project,
         "project_env_reconciliation_uses_project_root_not_config_path_for_dotenv",
         (
             lines,
-            read_dotenv(&project.project)?,
+            read_dotenv(&project)?,
             state::fs::read_to_string(&original_path.join(".env"))?,
             state::fs::read_to_string(&stored_config_path)?,
-            database.project_env_observed_state(&project.project.id)?,
-            latest_job(&database, &project.project)?,
+            database.project_env_observed_state(&project.id)?,
+            latest_job(&database, &project)?,
         ),
     )
-}
-
-#[tokio::test]
-async fn project_env_reconciliation_updates_persisted_php_track() -> Result<()> {
-    let (_tempdir, paths, project) = linked_project("php: \"8.4\"\n")?;
-
-    run_project_reconciliation(&paths, &project).await?;
-    write_project_config(&project, "php: \"8.3\"\n")?;
-    run_project_reconciliation(&paths, &project).await?;
-
-    let database = Database::open(&paths)?;
-    let project = database.require_project(&project.id)?;
-
-    assert_eq!(project.php_runtime.track.as_deref(), Some("8.3"));
-
-    Ok(())
 }
 
 #[tokio::test]
@@ -776,33 +758,28 @@ async fn project_env_reconciliation_prepares_cli_php_overlay() -> Result<()> {
 }
 
 #[tokio::test]
-async fn project_env_reconciliation_reuses_concrete_track_for_latest_php() -> Result<()> {
+async fn latest_php_keeps_its_concrete_track_when_the_manifest_default_changes() -> Result<()> {
     let (_tempdir, paths, project) = linked_project("php: latest\n")?;
-    seed_manifest(&paths, "8.4")?;
-
-    run_project_reconciliation(&paths, &project).await?;
-    let resolved = Database::open(&paths)?.require_project(&project.id)?;
-    assert_eq!(resolved.php_runtime.track.as_deref(), Some("8.4"));
-    seed_manifest(&paths, "8.3")?;
-    run_project_reconciliation(&paths, &project).await?;
-
-    let database = Database::open(&paths)?;
-    let project = database.require_project(&project.id)?;
-
-    assert_eq!(project.php_runtime.track.as_deref(), Some("8.4"));
-
+    for default in ["8.4", "8.0"] {
+        seed_manifest(&paths, default)?;
+        run_project_reconciliation(&paths, &project).await?;
+        let resolved = Database::open(&paths)?.require_project(&project.id)?;
+        assert_eq!(resolved.php_runtime.track.as_deref(), Some("8.4"));
+    }
     Ok(())
 }
 
 #[tokio::test]
-async fn project_env_reconciliation_persists_default_php_track_when_config_omits_php() -> Result<()>
-{
+async fn editing_then_removing_a_php_pin_persists_each_resolved_track() -> Result<()> {
     let (_tempdir, paths, project) = linked_project("php: \"8.4\"\n")?;
-
     run_project_reconciliation(&paths, &project).await?;
     seed_manifest(&paths, "8.0")?;
-    write_project_config(&project, "")?;
-    run_project_reconciliation(&paths, &project).await?;
+    for (config, expected) in [("php: \"8.3\"\n", "8.3"), ("", "8.0")] {
+        write_project_config(&project, config)?;
+        run_project_reconciliation(&paths, &project).await?;
+        let resolved = Database::open(&paths)?.require_project(&project.id)?;
+        assert_eq!(resolved.php_runtime.track.as_deref(), Some(expected));
+    }
 
     let missing_php = manifest_with_resources(&[postgres_resource("8.4")]);
     for manifest in [missing_php, "{".to_owned()] {
@@ -820,9 +797,15 @@ async fn project_env_reconciliation_persists_default_php_track_when_config_omits
 }
 
 #[tokio::test]
-async fn seeded_resource_and_allocation_contexts_render_dotenv() -> Result<()> {
-    let (_tempdir, paths, project) = linked_project(
-        r#"postgres:
+async fn seeded_database_and_connection_settings_survive_a_hostname_change() -> Result<()> {
+    // Regenerating a name from the longer slug would exceed the SQL limit.
+    for (directory, rename) in [("project", false), ("a".repeat(55).as_str(), true)] {
+        let (tempdir, paths) = test_home()?;
+        let mut project = link_project(
+            &paths,
+            &tempdir.path().join(directory),
+            "acme.test",
+            r#"postgres:
   version: "8.0"
   allocations:
     app-db:
@@ -833,41 +816,23 @@ async fn seeded_resource_and_allocation_contexts_render_dotenv() -> Result<()> {
         DB_PORT: "${port}"
         DB_USERNAME: "${username}"
 "#,
-    )?;
-    seed_postgres_context(&paths, &project)?;
-
-    assert_postgres_reconciliation(
-        &paths,
-        &project,
-        "seeded_resource_and_allocation_contexts_render_dotenv",
-    )
-    .await
-}
-
-#[tokio::test]
-async fn existing_allocation_name_survives_primary_hostname_change() -> Result<()> {
-    let (_tempdir, paths, project) = linked_project(
-        r#"postgres:
-  version: "8.0"
-  allocations:
-    app-db:
-      env:
-        DB_DATABASE: "${database}"
-"#,
-    )?;
-    seed_postgres_context(&paths, &project)?;
-    let project = update_project_primary_hostname(
-        &paths,
-        &project,
-        "renamed-primary-hostname-that-would-exceed-db-name-limit.test",
-    )?;
-
-    assert_postgres_reconciliation(
-        &paths,
-        &project,
-        "existing_allocation_name_survives_primary_hostname_change",
-    )
-    .await
+        )?;
+        seed_postgres_context(&paths, &project)?;
+        if rename {
+            project = update_project_primary_hostname(
+                &paths,
+                &project,
+                "renamed-primary-hostname-that-would-exceed-db-name-limit.test",
+            )?;
+        }
+        assert_postgres_reconciliation(
+            &paths,
+            &project,
+            "seeded_resource_and_allocation_contexts_render_dotenv",
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -1119,83 +1084,35 @@ async fn unmapped_project_keeps_existing_dotenv() -> Result<()> {
 async fn project_env_reconciliation_uses_global_php_default_for_extension_only_config() -> Result<()>
 {
     let (_tempdir, paths, project) = linked_project("php:\n  extensions: [redis]\n")?;
-    seed_manifest(&paths, "8.5")?;
-    {
-        let mut database = Database::open(&paths)?;
-        database.record_global_php_default_track("8.3")?;
-    }
-
+    seed_manifest(&paths, "8.4")?;
+    Database::open(&paths)?.record_global_php_default_track("8.3")?;
     run_project_reconciliation(&paths, &project).await?;
 
-    let database = Database::open(&paths)?;
-    let project = database.require_project(&project.id)?;
-
-    assert_eq!(project.php_runtime.track.as_deref(), Some("8.3"));
-    assert_eq!(
-        project.php_runtime.requested_extensions,
-        vec!["redis".to_string()]
-    );
-    assert_eq!(
-        project.php_runtime.ignored_extensions,
-        vec!["redis".to_string()]
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn latest_resource_track_resolves_default_track_before_state_and_dotenv_writes() -> Result<()>
-{
-    let config = "postgres:\n  version: latest\n  env:\n    DB_HOST: \"${host}\"\n";
-    let (_tempdir, paths, project) = linked_project(config)?;
-    seed_manifest(&paths, "8.0")?;
-    seed_postgres_track(&mut Database::open(&paths)?, "8.0", "3306")?;
-
-    assert_postgres_reconciliation(
-        &paths,
-        &project,
-        "latest_resource_track_resolves_default_track_before_state_and_dotenv_writes",
-    )
-    .await?;
-    assert_eq!(read_project_config(&project)?, config);
+    let runtime = Database::open(&paths)?
+        .require_project(&project.id)?
+        .php_runtime;
+    assert_eq!(runtime.track.as_deref(), Some("8.3"));
+    assert_eq!(runtime.requested_extensions, ["redis"]);
+    assert_eq!(runtime.ignored_extensions, ["redis"]);
     Ok(())
 }
 
 #[tokio::test]
 async fn stored_resource_track_survives_a_manifest_default_change() -> Result<()> {
-    for (snapshot, config) in [
-        (
-            "latest_resource_track_reuses_stored_track_when_manifest_default_changes",
-            "postgres:\n  version: latest\n  env:\n    DB_HOST: \"${host}\"\n    DB_PORT: \"${port}\"\n",
-        ),
-        (
-            "omitted_resource_track_reuses_stored_track_when_manifest_default_changes",
-            "postgres:\n  env:\n    DB_HOST: \"${host}\"\n    DB_PORT: \"${port}\"\n",
-        ),
-    ] {
-        let (_tempdir, paths, project) = linked_project(config)?;
-        seed_manifest(&paths, "8.0")?;
-        seed_postgres_track(&mut Database::open(&paths)?, "8.0", "3306")?;
-        let initial_lines = run_project_reconciliation(&paths, &project).await?;
-
-        seed_manifest(&paths, "8.4")?;
-        seed_postgres_track(&mut Database::open(&paths)?, "8.4", "3406")?;
-        let rerun_lines = run_project_reconciliation(&paths, &project).await?;
-        let database = Database::open(&paths)?;
-
-        assert_project_snapshot(
-            &project,
-            snapshot,
-            (
-                initial_lines,
-                rerun_lines,
-                read_project_config(&project)?,
-                read_optional_dotenv(&project)?,
-                database.project_managed_resources(&project.id)?,
-                database.project_env_observed_state(&project.id)?,
-                latest_job(&database, &project)?,
-            ),
-        )?;
+    for version in ["  version: latest\n", ""] {
+        let config = format!(
+            "postgres:\n{version}  env:\n    DB_HOST: \"${{host}}\"\n    DB_PORT: \"${{port}}\"\n"
+        );
+        let (_tempdir, paths, project) = linked_project(&config)?;
+        for (track, port, snapshot) in [
+            ("8.0", "3306", "resolved_resource_track"),
+            ("8.4", "3406", "stored_resource_track_after_default_change"),
+        ] {
+            seed_manifest(&paths, track)?;
+            seed_postgres_track(&mut Database::open(&paths)?, track, port)?;
+            assert_postgres_reconciliation(&paths, &project, snapshot).await?;
+            assert_eq!(read_project_config(&project)?, config);
+        }
     }
     Ok(())
 }
