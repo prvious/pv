@@ -1,14 +1,14 @@
+use std::collections::BTreeMap;
 use std::process::ExitCode;
 
 use platform::{
-    CaFileState, DAEMON_REGISTRATION_NAME, DaemonRegistrationFileState, ResolverConfig,
-    ResolverFileState, TrustDomainState,
+    CaFileState, DAEMON_REGISTRATION_NAME, DaemonRegistrationFileState as Registration,
+    ResolverConfig, ResolverFileState, TrustDomainState,
 };
 use serde::Serialize;
 use state::{
-    Database, JobRecord, ManagedResourceTrackRecord, ProjectEnvObservedStatus, PvPaths,
-    RuntimeObservedStateRecord, RuntimeObservedStatus, RuntimeSubject, WorktreeDiscoveryIssueKind,
-    WorktreeDiscoveryStatus,
+    Database, JobRecord, ProjectEnvObservedStatus, PvPaths, RuntimeObservedStatus, RuntimeSubject,
+    WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus,
 };
 
 use super::pv_paths;
@@ -75,15 +75,10 @@ impl StatusSnapshot {
         let database = Database::open_read_only(&paths)?;
         let daemon = DaemonStatus::read(environment, &paths)?;
         let integrations = IntegrationStatuses::read(environment, &paths, database.as_ref())?;
-        let runtime_states = match &database {
-            Some(database) => database.runtime_observed_states()?,
-            None => Vec::new(),
+        let (managed_resources, runtimes) = match &database {
+            Some(database) => runtime_statuses(database)?,
+            None => Default::default(),
         };
-        let managed_resources = match &database {
-            Some(database) => managed_resource_statuses(database, &runtime_states)?,
-            None => Vec::new(),
-        };
-        let runtimes = runtime_statuses(runtime_states);
         let projects = match &database {
             Some(database) => project_statuses(database)?,
             None => Vec::new(),
@@ -453,7 +448,6 @@ impl DaemonStatus {
         let daemon_registration_path = super::daemon::daemon_registration_path(environment)?;
         let registration =
             platform::inspect_daemon_registration_file(&daemon_registration_path, None);
-        let daemon_registration_file_status = daemon_registration_file_status(&registration);
         let socket = if !state::fs::path_exists(&paths.daemon_socket()) {
             "missing"
         } else {
@@ -463,34 +457,24 @@ impl DaemonStatus {
                 Err(_) => "unhealthy",
             }
         };
-        let (state, mark) = match &registration {
-            // The operating system refused the connection, as an agent sandbox does, so PV can't
-            // tell whether the daemon runs.
-            DaemonRegistrationFileState::Missing { .. }
-            | DaemonRegistrationFileState::Current { .. }
-                if socket == "denied" =>
-            {
+        let (state, mark) = match (&registration, socket) {
+            // A refused connection can be a sandbox restriction, so the daemon's health is unknown.
+            (Registration::Missing { .. } | Registration::Current { .. }, "denied") => {
                 ("unknown", Mark::Warning)
             }
-            DaemonRegistrationFileState::Missing { .. } if socket == "missing" => {
-                ("disabled", Mark::Idle)
+            (Registration::Missing { .. }, "missing") => ("disabled", Mark::Idle),
+            (Registration::Missing { .. }, "healthy") => ("socket-only", Mark::Warning),
+            (Registration::Missing { .. }, _) => ("socket-stale", Mark::Failure),
+            (Registration::Current { .. }, "healthy") => ("running", Mark::Running),
+            (Registration::Current { .. }, _) => ("down", Mark::Failure),
+            (Registration::Stale { .. } | Registration::Conflict { .. }, _) => {
+                ("repair-required", Mark::Failure)
             }
-            DaemonRegistrationFileState::Missing { .. } if socket == "healthy" => {
-                ("socket-only", Mark::Warning)
-            }
-            DaemonRegistrationFileState::Missing { .. } => ("socket-stale", Mark::Failure),
-            DaemonRegistrationFileState::Current { .. } if socket == "healthy" => {
-                ("running", Mark::Running)
-            }
-            DaemonRegistrationFileState::Current { .. } => ("down", Mark::Failure),
-            DaemonRegistrationFileState::Stale { .. }
-            | DaemonRegistrationFileState::Conflict { .. } => ("repair-required", Mark::Failure),
-            DaemonRegistrationFileState::Unreadable { .. } => ("unknown", Mark::Warning),
+            (Registration::Unreadable { .. }, _) => ("unknown", Mark::Warning),
         };
-
         Ok(Self {
             state,
-            registration: daemon_registration_file_status,
+            registration: registration.status_name(),
             socket,
             failure: mark == Mark::Failure,
             mark,
@@ -631,72 +615,50 @@ impl JobStatusSummary {
     }
 }
 
-fn managed_resource_statuses(
+fn runtime_statuses(
     database: &Database,
-    runtime_states: &[RuntimeObservedStateRecord],
-) -> Result<Vec<ManagedResourceStatus>, ExecuteError> {
-    let runtime_by_resource = runtime_states
-        .iter()
-        .filter_map(|state| {
-            if let RuntimeSubject::Resource { name, track } = &state.subject {
-                return Some(((name.as_str(), track.as_str()), state));
-            }
-
-            None
-        })
-        .collect::<std::collections::BTreeMap<_, _>>();
-
-    Ok(database
-        .managed_resource_tracks()?
-        .into_iter()
-        .map(|track| managed_resource_status(track, &runtime_by_resource))
-        .collect())
-}
-
-fn managed_resource_status(
-    track: ManagedResourceTrackRecord,
-    runtime_by_resource: &std::collections::BTreeMap<(&str, &str), &RuntimeObservedStateRecord>,
-) -> ManagedResourceStatus {
-    let observation = runtime_by_resource
-        .get(&(track.resource_name.as_str(), track.track.as_str()))
-        .copied();
-    let runtime_status = observation.map(|state| state.status);
-    let status = runtime_status
-        .map(RuntimeObservedStatus::as_str)
-        .unwrap_or("not-running");
-    let mark = super::runtime_mark(runtime_status);
-
-    ManagedResourceStatus {
-        name: track.resource_name,
-        track: track.track,
-        desired: track.desired_state.as_str(),
-        status,
-        projects: track.usage_count,
-        version: track.installed_version,
-        message: observation
-            .filter(|state| state.status == RuntimeObservedStatus::Failed)
-            .and_then(|state| state.message.clone()),
-        failure: mark == Mark::Failure,
-        mark,
-    }
-}
-
-fn runtime_statuses(runtime_states: Vec<RuntimeObservedStateRecord>) -> Vec<RuntimeStatus> {
-    runtime_states
-        .into_iter()
-        .filter(|state| !matches!(state.subject, RuntimeSubject::Resource { .. }))
-        .map(|state| {
+) -> Result<(Vec<ManagedResourceStatus>, Vec<RuntimeStatus>), ExecuteError> {
+    let mut by_track = BTreeMap::new();
+    let mut runtimes = Vec::new();
+    for state in database.runtime_observed_states()? {
+        if let RuntimeSubject::Resource { name, track } = state.subject {
+            let message = if state.status == RuntimeObservedStatus::Failed {
+                state.message
+            } else {
+                None
+            };
+            by_track.insert((name, track), (Some(state.status), message));
+        } else {
             let mark = super::runtime_mark(Some(state.status));
-            RuntimeStatus {
+            runtimes.push(RuntimeStatus {
                 subject: super::runtime_subject_label(&state.subject),
                 status: state.status.as_str(),
                 message: state.message,
                 observed_at: state.observed_at,
                 failure: mark == Mark::Failure,
                 mark,
-            }
-        })
-        .collect()
+            });
+        }
+    }
+
+    let mut resources = Vec::new();
+    for track in database.managed_resource_tracks()? {
+        let key = (track.resource_name, track.track);
+        let (status, message) = by_track.remove(&key).unwrap_or_default();
+        let mark = super::runtime_mark(status);
+        resources.push(ManagedResourceStatus {
+            name: key.0,
+            track: key.1,
+            desired: track.desired_state.as_str(),
+            status: status.map_or("not-running", RuntimeObservedStatus::as_str),
+            projects: track.usage_count,
+            version: track.installed_version,
+            message,
+            failure: mark == Mark::Failure,
+            mark,
+        });
+    }
+    Ok((resources, runtimes))
 }
 
 fn project_statuses(database: &Database) -> Result<Vec<ProjectStatus>, ExecuteError> {
@@ -746,25 +708,12 @@ fn project_statuses(database: &Database) -> Result<Vec<ProjectStatus>, ExecuteEr
     Ok(statuses)
 }
 
-fn daemon_registration_file_status(state: &DaemonRegistrationFileState) -> &'static str {
-    match state {
-        DaemonRegistrationFileState::Missing { .. } => "missing",
-        DaemonRegistrationFileState::Current { .. } => "current",
-        DaemonRegistrationFileState::Stale { .. } => "stale",
-        DaemonRegistrationFileState::Conflict { .. } => "conflict",
-        DaemonRegistrationFileState::Unreadable { .. } => "unreadable",
-    }
-}
-
 /// The resolver's state against `pv.db`'s DNS port. Before setup assigns one, nothing is expected.
 fn resolver_status(dns_port: Option<u16>, system: &ResolverFileState) -> (&'static str, Mark) {
     match (dns_port, system) {
         (None, _) => ("missing", Mark::Idle),
         (Some(_), ResolverFileState::Current { .. }) => ("current", Mark::Success),
-        (Some(_), ResolverFileState::Missing { .. }) => ("missing", Mark::Failure),
-        (Some(_), ResolverFileState::Stale { .. }) => ("stale", Mark::Failure),
-        (Some(_), ResolverFileState::Conflict { .. }) => ("conflict", Mark::Failure),
-        (Some(_), ResolverFileState::Unreadable { .. }) => ("unreadable", Mark::Failure),
+        (Some(_), state) => (state.status_name(), Mark::Failure),
     }
 }
 

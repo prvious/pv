@@ -3150,6 +3150,7 @@ dependencies = [
  "portable-pty",
  "procfs",
  "pv-fake",
+ "pv-fs",
  "raunch",
  "rcgen",
  "rtnetlink",

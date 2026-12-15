@@ -5,7 +5,6 @@
 //! `<executable>.pv-fake.events.jsonl`, and exits when the test process that installed it dies.
 
 use std::io::{self, Write};
-use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -37,6 +36,13 @@ pub use install::{
     register_worktree, seed_local_ca, write_fixture,
 };
 pub use port::{port, ports, seed_dns_port, seed_resource_port};
+pub use tcp_holder::{TcpHolder, TcpHolderConfig};
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "pv-fake starts and reaps its own child processes"
+)]
+type ChildCommand = std::process::Command;
 
 /// The argument a fake starts its descendant with, followed by the descendant's parent pipe.
 const DESCENDANT_FLAG: &str = "--pv-fake-descendant";
@@ -116,16 +122,6 @@ pub struct FakeSettings {
     pub postgres_ignore_sigquit: bool,
     /// Socket options and address for the TCP holder persona.
     pub tcp_holder: Option<TcpHolderConfig>,
-}
-
-/// A TCP socket held by a separate process for port-availability acceptance tests.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct TcpHolderConfig {
-    pub address: SocketAddr,
-    pub reuse_address: bool,
-    pub reuse_port: bool,
-    pub ipv6_only: bool,
-    pub listen: bool,
 }
 
 /// Holds a fake at a known point, recording a `held` event, until a test creates `until`.

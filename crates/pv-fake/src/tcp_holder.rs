@@ -1,12 +1,121 @@
 use std::future::pending;
-use std::net::TcpListener as StdTcpListener;
+use std::io::Write as _;
+use std::net::{SocketAddr, TcpListener as StdTcpListener};
+use std::process::{Child, Stdio};
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
+use camino_tempfile::{Utf8TempDir, tempdir};
+use platform::clock::{self, real};
+use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
 
-use crate::FakeSettings;
 use crate::events::{EventKind, EventLog};
+use crate::{ChildCommand, FakeSettings, InstalledFake, Persona, install_with_settings};
+
+/// A TCP socket held by a separate process for port-availability acceptance tests.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TcpHolderConfig {
+    pub address: SocketAddr,
+    pub reuse_address: bool,
+    pub reuse_port: bool,
+    pub ipv6_only: bool,
+    pub listen: bool,
+}
+
+impl TcpHolderConfig {
+    pub fn listening(address: SocketAddr) -> Self {
+        Self {
+            address,
+            reuse_address: false,
+            reuse_port: false,
+            ipv6_only: false,
+            listen: true,
+        }
+    }
+}
+
+/// Keeps the fake and its event log alive until its process has been reaped.
+pub struct TcpHolder {
+    child: Child,
+    fake: InstalledFake,
+    _directory: Utf8TempDir,
+}
+
+impl TcpHolder {
+    pub fn start(config: TcpHolderConfig) -> Result<(Self, SocketAddr)> {
+        let directory = tempdir()?;
+        let fake = install_with_settings(
+            &directory.path().join("tcp-holder"),
+            Persona::TcpHolder,
+            FakeSettings {
+                tcp_holder: Some(config),
+                ..FakeSettings::default()
+            },
+        )?;
+        let child = ChildCommand::new(fake.executable())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let mut holder = Self {
+            child,
+            fake,
+            _directory: directory,
+        };
+        let address = holder.wait_for(|event| match event {
+            EventKind::TcpReady { address } => Some(address),
+            _ => None,
+        })?;
+        Ok((holder, address))
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn wait_accepted(&mut self) -> Result<()> {
+        self.wait_for(|event| matches!(event, EventKind::TcpAccepted).then_some(()))
+    }
+
+    fn wait_for<T>(&mut self, read: impl Fn(EventKind) -> Option<T>) -> Result<T> {
+        let deadline = real::now() + Duration::from_secs(5);
+        loop {
+            if let Some(value) = self
+                .fake
+                .events()?
+                .into_iter()
+                .find_map(|event| read(event.kind))
+            {
+                return Ok(value);
+            }
+            if let Some(status) = self.child.try_wait()? {
+                bail!("TCP holder exited before readiness: {status}");
+            }
+            ensure!(
+                real::now() < deadline,
+                "TCP holder did not report readiness"
+            );
+            clock::poll_blocking(Duration::from_millis(10));
+        }
+    }
+
+    pub fn stop(&mut self) -> Result<()> {
+        if self.child.try_wait()?.is_none() {
+            self.child.kill()?;
+        }
+        self.child.wait()?;
+        Ok(())
+    }
+}
+
+impl Drop for TcpHolder {
+    fn drop(&mut self) {
+        if let Err(error) = self.stop() {
+            let _write_result = writeln!(std::io::stderr(), "TCP holder cleanup failed: {error:#}");
+        }
+    }
+}
 
 pub(crate) async fn start(settings: &FakeSettings, events: &EventLog) -> Result<()> {
     let config = settings

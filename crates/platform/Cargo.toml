@@ -14,6 +14,7 @@ test-support = []
 camino = { workspace = true }
 data-encoding = { workspace = true }
 nix = { workspace = true, features = ["event", "ioctl"] }
+pv-fs = { path = "../pv-fs" }
 rcgen = { workspace = true }
 rustix = { workspace = true }
 rustls-pemfile = { workspace = true }

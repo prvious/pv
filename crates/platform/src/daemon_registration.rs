@@ -1,8 +1,10 @@
+use std::convert::identity;
 use std::path::{Path, PathBuf};
 
 use camino::{Utf8Path, Utf8PathBuf};
 
 use crate::PlatformError;
+use crate::managed_file::managed_file_state;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -30,60 +32,10 @@ pub use native::{
 #[cfg(target_os = "linux")]
 pub(crate) use native::check_user_manager;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum DaemonRegistrationFileState {
-    Missing {
-        path: Utf8PathBuf,
-    },
-    Current {
-        path: Utf8PathBuf,
-        value: DaemonRegistrationConfig,
-    },
-    Stale {
-        path: Utf8PathBuf,
-        expected: Option<DaemonRegistrationConfig>,
-        actual: Option<DaemonRegistrationConfig>,
-    },
-    Conflict {
-        path: Utf8PathBuf,
-    },
-    Unreadable {
-        path: Utf8PathBuf,
-        message: String,
-    },
-}
-
-pub fn inspect_daemon_registration_file(
-    path: &Utf8Path,
-    expected: Option<&DaemonRegistrationConfig>,
-) -> DaemonRegistrationFileState {
-    let path = path.to_path_buf();
-    let content = match state::fs::read_optional_to_string(&path) {
-        Ok(Some(content)) => content,
-        Ok(None) => return DaemonRegistrationFileState::Missing { path },
-        Err(error) => {
-            return DaemonRegistrationFileState::Unreadable {
-                path,
-                message: error.to_string(),
-            };
-        }
-    };
-    if !content.lines().any(|line| line.trim() == PV_MARKER) {
-        return DaemonRegistrationFileState::Conflict { path };
-    }
-    match DaemonRegistrationConfig::parse(&content) {
-        Some(actual) if expected.is_none_or(|expected| expected == &actual) => {
-            DaemonRegistrationFileState::Current {
-                path,
-                value: actual,
-            }
-        }
-        actual => DaemonRegistrationFileState::Stale {
-            path,
-            expected: expected.cloned(),
-            actual,
-        },
-    }
+managed_file_state! {
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    DaemonRegistrationFileState(value, expected, actual): DaemonRegistrationConfig,
+    inspect_daemon_registration_file(DaemonRegistrationConfig, PV_MARKER, identity)
 }
 
 /// The registration file under `home`. On Linux this is the per-user unit directory systemd

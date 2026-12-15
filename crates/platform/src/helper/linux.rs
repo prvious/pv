@@ -104,8 +104,9 @@ fn exists(path: &str) -> Result<bool, PlatformError> {
         .map_err(|error| installation_error(error.to_string()))
 }
 
-pub(super) fn install(
+pub fn install_privileged_helper(
     candidate: &Utf8Path,
+    _prepared_directory: &Utf8Path,
     expected_sha256: &str,
     helper_version: &str,
     protocol_version: u32,
@@ -173,7 +174,7 @@ fn installed_helper_artifacts_present() -> Result<bool, PlatformError> {
 
 /// Stops the helper and deletes every file it left, transaction leftovers included, the way
 /// macOS boots out the LaunchDaemon and removes its files.
-pub(super) fn remove() -> Result<(), PlatformError> {
+pub fn remove_privileged_helper() -> Result<(), PlatformError> {
     let owner_uid = non_root_caller()?;
     if !installed_helper_artifacts_present()? {
         return Ok(());
@@ -223,14 +224,7 @@ fn require_socket_owner(owner_uid: u32) -> Result<(), PlatformError> {
         .find_map(|line| line.strip_prefix("SocketUser="))
         .and_then(|value| value.parse::<u32>().ok());
     match socket_user {
-        Some(uid) => require_matching_helper_owner(
-            &PrivilegedHelperMetadata {
-                owner_uid: uid,
-                helper_version: PRIVILEGED_HELPER_VERSION.to_owned(),
-                protocol_version: HELPER_PROTOCOL_VERSION,
-            },
-            owner_uid,
-        ),
+        Some(uid) => require_matching_helper_owner(uid, owner_uid),
         None => Err(installation_error(
             "existing helper ownership cannot be determined: its socket unit names no SocketUser",
         )),

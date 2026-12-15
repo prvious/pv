@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::PlatformError;
 #[cfg(target_os = "macos")]
 use crate::command::run_system_command;
+use crate::managed_file::managed_file_state;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -34,27 +35,11 @@ pub struct ResolverConfig {
     pub port: u16,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub enum ResolverFileState {
-    Missing {
-        path: Utf8PathBuf,
-    },
-    Current {
-        path: Utf8PathBuf,
-        port: u16,
-    },
-    Stale {
-        path: Utf8PathBuf,
-        expected_port: Option<u16>,
-        actual_port: Option<u16>,
-    },
-    Conflict {
-        path: Utf8PathBuf,
-    },
-    Unreadable {
-        path: Utf8PathBuf,
-        message: String,
-    },
+managed_file_state! {
+    #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+    ResolverFileState(port, expected_port, actual_port): u16,
+    #[cfg(any(target_os = "macos", test))]
+    inspect_resolver_file(ResolverConfig, PV_MARKER, |config: ResolverConfig| config.port)
 }
 
 impl ResolverConfig {
@@ -125,37 +110,17 @@ pub fn remove_system_resolver() -> Result<(), PlatformError> {
     crate::PrivilegedHelperClient.remove_dns()
 }
 
-#[cfg(any(target_os = "macos", test))]
-pub fn inspect_resolver_file(
-    path: &Utf8Path,
-    expected: Option<&ResolverConfig>,
-) -> ResolverFileState {
-    let path = path.to_path_buf();
-    let content = match state::fs::read_optional_to_string(&path) {
-        Ok(Some(content)) => content,
-        Ok(None) => return ResolverFileState::Missing { path },
-        Err(error) => {
-            return ResolverFileState::Unreadable {
-                path,
-                message: error.to_string(),
-            };
-        }
-    };
-    if !content.lines().any(|line| line.trim() == PV_MARKER) {
-        return ResolverFileState::Conflict { path };
-    }
-    match ResolverConfig::parse(&content) {
-        Some(actual) if expected.is_none_or(|expected| expected == &actual) => {
-            ResolverFileState::Current {
-                path,
-                port: actual.port,
-            }
-        }
-        actual => ResolverFileState::Stale {
-            path,
-            expected_port: expected.map(|config| config.port),
-            actual_port: actual.map(|config| config.port),
-        },
+#[cfg(target_os = "macos")]
+fn owned_resolver_present(path: &Utf8Path) -> Result<bool, PlatformError> {
+    match inspect_resolver_file(path, None) {
+        ResolverFileState::Missing { .. } => Ok(false),
+        ResolverFileState::Current { .. } | ResolverFileState::Stale { .. } => Ok(true),
+        ResolverFileState::Conflict { path } => Err(PlatformError::SystemIntegration(format!(
+            "system resolver config is not PV-owned: {path}"
+        ))),
+        ResolverFileState::Unreadable { path, message } => Err(PlatformError::SystemIntegration(
+            format!("system resolver config could not be inspected: {path}: {message}"),
+        )),
     }
 }
 
@@ -164,21 +129,7 @@ pub(crate) fn apply_resolver_config_privileged(
     config: &ResolverConfig,
 ) -> Result<(), PlatformError> {
     let system_path = Utf8Path::new(SYSTEM_RESOLVER_TEST_PATH);
-    match inspect_resolver_file(system_path, Some(config)) {
-        ResolverFileState::Conflict { path } => {
-            return Err(PlatformError::SystemIntegration(format!(
-                "system resolver config is not PV-owned: {path}"
-            )));
-        }
-        ResolverFileState::Unreadable { path, message } => {
-            return Err(PlatformError::SystemIntegration(format!(
-                "system resolver config could not be inspected: {path}: {message}"
-            )));
-        }
-        ResolverFileState::Missing { .. }
-        | ResolverFileState::Current { .. }
-        | ResolverFileState::Stale { .. } => {}
-    }
+    owned_resolver_present(system_path)?;
     crate::helper::validate_root_owned_file_if_present(system_path)?;
 
     let prepared_path = Utf8Path::new("/Library/Application Support/PV/resolver.test");
@@ -209,19 +160,8 @@ pub(crate) fn apply_resolver_config_privileged(
 #[cfg(target_os = "macos")]
 pub(crate) fn remove_resolver_config_privileged() -> Result<(), PlatformError> {
     let system_path = Utf8Path::new(SYSTEM_RESOLVER_TEST_PATH);
-    match inspect_resolver_file(system_path, None) {
-        ResolverFileState::Missing { .. } => return Ok(()),
-        ResolverFileState::Conflict { path } => {
-            return Err(PlatformError::SystemIntegration(format!(
-                "system resolver config is not PV-owned: {path}"
-            )));
-        }
-        ResolverFileState::Unreadable { path, message } => {
-            return Err(PlatformError::SystemIntegration(format!(
-                "system resolver config could not be inspected: {path}: {message}"
-            )));
-        }
-        ResolverFileState::Current { .. } | ResolverFileState::Stale { .. } => {}
+    if !owned_resolver_present(system_path)? {
+        return Ok(());
     }
     crate::helper::validate_root_owned_file_if_present(system_path)?;
     run_system_command("/bin/rm", &["-f", SYSTEM_RESOLVER_TEST_PATH])

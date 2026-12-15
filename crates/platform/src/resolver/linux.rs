@@ -673,11 +673,8 @@ pub(crate) fn apply_resolver_config_privileged(
         let (_, before) = observe(true).await?;
         before.require_apply()?;
         let manager = system_manager().await.map_err(bus_error)?;
-        write_unit(path, config)?;
-        manager
-            .call::<_, _, ()>("Reload", &())
-            .await
-            .map_err(bus_error)?;
+        write_owned_unit(path, &render_unit(config))?;
+        reload_units(&manager).await?;
         manager
             .call::<_, _, (bool, Vec<(String, String, String)>)>(
                 "EnableUnitFiles",
@@ -685,10 +682,7 @@ pub(crate) fn apply_resolver_config_privileged(
             )
             .await
             .map_err(bus_error)?;
-        manager
-            .call::<_, _, ()>("Reload", &())
-            .await
-            .map_err(bus_error)?;
+        reload_units(&manager).await?;
         // ExecStart returns only once the link and its resolved settings are current.
         dns_unit_job(&manager, "RestartUnit").await
     })
@@ -717,10 +711,7 @@ pub(crate) fn remove_resolver_config_privileged() -> Result<(), PlatformError> {
                 Err(error) => return Err(bus_error(error)),
             }
         }
-        manager
-            .call::<_, _, ()>("Reload", &())
-            .await
-            .map_err(bus_error)?;
+        reload_units(&manager).await?;
         dns_unit_job(&manager, "StopUnit").await?;
         match manager
             .call::<_, _, ()>("ResetFailedUnit", &(UNIT_NAME,))
@@ -735,10 +726,7 @@ pub(crate) fn remove_resolver_config_privileged() -> Result<(), PlatformError> {
         stop_link(&connection).await?;
         state::fs::remove_file_if_exists(path)
             .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?;
-        manager
-            .call::<_, _, ()>("Reload", &())
-            .await
-            .map_err(bus_error)
+        reload_units(&manager).await
     })
 }
 
@@ -758,8 +746,11 @@ async fn dns_unit_job(manager: &Proxy<'_>, operation: &str) -> Result<(), Platfo
     }
 }
 
-fn write_unit(path: &Utf8Path, config: &ResolverConfig) -> Result<(), PlatformError> {
-    write_owned_unit(path, &render_unit(config))
+async fn reload_units(manager: &Proxy<'_>) -> Result<(), PlatformError> {
+    manager
+        .call::<_, _, ()>("Reload", &())
+        .await
+        .map_err(bus_error)
 }
 
 fn conflict() -> PlatformError {

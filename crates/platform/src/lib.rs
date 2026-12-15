@@ -11,6 +11,7 @@ pub mod hooks;
 #[cfg(target_os = "linux")]
 mod linux_host;
 mod low_port;
+mod managed_file;
 mod port;
 mod process;
 mod resolver;

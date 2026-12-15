@@ -1,7 +1,9 @@
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::run_privileged_helper_lifecycle;
+pub use linux::{
+    install_privileged_helper, remove_privileged_helper, run_privileged_helper_lifecycle,
+};
 
 #[cfg(target_os = "macos")]
 use std::collections::BTreeMap;
@@ -103,13 +105,11 @@ pub(crate) struct PrivilegedHelperMetadata {
 }
 
 #[cfg(target_os = "macos")]
-struct InstalledHelperState {
-    executable: bool,
-    metadata: bool,
-    plist: bool,
-    was_loaded: bool,
-    previous_status: Option<PrivilegedHelperStatus>,
-    previous_probe_error: Option<String>,
+struct HelperBackup {
+    path: &'static str,
+    rollback: &'static str,
+    mode: u32,
+    existed: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -195,14 +195,8 @@ enum HelperPayload {
     LowPorts(LowPortInspection),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct PrivilegedHelperClient;
-
-impl Default for PrivilegedHelperClient {
-    fn default() -> Self {
-        Self
-    }
-}
 
 impl PrivilegedHelperClient {
     pub fn status(&self) -> Result<PrivilegedHelperStatus, PlatformError> {
@@ -269,75 +263,38 @@ impl PrivilegedHelperClient {
     }
 }
 
-pub fn install_privileged_helper(
-    candidate_path: &Utf8Path,
-    prepared_directory: &Utf8Path,
-    expected_sha256: &str,
-    helper_version: &str,
-    protocol_version: u32,
-) -> Result<PrivilegedHelperInstallOutcome, PlatformError> {
-    #[cfg(target_os = "macos")]
-    {
-        install_privileged_helper_macos(
-            candidate_path,
-            prepared_directory,
-            expected_sha256,
-            helper_version,
-            protocol_version,
-        )
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let _ = prepared_directory;
-        linux::install(
-            candidate_path,
-            expected_sha256,
-            helper_version,
-            protocol_version,
-        )
-    }
-}
-
+#[cfg(target_os = "macos")]
 pub fn remove_privileged_helper() -> Result<(), PlatformError> {
-    #[cfg(target_os = "macos")]
-    {
-        let owner_uid = rustix::process::getuid().as_raw();
-        if owner_uid == 0 {
-            return Err(PlatformError::PrivilegedHelperInstallation(
-                "helper removal must be requested by the supported non-root account".to_string(),
-            ));
-        }
-        if !installed_helper_artifacts_present()? {
-            return Ok(());
-        }
-        let _machine_lifecycle_lock = acquire_machine_helper_lifecycle_lock()?;
-        validate_existing_helper_owner(owner_uid)?;
-        validate_helper_support_directory_for_removal()?;
-        let _was_loaded = bootout_helper_if_loaded()?;
-        run_sudo(&[
-            "/bin/rm",
-            "-f",
-            HELPER_EXECUTABLE_PATH,
-            HELPER_LAUNCH_DAEMON_PATH,
-            HELPER_SOCKET_PATH,
-            HELPER_STANDARD_ERROR_PATH,
-            HELPER_EXECUTABLE_CANDIDATE_PATH,
-            HELPER_PLIST_CANDIDATE_PATH,
-            HELPER_EXECUTABLE_ROLLBACK_PATH,
-            HELPER_PLIST_ROLLBACK_PATH,
-        ])?;
-        run_sudo(&["/bin/rm", "-rf", HELPER_SUPPORT_DIRECTORY])
+    let owner_uid = rustix::process::getuid().as_raw();
+    if owner_uid == 0 {
+        return Err(PlatformError::PrivilegedHelperInstallation(
+            "helper removal must be requested by the supported non-root account".to_string(),
+        ));
     }
-
-    #[cfg(target_os = "linux")]
-    {
-        linux::remove()
+    if !installed_helper_artifacts_present()? {
+        return Ok(());
     }
+    let _machine_lifecycle_lock = acquire_machine_helper_lifecycle_lock()?;
+    validate_existing_helper_owner(owner_uid)?;
+    validate_helper_support_directory_for_removal()?;
+    bootout_helper_if_loaded()?;
+    run_sudo(&[
+        "/bin/rm",
+        "-f",
+        HELPER_EXECUTABLE_PATH,
+        HELPER_LAUNCH_DAEMON_PATH,
+        HELPER_SOCKET_PATH,
+        HELPER_STANDARD_ERROR_PATH,
+        HELPER_EXECUTABLE_CANDIDATE_PATH,
+        HELPER_PLIST_CANDIDATE_PATH,
+        HELPER_EXECUTABLE_ROLLBACK_PATH,
+        HELPER_PLIST_ROLLBACK_PATH,
+    ])?;
+    run_sudo(&["/bin/rm", "-rf", HELPER_SUPPORT_DIRECTORY])
 }
 
 #[cfg(target_os = "macos")]
-fn install_privileged_helper_macos(
+pub fn install_privileged_helper(
     candidate_path: &Utf8Path,
     prepared_directory: &Utf8Path,
     expected_sha256: &str,
@@ -363,14 +320,12 @@ fn install_privileged_helper_macos(
     };
     let prepared_metadata_path = prepared_directory.join("helper.json");
     let prepared_plist_path = prepared_directory.join("com.prvious.pv.helper.plist");
-    let metadata_json = serde_json::to_string_pretty(&metadata)?;
-    state::fs::write_sensitive_file(&prepared_metadata_path, &format!("{metadata_json}\n"))
+    let metadata_json = format!("{}\n", serde_json::to_string_pretty(&metadata)?);
+    state::fs::write_sensitive_file(&prepared_metadata_path, &metadata_json)
         .map_err(|error| PlatformError::PrivilegedHelperInstallation(error.to_string()))?;
-    state::fs::write_sensitive_file(
-        &prepared_plist_path,
-        &render_launch_daemon_plist(owner_uid, owner_gid)?,
-    )
-    .map_err(|error| PlatformError::PrivilegedHelperInstallation(error.to_string()))?;
+    let plist = render_launch_daemon_plist(owner_uid, owner_gid)?;
+    state::fs::write_sensitive_file(&prepared_plist_path, &plist)
+        .map_err(|error| PlatformError::PrivilegedHelperInstallation(error.to_string()))?;
 
     run_sudo(&[
         "/usr/bin/install",
@@ -385,56 +340,38 @@ fn install_privileged_helper_macos(
         "/Library/LaunchDaemons",
         HELPER_SUPPORT_DIRECTORY,
     ])?;
-    run_sudo(&[
-        "/usr/bin/install",
-        "-o",
-        "root",
-        "-g",
-        "wheel",
-        "-m",
-        "0755",
-        candidate_path.as_str(),
-        HELPER_EXECUTABLE_CANDIDATE_PATH,
-    ])?;
-    run_sudo(&[
-        "/usr/bin/install",
-        "-o",
-        "root",
-        "-g",
-        "wheel",
-        "-m",
-        "0644",
-        prepared_metadata_path.as_str(),
-        HELPER_METADATA_CANDIDATE_PATH,
-    ])?;
-    run_sudo(&[
-        "/usr/bin/install",
-        "-o",
-        "root",
-        "-g",
-        "wheel",
-        "-m",
-        "0644",
-        prepared_plist_path.as_str(),
-        HELPER_PLIST_CANDIDATE_PATH,
-    ])?;
-    validate_root_staged_helper(
-        expected_sha256,
-        &format!("{metadata_json}\n"),
-        &render_launch_daemon_plist(owner_uid, owner_gid)?,
-    )?;
-    ensure_no_retained_helper_rollback()?;
-    let mut installed_state = inspect_installed_helper_state()?;
-    if helper_is_loaded()? {
-        installed_state.was_loaded = true;
-        match probe_helper_lifecycle(Utf8Path::new(HELPER_SOCKET_PATH)) {
-            Ok(status) => installed_state.previous_status = Some(status),
-            Err(error) => installed_state.previous_probe_error = Some(error.to_string()),
-        }
+    for (mode, source, candidate) in [
+        ("0755", candidate_path, HELPER_EXECUTABLE_CANDIDATE_PATH),
+        (
+            "0644",
+            &prepared_metadata_path,
+            HELPER_METADATA_CANDIDATE_PATH,
+        ),
+        ("0644", &prepared_plist_path, HELPER_PLIST_CANDIDATE_PATH),
+    ] {
+        run_sudo(&[
+            "/usr/bin/install",
+            "-o",
+            "root",
+            "-g",
+            "wheel",
+            "-m",
+            mode,
+            source.as_str(),
+            candidate,
+        ])?;
     }
-    let _helper_was_loaded = bootout_helper_if_loaded()?;
+    validate_root_staged_helper(expected_sha256, &metadata_json, &plist)?;
+    let backups = inspect_helper_backups()?;
+    let previous =
+        helper_is_loaded()?.then(|| probe_helper_lifecycle(Utf8Path::new(HELPER_SOCKET_PATH)));
+    bootout_helper_if_loaded()?;
     let install_result = (|| {
-        move_installed_helper_to_rollback(&installed_state)?;
+        for file in &backups {
+            if file.existed {
+                run_sudo(&["/bin/mv", file.path, file.rollback])?;
+            }
+        }
         move_helper_candidates_into_place()?;
         run_sudo(&[
             "/bin/launchctl",
@@ -463,7 +400,7 @@ fn install_privileged_helper_macos(
                 )
             }),
         }),
-        Err(error) => Err(rollback_helper_installation(&installed_state, error)),
+        Err(error) => Err(rollback_helper_installation(&backups, previous, error)),
     }
 }
 
@@ -514,44 +451,34 @@ fn lock_machine_helper_lifecycle_file(
 }
 
 #[cfg(target_os = "macos")]
-fn inspect_installed_helper_state() -> Result<InstalledHelperState, PlatformError> {
-    Ok(InstalledHelperState {
-        executable: root_owned_regular_file_present(Utf8Path::new(HELPER_EXECUTABLE_PATH), 0o755)?,
-        metadata: root_owned_regular_file_present(Utf8Path::new(HELPER_METADATA_PATH), 0o644)?,
-        plist: root_owned_regular_file_present(Utf8Path::new(HELPER_LAUNCH_DAEMON_PATH), 0o644)?,
-        was_loaded: false,
-        previous_status: None,
-        previous_probe_error: None,
-    })
-}
-
-#[cfg(target_os = "macos")]
-fn move_installed_helper_to_rollback(
-    installed_state: &InstalledHelperState,
-) -> Result<(), PlatformError> {
-    for (exists, source, destination) in [
+fn inspect_helper_backups() -> Result<Vec<HelperBackup>, PlatformError> {
+    let files = [
         (
-            installed_state.executable,
             HELPER_EXECUTABLE_PATH,
             HELPER_EXECUTABLE_ROLLBACK_PATH,
+            0o755,
         ),
-        (
-            installed_state.metadata,
-            HELPER_METADATA_PATH,
-            HELPER_METADATA_ROLLBACK_PATH,
-        ),
-        (
-            installed_state.plist,
-            HELPER_LAUNCH_DAEMON_PATH,
-            HELPER_PLIST_ROLLBACK_PATH,
-        ),
-    ] {
-        if exists {
-            run_sudo(&["/bin/mv", source, destination])?;
+        (HELPER_METADATA_PATH, HELPER_METADATA_ROLLBACK_PATH, 0o644),
+        (HELPER_LAUNCH_DAEMON_PATH, HELPER_PLIST_ROLLBACK_PATH, 0o644),
+    ];
+    for (_, rollback, mode) in files {
+        if root_owned_regular_file_present(Utf8Path::new(rollback), mode)? {
+            return Err(PlatformError::PrivilegedHelperInstallation(format!(
+                "retained privileged-helper rollback file requires administrator recovery before retrying: {rollback}"
+            )));
         }
     }
-
-    Ok(())
+    files
+        .into_iter()
+        .map(|(path, rollback, mode)| {
+            Ok(HelperBackup {
+                path,
+                rollback,
+                mode,
+                existed: root_owned_regular_file_present(Utf8Path::new(path), mode)?,
+            })
+        })
+        .collect()
 }
 
 #[cfg(target_os = "macos")]
@@ -569,35 +496,20 @@ fn move_helper_candidates_into_place() -> Result<(), PlatformError> {
 
 #[cfg(target_os = "macos")]
 fn rollback_helper_installation(
-    installed_state: &InstalledHelperState,
+    backups: &[HelperBackup],
+    previous: Option<Result<PrivilegedHelperStatus, PlatformError>>,
     install_error: PlatformError,
 ) -> PlatformError {
     let mut rollback_errors = Vec::new();
     if let Err(error) = bootout_helper_if_loaded() {
         rollback_errors.push(error.to_string());
     }
-    restore_helper_file(
-        installed_state.executable,
-        HELPER_EXECUTABLE_PATH,
-        HELPER_EXECUTABLE_ROLLBACK_PATH,
-        0o755,
-        &mut rollback_errors,
-    );
-    restore_helper_file(
-        installed_state.metadata,
-        HELPER_METADATA_PATH,
-        HELPER_METADATA_ROLLBACK_PATH,
-        0o644,
-        &mut rollback_errors,
-    );
-    restore_helper_file(
-        installed_state.plist,
-        HELPER_LAUNCH_DAEMON_PATH,
-        HELPER_PLIST_ROLLBACK_PATH,
-        0o644,
-        &mut rollback_errors,
-    );
-    if installed_state.was_loaded {
+    for file in backups {
+        if let Err(error) = restore_helper_file(file) {
+            rollback_errors.push(error.to_string());
+        }
+    }
+    if let Some(status) = &previous {
         if let Err(error) = run_sudo(&[
             "/bin/launchctl",
             "bootstrap",
@@ -605,7 +517,7 @@ fn rollback_helper_installation(
             HELPER_LAUNCH_DAEMON_PATH,
         ]) {
             rollback_errors.push(error.to_string());
-        } else if let Some(expected_status) = &installed_state.previous_status {
+        } else if let Ok(expected_status) = status {
             match wait_for_helper_lifecycle(Utf8Path::new(HELPER_SOCKET_PATH)) {
                 Ok(status) if status == *expected_status => {}
                 Ok(status) => rollback_errors.push(format!(
@@ -624,9 +536,8 @@ fn rollback_helper_installation(
     }
 
     if rollback_errors.is_empty() {
-        let previous_health = installed_state
-            .previous_probe_error
-            .as_ref()
+        let previous_health = previous
+            .and_then(Result::err)
             .map(|error| {
                 format!("; the previous helper was not lifecycle-ready before replacement: {error}")
             })
@@ -643,50 +554,17 @@ fn rollback_helper_installation(
 }
 
 #[cfg(target_os = "macos")]
-fn restore_helper_file(
-    existed: bool,
-    destination: &str,
-    rollback_path: &str,
-    mode: u32,
-    errors: &mut Vec<String>,
-) {
-    let rollback_exists = match root_owned_regular_file_present(Utf8Path::new(rollback_path), mode)
-    {
-        Ok(exists) => exists,
-        Err(error) => {
-            errors.push(error.to_string());
-            return;
-        }
-    };
-    let result = if rollback_exists {
-        run_sudo(&["/bin/mv", "-f", rollback_path, destination])
-    } else if existed {
+fn restore_helper_file(file: &HelperBackup) -> Result<(), PlatformError> {
+    if root_owned_regular_file_present(Utf8Path::new(file.rollback), file.mode)? {
+        run_sudo(&["/bin/mv", "-f", file.rollback, file.path])
+    } else if file.existed {
         Err(PlatformError::PrivilegedHelperInstallation(format!(
-            "could not restore {destination}: rollback artifact is missing at {rollback_path}"
+            "could not restore {}: rollback artifact is missing at {}",
+            file.path, file.rollback
         )))
     } else {
-        run_sudo(&["/bin/rm", "-f", destination])
-    };
-    if let Err(error) = result {
-        errors.push(error.to_string());
+        run_sudo(&["/bin/rm", "-f", file.path])
     }
-}
-
-#[cfg(target_os = "macos")]
-fn ensure_no_retained_helper_rollback() -> Result<(), PlatformError> {
-    for (path, mode) in [
-        (HELPER_EXECUTABLE_ROLLBACK_PATH, 0o755),
-        (HELPER_METADATA_ROLLBACK_PATH, 0o644),
-        (HELPER_PLIST_ROLLBACK_PATH, 0o644),
-    ] {
-        if root_owned_regular_file_present(Utf8Path::new(path), mode)? {
-            return Err(PlatformError::PrivilegedHelperInstallation(format!(
-                "retained privileged-helper rollback file requires administrator recovery before retrying: {path}"
-            )));
-        }
-    }
-
-    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -730,9 +608,7 @@ fn validate_root_staged_helper(
 
 #[cfg(target_os = "macos")]
 fn validate_root_staged_file(path: &Utf8Path, expected: &str) -> Result<(), PlatformError> {
-    validate_root_owned_regular_file(path, 0o644)?;
-    let actual = state::fs::read_to_string(path)
-        .map_err(|error| PlatformError::PrivilegedHelperInstallation(error.to_string()))?;
+    let actual = read_root_owned_text(path, 0o644)?;
     if actual != expected {
         return Err(PlatformError::PrivilegedHelperInstallation(format!(
             "root-staged helper file changed before installation: {path}"
@@ -743,99 +619,46 @@ fn validate_root_staged_file(path: &Utf8Path, expected: &str) -> Result<(), Plat
 }
 
 #[cfg(target_os = "macos")]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "helper lifecycle inspects fixed root-owned metadata before replacement"
-)]
 fn validate_existing_helper_owner(owner_uid: u32) -> Result<(), PlatformError> {
-    let metadata_path = Utf8Path::new(HELPER_METADATA_PATH);
-    match std::fs::symlink_metadata(metadata_path) {
-        Ok(_metadata) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let candidate_path = Utf8Path::new(HELPER_METADATA_CANDIDATE_PATH);
-            match std::fs::symlink_metadata(candidate_path) {
-                Ok(_metadata) => {
-                    validate_root_owned_regular_file(candidate_path, 0o644)?;
-                    let content = state::fs::read_to_string(candidate_path).map_err(|error| {
-                        PlatformError::PrivilegedHelperInstallation(error.to_string())
-                    })?;
-                    let metadata = serde_json::from_str::<PrivilegedHelperMetadata>(&content)
-                        .map_err(|error| {
-                            PlatformError::PrivilegedHelperInstallation(format!(
-                                "existing helper ownership cannot be determined from its staged metadata: {error}; manual administrator recovery is required"
-                            ))
-                        })?;
-
-                    return require_matching_helper_owner(&metadata, owner_uid);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(PlatformError::PrivilegedHelperInstallation(format!(
-                        "could not inspect existing staged helper metadata: {error}"
-                    )));
-                }
-            }
-
-            return validate_existing_helper_without_metadata(owner_uid);
-        }
-        Err(error) => {
-            return Err(PlatformError::PrivilegedHelperInstallation(format!(
-                "could not inspect existing helper metadata: {error}"
-            )));
-        }
-    }
-    validate_root_owned_regular_file(metadata_path, 0o644)?;
-    let content = state::fs::read_to_string(metadata_path)
-        .map_err(|error| PlatformError::PrivilegedHelperInstallation(error.to_string()))?;
-    match serde_json::from_str::<PrivilegedHelperMetadata>(&content) {
-        Ok(metadata) => require_matching_helper_owner(&metadata, owner_uid),
-        Err(_error) => require_matching_plist_owner(owner_uid),
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "helper lifecycle inspects fixed root-owned installation files before replacement"
-)]
-fn validate_existing_helper_without_metadata(owner_uid: u32) -> Result<(), PlatformError> {
-    let executable_exists = match std::fs::symlink_metadata(HELPER_EXECUTABLE_PATH) {
-        Ok(_metadata) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => {
-            return Err(PlatformError::PrivilegedHelperInstallation(format!(
-                "could not inspect existing helper executable: {error}"
-            )));
-        }
+    let exists = |path, label| {
+        pv_fs::path_entry_exists(Utf8Path::new(path)).map_err(|error| {
+            PlatformError::PrivilegedHelperInstallation(format!(
+                "could not inspect existing {label}: {}",
+                error.source
+            ))
+        })
     };
-    let plist_exists = match std::fs::symlink_metadata(HELPER_LAUNCH_DAEMON_PATH) {
-        Ok(_metadata) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => {
-            return Err(PlatformError::PrivilegedHelperInstallation(format!(
-                "could not inspect existing helper LaunchDaemon: {error}"
-            )));
+    for (path, label) in [
+        (HELPER_METADATA_PATH, "helper metadata"),
+        (HELPER_METADATA_CANDIDATE_PATH, "staged helper metadata"),
+    ] {
+        if !exists(path, label)? {
+            continue;
         }
-    };
-    if !executable_exists && !plist_exists {
-        return Ok(());
+        let content = read_root_owned_text(Utf8Path::new(path), 0o644)?;
+        return match serde_json::from_str::<PrivilegedHelperMetadata>(&content) {
+            Ok(metadata) => require_matching_helper_owner(metadata.owner_uid, owner_uid),
+            Err(_) if path == HELPER_METADATA_PATH => require_matching_plist_owner(owner_uid),
+            Err(error) => Err(PlatformError::PrivilegedHelperInstallation(format!(
+                "existing helper ownership cannot be determined from its staged metadata: {error}; manual administrator recovery is required"
+            ))),
+        };
     }
-    if !plist_exists {
-        return Err(PlatformError::PrivilegedHelperInstallation(
-            "existing helper ownership cannot be determined; manual administrator recovery is required"
-                .to_string(),
-        ));
+    let executable_exists = exists(HELPER_EXECUTABLE_PATH, "helper executable")?;
+    if exists(HELPER_LAUNCH_DAEMON_PATH, "helper LaunchDaemon")? {
+        require_matching_plist_owner(owner_uid)
+    } else if executable_exists {
+        Err(PlatformError::PrivilegedHelperInstallation(
+            "existing helper ownership cannot be determined; manual administrator recovery is required".to_string(),
+        ))
+    } else {
+        Ok(())
     }
-
-    require_matching_plist_owner(owner_uid)
 }
 
 #[cfg(target_os = "macos")]
 fn require_matching_plist_owner(owner_uid: u32) -> Result<(), PlatformError> {
-    let plist_path = Utf8Path::new(HELPER_LAUNCH_DAEMON_PATH);
-    validate_root_owned_regular_file(plist_path, 0o644)?;
-    let content = state::fs::read_to_string(plist_path)
-        .map_err(|error| PlatformError::PrivilegedHelperInstallation(error.to_string()))?;
+    let content = read_root_owned_text(Utf8Path::new(HELPER_LAUNCH_DAEMON_PATH), 0o644)?;
     let plist =
         plist::from_bytes::<HelperLaunchDaemonPlist>(content.as_bytes()).map_err(|error| {
             PlatformError::PrivilegedHelperInstallation(format!(
@@ -847,27 +670,15 @@ fn require_matching_plist_owner(owner_uid: u32) -> Result<(), PlatformError> {
             "existing helper LaunchDaemon does not define its control socket".to_string(),
         )
     })?;
-    if socket.owner_uid != owner_uid {
-        return Err(PlatformError::PrivilegedHelperInstallation(format!(
-            "helper belongs to installing UID {}; uninstall it from that account before setting up UID {owner_uid}",
-            socket.owner_uid
-        )));
-    }
-
-    Ok(())
+    require_matching_helper_owner(socket.owner_uid, owner_uid)
 }
 
-fn require_matching_helper_owner(
-    metadata: &PrivilegedHelperMetadata,
-    owner_uid: u32,
-) -> Result<(), PlatformError> {
-    if metadata.owner_uid == owner_uid {
+fn require_matching_helper_owner(installed_uid: u32, owner_uid: u32) -> Result<(), PlatformError> {
+    if installed_uid == owner_uid {
         return Ok(());
     }
-
     Err(PlatformError::PrivilegedHelperInstallation(format!(
-        "helper belongs to installing UID {}; uninstall it from that account before setting up UID {owner_uid}",
-        metadata.owner_uid
+        "helper belongs to installing UID {installed_uid}; uninstall it from that account before setting up UID {owner_uid}"
     )))
 }
 
@@ -912,20 +723,14 @@ fn validate_helper_candidate(
 
 #[cfg(target_os = "macos")]
 #[derive(Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase")]
 struct HelperLaunchDaemonPlist {
-    #[serde(rename = "Label")]
     label: String,
-    #[serde(rename = "ProgramArguments")]
     program_arguments: Vec<String>,
-    #[serde(rename = "Sockets")]
     sockets: BTreeMap<String, HelperSocketPlist>,
-    #[serde(rename = "KeepAlive")]
     keep_alive: bool,
-    #[serde(rename = "RunAtLoad")]
     run_at_load: bool,
-    #[serde(rename = "ProcessType")]
     process_type: String,
-    #[serde(rename = "StandardErrorPath")]
     standard_error_path: String,
 }
 
@@ -1023,56 +828,41 @@ fn helper_is_loaded() -> Result<bool, PlatformError> {
 
 #[cfg(target_os = "macos")]
 fn installed_helper_artifacts_present() -> Result<bool, PlatformError> {
-    helper_artifacts_present(&[
-        Utf8Path::new(HELPER_EXECUTABLE_PATH),
-        Utf8Path::new(HELPER_LAUNCH_DAEMON_PATH),
-        Utf8Path::new(HELPER_METADATA_PATH),
-        Utf8Path::new(HELPER_SOCKET_PATH),
-        Utf8Path::new(HELPER_STANDARD_ERROR_PATH),
-        Utf8Path::new(HELPER_SUPPORT_DIRECTORY),
-        Utf8Path::new(HELPER_EXECUTABLE_CANDIDATE_PATH),
-        Utf8Path::new(HELPER_PLIST_CANDIDATE_PATH),
-        Utf8Path::new(HELPER_EXECUTABLE_ROLLBACK_PATH),
-        Utf8Path::new(HELPER_PLIST_ROLLBACK_PATH),
-    ])
-}
-
-#[cfg(target_os = "macos")]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "helper removal checks fixed system artifact paths without following symlinks"
-)]
-fn helper_artifacts_present(paths: &[&Utf8Path]) -> Result<bool, PlatformError> {
-    for path in paths {
-        match std::fs::symlink_metadata(path) {
-            Ok(_metadata) => return Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(PlatformError::PrivilegedHelperInstallation(format!(
-                    "could not inspect helper artifact {path}: {error}"
-                )));
-            }
+    for path in [
+        HELPER_EXECUTABLE_PATH,
+        HELPER_LAUNCH_DAEMON_PATH,
+        HELPER_METADATA_PATH,
+        HELPER_SOCKET_PATH,
+        HELPER_STANDARD_ERROR_PATH,
+        HELPER_SUPPORT_DIRECTORY,
+        HELPER_EXECUTABLE_CANDIDATE_PATH,
+        HELPER_PLIST_CANDIDATE_PATH,
+        HELPER_EXECUTABLE_ROLLBACK_PATH,
+        HELPER_PLIST_ROLLBACK_PATH,
+    ] {
+        if pv_fs::path_entry_exists(Utf8Path::new(path)).map_err(|error| {
+            PlatformError::PrivilegedHelperInstallation(format!(
+                "could not inspect helper artifact {path}: {}",
+                error.source
+            ))
+        })? {
+            return Ok(true);
         }
     }
-
     Ok(false)
 }
 
 #[cfg(target_os = "macos")]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "helper removal checks fixed system directories without following symlinks"
-)]
 fn validate_helper_support_directory_for_removal() -> Result<(), PlatformError> {
     let path = Utf8Path::new(HELPER_SUPPORT_DIRECTORY);
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(PlatformError::PrivilegedHelperInstallation(format!(
-                "could not inspect helper support directory {path}: {error}"
-            )));
-        }
+    let Some(metadata) = pv_fs::optional(pv_fs::symlink_metadata(path)).map_err(|error| {
+        PlatformError::PrivilegedHelperInstallation(format!(
+            "could not inspect helper support directory {path}: {}",
+            error.source
+        ))
+    })?
+    else {
+        return Ok(());
     };
     let mode = metadata.permissions().mode() & 0o777;
     if !metadata.file_type().is_dir() || metadata.uid() != 0 || mode != 0o755 {
@@ -1084,14 +874,11 @@ fn validate_helper_support_directory_for_removal() -> Result<(), PlatformError> 
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "helper installer validates the candidate without following symlinks"
-)]
 fn validate_regular_file_owned_by(path: &Utf8Path, expected_uid: u32) -> Result<(), PlatformError> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+    let metadata = pv_fs::symlink_metadata(path).map_err(|error| {
         PlatformError::PrivilegedHelperInstallation(format!(
-            "could not inspect helper candidate {path}: {error}"
+            "could not inspect helper candidate {path}: {}",
+            error.source
         ))
     })?;
     if !metadata.file_type().is_file() || metadata.uid() != expected_uid {
@@ -1535,49 +1322,35 @@ fn dispatch_request(
     }
 
     match request.operation {
-        HelperOperation::Status => Ok(HelperPayload::Status(PrivilegedHelperStatus {
-            version: PRIVILEGED_HELPER_VERSION.to_string(),
-            protocol_version: HELPER_PROTOCOL_VERSION,
-            owner_uid: metadata.owner_uid,
-        })),
+        HelperOperation::Status => {
+            return Ok(HelperPayload::Status(PrivilegedHelperStatus {
+                version: PRIVILEGED_HELPER_VERSION.to_string(),
+                protocol_version: HELPER_PROTOCOL_VERSION,
+                owner_uid: metadata.owner_uid,
+            }));
+        }
+        HelperOperation::LowPortInspect => {
+            return Ok(HelperPayload::LowPorts(
+                crate::low_port::inspect_loopback_ports(&[80, 443])?,
+            ));
+        }
         HelperOperation::DnsApply { port } => {
             validate_high_port("DNS", port)?;
             crate::resolver::apply_resolver_config_privileged(&ResolverConfig::new(port))?;
-            Ok(HelperPayload::Empty)
         }
-        HelperOperation::DnsRemove => {
-            crate::resolver::remove_resolver_config_privileged()?;
-            Ok(HelperPayload::Empty)
-        }
-        HelperOperation::LowPortInspect => Ok(HelperPayload::LowPorts(
-            crate::low_port::inspect_loopback_ports(&[80, 443])?,
-        )),
+        HelperOperation::DnsRemove => crate::resolver::remove_resolver_config_privileged()?,
         #[cfg(target_os = "macos")]
-        HelperOperation::CaApply { fingerprint } => {
-            with_staged_ca(metadata.owner_uid, &fingerprint, |candidate| {
-                openssl::publish(
-                    Utf8Path::new(OPENSSL_CA_DIRECTORY),
-                    candidate,
-                    &fingerprint,
-                    openssl::Publication::Apply,
-                    &NativeSystemTrustInspector,
-                )
-            })?;
-            Ok(HelperPayload::Empty)
-        }
+        HelperOperation::CaApply { fingerprint } => publish_staged_ca(
+            metadata.owner_uid,
+            &fingerprint,
+            openssl::Publication::Apply,
+        )?,
         #[cfg(target_os = "macos")]
-        HelperOperation::CaRepairOpenSsl { fingerprint } => {
-            with_staged_ca(metadata.owner_uid, &fingerprint, |candidate| {
-                openssl::publish(
-                    Utf8Path::new(OPENSSL_CA_DIRECTORY),
-                    candidate,
-                    &fingerprint,
-                    openssl::Publication::Repair,
-                    &NativeSystemTrustInspector,
-                )
-            })?;
-            Ok(HelperPayload::Empty)
-        }
+        HelperOperation::CaRepairOpenSsl { fingerprint } => publish_staged_ca(
+            metadata.owner_uid,
+            &fingerprint,
+            openssl::Publication::Repair,
+        )?,
         #[cfg(target_os = "macos")]
         HelperOperation::CaRemove { fingerprint } => {
             validate_fingerprint(&fingerprint)?;
@@ -1586,45 +1359,40 @@ fn dispatch_request(
                 &fingerprint,
                 &NativeSystemTrustInspector,
             )?;
-            Ok(HelperPayload::Empty)
         }
         #[cfg(target_os = "macos")]
         HelperOperation::CaRemoveOpenSsl => {
-            openssl::remove_openssl_ca_files(Utf8Path::new(OPENSSL_CA_DIRECTORY))?;
-            Ok(HelperPayload::Empty)
+            openssl::remove_openssl_ca_files(Utf8Path::new(OPENSSL_CA_DIRECTORY))?
         }
         #[cfg(target_os = "linux")]
         HelperOperation::CaApply { fingerprint } => {
-            crate::trust::linux::apply_system_ca_privileged(metadata.owner_uid, &fingerprint)?;
-            Ok(HelperPayload::Empty)
+            crate::trust::linux::apply_system_ca_privileged(metadata.owner_uid, &fingerprint)?
         }
         #[cfg(target_os = "linux")]
         HelperOperation::CaRemove { fingerprint } => {
-            crate::trust::linux::untrust_system_ca_privileged(&fingerprint)?;
-            Ok(HelperPayload::Empty)
+            crate::trust::linux::untrust_system_ca_privileged(&fingerprint)?
         }
         #[cfg(target_os = "linux")]
         HelperOperation::UnprivilegedPortsApply => {
-            crate::unprivileged_ports::apply_unprivileged_ports_privileged()?;
-            Ok(HelperPayload::Empty)
+            crate::unprivileged_ports::apply_unprivileged_ports_privileged()?
         }
         #[cfg(target_os = "linux")]
         HelperOperation::UnprivilegedPortsRemove => {
-            crate::unprivileged_ports::remove_unprivileged_ports_privileged()?;
-            Ok(HelperPayload::Empty)
+            crate::unprivileged_ports::remove_unprivileged_ports_privileged()?
         }
         #[cfg(target_os = "macos")]
         HelperOperation::UnprivilegedPortsApply | HelperOperation::UnprivilegedPortsRemove => {
-            Err(PlatformError::UnsupportedLowPortFrontend)
+            return Err(PlatformError::UnsupportedLowPortFrontend);
         }
     }
+    Ok(HelperPayload::Empty)
 }
 
 #[cfg(target_os = "macos")]
-fn with_staged_ca(
+fn publish_staged_ca(
     owner_uid: u32,
     fingerprint: &str,
-    operation: impl FnOnce(&Utf8Path) -> Result<(), PlatformError>,
+    publication: openssl::Publication,
 ) -> Result<(), PlatformError> {
     validate_fingerprint(fingerprint)?;
     let certificate_path = owner_ca_certificate_path(owner_uid)?;
@@ -1651,7 +1419,13 @@ fn with_staged_ca(
                 "root-staged local CA changed before trust installation".to_string(),
             ));
         }
-        operation(root_candidate)
+        openssl::publish(
+            Utf8Path::new(OPENSSL_CA_DIRECTORY),
+            root_candidate,
+            fingerprint,
+            publication,
+            &NativeSystemTrustInspector,
+        )
     })();
     let cleanup_result =
         crate::command::run_system_command("/bin/rm", &["-f", root_candidate.as_str()]);
@@ -1691,11 +1465,14 @@ fn read_helper_metadata() -> Result<PrivilegedHelperMetadata, PlatformError> {
     } else {
         0o644
     };
-    validate_root_owned_regular_file(Utf8Path::new(HELPER_METADATA_PATH), mode)?;
-    let content = state::fs::read_to_string(Utf8Path::new(HELPER_METADATA_PATH))
-        .map_err(|error| PlatformError::PrivilegedHelperInstallation(error.to_string()))?;
-
+    let content = read_root_owned_text(Utf8Path::new(HELPER_METADATA_PATH), mode)?;
     Ok(serde_json::from_str(&content)?)
+}
+
+fn read_root_owned_text(path: &Utf8Path, mode: u32) -> Result<String, PlatformError> {
+    validate_root_owned_regular_file(path, mode)?;
+    state::fs::read_to_string(path)
+        .map_err(|error| PlatformError::PrivilegedHelperInstallation(error.to_string()))
 }
 
 fn validate_helper_metadata(metadata: &PrivilegedHelperMetadata) -> Result<(), PlatformError> {
@@ -1720,16 +1497,15 @@ fn validate_helper_metadata(metadata: &PrivilegedHelperMetadata) -> Result<(), P
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "privileged helper validates root-owned installation metadata before use"
-)]
 fn validate_root_owned_regular_file(
     path: &Utf8Path,
     expected_mode: u32,
 ) -> Result<(), PlatformError> {
-    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
-        PlatformError::PrivilegedHelperInstallation(format!("could not inspect {path}: {error}"))
+    let metadata = pv_fs::symlink_metadata(path).map_err(|error| {
+        PlatformError::PrivilegedHelperInstallation(format!(
+            "could not inspect {path}: {}",
+            error.source
+        ))
     })?;
     if !metadata.file_type().is_file() {
         return Err(PlatformError::PrivilegedHelperInstallation(format!(
@@ -1747,40 +1523,32 @@ fn validate_root_owned_regular_file(
 }
 
 #[cfg(target_os = "macos")]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "helper lifecycle inspects fixed root-owned installation and rollback files"
-)]
 fn root_owned_regular_file_present(
     path: &Utf8Path,
     expected_mode: u32,
 ) -> Result<bool, PlatformError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(_metadata) => {
-            validate_root_owned_regular_file(path, expected_mode)?;
-            Ok(true)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(PlatformError::PrivilegedHelperInstallation(format!(
-            "could not inspect {path}: {error}"
-        ))),
+    let present = pv_fs::path_entry_exists(path).map_err(|error| {
+        PlatformError::PrivilegedHelperInstallation(format!(
+            "could not inspect {path}: {}",
+            error.source
+        ))
+    })?;
+    if present {
+        validate_root_owned_regular_file(path, expected_mode)?;
     }
+    Ok(present)
 }
 
 #[cfg(target_os = "macos")]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "privileged helper validates fixed system destinations before mutation"
-)]
-pub(crate) fn validate_root_owned_file_if_present(path: &Utf8Path) -> Result<bool, PlatformError> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => {
-            return Err(PlatformError::SystemIntegration(format!(
-                "could not inspect fixed system path {path}: {error}"
-            )));
-        }
+pub(crate) fn validate_root_owned_file_if_present(path: &Utf8Path) -> Result<(), PlatformError> {
+    let Some(metadata) = pv_fs::optional(pv_fs::symlink_metadata(path)).map_err(|error| {
+        PlatformError::SystemIntegration(format!(
+            "could not inspect fixed system path {path}: {}",
+            error.source
+        ))
+    })?
+    else {
+        return Ok(());
     };
     if !metadata.file_type().is_file() || metadata.uid() != 0 {
         return Err(PlatformError::SystemIntegration(format!(
@@ -1788,7 +1556,7 @@ pub(crate) fn validate_root_owned_file_if_present(path: &Utf8Path) -> Result<boo
         )));
     }
 
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -1887,8 +1655,6 @@ mod tests {
     #[cfg(target_os = "macos")]
     use std::os::unix::fs::symlink;
     #[cfg(target_os = "macos")]
-    use std::process::{Child, Stdio};
-    #[cfg(target_os = "macos")]
     use std::thread;
     use std::time::Duration;
 
@@ -1899,7 +1665,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     use insta::{Settings, assert_debug_snapshot};
     #[cfg(target_os = "macos")]
-    use pv_fake::{EventKind, FakeSettings, InstalledFake, Persona, TcpHolderConfig};
+    use pv_fake::{TcpHolder, TcpHolderConfig};
 
     use super::{HELPER_PROTOCOL_VERSION, HelperOperation, write_message};
     #[cfg(target_os = "macos")]
@@ -1920,7 +1686,7 @@ mod tests {
     };
     use crate::PlatformError;
     #[cfg(target_os = "macos")]
-    use crate::clock::{self, real};
+    use crate::clock;
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -1982,14 +1748,8 @@ mod tests {
 
     #[test]
     fn helper_replacement_rejects_a_different_installing_account() {
-        let metadata = PrivilegedHelperMetadata {
-            owner_uid: 501,
-            helper_version: "1.0.0".to_string(),
-            protocol_version: 1,
-        };
-
-        assert!(require_matching_helper_owner(&metadata, 501).is_ok());
-        assert!(require_matching_helper_owner(&metadata, 502).is_err());
+        assert!(require_matching_helper_owner(501, 501).is_ok());
+        assert!(require_matching_helper_owner(501, 502).is_err());
     }
 
     #[test]
@@ -2193,71 +1953,44 @@ mod tests {
         for port in [80, 443] {
             let free = crate::low_port::inspect_loopback_ports(&[80, 443])?;
             assert!(free.ports.iter().all(|state| state.available));
-            let tempdir = tempdir()?;
-            let fake = pv_fake::install_with_settings(
-                &tempdir.path().join("tcp-holder"),
-                Persona::TcpHolder,
-                FakeSettings {
-                    tcp_holder: Some(TcpHolderConfig {
-                        address: format!("127.0.0.1:{port}").parse()?,
-                        reuse_address: true,
-                        reuse_port: false,
-                        ipv6_only: false,
-                        listen: true,
-                    }),
-                    ..FakeSettings::default()
-                },
-            )?;
-            let mut holder = LowPortHolder(
-                HolderCommand::new(fake.executable())
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .spawn()?,
-            );
-            holder.wait_ready(&fake)?;
-            let pid = holder.0.id();
+            let (mut holder, _) = TcpHolder::start(TcpHolderConfig {
+                reuse_address: true,
+                ..TcpHolderConfig::listening(([127, 0, 0, 1], port).into())
+            })?;
+            let pid = holder.pid();
             assert_ne!(pid, std::process::id());
-            let result = (|| -> anyhow::Result<()> {
-                let inspection = dispatch_request(
-                    HelperRequest {
-                        protocol_version: HELPER_PROTOCOL_VERSION,
-                        operation: HelperOperation::LowPortInspect,
-                    },
-                    &metadata,
-                )?;
-                let HelperPayload::LowPorts(inspection) = inspection else {
-                    return Err(anyhow!("unexpected LowPortInspect response"));
-                };
-                let held = inspection
+            let inspection = dispatch_request(
+                HelperRequest {
+                    protocol_version: HELPER_PROTOCOL_VERSION,
+                    operation: HelperOperation::LowPortInspect,
+                },
+                &metadata,
+            )?;
+            let HelperPayload::LowPorts(inspection) = inspection else {
+                return Err(anyhow!("unexpected LowPortInspect response"));
+            };
+            let held = inspection
+                .ports
+                .iter()
+                .find(|state| state.port == port)
+                .ok_or_else(|| anyhow!("inspection omitted port {port}"))?;
+            assert!(!held.available);
+            assert_eq!(held.owners.len(), 1);
+            assert_eq!(held.owners[0].pid, pid);
+            assert!(
+                inspection
                     .ports
                     .iter()
-                    .find(|state| state.port == port)
-                    .ok_or_else(|| anyhow!("inspection omitted port {port}"))?;
-                assert!(!held.available);
-                assert_eq!(held.owners.len(), 1);
-                assert_eq!(held.owners[0].pid, pid);
-                assert!(
-                    inspection
-                        .ports
-                        .iter()
-                        .filter(|state| state.port != port)
-                        .all(|state| state.available && state.owners.is_empty())
-                );
-                let message = held.conflict_message();
-                let mut settings = Settings::clone_current();
-                settings.add_filter(&format!(r"\b{pid}\b"), "<holder-pid>");
-                settings.bind(|| {
-                    assert_debug_snapshot!(format!("root_port_{port}"), (inspection, message))
-                });
-                Ok(())
-            })();
-            let cleanup = holder.stop();
-            if let Err(error) = cleanup {
-                return Err(anyhow!(
-                    "root low-port check: {result:?}; holder cleanup failed: {error:#}"
-                ));
-            }
-            result?;
+                    .filter(|state| state.port != port)
+                    .all(|state| state.available && state.owners.is_empty())
+            );
+            let message = held.conflict_message();
+            let mut settings = Settings::clone_current();
+            settings.add_filter(&format!(r"\b{pid}\b"), "<holder-pid>");
+            settings.bind(|| {
+                assert_debug_snapshot!(format!("root_port_{port}"), (inspection, message))
+            });
+            holder.stop()?;
             let free = crate::low_port::inspect_loopback_ports(&[80, 443])?;
             assert!(
                 free.ports
@@ -2266,57 +1999,6 @@ mod tests {
             );
         }
         Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    #[expect(
-        clippy::disallowed_types,
-        reason = "root acceptance test owns and reaps its separate TCP holder"
-    )]
-    type HolderCommand = std::process::Command;
-
-    #[cfg(target_os = "macos")]
-    struct LowPortHolder(Child);
-
-    #[cfg(target_os = "macos")]
-    impl LowPortHolder {
-        fn wait_ready(&mut self, fake: &InstalledFake) -> anyhow::Result<()> {
-            let deadline = real::now() + Duration::from_secs(5);
-            loop {
-                if fake
-                    .events()?
-                    .iter()
-                    .any(|event| matches!(event.kind, EventKind::TcpReady { .. }))
-                {
-                    return Ok(());
-                }
-                if let Some(status) = self.0.try_wait()? {
-                    return Err(anyhow!("TCP holder exited before readiness: {status}"));
-                }
-                if real::now() >= deadline {
-                    return Err(anyhow!("TCP holder did not report readiness"));
-                }
-                clock::poll_blocking(Duration::from_millis(10));
-            }
-        }
-
-        fn stop(&mut self) -> anyhow::Result<()> {
-            if self.0.try_wait()?.is_none() {
-                self.0.kill()?;
-            }
-            self.0.wait()?;
-            Ok(())
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    impl Drop for LowPortHolder {
-        fn drop(&mut self) {
-            if let Err(error) = self.stop() {
-                let _write_result =
-                    writeln!(std::io::stderr(), "TCP holder cleanup failed: {error:#}");
-            }
-        }
     }
 
     #[cfg(target_os = "macos")]

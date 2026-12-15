@@ -13,15 +13,9 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use crate::events::{EventKind, EventLog};
 use crate::{
-    BUILD_ID, DESCENDANT_FLAG, Pause, Persona, Scenario, ScenarioFile, events_path, gateway,
-    lifeline, mailpit, mysql, postgres, redis, rustfs, scenario_path, tcp_holder,
+    BUILD_ID, ChildCommand, DESCENDANT_FLAG, Pause, Persona, Scenario, ScenarioFile, events_path,
+    gateway, lifeline, mailpit, mysql, postgres, redis, rustfs, scenario_path, tcp_holder,
 };
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "pv-fake starts its own descendant, as a runtime starts a worker process"
-)]
-type DescendantCommand = std::process::Command;
 
 pub(crate) fn run() -> Result<ExitCode> {
     let argv = std::env::args_os()
@@ -261,7 +255,7 @@ fn spawn_descendant(argv: &[String], events: &EventLog) -> Result<Descendant> {
     // ponytail: close-on-exec lands one syscall late, as for the lifeline; nothing else in this
     // process spawns, so no other child can inherit the write end in between.
     fcntl_setfd(&write, FdFlags::CLOEXEC)?;
-    let process = DescendantCommand::new(executable)
+    let process = ChildCommand::new(executable)
         .args([DESCENDANT_FLAG, &read.as_raw_fd().to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
