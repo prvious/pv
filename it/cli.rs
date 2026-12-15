@@ -1630,10 +1630,7 @@ async fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_th
     )?;
     database.record_global_php_default_track("8.4")?;
     let worker_port = pv_fake::port()?;
-    database.assign_port(
-        PortRequest::php_worker("8.4+redis", worker_port, worker_port, worker_port),
-        |_| true,
-    )?;
+    database.assign_port(PortRequest::php_worker("8.4+redis", worker_port), |_| true)?;
     drop(database);
     // The track's ini defaults already exist on an installed machine.
     let etc_dir = paths.resources().join("php/8.4/etc");

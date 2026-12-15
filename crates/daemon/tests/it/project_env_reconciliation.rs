@@ -93,7 +93,7 @@ async fn proxy_project_persists_last_valid_port_and_releases_it_when_disabled() 
     );
 
     let mut database = Database::open(&paths)?;
-    let request = PortRequest::php_worker("8.4", port, port, port);
+    let request = PortRequest::php_worker("8.4", port);
     assert!(matches!(
         database.assign_port(request, |_| true),
         Err(StateError::NoAvailablePort { .. })

@@ -15,7 +15,7 @@ fn dns_status_reports_the_dns_port_and_the_system_resolver() -> anyhow::Result<(
     let set_resolver = |state| *environment.resolver.borrow_mut() = state;
 
     let unassigned = run_pv(&["dns:status"], &environment)?;
-    Database::open(&paths)?.assign_port(PortRequest::dns(35353, 35353, 35353), |_port| true)?;
+    Database::open(&paths)?.assign_port(PortRequest::dns(35353), |_port| true)?;
     let missing = run_pv(&["dns:status"], &environment)?;
     set_resolver(ResolverFileState::Current {
         path: SYSTEM_RESOLVER_TEST_PATH.into(),

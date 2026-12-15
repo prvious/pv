@@ -144,9 +144,9 @@ async fn move_dns_port(
         .into_iter()
         .map(|assignment| assignment.port)
         .collect::<Vec<_>>();
-    let candidates = PortRequest::pv_dns()
+    let request = PortRequest::pv_dns();
+    let candidates = request
         .candidates()
-        .into_iter()
         .filter(|candidate| *candidate != assigned && !held.contains(candidate))
         .take(DNS_BIND_ATTEMPTS);
     let mut bound = None;

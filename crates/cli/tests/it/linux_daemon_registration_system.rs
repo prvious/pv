@@ -183,10 +183,9 @@ fn seed_resources(paths: &PvPaths) -> Result<()> {
         ProjectMode::ResourceOnly,
     )?;
     let port = pv_fake::port()?;
-    database.assign_port(
-        PortRequest::resource_port("redis", "7.2", "redis", port, port, port),
-        |_| true,
-    )?;
+    database.assign_port(PortRequest::resource("redis", "7.2", "redis", port), |_| {
+        true
+    })?;
     Ok(())
 }
 

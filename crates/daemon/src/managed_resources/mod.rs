@@ -31,8 +31,8 @@ use resources::{
 use state::{
     Database, EnvContextValues, JobDiagnosticSubject, ManagedResourceDesiredState,
     ManagedResourceTrackRecord, PendingCleanupRecord, PortOwner, PortRequest, ProjectRecord,
-    PvPaths, RUNTIME_PORT_FALLBACK_END, RUNTIME_PORT_FALLBACK_START, ResourceAllocationInput,
-    ResourceAllocationRecord, ResourceTrack, RuntimeObservedStatus, RuntimeSubject,
+    PvPaths, RUNTIME_PORTS, ResourceAllocationInput, ResourceAllocationRecord, ResourceTrack,
+    RuntimeObservedStatus, RuntimeSubject,
 };
 
 use crate::jobs::{DaemonDownloadProgress, JobSuccess, ResourceRestartProgress};
@@ -1689,14 +1689,8 @@ fn assign_named_ports_inner(
         }
 
         let assignment = database.assign_port(
-            PortRequest::resource_port(
-                resource_name,
-                track,
-                name,
-                preferred_port,
-                RUNTIME_PORT_FALLBACK_START,
-                RUNTIME_PORT_FALLBACK_END,
-            ),
+            PortRequest::resource(resource_name, track, name, preferred_port)
+                .with_fallback(RUNTIME_PORTS),
             loopback_tcp_port_available,
         )?;
 

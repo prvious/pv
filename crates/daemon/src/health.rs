@@ -1350,7 +1350,7 @@ mod tests {
             &paths.resources().join("redis/8.2/releases/8.2.0-pv1"),
         )?;
         database.assign_port(
-            PortRequest::resource("redis", "8.2", 45_000, 45_000, 48_999),
+            PortRequest::resource("redis", "8.2", "default", 45_000).with_fallback(45_000..=48_999),
             loopback_port_available,
         )?;
         let tracks_before = database.managed_resource_tracks()?;
@@ -1415,10 +1415,8 @@ mod tests {
         php_track: &str,
     ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
         let port = pv_fake::port()?;
-        let assignment = database.assign_port(
-            PortRequest::php_worker(php_track, port, port, port),
-            |_port| true,
-        )?;
+        let assignment =
+            database.assign_port(PortRequest::php_worker(php_track, port), |_port| true)?;
         let listener = StdTcpListener::bind(("127.0.0.1", assignment.port))?;
         let body = worker_health_response(listener.local_addr()?.port());
         listener.set_nonblocking(true)?;

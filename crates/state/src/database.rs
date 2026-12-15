@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_int;
+use std::iter;
+use std::ops::RangeInclusive;
 use std::slice;
 use std::time::Duration;
 
@@ -17,8 +19,7 @@ use crate::{PvPaths, StateError, fs, migrations};
 const BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 const RECENT_JOB_LIMIT: i64 = 100;
 pub const DNS_PREFERRED_PORT: u16 = 15353;
-pub const RUNTIME_PORT_FALLBACK_START: u16 = 15000;
-pub const RUNTIME_PORT_FALLBACK_END: u16 = 18999;
+pub const RUNTIME_PORTS: RangeInclusive<u16> = 15000..=18999;
 const PROJECT_ID_LENGTH: usize = 10;
 const PROJECT_ID_ATTEMPTS: usize = 16;
 const PROJECT_ID_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
@@ -240,17 +241,11 @@ impl JobDiagnosticSubject {
             "project" => Self::Project {
                 id: subject_id.to_owned(),
             },
-            "resource" => subject_id.split_once(':').map_or_else(
-                || Self::Other {
-                    kind: subject_kind.to_owned(),
-                    scope: subject_id.to_owned(),
-                },
-                |(name, track)| Self::Resource {
-                    name: name.to_owned(),
-                    track: track.to_owned(),
-                },
-            ),
             "update_assessment" => Self::UpdateAssessment,
+            "resource" if let Some((name, track)) = subject_id.split_once(':') => Self::Resource {
+                name: name.to_owned(),
+                track: track.to_owned(),
+            },
             _ => Self::Other {
                 kind: subject_kind
                     .strip_prefix("other:")
@@ -266,8 +261,7 @@ impl JobDiagnosticSubject {
 pub struct PortRequest {
     owner: PortOwner,
     preferred_port: u16,
-    fallback_start: u16,
-    fallback_end: u16,
+    fallback: RangeInclusive<u16>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -671,11 +665,12 @@ struct JobDiagnosticOutcome {
     outcome: String,
 }
 
-struct PortIdentity {
-    owner_kind: &'static str,
-    owner_id: String,
-    owner_track: String,
-    owner_port: String,
+// The default port shares the DNS and PHP worker table. Only named resource ports use
+// the (resource_name, track, port_name) primary key in resource_ports.
+#[derive(Clone, Copy)]
+enum PortKey<'a> {
+    Default([&'a str; 3]),
+    Named([&'a str; 3]),
 }
 
 // Keep the projection paired with project_from_row. Each lookup reads the track and its
@@ -1031,44 +1026,34 @@ impl Database {
         runtime_states: &[RuntimeObservedStateRecord],
     ) -> Result<bool, StateError> {
         let failure_at = job.finished_at.as_deref().unwrap_or(&job.started_at);
-        let observed_at = match subject {
-            JobDiagnosticSubject::GatewayRuntime => runtime_states.iter().find_map(|state| {
-                (state.subject == RuntimeSubject::Gateway
-                    && state.status == RuntimeObservedStatus::Running)
-                    .then(|| state.observed_at.clone())
-            }),
-            JobDiagnosticSubject::Project { id } => self
-                .project_env_observed_state(id)?
-                .filter(|state| {
+        let healthy_runtime = |runtime: RuntimeSubject| {
+            runtime_states
+                .iter()
+                .find(|state| {
+                    state.subject == runtime
+                        && (state.status == RuntimeObservedStatus::Running
+                            || (runtime != RuntimeSubject::Gateway
+                                && state.status == RuntimeObservedStatus::Stopped))
+                })
+                .is_some_and(|state| state.observed_at.as_str() > failure_at)
+        };
+        Ok(match subject {
+            JobDiagnosticSubject::GatewayRuntime => healthy_runtime(RuntimeSubject::Gateway),
+            JobDiagnosticSubject::Resource { name, track } => {
+                healthy_runtime(RuntimeSubject::resource(name, track))
+            }
+            JobDiagnosticSubject::Project { id } => {
+                self.project_env_observed_state(id)?.is_some_and(|state| {
                     matches!(
                         state.status,
                         ProjectEnvObservedStatus::Rendered | ProjectEnvObservedStatus::Warning
-                    )
-                })
-                .map(|state| state.observed_at),
-            JobDiagnosticSubject::Resource { name, track } => {
-                runtime_states.iter().find_map(|state| {
-                    let matches_subject = matches!(
-                        &state.subject,
-                        RuntimeSubject::Resource {
-                            name: actual_name,
-                            track: actual_track,
-                        } if actual_name == name && actual_track == track
-                    );
-                    (matches_subject
-                        && matches!(
-                            state.status,
-                            RuntimeObservedStatus::Running | RuntimeObservedStatus::Stopped
-                        ))
-                    .then(|| state.observed_at.clone())
+                    ) && state.observed_at.as_str() > failure_at
                 })
             }
             JobDiagnosticSubject::SystemReconciliation
             | JobDiagnosticSubject::UpdateAssessment
-            | JobDiagnosticSubject::Other { .. } => None,
-        };
-
-        Ok(observed_at.is_some_and(|observed_at| observed_at.as_str() > failure_at))
+            | JobDiagnosticSubject::Other { .. } => false,
+        })
     }
 
     pub fn link_project(
@@ -2559,12 +2544,7 @@ impl Database {
         let key = php_runtime_key.into();
         let name = format!("php worker {key:?}");
         self.assign_port_named(
-            PortRequest::php_worker(
-                key,
-                RUNTIME_PORT_FALLBACK_START,
-                RUNTIME_PORT_FALLBACK_START,
-                RUNTIME_PORT_FALLBACK_END,
-            ),
+            PortRequest::php_worker(key, *RUNTIME_PORTS.start()).with_fallback(RUNTIME_PORTS),
             Some(name),
             is_available,
         )
@@ -2576,40 +2556,31 @@ impl Database {
         name: Option<String>,
         mut is_available: impl FnMut(u16) -> bool,
     ) -> Result<PortAssignment, StateError> {
-        let identity = request.owner.identity()?;
+        let key = request.owner.key()?;
         let transaction = self.begin_write()?;
 
-        if let Some(existing) = port_assignment_in_transaction(&transaction, &identity)? {
+        if let Some(existing) = key.assignment(&transaction)? {
             transaction.commit()?;
 
             return Ok(existing);
         }
 
         let assigned_ports = assigned_port_numbers_in_transaction(&transaction)?;
-        let candidates = request.candidates();
-
-        for candidate in candidates.iter().copied() {
-            if assigned_ports.contains(&candidate) || !is_available(candidate) {
-                continue;
-            }
-
-            let updated_at = timestamp()?;
-            upsert_port_in_transaction(&transaction, &identity, candidate, &updated_at)?;
-            transaction.commit()?;
-
-            return Ok(PortAssignment {
-                owner: request.owner,
-                port: candidate,
-                updated_at,
-            });
-        }
-
-        Err(StateError::NoAvailablePort {
-            name: name.unwrap_or_else(|| identity.display_name()),
-            preferred_port: request.preferred_port,
-            fallback_start: request.fallback_start,
-            fallback_end: request.fallback_end,
-            attempts: candidates.len(),
+        let port = request
+            .candidates()
+            .find(|port| !assigned_ports.contains(port) && is_available(*port))
+            .ok_or_else(|| StateError::NoAvailablePort {
+                name: name.unwrap_or_else(|| key.display_name()),
+                preferred_port: request.preferred_port,
+                fallback_start: *request.fallback.start(),
+                fallback_end: *request.fallback.end(),
+                attempts: request.candidates().count(),
+            })?;
+        let updated_at = key.save(transaction, port)?;
+        Ok(PortAssignment {
+            owner: request.owner,
+            port,
+            updated_at,
         })
     }
 
@@ -2619,20 +2590,22 @@ impl Database {
         request: PortRequest,
         port: u16,
     ) -> Result<PortAssignment, StateError> {
-        let identity = request.owner.identity()?;
+        let key = request.owner.key()?;
         let transaction = self.begin_write()?;
-        if assigned_port_numbers_except_in_transaction(&transaction, &identity)?.contains(&port) {
+        let mut assigned = assigned_port_numbers_in_transaction(&transaction)?;
+        if let Some(existing) = key.assignment(&transaction)? {
+            assigned.remove(&existing.port);
+        }
+        if assigned.contains(&port) {
             return Err(StateError::NoAvailablePort {
-                name: identity.display_name(),
+                name: key.display_name(),
                 preferred_port: port,
                 fallback_start: port,
                 fallback_end: port,
                 attempts: 1,
             });
         }
-        let updated_at = timestamp()?;
-        upsert_port_in_transaction(&transaction, &identity, port, &updated_at)?;
-        transaction.commit()?;
+        let updated_at = key.save(transaction, port)?;
 
         Ok(PortAssignment {
             owner: request.owner,
@@ -2642,34 +2615,17 @@ impl Database {
     }
 
     pub fn release_port(&mut self, owner: PortOwner) -> Result<bool, StateError> {
-        let identity = owner.identity()?;
-        let deleted = if identity.uses_resource_ports_table() {
-            self.connection.execute(
-                "DELETE FROM resource_ports
-                WHERE resource_name = ?1
-                AND track = ?2
-                AND port_name = ?3",
-                params![
-                    identity.owner_id.as_str(),
-                    identity.owner_track.as_str(),
-                    identity.owner_port.as_str(),
-                ],
-            )?
-        } else {
-            self.connection.execute(
-                "DELETE FROM ports
-                WHERE owner_kind = ?1
-                AND owner_id = ?2
-                AND owner_track = ?3",
-                params![
-                    identity.owner_kind,
-                    identity.owner_id.as_str(),
-                    identity.owner_track.as_str(),
-                ],
-            )?
+        let (sql, key) = match owner.key()? {
+            PortKey::Default(key) => (
+                "DELETE FROM ports WHERE owner_kind = ?1 AND owner_id = ?2 AND owner_track = ?3",
+                key,
+            ),
+            PortKey::Named(key) => (
+                "DELETE FROM resource_ports WHERE resource_name = ?1 AND track = ?2 AND port_name = ?3",
+                key,
+            ),
         };
-
-        Ok(deleted > 0)
+        Ok(self.connection.execute(sql, key)? > 0)
     }
 
     pub fn assigned_ports(&self) -> Result<Vec<PortAssignment>, StateError> {
@@ -2910,58 +2866,36 @@ fn record_project_env_observed_snapshot_in_transaction(
 }
 
 impl PortRequest {
-    pub fn dns(preferred_port: u16, fallback_start: u16, fallback_end: u16) -> Self {
-        Self::new(PortOwner::Dns, preferred_port, fallback_start, fallback_end)
+    pub fn new(owner: PortOwner, preferred_port: u16) -> Self {
+        Self {
+            owner,
+            preferred_port,
+            fallback: preferred_port..=preferred_port,
+        }
+    }
+
+    pub fn dns(port: u16) -> Self {
+        Self::new(PortOwner::Dns, port)
     }
 
     pub fn pv_dns() -> Self {
-        Self::dns(
-            DNS_PREFERRED_PORT,
-            RUNTIME_PORT_FALLBACK_START,
-            RUNTIME_PORT_FALLBACK_END,
-        )
+        Self::dns(DNS_PREFERRED_PORT).with_fallback(RUNTIME_PORTS)
     }
 
-    pub fn php_worker(
-        php_runtime_key: impl Into<String>,
-        preferred_port: u16,
-        fallback_start: u16,
-        fallback_end: u16,
-    ) -> Self {
+    pub fn php_worker(php_runtime_key: impl Into<String>, port: u16) -> Self {
         Self::new(
             PortOwner::PhpWorker {
                 php_runtime_key: php_runtime_key.into(),
             },
-            preferred_port,
-            fallback_start,
-            fallback_end,
+            port,
         )
     }
 
     pub fn resource(
         name: impl Into<String>,
         track: impl Into<String>,
-        preferred_port: u16,
-        fallback_start: u16,
-        fallback_end: u16,
-    ) -> Self {
-        Self::resource_port(
-            name,
-            track,
-            "default",
-            preferred_port,
-            fallback_start,
-            fallback_end,
-        )
-    }
-
-    pub fn resource_port(
-        name: impl Into<String>,
-        track: impl Into<String>,
         port: impl Into<String>,
         preferred_port: u16,
-        fallback_start: u16,
-        fallback_end: u16,
     ) -> Self {
         Self::new(
             PortOwner::Resource {
@@ -2970,70 +2904,42 @@ impl PortRequest {
                 port: port.into(),
             },
             preferred_port,
-            fallback_start,
-            fallback_end,
         )
     }
 
-    pub fn new(
-        owner: PortOwner,
-        preferred_port: u16,
-        fallback_start: u16,
-        fallback_end: u16,
-    ) -> Self {
-        Self {
-            owner,
-            preferred_port,
-            fallback_start,
-            fallback_end,
-        }
+    pub fn with_fallback(mut self, fallback: RangeInclusive<u16>) -> Self {
+        self.fallback = fallback;
+        self
     }
 
-    /// The ports to try, in order: the preferred port, then the fallback range.
-    pub fn candidates(&self) -> Vec<u16> {
-        let mut candidates = vec![self.preferred_port];
-
-        for port in self.fallback_start..=self.fallback_end {
-            if port != self.preferred_port {
-                candidates.push(port);
-            }
-        }
-
-        candidates
+    /// Try the preferred port once, then the remaining fallback ports in order.
+    pub fn candidates(&self) -> impl Iterator<Item = u16> {
+        iter::once(self.preferred_port).chain(
+            self.fallback
+                .clone()
+                .filter(|port| *port != self.preferred_port),
+        )
     }
 }
 
 impl PortOwner {
-    fn identity(&self) -> Result<PortIdentity, StateError> {
-        match self {
-            Self::Dns => Ok(PortIdentity {
-                owner_kind: "dns",
-                owner_id: "dns".to_string(),
-                owner_track: String::new(),
-                owner_port: String::new(),
-            }),
+    fn key(&self) -> Result<PortKey<'_>, StateError> {
+        Ok(match self {
+            Self::Dns => PortKey::Default(["dns", "dns", ""]),
             Self::PhpWorker { php_runtime_key } => {
                 validate_php_runtime_key(php_runtime_key)?;
-
-                Ok(PortIdentity {
-                    owner_kind: "php_worker",
-                    owner_id: "php".to_string(),
-                    owner_track: php_runtime_key.clone(),
-                    owner_port: String::new(),
-                })
+                PortKey::Default(["php_worker", "php", php_runtime_key])
             }
             Self::Resource { name, track, port } => {
                 validate_resource_track(name, track)?;
                 validate_managed_resource_identity("port", port)?;
-
-                Ok(PortIdentity {
-                    owner_kind: "resource",
-                    owner_id: name.clone(),
-                    owner_track: track.clone(),
-                    owner_port: port.clone(),
-                })
+                if port == "default" {
+                    PortKey::Default(["resource", name, track])
+                } else {
+                    PortKey::Named([name, track, port])
+                }
             }
-        }
+        })
     }
 
     fn from_database(
@@ -3056,7 +2962,7 @@ impl PortOwner {
                 let owner = Self::PhpWorker {
                     php_runtime_key: owner_track,
                 };
-                owner.identity()?;
+                owner.key()?;
 
                 Ok(owner)
             }
@@ -3072,7 +2978,7 @@ impl PortOwner {
                     track: owner_track,
                     port: owner_port,
                 };
-                owner.identity()?;
+                owner.key()?;
 
                 Ok(owner)
             }
@@ -3171,18 +3077,54 @@ impl RuntimeSubject {
     }
 }
 
-impl PortIdentity {
-    fn uses_resource_ports_table(&self) -> bool {
-        self.owner_kind == "resource" && self.owner_port != "default"
+impl PortKey<'_> {
+    fn display_name(self) -> String {
+        match self {
+            Self::Default(["resource", name, track]) => {
+                describe_port_identity("resource", name, track, "default")
+            }
+            Self::Default([kind, id, track]) => describe_port_identity(kind, id, track, ""),
+            Self::Named([name, track, port]) => {
+                describe_port_identity("resource", name, track, port)
+            }
+        }
     }
 
-    fn display_name(&self) -> String {
-        describe_port_identity(
-            self.owner_kind,
-            &self.owner_id,
-            &self.owner_track,
-            &self.owner_port,
-        )
+    fn assignment(self, connection: &Connection) -> Result<Option<PortAssignment>, StateError> {
+        let (sql, key) = match self {
+            Self::Default(key) => (
+                "SELECT owner_kind, owner_id, owner_track,
+                    CASE owner_kind WHEN 'resource' THEN 'default' ELSE '' END AS owner_port, port, updated_at
+                 FROM ports WHERE owner_kind = ?1 AND owner_id = ?2 AND owner_track = ?3", key),
+            Self::Named(key) => (
+                "SELECT 'resource' AS owner_kind, resource_name AS owner_id, track AS owner_track,
+                    port_name AS owner_port, port, updated_at
+                 FROM resource_ports WHERE resource_name = ?1 AND track = ?2 AND port_name = ?3", key),
+        };
+        query_optional(connection, sql, key, port_assignment_from_row)
+    }
+
+    fn save(self, transaction: Transaction<'_>, port: u16) -> Result<String, StateError> {
+        let updated_at = timestamp()?;
+        let (sql, [first, second, third]) = match self {
+            Self::Default(key) => (
+                "INSERT INTO ports (owner_kind, owner_id, owner_track, port, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(owner_kind, owner_id, owner_track) DO UPDATE SET
+                    port = excluded.port, updated_at = excluded.updated_at",
+                key,
+            ),
+            Self::Named(key) => (
+                "INSERT INTO resource_ports (resource_name, track, port_name, port, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(resource_name, track, port_name) DO UPDATE SET
+                    port = excluded.port, updated_at = excluded.updated_at",
+                key,
+            ),
+        };
+        transaction.execute(sql, params![first, second, third, port, updated_at])?;
+        transaction.commit()?;
+        Ok(updated_at)
     }
 }
 
@@ -3956,63 +3898,6 @@ fn random_project_id(rng: &mut fastrand::Rng) -> String {
     id
 }
 
-fn port_assignment_in_transaction(
-    transaction: &Transaction<'_>,
-    identity: &PortIdentity,
-) -> Result<Option<PortAssignment>, StateError> {
-    if identity.uses_resource_ports_table() {
-        let mut statement = transaction.prepare(
-            "SELECT
-                'resource' AS owner_kind,
-                resource_name AS owner_id,
-                track AS owner_track,
-                port_name AS owner_port,
-                port,
-                updated_at
-            FROM resource_ports
-            WHERE resource_name = ?1
-            AND track = ?2
-            AND port_name = ?3",
-        )?;
-        return statement
-            .query_and_then(
-                params![
-                    identity.owner_id.as_str(),
-                    identity.owner_track.as_str(),
-                    identity.owner_port.as_str(),
-                ],
-                port_assignment_from_row,
-            )?
-            .next()
-            .transpose();
-    }
-
-    let mut statement = transaction.prepare(
-        "SELECT
-            owner_kind,
-            owner_id,
-            owner_track,
-            CASE owner_kind WHEN 'resource' THEN 'default' ELSE '' END AS owner_port,
-            port,
-            updated_at
-        FROM ports
-        WHERE owner_kind = ?1
-        AND owner_id = ?2
-        AND owner_track = ?3",
-    )?;
-    statement
-        .query_and_then(
-            params![
-                identity.owner_kind,
-                identity.owner_id.as_str(),
-                identity.owner_track.as_str(),
-            ],
-            port_assignment_from_row,
-        )?
-        .next()
-        .transpose()
-}
-
 fn assigned_port_numbers_in_transaction(
     transaction: &Transaction<'_>,
 ) -> Result<BTreeSet<u16>, StateError> {
@@ -4026,60 +3911,6 @@ fn assigned_port_numbers_in_transaction(
     let rows = statement.query_map([], |row| row.get::<_, u16>(0))?;
     rows.collect::<rusqlite::Result<_>>()
         .map_err(StateError::from)
-}
-
-fn assigned_port_numbers_except_in_transaction(
-    transaction: &Transaction<'_>,
-    identity: &PortIdentity,
-) -> Result<BTreeSet<u16>, StateError> {
-    let mut ports = assigned_port_numbers_in_transaction(transaction)?;
-
-    if let Some(existing) = port_assignment_in_transaction(transaction, identity)? {
-        ports.remove(&existing.port);
-    }
-
-    Ok(ports)
-}
-
-fn upsert_port_in_transaction(
-    transaction: &Transaction<'_>,
-    identity: &PortIdentity,
-    port: u16,
-    updated_at: &str,
-) -> rusqlite::Result<()> {
-    if identity.uses_resource_ports_table() {
-        transaction.execute(
-            "INSERT INTO resource_ports (resource_name, track, port_name, port, updated_at)
-            VALUES (?1, ?2, ?3, ?4, ?5)
-            ON CONFLICT(resource_name, track, port_name) DO UPDATE SET
-                port = excluded.port,
-                updated_at = excluded.updated_at",
-            params![
-                identity.owner_id.as_str(),
-                identity.owner_track.as_str(),
-                identity.owner_port.as_str(),
-                port,
-                updated_at,
-            ],
-        )?;
-    } else {
-        transaction.execute(
-            "INSERT INTO ports (owner_kind, owner_id, owner_track, port, updated_at)
-            VALUES (?1, ?2, ?3, ?4, ?5)
-            ON CONFLICT(owner_kind, owner_id, owner_track) DO UPDATE SET
-                port = excluded.port,
-                updated_at = excluded.updated_at",
-            params![
-                identity.owner_kind,
-                identity.owner_id.as_str(),
-                identity.owner_track.as_str(),
-                port,
-                updated_at,
-            ],
-        )?;
-    }
-
-    Ok(())
 }
 
 fn query_optional<T>(

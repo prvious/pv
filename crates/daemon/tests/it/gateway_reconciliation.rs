@@ -27,8 +27,8 @@ use state::testing::{php_runtime_input, project_input, relink_input, rendered_pr
 use state::{
     Database, JobDiagnosticSubject, JobRecord, JobStatus, LinkDiscoveredProjectInput,
     LinkProjectInput, PortOwner, PortRequest, ProjectEnvObservedStatus, ProjectMode,
-    ProjectReconciliationStateInput, ProjectRecord, PvPaths, RUNTIME_PORT_FALLBACK_START,
-    ResourceTrack, RuntimeObservedStatus, RuntimeSubject, StateError, fs,
+    ProjectReconciliationStateInput, ProjectRecord, PvPaths, RUNTIME_PORTS, ResourceTrack,
+    RuntimeObservedStatus, RuntimeSubject, StateError, fs,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -2222,10 +2222,7 @@ async fn gateway_reconciliation_preserves_project_fragments_for_invalid_project_
         ),
     ] {
         let mut database = Database::open(&paths)?;
-        database.assign_port(
-            PortRequest::php_worker("8.4", worker_port, worker_port, worker_port),
-            |_| true,
-        )?;
+        database.assign_port(PortRequest::php_worker("8.4", worker_port), |_| true)?;
         drop(database);
         write_fixture(&gateway_fragment_path, &unrecognised)?;
         write_fixture(&worker_fragment_path, &worker_fragment)?;
@@ -2964,10 +2961,8 @@ async fn hostname_takeover_recovery_does_not_restart_a_retired_gateway_site() ->
     let worker = ("8.4", pv_fake::port()?);
     let missing_worker = ("8.5", pv_fake::port()?);
     install_route_test_workers(&paths, &BTreeSet::from([worker]))?;
-    Database::open(&paths)?.assign_port(
-        PortRequest::php_worker("8.5", missing_worker.1, missing_worker.1, missing_worker.1),
-        |_| true,
-    )?;
+    Database::open(&paths)?
+        .assign_port(PortRequest::php_worker("8.5", missing_worker.1), |_| true)?;
     gateway.reconcile().await?;
     let gateway_pid = gateway.pid()?;
     assert_active_php_route(
@@ -3176,10 +3171,9 @@ async fn worker_reconciliation_keeps_accepted_config_and_replaces_unready_worker
     database.release_port(PortOwner::PhpWorker {
         php_runtime_key: "8.4".to_owned(),
     })?;
-    database.assign_port(
-        PortRequest::php_worker("8.4", new_worker_port, new_worker_port, new_worker_port),
-        |_port| true,
-    )?;
+    database.assign_port(PortRequest::php_worker("8.4", new_worker_port), |_port| {
+        true
+    })?;
     drop(database);
     // The fake accepts the load without applying it, so the new port never opens.
     pv_fake::write_gateway_control(
@@ -3663,7 +3657,7 @@ fn php_worker_plan(runtime_key: &str) -> daemon::gateway::PhpWorkerRuntimePlan {
     daemon::gateway::PhpWorkerRuntimePlan {
         php_track: "8.4".to_owned(),
         runtime_key: runtime_key.to_owned(),
-        port: RUNTIME_PORT_FALLBACK_START,
+        port: *RUNTIME_PORTS.start(),
         projects: Vec::new(),
     }
 }
@@ -3837,7 +3831,7 @@ fn shell_single_quoted(value: &str) -> String {
 fn seed_worker_port(database: &mut Database, key: &str) -> Result<u16> {
     let port = pv_fake::port()?;
     Ok(database
-        .assign_port(PortRequest::php_worker(key, port, port, port), |_| true)?
+        .assign_port(PortRequest::php_worker(key, port), |_| true)?
         .port)
 }
 
@@ -3924,10 +3918,7 @@ fn assign_worker_ports<'a>(
     php_workers: impl IntoIterator<Item = &'a (&'a str, u16)>,
 ) -> Result<()> {
     for (php_track, port) in php_workers {
-        database.assign_port(
-            PortRequest::php_worker(*php_track, *port, *port, *port),
-            |_port| true,
-        )?;
+        database.assign_port(PortRequest::php_worker(*php_track, *port), |_port| true)?;
     }
 
     Ok(())

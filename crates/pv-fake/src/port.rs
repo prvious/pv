@@ -51,8 +51,8 @@ pub fn ports<const COUNT: usize>() -> Result<[u16; COUNT]> {
 /// port must be one no other test can take in between.
 pub fn seed_dns_port(paths: &PvPaths) -> Result<u16> {
     let dns_port = port()?;
-    let assignment = Database::open(paths)?
-        .assign_port(PortRequest::dns(dns_port, dns_port, dns_port), |_port| true)?;
+    let assignment =
+        Database::open(paths)?.assign_port(PortRequest::dns(dns_port), |_port| true)?;
 
     Ok(assignment.port)
 }
@@ -65,10 +65,10 @@ pub fn seed_resource_port(
     port_name: &str,
 ) -> Result<u16> {
     let port = port()?;
-    let assignment = database.assign_port(
-        PortRequest::resource_port(name, track, port_name, port, port, port),
-        |_| true,
-    )?;
+    let assignment = database
+        .assign_port(PortRequest::resource(name, track, port_name, port), |_| {
+            true
+        })?;
 
     Ok(assignment.port)
 }

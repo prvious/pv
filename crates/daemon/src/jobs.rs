@@ -2713,10 +2713,7 @@ mod tests {
             &release,
         )?;
         let worker_port = pv_fake::port()?;
-        database.assign_port(
-            PortRequest::php_worker("8.4", worker_port, worker_port, worker_port),
-            |_port| true,
-        )?;
+        database.assign_port(PortRequest::php_worker("8.4", worker_port), |_port| true)?;
         drop(database);
         reconcile_installed_gateway(&paths, &gateway_listeners).await?;
         let supervisor = ProcessSupervisor::new(paths.clone());

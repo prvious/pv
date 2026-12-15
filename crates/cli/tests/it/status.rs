@@ -132,7 +132,7 @@ fn status_reports_dns_repair_required_as_failure() -> anyhow::Result<()> {
 
     environment.seed_trusted_ca(&paths)?;
     // PV has a DNS port, and the test environment's system resolver is missing.
-    Database::open(&paths)?.assign_port(PortRequest::dns(35353, 35353, 35353), |_port| true)?;
+    Database::open(&paths)?.assign_port(PortRequest::dns(35353), |_port| true)?;
 
     let output = run_pv(&["status"], &environment)?;
 

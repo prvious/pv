@@ -15,6 +15,9 @@ use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use insta::{Settings, assert_debug_snapshot};
 use rusqlite::{Connection, TransactionBehavior, params};
+use state::JobDiagnosticSubject::{
+    GatewayRuntime, Project, Resource, SystemReconciliation, UpdateAssessment,
+};
 use state::testing::{
     DEFAULT_MIGRATIONS, Migration, open_with_migrations, php_runtime_input, project_input,
     relink_input, rendered_project, test_home,
@@ -24,15 +27,14 @@ use state::{
     JobStatus, JobsLock, LinkDiscoveredProjectInput, LinkProjectInput, ManagedResourceDesiredState,
     ManagedResourceTrackInstallInput, PortOwner, PortRequest, ProjectEnvObservedStatus,
     ProjectEnvObservedWarningInput, ProjectMode, ProjectPhpRuntimeInput,
-    ProjectReconciliationStateInput, ProjectRecord, PvPaths, RUNTIME_PORT_FALLBACK_END,
+    ProjectReconciliationStateInput, ProjectRecord, PvPaths, RUNTIME_PORTS,
     ResourceAllocationInput, ResourceAllocationStatus, ResourceTrack, RuntimeLifecycleLock,
     RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock,
 };
 
 #[test]
 fn first_discovered_apply_and_setup_admission_commit_atomically() -> Result<()> {
-    let directory = tempdir()?;
-    let paths = PvPaths::for_home(directory.path());
+    let (directory, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let source = link_test_project(&mut database, directory.path(), "source", "source.test")?;
     let project = database.link_discovered_project(discovered_input(
@@ -165,8 +167,7 @@ fn finished_foreground_jobs_are_atomic_with_their_diagnostic_outcomes() -> Resul
 
 #[test]
 fn worktree_prepare_failures_stop_counting_once_the_worktree_is_linked() -> Result<()> {
-    let temporary = tempdir()?;
-    let paths = PvPaths::for_home(temporary.path());
+    let (temporary, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let source = link_test_project(&mut database, temporary.path(), "source", "source.test")?;
     let scope = format!("worktree:{}:tree", source.id);
@@ -193,8 +194,7 @@ fn worktree_prepare_failures_stop_counting_once_the_worktree_is_linked() -> Resu
 
 #[test]
 fn hook_approvals_match_exact_commands_per_folder() -> Result<()> {
-    let temporary = tempdir()?;
-    let paths = PvPaths::for_home(temporary.path());
+    let (temporary, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let acme = temporary.path().join("acme");
     let other = temporary.path().join("other");
@@ -226,8 +226,7 @@ fn hook_approvals_match_exact_commands_per_folder() -> Result<()> {
 
 #[test]
 fn hook_failures_keep_queued_log_paths_and_ignore_unlinked_subjects() -> Result<()> {
-    let temporary = tempdir()?;
-    let paths = PvPaths::for_home(temporary.path());
+    let (temporary, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let source = link_test_project(&mut database, temporary.path(), "source", "source.test")?;
     let project_scope = format!("project:{}", source.id);
@@ -288,8 +287,7 @@ fn hook_failures_keep_queued_log_paths_and_ignore_unlinked_subjects() -> Result<
 
 #[test]
 fn job_insertions_wait_for_a_writer_before_reading_the_next_id() -> Result<()> {
-    let temporary = tempdir()?;
-    let paths = PvPaths::for_home(temporary.path());
+    let (_temporary, paths) = test_home()?;
     let mut jobs = Vec::new();
     for finished in [false, true] {
         let mut database = Database::open(&paths)?;
@@ -464,22 +462,24 @@ fn app_release_layout_rejects_unsafe_versions() -> Result<()> {
 }
 
 #[test]
-fn update_lock_rejects_concurrent_holder_and_ignores_stale_file() -> Result<()> {
+fn update_and_jobs_locks_ignore_stale_files_and_exclude_only_their_own_holders() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
     state::fs::write_sensitive_file(&paths.update_lock(), "leftover lock file\n")?;
 
-    let first = UpdateLock::acquire(&paths)?;
-    let second = UpdateLock::acquire(&paths);
-
+    state::fs::write_sensitive_file(&paths.jobs_lock(), "leftover lock file\n")?;
+    let update = UpdateLock::acquire(&paths)?;
+    let jobs = JobsLock::acquire(&paths)?;
     assert!(matches!(
-        second,
+        UpdateLock::acquire(&paths),
         Err(StateError::CoordinationLockHeld { path }) if path == paths.update_lock()
     ));
-
-    drop(first);
-    let reacquired = UpdateLock::acquire(&paths)?;
-    drop(reacquired);
-
+    assert!(matches!(
+        JobsLock::acquire(&paths),
+        Err(StateError::CoordinationLockHeld { path }) if path == paths.jobs_lock()
+    ));
+    drop((update, jobs));
+    let _update = UpdateLock::acquire(&paths)?;
+    let _jobs = JobsLock::acquire(&paths)?;
     Ok(())
 }
 
@@ -507,56 +507,19 @@ fn lifecycle_admission_allows_bootstrap_during_update_but_excludes_state_removal
 }
 
 #[test]
-fn update_and_jobs_locks_are_independent() -> Result<()> {
+fn helper_lifecycle_lock_is_exclusive_and_preserves_home_permissions() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
-    let update_lock = UpdateLock::acquire(&paths)?;
-    let jobs_lock = JobsLock::acquire(&paths)?;
-
+    state::fs::ensure_user_dir(paths.home())?;
+    fs_err::set_permissions(paths.home(), std::fs::Permissions::from_mode(0o755))?;
+    fs_err::write(paths.helper_lifecycle_lock(), "leftover lock file\n")?;
+    let lock = HelperLifecycleLock::acquire(&paths)?;
+    assert_eq!(file_mode(paths.home())?, "755");
     assert!(matches!(
-        JobsLock::acquire(&paths),
-        Err(StateError::CoordinationLockHeld { path }) if path == paths.jobs_lock()
-    ));
-
-    drop(jobs_lock);
-    drop(update_lock);
-
-    Ok(())
-}
-
-#[test]
-fn helper_lifecycle_lock_rejects_concurrent_holder_and_ignores_stale_file() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    state::fs::write_sensitive_file(&paths.helper_lifecycle_lock(), "leftover lock file\n")?;
-
-    let first = HelperLifecycleLock::acquire(&paths)?;
-    let second = HelperLifecycleLock::acquire(&paths);
-
-    assert!(matches!(
-        second,
+        HelperLifecycleLock::acquire(&paths),
         Err(StateError::HelperLifecycleLockHeld { path }) if path == paths.helper_lifecycle_lock()
     ));
-
-    drop(first);
-    let reacquired = HelperLifecycleLock::acquire(&paths)?;
-    drop(reacquired);
-
-    Ok(())
-}
-
-#[test]
-
-fn helper_lifecycle_lock_preserves_home_directory_permissions() -> Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    state::fs::ensure_user_dir(&home)?;
-    fs_err::set_permissions(&home, std::fs::Permissions::from_mode(0o755))?;
-    let paths = PvPaths::for_home(&home);
-
-    let lock = HelperLifecycleLock::acquire(&paths)?;
-
-    assert_eq!(file_mode(&home)?, "755");
     drop(lock);
-
+    let _lock = HelperLifecycleLock::acquire(&paths)?;
     Ok(())
 }
 
@@ -628,100 +591,22 @@ fn admin_port_migration_removes_current_and_legacy_rows() -> Result<()> {
 
     let database = Database::open(&paths)?;
 
+    let query = |sql| state::testing::query_i64(&database, sql);
     assert_eq!(
-        state::testing::query_i64(
-            &database,
-            "SELECT COUNT(*) FROM pv_migrations
-             WHERE version = 11 AND name = 'remove_admin_ports'",
+        query(
+            "SELECT COUNT(*) FROM pv_migrations WHERE version = 11 AND name = 'remove_admin_ports'"
         )?,
         1
     );
+    assert_eq!(query("SELECT COUNT(*) FROM resource_ports")?, 1);
     assert_eq!(
-        state::testing::query_i64(
-            &database,
-            "SELECT COUNT(*) FROM resource_ports
-             WHERE (resource_name = 'caddy' AND track = '2' AND port_name = 'admin')
-             OR (resource_name = 'php' AND (port_name = 'admin' OR port_name LIKE 'admin.%'))",
+        query(
+            "SELECT port FROM resource_ports WHERE resource_name = 'redis' AND track = '7.2' AND port_name = 'service'"
         )?,
-        0
+        45002
     );
-    assert_eq!(
-        state::testing::query_i64(
-            &database,
-            "SELECT COUNT(*) FROM ports
-             WHERE (owner_kind = 'gateway' AND owner_id = 'admin')
-             OR owner_kind = 'php_worker_admin'",
-        )?,
-        0
-    );
-    assert_eq!(
-        state::testing::query_i64(&database, "SELECT COUNT(*) FROM resource_ports")?,
-        1
-    );
-    // The Gateway's own ports go with migration 18.
-    assert_eq!(
-        state::testing::query_i64(&database, "SELECT COUNT(*) FROM ports")?,
-        0
-    );
-
-    Ok(())
-}
-
-#[test]
-fn legacy_alias_rows_keep_reserving_their_hostnames() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let mut old_database = open_with_migrations(&paths, &DEFAULT_MIGRATIONS[..4])?;
-    state::testing::transaction(&mut old_database, |transaction| {
-        transaction.execute(
-            "INSERT INTO projects (
-                id,
-                path,
-                original_path,
-                primary_hostname,
-                config_path,
-                created_at,
-                updated_at
-            )
-            VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?5)",
-            params![
-                "project_1",
-                tempdir.path().join("acme").as_str(),
-                "acme.test",
-                tempdir.path().join("acme/pv.yml").as_str(),
-                "2026-09-29T00:00:00Z",
-            ],
-        )?;
-        transaction.execute(
-            "INSERT INTO project_hostnames (hostname, project_id, is_primary, created_at)
-            VALUES (?1, ?2, 1, ?3), (?4, ?2, 0, ?3)",
-            params![
-                "acme.test",
-                "project_1",
-                "2026-09-29T00:00:00Z",
-                "api.acme.test",
-            ],
-        )?;
-
-        Ok(())
-    })?;
-    drop(old_database);
-
-    let mut database = Database::open(&paths)?;
-    let collision = database.link_project(project_input(
-        &tempdir.path().join("api"),
-        "api.acme.test",
-        None,
-    ));
-
-    // The owner may still serve its last-valid fragment for this alias, so the name stays taken.
-    assert!(matches!(
-        collision,
-        Err(StateError::ProjectHostnameCollision {
-            hostname,
-            project_id,
-        }) if hostname == "api.acme.test" && project_id == "project_1"
-    ));
-
+    // The Gateway's remaining ports go with migration 18.
+    assert_eq!(query("SELECT COUNT(*) FROM ports")?, 0);
     Ok(())
 }
 
@@ -876,11 +761,13 @@ fn pending_migrations_roll_back_as_one_batch_when_later_migration_fails() -> Res
     ));
 
     let connection = Connection::open(paths.db())?;
-    assert_debug_snapshot!((
-        table_exists(&connection, "second_table")?,
-        applied_migration_count(&connection)?
-    ));
-
+    let state = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'second_table'),
+                (SELECT COUNT(*) FROM pv_migrations)",
+        [],
+        |row| Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?)),
+    )?;
+    assert_debug_snapshot!(state);
     Ok(())
 }
 
@@ -1040,63 +927,37 @@ fn migrated_project_resource_state_round_trips_through_public_apis() -> Result<(
     let mut old_database = open_with_migrations(&paths, &DEFAULT_MIGRATIONS[..1])?;
     let project_id = "project_1".to_string();
     state::testing::transaction(&mut old_database, |transaction| {
+        let project = tempdir.path().join("acme");
         transaction.execute(
-            "INSERT INTO projects (
-                id,
-                path,
-                primary_hostname,
-                config_path,
-                desired_php_track,
-                created_at,
-                updated_at
-            )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-            params![
-                project_id,
-                tempdir.path().join("acme").as_str(),
-                "acme.test",
-                tempdir.path().join("acme/pv.yml").as_str(),
-                "8.4",
-                "2026-05-23T00:00:00Z",
-            ],
+            "INSERT INTO projects (id, path, primary_hostname, config_path, desired_php_track, created_at, updated_at)
+             VALUES (?1, ?2, 'acme.test', ?3, '8.4', ?4, ?4)",
+            params![project_id, project.as_str(), project.join("pv.yml").as_str(), "2026-05-23T00:00:00Z"],
         )?;
         transaction.execute(
             "INSERT INTO project_hostnames (hostname, project_id, is_primary, created_at)
-            VALUES (?1, ?2, 1, ?3), (?4, ?2, 0, ?3)",
-            params![
-                "acme.test",
-                project_id,
-                "2026-05-23T00:00:00Z",
-                "api.acme.test",
-            ],
+             VALUES ('acme.test', ?1, 1, ?2), ('api.acme.test', ?1, 0, ?2)",
+            params![project_id, "2026-05-23T00:00:00Z"],
         )?;
-        transaction.execute(
-            "INSERT INTO managed_resource_tracks (
-                resource_name,
-                track,
-                desired_state,
-                installed_version,
-                current_artifact_path,
-                usage_count,
-                updated_at
-            )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                "mysql",
-                "8.0",
-                "installed",
-                "8.0.36-pv1",
-                "/Users/example/.pv/resources/mysql/8.0/releases/8.0.36-pv1",
-                0,
-                "2026-05-23T00:00:00Z",
-            ],
-        )?;
-
-        Ok(())
+        transaction.execute_batch(
+            "INSERT INTO managed_resource_tracks
+                (resource_name, track, desired_state, installed_version, current_artifact_path, usage_count, updated_at)
+             VALUES ('mysql', '8.0', 'installed', '8.0.36-pv1',
+                     '/Users/example/.pv/resources/mysql/8.0/releases/8.0.36-pv1', 0, '2026-05-23T00:00:00Z');",
+        )
     })?;
     drop(old_database);
 
     let mut database = Database::open(&paths)?;
+    // A last-valid fragment may still serve a legacy alias. It must stay reserved.
+    let collision = database.link_project(project_input(
+        &tempdir.path().join("api"),
+        "api.acme.test",
+        None,
+    ));
+    assert!(matches!(
+        collision,
+        Err(StateError::ProjectHostnameCollision { hostname, project_id }) if hostname == "api.acme.test" && project_id == "project_1"
+    ));
     let before = (
         database.inspect()?,
         database.projects()?,
@@ -2658,16 +2519,18 @@ fn recent_jobs_returns_the_latest_one_hundred_jobs() -> Result<()> {
 fn port_allocator_persists_reuses_avoids_collisions_and_releases_assignments() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let mysql = PortRequest::resource("mysql", "8.4", 3306, 45000, 45009);
-    let redis = PortRequest::resource("redis", "8.6", 45000, 45000, 45009);
+    let mysql = PortRequest::resource("mysql", "8.4", "default", 3306).with_fallback(45000..=45009);
+    let redis =
+        PortRequest::resource("redis", "8.6", "default", 45000).with_fallback(45000..=45009);
 
     let assigned_mysql = database.assign_port(mysql.clone(), |port| port != 3306)?;
     let reused_mysql = database.assign_port(mysql.clone(), |port| port == assigned_mysql.port)?;
     let assigned_redis = database.assign_port(redis, |_port| true)?;
     let released_mysql = database.release_port(assigned_mysql.owner.clone())?;
     let reassigned_mysql = database.assign_port(mysql, |port| port != 3306)?;
-    let smtp = PortRequest::resource_port("mailpit", "1.0", "smtp", 1025, 45000, 45009);
-    let dashboard = PortRequest::resource_port("mailpit", "1.0", "dashboard", 8025, 45000, 45009);
+    let smtp = PortRequest::resource("mailpit", "1.0", "smtp", 1025).with_fallback(45000..=45009);
+    let dashboard =
+        PortRequest::resource("mailpit", "1.0", "dashboard", 8025).with_fallback(45000..=45009);
 
     let assigned_smtp = database.assign_port(smtp.clone(), |_port| true)?;
     assert!(matches!(
@@ -2718,10 +2581,9 @@ fn dns_port_allocator_persists_and_reuses_preferred_assignment() -> Result<()> {
     ));
 
     database.release_port(PortOwner::Dns)?;
-    let last_fallback_dns = database.assign_port(PortRequest::pv_dns(), |port| {
-        port == RUNTIME_PORT_FALLBACK_END
-    })?;
-    assert_eq!(last_fallback_dns.port, RUNTIME_PORT_FALLBACK_END);
+    let last_fallback_dns =
+        database.assign_port(PortRequest::pv_dns(), |port| port == *RUNTIME_PORTS.end())?;
+    assert_eq!(last_fallback_dns.port, *RUNTIME_PORTS.end());
 
     Ok(())
 }
@@ -2764,18 +2626,18 @@ fn dns_port_moves_unless_another_owner_holds_the_port() -> Result<()> {
 fn php_worker_port_allocator_persists_one_port_per_track() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let php84 = PortRequest::php_worker("8.4", 45000, 45000, 45009);
-    let php83 = PortRequest::php_worker("8.3", 45000, 45000, 45009);
+    let php84 = PortRequest::php_worker("8.4", 45000).with_fallback(45000..=45009);
+    let php83 = PortRequest::php_worker("8.3", 45000).with_fallback(45000..=45009);
 
     let assigned_php84 = database.assign_port(php84.clone(), |port| port == 45000)?;
     let reused_php84 = database.assign_port(php84, |_port| false)?;
     let assigned_php83 = database.assign_port(php83, |_port| true)?;
     let invalid_track = database.assign_port(
-        PortRequest::php_worker("../8.4", 45000, 45000, 45009),
+        PortRequest::php_worker("../8.4", 45000).with_fallback(45000..=45009),
         |_port| true,
     );
     let assigned_php84_redis = database.assign_port(
-        PortRequest::php_worker("8.4+redis", 45000, 45000, 45009),
+        PortRequest::php_worker("8.4+redis", 45000).with_fallback(45000..=45009),
         |_port| true,
     )?;
     drop(database);
@@ -2826,285 +2688,129 @@ fn php_worker_port_allocator_persists_one_port_per_track() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn successful_coverage_resolves_failure_without_rewriting_history() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    let mut database = Database::open(&paths)?;
-    let first_failure = database.start_job("reconcile", "project:project_1")?;
-    database.fail_job(&first_failure.id, "Gateway failed")?;
-    let repair = database.start_job("reconcile", "project:project_1")?;
-    database.complete_job_with_coverage(
-        &repair.id,
-        "Project reconciled",
-        &[
-            JobDiagnosticSubject::Project {
-                id: "project_1".to_owned(),
-            },
-            JobDiagnosticSubject::GatewayRuntime,
-        ],
-    )?;
-
-    assert!(database.unresolved_job_failures()?.is_empty());
-    assert_eq!(database.recent_jobs()?.len(), 2);
-    assert!(
-        database
-            .recent_jobs()?
-            .iter()
-            .any(|job| job.id == first_failure.id && job.status == JobStatus::Failed)
-    );
-
-    let recurring_failure = database.start_job("reconcile", "project:project_1")?;
-    database.fail_job(&recurring_failure.id, "Gateway failed")?;
-    let unresolved = database.unresolved_job_failures()?;
-
-    assert_eq!(unresolved.len(), 1);
-    assert_eq!(unresolved[0].job.id, recurring_failure.id);
-    assert_eq!(
-        unresolved[0].subject,
-        JobDiagnosticSubject::Project {
-            id: "project_1".to_owned()
-        }
-    );
-
-    Ok(())
+fn reconcile(
+    database: &mut Database,
+    scope: &str,
+    subjects: &[JobDiagnosticSubject],
+) -> Result<()> {
+    let job = database.start_job("reconcile", scope)?;
+    Ok(database.complete_job_with_coverage(&job.id, "ready", subjects)?)
 }
 
 #[test]
-fn update_assessment_coverage_does_not_hide_gateway_failure() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    let mut database = Database::open(&paths)?;
-    let failure = database.start_job("reconcile", "resource:caddy:2")?;
-    database.fail_job(&failure.id, "Gateway failed")?;
-    let update = database.start_job("update", "system")?;
-    database.complete_job_with_coverage(
-        &update.id,
-        "current",
-        &[JobDiagnosticSubject::UpdateAssessment],
-    )?;
-
-    let unresolved = database.unresolved_job_failures()?;
-
-    assert_eq!(unresolved.len(), 1);
-    assert_eq!(unresolved[0].job.id, failure.id);
-    assert_eq!(unresolved[0].subject, JobDiagnosticSubject::GatewayRuntime);
-
-    Ok(())
-}
-
-#[test]
-fn promoted_php_resource_failure_requires_system_coverage() -> Result<()> {
-    for resource in ["php", "frankenphp"] {
+fn only_matching_coverage_resolves_failures_and_preserves_history() -> Result<()> {
+    let mysql = Resource {
+        name: "mysql".into(),
+        track: "8.4".into(),
+    };
+    for (scope, subject) in [
+        ("resource:caddy:2", GatewayRuntime),
+        ("resource:php:8.4", SystemReconciliation),
+        ("resource:frankenphp:8.4", SystemReconciliation),
+        ("resource:mysql:8.4", mysql),
+        ("system", SystemReconciliation),
+        ("system", UpdateAssessment),
+    ] {
         let (_tempdir, paths) = test_home()?;
         let mut database = Database::open(&paths)?;
-        let scope = format!("resource:{resource}:8.4");
-        let failure = database.start_job("reconcile", &scope)?;
-        database.fail_job(&failure.id, "System resource installation failed")?;
+        let kind = if scope == "system" {
+            "update"
+        } else {
+            "reconcile"
+        };
+        let failure = database.start_job(kind, scope)?;
+        if kind == "update" && subject == SystemReconciliation {
+            database.fail_job_with_subject(&failure.id, "failed", &subject)?;
+        } else {
+            database.fail_job(&failure.id, "failed")?;
+        }
         let unresolved = database.unresolved_job_failures()?;
-        assert_eq!(unresolved.len(), 1);
-        assert_eq!(
-            unresolved[0].subject,
-            JobDiagnosticSubject::SystemReconciliation
-        );
-        assert_eq!(unresolved[0].job.scope, scope);
+        let [record] = unresolved.as_slice() else {
+            panic!("{scope}: {unresolved:?}");
+        };
+        assert_eq!(record.job.id, failure.id);
+        assert_eq!(record.job.scope, scope);
+        assert_eq!(record.job.status, JobStatus::Failed);
+        assert_eq!(record.subject, subject);
 
-        state::testing::transaction(&mut database, |transaction| {
-            transaction.execute(
-                "UPDATE jobs SET finished_at = ?1 WHERE id = ?2",
-                params!["2026-01-01T00:00:00Z", failure.id.as_str()],
-            )?;
-            Ok(())
-        })?;
-        database.record_runtime_observed_snapshot(
-            RuntimeSubject::Gateway,
-            RuntimeObservedStatus::Running,
-            Some("Gateway ready"),
-        )?;
-        assert_eq!(database.unresolved_job_failures()?.len(), 1);
-
-        let gateway_repair = database.start_job("reconcile", "resource:caddy:2")?;
-        database.complete_job_with_coverage(
-            &gateway_repair.id,
-            "Gateway ready",
-            &[JobDiagnosticSubject::GatewayRuntime],
-        )?;
-        assert_eq!(database.unresolved_job_failures()?.len(), 1);
-
-        let system_repair = database.start_job("reconcile", "system")?;
-        database.complete_job_with_coverage(
-            &system_repair.id,
-            "System reconciled",
-            &[JobDiagnosticSubject::SystemReconciliation],
-        )?;
+        if subject == SystemReconciliation {
+            reconcile(&mut database, "resource:caddy:2", &[GatewayRuntime])?;
+        } else {
+            reconcile(&mut database, "system", &[SystemReconciliation])?;
+        }
+        assert_eq!(database.unresolved_job_failures()?, unresolved);
+        let update = database.start_job("update", "system")?;
+        database.complete_job_with_coverage(&update.id, "current", &[UpdateAssessment])?;
+        if subject != UpdateAssessment {
+            assert_eq!(database.unresolved_job_failures()?, unresolved);
+            reconcile(&mut database, "system", &[subject])?;
+        }
         assert!(database.unresolved_job_failures()?.is_empty());
-        assert!(database.recent_jobs()?.iter().any(|job| {
-            job.id == failure.id && job.status == JobStatus::Failed && job.scope == scope
-        }));
+        assert!(database.recent_jobs()?.contains(&record.job));
     }
     Ok(())
 }
 
 #[test]
-fn explicit_update_failure_subject_requires_matching_coverage() -> Result<()> {
+fn project_failures_follow_completion_order_and_can_recur() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let failure = database.start_job("update", "system")?;
-    database.fail_job_with_subject(
-        &failure.id,
-        "System reconciliation failed",
-        &JobDiagnosticSubject::SystemReconciliation,
-    )?;
-    let no_op_update = database.start_job("update", "system")?;
-    database.complete_job_with_coverage(
-        &no_op_update.id,
-        "current",
-        &[JobDiagnosticSubject::UpdateAssessment],
-    )?;
-
-    let unresolved = database.unresolved_job_failures()?;
-
-    assert_eq!(unresolved.len(), 1);
-    assert_eq!(unresolved[0].job.id, failure.id);
-    assert_eq!(
-        unresolved[0].subject,
-        JobDiagnosticSubject::SystemReconciliation
-    );
-
-    let reconciliation = database.start_job("reconcile", "system")?;
-    database.complete_job_with_coverage(
-        &reconciliation.id,
-        "System reconciled",
-        &[JobDiagnosticSubject::SystemReconciliation],
-    )?;
-
+    let scope = "project:project_1";
+    let project = Project {
+        id: "project_1".into(),
+    };
+    let failure = database.start_job("reconcile", scope)?;
+    database.fail_job(&failure.id, "failed")?;
+    reconcile(&mut database, scope, &[project.clone(), GatewayRuntime])?;
     assert!(database.unresolved_job_failures()?.is_empty());
+    let jobs = database.recent_jobs()?;
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[1].id, failure.id);
+    assert_eq!(jobs[1].status, JobStatus::Failed);
 
-    Ok(())
-}
-
-#[test]
-fn supersession_uses_outcome_order_for_overlapping_jobs() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    let mut database = Database::open(&paths)?;
-    let earlier_started_failure = database.start_job("reconcile", "project:project_1")?;
-    let later_started_success = database.start_job("reconcile", "project:project_1")?;
-    database.complete_job_with_coverage(
-        &later_started_success.id,
-        "Project reconciled",
-        &[JobDiagnosticSubject::Project {
-            id: "project_1".to_owned(),
-        }],
-    )?;
-    database.fail_job(&earlier_started_failure.id, "late failure")?;
-
+    let recurring = database.start_job("reconcile", scope)?;
+    reconcile(&mut database, scope, slice::from_ref(&project))?;
+    database.fail_job(&recurring.id, "late failure")?;
     let unresolved = database.unresolved_job_failures()?;
-
     assert_eq!(unresolved.len(), 1);
-    assert_eq!(unresolved[0].job.id, earlier_started_failure.id);
-
+    assert_eq!(unresolved[0].job.id, recurring.id);
+    assert_eq!(unresolved[0].subject, project);
     Ok(())
 }
 
 #[test]
-fn system_reconciliation_subject_does_not_cover_component_failures() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    let mut database = Database::open(&paths)?;
-    let failure = database.start_job("reconcile", "resource:mysql:8.4")?;
-    database.fail_job(&failure.id, "MySQL failed")?;
-    let repair = database.start_job("reconcile", "system")?;
-    database.complete_job_with_coverage(
-        &repair.id,
-        "System reconciled",
-        &[JobDiagnosticSubject::SystemReconciliation],
-    )?;
-
-    let unresolved = database.unresolved_job_failures()?;
-
-    assert_eq!(unresolved.len(), 1);
-    assert_eq!(unresolved[0].job.id, failure.id);
-
-    let component_repair = database.start_job("reconcile", "system")?;
-    database.complete_job_with_coverage(
-        &component_repair.id,
-        "MySQL reconciled",
-        &[JobDiagnosticSubject::Resource {
-            name: "mysql".to_owned(),
-            track: "8.4".to_owned(),
-        }],
-    )?;
-
-    assert!(database.unresolved_job_failures()?.is_empty());
-
-    Ok(())
-}
-
-#[test]
-fn matching_healthy_observation_resolves_only_its_job_subject() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    let mut database = Database::open(&paths)?;
-    let gateway_failure = database.start_job("reconcile", "resource:caddy:2")?;
-    database.fail_job(&gateway_failure.id, "Gateway failed")?;
-    let system_failure = database.start_job("reconcile", "system")?;
-    database.fail_job(&system_failure.id, "System config failed")?;
-    state::testing::transaction(&mut database, |transaction| {
-        transaction.execute(
-            "UPDATE jobs SET finished_at = ?1 WHERE id IN (?2, ?3)",
-            params![
-                "2026-01-01T00:00:00Z",
-                gateway_failure.id.as_str(),
-                system_failure.id.as_str()
-            ],
+fn gateway_health_resolves_only_strictly_older_gateway_failures() -> Result<()> {
+    for scope in ["system", "resource:php:8.4", "resource:frankenphp:8.4"] {
+        let (_tempdir, paths) = test_home()?;
+        let mut database = Database::open(&paths)?;
+        let system = database.start_job("reconcile", scope)?;
+        database.fail_job(&system.id, "System config failed")?;
+        let gateway = database.start_job("reconcile", "resource:caddy:2")?;
+        database.fail_job(&gateway.id, "Gateway failed")?;
+        database.record_runtime_observed_snapshot(
+            RuntimeSubject::Gateway,
+            RuntimeObservedStatus::Running,
+            Some("Gateway ready"),
         )?;
+        state::testing::transaction(&mut database, |transaction| {
+            transaction.execute_batch(
+                "UPDATE jobs SET finished_at = '2026-01-01T00:00:00Z';
+                 UPDATE observed_states SET observed_at = '2026-01-01T00:00:00Z';",
+            )
+        })?;
+        let unresolved = database.unresolved_job_failures()?;
+        assert_eq!(unresolved.len(), 2);
+        assert_eq!(unresolved[0].job.id, gateway.id);
+        assert_eq!(unresolved[0].subject, GatewayRuntime);
+        assert_eq!(unresolved[1].job.id, system.id);
+        assert_eq!(unresolved[1].subject, SystemReconciliation);
 
-        Ok(())
-    })?;
-    database.record_runtime_observed_snapshot(
-        RuntimeSubject::Gateway,
-        RuntimeObservedStatus::Running,
-        Some("Gateway ready"),
-    )?;
-
-    let unresolved = database.unresolved_job_failures()?;
-
-    assert_eq!(unresolved.len(), 1);
-    assert_eq!(unresolved[0].job.id, system_failure.id);
-    assert_eq!(
-        unresolved[0].subject,
-        JobDiagnosticSubject::SystemReconciliation
-    );
-
-    Ok(())
-}
-
-#[test]
-fn equal_timestamp_healthy_observation_does_not_resolve_failure() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    let mut database = Database::open(&paths)?;
-    let gateway_failure = database.start_job("reconcile", "resource:caddy:2")?;
-    database.fail_job(&gateway_failure.id, "Gateway failed")?;
-    database.record_runtime_observed_snapshot(
-        RuntimeSubject::Gateway,
-        RuntimeObservedStatus::Running,
-        Some("Gateway ready"),
-    )?;
-    state::testing::transaction(&mut database, |transaction| {
-        transaction.execute(
-            "UPDATE jobs SET finished_at = ?1 WHERE id = ?2",
-            params!["2026-01-01T00:00:00Z", gateway_failure.id.as_str()],
-        )?;
-        transaction.execute(
-            "UPDATE observed_states SET observed_at = ?1
-            WHERE subject_kind = ?2 AND subject_id = ?3",
-            params!["2026-01-01T00:00:00Z", "runtime", "gateway"],
-        )?;
-
-        Ok(())
-    })?;
-
-    let unresolved = database.unresolved_job_failures()?;
-
-    assert_eq!(unresolved.len(), 1);
-    assert_eq!(unresolved[0].job.id, gateway_failure.id);
-
+        state::testing::transaction(&mut database, |transaction| {
+            transaction
+                .execute_batch("UPDATE observed_states SET observed_at = '2026-01-01T00:00:01Z';")
+        })?;
+        assert_eq!(database.unresolved_job_failures()?, unresolved[1..]);
+    }
     Ok(())
 }
 
@@ -3112,19 +2818,12 @@ fn equal_timestamp_healthy_observation_does_not_resolve_failure() -> Result<()> 
 fn finishing_unknown_job_returns_typed_error() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-
-    let completed = database.complete_job("missing_job", "done");
-    let failed = database.fail_job("missing_job", "failed");
-
-    assert!(matches!(
-        completed,
-        Err(StateError::JobNotFound { id }) if id == "missing_job"
-    ));
-    assert!(matches!(
-        failed,
-        Err(StateError::JobNotFound { id }) if id == "missing_job"
-    ));
-
+    for result in [
+        database.complete_job("missing", "done"),
+        database.fail_job("missing", "failed"),
+    ] {
+        assert!(matches!(result, Err(StateError::JobNotFound { id }) if id == "missing"));
+    }
     Ok(())
 }
 
@@ -3203,20 +2902,6 @@ fn migration_backup_table_counts(paths: &PvPaths) -> Result<Vec<i64>> {
     }
 
     Ok(table_counts)
-}
-
-fn table_exists(connection: &Connection, table: &str) -> Result<bool> {
-    let count = connection.query_row(
-        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = ?1",
-        params![table],
-        |row| row.get::<_, i64>(0),
-    )?;
-
-    Ok(count > 0)
-}
-
-fn applied_migration_count(connection: &Connection) -> Result<i64> {
-    Ok(connection.query_row("SELECT COUNT(*) FROM pv_migrations", [], |row| row.get(0))?)
 }
 
 #[test]

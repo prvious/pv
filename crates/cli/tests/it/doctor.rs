@@ -351,7 +351,7 @@ fn seed_required_checks(
     environment: &DiagnosticEnvironment,
     include_manifest_cache: bool,
 ) -> anyhow::Result<()> {
-    Database::open(paths)?.assign_port(PortRequest::dns(35353, 35353, 35353), |_port| true)?;
+    Database::open(paths)?.assign_port(PortRequest::dns(35353), |_port| true)?;
 
     environment.seed_launch_agent(paths)?;
     environment.resolver.replace(ResolverFileState::Current {

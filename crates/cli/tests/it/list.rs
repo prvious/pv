@@ -246,7 +246,7 @@ fn resource_list_json_outputs_installed_tracks_and_aliases() -> anyhow::Result<(
         Some("Managed Resource runtime is ready"),
     )?;
     database.assign_port(
-        PortRequest::resource_port("mysql", "8.0", "tcp", 3306, 45000, 48999),
+        PortRequest::resource("mysql", "8.0", "tcp", 3306).with_fallback(45000..=48999),
         |_| true,
     )?;
 

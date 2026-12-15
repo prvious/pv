@@ -304,7 +304,7 @@ pub(crate) fn seed_running_resource(
 ) -> anyhow::Result<()> {
     let mut database = Database::open(paths)?;
     database.assign_port(
-        PortRequest::resource_port(spec.resource_name, track, port_name, port, port, port),
+        PortRequest::resource(spec.resource_name, track, port_name, port),
         |_| true,
     )?;
     database.record_runtime_observed_snapshot(

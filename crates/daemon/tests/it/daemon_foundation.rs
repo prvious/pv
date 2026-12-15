@@ -25,8 +25,7 @@ use serde_json::{Value, json};
 use state::testing::{project_input, test_home};
 use state::{
     DNS_PREFERRED_PORT, Database, JobRecord, JobStatus, JobsLock, PortOwner, PortRequest, PvPaths,
-    RUNTIME_PORT_FALLBACK_END, RUNTIME_PORT_FALLBACK_START, RuntimeObservedStatus, RuntimeSubject,
-    StateError, UpdateLock,
+    RUNTIME_PORTS, RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock,
 };
 use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket};
@@ -1409,12 +1408,7 @@ fn seed_worker(paths: &PvPaths, database: &mut Database) -> Result<u16> {
     )?;
     let worker_service_port = pv_fake::port()?;
     database.assign_port(
-        PortRequest::php_worker(
-            php_track,
-            worker_service_port,
-            worker_service_port,
-            worker_service_port,
-        ),
+        PortRequest::php_worker(php_track, worker_service_port),
         |_port| true,
     )?;
     Ok(worker_service_port)
@@ -2446,7 +2440,7 @@ async fn dns_resolver_falls_back_when_preferred_port_is_unavailable() -> Result<
     }
 
     assert_ne!(port, DNS_PREFERRED_PORT);
-    assert!((RUNTIME_PORT_FALLBACK_START..=RUNTIME_PORT_FALLBACK_END).contains(&port));
+    assert!(RUNTIME_PORTS.contains(&port));
 
     daemon.shutdown().await?;
 
@@ -2458,10 +2452,9 @@ async fn dns_resolver_start_does_not_reassign_persisted_port_on_bind_conflict() 
     let (_tempdir, paths) = test_home()?;
     let (bound_dns_port, _tcp_listener, _udp_socket) = bind_loopback_tcp_udp_pair()?;
     let mut database = Database::open(&paths)?;
-    database.assign_port(
-        PortRequest::dns(bound_dns_port, bound_dns_port, bound_dns_port),
-        |candidate| candidate == bound_dns_port,
-    )?;
+    database.assign_port(PortRequest::dns(bound_dns_port), |candidate| {
+        candidate == bound_dns_port
+    })?;
     drop(database);
 
     crate::file_events::wait_for_file_events_before_now().await?;

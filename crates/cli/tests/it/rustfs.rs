@@ -89,18 +89,11 @@ fn seed_running_rustfs_console(paths: &PvPaths, console_port: u16) -> anyhow::Re
     let mut database = Database::open(paths)?;
 
     database.assign_port(
-        PortRequest::resource_port("rustfs", "1.0", "api", 19_090, 19_090, 19_090),
+        PortRequest::resource("rustfs", "1.0", "api", 19_090),
         |_| true,
     )?;
     database.assign_port(
-        PortRequest::resource_port(
-            "rustfs",
-            "1.0",
-            "console",
-            console_port,
-            console_port,
-            console_port,
-        ),
+        PortRequest::resource("rustfs", "1.0", "console", console_port),
         |_| true,
     )?;
     database.record_runtime_observed_snapshot(
