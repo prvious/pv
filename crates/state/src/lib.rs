@@ -39,9 +39,9 @@ pub mod testing {
 
     pub use crate::migrations::{DEFAULT_MIGRATIONS, Migration};
     use crate::{
-        Database, EnvContextValues, LinkProjectInput, ProjectEnvObservedStatus, ProjectMode,
-        ProjectPhpRuntimeInput, ProjectReconciliationStateInput, ProjectRecord, PvPaths,
-        StateError,
+        Database, EnvContextValues, LinkDiscoveredProjectInput, LinkProjectInput,
+        ProjectEnvObservedStatus, ProjectMode, ProjectPhpRuntimeInput,
+        ProjectReconciliationStateInput, ProjectRecord, PvPaths, StateError,
     };
 
     /// Keep the temporary directory alive while using the isolated PV home inside it.
@@ -79,6 +79,26 @@ pub mod testing {
         }
     }
 
+    /// A discovered Project at the checkout root, with the default config path.
+    pub fn worktree_input(
+        source: &ProjectRecord,
+        worktree_id: &str,
+        path: &Utf8Path,
+        mode: ProjectMode,
+    ) -> LinkDiscoveredProjectInput {
+        LinkDiscoveredProjectInput {
+            source_project_id: source.id.clone(),
+            worktree_id: worktree_id.to_owned(),
+            worktree_name: path
+                .file_name()
+                .expect("a worktree fixture has a checkout name")
+                .to_owned(),
+            path: path.to_owned(),
+            config_path: path.join("pv.yml"),
+            mode,
+        }
+    }
+
     /// A relink keeps both paths, including the path the user originally linked.
     pub fn relink_input(
         project: &ProjectRecord,
@@ -96,12 +116,11 @@ pub mod testing {
 
     pub fn rendered_project(
         project: &ProjectRecord,
-        hostname: &str,
         mode: ProjectMode,
     ) -> ProjectReconciliationStateInput {
         ProjectReconciliationStateInput {
             project_id: project.id.clone(),
-            link: relink_input(project, hostname, None),
+            config_path: project.config_path.clone(),
             mode,
             proxy_port: None,
             setup_hook_log: None,

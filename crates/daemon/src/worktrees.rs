@@ -87,16 +87,14 @@ struct SourceWorktrees {
     checkout: Utf8PathBuf,
     worktrees: Vec<Worktree>,
     issues: Vec<WorktreeDiscoveryIssue>,
-    blocked: bool,
 }
 
 impl SourceWorktrees {
     fn status(&self) -> Option<WorktreeDiscoveryStatus> {
-        if self.blocked {
-            Some(WorktreeDiscoveryStatus::Blocked)
-        } else {
-            (!self.issues.is_empty()).then_some(WorktreeDiscoveryStatus::Partial)
-        }
+        Some(match self.issues.first()?.kind {
+            RegistrationDirectoryUnreadable => WorktreeDiscoveryStatus::Blocked,
+            _ => WorktreeDiscoveryStatus::Partial,
+        })
     }
 
     fn matches(&self, observation: Option<&WorktreeDiscoveryObservation>) -> bool {
@@ -116,6 +114,7 @@ impl SourceWorktrees {
 /// changing anything.
 pub(crate) fn plan_worktree_changes(
     database: &Database,
+    projects: &[ProjectRecord],
     hooks: Option<&DaemonHooks>,
 ) -> Result<WorktreePlan, DaemonError> {
     let mut opt_outs = database.worktree_opt_outs()?;
@@ -124,9 +123,8 @@ pub(crate) fn plan_worktree_changes(
         .into_iter()
         .map(|record| (record.source_project_id.clone(), record))
         .collect::<BTreeMap<_, _>>();
-    let projects = database.projects()?;
     let mut children_by_source = BTreeMap::<_, BTreeMap<_, _>>::new();
-    for project in &projects {
+    for project in projects {
         if let Some(worktree) = &project.worktree {
             children_by_source
                 .entry(&worktree.source_project_id)
@@ -150,7 +148,7 @@ pub(crate) fn plan_worktree_changes(
         plan_source_changes(
             database,
             &source.id,
-            &scan,
+            &mut scan,
             &children,
             &opted_out,
             &mut plan.changes,
@@ -198,7 +196,7 @@ pub(crate) fn discover_worktrees(
     hooks: Option<&DaemonHooks>,
 ) -> Result<(), DaemonError> {
     let mut database = Database::open(paths)?;
-    let plan = plan_worktree_changes(&database, hooks)?;
+    let plan = plan_worktree_changes(&database, &database.projects()?, hooks)?;
     for DiscoveryUpdate {
         source_project_id,
         scan,
@@ -228,10 +226,13 @@ pub(crate) fn discover_worktrees(
     }
     let mut failed = Vec::new();
     for change in plan.changes {
-        let subject = change_subject(&change).to_string();
         let attempt = change_attempt(&change);
         if let Err(error) = apply_change(paths, &mut database, change, hooks) {
-            structured_log::worktree_discovery_failed(paths, &subject, &error.to_string());
+            structured_log::worktree_discovery_failed(
+                paths,
+                change_subject(&attempt.0),
+                &error.to_string(),
+            );
             failed.push(attempt);
         }
     }
@@ -277,7 +278,7 @@ pub(crate) fn registered_worktree_path(
 fn plan_source_changes(
     database: &Database,
     source_id: &str,
-    scan: &SourceWorktrees,
+    scan: &mut SourceWorktrees,
     children: &BTreeMap<&str, &ProjectRecord>,
     opted_out: &BTreeSet<String>,
     changes: &mut Vec<WorktreeChange>,
@@ -286,7 +287,7 @@ fn plan_source_changes(
     // Applied after the removals, so a re-created worktree can take the name its predecessor had.
     let mut worktree_changes = Vec::new();
 
-    for worktree in &scan.worktrees {
+    for worktree in scan.worktrees.drain(..) {
         let child = match &worktree.worktree_id {
             Some(id) => children.get_key_value(id.as_str()),
             None => children
@@ -297,27 +298,27 @@ fn plan_source_changes(
             registered.insert(id);
             if worktree.worktree_id.is_none() {
                 worktree_changes.push(WorktreeChange::RestoreId {
-                    entry_dir: worktree.entry_dir.clone(),
+                    entry_dir: worktree.entry_dir,
                     worktree_id: id.to_owned(),
                 });
             } else if child.path != worktree.path && path_is_free(database, &worktree.path)? {
                 worktree_changes.push(WorktreeChange::Move {
                     project_id: child.id.clone(),
-                    path: worktree.path.clone(),
+                    path: worktree.path,
                 });
             }
             continue;
         }
-        if let Some(worktree_id) = &worktree.worktree_id {
-            registered.insert(worktree_id.as_str());
-            if opted_out.contains(worktree_id) {
-                continue;
-            }
+        if let Some(id) = &worktree.worktree_id
+            && let Some(ignored) = opted_out.get(id)
+        {
+            registered.insert(ignored.as_str());
+            continue;
         }
         if path_is_free(database, &worktree.path)? {
             worktree_changes.push(WorktreeChange::Link {
                 source_project_id: source_id.to_owned(),
-                worktree: worktree.clone(),
+                worktree,
             });
         }
     }
@@ -360,25 +361,24 @@ fn source_worktrees(source_path: &Utf8Path) -> Result<Option<SourceWorktrees>, D
     let Some((main_checkout, relative_path)) = main_checkout(source_path)? else {
         return Ok(None);
     };
-    let mut worktrees = Vec::new();
-    let mut issues = Vec::new();
+    let mut scan = SourceWorktrees {
+        checkout: main_checkout.to_owned(),
+        worktrees: Vec::new(),
+        issues: Vec::new(),
+    };
     let registrations = main_checkout.join(".git/worktrees");
 
     // Git deletes `worktrees/` with its last worktree, so a missing directory means none.
     let Ok(entries) = state::fs::read_dir_paths(&registrations) else {
-        return Ok(Some(SourceWorktrees {
-            checkout: main_checkout.to_owned(),
-            worktrees,
-            issues: vec![discovery_issue(
-                registrations,
-                RegistrationDirectoryUnreadable,
-            )],
-            blocked: true,
-        }));
+        scan.issues.push(discovery_issue(
+            registrations,
+            RegistrationDirectoryUnreadable,
+        ));
+        return Ok(Some(scan));
     };
     for entry_dir in entries {
         match read_entry(&entry_dir, relative_path) {
-            Ok(Some(worktree)) => worktrees.push(worktree),
+            Ok(Some(worktree)) => scan.worktrees.push(worktree),
             Ok(None) => {}
             Err(mut issue) => {
                 if matches!(
@@ -387,53 +387,44 @@ fn source_worktrees(source_path: &Utf8Path) -> Result<Option<SourceWorktrees>, D
                 ) {
                     issue.worktree_id = read_worktree_id(&entry_dir).ok().flatten();
                 }
-                issues.push(issue);
+                scan.issues.push(issue);
             }
         }
     }
 
     // Two entries with one ID, such as a copied `pv-id`, would both claim one Project, and
     // nothing tells which one owns it.
-    let mut worktree_ids = BTreeSet::new();
-    let repeated_ids = worktrees
-        .iter()
-        .filter_map(|worktree| worktree.worktree_id.clone())
-        .filter(|worktree_id| !worktree_ids.insert(worktree_id.clone()))
-        .collect::<BTreeSet<_>>();
-    let (repeated, worktrees): (Vec<_>, Vec<_>) = worktrees.into_iter().partition(|worktree| {
+    let mut claims = BTreeMap::<_, usize>::new();
+    for worktree in &scan.worktrees {
+        if let Some(id) = &worktree.worktree_id {
+            *claims.entry(id.clone()).or_default() += 1;
+        }
+    }
+    let repeated = scan.worktrees.extract_if(.., |worktree| {
         worktree
             .worktree_id
             .as_ref()
-            .is_some_and(|worktree_id| repeated_ids.contains(worktree_id))
+            .is_some_and(|id| claims[id] > 1)
     });
-    // A skipped entry's ID is only a diagnostic association. It must not change which readable
-    // entries discovery can use, and it is ambiguous if any other entry claims it.
-    let ambiguous_ids = issues
-        .iter()
-        .filter_map(|issue| issue.worktree_id.clone())
-        .filter(|id| !worktree_ids.insert(id.clone()))
-        .collect::<BTreeSet<_>>();
-    for issue in &mut issues {
-        if issue
-            .worktree_id
-            .as_ref()
-            .is_some_and(|id| ambiguous_ids.contains(id))
-        {
+    scan.issues
+        .extend(repeated.map(|worktree| WorktreeDiscoveryIssue {
+            worktree_path: Some(worktree.path),
+            ..discovery_issue(worktree.entry_dir, RepeatedPvId)
+        }));
+
+    // Skipped entries can only lose an ambiguous diagnostic ID. They never disqualify a readable entry.
+    for issue in &scan.issues {
+        if let Some(id) = &issue.worktree_id {
+            *claims.entry(id.clone()).or_default() += 1;
+        }
+    }
+    for issue in &mut scan.issues {
+        if issue.worktree_id.as_ref().is_some_and(|id| claims[id] > 1) {
             issue.worktree_id = None;
         }
     }
-    issues.extend(repeated.into_iter().map(|worktree| WorktreeDiscoveryIssue {
-        worktree_path: Some(worktree.path),
-        ..discovery_issue(worktree.entry_dir, RepeatedPvId)
-    }));
-    issues.sort();
-
-    Ok(Some(SourceWorktrees {
-        checkout: main_checkout.to_owned(),
-        worktrees,
-        issues,
-        blocked: false,
-    }))
+    scan.issues.sort();
+    Ok(Some(scan))
 }
 
 /// Reads one entry of `.git/worktrees/`, or `None` when it isn't a directory.

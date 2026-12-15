@@ -3429,7 +3429,7 @@ pub(crate) mod tests {
         let mut database = Database::open(&paths)?;
         database.finalize_project_reconciliation(ProjectReconciliationStateInput {
             env_message: Some("fixture state".to_owned()),
-            ..rendered_project(&linked, "project.test", ProjectMode::ResourceOnly)
+            ..rendered_project(&linked, ProjectMode::ResourceOnly)
         })?;
         drop(database);
         let catalog = RuntimeCatalog::without_adapters()?;
@@ -3467,7 +3467,7 @@ pub(crate) mod tests {
         ready_mailpit(&mut database)?;
         database.finalize_project_reconciliation(ProjectReconciliationStateInput {
             env_message: Some("fixture state".to_owned()),
-            ..rendered_project(&linked, "project.test", ProjectMode::ResourceOnly)
+            ..rendered_project(&linked, ProjectMode::ResourceOnly)
         })?;
         drop(database);
 

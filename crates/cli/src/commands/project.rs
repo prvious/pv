@@ -76,7 +76,7 @@ pub(crate) fn link(
     let explicit_hostname = config_file.config.serve.then_some(args.hostname).flatten();
     let mut primary_hostname = match (explicit_hostname.as_deref(), existing.as_ref()) {
         (Some(hostname), _) => config::normalize_primary_hostname(hostname)?,
-        (None, Some(project)) => linked_hostname(project),
+        (None, Some(project)) => project.hostname_or_default(),
         (None, None) => config::hostname_from_project_path(&project_path)?,
     };
     drop(database);
@@ -109,7 +109,7 @@ pub(crate) fn link(
             refuse_concurrent_hooks(&database, &project)?;
         }
         if explicit_hostname.is_none() {
-            primary_hostname = linked_hostname(&project);
+            primary_hostname = project.hostname_or_default();
         }
         hook_run.set_source_path(discovered_source_path(&database, &project)?);
     }
@@ -314,13 +314,6 @@ fn discovered_source_path(
     Ok(database
         .project_by_id(&discovered.source_project_id)?
         .map(|source| source.path))
-}
-
-fn linked_hostname(project: &ProjectRecord) -> String {
-    project
-        .primary_hostname
-        .clone()
-        .unwrap_or_else(|| format!("{}.test", project.slug))
 }
 
 pub(crate) fn unlink(

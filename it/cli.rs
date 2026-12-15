@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use state::MonitorReservation;
 #[cfg(target_os = "macos")]
 use state::PortRequest;
-use state::testing::{project_input, test_home};
+use state::testing::{project_input, test_home, worktree_input};
 use state::{
     Database, ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, PvPaths, UpdateLock,
 };
@@ -676,14 +676,9 @@ fn project_link_refuses_a_discovered_project_until_its_first_apply_without_readi
     let paths = PvPaths::for_home(&home);
     let mut database = Database::open(&paths)?;
     let source = database.projects()?.remove(0);
-    let linked = database.link_discovered_project(LinkDiscoveredProjectInput {
-        source_project_id: source.id,
-        worktree_id: "heldtree".to_string(),
-        worktree_name: "worktree".to_string(),
-        path: state::fs::canonicalize(&project)?,
-        config_path: state::fs::canonicalize(&project)?.join("pv.yml"),
-        mode: ProjectMode::ResourceOnly,
-    })?;
+    let path = state::fs::canonicalize(&project)?;
+    let input = worktree_input(&source, "heldtree", &path, ProjectMode::ResourceOnly);
+    let linked = database.link_discovered_project(input)?;
     assert!(database.recent_jobs()?.is_empty());
     let refused = run_approved(&["link"], &project, &home)?;
     assert_eq!(database.project_by_id(&linked.id)?, Some(linked));
@@ -736,14 +731,8 @@ fn project_link_handles_discovery_during_terminal_prepare() -> Result<()> {
         let mut database = Database::open(&paths)?;
         let source = database.projects()?.remove(0);
         let path = state::fs::canonicalize(&project)?;
-        let linked = database.link_discovered_project(LinkDiscoveredProjectInput {
-            source_project_id: source.id,
-            worktree_id: "racetree".to_string(),
-            worktree_name: "worktree".to_string(),
-            config_path: path.join("pv.yml"),
-            path,
-            mode,
-        })?;
+        let linked =
+            database.link_discovered_project(worktree_input(&source, "racetree", &path, mode))?;
         // A worktree whose first Apply finished before prepare returns can be adopted.
         let server = if applied {
             state::testing::transaction(&mut database, |transaction| {
@@ -870,13 +859,9 @@ async fn project_link_skip_hooks_still_runs_discovered_first_setup_in_the_daemon
     let home = root.join("home");
     let source = root.join("source");
     let project = root.join("worktree");
-    let entry = source.join(".git/worktrees/skip");
-    fs_err::create_dir_all(&entry)?;
-    fs_err::create_dir_all(&project)?;
+    let entry = register_worktree(&source, "skip", &project)?;
     fs_err::write(source.join("pv.yml"), "serve: false\n")?;
-    fs_err::write(entry.join("gitdir"), format!("{project}/.git\n"))?;
     fs_err::write(entry.join("pv-id"), "skipfirst\n")?;
-    fs_err::write(project.join(".git"), format!("gitdir: {entry}\n"))?;
     let setup = "grep -q '^READY=ready$' .env && printf 'setup\\n' >> setup-count";
     fs_err::write(
         project.join("pv.yml"),
@@ -894,12 +879,8 @@ async fn project_link_skip_hooks_still_runs_discovered_first_setup_in_the_daemon
         )?
         .project;
     let input = LinkDiscoveredProjectInput {
-        source_project_id: source.id.clone(),
-        worktree_id: "skipfirst".to_string(),
         worktree_name: "skip".to_string(),
-        path: project.clone(),
-        config_path: project.join("pv.yml"),
-        mode: ProjectMode::ResourceOnly,
+        ..worktree_input(&source, "skipfirst", &project, ProjectMode::ResourceOnly)
     };
     let initial = database.link_discovered_project(input.clone())?;
     database.unlink_project(&initial.id)?;

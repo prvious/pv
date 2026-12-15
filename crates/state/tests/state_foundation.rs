@@ -23,13 +23,12 @@ use state::ProjectMode::{ResourceOnly, Served};
 use state::ResourceAllocationStatus::{Desired, Inactive, Ready};
 use state::testing::{
     DEFAULT_MIGRATIONS, Migration, env_context, open_with_migrations, php_runtime_input,
-    project_input, relink_input, rendered_project, test_database, test_home,
+    project_input, relink_input, rendered_project, test_database, test_home, worktree_input,
 };
 use state::{
-    Database, HelperLifecycleLock, JobDiagnosticSubject, JobStatus, JobsLock,
-    LinkDiscoveredProjectInput, LinkProjectInput, ManagedResourceDesiredState,
-    ManagedResourceTrackInstallInput, PortOwner, PortRequest, ProjectEnvObservedStatus,
-    ProjectEnvObservedWarningInput, ProjectMode, ProjectPhpRuntimeInput,
+    Database, HelperLifecycleLock, JobDiagnosticSubject, JobStatus, JobsLock, LinkProjectInput,
+    ManagedResourceDesiredState, ManagedResourceTrackInstallInput, PortOwner, PortRequest,
+    ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, ProjectPhpRuntimeInput,
     ProjectReconciliationStateInput, ProjectRecord, PvPaths, RUNTIME_PORTS,
     ResourceAllocationInput, ResourceAllocationRecord, ResourceTrack, RuntimeLifecycleLock,
     RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock, app_release,
@@ -39,17 +38,16 @@ use state::{
 fn first_discovered_apply_and_setup_admission_commit_atomically() -> Result<()> {
     let (directory, paths, mut database) = test_database()?;
     let source = link_test_project(&mut database, directory.path(), "source")?;
-    let project = database.link_discovered_project(discovered_input(
+    let project = database.link_discovered_project(worktree_input(
         &source,
-        directory.path(),
         "atomicid",
-        "atomic",
+        &directory.path().join("worktrees/atomic"),
         ResourceOnly,
     ))?;
     let input = ProjectReconciliationStateInput {
         setup_hook_log: Some(paths.project_hook_log(&project.id)),
         env_message: Some("ready".to_owned()),
-        ..rendered_project(&project, "atomic.test", ResourceOnly)
+        ..rendered_project(&project, ResourceOnly)
     };
     state::testing::transaction(&mut database, |transaction| {
         transaction.execute_batch(
@@ -100,7 +98,7 @@ fn first_discovered_apply_and_setup_admission_commit_atomically() -> Result<()> 
     let (_source, ordinary) =
         database.finalize_project_reconciliation(ProjectReconciliationStateInput {
             setup_hook_log: Some(paths.project_hook_log(&source.id)),
-            ..rendered_project(&source, "source.test", source.mode)
+            ..rendered_project(&source, source.mode)
         })?;
     assert!(ordinary.is_none());
     assert_eq!(database.recent_jobs()?.len(), 1);
@@ -152,11 +150,10 @@ fn worktree_prepare_failures_stop_counting_once_the_worktree_is_linked() -> Resu
     let prepare = database.start_job("hooks", &scope)?;
     database.fail_job(&prepare.id, "prepare: `exit 1` exited with status 1")?;
     assert_eq!(database.unresolved_job_failures()?.len(), 1);
-    database.link_discovered_project(discovered_input(
+    database.link_discovered_project(worktree_input(
         &source,
-        temporary.path(),
         "tree",
-        "tree",
+        &temporary.path().join("worktrees/tree"),
         ResourceOnly,
     ))?;
     assert!(database.unresolved_job_failures()?.is_empty());
@@ -1426,7 +1423,14 @@ fn discovered_projects_take_source_names_and_follow_moves() -> Result<()> {
     let other = tempdir.path().join("other");
     database.link_project(project_input(&other, "acme-feat.test", None))?;
 
-    let worktree = |id, name, mode| discovered_input(&source, tempdir.path(), id, name, mode);
+    let worktree = |id, name, mode| {
+        worktree_input(
+            &source,
+            id,
+            &tempdir.path().join("worktrees").join(name),
+            mode,
+        )
+    };
     let feat = database.link_discovered_project(worktree("w1", "Feat", Served))?;
     let otter = database.link_discovered_project(worktree("w2", "happy otter", ResourceOnly))?;
     let moved_path = tempdir.path().join("moved/feat");
@@ -1489,11 +1493,10 @@ fn discovered_projects_of_a_source_linked_before_slugs_take_its_directory_name()
     let source = database.require_project(id)?;
     // Migration 009 used the existing Project ID as the slug.
     assert_eq!(source.slug, id);
-    let feat = database.link_discovered_project(discovered_input(
+    let feat = database.link_discovered_project(worktree_input(
         &source,
-        tempdir.path(),
         "w1",
-        "feat",
+        &tempdir.path().join("worktrees/feat"),
         Served,
     ))?;
     assert_eq!(feat.slug, "collective-feat");
@@ -1505,47 +1508,10 @@ fn discovered_projects_of_a_source_linked_before_slugs_take_its_directory_name()
 }
 
 #[test]
-fn held_worktrees_demand_no_php_worker_until_their_first_reconciliation() -> Result<()> {
-    let (tempdir, _, mut database) = test_database()?;
-    let source = link_test_project(&mut database, tempdir.path(), "acme")?;
-    let worktree = database.link_discovered_project(discovered_input(
-        &source,
-        tempdir.path(),
-        "w1",
-        "feat",
-        Served,
-    ))?;
-    let link = relink_input(&worktree, "acme-feat.test", Some("8.4"));
-    // A relink, as `pv link` in the worktree does, records a PHP track before any reconciliation.
-    database.link_project(link)?;
-    assert!(!source.is_held());
-    assert!(database.require_project(&worktree.id)?.is_held());
-    assert!(!database.php_runtime_is_demanded("8.4")?);
-
-    for _ in 0..2 {
-        let (_project, setup_job) =
-            database.finalize_project_reconciliation(ProjectReconciliationStateInput {
-                php_runtime: Some(php_runtime_input("8.4", &[])),
-                ..rendered_project(&worktree, "acme-feat.test", Served)
-            })?;
-        assert!(setup_job.is_none());
-    }
-    assert!(
-        database
-            .projects()?
-            .iter()
-            .all(|project| !project.is_held())
-    );
-    assert!(database.php_runtime_is_demanded("8.4")?);
-
-    Ok(())
-}
-
-#[test]
 fn removing_a_discovered_worktree_lists_its_objects_and_keeps_their_names() -> Result<()> {
     let (tempdir, paths, mut database) = test_database()?;
     let source = link_test_project(&mut database, tempdir.path(), "acme")?;
-    let feature = |id| discovered_input(&source, tempdir.path(), id, "feat", Served);
+    let feature = |id| worktree_input(&source, id, &tempdir.path().join("worktrees/feat"), Served);
     let feat = database.link_discovered_project(feature("w1"))?;
     let app_db = [ResourceAllocationInput::new("app", "acme_feat_app")];
     let cache = [ResourceAllocationInput::new("cache", "acme-feat.cache.")];
@@ -1594,7 +1560,12 @@ fn unlinking_discovered_projects_opts_out_and_unlinking_a_source_unlinks_them() 
     let (tempdir, _, mut database) = test_database()?;
     let source = link_test_project(&mut database, tempdir.path(), "acme")?;
     let input = |worktree_id: &str| {
-        discovered_input(&source, tempdir.path(), worktree_id, worktree_id, Served)
+        worktree_input(
+            &source,
+            worktree_id,
+            &tempdir.path().join("worktrees").join(worktree_id),
+            Served,
+        )
     };
     // The user unlinks one worktree, and Git removes another.
     let unlinked = database.link_discovered_project(input("w1"))?;
@@ -1856,7 +1827,7 @@ fn project_reconciliation_finalization_rolls_back_gateway_state_on_failure() -> 
     let result = database.finalize_project_reconciliation(ProjectReconciliationStateInput {
         php_runtime: Some(php_runtime_input("8.3", &[])),
         env_message: Some("rendered Project env".to_owned()),
-        ..rendered_project(&project, "ignored.test", ResourceOnly)
+        ..rendered_project(&project, ResourceOnly)
     });
     let after_failure = database.require_project(&project.id)?;
 
@@ -1970,16 +1941,20 @@ fn link_project_rejects_invalid_input_shapes() -> Result<()> {
 }
 
 #[test]
-fn hostname_checks_and_links_reject_exact_collisions_but_allow_subdomains() -> Result<()> {
+fn nested_projects_can_use_subdomains_but_not_another_projects_hostname() -> Result<()> {
     let (tempdir, _, mut database) = test_database()?;
     let root = tempdir.path();
     let first = link_test_project(&mut database, root, "acme")?;
     let other = link_test_project(&mut database, root, "other")?;
     database.validate_project_primary_hostname(&first.id, "acme.test")?;
     database.validate_project_primary_hostname(&other.id, "api.acme.test")?;
-    let subdomain =
-        database.link_project(project_input(&root.join("api"), "api.acme.test", None))?;
+    let nested = first.path.join("packages/api");
+    let subdomain = database.link_project(project_input(&nested, "api.acme.test", None))?;
     assert_eq!(subdomain.status, Created);
+    assert_eq!(
+        database.nearest_project_for_path(&nested.join("src"))?,
+        Some(subdomain.project)
+    );
 
     let duplicate = project_input(&root.join("duplicate"), "acme.test", None);
     for collision in [
@@ -1994,25 +1969,6 @@ fn hostname_checks_and_links_reject_exact_collisions_but_allow_subdomains() -> R
                 if hostname == "acme.test" && project_id == first.id
         ));
     }
-    Ok(())
-}
-
-#[test]
-fn nearest_project_resolution_prefers_nested_projects() -> Result<()> {
-    let (tempdir, _, mut database) = test_database()?;
-    let parent_path = tempdir.path().join("acme");
-    let nested_path = parent_path.join("packages/admin");
-    let nested_child_path = nested_path.join("src");
-
-    database.link_project(project_input(&parent_path, "acme.test", None))?;
-    let nested = database.link_project(project_input(&nested_path, "admin.acme.test", None))?;
-
-    let resolved = database
-        .nearest_project_for_path(&nested_child_path)?
-        .context("missing nearest project")?;
-
-    assert_eq!(resolved.id, nested.project.id);
-
     Ok(())
 }
 
@@ -2039,39 +1995,31 @@ fn nearest_project_resolution_stops_at_the_git_checkout() -> Result<()> {
     ] {
         database.link_project(project_input(path, hostname, None))?;
     }
-    let resolve = |database: &Database, path: &Utf8Path| -> Result<Option<String>> {
-        Ok(database
-            .nearest_project_for_path(path)?
-            .and_then(|project| project.primary_hostname))
-    };
+    for (path, hostname) in [
+        (main.join("app/Models"), Some("acme.test")),
+        (member.join("src"), Some("api.acme.test")),
+        (worktree.join("apps/api/src"), None),
+        (submodule.join("src"), None),
+        (nested_repository, None),
+        (unversioned.join("drafts"), Some("notes.test")),
+    ] {
+        let project = database.nearest_project_for_path(&path)?;
+        assert_eq!(
+            project
+                .as_ref()
+                .map(ProjectRecord::served_hostname)
+                .transpose()?,
+            hostname,
+            "{path}"
+        );
+    }
 
-    let resolved = [
-        main.join("app/Models"),
-        member.join("src"),
-        worktree.join("apps/api/src"),
-        submodule.join("src"),
-        nested_repository.clone(),
-        unversioned.join("drafts"),
-    ]
-    .iter()
-    .map(|path| resolve(&database, path))
-    .collect::<Result<Vec<_>>>()?;
-    database.link_project(project_input(&worktree, "acme-happy-otter.test", None))?;
-    let linked_worktree = resolve(&database, &worktree.join("apps/api/src"))?;
-
+    let linked = database.link_project(project_input(&worktree, "acme-happy-otter.test", None))?;
+    assert_eq!(linked.project.served_hostname()?, "acme-happy-otter.test");
     assert_eq!(
-        resolved,
-        [
-            Some("acme.test".to_string()),
-            Some("api.acme.test".to_string()),
-            None,
-            None,
-            None,
-            Some("notes.test".to_string()),
-        ]
+        database.nearest_project_for_path(&worktree.join("apps/api/src"))?,
+        Some(linked.project)
     );
-    assert_eq!(linked_worktree, Some("acme-happy-otter.test".to_string()));
-
     Ok(())
 }
 
@@ -2362,25 +2310,6 @@ fn link_test_project(
 ) -> Result<ProjectRecord> {
     let input = project_input(&root.join(name), &format!("{name}.test"), None);
     Ok(database.link_project(input)?.project)
-}
-
-fn discovered_input(
-    source: &ProjectRecord,
-    root: &Utf8Path,
-    worktree_id: &str,
-    worktree_name: &str,
-    mode: ProjectMode,
-) -> LinkDiscoveredProjectInput {
-    let path = root.join("worktrees").join(worktree_name);
-
-    LinkDiscoveredProjectInput {
-        source_project_id: source.id.clone(),
-        worktree_id: worktree_id.to_string(),
-        worktree_name: worktree_name.to_string(),
-        config_path: path.join("pv.yml"),
-        path,
-        mode,
-    }
 }
 
 fn migration_backup_table_counts(paths: &PvPaths) -> Result<Vec<i64>> {

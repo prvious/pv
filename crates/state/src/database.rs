@@ -467,6 +467,13 @@ impl ProjectRecord {
             .is_some_and(|worktree| worktree.first_reconciliation_pending)
     }
 
+    /// A Project that has never been served takes its first hostname from its immutable slug.
+    pub fn hostname_or_default(&self) -> String {
+        self.primary_hostname
+            .clone()
+            .unwrap_or_else(|| format!("{}.test", self.slug))
+    }
+
     pub fn served_hostname(&self) -> Result<&str, StateError> {
         self.primary_hostname
             .as_deref()
@@ -497,7 +504,7 @@ pub struct ProjectReconciliationStateInput {
     /// Requests a queued setup job on a discovered Project's first apply, retaining its log path.
     pub setup_hook_log: Option<Utf8PathBuf>,
     pub project_id: String,
-    pub link: LinkProjectInput,
+    pub config_path: Utf8PathBuf,
     pub mode: ProjectMode,
     pub proxy_port: Option<u16>,
     pub php_runtime: Option<ProjectPhpRuntimeInput>,
@@ -1108,38 +1115,30 @@ impl Database {
                 WHERE project_id = ?1",
                 params![project_id, project.slug, timestamp()?],
             )?;
-        } else {
-            // A user unlinking a discovered Project opts its worktree out of discovery.
+        } else if let Some(worktree) = project.worktree {
+            // Manual unlink keeps the data and opts the worktree out of discovery.
             transaction.execute(
                 "INSERT OR IGNORE INTO worktree_opt_outs (source_project_id, worktree_id)
-                SELECT source_project_id, worktree_id
-                FROM projects
-                WHERE id = ?1 AND source_project_id IS NOT NULL",
-                params![project_id],
+                VALUES (?1, ?2)",
+                params![worktree.source_project_id, worktree.worktree_id],
             )?;
         }
-        // Deleting a source deletes its discovered Projects through the foreign key, but their
-        // observed state is keyed by subject, so clear it here.
+        // Deleting the source cascades to its children, but observations have no foreign key.
         transaction.execute(
             "DELETE FROM observed_states
-            WHERE subject_kind = ?1
-            AND (
-                subject_id = ?2
-                OR subject_id IN (SELECT id FROM projects WHERE source_project_id = ?2)
-            )",
-            params![PROJECT_ENV_OBSERVED_SUBJECT_KIND, project_id],
-        )?;
-        transaction.execute(
-            "DELETE FROM observed_states WHERE subject_kind = ?1 AND subject_id = ?2",
-            params![WORKTREE_DISCOVERY_SUBJECT_KIND, project_id],
+            WHERE (subject_id = ?1 AND subject_kind IN (?2, ?3))
+               OR (subject_kind = ?2 AND subject_id IN (
+                    SELECT id FROM projects WHERE source_project_id = ?1
+               ))",
+            params![
+                project_id,
+                PROJECT_ENV_OBSERVED_SUBJECT_KIND,
+                WORKTREE_DISCOVERY_SUBJECT_KIND
+            ],
         )?;
         let deleted =
             transaction.execute("DELETE FROM projects WHERE id = ?1", params![project_id])?;
-        if deleted == 0 {
-            return Err(StateError::ProjectNotFound {
-                target: project_id.to_string(),
-            });
-        }
+        require_project_match(project_id, deleted != 0)?;
         recalculate_managed_resource_usage_counts_in_transaction(&transaction)?;
         Ok(transaction.commit()?)
     }
@@ -1204,13 +1203,7 @@ impl Database {
                 project_id
             ],
         )?;
-        if moved == 0 {
-            return Err(StateError::ProjectNotFound {
-                target: project_id.to_string(),
-            });
-        }
-
-        Ok(())
+        require_project_match(project_id, moved != 0)
     }
 
     pub fn discovered_projects(
@@ -1410,8 +1403,11 @@ impl Database {
     /// when `setup_hook_log` is supplied. Returns the committed setup job ID for runner handoff.
     pub fn finalize_project_reconciliation(
         &mut self,
-        mut input: ProjectReconciliationStateInput,
+        input: ProjectReconciliationStateInput,
     ) -> Result<(ProjectRecord, Option<String>), StateError> {
+        // Read the link under the write lock so a concurrent relink keeps its hostname and original path.
+        let transaction = self.begin_write()?;
+        let project = require_project(&transaction, &input.project_id)?;
         let proxy_port = input
             .proxy_port
             .filter(|_| input.mode == ProjectMode::Served);
@@ -1420,17 +1416,21 @@ impl Database {
                 project_id: input.project_id,
             });
         }
-        input.link.desired_php_track = input
-            .php_runtime
-            .as_ref()
-            .map(|runtime| runtime.track.clone());
-        validate_link_project_input(&input.link, input.mode)?;
+        let link = LinkProjectInput {
+            path: project.path.clone(),
+            original_path: project.original_path.clone(),
+            primary_hostname: project.hostname_or_default(),
+            config_path: input.config_path,
+            desired_php_track: input
+                .php_runtime
+                .as_ref()
+                .map(|runtime| runtime.track.clone()),
+        };
+        validate_link_project_input(&link, input.mode)?;
         validate_project_env_observed_warnings(&input.env_warnings)?;
         let runtime = encode_php_runtime(input.php_runtime.as_ref())?;
-        let transaction = self.begin_write()?;
-        let project = require_project(&transaction, &input.project_id)?;
 
-        update_project_link(&transaction, &project, input.link, input.mode)?;
+        update_project_link(&transaction, &project, link, input.mode)?;
         write_php_runtime(&transaction, &project.id, runtime)?;
         if let Some(port) = proxy_port {
             validate_project_proxy_port_owner(&transaction, &project.id, port)?;
@@ -2562,13 +2562,7 @@ fn write_php_runtime(
             updated_at,
         ],
     )?;
-    if updated == 0 {
-        return Err(StateError::ProjectNotFound {
-            target: project_id.to_string(),
-        });
-    }
-
-    Ok(())
+    require_project_match(project_id, updated != 0)
 }
 
 fn write_observation(
@@ -2972,12 +2966,14 @@ fn ensure_project_exists_in_transaction(
     transaction: &Transaction<'_>,
     project_id: &str,
 ) -> Result<(), StateError> {
-    let count = transaction.query_row(
-        "SELECT COUNT(*) FROM projects WHERE id = ?1",
-        params![project_id],
-        |row| row.get::<_, i64>(0),
-    )?;
-    if count == 0 {
+    let found = transaction
+        .prepare_cached("SELECT 1 FROM projects WHERE id = ?1")?
+        .exists([project_id])?;
+    require_project_match(project_id, found)
+}
+
+fn require_project_match(project_id: &str, found: bool) -> Result<(), StateError> {
+    if !found {
         return Err(StateError::ProjectNotFound {
             target: project_id.to_string(),
         });

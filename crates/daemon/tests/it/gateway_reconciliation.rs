@@ -31,12 +31,15 @@ use pv_fs::{file_mode, set_mode};
 use resources::testing::{manifest_with_resources, write_php_extensions};
 use resources::{PHP_TRACK_DEFAULT_INI, ResourcesError, php_track_defaults};
 use serde_json::{Value, json};
-use state::testing::{php_runtime_input, project_input, relink_input, rendered_project, test_home};
+use state::testing::{
+    php_runtime_input, project_input, relink_input, rendered_project, test_database, test_home,
+    worktree_input,
+};
 use state::{
-    Database, JobDiagnosticSubject, JobStatus, LinkDiscoveredProjectInput, LinkProjectInput,
-    PortAssignment, PortOwner, PortRequest, ProjectEnvObservedStatus, ProjectMode,
-    ProjectReconciliationStateInput, ProjectRecord, PvPaths, RUNTIME_PORTS, ResourceTrack,
-    RuntimeObservedStatus, RuntimeSubject, StateError, fs,
+    Database, JobDiagnosticSubject, JobStatus, LinkProjectInput, PortAssignment, PortOwner,
+    PortRequest, ProjectEnvObservedStatus, ProjectMode, ProjectReconciliationStateInput,
+    ProjectRecord, PvPaths, RUNTIME_PORTS, ResourceTrack, RuntimeObservedStatus, RuntimeSubject,
+    StateError, fs,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
@@ -2244,7 +2247,7 @@ async fn invalid_proxy_projects_keep_only_an_owned_saved_hostname() -> Result<()
     let project_id = &project.id;
     database.finalize_project_reconciliation(ProjectReconciliationStateInput {
         proxy_port: Some(port),
-        ..rendered_project(&project, "proxy.test", ProjectMode::Served)
+        ..rendered_project(&project, ProjectMode::Served)
     })?;
     drop(database);
     gateway.reconcile().await?;
@@ -2507,44 +2510,56 @@ fn runtime_plan_keeps_a_served_project_until_its_resource_only_transition_commit
 
 #[test]
 fn runtime_plan_holds_a_discovered_worktree_until_its_first_reconciliation() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let source_path = tempdir.path().join("acme");
-    let worktree_path = tempdir.path().join("worktrees/feat");
-    create_project(&source_path, "php: \"8.4\"\n")?;
-    create_project(&worktree_path, "php: \"8.4\"\n")?;
-
-    let mut database = Database::open(&paths)?;
+    let (tempdir, paths, mut database) = test_database()?;
+    let config = "php: '8.4'\n";
+    let root = create_project_with_config(tempdir.path(), "acme", config)?;
+    let checkout = create_project_with_config(tempdir.path(), "worktrees/feat", config)?;
+    // The source selects PHP from config. Only the worktree will have a recorded track.
     let source = database
-        .link_project(project_input(&source_path, "acme.test", Some("8.4")))?
+        .link_project(project_input(&root, "acme.test", None))?
         .project;
-    let worktree = database.link_discovered_project(LinkDiscoveredProjectInput {
-        source_project_id: source.id.clone(),
-        worktree_id: "w1".to_owned(),
-        worktree_name: "feat".to_owned(),
-        path: worktree_path.clone(),
-        config_path: worktree_path.join("pv.yml"),
-        mode: ProjectMode::Served,
-    })?;
     seed_worker_port(&mut database, "8.4")?;
-    drop(database);
-    let planned_project_ids = |paths: &PvPaths| -> Result<BTreeSet<String>> {
-        Ok(build_runtime_plan(paths)?
-            .workers
-            .values()
-            .flat_map(|worker| worker.projects.iter())
-            .map(|project| project.id.clone())
-            .collect())
-    };
+    let before = build_runtime_plan(&paths)?;
+    assert!(!source.is_held());
+    assert_eq!(before.workers["8.4"].projects[0].id, source.id);
 
-    let held = planned_project_ids(&paths)?;
-    Database::open(&paths)?.finalize_project_reconciliation(ProjectReconciliationStateInput {
+    let input = worktree_input(&source, "w1", &checkout, ProjectMode::Served);
+    let worktree = database.link_discovered_project(input)?;
+    assert_eq!(build_runtime_plan(&paths)?, before);
+
+    let apply = ProjectReconciliationStateInput {
         php_runtime: Some(php_runtime_input("8.4", &[])),
-        ..rendered_project(&worktree, "acme-feat.test", ProjectMode::Served)
-    })?;
-    let released = planned_project_ids(&paths)?;
+        ..rendered_project(&worktree, ProjectMode::Served)
+    };
+    // A terminal relink during this apply records the track without releasing the worktree.
+    let hostname = "renamed.test";
+    let mut relink = relink_input(&worktree, hostname, Some("8.4"));
+    relink.original_path = tempdir.path().join("worktree-alias");
+    database.link_project(relink)?;
+    let worktree = database.require_project(&worktree.id)?;
+    assert_eq!(worktree.php_runtime.track.as_deref(), Some("8.4"));
+    assert!(worktree.is_held());
+    assert!(!database.php_runtime_is_demanded("8.4")?);
+    assert_eq!(build_runtime_plan(&paths)?, before);
 
-    assert_eq!(held, BTreeSet::from([source.id.clone()]));
-    assert_eq!(released, BTreeSet::from([source.id, worktree.id]));
+    for _ in 0..2 {
+        let (applied, setup_job) = database.finalize_project_reconciliation(apply.clone())?;
+        assert_eq!(applied.original_path, worktree.original_path);
+        assert!(setup_job.is_none());
+        assert!(!applied.is_held());
+        assert!(database.php_runtime_is_demanded("8.4")?);
+        let plan = build_runtime_plan(&paths)?;
+        assert_eq!(plan.workers.len(), 1);
+        let projects = &plan.workers["8.4"].projects;
+        assert_eq!(projects.len(), 2);
+        assert_eq!(
+            projects
+                .iter()
+                .map(|project| (&project.id, project.primary_hostname.as_str()))
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([(&source.id, "acme.test"), (&worktree.id, hostname)])
+        );
+    }
     Ok(())
 }
 

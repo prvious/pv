@@ -10,9 +10,9 @@ use camino_tempfile::{Utf8TempDir, tempdir};
 use insta::assert_debug_snapshot;
 use platform::clock::{self, real};
 use pv_fake::{EventKind, FakeSettings, InstalledFake, Pause, Persona, register_worktree};
-use state::testing::project_input;
+use state::testing::{project_input, worktree_input};
 use state::{
-    Database, JobRecord, JobStatus, ProjectEnvObservedStatus, ProjectRecord, PvPaths,
+    Database, JobRecord, JobStatus, ProjectEnvObservedStatus, ProjectMode, ProjectRecord, PvPaths,
     WorktreeDiscoveryIssueKind,
 };
 use std::collections::BTreeMap;
@@ -569,14 +569,12 @@ async fn requested_first_reconciliation_runs_daemon_setup_once() -> Result<()> {
         &fixture.source.path.join(".git/worktrees/terminal/pv-id"),
         "terminal\n",
     )?;
-    let input = state::LinkDiscoveredProjectInput {
-        source_project_id: fixture.source.id.clone(),
-        worktree_id: "terminal".to_owned(),
-        worktree_name: "terminal".to_owned(),
-        path: path.clone(),
-        config_path: path.join("pv.yml"),
-        mode: state::ProjectMode::ResourceOnly,
-    };
+    let input = worktree_input(
+        &fixture.source,
+        "terminal",
+        &path,
+        ProjectMode::ResourceOnly,
+    );
     // Keep startup from applying this worktree; its first successful apply will follow an explicit request.
     let mut database = Database::open(&fixture.paths)?;
     let initial = database.link_discovered_project(input.clone())?;
@@ -726,7 +724,7 @@ async fn removed_and_ordinary_linked_prepares_clear_running_queued_and_failed_sc
             if ordinary {
                 database.link_project_with_mode(
                     project_input(path, &format!("{name}.test"), None),
-                    state::ProjectMode::ResourceOnly,
+                    ProjectMode::ResourceOnly,
                 )?;
                 skipped.push((scope, "prepare skipped: linked as an ordinary Project"));
             } else {

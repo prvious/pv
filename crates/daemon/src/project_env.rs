@@ -10,11 +10,10 @@ use resources::{
     resolve_php_extension_catalogs,
 };
 use state::{
-    Database, LinkProjectInput, ManagedResourceTrackRecord, ProjectEnvObservedStatus,
-    ProjectEnvObservedWarningInput, ProjectMode, ProjectPhpRuntimeInput,
-    ProjectReconciliationStateInput, ProjectRecord, PvPaths, ResourceAllocationInput,
-    ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack, StateError,
-    installed_release,
+    Database, ManagedResourceTrackRecord, ProjectEnvObservedStatus, ProjectEnvObservedWarningInput,
+    ProjectMode, ProjectPhpRuntimeInput, ProjectReconciliationStateInput, ProjectRecord, PvPaths,
+    ResourceAllocationInput, ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack,
+    StateError, installed_release,
 };
 
 use crate::DaemonError;
@@ -378,14 +377,19 @@ async fn reconcile_project(
         context.as_ref(),
         runtime_warnings,
     )?;
-    let setup_job = finalize_project_reconciliation_state(
-        paths,
-        database,
-        project,
-        &config_file,
-        resolved_php_runtime.map(|runtime| runtime.selection),
-        &rendered,
-    )?;
+    let (_, setup_job) =
+        database.finalize_project_reconciliation(ProjectReconciliationStateInput {
+            project_id: project.id.clone(),
+            config_path: config_file.path,
+            mode: candidate_project.mode,
+            proxy_port: config_file.config.active_proxy_port(),
+            setup_hook_log: (!config_file.config.hooks.setup.is_empty())
+                .then(|| paths.project_hook_log(&project.id)),
+            php_runtime: resolved_php_runtime.map(|runtime| runtime.selection),
+            env_status: rendered.status(),
+            env_message: Some(rendered.message.to_owned()),
+            env_warnings: rendered.warnings,
+        })?;
     if let Some(job_id) = setup_job
         && let Some(hooks) = hooks
     {
@@ -768,48 +772,11 @@ fn validate_project_config_and_plan(
     Ok(plan)
 }
 
-fn finalize_project_reconciliation_state(
-    paths: &PvPaths,
-    database: &mut Database,
-    project: &ProjectRecord,
-    config_file: &ProjectConfigFile,
-    php_runtime: Option<ProjectPhpRuntimeInput>,
-    rendered: &ProjectEnvRender,
-) -> Result<Option<String>, DaemonError> {
-    let project = database.require_project(&project.id)?;
-    let mode = config_file.config.project_mode();
-    let primary_hostname = project
-        .primary_hostname
-        .clone()
-        .unwrap_or_else(|| format!("{}.test", project.slug));
-    let (_project, setup_job) =
-        database.finalize_project_reconciliation(ProjectReconciliationStateInput {
-            setup_hook_log: (!config_file.config.hooks.setup.is_empty())
-                .then(|| paths.project_hook_log(&project.id)),
-            project_id: project.id.clone(),
-            link: LinkProjectInput {
-                path: project.path.clone(),
-                original_path: project.original_path.clone(),
-                primary_hostname,
-                config_path: config_file.path.clone(),
-                desired_php_track: None,
-            },
-            mode,
-            proxy_port: config_file.config.active_proxy_port(),
-            php_runtime,
-            env_status: rendered.status(),
-            env_message: Some(rendered.message.to_string()),
-            env_warnings: rendered.warnings.clone(),
-        })?;
-
-    Ok(setup_job)
-}
-
 fn project_with_config_mode(project: &ProjectRecord, config: &ProjectConfig) -> ProjectRecord {
     let mut candidate = project.clone();
     candidate.mode = config.project_mode();
     if candidate.mode == ProjectMode::Served && candidate.primary_hostname.is_none() {
-        candidate.primary_hostname = Some(format!("{}.test", candidate.slug));
+        candidate.primary_hostname = Some(project.hostname_or_default());
     }
 
     candidate

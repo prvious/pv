@@ -3,8 +3,8 @@ use std::process::ExitCode;
 use crate::support::{TestEnvironment, acme_project, run_pv, tempdir_settings};
 use camino_tempfile::Utf8TempDir;
 use insta::assert_debug_snapshot;
-use state::testing::project_input;
-use state::{Database, LinkDiscoveredProjectInput, ProjectMode, ProjectRecord, PvPaths};
+use state::testing::{project_input, worktree_input};
+use state::{Database, ProjectMode, ProjectRecord, PvPaths};
 
 fn linked_project() -> anyhow::Result<(Utf8TempDir, PvPaths, ProjectRecord)> {
     let (root, paths, path) = acme_project("php: 8.4\n")?;
@@ -29,16 +29,8 @@ fn unlink_removes_tls_only_for_the_selected_project_and_its_worktrees() -> anyho
     // Insert in reverse ID order. Output follows worktree IDs, even when slugs sort differently.
     for (id, name) in [("w2", "alpha"), ("w1", "feat")] {
         let path = root.path().join("worktrees").join(name);
-        selected.push(
-            database.link_discovered_project(LinkDiscoveredProjectInput {
-                source_project_id: source.id.clone(),
-                worktree_id: id.to_owned(),
-                worktree_name: name.to_owned(),
-                config_path: path.join("pv.yml"),
-                path,
-                mode: ProjectMode::Served,
-            })?,
-        );
+        let input = worktree_input(&source, id, &path, ProjectMode::Served);
+        selected.push(database.link_discovered_project(input)?);
     }
     selected.push(source);
     for project in &selected {

@@ -1489,7 +1489,7 @@ Project hostnames are normalized to lowercase and validated as DNS-safe `.test` 
 
 PV identifies a Project by its canonical absolute path. Project slugs, generated names, and Project hostnames are unique attributes, but they are not Project identity. Discovered worktree Projects are the exception: Git Worktrees describes their identity. Running `pv link` more than once for the same canonical path updates the existing Project record.
 
-PV stores both the original linked path string and the canonical absolute path. The canonical path is used for identity, routing, and equality; the original path is display/debug metadata.
+PV stores both the original linked path string and the canonical absolute path. The canonical path is used for identity, routing, and equality; the original path is display/debug metadata. If `pv link` updates a Project during reconciliation, that reconciliation preserves the newly linked hostname and original path.
 
 PV also assigns each Project a random stable Project ID at first link and stores it in `pv.db`. The Project ID is PV's stable internal reference for the Project and does not change when the Project hostname changes. Project IDs should be short random URL-safe IDs, roughly 8-12 characters, to avoid local collisions while keeping diagnostics readable.
 

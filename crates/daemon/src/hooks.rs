@@ -592,8 +592,9 @@ mod tests {
     use camino_tempfile::tempdir;
     use platform::clock::{self, real};
 
-    use state::testing::project_input;
-    use state::{Database, JobStatus, LinkDiscoveredProjectInput, ProjectMode, PvPaths};
+    use pv_fake::register_worktree;
+    use state::testing::{project_input, worktree_input};
+    use state::{Database, JobStatus, ProjectMode, PvPaths};
     use tokio::sync::watch;
 
     use super::DaemonHooks;
@@ -607,11 +608,9 @@ mod tests {
         let paths = PvPaths::for_home(directory.path().join("home"));
         let source_path = directory.path().join("source");
         let project_path = directory.path().join("worktree");
-        let entry = source_path.join(".git/worktrees/fixture");
+        let entry = register_worktree(&source_path, "fixture", &project_path)?;
         state::fs::write_sensitive_file(&source_path.join("pv.yml"), "serve: false\n")?;
-        state::fs::write_sensitive_file(&entry.join("gitdir"), &format!("{project_path}/.git\n"))?;
         state::fs::write_sensitive_file(&entry.join("pv-id"), "fixtureid")?;
-        state::fs::write_sensitive_file(&project_path.join(".git"), &format!("gitdir: {entry}\n"))?;
         let config_path = project_path.join("pv.yml");
         state::fs::write_sensitive_file(
             &config_path,
@@ -628,14 +627,13 @@ mod tests {
                 ProjectMode::ResourceOnly,
             )?
             .project;
-        let project = database.link_discovered_project(LinkDiscoveredProjectInput {
-            source_project_id: source.id,
-            worktree_id: "fixtureid".to_owned(),
-            worktree_name: "worktree".to_owned(),
-            path: project_path.clone(),
-            config_path: config_path.clone(),
-            mode: ProjectMode::ResourceOnly,
-        })?;
+        let input = worktree_input(
+            &source,
+            "fixtureid",
+            &project_path,
+            ProjectMode::ResourceOnly,
+        );
+        let project = database.link_discovered_project(input)?;
         let hooks = DaemonHooks::new(paths.clone());
         apply_project_env(
             &paths,

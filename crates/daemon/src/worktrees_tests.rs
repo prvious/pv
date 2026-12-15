@@ -78,8 +78,26 @@ impl Fixture {
         Ok(discovered)
     }
 
+    fn discover_partial(
+        &self,
+        source: &ProjectRecord,
+        expected: &[WorktreeDiscoveryIssue],
+    ) -> Result<()> {
+        self.discover()?;
+        let observations = Database::open(&self.paths)?.worktree_discovery_observations()?;
+        let [observation] = observations.as_slice() else {
+            return Err(anyhow!("expected one observation, got {observations:?}"));
+        };
+        assert_eq!(observation.source_project_id, source.id);
+        assert_eq!(observation.checkout, self.repo);
+        assert_eq!(observation.status, WorktreeDiscoveryStatus::Partial);
+        assert_eq!(observation.issues, expected);
+        Ok(())
+    }
+
     fn pending_changes(&self) -> Result<Vec<WorktreeChange>> {
-        Ok(plan_worktree_changes(&Database::open(&self.paths)?, None)?.changes)
+        let database = Database::open(&self.paths)?;
+        Ok(plan_worktree_changes(&database, &database.projects()?, None)?.changes)
     }
 }
 
@@ -173,34 +191,54 @@ fn discovery_tells_a_recreated_worktree_from_one_that_lost_its_id() -> Result<()
 }
 
 #[test]
-fn discovery_maps_a_subfolder_source_and_skips_what_it_does_not_own() -> Result<()> {
+fn discovery_maps_each_source_subfolder_and_respects_per_source_opt_outs() -> Result<()> {
     let fixture = Fixture::new()?;
-    fixture.link("repo/apps/web", "web.test")?;
-    fixture.add_worktree("feat", "worktrees/feat")?;
-    state::fs::ensure_user_dir(&fixture.root.join("worktrees/feat/apps/web"))?;
-    // This worktree's branch has no `apps/web` yet.
+    let web = fixture.link("repo/apps/web", "web.test")?;
+    let api = fixture.link("repo/apps/api", "api.test")?;
+    let entry = fixture.add_worktree("feat", "worktrees/feat")?;
+    for app in ["web", "api"] {
+        state::fs::ensure_user_dir(&fixture.root.join("worktrees/feat/apps").join(app))?;
+    }
+    // Neither the missing folders nor one the user linked by hand belongs to discovery.
     fixture.add_worktree("early", "worktrees/early")?;
-    // The user linked this one by hand.
     fixture.add_worktree("mine", "worktrees/mine")?;
     fixture.link("worktrees/mine/apps/web", "mine.test")?;
-    // A Project inside a linked worktree, whose `.git` is a file, is never a source.
+    // A Project inside a linked worktree, whose .git is a file, is never a source.
     fixture.link("worktrees/early", "early.test")?;
 
     fixture.discover()?;
-    let discovered = fixture.discovered()?;
-
-    assert_eq!(
-        discovered
-            .into_iter()
-            .map(|(_worktree_id, slug, _hostname, path)| (slug, path))
-            .collect::<Vec<_>>(),
-        [(
-            "web-feat".to_string(),
-            "worktrees/feat/apps/web".to_string()
-        )]
-    );
+    let id = worktree_id(&entry)?;
+    let app = |name: &str| {
+        (
+            id.clone(),
+            format!("{name}-feat"),
+            Some(format!("{name}-feat.test")),
+            format!("worktrees/feat/apps/{name}"),
+        )
+    };
+    assert_eq!(fixture.discovered()?, [app("api"), app("web")]);
     assert!(fixture.pending_changes()?.is_empty());
 
+    let mut database = Database::open(&fixture.paths)?;
+    let project = database
+        .project_by_slug("web-feat")?
+        .context("missing web worktree")?;
+    database.unlink_project(&project.id)?;
+    fixture.discover()?;
+    assert_eq!(fixture.discovered()?, [app("api")]);
+    assert!(fixture.pending_changes()?.is_empty());
+    assert_eq!(
+        database.worktree_opt_outs()?,
+        [(web.id.clone(), [id].into())].into()
+    );
+
+    state::fs::delete_dir_all(&entry)?;
+    fixture.discover()?;
+    assert!(database.worktree_opt_outs()?.is_empty());
+    assert!(fixture.discovered()?.is_empty());
+    for source in [web, api] {
+        assert_eq!(database.project_by_id(&source.id)?, Some(source));
+    }
     Ok(())
 }
 
@@ -253,14 +291,6 @@ fn discovery_removes_nothing_but_still_links_while_an_entry_is_unreadable() -> R
         &fixture.repo.join(".git/worktrees/new-a/gitdir"),
         "../../../../worktrees/new-a/.git\n",
     )?;
-    fixture.discover()?;
-    let observations = database.worktree_discovery_observations()?;
-    let [observation] = observations.as_slice() else {
-        return Err(anyhow!("expected one observation, got {observations:?}"));
-    };
-    assert_eq!(observation.source_project_id, source.id);
-    assert_eq!(observation.checkout, fixture.repo);
-    assert_eq!(observation.status, WorktreeDiscoveryStatus::Partial);
     let expected = entries
         .iter()
         .map(|entry| {
@@ -272,30 +302,27 @@ fn discovery_removes_nothing_but_still_links_while_an_entry_is_unreadable() -> R
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    assert_eq!(observation.issues, expected);
-    assert_eq!(fixture.discovered()?.len(), 9);
-    assert_eq!(database.worktree_opt_outs()?, expected_opt_outs);
-    assert!(database.pending_cleanups()?.is_empty());
-    for name in added {
-        assert!(
-            database
-                .project_by_path(&fixture.root.join("worktrees").join(name))?
-                .is_some()
-        );
-    }
-
-    // A relative gitdir is valid even when the checkout is absent. One recovered entry must
-    // not allow cleanup while the other registrations remain unreadable.
+    let check_partial = |remaining: &[WorktreeDiscoveryIssue]| -> Result<()> {
+        fixture.discover_partial(&source, remaining)?;
+        assert_eq!(fixture.discovered()?.len(), 9);
+        assert_eq!(database.worktree_opt_outs()?, expected_opt_outs);
+        assert!(database.pending_cleanups()?.is_empty());
+        for name in added {
+            assert!(
+                database
+                    .project_by_path(&fixture.root.join("worktrees").join(name))?
+                    .is_some()
+            );
+        }
+        Ok(())
+    };
+    check_partial(&expected)?;
+    // One repaired entry with an absent checkout does not unblock cleanup.
     state::fs::write_sensitive_file(
         &entries[0].join("gitdir"),
         "../../../../worktrees/old-a/.git\n",
     )?;
-    fixture.discover()?;
-    let remaining = database.worktree_discovery_observations()?;
-    assert_eq!(remaining[0].issues, expected[1..]);
-    assert_eq!(fixture.discovered()?.len(), 9);
-    assert_eq!(database.worktree_opt_outs()?, expected_opt_outs);
-    assert!(database.pending_cleanups()?.is_empty());
+    check_partial(&expected[1..])?;
 
     for entry in &entries[1..] {
         state::fs::delete_dir_all(entry)?;
@@ -366,154 +393,68 @@ fn blocked_discovery_is_kept_while_the_source_is_unavailable_and_cleared_on_unli
 #[test]
 fn discovery_changes_nothing_while_an_entry_is_half_written_or_corrupt() -> Result<()> {
     let fixture = Fixture::new()?;
-    fixture.link("repo", "repo.test")?;
-    let entry = fixture.add_worktree("feat", "worktrees/feat")?;
-    fixture.discover()?;
-    let before = fixture.discovered()?;
-    let database = Database::open(&fixture.paths)?;
-    let gitdir = state::fs::read_to_string(&entry.join("gitdir"))?;
-    let worktree_id = worktree_id(&entry)?;
-
-    // Git truncates `gitdir` before writing it during `git worktree move` or `repair`.
-    for contents in ["", "/Users/me/Co"] {
-        state::fs::write_sensitive_file(&entry.join("gitdir"), contents)?;
-        fixture.discover()?;
-        assert_eq!(fixture.discovered()?, before, "gitdir {contents:?}");
-        let observation = database.worktree_discovery_observations()?;
-        assert_eq!(
-            observation[0].issues[0].kind,
-            WorktreeDiscoveryIssueKind::GitdirUnreadable
-        );
-    }
-    state::fs::write_sensitive_file(&entry.join("gitdir"), &gitdir)?;
-    // A `pv-id` PV would never write, such as one longer than a worktree ID can be.
-    state::fs::write_sensitive_file(&entry.join("pv-id"), &"a".repeat(64))?;
-    fixture.discover()?;
-    let after_corrupt_id = fixture.discovered()?;
-    let invalid = database.worktree_discovery_observations()?;
-    assert_eq!(
-        invalid[0].issues[0],
-        WorktreeDiscoveryIssue {
-            entry_dir: entry.clone(),
-            kind: WorktreeDiscoveryIssueKind::InvalidPvId,
-            worktree_path: Some(fixture.root.join("worktrees/feat")),
-            worktree_id: None,
-        }
-    );
-    state::fs::write_sensitive_file(&entry.join("pv-id"), &worktree_id)?;
-    let after_repair = fixture.discovered()?;
-    // Two entries holding one ID, as after copying a `pv-id` by hand.
-    let copy = fixture.add_worktree("copy", "worktrees/copy")?;
-    fixture.discover()?;
-    let with_copy = fixture.discovered()?;
-    state::fs::write_sensitive_file(&copy.join("pv-id"), &worktree_id)?;
-    fixture.discover()?;
-
-    assert_eq!(after_corrupt_id, before);
-    let repeated = database.worktree_discovery_observations()?;
-    let repeated = repeated[0]
-        .issues
-        .iter()
-        .map(|issue| {
-            (
-                issue.kind,
-                issue.entry_dir.as_path(),
-                issue.worktree_id.as_deref(),
-            )
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        repeated,
-        [
-            (
-                WorktreeDiscoveryIssueKind::RepeatedPvId,
-                copy.as_path(),
-                None
-            ),
-            (
-                WorktreeDiscoveryIssueKind::RepeatedPvId,
-                entry.as_path(),
-                None
-            ),
-        ]
-    );
-    assert_eq!(after_repair, before);
-    assert_eq!(with_copy.len(), 2);
-    assert_eq!(fixture.discovered()?, with_copy);
-
-    Ok(())
-}
-
-#[test]
-fn every_source_in_a_repository_links_its_part_of_a_new_worktree_in_one_run() -> Result<()> {
-    let fixture = Fixture::new()?;
-    fixture.link("repo/apps/web", "web.test")?;
-    fixture.link("repo/apps/api", "api.test")?;
-    let entry = fixture.add_worktree("feat", "worktrees/feat")?;
-    for app in ["web", "api"] {
-        state::fs::ensure_user_dir(&fixture.root.join("worktrees/feat/apps").join(app))?;
-    }
-
-    fixture.discover()?;
-    let worktree_id = worktree_id(&entry)?;
-
-    assert_eq!(
-        fixture
-            .discovered()?
-            .into_iter()
-            .map(|(id, slug, _hostname, path)| (id == worktree_id, slug, path))
-            .collect::<std::collections::BTreeSet<_>>(),
-        [
-            (
-                true,
-                "api-feat".to_string(),
-                "worktrees/feat/apps/api".to_string()
-            ),
-            (
-                true,
-                "web-feat".to_string(),
-                "worktrees/feat/apps/web".to_string()
-            ),
-        ]
-        .into_iter()
-        .collect()
-    );
-
-    Ok(())
-}
-
-#[test]
-fn an_unlinked_worktree_stays_unlinked_until_git_drops_it() -> Result<()> {
-    let fixture = Fixture::new()?;
     let source = fixture.link("repo", "repo.test")?;
     let entry = fixture.add_worktree("feat", "worktrees/feat")?;
     fixture.discover()?;
-    let Some((_worktree_id, slug, _hostname, _path)) = fixture.discovered()?.pop() else {
-        return Err(anyhow!("feat wasn't discovered"));
+    let before = fixture.discovered()?;
+    let gitdir = entry.join("gitdir");
+    let registered = state::fs::read_to_string(&gitdir)?;
+    let id = worktree_id(&entry)?;
+
+    // Git truncates gitdir before rewriting it on a move or repair.
+    for contents in ["", "/Users/me/Co"] {
+        state::fs::write_sensitive_file(&gitdir, contents)?;
+        fixture.discover_partial(
+            &source,
+            &[WorktreeDiscoveryIssue {
+                entry_dir: entry.clone(),
+                kind: WorktreeDiscoveryIssueKind::GitdirUnreadable,
+                worktree_path: None,
+                worktree_id: Some(id.clone()),
+            }],
+        )?;
+        assert_eq!(fixture.discovered()?, before, "gitdir {contents:?}");
+    }
+    state::fs::write_sensitive_file(&gitdir, &registered)?;
+    let issue = |name: &str, kind| WorktreeDiscoveryIssue {
+        entry_dir: fixture.repo.join(".git/worktrees").join(name),
+        kind,
+        worktree_path: Some(fixture.root.join("worktrees").join(name)),
+        worktree_id: None,
     };
-    let mut database = Database::open(&fixture.paths)?;
-    let Some(feat) = database.project_by_slug(&slug)? else {
-        return Err(anyhow!("feat has no Project"));
-    };
-
-    database.unlink_project(&feat.id)?;
+    state::fs::write_sensitive_file(&entry.join("pv-id"), &"a".repeat(64))?;
+    fixture.discover_partial(
+        &source,
+        &[issue("feat", WorktreeDiscoveryIssueKind::InvalidPvId)],
+    )?;
+    assert_eq!(fixture.discovered()?, before);
+    state::fs::write_sensitive_file(&entry.join("pv-id"), &id)?;
     fixture.discover()?;
-    let after_unlink = (fixture.discovered()?, fixture.pending_changes()?);
-    state::fs::delete_dir_all(&entry)?;
+    assert_eq!(fixture.discovered()?, before);
+
+    // A copied ID belongs to neither entry until repaired.
+    let copy = fixture.add_worktree("copy", "worktrees/copy")?;
     fixture.discover()?;
-    let opt_outs = Database::open(&fixture.paths)?.worktree_opt_outs()?;
+    let with_copy = fixture.discovered()?;
+    assert_eq!(with_copy.len(), 2);
+    state::fs::write_sensitive_file(&copy.join("pv-id"), &id)?;
+    let repeated =
+        ["copy", "feat"].map(|name| issue(name, WorktreeDiscoveryIssueKind::RepeatedPvId));
+    fixture.discover_partial(&source, &repeated)?;
+    assert_eq!(fixture.discovered()?, with_copy);
 
-    assert_eq!(after_unlink, (Vec::new(), Vec::new()));
-    assert!(
-        opt_outs.is_empty(),
-        "Git dropped the worktree: {opt_outs:?}"
-    );
-    assert!(
-        Database::open(&fixture.paths)?
-            .project_by_id(&source.id)?
-            .is_some()
-    );
-
+    // A skipped entry can't claim the ID of a readable one in the diagnostic.
+    state::fs::remove_file(&copy.join("gitdir"))?;
+    fixture.discover_partial(
+        &source,
+        &[WorktreeDiscoveryIssue {
+            entry_dir: copy,
+            kind: WorktreeDiscoveryIssueKind::GitdirMissing,
+            worktree_path: None,
+            worktree_id: None,
+        }],
+    )?;
+    assert_eq!(fixture.discovered()?, with_copy);
     Ok(())
 }
 
