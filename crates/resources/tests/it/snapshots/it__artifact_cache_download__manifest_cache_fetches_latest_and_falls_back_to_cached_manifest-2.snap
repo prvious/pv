@@ -1,9 +1,8 @@
 ---
 source: crates/resources/tests/it/artifact_cache_download.rs
-expression: cached.manifest()
+expression: cached.manifest
 ---
 ArtifactManifest {
-    schema_version: V1,
     resources: [
         ManifestResource {
             name: ResourceName(

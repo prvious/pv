@@ -151,7 +151,7 @@ pub fn prepare_publication(request: &PublicationRequest) -> crate::Result<()> {
                 ArtifactPlatform::Any => TargetPlatform::DarwinArm64,
             };
             match manifest.select_latest(name, track, target) {
-                Ok(selection) => Ok(selection.artifact().platform() == expected),
+                Ok(selection) => Ok(selection.artifact.platform() == expected),
                 Err(ResourcesError::NoInstallableArtifact { .. }) => Ok(false),
                 Err(error) => Err(crate::ReleaseError::GeneratedManifestInvalid {
                     reason: error.to_string(),

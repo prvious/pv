@@ -34,7 +34,7 @@ fn install_archive(
     ArtifactInstaller::new(root.join("resources")).install(
         &adapter,
         &track,
-        selected.artifact(),
+        selected.artifact,
         archive,
     )
 }

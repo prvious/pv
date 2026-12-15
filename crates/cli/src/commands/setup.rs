@@ -5,8 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use resources::{
-    ArtifactManifest, ArtifactManifestCache, ArtifactManifestSource, ResourceName, TargetPlatform,
-    TrackName, TrackSelector,
+    ArtifactManifest, ArtifactManifestCache, ArtifactManifestSource, ManifestPolicy, ResourceName,
+    TargetPlatform, TrackName, TrackSelector,
 };
 use state::{Database, PortOwner, PvPaths, StateError};
 
@@ -162,21 +162,22 @@ fn refresh_setup_artifact_manifest(
     let cache = ArtifactManifestCache::new(paths.downloads());
     let manifest_url = resources::default_artifact_manifest_url();
 
-    let refresh =
-        with_resource_http_client(environment, |client| cache.refresh(manifest_url, client))?;
+    let refresh = with_resource_http_client(environment, |client| {
+        cache.refresh(ManifestPolicy::AllowCached, manifest_url, client)
+    })?;
 
-    if let ArtifactManifestSource::Cached { reason } = refresh.source() {
+    if let ArtifactManifestSource::Cached { reason } = &refresh.source {
         let _ = streams.err.warning(&format!(
             "artifact manifest refresh failed ({reason}); using cached manifest at {:?}",
             cache.path()
         ));
     }
 
-    for warning in refresh.manifest().warnings() {
+    for warning in refresh.manifest.warnings() {
         let _ = streams.err.warning(warning);
     }
 
-    resolve_plan(refresh.manifest(), environment.target_platform()?)
+    resolve_plan(&refresh.manifest, environment.target_platform()?)
 }
 
 fn resolve_plan(

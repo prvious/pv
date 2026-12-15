@@ -161,7 +161,7 @@ impl ArtifactInstaller {
     }
 }
 
-pub(crate) fn validate_artifact_matches_request(
+fn validate_artifact_matches_request(
     resource_name: &ResourceName,
     track: &TrackName,
     artifact: &ManifestArtifact,

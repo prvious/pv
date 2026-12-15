@@ -1,5 +1,5 @@
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -12,9 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::fs::write_atomically_with;
 use crate::http::ResourceHttpClient;
-use crate::{
-    ArtifactVersion, ManifestArtifact, ResourceName, ResourcesError, Result, Sha256Digest,
-};
+use crate::{ManifestArtifact, ResourcesError, Result};
 
 const DOWNLOAD_ATTEMPTS: usize = 2;
 const DOWNLOAD_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -23,14 +21,11 @@ pub const DOWNLOAD_RETRY_BACKOFF: Limit =
     Limit::new("download retry backoff", Duration::from_millis(300));
 pub const MAX_PARALLEL_ARTIFACT_DOWNLOADS: usize = 4;
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ArtifactDownload {
     path: Utf8PathBuf,
     from_cache: bool,
-    verified_file: Arc<VerifiedArtifactFile>,
-    resource_name: ResourceName,
-    artifact_version: ArtifactVersion,
-    sha256: Sha256Digest,
+    verified_file: VerifiedArtifactFile,
 }
 
 #[derive(Debug)]
@@ -152,7 +147,11 @@ impl ArtifactDownloader {
             self.download_with_retry(artifact, client, &verified_file.path, progress)?;
             copy_file_atomically(&verified_file.path, &path)?;
 
-            Ok(ArtifactDownload::new(path, false, verified_file, artifact))
+            Ok(ArtifactDownload {
+                path,
+                from_cache: false,
+                verified_file,
+            })
         })();
         progress.operation_finished(ResourceOperationEvent {
             operation: ResourceOperation::Download(artifact),
@@ -163,43 +162,38 @@ impl ArtifactDownloader {
         result
     }
 
-    pub fn download_many_with_progress(
+    pub(crate) fn download_many_with_progress<'a>(
         &self,
-        artifacts: &[ManifestArtifact],
+        artifacts: impl Iterator<Item = &'a ManifestArtifact>,
         client: &(impl ResourceHttpClient + Sync + ?Sized),
         progress: &(impl DownloadProgress + Sync + ?Sized),
-    ) -> Vec<Result<ArtifactDownload>> {
-        if artifacts.is_empty() {
-            return Vec::new();
+    ) -> BTreeMap<ArtifactDownloadKey<'a>, Result<ArtifactDownload>> {
+        let mut unique = BTreeMap::new();
+        for artifact in artifacts {
+            unique.entry(artifact.download_key()).or_insert(artifact);
+        }
+        if unique.is_empty() {
+            return BTreeMap::new();
         }
         self.remove_stale_downloads();
-        let next_artifact = AtomicUsize::new(0);
-        let (result_sender, result_receiver) = mpsc::channel();
-        let worker_count = artifacts.len().min(MAX_PARALLEL_ARTIFACT_DOWNLOADS);
-
+        let artifacts: Vec<_> = unique.into_values().collect();
+        let next = AtomicUsize::new(0);
+        let (sender, receiver) = mpsc::channel();
         thread::scope(|scope| {
-            for _worker in 0..worker_count {
-                let result_sender = result_sender.clone();
-                let next_artifact = &next_artifact;
-                scope.spawn(move || {
-                    loop {
-                        let index = next_artifact.fetch_add(1, Ordering::Relaxed);
-                        let Some(artifact) = artifacts.get(index) else {
-                            break;
-                        };
+            for _ in 0..artifacts.len().min(MAX_PARALLEL_ARTIFACT_DOWNLOADS) {
+                scope.spawn(|| {
+                    while let Some(&artifact) = artifacts.get(next.fetch_add(1, Ordering::Relaxed))
+                    {
                         let result = self.download_artifact(artifact, client, progress);
-                        if result_sender.send((index, result)).is_err() {
+                        if sender.send((artifact.download_key(), result)).is_err() {
                             break;
                         }
                     }
                 });
             }
-            drop(result_sender);
-
-            let mut results = result_receiver.into_iter().collect::<Vec<_>>();
-            results.sort_by_key(|(index, _result)| *index);
-            results.into_iter().map(|(_index, result)| result).collect()
-        })
+        });
+        drop(sender);
+        receiver.into_iter().collect()
     }
 
     fn remove_stale_downloads(&self) {
@@ -236,12 +230,11 @@ impl ArtifactDownloader {
 
         let (verified_file, actual) = VerifiedArtifactFile::copy_and_hash(path)?;
         if actual == artifact.sha256().as_str() {
-            return Ok(Some(ArtifactDownload::new(
-                path.to_path_buf(),
-                true,
+            return Ok(Some(ArtifactDownload {
+                path: path.to_owned(),
+                from_cache: true,
                 verified_file,
-                artifact,
-            )));
+            }));
         }
 
         pv_fs::remove_file_if_exists(path)?;
@@ -305,45 +298,19 @@ fn is_retriable_download_error(error: &ResourcesError) -> bool {
     }
 }
 
+pub(crate) type ArtifactDownloadKey<'a> = (&'a str, &'a str, &'a str);
+
+impl ManifestArtifact {
+    pub(crate) fn download_key(&self) -> ArtifactDownloadKey<'_> {
+        (
+            self.resource_name().as_str(),
+            self.artifact_version().as_str(),
+            self.sha256().as_str(),
+        )
+    }
+}
+
 impl ArtifactDownload {
-    fn new(
-        path: Utf8PathBuf,
-        from_cache: bool,
-        verified_file: Arc<VerifiedArtifactFile>,
-        artifact: &ManifestArtifact,
-    ) -> Self {
-        Self {
-            path,
-            from_cache,
-            verified_file,
-            resource_name: artifact.resource_name().clone(),
-            artifact_version: artifact.artifact_version().clone(),
-            sha256: artifact.sha256().clone(),
-        }
-    }
-
-    pub(crate) fn validate_for(&self, artifact: &ManifestArtifact) -> Result<()> {
-        if self.resource_name == *artifact.resource_name()
-            && self.artifact_version == *artifact.artifact_version()
-            && self.sha256 == *artifact.sha256()
-        {
-            return Ok(());
-        }
-
-        Err(ResourcesError::InvalidArtifactLayout {
-            resource: artifact.resource_name().as_str().to_string(),
-            reason: format!(
-                "prefetched download belongs to {} artifact {} checksum {}, not {} artifact {} checksum {}",
-                self.resource_name,
-                self.artifact_version,
-                self.sha256.as_str(),
-                artifact.resource_name(),
-                artifact.artifact_version(),
-                artifact.sha256().as_str()
-            ),
-        })
-    }
-
     pub fn path(&self) -> &Utf8Path {
         &self.path
     }
@@ -358,20 +325,20 @@ impl ArtifactDownload {
 }
 
 impl VerifiedArtifactFile {
-    fn new_for(cache_path: &Utf8Path) -> Result<Arc<Self>> {
+    fn new_for(cache_path: &Utf8Path) -> Result<Self> {
         let directory = Utf8TempDir::new().map_err(|error| ResourcesError::Filesystem {
             path: cache_path.to_string(),
             reason: format!("could not create verified artifact temporary directory: {error}"),
         })?;
         let path = directory.path().join("artifact.tar.gz");
 
-        Ok(Arc::new(Self {
+        Ok(Self {
             path,
             _directory: directory,
-        }))
+        })
     }
 
-    fn copy_and_hash(source_path: &Utf8Path) -> Result<(Arc<Self>, String)> {
+    fn copy_and_hash(source_path: &Utf8Path) -> Result<(Self, String)> {
         let verified_file = Self::new_for(source_path)?;
         let path = &verified_file.path;
         let actual = write_atomically_with(path, |writer| {

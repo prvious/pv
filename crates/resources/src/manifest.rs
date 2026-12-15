@@ -11,9 +11,10 @@ use serde_json::value::RawValue;
 use std::collections::{BTreeMap, BTreeSet};
 use url::Url;
 
+const SUPPORTED_SCHEMA_VERSION: u64 = 1;
+
 #[derive(Debug)]
 pub struct ArtifactManifest {
-    schema_version: ManifestSchemaVersion,
     resources: Vec<ManifestResource>,
     warnings: Vec<String>,
 }
@@ -76,12 +77,9 @@ pub enum RevocationState {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub enum ManifestSelection<'a> {
-    Latest(&'a ManifestArtifact),
-    RevokedFallback {
-        artifact: &'a ManifestArtifact,
-        revoked_latest: &'a ManifestArtifactMetadata,
-    },
+pub struct ManifestSelection<'a> {
+    pub artifact: &'a ManifestArtifact,
+    pub revoked_latest: Option<&'a ManifestArtifactMetadata>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -312,10 +310,6 @@ impl ArtifactManifest {
         }
     }
 
-    pub fn schema_version(&self) -> u64 {
-        self.schema_version.as_u64()
-    }
-
     pub fn resource_tracks(&self) -> impl Iterator<Item = (&ResourceName, &TrackName)> + '_ {
         self.resources.iter().flat_map(|resource| {
             resource
@@ -330,7 +324,12 @@ impl ArtifactManifest {
         current_pv_version: Option<&PvVersion>,
         mut warnings: Vec<String>,
     ) -> Result<Self> {
-        let schema_version = ManifestSchemaVersion::parse(raw.schema_version)?;
+        if raw.schema_version != SUPPORTED_SCHEMA_VERSION {
+            return Err(ResourcesError::UnsupportedManifestSchema {
+                schema_version: raw.schema_version,
+                supported_schema_version: SUPPORTED_SCHEMA_VERSION,
+            });
+        }
         let minimum_pv_version = PvVersion::parse(raw.minimum_pv_version)?;
         if let Some(current_pv_version) = current_pv_version
             && &minimum_pv_version > current_pv_version
@@ -377,7 +376,6 @@ impl ArtifactManifest {
         }
 
         Ok(Self {
-            schema_version,
             resources,
             warnings,
         })
@@ -625,20 +623,17 @@ impl ManifestTrack {
         installable: &'a ManifestArtifact,
         target: TargetPlatform,
     ) -> ManifestSelection<'a> {
-        let latest = self
+        let revoked_latest = self
             .artifact_metadata()
             .filter(|artifact| artifact.platform.matches(target))
-            .max_by_key(|artifact| &artifact.published_at);
-        if let Some(revoked_latest) = latest
-            && revoked_latest.revocation_state.is_revoked()
-            && &revoked_latest.published_at > installable.published_at()
-        {
-            ManifestSelection::RevokedFallback {
-                artifact: installable,
-                revoked_latest,
-            }
-        } else {
-            ManifestSelection::Latest(installable)
+            .max_by_key(|artifact| &artifact.published_at)
+            .filter(|latest| {
+                latest.revocation_state.is_revoked()
+                    && &latest.published_at > installable.published_at()
+            });
+        ManifestSelection {
+            artifact: installable,
+            revoked_latest,
         }
     }
 
@@ -807,7 +802,7 @@ impl ManifestArtifact {
         &self.upstream_version
     }
 
-    pub(crate) fn php_patch(&self) -> Result<PvVersion> {
+    fn php_patch(&self) -> Result<PvVersion> {
         let upstream = self.upstream_version();
         let php_version = upstream
             .split_once("-frankenphp")
@@ -925,46 +920,6 @@ impl RevocationState {
         match self {
             Self::Active => None,
             Self::Revoked { reason } => Some(reason),
-        }
-    }
-}
-
-impl<'a> ManifestSelection<'a> {
-    pub fn artifact(self) -> &'a ManifestArtifact {
-        match self {
-            Self::Latest(artifact) | Self::RevokedFallback { artifact, .. } => artifact,
-        }
-    }
-
-    pub fn revoked_latest(self) -> Option<&'a ManifestArtifactMetadata> {
-        match self {
-            Self::Latest(_) => None,
-            Self::RevokedFallback { revoked_latest, .. } => Some(revoked_latest),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ManifestSchemaVersion {
-    V1,
-}
-
-impl ManifestSchemaVersion {
-    const SUPPORTED: Self = Self::V1;
-
-    fn parse(value: u64) -> Result<Self> {
-        match value {
-            1 => Ok(Self::V1),
-            _ => Err(ResourcesError::UnsupportedManifestSchema {
-                schema_version: value,
-                supported_schema_version: Self::SUPPORTED.as_u64(),
-            }),
-        }
-    }
-
-    fn as_u64(self) -> u64 {
-        match self {
-            Self::V1 => 1,
         }
     }
 }

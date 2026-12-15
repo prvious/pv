@@ -14,8 +14,8 @@ pub struct ArtifactManifestCache {
 
 #[derive(Debug)]
 pub struct ArtifactManifestRefresh {
-    manifest: ArtifactManifest,
-    source: ArtifactManifestSource,
+    pub manifest: ArtifactManifest,
+    pub source: ArtifactManifestSource,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -24,32 +24,10 @@ pub enum ArtifactManifestSource {
     Cached { reason: String },
 }
 
-impl ArtifactManifestRefresh {
-    fn latest(manifest: ArtifactManifest) -> Self {
-        Self {
-            manifest,
-            source: ArtifactManifestSource::Latest,
-        }
-    }
-
-    fn cached(manifest: ArtifactManifest, reason: String) -> Self {
-        Self {
-            manifest,
-            source: ArtifactManifestSource::Cached { reason },
-        }
-    }
-
-    pub fn manifest(&self) -> &ArtifactManifest {
-        &self.manifest
-    }
-
-    pub fn source(&self) -> &ArtifactManifestSource {
-        &self.source
-    }
-
-    pub fn is_from_cache(&self) -> bool {
-        matches!(self.source, ArtifactManifestSource::Cached { .. })
-    }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ManifestPolicy {
+    LatestOnly,
+    AllowCached,
 }
 
 impl ArtifactManifestCache {
@@ -61,25 +39,9 @@ impl ArtifactManifestCache {
 
     pub fn refresh(
         &self,
+        policy: ManifestPolicy,
         manifest_url: &str,
         client: &(impl ResourceHttpClient + ?Sized),
-    ) -> Result<ArtifactManifestRefresh> {
-        self.refresh_manifest(manifest_url, client, true)
-    }
-
-    pub fn refresh_latest(
-        &self,
-        manifest_url: &str,
-        client: &(impl ResourceHttpClient + ?Sized),
-    ) -> Result<ArtifactManifestRefresh> {
-        self.refresh_manifest(manifest_url, client, false)
-    }
-
-    fn refresh_manifest(
-        &self,
-        manifest_url: &str,
-        client: &(impl ResourceHttpClient + ?Sized),
-        allow_cached: bool,
     ) -> Result<ArtifactManifestRefresh> {
         validate_manifest_url(manifest_url)?;
 
@@ -91,7 +53,7 @@ impl ArtifactManifestCache {
                     status_code: 500..=599,
                     ..
                 },
-            ) if allow_cached => {
+            ) if policy == ManifestPolicy::AllowCached => {
                 return self.fallback(manifest_url, error);
             }
             Err(error) => return Err(error),
@@ -99,7 +61,9 @@ impl ArtifactManifestCache {
         let manifest = match ArtifactManifest::parse(&json) {
             Ok(manifest) => manifest,
             Err(error @ ResourcesError::RequiresNewerPv { .. }) => return Err(error),
-            Err(error) if allow_cached => return self.fallback(manifest_url, error),
+            Err(error) if policy == ManifestPolicy::AllowCached => {
+                return self.fallback(manifest_url, error);
+            }
             Err(error) => return Err(error),
         };
         write_atomically_with(&self.cache_path, |writer| {
@@ -108,7 +72,10 @@ impl ArtifactManifestCache {
                 .map_err(|source| pv_fs::Error::new(&self.cache_path, source).into())
         })?;
 
-        Ok(ArtifactManifestRefresh::latest(manifest))
+        Ok(ArtifactManifestRefresh {
+            manifest,
+            source: ArtifactManifestSource::Latest,
+        })
     }
 
     fn fallback(
@@ -123,10 +90,12 @@ impl ArtifactManifestCache {
                     cache_path: self.cache_path.to_string(),
                     reason: format!("{refresh_error}; cache fallback failed: {cache_error}"),
                 })?;
-        Ok(ArtifactManifestRefresh::cached(
+        Ok(ArtifactManifestRefresh {
             manifest,
-            refresh_error.to_string(),
-        ))
+            source: ArtifactManifestSource::Cached {
+                reason: refresh_error.to_string(),
+            },
+        })
     }
 
     pub fn load_cached(&self) -> Result<ArtifactManifest> {

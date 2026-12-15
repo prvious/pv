@@ -25,8 +25,8 @@ use platform::clock::{self, Deadline, Limit};
 use platform::loopback_tcp_port_available;
 use protocol::ManagedResourceUpdateCheck as ProtocolUpdateCheck;
 use resources::{
-    ManagedResourceCommandError, ManagedResourceCommands, ResolvedInstall, ResourceAdapter,
-    TrackName,
+    ManagedResourceCommandError, ManagedResourceCommands, ManifestPolicy, ResolvedInstall,
+    ResourceAdapter, TrackName,
 };
 use state::{
     Database, EnvContextValues, JobDiagnosticSubject, ManagedResourceDesiredState,
@@ -717,7 +717,8 @@ pub(crate) async fn update_installed_with_progress(
     tokio::task::spawn_blocking(move || {
         let installed_count = commands.list(None)?.len();
         let artifact_adapters = artifact_adapters?;
-        let snapshot = progress.latest_manifest_snapshot(&commands, client.as_ref())?;
+        let snapshot =
+            progress.manifest_snapshot(ManifestPolicy::LatestOnly, &commands, client.as_ref())?;
         let update_result = commands.update_all_installed(
             &artifact_adapters,
             &snapshot,
@@ -1131,24 +1132,25 @@ fn install_missing_desired_resource_tracks_blocking(
     for install in &installs {
         progress.set_install_failure(install.label(), None);
     }
-    let manifest_snapshot = match progress.manifest_snapshot(&commands, client) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            for install in &installs {
-                progress.set_install_failure(install.label(), Some(error.to_string()));
-            }
-            if failures.is_empty() {
-                return Err(error);
-            }
-            failures.push(DesiredResourceInstallFailure::new(
-                failures.len(),
-                "artifact manifest".to_owned(),
-                error,
-            ));
+    let manifest_snapshot =
+        match progress.manifest_snapshot(ManifestPolicy::AllowCached, &commands, client) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                for install in &installs {
+                    progress.set_install_failure(install.label(), Some(error.to_string()));
+                }
+                if failures.is_empty() {
+                    return Err(error);
+                }
+                failures.push(DesiredResourceInstallFailure::new(
+                    failures.len(),
+                    "artifact manifest".to_owned(),
+                    error,
+                ));
 
-            return finish_desired_resource_install_failures(failures);
-        }
-    };
+                return finish_desired_resource_install_failures(failures);
+            }
+        };
     let mut resolved_installs = Vec::new();
     let first_install_order = failures.len();
     for (index, install) in installs.iter().enumerate() {
@@ -1207,18 +1209,13 @@ fn finish_desired_resource_install_failures(
 
 fn resolve_desired_resource_install<'a>(
     commands: &ManagedResourceCommands,
-    manifest: &resources::ArtifactManifestRefresh,
+    manifest: &'a resources::ArtifactManifestRefresh,
     install: &'a DesiredResourceInstall,
 ) -> Result<ResolvedInstall<'a>, DaemonError> {
     match install {
         DesiredResourceInstall::PhpPair { track } => {
             let track = TrackName::new(track)?;
-            let (php, frankenphp) = commands.resolve_install_php_pair(&track, manifest)?;
-
-            Ok(ResolvedInstall::PhpPair {
-                php,
-                frankenphp: Box::new(frankenphp),
-            })
+            Ok(commands.resolve_install_php_pair(&track, manifest)?)
         }
         DesiredResourceInstall::Runtime {
             adapter,
@@ -1236,9 +1233,7 @@ fn resolve_desired_resource_install<'a>(
                     ),
                 });
             }
-            let resolved =
-                commands.resolve_install_artifact(adapter, TrackName::new(track)?, manifest)?;
-            Ok(ResolvedInstall::Artifact { adapter, resolved })
+            Ok(commands.resolve_install_artifact(adapter, &TrackName::new(track)?, manifest)?)
         }
     }
 }

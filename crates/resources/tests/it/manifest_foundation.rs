@@ -2,8 +2,8 @@ use anyhow::Result;
 use insta::assert_debug_snapshot;
 use resources::testing::{FixtureArtifact, manifest_document, single_track};
 use resources::{
-    ArtifactManifest, ArtifactPlatform, ArtifactVersion, ManifestSelection, PhpExtensionLoadKind,
-    ResourceName, ResourcesError, Sha256Digest, TargetPlatform, TrackName, TrackSelector, registry,
+    ArtifactManifest, ArtifactPlatform, ArtifactVersion, PhpExtensionLoadKind, ResourceName,
+    ResourcesError, Sha256Digest, TargetPlatform, TrackName, TrackSelector, registry,
 };
 use serde_json::{Value, json};
 
@@ -79,8 +79,8 @@ fn latest_selection_prefers_newer_any_artifacts_on_the_default_track() -> Result
         let track = manifest.resolve_track(&resource, TrackSelector::Latest)?;
         assert_eq!(track.as_str(), default_track);
         let selected = manifest.select_latest(&resource, track, TargetPlatform::DarwinArm64)?;
-        assert_eq!(selected.artifact().artifact_version().as_str(), version);
-        assert_eq!(selected.artifact().platform(), ArtifactPlatform::Any);
+        assert_eq!(selected.artifact.artifact_version().as_str(), version);
+        assert_eq!(selected.artifact.platform(), ArtifactPlatform::Any);
     }
     Ok(())
 }
@@ -107,13 +107,10 @@ fn latest_selection_reports_revoked_newest_fallback() -> Result<()> {
     for document in [revoked_manifest(), too_new] {
         let manifest = ArtifactManifest::parse(&document.to_string())?;
         let selected = manifest.select_latest(&resource, &track, target)?;
-        let ManifestSelection::RevokedFallback {
-            artifact,
-            revoked_latest,
-        } = selected
-        else {
-            anyhow::bail!("expected revoked fallback selection");
-        };
+        let artifact = selected.artifact;
+        let revoked_latest = selected
+            .revoked_latest
+            .expect("expected revoked fallback selection");
         assert_eq!(artifact.artifact_version().as_str(), "7.2.5-pv1");
         assert_eq!(revoked_latest.artifact_version(), &revoked_version);
 
@@ -245,7 +242,7 @@ fn manifest_rejects_invalid_manifests() -> Result<()> {
         TargetPlatform::new("darwin-arm64")?,
     )?;
     let php_extensions = php
-        .artifact()
+        .artifact
         .php_extensions()
         .iter()
         .map(|module| (module.name.as_str(), module.load_kind))
@@ -384,13 +381,13 @@ fn manifest_allows_same_version_exact_artifacts_for_different_targets() -> Resul
     let arm64 = manifest.select_latest(&resource, &track, TargetPlatform::new("darwin-arm64")?)?;
     let amd64 = manifest.select_latest(&resource, &track, TargetPlatform::new("darwin-amd64")?)?;
 
-    assert_ne!(arm64.artifact().sha256(), amd64.artifact().sha256());
+    assert_ne!(arm64.artifact.sha256(), amd64.artifact.sha256());
     assert_eq!(
-        arm64.artifact().platform(),
+        arm64.artifact.platform(),
         ArtifactPlatform::Native(TargetPlatform::DarwinArm64)
     );
     assert_eq!(
-        amd64.artifact().platform(),
+        amd64.artifact.platform(),
         ArtifactPlatform::Native(TargetPlatform::DarwinAmd64)
     );
 

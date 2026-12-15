@@ -554,7 +554,7 @@ fn install_real_artifact(
         ManagedResourceCommands::new(paths.clone(), manifest_url, TargetPlatform::current()?);
 
     Ok(commands.install(
-        &ResourceAdapter::for_target(name, commands.target_platform())?,
+        &ResourceAdapter::for_target(name, commands.target_platform)?,
         TrackSelector::Latest,
         &resources::UreqResourceHttpClient::new(),
     )?)

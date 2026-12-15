@@ -101,8 +101,7 @@ impl Service {
                     environment,
                     &mut streams.err,
                     |commands, client, progress| {
-                        let adapter =
-                            ResourceAdapter::for_target(name, commands.target_platform())?;
+                        let adapter = ResourceAdapter::for_target(name, commands.target_platform)?;
                         Ok(commands.install_with_progress(&adapter, selector, client, progress)?)
                     },
                 )?;
@@ -128,7 +127,7 @@ impl Service {
                 Ok(match self {
                     Self::Php => commands.update_php_pairs(client, progress)?,
                     Self::Backing(name) => commands.update(
-                        &ResourceAdapter::for_target(name, commands.target_platform())?,
+                        &ResourceAdapter::for_target(name, commands.target_platform)?,
                         client,
                         progress,
                     )?,
@@ -260,7 +259,7 @@ impl Service {
         let statuses = track_statuses(&database, self.name())?;
         let assignments = database.assigned_ports()?;
         let rows = tracks.iter().map(|track| {
-            let name = track.track().as_str();
+            let name = track.track.as_str();
             let status = statuses.get(name).copied();
             let ports = if status == Some(RuntimeObservedStatus::Running) {
                 backing_resource_ports(&assignments, self.name(), name)
@@ -268,14 +267,14 @@ impl Service {
                 BTreeMap::new()
             };
             ResourceListTrack {
-                resource: track.resource_name().as_str(),
+                resource: track.resource_name.as_str(),
                 track: name,
                 status: status.map_or("not-running", RuntimeObservedStatus::as_str),
                 mark: super::runtime_mark(status),
                 ports,
-                projects: track.usage_count(),
-                version: track.installed_version().as_str(),
-                path: track.current_artifact_path().as_str(),
+                projects: track.usage_count,
+                version: track.installed_version.as_str(),
+                path: track.current_artifact_path.as_str(),
             }
         });
         if args.json {

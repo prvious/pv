@@ -10,11 +10,13 @@ use resources::testing::{
     manifest_track, manifest_with_resources, single_track,
 };
 use resources::{
-    ArtifactDownloader, ArtifactManifest, ArtifactManifestCache, COMPOSER_TRACK,
-    ManagedResourceCommandError, ManagedResourceCommands, ManagedResourceUninstallOptions,
-    ManagedResourceUpdateStatus, NoDownloadProgress, PHP_TRACK_DEFAULT_INI, PhpTrackDefaults,
-    ResourceAdapter, ResourceName, ResourcesError, TargetPlatform, TrackName, TrackSelector,
-    caddy_adapter, composer_adapter, frankenphp_adapter, php_adapter, php_track_defaults,
+    ArtifactManifest, ArtifactManifestCache, COMPOSER_TRACK, ManagedResourceCommandError,
+    ManagedResourceCommands, ManagedResourceUninstallOptions, ManagedResourceUpdateFailure,
+    ManagedResourceUpdateStatus,
+    ManifestPolicy::{AllowCached, LatestOnly},
+    NoDownloadProgress, PHP_TRACK_DEFAULT_INI, PhpTrackDefaults, ResourceAdapter, ResourceName,
+    ResourcesError, TargetPlatform, TrackName, TrackSelector, caddy_adapter, composer_adapter,
+    frankenphp_adapter, php_adapter, php_track_defaults,
 };
 use serde_json::json;
 use state::testing::test_home;
@@ -146,6 +148,20 @@ fn managed_resource_commands_report_download_progress() -> Result<()> {
     Ok(())
 }
 
+fn downloaded_archive(paths: &PvPaths) -> Result<Utf8PathBuf> {
+    let archives = fs::read_dir_paths(paths.downloads())?
+        .into_iter()
+        .filter(|path| path.as_str().ends_with(".tar.gz"))
+        .collect::<Vec<_>>();
+    let [archive]: [_; 1] = archives.try_into().unwrap();
+    Ok(archive)
+}
+
+fn single_failure(failures: Vec<ManagedResourceUpdateFailure>) -> Box<ManagedResourceCommandError> {
+    let [failure]: [_; 1] = failures.try_into().unwrap();
+    failure.error
+}
+
 #[test]
 fn managed_resource_commands_install_uses_prefetched_download_snapshot_without_rehashing()
 -> Result<()> {
@@ -165,35 +181,35 @@ fn managed_resource_commands_install_uses_prefetched_download_snapshot_without_r
         let client = ScriptedClient::default()
             .with_text(&manifest)
             .with_bytes(&artifact.bytes);
-        let snapshot = commands.manifest_snapshot(&client, &NoDownloadProgress)?;
-        let resolved =
-            commands.resolve_install_artifact(&adapter, TrackName::new("7.2")?, &snapshot)?;
-        let downloader = ArtifactDownloader::new(paths.downloads());
-        let mut download = downloader.download(resolved.artifact(), &client)?;
+        let snapshot = commands.manifest_snapshot(AllowCached, &client, &NoDownloadProgress)?;
+        let plan =
+            commands.resolve_install_artifact(&adapter, &TrackName::new("7.2")?, &snapshot)?;
+        let prefetch = || commands.prefetch_installs([&plan], &client, &NoDownloadProgress);
         if from_cache {
-            download = downloader.download(resolved.artifact(), &client)?;
+            drop(prefetch());
         }
-        assert_eq!(download.is_from_cache(), from_cache);
-        fs_err::write(download.path(), &replacement.bytes)?;
+        let batch = prefetch();
+        let archive = downloaded_archive(&paths)?;
+        assert_eq!(fs_err::read(&archive)?, artifact.bytes);
+        fs_err::write(&archive, &replacement.bytes)?;
         if symlinked {
             let target = tempdir.path().join("redirected");
             fs::rename(paths.downloads(), &target)?;
             fs::symlink_file(&target, paths.downloads())?;
         }
 
-        let install = commands.install_resolved_artifact(
-            &adapter,
-            resolved,
-            Some(&download),
-            &NoDownloadProgress,
-        )?;
+        let [install]: [_; 1] = batch
+            .install(plan, &NoDownloadProgress)
+            .unwrap()
+            .try_into()
+            .unwrap();
         let installed_content =
             fs::read_to_string(&install.current_artifact_path().join("bin/redis-server"))?;
 
         assert_eq!(installed_content, "fake resource original", "{home}");
         assert_eq!(install.downloaded_from_cache, from_cache);
         assert_eq!(client.byte_request_count(), 1);
-        assert_eq!(fs::path_entry_exists(download.path())?, symlinked);
+        assert_eq!(fs::path_entry_exists(&archive)?, symlinked);
     }
 
     Ok(())
@@ -205,18 +221,12 @@ fn failed_prefetched_install_does_not_record_desired_state() -> Result<()> {
     let adapter = ResourceAdapter::for_target("redis", TARGET)?;
     let artifact = runtime_fixture_artifact("redis", "7.2.5-pv1", "README.md", "invalid")?;
     let client = redis_client(&artifact);
-    let snapshot = commands.manifest_snapshot(&client, &NoDownloadProgress)?;
-    let resolved =
-        commands.resolve_install_artifact(&adapter, TrackName::new("7.2")?, &snapshot)?;
-    let download =
-        ArtifactDownloader::new(paths.downloads()).download(resolved.artifact(), &client)?;
-
-    let result = commands.install_resolved_artifact(
-        &adapter,
-        resolved,
-        Some(&download),
-        &NoDownloadProgress,
-    );
+    let snapshot = commands.manifest_snapshot(AllowCached, &client, &NoDownloadProgress)?;
+    let plan = commands.resolve_install_artifact(&adapter, &TrackName::new("7.2")?, &snapshot)?;
+    let batch = commands.prefetch_installs([&plan], &client, &NoDownloadProgress);
+    let result = batch
+        .install(plan, &NoDownloadProgress)
+        .map_err(|failures| *single_failure(failures));
 
     assert!(matches!(
         result,
@@ -229,7 +239,7 @@ fn failed_prefetched_install_does_not_record_desired_state() -> Result<()> {
             .managed_resource_tracks()?
             .is_empty()
     );
-    assert!(fs::path_entry_exists(download.path())?);
+    assert_eq!(fs_err::read(downloaded_archive(&paths)?)?, artifact.bytes);
 
     Ok(())
 }
@@ -328,7 +338,7 @@ fn managed_resource_commands_reject_update_when_current_pointer_is_missing() -> 
     let checked = commands.check_updates(&client)?;
     assert_debug_snapshot!(checked);
     let failed_update = commands.update(&adapter, &client, &NoDownloadProgress);
-    let snapshot = commands.manifest_snapshot(&client, &NoDownloadProgress)?;
+    let snapshot = commands.manifest_snapshot(AllowCached, &client, &NoDownloadProgress)?;
     let download_client = ScriptedClient::default().with_bytes(&second_artifact.bytes);
     let failed_prefetched_update = commands.update_all_installed(
         std::slice::from_ref(&adapter),
@@ -354,7 +364,7 @@ fn managed_resource_commands_reject_update_when_current_pointer_is_missing() -> 
     assert_eq!(download_client.byte_request_count(), 0);
     assert_eq!(listed_after_failure.len(), 1);
     assert_eq!(
-        listed_after_failure[0].installed_version().as_str(),
+        listed_after_failure[0].installed_version.as_str(),
         "7.2.5-pv1"
     );
 
@@ -363,7 +373,7 @@ fn managed_resource_commands_reject_update_when_current_pointer_is_missing() -> 
 
 #[test]
 fn managed_resource_commands_report_revoked_latest_fallback() -> Result<()> {
-    let (tempdir, paths, commands) = test_commands()?;
+    let (tempdir, _paths, commands) = test_commands()?;
     let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let adapter = ResourceAdapter::for_target("redis", TARGET)?;
     let fallback_artifact = fixture_artifact("7.2.6-pv1", "fallback")?;
@@ -372,17 +382,14 @@ fn managed_resource_commands_report_revoked_latest_fallback() -> Result<()> {
     let client = ScriptedClient::default()
         .with_text(&manifest)
         .with_bytes(&fallback_artifact.bytes);
-    let snapshot = commands.manifest_snapshot(&client, &NoDownloadProgress)?;
-    let resolved =
-        commands.resolve_install_artifact(&adapter, TrackName::new("7.2")?, &snapshot)?;
-    let download =
-        ArtifactDownloader::new(paths.downloads()).download(resolved.artifact(), &client)?;
-    let installed = commands.install_resolved_artifact(
-        &adapter,
-        resolved,
-        Some(&download),
-        &NoDownloadProgress,
-    )?;
+    let snapshot = commands.manifest_snapshot(AllowCached, &client, &NoDownloadProgress)?;
+    let plan = commands.resolve_install_artifact(&adapter, &TrackName::new("7.2")?, &snapshot)?;
+    let batch = commands.prefetch_installs([&plan], &client, &NoDownloadProgress);
+    let [installed]: [_; 1] = batch
+        .install(plan, &NoDownloadProgress)
+        .unwrap()
+        .try_into()
+        .unwrap();
 
     assert_debug_snapshot!(installed);
 
@@ -496,7 +503,8 @@ fn prefetched_update_reports_blockers_and_retries_both_tracks_with_one_download(
         .reason
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("expected a RustFS blocker reason"))?;
-    let snapshot = commands.manifest_snapshot(&manifest_client, &NoDownloadProgress)?;
+    let snapshot =
+        commands.manifest_snapshot(AllowCached, &manifest_client, &NoDownloadProgress)?;
     // Mailpit succeeds, but the same bytes are wrong for the shared Redis archive.
     let download_client = ScriptedClient::default()
         .with_bytes(&second_mailpit.bytes)
@@ -564,11 +572,9 @@ fn managed_resource_commands_check_updates_is_read_only() -> Result<()> {
     let first_artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let second_artifact = fixture_artifact("7.2.6-pv1", "second")?;
     let first_manifest = manifest_with_artifacts(&[&first_artifact]);
-    let php_current = runtime_artifact("php", "8.4.8-pv1", "php 8.4.8")?;
-    let mut php_new = runtime_artifact("php", "8.4.9-pv1", "php 8.4.9")?;
+    let [php_current, frankenphp_current] = php_artifacts("8.4.8-pv1", "8.4.8")?;
+    let [mut php_new, frankenphp_new] = php_artifacts("8.4.9-pv1", "8.4.9")?;
     unknown_php_extension(&mut php_new);
-    let frankenphp_current = runtime_artifact("frankenphp", "8.4.8-pv1", "frankenphp 8.4.8")?;
-    let frankenphp_new = runtime_artifact("frankenphp", "8.4.9-pv1", "frankenphp 8.4.9")?;
     let manifest = |frankenphp: &FixtureArtifact| {
         manifest_with_resources(&[
             single_track("redis", "7.2", &[&first_artifact, &second_artifact]),
@@ -706,12 +712,10 @@ fn managed_resource_commands_install_php_pair_resolves_latest_once_for_both_reso
 {
     let tempdir = tempdir()?;
     let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
-    let php_84_artifact = runtime_artifact("php", "8.4.8-pv1", "php 8.4")?;
+    let [php_84_artifact, frankenphp_84_artifact] = php_pair()?;
     let frankenphp_83_artifact = runtime_artifact("frankenphp", "8.3.22-pv1", "frankenphp 8.3")?;
-    let frankenphp_84_artifact = runtime_artifact("frankenphp", "8.4.8-pv1", "frankenphp 8.4")?;
-    let mut php_new = runtime_artifact("php", "8.4.9-pv1", "php 8.4.9")?;
+    let [mut php_new, frankenphp_new] = php_artifacts("8.4.9-pv1", "8.4.9")?;
     unknown_php_extension(&mut php_new);
-    let frankenphp_new = runtime_artifact("frankenphp", "8.4.9-pv1", "frankenphp 8.4.9")?;
     let cases = [
         (
             "different_defaults",
@@ -770,7 +774,8 @@ fn managed_resource_commands_install_php_pair_resolves_latest_once_for_both_reso
         }
 
         let manifest_client = ScriptedClient::default().with_text(&manifest);
-        let refresh = commands.latest_manifest_snapshot(&manifest_client, &NoDownloadProgress)?;
+        let refresh =
+            commands.manifest_snapshot(LatestOnly, &manifest_client, &NoDownloadProgress)?;
         let client = ScriptedClient::default();
         let update = commands.update_all_installed(&[], &refresh, &client, &NoDownloadProgress)?;
         assert!(update.installs.is_empty(), "{name}");
@@ -808,24 +813,21 @@ fn managed_resource_commands_php_pair_second_artifact_failure_rolls_back_php() -
 
     // A prefetched pair whose FrankenPHP archive has the wrong layout.
     let (_prefetched, prefetched_paths, commands) = test_commands()?;
-    let client = ScriptedClient::default()
-        .with_text(&pair_manifest(&invalid_frankenphp_artifact))
-        .with_bytes(&php_artifact.bytes)
-        .with_bytes(&invalid_frankenphp_artifact.bytes);
-    let snapshot = commands.manifest_snapshot(&client, &NoDownloadProgress)?;
-    let track = TrackName::new("8.4")?;
-    let php = commands.resolve_install_artifact(&php_adapter()?, track.clone(), &snapshot)?;
-    let frankenphp = commands.resolve_install_artifact(&frankenphp_adapter()?, track, &snapshot)?;
-    let downloader = ArtifactDownloader::new(prefetched_paths.downloads());
-    let php_download = downloader.download(php.artifact(), &client)?;
-    let frankenphp_download = downloader.download(frankenphp.artifact(), &client)?;
-    let prefetched_result = commands.install_resolved_php_pair(
-        php,
-        Some(&php_download),
-        frankenphp,
-        Some(&frankenphp_download),
-        &NoDownloadProgress,
+    let client = ScriptedClient::serving(
+        pair_manifest(&invalid_frankenphp_artifact),
+        [&php_artifact, &invalid_frankenphp_artifact].map(|artifact| {
+            (
+                artifact.entry["url"].as_str().unwrap().to_owned(),
+                artifact.bytes.clone(),
+            )
+        }),
     );
+    let snapshot = commands.manifest_snapshot(AllowCached, &client, &NoDownloadProgress)?;
+    let plan = commands.resolve_install_php_pair(&TrackName::new("8.4")?, &snapshot)?;
+    let batch = commands.prefetch_installs([&plan], &client, &NoDownloadProgress);
+    let prefetched_result = batch
+        .install(plan, &NoDownloadProgress)
+        .map_err(single_failure);
 
     // A direct install whose FrankenPHP download fails.
     let (_direct, direct_paths, direct) = test_commands()?;
@@ -928,68 +930,35 @@ fn managed_resource_commands_update_php_pairs_uses_installed_track_union_and_one
     let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let php_adapter = php_adapter()?;
     let frankenphp_adapter = frankenphp_adapter()?;
-    let php_83_artifact = runtime_artifact("php", "8.3.23-pv1", "php 8.3")?;
-    let php_84_artifact = runtime_artifact("php", "8.4.8-pv1", "php 8.4")?;
-    let frankenphp_83_artifact = runtime_artifact("frankenphp", "8.3.23-pv1", "frankenphp 8.3")?;
-    let frankenphp_84_artifact = runtime_artifact("frankenphp", "8.4.8-pv1", "frankenphp 8.4")?;
-    let php_83_update_artifact = runtime_artifact("php", "8.3.24-pv1", "php 8.3 update")?;
-    let php_84_update_artifact = runtime_artifact("php", "8.4.9-pv1", "php 8.4 update")?;
-    let frankenphp_83_update_artifact =
-        runtime_artifact("frankenphp", "8.3.24-pv1", "frankenphp 8.3 update")?;
-    let frankenphp_84_update_artifact =
-        runtime_artifact("frankenphp", "8.4.9-pv1", "frankenphp 8.4 update")?;
-    let initial_manifest = manifest_with_resources(&[
-        manifest_resource(
-            "php",
-            "8.4",
-            vec![
-                manifest_track("8.3", &[&php_83_artifact]),
-                manifest_track("8.4", &[&php_84_artifact]),
-            ],
-        ),
-        manifest_resource(
-            "frankenphp",
-            "8.4",
-            vec![
-                manifest_track("8.3", &[&frankenphp_83_artifact]),
-                manifest_track("8.4", &[&frankenphp_84_artifact]),
-            ],
-        ),
-    ]);
-    let updated_manifest = manifest_with_resources(&[
-        manifest_resource(
-            "php",
-            "8.4",
-            vec![
-                manifest_track("8.3", &[&php_83_artifact, &php_83_update_artifact]),
-                manifest_track("8.4", &[&php_84_artifact, &php_84_update_artifact]),
-            ],
-        ),
-        manifest_resource(
-            "frankenphp",
-            "8.4",
-            vec![
-                manifest_track(
-                    "8.3",
-                    &[&frankenphp_83_artifact, &frankenphp_83_update_artifact],
-                ),
-                manifest_track(
-                    "8.4",
-                    &[&frankenphp_84_artifact, &frankenphp_84_update_artifact],
-                ),
-            ],
-        ),
-    ]);
+    let old_83 = php_artifacts("8.3.23-pv1", "8.3")?;
+    let old_84 = php_pair()?;
+    let new_83 = php_artifacts("8.3.24-pv1", "8.3 update")?;
+    let new_84 = php_artifacts("8.4.9-pv1", "8.4 update")?;
+    let manifest = |versions: usize| {
+        let resources = [0, 1].map(|index| {
+            manifest_resource(
+                &old_83[index].resource_name,
+                "8.4",
+                vec![
+                    manifest_track("8.3", &[&old_83[index], &new_83[index]][..versions]),
+                    manifest_track("8.4", &[&old_84[index], &new_84[index]][..versions]),
+                ],
+            )
+        });
+        manifest_with_resources(&resources)
+    };
+    let initial = manifest(1);
+    // Only PHP 8.4 and FrankenPHP 8.3 are installed. Updating must complete both pairs.
     let client = ScriptedClient::default()
-        .with_text(&initial_manifest)
-        .with_bytes(&php_84_artifact.bytes)
-        .with_text(&initial_manifest)
-        .with_bytes(&frankenphp_83_artifact.bytes)
-        .with_text(&updated_manifest)
-        .with_bytes(&php_83_update_artifact.bytes)
-        .with_bytes(&frankenphp_83_update_artifact.bytes)
-        .with_bytes(&php_84_update_artifact.bytes)
-        .with_bytes(&frankenphp_84_update_artifact.bytes);
+        .with_text(&initial)
+        .with_bytes(&old_84[0].bytes)
+        .with_text(&initial)
+        .with_bytes(&old_83[1].bytes)
+        .with_text(&manifest(2))
+        .with_bytes(&new_83[0].bytes)
+        .with_bytes(&new_83[1].bytes)
+        .with_bytes(&new_84[0].bytes)
+        .with_bytes(&new_84[1].bytes);
 
     commands.install(&php_adapter, TrackSelector::Latest, &client)?;
     commands.install(
@@ -1016,22 +985,13 @@ fn managed_resource_commands_update_php_pairs_uses_installed_track_union_and_one
 fn managed_resource_commands_update_php_pairs_preserves_existing_php_ini() -> Result<()> {
     let (tempdir, paths, commands) = test_commands()?;
     let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
-    let old_php = runtime_artifact("php", "8.4.8-pv1", "old php")?;
-    let old_frankenphp = runtime_artifact("frankenphp", "8.4.8-pv1", "old fpm")?;
-    let new_php = runtime_artifact("php", "8.4.9-pv1", "new php")?;
-    let new_frankenphp = runtime_artifact("frankenphp", "8.4.9-pv1", "new fpm")?;
-    let initial_manifest = manifest_with_resources(&[
-        single_track("php", "8.4", &[&old_php]),
-        single_track("frankenphp", "8.4", &[&old_frankenphp]),
-    ]);
+    let pair = php_pair()?;
+    let [new_php, new_frankenphp] = php_artifacts("8.4.9-pv1", "8.4 update")?;
     let updated_manifest = manifest_with_resources(&[
-        single_track("php", "8.4", &[&old_php, &new_php]),
-        single_track("frankenphp", "8.4", &[&old_frankenphp, &new_frankenphp]),
+        single_track("php", "8.4", &[&pair[0], &new_php]),
+        single_track("frankenphp", "8.4", &[&pair[1], &new_frankenphp]),
     ]);
-    let client = ScriptedClient::default()
-        .with_text(&initial_manifest)
-        .with_bytes(&old_php.bytes)
-        .with_bytes(&old_frankenphp.bytes)
+    let client = php_client(&pair, None)
         .with_text(&updated_manifest)
         .with_bytes(&new_php.bytes)
         .with_bytes(&new_frankenphp.bytes);
@@ -1053,15 +1013,10 @@ fn managed_resource_commands_update_php_pairs_preserves_existing_php_ini() -> Re
 
 #[test]
 fn update_php_pair_failures_preserve_installed_state() -> Result<()> {
-    let php_artifact = runtime_artifact("php", "8.4.8-pv1", "php 8.4")?;
-    let php_update_artifact = runtime_artifact("php", "8.4.9-pv1", "php 8.4 update")?;
-    let frankenphp = runtime_artifact("frankenphp", "8.4.8-pv1", "frankenphp 8.4")?;
+    let pair = php_pair()?;
+    let [php_artifact, frankenphp] = &pair;
+    let [php_update_artifact, update] = php_artifacts("8.4.9-pv1", "8.4 update")?;
     let decoy = runtime_artifact("frankenphp", "8.3.23-pv1", "frankenphp 8.3")?;
-    let update = runtime_artifact("frankenphp", "8.4.9-pv1", "frankenphp 8.4 update")?;
-    let initial_manifest = manifest_with_resources(&[
-        single_track("php", "8.4", &[&php_artifact]),
-        single_track("frankenphp", "8.4", &[&frankenphp]),
-    ]);
     for (case, frankenphp_track) in [
         (
             "managed_resource_commands_update_php_pairs_preflights_all_pairs_before_mutation",
@@ -1069,20 +1024,17 @@ fn update_php_pair_failures_preserve_installed_state() -> Result<()> {
         ),
         (
             "managed_resource_commands_update_php_pairs_second_artifact_failure_preserves_pair_state",
-            single_track("frankenphp", "8.4", &[&frankenphp, &update]),
+            single_track("frankenphp", "8.4", &[frankenphp, &update]),
         ),
     ] {
         let (tempdir, paths, commands) = test_commands()?;
         let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
         let update_manifest = manifest_with_resources(&[
-            single_track("php", "8.4", &[&php_artifact, &php_update_artifact]),
+            single_track("php", "8.4", &[php_artifact, &php_update_artifact]),
             frankenphp_track,
         ]);
         // No response for the second update download. Preflight must fail before either download.
-        let client = ScriptedClient::default()
-            .with_text(&initial_manifest)
-            .with_bytes(&php_artifact.bytes)
-            .with_bytes(&frankenphp.bytes)
+        let client = php_client(&pair, None)
             .with_text(&update_manifest)
             .with_bytes(&php_update_artifact.bytes);
 
@@ -1097,7 +1049,7 @@ fn update_php_pair_failures_preserve_installed_state() -> Result<()> {
         );
         let byte_downloads_during_update =
             client.byte_request_count() - byte_downloads_before_update;
-        let old_php_release_exists = release_exists(&paths, "8.4", &php_artifact)?;
+        let old_php_release_exists = release_exists(&paths, "8.4", php_artifact)?;
         let new_php_release_exists = release_exists(&paths, "8.4", &php_update_artifact)?;
         let php_current_target = symlink_target(&current_path(&paths, "php", "8.4"))?;
 
@@ -1257,7 +1209,7 @@ fn managed_resource_commands_install_from_saved_manifest_but_cannot_check_after_
         .with_text_error(server_error.clone())
         .with_bytes(&artifact.bytes)
         .with_text_error(server_error);
-    ArtifactManifestCache::new(paths.downloads()).refresh(MANIFEST_URL, &client)?;
+    ArtifactManifestCache::new(paths.downloads()).refresh(AllowCached, MANIFEST_URL, &client)?;
 
     let installed = commands.install(&adapter, TrackSelector::Latest, &client)?;
     assert_debug_snapshot!(installed);
@@ -1476,9 +1428,13 @@ fn redis_update_client(next: &FixtureArtifact) -> Result<ScriptedClient> {
 }
 
 fn php_pair() -> Result<[FixtureArtifact; 2]> {
+    php_artifacts("8.4.8-pv1", "8.4")
+}
+
+fn php_artifacts(version: &str, marker: &str) -> Result<[FixtureArtifact; 2]> {
     Ok([
-        runtime_artifact("php", "8.4.8-pv1", "php 8.4")?,
-        runtime_artifact("frankenphp", "8.4.8-pv1", "frankenphp 8.4")?,
+        runtime_artifact("php", version, &format!("php {marker}"))?,
+        runtime_artifact("frankenphp", version, &format!("frankenphp {marker}"))?,
     ])
 }
 

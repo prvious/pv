@@ -207,35 +207,15 @@ impl DaemonDownloadProgress {
 
     pub(crate) fn manifest_snapshot(
         &self,
+        policy: resources::ManifestPolicy,
         commands: &resources::ManagedResourceCommands,
         client: &dyn resources::ResourceHttpClient,
-    ) -> Result<Arc<resources::ArtifactManifestRefresh>, DaemonError> {
-        self.initialize_manifest_snapshot(commands, client, false)
-    }
-
-    pub(crate) fn latest_manifest_snapshot(
-        &self,
-        commands: &resources::ManagedResourceCommands,
-        client: &dyn resources::ResourceHttpClient,
-    ) -> Result<Arc<resources::ArtifactManifestRefresh>, DaemonError> {
-        self.initialize_manifest_snapshot(commands, client, true)
-    }
-
-    fn initialize_manifest_snapshot(
-        &self,
-        commands: &resources::ManagedResourceCommands,
-        client: &dyn resources::ResourceHttpClient,
-        latest_only: bool,
     ) -> Result<Arc<resources::ArtifactManifestRefresh>, DaemonError> {
         self.manifest_snapshot
             .get_or_init(|| {
-                let result = if latest_only {
-                    commands.latest_manifest_snapshot(client, self)
-                } else {
-                    commands.manifest_snapshot(client, self)
-                };
-
-                result.map(Arc::new)
+                commands
+                    .manifest_snapshot(policy, client, self)
+                    .map(Arc::new)
             })
             .clone()
             .map_err(|error| resources::ManagedResourceCommandError::from(error).into())

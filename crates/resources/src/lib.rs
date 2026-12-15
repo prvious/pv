@@ -20,14 +20,15 @@ pub mod runtime;
 pub mod testing;
 
 pub use allocation::{ResourceAllocationKind, generated_allocation_name};
-pub use cache::{ArtifactManifestCache, ArtifactManifestRefresh, ArtifactManifestSource};
+pub use cache::{
+    ArtifactManifestCache, ArtifactManifestRefresh, ArtifactManifestSource, ManifestPolicy,
+};
 pub use command::{
     COMPOSER_TRACK, InstallBatch, ManagedResourceCommandError, ManagedResourceCommandResult,
-    ManagedResourceCommands, ManagedResourceInstall, ManagedResourceInstallArtifact,
-    ManagedResourceTrack, ManagedResourceUninstallOptions, ManagedResourceUpdate,
-    ManagedResourceUpdateBlocker, ManagedResourceUpdateCheck, ManagedResourceUpdateCheckTrack,
-    ManagedResourceUpdateFailure, ManagedResourceUpdateRevocation, ManagedResourceUpdateStatus,
-    PhpPairInstall, ResolvedInstall,
+    ManagedResourceCommands, ManagedResourceInstall, ManagedResourceTrack,
+    ManagedResourceUninstallOptions, ManagedResourceUpdate, ManagedResourceUpdateBlocker,
+    ManagedResourceUpdateCheck, ManagedResourceUpdateCheckTrack, ManagedResourceUpdateFailure,
+    ManagedResourceUpdateRevocation, ManagedResourceUpdateStatus, PhpPairInstall, ResolvedInstall,
 };
 pub use download::{
     ArtifactDownload, ArtifactDownloader, DOWNLOAD_RETRY_BACKOFF, DownloadProgress,

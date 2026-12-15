@@ -157,13 +157,13 @@ pub(super) fn list(
     let default_track = effective_global_php_default_track(paths, database)?;
     let project_counts = php_project_selection_counts(database, default_track.as_deref())?;
     let rows = tracks.iter().map(|track| {
-        let name = track.track().as_str();
+        let name = track.track.as_str();
         PhpListTrack {
             track: name,
             default: default_track.as_deref() == Some(name),
             projects: project_counts.get(name).copied().unwrap_or(0),
-            version: track.installed_version().as_str(),
-            path: track.current_artifact_path().as_str(),
+            version: track.installed_version.as_str(),
+            path: track.current_artifact_path.as_str(),
         }
     });
     if args.json {

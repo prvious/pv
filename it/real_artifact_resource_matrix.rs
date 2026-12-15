@@ -5,8 +5,8 @@ use camino::Utf8Path;
 use platform::clock::real;
 use pv_fake::real_artifact_manifest_url;
 use resources::{
-    ArtifactManifestCache, ManagedResourceCommands, NoDownloadProgress, ResourceAdapter,
-    TargetPlatform, TrackName, TrackSelector,
+    ArtifactManifestCache, ManagedResourceCommands, ManifestPolicy, NoDownloadProgress,
+    ResourceAdapter, TargetPlatform, TrackName, TrackSelector,
 };
 use state::testing::{project_input, test_home};
 use state::{
@@ -34,8 +34,11 @@ async fn real_artifact_manifest_contains_setup_defaults_for_current_platform() -
     };
     let (_tempdir, paths) = test_home()?;
     let client = resources::UreqResourceHttpClient::new();
-    let refresh =
-        ArtifactManifestCache::new(paths.downloads()).refresh_latest(&manifest_url, &client)?;
+    let refresh = ArtifactManifestCache::new(paths.downloads()).refresh(
+        ManifestPolicy::LatestOnly,
+        &manifest_url,
+        &client,
+    )?;
     let target = TargetPlatform::current()?;
 
     for &(name, version) in SETUP_DEFAULTS {
@@ -45,7 +48,7 @@ async fn real_artifact_manifest_contains_setup_defaults_for_current_platform() -
         let adapter = ResourceAdapter::for_target(name, target)?;
         let track = TrackName::new(version)?;
         refresh
-            .manifest()
+            .manifest
             .select_latest(adapter.resource_name(), &track, target)
             .with_context(|| {
                 format!("manifest is missing setup default {name} track {track} for {target:?}")
