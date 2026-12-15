@@ -1,10 +1,10 @@
 #[cfg(target_os = "macos")]
 use crate::daemon_fixture::JOB_STATUS_WAIT_TIMEOUT;
 use crate::daemon_fixture::{
-    JOB_STATUS_POLL_INTERVAL, REQUEST_LINES_TIMEOUT, job_request, open_request, request_lines,
-    request_lines_from_bytes, seed_foundation_caddy, seed_foundation_caddy_with,
-    start_without_adapters, wait_for_job_scope_status, wait_for_jobs, wait_for_succeeded_job_count,
-    wait_for_succeeded_job_scope,
+    JOB_STATUS_POLL_INTERVAL, REQUEST_LINES_TIMEOUT, job_request, open_request,
+    propagate_after_cleanup, request_lines, request_lines_from_bytes, seed_foundation_caddy,
+    seed_foundation_caddy_with, start_without_adapters, wait_for_finished_job,
+    wait_for_job_scope_status, wait_for_succeeded_job_count, wait_for_succeeded_job_scope,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -1585,20 +1585,6 @@ async fn inspect_open_lock_files(lock_path: &Utf8Path) -> Result<String> {
     ))
 }
 
-fn propagate_after_cleanup<T>(
-    operation_result: Result<T>,
-    cleanup_result: Result<()>,
-) -> Result<T> {
-    match (operation_result, cleanup_result) {
-        (Ok(value), Ok(())) => Ok(value),
-        (Err(operation_error), Ok(())) => Err(operation_error),
-        (Ok(_), Err(cleanup_error)) => Err(cleanup_error),
-        (Err(operation_error), Err(cleanup_error)) => Err(anyhow!(
-            "operation failed: {operation_error:#}; fixture cleanup failed: {cleanup_error:#}"
-        )),
-    }
-}
-
 #[tokio::test]
 async fn system_reconciliation_reconciles_linked_project_env() -> Result<()> {
     let host = crate::host::test_host()?;
@@ -2432,9 +2418,9 @@ async fn wait_for_succeeded_job_id(paths: &PvPaths, id: &str) -> Result<JobRecor
 }
 
 async fn wait_for_job_id_status(paths: &PvPaths, id: &str, status: JobStatus) -> Result<JobRecord> {
-    wait_for_jobs(paths, 1, |job| job.id == id && job.status == status)
-        .await
-        .with_context(|| format!("expected {status:?} job with id {id:?}"))
+    let job = wait_for_finished_job(paths, id).await?;
+    ensure!(job.status == status, "expected {status:?}, got {job:?}");
+    Ok(job)
 }
 
 async fn write_file_after_modified_time_tick(path: &camino::Utf8Path, content: &str) -> Result<()> {

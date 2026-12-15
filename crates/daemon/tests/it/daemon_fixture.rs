@@ -46,6 +46,16 @@ pub(super) async fn start_without_adapters(
     Ok(RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?)
 }
 
+pub(super) fn propagate_after_cleanup<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
+    match (result, cleanup) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(error)) => Err(error),
+        (Err(error), Err(cleanup)) => {
+            Err(error.context(format!("fixture cleanup also failed: {cleanup:#}")))
+        }
+    }
+}
+
 pub(super) async fn wait_for_finished_job(paths: &PvPaths, id: &str) -> Result<JobRecord> {
     wait_for_jobs(paths, 1, |job| {
         job.id == id && job.status != JobStatus::Running

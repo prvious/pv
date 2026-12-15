@@ -559,7 +559,7 @@ mod tests {
 
     use super::enqueue_runtime_recovery_job;
     use super::{REQUEST_LINE_TIMEOUT, handle_startup_task_result, read_request_line};
-    use crate::health::collect_project_tls_health_scopes;
+    use crate::health::collect_project_tls_health;
     use crate::health::{RuntimeRecoveryBackoff, scan_runtime_health};
     use crate::jobs::{BackgroundReconciliationError, ScheduledReconciliation};
     use crate::managed_resources::RuntimeCatalog;
@@ -836,7 +836,7 @@ mod tests {
         let Some(database) = Database::open_read_only(&paths)? else {
             anyhow::bail!("health test database was not created");
         };
-        let scopes = collect_project_tls_health_scopes(&paths, &database)?;
+        let scopes = collect_project_tls_health(&paths, &database.projects()?)?.maintenance_scopes;
         let mut expected_scopes = vec![
             ReconciliationScope::project(expiring_project.id.clone())?,
             ReconciliationScope::project(invalid_project.id.clone())?,
@@ -873,7 +873,11 @@ mod tests {
         let Some(database) = Database::open_read_only(&paths)? else {
             anyhow::bail!("health test database was not created");
         };
-        assert!(collect_project_tls_health_scopes(&paths, &database)?.is_empty());
+        assert!(
+            collect_project_tls_health(&paths, &database.projects()?)?
+                .maintenance_scopes
+                .is_empty()
+        );
         assert!(!state::fs::path_entry_exists(
             &paths.project_tls_certificate(&project.id)
         )?);

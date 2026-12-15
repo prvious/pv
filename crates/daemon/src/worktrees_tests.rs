@@ -629,7 +629,8 @@ fn a_held_worktree_stays_eligible_for_tls_repair() -> Result<()> {
 
     // Its first reconciliation hasn't written TLS files yet, so the health scan retries it.
     let held = database.held_project_ids()?;
-    let scopes = crate::health::collect_project_tls_health_scopes(&fixture.paths, &database)?;
+    let scopes = crate::health::collect_project_tls_health(&fixture.paths, &database.projects()?)?
+        .maintenance_scopes;
 
     let Some(worktree_id) = held.iter().next() else {
         return Err(anyhow!("the worktree isn't held"));

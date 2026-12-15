@@ -1,9 +1,11 @@
 use pv_fs::{file_mode, set_mode};
+use std::future::Future;
 use std::os::unix::fs::MetadataExt;
 
 use crate::catalog_resource;
 use crate::daemon_fixture::{
-    job_request, request_lines, start_without_adapters, wait_for_jobs, wait_for_succeeded_job_scope,
+    job_request, propagate_after_cleanup, request_lines, start_without_adapters,
+    wait_for_job_scope_status, wait_for_jobs,
 };
 use crate::host::{
     link_project, read_dotenv, read_optional_dotenv, served_project_hostname,
@@ -12,6 +14,7 @@ use crate::host::{
 use anyhow::{Context, Result, anyhow};
 use camino::Utf8Path;
 use camino_tempfile::Utf8TempDir;
+use config::ProjectConfigFile;
 use insta::{Settings, assert_debug_snapshot, assert_snapshot};
 use platform::GeneratedLocalCa;
 use platform::clock;
@@ -21,8 +24,8 @@ use serde_json::Value;
 use state::fs::{open_read_file, read_dir_paths, read_to_string};
 use state::testing::{env_context, project_input, relink_input, test_home};
 use state::{
-    Database, JobRecord, LinkProjectInput, PortRequest, ProjectEnvObservedStatus, ProjectMode,
-    ProjectRecord, PvPaths, ResourceAllocationInput, ResourceTrack, StateError,
+    Database, JobRecord, JobStatus, LinkProjectInput, PortRequest, ProjectEnvObservedStatus,
+    ProjectMode, ProjectRecord, PvPaths, ResourceAllocationInput, ResourceTrack, StateError,
 };
 
 #[tokio::test]
@@ -240,7 +243,7 @@ async fn failed_mode_transition_after_preflight_preserves_the_previous_mode() ->
         let job = latest_job(&database, &project)?;
 
         assert!(!lines.is_empty(), "{from_mode:?}");
-        assert_eq!(job.status, state::JobStatus::Failed, "{from_mode:?}");
+        assert_eq!(job.status, JobStatus::Failed, "{from_mode:?}");
         assert_eq!(reconciled.mode, from_mode);
         assert_eq!(
             reconciled.primary_hostname.as_deref(),
@@ -276,7 +279,7 @@ env:
     let job = latest_job(&database, &project)?;
 
     assert!(!lines.is_empty());
-    assert_eq!(job.status, state::JobStatus::Failed);
+    assert_eq!(job.status, JobStatus::Failed);
     assert_eq!(reconciled.mode, ProjectMode::Served);
     assert_eq!(reconciled.php_runtime.track.as_deref(), Some("8.4"));
 
@@ -482,57 +485,80 @@ async fn serving_transition_clears_and_restores_all_dormant_env_entries() -> Res
 }
 
 #[tokio::test]
-async fn daemon_health_tick_replaces_expiring_tls_certificate_without_explicit_reconciliation()
--> Result<()> {
-    let host = crate::host::test_host()?;
-    let clock = platform::clock::install_fake_for_test();
-    let (_tempdir, paths, project) = linked_project(
-        r#"env:
+async fn daemon_health_renews_expiring_tls_even_when_project_config_is_invalid() -> Result<()> {
+    let clock = clock::install_fake_for_test();
+    for invalid in [false, true] {
+        let (_tempdir, paths, project) = linked_project(
+            r#"env:
   VITE_DEV_SERVER_CERT: "${tls.cert}"
   VITE_DEV_SERVER_KEY: "${tls.key}"
 "#,
-    )?;
-    let local_ca = pv_fake::seed_local_ca(&paths)?;
-    let config_modified_at = state::fs::modified_at(&project.config_path)?;
+        )?;
+        let local_ca = pv_fake::seed_local_ca(&paths)?;
+        let hostname = served_project_hostname(&project)?;
+        let expire = || -> Result<String> {
+            write_project_certificate(&paths, &project, &local_ca, 7)?;
+            let (certificate, key) = read_project_tls_files(&paths, &project)?;
+            assert!(!platform::project_certificate_matches(
+                &certificate,
+                &key,
+                hostname,
+                &local_ca.certificate_pem
+            ));
+            if invalid {
+                state::fs::remove_file(&paths.project_tls_private_key(&project.id))?;
+            }
+            Ok(certificate)
+        };
+        let expected_status = if invalid {
+            expire()?;
+            write_fixture(&project.path.join(".env"), "USER_VALUE=kept\n")?;
+            write_project_config(&project, "env: [\n")?;
+            JobStatus::Failed
+        } else {
+            JobStatus::Succeeded
+        };
+        let config_before = read_project_config(&project)?;
+        let modified = state::fs::modified_at(&project.config_path)?;
+        let scope = format!("project:{}", project.id);
+        let job = with_reconciled_daemon(&paths, async {
+            let jobs = Database::open(&paths)?.recent_jobs()?;
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].scope, "system");
 
-    let finished_system_jobs = finished_system_job_count(&paths)?;
-    let daemon = start_without_adapters(&paths, host).await?;
-    wait_for_new_finished_system_job(&paths, finished_system_jobs).await?;
-    let jobs_before_health_tick = Database::open(&paths)?.recent_jobs()?;
-    assert_eq!(jobs_before_health_tick.len(), 1);
-    assert_eq!(jobs_before_health_tick[0].scope, "system");
-    write_project_certificate(&paths, &project, &local_ca, 7)?;
-    let stale_certificate_pem =
-        state::fs::read_to_string(&paths.project_tls_certificate(&project.id))?;
-    clock
-        .advance_when_waiting(&daemon::RUNTIME_HEALTH_SCAN)
+            // Force the health tick to repair the pair even if startup already did.
+            let stale = expire()?;
+            clock
+                .advance_when_waiting(&daemon::RUNTIME_HEALTH_SCAN)
+                .await?;
+            let job = wait_for_job_scope_status(&paths, &scope, expected_status).await?;
+            let (certificate, key) = read_project_tls_files(&paths, &project)?;
+            assert_ne!(certificate, stale);
+            assert_project_certificate_matches(&certificate, &key, hostname, &local_ca);
+            Ok(job)
+        })
         .await?;
-    let job = wait_for_succeeded_job_scope(&paths, &format!("project:{}", project.id)).await?;
-    let (certificate_pem, private_key_pem) = read_project_tls_files(&paths, &project)?;
-    daemon.shutdown().await?;
-
-    assert_eq!(job.scope, format!("project:{}", project.id));
-    assert_ne!(certificate_pem, stale_certificate_pem);
-    assert_project_certificate_matches(
-        &certificate_pem,
-        &private_key_pem,
-        served_project_hostname(&project)?,
-        &local_ca,
-    );
-    assert_eq!(
-        state::fs::modified_at(&project.config_path)?,
-        config_modified_at,
-        "TLS health discovery must not rewrite the Project config"
-    );
-
-    let database = Database::open(&paths)?;
-    let jobs = database.recent_jobs()?;
-    assert_eq!(
-        jobs.iter().filter(|job| job.scope == "system").count(),
-        1,
-        "the health tick should not add another System reconciliation after startup"
-    );
-
+        let database = Database::open(&paths)?;
+        assert_eq!(
+            database
+                .recent_jobs()?
+                .iter()
+                .filter(|job| job.scope == "system")
+                .count(),
+            1
+        );
+        assert_eq!(read_project_config(&project)?, config_before);
+        assert_eq!(state::fs::modified_at(&project.config_path)?, modified);
+        if invalid {
+            let error = ProjectConfigFile::read_from_root(&project.path).unwrap_err();
+            assert_eq!(job.error, Some(format!("Project config error: {error}")));
+            let observed = database
+                .project_env_observed_state(&project.id)?
+                .context("missing Project env observation")?;
+            assert_eq!(observed.status, ProjectEnvObservedStatus::Failed);
+            assert_eq!(read_dotenv(&project)?, "USER_VALUE=kept\n");
+        }
+    }
     Ok(())
 }
 
@@ -792,7 +818,7 @@ async fn project_env_reconciliation_persists_default_php_track_when_config_omits
         let resolved = database.require_project(&project.id)?;
         assert_eq!(resolved.php_runtime.track.as_deref(), Some("8.0"));
         let job = latest_job(&database, &project)?;
-        assert_eq!(job.status, state::JobStatus::Succeeded);
+        assert_eq!(job.status, JobStatus::Succeeded);
     }
 
     Ok(())
@@ -1063,89 +1089,6 @@ async fn invalid_config_failure_rolls_back_resource_state_mutations() -> Result<
 }
 
 #[tokio::test]
-async fn malformed_config_with_existing_tls_is_renewed_by_daemon_health() -> Result<()> {
-    let host = crate::host::test_host()?;
-    let clock = platform::clock::install_fake_for_test();
-    let (_tempdir, paths, project) = linked_project(
-        r#"env:
-  VITE_DEV_SERVER_KEY: "${tls.key}"
-  VITE_DEV_SERVER_CERT: "${tls.cert}"
-"#,
-    )?;
-    let local_ca = pv_fake::seed_local_ca(&paths)?;
-    write_project_certificate(&paths, &project, &local_ca, 7)?;
-    let (certificate_before, private_key_before) = read_project_tls_files(&paths, &project)?;
-    assert!(!platform::project_certificate_matches(
-        &certificate_before,
-        &private_key_before,
-        served_project_hostname(&project)?,
-        &local_ca.certificate_pem,
-    ));
-    state::fs::remove_file(&paths.project_tls_private_key(&project.id))?;
-    write_fixture(&project.path.join(".env"), "USER_VALUE=kept\n")?;
-    let dotenv_before = read_dotenv(&project)?;
-    let malformed_config = "env: [\n";
-    write_project_config(&project, malformed_config)?;
-    let config_before = read_project_config(&project)?;
-    let config_error = match config::ProjectConfigFile::read_from_root(&project.path) {
-        Ok(_) => return Err(anyhow!("malformed config should remain invalid")),
-        Err(error) => error.to_string(),
-    };
-
-    let finished_system_jobs = finished_system_job_count(&paths)?;
-    let daemon = start_without_adapters(&paths, host).await?;
-    wait_for_new_finished_system_job(&paths, finished_system_jobs).await?;
-    write_project_certificate(&paths, &project, &local_ca, 7)?;
-    state::fs::remove_file(&paths.project_tls_private_key(&project.id))?;
-    clock
-        .advance_when_waiting(&daemon::RUNTIME_HEALTH_SCAN)
-        .await?;
-    let mut failed_job = None;
-    for _attempt in 0..50 {
-        let certificate_exists =
-            state::fs::path_entry_exists(&paths.project_tls_certificate(&project.id))?;
-        let private_key_exists =
-            state::fs::path_entry_exists(&paths.project_tls_private_key(&project.id))?;
-        if certificate_exists && private_key_exists {
-            let (certificate, private_key) = read_project_tls_files(&paths, &project)?;
-            let renewed = platform::project_certificate_matches(
-                &certificate,
-                &private_key,
-                served_project_hostname(&project)?,
-                &local_ca.certificate_pem,
-            );
-            let database = Database::open(&paths)?;
-            if renewed
-                && let Some(job) = database.recent_jobs()?.into_iter().find(|job| {
-                    job.scope == format!("project:{}", project.id)
-                        && job.status == state::JobStatus::Failed
-                })
-            {
-                failed_job = Some(job);
-                break;
-            }
-        }
-        clock::poll(std::time::Duration::from_millis(20)).await;
-    }
-    daemon.shutdown().await?;
-
-    let database = Database::open(&paths)?;
-    let job = failed_job.ok_or_else(|| anyhow!("daemon health did not renew and fail Project"))?;
-    let observed = database
-        .project_env_observed_state(&project.id)?
-        .ok_or_else(|| anyhow!("missing Project env observation"))?;
-
-    assert_eq!(job.status, state::JobStatus::Failed);
-    let expected_error = format!("Project config error: {config_error}");
-    assert_eq!(job.error.as_deref(), Some(expected_error.as_str()));
-    assert_eq!(observed.status, ProjectEnvObservedStatus::Failed);
-    assert_eq!(read_dotenv(&project)?, dotenv_before);
-    assert_eq!(read_project_config(&project)?, config_before);
-
-    Ok(())
-}
-
-#[tokio::test]
 async fn unmapped_project_keeps_existing_dotenv() -> Result<()> {
     for (snapshot, existing) in [
         (
@@ -1307,50 +1250,30 @@ async fn run_project_reconciliation(
     paths: &PvPaths,
     project: &ProjectRecord,
 ) -> Result<Vec<Value>> {
-    let host = crate::host::test_host()?;
-    let finished_system_jobs = finished_system_job_count(paths)?;
-    let daemon = start_without_adapters(paths, host).await?;
-    let result = async {
-        wait_for_new_finished_system_job(paths, finished_system_jobs).await?;
-        request_lines(
-            paths,
-            job_request("reconcile", &format!("project:{}", project.id)),
-        )
-        .await
-    }
-    .await;
-    let cleanup = daemon.shutdown().await;
-    match (result, cleanup) {
-        (Err(error), Err(cleanup)) => {
-            Err(error.context(format!("daemon shutdown also failed: {cleanup:#}")))
-        }
-        (Err(error), _) => Err(error),
-        (Ok(_), Err(error)) => Err(error.into()),
-        (Ok(lines), Ok(())) => Ok(lines),
-    }
+    let request = job_request("reconcile", &format!("project:{}", project.id));
+    with_reconciled_daemon(paths, request_lines(paths, request)).await
 }
 
-fn finished_system_job(job: &JobRecord) -> bool {
-    job.scope == "system"
-        && matches!(
-            job.status,
-            state::JobStatus::Succeeded | state::JobStatus::Failed
-        )
-}
-
-fn finished_system_job_count(paths: &PvPaths) -> Result<usize> {
-    Ok(Database::open(paths)?
+async fn with_reconciled_daemon<T>(
+    paths: &PvPaths,
+    checks: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let finished_system_job =
+        |job: &JobRecord| job.scope == "system" && job.status != JobStatus::Running;
+    let previous = Database::open(paths)?
         .recent_jobs()?
         .into_iter()
         .filter(finished_system_job)
-        .count())
-}
-
-async fn wait_for_new_finished_system_job(paths: &PvPaths, existing_count: usize) -> Result<()> {
-    wait_for_jobs(paths, existing_count + 1, finished_system_job)
-        .await
-        .context("new finished startup System job was not recorded")?;
-    Ok(())
+        .count();
+    let daemon = start_without_adapters(paths, crate::host::test_host()?).await?;
+    let result = async {
+        wait_for_jobs(paths, previous + 1, finished_system_job)
+            .await
+            .context("new finished startup System job was not recorded")?;
+        checks.await
+    }
+    .await;
+    propagate_after_cleanup(result, daemon.shutdown().await.map_err(Into::into))
 }
 
 fn link_resource_only_project(
