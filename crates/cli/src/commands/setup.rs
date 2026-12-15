@@ -95,35 +95,29 @@ pub(crate) fn setup(
     {
         return Ok(ExitCode::FAILURE);
     }
-    let mut replay_error = None;
+    let mut replay = Ok(());
     if edit_shell_integration(Some(&args), environment, &paths, streams)? != ExitCode::SUCCESS {
         return Ok(ExitCode::FAILURE);
     }
-    if !run_required_step(
-        "DNS resolver setup",
-        streams,
-        &mut replay_error,
-        |streams| dns::configure(environment, streams),
-    )? {
+    if !run_required_step("DNS resolver setup", streams, &mut replay, |streams| {
+        dns::configure(environment, streams)
+    })? {
         return Ok(ExitCode::FAILURE);
     }
-    if !run_required_step("port setup", streams, &mut replay_error, |streams| {
+    if !run_required_step("port setup", streams, &mut replay, |streams| {
         ensure_low_ports(environment, &paths, streams)
     })? {
         return Ok(ExitCode::FAILURE);
     }
-    if !run_required_step("CA trust setup", streams, &mut replay_error, |streams| {
+    if !run_required_step("CA trust setup", streams, &mut replay, |streams| {
         ca::trust(environment, streams)
     })? {
         return Ok(ExitCode::FAILURE);
     }
     let has_php_default = record_setup_defaults(&paths, &plan)?;
-    if !run_required_step(
-        "daemon registration",
-        streams,
-        &mut replay_error,
-        |streams| daemon_command::start(environment, streams, daemon_command::StartReason::Setup),
-    )? {
+    if !run_required_step("daemon registration", streams, &mut replay, |streams| {
+        daemon_command::start(environment, streams, daemon_command::StartReason::Setup)
+    })? {
         return Ok(ExitCode::FAILURE);
     }
     let mut progress = DownloadProgressRenderer::with_output(&mut streams.err);
@@ -161,15 +155,11 @@ pub(crate) fn setup(
         }
         output.follow_up("PV setup completed core integrations; rerun `pv setup` after fixing the default Managed Resource manifest.")?;
         output.flow_end(Mark::Failure, "PV setup incomplete")?;
-        if let Some(error) = replay_error {
-            return Err(error.into());
-        }
+        replay?;
 
         return Ok(ExitCode::FAILURE);
     }
-    if let Some(error) = replay_error {
-        return Err(error.into());
-    }
+    replay?;
     output.flow_end(Mark::Done, "PV setup complete")?;
 
     Ok(ExitCode::SUCCESS)
@@ -290,18 +280,15 @@ pub(crate) fn uninstall(
         .flow_start("uninstall", "PV uninstall", Some(subtitle))?;
 
     let _helper_lifecycle_lock = state::HelperLifecycleLock::acquire(&paths)?;
-    let mut replay_error = None;
-    if !run_required_step("daemon removal", streams, &mut replay_error, |streams| {
+    let mut replay = Ok(());
+    if !run_required_step("daemon removal", streams, &mut replay, |streams| {
         daemon_command::disable(environment, streams)
     })? {
         return Ok(ExitCode::FAILURE);
     }
-    if !run_required_step(
-        "DNS resolver removal",
-        streams,
-        &mut replay_error,
-        |streams| dns::remove(environment, streams),
-    )? {
+    if !run_required_step("DNS resolver removal", streams, &mut replay, |streams| {
+        dns::remove(environment, streams)
+    })? {
         return Ok(ExitCode::FAILURE);
     }
     // The daemon that listened on the DNS port is stopped by now, so the port can go.
@@ -311,20 +298,15 @@ pub(crate) fn uninstall(
     if !matches!(
         environment.inspect_unprivileged_ports(),
         platform::UnprivilegedPortsState::Missing
-    ) && !run_required_step(
-        "port setting removal",
-        streams,
-        &mut replay_error,
-        |streams| {
-            environment.remove_unprivileged_ports()?;
-            streams.out.success("Removed PV's port setting")?;
-            Ok(ExitCode::SUCCESS)
-        },
-    )? {
+    ) && !run_required_step("port setting removal", streams, &mut replay, |streams| {
+        environment.remove_unprivileged_ports()?;
+        streams.out.success("Removed PV's port setting")?;
+        Ok(ExitCode::SUCCESS)
+    })? {
         return Ok(ExitCode::FAILURE);
     }
     // CA removal also cleans up macOS OpenSSL trust, so keep the helper available for it.
-    if !run_required_step("CA trust removal", streams, &mut replay_error, |streams| {
+    if !run_required_step("CA trust removal", streams, &mut replay, |streams| {
         ca::untrust_for_uninstall(environment, streams)
     })? {
         return Ok(ExitCode::FAILURE);
@@ -347,7 +329,7 @@ pub(crate) fn uninstall(
         return Ok(ExitCode::FAILURE);
     }
 
-    run_required_step("PV state removal", streams, &mut replay_error, |streams| {
+    run_required_step("PV state removal", streams, &mut replay, |streams| {
         if args.prune {
             prune_state(&paths, streams)?;
         } else {
@@ -357,19 +339,12 @@ pub(crate) fn uninstall(
         Ok(ExitCode::SUCCESS)
     })?;
 
-    if let Some(error) = replay_error {
-        return Err(error.into());
-    }
+    replay?;
     streams.out.flow_end(Mark::Done, "PV uninstall complete")?;
 
     Ok(ExitCode::SUCCESS)
 }
 
-/// Runs one required setup or uninstall step. A terminal stderr shows a
-/// spinner while it runs. Decorated stdout then places its rows under a title
-/// marked with the outcome and closes a failed flow with the stop line. Plain
-/// stdout streams rows as they happen and writes the stop line for a failing
-/// exit code. A step that needs sudo or a prompt must not run here.
 /// Makes sure the Gateway can have ports 80 and 443: no other program holds them, and on Linux
 /// the kernel lets PV open them.
 fn ensure_low_ports(
@@ -436,73 +411,66 @@ fn ensure_low_ports(
     Ok(ExitCode::SUCCESS)
 }
 
+/// Only non-interactive steps can buffer their output until the result is known.
+/// A failure to display a successful step is reported after the remaining steps run.
 fn run_required_step(
     label: &str,
     streams: &mut Streams<'_>,
-    replay_error: &mut Option<io::Error>,
+    replay: &mut io::Result<()>,
     command: impl FnOnce(&mut Streams<'_>) -> Result<ExitCode, ExecuteError>,
 ) -> Result<bool, ExecuteError> {
-    let active_label = match label {
-        "port setup" => "Getting ports 80 and 443",
-        "CA trust setup" => "Trust local HTTPS certificates",
-        "daemon registration" => "Start PV at login",
-        _ => label,
+    let (active, done) = match label {
+        "DNS resolver setup" => (label, ".test domains configured"),
+        "port setup" => ("Getting ports 80 and 443", "Ports 80 and 443 ready"),
+        "CA trust setup" => (
+            "Trust local HTTPS certificates",
+            "Local HTTPS certificates trusted",
+        ),
+        "daemon registration" => ("Start PV at login", "PV starts at login"),
+        _ => (label, label),
     };
-    let spinner = step_spinner(&streams.err, active_label);
-    if !streams.out.surface.decorated {
-        let result = command(streams);
-        spinner.finish_and_clear();
-        if matches!(&result, Ok(exit_code) if *exit_code == ExitCode::SUCCESS) {
-            return Ok(true);
-        }
-        let stopped = streams.out.line(&format!("PV stopped during {label}."));
-        let _exit_code = result?;
-        stopped?;
-
-        return Ok(false);
-    }
-
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let result = streams.capture(&mut out, &mut err, command);
+    let spinner = step_spinner(&streams.err, active);
+    let decorated = streams.out.surface.decorated;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let result = if decorated {
+        streams.capture(&mut out, &mut err, command)
+    } else {
+        command(streams)
+    };
     spinner.finish_and_clear();
-    let succeeded = matches!(result, Ok(exit_code) if exit_code == ExitCode::SUCCESS);
-    let mark = if succeeded {
-        Mark::Success
+
+    let succeeded = matches!(result, Ok(ExitCode::SUCCESS));
+    let displayed = if decorated {
+        let (mark, title) = if succeeded {
+            (Mark::Success, done)
+        } else {
+            (Mark::Failure, label)
+        };
+        streams
+            .out
+            .flow_step(mark, title)
+            .and_then(|()| streams.out.writer().write_all(&out))
+            .and_then(|()| streams.err.writer().write_all(&err))
     } else {
-        Mark::Failure
+        Ok(())
     };
-    let displayed_label = if succeeded {
-        match label {
-            "DNS resolver setup" => ".test domains configured",
-            "port setup" => "Ports 80 and 443 ready",
-            "CA trust setup" => "Local HTTPS certificates trusted",
-            "daemon registration" => "PV starts at login",
-            _ => label,
-        }
-    } else {
-        label
-    };
-    // The step's own error outranks a failure to replay its rows.
-    let replayed = streams
-        .out
-        .flow_step(mark, displayed_label)
-        .and_then(|()| streams.out.writer().write_all(&out))
-        .and_then(|()| streams.err.writer().write_all(&err));
     if succeeded {
-        // A display failure cannot undo the completed step or skip later work.
-        if let Err(error) = replayed {
-            replay_error.get_or_insert(error);
+        if replay.is_ok() {
+            *replay = displayed;
         }
         return Ok(true);
     }
-    let stopped = streams
-        .out
-        .flow_end(Mark::Failure, format!("PV stopped during {label}."));
-    let _exit_code = result?;
-    replayed?;
-    stopped?;
 
+    let message = format!("PV stopped during {label}.");
+    let stopped = if decorated {
+        streams.out.flow_end(Mark::Failure, message)
+    } else {
+        streams.out.line(&message)
+    };
+    // The step's own error outranks a failure to replay its rows.
+    let _exit_code = result?;
+    displayed?;
+    stopped?;
     Ok(false)
 }
 

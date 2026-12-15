@@ -10,8 +10,8 @@ use camino::Utf8Path;
 use platform::{GatewayListenerError, GatewayListenerSource, GatewayListeners};
 #[cfg(target_os = "macos")]
 use platform::{
-    NativeSystemTrustInspector, OPENSSL_CA_DIRECTORY, PlatformError, PrivilegedHelperClient,
-    SystemTrustInspector, openssl_ca_subject_hash,
+    KeychainCertificate, NativeSystemTrustInspector, OPENSSL_CA_DIRECTORY, PlatformError,
+    PrivilegedHelperClient, openssl_ca_subject_hash,
 };
 
 use crate::DaemonError;
@@ -39,7 +39,8 @@ impl HostIntegration {
 
 /// The macOS trust sources used by the OpenSSL health check.
 #[cfg(target_os = "macos")]
-pub trait OpenSslCaHost: SystemTrustInspector + std::fmt::Debug + Send + Sync {
+pub trait OpenSslCaHost: std::fmt::Debug + Send + Sync {
+    fn trusted_certificates(&self) -> Result<Vec<KeychainCertificate>, PlatformError>;
     fn directory(&self) -> &Utf8Path;
     fn subject_hash(&self, certificate: &Utf8Path) -> Result<String, PlatformError> {
         openssl_ca_subject_hash(certificate)
@@ -49,6 +50,10 @@ pub trait OpenSslCaHost: SystemTrustInspector + std::fmt::Debug + Send + Sync {
 
 #[cfg(target_os = "macos")]
 impl OpenSslCaHost for NativeSystemTrustInspector {
+    fn trusted_certificates(&self) -> Result<Vec<KeychainCertificate>, PlatformError> {
+        platform::trusted_ca_certificates()
+    }
+
     fn directory(&self) -> &Utf8Path {
         Utf8Path::new(OPENSSL_CA_DIRECTORY)
     }

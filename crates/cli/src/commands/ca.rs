@@ -227,8 +227,9 @@ fn untrust_without_local_ca(
     streams: &mut Streams<'_>,
 ) -> Result<ExitCode, ExecuteError> {
     let system_store = SYSTEM_STORE_LABEL;
-    let fingerprints =
-        platform::trusted_pv_ca_fingerprints(&EnvironmentTrustInspector(environment));
+    let fingerprints = environment
+        .trusted_ca_certificates()
+        .map(platform::trusted_pv_ca_fingerprints);
     #[cfg(target_os = "macos")]
     if fingerprints.as_ref().map_or(true, Vec::is_empty) {
         remove_openssl_ca_if_needed(environment, paths, None)?;
@@ -313,17 +314,7 @@ pub(crate) fn trust_state(
     environment: &impl Environment,
     metadata: Option<&LocalCaMetadata>,
 ) -> TrustDomainState {
-    platform::inspect_system_ca_trust(metadata, &EnvironmentTrustInspector(environment))
-}
-
-struct EnvironmentTrustInspector<'environment, E>(&'environment E);
-
-impl<E: Environment> platform::SystemTrustInspector for EnvironmentTrustInspector<'_, E> {
-    fn trusted_certificates(
-        &self,
-    ) -> Result<Vec<platform::KeychainCertificate>, platform::PlatformError> {
-        self.0.trusted_ca_certificates()
-    }
+    platform::inspect_system_ca_trust(metadata, || environment.trusted_ca_certificates())
 }
 
 #[cfg(target_os = "macos")]

@@ -1,5 +1,6 @@
 #![cfg(target_os = "macos")]
 
+use std::cell::RefCell;
 use std::ffi::OsString;
 use std::fs::Permissions;
 use std::io::{self, Write};
@@ -7,7 +8,6 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Mutex, MutexGuard};
 
 use crate::support::daemon_fixture::run_with_daemon_fixture;
 use crate::support::prompts::{ScriptedPrompts, Step};
@@ -15,7 +15,7 @@ use crate::support::{
     RunOutput, TestCommand, run_pv, seed_rotated_openssl_ca, tempdir_settings, trust_certificate,
 };
 use camino::{Utf8Path, Utf8PathBuf};
-use camino_tempfile::tempdir;
+use camino_tempfile::{Utf8TempDir, tempdir};
 use cli::{Answer, Environment, Prompt, run_with_environment};
 use insta::{assert_debug_snapshot, assert_snapshot};
 use platform::{
@@ -42,8 +42,7 @@ use crate::support::runtime::{ForeignMonitorRecord, RuntimeFixture, gateway_spec
 #[test]
 fn uninstall_stops_live_runtime_before_removing_files() -> anyhow::Result<()> {
     for arguments in [&["uninstall"][..], &["uninstall", "--prune", "--force"][..]] {
-        let tempdir = tempdir()?;
-        let fixture = Fixture::new(tempdir.path());
+        let fixture = Fixture::new()?;
         seed_uninstall_files(&fixture.paths)?;
         let mut runtime = RuntimeFixture::start(&fixture.paths, gateway_spec(&fixture.paths))?;
         let pid = runtime.pid()?;
@@ -66,8 +65,7 @@ fn disable_and_prune_preserve_postgres_data_when_shutdown_is_unproven() -> anyho
         &["uninstall", "--prune", "--force"][..],
     ];
     for has_postmaster_lock in [true, false] {
-        let tempdir = tempdir()?;
-        let fixture = Fixture::new(tempdir.path());
+        let fixture = Fixture::new()?;
         let data = fixture.paths.resource_data_dir("postgres", "18");
         let lock = data.join("postmaster.pid");
         let database_file = data.join("PG_VERSION");
@@ -120,8 +118,7 @@ fn disable_and_prune_preserve_postgres_data_when_shutdown_is_unproven() -> anyho
 #[test]
 fn uninstall_keeps_recovery_files_when_runtime_identity_is_unproven() -> anyhow::Result<()> {
     for arguments in [&["uninstall"][..], &["uninstall", "--prune", "--force"][..]] {
-        let tempdir = tempdir()?;
-        let fixture = Fixture::new(tempdir.path());
+        let fixture = Fixture::new()?;
         seed_uninstall_files(&fixture.paths)?;
         let mut runtime = RuntimeFixture::start(&fixture.paths, gateway_spec(&fixture.paths))?;
         let monitor_record = ForeignMonitorRecord::write(&fixture.paths, "gateway")?;
@@ -143,79 +140,86 @@ fn uninstall_keeps_recovery_files_when_runtime_identity_is_unproven() -> anyhow:
 
 #[derive(Debug)]
 struct Fixture {
+    tempdir: Utf8TempDir,
     paths: PvPaths,
-    current_dir: Utf8PathBuf,
     current_exe: Utf8PathBuf,
     daemon_registration_path: Utf8PathBuf,
     system_resolver_path: Utf8PathBuf,
     openssl_ca_directory: Utf8PathBuf,
     shell: Option<OsString>,
-    certificates: Mutex<Vec<KeychainCertificate>>,
-    operations: Mutex<Vec<String>>,
+    certificates: RefCell<Vec<KeychainCertificate>>,
+    operations: RefCell<Vec<String>>,
     client: ScriptedClient,
-    helper_status: Mutex<Option<PrivilegedHelperStatus>>,
-    helper_cleanup_warning: Mutex<Option<String>>,
-    terminal_width: Mutex<Option<usize>>,
-    terminal_surfaces: Mutex<Option<(bool, bool)>>,
-    prompts: Mutex<Option<ScriptedPrompts>>,
+    helper_status: RefCell<Option<PrivilegedHelperStatus>>,
+    terminals: (bool, bool),
+    prompts: Option<ScriptedPrompts>,
 }
 
 impl Fixture {
-    fn new(root: &Utf8Path) -> Self {
-        Self {
+    fn new() -> anyhow::Result<Self> {
+        let tempdir = tempdir()?;
+        let root = tempdir.path();
+        Ok(Self {
             paths: PvPaths::for_home(root.join("home")),
-            current_dir: root.join("work"),
             current_exe: root.join("bin/pv"),
             daemon_registration_path: root.join("Library/LaunchAgents/com.prvious.pv.daemon.plist"),
             system_resolver_path: root.join("etc/resolver/test"),
             openssl_ca_directory: root.join("home/etc/ssl/certs"),
             shell: None,
-            certificates: Mutex::new(Vec::new()),
-            operations: Mutex::new(Vec::new()),
+            certificates: RefCell::new(Vec::new()),
+            operations: RefCell::new(Vec::new()),
             client: ScriptedClient::default(),
-            helper_status: Mutex::new(Some(PrivilegedHelperStatus {
+            helper_status: RefCell::new(Some(PrivilegedHelperStatus {
                 version: PRIVILEGED_HELPER_VERSION.to_string(),
                 protocol_version: HELPER_PROTOCOL_VERSION,
                 owner_uid: 501,
             })),
-            helper_cleanup_warning: Mutex::new(None),
-            terminal_width: Mutex::new(None),
-            terminal_surfaces: Mutex::new(None),
-            prompts: Mutex::new(None),
-        }
+            terminals: (false, false),
+            prompts: None,
+            tempdir,
+        })
     }
 
-    fn new_with_shell(root: &Utf8Path, shell: &str) -> Self {
-        Self {
-            shell: Some(shell.into()),
-            ..Self::new(root)
-        }
+    fn online() -> anyhow::Result<Self> {
+        let fixture = Self::new()?;
+        seed_setup_manifest(&fixture)?;
+        script_setup_manifest(&fixture);
+        Ok(fixture)
+    }
+
+    fn snapshot(&self, assertion: impl FnOnce()) {
+        let mut settings = tempdir_settings(self.tempdir.path());
+        settings.add_filter(r"[a-f0-9]{64}", "<fingerprint>");
+        settings.add_filter(
+            r"DNS resolver port: [0-9]+",
+            "DNS resolver port: <dns-port>",
+        );
+        settings.add_filter(r"on port [0-9]+", "on port <dns-port>");
+        settings.add_filter(
+            r"\.zprofile\.[0-9]+\.pv\.bak",
+            ".zprofile.<timestamp>.pv.bak",
+        );
+        settings.bind(assertion);
+    }
+
+    fn record(&self, operation: impl Into<String>) {
+        self.operations.borrow_mut().push(operation.into());
     }
 
     fn operations(&self) -> Vec<String> {
-        lock(&self.operations).clone()
+        self.operations.borrow().clone()
     }
 
     fn certificates(&self) -> Vec<KeychainCertificate> {
-        lock(&self.certificates).clone()
-    }
-
-    fn set_helper_missing(&self) {
-        *lock(&self.helper_status) = None;
-    }
-
-    fn set_terminal_surfaces(&self, stdout: bool, stderr: bool, width: usize) {
-        *lock(&self.terminal_surfaces) = Some((stdout, stderr));
-        *lock(&self.terminal_width) = Some(width);
+        self.certificates.borrow().clone()
     }
 }
 
 impl Environment for Fixture {
     fn var_os(&self, key: &str) -> Option<OsString> {
-        if key == "SHELL" {
-            self.shell.clone()
-        } else {
-            None
+        match key {
+            "SHELL" => self.shell.clone(),
+            _ => None,
         }
     }
 
@@ -224,7 +228,7 @@ impl Environment for Fixture {
     }
 
     fn current_dir(&self) -> io::Result<PathBuf> {
-        Ok(self.current_dir.clone().into_std_path_buf())
+        Ok(self.tempdir.path().join("work").into_std_path_buf())
     }
 
     fn current_exe(&self) -> io::Result<PathBuf> {
@@ -232,29 +236,24 @@ impl Environment for Fixture {
     }
 
     fn stdout_is_terminal(&self) -> bool {
-        (*lock(&self.terminal_surfaces)).map_or_else(
-            || lock(&self.terminal_width).is_some(),
-            |(stdout, _)| stdout,
-        )
+        self.terminals.0
     }
 
     fn stderr_is_terminal(&self) -> bool {
-        (*lock(&self.terminal_surfaces)).map_or_else(
-            || lock(&self.terminal_width).is_some(),
-            |(_, stderr)| stderr,
-        )
+        self.terminals.1
     }
 
     fn terminal_width(&self) -> Option<usize> {
-        *lock(&self.terminal_width)
+        // Keep the length of the temporary directory from affecting line wrapping.
+        self.stdout_is_terminal().then_some(200)
     }
 
     fn stdin_is_terminal(&self) -> bool {
-        lock(&self.prompts).is_some()
+        self.prompts.is_some()
     }
 
     fn prompt(&self, prompt: &Prompt<'_>) -> io::Result<Answer> {
-        lock(&self.prompts)
+        self.prompts
             .as_ref()
             .ok_or_else(|| io::Error::other("prompts are not scripted"))?
             .ask(prompt)
@@ -266,7 +265,7 @@ impl Environment for Fixture {
         _args: &[String],
         _env: &[(OsString, OsString)],
     ) -> io::Result<ExitCode> {
-        lock(&self.operations).push(format!("exec {}", program.display()));
+        self.record(format!("exec {}", program.display()));
         Ok(ExitCode::SUCCESS)
     }
 
@@ -278,19 +277,19 @@ impl Environment for Fixture {
         &self,
         plist_path: &Utf8Path,
     ) -> Result<(), platform::PlatformError> {
-        lock(&self.operations).push(format!("bootstrap {plist_path}"));
+        self.record(format!("bootstrap {plist_path}"));
 
         Ok(())
     }
 
     fn stop_daemon_registration(&self) -> Result<(), platform::PlatformError> {
-        lock(&self.operations).push(format!("bootout {DAEMON_REGISTRATION_LABEL}"));
+        self.record(format!("bootout {DAEMON_REGISTRATION_LABEL}"));
 
         Ok(())
     }
 
     fn restart_daemon_registration(&self) -> Result<(), platform::PlatformError> {
-        lock(&self.operations).push(format!("kickstart {DAEMON_REGISTRATION_LABEL}"));
+        self.record(format!("kickstart {DAEMON_REGISTRATION_LABEL}"));
 
         Ok(())
     }
@@ -305,14 +304,14 @@ impl Environment for Fixture {
             &ResolverConfig::new(port).render(),
         )
         .map_err(|error| platform::PlatformError::SystemIntegration(error.to_string()))?;
-        lock(&self.operations).push("apply resolver".to_owned());
+        self.record("apply resolver");
         Ok(())
     }
 
     fn remove_system_resolver(&self) -> Result<(), platform::PlatformError> {
         state::fs::remove_file_if_exists(&self.system_resolver_path)
             .map_err(|error| platform::PlatformError::SystemIntegration(error.to_string()))?;
-        lock(&self.operations).push("remove resolver".to_owned());
+        self.record("remove resolver");
         Ok(())
     }
 
@@ -330,12 +329,12 @@ impl Environment for Fixture {
     }
 
     fn trusted_ca_certificates(&self) -> Result<Vec<KeychainCertificate>, platform::PlatformError> {
-        Ok(lock(&self.certificates).clone())
+        Ok(self.certificates.borrow().clone())
     }
 
     fn trust_system_ca(&self, certificate_path: &Utf8Path) -> Result<(), platform::PlatformError> {
-        let operation = trust_certificate(&mut lock(&self.certificates), certificate_path)?;
-        lock(&self.operations).push(operation);
+        let operation = trust_certificate(&mut self.certificates.borrow_mut(), certificate_path)?;
+        self.record(operation);
         Ok(())
     }
 
@@ -356,15 +355,17 @@ impl Environment for Fixture {
 
     fn untrust_system_ca(&self, fingerprint: &str) -> Result<(), platform::PlatformError> {
         self.remove_openssl_ca()?;
-        lock(&self.certificates)
+        self.certificates
+            .borrow_mut()
             .retain(|certificate| certificate.metadata.fingerprint != fingerprint);
-        lock(&self.operations).push(format!("untrust {fingerprint}"));
+        self.record(format!("untrust {fingerprint}"));
 
         Ok(())
     }
 
     fn privileged_helper_status(&self) -> Result<PrivilegedHelperStatus, platform::PlatformError> {
-        lock(&self.helper_status)
+        self.helper_status
+            .borrow()
             .clone()
             .ok_or(platform::PlatformError::PrivilegedHelperUnavailable)
     }
@@ -382,22 +383,17 @@ impl Environment for Fixture {
             protocol_version,
             owner_uid: 501,
         };
-        *lock(&self.helper_status) = Some(status.clone());
-        lock(&self.operations).push(format!(
+        *self.helper_status.borrow_mut() = Some(status.clone());
+        self.record(format!(
             "install helper {candidate_path} prepared {prepared_directory} version {helper_version} protocol {protocol_version} sha256 {expected_sha256}"
         ));
 
-        let mut outcome = platform::PrivilegedHelperInstallOutcome::successful(status);
-        if let Some(warning) = lock(&self.helper_cleanup_warning).take() {
-            outcome = outcome.with_cleanup_warning(warning);
-        }
-
-        Ok(outcome)
+        Ok(platform::PrivilegedHelperInstallOutcome::successful(status))
     }
 
     fn remove_privileged_helper(&self) -> Result<(), platform::PlatformError> {
-        *lock(&self.helper_status) = None;
-        lock(&self.operations).push("remove helper".to_string());
+        *self.helper_status.borrow_mut() = None;
+        self.record("remove helper");
 
         Ok(())
     }
@@ -414,8 +410,7 @@ impl Environment for Fixture {
 #[test]
 fn setup_no_path_configures_system_integrations_and_waits_for_reconciliation() -> anyhow::Result<()>
 {
-    let tempdir = tempdir()?;
-    let fixture = Fixture::new(tempdir.path());
+    let fixture = Fixture::new()?;
     seed_bundled_helper_metadata(&fixture)?;
     script_setup_manifest(&fixture);
 
@@ -431,11 +426,8 @@ fn setup_no_path_configures_system_integrations_and_waits_for_reconciliation() -
     let parsed_resolver = ResolverConfig::parse(&system_resolver);
     let parsed_launch_agent = DaemonRegistrationConfig::parse(&launch_agent);
 
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(!output.stderr.contains("error:"));
     assert_eq!(parsed_resolver.map(|config| config.port), dns_port);
     assert_eq!(fixture.certificates().len(), 1);
-    assert!(output.stdout.contains("PV setup complete"));
     // The manifest is fetched and the default tracks are recorded before reconciliation.
     assert_eq!(fixture.client.text_request_count(), 1);
     assert!(
@@ -459,7 +451,7 @@ fn setup_no_path_configures_system_integrations_and_waits_for_reconciliation() -
         );
     }
 
-    with_normalized_tempdir(tempdir.path(), || {
+    fixture.snapshot(|| {
         assert_debug_snapshot!((
             output,
             parsed_launch_agent,
@@ -488,8 +480,7 @@ fn assert_setup_preserves_resource_intent(
     selected_php: Option<&str>,
     expected_php: &str,
 ) -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let fixture = Fixture::new(tempdir.path());
+    let fixture = Fixture::new()?;
     seed_bundled_helper_metadata(&fixture)?;
     let setup = |manifest| -> anyhow::Result<()> {
         fixture.client.queue_text(Ok(manifest));
@@ -598,8 +589,7 @@ fn assert_setup_preserves_resource_intent(
 
 #[test]
 fn setup_saves_the_older_php_track_only_after_its_pair_is_installed() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let fixture = Fixture::new(tempdir.path());
+    let fixture = Fixture::new()?;
     seed_bundled_helper_metadata(&fixture)?;
     let mut database = Database::open(&fixture.paths)?;
     for resource in ["php", "frankenphp"] {
@@ -642,13 +632,15 @@ fn setup_saves_the_older_php_track_only_after_its_pair_is_installed() -> anyhow:
 
 fn setup_installing_php(fixture: &Fixture, track: &str) -> anyhow::Result<RunOutput> {
     let paths = fixture.paths.clone();
-    for (resource, executable) in [("php", "php"), ("frankenphp", "frankenphp")] {
+    for resource in ["php", "frankenphp"] {
         let executable = paths.resources().join(format!(
-            "{resource}/{track}/releases/{track}.0-pv1/bin/{executable}"
+            "{resource}/{track}/releases/{track}.0-pv1/bin/{resource}"
         ));
         write_fixture(&executable, "fixture executable\n")?;
     }
     let selector = TrackSelector::parse(track)?;
+    let platform = fixture.target_platform()?;
+    let client = &fixture.client;
     let (output, _) = fixture.setup_with_job(&["setup", "--no-path"], "php installed", || {
         anyhow::ensure!(
             Database::open(&paths)?
@@ -656,12 +648,8 @@ fn setup_installing_php(fixture: &Fixture, track: &str) -> anyhow::Result<RunOut
                 .is_none(),
             "setup saved PHP before the pair was installed"
         );
-        ManagedResourceCommands::new(
-            paths,
-            resources::default_artifact_manifest_url(),
-            fixture.target_platform()?,
-        )
-        .install_php_pair(selector, &fixture.client, &NoDownloadProgress)?;
+        ManagedResourceCommands::new(paths, resources::default_artifact_manifest_url(), platform)
+            .install_php_pair(selector, client, &NoDownloadProgress)?;
         Ok(())
     })?;
     Ok(output)
@@ -679,8 +667,7 @@ fn setup_offline_requires_a_cached_manifest_before_changing_the_system() -> anyh
             false,
         ),
     ] {
-        let tempdir = tempdir()?;
-        let fixture = Fixture::new(tempdir.path());
+        let fixture = Fixture::new()?;
         let url = resources::default_artifact_manifest_url();
         fixture
             .client
@@ -692,7 +679,6 @@ fn setup_offline_requires_a_cached_manifest_before_changing_the_system() -> anyh
         let mut output = if cached {
             seed_setup_manifest(&fixture)?;
             let (output, _) = fixture.setup(args)?;
-            assert_eq!(output.exit_code, ExitCode::SUCCESS);
             assert_eq!(
                 observed_setup_tracks(&fixture.paths)?,
                 expected_setup_tracks_except(&[])
@@ -700,7 +686,6 @@ fn setup_offline_requires_a_cached_manifest_before_changing_the_system() -> anyh
             output
         } else {
             let output = run_pv(args, &fixture)?;
-            assert_eq!(output.exit_code, ExitCode::FAILURE);
             assert!(fixture.operations().is_empty());
             assert!(state::fs::read_optional_to_string(&fixture.system_resolver_path)?.is_none());
             assert!(fixture.certificates().is_empty());
@@ -709,7 +694,7 @@ fn setup_offline_requires_a_cached_manifest_before_changing_the_system() -> anyh
         };
         assert_eq!(fixture.client.text_requests(), [url]);
         output.stderr = output.stderr.replace(url, "<artifact-manifest>");
-        with_normalized_tempdir(tempdir.path(), || {
+        fixture.snapshot(|| {
             assert_debug_snapshot!(name, (output, fixture.operations()));
         });
     }
@@ -724,17 +709,14 @@ fn setup_manifest_missing_default_continues_core_setup_and_records_remaining_def
         ("setup_manifest_missing_default_terminal", true, "mysql"),
         ("setup_manifest_missing_php_pair", false, "php"),
     ] {
-        let tempdir = tempdir()?;
-        let fixture = Fixture::new(tempdir.path());
+        let mut fixture = Fixture::new()?;
         seed_bundled_helper_metadata(&fixture)?;
         let mut resources = setup_resources("8.5", "18", "8.8");
         resources.retain(|resource| resource["name"] != missing);
         fixture
             .client
             .queue_text(Ok(manifest_with_resources(&resources)));
-        if terminal {
-            fixture.set_terminal_surfaces(true, false, 200);
-        }
+        fixture.terminals = (terminal, false);
 
         let (output, _) = fixture.setup(&["setup", "--no-path", "--no-color"])?;
         let observed = observed_setup_tracks(&fixture.paths)?;
@@ -749,7 +731,7 @@ fn setup_manifest_missing_default_continues_core_setup_and_records_remaining_def
             &["mysql"][..]
         };
         assert_eq!(observed, expected_setup_tracks_except(excluded), "{name}");
-        with_normalized_tempdir(tempdir.path(), || {
+        fixture.snapshot(|| {
             assert_snapshot!(name, output.stdout);
         });
     }
@@ -759,10 +741,8 @@ fn setup_manifest_missing_default_continues_core_setup_and_records_remaining_def
 
 #[test]
 fn setup_non_interactive_fails_before_privileged_system_changes() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let fixture = Fixture::new(tempdir.path());
-    seed_online_setup_manifest(&fixture)?;
-    fixture.set_helper_missing();
+    let fixture = Fixture::online()?;
+    fixture.helper_status.take();
 
     let output = run_pv(&["setup", "--no-path", "--non-interactive"], &fixture)?;
 
@@ -770,15 +750,13 @@ fn setup_non_interactive_fails_before_privileged_system_changes() -> anyhow::Res
     script_setup_manifest(&fixture);
     let unconfirmed = run_pv(&["setup", "--no-path"], &fixture)?;
 
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert!(output.stderr.contains("requires macOS authentication"));
     assert_eq!(unconfirmed.exit_code, ExitCode::FAILURE);
     assert!(unconfirmed.stderr.contains("requires confirmation"));
     assert!(fixture.operations().is_empty());
     assert!(state::fs::read_optional_to_string(&fixture.system_resolver_path)?.is_none());
     assert!(fixture.certificates().is_empty());
 
-    with_normalized_tempdir(tempdir.path(), || {
+    fixture.snapshot(|| {
         assert_debug_snapshot!((output, fixture.operations()));
     });
 
@@ -787,10 +765,8 @@ fn setup_non_interactive_fails_before_privileged_system_changes() -> anyhow::Res
 
 #[test]
 fn setup_installs_missing_helper_before_system_integrations() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let fixture = Fixture::new(tempdir.path());
-    seed_online_setup_manifest(&fixture)?;
-    fixture.set_helper_missing();
+    let fixture = Fixture::online()?;
+    fixture.helper_status.take();
 
     let (output, _) = fixture.setup(&["setup", "--no-path", "--yes"])?;
     let operations = fixture.operations();
@@ -800,8 +776,8 @@ fn setup_installs_missing_helper_before_system_integrations() -> anyhow::Result<
     assert!(operations.first().is_some_and(|operation| {
         operation == &format!(
             "install helper {}/bin/pv-helper prepared {}/home/.pv/config/helper version 5.0.0 protocol 5 sha256 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            tempdir.path(),
-            tempdir.path()
+            fixture.tempdir.path(),
+            fixture.tempdir.path()
         )
     }));
 
@@ -810,18 +786,15 @@ fn setup_installs_missing_helper_before_system_integrations() -> anyhow::Result<
 
 #[test]
 fn setup_requires_bundled_helper_release_metadata() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let fixture = Fixture::new(tempdir.path());
-    seed_online_setup_manifest(&fixture)?;
+    let fixture = Fixture::online()?;
     let metadata_path = fixture.current_exe.with_file_name("pv-helper.json");
     state::fs::remove_file(&metadata_path)?;
-    fixture.set_helper_missing();
+    fixture.helper_status.take();
 
     let output = run_pv(&["setup", "--no-path", "--yes"], &fixture)?;
 
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
     assert!(fixture.operations().is_empty());
-    with_normalized_tempdir(tempdir.path(), || {
+    fixture.snapshot(|| {
         assert_debug_snapshot!(output);
     });
 
@@ -830,14 +803,12 @@ fn setup_requires_bundled_helper_release_metadata() -> anyhow::Result<()> {
 
 #[test]
 fn setup_repairs_from_active_release_helper_metadata() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let fixture = Fixture::new(tempdir.path());
-    seed_online_setup_manifest(&fixture)?;
-    fixture.set_helper_missing();
+    let fixture = Fixture::online()?;
+    fixture.helper_status.take();
     let helper_bytes = b"pv helper 5.1.0\n";
     let helper_sha256 = format!("{:x}", Sha256::digest(helper_bytes));
     let release_version = env!("CARGO_PKG_VERSION");
-    let app_source = tempdir.path().join("release-pv");
+    let app_source = fixture.tempdir.path().join("release-pv");
     state::fs::write_sensitive_file(&app_source, "pv\n")?;
     let layout = state::AppReleaseLayout::new(fixture.paths.clone());
     layout.install_release_binary(release_version, &app_source)?;
@@ -854,7 +825,6 @@ fn setup_repairs_from_active_release_helper_metadata() -> anyhow::Result<()> {
     let (output, _) = fixture.setup(&["setup", "--no-path", "--yes"])?;
     let operations = fixture.operations();
 
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
     assert_eq!(
         operations.first(),
         Some(&format!(
@@ -862,7 +832,7 @@ fn setup_repairs_from_active_release_helper_metadata() -> anyhow::Result<()> {
             fixture.paths.root()
         ))
     );
-    with_normalized_tempdir(tempdir.path(), || {
+    fixture.snapshot(|| {
         assert_debug_snapshot!((output, operations));
     });
 
@@ -871,16 +841,15 @@ fn setup_repairs_from_active_release_helper_metadata() -> anyhow::Result<()> {
 
 #[test]
 fn setup_non_interactive_fails_before_shell_profile_mutation() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let fixture = Fixture::new_with_shell(tempdir.path(), "/bin/zsh");
+    let mut fixture = Fixture::online()?;
+    fixture.shell = Some("/bin/zsh".into());
     let profile_path = fixture.paths.home().join(".zprofile");
     let resolver_config = ResolverConfig::new(35353).render();
 
-    seed_online_setup_manifest(&fixture)?;
     write_fixture(&fixture.system_resolver_path, &resolver_config)?;
     let generated = seed_local_ca(&fixture.paths)?;
     write_fixture(&profile_path, "export EXISTING=1\n")?;
-    lock(&fixture.certificates).push(KeychainCertificate {
+    fixture.certificates.borrow_mut().push(KeychainCertificate {
         metadata: generated.metadata,
         trust: KeychainTrustResult::TrustRoot,
     });
@@ -888,16 +857,7 @@ fn setup_non_interactive_fails_before_shell_profile_mutation() -> anyhow::Result
     let output = run_pv(&["setup", "--non-interactive"], &fixture)?;
     let profile_after_setup = state::fs::read_to_string(&profile_path)?;
 
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert!(
-        output
-            .stderr
-            .contains("Shell profile integration requires update")
-    );
-    assert_eq!(profile_after_setup, "export EXISTING=1\n");
-    assert!(fixture.operations().is_empty());
-
-    with_normalized_tempdir(tempdir.path(), || {
+    fixture.snapshot(|| {
         assert_debug_snapshot!((output, profile_after_setup, fixture.operations()));
     });
 
@@ -905,77 +865,80 @@ fn setup_non_interactive_fails_before_shell_profile_mutation() -> anyhow::Result
 }
 
 #[test]
-fn uninstall_preserves_user_data_by_default() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let fixture = Fixture::new(tempdir.path());
-    seed_online_setup_manifest(&fixture)?;
+fn uninstall_prunes_user_data_only_when_requested() -> anyhow::Result<()> {
+    for (name, prune) in [
+        ("uninstall_preserves_user_data_by_default", false),
+        ("uninstall_prune_force_removes_all_pv_state", true),
+    ] {
+        let fixture = Fixture::online()?;
 
-    let (setup, _) = fixture.setup(&["setup", "--no-path"])?;
-    seed_uninstall_files(&fixture.paths)?;
-    let project_path = tempdir.path().join("project-outside-pv");
-    let project_env_path = project_path.join(".env");
-    write_fixture(
-        &project_env_path,
-        "APP_NAME=user-project\n# >>> PV MANAGED\nAPP_URL=https://project.test\n# <<< PV MANAGED\n",
-    )?;
-    let dns_port_assigned = |paths: &PvPaths| -> anyhow::Result<bool> {
-        Ok(Database::open(paths)?
-            .assigned_ports()?
-            .iter()
-            .any(|assignment| assignment.owner == PortOwner::Dns))
-    };
-    let dns_port_assigned_after_setup = dns_port_assigned(&fixture.paths)?;
+        let (setup, _) = fixture.setup(&["setup", "--no-path"])?;
+        seed_uninstall_files(&fixture.paths)?;
+        let project_path = fixture.tempdir.path().join("project-outside-pv");
+        let project_env_path = project_path.join(".env");
+        write_fixture(
+            &project_env_path,
+            "APP_NAME=user-project\n# >>> PV MANAGED\nAPP_URL=https://project.test\n# <<< PV MANAGED\n",
+        )?;
+        let dns_port_assigned = |paths: &PvPaths| -> anyhow::Result<bool> {
+            Ok(Database::open(paths)?
+                .assigned_ports()?
+                .iter()
+                .any(|assignment| assignment.owner == PortOwner::Dns))
+        };
+        assert_eq!(setup.exit_code, ExitCode::SUCCESS);
+        assert!(dns_port_assigned(&fixture.paths)?);
 
-    let uninstall = run_pv(&["uninstall"], &fixture)?;
+        let args = if prune {
+            &["uninstall", "--prune", "--force"][..]
+        } else {
+            &["uninstall"][..]
+        };
+        let uninstall = run_pv(args, &fixture)?;
+        assert!(fixture.certificates().is_empty());
+        assert_eq!(fixture.paths.root().exists(), !prune);
+        assert_eq!(fixture.paths.db().exists(), !prune);
+        if !prune {
+            assert!(!dns_port_assigned(&fixture.paths)?);
+        }
+        for path in [
+            fixture.paths.logs().join("daemon.log"),
+            fixture.paths.ca_certificate(),
+            fixture.paths.composer().join("cache.txt"),
+            fixture.paths.resources().join("mysql/data.txt"),
+        ] {
+            assert_eq!(
+                state::fs::read_optional_to_string(&path)?.is_some(),
+                !prune,
+                "{path}"
+            );
+        }
+        for path in [
+            fixture.system_resolver_path.clone(),
+            fixture.daemon_registration_path.clone(),
+            fixture.paths.bin().join("pv"),
+            fixture.paths.run().join("runtime.json"),
+            fixture.paths.config().join("generated.txt"),
+            fixture.paths.downloads().join("artifact.tar"),
+        ] {
+            assert!(
+                state::fs::read_optional_to_string(&path)?.is_none(),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            state::fs::read_to_string(&project_env_path)?,
+            "APP_NAME=user-project\n# >>> PV MANAGED\nAPP_URL=https://project.test\n# <<< PV MANAGED\n"
+        );
 
-    assert_eq!(setup.exit_code, ExitCode::SUCCESS);
-    assert_eq!(uninstall.exit_code, ExitCode::SUCCESS);
-    assert!(dns_port_assigned_after_setup);
-    assert!(!dns_port_assigned(&fixture.paths)?);
-    assert!(state::fs::read_optional_to_string(&fixture.system_resolver_path)?.is_none());
-    assert!(state::fs::read_optional_to_string(&fixture.daemon_registration_path)?.is_none());
-    assert!(fixture.certificates().is_empty());
-    assert!(fixture.paths.root().exists());
-    assert!(fixture.paths.db().exists());
-    assert!(
-        state::fs::read_optional_to_string(&fixture.paths.logs().join("daemon.log"))?.is_some()
-    );
-    assert!(state::fs::read_optional_to_string(&fixture.paths.ca_certificate())?.is_some());
-    assert!(
-        state::fs::read_optional_to_string(&fixture.paths.composer().join("cache.txt"))?.is_some()
-    );
-    assert!(
-        state::fs::read_optional_to_string(&fixture.paths.resources().join("mysql/data.txt"))?
-            .is_some()
-    );
-    assert!(state::fs::read_optional_to_string(&fixture.paths.bin().join("pv"))?.is_none());
-    assert!(
-        state::fs::read_optional_to_string(&fixture.paths.run().join("runtime.json"))?.is_none()
-    );
-    assert!(
-        state::fs::read_optional_to_string(&fixture.paths.config().join("generated.txt"))?
-            .is_none()
-    );
-    assert!(
-        state::fs::read_optional_to_string(&fixture.paths.downloads().join("artifact.tar"))?
-            .is_none()
-    );
-    assert_eq!(
-        state::fs::read_to_string(&project_env_path)?,
-        "APP_NAME=user-project\n# >>> PV MANAGED\nAPP_URL=https://project.test\n# <<< PV MANAGED\n"
-    );
-
-    with_normalized_tempdir(tempdir.path(), || {
-        assert_debug_snapshot!((uninstall, fixture.operations()));
-    });
-
+        fixture.snapshot(|| assert_debug_snapshot!(name, (uninstall, fixture.operations())));
+    }
     Ok(())
 }
 
 #[test]
 fn uninstall_removes_rotated_openssl_cas_without_local_ca_files() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let fixture = Fixture::new(tempdir.path());
+    let fixture = Fixture::new()?;
     let [current, stale, foreign, symlink] =
         seed_rotated_openssl_ca(&fixture.openssl_ca_directory, &fixture.paths)?;
     let foreign_pem = state::fs::read_to_string(&foreign)?;
@@ -1001,9 +964,8 @@ fn uninstall_removes_rotated_openssl_cas_without_local_ca_files() -> anyhow::Res
 
 #[test]
 fn uninstall_removes_old_helper_when_ca_trust_is_absent() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let fixture = Fixture::new(tempdir.path());
-    *lock(&fixture.helper_status) = Some(PrivilegedHelperStatus {
+    let fixture = Fixture::new()?;
+    *fixture.helper_status.borrow_mut() = Some(PrivilegedHelperStatus {
         version: PRIVILEGED_HELPER_VERSION.to_string(),
         protocol_version: HELPER_PROTOCOL_VERSION - 1,
         owner_uid: 501,
@@ -1021,9 +983,7 @@ fn uninstall_removes_old_helper_when_ca_trust_is_absent() -> anyhow::Result<()> 
 
 #[test]
 fn uninstall_removes_stale_ca_trust_when_local_ca_files_are_missing() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let fixture = Fixture::new(tempdir.path());
-    seed_online_setup_manifest(&fixture)?;
+    let fixture = Fixture::online()?;
 
     let (setup, _) = fixture.setup(&["setup", "--no-path"])?;
     let trusted_before = fixture.certificates();
@@ -1040,7 +1000,6 @@ fn uninstall_removes_stale_ca_trust_when_local_ca_files_are_missing() -> anyhow:
     let uninstall = run_pv(&["uninstall"], &fixture)?;
 
     assert_eq!(setup.exit_code, ExitCode::SUCCESS);
-    assert_eq!(uninstall.exit_code, ExitCode::SUCCESS);
     assert!(fixture.certificates().is_empty());
     assert!(
         fixture
@@ -1049,7 +1008,7 @@ fn uninstall_removes_stale_ca_trust_when_local_ca_files_are_missing() -> anyhow:
             .any(|operation| operation == &format!("untrust {fingerprint}"))
     );
 
-    with_normalized_tempdir(tempdir.path(), || {
+    fixture.snapshot(|| {
         assert_debug_snapshot!((uninstall, fixture.operations()));
     });
 
@@ -1059,16 +1018,14 @@ fn uninstall_removes_stale_ca_trust_when_local_ca_files_are_missing() -> anyhow:
 #[test]
 fn uninstall_holds_exclusive_admission_through_prune_and_releases_on_return() -> anyhow::Result<()>
 {
-    let tempdir = tempdir()?;
-    let fixture = Fixture::new(tempdir.path());
+    let fixture = Fixture::new()?;
     seed_uninstall_files(&fixture.paths)?;
     let shared = state::RuntimeLifecycleLock::acquire_shared(&fixture.paths)?;
     let helper = state::HelperLifecycleLock::acquire(&fixture.paths)?;
     let refused = run_pv(&["uninstall", "--prune", "--force"], &fixture)?;
-    assert_eq!(refused.exit_code, ExitCode::FAILURE);
     assert!(fixture.operations().is_empty());
     assert!(state::fs::path_entry_exists(fixture.paths.root())?);
-    with_normalized_tempdir(tempdir.path(), || assert_debug_snapshot!(refused));
+    fixture.snapshot(|| assert_debug_snapshot!(refused));
     drop(helper);
     drop(shared);
 
@@ -1116,15 +1073,13 @@ impl Write for UninstallAdmissionProbe {
 
 #[test]
 fn uninstall_prune_requires_confirmation_without_force() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let fixture = Fixture::new(tempdir.path());
+    let fixture = Fixture::new()?;
 
     state::fs::ensure_layout(&fixture.paths)?;
     write_fixture(&fixture.paths.logs().join("daemon.log"), "keep me\n")?;
 
     let output = run_pv(&["uninstall", "--prune"], &fixture)?;
 
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
     assert!(fixture.paths.root().exists());
     assert!(
         state::fs::read_optional_to_string(&fixture.paths.logs().join("daemon.log"))?.is_some()
@@ -1134,7 +1089,7 @@ fn uninstall_prune_requires_confirmation_without_force() -> anyhow::Result<()> {
         &fixture.paths.runtime_lifecycle_lock()
     )?);
 
-    with_normalized_tempdir(tempdir.path(), || {
+    fixture.snapshot(|| {
         assert_debug_snapshot!(output);
     });
 
@@ -1142,35 +1097,9 @@ fn uninstall_prune_requires_confirmation_without_force() -> anyhow::Result<()> {
 }
 
 #[test]
-fn uninstall_prune_force_removes_all_pv_state() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let fixture = Fixture::new(tempdir.path());
-    seed_online_setup_manifest(&fixture)?;
-
-    let (setup, _) = fixture.setup(&["setup", "--no-path"])?;
-    seed_uninstall_files(&fixture.paths)?;
-
-    let uninstall = run_pv(&["uninstall", "--prune", "--force"], &fixture)?;
-
-    assert_eq!(setup.exit_code, ExitCode::SUCCESS);
-    assert_eq!(uninstall.exit_code, ExitCode::SUCCESS);
-    assert!(!fixture.paths.root().exists());
-    assert!(state::fs::read_optional_to_string(&fixture.system_resolver_path)?.is_none());
-    assert!(state::fs::read_optional_to_string(&fixture.daemon_registration_path)?.is_none());
-    assert!(fixture.certificates().is_empty());
-
-    with_normalized_tempdir(tempdir.path(), || {
-        assert_debug_snapshot!((uninstall, fixture.operations()));
-    });
-
-    Ok(())
-}
-
-#[test]
 fn setup_yes_creates_and_uninstall_removes_shell_profile_block() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let fixture = Fixture::new_with_shell(tempdir.path(), "/bin/zsh");
-    seed_online_setup_manifest(&fixture)?;
+    let mut fixture = Fixture::online()?;
+    fixture.shell = Some("/bin/zsh".into());
     let profile_path = fixture.paths.home().join(".zprofile");
 
     write_fixture(&profile_path, "export EXISTING=1\n\n")?;
@@ -1184,24 +1113,15 @@ fn setup_yes_creates_and_uninstall_removes_shell_profile_block() -> anyhow::Resu
 
     let uninstall = run_pv(&["uninstall"], &fixture)?;
     let profile_after_uninstall = state::fs::read_to_string(&profile_path)?;
-    let backups = shell_profile_backups(&fixture.paths.home().join(".zprofile"))?;
+    let backups = shell_profile_backups(&profile_path)?;
 
-    assert_eq!(setup.exit_code, ExitCode::SUCCESS);
-    assert_eq!(second_setup.exit_code, ExitCode::SUCCESS);
-    assert_eq!(uninstall.exit_code, ExitCode::SUCCESS);
-    assert!(profile_after_setup.contains("# >>> PV ENV"));
-    assert!(profile_after_setup.contains("env --shell zsh"));
-    assert_eq!(profile_after_second_setup, profile_after_setup);
-    assert_eq!(profile_after_uninstall, "export EXISTING=1\n\n");
-    assert!(!profile_after_uninstall.contains("# >>> PV ENV"));
-    assert!(!backups.is_empty());
     assert!(
         backups
             .iter()
             .any(|backup| backup == "export EXISTING=1\n\n" || backup == &profile_after_setup)
     );
 
-    with_normalized_tempdir(tempdir.path(), || {
+    fixture.snapshot(|| {
         assert_debug_snapshot!((
             setup,
             profile_after_setup,
@@ -1218,15 +1138,14 @@ fn setup_yes_creates_and_uninstall_removes_shell_profile_block() -> anyhow::Resu
 
 #[test]
 fn setup_continues_after_declining_shell_profile_edit() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let fixture = Fixture::new_with_shell(tempdir.path(), "/bin/fish");
+    let mut fixture = Fixture::online()?;
+    fixture.shell = Some("/bin/fish".into());
     let profile_path = fixture.paths.home().join(".config/fish/config.fish");
     let original_profile = "set -gx EXISTING 1\n";
     write_fixture(&profile_path, original_profile)?;
-    seed_online_setup_manifest(&fixture)?;
-    fixture.set_helper_missing();
-    fixture.set_terminal_surfaces(true, true, 200);
-    *lock(&fixture.prompts) = Some(ScriptedPrompts::new([
+    fixture.helper_status.take();
+    fixture.terminals = (true, true);
+    fixture.prompts = Some(ScriptedPrompts::new([
         Step::Accept,
         Step::Answer(Answer::Confirmed(false)),
     ]));
@@ -1236,7 +1155,7 @@ fn setup_continues_after_declining_shell_profile_edit() -> anyhow::Result<()> {
     assert_eq!(setup.exit_code, ExitCode::SUCCESS, "{setup:?}");
     assert_eq!(state::fs::read_to_string(&profile_path)?, original_profile);
     assert!(shell_profile_backups(&profile_path)?.is_empty());
-    with_normalized_tempdir(tempdir.path(), || {
+    fixture.snapshot(|| {
         assert_snapshot!(setup.stdout);
     });
 
@@ -1245,23 +1164,20 @@ fn setup_continues_after_declining_shell_profile_edit() -> anyhow::Result<()> {
 
 #[test]
 fn setup_and_uninstall_on_a_terminal_render_flows() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let fixture = Fixture::new_with_shell(tempdir.path(), "/bin/zsh");
-    seed_online_setup_manifest(&fixture)?;
+    let mut fixture = Fixture::online()?;
+    fixture.shell = Some("/bin/zsh".into());
     write_fixture(
         &fixture.paths.home().join(".zprofile"),
         "export EXISTING=1\n",
     )?;
-    // Wide enough that no row wraps, so wrap points never depend on how long
-    // this machine's temp path is.
-    *lock(&fixture.terminal_width) = Some(200);
+    fixture.terminals = (true, true);
 
     let (setup, _) = fixture.setup(&["setup", "--yes", "--no-color"])?;
     let uninstall = run_pv(&["uninstall", "--no-color"], &fixture)?;
 
     assert_eq!(setup.exit_code, ExitCode::SUCCESS);
     assert_eq!(uninstall.exit_code, ExitCode::SUCCESS);
-    with_normalized_tempdir(tempdir.path(), || {
+    fixture.snapshot(|| {
         assert_snapshot!("setup_on_a_terminal", setup.stdout);
         assert_snapshot!("uninstall_on_a_terminal", uninstall.stdout);
         assert_snapshot!("uninstall_on_a_terminal_stderr", uninstall.stderr);
@@ -1272,19 +1188,17 @@ fn setup_and_uninstall_on_a_terminal_render_flows() -> anyhow::Result<()> {
 
 #[test]
 fn setup_stops_at_a_failed_required_step_on_both_surfaces() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let fixture = Fixture::new(tempdir.path());
-    seed_online_setup_manifest(&fixture)?;
+    let mut fixture = Fixture::online()?;
     write_fixture(&fixture.system_resolver_path, "nameserver 192.0.2.1\n")?;
 
     let plain = run_pv(&["setup", "--no-path"], &fixture)?;
     script_setup_manifest(&fixture);
-    *lock(&fixture.terminal_width) = Some(200);
+    fixture.terminals = (true, true);
     let decorated = run_pv(&["setup", "--no-path", "--no-color"], &fixture)?;
 
     assert_eq!(plain.exit_code, ExitCode::FAILURE);
     assert_eq!(decorated.exit_code, ExitCode::FAILURE);
-    with_normalized_tempdir(tempdir.path(), || {
+    fixture.snapshot(|| {
         assert_snapshot!("setup_stops_at_a_failed_required_step_plain", plain.stdout);
         assert_snapshot!("setup_stops_at_a_failed_required_step", decorated.stdout);
         assert_snapshot!(
@@ -1383,16 +1297,7 @@ fn seed_setup_manifest(fixture: &Fixture) -> anyhow::Result<()> {
         &fixture.paths.downloads().join("manifest.json"),
         &setup_manifest_json(),
     )?;
-    seed_bundled_helper_metadata(fixture)?;
-
-    Ok(())
-}
-
-fn seed_online_setup_manifest(fixture: &Fixture) -> anyhow::Result<()> {
-    seed_setup_manifest(fixture)?;
-    script_setup_manifest(fixture);
-
-    Ok(())
+    seed_bundled_helper_metadata(fixture)
 }
 
 fn seed_bundled_helper_metadata(fixture: &Fixture) -> anyhow::Result<()> {
@@ -1484,47 +1389,19 @@ fn assert_no_managed_resource_tracks(paths: &PvPaths) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    match mutex.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
-}
-
 fn shell_profile_backups(profile_path: &Utf8Path) -> anyhow::Result<Vec<String>> {
-    let Some(parent) = profile_path.parent() else {
-        return Ok(Vec::new());
-    };
-    let Some(file_name) = profile_path.file_name() else {
-        return Ok(Vec::new());
-    };
+    let parent = profile_path.parent().unwrap();
+    let prefix = format!("{}.", profile_path.file_name().unwrap());
 
     let mut backups = Vec::new();
     for entry in parent.read_dir_utf8()? {
         let entry = entry?;
         let entry_file_name = entry.file_name();
-        if entry_file_name.starts_with(&format!("{file_name}."))
-            && entry_file_name.ends_with(".pv.bak")
-        {
+        if entry_file_name.starts_with(&prefix) && entry_file_name.ends_with(".pv.bak") {
             backups.push(state::fs::read_to_string(entry.path())?);
         }
     }
     backups.sort();
 
     Ok(backups)
-}
-
-fn with_normalized_tempdir(tempdir: &Utf8Path, assertion: impl FnOnce()) {
-    let mut settings = tempdir_settings(tempdir);
-    settings.add_filter(r"[a-f0-9]{64}", "<fingerprint>");
-    settings.add_filter(
-        r"DNS resolver port: [0-9]+",
-        "DNS resolver port: <dns-port>",
-    );
-    settings.add_filter(r"on port [0-9]+", "on port <dns-port>");
-    settings.add_filter(
-        r"\.zprofile\.[0-9]+\.pv\.bak",
-        ".zprofile.<timestamp>.pv.bak",
-    );
-    settings.bind(assertion);
 }

@@ -58,23 +58,20 @@ pub enum TrustDomainState {
     },
 }
 
-pub trait SystemTrustInspector {
-    fn trusted_certificates(&self) -> Result<Vec<KeychainCertificate>, PlatformError>;
-}
-
+#[cfg(target_os = "macos")]
 #[derive(Debug, Default)]
 pub struct NativeSystemTrustInspector;
 
 pub fn inspect_system_ca_trust(
     local: Option<&LocalCaMetadata>,
-    inspector: &(impl SystemTrustInspector + ?Sized),
+    inspect: impl FnOnce() -> Result<Vec<KeychainCertificate>, PlatformError>,
 ) -> TrustDomainState {
     let Some(local) = local else {
         return TrustDomainState::Unknown {
             reason: "local CA is unavailable".to_string(),
         };
     };
-    let certificates = match inspector.trusted_certificates() {
+    let certificates = match inspect() {
         Ok(certificates) => certificates,
         Err(error) => {
             return TrustDomainState::Unreadable {
@@ -82,53 +79,39 @@ pub fn inspect_system_ca_trust(
             };
         }
     };
-    let mut stale_fingerprint = None;
-    let mut exact_trust = None;
-
+    let fingerprint = local.fingerprint.clone();
+    let mut stale = None;
+    let mut exact = None;
     for certificate in certificates {
-        let same_fingerprint = certificate.metadata.fingerprint == local.fingerprint;
-        let pv_looking_ca = is_pv_ca_metadata(&certificate.metadata);
-
-        if same_fingerprint {
-            exact_trust = Some(certificate.trust);
-            continue;
-        }
-
-        if pv_looking_ca
+        if certificate.metadata.fingerprint == fingerprint {
+            exact = Some(certificate.trust);
+        } else if is_pv_ca_metadata(&certificate.metadata)
             && matches!(
                 certificate.trust,
                 KeychainTrustResult::TrustRoot | KeychainTrustResult::TrustAsRoot
             )
         {
-            stale_fingerprint = Some(certificate.metadata.fingerprint);
+            stale = Some(certificate.metadata.fingerprint);
         }
     }
-
-    match exact_trust {
-        Some(KeychainTrustResult::TrustRoot | KeychainTrustResult::TrustAsRoot) => {
-            TrustDomainState::Current {
-                fingerprint: local.fingerprint.clone(),
+    match (exact, stale) {
+        (Some(KeychainTrustResult::TrustRoot | KeychainTrustResult::TrustAsRoot), _) => {
+            TrustDomainState::Current { fingerprint }
+        }
+        (Some(KeychainTrustResult::Deny), _) => TrustDomainState::Denied { fingerprint },
+        (Some(KeychainTrustResult::Unspecified) | None, Some(actual_fingerprint)) => {
+            TrustDomainState::Stale {
+                expected_fingerprint: fingerprint,
+                actual_fingerprint,
             }
         }
-        Some(KeychainTrustResult::Deny) => TrustDomainState::Denied {
-            fingerprint: local.fingerprint.clone(),
-        },
-        Some(KeychainTrustResult::Unspecified) | None => match stale_fingerprint {
-            Some(actual_fingerprint) => TrustDomainState::Stale {
-                expected_fingerprint: local.fingerprint.clone(),
-                actual_fingerprint,
-            },
-            None => TrustDomainState::NotTrusted {
-                fingerprint: local.fingerprint.clone(),
-            },
-        },
+        (Some(KeychainTrustResult::Unspecified) | None, None) => {
+            TrustDomainState::NotTrusted { fingerprint }
+        }
     }
 }
 
-pub fn trusted_pv_ca_fingerprints(
-    inspector: &impl SystemTrustInspector,
-) -> Result<Vec<String>, PlatformError> {
-    let certificates = inspector.trusted_certificates()?;
+pub fn trusted_pv_ca_fingerprints(certificates: Vec<KeychainCertificate>) -> Vec<String> {
     let fingerprints = certificates
         .into_iter()
         .filter(|certificate| {
@@ -143,7 +126,7 @@ pub fn trusted_pv_ca_fingerprints(
         .map(|certificate| certificate.metadata.fingerprint)
         .collect::<BTreeSet<_>>();
 
-    Ok(fingerprints.into_iter().collect())
+    fingerprints.into_iter().collect()
 }
 
 pub fn trust_system_ca(certificate_path: &Utf8Path) -> Result<(), PlatformError> {
@@ -157,47 +140,34 @@ pub fn untrust_system_ca(fingerprint: &str) -> Result<(), PlatformError> {
     crate::PrivilegedHelperClient.remove_ca(fingerprint)
 }
 
-impl SystemTrustInspector for NativeSystemTrustInspector {
-    fn trusted_certificates(&self) -> Result<Vec<KeychainCertificate>, PlatformError> {
-        #[cfg(target_os = "macos")]
-        {
-            let trust_settings = TrustSettings::new(Domain::Admin);
-            let mut certificates = Vec::new();
+#[cfg(target_os = "macos")]
+pub fn trusted_ca_certificates() -> Result<Vec<KeychainCertificate>, PlatformError> {
+    let trust_settings = TrustSettings::new(Domain::Admin);
+    let mut certificates = Vec::new();
 
-            for certificate in trust_settings
-                .iter()
-                .map_err(|error| PlatformError::Keychain(error.to_string()))?
-            {
-                let trust = match trust_settings.tls_trust_settings_for_certificate(&certificate) {
-                    Ok(Some(TrustSettingsForCertificate::TrustRoot)) => {
-                        KeychainTrustResult::TrustRoot
-                    }
-                    Ok(Some(TrustSettingsForCertificate::TrustAsRoot)) => {
-                        KeychainTrustResult::TrustAsRoot
-                    }
-                    Ok(Some(TrustSettingsForCertificate::Deny)) => KeychainTrustResult::Deny,
-                    Ok(Some(TrustSettingsForCertificate::Unspecified)) | Ok(None) => {
-                        KeychainTrustResult::Unspecified
-                    }
-                    Ok(Some(TrustSettingsForCertificate::Invalid)) => {
-                        KeychainTrustResult::Unspecified
-                    }
-                    Err(error) => return Err(PlatformError::Keychain(error.to_string())),
-                };
-                let certificate_pem = pem_from_der("CERTIFICATE", &certificate.to_der());
-                if let Ok(metadata) = LocalCaMetadata::from_certificate_pem(&certificate_pem) {
-                    certificates.push(KeychainCertificate { metadata, trust });
-                }
-            }
-
-            Ok(certificates)
-        }
-
-        #[cfg(target_os = "linux")]
-        {
-            linux::trusted_certificates()
+    for certificate in trust_settings
+        .iter()
+        .map_err(|error| PlatformError::Keychain(error.to_string()))?
+    {
+        let trust = match trust_settings.tls_trust_settings_for_certificate(&certificate) {
+            Ok(Some(TrustSettingsForCertificate::TrustRoot)) => KeychainTrustResult::TrustRoot,
+            Ok(Some(TrustSettingsForCertificate::TrustAsRoot)) => KeychainTrustResult::TrustAsRoot,
+            Ok(Some(TrustSettingsForCertificate::Deny)) => KeychainTrustResult::Deny,
+            Ok(
+                Some(
+                    TrustSettingsForCertificate::Unspecified | TrustSettingsForCertificate::Invalid,
+                )
+                | None,
+            ) => KeychainTrustResult::Unspecified,
+            Err(error) => return Err(PlatformError::Keychain(error.to_string())),
+        };
+        let certificate_pem = pem_from_der("CERTIFICATE", &certificate.to_der());
+        if let Ok(metadata) = LocalCaMetadata::from_certificate_pem(&certificate_pem) {
+            certificates.push(KeychainCertificate { metadata, trust });
         }
     }
+
+    Ok(certificates)
 }
 
 /// Browser certificate databases prescribed by the Linux integration.

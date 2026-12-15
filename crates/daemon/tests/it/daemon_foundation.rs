@@ -16,7 +16,7 @@ use hickory_proto::serialize::binary::BinEncodable;
 use insta::{Settings, assert_debug_snapshot};
 use platform::clock::{self, real};
 #[cfg(target_os = "macos")]
-use platform::{KeychainCertificate, KeychainTrustResult, PlatformError, SystemTrustInspector};
+use platform::{KeychainCertificate, KeychainTrustResult, PlatformError};
 use pv_fake::{EventKind, FakeSettings, InstalledFake, Pause, Persona, write_fixture};
 use resources::testing::ScriptedClient;
 use rusqlite::{Connection, params};
@@ -422,14 +422,11 @@ struct FakeOpenSslCaHost {
 }
 
 #[cfg(target_os = "macos")]
-impl SystemTrustInspector for FakeOpenSslCaHost {
+impl daemon::OpenSslCaHost for FakeOpenSslCaHost {
     fn trusted_certificates(&self) -> Result<Vec<KeychainCertificate>, PlatformError> {
         Ok(vec![self.certificate.clone()])
     }
-}
 
-#[cfg(target_os = "macos")]
-impl daemon::OpenSslCaHost for FakeOpenSslCaHost {
     fn directory(&self) -> &Utf8Path {
         &self.directory
     }

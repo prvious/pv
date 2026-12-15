@@ -69,19 +69,20 @@ pub use resolver::{
 };
 #[cfg(target_os = "linux")]
 pub use resolver::{start_resolver_link, stop_resolver_link};
-#[cfg(target_os = "macos")]
-pub use trust::has_custom_macos_ca_trust;
+#[cfg(target_os = "linux")]
+pub use trust::linux::trusted_ca_certificates;
 #[cfg(target_os = "macos")]
 pub use trust::openssl::{
     OPENSSL_CA_DIRECTORY, openssl_ca_fingerprints, openssl_ca_is_installed,
     openssl_ca_is_installed_with_hash, openssl_ca_subject_hash, remove_openssl_ca_files,
 };
 pub use trust::{
-    KeychainCertificate, KeychainTrustResult, NativeSystemTrustInspector, SystemTrustInspector,
-    TrustDomainState, browser_ca_databases, inspect_browser_ca_trust, inspect_system_ca_trust,
-    trust_browser_ca, trust_system_ca, trusted_pv_ca_fingerprints, untrust_browser_ca,
-    untrust_system_ca,
+    KeychainCertificate, KeychainTrustResult, TrustDomainState, browser_ca_databases,
+    inspect_browser_ca_trust, inspect_system_ca_trust, trust_browser_ca, trust_system_ca,
+    trusted_pv_ca_fingerprints, untrust_browser_ca, untrust_system_ca,
 };
+#[cfg(target_os = "macos")]
+pub use trust::{NativeSystemTrustInspector, has_custom_macos_ca_trust, trusted_ca_certificates};
 #[cfg(target_os = "linux")]
 pub use unprivileged_ports::{
     UNPRIVILEGED_PORTS_PATH, UnprivilegedPortsState, inspect_unprivileged_ports,

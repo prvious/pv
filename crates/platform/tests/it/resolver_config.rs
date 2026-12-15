@@ -6,9 +6,9 @@ use camino_tempfile::tempdir;
 use insta::{Settings, assert_debug_snapshot};
 use platform::{
     GeneratedLocalCa, KeychainCertificate, KeychainTrustResult, LocalCaMetadata, ResolverConfig,
-    SystemTrustInspector, TrustDomainState, generate_local_ca, generate_project_certificate,
-    inspect_local_ca_files, inspect_system_ca_trust, project_certificate_matches,
-    sign_project_certificate, trusted_pv_ca_fingerprints,
+    TrustDomainState, generate_local_ca, generate_project_certificate, inspect_local_ca_files,
+    inspect_system_ca_trust, project_certificate_matches, sign_project_certificate,
+    trusted_pv_ca_fingerprints,
 };
 use state::fs;
 use time::{Duration, OffsetDateTime};
@@ -223,43 +223,24 @@ fn local_ca_file_inspection_reports_missing_current_repair_required_and_unreadab
 #[test]
 fn system_ca_trust_classification_reports_current_missing_stale_denied_unspecified_and_unknown()
 -> Result<()> {
-    let local = generate_local_ca()?;
-    let stale = generate_local_ca()?;
-    let local_metadata =
-        LocalCaMetadata::from_pem_pair(&local.certificate_pem, &local.private_key_pem)?;
-    let stale_metadata =
-        LocalCaMetadata::from_pem_pair(&stale.certificate_pem, &stale.private_key_pem)?;
-
-    let current = inspect_system_ca_trust(
-        Some(&local_metadata),
-        &FakeTrustInspector::new(vec![KeychainCertificate {
-            metadata: local_metadata.clone(),
-            trust: KeychainTrustResult::TrustRoot,
-        }]),
+    let local = generate_local_ca()?.metadata;
+    let inspect = |metadata: &LocalCaMetadata, trust| {
+        inspect_system_ca_trust(Some(&local), || {
+            Ok(vec![KeychainCertificate {
+                metadata: metadata.clone(),
+                trust,
+            }])
+        })
+    };
+    let current = inspect(&local, KeychainTrustResult::TrustRoot);
+    let missing = inspect_system_ca_trust(Some(&local), || Ok(Vec::new()));
+    let stale = inspect(
+        &generate_local_ca()?.metadata,
+        KeychainTrustResult::TrustRoot,
     );
-    let missing = inspect_system_ca_trust(Some(&local_metadata), &FakeTrustInspector::new(vec![]));
-    let stale = inspect_system_ca_trust(
-        Some(&local_metadata),
-        &FakeTrustInspector::new(vec![KeychainCertificate {
-            metadata: stale_metadata,
-            trust: KeychainTrustResult::TrustRoot,
-        }]),
-    );
-    let denied = inspect_system_ca_trust(
-        Some(&local_metadata),
-        &FakeTrustInspector::new(vec![KeychainCertificate {
-            metadata: local_metadata.clone(),
-            trust: KeychainTrustResult::Deny,
-        }]),
-    );
-    let unspecified = inspect_system_ca_trust(
-        Some(&local_metadata),
-        &FakeTrustInspector::new(vec![KeychainCertificate {
-            metadata: local_metadata.clone(),
-            trust: KeychainTrustResult::Unspecified,
-        }]),
-    );
-    let unknown = inspect_system_ca_trust(None, &FakeTrustInspector::new(vec![]));
+    let denied = inspect(&local, KeychainTrustResult::Deny);
+    let unspecified = inspect(&local, KeychainTrustResult::Unspecified);
+    let unknown = inspect_system_ca_trust(None, || panic!("no local CA to look up"));
 
     with_normalized_fingerprint_snapshots(|| {
         assert_debug_snapshot!((current, missing, stale, denied, unspecified, unknown));
@@ -270,16 +251,11 @@ fn system_ca_trust_classification_reports_current_missing_stale_denied_unspecifi
 
 #[test]
 fn system_ca_trust_classification_keeps_scanning_after_exact_unspecified() -> Result<()> {
-    let local = generate_local_ca()?;
-    let stale = generate_local_ca()?;
-    let local_metadata =
-        LocalCaMetadata::from_pem_pair(&local.certificate_pem, &local.private_key_pem)?;
-    let stale_metadata =
-        LocalCaMetadata::from_pem_pair(&stale.certificate_pem, &stale.private_key_pem)?;
+    let local_metadata = generate_local_ca()?.metadata;
+    let stale_metadata = generate_local_ca()?.metadata;
 
-    let state = inspect_system_ca_trust(
-        Some(&local_metadata),
-        &FakeTrustInspector::new(vec![
+    let state = inspect_system_ca_trust(Some(&local_metadata), || {
+        Ok(vec![
             KeychainCertificate {
                 metadata: local_metadata.clone(),
                 trust: KeychainTrustResult::Unspecified,
@@ -288,8 +264,8 @@ fn system_ca_trust_classification_keeps_scanning_after_exact_unspecified() -> Re
                 metadata: stale_metadata,
                 trust: KeychainTrustResult::TrustRoot,
             },
-        ]),
-    );
+        ])
+    });
 
     assert!(matches!(state, TrustDomainState::Stale { .. }));
 
@@ -298,38 +274,20 @@ fn system_ca_trust_classification_keeps_scanning_after_exact_unspecified() -> Re
 
 #[test]
 fn system_ca_trust_classification_requires_stale_pv_ca_capability() -> Result<()> {
-    let local = generate_local_ca()?;
-    let stale = generate_local_ca()?;
-    let local_metadata =
-        LocalCaMetadata::from_pem_pair(&local.certificate_pem, &local.private_key_pem)?;
-    let stale_metadata =
-        LocalCaMetadata::from_pem_pair(&stale.certificate_pem, &stale.private_key_pem)?;
-    let mut same_subject_non_ca = stale_metadata.clone();
-    same_subject_non_ca.is_ca = false;
-    same_subject_non_ca.can_sign_certificates = false;
-    let mut same_subject_non_signing_ca = stale_metadata;
-    same_subject_non_signing_ca.can_sign_certificates = false;
-
-    let non_ca_state = inspect_system_ca_trust(
-        Some(&local_metadata),
-        &FakeTrustInspector::new(vec![KeychainCertificate {
-            metadata: same_subject_non_ca,
-            trust: KeychainTrustResult::TrustRoot,
-        }]),
-    );
-    let non_signing_ca_state = inspect_system_ca_trust(
-        Some(&local_metadata),
-        &FakeTrustInspector::new(vec![KeychainCertificate {
-            metadata: same_subject_non_signing_ca,
-            trust: KeychainTrustResult::TrustRoot,
-        }]),
-    );
-
-    assert!(matches!(non_ca_state, TrustDomainState::NotTrusted { .. }));
-    assert!(matches!(
-        non_signing_ca_state,
-        TrustDomainState::NotTrusted { .. }
-    ));
+    let local_metadata = generate_local_ca()?.metadata;
+    let stale_metadata = generate_local_ca()?.metadata;
+    for is_ca in [false, true] {
+        let mut metadata = stale_metadata.clone();
+        metadata.is_ca = is_ca;
+        metadata.can_sign_certificates = false;
+        let state = inspect_system_ca_trust(Some(&local_metadata), || {
+            Ok(vec![KeychainCertificate {
+                metadata,
+                trust: KeychainTrustResult::TrustRoot,
+            }])
+        });
+        assert!(matches!(state, TrustDomainState::NotTrusted { .. }));
+    }
 
     Ok(())
 }
@@ -344,7 +302,7 @@ fn trusted_pv_ca_fingerprints_reports_only_pv_owned_trust_entries() -> Result<()
         LocalCaMetadata::from_pem_pair(&unrelated.certificate_pem, &unrelated.private_key_pem)?;
     unrelated_metadata.common_name = "Unrelated Root".to_string();
 
-    let fingerprints = trusted_pv_ca_fingerprints(&FakeTrustInspector::new(vec![
+    let fingerprints = trusted_pv_ca_fingerprints(vec![
         KeychainCertificate {
             metadata: trusted.metadata.clone(),
             trust: KeychainTrustResult::TrustRoot,
@@ -361,7 +319,7 @@ fn trusted_pv_ca_fingerprints_reports_only_pv_owned_trust_entries() -> Result<()
             metadata: unrelated_metadata,
             trust: KeychainTrustResult::TrustRoot,
         },
-    ]))?;
+    ]);
 
     let mut expected = vec![denied.metadata.fingerprint, trusted.metadata.fingerprint];
     expected.sort();
@@ -376,41 +334,17 @@ fn system_ca_trust_classification_reports_unreadable_inspector_errors() -> Resul
     let local = generate_local_ca()?;
     let local_metadata =
         LocalCaMetadata::from_pem_pair(&local.certificate_pem, &local.private_key_pem)?;
-    let state = inspect_system_ca_trust(Some(&local_metadata), &FailingTrustInspector);
+    let state = inspect_system_ca_trust(Some(&local_metadata), || {
+        Err(platform::PlatformError::Keychain(
+            "fixture failure".to_string(),
+        ))
+    });
 
     with_normalized_fingerprint_snapshots(|| {
         assert_debug_snapshot!(state);
     });
 
     Ok(())
-}
-
-#[derive(Debug)]
-struct FakeTrustInspector {
-    certificates: Vec<KeychainCertificate>,
-}
-
-impl FakeTrustInspector {
-    fn new(certificates: Vec<KeychainCertificate>) -> Self {
-        Self { certificates }
-    }
-}
-
-impl SystemTrustInspector for FakeTrustInspector {
-    fn trusted_certificates(&self) -> Result<Vec<KeychainCertificate>, platform::PlatformError> {
-        Ok(self.certificates.clone())
-    }
-}
-
-#[derive(Debug)]
-struct FailingTrustInspector;
-
-impl SystemTrustInspector for FailingTrustInspector {
-    fn trusted_certificates(&self) -> Result<Vec<KeychainCertificate>, platform::PlatformError> {
-        Err(platform::PlatformError::Keychain(
-            "fixture failure".to_string(),
-        ))
-    }
 }
 
 fn normalize_state_debug(state: &impl Debug, tempdir_path: &str) -> String {

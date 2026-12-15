@@ -513,7 +513,7 @@ impl OpenSslCaHealth {
         if openssl_ca_is_installed_with_hash(self.host.directory(), hash, &metadata.fingerprint)? {
             return Ok(false);
         }
-        match inspect_system_ca_trust(Some(&metadata), self.host.as_ref()) {
+        match inspect_system_ca_trust(Some(&metadata), || self.host.trusted_certificates()) {
             TrustDomainState::Current { fingerprint } => {
                 self.host.repair(&fingerprint)?;
                 Ok(true)

@@ -2,6 +2,7 @@ pub(crate) mod daemon_fixture;
 #[cfg(target_os = "macos")]
 pub(crate) mod diagnostics;
 mod environment;
+pub(crate) mod linux;
 pub(crate) mod php_cli;
 pub(crate) mod prompts;
 pub(crate) mod resource_cli;

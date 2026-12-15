@@ -115,7 +115,7 @@ impl SystemStore {
     }
 }
 
-pub(crate) fn trusted_certificates() -> Result<Vec<KeychainCertificate>, PlatformError> {
+pub fn trusted_ca_certificates() -> Result<Vec<KeychainCertificate>, PlatformError> {
     SystemStore::detect()?.certificates()
 }
 

@@ -164,7 +164,7 @@ pub trait Environment {
     fn trusted_ca_certificates(
         &self,
     ) -> Result<Vec<platform::KeychainCertificate>, platform::PlatformError> {
-        platform::SystemTrustInspector::trusted_certificates(&platform::NativeSystemTrustInspector)
+        platform::trusted_ca_certificates()
     }
 
     fn privileged_helper_status(
