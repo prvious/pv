@@ -1,9 +1,9 @@
 use crate::test_host::{RuntimeGuard, test_gateway_listeners};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use crate::artifact_fixture::{TestArtifact, manifest, seed_mailpit_ports, write_stub};
@@ -37,6 +37,7 @@ use rcgen::{
     CertificateParams, DnType, ExtendedKeyUsagePurpose, Issuer, KeyPair, KeyUsagePurpose,
     PKCS_ECDSA_P256_SHA256,
 };
+use resources::testing::ScriptedClient;
 use resources::{
     ManagedResourceCommandError, ResourceAdapter, ResourcesError, RuntimeArtifactAdapter,
     TargetPlatform,
@@ -172,164 +173,41 @@ fn caddy_updates_after_other_managed_resources() -> Result<()> {
 #[test]
 fn update_check_refreshes_manifest_when_no_resources_are_installed() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
-    let manifest_requests = Arc::new(Mutex::new(Vec::new()));
-    let catalog = RuntimeCatalog::new(
-        TEST_ARTIFACT_MANIFEST_URL,
-        RecordingManifestClient {
-            body: EMPTY_ARTIFACT_MANIFEST,
-            requests: Arc::clone(&manifest_requests),
-        },
-    )?;
+    let client = ScriptedClient::default().with_text(EMPTY_ARTIFACT_MANIFEST);
+    let catalog = RuntimeCatalog::new(TEST_ARTIFACT_MANIFEST_URL, client.clone())?;
+    let check = super::update_check(paths, &catalog)?;
 
-    let update_check = super::update_check(paths, &catalog)?;
-    let manifest_requests = manifest_requests
-        .lock()
-        .map_err(|_poison| anyhow::anyhow!("manifest request log lock poisoned"))?;
-
-    assert!(update_check.managed_resources.is_empty());
-    assert_eq!(manifest_requests.len(), 1);
-    assert_eq!(manifest_requests[0], TEST_ARTIFACT_MANIFEST_URL);
-
+    assert!(check.managed_resources.is_empty());
+    assert_eq!(client.text_requests(), [TEST_ARTIFACT_MANIFEST_URL]);
+    assert_eq!(client.byte_request_count(), 0);
     Ok(())
 }
 
 #[derive(Debug)]
-struct RecordingManifestClient {
-    body: &'static str,
-    requests: Arc<Mutex<Vec<String>>>,
-}
-
-impl resources::ResourceHttpClient for RecordingManifestClient {
-    fn get_text(&self, url: &str) -> resources::Result<String> {
-        let mut requests = self.requests.lock().map_err(|_poison| {
-            resources::ResourcesError::HttpRequestFailed {
-                url: url.to_string(),
-                reason: "manifest request log lock poisoned".to_string(),
-            }
-        })?;
-        requests.push(url.to_string());
-
-        Ok(self.body.to_string())
-    }
-
-    fn download(&self, url: &str, _writer: &mut dyn std::io::Write) -> resources::Result<()> {
-        Err(resources::ResourcesError::HttpRequestFailed {
-            url: url.to_string(),
-            reason: "downloads are not used by update checks".to_string(),
-        })
-    }
-}
-
-#[derive(Debug)]
 struct GatedArtifactClient {
-    manifest: String,
-    archives: BTreeMap<String, Vec<u8>>,
-    manifest_requests: Arc<AtomicUsize>,
-    active_downloads: Arc<AtomicUsize>,
-    maximum_active_downloads: Arc<AtomicUsize>,
-    download_started_sender: mpsc::Sender<()>,
-    release_downloads: Arc<(Mutex<bool>, Condvar)>,
-    download_failure: Option<String>,
+    inner: ScriptedClient,
+    active: AtomicUsize,
+    peak: AtomicUsize,
+    started: mpsc::Sender<mpsc::Sender<()>>,
 }
 
 impl resources::ResourceHttpClient for GatedArtifactClient {
-    fn get_text(&self, _url: &str) -> resources::Result<String> {
-        self.manifest_requests.fetch_add(1, Ordering::SeqCst);
-
-        Ok(self.manifest.clone())
-    }
-
-    fn download(&self, url: &str, writer: &mut dyn std::io::Write) -> resources::Result<()> {
-        let archive =
-            self.archives
-                .get(url)
-                .ok_or_else(|| resources::ResourcesError::HttpRequestFailed {
-                    url: url.to_owned(),
-                    reason: "missing scripted archive".to_owned(),
-                })?;
-        let active_downloads = self.active_downloads.fetch_add(1, Ordering::SeqCst) + 1;
-        self.maximum_active_downloads
-            .fetch_max(active_downloads, Ordering::SeqCst);
-        if self.download_started_sender.send(()).is_err() {
-            self.active_downloads.fetch_sub(1, Ordering::SeqCst);
-
-            return Err(resources::ResourcesError::HttpRequestFailed {
-                url: url.to_owned(),
-                reason: "download gate receiver closed".to_owned(),
-            });
-        }
-        let released = self.release_downloads.0.lock().map_err(|_poison| {
-            resources::ResourcesError::HttpRequestFailed {
-                url: url.to_owned(),
-                reason: "download release gate lock poisoned".to_owned(),
-            }
-        });
-        let released = released.and_then(|released| {
-            self.release_downloads
-                .1
-                .wait_while(released, |released| !*released)
-                .map_err(|_poison| resources::ResourcesError::HttpRequestFailed {
-                    url: url.to_owned(),
-                    reason: "download release gate lock poisoned".to_owned(),
-                })
-        });
-        let result = released.and_then(|_released| {
-            if let Some(reason) = &self.download_failure {
-                return Err(resources::ResourcesError::HttpRequestFailed {
-                    url: url.to_owned(),
-                    reason: reason.clone(),
-                });
-            }
-            std::io::Write::write_all(writer, archive).map_err(|error| {
-                resources::ResourcesError::DownloadWriteFailed {
-                    url: url.to_owned(),
-                    reason: error.to_string(),
-                }
-            })
-        });
-        self.active_downloads.fetch_sub(1, Ordering::SeqCst);
-
-        result
-    }
-}
-
-#[derive(Debug)]
-struct SequencedManifestArtifactClient {
-    manifests: Mutex<VecDeque<String>>,
-    archives: BTreeMap<String, Vec<u8>>,
-    manifest_requests: Arc<AtomicUsize>,
-}
-
-impl resources::ResourceHttpClient for SequencedManifestArtifactClient {
     fn get_text(&self, url: &str) -> resources::Result<String> {
-        self.manifest_requests.fetch_add(1, Ordering::SeqCst);
-        self.manifests
-            .lock()
-            .map_err(|_poison| resources::ResourcesError::HttpRequestFailed {
-                url: url.to_owned(),
-                reason: "manifest response lock poisoned".to_owned(),
-            })?
-            .pop_front()
-            .ok_or_else(|| resources::ResourcesError::HttpRequestFailed {
-                url: url.to_owned(),
-                reason: "no scripted manifest response".to_owned(),
-            })
+        self.inner.get_text(url)
     }
 
     fn download(&self, url: &str, writer: &mut dyn std::io::Write) -> resources::Result<()> {
-        let archive =
-            self.archives
-                .get(url)
-                .ok_or_else(|| resources::ResourcesError::HttpStatusFailed {
-                    url: url.to_owned(),
-                    status_code: 404,
-                })?;
-        std::io::Write::write_all(writer, archive).map_err(|error| {
-            resources::ResourcesError::DownloadWriteFailed {
-                url: url.to_owned(),
-                reason: error.to_string(),
-            }
-        })
+        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(active, Ordering::SeqCst);
+        // The test holds the first batch. Closing its receiver frees later downloads.
+        let (release, gate) = mpsc::channel();
+        if self.started.send(release).is_ok() {
+            gate.recv_timeout(Duration::from_secs(5))
+                .expect("held download was not released");
+        }
+        let result = self.inner.download(url, writer);
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        result
     }
 }
 
@@ -1903,22 +1781,14 @@ fn system_setup_default_downloads_are_parallel_and_bounded_at_four() -> Result<(
     let install_options = catalog.install_options.clone();
     drop(database);
 
-    let manifest_requests = Arc::new(AtomicUsize::new(0));
-    let active_downloads = Arc::new(AtomicUsize::new(0));
-    let maximum_active_downloads = Arc::new(AtomicUsize::new(0));
-    let release_downloads = Arc::new((Mutex::new(false), Condvar::new()));
-    let (download_started_sender, download_started_receiver) = mpsc::channel();
+    let (started, downloads) = mpsc::channel();
     let client = Arc::new(GatedArtifactClient {
-        manifest,
-        archives,
-        manifest_requests: Arc::clone(&manifest_requests),
-        active_downloads: Arc::clone(&active_downloads),
-        maximum_active_downloads: Arc::clone(&maximum_active_downloads),
-        download_started_sender,
-        release_downloads: Arc::clone(&release_downloads),
-        download_failure: None,
+        inner: ScriptedClient::serving(manifest, archives),
+        active: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+        started,
     });
-    let http_client: Arc<dyn resources::ResourceHttpClient + Send + Sync> = client;
+    let http_client = client.clone();
     let install_paths = paths.clone();
     let install_thread = std::thread::spawn(move || {
         super::install_missing_desired_resource_tracks_blocking(
@@ -1930,16 +1800,19 @@ fn system_setup_default_downloads_are_parallel_and_bounded_at_four() -> Result<(
         )
     });
 
-    for _download in 0..resources::MAX_PARALLEL_ARTIFACT_DOWNLOADS {
-        download_started_receiver.recv_timeout(Duration::from_secs(5))?;
+    let mut releases = Vec::new();
+    for _ in 0..resources::MAX_PARALLEL_ARTIFACT_DOWNLOADS {
+        releases.push(downloads.recv_timeout(Duration::from_secs(5))?);
     }
     assert_eq!(
-        active_downloads.load(Ordering::SeqCst),
+        client.active.load(Ordering::SeqCst),
         resources::MAX_PARALLEL_ARTIFACT_DOWNLOADS
     );
-    assert_eq!(
-        download_started_receiver.recv_timeout(Duration::from_millis(250)),
-        Err(mpsc::RecvTimeoutError::Timeout),
+    assert!(
+        matches!(
+            downloads.recv_timeout(Duration::from_millis(250)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ),
         "a fifth download started before the first four were released"
     );
     let database = Database::open(&paths)?;
@@ -1951,23 +1824,18 @@ fn system_setup_default_downloads_are_parallel_and_bounded_at_four() -> Result<(
         "artifact state was committed before all downloads completed"
     );
     drop(database);
-    {
-        let mut released = release_downloads
-            .0
-            .lock()
-            .map_err(|_poison| anyhow!("download release gate lock poisoned"))?;
-        *released = true;
-        release_downloads.1.notify_all();
+    drop(downloads);
+    for release in releases {
+        release.send(())?;
     }
-    let install_result = install_thread
+    install_thread
         .join()
-        .map_err(|_panic| anyhow!("setup default install thread panicked"))?;
-    install_result?;
-
-    let maximum_active_downloads = maximum_active_downloads.load(Ordering::SeqCst);
-    assert!(maximum_active_downloads > 1);
-    assert!(maximum_active_downloads <= resources::MAX_PARALLEL_ARTIFACT_DOWNLOADS);
-    assert_eq!(manifest_requests.load(Ordering::SeqCst), 1);
+        .expect("setup default install thread panicked")?;
+    assert_eq!(
+        client.peak.load(Ordering::SeqCst),
+        resources::MAX_PARALLEL_ARTIFACT_DOWNLOADS
+    );
+    assert_eq!(client.inner.text_request_count(), 1);
 
     Ok(())
 }
@@ -1998,13 +1866,11 @@ fn setup_default_download_failures_follow_original_plan_order() -> Result<()> {
     catalog.install_options.manifest_url = TEST_ARTIFACT_MANIFEST_URL.to_owned();
     let installs = super::missing_desired_resource_installs(&database, &catalog)?;
     drop(database);
-    let client: Arc<dyn resources::ResourceHttpClient + Send + Sync> =
-        Arc::new(SequencedManifestArtifactClient {
-            manifests: Mutex::new(VecDeque::from([manifest])),
-            archives: BTreeMap::new(),
-            manifest_requests: Arc::new(AtomicUsize::new(0)),
-        });
-
+    let mut client = ScriptedClient::default().with_text(&manifest);
+    for _ in &fixtures {
+        client = client.with_download_status(404);
+    }
+    let client = Arc::new(client);
     let progress = DaemonDownloadProgress::default();
     let result = super::install_missing_desired_resource_tracks_blocking(
         paths.clone(),
@@ -2051,18 +1917,12 @@ fn failure_only_setup_plan_does_not_fetch_manifest() -> Result<()> {
     let catalog = RuntimeCatalog::production()?;
     let installs = super::missing_desired_resource_installs(&database, &catalog)?;
     drop(database);
-    let manifest_requests = Arc::new(AtomicUsize::new(0));
-    let client: Arc<dyn resources::ResourceHttpClient + Send + Sync> =
-        Arc::new(SequencedManifestArtifactClient {
-            manifests: Mutex::new(VecDeque::new()),
-            archives: BTreeMap::new(),
-            manifest_requests: Arc::clone(&manifest_requests),
-        });
+    let client = Arc::new(ScriptedClient::default());
 
     let result = super::install_missing_desired_resource_tracks_blocking(
         paths,
         catalog.install_options,
-        client,
+        client.clone(),
         installs,
         crate::jobs::DaemonDownloadProgress::default(),
     );
@@ -2072,7 +1932,7 @@ fn failure_only_setup_plan_does_not_fetch_manifest() -> Result<()> {
         Err(DaemonError::UnsupportedManagedResourceRuntime { resource })
             if resource == "unsupported"
     ));
-    assert_eq!(manifest_requests.load(Ordering::SeqCst), 0);
+    assert_eq!(client.text_request_count(), 0);
 
     Ok(())
 }
@@ -2088,17 +1948,10 @@ fn manifest_failure_does_not_hide_existing_setup_plan_failure() -> Result<()> {
     let catalog = RuntimeCatalog::production()?;
     let installs = super::missing_desired_resource_installs(&database, &catalog)?;
     drop(database);
-    let client: Arc<dyn resources::ResourceHttpClient + Send + Sync> =
-        Arc::new(SequencedManifestArtifactClient {
-            manifests: Mutex::new(VecDeque::new()),
-            archives: BTreeMap::new(),
-            manifest_requests: Arc::new(AtomicUsize::new(0)),
-        });
-
     let result = super::install_missing_desired_resource_tracks_blocking(
         paths,
         catalog.install_options,
-        client,
+        Arc::new(ScriptedClient::default()),
         installs,
         crate::jobs::DaemonDownloadProgress::default(),
     );

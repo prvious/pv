@@ -2878,14 +2878,13 @@ pub(crate) fn record_background_reconciliation_error(
 mod tests {
     use crate::test_host::{RuntimeGuard, test_gateway_listeners};
 
-    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::io::{self, Write};
     use std::net::{Ipv4Addr, SocketAddr, TcpStream};
     use std::os::unix::fs::PermissionsExt;
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex, mpsc};
+    use std::sync::{Mutex, mpsc};
     use std::task::{Context, Poll};
     use std::time::Duration;
 
@@ -2893,15 +2892,16 @@ mod tests {
     use camino_tempfile::tempdir;
     use config::ConfigError;
     use futures_util::StreamExt;
-    use insta::{Settings, allow_duplicates, assert_debug_snapshot, assert_snapshot};
+    use insta::{Settings, assert_debug_snapshot, assert_snapshot};
     use platform::clock::{self, real};
     use pv_fake::{Persona, write_fixture};
+    use resources::testing::ScriptedClient;
     use resources::{ManagedResourceCommandError, ResourceHttpClient, ResourcesError};
     use rusqlite::{Connection, Error as SqliteError};
     use serde_json::json;
     use state::testing::{project_input, test_home};
     use state::{
-        Database, JobDiagnosticSubject, JobStatus, JobsLock, LinkProjectInput,
+        Database, JobDiagnosticSubject, JobRecord, JobStatus, JobsLock, LinkProjectInput,
         ManagedResourceDesiredState, PortRequest, ProjectEnvObservedStatus,
         ProjectEnvObservedWarningInput, ProjectMode, ProjectPhpRuntimeInput,
         ProjectReconciliationStateInput, PvPaths, ResourceAllocationInput, ResourceTrack,
@@ -4342,7 +4342,6 @@ mod tests {
     async fn system_reconciliation_verifies_php_for_project_linked_after_discovery()
     -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        let mut mixed_errors = Vec::new();
         for (fail_install, fail_env) in [(false, false), (true, false), (true, true)] {
             let (tempdir, paths) = test_home()?;
             let php_cache = seed_cached_php_pair(&paths)?;
@@ -4380,12 +4379,10 @@ mod tests {
             let catalog = RuntimeCatalog::new(
                 OFFLINE_TEST_MANIFEST_URL,
                 LinkingProjectArtifactClient {
-                    inner: MultiArtifactClient {
-                        manifest: state::fs::read_to_string(
-                            &paths.downloads().join("manifest.json"),
-                        )?,
-                        archives: BTreeMap::new(),
-                    },
+                    inner: ScriptedClient::serving(
+                        state::fs::read_to_string(&paths.downloads().join("manifest.json"))?,
+                        [],
+                    ),
                     paths: paths.clone(),
                     project: project_input(&project_path, "late.test", None),
                 },
@@ -4402,44 +4399,36 @@ mod tests {
             } else {
                 "system-late-project-test".to_owned()
             };
-            let mut streamed_error = None;
-            let result = if fail_env {
-                let (client, daemon) = duplex(64 * 1024);
-                stream_foreground_job(
+            if let Some(env_project) = env_project {
+                let events = foreground_events(
                     paths.clone(),
-                    protocol::transport(daemon),
-                    true,
                     &job_id,
                     ForegroundJob::Reconcile(ReconciliationScope::System),
                     &catalog,
-                    ForegroundOptions {
-                        gateway_listeners: &gateway_listeners,
-                        timing: ReconciliationJobTiming::immediate(),
-                        hooks: None,
-                    },
+                    None,
                 )
                 .await?;
-                let mut reader = protocol::transport(client);
-                while let Some(line) = reader.next().await {
-                    let event = serde_json::from_str::<serde_json::Value>(&line?)?;
-                    if event["type"] == "job_failed" {
-                        streamed_error = event["error"].as_str().map(str::to_owned);
-                    }
-                }
-                let job = Database::open(&paths)?
-                    .recent_jobs()?
-                    .into_iter()
-                    .find(|job| job.id == job_id)
-                    .ok_or_else(|| anyhow::anyhow!("expected failed job"))?;
-                assert_eq!(job.status, JobStatus::Failed);
-                assert!(streamed_error.is_some());
-                assert_eq!(streamed_error, job.error);
-                Ok(())
+                let job = failed_job(&paths, &job_id, &events)?;
+                assert_snapshot!(job.error.unwrap(), @r#"System reconciliation failed: Managed Resource default installs failed: php/frankenphp 8.5: php 8.5: Managed Resource command failed: HTTP request failed for `https://artifacts.example.test/php-8.5.0-pv1-any.tar.gz`: missing scripted archive; invalid-env: Project config error: malformed PV-managed .env block: start marker without end marker; late.test: Project application stopped after resource installation failed"#);
+                assert_eq!(
+                    state::fs::read_to_string(&env_project.path.join(".env"))?,
+                    malformed_env
+                );
+                assert_eq!(
+                    Database::open(&paths)?
+                        .project_env_observed_state(&env_project.id)?
+                        .map(|state| state.status),
+                    Some(ProjectEnvObservedStatus::Failed)
+                );
             } else {
-                reconcile_system(&paths, &gateway_listeners, &catalog, &job_id)
-                    .await
-                    .map(|_| ())
-            };
+                let result = reconcile_system(&paths, &gateway_listeners, &catalog, &job_id).await;
+                if fail_install {
+                    let message = installation_failure(result, "late.test", "php", PHP_TEST_TRACK);
+                    assert_snapshot!(message, @r#"System reconciliation failed: Managed Resource default installs failed: php/frankenphp 8.5: php 8.5: Managed Resource command failed: HTTP request failed for `https://artifacts.example.test/php-8.5.0-pv1-any.tar.gz`: missing scripted archive; late.test: Project application stopped after resource installation failed"#);
+                } else {
+                    result?;
+                }
+            }
             let database = Database::open(&paths)?;
             assert!(
                 database
@@ -4473,101 +4462,6 @@ mod tests {
                 job_phase_outcomes(&phases)
             );
             if fail_install {
-                if let Some(env_project) = env_project {
-                    let message = if let Some(message) = streamed_error {
-                        message
-                    } else {
-                        let error = result
-                            .err()
-                            .ok_or_else(|| anyhow::anyhow!("expected mixed failure"))?;
-                        let DaemonError::SystemReconciliationFailures { failures } = &error else {
-                            anyhow::bail!("expected mixed system failure: {error}");
-                        };
-                        let [
-                            DaemonError::ManagedResourceDefaultInstallFailures { .. },
-                            DaemonError::ProjectReconciliation {
-                                project_label: env_label,
-                                source: env_source,
-                            },
-                            DaemonError::ProjectReconciliation {
-                                project_label: install_label,
-                                source: install_source,
-                            },
-                        ] = failures.as_slice()
-                        else {
-                            anyhow::bail!(
-                                "expected resource, env, and Project installation failures: {failures:?}"
-                            );
-                        };
-                        assert_eq!(env_label, "invalid-env");
-                        assert!(matches!(
-                            env_source.as_ref(),
-                            DaemonError::Config(ConfigError::MalformedManagedEnvBlock { .. })
-                        ));
-                        assert_eq!(install_label, "late.test");
-                        let DaemonError::ProjectResourceInstallation { source } =
-                            install_source.as_ref()
-                        else {
-                            anyhow::bail!("expected Project installation source: {install_source}");
-                        };
-                        assert!(matches!(
-                            source.as_ref(),
-                            DaemonError::ManagedResourceArtifactMissing { resource, track }
-                                if resource == "php" && track == PHP_TEST_TRACK
-                        ));
-                        error.to_string()
-                    };
-                    mixed_errors.push(message);
-                    assert_eq!(
-                        state::fs::read_to_string(&env_project.path.join(".env"))?,
-                        malformed_env
-                    );
-                    assert_eq!(
-                        database
-                            .project_env_observed_state(&env_project.id)?
-                            .map(|state| state.status),
-                        Some(ProjectEnvObservedStatus::Failed)
-                    );
-                } else {
-                    let error = result.err().ok_or_else(|| {
-                        anyhow::anyhow!("expected installation and Project failure")
-                    })?;
-                    let error_message = error.to_string();
-                    let DaemonError::SystemReconciliationFailures { failures: errors } = error
-                    else {
-                        anyhow::bail!("expected system failure: {error}");
-                    };
-                    let [
-                        DaemonError::ManagedResourceDefaultInstallFailures { failures },
-                        DaemonError::ProjectReconciliation {
-                            project_label,
-                            source,
-                        },
-                    ] = errors.as_slice()
-                    else {
-                        anyhow::bail!("expected resource and Project failures: {errors:?}");
-                    };
-                    assert_eq!(project_label, "late.test");
-                    let DaemonError::ProjectResourceInstallation { source } = source.as_ref()
-                    else {
-                        anyhow::bail!("expected Project installation source: {source}");
-                    };
-                    assert!(matches!(
-                        source.as_ref(),
-                        DaemonError::ManagedResourceArtifactMissing { resource, track }
-                            if resource == "php" && track == PHP_TEST_TRACK
-                    ));
-                    allow_duplicates! {
-                        assert_snapshot!(error_message, @r#"System reconciliation failed: Managed Resource default installs failed: php/frankenphp 8.5: php 8.5: Managed Resource command failed: HTTP request failed for `https://artifacts.example.test/php-8.5.0-pv1-any.tar.gz`: missing scripted archive; late.test: Project application stopped after resource installation failed"#);
-                    }
-                    allow_duplicates! {
-                        assert_debug_snapshot!(failures, @r#"
-                        [
-                            "php/frankenphp 8.5: php 8.5: Managed Resource command failed: HTTP request failed for `https://artifacts.example.test/php-8.5.0-pv1-any.tar.gz`: missing scripted archive",
-                        ]
-                        "#);
-                    }
-                }
                 assert!(database.managed_resource_tracks()?.iter().all(|track| {
                     track.resource_name != "php" || track.current_artifact_path.is_none()
                 }));
@@ -4578,23 +4472,9 @@ mod tests {
                     Some(ProjectEnvObservedStatus::Failed)
                 );
                 assert!(!state::fs::path_exists(&project_path.join(".env")));
-                let phases = reconciliation_phase_events(&paths, &job_id)?;
-                assert!(
-                    phases
-                        .iter()
-                        .any(|phase| phase["phase"] == "resources"
-                            && phase["outcome"] == "succeeded")
-                );
-                assert!(
-                    phases
-                        .iter()
-                        .any(|phase| phase["phase"] == "project_apply"
-                            && phase["outcome"] == "failed")
-                );
                 caddy_guard.cleanup().await?;
                 continue;
             }
-            result?;
             for resource in ["php", "frankenphp"] {
                 assert!(
                     database
@@ -4611,20 +4491,13 @@ mod tests {
                 Some(ProjectEnvObservedStatus::Rendered)
             );
             let rendered_env = state::fs::read_to_string(&project_path.join(".env"))?;
-            allow_duplicates! {
-                assert_snapshot!(rendered_env, @r"
-                # >>> PV MANAGED
-                APP_NAME=late
-                # <<< PV MANAGED
-                ");
-            }
+            assert_snapshot!(rendered_env, @r"
+            # >>> PV MANAGED
+            APP_NAME=late
+            # <<< PV MANAGED
+            ");
             caddy_guard.cleanup().await?;
         }
-        assert_debug_snapshot!(mixed_errors, @r#"
-        [
-            "System reconciliation failed: Managed Resource default installs failed: php/frankenphp 8.5: php 8.5: Managed Resource command failed: HTTP request failed for `https://artifacts.example.test/php-8.5.0-pv1-any.tar.gz`: missing scripted archive; invalid-env: Project config error: malformed PV-managed .env block: start marker without end marker; late.test: Project application stopped after resource installation failed",
-        ]
-        "#);
         Ok(())
     }
 
@@ -4700,10 +4573,7 @@ mod tests {
         let catalog = RuntimeCatalog::new(
             OFFLINE_TEST_MANIFEST_URL,
             ReconfiguringProjectArtifactClient {
-                inner: MultiArtifactClient {
-                    manifest: refreshed_manifest.clone(),
-                    archives: BTreeMap::new(),
-                },
+                inner: ScriptedClient::serving(refreshed_manifest.clone(), []),
                 config_path,
                 config: "serve: false\nphp:\n  version: latest\n  extensions: [redis]\nenv:\n  APP_NAME: project\n".to_owned(),
             },
@@ -4798,10 +4668,7 @@ mod tests {
         drop(database);
         let catalog = RuntimeCatalog::new(
             OFFLINE_TEST_MANIFEST_URL,
-            MultiArtifactClient {
-                manifest,
-                archives: BTreeMap::new(),
-            },
+            ScriptedClient::serving(manifest, []),
         )?
         .with_adapter(MailpitRuntimeAdapter);
         let result = reconcile_system(
@@ -4812,40 +4679,8 @@ mod tests {
         )
         .await;
 
-        let error = result
-            .err()
-            .ok_or_else(|| anyhow::anyhow!("expected installation and Project failure"))?;
-        let error_message = error.to_string();
-        let DaemonError::SystemReconciliationFailures { failures: errors } = error else {
-            anyhow::bail!("expected system failure: {error}");
-        };
-        let [
-            DaemonError::ManagedResourceDefaultInstallFailures { failures },
-            DaemonError::ProjectReconciliation {
-                project_label,
-                source,
-            },
-        ] = errors.as_slice()
-        else {
-            anyhow::bail!("expected resource and Project failures: {errors:?}");
-        };
-        assert_eq!(project_label, "failed.test");
-        let DaemonError::ProjectResourceInstallation { source } = source.as_ref() else {
-            anyhow::bail!("expected Project installation source: {source}");
-        };
-        assert!(matches!(
-            source.as_ref(),
-            DaemonError::ManagedResourceArtifactMissing { resource, track }
-                if resource == "mailpit" && track == MAILPIT_TEST_TRACK
-        ));
-        allow_duplicates! {
-            assert_snapshot!(error_message, @r#"System reconciliation failed: Managed Resource default installs failed: mailpit 1.0: Managed Resource command failed: artifact manifest does not include Managed Resource `mailpit`; failed.test: Project application stopped after resource installation failed"#);
-        }
-        assert_debug_snapshot!(failures, @r#"
-        [
-            "mailpit 1.0: Managed Resource command failed: artifact manifest does not include Managed Resource `mailpit`",
-        ]
-        "#);
+        let message = installation_failure(result, "failed.test", "mailpit", MAILPIT_TEST_TRACK);
+        assert_snapshot!(message, @r#"System reconciliation failed: Managed Resource default installs failed: mailpit 1.0: Managed Resource command failed: artifact manifest does not include Managed Resource `mailpit`; failed.test: Project application stopped after resource installation failed"#);
         let database = Database::open(&paths)?;
         for (project, expected_status) in projects.iter().zip([
             ProjectEnvObservedStatus::Rendered,
@@ -4883,14 +4718,12 @@ mod tests {
             &paths.resources().join("mailpit/1.0/current/bin/mailpit"),
             Persona::Mailpit,
         )?;
-        let (client, _) = scripted_artifact_client("mailpit", "1.1", "1.1.0-pv1", "bin/mailpit")?;
-        write_fixture(&paths.downloads().join("manifest.json"), &client.manifest)?;
+        let artifact = TestArtifact::stub("mailpit", "1.1", "1.1.0-pv1", "bin/mailpit")?;
+        let manifest = manifest(&[artifact.resource]);
+        write_fixture(&paths.downloads().join("manifest.json"), &manifest)?;
         let catalog = RuntimeCatalog::new(
             OFFLINE_TEST_MANIFEST_URL,
-            MultiArtifactClient {
-                manifest: client.manifest,
-                archives: BTreeMap::new(),
-            },
+            ScriptedClient::serving(manifest, []),
         )?
         .with_adapter(MailpitRuntimeAdapter);
         let project_path = tempdir.path().join("project");
@@ -4960,40 +4793,8 @@ mod tests {
         .await;
         Database::open(&paths)?.replace_project_managed_resources(&linked.project.id, &[])?;
         let (result, snapshot) = verification?;
-        let error = result
-            .err()
-            .ok_or_else(|| anyhow::anyhow!("expected installation and Project failure"))?;
-        let error_message = error.to_string();
-        let DaemonError::SystemReconciliationFailures { failures: errors } = error else {
-            anyhow::bail!("expected system failure: {error}");
-        };
-        let [
-            DaemonError::ManagedResourceDefaultInstallFailures { failures },
-            DaemonError::ProjectReconciliation {
-                project_label,
-                source,
-            },
-        ] = errors.as_slice()
-        else {
-            anyhow::bail!("expected resource and Project failures: {errors:?}");
-        };
-        assert_eq!(project_label, "project.test");
-        let DaemonError::ProjectResourceInstallation { source } = source.as_ref() else {
-            anyhow::bail!("expected Project installation source: {source}");
-        };
-        assert!(matches!(
-            source.as_ref(),
-            DaemonError::ManagedResourceArtifactMissing { resource, track }
-                if resource == "mailpit" && track == "1.1"
-        ));
-        allow_duplicates! {
-            assert_snapshot!(error_message, @r#"System reconciliation failed: Managed Resource default installs failed: mailpit 1.1: Managed Resource command failed: HTTP request failed for `https://artifacts.example.test/mailpit-1.1.0-pv1-any.tar.gz`: missing scripted archive; project.test: Project application stopped after resource installation failed"#);
-        }
-        assert_debug_snapshot!(failures, @r#"
-        [
-            "mailpit 1.1: Managed Resource command failed: HTTP request failed for `https://artifacts.example.test/mailpit-1.1.0-pv1-any.tar.gz`: missing scripted archive",
-        ]
-        "#);
+        let message = installation_failure(result, "project.test", "mailpit", "1.1");
+        assert_snapshot!(message, @r#"System reconciliation failed: Managed Resource default installs failed: mailpit 1.1: Managed Resource command failed: HTTP request failed for `https://artifacts.example.test/mailpit-1.1.0-pv1-any.tar.gz`: missing scripted archive; project.test: Project application stopped after resource installation failed"#);
         assert_debug_snapshot!(snapshot, @r##"
         (
             [
@@ -5047,17 +4848,14 @@ mod tests {
                 "project.test",
                 None,
             ))?;
-            let download_attempts = Arc::new(AtomicUsize::new(0));
-            let manifest_requests = Arc::new(AtomicUsize::new(0));
-            let catalog = RuntimeCatalog::new(
-                OFFLINE_TEST_MANIFEST_URL,
-                FailingArtifactClient {
-                    inner: ScriptedArtifactClient { manifest, archive },
-                    download_failures,
-                    download_attempts: Arc::clone(&download_attempts),
-                    manifest_requests: Arc::clone(&manifest_requests),
-                },
-            )?;
+            let mut client = ScriptedClient::default()
+                .with_text(&manifest)
+                .with_download_status(404);
+            if download_failures == 2 {
+                client = client.with_download_status(410);
+            }
+            let client = client.with_bytes(&archive);
+            let catalog = RuntimeCatalog::new(OFFLINE_TEST_MANIFEST_URL, client.clone())?;
             let job_id = "system-recovered-download-test";
             let result = reconcile_system(&paths, &gateway_listeners, &catalog, job_id)
                 .await
@@ -5078,46 +4876,12 @@ mod tests {
                     job_phase_outcomes(&events)
                 );
             }
-            assert_eq!(download_attempts.load(Ordering::SeqCst), 2);
-            assert_eq!(manifest_requests.load(Ordering::SeqCst), 1);
+            assert_eq!(client.byte_request_count(), 2);
+            assert_eq!(client.text_request_count(), 1);
             let database = Database::open(&paths)?;
             if download_failures == 2 {
-                let error = result
-                    .err()
-                    .ok_or_else(|| anyhow::anyhow!("expected installation and Project failure"))?;
-                let error_message = error.to_string();
-                let DaemonError::SystemReconciliationFailures { failures: errors } = error else {
-                    anyhow::bail!("expected system failure: {error}");
-                };
-                let [
-                    DaemonError::ManagedResourceDefaultInstallFailures { failures },
-                    DaemonError::ProjectReconciliation {
-                        project_label,
-                        source,
-                    },
-                ] = errors.as_slice()
-                else {
-                    anyhow::bail!("expected resource and Project failures: {errors:?}");
-                };
-                assert_eq!(project_label, "project.test");
-                let DaemonError::ProjectResourceInstallation { source } = source.as_ref() else {
-                    anyhow::bail!("expected Project installation source: {source}");
-                };
-                assert!(matches!(
-                    source.as_ref(),
-                    DaemonError::ManagedResourceArtifactMissing { resource, track }
-                        if resource == "php" && track == PHP_TEST_TRACK
-                ));
-                allow_duplicates! {
-                    assert_snapshot!(error_message, @r#"System reconciliation failed: Managed Resource default installs failed: php/frankenphp 8.5: php 8.5: Managed Resource command failed: HTTP status 410 for `https://artifacts.example.test/php-8.5.0-pv1-any.tar.gz`; project.test: Project application stopped after resource installation failed"#);
-                }
-                allow_duplicates! {
-                    assert_debug_snapshot!(failures, @r#"
-                    [
-                        "php/frankenphp 8.5: php 8.5: Managed Resource command failed: HTTP status 410 for `https://artifacts.example.test/php-8.5.0-pv1-any.tar.gz`",
-                    ]
-                    "#);
-                }
+                let message = installation_failure(result, "project.test", "php", PHP_TEST_TRACK);
+                assert_snapshot!(message, @r#"System reconciliation failed: Managed Resource default installs failed: php/frankenphp 8.5: php 8.5: Managed Resource command failed: HTTP status 410 for `https://artifacts.example.test/php-8.5.0-pv1-any.tar.gz`; project.test: Project application stopped after resource installation failed"#);
                 assert!(database.managed_resource_tracks()?.iter().all(|track| {
                     track.resource_name != "php" || track.current_artifact_path.is_none()
                 }));
@@ -5145,13 +4909,11 @@ mod tests {
                 Some(ProjectEnvObservedStatus::Rendered)
             );
             let env = state::fs::read_to_string(&linked.project.path.join(".env"))?;
-            allow_duplicates! {
-                assert_snapshot!(env, @r"
+            assert_snapshot!(env, @r"
             # >>> PV MANAGED
             APP_NAME=recovered
             # <<< PV MANAGED
             ");
-            }
             caddy_guard.cleanup().await?;
         }
         Ok(())
@@ -5163,13 +4925,14 @@ mod tests {
         for replacement in [false, true] {
             let (tempdir, paths, mut caddy_guard) = RuntimeGuard::home()?;
             seed_installed_caddy(&paths)?;
-            let (client, _) = scripted_artifact_client(
+            let artifact = TestArtifact::stub(
                 "mailpit",
                 MAILPIT_TEST_TRACK,
                 MAILPIT_TEST_ARTIFACT_VERSION,
                 "bin/mailpit",
             )?;
-            write_fixture(&paths.downloads().join("manifest.json"), &client.manifest)?;
+            let manifest = manifest(&[artifact.resource]);
+            write_fixture(&paths.downloads().join("manifest.json"), &manifest)?;
             let project_path = tempdir.path().join("project");
             let config_path = project_path.join("pv.yml");
             write_fixture(&config_path, "serve: false\nmailpit:\n  version: \"1.0\"\n")?;
@@ -5181,10 +4944,7 @@ mod tests {
             let catalog = RuntimeCatalog::new(
                 OFFLINE_TEST_MANIFEST_URL,
                 ReconfiguringProjectArtifactClient {
-                    inner: MultiArtifactClient {
-                        manifest: client.manifest,
-                        archives: BTreeMap::new(),
-                    },
+                    inner: ScriptedClient::serving(manifest, []),
                     config_path,
                     config: if replacement {
                         "serve: false\nmailpit:\n  version: \"1.1\"\n".to_owned()
@@ -5212,40 +4972,8 @@ mod tests {
                 track.resource_name != "mailpit" || track.current_artifact_path.is_none()
             }));
             if replacement {
-                let error = result
-                    .err()
-                    .ok_or_else(|| anyhow::anyhow!("expected installation and Project failure"))?;
-                let error_message = error.to_string();
-                let DaemonError::SystemReconciliationFailures { failures: errors } = error else {
-                    anyhow::bail!("expected system failure: {error}");
-                };
-                let [
-                    DaemonError::ManagedResourceDefaultInstallFailures { failures },
-                    DaemonError::ProjectReconciliation {
-                        project_label,
-                        source,
-                    },
-                ] = errors.as_slice()
-                else {
-                    anyhow::bail!("expected resource and Project failures: {errors:?}");
-                };
-                assert_eq!(project_label, "project.test");
-                let DaemonError::ProjectResourceInstallation { source } = source.as_ref() else {
-                    anyhow::bail!("expected Project installation source: {source}");
-                };
-                assert!(matches!(
-                    source.as_ref(),
-                    DaemonError::ManagedResourceArtifactMissing { resource, track }
-                        if resource == "mailpit" && track == "1.1"
-                ));
-                allow_duplicates! {
-                    assert_snapshot!(error_message, @r#"System reconciliation failed: Managed Resource default installs failed: mailpit 1.1: installation is still pending; project.test: Project application stopped after resource installation failed"#);
-                }
-                assert_debug_snapshot!(failures, @r#"
-                [
-                    "mailpit 1.1: installation is still pending",
-                ]
-                "#);
+                let message = installation_failure(result, "project.test", "mailpit", "1.1");
+                assert_snapshot!(message, @r#"System reconciliation failed: Managed Resource default installs failed: mailpit 1.1: installation is still pending; project.test: Project application stopped after resource installation failed"#);
                 assert_eq!(
                     database
                         .project_env_observed_state(&linked.project.id)?
@@ -5264,13 +4992,11 @@ mod tests {
                 Some(ProjectEnvObservedStatus::Rendered)
             );
             let env = state::fs::read_to_string(&linked.project.path.join(".env"))?;
-            allow_duplicates! {
-                assert_snapshot!(env, @r"
-                # >>> PV MANAGED
-                APP_NAME=current
-                # <<< PV MANAGED
-                ");
-            }
+            assert_snapshot!(env, @r"
+            # >>> PV MANAGED
+            APP_NAME=current
+            # <<< PV MANAGED
+            ");
             caddy_guard.cleanup().await?;
         }
         Ok(())
@@ -5338,10 +5064,7 @@ mod tests {
             let catalog = RuntimeCatalog::new(
                 OFFLINE_TEST_MANIFEST_URL,
                 ReconfiguringProjectArtifactClient {
-                    inner: MultiArtifactClient {
-                        manifest,
-                        archives: BTreeMap::new(),
-                    },
+                    inner: ScriptedClient::serving(manifest, []),
                     config_path,
                     config: "serve: false\nenv:\n  APP_NAME: applied\n".to_owned(),
                 },
@@ -5792,10 +5515,7 @@ mod tests {
         )?;
         // An unusable manifest, so any attempt to discover or download the artifact fails with
         // a manifest error instead of the refusal this guard expects.
-        let resource_client = ScriptedArtifactClient {
-            manifest: "not valid manifest JSON".to_owned(),
-            archive: Vec::new(),
-        };
+        let resource_client = ScriptedClient::serving("not valid manifest JSON".to_owned(), []);
         let mut database = Database::open(&paths)?;
         let linked = database.link_project(project_input(&project_path, "project.test", None))?;
         drop(database);
@@ -5853,14 +5573,7 @@ mod tests {
         let job_id = running.job_id().to_owned();
         let catalog = RuntimeCatalog::new(
             OFFLINE_TEST_MANIFEST_URL,
-            ScriptedArtifactClient {
-                manifest: serde_json::to_string(&json!({
-                    "schema_version": 1,
-                    "minimum_pv_version": "0.1.0",
-                    "resources": [],
-                }))?,
-                archive: Vec::new(),
-            },
+            ScriptedClient::serving(manifest(&[]), []),
         )?;
         let (_client, daemon) = duplex(64);
 
@@ -5926,10 +5639,7 @@ mod tests {
         let manifest = state::fs::read_to_string(&paths.downloads().join("manifest.json"))?;
         let catalog = RuntimeCatalog::new(
             OFFLINE_TEST_MANIFEST_URL,
-            MultiArtifactClient {
-                manifest,
-                archives: BTreeMap::new(),
-            },
+            ScriptedClient::serving(manifest, []),
         )?;
         let job_id = start_job(&paths, "update", "system")?;
 
@@ -6030,16 +5740,13 @@ mod tests {
                 COMPOSER_TEST_ARTIFACT_VERSION,
                 "composer.phar",
             )?;
-            let (mut client, _) = scripted_artifact_client(
+            let composer = TestArtifact::stub(
                 "composer",
                 COMPOSER_TEST_TRACK,
                 "2.8.1-pv1",
                 "composer.phar",
             )?;
-            let mut manifest: serde_json::Value = serde_json::from_str(&client.manifest)?;
-            let resources = manifest["resources"]
-                .as_array_mut()
-                .ok_or_else(|| anyhow::anyhow!("missing resource fixtures"))?;
+            let mut resources = vec![composer.resource];
             let frankenphp_version = if missing_frankenphp_pointer {
                 "8.5.1-pv1"
             } else {
@@ -6072,7 +5779,8 @@ mod tests {
             if all_blocked {
                 resources.clear();
             }
-            client.manifest = manifest.to_string();
+            let client =
+                ScriptedClient::serving(manifest(&resources), [(composer.url, composer.archive)]);
             let catalog = RuntimeCatalog::new(OFFLINE_TEST_MANIFEST_URL, client)?;
             let check = crate::managed_resources::update_check(paths.clone(), &catalog)?;
             assert_eq!(check.managed_resources.len(), 4);
@@ -6119,7 +5827,14 @@ mod tests {
                 }
             }
             let job_id = start_job(&paths, "update", "system")?;
-            let events = update_events(paths.clone(), &job_id, &catalog, None).await;
+            let events = foreground_events(
+                paths.clone(),
+                &job_id,
+                ForegroundJob::Update,
+                &catalog,
+                None,
+            )
+            .await;
             let cleanup = runtime_guard.cleanup().await;
             let events = events?;
             cleanup?;
@@ -6215,10 +5930,7 @@ mod tests {
 
         let catalog = RuntimeCatalog::new(
             OFFLINE_TEST_MANIFEST_URL,
-            MultiArtifactClient {
-                manifest,
-                archives: BTreeMap::from([(composer.url, composer.archive)]),
-            },
+            ScriptedClient::serving(manifest, [(composer.url, composer.archive)]),
         )?;
         Database::open(&paths)?.record_managed_resource_track_desired(
             "composer",
@@ -6226,26 +5938,17 @@ mod tests {
             ManagedResourceDesiredState::Installed,
         )?;
         let job_id = start_job(&paths, "update", "system")?;
-        let events = update_events(paths.clone(), &job_id, &catalog, None).await?;
-        let streamed_error = events
-            .iter()
-            .find(|event| {
-                event.get("type").and_then(serde_json::Value::as_str) == Some("job_failed")
-            })
-            .and_then(|event| event.get("error"))
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| anyhow::anyhow!("missing streamed update failure"))?;
+        let events = foreground_events(
+            paths.clone(),
+            &job_id,
+            ForegroundJob::Update,
+            &catalog,
+            None,
+        )
+        .await?;
+        let job = failed_job(&paths, &job_id, &events)?;
+        let streamed_error = job.error.unwrap();
         let database = Database::open(&paths)?;
-        let job = database
-            .recent_jobs()?
-            .into_iter()
-            .find(|job| job.id == job_id)
-            .ok_or_else(|| anyhow::anyhow!("missing update job {job_id}"))?;
-        let persisted_error = job
-            .error
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("missing persisted update failure"))?;
-        assert_eq!(streamed_error, persisted_error);
         let failure = database
             .unresolved_job_failures()?
             .into_iter()
@@ -6359,8 +6062,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn foreground_system_reconciliation_streams_setup_download_progress() -> anyhow::Result<()>
-    {
+    async fn foreground_system_reconciliation_streams_manifest_and_setup_download_before_completion()
+    -> anyhow::Result<()> {
         let (_tempdir, paths) = test_home()?;
         let (resource_client, total_bytes) = scripted_artifact_client(
             "composer",
@@ -6377,43 +6080,31 @@ mod tests {
         )?;
         drop(database);
         let job_id = start_job(&paths, "reconcile", "system")?;
-        let (release_sender, release_receiver) = mpsc::channel();
-        let catalog = RuntimeCatalog::new(
-            OFFLINE_TEST_MANIFEST_URL,
-            HeldDownloadArtifactClient {
-                inner: resource_client,
-                held_url: None,
-                release_receiver: Mutex::new(release_receiver),
-            },
-        )?;
-        let expected = json!({
-            "type": "download_progress",
-            "job_id": job_id,
-            "resource": "composer",
-            "track": COMPOSER_TEST_TRACK,
-            "artifact_version": COMPOSER_TEST_ARTIFACT_VERSION,
-            "downloaded_bytes": 0,
-            "total_bytes": total_bytes,
-        });
-        let download = HeldDownloadProgress {
-            release_sender,
-            expected: expected.clone(),
-        };
-        let events = reconciliation_events(
+        let (held_client, progress) = hold_download(
+            resource_client.clone(),
+            None,
+            json!({
+                "type": "download_progress",
+                "job_id": job_id,
+                "resource": "composer",
+                "track": COMPOSER_TEST_TRACK,
+                "artifact_version": COMPOSER_TEST_ARTIFACT_VERSION,
+                "downloaded_bytes": 0,
+                "total_bytes": total_bytes,
+            }),
+        );
+        let catalog = RuntimeCatalog::new(OFFLINE_TEST_MANIFEST_URL, held_client)?;
+        let events = foreground_events(
             paths.clone(),
             &job_id,
-            ReconciliationScope::System,
+            ForegroundJob::Reconcile(ReconciliationScope::System),
             &catalog,
-            Some(download),
+            Some(progress),
         )
         .await?;
+        assert_eq!(resource_client.text_request_count(), 1);
+        assert_eq!(resource_client.byte_request_count(), 1);
 
-        assert_eq!(
-            events
-                .iter()
-                .find(|event| event["type"] == "download_progress"),
-            Some(&expected)
-        );
         // Downloading still streams progress to the foreground command, but the artifact work
         // is timed once by the Resources phase that owns it rather than by records nested
         // inside that phase.
@@ -6460,93 +6151,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn foreground_reconciliation_streams_manifest_before_held_fetch_finishes()
-    -> anyhow::Result<()> {
-        let gateway_listeners = test_gateway_listeners()?;
-        let (_tempdir, paths) = test_home()?;
-        let (resource_client, _total_bytes) = scripted_artifact_client(
-            "composer",
-            COMPOSER_TEST_TRACK,
-            COMPOSER_TEST_ARTIFACT_VERSION,
-            "bin/composer",
-        )?;
-        let (release_sender, release_receiver) = mpsc::channel();
-        let held_client = HeldManifestArtifactClient {
-            inner: resource_client,
-            release_receiver: Mutex::new(release_receiver),
-            started: None,
-        };
-        let mut database = Database::open(&paths)?;
-        database.record_managed_resource_track_desired(
-            "composer",
-            COMPOSER_TEST_TRACK,
-            ManagedResourceDesiredState::Installed,
-        )?;
-        drop(database);
-        let job_id = start_job(&paths, "reconcile", "system")?;
-        let catalog = Arc::new(RuntimeCatalog::new(OFFLINE_TEST_MANIFEST_URL, held_client)?);
-        let (client, daemon) = duplex(64 * 1024);
-        let task_paths = paths.clone();
-        let task_job_id = job_id.clone();
-        let task_catalog = Arc::clone(&catalog);
-        let mut task = tokio::spawn(async move {
-            stream_foreground_job(
-                task_paths,
-                protocol::transport(daemon),
-                true,
-                &task_job_id,
-                ForegroundJob::Reconcile(ReconciliationScope::System),
-                task_catalog.as_ref(),
-                ForegroundOptions {
-                    gateway_listeners: &gateway_listeners,
-                    timing: ReconciliationJobTiming::immediate(),
-                    hooks: None,
-                },
-            )
-            .await
-        });
-        let mut reader = protocol::transport(client);
-        let phase_result = real::timeout(Duration::from_secs(1), async {
-            while let Some(line) = reader.next().await {
-                let event = serde_json::from_str::<serde_json::Value>(&line?)?;
-                if event["type"] == "progress" && event["message"] == "manifest" {
-                    return Ok::<serde_json::Value, anyhow::Error>(event);
-                }
-            }
-
-            Err(anyhow::anyhow!(
-                "job stream ended before the manifest phase"
-            ))
-        })
-        .await;
-        let operation_was_held = !task.is_finished();
-        let release_result = release_sender
-            .send(())
-            .map_err(|_error| anyhow::anyhow!("held manifest request dropped"));
-        let completion_result = real::timeout(Duration::from_secs(10), &mut task).await;
-
-        release_result?;
-        let phase = phase_result
-            .map_err(|_error| anyhow::anyhow!("manifest phase arrived only after held work"))??;
-        assert!(operation_was_held);
-        assert_eq!(
-            phase,
-            json!({
-                "type": "progress",
-                "job_id": job_id,
-                "message": "manifest",
-            })
-        );
-        completion_result
-            .map_err(|_error| anyhow::anyhow!("held reconciliation did not finish"))???;
-
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn failed_system_reconciliation_streams_and_persists_failure_phases() -> anyhow::Result<()>
     {
-        let gateway_listeners = test_gateway_listeners()?;
         let (tempdir, paths) = test_home()?;
         let mut database = Database::open(&paths)?;
         database.record_managed_resource_track_desired(
@@ -6558,38 +6164,16 @@ mod tests {
         let job_id = start_job(&paths, "reconcile", "system")?;
         let catalog = RuntimeCatalog::new(
             OFFLINE_TEST_MANIFEST_URL,
-            ScriptedArtifactClient {
-                manifest: "not valid manifest JSON".to_owned(),
-                archive: Vec::new(),
-            },
+            ScriptedClient::serving("not valid manifest JSON".to_owned(), []),
         )?;
-        let (client, daemon) = duplex(64 * 1024);
-
-        stream_foreground_job(
+        let events = foreground_events(
             paths.clone(),
-            protocol::transport(daemon),
-            true,
             &job_id,
             ForegroundJob::Reconcile(ReconciliationScope::System),
             &catalog,
-            ForegroundOptions {
-                gateway_listeners: &gateway_listeners,
-                timing: ReconciliationJobTiming::immediate(),
-                hooks: None,
-            },
+            None,
         )
         .await?;
-
-        let mut reader = protocol::transport(client);
-        let mut events = Vec::new();
-        while let Some(line) = reader.next().await {
-            events.push(serde_json::from_str::<serde_json::Value>(&line?)?);
-        }
-        assert!(
-            events
-                .iter()
-                .any(|event| { event["type"] == "job_failed" && event["job_id"] == job_id })
-        );
         let live_phases = live_phase_names(&events);
         assert_eq!(
             live_phases,
@@ -6605,22 +6189,8 @@ mod tests {
                 "finalization",
             ]
         );
-        let database = Database::open(&paths)?;
-        let job = database
-            .recent_jobs()?
-            .into_iter()
-            .find(|job| job.id == job_id)
-            .ok_or_else(|| anyhow::anyhow!("missing job {job_id}"))?;
-        assert_eq!(job.status, JobStatus::Failed);
-        let failed_event = events
-            .iter()
-            .find(|event| event["type"] == "job_failed")
-            .ok_or_else(|| anyhow::anyhow!("expected streamed failure"))?;
-        assert_eq!(failed_event["error"].as_str(), job.error.as_deref());
-        let persisted_error = job
-            .error
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("expected persisted failure"))?;
+        let job = failed_job(&paths, &job_id, &events)?;
+        let persisted_error = job.error.unwrap();
         let normalized_error = persisted_error.replace(tempdir.path().as_str(), "<tempdir>");
         assert_snapshot!(normalized_error, @r#"Managed Resource default installs failed: caddy 2: Managed Resource command failed: artifact manifest is unavailable from `https://127.0.0.1:9/manifest.json` and cache `<tempdir>/home/.pv/downloads/manifest.json`: invalid artifact manifest: expected ident at line 1 column 2; cache fallback failed: filesystem error at "<tempdir>/home/.pv/downloads/manifest.json": No such file or directory (os error 2); composer 2: Managed Resource command failed: artifact manifest is unavailable from `https://127.0.0.1:9/manifest.json` and cache `<tempdir>/home/.pv/downloads/manifest.json`: invalid artifact manifest: expected ident at line 1 column 2; cache fallback failed: filesystem error at "<tempdir>/home/.pv/downloads/manifest.json": No such file or directory (os error 2)"#);
         let phases = reconciliation_phase_events(&paths, &job_id)?;
@@ -6662,36 +6232,32 @@ mod tests {
         drop(database);
         let scope = format!("project:{}", linked.project.id).parse::<ReconciliationScope>()?;
         let job_id = start_job(&paths, "reconcile", &scope.to_string())?;
-        let (release_sender, release_receiver) = mpsc::channel();
-        let catalog = RuntimeCatalog::new(
-            OFFLINE_TEST_MANIFEST_URL,
-            HeldDownloadArtifactClient {
-                inner: resource_client,
-                held_url: None,
-                release_receiver: Mutex::new(release_receiver),
-            },
-        )?
-        .with_adapter(MailpitRuntimeAdapter);
-        let expected = json!({
-            "type": "download_progress",
-            "job_id": job_id,
-            "resource": "mailpit",
-            "track": MAILPIT_TEST_TRACK,
-            "artifact_version": MAILPIT_TEST_ARTIFACT_VERSION,
-            "downloaded_bytes": 0,
-            "total_bytes": total_bytes,
-        });
-        let download = HeldDownloadProgress {
-            release_sender,
-            expected: expected.clone(),
-        };
-        let events = reconciliation_events(paths, &job_id, scope, &catalog, Some(download)).await?;
-        assert_eq!(
-            events
-                .iter()
-                .find(|event| event["type"] == "download_progress"),
-            Some(&expected)
+        let (held_client, progress) = hold_download(
+            resource_client.clone(),
+            None,
+            json!({
+                "type": "download_progress",
+                "job_id": job_id,
+                "resource": "mailpit",
+                "track": MAILPIT_TEST_TRACK,
+                "artifact_version": MAILPIT_TEST_ARTIFACT_VERSION,
+                "downloaded_bytes": 0,
+                "total_bytes": total_bytes,
+            }),
         );
+        let catalog = RuntimeCatalog::new(OFFLINE_TEST_MANIFEST_URL, held_client)?
+            .with_adapter(MailpitRuntimeAdapter);
+        let events = foreground_events(
+            paths,
+            &job_id,
+            ForegroundJob::Reconcile(scope),
+            &catalog,
+            Some(progress),
+        )
+        .await?;
+        assert_eq!(resource_client.text_request_count(), 1);
+        assert_eq!(resource_client.byte_request_count(), 1);
+
         let live_phases = live_phase_names(&events);
         assert_eq!(
             live_phases,
@@ -6724,36 +6290,15 @@ mod tests {
         )?;
         let composer_size = composer.archive.len() as u64;
         let manifest = manifest(&[mailpit.resource, composer.resource]);
-        let manifest_requests = Arc::new(AtomicUsize::new(0));
-        let client = SequencedMultiArtifactClient {
-            manifests: Mutex::new(VecDeque::from([
-                manifest,
-                serde_json::to_string(&json!({
-                    "schema_version": 1,
-                    "minimum_pv_version": "0.1.0",
-                    "resources": [],
-                }))?,
-            ])),
-            archives: BTreeMap::from([
+        let client = ScriptedClient::serving(
+            manifest,
+            [
                 (mailpit.url, mailpit.archive),
                 (composer.url.clone(), composer.archive),
-            ]),
-            manifest_requests: Arc::clone(&manifest_requests),
-        };
-        let installed_mailpit_release = paths.resources().join("mailpit/1.0/releases/1.0.0-pv1");
-        let installed_mailpit_executable = installed_mailpit_release.join("bin/mailpit");
-        write_stub(&installed_mailpit_executable)?;
-        state::fs::symlink_file(
-            &Utf8PathBuf::from("releases/1.0.0-pv1"),
-            &paths.resources().join("mailpit/1.0/current"),
-        )?;
+            ],
+        );
+        seed_installed_artifact(&paths, "mailpit", "1.0", "1.0.0-pv1", "bin/mailpit")?;
         let mut database = Database::open(&paths)?;
-        database.record_managed_resource_track_installed(
-            "mailpit",
-            "1.0",
-            "1.0.0-pv1",
-            &installed_mailpit_release,
-        )?;
         database.record_managed_resource_track_desired(
             "composer",
             COMPOSER_TEST_TRACK,
@@ -6761,19 +6306,10 @@ mod tests {
         )?;
         drop(database);
         let job_id = start_job(&paths, "update", "system")?;
-        let (release_sender, release_receiver) = mpsc::channel();
-        let catalog = RuntimeCatalog::new(
-            OFFLINE_TEST_MANIFEST_URL,
-            HeldDownloadArtifactClient {
-                inner: client,
-                held_url: Some(composer.url),
-                release_receiver: Mutex::new(release_receiver),
-            },
-        )?
-        .with_adapter(MailpitRuntimeAdapter);
-        let download = HeldDownloadProgress {
-            release_sender,
-            expected: json!({
+        let (held_client, progress) = hold_download(
+            client.clone(),
+            Some(composer.url),
+            json!({
                 "type": "download_progress",
                 "job_id": job_id,
                 "resource": "composer",
@@ -6782,8 +6318,17 @@ mod tests {
                 "downloaded_bytes": 0,
                 "total_bytes": composer_size,
             }),
-        };
-        let events = update_events(paths, &job_id, &catalog, Some(download)).await?;
+        );
+        let catalog = RuntimeCatalog::new(OFFLINE_TEST_MANIFEST_URL, held_client)?
+            .with_adapter(MailpitRuntimeAdapter);
+        let events = foreground_events(
+            paths,
+            &job_id,
+            ForegroundJob::Update,
+            &catalog,
+            Some(progress),
+        )
+        .await?;
         assert_eq!(
             events.first(),
             Some(&json!({
@@ -6819,7 +6364,7 @@ mod tests {
             events.last().and_then(|event| event["type"].as_str()),
             Some("job_failed")
         );
-        assert_eq!(manifest_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(client.text_request_count(), 1);
 
         Ok(())
     }
@@ -8034,10 +7579,66 @@ mod tests {
         }
     }
 
-    async fn reconciliation_events(
+    fn installation_failure<T>(
+        result: Result<T, DaemonError>,
+        project: &str,
+        resource: &str,
+        track: &str,
+    ) -> String {
+        let Err(error) = result else {
+            panic!("expected an installation failure")
+        };
+        let DaemonError::SystemReconciliationFailures { failures } = &error else {
+            panic!("expected system failure: {error}");
+        };
+        let [
+            DaemonError::ManagedResourceDefaultInstallFailures { failures },
+            DaemonError::ProjectReconciliation {
+                project_label,
+                source,
+            },
+        ] = failures.as_slice()
+        else {
+            panic!("expected resource and project failures: {failures:?}");
+        };
+        assert_eq!(failures.len(), 1);
+        assert_eq!(project_label, project);
+        let DaemonError::ProjectResourceInstallation { source } = source.as_ref() else {
+            panic!("expected project installation failure: {source}");
+        };
+        assert!(matches!(
+            source.as_ref(),
+            DaemonError::ManagedResourceArtifactMissing { resource: name, track: missing }
+                if name == resource && missing == track
+        ));
+        error.to_string()
+    }
+
+    fn failed_job(
+        paths: &PvPaths,
+        job_id: &str,
+        events: &[serde_json::Value],
+    ) -> anyhow::Result<JobRecord> {
+        let job = Database::open(paths)?
+            .recent_jobs()?
+            .into_iter()
+            .find(|job| job.id == job_id)
+            .expect("expected persisted job");
+        let event = events
+            .iter()
+            .find(|event| event["type"] == "job_failed")
+            .expect("expected streamed failure");
+        assert_eq!(event["job_id"], job_id);
+        assert_eq!(job.status, JobStatus::Failed);
+        assert!(job.error.is_some());
+        assert_eq!(event["error"].as_str(), job.error.as_deref());
+        Ok(job)
+    }
+
+    async fn foreground_events(
         paths: PvPaths,
         job_id: &str,
-        scope: ReconciliationScope,
+        job: ForegroundJob,
         catalog: &RuntimeCatalog,
         download: Option<HeldDownloadProgress>,
     ) -> anyhow::Result<Vec<serde_json::Value>> {
@@ -8049,7 +7650,7 @@ mod tests {
             protocol::transport(daemon),
             true,
             job_id,
-            ForegroundJob::Reconcile(scope),
+            job,
             catalog,
             ForegroundOptions {
                 gateway_listeners: &gateway_listeners,
@@ -8058,7 +7659,10 @@ mod tests {
             },
         );
 
-        let (written, read) = tokio::join!(stream, collect_foreground_events(client, download));
+        let (written, read) = real::timeout(Duration::from_secs(10), async {
+            tokio::join!(stream, collect_foreground_events(client, download))
+        })
+        .await?;
         let events = read?;
         written?;
 
@@ -8066,7 +7670,9 @@ mod tests {
     }
 
     struct HeldDownloadProgress {
-        release_sender: mpsc::Sender<()>,
+        release: mpsc::Sender<()>,
+        manifest_pending: bool,
+        first_download: bool,
         expected: serde_json::Value,
     }
 
@@ -8078,25 +7684,35 @@ mod tests {
         let mut events = Vec::new();
         while let Some(line) = reader.next().await {
             let event = serde_json::from_str::<serde_json::Value>(&line?)?;
-            if event["type"] == "download_progress"
-                && let Some(held) = &download
-                && event["resource"] == held.expected["resource"]
-            {
-                anyhow::ensure!(
-                    event == held.expected,
-                    "unexpected initial download progress\nexpected: {}\nobserved: {event}",
-                    held.expected,
-                );
-                held.release_sender.send(())?;
-                download = None;
+            if let Some(held) = &mut download {
+                if held.manifest_pending
+                    && event["type"] == "progress"
+                    && event["message"] == "manifest"
+                {
+                    assert_eq!(
+                        event,
+                        json!({"type": "progress", "job_id": held.expected["job_id"], "message": "manifest"})
+                    );
+                    held.release.send(())?;
+                    held.manifest_pending = false;
+                } else if event["type"] == "download_progress"
+                    && (held.first_download || event["resource"] == held.expected["resource"])
+                {
+                    assert!(
+                        !held.manifest_pending,
+                        "download started before the manifest phase"
+                    );
+                    assert_eq!(event, held.expected);
+                    held.release.send(())?;
+                    download = None;
+                }
             }
             events.push(event);
         }
-        anyhow::ensure!(
+        assert!(
             download.is_none(),
             "job stream ended before initial download progress: {events:#?}"
         );
-
         Ok(events)
     }
 
@@ -8248,36 +7864,6 @@ mod tests {
             .collect()
     }
 
-    async fn update_events(
-        paths: PvPaths,
-        job_id: &str,
-        catalog: &RuntimeCatalog,
-        download: Option<HeldDownloadProgress>,
-    ) -> anyhow::Result<Vec<serde_json::Value>> {
-        let gateway_listeners = test_gateway_listeners()?;
-        let (client, daemon) = duplex(64 * 1024);
-
-        let stream = stream_foreground_job(
-            paths,
-            protocol::transport(daemon),
-            true,
-            job_id,
-            ForegroundJob::Update,
-            catalog,
-            ForegroundOptions {
-                timing: ReconciliationJobTiming::immediate(),
-                gateway_listeners: &gateway_listeners,
-                hooks: None,
-            },
-        );
-
-        let (written, read) = tokio::join!(stream, collect_foreground_events(client, download));
-        let events = read?;
-        written?;
-
-        Ok(events)
-    }
-
     fn seed_cached_php_pair(paths: &PvPaths) -> anyhow::Result<Utf8PathBuf> {
         let source = tempdir()?;
         let caddy = source.path().join("caddy");
@@ -8367,7 +7953,7 @@ mod tests {
         track: &str,
         artifact_version: &str,
         executable_relative_path: &str,
-    ) -> anyhow::Result<(ScriptedArtifactClient, u64)> {
+    ) -> anyhow::Result<(ScriptedClient, u64)> {
         let artifact = TestArtifact::stub(
             resource_name,
             track,
@@ -8376,10 +7962,10 @@ mod tests {
         )?;
         let total_bytes = artifact.archive.len() as u64;
         Ok((
-            ScriptedArtifactClient {
-                manifest: manifest(&[artifact.resource]),
-                archive: artifact.archive,
-            },
+            ScriptedClient::serving(
+                manifest(&[artifact.resource]),
+                [(artifact.url, artifact.archive)],
+            ),
             total_bytes,
         ))
     }
@@ -8417,66 +8003,43 @@ mod tests {
         Ok(())
     }
 
-    #[derive(Debug)]
-    struct ScriptedArtifactClient {
-        manifest: String,
-        archive: Vec<u8>,
-    }
-
-    impl resources::ResourceHttpClient for ScriptedArtifactClient {
-        fn get_text(&self, _url: &str) -> resources::Result<String> {
-            Ok(self.manifest.clone())
-        }
-
-        fn download(&self, url: &str, writer: &mut dyn Write) -> resources::Result<()> {
-            writer.write_all(&self.archive).map_err(|error| {
-                resources::ResourcesError::HttpRequestFailed {
-                    url: url.to_string(),
-                    reason: error.to_string(),
-                }
-            })
-        }
-    }
-
-    #[derive(Debug)]
-    struct HeldManifestArtifactClient {
-        inner: ScriptedArtifactClient,
-        release_receiver: Mutex<mpsc::Receiver<()>>,
-        started: Option<Arc<AtomicBool>>,
-    }
-
-    impl resources::ResourceHttpClient for HeldManifestArtifactClient {
-        fn get_text(&self, url: &str) -> resources::Result<String> {
-            if let Some(started) = &self.started {
-                started.store(true, Ordering::SeqCst);
-            }
-            let release_receiver = match self.release_receiver.lock() {
-                Ok(release_receiver) => release_receiver,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            release_receiver
-                .recv_timeout(Duration::from_secs(5))
-                .map_err(|error| resources::ResourcesError::HttpRequestFailed {
-                    url: url.to_owned(),
-                    reason: format!("held manifest request was not released: {error}"),
-                })?;
-
-            self.inner.get_text(url)
-        }
-
-        fn download(&self, url: &str, writer: &mut dyn Write) -> resources::Result<()> {
-            self.inner.download(url, writer)
-        }
-    }
-
-    struct HeldDownloadArtifactClient<Client> {
-        inner: Client,
+    struct HeldArtifactClient {
+        inner: ScriptedClient,
         held_url: Option<String>,
-        release_receiver: Mutex<mpsc::Receiver<()>>,
+        release: Mutex<mpsc::Receiver<()>>,
     }
 
-    impl<Client: ResourceHttpClient> ResourceHttpClient for HeldDownloadArtifactClient<Client> {
+    /// Block the manifest and then the selected download until the foreground
+    /// stream exposes the corresponding progress event.
+    fn hold_download(
+        inner: ScriptedClient,
+        held_url: Option<String>,
+        expected: serde_json::Value,
+    ) -> (HeldArtifactClient, HeldDownloadProgress) {
+        let (sender, receiver) = mpsc::channel();
+        let progress = HeldDownloadProgress {
+            release: sender,
+            manifest_pending: true,
+            first_download: held_url.is_none(),
+            expected,
+        };
+        (
+            HeldArtifactClient {
+                inner,
+                held_url,
+                release: Mutex::new(receiver),
+            },
+            progress,
+        )
+    }
+
+    impl ResourceHttpClient for HeldArtifactClient {
         fn get_text(&self, url: &str) -> resources::Result<String> {
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(1))
+                .expect("manifest phase arrived only after held work");
             self.inner.get_text(url)
         }
 
@@ -8486,54 +8049,18 @@ mod tests {
                 .as_deref()
                 .is_none_or(|held_url| url == held_url)
             {
-                let release_receiver = match self.release_receiver.lock() {
-                    Ok(release_receiver) => release_receiver,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                release_receiver
+                self.release
+                    .lock()
+                    .unwrap()
                     .recv_timeout(Duration::from_secs(10))
-                    .map_err(|error| ResourcesError::HttpRequestFailed {
-                        url: url.to_owned(),
-                        reason: format!("held download was not released: {error}"),
-                    })?;
+                    .expect("initial download progress did not release the transfer");
             }
             self.inner.download(url, writer)
         }
-    }
-
-    struct FailingArtifactClient {
-        inner: ScriptedArtifactClient,
-        download_failures: usize,
-        download_attempts: Arc<AtomicUsize>,
-        manifest_requests: Arc<AtomicUsize>,
-    }
-
-    impl ResourceHttpClient for FailingArtifactClient {
-        fn get_text(&self, url: &str) -> resources::Result<String> {
-            self.manifest_requests.fetch_add(1, Ordering::SeqCst);
-            self.inner.get_text(url)
-        }
-
-        fn download(&self, url: &str, writer: &mut dyn Write) -> resources::Result<()> {
-            let attempt = self.download_attempts.fetch_add(1, Ordering::SeqCst);
-            if attempt < self.download_failures {
-                return Err(ResourcesError::HttpStatusFailed {
-                    url: url.to_owned(),
-                    status_code: if attempt == 0 { 404 } else { 410 },
-                });
-            }
-            self.inner.download(url, writer)
-        }
-    }
-
-    #[derive(Debug)]
-    struct MultiArtifactClient {
-        manifest: String,
-        archives: BTreeMap<String, Vec<u8>>,
     }
 
     struct LinkingProjectArtifactClient {
-        inner: MultiArtifactClient,
+        inner: ScriptedClient,
         paths: PvPaths,
         project: LinkProjectInput,
     }
@@ -8555,7 +8082,7 @@ mod tests {
     }
 
     struct ReconfiguringProjectArtifactClient {
-        inner: MultiArtifactClient,
+        inner: ScriptedClient,
         config_path: Utf8PathBuf,
         config: String,
     }
@@ -8573,66 +8100,6 @@ mod tests {
 
         fn download(&self, url: &str, writer: &mut dyn Write) -> resources::Result<()> {
             self.inner.download(url, writer)
-        }
-    }
-
-    struct SequencedMultiArtifactClient {
-        manifests: Mutex<VecDeque<String>>,
-        archives: BTreeMap<String, Vec<u8>>,
-        manifest_requests: Arc<AtomicUsize>,
-    }
-
-    impl resources::ResourceHttpClient for SequencedMultiArtifactClient {
-        fn get_text(&self, url: &str) -> resources::Result<String> {
-            self.manifest_requests.fetch_add(1, Ordering::SeqCst);
-            self.manifests
-                .lock()
-                .map_err(|_poison| resources::ResourcesError::HttpRequestFailed {
-                    url: url.to_string(),
-                    reason: "manifest response lock poisoned".to_string(),
-                })?
-                .pop_front()
-                .ok_or_else(|| resources::ResourcesError::HttpRequestFailed {
-                    url: url.to_string(),
-                    reason: "no scripted manifest response".to_string(),
-                })
-        }
-
-        fn download(&self, url: &str, writer: &mut dyn Write) -> resources::Result<()> {
-            let archive = self.archives.get(url).ok_or_else(|| {
-                resources::ResourcesError::HttpRequestFailed {
-                    url: url.to_string(),
-                    reason: "missing scripted archive".to_string(),
-                }
-            })?;
-            writer.write_all(archive).map_err(|error| {
-                resources::ResourcesError::HttpRequestFailed {
-                    url: url.to_string(),
-                    reason: error.to_string(),
-                }
-            })
-        }
-    }
-
-    impl resources::ResourceHttpClient for MultiArtifactClient {
-        fn get_text(&self, _url: &str) -> resources::Result<String> {
-            Ok(self.manifest.clone())
-        }
-
-        fn download(&self, url: &str, writer: &mut dyn Write) -> resources::Result<()> {
-            let archive = self.archives.get(url).ok_or_else(|| {
-                resources::ResourcesError::HttpRequestFailed {
-                    url: url.to_string(),
-                    reason: "missing scripted archive".to_string(),
-                }
-            })?;
-
-            writer.write_all(archive).map_err(|error| {
-                resources::ResourcesError::HttpRequestFailed {
-                    url: url.to_string(),
-                    reason: error.to_string(),
-                }
-            })
         }
     }
 

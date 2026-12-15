@@ -1,6 +1,6 @@
 //! Download and manifest fixtures shared by the resource, daemon and CLI suites.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -16,12 +16,39 @@ pub struct ScriptedClient(Arc<Mutex<Responses>>);
 #[derive(Debug, Default)]
 struct Responses {
     texts: VecDeque<Result<String>>,
-    downloads: VecDeque<Result<Vec<u8>>>,
-    text_requests: usize,
+    downloads: VecDeque<Download>,
+    repository: Option<Repository>,
+    text_requests: Vec<String>,
     byte_requests: usize,
 }
 
+#[derive(Debug)]
+struct Repository {
+    manifest: String,
+    archives: BTreeMap<String, Vec<u8>>,
+}
+
+#[derive(Debug)]
+enum Download {
+    Bytes(Vec<u8>),
+    Error(ResourcesError),
+    Status(u16),
+}
+
 impl ScriptedClient {
+    /// Serve a repeatable manifest and archives by URL after any queued responses.
+    pub fn serving(
+        manifest: String,
+        archives: impl IntoIterator<Item = (String, Vec<u8>)>,
+    ) -> Self {
+        let client = Self::default();
+        client.responses().repository = Some(Repository {
+            manifest,
+            archives: archives.into_iter().collect(),
+        });
+        client
+    }
+
     fn responses(&self) -> MutexGuard<'_, Responses> {
         self.0.lock().expect("scripted HTTP client lock poisoned")
     }
@@ -41,17 +68,30 @@ impl ScriptedClient {
     }
 
     pub fn with_bytes(self, bytes: &[u8]) -> Self {
-        self.responses().downloads.push_back(Ok(bytes.to_vec()));
+        self.responses()
+            .downloads
+            .push_back(Download::Bytes(bytes.to_vec()));
         self
     }
 
     pub fn with_download_error(self, error: ResourcesError) -> Self {
-        self.responses().downloads.push_back(Err(error));
+        self.responses().downloads.push_back(Download::Error(error));
         self
     }
 
+    pub fn with_download_status(self, status: u16) -> Self {
+        self.responses()
+            .downloads
+            .push_back(Download::Status(status));
+        self
+    }
+
+    pub fn text_requests(&self) -> Vec<String> {
+        self.responses().text_requests.clone()
+    }
+
     pub fn text_request_count(&self) -> usize {
-        self.responses().text_requests
+        self.responses().text_requests.len()
     }
 
     pub fn byte_request_count(&self) -> usize {
@@ -62,25 +102,48 @@ impl ScriptedClient {
 impl ResourceHttpClient for ScriptedClient {
     fn get_text(&self, url: &str) -> Result<String> {
         let mut responses = self.responses();
-        responses.text_requests += 1;
-        responses.texts.pop_front().unwrap_or_else(|| {
-            Err(ResourcesError::HttpRequestFailed {
+        responses.text_requests.push(url.to_owned());
+        if let Some(reply) = responses.texts.pop_front() {
+            return reply;
+        }
+        responses
+            .repository
+            .as_ref()
+            .map(|repo| repo.manifest.clone())
+            .ok_or_else(|| ResourcesError::HttpRequestFailed {
                 url: url.to_owned(),
                 reason: "no scripted text response".to_owned(),
             })
-        })
     }
 
     fn download(&self, url: &str, writer: &mut dyn Write) -> Result<()> {
         let bytes = {
             let mut responses = self.responses();
             responses.byte_requests += 1;
-            responses.downloads.pop_front().unwrap_or_else(|| {
-                Err(ResourcesError::HttpRequestFailed {
-                    url: url.to_owned(),
-                    reason: "no scripted byte response".to_owned(),
-                })
-            })?
+            match responses.downloads.pop_front() {
+                Some(Download::Bytes(bytes)) => bytes,
+                Some(Download::Error(error)) => return Err(error),
+                Some(Download::Status(status_code)) => {
+                    return Err(ResourcesError::HttpStatusFailed {
+                        url: url.to_owned(),
+                        status_code,
+                    });
+                }
+                None => {
+                    let repo = responses.repository.as_ref().ok_or_else(|| {
+                        ResourcesError::HttpRequestFailed {
+                            url: url.to_owned(),
+                            reason: "no scripted byte response".to_owned(),
+                        }
+                    })?;
+                    repo.archives.get(url).cloned().ok_or_else(|| {
+                        ResourcesError::HttpRequestFailed {
+                            url: url.to_owned(),
+                            reason: "missing scripted archive".to_owned(),
+                        }
+                    })?
+                }
+            }
         };
         writer
             .write_all(&bytes)
