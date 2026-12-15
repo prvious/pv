@@ -989,6 +989,7 @@ dependencies = [
  "textwrap",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -3169,6 +3170,7 @@ dependencies = [
  "thiserror 2.0.18",
  "time",
  "tokio",
+ "tokio-util",
  "wait-timeout",
  "webbrowser",
  "x509-parser",
@@ -3389,6 +3391,7 @@ dependencies = [
  "insta",
  "platform",
  "portable-pty",
+ "protocol",
  "pv-fake",
  "resources",
  "serde_json",

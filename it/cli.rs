@@ -1,16 +1,11 @@
 #![cfg(test)]
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 #[cfg(target_os = "macos")]
 use std::os::unix::fs::PermissionsExt as _;
-use std::os::unix::net::UnixListener;
-use std::process::{Child, Command as StdCommand, Output, Stdio};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
-use std::thread::{self, JoinHandle};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::process::{Command as StdCommand, Output, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -23,14 +18,18 @@ use daemon::gateway::{build_runtime_plan, worker_process_spec};
 use daemon::{MonitorCleanup, MonitorExit, MonitorStart, MonitorStop, StopSignal};
 use insta::assert_debug_snapshot;
 use platform::clock::{self, real};
-use pv_fake::{ChildGuard, acme_project, laravel_project, register_worktree, write_fixture};
+use protocol::{DaemonCommand, DaemonRequest, DaemonResponse, PROTOCOL_VERSION};
+use pv_fake::{
+    ChildGuard, Signal, acme_project, laravel_project, register_worktree, write_fixture,
+};
 use serde_json::{Value, json};
 use state::MonitorReservation;
 #[cfg(target_os = "macos")]
 use state::PortRequest;
 use state::testing::{project_input, test_home, worktree_input};
 use state::{
-    Database, ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, PvPaths, UpdateLock,
+    Database, ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, PvPaths,
+    RuntimeLifecycleLock, UpdateLock,
 };
 use state::{JobRecord, JobStatus, LinkDiscoveredProjectInput, ProjectMode};
 #[cfg(target_os = "macos")]
@@ -164,7 +163,7 @@ async fn hidden_monitor_commands_run_a_runtime_until_released() -> Result<()> {
     };
 
     let started =
-        daemon::start_monitor(&paths, Utf8Path::new(env!("CARGO_BIN_EXE_pv")), start).await?;
+        daemon::start_monitor(&paths, Utf8Path::new(env!("CARGO_BIN_EXE_pv")), start, None).await?;
     let stopped = daemon::stop_monitor(&paths, "smoke", stop).await?;
     daemon::release_monitor(&paths, "smoke").await?;
 
@@ -461,87 +460,74 @@ fn project_link_skipped_setup_does_not_clear_an_earlier_hook_failure() -> Result
 fn project_link_records_ctrl_c_during_prepare_and_reconciliation_retries() -> Result<()> {
     let directory = tempdir()?;
     let mut outputs = Vec::new();
-    for phase in ["prepare", "reconciliation", "setup_only_submission"] {
+    for phase in [
+        "prepare",
+        "disable",
+        "prune",
+        "reconciliation",
+        "setup_only_submission",
+    ] {
         let home = directory.path().join(phase).join("home");
         let project = directory.path().join(phase).join("acme");
-        fs_err::create_dir_all(&project)?;
-        fs_err::create_dir_all(&home)?;
-        fs_err::write(project.join("pv.yml"), "serve: false\n")?;
+        write_fixture(&project.join("pv.yml"), "serve: false\n")?;
+        state::fs::ensure_user_dir(&home)?;
         run_approved(&["link", "--skip-hooks"], &project, &home)?;
-        let command = if phase == "prepare" {
-            "touch ready; count=0; while test \"$count\" -lt 1500; do sleep 0.1; count=$((count + 1)); done"
-        } else {
-            "exit 0"
+        let hooks = match phase {
+            "setup_only_submission" => "setup:\n    - printf setup > setup",
+            "reconciliation" => "prepare:\n    - exit 0",
+            _ => {
+                "prepare:\n    - touch ready; count=0; while test \"$count\" -lt 1500; do sleep 0.1; count=$((count + 1)); done"
+            }
         };
-        let hooks = if phase == "setup_only_submission" {
-            "serve: false\nhooks:\n  setup:\n    - printf setup > setup\n".to_string()
-        } else {
-            format!("serve: false\nhooks:\n  prepare:\n    - {command}\n")
-        };
-        fs_err::write(project.join("pv.yml"), &hooks)?;
-        approve_project_hooks(&project, &home)?;
+        write_fixture(
+            &project.join("pv.yml"),
+            &format!("serve: false\nhooks:\n  {hooks}\n"),
+        )?;
         let paths = PvPaths::for_home(&home);
-        let retry_server = if phase != "prepare" {
-            Some(reject_link_reconciliations(&paths, &project.join("ready"))?)
+        let retry_server = matches!(phase, "reconciliation" | "setup_only_submission")
+            .then(|| UnixListener::bind(paths.daemon_socket()))
+            .transpose()?;
+        let mut child = start_link(&project, &home)?;
+        let _pending_retry = if let Some(listener) = retry_server {
+            let (mut socket, scope) = link_request(&listener)?;
+            let rejected =
+                DaemonResponse::error(format!("coordination lock held: {}", paths.jobs_lock()));
+            writeln!(socket, "{}", serde_json::to_string(&rejected)?)?;
+            drop(socket);
+            // The CLI has consumed the rejection and printed the warning. Leave its
+            // retry unanswered until Ctrl-C interrupts the pending submission.
+            let (socket, retry) = link_request(&listener)?;
+            assert_eq!(retry, scope);
+            Some(socket)
         } else {
+            wait_for_hook_fixture(&project.join("ready"))?;
             None
         };
-        let mut child = ChildGuard::spawn(
-            StdCommand::new(env!("CARGO_BIN_EXE_pv"))
-                .arg("link")
-                .env("HOME", &home)
-                .env_remove("NO_COLOR")
-                .current_dir(&project)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped()),
-        )?;
-        wait_for_hook_fixture(&project.join("ready"))?;
-        let signal = StdCommand::new("/bin/kill")
-            .args(["-INT", &child.0.id().to_string()])
-            .status()?;
-        anyhow::ensure!(signal.success(), "could not interrupt owned CLI child");
-        let output = interrupted_output(&mut child.0)?;
-        if let Some((stop, server)) = retry_server {
-            stop.store(true, Ordering::SeqCst);
-            server
-                .join()
-                .map_err(|_| anyhow::anyhow!("fixture daemon panicked"))??;
-        }
+        // Disable still holds the lock. Prune finished and released it before link resumes.
+        let _removal = match phase {
+            "disable" => Some(RuntimeLifecycleLock::acquire_exclusive(&paths)?),
+            "prune" => {
+                let _lock = RuntimeLifecycleLock::acquire_exclusive(&paths)?;
+                state::fs::remove_file(paths.db())?;
+                None
+            }
+            _ => None,
+        };
+        child.signal(Signal::INT)?;
+        let output = finish_link(child)?;
         assert_ne!(output.code, Some(0));
-        let jobs = job_errors(&Database::open(&paths)?)?;
+        let jobs = if phase == "prune" {
+            assert!(!state::fs::path_entry_exists(paths.db())?);
+            Vec::new()
+        } else {
+            job_errors(&Database::open(&paths)?)?
+        };
         outputs.push((phase, output, jobs));
     }
     with_tempdir(directory.path(), || assert_debug_snapshot!(outputs));
     Ok(())
 }
 
-fn interrupted_output(child: &mut Child) -> Result<CommandOutput> {
-    let deadline = real::now() + Duration::from_secs(10);
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        anyhow::ensure!(
-            real::now() < deadline,
-            "owned CLI did not stop after Ctrl-C"
-        );
-        clock::poll_blocking(Duration::from_millis(10));
-    };
-    let mut stdout = String::new();
-    let mut stderr = String::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        pipe.read_to_string(&mut stdout)?;
-    }
-    if let Some(mut pipe) = child.stderr.take() {
-        pipe.read_to_string(&mut stderr)?;
-    }
-    Ok(CommandOutput {
-        code: status.code(),
-        stdout,
-        stderr,
-    })
-}
 fn wait_for_hook_fixture(path: &Utf8Path) -> Result<()> {
     let deadline = real::now() + Duration::from_secs(10);
     while !state::fs::path_entry_exists(path)? {
@@ -549,54 +535,6 @@ fn wait_for_hook_fixture(path: &Utf8Path) -> Result<()> {
         clock::poll_blocking(Duration::from_millis(10));
     }
     Ok(())
-}
-
-fn reject_link_reconciliations(
-    paths: &PvPaths,
-    ready: &Utf8Path,
-) -> Result<(Arc<AtomicBool>, JoinHandle<Result<()>>)> {
-    let listener = UnixListener::bind(paths.daemon_socket())?;
-    listener.set_nonblocking(true)?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let task_stop = Arc::clone(&stop);
-    let paths = paths.clone();
-    let ready = ready.to_path_buf();
-    let task = thread::Builder::new().name("link-retry-fixture".to_string()).spawn(move || {
-        let deadline = real::now() + Duration::from_secs(20);
-        let mut responses = 0;
-        while !task_stop.load(Ordering::SeqCst) {
-            anyhow::ensure!(real::now() < deadline, "retry fixture timed out");
-            match listener.accept() {
-                Ok((mut socket, _)) => {
-                    // The test interrupts the CLI while it retries, so a later connection may hang
-                    // up mid-request; macOS then rejects socket options with EINVAL. Only answered
-                    // requests count.
-                    let answered = (|| -> Result<()> {
-                        socket.set_nonblocking(false)?;
-                        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
-                        socket.set_write_timeout(Some(Duration::from_secs(5)))?;
-                        let mut line = String::new();
-                        BufReader::new(socket.try_clone()?).read_line(&mut line)?;
-                        let request: Value = serde_json::from_str(&line)?;
-                        writeln!(socket, "{}", json!({ "type": "response", "protocol_version": request["protocol_version"], "status": "error", "message": format!("coordination lock held: {}", paths.jobs_lock()) }))?;
-                        Ok(())
-                    })();
-                    if answered.is_ok() {
-                        responses += 1;
-                    }
-                    // A second request proves the CLI consumed the first rejection and printed
-                    // its warning before the test interrupts the next retry.
-                    if responses >= 2 {
-                        fs_err::write(&ready, "ready")?;
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => clock::poll_blocking(Duration::from_millis(10)),
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(())
-    })?;
-    Ok((stop, task))
 }
 
 #[test]
@@ -695,11 +633,7 @@ fn project_link_handles_discovery_during_terminal_prepare() -> Result<()> {
             format!("{config}hooks:\n  prepare:\n    - {prepare}\n  setup:\n    - {setup}\n"),
         )?;
         run_approved(&["link", "--skip-hooks"], &source, home)?;
-        let task_home = home.to_owned();
-        let task_project = project.clone();
-        let command = thread::Builder::new()
-            .name("link-during-discovery".to_string())
-            .spawn(move || run_approved(&["link"], &task_project, &task_home))?;
+        let child = start_link(&project, home)?;
         wait_for_hook_fixture(&project.join("started"))?;
 
         // Discovery links the worktree while the terminal prepare is still running.
@@ -712,28 +646,22 @@ fn project_link_handles_discovery_during_terminal_prepare() -> Result<()> {
         let server = if applied {
             state::testing::transaction(&mut database, |transaction| {
                 transaction.execute(
-            "UPDATE projects SET first_reconciled_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
-            [&linked.id],
-        )?;
+                    "UPDATE projects SET first_reconciled_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
+                    [&linked.id],
+                )?;
                 Ok(())
             })?;
 
-            Some(fake_link_reconciliation(
-                &paths,
-                &project,
-                LinkJobOutcome::Succeeded,
-            )?)
+            Some(queue_link_job(&paths)?)
         } else {
             None
         };
         fs_err::write(project.join("continue"), "go")?;
-        let output = command
-            .join()
-            .map_err(|_| anyhow::anyhow!("fixture CLI panicked"))??;
         if let Some(server) = server {
-            server
-                .join()
-                .map_err(|_| anyhow::anyhow!("fixture daemon panicked"))??;
+            answer_link_job(&paths, &project, server, LinkJobOutcome::Succeeded)?;
+        }
+        let output = finish_link(child)?;
+        if applied {
             assert_eq!(output.code, Some(0), "{output:?}");
             assert_eq!(
                 state::fs::read_to_string(&project.join("source-path"))?,
@@ -1010,80 +938,127 @@ fn link_with_job(
     let paths = PvPaths::for_home(root.join("home"));
     let project = root.join("acme");
     write_fixture(&project.join("pv.yml"), config)?;
-    let server = fake_link_reconciliation(&paths, &project, outcome)?;
-    let output = run_approved(&["link"], &project, paths.home())?;
-    server
-        .join()
-        .map_err(|_| anyhow::anyhow!("fixture daemon panicked"))??;
+    let server = queue_link_job(&paths)?;
+    let child = start_link(&project, paths.home())?;
+    answer_link_job(&paths, &project, server, outcome)?;
+    let output = finish_link(child)?;
     Ok((output, paths, project))
 }
 
-fn fake_link_reconciliation(
+fn start_link(project: &Utf8Path, home: &Utf8Path) -> Result<ChildGuard> {
+    approve_project_hooks(project, home)?;
+    Ok(ChildGuard::spawn(
+        StdCommand::new(env!("CARGO_BIN_EXE_pv"))
+            .arg("link")
+            .env("HOME", home)
+            .env_remove("NO_COLOR")
+            .current_dir(project)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?)
+}
+
+fn finish_link(mut child: ChildGuard) -> Result<CommandOutput> {
+    Ok(CommandOutput {
+        code: child.wait_for_exit(Duration::from_secs(10))?.code(),
+        stdout: io::read_to_string(child.0.stdout.take().context("piped stdout")?)?,
+        stderr: io::read_to_string(child.0.stderr.take().context("piped stderr")?)?,
+    })
+}
+
+fn link_request(listener: &UnixListener) -> Result<(UnixStream, String)> {
+    listener.set_nonblocking(true)?;
+    let deadline = real::now() + Duration::from_secs(20);
+    let socket = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock && real::now() < deadline => {
+                clock::poll_blocking(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    socket.set_nonblocking(false)?;
+    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut line = String::new();
+    BufReader::new(&socket).read_line(&mut line)?;
+    let request: DaemonRequest = serde_json::from_str(&line)?;
+    assert_eq!(request.protocol_version, PROTOCOL_VERSION);
+    let DaemonCommand::RunJob { kind, scope } = request.command else {
+        anyhow::bail!("expected a job submission, got {request:?}");
+    };
+    assert_eq!(kind, "reconcile");
+    Ok((socket, scope))
+}
+
+fn queue_link_job(paths: &PvPaths) -> Result<(JobRecord, UnixListener)> {
+    let job = Database::open(paths)?.start_job("reconcile", "system")?;
+    Ok((job, UnixListener::bind(paths.daemon_socket())?))
+}
+
+fn answer_link_job(
     paths: &PvPaths,
     project: &Utf8Path,
+    (job, listener): (JobRecord, UnixListener),
     outcome: LinkJobOutcome,
-) -> Result<JoinHandle<Result<()>>> {
-    let job = Database::open(paths)?.start_job("reconcile", "system")?;
-    let listener = UnixListener::bind(paths.daemon_socket())?;
-    listener.set_nonblocking(true)?;
-    let paths = paths.clone();
-    let project = project.to_path_buf();
-    Ok(thread::Builder::new().name("link-reconciliation-fixture".to_string()).spawn(move || {
-        let deadline = real::now() + Duration::from_secs(20);
-        let mut socket = loop {
-            match listener.accept() {
-                Ok((socket, _)) => break socket,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && real::now() < deadline => clock::poll_blocking(Duration::from_millis(10)),
-                Err(error) => return Err(error.into()),
-            }
-        };
-        socket.set_nonblocking(false)?;
-        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
-        socket.set_write_timeout(Some(Duration::from_secs(5)))?;
-        let mut line = String::new();
-        BufReader::new(socket.try_clone()?).read_line(&mut line)?;
-        let request: Value = serde_json::from_str(&line)?;
-        writeln!(socket, "{}", json!({ "type": "response", "protocol_version": request["protocol_version"], "status": "accepted", "message": "reconciliation already queued or running", "job_id": job.id }))?;
-        socket.flush()?;
-        drop(socket);
-        drop(listener);
-        state::fs::remove_file_if_exists(&paths.daemon_socket())?;
-        if !matches!(outcome, LinkJobOutcome::Running) {
-            clock::poll_blocking(Duration::from_millis(50));
-            let mut database = Database::open(&paths)?;
-            let linked = database.project_by_path(&state::fs::canonicalize(&project)?)?.context("Project not recorded before reconciliation")?;
-            match outcome {
-                LinkJobOutcome::Failed => database.fail_job(&job.id, "fixture reconciliation failed")?,
-                LinkJobOutcome::FailedWithProject(status) => {
-                    fs_err::write(project.join(".env"), "READY=yes\n")?;
-                    database.record_project_env_observed_snapshot(&linked.id, status, None, &[])?;
-                    // A newer env observation is deliberately insufficient when the accepted job fails.
-                    state::testing::transaction(&mut database, |transaction| {
-                        transaction.execute("UPDATE jobs SET started_at = '2026-01-01T00:00:00Z' WHERE id = ?1", [&job.id])?;
-                        transaction.execute("UPDATE observed_states SET observed_at = '2026-01-01T00:00:01Z' WHERE subject_id = ?1", [&linked.id])?;
-                        Ok(())
-                    })?;
-                    database.fail_job(&job.id, "fixture Gateway failed after Project apply")?;
-                }
-                LinkJobOutcome::StaleProject => {
-                    database.record_project_env_observed_snapshot(&linked.id, ProjectEnvObservedStatus::Rendered, None, &[])?;
-                    state::testing::transaction(&mut database, |transaction| {
-                        transaction.execute("UPDATE observed_states SET observed_at = ?1 WHERE subject_id = ?2", [job.started_at.as_str(), linked.id.as_str()])?;
-                        Ok(())
-                    })?;
-                    database.complete_job(&job.id, "unrelated Project reconciled")?;
-                }
-                LinkJobOutcome::Succeeded => {
-                    fs_err::write(project.join(".env"), "READY=yes\n")?;
-                    database.record_project_env_observed_snapshot(&linked.id, ProjectEnvObservedStatus::Rendered, None, &[])?;
-                    database.complete_job(&job.id, "reconciled")?;
-                }
-                LinkJobOutcome::Uncovered => database.complete_job(&job.id, "unrelated Project reconciled")?,
-                LinkJobOutcome::Running => {}
-            }
-        }
+) -> Result<()> {
+    let (mut socket, scope) = link_request(&listener)?;
+    let accepted = DaemonResponse::accepted("reconciliation already queued or running", &job.id);
+    writeln!(socket, "{}", serde_json::to_string(&accepted)?)?;
+    drop(socket);
+    drop(listener);
+    state::fs::remove_file_if_exists(&paths.daemon_socket())?;
+    let mut database = Database::open(paths)?;
+    let linked = database
+        .project_by_path(&state::fs::canonicalize(project)?)?
+        .context("Project not recorded before reconciliation")?;
+    assert_eq!(scope, format!("project:{}", linked.id));
+    if !matches!(outcome, LinkJobOutcome::Running) {
+        clock::poll_blocking(Duration::from_millis(50));
+    }
+    let mut record = |status| -> Result<()> {
+        fs_err::write(project.join(".env"), "READY=yes\n")?;
+        database.record_project_env_observed_snapshot(&linked.id, status, None, &[])?;
         Ok(())
-    })?)
+    };
+    match outcome {
+        LinkJobOutcome::Succeeded => {
+            record(ProjectEnvObservedStatus::Rendered)?;
+            database.complete_job(&job.id, "reconciled")?;
+        }
+        LinkJobOutcome::FailedWithProject(status) => {
+            record(status)?;
+            // A newer env observation is deliberately insufficient when the accepted job fails.
+            state::testing::transaction(&mut database, |transaction| {
+                transaction.execute(
+                    "UPDATE jobs SET started_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
+                    [&job.id],
+                )?;
+                transaction.execute("UPDATE observed_states SET observed_at = '2026-01-01T00:00:01Z' WHERE subject_id = ?1", [&linked.id])?;
+                Ok(())
+            })?;
+            database.fail_job(&job.id, "fixture Gateway failed after Project apply")?;
+        }
+        LinkJobOutcome::Uncovered | LinkJobOutcome::StaleProject => {
+            if matches!(outcome, LinkJobOutcome::StaleProject) {
+                let status = ProjectEnvObservedStatus::Rendered;
+                database.record_project_env_observed_snapshot(&linked.id, status, None, &[])?;
+                state::testing::transaction(&mut database, |transaction| {
+                    transaction.execute(
+                        "UPDATE observed_states SET observed_at = ?1 WHERE subject_id = ?2",
+                        [job.started_at.as_str(), linked.id.as_str()],
+                    )?;
+                    Ok(())
+                })?;
+            }
+            database.complete_job(&job.id, "unrelated Project reconciled")?;
+        }
+        LinkJobOutcome::Failed => database.fail_job(&job.id, "fixture reconciliation failed")?,
+        LinkJobOutcome::Running => {}
+    }
+    Ok(())
 }
 
 #[test]

@@ -8,11 +8,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
-#[cfg(target_os = "macos")]
-use platform::ProcessEvents;
 use platform::clock;
 use platform::{
-    ProcessExitWatch, inspect_process_identity, inspect_process_start_identity,
+    ProcessEvents, ProcessExitWatch, inspect_process_identity, inspect_process_start_identity,
     process_group_has_live_members, process_is_zombie,
 };
 use pv_fake::ChildGuard;
@@ -87,7 +85,7 @@ fn process_watch_reports_exec_then_exit_without_reaping() -> Result<()> {
     )?;
     let pid = child.0.id();
     let birth = inspect_process_start_identity(pid)?;
-    let mut watch = ProcessExitWatch::with_exec(pid)?;
+    let mut watch = ProcessExitWatch::new(pid)?;
 
     assert_eq!(watch.try_events()?, ProcessEvents::default());
     child
@@ -111,7 +109,6 @@ fn process_watch_reports_exec_then_exit_without_reaping() -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
 fn wait_for_events(
     watch: &mut ProcessExitWatch,
     done: impl Fn(&ProcessEvents) -> bool,
@@ -138,7 +135,7 @@ async fn pidfd_readiness_holds_exact_exit_status_until_the_parent_reaps() -> Res
         )?;
         let pid = child.0.id();
         let mut watch = AsyncFd::with_interest(ProcessExitWatch::new(pid)?, Interest::READABLE)?;
-        assert!(watch.get_mut().try_exit_status()?.is_none());
+        assert_eq!(watch.get_mut().try_events()?, ProcessEvents::default());
         if killed {
             child.0.kill()?;
         } else {
@@ -154,11 +151,12 @@ async fn pidfd_readiness_holds_exact_exit_status_until_the_parent_reaps() -> Res
         }
         let status = watch
             .get_mut()
-            .try_exit_status()?
+            .try_events()?
+            .exit
             .context("missing exit status")?;
         assert_eq!(status.code(), if killed { None } else { Some(37) });
         assert_eq!(status.signal(), killed.then_some(9));
-        assert_eq!(watch.get_mut().try_exit_status()?, Some(status));
+        assert_eq!(watch.get_mut().try_events()?.exit, Some(status));
         assert!(process_is_zombie(pid)?);
         assert_eq!(child.0.wait()?, status);
         assert!(inspect_process_start_identity(pid)?.is_none());
@@ -180,11 +178,11 @@ fn group_inspection_keeps_live_members_after_the_leader_exits() -> Result<()> {
 
     assert!(process_group_has_live_members(process_group)?);
     leader.0.kill()?;
-    wait_for_exit(&mut leader_watch)?;
+    wait_for_events(&mut leader_watch, |events| events.exit.is_some())?;
     assert!(process_is_zombie(process_group)?);
     assert!(process_group_has_live_members(process_group)?);
     member.0.kill()?;
-    wait_for_exit(&mut member_watch)?;
+    wait_for_events(&mut member_watch, |events| events.exit.is_some())?;
     assert!(!process_group_has_live_members(process_group)?);
     leader.0.wait()?;
     member.0.wait()?;
@@ -193,16 +191,6 @@ fn group_inspection_keeps_live_members_after_the_leader_exits() -> Result<()> {
     assert!(inspect_process_start_identity(process_group)?.is_none());
     assert!(!process_is_zombie(process_group)?);
     Ok(())
-}
-
-fn wait_for_exit(watch: &mut ProcessExitWatch) -> Result<std::process::ExitStatus> {
-    for _attempt in 0..500 {
-        if let Some(status) = watch.try_exit_status()? {
-            return Ok(status);
-        }
-        clock::poll_blocking(Duration::from_millis(10));
-    }
-    Err(anyhow!("process exit never arrived"))
 }
 
 fn inspect_child(child: &mut ChildGuard) -> Result<platform::ProcessIdentity> {

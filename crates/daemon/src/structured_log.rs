@@ -25,7 +25,7 @@ struct DaemonLog {
 
 impl DaemonLog {
     fn open(path: Utf8PathBuf) -> Result<Self, DaemonError> {
-        let file = state::fs::open_private_log_file(&path)?;
+        let file = state::fs::open_private_append_file(&path)?;
         let metadata = file.metadata()?;
         Ok(Self {
             path,
@@ -680,7 +680,7 @@ fn append_line(paths: &PvPaths, line: &str) -> Result<(), DaemonError> {
 }
 
 fn append_unrotated_line(paths: &PvPaths, line: &str) -> Result<(), DaemonError> {
-    let mut file = state::fs::open_private_log_file(&paths.daemon_log())?;
+    let mut file = state::fs::open_private_append_file(&paths.daemon_log())?;
 
     file.write_all(line.as_bytes())?;
 

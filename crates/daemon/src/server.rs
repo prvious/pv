@@ -81,8 +81,7 @@ pub(crate) async fn serve(
             .scheduled(ScheduledReconciliation::Startup, startup_shutdown_receiver),
     ));
     let (debouncer, mut background_scope_receiver) = ReconciliationDebouncer::channel();
-    let (hook_shutdown, hook_shutdown_receiver) = watch::channel(false);
-    let mut hook_task = tokio::spawn(hooks.clone().run(debouncer.clone(), hook_shutdown_receiver));
+    let (hook_shutdown, mut hook_task) = hooks.clone().start(debouncer.clone());
     let mut hook_task_finished = false;
     let mut watcher_task =
         tokio::spawn(project_config_watcher.run(watch_messages, debouncer.clone()));
@@ -202,8 +201,7 @@ pub(crate) async fn serve(
         }
     };
 
-    hooks.begin_shutdown();
-    hook_shutdown.send_replace(true);
+    drop(hook_shutdown);
 
     if !watcher_task_finished {
         watcher_task.abort();

@@ -291,7 +291,8 @@ fn daemon_disable_stops_live_runtimes_without_a_plist_or_database() -> anyhow::R
     // observation must still report its exact successful status after it exits.
     assert!(
         watch
-            .try_exit_status()?
+            .try_events()?
+            .exit
             .is_some_and(|status| status.success())
     );
     for fixture in &mut fixtures {

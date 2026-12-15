@@ -165,7 +165,7 @@ fn artifact_downloader_expires_only_old_resource_downloads() -> Result<()> {
         (&manifest, 8),
         (&rollback, 8),
     ] {
-        let file = state::fs::open_append_file(path)?;
+        let file = state::fs::open_private_append_file(path)?;
         file.set_modified(now - Duration::from_secs(days_old * 24 * 60 * 60))?;
     }
 
@@ -194,7 +194,7 @@ fn artifact_downloader_skips_expiry_in_a_symlinked_download_directory() -> Resul
         .with_bytes(ARTIFACT_BYTES)
         .with_bytes(ARTIFACT_BYTES);
     let archive = ArtifactDownloader::new(&target).download(&artifact, &client)?;
-    state::fs::open_append_file(archive.path())?
+    state::fs::open_private_append_file(archive.path())?
         .set_modified(clock::system_time() - Duration::from_secs(8 * 24 * 60 * 60))?;
     state::fs::symlink_file(&target, &downloads_dir)?;
 

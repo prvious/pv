@@ -20,7 +20,7 @@ pub(crate) fn link(
     args: LinkArgs,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-    mut runtime_lifecycle_lock: Option<RuntimeLifecycleLock>,
+    runtime_lifecycle_lock: Option<RuntimeLifecycleLock>,
 ) -> Result<(), ExecuteError> {
     let paths = pv_paths(environment)?;
     let original_project_path = resolve_project_path(args.path.as_deref(), environment)?;
@@ -49,14 +49,15 @@ pub(crate) fn link(
         let project_id = existing.as_ref().map_or("", |project| project.id.as_str());
         database.validate_project_proxy_port(project_id, port)?;
     }
-    let mut hooks_enabled = !args.skip_hooks && !config_file.config.hooks.is_empty();
+    let hooks = &config_file.config.hooks;
+    let mut hooks_enabled = !args.skip_hooks && !hooks.is_empty();
     if hooks_enabled && let Some(project) = &existing {
         refuse_concurrent_hooks(&database, project)?;
     }
     if hooks_enabled {
         hooks_enabled = approve_hooks(
             &mut database,
-            &config_file.config.hooks,
+            hooks,
             &project_path,
             environment,
             streams,
@@ -80,24 +81,15 @@ pub(crate) fn link(
         (None, None) => config::hostname_from_project_path(&project_path)?,
     };
     drop(database);
-    let mut hook_run = LinkHookRun::new(&paths, &project_path, source_path)?;
-    let mut hooks_attempted = false;
-    if hooks_enabled && !config_file.config.hooks.prepare.is_empty() {
-        hooks_attempted = true;
-        let result = project_hooks::run_with_admission(
-            &mut hook_run,
-            "prepare",
-            &config_file.config.hooks.prepare,
-            streams,
-            &mut runtime_lifecycle_lock,
-        )?;
-        if let Err(error) = result {
-            if let Some(project) = &existing {
-                project_hooks::finish_run(&paths, project, Err(error), false)?;
-                return Err(ExecuteError::Reported);
-            }
-            return Err(error);
-        }
+    let mut hook_run =
+        LinkHookRun::new(&paths, &project_path, source_path, runtime_lifecycle_lock)?;
+    let prepare = hooks_enabled && !hooks.prepare.is_empty();
+    let setup = hooks_enabled && !hooks.setup.is_empty();
+    if prepare && let Err(error) = hook_run.run("prepare", &hooks.prepare, streams)? {
+        return match &existing {
+            Some(project) => project_hooks::finish_run(&paths, project, Err(error), false),
+            None => Err(error),
+        };
     }
     let mut database = Database::open(&paths)?;
     // Discovery may have linked this worktree while prepare ran. Keep its name, and don't run
@@ -162,43 +154,28 @@ pub(crate) fn link(
             Line::field(&format!("{verb} {project_name} -> "), &result.project.path),
         )?;
     }
-    let mut setup_skipped = false;
     let submitted = hook_run.request_reconciliation(&result.project, streams, hooks_enabled);
+    let setup_skipped = setup && matches!(submitted, Ok(None));
     let outcome = match submitted {
-        Err(error) => {
-            hooks_attempted |= hooks_enabled && !config_file.config.hooks.setup.is_empty();
-            Err(error)
-        }
-        Ok(job) if hooks_enabled && !config_file.config.hooks.setup.is_empty() => {
-            if let Some(job_id) = job {
-                hooks_attempted = true;
-                match hook_run.wait_for_reconciliation(&job_id, streams) {
-                    Err(error) => Err(error),
-                    Ok(()) => project_hooks::run_with_admission(
-                        &mut hook_run,
-                        "setup",
-                        &config_file.config.hooks.setup,
-                        streams,
-                        &mut runtime_lifecycle_lock,
-                    )?,
-                }
-            } else {
-                setup_skipped = true;
+        Err(error) => Err(error),
+        Ok(Some(job_id)) if setup => match hook_run.wait_for_reconciliation(&job_id, streams) {
+            Err(error) => Err(error),
+            Ok(()) => hook_run.run("setup", &hooks.setup, streams)?,
+        },
+        Ok(_) => {
+            if setup_skipped {
                 streams
                     .err
                     .warning("Setup hooks skipped; run `pv link` again after `pv setup`")?;
-                Ok(())
             }
+            Ok(())
         }
-        Ok(_) => Ok(()),
     };
-    if hooks_attempted {
-        project_hooks::finish_run(&paths, &result.project, outcome, !setup_skipped)?;
+    if prepare || (setup && !setup_skipped) {
+        project_hooks::finish_run(&paths, &result.project, outcome, !setup_skipped)
     } else {
-        outcome?;
+        outcome
     }
-
-    Ok(())
 }
 
 pub(crate) fn trust_hooks(

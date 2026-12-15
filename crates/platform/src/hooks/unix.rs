@@ -13,7 +13,7 @@ use nix::unistd::{Uid, User};
 use rustix::fs::{Mode, OFlags, open};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader, copy, sink};
 use tokio::process::{Child, Command};
-use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 use super::{HookCommandContext, HookEnvironment, HookError, HookOutput, composer_env_overlay};
 use crate::CommandGroup;
@@ -43,9 +43,9 @@ pub async fn capture_environment(
     shell: &Path,
     home: &Utf8Path,
     project_path: &Utf8Path,
-    shutdown: &mut watch::Receiver<bool>,
+    shutdown: &CancellationToken,
 ) -> Result<HookEnvironment, HookError> {
-    if *shutdown.borrow() {
+    if shutdown.is_cancelled() {
         return Err(HookError::Interrupted);
     }
     let mut command = Command::new(shell);
@@ -96,7 +96,7 @@ pub async fn capture_environment(
                     &[],
                 )),
             },
-            () = cancelled(shutdown) => Err(HookError::Interrupted),
+            () = shutdown.cancelled() => Err(HookError::Interrupted),
         }
     };
     let cleanup = process.stop().await;
@@ -111,7 +111,7 @@ pub async fn capture_environment(
         Err(HookError::Environment { reason, .. }) => Err(environment_error(reason, &stderr_bytes)),
         Err(error) => Err(environment_error(error.to_string(), &stderr_bytes)),
     };
-    finish_cleanup(result, cleanup, *shutdown.borrow())
+    finish_cleanup(result, cleanup, shutdown.is_cancelled())
 }
 
 fn detach_controlling_terminal(command: &mut Command) {
@@ -219,13 +219,13 @@ pub async fn run_commands(
     context: &HookCommandContext<'_>,
     phase: &str,
     commands: &[String],
-    shutdown: &mut watch::Receiver<bool>,
+    shutdown: &CancellationToken,
     mut announce: impl FnMut(&str) -> io::Result<()>,
 ) -> Result<(), HookError> {
     let mut log = match context.output {
         HookOutput::Terminal => None,
         HookOutput::Log(path) => {
-            let file = state::fs::open_private_log_file(path)?;
+            let file = state::fs::open_private_append_file(path)?;
             file.set_len(0)?;
             Some(file)
         }
@@ -239,7 +239,7 @@ pub async fn run_commands(
             .map(OsString::as_os_str),
     )?;
     for script in commands {
-        if *shutdown.borrow() {
+        if shutdown.is_cancelled() {
             return Err(HookError::Interrupted);
         }
         let announcement = format!("Running {phase}: {script}");
@@ -266,7 +266,7 @@ pub async fn run_commands(
         let mut process = HookProcess::spawn(&mut command)?;
         let result = tokio::select! {
             result = process.child.wait() => result.map_err(HookError::from),
-            () = cancelled(shutdown) => Err(HookError::Interrupted),
+            () = shutdown.cancelled() => Err(HookError::Interrupted),
         };
         let cleanup = process.stop().await;
         let result = result.and_then(|status| {
@@ -279,7 +279,7 @@ pub async fn run_commands(
                 })
             }
         });
-        finish_cleanup(result, cleanup, *shutdown.borrow())?;
+        finish_cleanup(result, cleanup, shutdown.is_cancelled())?;
     }
     Ok(())
 }
@@ -303,12 +303,6 @@ fn finish_cleanup<T>(
             original: Box::new(original),
             cleanup,
         }),
-    }
-}
-
-async fn cancelled(shutdown: &mut watch::Receiver<bool>) {
-    if shutdown.wait_for(|requested| *requested).await.is_err() {
-        std::future::pending::<()>().await;
     }
 }
 

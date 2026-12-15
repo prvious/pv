@@ -514,19 +514,21 @@ mod fake {
 #[cfg(test)]
 mod tests {
     use std::future::pending;
+    use std::pin::pin;
     use std::time::Duration;
 
     use anyhow::{Result, ensure};
+    use futures_util::poll;
+    use tokio::sync::oneshot;
 
     use super::{
-        Deadline, Elapsed, Limit, now, poll, poll_blocking, sleep, sleep_blocking, sleep_until,
-        timeout,
+        Deadline, Elapsed, Limit, install_fake_for_test, now, poll_blocking, sleep, sleep_blocking,
+        sleep_until, timeout,
     };
 
     const RESPONSE: Limit = Limit::new("response", Duration::from_secs(3));
     const WRITE: Limit = Limit::new("write", Duration::from_secs(3));
     const HEALTH: Limit = Limit::new("health", Duration::from_secs(30));
-    const SETTLE: Duration = Duration::from_millis(50);
 
     #[tokio::test]
     async fn real_clock_times_out_after_the_limit() -> Result<()> {
@@ -551,29 +553,42 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "test-support")]
     #[tokio::test]
-    async fn fake_sleep_ends_only_after_the_test_advances_it() -> Result<()> {
-        let clock = super::install_fake_for_test();
-        let health = Deadline::after(&HEALTH);
-        ensure!(clock.is_waiting(&HEALTH));
-        drop(health);
-        ensure!(!clock.is_waiting(&HEALTH));
-        let sleeping = tokio::spawn(async { sleep(&HEALTH).await });
+    async fn advancing_a_named_limit_wakes_only_due_tasks() -> Result<()> {
+        let clock = install_fake_for_test();
+        let started_at = now();
+        let mut health = pin!(sleep(&HEALTH));
+        ensure!(poll!(&mut health).is_pending());
 
-        poll(SETTLE).await;
-        ensure!(!sleeping.is_finished());
+        // A second task with the same duration must get its own wakeup.
+        let (registered, waiting) = oneshot::channel();
+        let write = tokio::spawn(async move {
+            let mut write = pin!(timeout(&WRITE, pending::<()>()));
+            assert!(poll!(&mut write).is_pending());
+            registered.send(()).unwrap();
+            write.await
+        });
+        waiting.await?;
+        let mut advance = pin!(clock.advance_when_waiting(&RESPONSE));
+        ensure!(poll!(&mut advance).is_pending());
+        ensure!(now() == started_at);
+
+        let response = tokio::spawn(timeout(&RESPONSE, pending::<()>()));
+        advance.await?;
+        ensure!(response.await? == Err(Elapsed));
+        ensure!(write.await? == Err(Elapsed));
+        ensure!(now() == started_at + RESPONSE.duration());
+        ensure!(poll!(&mut health).is_pending());
 
         clock.advance_when_waiting(&HEALTH).await?;
-
-        sleeping.await?;
+        health.await;
+        ensure!(now() == started_at + HEALTH.duration());
         Ok(())
     }
 
-    #[cfg(feature = "test-support")]
     #[tokio::test]
     async fn sleep_until_keeps_its_moment_across_an_earlier_advance() -> Result<()> {
-        let clock = super::install_fake_for_test();
+        let clock = install_fake_for_test();
         let at = now() + Duration::from_secs(5);
         let _response = Deadline::after(&RESPONSE);
         clock.advance_when_waiting(&RESPONSE).await?;
@@ -588,127 +603,61 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "test-support")]
     #[test]
-    fn background_advance_ends_a_blocking_sleep() -> Result<()> {
-        let clock = super::install_fake_for_test();
+    fn background_advance_ends_blocking_sleeps_and_deadlines() -> Result<()> {
+        let clock = install_fake_for_test();
         let started_at = now();
         clock.advance_when_waiting_in_background(&RESPONSE);
-
         sleep_blocking(&RESPONSE);
-
         ensure!(now() == started_at + RESPONSE.duration());
+
+        clock.advance_when_waiting_in_background(&WRITE);
+        let deadline = Deadline::after(&WRITE);
+        while !deadline.is_expired() {
+            poll_blocking(Duration::from_millis(1));
+        }
+        ensure!(now() == started_at + RESPONSE.duration() + WRITE.duration());
         Ok(())
     }
 
-    #[cfg(feature = "test-support")]
     #[tokio::test]
-    async fn fake_limit_started_after_its_deadline_passed_ends_at_once() -> Result<()> {
-        let clock = super::install_fake_for_test();
-        let deadline = Deadline::after(&HEALTH);
-        clock.advance_when_waiting(&HEALTH).await?;
+    async fn advance_unless_waits_for_the_blocking_deadline_to_drop() -> Result<()> {
+        let clock = install_fake_for_test();
+        let write = Deadline::after(&WRITE);
+        ensure!(clock.is_waiting(&WRITE));
+        let mut response = pin!(timeout(&RESPONSE, pending::<()>()));
+        ensure!(poll!(&mut response).is_pending());
 
+        let mut advance = pin!(clock.advance_when_waiting_unless(&RESPONSE, &WRITE));
+        ensure!(poll!(&mut advance).is_pending());
+        ensure!(poll!(&mut response).is_pending());
+        drop(write);
+        ensure!(!clock.is_waiting(&WRITE));
+        advance.await?;
+        ensure!(response.await == Err(Elapsed));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_expired_deadline_ends_a_new_timeout_at_once() -> Result<()> {
+        let clock = install_fake_for_test();
+        let deadline = Deadline::after(&HEALTH);
+        ensure!(!deadline.is_expired());
+        clock.advance_when_waiting(&HEALTH).await?;
+        ensure!(deadline.is_expired());
         ensure!(deadline.timeout(&RESPONSE, pending::<()>()).await == Err(Elapsed));
         Ok(())
     }
 
-    #[cfg(feature = "test-support")]
-    #[tokio::test]
-    async fn fake_limit_passes_only_after_the_test_advances_it() -> Result<()> {
-        let clock = super::install_fake_for_test();
-        let started_at = now();
-        let waiting = tokio::spawn(timeout(&RESPONSE, pending::<()>()));
-
-        poll(SETTLE).await;
-        ensure!(!waiting.is_finished());
-        ensure!(now() == started_at);
-
-        clock.advance_when_waiting(&RESPONSE).await?;
-
-        ensure!(waiting.await? == Err(Elapsed));
-        ensure!(now() == started_at + RESPONSE.duration());
-        Ok(())
-    }
-
-    #[cfg(feature = "test-support")]
-    #[tokio::test]
-    async fn advance_waits_for_the_named_limit_while_others_are_pending() -> Result<()> {
-        let clock = super::install_fake_for_test();
-        let started_at = now();
-        let health = tokio::spawn(timeout(&HEALTH, pending::<()>()));
-        let write = tokio::spawn(timeout(&WRITE, pending::<()>()));
-        let advance = tokio::spawn(clock.advance_when_waiting(&RESPONSE));
-
-        poll(SETTLE).await;
-        ensure!(!advance.is_finished());
-        ensure!(now() == started_at);
-
-        let response = tokio::spawn(timeout(&RESPONSE, pending::<()>()));
-        advance.await??;
-
-        ensure!(response.await? == Err(Elapsed));
-        ensure!(write.await? == Err(Elapsed));
-        poll(SETTLE).await;
-        ensure!(!health.is_finished());
-        health.abort();
-        Ok(())
-    }
-
-    #[cfg(feature = "test-support")]
-    #[tokio::test]
-    async fn advance_unless_waits_until_the_other_limit_ends() -> Result<()> {
-        let clock = super::install_fake_for_test();
-        let response = tokio::spawn(timeout(&RESPONSE, pending::<()>()));
-        let write = Deadline::after(&WRITE);
-        let advance = tokio::spawn(clock.advance_when_waiting_unless(&RESPONSE, &WRITE));
-
-        poll(SETTLE).await;
-        ensure!(!advance.is_finished());
-        ensure!(!response.is_finished());
-
-        drop(write);
-        advance.await??;
-
-        ensure!(response.await? == Err(Elapsed));
-        Ok(())
-    }
-
-    #[cfg(feature = "test-support")]
-    #[tokio::test]
-    async fn fake_deadline_expires_only_after_the_test_advances_it() -> Result<()> {
-        let clock = super::install_fake_for_test();
-        let deadline = Deadline::after(&RESPONSE);
-
-        ensure!(!deadline.is_expired());
-        clock.advance_when_waiting(&RESPONSE).await?;
-        ensure!(deadline.is_expired());
-        Ok(())
-    }
-
-    #[cfg(feature = "test-support")]
-    #[test]
-    fn background_advance_expires_a_deadline_the_test_thread_polls() {
-        let clock = super::install_fake_for_test();
-        clock.advance_when_waiting_in_background(&RESPONSE);
-        let deadline = Deadline::after(&RESPONSE);
-
-        while !deadline.is_expired() {
-            poll_blocking(Duration::from_millis(1));
-        }
-    }
-
-    #[cfg(feature = "test-support")]
     #[tokio::test]
     async fn advance_lists_pending_limits_when_the_limit_never_appears() -> Result<()> {
-        let clock = super::install_fake_for_test();
+        let clock = install_fake_for_test();
         let _health = Deadline::after(&HEALTH);
 
-        let Err(error) = clock
-            .advance_when_waiting_within(&RESPONSE, None, SETTLE)
+        let error = clock
+            .advance_when_waiting_within(&RESPONSE, None, Duration::ZERO)
             .await
-        else {
-            anyhow::bail!("expected the response limit to be missing");
-        };
+            .unwrap_err();
 
         insta::assert_snapshot!(error.to_string(), @r#"PV never waited on the `response` limit; pending limits: ["health"]"#);
         Ok(())

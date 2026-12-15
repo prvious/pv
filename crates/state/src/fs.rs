@@ -89,29 +89,13 @@ pub fn open_read_file(path: &Utf8Path) -> Result<Option<std::fs::File>, StateErr
     Ok(optional(pv_fs::open_file(path))?)
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "PV filesystem helper owns direct file handles"
-)]
-pub fn open_append_file(path: &Utf8Path) -> Result<std::fs::File, StateError> {
-    ensure_parent_dir(path)?;
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|source| StateError::filesystem(path, source))?;
-    secure_sensitive_file(path)?;
-
-    Ok(file)
-}
-
-/// Opens a runtime log for reading and appending without following a symlink at `path`, then
+/// Opens a file for reading and appending without following a symlink at `path`, then
 /// proves through the open descriptor that it is a regular file with one link that this user owns.
 #[expect(
     clippy::disallowed_types,
     reason = "PV filesystem helper owns direct file handles"
 )]
-pub fn open_private_log_file(path: &Utf8Path) -> Result<std::fs::File, StateError> {
+pub fn open_private_append_file(path: &Utf8Path) -> Result<std::fs::File, StateError> {
     ensure_parent_dir(path)?;
     let no_follow = i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits())
         .map_err(|error| StateError::filesystem(path, io::Error::other(error)))?;

@@ -3,7 +3,7 @@ use std::time::Duration;
 use camino::{Utf8Path, Utf8PathBuf};
 use platform::hooks::{self, HookCommandContext, HookEnvironment, HookError, HookOutput};
 use state::{Database, JobStatus, ProjectRecord, PvPaths, RuntimeLifecycleLock};
-use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 use crate::error::{CliError, ExecuteError};
 use crate::output::Streams;
@@ -15,6 +15,7 @@ pub(super) struct LinkHookRun<'a> {
     source_path: Option<Utf8PathBuf>,
     captured: Option<HookEnvironment>,
     runtime: tokio::runtime::Runtime,
+    admission: Option<RuntimeLifecycleLock>,
 }
 
 impl<'a> LinkHookRun<'a> {
@@ -22,12 +23,14 @@ impl<'a> LinkHookRun<'a> {
         paths: &'a PvPaths,
         project_path: &'a Utf8Path,
         source_path: Option<Utf8PathBuf>,
+        admission: Option<RuntimeLifecycleLock>,
     ) -> Result<Self, ExecuteError> {
         Ok(Self {
             paths,
             project_path,
             source_path,
             captured: None,
+            admission,
             runtime: tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?,
@@ -39,14 +42,17 @@ impl<'a> LinkHookRun<'a> {
         self.source_path = source_path;
     }
 
+    /// Only the inner result may be recorded. A failure to resume forbids further writes or IPC.
     pub(super) fn run(
         &mut self,
         phase: &'static str,
         commands: &[String],
         streams: &mut Streams<'_>,
-    ) -> Result<(), ExecuteError> {
+    ) -> Result<Result<(), ExecuteError>, ExecuteError> {
+        // Release shared admission for the whole hook list, including environment capture.
+        let had_admission = self.admission.take().is_some();
         let result = self.runtime.block_on(async {
-            let (sender, mut shutdown) = watch::channel(false);
+            let shutdown = CancellationToken::new();
             let operation = async {
                 let captured = match self.captured.take() {
                     Some(captured) => captured,
@@ -55,7 +61,7 @@ impl<'a> LinkHookRun<'a> {
                             &hooks::login_shell()?,
                             self.paths.home(),
                             self.project_path,
-                            &mut shutdown,
+                            &shutdown,
                         )
                         .await?
                     }
@@ -68,7 +74,7 @@ impl<'a> LinkHookRun<'a> {
                     output: HookOutput::Terminal,
                 };
                 let result =
-                    hooks::run_commands(&context, phase, commands, &mut shutdown, |announcement| {
+                    hooks::run_commands(&context, phase, commands, &shutdown, |announcement| {
                         streams.out.line(announcement)?;
                         streams.out.writer().flush()
                     })
@@ -80,7 +86,7 @@ impl<'a> LinkHookRun<'a> {
             tokio::select! {
                 biased;
                 interrupt = tokio::signal::ctrl_c() => {
-                    sender.send_replace(true);
+                    shutdown.cancel();
                     let stopped = operation.await;
                     interrupt.map_err(HookError::from)?;
                     stopped.and(Err(HookError::Interrupted))
@@ -88,7 +94,31 @@ impl<'a> LinkHookRun<'a> {
                 result = &mut operation => result,
             }
         });
-        result.map_err(|source| ExecuteError::ProjectHook { phase, source })
+        let result = result.map_err(|source| ExecuteError::ProjectHook { phase, source });
+        if let Err(resume) = self.resume(had_admission) {
+            return Err(match result {
+                Ok(()) => resume,
+                Err(original) => ExecuteError::HookResume {
+                    original: Box::new(original),
+                    resume: Box::new(resume),
+                },
+            });
+        }
+        Ok(result)
+    }
+
+    fn resume(&mut self, had_admission: bool) -> Result<(), ExecuteError> {
+        if had_admission {
+            self.admission = Some(
+                RuntimeLifecycleLock::acquire_shared(self.paths)
+                    .map_err(super::coordination_lock_error)?,
+            );
+        }
+        // A concurrent uninstall may have pruned the database opened before running hooks.
+        if !state::fs::path_entry_exists(self.paths.db())? {
+            return Err(CliError::LinkDatabaseRemoved.into());
+        }
+        Ok(())
     }
 
     pub(super) fn wait_for_reconciliation(
@@ -100,16 +130,7 @@ impl<'a> LinkHookRun<'a> {
             .out
             .line(&format!("Waiting for reconciliation {job_id} before setup"))?;
         streams.out.writer().flush()?;
-        self.runtime.block_on(async {
-            tokio::select! {
-                biased;
-                interrupt = tokio::signal::ctrl_c() => {
-                    interrupt?;
-                    Err(ExecuteError::ProjectHook { phase: "setup", source: HookError::Interrupted })
-                }
-                result = wait_for_reconciliation_job(self.paths, job_id) => result,
-            }
-        })
+        self.interruptible("setup", wait_for_reconciliation_job(self.paths, job_id))
     }
 
     pub(super) fn request_reconciliation(
@@ -118,64 +139,30 @@ impl<'a> LinkHookRun<'a> {
         streams: &mut Streams<'_>,
         hooks_enabled: bool,
     ) -> Result<Option<String>, ExecuteError> {
-        if !hooks_enabled {
-            return self
-                .runtime
-                .block_on(super::request_project_reconciliation_async(
-                    self.paths, project, streams,
-                ));
+        let request = super::request_project_reconciliation_async(self.paths, project, streams);
+        if hooks_enabled {
+            self.interruptible("reconciliation", request)
+        } else {
+            self.runtime.block_on(request)
         }
+    }
+
+    fn interruptible<T>(
+        &self,
+        phase: &'static str,
+        operation: impl Future<Output = Result<T, ExecuteError>>,
+    ) -> Result<T, ExecuteError> {
         self.runtime.block_on(async {
             tokio::select! {
                 biased;
                 interrupt = tokio::signal::ctrl_c() => {
                     interrupt?;
-                    Err(ExecuteError::ProjectHook { phase: "reconciliation", source: HookError::Interrupted })
+                    Err(ExecuteError::ProjectHook { phase, source: HookError::Interrupted })
                 }
-                result = super::request_project_reconciliation_async(self.paths, project, streams) => result,
+                result = operation => result,
             }
         })
     }
-}
-
-/// An outer error forbids further writes and IPC; the inner hook outcome may be recorded after
-/// admission has been reacquired.
-pub(super) fn run_with_admission(
-    run: &mut LinkHookRun<'_>,
-    phase: &'static str,
-    commands: &[String],
-    streams: &mut Streams<'_>,
-    admission: &mut Option<RuntimeLifecycleLock>,
-) -> Result<Result<(), ExecuteError>, ExecuteError> {
-    let had_admission = admission.is_some();
-    drop(admission.take());
-    let result = run.run(phase, commands, streams);
-    // Reacquire even after failure. A disable/uninstall owner ends the command before any further state
-    // write or daemon request, including recording the hook outcome.
-    let resume = if had_admission {
-        RuntimeLifecycleLock::acquire_shared(run.paths)
-            .map(|guard| *admission = Some(guard))
-            .map_err(super::coordination_lock_error)
-    } else {
-        Ok(())
-    }
-    .and_then(|()| {
-        // `pv link` opened pv.db before any hook ran, so a missing file means it was pruned.
-        if !state::fs::path_entry_exists(run.paths.db())? {
-            return Err(CliError::LinkDatabaseRemoved.into());
-        }
-        Ok(())
-    });
-    if let Err(resume) = resume {
-        return Err(match result {
-            Ok(()) => resume,
-            Err(original) => ExecuteError::HookResume {
-                original: Box::new(original),
-                resume: Box::new(resume),
-            },
-        });
-    }
-    Ok(result)
 }
 
 async fn wait_for_reconciliation_job(paths: &PvPaths, job_id: &str) -> Result<(), ExecuteError> {

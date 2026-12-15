@@ -44,14 +44,14 @@ impl ProcessExitWatch {
     }
 
     /// Reads the held status without consuming it. Only the child's parent can read it.
-    pub fn try_exit_status(&mut self) -> Result<Option<ExitStatus>, PlatformError> {
+    pub fn try_events(&mut self) -> Result<ProcessEvents, PlatformError> {
         let Some(status) = waitid(
             WaitId::PidFd(self.descriptor.as_fd()),
             WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
         )
         .map_err(inspection_error)?
         else {
-            return Ok(None);
+            return Ok(ProcessEvents::default());
         };
         let raw = if let Some(code) = status.exit_status() {
             code << 8
@@ -63,13 +63,9 @@ impl ProcessExitWatch {
                 "exit notification omitted process status",
             )));
         };
-        Ok(Some(ExitStatus::from_raw(raw)))
-    }
-
-    pub fn try_events(&mut self) -> Result<ProcessEvents, PlatformError> {
         Ok(ProcessEvents {
             exec: false,
-            exit: self.try_exit_status()?,
+            exit: Some(ExitStatus::from_raw(raw)),
         })
     }
 }

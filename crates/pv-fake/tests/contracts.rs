@@ -7,7 +7,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -17,7 +17,7 @@ use command_fds::{CommandFdExt, FdMapping};
 use platform::clock::{self, real};
 use pv_fake::{ChildGuard, EventKind, FakeSettings, InstalledFake, Persona, Scenario};
 use rustix::io::{FdFlags, fcntl_setfd};
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::process::{Pid, Signal};
 use serde_json::json;
 
 const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -65,7 +65,7 @@ fn closing_the_lifeline_kills_the_fake_without_killing_a_shared_process_group() 
         assert!(wait_for_start(&fake, &mut child)?);
         drop(write);
         assert_eq!(
-            wait_for_exit(&mut child)?.signal(),
+            child.wait_for_exit(WAIT_TIMEOUT)?.signal(),
             Some(Signal::KILL.as_raw())
         );
         assert_eq!(event_names(&fake)?, ["started", "lifeline_fired"]);
@@ -182,9 +182,9 @@ fn gateway_fake_refuses_a_descriptor_that_is_not_a_listener() -> Result<()> {
         "{{\n    admin \"unix/{}|0600\"\n}}\n\nhttp://pv-gateway.localhost {{\n    bind fd/3\n}}\n",
         root.join("admin.sock")
     );
-    let not_a_listener = state::fs::open_append_file(&root.join("not-a-listener"))?;
+    let not_a_listener = state::fs::open_private_append_file(&root.join("not-a-listener"))?;
     let (fake, mut process) = spawn_gateway(root, &config, Some(not_a_listener.into()))?;
-    let status = wait_for_exit(&mut process)?;
+    let status = process.wait_for_exit(WAIT_TIMEOUT)?;
     let stderr = state::fs::read_to_string(&stderr_path(&fake))?;
 
     assert_eq!(status.code(), Some(1));
@@ -216,15 +216,15 @@ fn descendant_joins_the_process_group_and_exits_with_its_parent() -> Result<()> 
     )?;
     let mut parent = spawn(&fake, true)?;
 
-    let descendant = wait_for_event(&fake, |kind| match kind {
+    let descendant = parent.wait_for_event(&fake, |kind| match kind {
         EventKind::DescendantSpawned { descendant_pid } => Some(*descendant_pid),
         _ => None,
     })?;
     let descendant_pid =
         Pid::from_raw(descendant).ok_or_else(|| anyhow!("invalid descendant pid {descendant}"))?;
     let descendant_group = rustix::process::getpgid(Some(descendant_pid))?;
-    signal(&parent, Signal::TERM)?;
-    wait_for_exit(&mut parent)?;
+    parent.signal(Signal::TERM)?;
+    parent.wait_for_exit(WAIT_TIMEOUT)?;
     let descendant_exited =
         wait_until(|| Ok(rustix::process::test_kill_process(descendant_pid).is_err()));
 
@@ -255,7 +255,7 @@ fn fake_whose_lifeline_closed_before_it_started_exits_at_once() -> Result<()> {
     // The installing test is already gone by the time the fake starts.
     drop(write);
     let mut child = spawn(&fake, true)?;
-    let status = wait_for_exit(&mut child)?;
+    let status = child.wait_for_exit(WAIT_TIMEOUT)?;
 
     // The watcher can fire before or after `started` is recorded.
     assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
@@ -298,7 +298,7 @@ fn redis_fake_rejects_a_missing_data_dir() -> Result<()> {
     let data_dir = tempdir.path().join("missing");
     let (_fake, mut process) = spawn_redis(tempdir.path(), port, &data_dir)?;
 
-    let status = wait_for_exit(&mut process)?;
+    let status = process.wait_for_exit(WAIT_TIMEOUT)?;
 
     assert!(!status.success());
 
@@ -325,8 +325,8 @@ fn mailpit_fake_binds_smtp_and_serves_the_dashboard() -> Result<()> {
     connect_with_retry(smtp_port)?;
     connect_with_retry(dashboard_port)?;
     let (dashboard_status, _) = http_get(dashboard_port, "/")?;
-    signal(&process, Signal::INT)?;
-    let status = wait_for_exit(&mut process)?;
+    process.signal(Signal::INT)?;
+    let status = process.wait_for_exit(WAIT_TIMEOUT)?;
 
     assert_eq!(dashboard_status, 200);
     assert_eq!(status.code(), Some(0));
@@ -352,7 +352,10 @@ fn mailpit_fake_rejects_a_missing_database_directory_and_a_busy_port() -> Result
         let root = tempdir.path().join(index.to_string());
         let (_fake, mut process) =
             spawn_service(&root, "mailpit", Persona::Mailpit, arguments, &[])?;
-        assert!(!wait_for_exit(&mut process)?.success(), "{arguments:?}");
+        assert!(
+            !process.wait_for_exit(WAIT_TIMEOUT)?.success(),
+            "{arguments:?}"
+        );
     }
 
     Ok(())
@@ -418,21 +421,21 @@ fn postgres_initializes_once_and_only_closes_open_clients_on_sigint() -> Result<
 
     let (terminated_fake, mut terminated, mut client) =
         start_postgres_with_client(&tempdir.path().join("sigterm"), &data_dir)?;
-    signal(&terminated, Signal::TERM)?;
+    terminated.signal(Signal::TERM)?;
     client.set_read_timeout(Some(Duration::from_millis(300)))?;
     let still_connected = client
         .read_to_end(&mut Vec::new())
         .is_err_and(|error| matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut));
     let waited_for_client = terminated.0.try_wait()?.is_none();
     drop(client);
-    let terminated_status = wait_for_exit(&mut terminated)?;
+    let terminated_status = terminated.wait_for_exit(WAIT_TIMEOUT)?;
 
     let (interrupted_fake, mut interrupted, mut client) =
         start_postgres_with_client(&tempdir.path().join("sigint"), &data_dir)?;
-    signal(&interrupted, Signal::INT)?;
+    interrupted.signal(Signal::INT)?;
     client.set_read_timeout(Some(WAIT_TIMEOUT))?;
     let ended = client.read_to_end(&mut Vec::new()).is_ok();
-    let interrupted_status = wait_for_exit(&mut interrupted)?;
+    let interrupted_status = interrupted.wait_for_exit(WAIT_TIMEOUT)?;
 
     assert!(still_connected && waited_for_client);
     assert_eq!(terminated_status.code(), Some(0));
@@ -467,7 +470,7 @@ fn mysqld_fake_requires_no_defaults_as_its_first_argument() -> Result<()> {
         ],
         &[],
     )?;
-    let misordered_code = wait_for_exit(&mut process)?.code();
+    let misordered_code = process.wait_for_exit(WAIT_TIMEOUT)?.code();
 
     assert_eq!(misordered_code, Some(1));
     assert!(!misordered.join("data").exists());
@@ -506,14 +509,14 @@ fn mysqld_initializes_once_accepts_connections_and_ignores_sigint() -> Result<()
     )?;
 
     connect_with_retry(port)?;
-    signal(&process, Signal::INT)?;
+    process.signal(Signal::INT)?;
     // Wait for the fake to handle SIGINT, so the two signals never arrive together.
-    wait_for_event(&fake, |kind| {
+    process.wait_for_event(&fake, |kind| {
         matches!(kind, EventKind::Signal { signal: received } if received == "SIGINT").then_some(())
     })?;
     let ignored_sigint = process.0.try_wait()?.is_none();
-    signal(&process, Signal::TERM)?;
-    let status = wait_for_exit(&mut process)?;
+    process.signal(Signal::TERM)?;
+    let status = process.wait_for_exit(WAIT_TIMEOUT)?;
 
     assert!(ignored_sigint);
     assert_eq!(status.code(), Some(0));
@@ -542,7 +545,7 @@ fn run_mysqld_initialize(root: &Utf8Path, data_dir: &Utf8Path) -> Result<Option<
         &[],
     )?;
 
-    Ok(wait_for_exit(&mut process)?.code())
+    Ok(process.wait_for_exit(WAIT_TIMEOUT)?.code())
 }
 
 /// Runs `initdb` with PV's arguments and returns its exit code.
@@ -572,7 +575,7 @@ fn run_initdb(root: &Utf8Path, data_dir: &Utf8Path) -> Result<Option<i32>> {
         &[],
     )?;
 
-    Ok(wait_for_exit(&mut process)?.code())
+    Ok(process.wait_for_exit(WAIT_TIMEOUT)?.code())
 }
 
 fn postgres_arguments(data_dir: &Utf8Path, port: u16) -> Vec<String> {
@@ -822,7 +825,7 @@ fn fake_command(fake: &InstalledFake) -> Result<Command> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(state::fs::open_append_file(&stderr_path(fake))?);
+        .stderr(state::fs::open_private_append_file(&stderr_path(fake))?);
     Ok(command)
 }
 
@@ -849,11 +852,12 @@ fn lifeline_pipe() -> Result<(OwnedFd, OwnedFd)> {
 
 /// Waits for the fake's `started` event and returns whether its lifeline is armed.
 fn wait_for_start(fake: &InstalledFake, child: &mut ChildGuard) -> Result<bool> {
-    wait_for_event(fake, |event| match event {
-        EventKind::Started { lifeline_armed, .. } => Some(*lifeline_armed),
-        _ => None,
-    })
-    .with_context(|| diagnostics(fake, child))
+    child
+        .wait_for_event(fake, |event| match event {
+            EventKind::Started { lifeline_armed, .. } => Some(*lifeline_armed),
+            _ => None,
+        })
+        .with_context(|| diagnostics(fake, child))
 }
 
 fn diagnostics(fake: &InstalledFake, child: &mut ChildGuard) -> String {
@@ -866,31 +870,10 @@ fn diagnostics(fake: &InstalledFake, child: &mut ChildGuard) -> String {
     )
 }
 
-fn wait_for_exit(child: &mut ChildGuard) -> Result<ExitStatus> {
-    let deadline = real::now() + WAIT_TIMEOUT;
-    loop {
-        if let Some(status) = child.0.try_wait()? {
-            return Ok(status);
-        }
-        if real::now() >= deadline {
-            bail!("fake process {} did not exit", child.0.id());
-        }
-        clock::poll_blocking(POLL_INTERVAL);
-    }
-}
-
 fn assert_sigterm(fake: &InstalledFake, process: &mut ChildGuard) -> Result<()> {
-    signal(process, Signal::TERM)?;
-    assert_eq!(wait_for_exit(process)?.code(), Some(0));
+    process.signal(Signal::TERM)?;
+    assert_eq!(process.wait_for_exit(WAIT_TIMEOUT)?.code(), Some(0));
     assert_eq!(event_names(fake)?, ["started", "signal SIGTERM", "exit 0"]);
-    Ok(())
-}
-
-fn signal(child: &ChildGuard, signal: Signal) -> Result<()> {
-    let raw_pid = i32::try_from(child.0.id())?;
-    let pid = Pid::from_raw(raw_pid).ok_or_else(|| anyhow!("invalid process id {raw_pid}"))?;
-    kill_process(pid, signal)?;
-
     Ok(())
 }
 
@@ -911,25 +894,4 @@ fn event_names(fake: &InstalledFake) -> Result<Vec<String>> {
             EventKind::Exit { code } => format!("exit {code}"),
         })
         .collect())
-}
-
-/// Waits until `find` matches one of the fake's events and returns what it found.
-fn wait_for_event<T>(
-    fake: &InstalledFake,
-    mut find: impl FnMut(&EventKind) -> Option<T>,
-) -> Result<T> {
-    let deadline = real::now() + WAIT_TIMEOUT;
-    loop {
-        let events = fake.events()?;
-        if let Some(found) = events.iter().find_map(|event| find(&event.kind)) {
-            return Ok(found);
-        }
-        if real::now() >= deadline {
-            bail!(
-                "fake {} did not record the expected event; events {events:?}",
-                fake.executable()
-            );
-        }
-        clock::poll_blocking(POLL_INTERVAL);
-    }
 }

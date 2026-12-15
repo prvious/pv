@@ -123,7 +123,7 @@ impl Drop for RuntimeGuard {
                 "event": "fixture_runtime_cleanup_failed",
                 "message": format!("{error:#}"),
             });
-            if let Ok(mut log) = fs::open_append_file(&log_path) {
+            if let Ok(mut log) = fs::open_private_append_file(&log_path) {
                 let _result = writeln!(log, "{record}");
             }
             let _result = writeln!(std::io::stderr().lock(), "{record}");

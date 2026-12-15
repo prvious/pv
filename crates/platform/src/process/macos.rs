@@ -12,7 +12,7 @@ use nix::errno::Errno;
 use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
 use thiserror::Error;
 
-use super::{BootSessionId, ProcessIdentity, ProcessStartIdentity};
+use super::{BootSessionId, ProcessEvents, ProcessIdentity, ProcessStartIdentity};
 use crate::{PlatformError, clock};
 
 const MAX_SNAPSHOT_ATTEMPTS: usize = 5;
@@ -95,65 +95,10 @@ pub struct ProcessExitWatch {
 }
 
 impl ProcessExitWatch {
-    pub fn new(pid: u32) -> Result<Self, PlatformError> {
-        if pid == 0 || i32::try_from(pid).is_err() {
-            return Err(exit_watch_error(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid process id",
-            )));
-        }
-        let queue = Kqueue::new().map_err(exit_watch_error)?;
-        let change = exit_event(pid, EvFlags::EV_ADD | EvFlags::EV_ONESHOT);
-        queue
-            .kevent(
-                &[change],
-                &mut [],
-                Some(libc::timespec {
-                    tv_sec: 0,
-                    tv_nsec: 0,
-                }),
-            )
-            .map_err(exit_watch_error)?;
-        Ok(Self { queue, pid })
-    }
-
-    /// Consumes the one exit event. Stop polling after this returns a status.
-    pub fn try_exit_status(&mut self) -> Result<Option<ExitStatus>, PlatformError> {
-        let mut events = [exit_event(self.pid, EvFlags::empty())];
-        let count = self
-            .queue
-            .kevent(
-                &[],
-                &mut events,
-                Some(libc::timespec {
-                    tv_sec: 0,
-                    tv_nsec: 0,
-                }),
-            )
-            .map_err(exit_watch_error)?;
-        if count == 0 {
-            return Ok(None);
-        }
-        let event = events[0];
-        let data = i32::try_from(event.data()).map_err(exit_watch_error)?;
-        if event.flags().contains(EvFlags::EV_ERROR) {
-            return Err(exit_watch_error(io::Error::from_raw_os_error(data)));
-        }
-        if !event
-            .fflags()
-            .contains(FilterFlag::NOTE_EXIT | FilterFlag::NOTE_EXITSTATUS)
-        {
-            return Err(exit_watch_error(io::Error::other(
-                "exit event omitted process status",
-            )));
-        }
-        Ok(Some(ExitStatus::from_raw(data)))
-    }
-
     /// Watches `pid`'s exec as well as its exit, for a child that cannot exec until the watch
     /// exists. Events accumulate until [`ProcessExitWatch::try_events`] collects them, and the
     /// watch's descriptor becomes readable while any are pending.
-    pub fn with_exec(pid: u32) -> Result<Self, PlatformError> {
+    pub fn new(pid: u32) -> Result<Self, PlatformError> {
         if pid == 0 || i32::try_from(pid).is_err() {
             return Err(exit_watch_error(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -172,8 +117,8 @@ impl ProcessExitWatch {
         Ok(Self { queue, pid })
     }
 
-    /// Collects the exec and exit events of a watch made by [`ProcessExitWatch::with_exec`].
-    pub fn try_events(&mut self) -> Result<super::ProcessEvents, PlatformError> {
+    /// Collects pending events without reaping the process.
+    pub fn try_events(&mut self) -> Result<ProcessEvents, PlatformError> {
         let mut events = [process_event(
             self.pid,
             EvFlags::empty(),
@@ -184,7 +129,7 @@ impl ProcessExitWatch {
             .kevent(&[], &mut events, Some(zero_timeout()))
             .map_err(exit_watch_error)?;
         if count == 0 {
-            return Ok(super::ProcessEvents::default());
+            return Ok(ProcessEvents::default());
         }
         let event = events[0];
         let data = i32::try_from(event.data()).map_err(exit_watch_error)?;
@@ -202,7 +147,7 @@ impl ProcessExitWatch {
         } else {
             None
         };
-        Ok(super::ProcessEvents {
+        Ok(ProcessEvents {
             exec: flags.contains(FilterFlag::NOTE_EXEC),
             exit,
         })
@@ -213,14 +158,6 @@ impl AsRawFd for ProcessExitWatch {
     fn as_raw_fd(&self) -> RawFd {
         self.queue.as_fd().as_raw_fd()
     }
-}
-
-fn exit_event(pid: u32, flags: EvFlags) -> KEvent {
-    process_event(
-        pid,
-        flags,
-        FilterFlag::NOTE_EXIT | FilterFlag::NOTE_EXITSTATUS,
-    )
 }
 
 fn process_event(pid: u32, flags: EvFlags, filter_flags: FilterFlag) -> KEvent {

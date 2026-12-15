@@ -17,7 +17,7 @@ use platform::hooks::{
 #[cfg(target_os = "macos")]
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use state::{PvPaths, fs};
-use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
 async fn hook_capture_ignores_startup_noise_and_prompt_and_applies_overlay() -> Result<()> {
@@ -58,10 +58,10 @@ printf 'Goodbye\n'
             )),
         ),
     )?;
-    let (_sender, mut shutdown) = watch::channel(false);
+    let shutdown = CancellationToken::new();
     let environment = real::timeout(
         Duration::from_secs(5),
-        capture_environment(shell.as_std_path(), paths.home(), &project, &mut shutdown),
+        capture_environment(shell.as_std_path(), paths.home(), &project, &shutdown),
     )
     .await??;
     assert_stopped(fs::read_to_string(&project.join("pid"))?.parse()?).await?;
@@ -83,7 +83,7 @@ printf 'Goodbye\n'
         environment: &environment,
         output: HookOutput::Log(&log),
     };
-    run_commands(&context, "prepare", &commands, &mut shutdown, |_| {
+    run_commands(&context, "prepare", &commands, &shutdown, |_| {
         Err(std::io::Error::other("log output must not use terminal"))
     })
     .await?;
@@ -102,7 +102,7 @@ printf 'Goodbye\n'
         &context,
         "setup",
         &[r#"printf '%s\n' "${PV_SOURCE_PATH-unset}""#.to_string()],
-        &mut shutdown,
+        &shutdown,
         |_| Ok(()),
     )
     .await?;
@@ -116,7 +116,7 @@ printf 'Goodbye\n'
 #[tokio::test]
 async fn hook_capture_rejects_nonzero_exit_and_missing_markers() -> Result<()> {
     let temporary = tempdir()?;
-    let (_sender, mut shutdown) = watch::channel(false);
+    let shutdown = CancellationToken::new();
     let mut failures = Vec::new();
     for script in [
         "printf 'shell startup failed' >&2; exit 9",
@@ -129,7 +129,7 @@ async fn hook_capture_rejects_nonzero_exit_and_missing_markers() -> Result<()> {
             shell.as_std_path(),
             temporary.path(),
             temporary.path(),
-            &mut shutdown,
+            &shutdown,
         )
         .await;
         let Err(HookError::Environment { reason, stderr }) = result else {
@@ -148,7 +148,7 @@ async fn hook_capture_times_out_shell_startup() -> Result<()> {
         temporary.path(),
         r#"/bin/sleep 150 & descendant=$!; printf '%s' "$descendant" > "$PV_HOOK_PROJECT/pid.tmp"; mv "$PV_HOOK_PROJECT/pid.tmp" "$PV_HOOK_PROJECT/pid"; wait "$descendant""#,
     )?;
-    let (_sender, mut shutdown) = watch::channel(false);
+    let shutdown = CancellationToken::new();
     let clock = platform::clock::install_fake_for_test();
     let (result, descendant) = tokio::try_join!(
         async {
@@ -157,7 +157,7 @@ async fn hook_capture_times_out_shell_startup() -> Result<()> {
                     shell.as_std_path(),
                     temporary.path(),
                     temporary.path(),
-                    &mut shutdown,
+                    &shutdown,
                 )
                 .await,
             )
@@ -179,8 +179,8 @@ async fn hook_capture_times_out_shell_startup() -> Result<()> {
 async fn hook_commands_fail_fast_and_announce_in_order() -> Result<()> {
     let temporary = tempdir()?;
     let paths = PvPaths::for_home(temporary.path());
-    let (_sender, mut shutdown) = watch::channel(false);
-    let environment = test_environment(temporary.path(), &mut shutdown).await?;
+    let shutdown = CancellationToken::new();
+    let environment = test_environment(temporary.path(), &shutdown).await?;
     let mut announcements = Vec::new();
     let result = run_commands(
         &HookCommandContext {
@@ -196,7 +196,7 @@ async fn hook_commands_fail_fast_and_announce_in_order() -> Result<()> {
             "printf second >> order; exit 7".to_string(),
             "printf third >> order".to_string(),
         ],
-        &mut shutdown,
+        &shutdown,
         |announcement| {
             announcements.push(announcement.to_string());
             Ok(())
@@ -229,11 +229,11 @@ fn hooks_detach_the_login_shell_and_commands_under_a_terminal() -> Result<()> {
             .enable_all()
             .build()?
             .block_on(async {
-                let (sender, mut shutdown) = watch::channel(false);
+                let shutdown = CancellationToken::new();
                 let cancel = async {
                     let shell = wait_for_pid(&home.join("shell.pid")).await?;
                     let descendant = wait_for_pid(&home.join("descendant.pid")).await?;
-                    sender.send(true)?;
+                    shutdown.cancel();
                     Ok::<_, anyhow::Error>((shell, descendant))
                 };
                 let (result, processes) = real::timeout(Duration::from_secs(5), async {
@@ -242,7 +242,7 @@ fn hooks_detach_the_login_shell_and_commands_under_a_terminal() -> Result<()> {
                             Utf8Path::new("/bin/zsh").as_std_path(),
                             &home,
                             &home,
-                            &mut shutdown
+                            &shutdown
                         ),
                         cancel
                     )
@@ -253,8 +253,8 @@ fn hooks_detach_the_login_shell_and_commands_under_a_terminal() -> Result<()> {
                 assert_stopped(shell).await?;
                 assert_stopped(descendant).await?;
                 let paths = PvPaths::for_home(&home);
-                let (_sender, mut shutdown) = watch::channel(false);
-                let environment = test_environment(&home, &mut shutdown).await?;
+                let shutdown = CancellationToken::new();
+                let environment = test_environment(&home, &shutdown).await?;
                 let result = real::timeout(
                     Duration::from_secs(5),
                     run_commands(
@@ -267,7 +267,7 @@ fn hooks_detach_the_login_shell_and_commands_under_a_terminal() -> Result<()> {
                         },
                         "setup",
                         &["read x < /dev/tty".to_string()],
-                        &mut shutdown,
+                        &shutdown,
                         |_| Ok(()),
                     ),
                 )
@@ -332,8 +332,8 @@ fn hooks_detach_the_login_shell_and_commands_under_a_terminal() -> Result<()> {
 async fn hook_cancellation_stops_every_process_in_the_command_group() -> Result<()> {
     let temporary = tempdir()?;
     let paths = PvPaths::for_home(temporary.path());
-    let (sender, mut shutdown) = watch::channel(false);
-    let environment = test_environment(temporary.path(), &mut shutdown).await?;
+    let shutdown = CancellationToken::new();
+    let environment = test_environment(temporary.path(), &shutdown).await?;
     let log = temporary.path().join("hook.log");
     let context = HookCommandContext {
         paths: &paths,
@@ -345,11 +345,11 @@ async fn hook_cancellation_stops_every_process_in_the_command_group() -> Result<
     let commands = vec!["trap '' TERM; /bin/sleep 150 & descendant=$!; printf '%s' \"$descendant\" > pid.tmp; mv pid.tmp pid; wait \"$descendant\"".to_string()];
     let cancel = async {
         let pid = wait_for_pid(&temporary.path().join("pid")).await?;
-        sender.send(true)?;
+        shutdown.cancel();
         Ok::<_, anyhow::Error>(pid)
     };
     let (result, pid) = tokio::join!(
-        run_commands(&context, "setup", &commands, &mut shutdown, |_| Ok(())),
+        run_commands(&context, "setup", &commands, &shutdown, |_| Ok(())),
         cancel
     );
     assert!(matches!(result, Err(HookError::Interrupted)));
@@ -360,8 +360,8 @@ async fn hook_cancellation_stops_every_process_in_the_command_group() -> Result<
 async fn dropping_a_hook_run_stops_its_process_group() -> Result<()> {
     let temporary = tempdir()?;
     let paths = PvPaths::for_home(temporary.path());
-    let (_sender, mut shutdown) = watch::channel(false);
-    let environment = test_environment(temporary.path(), &mut shutdown).await?;
+    let shutdown = CancellationToken::new();
+    let environment = test_environment(temporary.path(), &shutdown).await?;
     let context = HookCommandContext {
         paths: &paths,
         project_path: temporary.path(),
@@ -374,7 +374,7 @@ async fn dropping_a_hook_run_stops_its_process_group() -> Result<()> {
         &context,
         "setup",
         &commands,
-        &mut shutdown,
+        &shutdown,
         |_| Ok(()),
     ));
     let pid_path = temporary.path().join("pid");
@@ -415,7 +415,7 @@ fn process_stopped(pid: u32) -> Result<bool> {
 
 async fn test_environment(
     directory: &Utf8Path,
-    shutdown: &mut watch::Receiver<bool>,
+    shutdown: &CancellationToken,
 ) -> Result<HookEnvironment> {
     let shell = fake_shell(directory, "exec /bin/sh -c \"$4\"")?;
     Ok(capture_environment(shell.as_std_path(), directory, directory, shutdown).await?)

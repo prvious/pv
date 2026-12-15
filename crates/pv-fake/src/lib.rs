@@ -5,12 +5,13 @@
 //! `<executable>.pv-fake.events.jsonl`, and exits when the test process that installed it dies.
 
 use std::io::{self, Write};
-use std::process::{Child, Command, ExitCode};
+use std::process::{Child, Command, ExitCode, ExitStatus};
 use std::time::Duration;
 
 use camino::Utf8Path;
 use camino::Utf8PathBuf;
-use platform::clock;
+use platform::clock::{self, real};
+use rustix::process::{Pid, kill_process};
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -36,6 +37,7 @@ pub use install::{
     register_worktree, seed_local_ca, write_fixture,
 };
 pub use port::{port, ports, seed_dns_port, seed_resource_port};
+pub use rustix::process::Signal;
 pub use tcp_holder::{TcpHolder, TcpHolderConfig};
 
 /// A direct child of a test. Kill and reap it even when the test returns early.
@@ -49,12 +51,71 @@ impl ChildGuard {
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
         command.spawn().map(Self)
     }
+
+    pub fn signal(&mut self, signal: Signal) -> anyhow::Result<()> {
+        // The PID can be reused as soon as this child is reaped.
+        anyhow::ensure!(self.0.try_wait()?.is_none(), "child already exited");
+        kill_process(Pid::from_child(&self.0), signal)?;
+        Ok(())
+    }
+
+    pub fn wait_for_exit(&mut self, timeout: Duration) -> anyhow::Result<ExitStatus> {
+        let deadline = real::now() + timeout;
+        loop {
+            if let Some(status) = self.0.try_wait()? {
+                return Ok(status);
+            }
+            anyhow::ensure!(
+                real::now() < deadline,
+                "child {} did not exit in {timeout:?}",
+                self.0.id()
+            );
+            clock::poll_blocking(Duration::from_millis(10));
+        }
+    }
+
+    /// Check for exit before reading events so we still see the child's final write.
+    pub fn wait_for_event<T>(
+        &mut self,
+        fake: &InstalledFake,
+        mut find: impl FnMut(&EventKind) -> Option<T>,
+    ) -> anyhow::Result<T> {
+        let deadline = real::now() + Duration::from_secs(5);
+        loop {
+            let status = self.0.try_wait()?;
+            let events = fake.events()?;
+            if let Some(found) = events.iter().find_map(|event| find(&event.kind)) {
+                return Ok(found);
+            }
+            anyhow::ensure!(
+                status.is_none() && real::now() < deadline,
+                "fake {} did not record the expected event; status {status:?}, events {events:?}",
+                fake.executable()
+            );
+            clock::poll_blocking(Duration::from_millis(10));
+        }
+    }
+
+    fn stop(&mut self) -> io::Result<()> {
+        if self.0.try_wait()?.is_none() {
+            self.0.kill()?;
+            self.0.wait()?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _kill_result = self.0.kill();
-        let _wait_result = self.0.wait();
+        if let Err(error) = self.stop() {
+            let _write_result = writeln!(
+                io::stderr(),
+                "child {} cleanup failed: {error}",
+                self.0.id()
+            );
+            let _kill_result = self.0.kill();
+            let _wait_result = self.0.wait();
+        }
     }
 }
 

@@ -528,8 +528,10 @@ mod tests {
                 write(&project.join("pv.yaml"), "php: '8.4'\n")
             }),
             ("config edited in place", Some("php: '8.3'\n"), |project| {
-                Ok(state::fs::open_append_file(&project.join("pv.yml"))?
-                    .write_all(b"serve: true\n")?)
+                Ok(
+                    state::fs::open_private_append_file(&project.join("pv.yml"))?
+                        .write_all(b"serve: true\n")?,
+                )
             }),
         ];
 

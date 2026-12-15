@@ -77,7 +77,7 @@ impl EventLog {
         let mut line = serde_json::to_string(&event)?;
         line.push('\n');
         // A single append-mode write keeps each event on one whole line.
-        state::fs::open_append_file(&self.path)?.write_all(line.as_bytes())?;
+        state::fs::open_private_append_file(&self.path)?.write_all(line.as_bytes())?;
 
         Ok(())
     }

@@ -173,7 +173,7 @@ mod tests {
     fn rotation_keeps_the_newest_archives_and_appends_after_truncation() -> anyhow::Result<()> {
         let tempdir = tempdir()?;
         let path = tempdir.path().join("php-8.3.log");
-        let log = fs::open_private_log_file(&path)?;
+        let log = fs::open_private_append_file(&path)?;
         let unrelated = tempdir.path().join("php-8.4-20260101-000000-000.log");
         fs::write_sensitive_file(&unrelated, "another runtime\n")?;
 
@@ -220,7 +220,7 @@ mod tests {
     fn failed_rotation_keeps_the_active_log() -> anyhow::Result<()> {
         let tempdir = tempdir()?;
         let path = tempdir.path().join("gateway.log");
-        let log = fs::open_private_log_file(&path)?;
+        let log = fs::open_private_append_file(&path)?;
         writeln!(&log, "kept")?;
         // A directory where the archive's temporary file must go.
         fs::ensure_user_dir(&tempdir.path().join(".gateway.log.rotating"))?;

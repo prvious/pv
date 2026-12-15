@@ -152,17 +152,8 @@ struct GateFailure {
 ///
 /// The reservation passes to the monitor as its stdin, so it stays held with no gap. Any failure
 /// kills the monitor and recovers what it left.
+/// When provided, the Gateway listeners stay at descriptors 3 and 4 in both processes.
 pub async fn start_monitor(
-    paths: &PvPaths,
-    executable: &Utf8Path,
-    start: MonitorStart,
-) -> Result<MonitorState, DaemonError> {
-    start_monitor_with_listeners(paths, executable, start, None).await
-}
-
-/// Starts a monitor as [`start_monitor`] does, passing the Gateway's `listeners`, when given, to
-/// the monitor at descriptors 3 and 4. The monitor and its runtime keep them at those numbers.
-pub async fn start_monitor_with_listeners(
     paths: &PvPaths,
     executable: &Utf8Path,
     start: MonitorStart,
@@ -581,7 +572,7 @@ async fn start_runtime(
     let reservation =
         MonitorReservation::adopt(paths, subject, io::stdin().as_fd().try_clone_to_owned()?)?;
     let socket = monitor_socket(paths, subject)?;
-    let log = fs::open_private_log_file(&start.log_path)?;
+    let log = fs::open_private_append_file(&start.log_path)?;
     let lifeline = start
         .lifeline_fd
         .or(hooks.lifeline_fd)
@@ -634,9 +625,6 @@ async fn supervise_gate(
 ) -> Result<SupervisedGate, DaemonError> {
     let start = &request.start;
     let subject = &start.subject;
-    #[cfg(target_os = "macos")]
-    let process_watch = ProcessExitWatch::with_exec(pid)?;
-    #[cfg(target_os = "linux")]
     let process_watch = ProcessExitWatch::new(pid)?;
     // Process notifications are readable; kqueue cannot be registered as writable.
     let mut watch = AsyncFd::with_interest(process_watch, Interest::READABLE)?;
@@ -742,7 +730,7 @@ async fn confirm_exec(
     // caller's timeout; the gate's own name remains inconclusive.
     // ponytail: same-name runtimes fail closed; kernel exec events would remove this limit.
     loop {
-        let exit = watch.get_mut().try_exit_status()?;
+        let exit = watch.get_mut().try_events()?.exit;
         let runtime_name = platform::inspect_process_comm(pid)?.ok_or_else(|| {
             DaemonError::MissingProcessIdentity {
                 name: "runtime gate".to_owned(),

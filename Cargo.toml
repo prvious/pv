@@ -121,6 +121,7 @@ fs-err = { workspace = true }
 insta = { workspace = true }
 platform = { path = "crates/platform", features = ["test-support"] }
 portable-pty = { workspace = true }
+protocol = { path = "crates/protocol" }
 pv-fake = { path = "crates/pv-fake" }
 resources = { path = "crates/resources" }
 serde_json = { workspace = true }

@@ -25,6 +25,7 @@ state = { path = "../state" }
 thiserror = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 wait-timeout = { workspace = true }
 webbrowser = { version = "1.2.4", default-features = false }
 x509-parser = { workspace = true }
@@ -53,6 +54,7 @@ zbus = "5.19.0"
 anyhow = { workspace = true }
 camino-tempfile = { workspace = true }
 fs-err = { workspace = true }
+futures-util = { workspace = true }
 insta = { workspace = true }
 platform = { path = ".", features = ["test-support"] }
 pv-fake = { path = "../pv-fake" }

@@ -2,14 +2,16 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
+use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use config::ProjectHooks;
 use platform::hooks::{self, HookCommandContext, HookError, HookOutput};
 use state::{Database, JobDiagnosticSubject, ProjectRecord, PvPaths};
-use tokio::sync::{Notify, watch};
-use tokio::task::JoinSet;
+use tokio::sync::Notify;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::DaemonError;
 use crate::reconciliation::ReconciliationDebouncer;
@@ -21,13 +23,13 @@ pub(crate) struct DaemonHooks {
     paths: PvPaths,
     state: Mutex<HookState>,
     changed: Notify,
+    shutdown: CancellationToken,
 }
 
 #[derive(Default)]
 struct HookState {
-    stopping: bool,
     queued: VecDeque<HookRun>,
-    active: BTreeMap<String, ActiveRun>,
+    active: BTreeMap<String, Arc<HookRun>>,
     prepares: BTreeMap<String, PrepareState>,
     /// The worktree discovery changes that failed in the last discovery run.
     failed_worktree_changes: Vec<worktrees::ChangeAttempt>,
@@ -47,12 +49,8 @@ enum PrepareOutcome {
     Failed,
 }
 
-struct ActiveRun {
-    run: Arc<HookRun>,
-    cancel: watch::Sender<bool>,
-}
-
 struct HookRun {
+    cancellation: CancellationToken,
     job_id: String,
     scope: String,
     /// Both phases must still be approved when this run leaves the queue.
@@ -81,19 +79,12 @@ impl DaemonHooks {
             paths,
             state: Mutex::default(),
             changed: Notify::new(),
+            shutdown: CancellationToken::new(),
         })
     }
 
     fn state(&self) -> MutexGuard<'_, HookState> {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
-    }
-
-    pub(crate) fn begin_shutdown(&self) {
-        let mut state = self.state();
-        state.stopping = true;
-        for active in state.active.values() {
-            active.cancel.send_replace(true);
-        }
     }
 
     pub(crate) fn prepare_is_blocked(&self, source: &str, worktree: &str) -> bool {
@@ -158,6 +149,7 @@ impl DaemonHooks {
             },
         );
         let run = HookRun {
+            cancellation: self.shutdown.child_token(),
             job_id: job.id,
             scope,
             hooks,
@@ -185,6 +177,7 @@ impl DaemonHooks {
             && let Some(source) = database.project_by_id(&worktree.source_project_id)?
         {
             let run = HookRun {
+                cancellation: self.shutdown.child_token(),
                 job_id,
                 scope: format!("project:{project_id}"),
                 hooks,
@@ -206,7 +199,7 @@ impl DaemonHooks {
     }
 
     fn enqueue(&self, state: &mut HookState, run: HookRun) {
-        if state.stopping {
+        if self.shutdown.is_cancelled() {
             self.record_outcome(&run, &Err(HookError::Interrupted));
         } else {
             state.queued.push_back(run);
@@ -256,7 +249,7 @@ impl DaemonHooks {
         for run in state
             .queued
             .iter()
-            .chain(state.active.values().map(|active| active.run.as_ref()))
+            .chain(state.active.values().map(Arc::as_ref))
         {
             // Stop a removed worktree's setup at the first barrier, before discovery removes it.
             if let Some(project_id) = &run.project_id {
@@ -272,14 +265,17 @@ impl DaemonHooks {
         }
         for scope in obsolete {
             if let Some(active) = state.active.get(&scope) {
-                active.cancel.send_replace(true);
+                active.cancellation.cancel();
             } else if let Some(index) = state.queued.iter().position(|run| run.scope == scope)
                 && let Some(run) = state.queued.remove(index)
             {
                 self.record_outcome(&run, &Err(HookError::Interrupted));
             }
         }
-        Ok(state.active.values().any(|active| *active.cancel.borrow()))
+        Ok(state
+            .active
+            .values()
+            .any(|active| active.cancellation.is_cancelled()))
     }
 
     fn discard_prepare(
@@ -294,7 +290,7 @@ impl DaemonHooks {
         };
         let active = state.active.get(scope);
         if let Some(active) = active {
-            active.cancel.send_replace(true);
+            active.cancellation.cancel();
         }
         if let Some(job) = database.active_hook_job(scope)? {
             database.finish_job(&job.id, Ok(summary), &[JobDiagnosticSubject::hooks(scope)])?;
@@ -373,14 +369,20 @@ impl DaemonHooks {
         }
     }
 
-    pub(crate) async fn run(
+    pub(crate) fn start(
         self: Arc<Self>,
         debouncer: Arc<ReconciliationDebouncer>,
-        mut shutdown: watch::Receiver<bool>,
-    ) {
+    ) -> (DropGuard, JoinHandle<()>) {
+        (
+            self.shutdown.clone().drop_guard(),
+            tokio::spawn(self.run(debouncer)),
+        )
+    }
+
+    async fn run(self: Arc<Self>, debouncer: Arc<ReconciliationDebouncer>) {
         let mut tasks = JoinSet::new();
         loop {
-            while tasks.len() < CONCURRENCY && !*shutdown.borrow() {
+            while tasks.len() < CONCURRENCY && !self.shutdown.is_cancelled() {
                 let Some(mut run) = self.state().queued.pop_front() else {
                     break;
                 };
@@ -396,40 +398,29 @@ impl DaemonHooks {
                     }
                 }
                 let run = Arc::new(run);
-                let (cancel, receiver) = watch::channel(false);
-                self.state().active.insert(
-                    run.scope.clone(),
-                    ActiveRun {
-                        run: run.clone(),
-                        cancel,
-                    },
-                );
+                self.state().active.insert(run.scope.clone(), run.clone());
                 let hooks = self.clone();
                 tasks.spawn(async move {
-                    let outcome = execute(&hooks.paths, &run, receiver).await;
+                    let outcome = execute(&hooks.paths, &run).await;
                     (run, outcome)
                 });
             }
             tokio::select! {
                 biased;
-                _ = async { let _result = shutdown.wait_for(|requested| *requested).await; } => break,
-                joined = tasks.join_next(), if !tasks.is_empty() => {
-                    match joined {
-                        Some(Ok((run, outcome))) => {
-                            self.complete(&run, &outcome);
-                            if outcome.is_ok() && run.project_id.is_none() && self.is_prepared(&run.source_project_id, &run.worktree_id) {
-                                debouncer.request(crate::ReconciliationScope::System);
-                            }
+                () = self.shutdown.cancelled() => break,
+                Some(joined) = tasks.join_next() => match joined {
+                    Ok((run, outcome)) => {
+                        self.complete(&run, &outcome);
+                        if outcome.is_ok() && run.project_id.is_none() && self.is_prepared(&run.source_project_id, &run.worktree_id) {
+                            debouncer.request(crate::ReconciliationScope::System);
                         }
-                        Some(Err(error)) => structured_log::job_abandonment_failed(&self.paths, "unknown", "hooks", &error.to_string()),
-                        None => {}
                     }
-                }
+                    Err(error) => structured_log::job_abandonment_failed(&self.paths, "unknown", "hooks", &error.to_string()),
+                },
                 _ = self.changed.notified() => {}
             }
         }
-        self.begin_shutdown();
-        let queued = self.state().queued.drain(..).collect::<Vec<_>>();
+        let queued = mem::take(&mut self.state().queued);
         for run in queued {
             self.record_outcome(&run, &Err(HookError::Interrupted));
         }
@@ -544,11 +535,7 @@ fn worktree_scope(source: &str, worktree: &str) -> String {
     format!("worktree:{source}:{worktree}")
 }
 
-async fn execute(
-    paths: &PvPaths,
-    run: &HookRun,
-    mut shutdown: watch::Receiver<bool>,
-) -> Result<(), HookError> {
+async fn execute(paths: &PvPaths, run: &HookRun) -> Result<(), HookError> {
     structured_log::job_started(paths, &run.job_id, "hooks", &run.scope);
     // Create/truncate the log even if environment capture fails before the first command.
     state::fs::write_sensitive_file(&run.log, "")?;
@@ -556,7 +543,7 @@ async fn execute(
         &hooks::login_shell()?,
         paths.home(),
         &run.project_path,
-        &mut shutdown,
+        &run.cancellation,
     )
     .await?;
     hooks::run_commands(
@@ -573,7 +560,7 @@ async fn execute(
         } else {
             &run.hooks.prepare
         },
-        &mut shutdown,
+        &run.cancellation,
         |_announcement| Ok(()),
     )
     .await
@@ -595,7 +582,6 @@ mod tests {
     use pv_fake::register_worktree;
     use state::testing::{project_input, worktree_input};
     use state::{Database, JobStatus, ProjectMode, PvPaths};
-    use tokio::sync::watch;
 
     use super::DaemonHooks;
     use crate::managed_resources::RuntimeCatalog;
@@ -648,9 +634,8 @@ mod tests {
         let queued = database
             .active_hook_job(&format!("project:{}", project.id))?
             .context("setup was not queued")?;
-        let (shutdown, receiver) = watch::channel(false);
         let (debouncer, _scopes) = ReconciliationDebouncer::channel();
-        let task = tokio::spawn(hooks.run(debouncer, receiver));
+        let (shutdown, task) = hooks.start(debouncer);
         let completed = real::timeout(Duration::from_secs(10), async {
             loop {
                 if let Some(job) = database.job(&queued.id)?
@@ -662,7 +647,7 @@ mod tests {
             }
         })
         .await;
-        shutdown.send_replace(true);
+        drop(shutdown);
         task.await?;
         let completed = completed??;
         anyhow::ensure!(

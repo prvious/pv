@@ -537,7 +537,7 @@ async fn recovery_never_signals_a_changed_foreign_or_previous_boot_runtime() -> 
         b"{\"version\":1,\"subject\":\"\xff\"}",
     ] {
         state::fs::remove_file_if_exists(&record_path)?;
-        state::fs::open_append_file(&record_path)?.write_all(corrupt_record)?;
+        state::fs::open_private_append_file(&record_path)?.write_all(corrupt_record)?;
         let recovery = daemon::recover_monitor(&harness.paths, SUBJECT).await;
         assert!(
             matches!(recovery, Err(DaemonError::CorruptMonitorRecord { .. })),
@@ -647,7 +647,7 @@ async fn overlong_socket_paths_are_rejected_before_anything_starts() -> Result<(
     let paths = PvPaths::for_home(tempdir.path().join("a".repeat(80)));
     let start = Harness::new()?.start_for(Utf8Path::new("/bin/sh"), &[])?;
 
-    let started = daemon::start_monitor(&paths, Utf8Path::new("/nonexistent"), start).await;
+    let started = daemon::start_monitor(&paths, Utf8Path::new("/nonexistent"), start, None).await;
 
     assert!(matches!(
         started,
@@ -780,7 +780,7 @@ impl Harness {
     }
 
     async fn start(&self, start: MonitorStart) -> Result<MonitorState, DaemonError> {
-        daemon::start_monitor(&self.paths, &self.monitor, start).await
+        daemon::start_monitor(&self.paths, &self.monitor, start, None).await
     }
 
     fn monitor_dir(&self) -> Utf8PathBuf {

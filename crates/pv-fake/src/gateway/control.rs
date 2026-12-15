@@ -135,7 +135,7 @@ impl Records {
     }
 
     fn with_control_lock<R>(&self, locked: impl FnOnce() -> Result<R>) -> Result<R> {
-        let lock = state::fs::open_append_file(&self.directory.join(CONTROL_LOCK_FILE))?;
+        let lock = state::fs::open_private_append_file(&self.directory.join(CONTROL_LOCK_FILE))?;
         flock(&lock, FlockOperation::LockExclusive)?;
 
         locked()
@@ -167,7 +167,7 @@ impl Records {
         })
         .to_string();
         line.push('\n');
-        state::fs::open_append_file(&self.directory.join(REQUESTS_FILE))?
+        state::fs::open_private_append_file(&self.directory.join(REQUESTS_FILE))?
             .write_all(line.as_bytes())?;
 
         Ok(())
@@ -193,7 +193,7 @@ impl Records {
 /// Appends a validated config's path to `fake-validator-spawns.log` next to it.
 pub(crate) fn record_validation(config_path: &Utf8Path) -> Result<()> {
     let records = Records::beside(config_path)?;
-    state::fs::open_append_file(&records.directory.join(VALIDATOR_SPAWNS_FILE))?
+    state::fs::open_private_append_file(&records.directory.join(VALIDATOR_SPAWNS_FILE))?
         .write_all(format!("{config_path}\n").as_bytes())?;
 
     Ok(())

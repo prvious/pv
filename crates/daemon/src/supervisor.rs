@@ -238,7 +238,7 @@ async fn start_with_listeners(
         }
     }
 
-    let state = monitor::start_monitor_with_listeners(
+    let state = monitor::start_monitor(
         paths,
         &paths.active_pv_binary(),
         MonitorStart {
@@ -1312,6 +1312,7 @@ mod tests {
                 },
                 lifeline_fd: None,
             },
+            None,
         )
         .await?;
 

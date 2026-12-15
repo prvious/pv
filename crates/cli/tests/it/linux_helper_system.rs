@@ -110,7 +110,8 @@ impl HelperFixture {
         fs::copy_file_atomically(helper, &original)?;
         fs::copy_file_atomically(helper, &replacement)?;
         // ELF ignores a trailer. Change the bytes without changing the helper's identity.
-        fs::open_append_file(&replacement)?.write_all(b"\nPV lifecycle replacement fixture\n")?;
+        fs::open_private_append_file(&replacement)?
+            .write_all(b"\nPV lifecycle replacement fixture\n")?;
         let original_sha256 = checksum(&original)?;
         let replacement_sha256 = checksum(&replacement)?;
         ensure!(original_sha256 != replacement_sha256);
