@@ -40,8 +40,9 @@ pub mod testing {
 
     pub use crate::migrations::{DEFAULT_MIGRATIONS, Migration};
     use crate::{
-        Database, LinkProjectInput, ProjectEnvObservedStatus, ProjectMode, ProjectPhpRuntimeInput,
-        ProjectReconciliationStateInput, ProjectRecord, PvPaths, StateError,
+        Database, EnvContextValues, LinkProjectInput, ProjectEnvObservedStatus, ProjectMode,
+        ProjectPhpRuntimeInput, ProjectReconciliationStateInput, ProjectRecord, PvPaths,
+        StateError,
     };
 
     /// Keep the temporary directory alive while using the isolated PV home inside it.
@@ -49,6 +50,13 @@ pub mod testing {
         let directory = tempdir()?;
         let paths = PvPaths::for_home(directory.path().join("home"));
         Ok((directory, paths))
+    }
+
+    pub fn env_context(entries: &[(&str, &str)]) -> EnvContextValues {
+        entries
+            .iter()
+            .map(|&(key, value)| (key.to_owned(), value.to_owned()))
+            .collect()
     }
 
     /// A checkout with no symlinks and the default Project config path.

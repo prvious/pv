@@ -1,14 +1,14 @@
-use std::collections::BTreeMap;
 use std::process::ExitCode;
 
-use crate::support::{TestEnvironment, run_pv, tempdir_settings};
-use camino::{Utf8Path, Utf8PathBuf};
+use crate::support::{
+    TestEnvironment, register_project, register_project_with_mode, run_pv, tempdir_settings,
+};
+use camino::Utf8Path;
 use camino_tempfile::tempdir;
-use config::ProjectConfigFile;
 use insta::assert_debug_snapshot;
+use state::testing::env_context;
 use state::{
-    Database, EnvContextValues, LinkProjectInput, ProjectMode, ProjectRecord, PvPaths,
-    ResourceAllocationInput, ResourceTrack,
+    Database, ProjectMode, ProjectRecord, PvPaths, ResourceAllocationInput, ResourceTrack,
 };
 
 #[test]
@@ -179,7 +179,7 @@ fn project_env_previews_conflicting_keys_without_mutating_dotenv() -> anyhow::Re
     let output = run_pv(&["project:env"], &environment)?;
     let json = run_pv(&["project:env", "--json"], &environment)?;
     let env_after = fs_err::read_to_string(&env_path)?;
-    let database = Database::open(&pv_paths(&home))?;
+    let database = Database::open(&PvPaths::for_home(&home))?;
     let jobs = database.recent_jobs()?;
 
     assert_eq!(env_after, existing_env);
@@ -228,51 +228,14 @@ fn project_env_reports_malformed_env_blocks_without_stdout() -> anyhow::Result<(
     Ok(())
 }
 
-fn register_project(
-    home: &Utf8Path,
-    project: &Utf8Path,
-    primary_hostname: &str,
-) -> anyhow::Result<ProjectRecord> {
-    register_project_with_mode(home, project, primary_hostname, ProjectMode::Served)
-}
-
-fn register_project_with_mode(
-    home: &Utf8Path,
-    project: &Utf8Path,
-    primary_hostname: &str,
-    mode: ProjectMode,
-) -> anyhow::Result<ProjectRecord> {
-    let config_file = ProjectConfigFile::read_from_root(project)?;
-    let project_path = project_root_from_config_path(&config_file.path)?;
-    let desired_php_track = config_file
-        .config
-        .php
-        .as_ref()
-        .and_then(|php| php.version_selector())
-        .map(str::to_owned);
-    let mut database = Database::open(&pv_paths(home))?;
-    let result = database.link_project_with_mode(
-        LinkProjectInput {
-            path: project_path,
-            original_path: project.to_path_buf(),
-            primary_hostname: primary_hostname.to_string(),
-            config_path: config_file.path,
-            desired_php_track,
-        },
-        mode,
-    )?;
-
-    Ok(result.project)
-}
-
 fn record_mysql_context(home: &Utf8Path, project: &ProjectRecord) -> anyhow::Result<()> {
-    let mut database = Database::open(&pv_paths(home))?;
+    let mut database = Database::open(&PvPaths::for_home(home))?;
     database
         .replace_project_managed_resources(&project.id, &[ResourceTrack::new("mysql", "8.0")])?;
     database.record_managed_resource_track_env_context(
         "mysql",
         "8.0",
-        &env_values(&[
+        &env_context(&[
             ("host", "127.0.0.1"),
             ("password", "root-secret"),
             ("port", "3306"),
@@ -291,7 +254,7 @@ fn record_mysql_context(home: &Utf8Path, project: &ProjectRecord) -> anyhow::Res
         "mysql",
         "8.0",
         "app",
-        &env_values(&[
+        &env_context(&[
             ("database", "acme_test_app"),
             ("password", "app-secret"),
             ("url", "mysql://app:app-secret@127.0.0.1:3306/acme_test_app"),
@@ -300,22 +263,4 @@ fn record_mysql_context(home: &Utf8Path, project: &ProjectRecord) -> anyhow::Res
     )?;
 
     Ok(())
-}
-
-fn env_values(values: &[(&str, &str)]) -> EnvContextValues {
-    values
-        .iter()
-        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
-        .collect::<BTreeMap<_, _>>()
-}
-
-fn project_root_from_config_path(config_path: &Utf8Path) -> anyhow::Result<Utf8PathBuf> {
-    config_path
-        .parent()
-        .map(Utf8Path::to_path_buf)
-        .ok_or_else(|| anyhow::anyhow!("Project config path has no parent: {config_path}"))
-}
-
-fn pv_paths(home: &Utf8Path) -> PvPaths {
-    PvPaths::for_home(home.to_path_buf())
 }

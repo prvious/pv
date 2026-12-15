@@ -23,6 +23,15 @@ pub fn write_fixture(path: &Utf8Path, content: &str) -> Result<()> {
     Ok(())
 }
 
+/// Mirror `git worktree add`, with references in both the checkout and the common Git directory.
+pub fn register_worktree(repo: &Utf8Path, entry: &str, checkout: &Utf8Path) -> Result<Utf8PathBuf> {
+    let directory = repo.join(".git/worktrees").join(entry);
+    write_fixture(&directory.join("gitdir"), &format!("{checkout}/.git\n"))?;
+    write_fixture(&directory.join("commondir"), "../..\n")?;
+    write_fixture(&checkout.join(".git"), &format!("gitdir: {directory}\n"))?;
+    Ok(directory)
+}
+
 /// Provide the Gateway a local CA without installing trust on the host.
 pub fn seed_local_ca(paths: &PvPaths) -> Result<GeneratedLocalCa> {
     let ca = platform::generate_local_ca()?;

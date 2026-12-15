@@ -19,12 +19,12 @@ use state::JobDiagnosticSubject::{
     GatewayRuntime, Project, Resource, SystemReconciliation, UpdateAssessment,
 };
 use state::testing::{
-    DEFAULT_MIGRATIONS, Migration, open_with_migrations, php_runtime_input, project_input,
-    relink_input, rendered_project, test_home,
+    DEFAULT_MIGRATIONS, Migration, env_context, open_with_migrations, php_runtime_input,
+    project_input, relink_input, rendered_project, test_home,
 };
 use state::{
-    AppReleaseLayout, Database, EnvContextValues, HelperLifecycleLock, JobDiagnosticSubject,
-    JobStatus, JobsLock, LinkDiscoveredProjectInput, LinkProjectInput, ManagedResourceDesiredState,
+    AppReleaseLayout, Database, HelperLifecycleLock, JobDiagnosticSubject, JobStatus, JobsLock,
+    LinkDiscoveredProjectInput, LinkProjectInput, ManagedResourceDesiredState,
     ManagedResourceTrackInstallInput, PortOwner, PortRequest, ProjectEnvObservedStatus,
     ProjectEnvObservedWarningInput, ProjectMode, ProjectPhpRuntimeInput,
     ProjectReconciliationStateInput, ProjectRecord, PvPaths, RUNTIME_PORTS,
@@ -2138,9 +2138,7 @@ fn project_reconciliation_finalization_rolls_back_gateway_state_on_failure() -> 
         env_message: Some("rendered Project env".to_owned()),
         ..rendered_project(&project, "ignored.test", ProjectMode::ResourceOnly)
     });
-    let after_failure = database
-        .project_by_id(&project.id)?
-        .ok_or_else(|| anyhow!("expected linked Project"))?;
+    let after_failure = database.require_project(&project.id)?;
 
     assert!(result.is_err());
     assert_eq!(after_failure.mode, ProjectMode::Served);
@@ -2171,9 +2169,7 @@ fn project_php_runtime_extensions_round_trip_through_state() -> Result<()> {
         }),
     )?;
 
-    let project = database
-        .project_by_id(&project.project.id)?
-        .ok_or_else(|| anyhow!("missing project"))?;
+    let project = database.require_project(&project.project.id)?;
 
     assert_eq!(project.php_runtime.track.as_deref(), Some("8.4"));
     assert_eq!(
@@ -2208,9 +2204,7 @@ fn project_php_runtime_extensions_round_trip_through_state() -> Result<()> {
         }),
     )?;
 
-    let project = database
-        .project_by_id(&project.id)?
-        .ok_or_else(|| anyhow!("missing project"))?;
+    let project = database.require_project(&project.id)?;
 
     assert_eq!(
         project.php_runtime.requested_extensions,
@@ -2857,13 +2851,6 @@ fn discovered_input(
         path,
         mode,
     }
-}
-
-fn env_context(values: &[(&str, &str)]) -> EnvContextValues {
-    values
-        .iter()
-        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
-        .collect()
 }
 
 fn set_resource_allocation_env_json(

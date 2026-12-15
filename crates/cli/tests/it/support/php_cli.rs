@@ -1,51 +1,14 @@
 //! PHP and Composer launch the same PHP installations and share the same lock contract.
 use camino::{Utf8Path, Utf8PathBuf};
-use config::ProjectConfigFile;
 pub(crate) use resources::testing::{
     manifest_resource, manifest_track, manifest_with_resources, single_track,
 };
 use resources::{TargetPlatform, testing::FixtureArtifact};
 use serde_json::json;
-use state::{Database, LinkProjectInput, ProjectMode, ProjectRecord, PvPaths};
 
 pub(crate) use super::resource_cli::{
     ExecCall, TestEnvironment, prepare_existing_release, record_installed_artifact, release_path,
 };
-
-pub(crate) fn register_project(
-    home: &Utf8Path,
-    project: &Utf8Path,
-    primary_hostname: &str,
-) -> anyhow::Result<ProjectRecord> {
-    register_project_with_mode(home, project, primary_hostname, ProjectMode::Served)
-}
-
-pub(crate) fn register_project_with_mode(
-    home: &Utf8Path,
-    project: &Utf8Path,
-    primary_hostname: &str,
-    mode: ProjectMode,
-) -> anyhow::Result<ProjectRecord> {
-    let config_file = ProjectConfigFile::read_from_root(project)?;
-    let project_path = config_file
-        .path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("Project config path has no parent"))?
-        .to_path_buf();
-    let mut database = Database::open(&PvPaths::for_home(home))?;
-    let result = database.link_project_with_mode(
-        LinkProjectInput {
-            path: project_path,
-            original_path: project.to_path_buf(),
-            primary_hostname: primary_hostname.to_string(),
-            config_path: config_file.path,
-            desired_php_track: None,
-        },
-        mode,
-    )?;
-
-    Ok(result.project)
-}
 
 #[derive(Debug)]
 pub(crate) struct PhpPairArtifacts {

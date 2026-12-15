@@ -1,3 +1,4 @@
+use state::testing::env_context;
 use std::collections::BTreeMap;
 
 use camino::Utf8Path;
@@ -56,13 +57,6 @@ fn parse_complex() -> ProjectConfig {
     ProjectConfig::parse(divan::black_box(COMPLEX_CONFIG)).expect("complex config parses")
 }
 
-fn values(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
-    pairs
-        .iter()
-        .map(|(key, value)| (key.to_string(), value.to_string()))
-        .collect()
-}
-
 fn render_inputs() -> (ProjectConfig, ProjectEnvContext) {
     let config = ProjectConfig::parse(COMPLEX_CONFIG).expect("complex config parses");
 
@@ -71,7 +65,7 @@ fn render_inputs() -> (ProjectConfig, ProjectEnvContext) {
         "mysql".to_string(),
         ResourceEnvContext {
             track: "8.4".to_string(),
-            values: values(&[
+            values: env_context(&[
                 ("host", "127.0.0.1"),
                 ("port", "3306"),
                 ("password", "secret"),
@@ -81,7 +75,7 @@ fn render_inputs() -> (ProjectConfig, ProjectEnvContext) {
                 "app-db".to_string(),
                 AllocationEnvContext {
                     generated_name: "acme_test_app_db".to_string(),
-                    values: values(&[
+                    values: env_context(&[
                         ("database", "acme_test_app_db"),
                         ("username", "root"),
                         ("password", "secret"),
@@ -94,7 +88,7 @@ fn render_inputs() -> (ProjectConfig, ProjectEnvContext) {
         "rustfs".to_string(),
         ResourceEnvContext {
             track: "2026.1".to_string(),
-            values: values(&[
+            values: env_context(&[
                 ("endpoint", "http://127.0.0.1:9000"),
                 ("url", "http://127.0.0.1:9001"),
             ]),
@@ -102,7 +96,7 @@ fn render_inputs() -> (ProjectConfig, ProjectEnvContext) {
                 "uploads".to_string(),
                 AllocationEnvContext {
                     generated_name: "acme-test-uploads".to_string(),
-                    values: values(&[
+                    values: env_context(&[
                         ("bucket", "acme-test-uploads"),
                         ("access_key", "pv-access"),
                         ("secret_key", "pv-secret"),

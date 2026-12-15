@@ -11,10 +11,10 @@ use crate::support::php_cli::{
     TestEnvironment, composer_fixture_artifact, manifest_resource, manifest_track,
     manifest_with_resources, php_pair_artifacts, prepare_existing_php_pair_releases,
     prepare_existing_release, record_installed_artifact, record_installed_php,
-    record_installed_php_with_extensions, register_project, single_track,
+    record_installed_php_with_extensions, single_track,
 };
 use crate::support::resource_cli::{ScriptedClient, outside_project, resource_records};
-use crate::support::{run_pv, tempdir_settings};
+use crate::support::{register_project, run_pv, tempdir_settings};
 
 #[test]
 fn composer_install_uses_global_or_manifest_php_track() -> anyhow::Result<()> {

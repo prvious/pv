@@ -12,14 +12,13 @@ use std::process::ExitCode;
 
 use camino::Utf8Path;
 use cli::{Environment, run_with_environment};
+use config::ProjectConfigFile;
 pub(crate) use environment::{TestEnvironment, cli_home};
 use insta::Settings;
 use platform::{KeychainCertificate, KeychainTrustResult, LocalCaMetadata, PlatformError};
+use state::{Database, LinkProjectInput, ProjectMode, ProjectRecord, PvPaths};
 #[cfg(target_os = "macos")]
-use state::{
-    Database, ProjectRecord, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind,
-    WorktreeDiscoveryStatus,
-};
+use state::{WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus};
 
 #[cfg(target_os = "macos")]
 #[expect(
@@ -27,6 +26,36 @@ use state::{
     reason = "CLI integration tests execute installed shims and spawn unrelated processes for stop checks"
 )]
 pub(crate) type TestCommand = std::process::Command;
+
+pub(crate) fn register_project(
+    home: &Utf8Path,
+    project: &Utf8Path,
+    primary_hostname: &str,
+) -> anyhow::Result<ProjectRecord> {
+    register_project_with_mode(home, project, primary_hostname, ProjectMode::Served)
+}
+
+pub(crate) fn register_project_with_mode(
+    home: &Utf8Path,
+    project: &Utf8Path,
+    primary_hostname: &str,
+    mode: ProjectMode,
+) -> anyhow::Result<ProjectRecord> {
+    let config_file = ProjectConfigFile::read_from_root(project)?;
+    let mut database = Database::open(&PvPaths::for_home(home))?;
+    let result = database.link_project_with_mode(
+        LinkProjectInput {
+            path: config_file.path.parent().unwrap().to_owned(),
+            original_path: project.to_path_buf(),
+            primary_hostname: primary_hostname.to_string(),
+            config_path: config_file.path,
+            desired_php_track: None,
+        },
+        mode,
+    )?;
+
+    Ok(result.project)
+}
 
 #[cfg(target_os = "macos")]
 pub(crate) fn seed_worktree_discovery(

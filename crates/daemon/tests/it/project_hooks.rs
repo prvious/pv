@@ -7,7 +7,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
 use insta::assert_debug_snapshot;
 use platform::clock::{self, real};
-use pv_fake::{EventKind, FakeSettings, InstalledFake, Pause, Persona};
+use pv_fake::{EventKind, FakeSettings, InstalledFake, Pause, Persona, register_worktree};
 use rustix::io::Errno;
 use rustix::process::{Pid, test_kill_process};
 use state::testing::project_input;
@@ -66,10 +66,7 @@ impl Fixture {
         setup: Option<&str>,
     ) -> Result<Utf8PathBuf> {
         let path = self.root.join(name);
-        let entry = self.source.path.join(".git/worktrees").join(name);
-        state::fs::write_sensitive_file(&entry.join("gitdir"), &format!("{path}/.git\n"))?;
-        state::fs::write_sensitive_file(&entry.join("commondir"), "../..\n")?;
-        state::fs::write_sensitive_file(&path.join(".git"), &format!("gitdir: {entry}\n"))?;
+        register_worktree(&self.source.path, name, &path)?;
         let mut config = "serve: false\nenv:\n  READY: ready\n".to_owned();
         if prepare.is_some() || setup.is_some() {
             config.push_str("hooks:\n");

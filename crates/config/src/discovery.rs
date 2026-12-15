@@ -5,10 +5,10 @@ use camino::{Utf8Path, Utf8PathBuf};
 use crate::{ConfigError, ProjectConfig, ProjectConfigFile};
 use pv_fs::{metadata, path_entry_exists, read_to_string};
 
-const PREFERRED_CONFIG_FILE: &str = "pv.yml";
-const ALTERNATE_CONFIG_FILE: &str = "pv.yaml";
-
 impl ProjectConfigFile {
+    /// The default filename first, followed by the accepted alternative.
+    pub const NAMES: [&'static str; 2] = ["pv.yml", "pv.yaml"];
+
     pub fn read_from_root(project_root: &Utf8Path) -> Result<Self, ConfigError> {
         let canonical_root = canonicalize_utf8(project_root)?;
         if !metadata(&canonical_root)?.is_dir() {
@@ -17,40 +17,35 @@ impl ProjectConfigFile {
             });
         }
 
-        let preferred = canonical_root.join(PREFERRED_CONFIG_FILE);
-        let alternate = canonical_root.join(ALTERNATE_CONFIG_FILE);
-        let preferred_exists = path_entry_exists(&preferred)?;
-        let alternate_exists = path_entry_exists(&alternate)?;
-
-        if preferred_exists && alternate_exists {
-            return Err(ConfigError::ConfigFileConflict {
-                preferred,
-                alternate,
-            });
+        let [preferred, alternate] = Self::NAMES.map(|name| canonical_root.join(name));
+        let path = match (
+            path_entry_exists(&preferred)?,
+            path_entry_exists(&alternate)?,
+        ) {
+            (true, true) => {
+                return Err(ConfigError::ConfigFileConflict {
+                    preferred,
+                    alternate,
+                });
+            }
+            (false, false) => {
+                return Ok(Self {
+                    path: preferred,
+                    exists: false,
+                    config: ProjectConfig::default(),
+                });
+            }
+            (true, false) => preferred,
+            (false, true) => alternate,
+        };
+        if !canonicalize_utf8(&path)?.starts_with(&canonical_root) {
+            return Err(ConfigError::ConfigPathEscapesRoot { path });
         }
-
-        if preferred_exists || alternate_exists {
-            let path = if preferred_exists {
-                preferred
-            } else {
-                alternate
-            };
-            validate_config_path(&canonical_root, &path)?;
-            let source = read_to_string(&path)?;
-            let config = ProjectConfig::parse(&source)?;
-            let config = validate_config_for_root(&canonical_root, config)?;
-
-            return Ok(Self {
-                path,
-                exists: true,
-                config,
-            });
-        }
-
+        let config = ProjectConfig::parse(&read_to_string(&path)?)?;
         Ok(Self {
-            path: preferred,
-            exists: false,
-            config: ProjectConfig::default(),
+            path,
+            exists: true,
+            config: validate_config_for_root(&canonical_root, config)?,
         })
     }
 }
@@ -149,20 +144,6 @@ pub fn resolve_project_env_file_path(
     };
 
     Ok(canonical_parent.join(file_name))
-}
-
-fn validate_config_path(
-    project_root: &Utf8Path,
-    config_path: &Utf8Path,
-) -> Result<(), ConfigError> {
-    let canonical_config_path = canonicalize_utf8(config_path)?;
-    if canonical_config_path.starts_with(project_root) {
-        Ok(())
-    } else {
-        Err(ConfigError::ConfigPathEscapesRoot {
-            path: config_path.to_path_buf(),
-        })
-    }
 }
 
 #[expect(

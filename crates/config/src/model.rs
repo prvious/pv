@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
+use state::ProjectMode;
 
 use crate::env::value_uses_serving_placeholder;
 
@@ -134,6 +135,14 @@ pub struct AllocationConfig {
 }
 
 impl ProjectConfig {
+    pub const fn project_mode(&self) -> ProjectMode {
+        if self.serve {
+            ProjectMode::Served
+        } else {
+            ProjectMode::ResourceOnly
+        }
+    }
+
     pub fn active_proxy_port(&self) -> Option<u16> {
         self.proxy_port.filter(|_| self.serve)
     }

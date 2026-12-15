@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use assert_cmd::Command;
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use config::ProjectConfigFile;
 #[cfg(target_os = "macos")]
@@ -23,6 +23,7 @@ use daemon::gateway::{CaddyCliCommand, build_runtime_plan, worker_process_spec};
 use daemon::{MonitorCleanup, MonitorExit, MonitorStart, MonitorStop, StopSignal};
 use insta::assert_debug_snapshot;
 use platform::clock::{self, real};
+use pv_fake::{register_worktree, write_fixture};
 use serde_json::{Value, json};
 use state::MonitorReservation;
 #[cfg(target_os = "macos")]
@@ -368,9 +369,7 @@ async fn project_link_during_daemon_prepare_stays_ordinary_after_prepare_finishe
     let paths = PvPaths::for_home(&home);
     let source_path = root.join("source");
     let project = root.join("feature");
-    let entry = source_path.join(".git/worktrees/feature");
-    fs_err::create_dir_all(&entry)?;
-    fs_err::create_dir_all(&project)?;
+    register_worktree(&source_path, "feature", &project)?;
     fs_err::write(source_path.join("pv.yml"), "serve: false\n")?;
     let source = Database::open(&paths)?
         .link_project_with_mode(
@@ -378,9 +377,6 @@ async fn project_link_during_daemon_prepare_stays_ordinary_after_prepare_finishe
             ProjectMode::ResourceOnly,
         )?
         .project;
-    fs_err::write(entry.join("gitdir"), format!("{project}/.git\n"))?;
-    fs_err::write(entry.join("commondir"), "../..\n")?;
-    fs_err::write(project.join(".git"), format!("gitdir: {entry}\n"))?;
     let prepare = "if [ -n \"${PV_SOURCE_PATH:-}\" ]; then touch daemon-started; attempt=0; while [ ! -f release ]; do [ \"$attempt\" -lt 1500 ] || exit 91; attempt=$((attempt + 1)); sleep 0.1; done; else printf terminal > terminal-prepare; fi";
     fs_err::write(
         project.join("pv.yml"),
@@ -466,20 +462,11 @@ async fn project_link_during_daemon_prepare_stays_ordinary_after_prepare_finishe
 #[test]
 fn project_link_waits_on_the_accepted_coalesced_job_then_runs_setup() -> Result<()> {
     let directory = tempdir()?;
-    let home = directory.path().join("home");
-    let project = directory.path().join("acme");
-    fs_err::create_dir_all(&project)?;
-    fs_err::create_dir_all(&home)?;
-    fs_err::write(
-        project.join("pv.yml"),
+    let (output, paths, project) = link_with_job(
+        directory.path(),
         "serve: false\nhooks:\n  prepare:\n    - printf 'prepare output\\n'\n  setup:\n    - test -f .env && printf 'setup output\\n' && printf setup > setup\n",
+        LinkJobOutcome::Succeeded,
     )?;
-    let paths = PvPaths::for_home(&home);
-    let server = fake_link_reconciliation(&paths, &project, LinkJobOutcome::Succeeded)?;
-    let output = run_hook_pv(&["link"], &project, &home)?;
-    server
-        .join()
-        .map_err(|_| anyhow::anyhow!("fixture daemon panicked"))??;
     assert_eq!(output.code, Some(0));
     assert!(state::fs::path_entry_exists(&project.join("setup"))?);
     let jobs = Database::open(&paths)?
@@ -494,20 +481,11 @@ fn project_link_waits_on_the_accepted_coalesced_job_then_runs_setup() -> Result<
 #[test]
 fn project_link_setup_failure_keeps_the_link_and_env_and_records_failure() -> Result<()> {
     let directory = tempdir()?;
-    let home = directory.path().join("home");
-    let project = directory.path().join("acme");
-    fs_err::create_dir_all(&project)?;
-    fs_err::create_dir_all(&home)?;
-    fs_err::write(
-        project.join("pv.yml"),
+    let (output, paths, project) = link_with_job(
+        directory.path(),
         "serve: false\nhooks:\n  setup:\n    - printf 'setup failed\\n'; exit 9\n",
+        LinkJobOutcome::Succeeded,
     )?;
-    let paths = PvPaths::for_home(&home);
-    let server = fake_link_reconciliation(&paths, &project, LinkJobOutcome::Succeeded)?;
-    let output = run_hook_pv(&["link"], &project, &home)?;
-    server
-        .join()
-        .map_err(|_| anyhow::anyhow!("fixture daemon panicked"))??;
     let database = Database::open(&paths)?;
     assert_ne!(output.code, Some(0));
     assert_eq!(database.projects()?.len(), 1);
@@ -527,22 +505,13 @@ fn project_link_setup_failure_keeps_the_link_and_env_and_records_failure() -> Re
 #[test]
 fn project_link_skipped_setup_does_not_clear_an_earlier_hook_failure() -> Result<()> {
     let directory = tempdir()?;
-    let home = directory.path().join("home");
-    let project = directory.path().join("acme");
-    fs_err::create_dir_all(&project)?;
-    fs_err::create_dir_all(&home)?;
-    fs_err::write(
-        project.join("pv.yml"),
+    let (output, paths, project) = link_with_job(
+        directory.path(),
         "serve: false\nhooks:\n  prepare:\n    - printf prepared > prepared\n  setup:\n    - exit 9\n",
+        LinkJobOutcome::Succeeded,
     )?;
-    let paths = PvPaths::for_home(&home);
-    let server = fake_link_reconciliation(&paths, &project, LinkJobOutcome::Succeeded)?;
-    assert_ne!(run_hook_pv(&["link"], &project, &home)?.code, Some(0));
-    server
-        .join()
-        .map_err(|_| anyhow::anyhow!("fixture daemon panicked"))??;
-    state::fs::remove_file_if_exists(&paths.daemon_socket())?;
-    let output = run_hook_pv(&["link"], &project, &home)?;
+    assert_ne!(output.code, Some(0));
+    let output = run_hook_pv(&["link"], &project, paths.home())?;
     assert_eq!(output.code, Some(0));
     let database = Database::open(&paths)?;
     let failures = database.unresolved_job_failures()?;
@@ -732,20 +701,11 @@ fn project_link_runs_setup_after_successful_job_without_fresh_env_observation() 
         ("uncovered", LinkJobOutcome::Uncovered),
         ("stale", LinkJobOutcome::StaleProject),
     ] {
-        let home = directory.path().join(name).join("home");
-        let project = directory.path().join(name).join("acme");
-        fs_err::create_dir_all(&project)?;
-        fs_err::create_dir_all(&home)?;
-        fs_err::write(
-            project.join("pv.yml"),
+        let (output, _, project) = link_with_job(
+            &directory.path().join(name),
             "serve: false\nhooks:\n  setup:\n    - printf setup > setup\n",
+            outcome,
         )?;
-        let paths = PvPaths::for_home(&home);
-        let server = fake_link_reconciliation(&paths, &project, outcome)?;
-        let output = run_hook_pv(&["link"], &project, &home)?;
-        server
-            .join()
-            .map_err(|_| anyhow::anyhow!("fixture daemon panicked"))??;
         assert_eq!(output.code, Some(0));
         assert!(state::fs::path_entry_exists(&project.join("setup"))?);
         outputs.push(output);
@@ -757,17 +717,8 @@ fn project_link_runs_setup_after_successful_job_without_fresh_env_observation() 
 #[test]
 fn project_link_without_setup_returns_while_the_accepted_job_is_running() -> Result<()> {
     let directory = tempdir()?;
-    let home = directory.path().join("home");
-    let project = directory.path().join("acme");
-    fs_err::create_dir_all(&project)?;
-    fs_err::create_dir_all(&home)?;
-    fs_err::write(project.join("pv.yml"), "serve: false\n")?;
-    let paths = PvPaths::for_home(&home);
-    let server = fake_link_reconciliation(&paths, &project, LinkJobOutcome::Running)?;
-    let output = run_hook_pv(&["link"], &project, &home)?;
-    server
-        .join()
-        .map_err(|_| anyhow::anyhow!("fixture daemon panicked"))??;
+    let (output, paths, _) =
+        link_with_job(directory.path(), "serve: false\n", LinkJobOutcome::Running)?;
     assert_eq!(output.code, Some(0));
     assert_eq!(
         Database::open(&paths)?
@@ -985,19 +936,11 @@ fn project_link_skips_setup_after_failed_job_even_with_successful_env_observatio
             LinkJobOutcome::FailedWithProject(ProjectEnvObservedStatus::Failed),
         ),
     ] {
-        let home = directory.path().join(name).join("home");
-        let project = directory.path().join(name).join("acme");
-        fs_err::create_dir_all(&project)?;
-        fs_err::write(
-            project.join("pv.yml"),
+        let (output, paths, project) = link_with_job(
+            &directory.path().join(name),
             "serve: false\nhooks:\n  setup:\n    - touch setup-ran\n",
+            outcome,
         )?;
-        let paths = PvPaths::for_home(&home);
-        let server = fake_link_reconciliation(&paths, &project, outcome)?;
-        let output = run_hook_pv(&["link"], &project, &home)?;
-        server
-            .join()
-            .map_err(|_| anyhow::anyhow!("fixture daemon panicked"))??;
         assert_ne!(output.code, Some(0));
         assert!(!project.join("setup-ran").exists());
         let database = Database::open(&paths)?;
@@ -1206,6 +1149,22 @@ enum LinkJobOutcome {
     StaleProject,
     Uncovered,
     Running,
+}
+
+fn link_with_job(
+    root: &Utf8Path,
+    config: &str,
+    outcome: LinkJobOutcome,
+) -> Result<(CommandOutput, PvPaths, Utf8PathBuf)> {
+    let paths = PvPaths::for_home(root.join("home"));
+    let project = root.join("acme");
+    write_fixture(&project.join("pv.yml"), config)?;
+    let server = fake_link_reconciliation(&paths, &project, outcome)?;
+    let output = run_hook_pv(&["link"], &project, paths.home())?;
+    server
+        .join()
+        .map_err(|_| anyhow::anyhow!("fixture daemon panicked"))??;
+    Ok((output, paths, project))
 }
 
 fn fake_link_reconciliation(
@@ -1648,9 +1607,7 @@ async fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_th
         )
         .await?;
         let completed = wait_for_finished_job(&paths, &accepted.id).await?;
-        let applied = Database::open(&paths)?
-            .project_by_id(&project.id)?
-            .ok_or_else(|| anyhow::anyhow!("missing reconciled Project"))?;
+        let applied = Database::open(&paths)?.require_project(&project.id)?;
         // The offline daemon has no Gateway artifact. Check the Project Apply result.
         assert_eq!(
             applied.php_runtime.loaded_extensions,

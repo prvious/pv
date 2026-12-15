@@ -74,11 +74,7 @@ pub(crate) fn link(
         Some(project) => discovered_source_path(&database, project)?,
         None => None,
     };
-    let mode = if config_file.config.serve {
-        ProjectMode::Served
-    } else {
-        ProjectMode::ResourceOnly
-    };
+    let mode = config_file.config.project_mode();
     let explicit_hostname = config_file.config.serve.then_some(args.hostname).flatten();
     let mut primary_hostname = match (explicit_hostname.as_deref(), existing.as_ref()) {
         (Some(hostname), _) => config::normalize_primary_hostname(hostname)?,

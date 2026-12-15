@@ -814,7 +814,7 @@ fn finalize_project_reconciliation_state(
     rendered: &ProjectEnvRender,
 ) -> Result<Option<String>, DaemonError> {
     let project = database.require_project(&project.id)?;
-    let mode = project_mode_for_config(&config_file.config);
+    let mode = config_file.config.project_mode();
     let primary_hostname = project
         .primary_hostname
         .clone()
@@ -844,20 +844,12 @@ fn finalize_project_reconciliation_state(
 
 fn project_with_config_mode(project: &ProjectRecord, config: &ProjectConfig) -> ProjectRecord {
     let mut candidate = project.clone();
-    candidate.mode = project_mode_for_config(config);
+    candidate.mode = config.project_mode();
     if candidate.mode == ProjectMode::Served && candidate.primary_hostname.is_none() {
         candidate.primary_hostname = Some(format!("{}.test", candidate.slug));
     }
 
     candidate
-}
-
-fn project_mode_for_config(config: &ProjectConfig) -> ProjectMode {
-    if config.serve {
-        ProjectMode::Served
-    } else {
-        ProjectMode::ResourceOnly
-    }
 }
 
 fn project_resource_plan(

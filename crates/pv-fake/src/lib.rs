@@ -33,7 +33,8 @@ pub use events::{Event, EventKind};
 pub use gateway::write_gateway_control;
 pub use install::{
     InstalledFake, binary, example_binary, install, install_monitor, install_with,
-    install_with_settings, lifeline_fd, real_artifact_manifest_url, seed_local_ca, write_fixture,
+    install_with_settings, lifeline_fd, real_artifact_manifest_url, register_worktree,
+    seed_local_ca, write_fixture,
 };
 pub use port::{port, ports, seed_dns_port, seed_resource_port};
 

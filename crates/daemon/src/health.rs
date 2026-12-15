@@ -463,7 +463,7 @@ fn collect_runtime_health_probes(
     };
     // System reconciliation writes discovery observations and applies changes. A change that failed
     // in the last discovery run waits for something it depends on to change, or for another run.
-    match crate::worktrees::plan_worktree_changes_with_hooks(&database, hooks) {
+    match crate::worktrees::plan_worktree_changes(&database, hooks) {
         Ok(plan) => {
             if !plan.discovery_updates.is_empty()
                 || plan.changes.iter().any(|change| {

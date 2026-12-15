@@ -1909,7 +1909,7 @@ async fn complete_system_reconciliation_with_progress(
     if let Some(context) = &options.hooks {
         context.stop_obsolete().await?;
     }
-    crate::worktrees::discover_worktrees_with_hooks(paths, options.hooks.as_ref())?;
+    crate::worktrees::discover_worktrees(paths, options.hooks.as_ref())?;
     let discovery_timer = phase_log.start(ReconciliationPhase::DemandDiscovery, "linked_projects");
     let discovery_result = discover_system_project_demand(paths);
     finish_demand_discovery_phase(discovery_timer, &discovery_result);
@@ -2894,10 +2894,7 @@ mod tests {
                 ignored_extensions: vec!["unsupported_fixture".to_owned()],
             }),
         )?;
-        let persisted_php_runtime = database
-            .project_by_id(&beta.id)?
-            .ok_or_else(|| anyhow::anyhow!("expected Beta Project"))?
-            .php_runtime;
+        let persisted_php_runtime = database.require_project(&beta.id)?.php_runtime;
         database.record_project_env_observed_snapshot(
             &beta.id,
             ProjectEnvObservedStatus::Warning,
@@ -2943,10 +2940,7 @@ mod tests {
         let success = reconcile_mailpit(&paths, &catalog, "targeted-resource-success").await?;
         let success_statuses = statuses(&database)?;
         assert_eq!(
-            database
-                .project_by_id(&beta.id)?
-                .ok_or_else(|| anyhow::anyhow!("expected Beta Project"))?
-                .php_runtime,
+            database.require_project(&beta.id)?.php_runtime,
             persisted_php_runtime
         );
         let warnings = database
@@ -3224,10 +3218,8 @@ mod tests {
             outcomes.push(outcome);
             if mode == resource_only {
                 assert_eq!(
-                    database
-                        .project_by_id(&project.id)?
-                        .map(|project| project.php_runtime),
-                    Some(project.php_runtime)
+                    database.require_project(&project.id)?.php_runtime,
+                    project.php_runtime
                 );
             }
         }
@@ -4128,9 +4120,7 @@ mod tests {
                 );
             }
             let database = Database::open(&paths)?;
-            let project = database
-                .project_by_id(&linked.id)?
-                .ok_or_else(|| anyhow::anyhow!("expected linked project"))?;
+            let project = database.require_project(&linked.id)?;
             assert_eq!(project.mode, ProjectMode::ResourceOnly);
             assert!(database.project_managed_resources(&project.id)?.is_empty());
             let phases = reconciliation_phase_events(&paths, job_id)?;
@@ -4299,9 +4289,7 @@ mod tests {
             assert!(report.failures.is_empty());
             let database = Database::open(&paths)?;
             assert_eq!(database.global_php_default_track()?.as_deref(), Some("8.4"));
-            let project = database
-                .project_by_id(&linked.project.id)?
-                .ok_or_else(|| anyhow::anyhow!("expected linked Project"))?;
+            let project = database.require_project(&linked.project.id)?;
             applied_tracks.push((name, project.php_runtime.track));
         }
         assert_debug_snapshot!(applied_tracks, @r#"
@@ -4347,9 +4335,7 @@ mod tests {
         reconcile_project_env(&paths, &linked.project.id, &catalog).await?;
 
         let database = Database::open(&paths)?;
-        let project = database
-            .project_by_id(&linked.project.id)?
-            .ok_or_else(|| anyhow::anyhow!("expected linked project"))?;
+        let project = database.require_project(&linked.project.id)?;
 
         assert_eq!(project.php_runtime.track.as_deref(), Some(PHP_TEST_TRACK));
         assert_eq!(project.php_runtime.requested_extensions, ["redis"]);

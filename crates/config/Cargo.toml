@@ -23,6 +23,7 @@ camino-tempfile = { workspace = true }
 divan = { version = "4.7.0", package = "codspeed-divan-compat" }
 fs-err = { workspace = true }
 insta = { workspace = true }
+state = { path = "../state", features = ["test-support"] }
 
 [[bench]]
 name = "config"

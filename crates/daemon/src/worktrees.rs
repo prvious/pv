@@ -12,9 +12,9 @@ use state::WorktreeDiscoveryIssueKind::{
     RegistrationDirectoryUnreadable, RepeatedPvId,
 };
 use state::{
-    Database, DiscoveredProjectRecord, LinkDiscoveredProjectInput, ProjectMode, ProjectRecord,
-    PvPaths, StateError, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind,
-    WorktreeDiscoveryObservation, WorktreeDiscoveryStatus,
+    Database, DiscoveredProjectRecord, LinkDiscoveredProjectInput, PvPaths, StateError,
+    WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscoveryObservation,
+    WorktreeDiscoveryStatus,
 };
 
 use crate::hooks::DaemonHooks;
@@ -23,7 +23,6 @@ use crate::{DaemonError, structured_log};
 
 /// The PV-owned file in a worktree's Git entry directory that holds its worktree ID.
 const WORKTREE_ID_FILE: &str = "pv-id";
-const CONFIG_FILE: &str = "pv.yml";
 
 /// One change that brings linked Projects in line with the worktrees Git registers.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -31,10 +30,7 @@ pub(crate) enum WorktreeChange {
     /// Links a worktree as a new Project, first writing a new worktree ID if it has none.
     Link {
         source_project_id: String,
-        entry_dir: Utf8PathBuf,
-        worktree_id: Option<String>,
-        worktree_name: String,
-        path: Utf8PathBuf,
+        worktree: Worktree,
     },
     /// Writes back the ID of a discovered Project whose ID file is gone, found by its path.
     RestoreId {
@@ -55,6 +51,7 @@ pub(crate) enum WorktreeChange {
     },
 }
 
+#[derive(Default)]
 pub(crate) struct WorktreePlan {
     pub(crate) changes: Vec<WorktreeChange>,
     pub(crate) discovery_updates: Vec<DiscoveryUpdate>,
@@ -68,11 +65,21 @@ pub(crate) struct DiscoveryUpdate {
 }
 
 /// A worktree Git registers, and where the source Project's path falls inside it.
-struct Worktree {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Worktree {
     entry_dir: Utf8PathBuf,
     worktree_id: Option<String>,
     worktree_name: String,
     path: Utf8PathBuf,
+}
+
+impl Worktree {
+    fn matches(&self, id: &str, path: &Utf8Path) -> bool {
+        match &self.worktree_id {
+            Some(registered) => registered == id,
+            None => self.path == path,
+        }
+    }
 }
 
 /// The worktrees of a checked source, and the issues found scanning its registrations.
@@ -110,7 +117,10 @@ impl SourceWorktrees {
 
 /// Reads every source Project's worktrees and returns the changes discovery would make, without
 /// changing anything.
-pub(crate) fn plan_worktree_changes(database: &Database) -> Result<WorktreePlan, DaemonError> {
+pub(crate) fn plan_worktree_changes(
+    database: &Database,
+    hooks: Option<&DaemonHooks>,
+) -> Result<WorktreePlan, DaemonError> {
     let discovered = database.discovered_projects()?;
     let opt_outs = database.worktree_opt_outs()?;
     let mut observations = database
@@ -122,11 +132,7 @@ pub(crate) fn plan_worktree_changes(database: &Database) -> Result<WorktreePlan,
         .iter()
         .map(|project| project.project_id.as_str())
         .collect::<BTreeSet<_>>();
-    let mut plan = WorktreePlan {
-        changes: Vec::new(),
-        discovery_updates: Vec::new(),
-        source_errors: Vec::new(),
-    };
+    let mut plan = WorktreePlan::default();
 
     for source in database.projects()? {
         if discovered_ids.contains(source.id.as_str()) {
@@ -149,17 +155,14 @@ pub(crate) fn plan_worktree_changes(database: &Database) -> Result<WorktreePlan,
             .filter(|opt_out| opt_out.source_project_id == source.id)
             .map(|opt_out| opt_out.worktree_id.as_str())
             .collect::<BTreeSet<_>>();
-        if !scan.blocked {
-            plan_source_changes(
-                database,
-                &source,
-                &scan.worktrees,
-                scan.issues.is_empty(),
-                &children,
-                &opted_out,
-                &mut plan.changes,
-            )?;
-        }
+        plan_source_changes(
+            database,
+            &source.id,
+            &scan,
+            &children,
+            &opted_out,
+            &mut plan.changes,
+        )?;
         for issue in &mut scan.issues {
             if issue.worktree_id.as_ref().is_some_and(|id| {
                 !opted_out.contains(id.as_str())
@@ -178,45 +181,37 @@ pub(crate) fn plan_worktree_changes(database: &Database) -> Result<WorktreePlan,
         }
     }
 
-    Ok(plan)
-}
-
-pub(crate) fn plan_worktree_changes_with_hooks(
-    database: &Database,
-    hooks: Option<&DaemonHooks>,
-) -> Result<WorktreePlan, DaemonError> {
-    let mut plan = plan_worktree_changes(database)?;
     if let Some(hooks) = hooks {
-        plan.changes.retain(|change| {
-            !matches!(change,
-            WorktreeChange::Link { source_project_id, worktree_id: Some(worktree_id), .. }
-                if hooks.prepare_is_blocked(source_project_id, worktree_id))
+        plan.changes.retain(|change| match change {
+            WorktreeChange::Link {
+                source_project_id,
+                worktree,
+            } => !worktree
+                .worktree_id
+                .as_ref()
+                .is_some_and(|id| hooks.prepare_is_blocked(source_project_id, id)),
+            _ => true,
         });
     }
     Ok(plan)
-}
-
-#[cfg(test)]
-pub(crate) fn discover_worktrees(paths: &PvPaths) -> Result<(), DaemonError> {
-    discover_worktrees_with_hooks(paths, None)
 }
 
 /// Applies discovery's changes while system reconciliation holds the jobs lock. Commands are
 /// handed to the independent runner; a discovery change that fails is logged, remembered in
 /// `hooks` so the health scan doesn't keep requesting it, and retried by every system
 /// reconciliation.
-pub(crate) fn discover_worktrees_with_hooks(
+pub(crate) fn discover_worktrees(
     paths: &PvPaths,
     hooks: Option<&DaemonHooks>,
 ) -> Result<(), DaemonError> {
     let mut database = Database::open(paths)?;
-    let plan = plan_worktree_changes_with_hooks(&database, hooks)?;
-    for update in plan.discovery_updates {
-        let DiscoveryUpdate {
-            source_project_id,
-            scan,
-            previous,
-        } = update;
+    let plan = plan_worktree_changes(&database, hooks)?;
+    for DiscoveryUpdate {
+        source_project_id,
+        scan,
+        previous,
+    } in plan.discovery_updates
+    {
         let Some(status) = scan.status() else {
             database.clear_worktree_discovery(&source_project_id)?;
             continue;
@@ -264,7 +259,7 @@ pub(crate) type ChangeAttempt = (WorktreeChange, Option<ConfigModifiedTimes>);
 
 pub(crate) fn change_attempt(change: &WorktreeChange) -> ChangeAttempt {
     let config = match change {
-        WorktreeChange::Link { path, .. } => Some(config_modified_times(path)),
+        WorktreeChange::Link { worktree, .. } => Some(config_modified_times(&worktree.path)),
         _ => None,
     };
     (change.clone(), config)
@@ -284,22 +279,16 @@ pub(crate) fn registered_worktree_path(
     };
     let registered = worktrees
         .into_iter()
-        .find(|worktree| {
-            worktree.worktree_id.as_deref() == Some(worktree_id)
-                || (worktree.worktree_id.is_none() && worktree.path == path)
-        })
+        .find(|worktree| worktree.matches(worktree_id, path))
         .map(|worktree| worktree.path);
     // A skipped entry may be this worktree's, and discovery doesn't remove it either.
     Ok(registered.or_else(|| (!issues.is_empty()).then(|| path.to_owned())))
 }
 
-/// Plans the changes for one source. `all_entries_read` is false when discovery skipped an entry,
-/// which may be the one a discovered Project or an opt-out belongs to, so nothing is removed.
 fn plan_source_changes(
     database: &Database,
-    source: &ProjectRecord,
-    worktrees: &[Worktree],
-    all_entries_read: bool,
+    source_id: &str,
+    scan: &SourceWorktrees,
     children: &[&DiscoveredProjectRecord],
     opted_out: &BTreeSet<&str>,
     changes: &mut Vec<WorktreeChange>,
@@ -308,15 +297,12 @@ fn plan_source_changes(
     // Applied after the removals, so a re-created worktree can take the name its predecessor had.
     let mut worktree_changes = Vec::new();
 
-    for worktree in worktrees {
-        let child = match &worktree.worktree_id {
-            Some(worktree_id) => children
-                .iter()
-                .find(|child| child.worktree_id == *worktree_id),
-            None => children.iter().find(|child| child.path == worktree.path),
-        };
-        if let Some(child) = child {
-            registered.insert(child.worktree_id.clone());
+    for worktree in &scan.worktrees {
+        if let Some(child) = children
+            .iter()
+            .find(|child| worktree.matches(&child.worktree_id, &child.path))
+        {
+            registered.insert(child.worktree_id.as_str());
             if worktree.worktree_id.is_none() {
                 worktree_changes.push(WorktreeChange::RestoreId {
                     entry_dir: worktree.entry_dir.clone(),
@@ -331,25 +317,23 @@ fn plan_source_changes(
             continue;
         }
         if let Some(worktree_id) = &worktree.worktree_id {
-            registered.insert(worktree_id.clone());
+            registered.insert(worktree_id.as_str());
             if opted_out.contains(worktree_id.as_str()) {
                 continue;
             }
         }
         if path_is_free(database, &worktree.path)? {
             worktree_changes.push(WorktreeChange::Link {
-                source_project_id: source.id.clone(),
-                entry_dir: worktree.entry_dir.clone(),
-                worktree_id: worktree.worktree_id.clone(),
-                worktree_name: worktree.worktree_name.clone(),
-                path: worktree.path.clone(),
+                source_project_id: source_id.to_owned(),
+                worktree: worktree.clone(),
             });
         }
     }
 
-    if all_entries_read {
+    // An unreadable entry may belong to any Project or opt-out. Only remove after a complete scan.
+    if scan.status().is_none() {
         for child in children {
-            if !registered.contains(&child.worktree_id) {
+            if !registered.contains(child.worktree_id.as_str()) {
                 changes.push(WorktreeChange::Remove {
                     project_id: child.project_id.clone(),
                 });
@@ -358,7 +342,7 @@ fn plan_source_changes(
         for worktree_id in opted_out {
             if !registered.contains(*worktree_id) {
                 changes.push(WorktreeChange::ForgetOptOut {
-                    source_project_id: source.id.clone(),
+                    source_project_id: source_id.to_owned(),
                     worktree_id: (*worktree_id).to_string(),
                 });
             }
@@ -391,7 +375,7 @@ fn source_worktrees(source_path: &Utf8Path) -> Result<Option<SourceWorktrees>, D
     // Git deletes `worktrees/` with its last worktree, so a missing directory means none.
     let Ok(entries) = state::fs::read_dir_paths(&registrations) else {
         return Ok(Some(SourceWorktrees {
-            checkout: main_checkout,
+            checkout: main_checkout.to_owned(),
             worktrees,
             issues: vec![discovery_issue(
                 registrations,
@@ -401,7 +385,7 @@ fn source_worktrees(source_path: &Utf8Path) -> Result<Option<SourceWorktrees>, D
         }));
     };
     for entry_dir in entries {
-        match read_entry(&entry_dir, &relative_path) {
+        match read_entry(&entry_dir, relative_path) {
             Ok(Some(worktree)) => worktrees.push(worktree),
             Ok(None) => {}
             Err(mut issue) => {
@@ -453,7 +437,7 @@ fn source_worktrees(source_path: &Utf8Path) -> Result<Option<SourceWorktrees>, D
     issues.sort();
 
     Ok(Some(SourceWorktrees {
-        checkout: main_checkout,
+        checkout: main_checkout.to_owned(),
         worktrees,
         issues,
         blocked: false,
@@ -469,13 +453,9 @@ fn read_entry(
     if !state::fs::path_is_directory(entry_dir).map_err(|_| issue(EntryUnreadable))? {
         return Ok(None);
     }
-    let gitdir =
-        state::fs::read_to_string(&entry_dir.join("gitdir")).map_err(|error| match error {
-            StateError::Filesystem { source, .. } if source.kind() == io::ErrorKind::NotFound => {
-                issue(GitdirMissing)
-            }
-            _ => issue(GitdirUnreadable),
-        })?;
+    let gitdir = state::fs::read_optional_to_string(&entry_dir.join("gitdir"))
+        .map_err(|_| issue(GitdirUnreadable))?
+        .ok_or_else(|| issue(GitdirMissing))?;
     // `gitdir` names the checkout's `.git` file, relative to the entry directory when Git's
     // `worktree.useRelativePaths` is on. Git truncates the file before rewriting it, so an
     // empty or partly written path is uncertain rather than a move.
@@ -483,12 +463,12 @@ fn read_entry(
     if checkout_git_file.file_name() != Some(".git") {
         return Err(issue(GitdirUnreadable));
     }
-    let Some(checkout) = checkout_git_file.parent() else {
-        return Err(issue(GitdirUnreadable));
-    };
-    let Some(worktree_name) = checkout.file_name() else {
-        return Err(issue(GitdirUnreadable));
-    };
+    let checkout = checkout_git_file
+        .parent()
+        .ok_or_else(|| issue(GitdirUnreadable))?;
+    let worktree_name = checkout
+        .file_name()
+        .ok_or_else(|| issue(GitdirUnreadable))?;
     let path = checkout.join(relative_path);
     let checkout_unreadable = |_| WorktreeDiscoveryIssue {
         worktree_path: Some(path.clone()),
@@ -528,14 +508,14 @@ fn discovery_issue(
 /// directory is a main checkout, and a file is a linked worktree or a submodule.
 pub(crate) fn main_checkout(
     path: &Utf8Path,
-) -> Result<Option<(Utf8PathBuf, Utf8PathBuf)>, DaemonError> {
+) -> Result<Option<(&Utf8Path, &Utf8Path)>, DaemonError> {
     for ancestor in path.ancestors() {
         let git = ancestor.join(".git");
         if state::fs::path_is_directory(&git)? {
-            let relative_path = path
+            let relative = path
                 .strip_prefix(ancestor)
-                .map_or_else(|_error| Utf8PathBuf::new(), Utf8Path::to_path_buf);
-            return Ok(Some((ancestor.to_path_buf(), relative_path)));
+                .expect("an ancestor is always a prefix of its path");
+            return Ok(Some((ancestor, relative)));
         }
         if state::fs::path_entry_exists(&git)? {
             return Ok(None);
@@ -624,11 +604,14 @@ fn apply_change(
     match change {
         WorktreeChange::Link {
             source_project_id,
-            entry_dir,
-            worktree_id,
-            worktree_name,
-            path,
+            worktree,
         } => {
+            let Worktree {
+                entry_dir,
+                worktree_id,
+                worktree_name,
+                path,
+            } = worktree;
             // Linking needs the worktree's Project config, and the env copy needs the source's too.
             // If either can't be read, the entry stays as it is, so the next scan plans the same
             // change and the health scan knows it already failed.
@@ -663,12 +646,7 @@ fn apply_change(
             }
             let skipped_prepare =
                 hooks.is_some() && !hooks_approved && !config_file.config.hooks.prepare.is_empty();
-            let skipped_path = path.clone();
-            let mode = if config_file.config.serve {
-                ProjectMode::Served
-            } else {
-                ProjectMode::ResourceOnly
-            };
+            let mode = config_file.config.project_mode();
             let linked = database.link_discovered_project(LinkDiscoveredProjectInput {
                 source_project_id: source_project_id.clone(),
                 worktree_id: worktree_id.clone(),
@@ -682,7 +660,8 @@ fn apply_change(
                     "hooks",
                     &format!("project:{}", linked.id),
                     Ok(&format!(
-                        "prepare skipped: hook commands aren't approved; run `pv hooks:trust` in {skipped_path} to review them"
+                        "prepare skipped: hook commands aren't approved; run `pv hooks:trust` in {} to review them",
+                        linked.path
                     )),
                     &[],
                 )?;
@@ -703,7 +682,7 @@ fn apply_change(
         WorktreeChange::Move { project_id, path } => {
             let config_path = match ProjectConfigFile::read_from_root(&path) {
                 Ok(config_file) => config_file.path,
-                Err(_error) => path.join(CONFIG_FILE),
+                Err(_error) => path.join(ProjectConfigFile::NAMES[0]),
             };
             database.move_discovered_project(&project_id, &path, &config_path)?;
         }
@@ -719,12 +698,7 @@ fn apply_change(
                 )?;
             }
             crate::hooks::delete_log(&paths.project_hook_log(&project_id))?;
-            match state::fs::delete_dir_all(&paths.project_tls_dir(&project_id)) {
-                Ok(()) => {}
-                Err(StateError::Filesystem { source, .. })
-                    if source.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
+            state::fs::remove_dir_all_if_exists(&paths.project_tls_dir(&project_id))?;
             database.remove_discovered_project(&project_id)?;
         }
         WorktreeChange::ForgetOptOut {
@@ -792,9 +766,8 @@ fn write_new_worktree_id(entry_dir: &Utf8Path) -> Result<String, DaemonError> {
 
 fn change_subject(change: &WorktreeChange) -> &str {
     match change {
-        WorktreeChange::Link { entry_dir, .. } | WorktreeChange::RestoreId { entry_dir, .. } => {
-            entry_dir.as_str()
-        }
+        WorktreeChange::Link { worktree, .. } => worktree.entry_dir.as_str(),
+        WorktreeChange::RestoreId { entry_dir, .. } => entry_dir.as_str(),
         WorktreeChange::Move { project_id, .. } | WorktreeChange::Remove { project_id } => {
             project_id
         }

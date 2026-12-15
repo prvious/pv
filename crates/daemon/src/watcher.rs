@@ -4,19 +4,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use camino::{Utf8Path, Utf8PathBuf};
+use config::ProjectConfigFile;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use state::{Database, ProjectConfigWatch, PvPaths, StateError, fs};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::reconciliation::{ReconciliationDebouncer, ReconciliationScope};
 use crate::{DaemonError, structured_log};
-
-const PREFERRED_CONFIG_FILE: &str = "pv.yml";
-const ALTERNATE_CONFIG_FILE: &str = "pv.yaml";
 
 /// A handle to the daemon's file watcher. Clones share one watcher.
 #[derive(Clone)]
@@ -50,11 +48,7 @@ struct WatchedProject {
     worktrees: Option<(Utf8PathBuf, WorktreeEntries)>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ConfigModifiedTimes {
-    preferred: Option<SystemTime>,
-    alternate: Option<SystemTime>,
-}
+pub(crate) type ConfigModifiedTimes = [Option<SystemTime>; 2];
 
 /// What worktree discovery would act on in a repository's `.git/worktrees/`: each entry, with the
 /// modified times of its `gitdir` file, which Git rewrites when it moves the worktree, and its
@@ -88,7 +82,7 @@ impl ProjectConfigWatcher {
         };
         watcher.watch(database.project_config_watches()?);
         // Startup reconciliation discovers the worktrees that exist now.
-        let _scopes = lock_watch_state(&watcher.state).changes();
+        watcher.lock().collect_changes(None, &mut BTreeSet::new());
 
         Ok((watcher, receiver))
     }
@@ -135,8 +129,12 @@ impl ProjectConfigWatcher {
         Ok(())
     }
 
+    fn lock(&self) -> MutexGuard<'_, WatchState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn watch(&self, projects: Vec<ProjectConfigWatch>) {
-        let mut state = lock_watch_state(&self.state);
+        let mut state = self.lock();
         let state = &mut *state;
         let mut watched = BTreeMap::new();
         let mut watched_projects = BTreeMap::new();
@@ -153,7 +151,7 @@ impl ProjectConfigWatcher {
             let mut worktrees = None;
             if let Some(directory) = existing_directory(&self.paths, &project.project_path) {
                 watched.insert(directory.clone(), RecursiveMode::NonRecursive);
-                for file_name in [PREFERRED_CONFIG_FILE, ALTERNATE_CONFIG_FILE] {
+                for file_name in ProjectConfigFile::NAMES {
                     let config_path = directory.join(file_name);
                     // Editing the file a config links to doesn't touch the link.
                     if let Some(target) = link_target(&config_path)
@@ -228,100 +226,74 @@ impl ProjectConfigWatcher {
         &self,
         messages: impl IntoIterator<Item = WatchMessage>,
     ) -> BTreeSet<ReconciliationScope> {
-        let mut state = lock_watch_state(&self.state);
+        let mut state = self.lock();
         let mut scopes = BTreeSet::new();
         for message in messages {
-            scopes.extend(match message {
+            match message {
                 WatchMessage::Event(Ok(event)) if !event.need_rescan() => {
-                    state.event_scopes(&event)
+                    // Reconciliation reads the config, and reading doesn't change it.
+                    if !matches!(event.kind, EventKind::Access(_)) {
+                        for path in event
+                            .paths
+                            .iter()
+                            .filter_map(|path| Utf8Path::from_path(path))
+                        {
+                            state.collect_changes(Some(path), &mut scopes);
+                        }
+                    }
                 }
-                WatchMessage::Event(Err(error)) => {
-                    structured_log::file_watch_failed(
-                        &self.paths,
-                        "file events",
-                        &error.to_string(),
-                    );
-                    state.changes()
+                message => {
+                    if let WatchMessage::Event(Err(error)) = message {
+                        structured_log::file_watch_failed(
+                            &self.paths,
+                            "file events",
+                            &error.to_string(),
+                        );
+                    }
+                    // A restart, overflow or error may have lost events. Recheck every project.
+                    state.collect_changes(None, &mut scopes);
                 }
-                // Events may have been missed, so everything watched is checked.
-                WatchMessage::Event(Ok(_)) | WatchMessage::Restarted => state.changes(),
-            });
+            }
         }
-
         scopes
     }
 }
 
 impl WatchState {
-    fn changes(&mut self) -> BTreeSet<ReconciliationScope> {
-        let mut scopes = BTreeSet::new();
+    fn collect_changes(
+        &mut self,
+        path: Option<&Utf8Path>,
+        scopes: &mut BTreeSet<ReconciliationScope>,
+    ) {
         for (project_id, project) in &mut self.projects {
-            let config = config_modified_times(&project.path);
-            if config != project.config {
-                project.config = config;
-                scopes.extend(ReconciliationScope::project(project_id.clone()).ok());
+            // Every direct save counts, even one the timestamp can't distinguish. A directory
+            // event can mean a move to the Trash or just a change to the directory's metadata.
+            let direct = path.is_some_and(|path| project.config_paths.contains(path));
+            if direct
+                || path.is_none_or(|path| {
+                    project
+                        .config_paths
+                        .iter()
+                        .any(|file| file.parent() == Some(path))
+                })
+            {
+                let config = config_modified_times(&project.path);
+                if direct || config != project.config {
+                    project.config = config;
+                    scopes.extend(ReconciliationScope::project(project_id.clone()).ok());
+                }
             }
             if let Some((git, entries)) = &mut project.worktrees
-                && worktree_entries_changed(git, entries)
+                && path.is_none_or(|path| path.starts_with(git.join("worktrees")))
             {
-                scopes.insert(ReconciliationScope::System);
-            }
-        }
-
-        scopes
-    }
-
-    fn event_scopes(&mut self, event: &Event) -> BTreeSet<ReconciliationScope> {
-        let mut scopes = BTreeSet::new();
-        // Reconciliation reads the config, and reading doesn't change it.
-        if matches!(event.kind, EventKind::Access(_)) {
-            return scopes;
-        }
-
-        for path in &event.paths {
-            let Some(path) = Utf8Path::from_path(path) else {
-                continue;
-            };
-            for (project_id, project) in &mut self.projects {
-                if project.config_paths.contains(path) {
-                    // Every save counts, even one the modified time can't tell apart.
-                    project.config = config_modified_times(&project.path);
-                    scopes.extend(ReconciliationScope::project(project_id.clone()).ok());
-                } else if project
-                    .config_paths
-                    .iter()
-                    .any(|config_path| config_path.parent() == Some(path))
-                {
-                    // Moving a directory, or putting it in the Trash, reports only the directory,
-                    // and so does a change to its own metadata.
-                    let config = config_modified_times(&project.path);
-                    if config != project.config {
-                        project.config = config;
-                        scopes.extend(ReconciliationScope::project(project_id.clone()).ok());
-                    }
-                }
-                if let Some((git, entries)) = &mut project.worktrees
-                    && path.starts_with(git.join("worktrees"))
-                    && worktree_entries_changed(git, entries)
-                {
+                let current = worktree_entries(git);
+                if current != *entries {
+                    *entries = current;
                     scopes.insert(ReconciliationScope::System);
                 }
             }
         }
-
-        scopes
     }
-}
-
-/// Rereads `git`'s worktree entries into `entries` and returns whether they changed.
-fn worktree_entries_changed(git: &Utf8Path, entries: &mut WorktreeEntries) -> bool {
-    let current = worktree_entries(git);
-    if current == *entries {
-        return false;
-    }
-    *entries = current;
-
-    true
 }
 
 /// Reads [`WorktreeEntries`]. Git deletes `worktrees/` with its last worktree, and an unreadable
@@ -398,21 +370,7 @@ fn link_target(config_path: &Utf8Path) -> Option<Utf8PathBuf> {
 
 /// An unreadable config counts as missing; reconciliation reports why it can't be read.
 pub(crate) fn config_modified_times(project_path: &Utf8Path) -> ConfigModifiedTimes {
-    ConfigModifiedTimes {
-        preferred: fs::modified_at(&project_path.join(PREFERRED_CONFIG_FILE))
-            .ok()
-            .flatten(),
-        alternate: fs::modified_at(&project_path.join(ALTERNATE_CONFIG_FILE))
-            .ok()
-            .flatten(),
-    }
-}
-
-fn lock_watch_state(state: &Mutex<WatchState>) -> MutexGuard<'_, WatchState> {
-    match state.lock() {
-        Ok(state) => state,
-        Err(poisoned) => poisoned.into_inner(),
-    }
+    ProjectConfigFile::NAMES.map(|name| fs::modified_at(&project_path.join(name)).ok().flatten())
 }
 
 #[cfg(test)]

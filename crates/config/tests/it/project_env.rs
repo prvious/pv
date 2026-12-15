@@ -1,3 +1,4 @@
+use state::testing::env_context;
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 
@@ -60,7 +61,7 @@ rustfs:
             ResourceEnvContext {
                 track: "8.4".to_string(),
                 // TLS paths always come from the Project, never a resource or allocation.
-                values: values(&[
+                values: env_context(&[
                     ("host", "127.0.0.1"),
                     ("password", "secret"),
                     ("port", "3306"),
@@ -74,7 +75,7 @@ rustfs:
                     "app",
                     AllocationEnvContext {
                         generated_name: "acme_test_app".to_string(),
-                        values: values(&[
+                        values: env_context(&[
                             ("database", "acme_test_app"),
                             ("tls.key", "/unexpected/allocation.key"),
                             ("tls.cert", "/unexpected/allocation.crt"),
@@ -88,7 +89,7 @@ rustfs:
             "rustfs",
             ResourceEnvContext {
                 track: "2026.1".to_string(),
-                values: values(&[
+                values: env_context(&[
                     ("access_key", "pv-access"),
                     ("endpoint", "http://127.0.0.1:9000"),
                     ("secret_key", "pv-secret"),
@@ -98,7 +99,7 @@ rustfs:
                     "uploads",
                     AllocationEnvContext {
                         generated_name: "acme-test-uploads".to_string(),
-                        values: values(&[("bucket", "acme-test-uploads")]),
+                        values: env_context(&[("bucket", "acme-test-uploads")]),
                     },
                 )]),
             },
@@ -143,7 +144,7 @@ mysql:
             "mysql".to_string(),
             ResourceEnvContext {
                 track: "8.4".to_string(),
-                values: values(&[
+                values: env_context(&[
                     ("host", "127.0.0.1"),
                     ("url", "mysql://root@127.0.0.1:3306"),
                 ]),
@@ -151,7 +152,7 @@ mysql:
                     "app",
                     AllocationEnvContext {
                         generated_name: "acme_app".to_string(),
-                        values: values(&[
+                        values: env_context(&[
                             ("database", "acme_app"),
                             ("url", "mysql://root@127.0.0.1:3306/acme_app"),
                         ]),
@@ -186,7 +187,7 @@ mysql:
         "mysql",
         ResourceEnvContext {
             track: "8.4".to_string(),
-            values: values(&[
+            values: env_context(&[
                 ("host", "127.0.0.1"),
                 ("password", "secret"),
                 ("port", "3306"),
@@ -197,14 +198,14 @@ mysql:
                     "analytics",
                     AllocationEnvContext {
                         generated_name: "acme_test_analytics".to_string(),
-                        values: values(&[("database", "acme_test_analytics")]),
+                        values: env_context(&[("database", "acme_test_analytics")]),
                     },
                 ),
                 (
                     "app",
                     AllocationEnvContext {
                         generated_name: "acme_test_app".to_string(),
-                        values: values(&[("database", "acme_test_app")]),
+                        values: env_context(&[("database", "acme_test_app")]),
                     },
                 ),
             ]),
@@ -225,7 +226,7 @@ mysql:
 #[test]
 fn project_env_formatting_quotes_and_escapes_dotenv_values() {
     let rendered = RenderedProjectEnv {
-        values: values(&[
+        values: env_context(&[
             ("BACKSLASH", r"C:\tmp\pv"),
             ("DOLLAR", "pa$$word"),
             ("EMPTY", ""),
@@ -243,7 +244,7 @@ fn project_env_formatting_quotes_and_escapes_dotenv_values() {
 #[test]
 fn managed_env_block_transformer_replaces_appends_and_folds() -> Result<()> {
     let rendered = RenderedProjectEnv {
-        values: values(&[
+        values: env_context(&[
             ("APP_URL", "https://acme.test"),
             ("DB_PASSWORD", "pa$$ word"),
         ]),
@@ -310,10 +311,10 @@ AFTER=1
 #[test]
 fn managed_env_block_transformer_comments_out_and_restores_overridden_assignments() -> Result<()> {
     let both_keys = RenderedProjectEnv {
-        values: values(&[("APP_URL", "https://acme.test"), ("DB_HOST", "127.0.0.1")]),
+        values: env_context(&[("APP_URL", "https://acme.test"), ("DB_HOST", "127.0.0.1")]),
     };
     let app_url_only = RenderedProjectEnv {
-        values: values(&[("APP_URL", "https://acme.test")]),
+        values: env_context(&[("APP_URL", "https://acme.test")]),
     };
     let existing = r#"APP_URL=https://user.test
   export DB_HOST=localhost
@@ -356,7 +357,7 @@ USER_ONLY=1
 fn managed_env_block_transformer_moves_multiline_values_and_tab_exports_with_their_assignment()
 -> Result<()> {
     let rendered = RenderedProjectEnv {
-        values: values(&[("APP_KEY", "base64:key"), ("APP_URL", "https://acme.test")]),
+        values: env_context(&[("APP_KEY", "base64:key"), ("APP_URL", "https://acme.test")]),
     };
     let existing = concat!(
         r#"APP_KEY="first
@@ -385,7 +386,7 @@ APP_URL=https://embedded.test
 #[test]
 fn managed_env_block_transformer_rejects_malformed_markers() {
     let rendered = RenderedProjectEnv {
-        values: values(&[("APP_URL", "https://acme.test")]),
+        values: env_context(&[("APP_URL", "https://acme.test")]),
     };
     let malformed = vec![
         (
@@ -419,7 +420,7 @@ fn project_env_writer_updates_existing_env_preserving_permissions_and_normalizin
     )?;
     set_file_mode(&env_path, 0o640)?;
     let rendered = RenderedProjectEnv {
-        values: values(&[("APP_URL", "https://acme.test")]),
+        values: env_context(&[("APP_URL", "https://acme.test")]),
     };
 
     let first_transform = write_project_env_file(&env_path, &rendered)?;
@@ -461,13 +462,6 @@ fn allocations(
     allocations
         .iter()
         .map(|(allocation, context)| ((*allocation).to_string(), context.clone()))
-        .collect()
-}
-
-fn values(values: &[(&str, &str)]) -> BTreeMap<String, String> {
-    values
-        .iter()
-        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
         .collect()
 }
 

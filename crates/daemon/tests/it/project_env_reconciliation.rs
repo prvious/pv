@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 use crate::catalog_resource;
@@ -19,10 +18,10 @@ use pv_fake::{Persona, write_fixture};
 use resources::testing::manifest_with_resources;
 use serde_json::{Value, json};
 use state::fs::{open_read_file, read_dir_paths, read_to_string};
-use state::testing::{project_input, relink_input, test_home};
+use state::testing::{env_context, project_input, relink_input, test_home};
 use state::{
-    Database, EnvContextValues, JobRecord, LinkProjectInput, PortRequest, ProjectEnvObservedStatus,
-    ProjectMode, ProjectRecord, PvPaths, ResourceAllocationInput, ResourceTrack, StateError,
+    Database, JobRecord, LinkProjectInput, PortRequest, ProjectEnvObservedStatus, ProjectMode,
+    ProjectRecord, PvPaths, ResourceAllocationInput, ResourceTrack, StateError,
 };
 
 #[tokio::test]
@@ -37,13 +36,10 @@ async fn proxy_project_persists_last_valid_port_and_releases_it_when_disabled() 
         &valid_config,
     )?;
     run_project_reconciliation(&paths, &project).await?;
-    let applied = || -> Result<ProjectRecord> {
-        Database::open(&paths)?
-            .project_by_id(&project.id)?
-            .context("missing linked Project")
-    };
-    assert_eq!(applied()?.proxy_port, Some(port));
-    assert_eq!(applied()?.php_runtime.track, None);
+    let applied = || Database::open(&paths)?.require_project(&project.id);
+    let initial = applied()?;
+    assert_eq!(initial.proxy_port, Some(port));
+    assert_eq!(initial.php_runtime.track, None);
     assert_eq!(
         read_optional_dotenv(&project)?.as_deref(),
         Some("# >>> PV MANAGED\nAPP_URL=https://api.laravel.test\n# <<< PV MANAGED\n")
@@ -73,8 +69,7 @@ async fn proxy_project_persists_last_valid_port_and_releases_it_when_disabled() 
     ));
     assert_eq!(
         Database::open(&paths)?
-            .project_by_id(&sibling.id)?
-            .context("missing sibling Project")?
+            .require_project(&sibling.id)?
             .proxy_port,
         None
     );
@@ -86,8 +81,7 @@ async fn proxy_project_persists_last_valid_port_and_releases_it_when_disabled() 
     run_project_reconciliation(&paths, &sibling).await?;
     assert_eq!(
         Database::open(&paths)?
-            .project_by_id(&sibling.id)?
-            .context("missing sibling Project")?
+            .require_project(&sibling.id)?
             .proxy_port,
         Some(port)
     );
@@ -158,9 +152,7 @@ postgres:
 
     let lines = run_project_reconciliation(&paths, &project).await?;
     let database = Database::open(&paths)?;
-    let reconciled = database
-        .project_by_id(&project.id)?
-        .ok_or_else(|| anyhow!("expected reconciled resource-only Project"))?;
+    let reconciled = database.require_project(&project.id)?;
     let runtime_plan = daemon::gateway::build_runtime_plan(&paths)?;
     let custom_env = state::fs::read_to_string(&project.path.join("config/development.env"))?;
 
@@ -210,9 +202,7 @@ postgres:
 
     let lines = run_project_reconciliation(&paths, &project).await?;
     let database = Database::open(&paths)?;
-    let reconciled = database
-        .project_by_id(&project.id)?
-        .ok_or_else(|| anyhow!("expected failed transition to preserve Project state"))?;
+    let reconciled = database.require_project(&project.id)?;
 
     assert_eq!(reconciled.mode, ProjectMode::Served);
     assert_eq!(reconciled.primary_hostname.as_deref(), Some("acme.test"));
@@ -260,9 +250,7 @@ async fn failed_mode_transition_after_preflight_preserves_the_previous_mode() ->
 
         let lines = run_project_reconciliation(&paths, &project).await?;
         let database = Database::open(&paths)?;
-        let reconciled = database
-            .project_by_id(&project.id)?
-            .ok_or_else(|| anyhow!("expected failed transition to preserve Project state"))?;
+        let reconciled = database.require_project(&project.id)?;
         let job = latest_job(&database, &project)?;
 
         assert!(!lines.is_empty(), "{from_mode:?}");
@@ -298,9 +286,7 @@ env:
     let lines = run_project_reconciliation(&paths, &project).await?;
     set_file_mode(&locked_directory, 0o700)?;
     let database = Database::open(&paths)?;
-    let reconciled = database
-        .project_by_id(&project.id)?
-        .ok_or_else(|| anyhow!("expected failed transition to preserve Project state"))?;
+    let reconciled = database.require_project(&project.id)?;
     let job = latest_job(&database, &project)?;
 
     assert!(!lines.is_empty());
@@ -460,9 +446,7 @@ async fn disabling_serving_retains_tls_files_without_refreshing_them() -> Result
 
     run_project_reconciliation(&paths, &project).await?;
     let database = Database::open(&paths)?;
-    let reconciled = database
-        .project_by_id(&project.id)?
-        .ok_or_else(|| anyhow!("expected resource-only Project after disabling serving"))?;
+    let reconciled = database.require_project(&project.id)?;
 
     assert_eq!(reconciled.mode, ProjectMode::ResourceOnly);
     assert_eq!(
@@ -492,9 +476,7 @@ async fn serving_transition_clears_and_restores_all_dormant_env_entries() -> Res
     write_project_config(&project, "serve: false\nenv:\n  APP_URL: \"${url}\"\n")?;
     run_project_reconciliation(&paths, &project).await?;
     let database = Database::open(&paths)?;
-    let resource_only = database
-        .project_by_id(&project.id)?
-        .ok_or_else(|| anyhow!("expected resource-only Project"))?;
+    let resource_only = database.require_project(&project.id)?;
     assert_eq!(resource_only.mode, ProjectMode::ResourceOnly);
     assert_eq!(
         read_dotenv(&project)?,
@@ -505,9 +487,7 @@ async fn serving_transition_clears_and_restores_all_dormant_env_entries() -> Res
     write_project_config(&project, "env:\n  APP_URL: \"${url}\"\n")?;
     run_project_reconciliation(&paths, &project).await?;
     let database = Database::open(&paths)?;
-    let served = database
-        .project_by_id(&project.id)?
-        .ok_or_else(|| anyhow!("expected served Project"))?;
+    let served = database.require_project(&project.id)?;
     assert_eq!(served.mode, ProjectMode::Served);
     assert_eq!(
         read_dotenv(&project)?,
@@ -626,9 +606,7 @@ async fn project_env_reconciliation_updates_persisted_php_track() -> Result<()> 
     run_project_reconciliation(&paths, &project).await?;
 
     let database = Database::open(&paths)?;
-    let project = database
-        .project_by_id(&project.id)?
-        .ok_or_else(|| anyhow!("expected linked project"))?;
+    let project = database.require_project(&project.id)?;
 
     assert_eq!(project.php_runtime.track.as_deref(), Some("8.3"));
 
@@ -682,10 +660,7 @@ async fn project_env_reconciliation_persists_php_extension_runtime() -> Result<(
         for (project, missing_from_serving_build) in
             [(&served, version == "8.4.8-pv1"), (&resource_only, false)]
         {
-            let runtime = database
-                .project_by_id(&project.id)?
-                .context("expected linked project")?
-                .php_runtime;
+            let runtime = database.require_project(&project.id)?.php_runtime;
             let observed = database
                 .project_env_observed_state(&project.id)?
                 .context("expected observed project env state")?;
@@ -817,17 +792,13 @@ async fn project_env_reconciliation_reuses_concrete_track_for_latest_php() -> Re
     seed_manifest(&paths, "8.4")?;
 
     run_project_reconciliation(&paths, &project).await?;
-    let resolved = Database::open(&paths)?
-        .project_by_id(&project.id)?
-        .ok_or_else(|| anyhow!("expected linked project"))?;
+    let resolved = Database::open(&paths)?.require_project(&project.id)?;
     assert_eq!(resolved.php_runtime.track.as_deref(), Some("8.4"));
     seed_manifest(&paths, "8.3")?;
     run_project_reconciliation(&paths, &project).await?;
 
     let database = Database::open(&paths)?;
-    let project = database
-        .project_by_id(&project.id)?
-        .ok_or_else(|| anyhow!("expected linked project"))?;
+    let project = database.require_project(&project.id)?;
 
     assert_eq!(project.php_runtime.track.as_deref(), Some("8.4"));
 
@@ -850,9 +821,7 @@ async fn project_env_reconciliation_persists_default_php_track_when_config_omits
         run_project_reconciliation(&paths, &project).await?;
 
         let database = Database::open(&paths)?;
-        let resolved = database
-            .project_by_id(&project.id)?
-            .ok_or_else(|| anyhow!("expected linked project"))?;
+        let resolved = database.require_project(&project.id)?;
         assert_eq!(resolved.php_runtime.track.as_deref(), Some("8.0"));
         let job = latest_job(&database, &project)?;
         assert_eq!(job.status, state::JobStatus::Succeeded);
@@ -1319,9 +1288,7 @@ async fn project_env_reconciliation_uses_global_php_default_for_extension_only_c
     run_project_reconciliation(&paths, &project).await?;
 
     let database = Database::open(&paths)?;
-    let project = database
-        .project_by_id(&project.id)?
-        .ok_or_else(|| anyhow!("expected linked project"))?;
+    let project = database.require_project(&project.id)?;
 
     assert_eq!(project.php_runtime.track.as_deref(), Some("8.3"));
     assert_eq!(
@@ -1596,13 +1563,6 @@ fn seed_manifest(paths: &PvPaths, default_track: &str) -> Result<()> {
         &paths.downloads().join("manifest.json"),
         &manifest_with_resources(&[postgres_resource(default_track), php]),
     )
-}
-
-fn env_context(entries: &[(&str, &str)]) -> EnvContextValues {
-    entries
-        .iter()
-        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
-        .collect::<BTreeMap<_, _>>()
 }
 
 fn read_project_config(project: &ProjectRecord) -> Result<String> {

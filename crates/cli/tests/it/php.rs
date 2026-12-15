@@ -21,14 +21,14 @@ use crate::support::php_cli::{
     ExecCall, PhpPairArtifacts, TestEnvironment, manifest_resource, manifest_track,
     manifest_with_resources, php_pair_artifacts, php_pair_artifacts_for_platform,
     prepare_existing_php_pair_releases, record_installed_php, record_installed_php_pair,
-    record_installed_php_with_extensions, register_project, register_project_with_mode,
-    release_path, runtime_fixture_artifact, single_track, write_extension_catalog,
+    record_installed_php_with_extensions, release_path, runtime_fixture_artifact, single_track,
+    write_extension_catalog,
 };
 use crate::support::resource_cli::{
     ClosedStderr, ScriptedClient, outside_project, resource_records,
 };
 use crate::support::test_host;
-use crate::support::{run_pv, tempdir_settings};
+use crate::support::{register_project, register_project_with_mode, run_pv, tempdir_settings};
 
 fn php_exec_env(home: &Utf8Path, track: &str) -> anyhow::Result<Vec<(String, String)>> {
     let defaults = resources::php_track_defaults(&PvPaths::for_home(home), track)?;
@@ -926,9 +926,7 @@ fn select_project_php_track(
 }
 
 fn project_record_for_snapshot(database: &Database, id: &str) -> anyhow::Result<ProjectRecord> {
-    let mut project = database
-        .project_by_id(id)?
-        .context("missing linked project")?;
+    let mut project = database.require_project(id)?;
     project.id.clear();
     project.created_at.clear();
     project.updated_at.clear();
