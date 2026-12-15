@@ -9,7 +9,7 @@ use sqlx::{Connection, PgConnection};
 use state::{EnvContextValues, PvPaths, ResourceAllocationRecord};
 
 use crate::jobs::ResourceRestartProgress;
-use crate::managed_resources::sql::{self, SqlAllocationRequest, SqlEngine};
+use crate::managed_resources::sql::{self, SqlEngine};
 use crate::managed_resources::{
     ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext,
     RESOURCE_HOST, RESOURCE_READINESS_TIMEOUT,
@@ -262,22 +262,16 @@ impl ManagedResourceRuntimeAdapter for PostgresRuntimeAdapter {
     ) -> Result<(), DaemonError> {
         let port = context.required_port("postgres")?;
 
-        for allocation in allocations {
-            sql::ensure_database_allocation(
-                database,
-                SqlAllocationRequest {
-                    project_id: &allocation.project_id,
-                    resource_name: &allocation.resource_name,
-                    track: &allocation.track,
-                    allocation_name: &allocation.allocation_name,
-                    engine: SqlEngine::Postgres,
-                    port,
-                },
-            )
-            .await?;
-        }
-
-        Ok(())
+        sql::reconcile_database_allocations(
+            database,
+            allocations,
+            SqlEngine::Postgres,
+            port,
+            |name| async move {
+                sql::create_database_if_missing(SqlEngine::Postgres, port, &name).await
+            },
+        )
+        .await
     }
 
     async fn delete_allocation(

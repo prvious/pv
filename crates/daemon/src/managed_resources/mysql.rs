@@ -1,19 +1,12 @@
 use std::io;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use camino::Utf8Path;
 use sqlx::MySqlConnection;
 use state::{Database, EnvContextValues, PvPaths, ResourceAllocationRecord};
 
-#[cfg(test)]
-use std::sync::Arc;
-#[cfg(test)]
-use tokio::net::TcpStream;
-#[cfg(test)]
-use tokio::sync::Mutex;
-
-#[cfg(test)]
-use super::RuntimeCatalog;
+use super::sql::SqlEngine;
 use super::{
     ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext,
     RESOURCE_HOST, sql,
@@ -21,42 +14,25 @@ use super::{
 use crate::{DaemonError, ProcessSpec, structured_log};
 
 pub(crate) const RESOURCE_NAME: &str = "mysql";
-const ZONEINFO: &str = "/usr/share/zoneinfo";
-const TIME_ZONE_QUERY: &str = "SELECT 1 FROM mysql.time_zone_name LIMIT 1";
+pub(super) const ZONEINFO: &str = "/usr/share/zoneinfo";
+pub(super) const TIME_ZONE_QUERY: &str = "SELECT 1 FROM mysql.time_zone_name LIMIT 1";
 const MYSQL_PORT_NAME: &str = "mysql";
-#[derive(Clone, Debug)]
+
 pub(crate) struct MysqlRuntimeAdapter {
-    admin: MysqlAdmin,
+    admin: Arc<dyn MysqlAdmin>,
     ports: [(&'static str, u16); 1],
-}
-
-#[derive(Clone, Debug)]
-enum MysqlAdmin {
-    Production,
-    #[cfg(test)]
-    Recording(RecordingMysqlAdmin),
-}
-
-#[cfg(test)]
-#[derive(Clone, Debug, Default)]
-pub(crate) struct RecordingMysqlAdmin {
-    inner: Arc<Mutex<sql::RecordingSqlAdmin>>,
 }
 
 impl MysqlRuntimeAdapter {
     pub(crate) fn new() -> Self {
-        Self {
-            admin: MysqlAdmin::Production,
-            ports: [(MYSQL_PORT_NAME, 3306)],
-        }
+        Self::with_admin(Arc::new(SqlxAdmin), 3306)
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_recording_admin(admin: RecordingMysqlAdmin) -> Result<Self, DaemonError> {
-        Ok(Self {
-            admin: MysqlAdmin::Recording(admin),
-            ports: [(MYSQL_PORT_NAME, pv_fake::port().map_err(io::Error::other)?)],
-        })
+    pub(super) fn with_admin(admin: Arc<dyn MysqlAdmin>, port: u16) -> Self {
+        Self {
+            admin,
+            ports: [(MYSQL_PORT_NAME, port)],
+        }
     }
 }
 
@@ -169,7 +145,7 @@ impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
         context: &ManagedResourceRuntimeContext,
     ) -> Result<EnvContextValues, DaemonError> {
         Ok(sql::sql_env(
-            sql::SqlEngine::Mysql,
+            SqlEngine::Mysql,
             context.required_port(MYSQL_PORT_NAME)?,
             None,
         ))
@@ -195,13 +171,14 @@ impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
             structured_log::mysql_time_zones_not_loaded(paths, &context.track, &error.to_string());
         }
 
-        for allocation in allocations {
-            self.admin
-                .ensure_database_allocation(database, allocation, port)
-                .await?;
-        }
-
-        Ok(())
+        sql::reconcile_database_allocations(
+            database,
+            allocations,
+            SqlEngine::Mysql,
+            port,
+            |name| async move { self.admin.create_database_if_missing(port, &name).await },
+        )
+        .await
     }
 
     async fn delete_allocation(
@@ -217,13 +194,28 @@ impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
     }
 }
 
-impl MysqlAdmin {
+#[async_trait]
+pub(super) trait MysqlAdmin: Send + Sync {
+    async fn ping_admin(&self, port: u16) -> Result<(), DaemonError>;
+    async fn ensure_time_zones(
+        &self,
+        port: u16,
+        artifact_path: &Utf8Path,
+    ) -> Result<(), DaemonError>;
+    async fn create_database_if_missing(
+        &self,
+        port: u16,
+        database: &str,
+    ) -> Result<(), DaemonError>;
+    async fn drop_database_if_exists(&self, port: u16, database: &str) -> Result<(), DaemonError>;
+}
+
+struct SqlxAdmin;
+
+#[async_trait]
+impl MysqlAdmin for SqlxAdmin {
     async fn ping_admin(&self, port: u16) -> Result<(), DaemonError> {
-        match self {
-            Self::Production => sql::ping_admin(sql::SqlEngine::Mysql, port).await,
-            #[cfg(test)]
-            Self::Recording(admin) => admin.ping_admin(port).await,
-        }
+        sql::ping_admin(SqlEngine::Mysql, port).await
     }
 
     async fn ensure_time_zones(
@@ -231,104 +223,26 @@ impl MysqlAdmin {
         port: u16,
         artifact_path: &Utf8Path,
     ) -> Result<(), DaemonError> {
-        match self {
-            Self::Production => {
-                let mut connection = sql::mysql_ddl_connection(port).await?;
-                connection.ensure_time_zones(artifact_path).await
-            }
-            #[cfg(test)]
-            Self::Recording(admin) => {
-                let mut connection = admin.inner.lock().await;
-                connection.ensure_time_zones(artifact_path).await
-            }
-        }
+        sql::mysql_ddl_connection(port)
+            .await?
+            .ensure_time_zones(artifact_path)
+            .await
     }
 
-    async fn ensure_database_allocation(
+    async fn create_database_if_missing(
         &self,
-        database: &mut Database,
-        allocation: &ResourceAllocationRecord,
         port: u16,
+        database: &str,
     ) -> Result<(), DaemonError> {
-        let request = sql::SqlAllocationRequest {
-            project_id: &allocation.project_id,
-            resource_name: RESOURCE_NAME,
-            track: &allocation.track,
-            allocation_name: &allocation.allocation_name,
-            engine: sql::SqlEngine::Mysql,
-            port,
-        };
-
-        match self {
-            Self::Production => sql::ensure_database_allocation(database, request).await,
-            #[cfg(test)]
-            Self::Recording(admin) => admin.ensure_database_allocation(database, request).await,
-        }
+        sql::create_database_if_missing(SqlEngine::Mysql, port, database).await
     }
 
     async fn drop_database_if_exists(&self, port: u16, database: &str) -> Result<(), DaemonError> {
-        match self {
-            Self::Production => {
-                sql::drop_database_if_exists(sql::SqlEngine::Mysql, port, database).await
-            }
-            #[cfg(test)]
-            Self::Recording(admin) => admin.drop_database_if_exists(database).await,
-        }
+        sql::drop_database_if_exists(SqlEngine::Mysql, port, database).await
     }
 }
 
-#[cfg(test)]
-impl RecordingMysqlAdmin {
-    pub(crate) async fn operations(
-        &self,
-    ) -> Result<Vec<sql::RecordedSqlAdminOperation>, DaemonError> {
-        let admin = self.inner.lock().await;
-
-        Ok(admin.operations().to_vec())
-    }
-
-    pub(crate) async fn take_operations(&self) -> Vec<sql::RecordedSqlAdminOperation> {
-        std::mem::take(&mut self.inner.lock().await.operations)
-    }
-
-    /// Makes the time zone import fail, as it does on a host without zone data.
-    pub(crate) async fn fail_time_zone_import(&self, fail: bool) {
-        self.inner.lock().await.mysql_time_zone_import_fails = fail;
-    }
-
-    async fn ping_admin(&self, port: u16) -> Result<(), DaemonError> {
-        let _stream = TcpStream::connect((RESOURCE_HOST, port)).await?;
-
-        Ok(())
-    }
-
-    async fn ensure_database_allocation(
-        &self,
-        database: &mut Database,
-        request: sql::SqlAllocationRequest<'_>,
-    ) -> Result<(), DaemonError> {
-        let mut admin = self.inner.lock().await;
-
-        sql::ensure_database_allocation_for_test(database, &mut admin, request).await
-    }
-
-    async fn drop_database_if_exists(&self, database: &str) -> Result<(), DaemonError> {
-        let mut admin = self.inner.lock().await;
-
-        admin.drop_database_if_exists(sql::SqlEngine::Mysql, database)
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn mysql_runtime_catalog_with_recording_admin(
-    manifest_url: &str,
-    admin: RecordingMysqlAdmin,
-) -> Result<RuntimeCatalog, DaemonError> {
-    Ok(RuntimeCatalog::for_manifest(manifest_url)?
-        .with_adapter(MysqlRuntimeAdapter::with_recording_admin(admin)?))
-}
-
-trait TimeZoneTables {
+pub(super) trait TimeZoneTables {
     async fn has_time_zones(&mut self) -> Result<bool, DaemonError>;
     async fn import_time_zones(&mut self, converter: &Utf8Path) -> Result<(), DaemonError>;
 
@@ -381,31 +295,6 @@ impl TimeZoneTables for MySqlConnection {
         sqlx::raw_sql(sqlx::AssertSqlSafe(script))
             .execute(self)
             .await?;
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-impl TimeZoneTables for sql::RecordingSqlAdmin {
-    async fn has_time_zones(&mut self) -> Result<bool, DaemonError> {
-        self.operations.push(sql::RecordedSqlAdminOperation {
-            engine: sql::SqlEngine::Mysql,
-            database: "mysql".to_owned(),
-            statement: TIME_ZONE_QUERY.to_owned(),
-        });
-        Ok(self.mysql_time_zones_loaded)
-    }
-
-    async fn import_time_zones(&mut self, converter: &Utf8Path) -> Result<(), DaemonError> {
-        self.operations.push(sql::RecordedSqlAdminOperation {
-            engine: sql::SqlEngine::Mysql,
-            database: "mysql".to_owned(),
-            statement: format!("{converter} {ZONEINFO}"),
-        });
-        if self.mysql_time_zone_import_fails {
-            return Err(io::Error::other("no zone data").into());
-        }
-        self.mysql_time_zones_loaded = true;
         Ok(())
     }
 }

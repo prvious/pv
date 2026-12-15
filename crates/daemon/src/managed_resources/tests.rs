@@ -13,7 +13,7 @@ use crate::{
     managed_resources::{
         ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext,
         RESOURCE_READINESS_TIMEOUT, RESOURCE_STARTUP_TIMEOUT, RuntimeCatalog,
-        mysql::{RecordingMysqlAdmin, mysql_runtime_catalog_with_recording_admin},
+        mysql_tests::RecordingMysqlAdmin,
         reconcile_persisted_resource_track_for_projects_with_progress,
         redis::RedisRuntimeAdapter,
         rustfs::RustfsRuntimeAdapter,
@@ -844,10 +844,8 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
     ] {
         let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
         let catalog = if name == "mysql" {
-            mysql_runtime_catalog_with_recording_admin(
-                OFFLINE_TEST_MANIFEST_URL,
-                RecordingMysqlAdmin::default(),
-            )?
+            RuntimeCatalog::for_manifest(OFFLINE_TEST_MANIFEST_URL)?
+                .with_adapter(Arc::new(RecordingMysqlAdmin::default()).adapter()?)
         } else {
             RuntimeCatalog::production()?
         };

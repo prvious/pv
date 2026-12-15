@@ -1,0 +1,45 @@
+---
+source: crates/daemon/src/managed_resources/mysql_tests.rs
+expression: snapshot
+---
+(
+    [
+        (
+            "mysql",
+            "SELECT 1 FROM mysql.time_zone_name LIMIT 1",
+        ),
+        (
+            "mysql",
+            "<tempdir>/mysql-artifact/bin/mysql_tzinfo_to_sql /usr/share/zoneinfo",
+        ),
+        (
+            "mysql",
+            "SELECT 1 FROM mysql.time_zone_name LIMIT 1",
+        ),
+        (
+            "acme_test_app_db",
+            "CREATE DATABASE IF NOT EXISTS `acme_test_app_db`",
+        ),
+    ],
+    [
+        ResourceAllocationRecord {
+            id: "<allocation_id>",
+            project_id: "<project_id>",
+            resource_name: "mysql",
+            track: "8.0",
+            allocation_name: "app-db",
+            generated_name: "acme_test_app_db",
+            env: {
+                "database": "acme_test_app_db",
+                "host": "127.0.0.1",
+                "password": "password",
+                "port": "<mysql_port>",
+                "url": "mysql://root:password@127.0.0.1:<mysql_port>/acme_test_app_db",
+                "username": "root",
+            },
+            status: Ready,
+            created_at: "<timestamp>",
+            updated_at: "<timestamp>",
+        },
+    ],
+)

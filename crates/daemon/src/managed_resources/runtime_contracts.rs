@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -20,6 +21,7 @@ use sqlx::postgres::PgPool;
 use state::testing::test_home;
 use state::{Database, PvPaths};
 
+use super::mysql_tests::RecordingMysqlAdmin;
 use super::sql::{self, SqlEngine};
 use super::{ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, start_or_adopt_runtime};
 use crate::test_host::RuntimeGuard;
@@ -194,9 +196,7 @@ async fn fake_mysql_satisfies_the_runtime_contract() -> Result<()> {
 
     let port = pv_fake::port()?;
     // The fake only accepts TCP connections. Real MySQL below exercises PV's SQL client.
-    let adapter = super::mysql::MysqlRuntimeAdapter::with_recording_admin(
-        super::mysql::RecordingMysqlAdmin::default(),
-    )?;
+    let adapter = Arc::new(RecordingMysqlAdmin::default()).adapter()?;
     run_contract(
         &paths,
         &adapter,

@@ -143,11 +143,8 @@ postgres:
                 ("username", "root"),
             ]),
         )?;
-        database.record_resource_allocation_env_context(
-            &project.id,
-            "postgres",
-            "8.0",
-            "app-db",
+        database.reconcile_allocation_env(
+            &database.resource_allocations(&project.id, "postgres")?[0],
             &env_context(&[
                 ("database", "acme_test_app_db"),
                 (

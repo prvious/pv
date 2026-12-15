@@ -2328,6 +2328,48 @@ impl Database {
         allocation_name: &str,
         env: &EnvContextValues,
     ) -> Result<ResourceAllocationRecord, StateError> {
+        self.write_ready_allocation(
+            project_id,
+            resource_name,
+            track,
+            allocation_name,
+            ResourceAllocationStatus::Desired,
+            env,
+        )
+    }
+
+    /// Publish a newly provisioned allocation or refresh an existing one's connection details.
+    /// Match the observed status in SQL so stale provisioning cannot revive an inactive allocation.
+    pub fn reconcile_allocation_env(
+        &mut self,
+        allocation: &ResourceAllocationRecord,
+        env: &EnvContextValues,
+    ) -> Result<(), StateError> {
+        match allocation.status {
+            ResourceAllocationStatus::Desired => {}
+            ResourceAllocationStatus::Ready if allocation.env != *env => {}
+            _ => return Ok(()),
+        }
+        self.write_ready_allocation(
+            &allocation.project_id,
+            &allocation.resource_name,
+            &allocation.track,
+            &allocation.allocation_name,
+            allocation.status,
+            env,
+        )?;
+        Ok(())
+    }
+
+    fn write_ready_allocation(
+        &mut self,
+        project_id: &str,
+        resource_name: &str,
+        track: &str,
+        allocation_name: &str,
+        expected: ResourceAllocationStatus,
+        env: &EnvContextValues,
+    ) -> Result<ResourceAllocationRecord, StateError> {
         validate_resource_allocation_identity("resource", resource_name)?;
         validate_concrete_track(track)?;
         validate_resource_allocation_name(allocation_name)?;
@@ -2354,16 +2396,16 @@ impl Database {
                 resource_name,
                 track,
                 allocation_name,
-                ResourceAllocationStatus::Desired.as_str(),
+                expected.as_str(),
             ],
         )?;
+        let record = resource_allocation_by_key(
+            &self.connection,
+            project_id,
+            resource_name,
+            allocation_name,
+        )?;
         if updated == 0 {
-            resource_allocation_by_key(
-                &self.connection,
-                project_id,
-                resource_name,
-                allocation_name,
-            )?;
             return Err(StateError::ResourceAllocationNotDesired {
                 project_id: project_id.to_string(),
                 resource: resource_name.to_string(),
@@ -2372,60 +2414,7 @@ impl Database {
             });
         }
 
-        resource_allocation_by_key(&self.connection, project_id, resource_name, allocation_name)
-    }
-
-    pub fn record_resource_allocation_env_context(
-        &mut self,
-        project_id: &str,
-        resource_name: &str,
-        track: &str,
-        allocation_name: &str,
-        env: &EnvContextValues,
-    ) -> Result<ResourceAllocationRecord, StateError> {
-        validate_resource_allocation_identity("resource", resource_name)?;
-        validate_concrete_track(track)?;
-        validate_resource_allocation_name(allocation_name)?;
-        let context = format!(
-            "resource allocation {project_id:?}/{resource_name:?}/{track:?}/{allocation_name:?}"
-        );
-        let env_json = serialize_env_context(&context, env)?;
-        let updated_at = timestamp()?;
-        let updated = self.connection.execute(
-            "UPDATE resource_allocations
-            SET env_json = ?1,
-                updated_at = ?2
-            WHERE project_id = ?3
-            AND resource_name = ?4
-            AND track = ?5
-            AND allocation_name = ?6
-            AND status = ?7",
-            params![
-                env_json,
-                updated_at,
-                project_id,
-                resource_name,
-                track,
-                allocation_name,
-                ResourceAllocationStatus::Ready.as_str(),
-            ],
-        )?;
-        if updated == 0 {
-            resource_allocation_by_key(
-                &self.connection,
-                project_id,
-                resource_name,
-                allocation_name,
-            )?;
-            return Err(StateError::ResourceAllocationNotDesired {
-                project_id: project_id.to_string(),
-                resource: resource_name.to_string(),
-                track: track.to_string(),
-                allocation: allocation_name.to_string(),
-            });
-        }
-
-        resource_allocation_by_key(&self.connection, project_id, resource_name, allocation_name)
+        Ok(record)
     }
 
     pub fn resource_allocations(
@@ -2703,11 +2692,37 @@ impl Database {
     pub fn assign_port(
         &mut self,
         request: PortRequest,
+        is_available: impl FnMut(u16) -> bool,
+    ) -> Result<PortAssignment, StateError> {
+        self.assign_port_named(request, None, is_available)
+    }
+
+    pub fn assign_php_worker_port(
+        &mut self,
+        php_runtime_key: impl Into<String>,
+        is_available: impl FnMut(u16) -> bool,
+    ) -> Result<PortAssignment, StateError> {
+        let key = php_runtime_key.into();
+        let name = format!("php worker {key:?}");
+        self.assign_port_named(
+            PortRequest::php_worker(
+                key,
+                RUNTIME_PORT_FALLBACK_START,
+                RUNTIME_PORT_FALLBACK_START,
+                RUNTIME_PORT_FALLBACK_END,
+            ),
+            Some(name),
+            is_available,
+        )
+    }
+
+    fn assign_port_named(
+        &mut self,
+        request: PortRequest,
+        name: Option<String>,
         mut is_available: impl FnMut(u16) -> bool,
     ) -> Result<PortAssignment, StateError> {
         let identity = request.owner.identity()?;
-        let request_name = identity.display_name();
-        let candidates = request.candidates();
         let transaction = self.begin_write()?;
 
         if let Some(existing) = port_assignment_in_transaction(&transaction, &identity)? {
@@ -2716,7 +2731,8 @@ impl Database {
             return Ok(existing);
         }
 
-        let assigned_ports = assigned_port_numbers_except_in_transaction(&transaction, &identity)?;
+        let assigned_ports = assigned_port_numbers_in_transaction(&transaction)?;
+        let candidates = request.candidates();
 
         for candidate in candidates.iter().copied() {
             if assigned_ports.contains(&candidate) || !is_available(candidate) {
@@ -2735,7 +2751,7 @@ impl Database {
         }
 
         Err(StateError::NoAvailablePort {
-            name: request_name,
+            name: name.unwrap_or_else(|| identity.display_name()),
             preferred_port: request.preferred_port,
             fallback_start: request.fallback_start,
             fallback_end: request.fallback_end,
@@ -2769,30 +2785,6 @@ impl Database {
             port,
             updated_at,
         })
-    }
-
-    pub fn assign_php_worker_port(
-        &mut self,
-        php_runtime_key: impl Into<String>,
-        mut is_available: impl FnMut(u16) -> bool,
-    ) -> Result<PortAssignment, StateError> {
-        let php_runtime_key = php_runtime_key.into();
-        let transaction = self.begin_write()?;
-        let mut assigned_ports = assigned_port_numbers_in_transaction(&transaction)?;
-        let assignment = assign_port_in_transaction(
-            &transaction,
-            PortRequest::php_worker(
-                php_runtime_key.clone(),
-                RUNTIME_PORT_FALLBACK_START,
-                RUNTIME_PORT_FALLBACK_START,
-                RUNTIME_PORT_FALLBACK_END,
-            ),
-            &mut assigned_ports,
-            &mut is_available,
-        )?;
-        transaction.commit()?;
-
-        Ok(assignment)
     }
 
     pub fn release_port(&mut self, owner: PortOwner) -> Result<bool, StateError> {
@@ -3140,10 +3132,6 @@ impl PortRequest {
         }
     }
 
-    pub fn name(&self) -> String {
-        self.owner.display_name()
-    }
-
     /// The ports to try, in order: the preferred port, then the fallback range.
     pub fn candidates(&self) -> Vec<u16> {
         let mut candidates = vec![self.preferred_port];
@@ -3236,18 +3224,6 @@ impl PortOwner {
                 reason: "resource ports must include a resource name, track, and port",
             }),
             _ => Err(StateError::UnknownPortOwnerKind { owner_kind }),
-        }
-    }
-
-    fn display_name(&self) -> String {
-        match self {
-            Self::Dns => "dns".to_string(),
-            Self::PhpWorker { php_runtime_key } => {
-                format!("php worker {php_runtime_key:?}")
-            }
-            Self::Resource { name, track, port } => {
-                format!("resource {name:?} track {track:?} port {port:?}")
-            }
         }
     }
 }
@@ -4389,46 +4365,6 @@ fn port_assignment_in_transaction(
         )?
         .next()
         .transpose()
-}
-
-fn assign_port_in_transaction(
-    transaction: &Transaction<'_>,
-    request: PortRequest,
-    assigned_ports: &mut BTreeSet<u16>,
-    is_available: &mut impl FnMut(u16) -> bool,
-) -> Result<PortAssignment, StateError> {
-    let identity = request.owner.identity()?;
-    let request_name = request.name();
-    let candidates = request.candidates();
-
-    if let Some(existing) = port_assignment_in_transaction(transaction, &identity)? {
-        assigned_ports.insert(existing.port);
-        return Ok(existing);
-    }
-
-    for candidate in candidates.iter().copied() {
-        if assigned_ports.contains(&candidate) || !is_available(candidate) {
-            continue;
-        }
-
-        let updated_at = timestamp()?;
-        upsert_port_in_transaction(transaction, &identity, candidate, &updated_at)?;
-        assigned_ports.insert(candidate);
-
-        return Ok(PortAssignment {
-            owner: request.owner,
-            port: candidate,
-            updated_at,
-        });
-    }
-
-    Err(StateError::NoAvailablePort {
-        name: request_name,
-        preferred_port: request.preferred_port,
-        fallback_start: request.fallback_start,
-        fallback_end: request.fallback_end,
-        attempts: candidates.len(),
-    })
 }
 
 fn assigned_port_numbers_in_transaction(

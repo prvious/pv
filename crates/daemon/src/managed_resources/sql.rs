@@ -5,9 +5,7 @@ use platform::clock::{self, Limit};
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgSslMode};
 use sqlx::{Connection, MySqlConnection};
-use state::{
-    Database, EnvContextValues, ResourceAllocationRecord, ResourceAllocationStatus, StateError,
-};
+use state::{Database, EnvContextValues, ResourceAllocationRecord, StateError};
 
 use super::RESOURCE_HOST;
 use crate::DaemonError;
@@ -22,16 +20,6 @@ pub(crate) const PASSWORD: &str = "password";
 pub(crate) enum SqlEngine {
     Mysql,
     Postgres,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct SqlAllocationRequest<'a> {
-    pub project_id: &'a str,
-    pub resource_name: &'a str,
-    pub track: &'a str,
-    pub allocation_name: &'a str,
-    pub engine: SqlEngine,
-    pub port: u16,
 }
 
 pub(crate) fn sql_env(engine: SqlEngine, port: u16, database: Option<&str>) -> EnvContextValues {
@@ -140,135 +128,34 @@ pub(crate) async fn drop_database_if_exists(
     Ok(())
 }
 
-pub(crate) async fn ensure_database_allocation(
+pub(super) async fn reconcile_database_allocations<
+    F: Future<Output = Result<(), DaemonError>> + Send,
+>(
     database: &mut Database,
-    request: SqlAllocationRequest<'_>,
+    allocations: &[ResourceAllocationRecord],
+    engine: SqlEngine,
+    port: u16,
+    create: impl Fn(String) -> F + Send,
 ) -> Result<(), DaemonError> {
-    let allocation = desired_database_allocation(database, request)?;
-
-    create_database_if_missing(request.engine, request.port, &allocation.generated_name).await?;
-    mark_database_allocation_ready(database, request, allocation)
-}
-
-#[cfg(test)]
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct RecordingSqlAdmin {
-    pub(super) operations: Vec<RecordedSqlAdminOperation>,
-    pub(super) mysql_time_zones_loaded: bool,
-    pub(super) mysql_time_zone_import_fails: bool,
-}
-
-#[cfg(test)]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct RecordedSqlAdminOperation {
-    pub engine: SqlEngine,
-    pub database: String,
-    pub statement: String,
-}
-
-#[cfg(test)]
-impl RecordingSqlAdmin {
-    pub(crate) fn operations(&self) -> &[RecordedSqlAdminOperation] {
-        &self.operations
+    for requested in allocations {
+        // Provision only the current allocation on this track. Another project apply
+        // may have changed it while the database server was starting.
+        let allocation = database
+            .resource_allocations(&requested.project_id, &requested.resource_name)?
+            .into_iter()
+            .find(|record| {
+                record.track == requested.track
+                    && record.allocation_name == requested.allocation_name
+            })
+            .ok_or_else(|| StateError::ResourceAllocationNotFound {
+                project_id: requested.project_id.clone(),
+                resource: requested.resource_name.clone(),
+                allocation: requested.allocation_name.clone(),
+            })?;
+        create(allocation.generated_name.clone()).await?;
+        let env = sql_env(engine, port, Some(&allocation.generated_name));
+        database.reconcile_allocation_env(&allocation, &env)?;
     }
-
-    async fn create_database_if_missing(
-        &mut self,
-        engine: SqlEngine,
-        database: &str,
-    ) -> Result<(), DaemonError> {
-        self.operations.push(RecordedSqlAdminOperation {
-            engine,
-            database: database.to_string(),
-            statement: create_database_statement(engine, database)?,
-        });
-
-        Ok(())
-    }
-
-    pub(crate) fn drop_database_if_exists(
-        &mut self,
-        engine: SqlEngine,
-        database: &str,
-    ) -> Result<(), DaemonError> {
-        self.operations.push(RecordedSqlAdminOperation {
-            engine,
-            database: database.to_string(),
-            statement: drop_database_statement(engine, database)?,
-        });
-
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-pub(crate) async fn ensure_database_allocation_for_test(
-    database: &mut Database,
-    admin: &mut RecordingSqlAdmin,
-    request: SqlAllocationRequest<'_>,
-) -> Result<(), DaemonError> {
-    let allocation = desired_database_allocation(database, request)?;
-
-    admin
-        .create_database_if_missing(request.engine, &allocation.generated_name)
-        .await?;
-
-    mark_database_allocation_ready(database, request, allocation)
-}
-
-fn desired_database_allocation(
-    database: &Database,
-    request: SqlAllocationRequest<'_>,
-) -> Result<ResourceAllocationRecord, DaemonError> {
-    let allocation = database
-        .resource_allocations(request.project_id, request.resource_name)?
-        .into_iter()
-        .find(|allocation| {
-            allocation.track == request.track
-                && allocation.allocation_name == request.allocation_name
-        })
-        .ok_or_else(|| StateError::ResourceAllocationNotFound {
-            project_id: request.project_id.to_string(),
-            resource: request.resource_name.to_string(),
-            allocation: request.allocation_name.to_string(),
-        })?;
-
-    Ok(allocation)
-}
-
-fn mark_database_allocation_ready(
-    database: &mut Database,
-    request: SqlAllocationRequest<'_>,
-    allocation: ResourceAllocationRecord,
-) -> Result<(), DaemonError> {
-    let env = sql_env(
-        request.engine,
-        request.port,
-        Some(&allocation.generated_name),
-    );
-
-    match allocation.status {
-        ResourceAllocationStatus::Desired => {
-            database.mark_resource_allocation_ready(
-                request.project_id,
-                request.resource_name,
-                request.track,
-                request.allocation_name,
-                &env,
-            )?;
-        }
-        ResourceAllocationStatus::Ready if allocation.env != env => {
-            database.record_resource_allocation_env_context(
-                request.project_id,
-                request.resource_name,
-                request.track,
-                request.allocation_name,
-                &env,
-            )?;
-        }
-        _ => {}
-    }
-
     Ok(())
 }
 
@@ -291,7 +178,10 @@ pub(crate) fn postgres_options(port: u16) -> PgConnectOptions {
         .application_name("pv")
 }
 
-fn create_database_statement(engine: SqlEngine, database: &str) -> Result<String, DaemonError> {
+pub(super) fn create_database_statement(
+    engine: SqlEngine,
+    database: &str,
+) -> Result<String, DaemonError> {
     let identifier = quote_database_identifier(engine, database)?;
     let statement = match engine {
         SqlEngine::Mysql => format!("CREATE DATABASE IF NOT EXISTS {identifier}"),
@@ -301,7 +191,10 @@ fn create_database_statement(engine: SqlEngine, database: &str) -> Result<String
     Ok(statement)
 }
 
-fn drop_database_statement(engine: SqlEngine, database: &str) -> Result<String, DaemonError> {
+pub(super) fn drop_database_statement(
+    engine: SqlEngine,
+    database: &str,
+) -> Result<String, DaemonError> {
     let identifier = quote_database_identifier(engine, database)?;
     let statement = match engine {
         SqlEngine::Mysql => format!("DROP DATABASE IF EXISTS {identifier}"),
@@ -319,10 +212,6 @@ fn quote_database_identifier(engine: SqlEngine, identifier: &str) -> Result<Stri
         SqlEngine::Postgres => '"',
     };
 
-    quote_ascii_identifier(identifier, quote)
-}
-
-fn quote_ascii_identifier(identifier: &str, quote: char) -> Result<String, DaemonError> {
     if identifier.is_empty()
         || !identifier
             .bytes()
@@ -333,10 +222,44 @@ fn quote_ascii_identifier(identifier: &str, quote: char) -> Result<String, Daemo
         });
     }
 
-    let mut quoted = String::with_capacity(identifier.len() + 2);
-    quoted.push(quote);
-    quoted.push_str(identifier);
-    quoted.push(quote);
+    Ok(format!("{quote}{identifier}{quote}"))
+}
 
-    Ok(quoted)
+#[cfg(test)]
+mod tests {
+    use super::{SqlEngine, create_database_if_missing, postgres_options};
+    use crate::{DaemonError, test_host::run_test_with_env};
+    use anyhow::Result;
+    use sqlx::postgres::PgSslMode;
+
+    #[test]
+    fn postgres_admin_options_ignore_ambient_ssl_env() -> Result<()> {
+        run_test_with_env(
+            "managed_resources::sql::tests::postgres_options_inner",
+            [
+                ("PGSSLMODE", "require"),
+                ("PGSSLROOTCERT", "/tmp/hostile-root.pem"),
+                ("PGSSLCERT", "/tmp/hostile-client.pem"),
+                ("PGSSLKEY", "/tmp/hostile-client.key"),
+                ("PGAPPNAME", "hostile-app"),
+            ],
+        )
+    }
+
+    #[test]
+    #[ignore = "run by the parent with a controlled PostgreSQL environment"]
+    fn postgres_options_inner() {
+        let options = postgres_options(5432);
+
+        assert!(matches!(options.get_ssl_mode(), PgSslMode::Disable));
+        assert_eq!(options.get_application_name(), Some("pv"));
+    }
+
+    #[tokio::test]
+    async fn rejects_unsafe_database_identifier_before_connecting() {
+        let result = create_database_if_missing(SqlEngine::Mysql, 3306, "bad-name").await;
+        assert!(
+            matches!(result, Err(DaemonError::InvalidSqlIdentifier { identifier }) if identifier == "bad-name")
+        );
+    }
 }

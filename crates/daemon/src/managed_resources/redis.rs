@@ -2,9 +2,7 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use camino::Utf8Path;
-use state::{
-    Database, EnvContextValues, PvPaths, ResourceAllocationRecord, ResourceAllocationStatus,
-};
+use state::{Database, EnvContextValues, PvPaths, ResourceAllocationRecord};
 
 use crate::managed_resources::{
     ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext,
@@ -100,27 +98,7 @@ set-proc-title no
 
         for allocation in allocations {
             let env = redis_env(port, Some(&allocation.generated_name));
-            match allocation.status {
-                ResourceAllocationStatus::Desired => {
-                    database.mark_resource_allocation_ready(
-                        &allocation.project_id,
-                        &allocation.resource_name,
-                        &allocation.track,
-                        &allocation.allocation_name,
-                        &env,
-                    )?;
-                }
-                ResourceAllocationStatus::Ready if allocation.env != env => {
-                    database.record_resource_allocation_env_context(
-                        &allocation.project_id,
-                        &allocation.resource_name,
-                        &allocation.track,
-                        &allocation.allocation_name,
-                        &env,
-                    )?;
-                }
-                _ => {}
-            }
+            database.reconcile_allocation_env(allocation, &env)?;
         }
 
         Ok(())

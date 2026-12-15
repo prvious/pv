@@ -1603,72 +1603,41 @@ fn resource_allocation_ready_requires_desired_track() -> Result<()> {
     let mut database = Database::open(&paths)?;
     let project = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
 
-    let desired = database.replace_project_resource_allocations(
-        &project.id,
-        "mysql",
-        "8.0",
-        &[ResourceAllocationInput::new("app-db", "acme_test_app_db")],
-    )?;
-    let wrong_track = database.mark_resource_allocation_ready(
-        &project.id,
-        "mysql",
-        "8.4",
-        "app-db",
-        &env_context(&[("database", "acme_test_app_db")]),
-    );
-    let ready = database.mark_resource_allocation_ready(
-        &project.id,
-        "mysql",
-        "8.0",
-        "app-db",
-        &env_context(&[("database", "acme_test_app_db")]),
-    )?;
-    let already_ready = database.mark_resource_allocation_ready(
-        &project.id,
-        "mysql",
-        "8.0",
-        "app-db",
-        &env_context(&[("database", "acme_test_app_db")]),
-    );
-    let switched = database.replace_project_resource_allocations(
-        &project.id,
-        "mysql",
-        "8.4",
-        &[ResourceAllocationInput::new("app-db", "acme_test_app_db")],
-    )?;
-    let stale_track = database.mark_resource_allocation_ready(
-        &project.id,
-        "mysql",
-        "8.0",
-        "app-db",
-        &env_context(&[("database", "acme_test_app_db")]),
-    );
+    let allocation = [ResourceAllocationInput::new("app-db", "acme_test_app_db")];
+    let mark_ready = |database: &mut Database, track: &str| {
+        database.mark_resource_allocation_ready(
+            &project.id,
+            "mysql",
+            track,
+            "app-db",
+            &env_context(&[("database", "acme_test_app_db")]),
+        )
+    };
+    let desired =
+        database.replace_project_resource_allocations(&project.id, "mysql", "8.0", &allocation)?;
+    let wrong_track = mark_ready(&mut database, "8.4");
+    let ready = mark_ready(&mut database, "8.0")?;
+    let already_ready = mark_ready(&mut database, "8.0");
+    let switched =
+        database.replace_project_resource_allocations(&project.id, "mysql", "8.4", &allocation)?;
+    let stale_track = mark_ready(&mut database, "8.0");
+    let stale_refresh =
+        database.reconcile_allocation_env(&ready, &env_context(&[("port", "3307")]));
     let removed =
         database.replace_project_resource_allocations(&project.id, "mysql", "8.4", &[])?;
-    let inactive = database.mark_resource_allocation_ready(
-        &project.id,
-        "mysql",
-        "8.4",
-        "app-db",
-        &env_context(&[("database", "acme_test_app_db")]),
-    );
+    let inactive = mark_ready(&mut database, "8.4");
 
-    assert!(matches!(
-        wrong_track,
-        Err(StateError::ResourceAllocationNotDesired { track, .. }) if track == "8.4"
-    ));
-    assert!(matches!(
-        already_ready,
-        Err(StateError::ResourceAllocationNotDesired { track, .. }) if track == "8.0"
-    ));
-    assert!(matches!(
-        stale_track,
-        Err(StateError::ResourceAllocationNotDesired { track, .. }) if track == "8.0"
-    ));
-    assert!(matches!(
-        inactive,
-        Err(StateError::ResourceAllocationNotDesired { track, .. }) if track == "8.4"
-    ));
+    for (error, expected_track) in [
+        (wrong_track.unwrap_err(), "8.4"),
+        (already_ready.unwrap_err(), "8.0"),
+        (stale_track.unwrap_err(), "8.0"),
+        (stale_refresh.unwrap_err(), "8.0"),
+        (inactive.unwrap_err(), "8.4"),
+    ] {
+        assert!(
+            matches!(error, StateError::ResourceAllocationNotDesired { track, .. } if track == expected_track)
+        );
+    }
 
     with_normalized_timestamps(|| {
         assert_debug_snapshot!((desired, ready, switched, removed));
@@ -3055,23 +3024,20 @@ fn port_allocator_persists_reuses_avoids_collisions_and_releases_assignments() -
     let assigned_mysql = database.assign_port(mysql.clone(), |port| port != 3306)?;
     let reused_mysql = database.assign_port(mysql.clone(), |port| port == assigned_mysql.port)?;
     let assigned_redis = database.assign_port(redis, |_port| true)?;
-    let released_mysql = database.release_port(PortOwner::Resource {
-        name: "mysql".to_string(),
-        track: "8.4".to_string(),
-        port: "default".to_string(),
-    })?;
+    let released_mysql = database.release_port(assigned_mysql.owner.clone())?;
     let reassigned_mysql = database.assign_port(mysql, |port| port != 3306)?;
     let smtp = PortRequest::resource_port("mailpit", "1.0", "smtp", 1025, 45000, 45009);
     let dashboard = PortRequest::resource_port("mailpit", "1.0", "dashboard", 8025, 45000, 45009);
 
     let assigned_smtp = database.assign_port(smtp.clone(), |_port| true)?;
-    let assigned_dashboard = database.assign_port(dashboard.clone(), |_port| true)?;
+    assert!(matches!(
+        database.assign_port(dashboard.clone(), |_| false),
+        Err(StateError::NoAvailablePort { name, attempts: 11, .. })
+            if name == r#"resource "mailpit" track "1.0" port "dashboard""#
+    ));
+    let assigned_dashboard = database.assign_port(dashboard, |_port| true)?;
     let reused_smtp = database.assign_port(smtp, |_port| true)?;
-    let released_dashboard = database.release_port(PortOwner::Resource {
-        name: "mailpit".to_string(),
-        track: "1.0".to_string(),
-        port: "dashboard".to_string(),
-    })?;
+    let released_dashboard = database.release_port(assigned_dashboard.owner.clone())?;
 
     with_normalized_timestamps(|| {
         assert_debug_snapshot!((
@@ -3179,6 +3145,11 @@ fn php_worker_port_allocator_persists_one_port_per_track() -> Result<()> {
     drop(database);
     let mut reopened = Database::open(&paths)?;
     let reused_php84_after_reopen = reopened.assign_php_worker_port("8.4", |_port| false)?;
+    let exhausted = reopened.assign_php_worker_port("8.5", |_| false);
+    assert!(matches!(
+        exhausted,
+        Err(StateError::NoAvailablePort { name, attempts: 4000, .. }) if name == r#"php worker "8.5""#
+    ));
 
     assert_eq!(
         assigned_php84.owner,

@@ -7,61 +7,52 @@ expression: snapshot
         (
             "unavailable",
             [
-                RecordedSqlAdminOperation {
-                    engine: Mysql,
-                    database: "mysql",
-                    statement: "SELECT 1 FROM mysql.time_zone_name LIMIT 1",
-                },
-                RecordedSqlAdminOperation {
-                    engine: Mysql,
-                    database: "mysql",
-                    statement: "<tempdir>/home/.pv/resources/mysql/8.0/releases/8.0.35-pv1/bin/mysql_tzinfo_to_sql /usr/share/zoneinfo",
-                },
-                RecordedSqlAdminOperation {
-                    engine: Mysql,
-                    database: "project_app_db",
-                    statement: "CREATE DATABASE IF NOT EXISTS `project_app_db`",
-                },
+                (
+                    "mysql",
+                    "SELECT 1 FROM mysql.time_zone_name LIMIT 1",
+                ),
+                (
+                    "mysql",
+                    "<tempdir>/home/.pv/resources/mysql/8.0/releases/8.0.35-pv1/bin/mysql_tzinfo_to_sql /usr/share/zoneinfo",
+                ),
+                (
+                    "project_app_db",
+                    "CREATE DATABASE IF NOT EXISTS `project_app_db`",
+                ),
             ],
         ),
         (
             "empty",
             [
-                RecordedSqlAdminOperation {
-                    engine: Mysql,
-                    database: "mysql",
-                    statement: "SELECT 1 FROM mysql.time_zone_name LIMIT 1",
-                },
-                RecordedSqlAdminOperation {
-                    engine: Mysql,
-                    database: "mysql",
-                    statement: "<tempdir>/home/.pv/resources/mysql/8.0/releases/8.0.35-pv1/bin/mysql_tzinfo_to_sql /usr/share/zoneinfo",
-                },
-                RecordedSqlAdminOperation {
-                    engine: Mysql,
-                    database: "mysql",
-                    statement: "SELECT 1 FROM mysql.time_zone_name LIMIT 1",
-                },
-                RecordedSqlAdminOperation {
-                    engine: Mysql,
-                    database: "project_app_db",
-                    statement: "CREATE DATABASE IF NOT EXISTS `project_app_db`",
-                },
+                (
+                    "mysql",
+                    "SELECT 1 FROM mysql.time_zone_name LIMIT 1",
+                ),
+                (
+                    "mysql",
+                    "<tempdir>/home/.pv/resources/mysql/8.0/releases/8.0.35-pv1/bin/mysql_tzinfo_to_sql /usr/share/zoneinfo",
+                ),
+                (
+                    "mysql",
+                    "SELECT 1 FROM mysql.time_zone_name LIMIT 1",
+                ),
+                (
+                    "project_app_db",
+                    "CREATE DATABASE IF NOT EXISTS `project_app_db`",
+                ),
             ],
         ),
         (
             "populated",
             [
-                RecordedSqlAdminOperation {
-                    engine: Mysql,
-                    database: "mysql",
-                    statement: "SELECT 1 FROM mysql.time_zone_name LIMIT 1",
-                },
-                RecordedSqlAdminOperation {
-                    engine: Mysql,
-                    database: "project_app_db",
-                    statement: "CREATE DATABASE IF NOT EXISTS `project_app_db`",
-                },
+                (
+                    "mysql",
+                    "SELECT 1 FROM mysql.time_zone_name LIMIT 1",
+                ),
+                (
+                    "project_app_db",
+                    "CREATE DATABASE IF NOT EXISTS `project_app_db`",
+                ),
             ],
         ),
     ],
