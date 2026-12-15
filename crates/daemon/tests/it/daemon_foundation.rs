@@ -688,15 +688,9 @@ async fn only_the_gateway_inherits_the_listeners_and_serves_them_through_reloads
         gateway_guard.shutdown_daemon().await?;
         Database::open(&paths)?.unlink_project(&second.id)?;
         gateway_guard.start_gateway(host, "job_000003").await?;
-        daemon::wait_for_readiness(
-            daemon::gateway::gateway_readiness_check(
-                http_port,
-                https_port,
-                &paths.ca_certificate(),
-            ),
-            &RUNTIME_READINESS,
-        )
-        .await?;
+        daemon::gateway::gateway_readiness_check(http_port, https_port, &paths.ca_certificate())
+            .wait(&RUNTIME_READINESS)
+            .await?;
         let reloaded_pid = recorded_runtime_pid(&paths.gateway_runtime_metadata())?;
 
         Ok::<_, anyhow::Error>((started_pid, reloaded_pid))
@@ -1129,14 +1123,12 @@ fn fake_ran_after_hold(fake: &InstalledFake) -> Result<bool> {
 
 async fn wait_for_gateway_health(host: &HostIntegration) -> Result<()> {
     let (http_port, _https_port) = host.gateway_listeners.ports();
-    daemon::wait_for_readiness(
-        daemon::ReadinessCheck::Http {
-            host: "127.0.0.1".to_owned(),
-            port: http_port,
-            path: "/__pv/health".to_owned(),
-        },
-        &RUNTIME_READINESS,
-    )
+    daemon::ReadinessCheck::Http {
+        host: "127.0.0.1".to_owned(),
+        port: http_port,
+        path: "/__pv/health".to_owned(),
+    }
+    .wait(&RUNTIME_READINESS)
     .await?;
     Ok(())
 }
@@ -1148,13 +1140,11 @@ async fn wait_for_seeded_worker(paths: &PvPaths, php_track: &str, port: u16) -> 
         daemon::supervisor::adopt_recorded(paths, &paths.worker_runtime_metadata(php_track))?
             .context("seeded FrankenPHP runtime was not adoptable")?
             .pid();
-    daemon::wait_for_readiness(
-        daemon::ReadinessCheck::Tcp {
-            host: Ipv4Addr::LOCALHOST.to_string(),
-            port,
-        },
-        &RUNTIME_READINESS,
-    )
+    daemon::ReadinessCheck::Tcp {
+        host: Ipv4Addr::LOCALHOST.to_string(),
+        port,
+    }
+    .wait(&RUNTIME_READINESS)
     .await?;
     let published_pid =
         daemon::supervisor::adopt_recorded(paths, &paths.worker_runtime_metadata(php_track))?

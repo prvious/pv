@@ -46,8 +46,8 @@ use crate::structured_log::{
 };
 use crate::supervisor::{
     ManagedProcess, READINESS_PROBE_TIMEOUT, RUNTIME_READINESS_CONCURRENCY_LIMIT,
-    RecordedConfigFingerprint, probe_readiness_once, runtime_exited_before_readiness_error,
-    wait_for_readiness_while, wait_for_started_runtime_readiness,
+    RecordedConfigFingerprint, runtime_exited_before_readiness_error,
+    wait_for_started_runtime_readiness,
 };
 use crate::{
     CaddyAdminError, CaddyAdminOperation, DaemonError, GatewayListenerHolder, ProcessSpec,
@@ -198,14 +198,7 @@ pub async fn reconcile_project_gateway_runtimes(
     }
     if !target_active_impact.gateway_required {
         let readiness = gateway_readiness_plan(paths, listeners.source());
-        if !matches!(
-            clock::timeout(
-                &READINESS_PROBE_TIMEOUT,
-                probe_readiness_once(&readiness.check)
-            )
-            .await,
-            Ok(Ok(()))
-        ) {
+        if !readiness.check.is_ready(&READINESS_PROBE_TIMEOUT).await {
             return Ok(ProjectGatewayReconciliationOutcome::PromoteSystem);
         }
         record_runtime_reconciled(paths, RuntimeSubject::Gateway)?;
@@ -2054,14 +2047,7 @@ async fn reconcile_unchanged_runtime(
         return Ok(false);
     }
 
-    if !matches!(
-        clock::timeout(
-            &READINESS_PROBE_TIMEOUT,
-            probe_readiness_once(&readiness.check)
-        )
-        .await,
-        Ok(Ok(()))
-    ) {
+    if !readiness.check.is_ready(&READINESS_PROBE_TIMEOUT).await {
         return Ok(false);
     }
 
@@ -2200,14 +2186,15 @@ async fn reload_runtime(
 
     // Caddy ignores an identical /load. If the accepted config is unready, preserve the
     // pending marker so the next reconciliation replaces this runtime.
-    wait_for_readiness_while(
-        &readiness.check,
-        &RUNTIME_RELOAD_READINESS_TIMEOUT,
-        || verify_runtime_ownership(paths, spec),
-        |check| format!("{check:?}"),
-    )
-    .await
-    .map_err(PreservePending)?;
+    readiness
+        .check
+        .wait_while(
+            &RUNTIME_RELOAD_READINESS_TIMEOUT,
+            || verify_runtime_ownership(paths, spec),
+            |check| format!("{check:?}"),
+        )
+        .await
+        .map_err(PreservePending)?;
     verify_runtime_ownership(paths, spec).map_err(PreservePending)?;
     record_applied_runtime_config(paths, spec, desired_fingerprint)
 }
@@ -2287,8 +2274,7 @@ async fn wait_for_fresh_runtime(
         OWNED_READINESS_POLL_INTERVAL,
     )
     .await?;
-    let service_readiness = wait_for_readiness_while(
-        &readiness.check,
+    let service_readiness = readiness.check.wait_while(
         &RUNTIME_START_READINESS_TIMEOUT,
         || verify_runtime_ownership(paths, spec),
         |check| format!("{check:?}"),
@@ -2401,14 +2387,7 @@ async fn foreign_listener_is_ready(readiness: &ReadinessCheck) -> bool {
         }
         readiness => readiness,
     };
-    matches!(
-        clock::timeout(
-            &FOREIGN_LISTENER_PROBE_TIMEOUT,
-            probe_readiness_once(readiness)
-        )
-        .await,
-        Ok(Ok(()))
-    )
+    readiness.is_ready(&FOREIGN_LISTENER_PROBE_TIMEOUT).await
 }
 
 fn record_runtime_readiness_diagnostics(

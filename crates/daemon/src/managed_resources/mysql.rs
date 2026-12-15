@@ -20,16 +20,6 @@ pub(super) fn build_process_spec(
     let run_dir = paths.run().join("resources");
     let socket_path = run_dir.join(format!("mysql-{}.sock", context.track));
     let init_file_path = run_dir.join(format!("mysql-{}.init.sql", context.track));
-    let config_path = paths.resource_runtime_config(&context.resource_name, &context.track);
-    let config = serde_json::json!({
-        "resource": context.resource_name,
-        "track": context.track,
-        "data_dir": context.data_dir.as_str(),
-        "mysql_port": mysql_port,
-        "socket": socket_path.as_str(),
-        "init_file": init_file_path.as_str(),
-    });
-
     state::fs::write_sensitive_file(
         &init_file_path,
         &format!(
@@ -38,11 +28,14 @@ pub(super) fn build_process_spec(
             sql::PASSWORD
         ),
     )?;
-    state::fs::write_sensitive_file(&config_path, &serde_json::to_string_pretty(&config)?)?;
 
-    context.process_spec(
+    context.json_process_spec(
         paths,
-        config_path,
+        [
+            ("mysql_port", mysql_port.into()),
+            ("socket", socket_path.as_str().into()),
+            ("init_file", init_file_path.as_str().into()),
+        ],
         vec![
             "--no-defaults".to_string(),
             "--datadir".to_string(),

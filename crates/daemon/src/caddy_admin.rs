@@ -174,7 +174,7 @@ pub async fn load_caddyfile(
 pub async fn wait_until_ready(endpoint: &Utf8Path, budget: &Limit) -> Result<(), CaddyAdminError> {
     poll_readiness(
         budget,
-        &CADDY_ADMIN_REQUEST_TIMEOUT,
+        Some(&CADDY_ADMIN_REQUEST_TIMEOUT),
         READINESS_POLL_INTERVAL,
         || Ok(()),
         || async {

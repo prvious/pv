@@ -21,7 +21,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use camino::Utf8PathBuf;
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
-use platform::clock::{self, Deadline, Limit};
+use platform::clock::{self, Limit};
 use platform::loopback_tcp_port_available;
 use protocol::ManagedResourceUpdateCheck as ProtocolUpdateCheck;
 use resources::{
@@ -41,7 +41,7 @@ use crate::supervisor::{
     RUNTIME_READINESS_CONCURRENCY_LIMIT, runtime_exited_before_readiness_error,
     wait_for_started_runtime_readiness,
 };
-use crate::{DaemonError, ProcessSpec, ReadinessCheck, supervisor, wait_for_readiness};
+use crate::{DaemonError, ProcessSpec, ReadinessCheck, supervisor};
 
 const RESOURCE_HOST: &str = "127.0.0.1";
 /// Give a newly started database time to replay its logs before we stop it for failing readiness.
@@ -50,7 +50,6 @@ pub(crate) const RESOURCE_STARTUP_TIMEOUT: Limit =
 /// Adoption and checks of an already running resource use the shorter budget.
 pub(crate) const RESOURCE_READINESS_TIMEOUT: Limit =
     Limit::new("resource readiness", Duration::from_secs(15));
-const ASYNC_READINESS_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const RESOURCE_STOP_GRACE_PERIOD: Duration = Duration::from_secs(10);
 const RESOURCE_PROCESS_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const RESOURCE_START_ATTEMPTS: usize = 10;
@@ -97,6 +96,23 @@ impl ManagedResourceRuntimeContext {
         Ok(self.artifact_path.join(descriptor.executable))
     }
 
+    fn json_process_spec(
+        &self,
+        paths: &PvPaths,
+        settings: impl IntoIterator<Item = (&'static str, serde_json::Value)>,
+        arguments: Vec<String>,
+    ) -> Result<ProcessSpec, DaemonError> {
+        let mut config = BTreeMap::from([
+            ("resource", self.resource_name.as_str().into()),
+            ("track", self.track.as_str().into()),
+            ("data_dir", self.data_dir.as_str().into()),
+        ]);
+        config.extend(settings);
+        let config_path = paths.resource_runtime_config(&self.resource_name, &self.track);
+        state::fs::write_sensitive_file(&config_path, &serde_json::to_string_pretty(&config)?)?;
+        self.process_spec(paths, config_path, arguments)
+    }
+
     fn process_spec(
         &self,
         paths: &PvPaths,
@@ -115,66 +131,6 @@ impl ManagedResourceRuntimeContext {
             resource_name: self.resource_name.clone(),
             track: self.track.clone(),
         })
-    }
-}
-
-pub(crate) enum ManagedResourceReadiness {
-    TcpHttp(ReadinessCheck),
-    Async {
-        name: String,
-        check: Box<dyn Fn() -> BoxFuture<'static, Result<(), DaemonError>> + Send + Sync>,
-    },
-}
-
-impl ManagedResourceReadiness {
-    pub(crate) fn async_check(
-        name: impl Into<String>,
-        check: impl Fn() -> BoxFuture<'static, Result<(), DaemonError>> + Send + Sync + 'static,
-    ) -> Self {
-        Self::Async {
-            name: name.into(),
-            check: Box::new(check),
-        }
-    }
-
-    pub(crate) async fn probe_once(&self) -> Result<(), DaemonError> {
-        match self {
-            Self::TcpHttp(check) => supervisor::probe_readiness_once(check).await,
-            Self::Async { check, .. } => check().await,
-        }
-    }
-
-    async fn wait(self, budget: &Limit) -> Result<(), DaemonError> {
-        let (name, check) = match self {
-            Self::TcpHttp(check) => return wait_for_readiness(check, budget).await,
-            Self::Async { name, check } => (name, check),
-        };
-        let deadline = Deadline::after(budget);
-
-        // Check at least once, even when the budget passed before the first check could start.
-        let last_error = loop {
-            let error = match deadline.timeout(budget, check()).await {
-                Ok(Ok(())) => return Ok(()),
-                Ok(Err(error)) => error.to_string(),
-                Err(elapsed) => break elapsed.to_string(),
-            };
-            clock::poll(ASYNC_READINESS_POLL_INTERVAL).await;
-            if deadline.is_expired() {
-                break error;
-            }
-        };
-
-        Err(DaemonError::ReadinessTimedOut {
-            check: format!("async:{name}"),
-            timeout_ms: budget.duration().as_millis(),
-            last_error: Some(last_error),
-        })
-    }
-}
-
-impl From<ReadinessCheck> for ManagedResourceReadiness {
-    fn from(check: ReadinessCheck) -> Self {
-        Self::TcpHttp(check)
     }
 }
 
@@ -202,7 +158,7 @@ pub(crate) trait ManagedResourceRuntimeAdapter: Send + Sync {
     fn readiness(
         &self,
         context: &ManagedResourceRuntimeContext,
-    ) -> Result<ManagedResourceReadiness, DaemonError>;
+    ) -> Result<ReadinessCheck, DaemonError>;
 
     fn resource_env(
         &self,
@@ -316,7 +272,7 @@ impl RuntimeCatalog {
         paths: &PvPaths,
         track: &ManagedResourceTrackRecord,
         assignments: &[PortAssignment],
-    ) -> Result<Option<ManagedResourceReadiness>, DaemonError> {
+    ) -> Result<Option<ReadinessCheck>, DaemonError> {
         let Some(adapter) = self.adapter(&track.resource_name) else {
             return Ok(None);
         };
@@ -1377,7 +1333,7 @@ async fn ports_occupied_without_recorded_runtime(
 async fn start_or_adopt_runtime(
     paths: &PvPaths,
     spec: ProcessSpec,
-    readiness: ManagedResourceReadiness,
+    readiness: ReadinessCheck,
     prepare: Option<BoxFuture<'_, Result<(), DaemonError>>>,
 ) -> Result<impl Future<Output = Result<(), DaemonError>> + use<>, DaemonError> {
     let process = if supervisor::verify_ownership(paths, &spec)?.is_some() {
@@ -1386,8 +1342,9 @@ async fn start_or_adopt_runtime(
         // Whatever monitor the subject still has, including one a cancelled start left with no record.
         if supervisor::stop_subject(paths, &spec.metadata_path).await? {
             state::fs::remove_file_if_exists(&spec.metadata_path)?;
-        } else if let ManagedResourceReadiness::TcpHttp(check) = &readiness
-            && supervisor::probe_readiness_once(check).await.is_ok()
+        } else if !matches!(&readiness, ReadinessCheck::Admin(_))
+            // A listener PV hasn't started or adopted must never receive an admin probe.
+            && readiness.probe_once().await.is_ok()
         {
             return Err(DaemonError::NonPvManagedResourceRuntimeListener { name: spec.name });
         }

@@ -13,11 +13,11 @@ use std::time::Duration;
 
 use crate::artifact_fixture::{TestArtifact, seed_mailpit_ports, seed_release};
 use crate::{
-    DaemonError, ProcessSpec,
+    DaemonError, ProcessSpec, ReadinessCheck,
     jobs::tests::{background_job, download_progress, reconcile_project_env},
     managed_resources::{
-        ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext,
-        RESOURCE_READINESS_TIMEOUT, RESOURCE_STARTUP_TIMEOUT, RuntimeCatalog,
+        ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_READINESS_TIMEOUT,
+        RESOURCE_STARTUP_TIMEOUT, RuntimeCatalog,
         mysql_tests::{RecordingMysqlAdmin, seed_mysql_fixture_artifact},
         reconcile_persisted_resource_track,
         redis::RedisRuntimeAdapter,
@@ -186,45 +186,60 @@ struct RuntimeFilePresence {
 }
 
 #[tokio::test]
-async fn postgres_reconciliation_creates_database_allocation_and_renders_env() -> Result<()> {
+async fn postgres_allocates_a_database_and_restarts_a_stopped_track_to_clean_it_up() -> Result<()> {
     let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-    let (project, _, port) = postgres_fixture(&paths, tempdir.path())?;
-
-    reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
-    let snapshot = {
-        let database = Database::open(&paths)?;
-
-        (
-            read_dotenv(&project)?,
-            database.managed_resource_track("postgres", POSTGRES_TRACK)?,
-            database.assigned_ports()?,
-            database.resource_allocations(&project.id, "postgres")?,
-            database.runtime_observed_states()?,
-        )
-    };
-
-    let settings = runtime_settings(tempdir.path(), &[(port, "<postgres_port>")]);
-    settings.bind(|| assert_debug_snapshot!(snapshot));
-    let data_config = state::fs::read_to_string(
-        &paths
-            .resource_data_dir("postgres", POSTGRES_TRACK)
-            .join("postgresql.conf"),
-    )?;
+    let (project, fake, port) = postgres_fixture(&paths, tempdir.path())?;
+    let catalog = RuntimeCatalog::production()?;
+    reconcile_project_env(&paths, &project.id, &catalog).await?;
+    let mut database = Database::open(&paths)?;
+    let snapshot = (
+        read_dotenv(&project)?,
+        database.managed_resource_track("postgres", POSTGRES_TRACK)?,
+        database.assigned_ports()?,
+        database.resource_allocations(&project.id, "postgres")?,
+        database.runtime_observed_states()?,
+    );
+    let data_dir = paths.resource_data_dir("postgres", POSTGRES_TRACK);
     let runtime_config =
         state::fs::read_to_string(&paths.resource_runtime_config("postgres", POSTGRES_TRACK))?;
     let arguments = runtime_arguments(&paths, "postgres", POSTGRES_TRACK)?;
-
-    runtimes.cleanup().await?;
-
-    assert_eq!(data_config, runtime_config);
-    settings.bind(|| {
+    assert_eq!(
+        state::fs::read_to_string(&data_dir.join("postgresql.conf"))?,
+        runtime_config
+    );
+    runtime_settings(tempdir.path(), &[(port, "<postgres_port>")]).bind(|| {
+        assert_debug_snapshot!(
+            "postgres_reconciliation_creates_database_allocation_and_renders_env",
+            snapshot
+        );
         assert_debug_snapshot!(
             "postgres_reconciliation_writes_tcp_only_runtime_config",
             (runtime_config, arguments)
-        )
+        );
     });
 
-    Ok(())
+    // The fake keeps a file per database so the allocation survives the stop.
+    let database_file = data_dir.join("databases/project_app_db");
+    assert!(state::fs::path_entry_exists(&database_file)?);
+    database.remove_discovered_project(&project.id)?;
+    super::stop_undemanded_system_resource_runtimes(&paths, &catalog).await?;
+    assert!(state::fs::path_entry_exists(&database_file)?);
+    reserve_postgres_port(&paths)?;
+    super::clean_up_removed_allocations(&paths, &catalog).await?;
+
+    assert_eq!(database.pending_cleanups()?, []);
+    assert_eq!(
+        postgres_lifecycle(&fake)?,
+        ["started", "clean exit", "started", "clean exit"]
+    );
+    assert!(!state::fs::path_entry_exists(&database_file)?);
+    assert_runtime_status(
+        &database.runtime_observed_states()?,
+        "postgres",
+        POSTGRES_TRACK,
+        RuntimeObservedStatus::Stopped,
+    );
+    runtimes.cleanup().await
 }
 
 #[tokio::test]
@@ -268,17 +283,12 @@ async fn postgres_takeover_restarts_only_after_a_proven_stop() -> Result<()> {
         }
 
         let configs_after_takeover = state::fs::read_to_string(&data_config)?;
-        let metadata_after_takeover = state::fs::path_entry_exists(&metadata)?
-            .then(|| state::fs::read_to_string(&metadata))
-            .transpose()?;
+        let metadata_after_takeover = state::fs::read_optional_to_string(&metadata)?;
         let old_runtime_is_live = platform::process_group_has_live_members(original_pid)?;
-        let states = Database::open(&paths)?.runtime_observed_states()?;
-        let events = fake.events()?;
-        let starts = events
-            .iter()
-            .filter(|event| matches!(event.kind, EventKind::Started { .. }))
-            .count();
-        let ports_after_takeover = Database::open(&paths)?.assigned_ports()?;
+        let database = Database::open(&paths)?;
+        let states = database.runtime_observed_states()?;
+        let ports_after_takeover = database.assigned_ports()?;
+        let lifecycle = postgres_lifecycle(&fake)?;
         let mut shutdown_without_records = None;
         if hide_run_directory {
             // Clean up any replacement before returning the old monitor to its control path.
@@ -292,15 +302,6 @@ async fn postgres_takeover_restarts_only_after_a_proven_stop() -> Result<()> {
 
         if hidden_file.is_none() && !hide_run_directory {
             result?;
-            assert_eq!(starts, 2);
-            let lifecycle: Vec<_> = events
-                .iter()
-                .filter_map(|event| match event.kind {
-                    EventKind::Started { .. } => Some("started"),
-                    EventKind::Exit { code: 0 } => Some("clean exit"),
-                    _ => None,
-                })
-                .collect();
             assert_eq!(lifecycle, ["started", "clean exit", "started"]);
             assert!(!old_runtime_is_live);
             assert_eq!(configs_after_takeover, old_config);
@@ -312,7 +313,7 @@ async fn postgres_takeover_restarts_only_after_a_proven_stop() -> Result<()> {
             );
         } else {
             assert!(result.is_err());
-            assert_eq!(starts, 1);
+            assert_eq!(lifecycle, ["started"]);
             assert!(old_runtime_is_live);
             assert_eq!(configs_after_takeover, untouched_config);
             if hide_run_directory {
@@ -361,15 +362,13 @@ async fn postgres_reconciliation_starts_with_a_stale_cluster_lock() -> Result<()
         let mut replacement = RuntimeGuard::new(&paths)?;
         let result =
             reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await;
-        let events = fake.events();
         let cleanup = replacement.cleanup().await;
         result.with_context(|| format!("replacement shutdown result: {cleanup:?}"))?;
         cleanup?;
-        let starts = events?
-            .iter()
-            .filter(|event| matches!(event.kind, EventKind::Started { .. }))
-            .count();
-        assert_eq!(starts, 2);
+        assert_eq!(
+            postgres_lifecycle(&fake)?,
+            ["started", "clean exit", "started", "clean exit"]
+        );
 
         let archived = state::fs::read_dir_paths(&data_dir)?
             .into_iter()
@@ -403,36 +402,6 @@ fn write_postgres_lock(paths: &PvPaths, pid: u32, started_at: u64) -> Result<()>
         &data_dir.join("postmaster.pid"),
         &format!("{pid}\n{data_dir}\n{started_at}\n"),
     )
-}
-
-#[tokio::test]
-async fn cleanup_starts_a_stopped_track_to_drop_listed_databases_then_stops_it() -> Result<()> {
-    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-    let (project, _, _) = postgres_fixture(&paths, tempdir.path())?;
-    reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
-    // The fake keeps one file per database, so it survives the stop below as a real one would.
-    let database_file = paths
-        .resource_data_dir("postgres", POSTGRES_TRACK)
-        .join("databases/project_app_db");
-    let created = state::fs::path_entry_exists(&database_file)?;
-
-    // Git dropped the worktree, and the run stopped the Postgres no Project uses anymore.
-    Database::open(&paths)?.remove_discovered_project(&project.id)?;
-    super::stop_undemanded_system_resource_runtimes(&paths, &RuntimeCatalog::production()?).await?;
-    reserve_postgres_port(&paths)?;
-    super::clean_up_removed_allocations(&paths, &RuntimeCatalog::production()?).await?;
-    let database = Database::open(&paths)?;
-    let postgres_status = database
-        .runtime_observed_states()?
-        .into_iter()
-        .find(|state| state.subject == RuntimeSubject::resource("postgres", POSTGRES_TRACK))
-        .map(|state| state.status);
-
-    assert!(created);
-    assert_eq!(database.pending_cleanups()?, []);
-    assert!(!state::fs::path_entry_exists(&database_file)?);
-    assert_eq!(postgres_status, Some(RuntimeObservedStatus::Stopped));
-    runtimes.cleanup().await
 }
 
 #[tokio::test]
@@ -2499,6 +2468,19 @@ async fn reconcile_project_env_with_unready_postgres_runtime_catalog(
     Ok(())
 }
 
+fn postgres_lifecycle(fake: &InstalledFake) -> Result<Vec<&'static str>> {
+    Ok(fake
+        .events()?
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            EventKind::Started { .. } => Some("started"),
+            EventKind::Exit { code: 0 } => Some("clean exit"),
+            EventKind::Exit { .. } => Some("failed"),
+            _ => None,
+        })
+        .collect())
+}
+
 fn postgres_pid(paths: &PvPaths) -> Result<u32> {
     runtime_pid(&paths.resource_runtime_metadata("postgres", POSTGRES_TRACK))
 }
@@ -2883,23 +2865,20 @@ impl ManagedResourceRuntimeAdapter for Arc<ReadinessWaveGate> {
     fn readiness(
         &self,
         context: &ManagedResourceRuntimeContext,
-    ) -> Result<ManagedResourceReadiness, DaemonError> {
+    ) -> Result<ReadinessCheck, DaemonError> {
         let track = context.track.clone();
         let gate = Arc::clone(self);
-        Ok(ManagedResourceReadiness::async_check(
-            format!("mysql:{track}"),
-            move || {
-                let gate = Arc::clone(&gate);
-                let track = track.clone();
-                Box::pin(async move {
-                    gate.probe.pause().await;
-                    gate.result.pause().await;
-                    assert_eq!(gate.record_phase(&track, "ready"), Some("built"));
-                    gate.finished.add_permits(1);
-                    Ok(())
-                })
-            },
-        ))
+        Ok(ReadinessCheck::admin(format!("mysql:{track}"), move || {
+            let gate = Arc::clone(&gate);
+            let track = track.clone();
+            Box::pin(async move {
+                gate.probe.pause().await;
+                gate.result.pause().await;
+                assert_eq!(gate.record_phase(&track, "ready"), Some("built"));
+                gate.finished.add_permits(1);
+                Ok(())
+            })
+        }))
     }
 
     fn resource_env(

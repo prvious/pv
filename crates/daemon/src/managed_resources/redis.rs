@@ -4,8 +4,7 @@ use async_trait::async_trait;
 use state::{Database, EnvContextValues, PvPaths, ResourceAllocationRecord};
 
 use crate::managed_resources::{
-    ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext,
-    RESOURCE_HOST,
+    ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_HOST,
 };
 use crate::{DaemonError, ProcessSpec, ReadinessCheck};
 
@@ -65,12 +64,11 @@ set-proc-title no
     fn readiness(
         &self,
         context: &ManagedResourceRuntimeContext,
-    ) -> Result<ManagedResourceReadiness, DaemonError> {
+    ) -> Result<ReadinessCheck, DaemonError> {
         Ok(ReadinessCheck::RedisPing {
             host: RESOURCE_HOST.to_string(),
             port: context.required_port("redis")?,
-        }
-        .into())
+        })
     }
 
     fn resource_env(

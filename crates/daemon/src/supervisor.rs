@@ -5,6 +5,7 @@ use std::time::Duration;
 use std::{fmt, future::Future, io};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use futures_util::future::BoxFuture;
 use platform::clock::{self, Deadline, Limit};
 use rustix::process::{Pid, Signal, WaitOptions, kill_process, kill_process_group, waitpid};
 use rustls::pki_types::ServerName;
@@ -20,6 +21,7 @@ use crate::monitor::{
 };
 use crate::{DaemonError, structured_log};
 
+const ADMIN_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// The most one readiness probe may take before PV counts it as failed and probes again.
 pub const READINESS_PROBE_TIMEOUT: Limit = Limit::new("readiness probe", Duration::from_secs(1));
@@ -134,8 +136,21 @@ pub struct OwnedRuntime {
     desired_config_fingerprint: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminProbe {
+    name: String,
+    check: Box<dyn Fn() -> BoxFuture<'static, Result<(), DaemonError>> + Send + Sync>,
+}
+
+impl fmt::Debug for AdminProbe {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.name)
+    }
+}
+
+#[derive(Debug)]
 pub enum ReadinessCheck {
+    /// A resource admin operation can use the whole startup budget.
+    Admin(AdminProbe),
     Tcp {
         host: String,
         port: u16,
@@ -661,53 +676,29 @@ impl OwnedRuntime {
     }
 }
 
-pub async fn wait_for_readiness(check: ReadinessCheck, budget: &Limit) -> Result<(), DaemonError> {
-    wait_for_readiness_while(&check, budget, || Ok(()), ReadinessCheck::name).await
-}
-
-pub(crate) async fn wait_for_readiness_while(
-    check: &ReadinessCheck,
-    budget: &Limit,
-    before_probe: impl FnMut() -> Result<(), DaemonError>,
-    describe: impl FnOnce(&ReadinessCheck) -> String,
-) -> Result<(), DaemonError> {
-    poll_readiness(
-        budget,
-        &READINESS_PROBE_TIMEOUT,
-        READINESS_POLL_INTERVAL,
-        before_probe,
-        || async {
-            probe_readiness_once(check)
-                .await
-                .map_err(|error| error.to_string())
-        },
-        |last_error| DaemonError::ReadinessTimedOut {
-            check: describe(check),
-            timeout_ms: budget.duration().as_millis(),
-            last_error,
-        },
-    )
-    .await
-}
-
-/// Probe at least once. If the remaining budget cuts off a retry, keep the last completed error.
+/// Probe at least once. Bounded probes keep the last completed error if the budget
+/// cuts off a retry. A probe allowed the whole budget reports its own timeout.
 pub(crate) async fn poll_readiness<E, F: Future<Output = Result<(), String>>>(
     budget: &Limit,
-    probe_limit: &Limit,
+    probe_limit: Option<&Limit>,
     interval: Duration,
     mut before_probe: impl FnMut() -> Result<(), E>,
     mut probe: impl FnMut() -> F,
     timed_out: impl FnOnce(Option<String>) -> E,
 ) -> Result<(), E> {
     let deadline = Deadline::after(budget);
+    let limit = probe_limit.unwrap_or(budget);
     let mut last_error = None;
     loop {
         before_probe()?;
-        match deadline.timeout(probe_limit, probe()).await {
+        match deadline.timeout(limit, probe()).await {
             Ok(Ok(())) => return Ok(()),
             Ok(Err(error)) => {
                 last_error = Some(error);
                 clock::poll(interval).await;
+            }
+            Err(elapsed) if probe_limit.is_none() => {
+                return Err(timed_out(Some(elapsed.to_string())));
             }
             Err(elapsed) if last_error.is_none() || !deadline.is_expired() => {
                 last_error = Some(elapsed.to_string())
@@ -721,8 +712,48 @@ pub(crate) async fn poll_readiness<E, F: Future<Output = Result<(), String>>>(
 }
 
 impl ReadinessCheck {
+    pub(crate) fn admin(
+        name: impl Into<String>,
+        check: impl Fn() -> BoxFuture<'static, Result<(), DaemonError>> + Send + Sync + 'static,
+    ) -> Self {
+        Self::Admin(AdminProbe {
+            name: name.into(),
+            check: Box::new(check),
+        })
+    }
+
+    pub async fn wait(&self, budget: &Limit) -> Result<(), DaemonError> {
+        self.wait_while(budget, || Ok(()), Self::name).await
+    }
+
+    pub(crate) async fn wait_while(
+        &self,
+        budget: &Limit,
+        before_probe: impl FnMut() -> Result<(), DaemonError>,
+        describe: impl FnOnce(&Self) -> String,
+    ) -> Result<(), DaemonError> {
+        let (probe_limit, interval) = match self {
+            Self::Admin(_) => (None, ADMIN_POLL_INTERVAL),
+            _ => (Some(&READINESS_PROBE_TIMEOUT), READINESS_POLL_INTERVAL),
+        };
+        poll_readiness(
+            budget,
+            probe_limit,
+            interval,
+            before_probe,
+            || async { self.probe_once().await.map_err(|error| error.to_string()) },
+            |last_error| DaemonError::ReadinessTimedOut {
+                check: describe(self),
+                timeout_ms: budget.duration().as_millis(),
+                last_error,
+            },
+        )
+        .await
+    }
+
     fn name(&self) -> String {
         match self {
+            Self::Admin(probe) => format!("async:{}", probe.name),
             Self::Tcp { host, port } => format!("tcp:{host}:{port}"),
             Self::GatewayIdentity {
                 http_host,
@@ -748,73 +779,78 @@ impl ReadinessCheck {
             Self::Http { host, port, path } => format!("http:{host}:{port}{path}"),
         }
     }
-}
 
-pub(crate) async fn probe_readiness_once(check: &ReadinessCheck) -> Result<(), DaemonError> {
-    match check {
-        ReadinessCheck::Tcp { host, port } => check_tcp_once(host, *port).await,
-        ReadinessCheck::GatewayIdentity {
-            http_host,
-            http_port,
-            https_host,
-            https_port,
-            server_name,
-            path,
-            expected_body,
-            ca_certificate_path,
-        } => {
-            let http_stream = TcpStream::connect((http_host.as_str(), *http_port)).await?;
-            check_identity_response(http_stream, server_name, path, expected_body).await?;
-            let tcp_stream = TcpStream::connect((https_host.as_str(), *https_port)).await?;
-            let connector = TlsConnector::from(tls_client_config(ca_certificate_path)?);
-            let server_name_text = server_name.to_owned();
-            let tls_server_name =
-                ServerName::try_from(server_name_text.clone()).map_err(|error| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("invalid TLS server name `{server_name_text}`: {error}"),
-                    )
-                })?;
-            let tls_stream = connector.connect(tls_server_name, tcp_stream).await?;
+    pub(crate) async fn is_ready(&self, limit: &Limit) -> bool {
+        matches!(clock::timeout(limit, self.probe_once()).await, Ok(Ok(())))
+    }
 
-            check_identity_response(tls_stream, server_name, path, expected_body).await
-        }
-        ReadinessCheck::WorkerIdentity {
-            host,
-            port,
-            server_name,
-            path,
-            expected_body,
-        } => {
-            let stream = TcpStream::connect((host.as_str(), *port)).await?;
-            check_identity_response(stream, server_name, path, expected_body).await
-        }
-        ReadinessCheck::RedisPing { host, port } => {
-            let url = format!("redis://{host}:{port}/");
-            let client = redis::Client::open(url)?;
-            let mut connection = client.get_multiplexed_async_connection().await?;
-            let pong: String = redis::cmd("PING").query_async(&mut connection).await?;
-            if pong == "PONG" {
-                return Ok(());
+    pub(crate) async fn probe_once(&self) -> Result<(), DaemonError> {
+        match self {
+            Self::Admin(probe) => (probe.check)().await,
+            Self::Tcp { host, port } => check_tcp_once(host, *port).await,
+            Self::GatewayIdentity {
+                http_host,
+                http_port,
+                https_host,
+                https_port,
+                server_name,
+                path,
+                expected_body,
+                ca_certificate_path,
+            } => {
+                let http_stream = TcpStream::connect((http_host.as_str(), *http_port)).await?;
+                check_identity_response(http_stream, server_name, path, expected_body).await?;
+                let tcp_stream = TcpStream::connect((https_host.as_str(), *https_port)).await?;
+                let connector = TlsConnector::from(tls_client_config(ca_certificate_path)?);
+                let server_name_text = server_name.to_owned();
+                let tls_server_name =
+                    ServerName::try_from(server_name_text.clone()).map_err(|error| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("invalid TLS server name `{server_name_text}`: {error}"),
+                        )
+                    })?;
+                let tls_stream = connector.connect(tls_server_name, tcp_stream).await?;
+
+                check_identity_response(tls_stream, server_name, path, expected_body).await
             }
-
-            Err(DaemonError::DaemonRejected {
-                message: format!("Redis PING returned {pong}"),
-            })
-        }
-        ReadinessCheck::Http { host, port, path } => {
-            let mut stream = TcpStream::connect((host.as_str(), *port)).await?;
-            let request =
-                format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-            stream.write_all(request.as_bytes()).await?;
-
-            let mut response = [0_u8; 12];
-            let bytes = stream.read(&mut response).await?;
-            if http_status_is_success(&response, bytes) {
-                return Ok(());
+            Self::WorkerIdentity {
+                host,
+                port,
+                server_name,
+                path,
+                expected_body,
+            } => {
+                let stream = TcpStream::connect((host.as_str(), *port)).await?;
+                check_identity_response(stream, server_name, path, expected_body).await
             }
+            Self::RedisPing { host, port } => {
+                let url = format!("redis://{host}:{port}/");
+                let client = redis::Client::open(url)?;
+                let mut connection = client.get_multiplexed_async_connection().await?;
+                let pong: String = redis::cmd("PING").query_async(&mut connection).await?;
+                if pong == "PONG" {
+                    return Ok(());
+                }
 
-            Err(io::Error::other("HTTP readiness returned non-success status").into())
+                Err(DaemonError::DaemonRejected {
+                    message: format!("Redis PING returned {pong}"),
+                })
+            }
+            Self::Http { host, port, path } => {
+                let mut stream = TcpStream::connect((host.as_str(), *port)).await?;
+                let request =
+                    format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+                stream.write_all(request.as_bytes()).await?;
+
+                let mut response = [0_u8; 12];
+                let bytes = stream.read(&mut response).await?;
+                if http_status_is_success(&response, bytes) {
+                    return Ok(());
+                }
+
+                Err(io::Error::other("HTTP readiness returned non-success status").into())
+            }
         }
     }
 }

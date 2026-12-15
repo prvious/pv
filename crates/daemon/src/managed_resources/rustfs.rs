@@ -9,12 +9,11 @@ use aws_sdk_s3::{Client, Config};
 use aws_smithy_http_client::Builder as HttpClientBuilder;
 use state::{
     Database, EnvContextValues, PvPaths, ResourceAllocationRecord, ResourceAllocationStatus,
-    fs::{ensure_user_dir, write_sensitive_file},
+    fs::ensure_user_dir,
 };
 
 use crate::managed_resources::{
-    ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext,
-    RESOURCE_HOST,
+    ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_HOST,
 };
 use crate::{DaemonError, ProcessSpec, ReadinessCheck};
 
@@ -50,21 +49,13 @@ impl ManagedResourceRuntimeAdapter for RustfsRuntimeAdapter {
     ) -> Result<ProcessSpec, DaemonError> {
         let api_port = context.required_port("api")?;
         let console_port = context.required_port("console")?;
-        let config_path = paths.resource_runtime_config(&context.resource_name, &context.track);
-        let config = serde_json::json!({
-            "resource": context.resource_name,
-            "track": context.track,
-            "api_port": api_port,
-            "console_port": console_port,
-            "data_dir": context.data_dir.as_str(),
-        });
-
         ensure_user_dir(&context.data_dir)?;
-        write_sensitive_file(&config_path, &serde_json::to_string_pretty(&config)?)?;
-
-        let mut spec = context.process_spec(
+        let mut spec = context.json_process_spec(
             paths,
-            config_path,
+            [
+                ("api_port", api_port.into()),
+                ("console_port", console_port.into()),
+            ],
             vec![
                 "--address".to_string(),
                 format!("{RESOURCE_HOST}:{api_port}"),
@@ -80,13 +71,12 @@ impl ManagedResourceRuntimeAdapter for RustfsRuntimeAdapter {
     fn readiness(
         &self,
         context: &ManagedResourceRuntimeContext,
-    ) -> Result<ManagedResourceReadiness, DaemonError> {
+    ) -> Result<ReadinessCheck, DaemonError> {
         Ok(ReadinessCheck::Http {
             host: RESOURCE_HOST.to_string(),
             port: context.required_port("api")?,
             path: "/health".to_string(),
-        }
-        .into())
+        })
     }
 
     fn resource_env(

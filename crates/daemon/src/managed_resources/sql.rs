@@ -10,12 +10,11 @@ use sqlx::{Connection, MySqlConnection};
 use state::{Database, EnvContextValues, PvPaths, ResourceAllocationRecord, StateError};
 
 use super::{
-    ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext,
-    RESOURCE_HOST,
+    ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_HOST,
     mysql::{self, TimeZoneTables},
     postgres,
 };
-use crate::{DaemonError, ProcessSpec, structured_log};
+use crate::{DaemonError, ProcessSpec, ReadinessCheck, structured_log};
 
 const MYSQL_CONNECT_TIMEOUT: Limit = Limit::new("MySQL admin connection", Duration::from_secs(30));
 
@@ -247,14 +246,14 @@ impl<Admin: SqlAdmin> ManagedResourceRuntimeAdapter for SqlRuntimeAdapter<Admin>
     fn readiness(
         &self,
         context: &ManagedResourceRuntimeContext,
-    ) -> Result<ManagedResourceReadiness, DaemonError> {
+    ) -> Result<ReadinessCheck, DaemonError> {
         let admin = self.admin.clone();
         let port = context.required_port(self.resource_name())?;
         let name = match admin.engine() {
             SqlEngine::Mysql => "mysql-admin",
             SqlEngine::Postgres => "sql:postgres:admin",
         };
-        Ok(ManagedResourceReadiness::async_check(name, move || {
+        Ok(ReadinessCheck::admin(name, move || {
             Box::pin(admin.clone().ping_admin(port))
         }))
     }

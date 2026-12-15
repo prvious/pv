@@ -3,8 +3,7 @@ use std::collections::BTreeMap;
 use state::{EnvContextValues, PvPaths};
 
 use crate::managed_resources::{
-    ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext,
-    RESOURCE_HOST,
+    ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_HOST,
 };
 use crate::{DaemonError, ProcessSpec, ReadinessCheck};
 
@@ -29,31 +28,22 @@ impl ManagedResourceRuntimeAdapter for MailpitRuntimeAdapter {
         paths: &PvPaths,
         context: &ManagedResourceRuntimeContext,
     ) -> Result<ProcessSpec, DaemonError> {
-        let smtp_port = context.required_port("smtp")?;
-        let dashboard_port = context.required_port("dashboard")?;
-        let database_path = context.data_dir.join("mailpit.db");
-        let config_path = paths.resource_runtime_config(&context.resource_name, &context.track);
-        let config = serde_json::json!({
-            "resource": context.resource_name,
-            "track": context.track,
-            "smtp": format!("{RESOURCE_HOST}:{smtp_port}"),
-            "listen": format!("{RESOURCE_HOST}:{dashboard_port}"),
-            "data_dir": context.data_dir.as_str(),
-        });
-
+        let smtp = format!("{RESOURCE_HOST}:{}", context.required_port("smtp")?);
+        let listen = format!("{RESOURCE_HOST}:{}", context.required_port("dashboard")?);
         state::fs::ensure_user_dir(&context.data_dir)?;
-        state::fs::write_sensitive_file(&config_path, &serde_json::to_string_pretty(&config)?)?;
-
-        context.process_spec(
+        context.json_process_spec(
             paths,
-            config_path,
+            [
+                ("smtp", smtp.as_str().into()),
+                ("listen", listen.as_str().into()),
+            ],
             vec![
                 "--smtp".to_string(),
-                format!("{RESOURCE_HOST}:{smtp_port}"),
+                smtp,
                 "--listen".to_string(),
-                format!("{RESOURCE_HOST}:{dashboard_port}"),
+                listen,
                 "--database".to_string(),
-                database_path.to_string(),
+                context.data_dir.join("mailpit.db").to_string(),
                 "--disable-version-check".to_string(),
             ],
         )
@@ -62,13 +52,12 @@ impl ManagedResourceRuntimeAdapter for MailpitRuntimeAdapter {
     fn readiness(
         &self,
         context: &ManagedResourceRuntimeContext,
-    ) -> Result<ManagedResourceReadiness, DaemonError> {
+    ) -> Result<ReadinessCheck, DaemonError> {
         Ok(ReadinessCheck::Http {
             host: RESOURCE_HOST.to_string(),
             port: context.required_port("dashboard")?,
             path: "/".to_string(),
-        }
-        .into())
+        })
     }
 
     fn resource_env(

@@ -2,20 +2,21 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::host::{IDLE_SHELL_LOOP, process_spec, runtime_metadata, wait_for_process_exit};
+use crate::host::{
+    IDLE_SHELL_LOOP, RuntimeGuard, process_spec, runtime_metadata, wait_for_process_exit,
+};
 use anyhow::{Context, Result, anyhow};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use daemon::gateway::gateway_readiness_check;
 use daemon::{DaemonError, MonitorStop, StopSignal};
-use daemon::{
-    ProcessSpec, READINESS_PROBE_TIMEOUT, ReadinessCheck, supervisor, wait_for_readiness,
-};
+use daemon::{READINESS_PROBE_TIMEOUT, ReadinessCheck, supervisor};
 use insta::{Settings, assert_debug_snapshot};
 use platform::clock::{self, Limit, real};
 use pv_fake::Persona;
 use rustls::pki_types::PrivateKeyDer;
 use serde_json::json;
+use state::StateError;
 use state::testing::test_home;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -32,10 +33,10 @@ async fn tcp_readiness_succeeds_for_listening_ports_and_times_out() -> Result<()
         host: "127.0.0.1".into(),
         port: listener.local_addr()?.port(),
     };
-    wait_for_readiness(check.clone(), &READINESS).await?;
+    check.wait(&READINESS).await?;
     drop(listener);
     clock::install_fake_for_test().advance_when_waiting_in_background(&READINESS);
-    assert!(wait_for_readiness(check, &READINESS).await.is_err());
+    assert!(check.wait(&READINESS).await.is_err());
     Ok(())
 }
 
@@ -72,7 +73,7 @@ async fn readiness_timeout_reports_the_last_probe_failure() -> Result<()> {
             Ok::<_, anyhow::Error>(held)
         };
         let (result, held) = real::timeout(Duration::from_secs(5), async {
-            tokio::join!(wait_for_readiness(check, &READINESS), server)
+            tokio::join!(check.wait(&READINESS), server)
         })
         .await?;
         drop(held?);
@@ -109,7 +110,7 @@ async fn http_readiness_succeeds_immediately_or_after_one_probe_hangs() -> Resul
             respond(&listener, "200 OK").await
         };
         let (result, served) = real::timeout(Duration::from_secs(5), async {
-            tokio::join!(wait_for_readiness(check, &READINESS), server)
+            tokio::join!(check.wait(&READINESS), server)
         })
         .await?;
         served?;
@@ -161,19 +162,17 @@ async fn gateway_readiness_needs_the_identity_response_over_tls() -> Result<()> 
         }
         Ok::<_, std::io::Error>(())
     });
-    wait_for_readiness(
-        ReadinessCheck::GatewayIdentity {
-            http_host: "127.0.0.1".to_owned(),
-            http_port,
-            https_host: "127.0.0.1".to_owned(),
-            https_port,
-            server_name: "acme.test".to_owned(),
-            path: "/__pv/health".to_owned(),
-            expected_body: "ready".to_owned(),
-            ca_certificate_path,
-        },
-        &READINESS,
-    )
+    ReadinessCheck::GatewayIdentity {
+        http_host: "127.0.0.1".to_owned(),
+        http_port,
+        https_host: "127.0.0.1".to_owned(),
+        https_port,
+        server_name: "acme.test".to_owned(),
+        path: "/__pv/health".to_owned(),
+        expected_body: "ready".to_owned(),
+        ca_certificate_path,
+    }
+    .wait(&READINESS)
     .await?;
     real::timeout(Duration::from_secs(5), server).await???;
     Ok(())
@@ -189,11 +188,9 @@ async fn gateway_identity_readiness_rejects_generic_tcp_listeners() -> Result<()
     let https_port = https_listener.local_addr()?.port();
 
     clock::install_fake_for_test().advance_when_waiting_in_background(&READINESS);
-    let result = wait_for_readiness(
-        gateway_readiness_check(http_port, https_port, &ca_certificate_path),
-        &READINESS,
-    )
-    .await;
+    let result = gateway_readiness_check(http_port, https_port, &ca_certificate_path)
+        .wait(&READINESS)
+        .await;
 
     assert!(result.is_err());
     drop(http_listener);
@@ -284,38 +281,26 @@ fn process_spec_debug_omits_empty_private_environment_and_redacts_values() -> Re
 
 #[tokio::test]
 async fn supervisor_stops_its_runtime_when_runtime_metadata_persistence_fails() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    state::fs::ensure_layout(&paths)?;
-    pv_fake::install_monitor(&paths)?;
+    let (_tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let fake = pv_fake::install(
         &paths.root().join("fake-release/bin/runtime"),
         Persona::LongRunning,
     )?;
-    let metadata_parent_blocker = paths.run().join("metadata-parent");
-    state::fs::write_sensitive_file(&metadata_parent_blocker, "not a directory")?;
-
-    let result = supervisor::start(
-        &paths,
-        &ProcessSpec {
-            name: "metadata-failure".to_string(),
-            command: fake.executable().to_owned(),
-            arguments: Vec::new(),
-            private_environment: Default::default(),
-            config_path: paths.config().join("metadata-failure.json"),
-            config_fingerprint: None,
-            log_path: paths.logs().join("metadata-failure.log"),
-            metadata_path: metadata_parent_blocker.join("metadata.json"),
-            resource_name: "metadata-failure".to_string(),
-            track: "test".to_string(),
-        },
-    )
-    .await;
-
-    assert!(result.is_err());
+    let mut spec = process_spec(&paths, "metadata-failure", fake.executable(), Vec::new());
+    // The monitor creates the log after the preflight PID check. Only then does the
+    // metadata parent become a file, so persisting the started runtime must fail.
+    spec.log_path = paths.run().join("metadata-parent");
+    spec.metadata_path = spec.log_path.join("metadata.json");
+    let Err(DaemonError::State(StateError::Filesystem { path, .. })) =
+        supervisor::start(&paths, &spec).await
+    else {
+        panic!("expected a filesystem error writing metadata");
+    };
+    assert_eq!(path, spec.log_path);
+    assert!(path.is_file());
     // A monitor is released only once its runtime's whole process group is proven gone.
     assert!(daemon::recorded_monitor_subjects(&paths)?.is_empty());
-
-    Ok(())
+    runtimes.cleanup().await
 }
 
 #[tokio::test]

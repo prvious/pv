@@ -12,9 +12,10 @@ use state::{
 };
 
 use crate::DaemonError;
+use crate::ReadinessCheck;
 use crate::gateway::{gateway_readiness_check, worker_readiness_check};
 use crate::hooks::DaemonHooks;
-use crate::managed_resources::{ManagedResourceReadiness, RuntimeCatalog};
+use crate::managed_resources::RuntimeCatalog;
 use crate::project_env::{project_tls_artifact_exists, project_tls_files_are_current};
 use crate::reconciliation::ReconciliationScope;
 use crate::supervisor;
@@ -59,7 +60,7 @@ pub(crate) struct RuntimeHealthScanError {
 struct DesiredRuntimeProbe {
     subject: RuntimeSubject,
     scopes: BTreeSet<ReconciliationScope>,
-    readiness: Result<Option<Box<ManagedResourceReadiness>>, String>,
+    readiness: Result<Option<Box<ReadinessCheck>>, String>,
 }
 
 /// Schedules three quick recovery attempts before returning to the periodic scan cadence.
@@ -318,7 +319,7 @@ fn collect_runtime_health_probes(
                 &paths.gateway_runtime_metadata(),
                 caddy.current_artifact_path.as_deref(),
                 true,
-                Ok(Some(readiness.into())),
+                Ok(Some(readiness)),
             ),
         });
     }
@@ -361,7 +362,7 @@ fn collect_runtime_health_probes(
                 &paths.worker_runtime_metadata(&runtime_key),
                 Some(artifact_root),
                 true,
-                Ok(port.map(|port| worker_readiness_check(port).into())),
+                Ok(port.map(worker_readiness_check)),
             ),
         });
     }
@@ -471,8 +472,8 @@ fn recorded_readiness(
     metadata_path: &Utf8Path,
     artifact_root: Option<&Utf8Path>,
     requires_applied_config: bool,
-    readiness: Result<Option<ManagedResourceReadiness>, DaemonError>,
-) -> Result<Option<Box<ManagedResourceReadiness>>, String> {
+    readiness: Result<Option<ReadinessCheck>, DaemonError>,
+) -> Result<Option<Box<ReadinessCheck>>, String> {
     let current = if let Some(root) = artifact_root
         && let Some(runtime) =
             supervisor::adopt_recorded(paths, metadata_path).map_err(|error| error.to_string())?
@@ -549,9 +550,10 @@ mod tests {
         RuntimeHealthScan, RuntimeRecoveryBackoff, RuntimeRecoveryEntry, inspect_runtime_probe,
     };
     use super::{RUNTIME_RECOVERY_EXHAUSTED, RUNTIME_RECOVERY_RESTORED, scan_runtime_health};
+    use crate::ReadinessCheck;
     use crate::ReconciliationScope;
     use crate::gateway_config::worker_health_response;
-    use crate::managed_resources::{ManagedResourceReadiness, RuntimeCatalog};
+    use crate::managed_resources::RuntimeCatalog;
     use crate::test_host::test_gateway_listeners;
     use crate::{ProcessSpec, supervisor};
 
@@ -745,7 +747,7 @@ mod tests {
     #[tokio::test]
     async fn runtime_probe_preserves_readiness_errors_and_timeouts() -> anyhow::Result<()> {
         let clock = clock::install_fake_for_test();
-        let failed_readiness = ManagedResourceReadiness::async_check("failure", || {
+        let failed_readiness = ReadinessCheck::admin("failure", || {
             Box::pin(async {
                 Err(crate::DaemonError::Io(io::Error::other(
                     "readiness probe failed",
@@ -764,7 +766,7 @@ mod tests {
         assert_eq!(failure.error, "I/O error: readiness probe failed");
 
         let stalled_readiness =
-            ManagedResourceReadiness::async_check("stalled", || Box::pin(std::future::pending()));
+            ReadinessCheck::admin("stalled", || Box::pin(std::future::pending()));
         let stalled_probe = DesiredRuntimeProbe {
             subject: RuntimeSubject::resource("postgres", "18"),
             scopes: BTreeSet::from([ReconciliationScope::resource("postgres", "18")?]),

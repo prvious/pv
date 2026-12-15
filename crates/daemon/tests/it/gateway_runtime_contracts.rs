@@ -17,7 +17,7 @@ use daemon::gateway_config::{
     GatewayUpstream, render_gateway_config, render_gateway_project_config,
     render_php_worker_config, render_php_worker_project_config,
 };
-use daemon::{ReadinessCheck, load_caddyfile, supervisor, wait_for_readiness, wait_until_ready};
+use daemon::{ReadinessCheck, load_caddyfile, supervisor, wait_until_ready};
 use platform::GatewayListenerSource;
 use platform::clock::Limit;
 use pv_fake::Persona;
@@ -104,7 +104,7 @@ async fn gateway_contract(paths: &PvPaths, executable: &Utf8Path) -> Result<()> 
     let process = supervisor::start_gateway(paths, &spec, &listeners).await?;
     let serving = async {
         wait_until_ready(&endpoint, &READINESS).await?;
-        wait_for_readiness(identity.clone(), &READINESS).await?;
+        identity.wait(&READINESS).await?;
 
         state::fs::write_sensitive_file(
             &paths
@@ -117,7 +117,7 @@ async fn gateway_contract(paths: &PvPaths, executable: &Utf8Path) -> Result<()> 
             )?,
         )?;
         load_caddyfile(&endpoint, config.as_bytes()).await?;
-        wait_for_readiness(identity, &RELOAD).await?;
+        identity.wait(&RELOAD).await?;
         ensure_ports_closed(&[default_http_port, default_https_port])?;
         Ok::<(), anyhow::Error>(())
     }
@@ -168,14 +168,14 @@ async fn worker_contract(paths: &PvPaths, artifact_root: &Utf8Path, php_track: &
     let process = supervisor::start(paths, &spec).await?;
     let serving = async {
         wait_until_ready(&endpoint, &READINESS).await?;
-        wait_for_readiness(worker_identity(port), &READINESS).await?;
+        worker_identity(port).wait(&READINESS).await?;
 
         state::fs::write_sensitive_file(
             &fragment_path,
             &render_php_worker_project_config("contract.test", &project_root, moved_port)?,
         )?;
         load_caddyfile(&endpoint, worker_config(moved_port)?.as_bytes()).await?;
-        wait_for_readiness(worker_identity(moved_port), &RELOAD).await?;
+        worker_identity(moved_port).wait(&RELOAD).await?;
         Ok::<(), anyhow::Error>(())
     }
     .await;
