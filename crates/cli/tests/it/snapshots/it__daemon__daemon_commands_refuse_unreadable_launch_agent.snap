@@ -1,0 +1,16 @@
+---
+source: crates/cli/tests/it/daemon.rs
+expression: "(output, environment.operations())"
+---
+(
+    RunOutput {
+        exit_code: ExitCode(
+            unix_exit_status(
+                1,
+            ),
+        ),
+        stdout: "",
+        stderr: "error: LaunchAgent file is unreadable; leaving it unchanged\n  filesystem error at \"<tempdir>/Library/LaunchAgents/com.prvious.pv.daemon.plist\": stream did not contain valid UTF-8\n",
+    },
+    [],
+)

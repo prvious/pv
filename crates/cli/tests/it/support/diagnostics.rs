@@ -24,8 +24,8 @@ pub(crate) struct DiagnosticEnvironment {
     home: PathBuf,
     pub(crate) resolver: RefCell<ResolverFileState>,
     pub(crate) trusted_certificates: RefCell<Vec<KeychainCertificate>>,
-    helper_status: RefCell<Option<PrivilegedHelperStatus>>,
-    helper_authentication_error: Cell<bool>,
+    pub(crate) helper_version: Cell<Option<&'static str>>,
+    pub(crate) helper_authentication_error: Cell<bool>,
     pub(crate) openssl_ca_directory: Utf8PathBuf,
     pub(crate) inspect_openssl_ca: Cell<bool>,
     pub(crate) custom_macos_ca_trust: Cell<bool>,
@@ -40,11 +40,7 @@ impl DiagnosticEnvironment {
                 path: SYSTEM_RESOLVER_TEST_PATH.into(),
             }),
             trusted_certificates: RefCell::new(Vec::new()),
-            helper_status: RefCell::new(Some(PrivilegedHelperStatus {
-                version: PRIVILEGED_HELPER_VERSION.to_string(),
-                protocol_version: HELPER_PROTOCOL_VERSION,
-                owner_uid: 501,
-            })),
+            helper_version: Cell::new(Some(PRIVILEGED_HELPER_VERSION)),
             helper_authentication_error: Cell::new(false),
             openssl_ca_directory: home.join("etc/ssl/certs"),
             inspect_openssl_ca: Cell::new(false),
@@ -72,22 +68,6 @@ impl DiagnosticEnvironment {
                 trust: KeychainTrustResult::TrustRoot,
             });
         Ok(())
-    }
-
-    pub(crate) fn set_helper_missing(&self) {
-        self.helper_status.replace(None);
-    }
-
-    pub(crate) fn set_helper_status(&self, version: &str, protocol_version: u32) {
-        self.helper_status.replace(Some(PrivilegedHelperStatus {
-            version: version.to_string(),
-            protocol_version,
-            owner_uid: 501,
-        }));
-    }
-
-    pub(crate) fn set_helper_authentication_error(&self) {
-        self.helper_authentication_error.set(true);
     }
 }
 
@@ -161,9 +141,14 @@ impl Environment for DiagnosticEnvironment {
             ));
         }
 
-        self.helper_status
-            .borrow()
-            .clone()
-            .ok_or(platform::PlatformError::PrivilegedHelperUnavailable)
+        let version = self
+            .helper_version
+            .get()
+            .ok_or(platform::PlatformError::PrivilegedHelperUnavailable)?;
+        Ok(PrivilegedHelperStatus {
+            version: version.to_string(),
+            protocol_version: HELPER_PROTOCOL_VERSION,
+            owner_uid: 501,
+        })
     }
 }

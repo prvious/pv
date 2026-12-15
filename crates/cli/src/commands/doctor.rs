@@ -1,5 +1,3 @@
-use std::process::ExitCode;
-
 use daemon::{block_on, health};
 use platform::{
     CaFileState, DAEMON_REGISTRATION_NAME, DaemonRegistrationFileState, ResolverConfig,
@@ -31,18 +29,17 @@ pub(crate) fn run(
     args: DoctorArgs,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let report = DoctorReport::read(environment)?;
     if args.json {
         streams.out.json(&report)?;
     } else {
         report.write(&mut streams.out)?;
     }
-    Ok(if report.count(CheckStatus::Fail) > 0 {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    })
+    if report.count(CheckStatus::Fail) > 0 {
+        return Err(ExecuteError::Reported);
+    }
+    Ok(())
 }
 
 /// Read-only diagnostics shared by every output surface.

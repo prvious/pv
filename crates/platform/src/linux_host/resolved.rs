@@ -8,7 +8,7 @@ use zbus::zvariant::OwnedObjectPath;
 
 use crate::PlatformError;
 use crate::clock::{self, Limit};
-use crate::systemd::native_proxy;
+use crate::systemd;
 
 const INSPECTION: Limit = Limit::new("resolved stub inspection", Duration::from_secs(10));
 const STUB_ADDRESS: &str = "127.0.0.53";
@@ -22,20 +22,14 @@ pub(super) fn check_active() -> Result<(), PlatformError> {
     runtime.block_on(async {
         clock::timeout(&INSPECTION, async {
             let connection = Connection::system().await.map_err(resolved_error)?;
-            let manager = native_proxy(
-                &connection,
-                "/org/freedesktop/systemd1"
-                    .try_into()
-                    .map_err(resolved_error)?,
-                "org.freedesktop.systemd1.Manager",
-            )
-            .await
-            .map_err(resolved_error)?;
+            let manager = systemd::manager_proxy(&connection)
+                .await
+                .map_err(resolved_error)?;
             let path: OwnedObjectPath = manager
                 .call("GetUnit", &("systemd-resolved.service",))
                 .await
                 .map_err(resolved_error)?;
-            let unit = native_proxy(&connection, path, "org.freedesktop.systemd1.Unit")
+            let unit = systemd::native_proxy(&connection, path, "org.freedesktop.systemd1.Unit")
                 .await
                 .map_err(resolved_error)?;
             let active: String = unit

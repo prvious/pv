@@ -241,6 +241,10 @@ pub enum CliError {
 
 #[derive(Debug, Error)]
 pub(crate) enum ExecuteError {
+    /// The command already wrote its diagnosis. Stop the flow without printing it twice.
+    #[error("command failed")]
+    Reported,
+
     #[error("{original}; cannot resume after hooks: {resume}")]
     HookResume {
         original: Box<ExecuteError>,

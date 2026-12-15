@@ -1,8 +1,8 @@
-use std::process::ExitCode;
-
-use ::daemon::{MonitorHooks, ProtocolCheck, block_on, submit_job, wait_until_healthy};
+use ::daemon::{ProtocolCheck, block_on, submit_job, wait_until_healthy};
 use camino::{Utf8Path, Utf8PathBuf};
-use platform::{DAEMON_REGISTRATION_NAME, DaemonRegistrationConfig, DaemonRegistrationFileState};
+use platform::{
+    DAEMON_REGISTRATION_NAME, DaemonRegistrationConfig, DaemonRegistrationFileState as Registration,
+};
 use state::PvPaths;
 
 use super::pv_paths;
@@ -23,49 +23,42 @@ pub(super) fn start(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
     reason: StartReason,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let paths = pv_paths(environment)?;
     state::fs::ensure_layout(&paths)?;
     let config = DaemonRegistrationConfig::for_paths(&paths);
     let path = daemon_registration_path(environment)?;
-    let state = platform::inspect_daemon_registration_file(&path, Some(&config));
+    let state = editable_registration(&path, Some(&config), &mut streams.err)?;
     let output = &mut streams.out;
     let restart = reason == StartReason::Restart;
 
-    match state {
-        DaemonRegistrationFileState::Current { .. } => {
-            if restart && cfg!(target_os = "macos") {
-                restart_daemon_without_reconciliation(
-                    environment,
-                    &paths,
-                    &path,
-                    ProtocolCheck::Current,
-                )?;
-            } else {
-                #[cfg(target_os = "linux")]
-                environment.enable_daemon_registration(&path)?;
-                environment.restart_daemon_registration()?;
-            }
-            if !restart {
-                output.note(format!("{DAEMON_REGISTRATION_NAME} already installed"))?;
-            }
-        }
-        DaemonRegistrationFileState::Missing { .. } | DaemonRegistrationFileState::Stale { .. } => {
-            if matches!(state, DaemonRegistrationFileState::Stale { .. }) {
-                unload_and_wait_for_daemon(environment, &paths)?;
-            }
-            platform::write_daemon_registration_file(&path, &config)?;
+    if matches!(state, Registration::Current { .. }) {
+        if restart && cfg!(target_os = "macos") {
+            restart_daemon_without_reconciliation(
+                environment,
+                &paths,
+                &path,
+                ProtocolCheck::Current,
+            )?;
+        } else {
+            #[cfg(target_os = "linux")]
             environment.enable_daemon_registration(&path)?;
             environment.restart_daemon_registration()?;
-            output.success(Line::field(
-                &format!("{DAEMON_REGISTRATION_NAME} installed: "),
-                &path,
-            ))?;
         }
-        DaemonRegistrationFileState::Conflict { .. }
-        | DaemonRegistrationFileState::Unreadable { .. } => {
-            return refuse_daemon_registration(&mut streams.err, &state);
+        if !restart {
+            output.note(format!("{DAEMON_REGISTRATION_NAME} already installed"))?;
         }
+    } else {
+        if matches!(state, Registration::Stale { .. }) {
+            unload_and_wait_for_daemon(environment, &paths)?;
+        }
+        platform::write_daemon_registration_file(&path, &config)?;
+        environment.enable_daemon_registration(&path)?;
+        environment.restart_daemon_registration()?;
+        output.success(Line::field(
+            &format!("{DAEMON_REGISTRATION_NAME} installed: "),
+            &path,
+        ))?;
     }
 
     output.success(match (restart, output.surface.decorated) {
@@ -82,54 +75,38 @@ pub(super) fn start(
         let job_id = block_on(submit_job(&paths, RECONCILE_KIND, super::SYSTEM_SCOPE))?;
         super::write_reconciliation_requested(output, &job_id)?;
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 pub(crate) fn disable(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let path = daemon_registration_path(environment)?;
-    let state = platform::inspect_daemon_registration_file(&path, None);
-    let output = &mut streams.out;
-
-    match state {
-        DaemonRegistrationFileState::Missing { .. } => {
-            stop_daemon_and_runtimes(environment)?;
-            output.note(if output.surface.decorated {
-                "PV is already disabled".to_string()
-            } else {
-                format!("{DAEMON_REGISTRATION_NAME} already absent")
-            })?;
-
-            Ok(ExitCode::SUCCESS)
-        }
-        DaemonRegistrationFileState::Current { .. } | DaemonRegistrationFileState::Stale { .. } => {
-            stop_daemon_and_runtimes(environment)?;
-            environment.remove_daemon_registration(&path)?;
-            output.success(if output.surface.decorated {
-                "PV stopped · automatic startup disabled"
-            } else {
-                "Daemon disabled"
-            })?;
-            output.success(Line::field(
-                &format!("{DAEMON_REGISTRATION_NAME} removed: "),
-                &path,
-            ))?;
-
-            Ok(ExitCode::SUCCESS)
-        }
-        DaemonRegistrationFileState::Conflict { .. }
-        | DaemonRegistrationFileState::Unreadable { .. } => {
-            refuse_daemon_registration(&mut streams.err, &state)
-        }
-    }
-}
-
-fn stop_daemon_and_runtimes(environment: &impl Environment) -> Result<(), ExecuteError> {
+    let state = editable_registration(&path, None, &mut streams.err)?;
     let paths = pv_paths(environment)?;
     unload_and_wait_for_daemon(environment, &paths)?;
     block_on(::daemon::stop_recorded_runtimes(&paths))?;
+
+    let output = &mut streams.out;
+    if matches!(state, Registration::Missing { .. }) {
+        output.note(if output.surface.decorated {
+            "PV is already disabled".to_string()
+        } else {
+            format!("{DAEMON_REGISTRATION_NAME} already absent")
+        })?;
+    } else {
+        environment.remove_daemon_registration(&path)?;
+        output.success(if output.surface.decorated {
+            "PV stopped · automatic startup disabled"
+        } else {
+            "Daemon disabled"
+        })?;
+        output.success(Line::field(
+            &format!("{DAEMON_REGISTRATION_NAME} removed: "),
+            &path,
+        ))?;
+    }
     Ok(())
 }
 
@@ -155,54 +132,31 @@ pub(crate) fn unload_and_wait_for_daemon(
     Ok(())
 }
 
-pub(crate) fn run() -> Result<ExitCode, ExecuteError> {
-    let paths = PvPaths::default_home()?;
-
-    ::daemon::run_blocking(paths, ::daemon::HostIntegration::production())?;
-
-    Ok(ExitCode::SUCCESS)
-}
-
-pub(crate) fn run_monitor() -> Result<ExitCode, ExecuteError> {
-    let paths = PvPaths::default_home()?;
-
-    ::daemon::run_monitor_blocking(paths, MonitorHooks::default())?;
-
-    Ok(ExitCode::SUCCESS)
-}
-
-/// Returns only when the runtime could not start: on success, the runtime replaces this process.
-pub(crate) fn run_monitor_gate() -> Result<ExitCode, ExecuteError> {
-    ::daemon::run_monitor_gate(&MonitorHooks::default())?;
-
-    Ok(ExitCode::SUCCESS)
-}
-
-/// Returns success when PV may touch the registration file; otherwise writes
-/// the refusal to stderr and returns failure, for a file PV does not own or
-/// cannot read.
-fn refuse_daemon_registration(
+/// Refuse foreign or unreadable registrations before stopping a daemon or changing its files.
+fn editable_registration(
+    path: &Utf8Path,
+    config: Option<&DaemonRegistrationConfig>,
     stderr: &mut Output<'_>,
-    state: &DaemonRegistrationFileState,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<Registration, ExecuteError> {
+    let state = platform::inspect_daemon_registration_file(path, config);
     let message = match state {
-        DaemonRegistrationFileState::Conflict { path } => {
+        Registration::Conflict { path } => {
             format!(
                 "{DAEMON_REGISTRATION_NAME} file is not PV-owned; leaving it unchanged\npath: {path}"
             )
         }
-        DaemonRegistrationFileState::Unreadable { message, .. } => {
+        Registration::Unreadable { message, .. } => {
             format!(
                 "{DAEMON_REGISTRATION_NAME} file is unreadable; leaving it unchanged\n{message}"
             )
         }
-        DaemonRegistrationFileState::Missing { .. }
-        | DaemonRegistrationFileState::Current { .. }
-        | DaemonRegistrationFileState::Stale { .. } => return Ok(ExitCode::SUCCESS),
+        Registration::Missing { .. }
+        | Registration::Current { .. }
+        | Registration::Stale { .. } => return Ok(state),
     };
     stderr.error(&message)?;
 
-    Ok(ExitCode::FAILURE)
+    Err(ExecuteError::Reported)
 }
 
 fn stop_daemon_registration_if_loaded(environment: &impl Environment) -> Result<(), ExecuteError> {

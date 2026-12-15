@@ -56,15 +56,60 @@ pub(crate) async fn native_proxy(
         .await
 }
 
-pub(crate) async fn system_manager_proxy(connection: &Connection) -> zbus::Result<Proxy<'static>> {
-    let manager = native_proxy(
+pub(crate) async fn manager_proxy(connection: &Connection) -> zbus::Result<Proxy<'static>> {
+    native_proxy(
         connection,
         "/org/freedesktop/systemd1".try_into()?,
         "org.freedesktop.systemd1.Manager",
     )
-    .await?;
+    .await
+}
+
+pub(crate) async fn subscribed_manager(connection: &Connection) -> zbus::Result<Proxy<'static>> {
+    let manager = manager_proxy(connection).await?;
     manager.call::<_, _, ()>("Subscribe", &()).await?;
     Ok(manager)
+}
+
+pub(crate) fn no_such_unit(error: &zbus::Error) -> bool {
+    is_method_error(error, "org.freedesktop.systemd1.NoSuchUnit")
+}
+
+pub(crate) async fn load_unit(
+    manager: &Proxy<'_>,
+    name: &str,
+) -> zbus::Result<Option<Proxy<'static>>> {
+    let path = match manager.call("LoadUnit", &(name,)).await {
+        Ok(path) => path,
+        Err(error) if no_such_unit(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    native_proxy(manager.connection(), path, "org.freedesktop.systemd1.Unit")
+        .await
+        .map(Some)
+}
+
+type UnitFileChanges = Vec<(String, String, String)>;
+
+pub(crate) async fn enable_unit(manager: &Proxy<'_>, name: &str) -> zbus::Result<()> {
+    let _: (bool, UnitFileChanges) = manager
+        .call("EnableUnitFiles", &([name].as_slice(), false, false))
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn disable_unit(manager: &Proxy<'_>, name: &str) -> zbus::Result<()> {
+    let _: UnitFileChanges = manager
+        .call("DisableUnitFiles", &([name].as_slice(), false))
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn reset_failed_unit(manager: &Proxy<'_>, name: &str) -> zbus::Result<()> {
+    match manager.call("ResetFailedUnit", &(name,)).await {
+        Err(error) if no_such_unit(&error) => Ok(()),
+        result => result,
+    }
 }
 
 pub(crate) async fn unit_job(
@@ -75,10 +120,7 @@ pub(crate) async fn unit_job(
     let mut removed = manager.receive_signal("JobRemoved").await?;
     let job: OwnedObjectPath = match manager.call(operation, &(unit, "replace")).await {
         Ok(job) => job,
-        Err(zbus::Error::MethodError(name, _, _))
-            if operation == "StopUnit"
-                && name.as_str() == "org.freedesktop.systemd1.NoSuchUnit" =>
-        {
+        Err(error) if operation == "StopUnit" && no_such_unit(&error) => {
             return Ok("done".to_owned());
         }
         Err(error) => return Err(error),
@@ -94,6 +136,7 @@ pub(crate) async fn unit_job(
         "systemd disconnected before job completion".to_owned(),
     ))
 }
+
 pub(crate) fn is_method_error(error: &zbus::Error, expected: &str) -> bool {
     matches!(error, zbus::Error::MethodError(name, _, _) if name.as_str() == expected)
 }
@@ -106,5 +149,5 @@ pub(crate) async fn system_manager() -> zbus::Result<Proxy<'static>> {
     let connection = connection::Builder::address("unix:path=/run/dbus/system_bus_socket")?
         .build()
         .await?;
-    system_manager_proxy(&connection).await
+    subscribed_manager(&connection).await
 }

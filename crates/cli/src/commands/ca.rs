@@ -1,5 +1,4 @@
 use std::io;
-use std::process::ExitCode;
 
 use camino::Utf8PathBuf;
 use platform::{CaFileState, LocalCaMetadata, TrustDomainState};
@@ -14,7 +13,7 @@ use crate::output::{Line, Mark, Output, Streams};
 pub(crate) fn status(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let paths = pv_paths(environment)?;
     let local_state = local_ca(&paths);
     let local_metadata = local_state.metadata();
@@ -32,13 +31,13 @@ pub(crate) fn status(
             &report.state,
         )?;
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 pub(crate) fn trust(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let paths = pv_paths(environment)?;
     let (metadata, generated_fingerprint) = ensure_local_ca(&paths)?;
     let trust_state = trust_state(environment, Some(&metadata));
@@ -64,7 +63,7 @@ pub(crate) fn trust(
     ) && environment.has_custom_macos_ca_trust(&paths.ca_certificate())?
     {
         output.failure("System keychain trust has custom settings. Run `pv ca:untrust` to clear those settings before trusting PV's CA.")?;
-        return Ok(ExitCode::FAILURE);
+        return Err(ExecuteError::Reported);
     }
 
     let mut install = |previous: Option<(&str, &str)>| -> Result<(), ExecuteError> {
@@ -103,7 +102,7 @@ pub(crate) fn trust(
         #[cfg(target_os = "macos")]
         TrustDomainState::Denied { .. } => {
             output.failure("System keychain trust is denied. Run `pv ca:untrust` to clear those settings before trusting PV's CA.")?;
-            return Ok(ExitCode::FAILURE);
+            return Err(ExecuteError::Reported);
         }
         #[cfg(target_os = "linux")]
         TrustDomainState::Denied { fingerprint } => install(Some(("denied", &fingerprint)))?,
@@ -111,14 +110,14 @@ pub(crate) fn trust(
             actual_fingerprint, ..
         } => install(Some(("stale", &actual_fingerprint)))?,
         TrustDomainState::Unknown { .. } | TrustDomainState::Unreadable { .. } => {
-            return Ok(ExitCode::FAILURE);
+            return Err(ExecuteError::Reported);
         }
     }
     for database in environment.browser_ca_databases(paths.home())? {
         environment.trust_browser_ca(&database, &paths.ca_certificate())?;
         output.success(Line::field("Trusted PV browser CA: ", &database))?;
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 pub(super) enum UntrustReason {
@@ -130,7 +129,7 @@ pub(super) fn untrust(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
     reason: UntrustReason,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let paths = pv_paths(environment)?;
     let local_state = local_ca(&paths);
     let output = &mut streams.out;
@@ -158,13 +157,13 @@ pub(super) fn untrust(
             ))?;
         }
     } else if !untrust_local_ca(environment, &paths, &local_state, output)? {
-        return Ok(ExitCode::FAILURE);
+        return Err(ExecuteError::Reported);
     }
     for database in environment.browser_ca_databases(paths.home())? {
         environment.untrust_browser_ca(&database)?;
         output.success(Line::field("Removed PV browser CA trust: ", &database))?;
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 fn untrust_local_ca(

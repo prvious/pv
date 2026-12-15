@@ -10,7 +10,6 @@ use rustix::thread::set_thread_res_uid;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
 use zbus::Proxy;
-use zbus::zvariant::OwnedObjectPath;
 
 use super::{
     HELPER_EXECUTABLE_PATH, HELPER_IO_TIMEOUT, HELPER_LIFECYCLE_PROBE, HELPER_METADATA_PATH,
@@ -23,7 +22,7 @@ use super::{
 };
 use crate::PlatformError;
 use crate::clock::{self, Limit};
-use crate::systemd::{self, is_method_error, native_proxy, within};
+use crate::systemd::{self, within};
 
 const HELPER_SYSTEMD_TIMEOUT: Limit =
     Limit::new("helper systemd operation", Duration::from_secs(10));
@@ -423,16 +422,7 @@ async fn reset_stopped_unit(
             "helper unit {unit} is still active during cleanup"
         )));
     }
-    match within(
-        &HELPER_SYSTEMD_TIMEOUT,
-        manager.call::<_, _, ()>("ResetFailedUnit", &(unit,)),
-    )
-    .await
-    .ok_or_else(|| installation_error("systemd ResetFailedUnit timed out"))?
-    {
-        Err(error) if is_method_error(&error, "org.freedesktop.systemd1.NoSuchUnit") => Ok(()),
-        result => result.map_err(bus_error),
-    }
+    bounded_call("ResetFailedUnit", systemd::reset_failed_unit(manager, unit)).await
 }
 
 async fn manager() -> Result<Proxy<'static>, PlatformError> {
@@ -463,7 +453,12 @@ async fn inspect_previous(
     let socket_active = unit_active(manager, SOCKET_UNIT, SOCKET_UNIT_PATH).await?;
     let service_active = unit_active(manager, SERVICE_UNIT, SERVICE_UNIT_PATH).await?;
     let enabled = if existed[2] {
-        bounded_call::<String>(manager, "GetUnitFileState", &(SOCKET_UNIT,)).await? == "enabled"
+        bounded_call::<String>(
+            "GetUnitFileState",
+            manager.call("GetUnitFileState", &(SOCKET_UNIT,)),
+        )
+        .await?
+            == "enabled"
     } else {
         false
     };
@@ -481,16 +476,9 @@ async fn unit_active(
     expected_path: &str,
 ) -> Result<bool, PlatformError> {
     within(&HELPER_SYSTEMD_TIMEOUT, async {
-        let path: OwnedObjectPath = match manager.call("LoadUnit", &(name,)).await {
-            Ok(path) => path,
-            Err(error) if is_method_error(&error, "org.freedesktop.systemd1.NoSuchUnit") => {
-                return Ok(false);
-            }
-            Err(error) => return Err(bus_error(error)),
+        let Some(unit) = systemd::load_unit(manager, name).await.map_err(bus_error)? else {
+            return Ok(false);
         };
-        let unit = native_proxy(manager.connection(), path, "org.freedesktop.systemd1.Unit")
-            .await
-            .map_err(bus_error)?;
         let fragment: String = unit.get_property("FragmentPath").await.map_err(bus_error)?;
         let active: String = unit.get_property("ActiveState").await.map_err(bus_error)?;
         let load: String = unit.get_property("LoadState").await.map_err(bus_error)?;
@@ -520,37 +508,32 @@ async fn unit_active(
 }
 
 async fn bounded_call<R>(
-    manager: &Proxy<'_>,
     method: &str,
-    body: &(impl serde::Serialize + zbus::zvariant::DynamicType),
-) -> Result<R, PlatformError>
-where
-    R: for<'de> serde::Deserialize<'de> + zbus::zvariant::Type,
-{
-    within(&HELPER_SYSTEMD_TIMEOUT, manager.call(method, body))
+    call: impl Future<Output = zbus::Result<R>>,
+) -> Result<R, PlatformError> {
+    within(&HELPER_SYSTEMD_TIMEOUT, call)
         .await
         .ok_or_else(|| installation_error(format!("systemd {method} timed out")))?
         .map_err(bus_error)
 }
 
 async fn reload(manager: &Proxy<'_>) -> Result<(), PlatformError> {
-    bounded_call(manager, "Reload", &()).await
+    bounded_call("Reload", manager.call("Reload", &())).await
 }
+
 async fn enable(manager: &Proxy<'_>) -> Result<(), PlatformError> {
-    let _: (bool, Vec<(String, String, String)>) = bounded_call(
-        manager,
+    bounded_call(
         "EnableUnitFiles",
-        &([SOCKET_UNIT].as_slice(), false, false),
+        systemd::enable_unit(manager, SOCKET_UNIT),
     )
-    .await?;
-    Ok(())
+    .await
 }
+
 async fn disable(manager: &Proxy<'_>) -> Result<(), PlatformError> {
     if exists(SOCKET_UNIT_PATH)? {
-        let _: Vec<(String, String, String)> = bounded_call(
-            manager,
+        bounded_call(
             "DisableUnitFiles",
-            &([SOCKET_UNIT].as_slice(), false),
+            systemd::disable_unit(manager, SOCKET_UNIT),
         )
         .await?;
     }

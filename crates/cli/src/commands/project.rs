@@ -1,5 +1,3 @@
-use std::process::ExitCode;
-
 use camino::{Utf8Path, Utf8PathBuf};
 use config::{ConfigError, ProjectConfig, ProjectConfigFile, ProjectEnvContext, ProjectHooks};
 use daemon::DaemonError;
@@ -23,7 +21,7 @@ pub(crate) fn link(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
     mut runtime_lifecycle_lock: Option<RuntimeLifecycleLock>,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let paths = pv_paths(environment)?;
     let original_project_path = resolve_project_path(args.path.as_deref(), environment)?;
     let config_file = ProjectConfigFile::read_from_root(&original_project_path)?;
@@ -96,7 +94,7 @@ pub(crate) fn link(
         if let Err(error) = result {
             if let Some(project) = &existing {
                 project_hooks::finish_run(&paths, project, Err(error), false)?;
-                return Ok(ExitCode::FAILURE);
+                return Err(ExecuteError::Reported);
             }
             return Err(error);
         }
@@ -200,13 +198,13 @@ pub(crate) fn link(
         outcome?;
     }
 
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 pub(crate) fn trust_hooks(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let project_path = resolve_project_path(None, environment)?;
     let config_file = ProjectConfigFile::read_from_root(&project_path)?;
     config::validate_project_env_shape(&config_file.config)?;
@@ -214,7 +212,7 @@ pub(crate) fn trust_hooks(
         streams
             .out
             .status(Mark::Idle, "No Project hook commands to approve")?;
-        return Ok(ExitCode::SUCCESS);
+        return Ok(());
     }
     let project_path = project_root_from_config_path(&config_file.path)?;
     let mut database = Database::open(&pv_paths(environment)?)?;
@@ -235,7 +233,7 @@ pub(crate) fn trust_hooks(
             "Hook approval skipped; run `pv hooks:trust` here in a terminal to review the commands",
         )?;
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 /// Both linking and trust-only review use exact commands and the same default-No prompt.
@@ -329,7 +327,7 @@ pub(crate) fn unlink(
     args: UnlinkArgs,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let paths = pv_paths(environment)?;
     let mut database = Database::open(&paths)?;
     let project = resolve_project(&database, args.hostname.as_deref(), environment, None)?;
@@ -353,14 +351,14 @@ pub(crate) fn unlink(
     }
     super::request_system_reconciliation(&paths, streams)?;
 
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 pub(crate) fn open(
     args: OpenArgs,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let paths = pv_paths(environment)?;
     let database = super::open_database_for_reading(&paths)?;
     let project = resolve_project(
@@ -386,14 +384,14 @@ pub(crate) fn open(
             .text(format!(" for {hostname}")),
     )?;
 
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 pub(crate) fn env(
     args: ProjectEnvArgs,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let paths = pv_paths(environment)?;
     let database = super::open_database_for_reading(&paths)?;
     let project = resolve_project(&database, args.hostname.as_deref(), environment, None)?;
@@ -422,24 +420,24 @@ pub(crate) fn env(
     if args.json {
         streams.out.json(&rendered)?;
 
-        return Ok(ExitCode::SUCCESS);
+        return Ok(());
     }
 
     let content = config::format_project_env(&rendered);
     if content.is_empty() {
-        return Ok(ExitCode::SUCCESS);
+        return Ok(());
     }
 
     write!(streams.out.writer(), "{content}")?;
 
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 pub(crate) fn list(
     args: ListArgs,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let paths = pv_paths(environment)?;
     let database = super::open_database_for_reading(&paths)?;
     let mut projects = database.projects()?;
@@ -457,7 +455,7 @@ pub(crate) fn list(
             .collect::<Result<Vec<_>, _>>()?;
         output.json_list("projects", projects)?;
 
-        return Ok(ExitCode::SUCCESS);
+        return Ok(());
     }
 
     if projects.is_empty() {
@@ -465,7 +463,7 @@ pub(crate) fn list(
         if output.surface.decorated {
             output.hint("In your Project directory, run", "pv link")?;
         }
-        return Ok(ExitCode::SUCCESS);
+        return Ok(());
     }
 
     output.report_heading("list", None)?;
@@ -575,7 +573,7 @@ pub(crate) fn list(
     if let Some(default_php) = database.global_php_default_track()? {
         output.detail(Line::field("default php ", default_php))?;
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 fn select_project(

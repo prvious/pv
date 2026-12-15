@@ -10,6 +10,7 @@ use std::process::ExitCode;
 
 use crate::support::daemon_fixture;
 use crate::support::prompts::{ScriptedPrompts, Step};
+use crate::support::resource_cli::resource_records;
 use crate::support::{
     RunOutput, TestCommand, run_pv, seed_rotated_openssl_ca, tempdir_settings, trust_certificate,
 };
@@ -33,8 +34,8 @@ use resources::{
 };
 use sha2::{Digest, Sha256};
 use state::{
-    Database, ManagedResourceDesiredState, MonitorReservation, PortOwner, PvPaths, StateError,
-    app_release,
+    Database, ManagedResourceDesiredState, ManagedResourceTrackRecord, MonitorReservation, PvPaths,
+    StateError, app_release,
 };
 
 use crate::support::runtime::{ForeignMonitorRecord, RuntimeFixture, gateway_spec};
@@ -262,10 +263,10 @@ impl Environment for Fixture {
     fn exec(
         &self,
         program: &Path,
-        _args: &[String],
+        args: &[String],
         _env: &[(OsString, OsString)],
     ) -> io::Result<ExitCode> {
-        self.record(format!("exec {}", program.display()));
+        self.record(format!("exec {} {}", program.display(), args.join(" ")));
         Ok(ExitCode::SUCCESS)
     }
 
@@ -416,18 +417,14 @@ fn setup_no_path_configures_system_integrations_and_waits_for_reconciliation() -
     script_setup_manifest(&fixture);
 
     let output = fixture.setup(&["setup", "--no-path"])?;
-    let observed_tracks = observed_setup_tracks(&fixture.paths)?;
+    assert_setup_tracks(&fixture.paths, &DEFAULT_TRACKS)?;
     let system_resolver = state::fs::read_to_string(&fixture.system_resolver_path)?;
-    let dns_port = Database::open(&fixture.paths)?
-        .assigned_ports()?
-        .into_iter()
-        .find(|assignment| assignment.owner == PortOwner::Dns)
-        .map(|assignment| assignment.port);
+    let dns_port = Database::open(&fixture.paths)?.dns_port()?.unwrap();
     let launch_agent = state::fs::read_to_string(&fixture.daemon_registration_path)?;
     let parsed_resolver = ResolverConfig::parse(&system_resolver);
     let parsed_launch_agent = DaemonRegistrationConfig::parse(&launch_agent);
 
-    assert_eq!(parsed_resolver.map(|config| config.port), dns_port);
+    assert_eq!(parsed_resolver.unwrap().port, dns_port);
     assert_eq!(fixture.certificates().len(), 1);
     // The manifest is fetched and the default tracks are recorded before reconciliation.
     assert_eq!(fixture.client.text_request_count(), 1);
@@ -435,7 +432,6 @@ fn setup_no_path_configures_system_integrations_and_waits_for_reconciliation() -
         state::fs::read_optional_to_string(&fixture.paths.downloads().join("manifest.json"))?
             .is_some()
     );
-    assert_eq!(observed_tracks, expected_setup_tracks_except(&[]));
     let executable = &fixture.current_exe;
     fs_err::write(executable, "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 37\n")?;
     fs_err::set_permissions(executable, Permissions::from_mode(0o700))?;
@@ -461,126 +457,105 @@ fn setup_no_path_configures_system_integrations_and_waits_for_reconciliation() -
 
 #[test]
 fn setup_preserves_default_resource_uninstall_intent() -> anyhow::Result<()> {
-    for (installed_php_tracks, selected_php, expected_php) in [
-        (&[][..], None, "8.5"),
-        (&["8.3", "8.4"][..], None, "8.4"),
-        (&["8.3", "8.4"][..], Some("8.3"), "8.3"),
+    for (existing, selected, expected_php) in [
+        (false, None, "8.5"),
+        (true, None, "8.4"),
+        (true, Some("8.3"), "8.3"),
     ] {
-        assert_setup_preserves_resource_intent(installed_php_tracks, selected_php, expected_php)?;
+        let fixture = Fixture::new()?;
+        seed_bundled_helper_metadata(&fixture)?;
+        let paths = &fixture.paths;
+        let setup = |manifest| -> anyhow::Result<()> {
+            fixture.client.queue_text(Ok(manifest));
+            let output = fixture.setup(&["setup", "--no-path"])?;
+            assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
+            Ok(())
+        };
+
+        if existing {
+            let mut tracks = DEFAULT_TRACKS.to_vec();
+            tracks.retain(|(name, _)| !matches!(*name, "php" | "frankenphp"));
+            for name in ["php", "frankenphp"] {
+                tracks.extend([(name, "8.3"), (name, "8.4")]);
+            }
+            tracks.sort_unstable();
+            let mut database = Database::open(paths)?;
+            for &(name, track) in &tracks {
+                let release = record_install(&mut database, paths, name, track)?;
+                match name {
+                    "php" => write_fixture(&release.join("bin/php"), "fixture executable\n")?,
+                    "composer" => {
+                        write_fixture(&release.join("composer.phar"), "fixture executable\n")?
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(track) = selected {
+                database.record_global_php_default_track(track)?;
+            }
+            drop(database);
+            setup(setup_manifest_json())?;
+            assert_setup_tracks(paths, &tracks)?;
+            let executable = paths.resources().join(format!(
+                "php/{expected_php}/releases/{expected_php}.0-pv1/bin/php"
+            ));
+            let phar = paths
+                .resources()
+                .join("composer/2/releases/2.0-pv1/composer.phar");
+            for (shim, args) in [
+                ("shim:php", "--version".to_owned()),
+                ("shim:composer", format!("{phar} --version")),
+            ] {
+                let before = fixture.operations.borrow().len();
+                let output = run_pv(&[shim, "--version"], &fixture)?;
+                assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
+                assert_eq!(
+                    fixture.operations.borrow()[before..],
+                    [format!("exec {executable} {args}")]
+                );
+            }
+        } else {
+            setup_installing_php(&fixture, expected_php)?;
+            assert_setup_tracks(paths, &DEFAULT_TRACKS)?;
+        }
+
+        let default_php = || Database::open(paths)?.global_php_default_track();
+        assert_eq!(default_php()?.as_deref(), Some(expected_php));
+        record_install(&mut Database::open(paths)?, paths, "redis", "8.8")?;
+        let output = run_pv(&["redis:uninstall", "8.8", "--force", "--prune"], &fixture)?;
+        assert_eq!(output.exit_code, ExitCode::SUCCESS);
+
+        let records = || resource_records(&Database::open(paths)?, paths.home());
+        let previous_tracks = records()?;
+        let redis = ManagedResourceTrackRecord::find(&previous_tracks, "redis", "8.8").unwrap();
+        assert_eq!(redis.desired_state, ManagedResourceDesiredState::Removed);
+        assert!(redis.removal_force && redis.removal_prune);
+
+        // Reinstall with unchanged defaults, then with different PHP, Postgres and Redis defaults.
+        for manifest in [
+            setup_manifest_json(),
+            manifest_with_resources(&setup_resources("8.4", "17", "7.2")),
+        ] {
+            setup(manifest)?;
+            assert_eq!(records()?, previous_tracks);
+            assert_eq!(default_php()?.as_deref(), Some(expected_php));
+        }
     }
     Ok(())
 }
 
-fn assert_setup_preserves_resource_intent(
-    installed_php_tracks: &[&str],
-    selected_php: Option<&str>,
-    expected_php: &str,
-) -> anyhow::Result<()> {
-    let fixture = Fixture::new()?;
-    seed_bundled_helper_metadata(&fixture)?;
-    let setup = |manifest| -> anyhow::Result<()> {
-        fixture.client.queue_text(Ok(manifest));
-        let output = fixture.setup(&["setup", "--no-path"])?;
-        assert_eq!(output.exit_code, ExitCode::SUCCESS);
-        Ok(())
-    };
-
-    let mut expected_tracks = expected_setup_tracks_except(&[]);
-    if !installed_php_tracks.is_empty() {
-        expected_tracks = expected_setup_tracks_except(&["frankenphp", "php"]);
-        for resource in ["frankenphp", "php"] {
-            for &track in installed_php_tracks {
-                expected_tracks.push((
-                    resource.to_owned(),
-                    track.to_owned(),
-                    ManagedResourceDesiredState::Installed,
-                ));
-            }
-        }
-        expected_tracks.sort_by(|left, right| (&left.0, &left.1).cmp(&(&right.0, &right.1)));
-        let mut database = Database::open(&fixture.paths)?;
-        for (resource, track, _) in &expected_tracks {
-            let version = format!("{track}.0-pv1");
-            let release = fixture
-                .paths
-                .resources()
-                .join(format!("{resource}/{track}/releases/{version}"));
-            database
-                .record_managed_resource_track_installed(resource, track, &version, &release)?;
-            match resource.as_str() {
-                "php" => write_fixture(&release.join("bin/php"), "fixture executable\n")?,
-                "composer" => {
-                    write_fixture(&release.join("composer.phar"), "fixture executable\n")?
-                }
-                _ => {}
-            }
-        }
-        if let Some(track) = selected_php {
-            database.record_global_php_default_track(track)?;
-        }
-    }
-
-    if installed_php_tracks.is_empty() {
-        script_setup_manifest(&fixture);
-        let output = setup_installing_php(&fixture, expected_php)?;
-        assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
-    } else {
-        setup(setup_manifest_json())?;
-    }
-    assert_eq!(observed_setup_tracks(&fixture.paths)?, expected_tracks);
-    assert_eq!(
-        Database::open(&fixture.paths)?
-            .global_php_default_track()?
-            .as_deref(),
-        Some(expected_php)
-    );
-    if !installed_php_tracks.is_empty() {
-        let executable = fixture.paths.resources().join(format!(
-            "php/{expected_php}/releases/{expected_php}.0-pv1/bin/php"
-        ));
-        for shim in ["shim:php", "shim:composer"] {
-            let output = run_pv(&[shim, "--version"], &fixture)?;
-            assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
-            assert_eq!(
-                fixture.operations().last(),
-                Some(&format!("exec {executable}"))
-            );
-        }
-    }
-    Database::open(&fixture.paths)?.record_managed_resource_track_installed(
-        "redis",
-        "8.8",
-        "8.8.0-pv1",
-        &fixture
-            .paths
-            .resources()
-            .join("redis/8.8/releases/8.8.0-pv1"),
-    )?;
-    let output = run_pv(&["redis:uninstall", "8.8", "--force", "--prune"], &fixture)?;
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-
-    let previous_tracks = observed_setup_tracks(&fixture.paths)?;
-    for (php_default, postgres_default, redis_default) in
-        [("8.5", "18", "8.8"), ("8.4", "17", "7.2")]
-    {
-        setup(manifest_with_resources(&setup_resources(
-            php_default,
-            postgres_default,
-            redis_default,
-        )))?;
-        assert_eq!(observed_setup_tracks(&fixture.paths)?, previous_tracks);
-        let redis = Database::open(&fixture.paths)?.managed_resource_track("redis", "8.8")?;
-        assert_eq!(redis.desired_state, ManagedResourceDesiredState::Removed);
-        assert!(redis.removal_force);
-        assert!(redis.removal_prune);
-        assert_eq!(
-            Database::open(&fixture.paths)?
-                .global_php_default_track()?
-                .as_deref(),
-            Some(expected_php)
-        );
-    }
-    Ok(())
+fn record_install(
+    database: &mut Database,
+    paths: &PvPaths,
+    name: &str,
+    track: &str,
+) -> anyhow::Result<Utf8PathBuf> {
+    let version = format!("{track}.0-pv1");
+    let release = paths
+        .resources()
+        .join(format!("{name}/{track}/releases/{version}"));
+    database.record_managed_resource_track_installed(name, track, &version, &release)?;
+    Ok(release)
 }
 
 #[test]
@@ -595,12 +570,7 @@ fn setup_saves_the_older_php_track_only_after_its_pair_is_installed() -> anyhow:
             ManagedResourceDesiredState::Installed,
         )?;
     }
-    database.record_managed_resource_track_installed(
-        "php",
-        "8.4",
-        "8.4.0-pv1",
-        &fixture.paths.resources().join("php/8.4/releases/8.4.0-pv1"),
-    )?;
+    record_install(&mut database, &fixture.paths, "php", "8.4")?;
     drop(database);
     script_setup_manifest(&fixture);
     let failed = fixture.setup_with_job(&["setup", "--no-path"], "php install", || {
@@ -612,9 +582,7 @@ fn setup_saves_the_older_php_track_only_after_its_pair_is_installed() -> anyhow:
         None
     );
 
-    script_setup_manifest(&fixture);
-    let setup = setup_installing_php(&fixture, "8.4")?;
-    assert_eq!(setup.exit_code, ExitCode::SUCCESS, "{setup:?}");
+    setup_installing_php(&fixture, "8.4")?;
     let database = Database::open(&fixture.paths)?;
     assert_eq!(database.global_php_default_track()?.as_deref(), Some("8.4"));
     assert!(
@@ -626,7 +594,8 @@ fn setup_saves_the_older_php_track_only_after_its_pair_is_installed() -> anyhow:
     Ok(())
 }
 
-fn setup_installing_php(fixture: &Fixture, track: &str) -> anyhow::Result<RunOutput> {
+fn setup_installing_php(fixture: &Fixture, track: &str) -> anyhow::Result<()> {
+    script_setup_manifest(fixture);
     let paths = fixture.paths.clone();
     for resource in ["php", "frankenphp"] {
         let executable = paths.resources().join(format!(
@@ -637,7 +606,7 @@ fn setup_installing_php(fixture: &Fixture, track: &str) -> anyhow::Result<RunOut
     let selector = TrackSelector::parse(track)?;
     let platform = fixture.target_platform()?;
     let client = &fixture.client;
-    fixture.setup_with_job(&["setup", "--no-path"], "php installed", || {
+    let output = fixture.setup_with_job(&["setup", "--no-path"], "php installed", || {
         anyhow::ensure!(
             Database::open(&paths)?
                 .global_php_default_track()?
@@ -647,7 +616,9 @@ fn setup_installing_php(fixture: &Fixture, track: &str) -> anyhow::Result<RunOut
         ManagedResourceCommands::new(paths, resources::default_artifact_manifest_url(), platform)
             .install_php_pair(selector, client, &NoDownloadProgress)?;
         Ok(())
-    })
+    })?;
+    assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
+    Ok(())
 }
 
 #[test]
@@ -674,10 +645,7 @@ fn setup_offline_requires_a_cached_manifest_before_changing_the_system() -> anyh
         let mut output = if cached {
             seed_setup_manifest(&fixture)?;
             let output = fixture.setup(args)?;
-            assert_eq!(
-                observed_setup_tracks(&fixture.paths)?,
-                expected_setup_tracks_except(&[])
-            );
+            assert_setup_tracks(&fixture.paths, &DEFAULT_TRACKS)?;
             output
         } else {
             let output = run_pv(args, &fixture)?;
@@ -714,18 +682,15 @@ fn setup_manifest_missing_default_continues_core_setup_and_records_remaining_def
         fixture.terminals = (terminal, false);
 
         let output = fixture.setup(&["setup", "--no-path", "--no-color"])?;
-        let observed = observed_setup_tracks(&fixture.paths)?;
 
         assert_eq!(output.exit_code, ExitCode::FAILURE, "{name}");
         assert_eq!(fixture.client.text_request_count(), 1, "{name}");
         assert!(state::fs::read_optional_to_string(&fixture.system_resolver_path)?.is_some());
         assert_eq!(fixture.certificates().len(), 1, "{name}");
-        let excluded = if missing == "php" {
-            &["php", "frankenphp"][..]
-        } else {
-            &["mysql"][..]
-        };
-        assert_eq!(observed, expected_setup_tracks_except(excluded), "{name}");
+        let mut expected = DEFAULT_TRACKS.to_vec();
+        expected
+            .retain(|&(name, _)| name != missing && !(missing == "php" && name == "frankenphp"));
+        assert_setup_tracks(&fixture.paths, &expected)?;
         fixture.snapshot(|| {
             assert_snapshot!(name, output.stdout);
         });
@@ -874,14 +839,8 @@ fn uninstall_prunes_user_data_only_when_requested() -> anyhow::Result<()> {
             &project_env_path,
             "APP_NAME=user-project\n# >>> PV MANAGED\nAPP_URL=https://project.test\n# <<< PV MANAGED\n",
         )?;
-        let dns_port_assigned = |paths: &PvPaths| -> anyhow::Result<bool> {
-            Ok(Database::open(paths)?
-                .assigned_ports()?
-                .iter()
-                .any(|assignment| assignment.owner == PortOwner::Dns))
-        };
         assert_eq!(setup.exit_code, ExitCode::SUCCESS);
-        assert!(dns_port_assigned(&fixture.paths)?);
+        assert!(Database::open(&fixture.paths)?.dns_port()?.is_some());
 
         let args = if prune {
             &["uninstall", "--prune", "--force"][..]
@@ -893,7 +852,7 @@ fn uninstall_prunes_user_data_only_when_requested() -> anyhow::Result<()> {
         assert_eq!(fixture.paths.root().exists(), !prune);
         assert_eq!(fixture.paths.db().exists(), !prune);
         if !prune {
-            assert!(!dns_port_assigned(&fixture.paths)?);
+            assert!(Database::open(&fixture.paths)?.dns_port()?.is_none());
         }
         for path in [
             fixture.paths.logs().join("daemon.log"),
@@ -1318,40 +1277,33 @@ fn setup_resources(php: &str, postgres: &str, redis: &str) -> Vec<serde_json::Va
     ]
 }
 
-fn expected_setup_tracks_except(
-    excluded: &[&str],
-) -> Vec<(String, String, ManagedResourceDesiredState)> {
-    [
-        ("caddy", "2"),
-        ("composer", "2"),
-        ("frankenphp", "8.5"),
-        ("mailpit", "1"),
-        ("mysql", "8.4"),
-        ("php", "8.5"),
-        ("postgres", "18"),
-        ("redis", "8.8"),
-        ("rustfs", "1"),
-    ]
-    .into_iter()
-    .filter(|(name, _)| !excluded.contains(name))
-    .map(|(name, track)| {
-        (
-            name.to_owned(),
-            track.to_owned(),
-            ManagedResourceDesiredState::Installed,
-        )
-    })
-    .collect()
-}
+const DEFAULT_TRACKS: [(&str, &str); 9] = [
+    ("caddy", "2"),
+    ("composer", "2"),
+    ("frankenphp", "8.5"),
+    ("mailpit", "1"),
+    ("mysql", "8.4"),
+    ("php", "8.5"),
+    ("postgres", "18"),
+    ("redis", "8.8"),
+    ("rustfs", "1"),
+];
 
-fn observed_setup_tracks(
-    paths: &PvPaths,
-) -> anyhow::Result<Vec<(String, String, ManagedResourceDesiredState)>> {
-    Ok(Database::open(paths)?
-        .managed_resource_tracks()?
-        .into_iter()
-        .map(|track| (track.resource_name, track.track, track.desired_state))
-        .collect())
+fn assert_setup_tracks(paths: &PvPaths, expected: &[(&str, &str)]) -> anyhow::Result<()> {
+    let records = Database::open(paths)?.managed_resource_tracks()?;
+    let tracks = records
+        .iter()
+        .map(|record| {
+            assert_eq!(
+                record.desired_state,
+                ManagedResourceDesiredState::Installed,
+                "{record:?}"
+            );
+            (record.resource_name.as_str(), record.track.as_str())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(tracks, expected);
+    Ok(())
 }
 
 fn assert_no_managed_resource_tracks(paths: &PvPaths) -> anyhow::Result<()> {

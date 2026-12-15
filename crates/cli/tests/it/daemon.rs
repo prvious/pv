@@ -1,6 +1,5 @@
 #![cfg(target_os = "macos")]
 
-use state::testing::test_home;
 use std::cell::RefCell;
 use std::io;
 use std::os::unix::net::UnixListener;
@@ -21,7 +20,7 @@ use platform::{DAEMON_REGISTRATION_LABEL, DaemonRegistrationConfig};
 use protocol::DaemonResponse;
 use pv_fake::write_fixture;
 use serde_json::json;
-use state::PvPaths;
+use state::{PvPaths, testing::test_home};
 
 use crate::support::daemon_fixture::{self, health_response};
 use crate::support::runtime::{ForeignMonitorRecord, RuntimeFixture, gateway_spec};
@@ -39,7 +38,6 @@ impl Drop for ChildGuard {
 #[derive(Debug, Default)]
 struct TestEnvironment {
     home: PathBuf,
-    current_dir: PathBuf,
     current_exe: Utf8PathBuf,
     plist: Utf8PathBuf,
     operations: RefCell<Vec<String>>,
@@ -55,7 +53,6 @@ impl TestEnvironment {
         let root = directory.path();
         let environment = Self {
             home: paths.home().as_std_path().to_owned(),
-            current_dir: root.join("work").into_std_path_buf(),
             current_exe: root.join("pv"),
             plist: root.join("Library/LaunchAgents/com.prvious.pv.daemon.plist"),
             ..Self::default()
@@ -63,17 +60,12 @@ impl TestEnvironment {
         Ok((directory, paths, environment))
     }
 
-    fn runtime(plist: &str) -> anyhow::Result<(Utf8TempDir, PvPaths, Self)> {
-        let (directory, paths) = test_home()?;
-        let root = directory.path();
-        let environment = Self {
-            home: paths.home().as_std_path().to_owned(),
-            current_dir: root.as_std_path().to_owned(),
-            current_exe: paths.active_pv_binary(),
-            plist: root.join(plist),
-            ..Self::default()
+    fn install(&self, paths: &PvPaths, program_path: Utf8PathBuf) -> anyhow::Result<()> {
+        let config = DaemonRegistrationConfig {
+            program_path,
+            ..DaemonRegistrationConfig::for_paths(paths)
         };
-        Ok((directory, paths, environment))
+        write_fixture(&self.plist, &config.render()?)
     }
 
     fn operations(&self) -> Vec<String> {
@@ -100,7 +92,7 @@ impl Environment for TestEnvironment {
     }
 
     fn current_dir(&self) -> io::Result<PathBuf> {
-        Ok(self.current_dir.clone())
+        Ok(self.home.clone())
     }
 
     fn current_exe(&self) -> io::Result<PathBuf> {
@@ -194,12 +186,7 @@ fn daemon_enable_and_restart_install_the_current_launch_agent() -> anyhow::Resul
     ] {
         let (tempdir, paths, environment) = TestEnvironment::launch_agent()?;
         if command == "daemon:restart" {
-            let stale = DaemonRegistrationConfig::new(
-                tempdir.path().join("old-pv"),
-                paths.daemon_registration_stdout_log(),
-                paths.daemon_registration_stderr_log(),
-            );
-            write_fixture(&environment.plist, &stale.render()?)?;
+            environment.install(&paths, tempdir.path().join("old-pv"))?;
         }
         let output = run_with_daemon(&paths, command, &environment, 1)?;
         let plist = state::fs::read_to_string(&environment.plist)?;
@@ -218,10 +205,7 @@ fn daemon_enable_and_restart_install_the_current_launch_agent() -> anyhow::Resul
 #[test]
 fn daemon_restart_stops_the_gateway_before_loading_the_launch_agent_again() -> anyhow::Result<()> {
     let (_tempdir, paths, environment) = TestEnvironment::launch_agent()?;
-    platform::write_daemon_registration_file(
-        &environment.plist,
-        &DaemonRegistrationConfig::for_paths(&paths),
-    )?;
+    environment.install(&paths, paths.active_pv_binary())?;
     let gateway = gateway_spec(&paths);
     let worker = worker_spec(&paths);
     let mut gateway = RuntimeFixture::start(&paths, gateway)?;
@@ -250,33 +234,29 @@ fn daemon_restart_stops_the_gateway_before_loading_the_launch_agent_again() -> a
 
 #[test]
 fn daemon_disable_removes_only_pv_owned_launch_agent() -> anyhow::Result<()> {
-    for already_unloaded in [false, true] {
+    for (installed, already_unloaded) in [(true, false), (true, true), (false, false)] {
         let (tempdir, paths, mut environment) = TestEnvironment::launch_agent()?;
         environment.already_unloaded = already_unloaded;
-        let config = DaemonRegistrationConfig::new(
-            &environment.current_exe,
-            paths.logs().join("launchd.out.log"),
-            paths.logs().join("launchd.err.log"),
-        );
-        write_fixture(&environment.plist, &config.render()?)?;
-
+        let snapshot = if installed {
+            environment.install(&paths, environment.current_exe.clone())?;
+            "daemon_disable_removes_only_pv_owned_launch_agent"
+        } else {
+            "daemon_disable_attempts_bootout_when_launch_agent_plist_is_missing"
+        };
         let output = run_pv(&["daemon:disable"], &environment)?;
         let plist_after_disable = state::fs::read_optional_to_string(&environment.plist)?;
-
-        tempdir_settings(tempdir.path()).bind(|| {
-            assert_debug_snapshot!(
-                "daemon_disable_removes_only_pv_owned_launch_agent",
-                (output, environment.operations(), plist_after_disable)
-            );
-        });
+        let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+        assert_debug_snapshot!(
+            snapshot,
+            (output, environment.operations(), plist_after_disable)
+        );
     }
-
     Ok(())
 }
 
 #[test]
 fn daemon_disable_stops_live_runtimes_without_a_plist_or_database() -> anyhow::Result<()> {
-    let (_tempdir, paths, mut environment) = TestEnvironment::runtime("absent.plist")?;
+    let (_tempdir, paths, mut environment) = TestEnvironment::launch_agent()?;
     environment.already_unloaded = true;
     let gateway = gateway_spec(&paths);
     let worker = worker_spec(&paths);
@@ -334,13 +314,8 @@ fn daemon_disable_stops_live_runtimes_without_a_plist_or_database() -> anyhow::R
 
 #[test]
 fn daemon_disable_waits_for_process_death_after_its_socket_is_gone() -> anyhow::Result<()> {
-    let (_tempdir, paths, environment) = TestEnvironment::runtime("owned.plist")?;
-    let config = DaemonRegistrationConfig::new(
-        paths.active_pv_binary(),
-        paths.logs().join("out"),
-        paths.logs().join("err"),
-    );
-    write_fixture(&environment.plist, &config.render()?)?;
+    let (_tempdir, paths, environment) = TestEnvironment::launch_agent()?;
+    environment.install(&paths, paths.active_pv_binary())?;
     let mut daemon = start_daemon_fixture(&paths)?;
     let pid = daemon.pid()?;
     state::fs::write_sensitive_file(
@@ -376,7 +351,7 @@ fn daemon_disable_waits_for_process_death_after_its_socket_is_gone() -> anyhow::
 
 #[test]
 fn daemon_disable_keeps_a_live_runtime_record_without_a_monitor_record() -> anyhow::Result<()> {
-    let (tempdir, paths, environment) = TestEnvironment::runtime("absent.plist")?;
+    let (tempdir, paths, environment) = TestEnvironment::launch_agent()?;
     let mut runtime = RuntimeFixture::start(&paths, gateway_spec(&paths))?;
     let held_monitors = tempdir.path().join("held-monitors");
     state::fs::rename(&paths.monitors(), &held_monitors)?;
@@ -398,7 +373,7 @@ fn daemon_disable_keeps_a_live_runtime_record_without_a_monitor_record() -> anyh
 
 #[test]
 fn daemon_disable_keeps_dead_postgres_records_when_cleanup_is_unproven() -> anyhow::Result<()> {
-    let (_tempdir, paths, environment) = TestEnvironment::runtime("absent.plist")?;
+    let (_tempdir, paths, environment) = TestEnvironment::launch_agent()?;
     let mut spec = gateway_spec(&paths);
     spec.resource_name = "postgres".to_owned();
     spec.track = "18".to_owned();
@@ -422,7 +397,7 @@ fn daemon_disable_keeps_dead_postgres_records_when_cleanup_is_unproven() -> anyh
 #[test]
 fn daemon_disable_clears_a_previous_boot_postgres_monitor_without_signalling_reused_pid()
 -> anyhow::Result<()> {
-    let (_tempdir, paths, environment) = TestEnvironment::runtime("absent.plist")?;
+    let (_tempdir, paths, environment) = TestEnvironment::launch_agent()?;
     let mut spec = gateway_spec(&paths);
     spec.resource_name = "postgres".to_owned();
     spec.track = "18".to_owned();
@@ -477,13 +452,8 @@ fn daemon_disable_clears_a_previous_boot_postgres_monitor_without_signalling_reu
 fn daemon_replacement_waits_for_delayed_exit_before_bootstrap() -> anyhow::Result<()> {
     let clock = clock::install_fake_for_test();
     for publish_during_bootout in [false, true] {
-        let (tempdir, paths, mut environment) = TestEnvironment::runtime("owned.plist")?;
-        let stale = DaemonRegistrationConfig::new(
-            tempdir.path().join("old-pv"),
-            paths.logs().join("out"),
-            paths.logs().join("err"),
-        );
-        write_fixture(&environment.plist, &stale.render()?)?;
+        let (tempdir, paths, mut environment) = TestEnvironment::launch_agent()?;
+        environment.install(&paths, tempdir.path().join("old-pv"))?;
         let mut previous = start_daemon_fixture(&paths)?;
         let pid = previous.pid()?;
         let record = serde_json::to_string(&json!({
@@ -544,13 +514,8 @@ fn daemon_replacement_waits_for_delayed_exit_before_bootstrap() -> anyhow::Resul
 
 #[test]
 fn daemon_disable_keeps_foreign_runtime_records_and_owned_plist() -> anyhow::Result<()> {
-    let (_tempdir, paths, environment) = TestEnvironment::runtime("owned.plist")?;
-    let config = DaemonRegistrationConfig::new(
-        paths.active_pv_binary(),
-        paths.logs().join("out"),
-        paths.logs().join("err"),
-    );
-    write_fixture(&environment.plist, &config.render()?)?;
+    let (_tempdir, paths, environment) = TestEnvironment::launch_agent()?;
+    environment.install(&paths, paths.active_pv_binary())?;
     let mut fixture = RuntimeFixture::start(&paths, gateway_spec(&paths))?;
     let monitor_record = ForeignMonitorRecord::write(&paths, "gateway")?;
     let output = run_pv(&["daemon:disable"], &environment)?;
@@ -564,7 +529,7 @@ fn daemon_disable_keeps_foreign_runtime_records_and_owned_plist() -> anyhow::Res
 
 #[test]
 fn lifecycle_admission_blocks_start_and_disable_before_mutation() -> anyhow::Result<()> {
-    let (_tempdir, paths, environment) = TestEnvironment::runtime("absent.plist")?;
+    let (_tempdir, paths, environment) = TestEnvironment::launch_agent()?;
     let admission = state::RuntimeLifecycleLock::acquire_exclusive(&paths)?;
     for arguments in [
         &["setup", "--no-path"][..],
@@ -591,38 +556,26 @@ fn lifecycle_admission_blocks_start_and_disable_before_mutation() -> anyhow::Res
 }
 
 #[test]
-fn daemon_disable_attempts_bootout_when_launch_agent_plist_is_missing() -> anyhow::Result<()> {
-    let (_tempdir, _paths, environment) = TestEnvironment::launch_agent()?;
-
-    let output = run_pv(&["daemon:disable"], &environment)?;
-    let plist_after_disable = state::fs::read_optional_to_string(&environment.plist)?;
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(output.stdout.contains("LaunchAgent already absent"));
-    assert!(output.stderr.is_empty());
-    assert_eq!(
-        environment.operations(),
-        vec![format!("bootout {DAEMON_REGISTRATION_LABEL}")]
-    );
-    assert!(plist_after_disable.is_none());
-
-    Ok(())
-}
-
-#[test]
-fn daemon_disable_refuses_non_pv_owned_launch_agent() -> anyhow::Result<()> {
+fn daemon_commands_refuse_foreign_or_unreadable_launch_agents() -> anyhow::Result<()> {
     let (tempdir, _paths, environment) = TestEnvironment::launch_agent()?;
     let conflict =
-        "<plist><dict><key>Label</key><string>com.prvious.pv.daemon</string></dict></plist>\n";
-    write_fixture(&environment.plist, conflict)?;
-
-    let output = run_pv(&["daemon:disable"], &environment)?;
-    let plist_after_disable = state::fs::read_to_string(&environment.plist)?;
-
-    assert_eq!(plist_after_disable, conflict);
-
-    tempdir_settings(tempdir.path())
-        .bind(|| assert_debug_snapshot!((output, environment.operations(), plist_after_disable)));
+        b"<plist><dict><key>Label</key><string>com.prvious.pv.daemon</string></dict></plist>\n";
+    let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
+    state::fs::ensure_user_dir(environment.plist.parent().unwrap())?;
+    for (snapshot, contents) in [
+        (
+            "daemon_commands_refuse_non_pv_owned_launch_agent",
+            &conflict[..],
+        ),
+        ("daemon_commands_refuse_unreadable_launch_agent", &[0xff]),
+    ] {
+        fs_err::write(&environment.plist, contents)?;
+        for command in ["daemon:disable", "daemon:enable", "daemon:restart"] {
+            let output = run_pv(&[command], &environment)?;
+            assert_eq!(state::fs::read_bytes(&environment.plist)?, contents);
+            assert_debug_snapshot!(snapshot, (output, environment.operations()));
+        }
+    }
 
     Ok(())
 }

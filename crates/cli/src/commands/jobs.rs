@@ -1,5 +1,3 @@
-use std::process::ExitCode;
-
 use state::{Database, JobStatus};
 
 use super::pv_paths;
@@ -12,7 +10,7 @@ pub(crate) fn run(
     args: JobsArgs,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let paths = pv_paths(environment)?;
     let jobs = match Database::open_read_only(&paths)? {
         Some(database) => database.recent_jobs()?,
@@ -22,14 +20,14 @@ pub(crate) fn run(
     let output = &mut streams.out;
     if args.json {
         output.json_list("jobs", jobs)?;
-        return Ok(ExitCode::SUCCESS);
+        return Ok(());
     }
     if jobs.is_empty() {
         output.note("No recent daemon jobs")?;
         if output.surface.decorated {
             output.hint("start", "pv daemon:enable")?;
         }
-        return Ok(ExitCode::SUCCESS);
+        return Ok(());
     }
 
     output.report_heading("jobs", None)?;
@@ -76,5 +74,5 @@ pub(crate) fn run(
         output.hint("json", "pv jobs --json")?;
     }
 
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }

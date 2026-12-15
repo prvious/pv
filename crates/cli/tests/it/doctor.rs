@@ -8,9 +8,11 @@ use crate::support::{
     RunOutput, run_pv, seed_openssl_ca, seed_worktree_discovery, tempdir_settings,
 };
 use camino::Utf8Path;
+use camino_tempfile::Utf8TempDir;
 use insta::{Settings, assert_debug_snapshot, assert_snapshot};
 use platform::{
-    HELPER_PROTOCOL_VERSION, KeychainTrustResult, ResolverFileState, SYSTEM_RESOLVER_TEST_PATH,
+    HELPER_PROTOCOL_VERSION, KeychainTrustResult, PRIVILEGED_HELPER_VERSION, ResolverFileState,
+    SYSTEM_RESOLVER_TEST_PATH,
 };
 use pv_fake::write_fixture;
 use state::testing::project_input;
@@ -21,9 +23,8 @@ use state::{
 
 #[test]
 fn doctor_passes_when_required_checks_pass() -> anyhow::Result<()> {
-    let (tempdir, paths, environment) = diagnostic_home()?;
-
-    seed_required_checks(&paths, &environment, true)?;
+    // A helper-only update can be newer than the version bundled with the CLI.
+    let (tempdir, paths, environment) = configured_home("5.1.0")?;
     let output = with_healthy_daemon(&paths, &environment, &["doctor"])?;
     let json = with_healthy_daemon(&paths, &environment, &["doctor", "--json"])?;
 
@@ -37,33 +38,8 @@ fn doctor_passes_when_required_checks_pass() -> anyhow::Result<()> {
 }
 
 #[test]
-fn doctor_accepts_helper_only_version_from_active_release_metadata() -> anyhow::Result<()> {
-    let (_tempdir, paths, environment) = diagnostic_home()?;
-    seed_required_checks(&paths, &environment, true)?;
-    environment.set_helper_status("5.1.0", HELPER_PROTOCOL_VERSION);
-    write_fixture(
-        &paths
-            .app_release_helper(env!("CARGO_PKG_VERSION"))
-            .with_file_name("pv-helper.json"),
-        "{\n  \"version\": \"5.1.0\",\n  \"protocol_version\": 5,\n  \"sha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n}\n",
-    )?;
-    let output = with_healthy_daemon(&paths, &environment, &["doctor"])?;
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(
-        output
-            .stdout
-            .contains("available at version 5.1.0 with protocol 5")
-    );
-
-    Ok(())
-}
-
-#[test]
 fn doctor_fails_with_repair_commands() -> anyhow::Result<()> {
-    let (tempdir, paths, environment) = diagnostic_home()?;
-
-    seed_required_checks(&paths, &environment, true)?;
+    let (tempdir, paths, environment) = configured_home(PRIVILEGED_HELPER_VERSION)?;
     let mut database = Database::open(&paths)?;
     let job = database.start_job("reconcile", "system")?;
     let port_conflict =
@@ -84,9 +60,7 @@ fn doctor_fails_with_repair_commands() -> anyhow::Result<()> {
 
 #[test]
 fn doctor_on_a_terminal_groups_checks_with_repair_hints() -> anyhow::Result<()> {
-    let (tempdir, paths, environment) = diagnostic_home()?;
-
-    seed_required_checks(&paths, &environment, true)?;
+    let (tempdir, paths, environment) = configured_home(PRIVILEGED_HELPER_VERSION)?;
     // Wide enough that no detail wraps, so wrap points never depend on how
     // long this machine's temp path is.
     environment.terminal_width.set(Some(160));
@@ -115,9 +89,7 @@ fn doctor_on_a_terminal_groups_checks_with_repair_hints() -> anyhow::Result<()> 
 
 #[test]
 fn doctor_fails_when_daemon_socket_is_stale() -> anyhow::Result<()> {
-    let (tempdir, paths, environment) = diagnostic_home()?;
-
-    seed_required_checks(&paths, &environment, true)?;
+    let (tempdir, paths, environment) = configured_home(PRIVILEGED_HELPER_VERSION)?;
     write_fixture(&paths.daemon_socket(), "")?;
 
     let output = run_pv(&["doctor"], &environment)?;
@@ -134,7 +106,7 @@ fn doctor_fails_when_daemon_socket_is_stale() -> anyhow::Result<()> {
 #[test]
 fn doctor_fails_one_check_and_continues_the_others() -> anyhow::Result<()> {
     type BreakCheck = fn(&DiagnosticEnvironment, &PvPaths) -> anyhow::Result<()>;
-    let cases: [(&'static str, BreakCheck); 9] = [
+    let cases: [(&'static str, BreakCheck); 10] = [
         (
             "doctor_fails_when_system_resolver_is_missing",
             |environment, _paths| {
@@ -188,14 +160,21 @@ fn doctor_fails_one_check_and_continues_the_others() -> anyhow::Result<()> {
         (
             "doctor_reports_missing_helper_and_continues_other_checks",
             |environment, _paths| {
-                environment.set_helper_missing();
+                environment.helper_version.set(None);
+                Ok(())
+            },
+        ),
+        (
+            "doctor_flags_helper_version_that_differs_from_release_metadata",
+            |environment, _paths| {
+                environment.helper_version.set(Some("5.1.0"));
                 Ok(())
             },
         ),
         (
             "doctor_reports_cross_account_helper_recovery",
             |environment, _paths| {
-                environment.set_helper_authentication_error();
+                environment.helper_authentication_error.set(true);
                 Ok(())
             },
         ),
@@ -216,9 +195,7 @@ fn doctor_fails_one_check_and_continues_the_others() -> anyhow::Result<()> {
     ];
 
     for (name, break_check) in cases {
-        let (tempdir, paths, environment) = diagnostic_home()?;
-
-        seed_required_checks(&paths, &environment, true)?;
+        let (tempdir, paths, environment) = configured_home(PRIVILEGED_HELPER_VERSION)?;
         break_check(&environment, &paths)?;
         let output = with_healthy_daemon(&paths, &environment, &["doctor"])?;
 
@@ -230,9 +207,8 @@ fn doctor_fails_one_check_and_continues_the_others() -> anyhow::Result<()> {
 
 #[test]
 fn doctor_warnings_do_not_fail() -> anyhow::Result<()> {
-    let (tempdir, paths, environment) = diagnostic_home()?;
-
-    seed_required_checks(&paths, &environment, false)?;
+    let (tempdir, paths, environment) = configured_home(PRIVILEGED_HELPER_VERSION)?;
+    state::fs::remove_file_if_exists(&paths.downloads().join("manifest.json"))?;
     let mut database = Database::open(&paths)?;
     // A fixed checkout with spaces makes the wrapped report independent of TMPDIR.
     let checkout = Utf8Path::new("/fixture/teams/web/projects/a long main checkout").to_path_buf();
@@ -310,31 +286,31 @@ fn doctor_is_read_only() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn seed_required_checks(
-    paths: &PvPaths,
-    environment: &DiagnosticEnvironment,
-    include_manifest_cache: bool,
-) -> anyhow::Result<()> {
-    Database::open(paths)?.assign_port(PortRequest::dns(35353), |_port| true)?;
-
-    environment.seed_launch_agent(paths)?;
+fn configured_home(
+    helper_version: &'static str,
+) -> anyhow::Result<(Utf8TempDir, PvPaths, DiagnosticEnvironment)> {
+    let (directory, paths, environment) = diagnostic_home()?;
+    Database::open(&paths)?.assign_port(PortRequest::dns(35353), |_port| true)?;
+    environment.seed_launch_agent(&paths)?;
     environment.resolver.replace(ResolverFileState::Current {
         path: SYSTEM_RESOLVER_TEST_PATH.into(),
         port: 35353,
     });
-    environment.seed_trusted_ca(paths)?;
+    environment.seed_trusted_ca(&paths)?;
+    environment.helper_version.set(Some(helper_version));
     let release_helper = paths.app_release_helper(env!("CARGO_PKG_VERSION"));
     state::fs::write_sensitive_file(&release_helper, "pv helper\n")?;
     state::fs::write_sensitive_file(
         &release_helper.with_file_name("pv-helper.json"),
-        "{\n  \"version\": \"5.0.0\",\n  \"protocol_version\": 5,\n  \"sha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n}\n",
+        &serde_json::json!({
+            "version": helper_version,
+            "protocol_version": HELPER_PROTOCOL_VERSION,
+            "sha256": "a".repeat(64),
+        })
+        .to_string(),
     )?;
-
-    if include_manifest_cache {
-        state::fs::write_sensitive_file(&paths.downloads().join("manifest.json"), "{}")?;
-    }
-
-    Ok(())
+    state::fs::write_sensitive_file(&paths.downloads().join("manifest.json"), "{}")?;
+    Ok((directory, paths, environment))
 }
 
 fn with_healthy_daemon(

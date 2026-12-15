@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::process::ExitCode;
 
 use daemon::{block_on, health};
 use platform::{
@@ -26,21 +25,18 @@ pub(crate) fn run(
     args: StatusArgs,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let snapshot = StatusSnapshot::read(environment)?;
-    let exit_code = if snapshot.has_failure() {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    };
-
     if args.json {
         streams.out.json(&snapshot)?;
     } else {
         snapshot.write(&mut streams.out)?;
     }
 
-    Ok(exit_code)
+    if snapshot.has_failure() {
+        return Err(ExecuteError::Reported);
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]

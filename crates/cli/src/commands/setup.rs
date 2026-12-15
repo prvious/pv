@@ -1,6 +1,5 @@
 use std::borrow::Cow;
 use std::io;
-use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -48,7 +47,7 @@ pub(crate) fn setup(
     args: SetupArgs,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let linux = cfg!(target_os = "linux");
     let paths = pv_paths(environment)?;
     state::fs::ensure_layout(&paths)?;
@@ -80,36 +79,26 @@ pub(crate) fn setup(
             true,
         )?
     {
-        return Ok(ExitCode::FAILURE);
+        return Err(ExecuteError::Reported);
     }
 
     let _helper_lifecycle_lock = state::HelperLifecycleLock::acquire(&paths)?;
     ensure_privileged_helper(environment, &paths, helper_installation_required, streams)?;
     let mut replay = Ok(());
-    if edit_shell_integration(Some(&args), environment, &paths, streams)? != ExitCode::SUCCESS {
-        return Ok(ExitCode::FAILURE);
-    }
-    if !run_required_step("DNS resolver setup", streams, &mut replay, |streams| {
+    edit_shell_integration(Some(&args), environment, &paths, streams)?;
+    run_required_step("DNS resolver setup", streams, &mut replay, |streams| {
         dns::configure(environment, streams)
-    })? {
-        return Ok(ExitCode::FAILURE);
-    }
-    if !run_required_step("port setup", streams, &mut replay, |streams| {
+    })?;
+    run_required_step("port setup", streams, &mut replay, |streams| {
         ensure_low_ports(environment, &paths, streams)
-    })? {
-        return Ok(ExitCode::FAILURE);
-    }
-    if !run_required_step("CA trust setup", streams, &mut replay, |streams| {
+    })?;
+    run_required_step("CA trust setup", streams, &mut replay, |streams| {
         ca::trust(environment, streams)
-    })? {
-        return Ok(ExitCode::FAILURE);
-    }
+    })?;
     let has_php_default = record_setup_defaults(&paths, &plan)?;
-    if !run_required_step("daemon registration", streams, &mut replay, |streams| {
+    run_required_step("daemon registration", streams, &mut replay, |streams| {
         daemon_command::start(environment, streams, daemon_command::StartReason::Setup)
-    })? {
-        return Ok(ExitCode::FAILURE);
-    }
+    })?;
     let mut progress = DownloadProgressRenderer::with_output(&mut streams.err);
     let completed = block_on(run_job(&paths, "reconcile", "system", &mut progress));
     drop(progress);
@@ -146,12 +135,12 @@ pub(crate) fn setup(
         output.flow_end(Mark::Failure, "PV setup incomplete")?;
         replay?;
 
-        return Ok(ExitCode::FAILURE);
+        return Err(ExecuteError::Reported);
     }
     replay?;
     output.flow_end(Mark::Done, "PV setup complete")?;
 
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 fn refresh_setup_artifact_manifest(
@@ -242,7 +231,7 @@ pub(crate) fn uninstall(
     args: UninstallArgs,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let paths = pv_paths(environment)?;
 
     if args.prune
@@ -256,7 +245,7 @@ pub(crate) fn uninstall(
         )?
     {
         super::write_prune_cancelled(&mut streams.out)?;
-        return Ok(ExitCode::SUCCESS);
+        return Ok(());
     }
 
     let _runtime_lifecycle_lock = state::RuntimeLifecycleLock::acquire_exclusive(&paths)
@@ -272,16 +261,12 @@ pub(crate) fn uninstall(
 
     let _helper_lifecycle_lock = state::HelperLifecycleLock::acquire(&paths)?;
     let mut replay = Ok(());
-    if !run_required_step("daemon removal", streams, &mut replay, |streams| {
+    run_required_step("daemon removal", streams, &mut replay, |streams| {
         daemon_command::disable(environment, streams)
-    })? {
-        return Ok(ExitCode::FAILURE);
-    }
-    if !run_required_step("DNS resolver removal", streams, &mut replay, |streams| {
+    })?;
+    run_required_step("DNS resolver removal", streams, &mut replay, |streams| {
         dns::remove(environment, streams)
-    })? {
-        return Ok(ExitCode::FAILURE);
-    }
+    })?;
     // The daemon that listened on the DNS port is stopped by now, so the port can go.
     Database::open(&paths)?.release_port(PortOwner::Dns)?;
     // An installation without setup never wrote PV's port setting, and has no helper to ask.
@@ -289,19 +274,17 @@ pub(crate) fn uninstall(
     if !matches!(
         environment.inspect_unprivileged_ports(),
         platform::UnprivilegedPortsState::Missing
-    ) && !run_required_step("port setting removal", streams, &mut replay, |streams| {
-        environment.remove_unprivileged_ports()?;
-        streams.out.success("Removed PV's port setting")?;
-        Ok(ExitCode::SUCCESS)
-    })? {
-        return Ok(ExitCode::FAILURE);
+    ) {
+        run_required_step("port setting removal", streams, &mut replay, |streams| {
+            environment.remove_unprivileged_ports()?;
+            streams.out.success("Removed PV's port setting")?;
+            Ok(())
+        })?;
     }
     // CA removal also cleans up macOS OpenSSL trust, so keep the helper available for it.
-    if !run_required_step("CA trust removal", streams, &mut replay, |streams| {
+    run_required_step("CA trust removal", streams, &mut replay, |streams| {
         ca::untrust(environment, streams, ca::UntrustReason::Uninstall)
-    })? {
-        return Ok(ExitCode::FAILURE);
-    }
+    })?;
     // sudo asks for the password in this terminal, so the step runs live
     // and is titled once it finishes, like the captured steps.
     super::write_administrator_step(
@@ -316,24 +299,20 @@ pub(crate) fn uninstall(
             .flow_step(Mark::Done, "privileged helper removal")?;
     }
     streams.out.success("Privileged helper removed")?;
-    if edit_shell_integration(None, environment, &paths, streams)? != ExitCode::SUCCESS {
-        return Ok(ExitCode::FAILURE);
-    }
+    edit_shell_integration(None, environment, &paths, streams)?;
 
     run_required_step("PV state removal", streams, &mut replay, |streams| {
         if args.prune {
-            prune_state(&paths, streams)?;
+            prune_state(&paths, streams)
         } else {
-            remove_default_state(&paths, streams)?;
+            remove_default_state(&paths, streams)
         }
-
-        Ok(ExitCode::SUCCESS)
     })?;
 
     replay?;
     streams.out.flow_end(Mark::Done, "PV uninstall complete")?;
 
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 /// Makes sure the Gateway can have ports 80 and 443: no other program holds them, and on Linux
@@ -342,7 +321,7 @@ fn ensure_low_ports(
     environment: &impl Environment,
     paths: &PvPaths,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let output = &mut streams.out;
     let registration = platform::inspect_daemon_registration_file(
         &daemon_command::daemon_registration_path(environment)?,
@@ -367,7 +346,7 @@ fn ensure_low_ports(
                 }
             }
             output.detail("Stop the conflicting service, then run `pv setup` again.")?;
-            return Ok(ExitCode::FAILURE);
+            return Err(ExecuteError::Reported);
         }
     }
     #[cfg(target_os = "linux")]
@@ -385,21 +364,21 @@ fn ensure_low_ports(
                     output.detail(format!("set by {file}"))?;
                 }
                 output.detail("Remove or change those files, then run `pv setup` again.")?;
-                return Ok(ExitCode::FAILURE);
+                return Err(ExecuteError::Reported);
             }
             platform::UnprivilegedPortsState::Missing => {
                 output.failure("PV's port setting is missing after it was written")?;
-                return Ok(ExitCode::FAILURE);
+                return Err(ExecuteError::Reported);
             }
             platform::UnprivilegedPortsState::Unreadable { message } => {
                 output.failure(format!("Could not read PV's port setting: {message}"))?;
-                return Ok(ExitCode::FAILURE);
+                return Err(ExecuteError::Reported);
             }
         }
     }
     output.success("Ports 80 and 443 are available to PV")?;
 
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 /// Only non-interactive steps can buffer their output until the result is known.
@@ -408,8 +387,8 @@ fn run_required_step(
     label: &str,
     streams: &mut Streams<'_>,
     replay: &mut io::Result<()>,
-    command: impl FnOnce(&mut Streams<'_>) -> Result<ExitCode, ExecuteError>,
-) -> Result<bool, ExecuteError> {
+    command: impl FnOnce(&mut Streams<'_>) -> Result<(), ExecuteError>,
+) -> Result<(), ExecuteError> {
     let (active, done) = match label {
         "DNS resolver setup" => (label, ".test domains configured"),
         "port setup" => ("Getting ports 80 and 443", "Ports 80 and 443 ready"),
@@ -430,9 +409,8 @@ fn run_required_step(
     };
     spinner.finish_and_clear();
 
-    let succeeded = matches!(result, Ok(ExitCode::SUCCESS));
     let displayed = if decorated {
-        let (mark, title) = if succeeded {
+        let (mark, title) = if result.is_ok() {
             (Mark::Success, done)
         } else {
             (Mark::Failure, label)
@@ -445,11 +423,11 @@ fn run_required_step(
     } else {
         Ok(())
     };
-    if succeeded {
+    if result.is_ok() {
         if replay.is_ok() {
             *replay = displayed;
         }
-        return Ok(true);
+        return Ok(());
     }
 
     let message = format!("PV stopped during {label}.");
@@ -458,11 +436,13 @@ fn run_required_step(
     } else {
         streams.out.line(&message)
     };
-    // The step's own error outranks a failure to replay its rows.
-    let _exit_code = result?;
-    displayed?;
-    stopped?;
-    Ok(false)
+    // A command error outranks a failure to replay its rows. A reported failure
+    // relies on those rows reaching the user.
+    if matches!(result, Err(ExecuteError::Reported)) {
+        displayed?;
+        stopped?;
+    }
+    result
 }
 
 fn helper_status_error_is_repairable(error: &platform::PlatformError) -> bool {
@@ -612,7 +592,7 @@ fn edit_shell_integration(
     environment: &impl Environment,
     paths: &PvPaths,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let output = &mut streams.out;
 
     if setup.is_some_and(|args| args.no_path) {
@@ -622,7 +602,7 @@ fn edit_shell_integration(
         )?;
         write_manual_shell_integration(output, None)?;
 
-        return Ok(ExitCode::SUCCESS);
+        return Ok(());
     }
 
     let shell_path = environment.var_os("SHELL");
@@ -643,7 +623,7 @@ fn edit_shell_integration(
         if setup.is_some() {
             write_manual_shell_integration(output, None)?;
         }
-        return Ok(ExitCode::SUCCESS);
+        return Ok(());
     };
 
     let profile_path = shell_profile_path(paths.home(), shell);
@@ -655,7 +635,7 @@ fn edit_shell_integration(
                 "Shell profile has an incomplete PV ENV block; leaving it unchanged: {profile_path}"
             ),
         )?;
-        return Ok(ExitCode::FAILURE);
+        return Err(ExecuteError::Reported);
     };
 
     let Some(args) = setup else {
@@ -666,7 +646,7 @@ fn edit_shell_integration(
                 "Shell profile already absent: "
             };
             output.flow_step(Mark::Idle, Line::field(message, &profile_path))?;
-            return Ok(ExitCode::SUCCESS);
+            return Ok(());
         };
         let backup = backup_user_file(&profile_path)?;
         pv_fs::write_creating_parents(&profile_path, &content).map_err(path_io_error)?;
@@ -675,7 +655,7 @@ fn edit_shell_integration(
             Mark::Done,
             Line::field("Removed shell profile integration: ", &profile_path),
         )?;
-        return Ok(ExitCode::SUCCESS);
+        return Ok(());
     };
 
     let block = shell_profile_block(shell);
@@ -689,7 +669,7 @@ fn edit_shell_integration(
             Mark::Done,
             Line::field("Shell profile integration already current: ", &profile_path),
         )?;
-        return Ok(ExitCode::SUCCESS);
+        return Ok(());
     }
     let action = match clean {
         Cow::Owned(_) => "repair",
@@ -734,7 +714,7 @@ fn edit_shell_integration(
             output.line(line)?;
         }
 
-        return Ok(ExitCode::SUCCESS);
+        return Ok(());
     }
 
     if existing.is_some() {
@@ -764,7 +744,7 @@ fn edit_shell_integration(
     )?;
     write_manual_shell_integration(output, Some(shell))?;
 
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 fn remove_default_state(paths: &PvPaths, streams: &mut Streams<'_>) -> Result<(), ExecuteError> {

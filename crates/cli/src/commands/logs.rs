@@ -2,7 +2,6 @@ use std::collections::BTreeSet;
 use std::io;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt as _;
-use std::process::ExitCode;
 use std::sync::mpsc;
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -22,7 +21,7 @@ pub(crate) fn run(
     args: LogsArgs,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let line_count = line_count(args.lines)?;
     let paths = pv_paths(environment)?;
     let selection = select_sources(&args, &paths)?;
@@ -35,7 +34,7 @@ pub(crate) fn run(
         while follower.write_next(stdout)? {}
     }
 
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 fn line_count(lines: i64) -> Result<usize, ExecuteError> {

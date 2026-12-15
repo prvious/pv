@@ -1623,8 +1623,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     use std::io::Write as _;
     use std::io::{BufReader, Cursor, ErrorKind};
+    use std::os::unix::net::UnixStream;
     #[cfg(target_os = "macos")]
-    use std::os::unix::fs::symlink;
+    use std::os::unix::{fs::symlink, net::UnixListener};
     #[cfg(target_os = "macos")]
     use std::thread;
     use std::time::Duration;
@@ -1638,22 +1639,19 @@ mod tests {
     #[cfg(target_os = "macos")]
     use pv_fake::{TcpHolder, TcpHolderConfig};
 
-    use super::{HELPER_PROTOCOL_VERSION, HelperOperation, write_message};
     #[cfg(target_os = "macos")]
     use super::{
-        HELPER_SOCKET_NAME, HELPER_SOCKET_WAIT, HELPER_STANDARD_ERROR_PATH,
-        HelperLaunchDaemonPlist, dispatch_request, lock_machine_helper_lifecycle_file,
-        probe_helper_lifecycle, render_launch_daemon_plist, validate_root_owned_regular_file,
+        HELPER_LIFECYCLE_PROBE, HELPER_SOCKET_NAME, HELPER_SOCKET_WAIT, HELPER_STANDARD_ERROR_PATH,
+        HelperLaunchDaemonPlist, HelperPayload, PRIVILEGED_HELPER_VERSION, call_helper,
+        dispatch_request, lock_machine_helper_lifecycle_file, probe_helper_lifecycle,
+        render_launch_daemon_plist, serve_next_helper_connection, validate_root_owned_regular_file,
         wait_for_helper_lifecycle,
     };
-    #[cfg(target_os = "macos")]
     use super::{
-        HelperPayload, PRIVILEGED_HELPER_VERSION, call_helper, serve_next_helper_connection,
-    };
-    use super::{
-        HelperRequest, MAX_MESSAGE_BYTES, PrivilegedHelperMetadata,
-        parse_helper_lifecycle_response, read_frame, read_message, require_matching_helper_owner,
-        validate_fingerprint, validate_helper_identity, validate_high_port,
+        HELPER_PROTOCOL_VERSION, HelperConnectionResponse, HelperErrorCode, HelperOperation,
+        HelperOutcome, HelperRequest, HelperResponse, MAX_MESSAGE_BYTES, PrivilegedHelperMetadata,
+        handle_connection, parse_helper_lifecycle_response, read_frame, read_message,
+        require_matching_helper_owner, validate_fingerprint, validate_high_port, write_message,
     };
     use crate::PlatformError;
     #[cfg(target_os = "macos")]
@@ -1710,14 +1708,6 @@ mod tests {
     }
 
     #[test]
-    fn helper_identity_requires_canonical_version_and_nonzero_protocol() {
-        assert!(validate_helper_identity("1.0.0", 1).is_ok());
-        assert!(validate_helper_identity("01.0.0", 1).is_err());
-        assert!(validate_helper_identity("1.0", 1).is_err());
-        assert!(validate_helper_identity("1.0.0", 0).is_err());
-    }
-
-    #[test]
     fn helper_replacement_rejects_a_different_installing_account() {
         assert!(require_matching_helper_owner(501, 501).is_ok());
         assert!(require_matching_helper_owner(501, 502).is_err());
@@ -1732,11 +1722,18 @@ mod tests {
         assert_eq!(status.version, "3.0.0");
         assert_eq!(status.protocol_version, 9);
         assert_eq!(status.owner_uid, 501);
-        assert!(
-            parse_helper_lifecycle_response(b"PV-HELPER-LIFECYCLE-READY\t3.0.0\t9\t501\textra\n")
-                .is_err()
-        );
-
+        for invalid in [
+            "3.0.0\t9\t501\textra",
+            "01.0.0\t1\t501",
+            "1.0\t1\t501",
+            "1.0.0\t0\t501",
+        ] {
+            let response = format!("PV-HELPER-LIFECYCLE-READY\t{invalid}\n");
+            assert!(
+                parse_helper_lifecycle_response(response.as_bytes()).is_err(),
+                "{invalid}"
+            );
+        }
         Ok(())
     }
 
@@ -1793,70 +1790,69 @@ mod tests {
         clippy::disallowed_methods,
         reason = "helper test fixture needs a blocking Unix socket server"
     )]
-    fn helper_serves_sequential_connections_without_restarting() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let socket_path = tempdir.path().join("helper.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&socket_path)?;
-        let owner_uid = rustix::process::getuid().as_raw();
-        let metadata = PrivilegedHelperMetadata {
-            owner_uid,
-            helper_version: PRIVILEGED_HELPER_VERSION.to_string(),
-            protocol_version: HELPER_PROTOCOL_VERSION,
-        };
-        let server = thread::spawn(move || {
-            serve_next_helper_connection(&listener, &metadata)?;
-            serve_next_helper_connection(&listener, &metadata)?;
-            serve_next_helper_connection(&listener, &metadata)
-        });
-
-        let disconnected_client = std::os::unix::net::UnixStream::connect(&socket_path)?;
-        drop(disconnected_client);
-        let lifecycle_status = probe_helper_lifecycle(&socket_path)?;
-        let status_payload = call_helper(&socket_path, HelperOperation::Status)?;
-        let server_result = server
-            .join()
-            .map_err(|_error| anyhow!("helper fixture thread panicked"))?;
-        server_result?;
-
-        assert_eq!(lifecycle_status.owner_uid, owner_uid);
-        assert!(matches!(
-            status_payload,
-            HelperPayload::Status(status) if status.owner_uid == owner_uid
-        ));
-
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "helper test fixture needs a blocking Unix socket server"
-    )]
-    fn helper_bootstrap_waits_for_delayed_socket_creation() -> anyhow::Result<()> {
+    fn helper_bootstraps_and_serves_requests_across_disconnects() -> anyhow::Result<()> {
         let tempdir = tempdir()?;
         let socket_path = tempdir.path().join("helper.sock");
         let server_path = socket_path.clone();
         let owner_uid = rustix::process::getuid().as_raw();
-        let server = thread::spawn(move || {
+        let metadata = PrivilegedHelperMetadata {
+            owner_uid,
+            helper_version: PRIVILEGED_HELPER_VERSION.to_owned(),
+            protocol_version: HELPER_PROTOCOL_VERSION,
+        };
+        let server = thread::spawn(move || -> anyhow::Result<()> {
             clock::poll_blocking(Duration::from_millis(75));
-            let listener = std::os::unix::net::UnixListener::bind(server_path)?;
-            serve_next_helper_connection(
-                &listener,
-                &PrivilegedHelperMetadata {
-                    owner_uid,
-                    helper_version: PRIVILEGED_HELPER_VERSION.to_owned(),
-                    protocol_version: HELPER_PROTOCOL_VERSION,
-                },
-            )
+            let listener = UnixListener::bind(server_path)?;
+            // Bootstrap, disconnect, probe, status and port inspection all use this listener.
+            for _ in 0..5 {
+                serve_next_helper_connection(&listener, &metadata)?;
+            }
+
+            // A malformed bootstrap reply must be rejected without retrying.
+            let (mut stream, _) = listener.accept()?;
+            assert_eq!(
+                read_frame(BufReader::new(&mut stream))?,
+                HELPER_LIFECYCLE_PROBE
+            );
+            stream.write_all(b"invalid\n")?;
+            Ok(())
         });
         let status = wait_for_helper_lifecycle(&socket_path)?;
-        server
-            .join()
-            .map_err(|_error| anyhow!("helper fixture thread panicked"))??;
         assert_eq!(status.version, PRIVILEGED_HELPER_VERSION);
         assert_eq!(status.protocol_version, HELPER_PROTOCOL_VERSION);
         assert_eq!(status.owner_uid, owner_uid);
+
+        drop(UnixStream::connect(&socket_path)?);
+        assert_eq!(probe_helper_lifecycle(&socket_path)?, status);
+        let payload = call_helper(&socket_path, HelperOperation::Status)?;
+        assert!(matches!(payload, HelperPayload::Status(current) if current == status));
+        let payload = call_helper(&socket_path, HelperOperation::LowPortInspect)?;
+        let HelperPayload::LowPorts(inspection) = payload else {
+            return Err(anyhow!(
+                "helper returned an unexpected low-port inspection payload"
+            ));
+        };
+        assert_eq!(
+            inspection
+                .ports
+                .iter()
+                .map(|state| state.port)
+                .collect::<Vec<_>>(),
+            [80, 443]
+        );
+        assert!(
+            inspection
+                .ports
+                .iter()
+                .filter(|state| state.available)
+                .all(|state| state.owners.is_empty())
+        );
+
+        assert!(matches!(
+            wait_for_helper_lifecycle(&socket_path),
+            Err(PlatformError::PrivilegedHelperInstallation(_))
+        ));
+        server.join().unwrap()?;
         Ok(())
     }
 
@@ -1869,36 +1865,6 @@ mod tests {
         assert!(matches!(
             result,
             Err(PlatformError::PrivilegedHelperUnavailable)
-        ));
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "helper test fixture needs a blocking Unix socket server"
-    )]
-    fn helper_bootstrap_wait_rejects_an_invalid_response() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let socket_path = tempdir.path().join("helper.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&socket_path)?;
-        let server = thread::spawn(move || -> Result<(), PlatformError> {
-            let (mut stream, _address) = listener
-                .accept()
-                .map_err(PlatformError::PrivilegedHelperIo)?;
-            read_frame(BufReader::new(&mut stream))?;
-            stream
-                .write_all(b"invalid\n")
-                .map_err(PlatformError::PrivilegedHelperIo)
-        });
-        let result = wait_for_helper_lifecycle(&socket_path);
-        server
-            .join()
-            .map_err(|_error| anyhow!("helper fixture thread panicked"))??;
-        assert!(matches!(
-            result,
-            Err(PlatformError::PrivilegedHelperInstallation(_))
         ));
         Ok(())
     }
@@ -1979,57 +1945,9 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "helper test fixture needs a blocking Unix socket server"
-    )]
-    fn low_port_inspection_round_trips_through_the_helper_socket() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let socket_path = tempdir.path().join("helper.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&socket_path)?;
-        let metadata = PrivilegedHelperMetadata {
-            owner_uid: rustix::process::getuid().as_raw(),
-            helper_version: PRIVILEGED_HELPER_VERSION.to_owned(),
-            protocol_version: HELPER_PROTOCOL_VERSION,
-        };
-        let server = thread::spawn(move || serve_next_helper_connection(&listener, &metadata));
-        let payload = call_helper(&socket_path, HelperOperation::LowPortInspect)?;
-        server
-            .join()
-            .map_err(|_error| anyhow!("helper fixture thread panicked"))??;
-        let HelperPayload::LowPorts(inspection) = payload else {
-            return Err(anyhow!(
-                "helper returned an unexpected low-port inspection payload"
-            ));
-        };
-        assert_eq!(
-            inspection
-                .ports
-                .iter()
-                .map(|state| state.port)
-                .collect::<Vec<_>>(),
-            [80, 443]
-        );
-        assert!(
-            inspection
-                .ports
-                .iter()
-                .filter(|state| state.available)
-                .all(|state| state.owners.is_empty())
-        );
-        Ok(())
-    }
-
     #[test]
     fn connection_authenticates_before_reading_a_request() -> anyhow::Result<()> {
-        use super::{
-            HelperConnectionResponse, HelperErrorCode, HelperOutcome, HelperResponse,
-            handle_connection,
-        };
-
-        let (mut server, _client) = std::os::unix::net::UnixStream::pair()?;
+        let (mut server, _client) = UnixStream::pair()?;
         let metadata = PrivilegedHelperMetadata {
             owner_uid: rustix::process::getuid().as_raw().saturating_add(1),
             helper_version: "1.0.0".to_string(),
@@ -2054,7 +1972,7 @@ mod tests {
 
     #[test]
     fn protocol_reader_returns_after_one_newline_delimited_message() -> anyhow::Result<()> {
-        let (reader, mut writer) = std::os::unix::net::UnixStream::pair()?;
+        let (reader, mut writer) = UnixStream::pair()?;
         reader.set_read_timeout(Some(Duration::from_secs(1)))?;
         let request = HelperRequest {
             protocol_version: HELPER_PROTOCOL_VERSION,

@@ -2,7 +2,6 @@ use std::fmt::Display;
 use std::time::Duration;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use zbus::zvariant::OwnedObjectPath;
 use zbus::{Connection, Proxy};
 
 use super::{
@@ -10,7 +9,7 @@ use super::{
 };
 use crate::PlatformError;
 use crate::clock::{self, Limit};
-use crate::systemd::{self, is_method_error, native_proxy};
+use crate::systemd;
 
 pub const DAEMON_REGISTRATION_LABEL: &str = "pv-daemon.service";
 pub const DAEMON_REGISTRATION_FILE_NAME: &str = DAEMON_REGISTRATION_LABEL;
@@ -52,20 +51,11 @@ impl DaemonRegistrationConfig {
     }
 }
 
-struct LoadedUnit {
-    load_state: String,
-    active_state: String,
-    sub_state: String,
-    main_pid: u32,
-    fragment_path: Utf8PathBuf,
-}
-
 const OPERATION_TIMEOUT: Limit =
     Limit::new("daemon registration operation", Duration::from_secs(10));
 const ACTIVATION_TIMEOUT: Limit =
     Limit::new("daemon registration activation", Duration::from_secs(15));
 
-const UNIT_INTERFACE: &str = "org.freedesktop.systemd1.Unit";
 const SERVICE_INTERFACE: &str = "org.freedesktop.systemd1.Service";
 
 fn registration_error(operation: &str, message: impl Display) -> PlatformError {
@@ -80,7 +70,7 @@ async fn manager() -> Result<Proxy<'static>, PlatformError> {
         )
     };
     let connection = Connection::session().await.map_err(unavailable)?;
-    systemd::system_manager_proxy(&connection)
+    systemd::subscribed_manager(&connection)
         .await
         .map_err(unavailable)
 }
@@ -90,107 +80,61 @@ pub(crate) fn check_user_manager() -> Result<(), PlatformError> {
     run_operation("connection", &OPERATION_TIMEOUT, async |_manager| Ok(()))
 }
 
-async fn load(manager: &Proxy<'_>) -> Result<Option<LoadedUnit>, PlatformError> {
-    let path: OwnedObjectPath = match manager
-        .call("LoadUnit", &(DAEMON_REGISTRATION_LABEL,))
-        .await
-    {
-        Ok(path) => path,
-        Err(error) if is_method_error(&error, "org.freedesktop.systemd1.NoSuchUnit") => {
-            return Ok(None);
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let unit = native_proxy(manager.connection(), path.clone(), UNIT_INTERFACE).await?;
-    let service = native_proxy(manager.connection(), path, SERVICE_INTERFACE).await?;
-    let load_state: String = unit.get_property("LoadState").await?;
-    let fragment_path = unit.get_property::<String>("FragmentPath").await?;
-    let status = LoadedUnit {
-        load_state,
-        active_state: unit.get_property("ActiveState").await?,
-        sub_state: unit.get_property("SubState").await?,
-        main_pid: service.get_property("MainPID").await?,
-        fragment_path: fragment_path.into(),
-    };
-    if status.load_state == "not-found"
-        && status.fragment_path.as_str().is_empty()
-        && status.active_state == "inactive"
-        && status.sub_state == "dead"
-        && status.main_pid == 0
-    {
-        Ok(None)
-    } else {
-        Ok(Some(status))
-    }
-}
-
-async fn require_owned_unit(manager: &Proxy<'_>) -> Result<Option<LoadedUnit>, PlatformError> {
-    let status = load(manager).await?;
-    if let Some(status) = &status {
-        if status.load_state == "not-found" && status.fragment_path.as_str().is_empty() {
-            if status.active_state == "active" {
-                let result =
-                    systemd::unit_job(manager, "StopUnit", DAEMON_REGISTRATION_LABEL).await?;
-                if result != "done" {
-                    return Err(registration_error(
-                        "StopUnit",
-                        format!("systemd job finished with result {result}"),
-                    ));
-                }
-            }
-            match manager
-                .call::<_, _, ()>("ResetFailedUnit", &(DAEMON_REGISTRATION_LABEL,))
-                .await
-            {
-                Ok(()) => {}
-                Err(error) if is_method_error(&error, "org.freedesktop.systemd1.NoSuchUnit") => {}
-                Err(error) => return Err(error.into()),
-            }
-            return Ok(None);
-        }
-        match inspect_daemon_registration_file(&status.fragment_path, None) {
-            DaemonRegistrationFileState::Current { .. }
-            | DaemonRegistrationFileState::Stale { .. } => {}
-            DaemonRegistrationFileState::Unreadable { path, message } => {
-                return Err(PlatformError::DaemonRegistrationUnreadable { path, message });
-            }
-            _ => {
-                return Err(PlatformError::DaemonRegistrationConflict {
-                    path: status.fragment_path.clone(),
-                });
-            }
-        }
-    }
-    Ok(status)
-}
-
-async fn reload_owned_unit(manager: &Proxy<'_>) -> Result<Option<LoadedUnit>, PlatformError> {
+/// Reload systemd's view and report whether the selected fragment belongs to PV.
+/// A foreign or unreadable fragment is an error even for a stop or removal.
+async fn reload_owned_unit(manager: &Proxy<'_>) -> Result<bool, PlatformError> {
     manager.call::<_, _, ()>("Reload", &()).await?;
-    require_owned_unit(manager).await
+    let Some(unit) = systemd::load_unit(manager, DAEMON_REGISTRATION_LABEL).await? else {
+        return Ok(false);
+    };
+    let service = systemd::native_proxy(
+        manager.connection(),
+        unit.path().to_owned().into(),
+        SERVICE_INTERFACE,
+    )
+    .await?;
+    let load_state: String = unit.get_property("LoadState").await?;
+    let fragment_path = Utf8PathBuf::from(unit.get_property::<String>("FragmentPath").await?);
+    let active_state: String = unit.get_property("ActiveState").await?;
+    let sub_state: String = unit.get_property("SubState").await?;
+    let main_pid: u32 = service.get_property("MainPID").await?;
+
+    if load_state == "not-found" && fragment_path.as_str().is_empty() {
+        if active_state == "inactive" && sub_state == "dead" && main_pid == 0 {
+            return Ok(false);
+        }
+        // A loaded unit can outlive its file. Clear that leftover before proceeding.
+        if active_state == "active" {
+            complete_job(manager, "StopUnit").await?;
+        }
+        systemd::reset_failed_unit(manager, DAEMON_REGISTRATION_LABEL).await?;
+        return Ok(false);
+    }
+    match inspect_daemon_registration_file(&fragment_path, None) {
+        DaemonRegistrationFileState::Current { .. } | DaemonRegistrationFileState::Stale { .. } => {
+            Ok(true)
+        }
+        DaemonRegistrationFileState::Unreadable { path, message } => {
+            Err(PlatformError::DaemonRegistrationUnreadable { path, message })
+        }
+        _ => Err(PlatformError::DaemonRegistrationConflict {
+            path: fragment_path,
+        }),
+    }
 }
 
 pub fn enable(_path: &Utf8Path) -> Result<(), PlatformError> {
     run_operation("enable", &ACTIVATION_TIMEOUT, async |manager| {
         reload_owned_unit(manager).await?;
-        manager
-            .call::<_, _, (bool, Vec<(String, String, String)>)>(
-                "EnableUnitFiles",
-                &([DAEMON_REGISTRATION_LABEL].as_slice(), false, false),
-            )
-            .await?;
+        systemd::enable_unit(manager, DAEMON_REGISTRATION_LABEL).await?;
         Ok(())
     })
 }
 
 pub(super) fn remove(path: &Utf8Path) -> Result<(), PlatformError> {
     run_operation("remove", &OPERATION_TIMEOUT, async |manager| {
-        if reload_owned_unit(manager).await?.is_some() {
-            manager
-                .call::<_, _, Vec<(String, String, String)>>(
-                    "DisableUnitFiles",
-                    &([DAEMON_REGISTRATION_LABEL].as_slice(), false),
-                )
-                .await?;
+        if reload_owned_unit(manager).await? {
+            systemd::disable_unit(manager, DAEMON_REGISTRATION_LABEL).await?;
         }
         delete_registration_file(path)?;
         manager.call::<_, _, ()>("Reload", &()).await?;
@@ -208,20 +152,24 @@ pub fn stop() -> Result<(), PlatformError> {
 
 fn run_job(operation: &'static str, limit: &Limit) -> Result<(), PlatformError> {
     run_operation(operation, limit, async |manager| {
-        let previous = reload_owned_unit(manager).await?;
-        if operation == "StopUnit" && previous.is_none() {
+        let registered = reload_owned_unit(manager).await?;
+        if operation == "StopUnit" && !registered {
             return Ok(());
         }
-        let result = systemd::unit_job(manager, operation, DAEMON_REGISTRATION_LABEL).await?;
-        if result == "done" {
-            Ok(())
-        } else {
-            Err(registration_error(
-                operation,
-                format!("systemd job finished with result {result}"),
-            ))
-        }
+        complete_job(manager, operation).await
     })
+}
+
+async fn complete_job(manager: &Proxy<'_>, operation: &str) -> Result<(), PlatformError> {
+    let result = systemd::unit_job(manager, operation, DAEMON_REGISTRATION_LABEL).await?;
+    if result == "done" {
+        Ok(())
+    } else {
+        Err(registration_error(
+            operation,
+            format!("systemd job finished with result {result}"),
+        ))
+    }
 }
 
 /// Connects to the user manager and runs `work` on one runtime, all within `limit`.

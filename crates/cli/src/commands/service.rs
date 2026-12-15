@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, TcpStream};
-use std::process::ExitCode;
 use std::time::Duration;
 
 use daemon::{DaemonError, block_on};
@@ -52,7 +51,7 @@ impl Service {
         action: ServiceAction,
         environment: &impl Environment,
         streams: &mut Streams<'_>,
-    ) -> Result<ExitCode, ExecuteError> {
+    ) -> Result<(), ExecuteError> {
         match action {
             ServiceAction::Install(track) => self.install(track, environment, streams),
             ServiceAction::Update => self.update(environment, streams),
@@ -80,7 +79,7 @@ impl Service {
         track: Option<String>,
         environment: &impl Environment,
         streams: &mut Streams<'_>,
-    ) -> Result<ExitCode, ExecuteError> {
+    ) -> Result<(), ExecuteError> {
         let paths = pv_paths(environment)?;
         let selector = match track {
             Some(track) => TrackSelector::parse(track)?,
@@ -122,14 +121,14 @@ impl Service {
         }
         super::request_system_reconciliation(&paths, streams)?;
 
-        Ok(ExitCode::SUCCESS)
+        Ok(())
     }
 
     pub(super) fn update(
         self,
         environment: &impl Environment,
         streams: &mut Streams<'_>,
-    ) -> Result<ExitCode, ExecuteError> {
+    ) -> Result<(), ExecuteError> {
         let paths = pv_paths(environment)?;
         let updated = download_resource(
             &paths,
@@ -159,7 +158,7 @@ impl Service {
         }
         super::request_system_reconciliation(&paths, streams)?;
 
-        Ok(ExitCode::SUCCESS)
+        Ok(())
     }
 
     pub(super) fn uninstall(
@@ -169,7 +168,7 @@ impl Service {
         force: bool,
         environment: &impl Environment,
         streams: &mut Streams<'_>,
-    ) -> Result<ExitCode, ExecuteError> {
+    ) -> Result<(), ExecuteError> {
         let paths = pv_paths(environment)?;
         let resource_name = ResourceName::new(self.name())?;
         let track = TrackName::new(track)?;
@@ -200,7 +199,7 @@ impl Service {
             };
             if !prompt::confirm_or(environment, streams, refusal, &message, false)? {
                 super::write_prune_cancelled(&mut streams.out)?;
-                return Ok(ExitCode::SUCCESS);
+                return Ok(());
             }
         }
         let options = ManagedResourceUninstallOptions { prune, force };
@@ -249,7 +248,7 @@ impl Service {
         };
         super::request_system_reconciliation(&paths, streams)?;
         displayed?;
-        Ok(ExitCode::SUCCESS)
+        Ok(())
     }
 
     fn list(
@@ -257,7 +256,7 @@ impl Service {
         args: ListArgs,
         environment: &impl Environment,
         streams: &mut Streams<'_>,
-    ) -> Result<ExitCode, ExecuteError> {
+    ) -> Result<(), ExecuteError> {
         let paths = pv_paths(environment)?;
         let adapter = ResourceAdapter::for_target(self.name(), environment.target_platform()?)?;
         // PHP reports the full state error chain when opening its project database.
@@ -275,7 +274,7 @@ impl Service {
             if output.surface.decorated {
                 output.hint("install one", &format!("pv {}:install", self.name()))?;
             }
-            return Ok(ExitCode::SUCCESS);
+            return Ok(());
         }
 
         let statuses = track_statuses(&database, self.name())?;
@@ -301,7 +300,7 @@ impl Service {
         });
         if args.json {
             output.json_list("tracks", rows.collect())?;
-            return Ok(ExitCode::SUCCESS);
+            return Ok(());
         }
 
         let decorated = output.surface.decorated;
@@ -327,7 +326,7 @@ impl Service {
             }
         }
         output.table(table)?;
-        Ok(ExitCode::SUCCESS)
+        Ok(())
     }
 }
 
@@ -379,7 +378,7 @@ fn restart(
     track: String,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let paths = pv_paths(environment)?;
     let track = TrackName::new(track)?;
     let mut progress = DownloadProgressRenderer::with_output(&mut streams.err);
@@ -402,13 +401,13 @@ fn restart(
     })?;
     drop(progress);
     streams.out.success(job.summary)?;
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 pub(super) fn open_mailpit(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let database = Database::open(&pv_paths(environment)?)?;
     let statuses = track_statuses(&database, MAILPIT.name())?;
     let url = database
@@ -426,7 +425,7 @@ pub(super) fn open_mailpit(
 pub(super) fn open_rustfs(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let database = Database::open(&pv_paths(environment)?)?;
     let mut url = None;
     for (track, status) in track_statuses(&database, RUSTFS.name())? {
@@ -451,7 +450,7 @@ fn open(
     url: Option<String>,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let name = service.display_name();
     let output = &mut streams.out;
     if let Some(url) = url {
@@ -463,7 +462,7 @@ fn open(
             output.hint("inspect", "pv status")?;
         }
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 const CONSOLE_LIVENESS_TIMEOUT: Duration = Duration::from_millis(250);

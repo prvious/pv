@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::ffi::OsString;
 use std::io;
 use std::process::ExitCode;
 
@@ -15,7 +14,7 @@ use state::{
 };
 
 use super::{PhpAction, current_dir, pv_paths, resource_commands, with_resource_http_client};
-use crate::args::{ListArgs, PhpUseArgs, ShimArgs};
+use crate::args::{ListArgs, PhpUseArgs};
 use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError};
 use crate::output::{Line, Mark, Output, Streams, Table};
@@ -25,7 +24,7 @@ pub(crate) fn use_track(
     args: PhpUseArgs,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let paths = pv_paths(environment)?;
     let requested_track = args.track;
     let selector = TrackSelector::parse(requested_track.as_str())?;
@@ -53,7 +52,7 @@ pub(crate) fn use_track(
         super::write_php_install(&installed, PhpAction::Use, streams)?;
         super::request_system_reconciliation(&paths, streams)?;
 
-        return Ok(ExitCode::SUCCESS);
+        return Ok(());
     }
 
     let mut database = Database::open(&paths)?;
@@ -99,7 +98,7 @@ pub(crate) fn use_track(
         super::request_project_reconciliation(&paths, &project, streams)?;
     }
 
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 pub(super) fn write_update(
@@ -146,14 +145,14 @@ pub(super) fn list(
     tracks: Vec<ManagedResourceTrack>,
     args: ListArgs,
     output: &mut Output<'_>,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     if tracks.is_empty() {
         if args.json {
             output.json_list("tracks", Vec::<PhpListTrack>::new())?;
         } else {
             output.note("No PHP tracks installed")?;
         }
-        return Ok(ExitCode::SUCCESS);
+        return Ok(());
     }
 
     let default_track = effective_global_php_default_track(paths, database)?;
@@ -188,7 +187,7 @@ pub(super) fn list(
         }
         output.table(table)?;
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -200,43 +199,26 @@ struct PhpListTrack<'a> {
     path: &'a str,
 }
 
-pub(crate) fn composer_shim(
-    args: ShimArgs,
+pub(super) fn shim(
+    mut args: Vec<String>,
+    composer: bool,
     environment: &impl Environment,
     runtime_lifecycle_lock: Option<RuntimeLifecycleLock>,
 ) -> Result<ExitCode, ExecuteError> {
     let paths = pv_paths(environment)?;
     let database = super::open_database_for_reading(&paths)?;
-    let tracks = database.managed_resource_tracks()?;
-    let release =
-        installed_release(&tracks, "composer", COMPOSER_TRACK).ok_or(CliError::MissingComposer)?;
-    let adapter = resources::composer_adapter()?;
-    adapter.validate_installation(release)?;
-    let phar = adapter.executable_path(release);
-    let mut shim_args = Vec::with_capacity(args.args.len() + 1);
-    shim_args.push(phar.to_string());
-    shim_args.extend(args.args);
-    let env = composer_env_overlay(&paths, environment.var_os("PATH").as_deref())?;
+    let mut env = if composer {
+        let tracks = database.managed_resource_tracks()?;
+        let release = installed_release(&tracks, "composer", COMPOSER_TRACK)
+            .ok_or(CliError::MissingComposer)?;
+        let adapter = resources::composer_adapter()?;
+        adapter.validate_installation(release)?;
+        args.insert(0, adapter.executable_path(release).to_string());
+        composer_env_overlay(&paths, environment.var_os("PATH").as_deref())?
+    } else {
+        Vec::new()
+    };
 
-    shim_with_args_and_env(shim_args, env, environment, runtime_lifecycle_lock)
-}
-
-pub(crate) fn shim(
-    args: ShimArgs,
-    environment: &impl Environment,
-    runtime_lifecycle_lock: Option<RuntimeLifecycleLock>,
-) -> Result<ExitCode, ExecuteError> {
-    shim_with_args_and_env(args.args, Vec::new(), environment, runtime_lifecycle_lock)
-}
-
-fn shim_with_args_and_env(
-    args: Vec<String>,
-    mut env: Vec<(OsString, OsString)>,
-    environment: &impl Environment,
-    runtime_lifecycle_lock: Option<RuntimeLifecycleLock>,
-) -> Result<ExitCode, ExecuteError> {
-    let paths = pv_paths(environment)?;
-    let database = super::open_database_for_reading(&paths)?;
     let runtime = resolve_php_runtime_for_shim(&paths, &database, environment)?;
     let tracks = database.managed_resource_tracks()?;
     let release = installed_release(&tracks, "php", &runtime.track).ok_or_else(|| {

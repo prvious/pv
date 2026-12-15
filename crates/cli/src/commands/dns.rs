@@ -1,5 +1,4 @@
 use std::io;
-use std::process::ExitCode;
 
 use camino::Utf8Path;
 use platform::{ResolverConfig, ResolverFileState};
@@ -13,7 +12,7 @@ use crate::output::{Line, Mark, Output, Streams};
 pub(crate) fn status(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let paths = pv_paths(environment)?;
     let dns_port = assigned_dns_port(Database::open_read_only(&paths)?.as_ref())?;
     let system_state =
@@ -29,14 +28,14 @@ pub(crate) fn status(
         }
     }
     write_resolver_state(output, "System resolver config", &system_state)?;
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 /// Assigns PV's DNS port when `pv.db` has none, then points the system's `.test` lookups at it.
 pub(crate) fn configure(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let paths = pv_paths(environment)?;
     let mut database = Database::open(&paths)?;
     let assigned = database.dns_port()?;
@@ -78,7 +77,7 @@ pub(crate) fn configure(
             release_new_dns_port(&mut database, assigned)?;
             write_resolver_conflict(output, &path)?;
 
-            return Ok(ExitCode::FAILURE);
+            return Err(ExecuteError::Reported);
         }
         ResolverFileState::Unreadable { path, message } => {
             release_new_dns_port(&mut database, assigned)?;
@@ -89,11 +88,11 @@ pub(crate) fn configure(
                 Some(&message),
             )?;
 
-            return Ok(ExitCode::FAILURE);
+            return Err(ExecuteError::Reported);
         }
     }
 
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 /// Removes PV's `.test` resolver configuration. The DNS port stays in `pv.db` until uninstall
@@ -101,7 +100,7 @@ pub(crate) fn configure(
 pub(crate) fn remove(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let output = &mut streams.out;
 
     match environment.inspect_system_resolver(None) {
@@ -111,7 +110,7 @@ pub(crate) fn remove(
                 &path,
             ))?;
 
-            Ok(ExitCode::SUCCESS)
+            Ok(())
         }
         ResolverFileState::Unreadable { path, message } if !cfg!(target_os = "linux") => {
             super::write_left_in_place(
@@ -121,12 +120,12 @@ pub(crate) fn remove(
                 Some(&message),
             )?;
 
-            Ok(ExitCode::FAILURE)
+            Err(ExecuteError::Reported)
         }
         ResolverFileState::Conflict { path } if !cfg!(target_os = "linux") => {
             write_resolver_conflict(output, &path)?;
 
-            Ok(ExitCode::FAILURE)
+            Err(ExecuteError::Reported)
         }
         ResolverFileState::Current { path, .. }
         | ResolverFileState::Stale { path, .. }
@@ -143,7 +142,7 @@ pub(crate) fn remove(
                 ))?;
             }
 
-            Ok(ExitCode::SUCCESS)
+            Ok(())
         }
     }
 }

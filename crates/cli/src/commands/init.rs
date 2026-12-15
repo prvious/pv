@@ -1,5 +1,3 @@
-use std::process::ExitCode;
-
 use camino::{Utf8Path, Utf8PathBuf};
 use config::{
     ProjectConfig, ProjectInitDetection, ProjectInitResourceName, ProjectInitSelection,
@@ -21,7 +19,7 @@ pub(crate) fn run(
     args: InitArgs,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let project_root = resolve_project_path(args.path.as_deref(), environment)?;
     let detection = detect_project_init(&project_root)?;
     let selection = default_project_init_selection(&detection);
@@ -29,7 +27,7 @@ pub(crate) fn run(
     let output = &mut streams.out;
     if args.print {
         write!(output.writer(), "{}", config.to_yaml()?)?;
-        return Ok(ExitCode::SUCCESS);
+        return Ok(());
     }
     if args.yes {
         let written = write_project_config(&project_root, &config)?;
@@ -40,12 +38,12 @@ pub(crate) fn run(
             if selection.include_vite_tls {
                 output.follow_up(VITE_NOTE)?;
             }
-            return Ok(ExitCode::SUCCESS);
+            return Ok(());
         }
         output.flow_start("init", "PV init", project_root.file_name())?;
         write_detection_summary(output, &detection, &selection, false)?;
         finish_written(output, &written.path, selection.include_vite_tls)?;
-        return Ok(ExitCode::SUCCESS);
+        return Ok(());
     }
 
     if !streams.interactive {
@@ -79,7 +77,7 @@ pub(crate) fn run(
     let written = write_project_config(&project_root, &config)?;
     finish_written(output, &written.path, include_vite_tls)?;
 
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 fn finish_written(
@@ -109,9 +107,9 @@ fn finish_written(
     Ok(())
 }
 
-fn cancelled(output: &mut Output<'_>) -> Result<ExitCode, ExecuteError> {
+fn cancelled(output: &mut Output<'_>) -> Result<(), ExecuteError> {
     output.flow_end(Mark::Failure, "pv init cancelled; no files changed.")?;
-    Ok(ExitCode::FAILURE)
+    Err(ExecuteError::Reported)
 }
 
 fn write_resource_checklist(

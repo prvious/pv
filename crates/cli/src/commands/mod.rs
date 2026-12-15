@@ -2,7 +2,10 @@ use std::io;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use ::daemon::{DaemonError, block_on, submit_job};
+use ::daemon::{
+    DaemonError, HostIntegration, MonitorHooks, block_on, run_blocking, run_monitor_blocking,
+    run_monitor_gate, submit_job,
+};
 use camino::{Utf8Path, Utf8PathBuf};
 use resources::{
     ArtifactManifestCache, COMPOSER_TRACK, ManagedResourceCommands, ManagedResourceInstall,
@@ -47,20 +50,29 @@ pub(crate) fn execute(
     }
     let runtime_lifecycle_lock = admit_command(&cli.command, environment)?;
 
-    match cli.command {
+    let result = match cli.command {
         Command::Env(args) => env::run(args, environment, streams),
-        Command::Completions(args) => Ok(completions::run(args, streams)),
+        Command::Completions(args) => {
+            completions::run(args, streams);
+            Ok(())
+        }
         Command::Setup(args) => setup::setup(args, environment, streams),
         Command::Uninstall(args) => setup::uninstall(args, environment, streams),
         Command::DaemonEnable => daemon::start(environment, streams, daemon::StartReason::Enable),
         Command::DaemonDisable => daemon::disable(environment, streams),
         Command::DaemonRestart => daemon::start(environment, streams, daemon::StartReason::Restart),
-        Command::DaemonRun => daemon::run(),
-        Command::MonitorRun => daemon::run_monitor(),
-        Command::MonitorGate => daemon::run_monitor_gate(),
-        Command::ShimPhp(args) => php::shim(args, environment, runtime_lifecycle_lock),
+        Command::DaemonRun => run_blocking(PvPaths::default_home()?, HostIntegration::production())
+            .map_err(Into::into),
+        Command::MonitorRun => {
+            run_monitor_blocking(PvPaths::default_home()?, MonitorHooks::default())
+                .map_err(Into::into)
+        }
+        Command::MonitorGate => run_monitor_gate(&MonitorHooks::default()).map_err(Into::into),
+        Command::ShimPhp(args) => {
+            return php::shim(args.args, false, environment, runtime_lifecycle_lock);
+        }
         Command::ShimComposer(args) => {
-            php::composer_shim(args, environment, runtime_lifecycle_lock)
+            return php::shim(args.args, true, environment, runtime_lifecycle_lock);
         }
         Command::DnsStatus => dns::status(environment, streams),
         Command::CaStatus => ca::status(environment, streams),
@@ -76,9 +88,9 @@ pub(crate) fn execute(
         Command::Logs(args) => logs::run(args, environment, streams),
         Command::Doctor(args) => doctor::run(args, environment, streams),
         Command::Jobs(args) => jobs::run(args, environment, streams),
-        Command::Update(args) => update::run(args, environment, streams),
+        Command::Update(args) => return update::run(args, environment, streams),
         Command::InternalUpdateManagedResources => {
-            update::run_managed_resource_continuation(environment, streams)
+            return update::run_managed_resource_continuation(environment, streams);
         }
         Command::List(args) => project::list(args, environment, streams),
         Command::PhpUse(args) => php::use_track(args, environment, streams),
@@ -102,6 +114,11 @@ pub(crate) fn execute(
         Command::Pg(args) => service::POSTGRES.run(args.into(), environment, streams),
         Command::MailpitOpen | Command::MailOpen => service::open_mailpit(environment, streams),
         Command::RustfsOpen | Command::S3Open => service::open_rustfs(environment, streams),
+    };
+    match result {
+        Ok(()) => Ok(ExitCode::SUCCESS),
+        Err(ExecuteError::Reported) => Ok(ExitCode::FAILURE),
+        Err(error) => Err(error),
     }
 }
 

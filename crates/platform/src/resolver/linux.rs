@@ -23,8 +23,8 @@ use super::{
 use crate::PlatformError;
 use crate::clock::{self, Limit};
 use crate::systemd::{
-    is_method_error, native_proxy, read_owned_unit, remove_leftover_candidate, system_manager,
-    unit_job, within, write_owned_unit,
+    self, is_method_error, read_owned_unit, remove_leftover_candidate, system_manager, unit_job,
+    within, write_owned_unit,
 };
 
 const LINK_NAME: &str = "pv0";
@@ -368,16 +368,12 @@ async fn read_unit_status(
     manager: &Proxy<'_>,
     has_unit_file: bool,
 ) -> Result<Option<UnitStatus>, PlatformError> {
-    let path: OwnedObjectPath = match manager.call("LoadUnit", &(UNIT_NAME,)).await {
-        Ok(path) => path,
-        Err(error) if is_method_error(&error, "org.freedesktop.systemd1.NoSuchUnit") => {
-            return Ok(None);
-        }
-        Err(error) => return Err(bus_error(error)),
-    };
-    let unit = native_proxy(manager.connection(), path, "org.freedesktop.systemd1.Unit")
+    let Some(unit) = systemd::load_unit(manager, UNIT_NAME)
         .await
-        .map_err(bus_error)?;
+        .map_err(bus_error)?
+    else {
+        return Ok(None);
+    };
     let load_state: String = unit.get_property("LoadState").await.map_err(bus_error)?;
     let fragment_path: String = unit.get_property("FragmentPath").await.map_err(bus_error)?;
     let active_state: String = unit.get_property("ActiveState").await.map_err(bus_error)?;
@@ -675,11 +671,7 @@ pub(crate) fn apply_resolver_config_privileged(
         let manager = system_manager().await.map_err(bus_error)?;
         write_owned_unit(path, &render_unit(config))?;
         reload_units(&manager).await?;
-        manager
-            .call::<_, _, (bool, Vec<(String, String, String)>)>(
-                "EnableUnitFiles",
-                &([UNIT_NAME].as_slice(), false, false),
-            )
+        systemd::enable_unit(&manager, UNIT_NAME)
             .await
             .map_err(bus_error)?;
         reload_units(&manager).await?;
@@ -696,31 +688,16 @@ pub(crate) fn remove_resolver_config_privileged() -> Result<(), PlatformError> {
         let (connection, before) = observe_owned().await?;
         before.require_owned()?;
         let manager = system_manager().await.map_err(bus_error)?;
-        {
-            match manager
-                .call::<_, _, Vec<(String, String, String)>>(
-                    "DisableUnitFiles",
-                    &([UNIT_NAME].as_slice(), false),
-                )
-                .await
-            {
-                Ok(_) => {}
-                Err(error)
-                    if content.is_none()
-                        && is_method_error(&error, "org.freedesktop.systemd1.NoSuchUnit") => {}
-                Err(error) => return Err(bus_error(error)),
-            }
+        match systemd::disable_unit(&manager, UNIT_NAME).await {
+            Ok(()) => {}
+            Err(error) if content.is_none() && systemd::no_such_unit(&error) => {}
+            Err(error) => return Err(bus_error(error)),
         }
         reload_units(&manager).await?;
         dns_unit_job(&manager, "StopUnit").await?;
-        match manager
-            .call::<_, _, ()>("ResetFailedUnit", &(UNIT_NAME,))
+        systemd::reset_failed_unit(&manager, UNIT_NAME)
             .await
-        {
-            Ok(()) => {}
-            Err(error) if is_method_error(&error, "org.freedesktop.systemd1.NoSuchUnit") => {}
-            Err(error) => return Err(bus_error(error)),
-        }
+            .map_err(bus_error)?;
         // Stopping an inactive or missing unit does not execute ExecStop. Clean up
         // a retained owned link through the same native path as dns-link down.
         stop_link(&connection).await?;
