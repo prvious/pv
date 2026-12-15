@@ -18,6 +18,9 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use state::JobDiagnosticSubject::{
     GatewayRuntime, Project, Resource, SystemReconciliation, UpdateAssessment,
 };
+use state::LinkProjectStatus::{Created, Unchanged, Updated};
+use state::ProjectMode::{ResourceOnly, Served};
+use state::ResourceAllocationStatus::{Desired, Inactive, Ready};
 use state::testing::{
     DEFAULT_MIGRATIONS, Migration, env_context, open_with_migrations, php_runtime_input,
     project_input, relink_input, rendered_project, test_database, test_home,
@@ -28,7 +31,7 @@ use state::{
     ManagedResourceTrackInstallInput, PortOwner, PortRequest, ProjectEnvObservedStatus,
     ProjectEnvObservedWarningInput, ProjectMode, ProjectPhpRuntimeInput,
     ProjectReconciliationStateInput, ProjectRecord, PvPaths, RUNTIME_PORTS,
-    ResourceAllocationInput, ResourceAllocationStatus, ResourceTrack, RuntimeLifecycleLock,
+    ResourceAllocationInput, ResourceAllocationRecord, ResourceTrack, RuntimeLifecycleLock,
     RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock, app_release,
 };
 
@@ -41,12 +44,12 @@ fn first_discovered_apply_and_setup_admission_commit_atomically() -> Result<()> 
         directory.path(),
         "atomicid",
         "atomic",
-        ProjectMode::ResourceOnly,
+        ResourceOnly,
     ))?;
     let input = ProjectReconciliationStateInput {
         setup_hook_log: Some(paths.project_hook_log(&project.id)),
         env_message: Some("ready".to_owned()),
-        ..rendered_project(&project, "atomic.test", ProjectMode::ResourceOnly)
+        ..rendered_project(&project, "atomic.test", ResourceOnly)
     };
     state::testing::transaction(&mut database, |transaction| {
         transaction.execute_batch(
@@ -154,7 +157,7 @@ fn worktree_prepare_failures_stop_counting_once_the_worktree_is_linked() -> Resu
         temporary.path(),
         "tree",
         "tree",
-        ProjectMode::ResourceOnly,
+        ResourceOnly,
     ))?;
     assert!(database.unresolved_job_failures()?.is_empty());
     Ok(())
@@ -876,13 +879,13 @@ fn global_php_default_track_round_trips_and_rejects_invalid_tracks() -> Result<(
     Ok(())
 }
 
-#[test]
-fn migrated_project_resource_state_round_trips_through_public_apis() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let mut old_database = open_with_migrations(&paths, &DEFAULT_MIGRATIONS[..1])?;
-    let project_id = "project_1".to_string();
+fn migrate_legacy_project(
+    paths: &PvPaths,
+    project: &Utf8Path,
+    project_id: &str,
+) -> Result<Database> {
+    let mut old_database = open_with_migrations(paths, &DEFAULT_MIGRATIONS[..1])?;
     state::testing::transaction(&mut old_database, |transaction| {
-        let project = tempdir.path().join("acme");
         transaction.execute(
             "INSERT INTO projects (id, path, primary_hostname, config_path, desired_php_track, created_at, updated_at)
              VALUES (?1, ?2, 'acme.test', ?3, '8.4', ?4, ?4)",
@@ -901,8 +904,51 @@ fn migrated_project_resource_state_round_trips_through_public_apis() -> Result<(
         )
     })?;
     drop(old_database);
+    Ok(Database::open(paths)?)
+}
 
-    let mut database = Database::open(&paths)?;
+fn declare_app_database(
+    database: &mut Database,
+    project_id: &str,
+) -> Result<Vec<ResourceAllocationRecord>, StateError> {
+    database.record_managed_resource_track_env_context(
+        "mysql",
+        "8.0",
+        &env_context(&[
+            ("host", "127.0.0.1"),
+            ("password", "secret"),
+            ("port", "3306"),
+            ("username", "root"),
+        ]),
+    )?;
+    database.replace_project_resource_allocations(
+        project_id,
+        "mysql",
+        "8.0",
+        &[ResourceAllocationInput::new("app-db", "acme_test_app_db")],
+    )?;
+    database.resource_allocations(project_id, "mysql")
+}
+
+fn mark_app_database_ready(
+    database: &mut Database,
+    project_id: &str,
+    track: &str,
+) -> Result<ResourceAllocationRecord, StateError> {
+    database.mark_resource_allocation_ready(
+        project_id,
+        "mysql",
+        track,
+        "app-db",
+        &env_context(&[("database", "acme_test_app_db")]),
+    )
+}
+
+#[test]
+fn migrated_project_resource_state_round_trips_through_public_apis() -> Result<()> {
+    let (tempdir, paths) = test_home()?;
+    let project_id = "project_1";
+    let mut database = migrate_legacy_project(&paths, &tempdir.path().join("acme"), project_id)?;
     // A last-valid fragment may still serve a legacy alias. It must stay reserved.
     let collision = database.link_project(project_input(
         &tempdir.path().join("api"),
@@ -920,44 +966,22 @@ fn migrated_project_resource_state_round_trips_through_public_apis() -> Result<(
     );
 
     database.replace_project_managed_resources(
-        &project_id,
+        project_id,
         &[
             ResourceTrack::new("mysql", "8.0"),
             ResourceTrack::new("redis", "7.2"),
         ],
     )?;
-    database.record_managed_resource_track_env_context(
-        "mysql",
-        "8.0",
-        &env_context(&[
-            ("host", "127.0.0.1"),
-            ("password", "secret"),
-            ("port", "3306"),
-            ("username", "root"),
-        ]),
-    )?;
+    let desired_allocations = declare_app_database(&mut database, project_id)?;
     database.record_managed_resource_track_env_context(
         "redis",
         "7.2",
         &env_context(&[("host", "127.0.0.1"), ("port", "6379")]),
     )?;
-    database.replace_project_resource_allocations(
-        &project_id,
-        "mysql",
-        "8.0",
-        &[ResourceAllocationInput::new("app-db", "acme_test_app_db")],
-    )?;
-    let desired_allocations = database.resource_allocations(&project_id, "mysql")?;
-    let ready_allocation = database.mark_resource_allocation_ready(
-        &project_id,
-        "mysql",
-        "8.0",
-        "app-db",
-        &env_context(&[("database", "acme_test_app_db")]),
-    )?;
-    let env_state = database.project_env_context(&project_id)?;
+    let ready_allocation = mark_app_database_ready(&mut database, project_id, "8.0")?;
+    let env_state = database.project_env_context(project_id)?;
     let observed_state = database.record_project_env_observed_snapshot(
-        &project_id,
+        project_id,
         ProjectEnvObservedStatus::Warning,
         Some("rendered with warnings after migration"),
         &[ProjectEnvObservedWarningInput {
@@ -968,17 +992,17 @@ fn migrated_project_resource_state_round_trips_through_public_apis() -> Result<(
     drop(database);
     let database = Database::open(&paths)?;
     assert_eq!(
-        database.project_env_observed_state(&project_id)?.as_ref(),
+        database.project_env_observed_state(project_id)?.as_ref(),
         Some(&observed_state)
     );
     let after = (
         database.projects()?,
         database.project_by_hostname("api.acme.test")?,
-        database.project_managed_resources(&project_id)?,
+        database.project_managed_resources(project_id)?,
         database.managed_resource_tracks()?,
         desired_allocations,
         ready_allocation,
-        database.resource_allocations(&project_id, "mysql")?,
+        database.resource_allocations(project_id, "mysql")?,
         env_state,
         observed_state,
     );
@@ -1019,18 +1043,16 @@ fn project_managed_resources_recalculate_usage_counts() -> Result<()> {
 
     let _settings = state_snapshot_settings().bind_to_scope();
     assert_debug_snapshot!((after_initial, after_switch_and_unlink));
+    assert!(
+        database
+            .projects_demanding_managed_resource_track("mysql", "8.0")?
+            .is_empty()
+    );
 
-    Ok(())
-}
-
-#[test]
-fn projects_demanding_managed_resource_track_are_selected_exactly() -> Result<()> {
-    let (tempdir, _, mut database) = test_database()?;
-    let acme = link_test_project(&mut database, tempdir.path(), "acme")?;
+    // Match both the resource and its track, including a Project that switched onto it.
     let beta = link_test_project(&mut database, tempdir.path(), "beta")?;
     let other = link_test_project(&mut database, tempdir.path(), "other")?;
 
-    database.replace_project_managed_resources(&acme.id, &[ResourceTrack::new("mysql", "8.4")])?;
     database.replace_project_managed_resources(&beta.id, &[ResourceTrack::new("mysql", "8.4")])?;
     database.replace_project_managed_resources(
         &other.id,
@@ -1041,11 +1063,7 @@ fn projects_demanding_managed_resource_track_are_selected_exactly() -> Result<()
     )?;
 
     let projects = database.projects_demanding_managed_resource_track("mysql", "8.4")?;
-    let selected_projects = projects
-        .into_iter()
-        .map(|project| (project.slug, project.primary_hostname))
-        .collect::<Vec<_>>();
-    assert_debug_snapshot!(selected_projects);
+    assert_eq!(projects, [acme, beta]);
 
     Ok(())
 }
@@ -1058,7 +1076,7 @@ fn php_runtime_demand_is_exact_and_excludes_resource_only_projects() -> Result<(
     let beta = database
         .link_project_with_mode(
             project_input(&beta_path, "ignored.test", None),
-            ProjectMode::ResourceOnly,
+            ResourceOnly,
         )?
         .project;
     let other = link_test_project(&mut database, tempdir.path(), "other")?;
@@ -1082,34 +1100,29 @@ fn resource_allocations_preserve_generated_names_and_env_context() -> Result<()>
 
     database
         .replace_project_managed_resources(&project.id, &[ResourceTrack::new("mysql", "8.0")])?;
-    database.record_managed_resource_track_env_context(
-        "mysql",
-        "8.0",
-        &env_context(&[
-            ("host", "127.0.0.1"),
-            ("password", "secret"),
-            ("port", "3306"),
-            ("username", "root"),
-        ]),
-    )?;
-    database.replace_project_resource_allocations(
-        &project.id,
-        "mysql",
-        "8.0",
-        &[ResourceAllocationInput::new("app-db", "acme_test_app_db")],
-    )?;
-    let created = database.resource_allocations(&project.id, "mysql")?;
-    let ready = database.mark_resource_allocation_ready(
-        &project.id,
-        "mysql",
-        "8.0",
-        "app-db",
-        &env_context(&[("database", "acme_test_app_db")]),
-    )?;
+    let created = declare_app_database(&mut database, &project.id)?;
+    let ready = mark_app_database_ready(&mut database, &project.id, "8.0")?;
     let context = database.project_env_context(&project.id)?;
 
     database.replace_project_resource_allocations(&project.id, "mysql", "8.0", &[])?;
     let after_removal = database.resource_allocations(&project.id, "mysql")?;
+    // Removing a declaration keeps its generated name reserved, even on this same Project.
+    let collision = database.replace_project_resource_allocations(
+        &project.id,
+        "mysql",
+        "8.0",
+        &[ResourceAllocationInput::new("app_db", "acme_test_app_db")],
+    );
+    assert!(matches!(
+        collision,
+        Err(StateError::ResourceAllocationGeneratedNameCollision { resource, track, generated })
+            if resource == "mysql" && track == "8.0" && generated == "acme_test_app_db"
+    ));
+    assert_eq!(
+        database.resource_allocations(&project.id, "mysql")?,
+        after_removal
+    );
+
     database.replace_project_resource_allocations(
         &project.id,
         "mysql",
@@ -1122,44 +1135,41 @@ fn resource_allocations_preserve_generated_names_and_env_context() -> Result<()>
     let readded = database.resource_allocations(&project.id, "mysql")?;
 
     let _settings = state_snapshot_settings().bind_to_scope();
+
+    // A reactivated allocation contributes nothing until it is ready again.
+    assert!(
+        database.project_env_context(&project.id)?.resources["mysql"]
+            .allocations
+            .is_empty()
+    );
+    let restored = mark_app_database_ready(&mut database, &project.id, "8.0")?;
+    assert_eq!(database.project_env_context(&project.id)?, context);
     assert_debug_snapshot!((created, ready, context, after_removal, readded));
 
-    Ok(())
-}
-
-#[test]
-fn resource_allocations_reject_generated_name_collision_with_inactive_allocation() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let mut database = Database::open(&paths)?;
-    let project = link_test_project(&mut database, tempdir.path(), "acme")?;
-
-    database.replace_project_resource_allocations(
-        &project.id,
+    // A corrupt allocation blocks its own track, but must not block a different track.
+    state::testing::transaction(&mut database, |transaction| {
+        transaction.execute(
+            "UPDATE resource_allocations SET env_json = '{' WHERE id = ?1",
+            [&restored.id],
+        )
+    })?;
+    assert!(matches!(
+        database.project_env_context(&project.id),
+        Err(StateError::InvalidEnvJson { .. })
+    ));
+    database
+        .replace_project_managed_resources(&project.id, &[ResourceTrack::new("mysql", "8.4")])?;
+    database.record_managed_resource_track_env_context(
         "mysql",
-        "8.0",
-        &[ResourceAllocationInput::new("app-db", "acme_test_app_db")],
+        "8.4",
+        &env_context(&[("host", "127.0.0.1"), ("port", "3406")]),
     )?;
-    database.replace_project_resource_allocations(&project.id, "mysql", "8.0", &[])?;
-    let after_removal = database.resource_allocations(&project.id, "mysql")?;
-    let collision = database.replace_project_resource_allocations(
-        &project.id,
-        "mysql",
-        "8.0",
-        &[ResourceAllocationInput::new("app_db", "acme_test_app_db")],
-    );
-    let collision_summary = match collision {
-        Err(StateError::ResourceAllocationGeneratedNameCollision {
-            resource,
-            track,
-            generated,
-        }) => (resource, track, generated),
-        result => return Err(anyhow!("expected generated-name collision, got {result:?}")),
-    };
-    let after_collision = database.resource_allocations(&project.id, "mysql")?;
+    let switched_track_context = database.project_env_context(&project.id)?;
 
-    assert_eq!(after_removal, after_collision);
-    let _settings = state_snapshot_settings().bind_to_scope();
-    assert_debug_snapshot!((after_collision, collision_summary));
+    assert_debug_snapshot!(
+        "project_env_context_uses_ready_allocations_from_required_track_only",
+        switched_track_context
+    );
 
     Ok(())
 }
@@ -1171,13 +1181,7 @@ fn resource_allocation_ready_requires_desired_track() -> Result<()> {
 
     let allocation = [ResourceAllocationInput::new("app-db", "acme_test_app_db")];
     let mark_ready = |database: &mut Database, track: &str| {
-        database.mark_resource_allocation_ready(
-            &project.id,
-            "mysql",
-            track,
-            "app-db",
-            &env_context(&[("database", "acme_test_app_db")]),
-        )
+        mark_app_database_ready(database, &project.id, track)
     };
     database.replace_project_resource_allocations(&project.id, "mysql", "8.0", &allocation)?;
     let desired = database.resource_allocations(&project.id, "mysql")?;
@@ -1256,44 +1260,26 @@ fn allocation_readiness_invalidation_is_scoped_and_rolls_back_failed_writes() ->
     let other = link_test_project(&mut database, tempdir.path(), "other")?;
     let allocations = ["first", "second", "pending", "retired"]
         .map(|name| ResourceAllocationInput::new(name, format!("acme_{name}")));
-    database.replace_project_resource_allocations(&project.id, "mysql", "8.0", &allocations)?;
-    for allocation in &allocations {
-        database.mark_resource_allocation_ready(
-            &project.id,
-            "mysql",
-            "8.0",
-            &allocation.allocation_name,
-            &env_context(&[("database", &allocation.generated_name)]),
-        )?;
+    let control = [ResourceAllocationInput::new("app", "other_app")];
+    for (id, resource, track, group) in [
+        (&project.id, "mysql", "8.0", allocations.as_slice()),
+        (&other.id, "mysql", "8.0", &control),
+        (&project.id, "postgres", "16", &control),
+    ] {
+        database.replace_project_resource_allocations(id, resource, track, group)?;
+        for allocation in group {
+            database.mark_resource_allocation_ready(
+                id,
+                resource,
+                track,
+                &allocation.allocation_name,
+                &env_context(&[("database", &allocation.generated_name)]),
+            )?;
+        }
     }
-    database.replace_project_resource_allocations(
-        &project.id,
-        "mysql",
-        "8.0",
-        &allocations[..2],
-    )?;
-    database.replace_project_resource_allocations(
-        &project.id,
-        "mysql",
-        "8.0",
-        &allocations[..3],
-    )?;
-    for (project_id, resource, track) in
-        [(&other.id, "mysql", "8.0"), (&project.id, "postgres", "16")]
-    {
-        database.replace_project_resource_allocations(
-            project_id,
-            resource,
-            track,
-            &[ResourceAllocationInput::new("app", "other_app")],
-        )?;
-        database.mark_resource_allocation_ready(
-            project_id,
-            resource,
-            track,
-            "app",
-            &env_context(&[("database", "other_app")]),
-        )?;
+    // Retire both, then request only the pending one again, retaining its old environment.
+    for desired in [&allocations[..2], &allocations[..3]] {
+        database.replace_project_resource_allocations(&project.id, "mysql", "8.0", desired)?;
     }
     let capture = |database: &Database| -> Result<_> {
         Ok((
@@ -1303,18 +1289,19 @@ fn allocation_readiness_invalidation_is_scoped_and_rolls_back_failed_writes() ->
         ))
     };
     let before = capture(&database)?;
+    let states = before
+        .0
+        .iter()
+        .map(|entry| (entry.allocation_name.as_str(), entry.status))
+        .collect::<Vec<_>>();
     assert_eq!(
-        before
-            .0
-            .iter()
-            .map(|allocation| (allocation.allocation_name.as_str(), allocation.status))
-            .collect::<BTreeMap<_, _>>(),
-        BTreeMap::from([
-            ("first", ResourceAllocationStatus::Ready),
-            ("second", ResourceAllocationStatus::Ready),
-            ("pending", ResourceAllocationStatus::Desired),
-            ("retired", ResourceAllocationStatus::Inactive),
-        ])
+        states,
+        [
+            ("first", Ready),
+            ("pending", Desired),
+            ("retired", Inactive),
+            ("second", Ready)
+        ]
     );
     assert!(before.0.iter().all(|allocation| !allocation.env.is_empty()));
 
@@ -1322,10 +1309,10 @@ fn allocation_readiness_invalidation_is_scoped_and_rolls_back_failed_writes() ->
     assert_eq!(capture(&database)?, before);
     state::testing::transaction(&mut database, |transaction| {
         transaction.execute_batch(
-        "CREATE TRIGGER reject_readiness_invalidation AFTER UPDATE OF status ON resource_allocations
-         WHEN OLD.status = 'ready' AND NEW.status = 'desired'
-         BEGIN SELECT RAISE(FAIL, 'fixture rejected allocation readiness invalidation'); END;"
-    )
+            "CREATE TRIGGER reject_readiness_invalidation AFTER UPDATE OF status ON resource_allocations
+             WHEN OLD.status = 'ready' AND NEW.status = 'desired'
+             BEGIN SELECT RAISE(FAIL, 'fixture rejected allocation readiness invalidation'); END;",
+        )
     })?;
     let error =
         database.invalidate_project_resource_allocation_readiness(&project.id, "mysql", "8.0");
@@ -1344,8 +1331,8 @@ fn allocation_readiness_invalidation_is_scoped_and_rolls_back_failed_writes() ->
     let after = capture(&database)?;
     let mut expected = before;
     for (expected, actual) in expected.0.iter_mut().zip(&after.0) {
-        if expected.status == ResourceAllocationStatus::Ready {
-            expected.status = ResourceAllocationStatus::Desired;
+        if expected.status == Ready {
+            expected.status = Desired;
             expected.updated_at.clone_from(&actual.updated_at);
         }
     }
@@ -1360,77 +1347,17 @@ fn allocation_readiness_invalidation_is_scoped_and_rolls_back_failed_writes() ->
 }
 
 #[test]
-fn project_env_context_uses_ready_allocations_from_required_track_only() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let mut database = Database::open(&paths)?;
-    let project = link_test_project(&mut database, tempdir.path(), "acme")?;
-
-    database
-        .replace_project_managed_resources(&project.id, &[ResourceTrack::new("mysql", "8.0")])?;
-    database.record_managed_resource_track_env_context(
-        "mysql",
-        "8.0",
-        &env_context(&[("host", "127.0.0.1"), ("port", "3306")]),
-    )?;
-    database.replace_project_resource_allocations(
-        &project.id,
-        "mysql",
-        "8.0",
-        &[ResourceAllocationInput::new("app-db", "acme_test_app_db")],
-    )?;
-    database.mark_resource_allocation_ready(
-        &project.id,
-        "mysql",
-        "8.0",
-        "app-db",
-        &env_context(&[("database", "acme_test_app_db")]),
-    )?;
-    let old_track_context = database.project_env_context(&project.id)?;
-    set_resource_allocation_env_json(&mut database, &project.id, "mysql", "app-db", "{")?;
-
-    database
-        .replace_project_managed_resources(&project.id, &[ResourceTrack::new("mysql", "8.4")])?;
-    database.record_managed_resource_track_env_context(
-        "mysql",
-        "8.4",
-        &env_context(&[("host", "127.0.0.1"), ("port", "3406")]),
-    )?;
-    let switched_track_context = database.project_env_context(&project.id)?;
-
-    let _settings = state_snapshot_settings().bind_to_scope();
-    assert_debug_snapshot!((old_track_context, switched_track_context));
-
-    Ok(())
-}
-
-#[test]
 fn resource_allocations_reject_invalid_allocation_names_at_state_boundary() -> Result<()> {
     let (tempdir, _, mut database) = test_database()?;
     let project = link_test_project(&mut database, tempdir.path(), "acme")?;
 
-    let invalid_allocations = [
-        ("App", "acme_test_uppercase"),
-        ("app.db", "acme_test_dotted"),
-        ("1app", "acme_test_digit_start"),
-        ("", "acme_test_empty"),
-    ];
-
-    for (allocation_name, generated_name) in invalid_allocations {
-        let result = database.replace_project_resource_allocations(
-            &project.id,
-            "mysql",
-            "8.0",
-            &[ResourceAllocationInput::new(
-                allocation_name,
-                generated_name,
-            )],
+    for name in ["App", "app.db", "1app", ""] {
+        let allocation = [ResourceAllocationInput::new(name, "acme_test_db")];
+        let result =
+            database.replace_project_resource_allocations(&project.id, "mysql", "8.0", &allocation);
+        assert!(
+            matches!(result, Err(StateError::InvalidResourceAllocationIdentity {kind: "allocation", value}) if value == name)
         );
-
-        assert!(matches!(
-            result,
-            Err(StateError::InvalidResourceAllocationIdentity { kind: "allocation", value })
-                if value == allocation_name
-        ));
     }
 
     assert_eq!(
@@ -1446,32 +1373,27 @@ fn resource_state_apis_reject_latest_tracks() -> Result<()> {
     let (tempdir, _, mut database) = test_database()?;
     let project = link_test_project(&mut database, tempdir.path(), "acme")?;
 
-    assert!(matches!(
-        database.record_managed_resource_track_desired(
-            "mysql",
-            "latest",
-            ManagedResourceDesiredState::Installed,
-        ),
-        Err(StateError::ReservedConcreteTrack { track }) if track == "latest"
-    ));
-    assert!(matches!(
-        database.replace_project_managed_resources(
-            &project.id,
-            &[ResourceTrack {
-                resource_name: "mysql".to_string(),
-                track: "latest".to_string(),
-            }],
-        ),
-        Err(StateError::ReservedConcreteTrack { track }) if track == "latest"
-    ));
-    assert!(matches!(
-        database.replace_project_resource_allocations(&project.id, "mysql", "latest", &[]),
-        Err(StateError::ReservedConcreteTrack { track }) if track == "latest"
-    ));
-    assert!(matches!(
-        database.record_managed_resource_track_env_context("mysql", "latest", &BTreeMap::new()),
-        Err(StateError::ReservedConcreteTrack { track }) if track == "latest"
-    ));
+    let latest = ResourceTrack::new("mysql", "latest");
+    for error in [
+        database
+            .record_managed_resource_track_desired(
+                "mysql",
+                "latest",
+                ManagedResourceDesiredState::Installed,
+            )
+            .unwrap_err(),
+        database
+            .replace_project_managed_resources(&project.id, &[latest])
+            .unwrap_err(),
+        database
+            .replace_project_resource_allocations(&project.id, "mysql", "latest", &[])
+            .unwrap_err(),
+        database
+            .record_managed_resource_track_env_context("mysql", "latest", &BTreeMap::new())
+            .unwrap_err(),
+    ] {
+        assert!(matches!(error, StateError::ReservedConcreteTrack { track } if track == "latest"));
+    }
 
     Ok(())
 }
@@ -1504,32 +1426,13 @@ fn discovered_projects_take_source_names_and_follow_moves() -> Result<()> {
     let other = tempdir.path().join("other");
     database.link_project(project_input(&other, "acme-feat.test", None))?;
 
-    let feat = database.link_discovered_project(discovered_input(
-        &source,
-        tempdir.path(),
-        "w1",
-        "Feat",
-        ProjectMode::Served,
-    ))?;
-    let otter = database.link_discovered_project(discovered_input(
-        &source,
-        tempdir.path(),
-        "w2",
-        "happy otter",
-        ProjectMode::ResourceOnly,
-    ))?;
+    let worktree = |id, name, mode| discovered_input(&source, tempdir.path(), id, name, mode);
+    let feat = database.link_discovered_project(worktree("w1", "Feat", Served))?;
+    let otter = database.link_discovered_project(worktree("w2", "happy otter", ResourceOnly))?;
     let moved_path = tempdir.path().join("moved/feat");
     database.move_discovered_project(&feat.id, &moved_path, &moved_path.join("pv.yml"))?;
-    let Some(moved) = database.project_by_id(&feat.id)? else {
-        return Err(anyhow!("moved Project is missing"));
-    };
-    let invalid_id = database.link_discovered_project(discovered_input(
-        &source,
-        tempdir.path(),
-        "not-an-id",
-        "bad",
-        ProjectMode::Served,
-    ));
+    let moved = database.require_project(&feat.id)?;
+    let invalid_id = database.link_discovered_project(worktree("not-an-id", "bad", Served));
 
     let names = [&feat, &otter].map(|project| {
         (
@@ -1538,7 +1441,6 @@ fn discovered_projects_take_source_names_and_follow_moves() -> Result<()> {
             project.mode,
         )
     });
-    let relative = |path: &Utf8Path| path.strip_prefix(tempdir.path()).map(Utf8Path::to_string);
     assert_debug_snapshot!(names, @r#"
     [
         (
@@ -1556,29 +1458,21 @@ fn discovered_projects_take_source_names_and_follow_moves() -> Result<()> {
     ]
     "#);
     assert_eq!(
-        (
-            moved.slug.as_str(),
-            relative(&moved.path)?,
-            relative(&moved.config_path)?
-        ),
-        (
-            "acme-feat-1",
-            "moved/feat".to_string(),
-            "moved/feat/pv.yml".to_string()
-        )
+        moved,
+        ProjectRecord {
+            config_path: moved_path.join("pv.yml"),
+            path: moved_path.clone(),
+            original_path: moved_path,
+            updated_at: moved.updated_at.clone(),
+            ..feat
+        }
     );
-    assert_eq!(
-        database
-            .discovered_projects(&source.id)?
-            .into_iter()
-            .map(|project| project.worktree.unwrap())
-            .map(|worktree| (
-                worktree.worktree_id,
-                worktree.source_project_id == source.id
-            ))
-            .collect::<Vec<_>>(),
-        [("w1".to_string(), true), ("w2".to_string(), true)]
-    );
+    for (project, id) in [(&moved, "w1"), (&otter, "w2")] {
+        let worktree = project.worktree.as_ref().unwrap();
+        assert_eq!(worktree.source_project_id, source.id);
+        assert_eq!(worktree.worktree_id, id);
+    }
+    assert_eq!(database.discovered_projects(&source.id)?, [moved, otter]);
     assert!(matches!(
         invalid_id,
         Err(StateError::InvalidWorktreeId { worktree_id }) if worktree_id == "not-an-id"
@@ -1589,48 +1483,24 @@ fn discovered_projects_take_source_names_and_follow_moves() -> Result<()> {
 
 #[test]
 fn discovered_projects_of_a_source_linked_before_slugs_take_its_directory_name() -> Result<()> {
-    let (tempdir, _, mut database) = test_database()?;
-    let path = tempdir.path().join("Collective");
-    // Migration 009 gave every Project linked before slugs existed its Project ID as slug.
-    state::testing::transaction(&mut database, |transaction| {
-        transaction.execute(
-            "INSERT INTO projects (id, project_slug, path, original_path, primary_hostname, config_path, created_at, updated_at)
-            VALUES (?1, ?1, ?2, ?2, ?3, ?4, ?5, ?5)",
-            params![
-                "o0lfh43raq",
-                path.as_str(),
-                "collective.test",
-                path.join("pv.yml").as_str(),
-                "2026-05-23T00:00:00Z",
-            ],
-        )?;
-
-        Ok(())
-    })?;
-    let Some(source) = database.project_by_id("o0lfh43raq")? else {
-        return Err(anyhow!("legacy source Project is missing"));
-    };
-
+    let (tempdir, paths) = test_home()?;
+    let id = "o0lfh43raq";
+    let mut database = migrate_legacy_project(&paths, &tempdir.path().join("Collective"), id)?;
+    let source = database.require_project(id)?;
+    // Migration 009 used the existing Project ID as the slug.
+    assert_eq!(source.slug, id);
     let feat = database.link_discovered_project(discovered_input(
         &source,
         tempdir.path(),
         "w1",
         "feat",
-        ProjectMode::Served,
+        Served,
     ))?;
-
-    assert_debug_snapshot!(
-        (feat.slug.as_str(), feat.primary_hostname.as_deref()),
-        @r#"
-    (
-        "collective-feat",
-        Some(
-            "collective-feat.test",
-        ),
-    )
-    "#
+    assert_eq!(feat.slug, "collective-feat");
+    assert_eq!(
+        feat.primary_hostname.as_deref(),
+        Some("collective-feat.test")
     );
-
     Ok(())
 }
 
@@ -1643,7 +1513,7 @@ fn held_worktrees_demand_no_php_worker_until_their_first_reconciliation() -> Res
         tempdir.path(),
         "w1",
         "feat",
-        ProjectMode::Served,
+        Served,
     ))?;
     let link = relink_input(&worktree, "acme-feat.test", Some("8.4"));
     // A relink, as `pv link` in the worktree does, records a PHP track before any reconciliation.
@@ -1656,7 +1526,7 @@ fn held_worktrees_demand_no_php_worker_until_their_first_reconciliation() -> Res
         let (_project, setup_job) =
             database.finalize_project_reconciliation(ProjectReconciliationStateInput {
                 php_runtime: Some(php_runtime_input("8.4", &[])),
-                ..rendered_project(&worktree, "acme-feat.test", ProjectMode::Served)
+                ..rendered_project(&worktree, "acme-feat.test", Served)
             })?;
         assert!(setup_job.is_none());
     }
@@ -1673,15 +1543,10 @@ fn held_worktrees_demand_no_php_worker_until_their_first_reconciliation() -> Res
 
 #[test]
 fn removing_a_discovered_worktree_lists_its_objects_and_keeps_their_names() -> Result<()> {
-    let (tempdir, _, mut database) = test_database()?;
+    let (tempdir, paths, mut database) = test_database()?;
     let source = link_test_project(&mut database, tempdir.path(), "acme")?;
-    let feat = database.link_discovered_project(discovered_input(
-        &source,
-        tempdir.path(),
-        "w1",
-        "feat",
-        ProjectMode::Served,
-    ))?;
+    let feature = |id| discovered_input(&source, tempdir.path(), id, "feat", Served);
+    let feat = database.link_discovered_project(feature("w1"))?;
     let app_db = [ResourceAllocationInput::new("app", "acme_feat_app")];
     let cache = [ResourceAllocationInput::new("cache", "acme-feat.cache.")];
     // An old-track database, a current one, and an allocation removed from config.
@@ -1689,91 +1554,37 @@ fn removing_a_discovered_worktree_lists_its_objects_and_keeps_their_names() -> R
     database.replace_project_resource_allocations(&feat.id, "mysql", "8.4", &app_db)?;
     database.replace_project_resource_allocations(&feat.id, "redis", "8.8", &cache)?;
     database.replace_project_resource_allocations(&feat.id, "redis", "8.8", &[])?;
-    // Unlinking by hand keeps the data, so it lists nothing.
-    let unlinked_by_hand = database.link_discovered_project(discovered_input(
-        &source,
-        tempdir.path(),
-        "w2",
-        "kept",
-        ProjectMode::Served,
-    ))?;
-    database.unlink_project(&unlinked_by_hand.id)?;
 
     database.remove_discovered_project(&feat.id)?;
     let listed = database.pending_cleanups()?;
-    let recreated = database.link_discovered_project(discovered_input(
-        &source,
-        tempdir.path(),
-        "w3",
-        "feat",
-        ProjectMode::Served,
-    ))?;
-    let other = link_test_project(&mut database, tempdir.path(), "other")?;
-    let reserved_name =
-        database.replace_project_resource_allocations(&other.id, "mysql", "8.4", &app_db);
-    database.record_cleanup_failure(&listed[0], "mysql 8.0 isn't installed")?;
-    database.complete_cleanup(&listed[1])?;
-    let after_progress = database.pending_cleanups()?;
-
     assert_debug_snapshot!(listed);
+    let recreated = database.link_discovered_project(feature("w3"))?;
     assert_eq!(recreated.slug, "acme-feat-1");
+    let other = link_test_project(&mut database, tempdir.path(), "other")?;
     assert!(matches!(
-        reserved_name,
+        database.replace_project_resource_allocations(&other.id, "mysql", "8.4", &app_db),
         Err(StateError::ResourceAllocationGeneratedNameCollision { track, .. }) if track == "8.4"
     ));
+
+    database.record_cleanup_failure(&listed[0], "mysql 8.0 isn't installed")?;
+    let connection = Connection::open(paths.db())?;
+    connection.execute_batch("CREATE TEMP TABLE saved AS SELECT * FROM pending_cleanups;")?;
+    database.complete_cleanup(&listed[1])?;
+    let after_progress = database.pending_cleanups()?;
     assert_debug_snapshot!(
         "removing_a_discovered_worktree_after_progress",
         after_progress
     );
 
-    Ok(())
-}
-
-#[test]
-fn cleanup_forgets_a_name_a_linked_project_owns_again() -> Result<()> {
-    let (tempdir, paths, mut database) = test_database()?;
-    let source = link_test_project(&mut database, tempdir.path(), "acme")?;
-    let feat = database.link_discovered_project(discovered_input(
-        &source,
-        tempdir.path(),
-        "w1",
-        "feat",
-        ProjectMode::Served,
-    ))?;
-    let app_db = [ResourceAllocationInput::new("app", "acme_feat_app")];
-    let cache = [ResourceAllocationInput::new("cache", "acme-feat.cache.")];
-    database.replace_project_resource_allocations(&feat.id, "mysql", "8.0", &app_db)?;
-    database.replace_project_resource_allocations(&feat.id, "mysql", "8.4", &app_db)?;
-    database.replace_project_resource_allocations(&feat.id, "redis", "8.8", &cache)?;
-    database.remove_discovered_project(&feat.id)?;
-    // A previous PV version ignores the list, so after a rollback it can hand a listed name to a
-    // new Project. That Project still owns its object after moving it to another track.
-    let connection = Connection::open(paths.db())?;
-    connection.execute_batch(
-        "CREATE TEMP TABLE hidden AS SELECT * FROM pending_cleanups;
-        DELETE FROM pending_cleanups;",
-    )?;
-    let other = link_test_project(&mut database, tempdir.path(), "other")?;
+    // An older PV ignores the cleanup list. Restore the saved list after that version
+    // gives another Project one current name and one it later retires.
+    connection.execute_batch("DELETE FROM pending_cleanups;")?;
     database.replace_project_resource_allocations(&other.id, "redis", "8.8", &cache)?;
     database.replace_project_resource_allocations(&other.id, "mysql", "8.4", &app_db)?;
     database.replace_project_resource_allocations(&other.id, "mysql", "9.0", &app_db)?;
-    connection.execute_batch("INSERT INTO pending_cleanups SELECT * FROM hidden;")?;
-
+    connection.execute_batch("INSERT INTO pending_cleanups SELECT * FROM saved;")?;
     database.forget_reclaimed_cleanups()?;
-    let remaining = database
-        .pending_cleanups()?
-        .into_iter()
-        .map(|cleanup| (cleanup.resource_name, cleanup.track, cleanup.generated_name))
-        .collect::<Vec<_>>();
-
-    assert_eq!(
-        remaining,
-        [(
-            "mysql".to_string(),
-            "8.0".to_string(),
-            "acme_feat_app".to_string()
-        )]
-    );
+    assert_eq!(database.pending_cleanups()?, after_progress[..1]);
 
     Ok(())
 }
@@ -1783,19 +1594,16 @@ fn unlinking_discovered_projects_opts_out_and_unlinking_a_source_unlinks_them() 
     let (tempdir, _, mut database) = test_database()?;
     let source = link_test_project(&mut database, tempdir.path(), "acme")?;
     let input = |worktree_id: &str| {
-        discovered_input(
-            &source,
-            tempdir.path(),
-            worktree_id,
-            worktree_id,
-            ProjectMode::Served,
-        )
+        discovered_input(&source, tempdir.path(), worktree_id, worktree_id, Served)
     };
     // The user unlinks one worktree, and Git removes another.
     let unlinked = database.link_discovered_project(input("w1"))?;
     let removed = database.link_discovered_project(input("w2"))?;
+    let cache = [ResourceAllocationInput::new("cache", "acme-w1.cache.")];
+    database.replace_project_resource_allocations(&unlinked.id, "redis", "8.8", &cache)?;
     database.unlink_project(&unlinked.id)?;
     database.remove_discovered_project(&removed.id)?;
+    assert!(database.pending_cleanups()?.is_empty());
     let after_unlinks = database.worktree_opt_outs()?;
     database.forget_worktree_opt_out(&source.id, "w1")?;
     let after_forget = database.worktree_opt_outs()?;
@@ -1803,6 +1611,7 @@ fn unlinking_discovered_projects_opts_out_and_unlinking_a_source_unlinks_them() 
     // Unlinking the source unlinks its remaining worktree and drops the opt-outs.
     let kept = database.link_discovered_project(input("w3"))?;
     let gone = database.link_discovered_project(input("w4"))?;
+    database.replace_project_resource_allocations(&kept.id, "redis", "8.8", &cache)?;
     database.unlink_project(&gone.id)?;
     database.record_project_env_observed_snapshot(
         &kept.id,
@@ -1817,6 +1626,7 @@ fn unlinking_discovered_projects_opts_out_and_unlinking_a_source_unlinks_them() 
         [(source.id.clone(), ["w1".to_owned()].into())].into()
     );
     assert!(after_forget.is_empty());
+    assert!(database.pending_cleanups()?.is_empty());
     assert!(database.project_by_id(&kept.id)?.is_none());
     assert!(database.project_env_observed_state(&kept.id)?.is_none());
     assert!(database.discovered_projects(&source.id)?.is_empty());
@@ -1889,41 +1699,29 @@ fn runtime_observed_state_round_trips_through_observed_states() -> Result<()> {
 fn managed_resource_track_writes_reject_invalid_identities() -> Result<()> {
     let (_tempdir, _, mut database) = test_database()?;
 
-    let invalid_resource = database.record_managed_resource_track_desired(
-        ".",
-        "7.2",
-        ManagedResourceDesiredState::Installed,
-    );
-    assert!(matches!(
-        invalid_resource,
-        Err(StateError::InvalidManagedResourceIdentity { kind: "name", value })
-            if value == "."
-    ));
-
-    let invalid_track = database.record_managed_resource_track_desired(
-        "redis",
-        "..",
-        ManagedResourceDesiredState::Installed,
-    );
-    assert!(matches!(
-        invalid_track,
-        Err(StateError::InvalidManagedResourceIdentity { kind: "track", value })
-            if value == ".."
-    ));
-
-    let invalid_version = database.record_managed_resource_track_installed(
-        "redis",
-        "7.2",
-        "..",
-        Utf8Path::new("/Users/example/.pv/resources/redis/7.2/releases/7.2.5-pv1"),
-    );
-    assert!(matches!(
-        invalid_version,
-        Err(StateError::InvalidManagedResourceIdentity {
-            kind: "artifact version",
-            value
-        }) if value == ".."
-    ));
+    let installed = ManagedResourceDesiredState::Installed;
+    let release = Utf8Path::new("/Users/example/.pv/resources/redis/7.2/releases/7.2.5-pv1");
+    for (result, expected_kind, expected_value) in [
+        (
+            database.record_managed_resource_track_desired(".", "7.2", installed),
+            "name",
+            ".",
+        ),
+        (
+            database.record_managed_resource_track_desired("redis", "..", installed),
+            "track",
+            "..",
+        ),
+        (
+            database.record_managed_resource_track_installed("redis", "7.2", "..", release),
+            "artifact version",
+            "..",
+        ),
+    ] {
+        assert!(
+            matches!(result, Err(StateError::InvalidManagedResourceIdentity { kind, value }) if kind == expected_kind && value == expected_value)
+        );
+    }
 
     Ok(())
 }
@@ -1932,9 +1730,19 @@ fn managed_resource_track_writes_reject_invalid_identities() -> Result<()> {
 fn linked_projects_preserve_ids_and_refresh_hostnames() -> Result<()> {
     let (tempdir, _, mut database) = test_database()?;
     let project_path = tempdir.path().join("acme");
-    let _config_path = project_path.join("pv.yml");
+    let original = tempdir.path().join("work/../linked-acme");
+    let created = database.link_project(LinkProjectInput {
+        original_path: original.clone(),
+        ..project_input(&project_path, "acme.test", Some("8.4"))
+    })?;
+    assert_eq!(created.project.path, project_path);
+    assert_eq!(created.project.original_path, original);
+    assert_eq!(
+        database.project_by_path(&project_path)?.as_ref(),
+        Some(&created.project)
+    );
 
-    let created = database.link_project(project_input(&project_path, "acme.test", Some("8.4")))?;
+    // Linking the canonical directory updates the same project, including its original path.
     let updated = database.link_project(project_input(&project_path, "store.test", Some("8.3")))?;
 
     assert_eq!(created.project.id, updated.project.id);
@@ -1952,97 +1760,78 @@ fn linked_projects_assign_immutable_slugs_and_persist_serving_mode() -> Result<(
     let first_path = tempdir.path().join("first/Appointment");
     let second_path = tempdir.path().join("second/Appointment");
 
-    let first = database.link_project(project_input(&first_path, "appointment.test", None))?;
-    let second = database.link_project_with_mode(
-        project_input(&second_path, "ignored.test", None),
-        ProjectMode::ResourceOnly,
-    )?;
-    let second_relinked = database.link_project_with_mode(
-        relink_input(&second.project, "another-ignored.test", None),
-        ProjectMode::ResourceOnly,
-    )?;
-
-    assert_eq!(first.project.slug, "appointment");
-    assert_eq!(first.project.mode, ProjectMode::Served);
-    assert_eq!(
-        first.project.primary_hostname.as_deref(),
-        Some("appointment.test")
-    );
-    assert_eq!(second.project.slug, "appointment-1");
-    assert_eq!(second.project.mode, ProjectMode::ResourceOnly);
-    assert_eq!(second.project.primary_hostname, None);
-    assert_eq!(second_relinked.status, state::LinkProjectStatus::Unchanged);
-    assert_eq!(second_relinked.project.slug, second.project.slug);
-    assert_eq!(
-        database.project_by_slug("appointment-1")?,
-        Some(second_relinked.project.clone())
-    );
+    let first = database
+        .link_project(project_input(&first_path, "appointment.test", None))?
+        .project;
+    let second = database
+        .link_project_with_mode(
+            project_input(&second_path, "ignored.test", None),
+            ResourceOnly,
+        )?
+        .project;
+    assert_eq!(first.slug, "appointment");
+    assert_eq!(first.mode, Served);
+    assert_eq!(first.primary_hostname.as_deref(), Some("appointment.test"));
+    assert_eq!(second.slug, "appointment-1");
+    assert_eq!(second.mode, ResourceOnly);
+    assert_eq!(second.primary_hostname, None);
     assert!(
         database
-            .project_by_hostname(&format!("{}.invalid", second.project.id))?
+            .project_by_hostname(&format!("{}.invalid", second.id))?
             .is_none()
     );
 
-    let first_disabled = database.link_project_with_mode(
-        relink_input(&first.project, "ignored.test", None),
-        ProjectMode::ResourceOnly,
-    )?;
-    assert_eq!(first_disabled.project.slug, first.project.slug);
-    assert_eq!(first_disabled.project.mode, ProjectMode::ResourceOnly);
-    assert_eq!(
-        first_disabled.project.primary_hostname.as_deref(),
-        Some("appointment.test")
-    );
-    assert!(database.project_by_hostname("appointment.test")?.is_some());
-
-    let second_enabled = database.link_project_with_mode(
-        relink_input(&second.project, "appointment-1.test", None),
-        ProjectMode::Served,
-    )?;
-    assert_eq!(second_enabled.project.slug, second.project.slug);
-    assert_eq!(second_enabled.project.mode, ProjectMode::Served);
-    assert_eq!(
-        second_enabled.project.primary_hostname.as_deref(),
-        Some("appointment-1.test")
-    );
+    // A disabled project ignores the new hostname and keeps any existing one reserved.
+    for (project, hostname, mode, status) in [
+        (&second, "another-ignored.test", ResourceOnly, Unchanged),
+        (&first, "ignored.test", ResourceOnly, Updated),
+        (&second, "appointment-1.test", Served, Updated),
+    ] {
+        let linked =
+            database.link_project_with_mode(relink_input(project, hostname, None), mode)?;
+        assert_eq!(linked.status, status);
+        let expected = ProjectRecord {
+            mode,
+            primary_hostname: match mode {
+                Served => Some(hostname.to_owned()),
+                ResourceOnly => project.primary_hostname.clone(),
+            },
+            updated_at: linked.project.updated_at.clone(),
+            ..project.clone()
+        };
+        assert_eq!(linked.project, expected);
+        assert_eq!(
+            database.project_by_slug(&project.slug)?.as_ref(),
+            Some(&expected)
+        );
+        if let Some(hostname) = &expected.primary_hostname {
+            assert_eq!(
+                database.project_by_hostname(hostname)?.as_ref(),
+                Some(&expected)
+            );
+        }
+    }
 
     let maximum_length_name = "a".repeat(63);
-    let long_first_path = tempdir.path().join("long-first").join(&maximum_length_name);
-    let long_second_path = tempdir
-        .path()
-        .join("long-second")
-        .join(&maximum_length_name);
-    let long_first =
-        database.link_project(project_input(&long_first_path, "long-first.test", None))?;
-    let long_second =
-        database.link_project(project_input(&long_second_path, "long-second.test", None))?;
-    assert_eq!(long_first.project.slug, maximum_length_name);
-    assert_eq!(long_second.project.slug, format!("{}-1", "a".repeat(61)));
-
-    let changed_slug = state::testing::transaction(&mut database, |transaction| {
-        transaction.execute(
-            "UPDATE projects SET project_slug = ?1 WHERE id = ?2",
-            params!["changed", first.project.id],
-        )?;
-
-        Ok(())
-    });
-    let missing_slug = state::testing::transaction(&mut database, |transaction| {
-        transaction.execute(
-            "UPDATE projects SET project_slug = NULL WHERE id = ?1",
-            params![first.project.id],
-        )?;
-
-        Ok(())
-    });
-    assert!(changed_slug.is_err());
-    assert!(missing_slug.is_err());
-    assert_eq!(
-        database
-            .project_by_id(&first.project.id)?
-            .map(|project| project.slug),
-        Some("appointment".to_string())
-    );
+    for (parent, expected) in [
+        ("long-first", maximum_length_name.clone()),
+        ("long-second", format!("{}-1", "a".repeat(61))),
+    ] {
+        let path = tempdir.path().join(parent).join(&maximum_length_name);
+        let linked =
+            database.link_project(project_input(&path, &format!("{parent}.test"), None))?;
+        assert_eq!(linked.project.slug, expected);
+    }
+    for slug in [Some("changed"), None] {
+        let update = state::testing::transaction(&mut database, |transaction| {
+            transaction.execute(
+                "UPDATE projects SET project_slug = ?1 WHERE id = ?2",
+                params![slug, first.id],
+            )
+        });
+        assert!(matches!(update, Err(StateError::Sqlite(_))));
+        assert_eq!(database.require_project(&first.id)?.slug, "appointment");
+    }
 
     Ok(())
 }
@@ -2067,12 +1856,12 @@ fn project_reconciliation_finalization_rolls_back_gateway_state_on_failure() -> 
     let result = database.finalize_project_reconciliation(ProjectReconciliationStateInput {
         php_runtime: Some(php_runtime_input("8.3", &[])),
         env_message: Some("rendered Project env".to_owned()),
-        ..rendered_project(&project, "ignored.test", ProjectMode::ResourceOnly)
+        ..rendered_project(&project, "ignored.test", ResourceOnly)
     });
     let after_failure = database.require_project(&project.id)?;
 
     assert!(result.is_err());
-    assert_eq!(after_failure.mode, ProjectMode::Served);
+    assert_eq!(after_failure.mode, Served);
     assert_eq!(after_failure.primary_hostname.as_deref(), Some("acme.test"));
     assert_eq!(after_failure.php_runtime.track.as_deref(), Some("8.4"));
     assert!(database.project_env_observed_state(&project.id)?.is_none());
@@ -2093,9 +1882,10 @@ fn project_php_extensions_round_trip_and_clear_on_scalar_track_change() -> Resul
         ignored_extensions: vec!["missing".to_owned()],
         ..php_runtime_input("8.4", &["redis", "xdebug"])
     };
+    let unsupported = vec!["not-supported-yet".to_owned()];
     let ignored = ProjectPhpRuntimeInput {
-        requested_extensions: vec!["not-supported-yet".to_owned()],
-        ignored_extensions: vec!["not-supported-yet".to_owned()],
+        requested_extensions: unsupported.clone(),
+        ignored_extensions: unsupported.clone(),
         ..php_runtime_input("8.4", &[])
     };
     for (input, key) in [(&loaded, "8.4+redis+xdebug"), (&ignored, "8.4")] {
@@ -2110,6 +1900,19 @@ fn project_php_extensions_round_trip_and_clear_on_scalar_track_change() -> Resul
             key
         );
     }
+    // Unsupported names are allowed in requests, never in the loaded runtime identity.
+    let invalid = ProjectPhpRuntimeInput {
+        loaded_extensions: unsupported,
+        ..php_runtime_input("8.4", &[])
+    };
+    let before = database.require_project(&project.id)?;
+    assert!(matches!(
+        database.replace_project_php_runtime(&project.id, Some(&invalid)),
+        Err(StateError::InvalidRuntimeSubject { kind: "php_extension", value })
+            if value == "not-supported-yet"
+    ));
+    assert_eq!(database.require_project(&project.id)?, before);
+
     let duplicate = ["xdebug", "redis", "redis"].map(str::to_owned);
     assert_eq!(
         state::php_runtime_key("8.4", &duplicate)?,
@@ -2123,46 +1926,6 @@ fn project_php_extensions_round_trip_and_clear_on_scalar_track_change() -> Resul
     assert!(runtime.requested_extensions.is_empty());
     assert!(runtime.loaded_extensions.is_empty());
     assert!(runtime.ignored_extensions.is_empty());
-    Ok(())
-}
-
-#[test]
-fn project_php_runtime_rejects_non_identity_loaded_extensions() -> Result<()> {
-    let (tempdir, _, mut database) = test_database()?;
-    let path = tempdir.path().join("acme");
-    let project = database
-        .link_project(project_input(&path, "acme.test", Some("8.4")))?
-        .project;
-    let invalid = ProjectPhpRuntimeInput {
-        loaded_extensions: vec!["not-supported-yet".to_owned()],
-        ..php_runtime_input("8.4", &[])
-    };
-    assert!(matches!(
-        database.replace_project_php_runtime(&project.id, Some(&invalid)),
-        Err(StateError::InvalidRuntimeSubject { kind: "php_extension", value })
-            if value == "not-supported-yet"
-    ));
-    Ok(())
-}
-
-#[test]
-fn linked_projects_store_original_and_canonical_paths() -> Result<()> {
-    let (tempdir, _, mut database) = test_database()?;
-    let original_path = tempdir.path().join("work").join("..").join("linked-acme");
-    let canonical_path = tempdir.path().join("real-acme");
-
-    let created = database.link_project(LinkProjectInput {
-        original_path: original_path.clone(),
-        ..project_input(&canonical_path, "acme.test", None)
-    })?;
-    let resolved = database
-        .project_by_path(&canonical_path)?
-        .context("missing linked project")?;
-
-    assert_eq!(created.project.path, canonical_path);
-    assert_eq!(created.project.original_path, original_path);
-    assert_eq!(resolved.original_path, original_path);
-
     Ok(())
 }
 
@@ -2216,7 +1979,7 @@ fn hostname_checks_and_links_reject_exact_collisions_but_allow_subdomains() -> R
     database.validate_project_primary_hostname(&other.id, "api.acme.test")?;
     let subdomain =
         database.link_project(project_input(&root.join("api"), "api.acme.test", None))?;
-    assert_eq!(subdomain.status, state::LinkProjectStatus::Created);
+    assert_eq!(subdomain.status, Created);
 
     let duplicate = project_input(&root.join("duplicate"), "acme.test", None);
     for collision in [
@@ -2419,23 +2182,15 @@ fn dns_port_moves_unless_another_owner_holds_the_port() -> Result<()> {
     ));
     assert_eq!(database.dns_port()?, Some(15353));
     let moved = database.move_dns_port(15400)?;
+    assert_eq!(moved.owner, PortOwner::Dns);
     assert_eq!(moved.port, 15400);
     assert_eq!(
-        database
-            .assigned_ports()?
-            .into_iter()
-            .map(|assignment| (assignment.owner, assignment.port))
-            .collect::<Vec<_>>(),
-        [
-            (PortOwner::Dns, 15400),
-            (
-                PortOwner::PhpWorker {
-                    php_runtime_key: "8.4".to_owned()
-                },
-                worker.port
-            ),
-        ]
+        worker.owner,
+        PortOwner::PhpWorker {
+            php_runtime_key: "8.4".to_owned()
+        }
     );
+    assert_eq!(database.assigned_ports()?, [moved, worker]);
 
     Ok(())
 }
@@ -2443,64 +2198,28 @@ fn dns_port_moves_unless_another_owner_holds_the_port() -> Result<()> {
 #[test]
 fn php_worker_port_allocator_persists_one_port_per_track() -> Result<()> {
     let (_tempdir, paths, mut database) = test_database()?;
-    let php84 = PortRequest::php_worker("8.4", 45000).with_fallback(45000..=45009);
-    let php83 = PortRequest::php_worker("8.3", 45000).with_fallback(45000..=45009);
-
-    let assigned_php84 = database.assign_port(php84.clone(), |port| port == 45000)?;
-    let reused_php84 = database.assign_port(php84, |_port| false)?;
-    let assigned_php83 = database.assign_port(php83, |_port| true)?;
-    let invalid_track = database.assign_port(
-        PortRequest::php_worker("../8.4", 45000).with_fallback(45000..=45009),
-        |_port| true,
-    );
-    let assigned_php84_redis = database.assign_port(
-        PortRequest::php_worker("8.4+redis", 45000).with_fallback(45000..=45009),
-        |_port| true,
-    )?;
+    let worker = |key: &str| PortRequest::php_worker(key, 45000).with_fallback(45000..=45009);
+    let php84 = database.assign_port(worker("8.4"), |port| port == 45000)?;
+    assert_eq!(database.assign_port(worker("8.4"), |_| false)?, php84);
+    let php83 = database.assign_port(worker("8.3"), |_| true)?;
+    assert!(matches!(
+        database.assign_port(worker("../8.4"), |_| true),
+        Err(StateError::InvalidRuntimeSubject { kind: "php_runtime", value }) if value == "../8.4"
+    ));
+    let php84_redis = database.assign_port(worker("8.4+redis"), |_| true)?;
     drop(database);
     let mut reopened = Database::open(&paths)?;
-    let reused_php84_after_reopen = reopened.assign_php_worker_port("8.4", |_port| false)?;
+    assert_eq!(reopened.assign_php_worker_port("8.4", |_| false)?, php84);
     let exhausted = reopened.assign_php_worker_port("8.5", |_| false);
     assert!(matches!(
         exhausted,
         Err(StateError::NoAvailablePort { name, attempts: 4000, .. }) if name == r#"php worker "8.5""#
     ));
 
-    assert_eq!(
-        assigned_php84.owner,
-        PortOwner::PhpWorker {
-            php_runtime_key: "8.4".to_string()
-        }
-    );
-    assert_eq!(assigned_php84.port, 45000);
-    assert_eq!(reused_php84.port, assigned_php84.port);
-    assert_eq!(
-        assigned_php83.owner,
-        PortOwner::PhpWorker {
-            php_runtime_key: "8.3".to_string()
-        }
-    );
-    assert_eq!(assigned_php83.port, 45001);
-    assert!(matches!(
-        invalid_track,
-        Err(StateError::InvalidRuntimeSubject { kind: "php_runtime", value }) if value == "../8.4"
-    ));
-    assert_eq!(
-        assigned_php84_redis.owner,
-        PortOwner::PhpWorker {
-            php_runtime_key: "8.4+redis".to_string()
-        }
-    );
-    assert_eq!(assigned_php84_redis.port, 45002);
-    assert_eq!(reused_php84_after_reopen, assigned_php84);
-
+    let persisted = reopened.assigned_ports()?;
+    assert_eq!(persisted, [php83, php84, php84_redis]);
     let _settings = state_snapshot_settings().bind_to_scope();
-    assert_debug_snapshot!((
-        assigned_php84,
-        reused_php84,
-        assigned_php83,
-        reopened.assigned_ports()?
-    ));
+    assert_debug_snapshot!(persisted);
 
     Ok(())
 }
@@ -2662,29 +2381,6 @@ fn discovered_input(
         path,
         mode,
     }
-}
-
-fn set_resource_allocation_env_json(
-    database: &mut Database,
-    project_id: &str,
-    resource_name: &str,
-    allocation_name: &str,
-    env_json: &str,
-) -> Result<()> {
-    state::testing::transaction(database, |transaction| {
-        transaction.execute(
-            "UPDATE resource_allocations
-            SET env_json = ?1
-            WHERE project_id = ?2
-            AND resource_name = ?3
-            AND allocation_name = ?4",
-            params![env_json, project_id, resource_name, allocation_name],
-        )?;
-
-        Ok(())
-    })?;
-
-    Ok(())
 }
 
 fn migration_backup_table_counts(paths: &PvPaths) -> Result<Vec<i64>> {

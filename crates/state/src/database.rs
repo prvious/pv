@@ -1864,6 +1864,8 @@ impl Database {
         let transaction = self.begin_write()?;
         ensure_project_exists_in_transaction(&transaction, project_id)?;
         let updated_at = timestamp()?;
+        let check_name =
+            |name: &str| ensure_name_available(&transaction, resource_name, track, name);
         let existing = project_allocations(&transaction, project_id, resource_name)?;
         let mut remaining = existing
             .iter()
@@ -1884,12 +1886,7 @@ impl Database {
                         AND generated_name = ?4",
                         params![project_id, resource_name, track, existing.generated_name],
                     )?;
-                    ensure_name_available(
-                        &transaction,
-                        resource_name,
-                        track,
-                        &existing.generated_name,
-                    )?;
+                    check_name(&existing.generated_name)?;
                     // The object on the previous track stays in place, so keep a record of it
                     // for cleanup.
                     transaction.execute(
@@ -1905,9 +1902,8 @@ impl Database {
                         ],
                     )?;
                 }
-                let status = if existing.track == track
-                    && existing.status == ResourceAllocationStatus::Ready
-                {
+                let ready = existing.status == ResourceAllocationStatus::Ready;
+                let status = if existing.track == track && ready {
                     ResourceAllocationStatus::Ready
                 } else {
                     ResourceAllocationStatus::Desired
@@ -1921,12 +1917,7 @@ impl Database {
                     params![track, status.as_str(), updated_at, existing.id],
                 )?;
             } else {
-                ensure_name_available(
-                    &transaction,
-                    resource_name,
-                    track,
-                    &allocation.generated_name,
-                )?;
+                check_name(&allocation.generated_name)?;
 
                 let id = next_resource_allocation_id(&transaction)?;
                 transaction.execute(
@@ -3146,23 +3137,27 @@ fn validate_resource_allocation_group(
     Ok(())
 }
 
+// All three reads decode the same columns in resource_allocation_from_row.
+// Filter by track and readiness before decoding env_json for an env render.
+macro_rules! select_allocations {
+    ($clause:literal) => {
+        concat!(
+            "SELECT id, project_id, resource_name, track, allocation_name, generated_name,
+                    env_json, status, created_at, updated_at
+             FROM resource_allocations WHERE project_id = ?1 AND resource_name = ?2 ",
+            $clause
+        )
+    };
+}
+
 fn project_allocations(
     connection: &Connection,
     project_id: &str,
     resource_name: &str,
 ) -> Result<Vec<ResourceAllocationRecord>, StateError> {
-    let mut statement = connection.prepare(
-        "SELECT id, project_id, resource_name, track, allocation_name, generated_name, env_json, status, created_at, updated_at
-        FROM resource_allocations
-        WHERE project_id = ?1
-        AND resource_name = ?2
-        ORDER BY allocation_name",
-    )?;
-    statement
-        .query_and_then(
-            params![project_id, resource_name],
-            resource_allocation_from_row,
-        )?
+    connection
+        .prepare_cached(select_allocations!("ORDER BY allocation_name"))?
+        .query_and_then([project_id, resource_name], resource_allocation_from_row)?
         .collect()
 }
 
@@ -3172,22 +3167,16 @@ fn ready_allocation_env_contexts(
     resource_name: &str,
     track: &str,
 ) -> Result<BTreeMap<String, ProjectEnvAllocationContext>, StateError> {
-    let mut statement = connection.prepare(
-        "SELECT id, project_id, resource_name, track, allocation_name, generated_name, env_json, status, created_at, updated_at
-        FROM resource_allocations
-        WHERE project_id = ?1
-        AND resource_name = ?2
-        AND track = ?3
-        AND status = ?4
-        ORDER BY allocation_name",
-    )?;
-    statement
+    connection
+        .prepare_cached(select_allocations!(
+            "AND track = ?3 AND status = ?4 ORDER BY allocation_name"
+        ))?
         .query_and_then(
-            params![
+            [
                 project_id,
                 resource_name,
                 track,
-                ResourceAllocationStatus::Ready.as_str()
+                ResourceAllocationStatus::Ready.as_str(),
             ],
             |row| resource_allocation_from_row(row).map(ResourceAllocationRecord::into_env_context),
         )?
@@ -3200,29 +3189,19 @@ fn ensure_name_available(
     track: &str,
     generated_name: &str,
 ) -> Result<(), StateError> {
-    let exists = transaction.query_row(
-        "SELECT EXISTS(
-            SELECT 1
-            FROM resource_allocations
-            WHERE resource_name = ?1
-            AND track = ?2
-            AND generated_name = ?3
-        ) OR EXISTS(
-            SELECT 1
-            FROM retired_resource_allocations
-            WHERE resource_name = ?1
-            AND track = ?2
-            AND generated_name = ?3
-        ) OR EXISTS(
-            SELECT 1
-            FROM pending_cleanups
-            WHERE resource_name = ?1
-            AND track = ?2
-            AND generated_name = ?3
-        )",
-        params![resource_name, track, generated_name],
-        |row| row.get::<_, bool>(0),
-    )?;
+    let exists: bool = transaction
+        .prepare_cached(
+            "SELECT EXISTS(
+                SELECT 1 FROM (
+                    SELECT resource_name, track, generated_name FROM resource_allocations
+                    UNION ALL
+                    SELECT resource_name, track, generated_name FROM retired_resource_allocations
+                    UNION ALL
+                    SELECT resource_name, track, generated_name FROM pending_cleanups
+                ) WHERE resource_name = ?1 AND track = ?2 AND generated_name = ?3
+            )",
+        )?
+        .query_row([resource_name, track, generated_name], |row| row.get(0))?;
 
     if exists {
         return Err(StateError::ResourceAllocationGeneratedNameCollision {
@@ -3240,12 +3219,13 @@ fn resource_allocation_by_key(
     resource_name: &str,
     allocation_name: &str,
 ) -> Result<ResourceAllocationRecord, StateError> {
-    query_optional(connection,
-        "SELECT id, project_id, resource_name, track, allocation_name, generated_name, env_json, status, created_at, updated_at
-         FROM resource_allocations
-         WHERE project_id = ?1 AND resource_name = ?2 AND allocation_name = ?3",
-        [project_id,resource_name,allocation_name], resource_allocation_from_row,
-    )?.ok_or_else(|| StateError::ResourceAllocationNotFound {
+    query_optional(
+        connection,
+        select_allocations!("AND allocation_name = ?3"),
+        [project_id, resource_name, allocation_name],
+        resource_allocation_from_row,
+    )?
+    .ok_or_else(|| StateError::ResourceAllocationNotFound {
         project_id: project_id.to_string(),
         resource: resource_name.to_string(),
         allocation: allocation_name.to_string(),

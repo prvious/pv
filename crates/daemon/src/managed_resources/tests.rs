@@ -1199,66 +1199,44 @@ fn successful_subjects(
 #[tokio::test]
 async fn targeted_resource_reconciliation_isolates_project_allocation_failures() -> Result<()> {
     let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-    let broken = link_project(
-        &paths,
-        &tempdir.path().join("broken"),
-        "broken.test",
-        r#"mysql:
-  version: "8.0"
-  allocations:
-    broken:
-      env:
-        DATABASE_URL: "${url}"
-"#,
-    )?;
-    let healthy = link_project(
-        &paths,
-        &tempdir.path().join("healthy"),
-        "healthy.test",
-        r#"mysql:
-  version: "8.0"
-  allocations:
-    healthy:
-      env:
-        DATABASE_URL: "${url}"
-"#,
-    )?;
-    write_fixture(&broken.path.join(".env"), "EXISTING=broken\n")?;
-    write_fixture(&healthy.path.join(".env"), "EXISTING=healthy\n")?;
-    let desired_resource = ResourceTrack::new("mysql", FAKE_SQL_TRACK);
     let mut database = Database::open(&paths)?;
-    for (project, allocation_name) in [(&broken, "broken"), (&healthy, "healthy")] {
-        database.replace_project_managed_resources(
-            &project.id,
-            std::slice::from_ref(&desired_resource),
-        )?;
-        let generated =
-            resources::generated_allocation_name("mysql", &project.slug, allocation_name)?;
+    let mut link = |name: &str, retired: Option<&str>| -> Result<ProjectRecord> {
+        let config = format!(
+            r#"mysql:
+  version: "{FAKE_SQL_TRACK}"
+  allocations:
+    {name}:
+      env:
+        DATABASE_URL: "${{url}}"
+"#
+        );
+        let project = link_named_project(&paths, tempdir.path(), name, &config)?;
+        write_fixture(&project.path.join(".env"), &format!("EXISTING={name}\n"))?;
+        let mysql = ResourceTrack::new("mysql", FAKE_SQL_TRACK);
+        database.replace_project_managed_resources(&project.id, &[mysql])?;
+        let allocation = |key: &str| -> Result<_> {
+            let generated = resources::generated_allocation_name("mysql", &project.slug, key)?;
+            Ok(ResourceAllocationInput::new(key, generated))
+        };
+        let desired = allocation(name)?;
+        if let Some(previous) = retired {
+            database.replace_project_resource_allocations(
+                &project.id,
+                "mysql",
+                FAKE_SQL_TRACK,
+                &[allocation(previous)?, desired.clone()],
+            )?;
+        }
         database.replace_project_resource_allocations(
             &project.id,
             "mysql",
             FAKE_SQL_TRACK,
-            &[ResourceAllocationInput::new(allocation_name, generated)],
+            &[desired],
         )?;
-    }
-    let healthy_name = resources::generated_allocation_name("mysql", &healthy.slug, "healthy")?;
-    let removed_name = resources::generated_allocation_name("mysql", &healthy.slug, "broken")?;
-    let desired_healthy = ResourceAllocationInput::new("healthy", healthy_name);
-    database.replace_project_resource_allocations(
-        &healthy.id,
-        "mysql",
-        FAKE_SQL_TRACK,
-        &[
-            ResourceAllocationInput::new("broken", removed_name),
-            desired_healthy.clone(),
-        ],
-    )?;
-    database.replace_project_resource_allocations(
-        &healthy.id,
-        "mysql",
-        FAKE_SQL_TRACK,
-        &[desired_healthy],
-    )?;
+        Ok(project)
+    };
+    let broken = link("broken", None)?;
+    let healthy = link("healthy", Some("broken"))?;
     seed_fake_mysql(&paths, FAKE_SQL_TRACK)?;
     let catalog = RuntimeCatalog::without_adapters()?.with_adapter(SqlFixture {
         failing_allocation: Some("broken"),
