@@ -14,8 +14,7 @@ use daemon::gateway::{
     gateway_readiness_check, worker_process_spec,
 };
 use daemon::gateway_config::{
-    GatewayConfigInput, GatewayProjectRoute, GatewayUpstream, PhpWorkerConfigInput,
-    PhpWorkerProject, render_gateway_config, render_gateway_project_config,
+    GatewayUpstream, render_gateway_config, render_gateway_project_config,
     render_php_worker_config, render_php_worker_project_config,
 };
 use daemon::{
@@ -138,13 +137,11 @@ async fn gateway_contract(paths: &PvPaths, executable: &Utf8Path) -> Result<()> 
             &paths
                 .gateway_projects_config_dir()
                 .join("contract.Caddyfile"),
-            &render_gateway_project_config(&GatewayProjectRoute {
-                id: "contract".to_owned(),
-                render_config: true,
-                primary_hostname: "contract.test".to_owned(),
-                upstream: GatewayUpstream::Php(worker_port),
-                access_log_path: paths.gateway_access_log(),
-            })?,
+            &render_gateway_project_config(
+                paths,
+                "contract.test",
+                GatewayUpstream::Php(worker_port),
+            )?,
         )?;
         CaddyAdminClient::new()
             .load_caddyfile(&endpoint, config.as_bytes())
@@ -164,20 +161,13 @@ async fn worker_contract(paths: &PvPaths, artifact_root: &Utf8Path, php_track: &
     let runtime_key = php_track.to_owned();
     let project_root = paths.home().join("contract-project");
     state::fs::ensure_user_dir(&project_root)?;
-    let project = PhpWorkerProject {
-        primary_hostname: "contract.test".to_owned(),
-        project_root: project_root.clone(),
-        root: project_root.clone(),
-    };
     let projects_dir = paths.worker_projects_config_dir(&runtime_key);
     let worker_config = |port| {
-        render_php_worker_config(&PhpWorkerConfigInput {
-            php_track: php_track.to_owned(),
+        render_php_worker_config(
+            &paths.worker_admin_socket(&runtime_key),
             port,
-            admin_socket_path: paths.worker_admin_socket(&runtime_key),
-            projects_config_glob: projects_dir.join("*.Caddyfile"),
-            projects: vec![project.clone()],
-        })
+            Some(&projects_dir),
+        )
     };
     let config = worker_config(port)?;
     let config_path = paths.worker_root_config(&runtime_key);
@@ -185,7 +175,7 @@ async fn worker_contract(paths: &PvPaths, artifact_root: &Utf8Path, php_track: &
     state::fs::write_sensitive_file(&config_path, &config)?;
     state::fs::write_sensitive_file(
         &fragment_path,
-        &render_php_worker_project_config(&project, port)?,
+        &render_php_worker_project_config("contract.test", &project_root, port)?,
     )?;
     resources::ensure_php_track_defaults(paths, php_track)?;
     let executable = frankenphp_adapter()?.executable_path(artifact_root);
@@ -194,13 +184,11 @@ async fn worker_contract(paths: &PvPaths, artifact_root: &Utf8Path, php_track: &
         php_track: php_track.to_owned(),
         runtime_key: runtime_key.clone(),
         port,
-        admin_socket_path: paths.worker_admin_socket(&runtime_key),
         projects: vec![RuntimeProject {
             id: "contract".to_owned(),
             render_config: true,
-            primary_hostname: project.primary_hostname.clone(),
-            project_root: project_root.clone(),
-            root: project_root,
+            primary_hostname: "contract.test".to_owned(),
+            root: project_root.clone(),
         }],
     };
     let endpoint = CaddyAdminEndpoint::new(paths.worker_admin_socket(&runtime_key));
@@ -222,7 +210,7 @@ async fn worker_contract(paths: &PvPaths, artifact_root: &Utf8Path, php_track: &
 
         state::fs::write_sensitive_file(
             &fragment_path,
-            &render_php_worker_project_config(&project, moved_port)?,
+            &render_php_worker_project_config("contract.test", &project_root, moved_port)?,
         )?;
         CaddyAdminClient::new()
             .load_caddyfile(&endpoint, worker_config(moved_port)?.as_bytes())
@@ -260,16 +248,11 @@ fn gateway_config(
     default_https_port: u16,
 ) -> Result<String> {
     with_test_global_options(
-        &render_gateway_config(&GatewayConfigInput {
-            admin_socket_path: paths.gateway_admin_socket(),
-            ca_certificate_path: paths.ca_certificate(),
-            ca_private_key_path: paths.ca_private_key(),
-            storage_path: paths.root().join("certificates/caddy"),
-            access_log_path: paths.gateway_access_log(),
-            error_log_path: paths.gateway_error_log(),
-            projects_config_glob: paths.gateway_projects_config_dir().join("*.Caddyfile"),
-            import_project_configs: true,
-        })?,
+        &render_gateway_config(
+            paths,
+            &paths.certificates().join("caddy"),
+            Some(&paths.gateway_projects_config_dir()),
+        )?,
         &[
             format!("http_port {default_http_port}"),
             format!("https_port {default_https_port}"),

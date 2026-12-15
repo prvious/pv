@@ -30,16 +30,15 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::task::JoinHandle;
 
 use crate::gateway_config::{
-    GATEWAY_HEALTH_HOSTNAME, GATEWAY_HEALTH_RESPONSE, GATEWAY_HTTPS_LISTENER, GatewayConfigInput,
-    GatewayProjectRoute, GatewayUpstream, HEALTH_PATH, PhpWorkerConfigInput, PhpWorkerProject,
-    PromotedConfigTree, WORKER_HEALTH_HOSTNAME, gateway_project_sites_match,
+    GATEWAY_HEALTH_HOSTNAME, GATEWAY_HEALTH_RESPONSE, GATEWAY_HTTPS_LISTENER, GatewayUpstream,
+    HEALTH_PATH, PromotedConfigTree, WORKER_HEALTH_HOSTNAME, gateway_project_sites_match,
     promote_validated_config_tree_async, render_gateway_config, render_gateway_project_config,
     render_php_worker_config, render_php_worker_project_config, worker_health_response,
     worker_project_sites_match,
 };
 use crate::jobs::{JobSuccess, ResourceRestartProgress};
 use crate::project_env::{
-    ResolvedPhpRuntime, resolve_project_php_runtime, validate_project_config_for_gateway,
+    resolve_project_php_runtime, served_project_hostname, validate_project_config_for_gateway,
 };
 use crate::structured_log;
 use crate::supervisor::{
@@ -158,17 +157,17 @@ impl CaddyCliCommand {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimePlan {
-    pub gateway: GatewayRuntimePlan,
+    gateway_storage_path: Utf8PathBuf,
+    proxy_routes: Vec<GatewayProjectRoute>,
     pub workers: Vec<PhpWorkerRuntimePlan>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct GatewayRuntimePlan {
-    pub admin_socket_path: Utf8PathBuf,
-    pub ca_certificate_path: Utf8PathBuf,
-    pub ca_private_key_path: Utf8PathBuf,
-    pub storage_path: Utf8PathBuf,
-    proxy_routes: Vec<GatewayProjectRoute>,
+struct GatewayProjectRoute {
+    id: String,
+    render_config: bool,
+    primary_hostname: String,
+    upstream: GatewayUpstream,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -176,7 +175,6 @@ pub struct PhpWorkerRuntimePlan {
     pub php_track: String,
     pub runtime_key: String,
     pub port: u16,
-    pub admin_socket_path: Utf8PathBuf,
     pub projects: Vec<RuntimeProject>,
 }
 
@@ -185,7 +183,6 @@ pub struct RuntimeProject {
     pub id: String,
     pub render_config: bool,
     pub primary_hostname: String,
-    pub project_root: Utf8PathBuf,
     pub root: Utf8PathBuf,
 }
 
@@ -312,12 +309,12 @@ pub(crate) async fn reconcile_project_gateway_runtimes_with_phase_log(
         return Ok(ProjectGatewayReconciliationOutcome::PromoteSystem);
     }
     let has_target_route =
-        targeted.current_runtime_key.is_some() || !targeted.plan.gateway.proxy_routes.is_empty();
+        targeted.current_runtime_key.is_some() || !targeted.plan.proxy_routes.is_empty();
     if !has_target_route
         && !target_active_impact.served
         && target_active_impact.runtime_keys.is_empty()
     {
-        let readiness = gateway_readiness_plan(&targeted.plan, listeners.source());
+        let readiness = gateway_readiness_plan(paths, listeners.source());
         if !matches!(
             clock::timeout(
                 &READINESS_PROBE_TIMEOUT,
@@ -328,7 +325,7 @@ pub(crate) async fn reconcile_project_gateway_runtimes_with_phase_log(
         ) {
             return Ok(ProjectGatewayReconciliationOutcome::PromoteSystem);
         }
-        record_gateway_runtime_observed(paths)?;
+        record_runtime_reconciled(paths, RuntimeSubject::Gateway)?;
 
         return Ok(skipped_project_gateway_outcome(phase_log));
     }
@@ -687,7 +684,7 @@ async fn reconcile_all_gateway_runtimes(
             structured_log::PhaseOutcome::Succeeded,
             &[(
                 "project_count",
-                usize_as_u64(project_count + plan.gateway.proxy_routes.len()),
+                usize_as_u64(project_count + plan.proxy_routes.len()),
             )],
         );
     }
@@ -799,7 +796,8 @@ async fn recover_previous_gateway(
         for project in database.projects()? {
             let file_name = project_config_file_name(&project.id);
             if let Some(fragment) = snapshot.fragments.get(&file_name)
-                && let Err(error) = project_config_for_gateway(paths, &database, &project)
+                && let Err(error) =
+                    project_config_for_gateway(paths, &database, &project, GatewayScope::System)
             {
                 record_project_gateway_config_error(&mut database, &project.id, &error)?;
                 if saved_project_upstream(paths, &database, &project, &file_name, fragment)?
@@ -810,34 +808,23 @@ async fn recover_previous_gateway(
             }
         }
     }
-    let plan = RuntimePlan {
-        gateway: GatewayRuntimePlan {
-            admin_socket_path: paths.gateway_admin_socket(),
-            ca_certificate_path: paths.ca_certificate(),
-            ca_private_key_path: paths.ca_private_key(),
-            storage_path: gateway_storage_path(paths)?,
-            proxy_routes: Vec::new(),
-        },
-        workers: Vec::new(),
-    };
+    let plan = RuntimePlan::new(paths, Vec::new(), Vec::new())?;
     if fragments.is_empty() && !snapshot.fragments.is_empty() {
         return reconcile_planned_gateway(paths, listeners, &plan, gateway_command, None).await;
     }
     let active_dir = paths.gateway_projects_config_dir();
     let candidate_dir = candidate_config_dir_for(&active_dir);
-    let desired = DesiredGatewayConfig {
-        tree: DesiredRuntimeConfigTree {
-            candidate_content: snapshot
-                .root
-                .replace(active_dir.as_str(), candidate_dir.as_str()),
-            fingerprint: desired_runtime_config_fingerprint(&snapshot.root, &fragments),
-            active_content: snapshot.root.clone(),
-            active_dir,
-            candidate_dir,
-            fragments,
-        },
+    let desired = DesiredRuntimeConfigTree {
+        candidate_content: snapshot
+            .root
+            .replace(active_dir.as_str(), candidate_dir.as_str()),
+        fingerprint: desired_runtime_config_fingerprint(&snapshot.root, &fragments),
+        active_content: snapshot.root.clone(),
+        active_dir,
+        candidate_dir,
+        fragments,
     };
-    reconcile_gateway_config(paths, listeners, &plan, gateway_command, desired).await
+    reconcile_gateway_config(paths, listeners, gateway_command, desired).await
 }
 
 async fn reconcile_planned_gateway(
@@ -847,70 +834,29 @@ async fn reconcile_planned_gateway(
     gateway_command: &CaddyCliCommand,
     preserved_fragments: Option<&BTreeMap<String, String>>,
 ) -> Result<(), DaemonError> {
-    let desired_gateway_config = match desired_gateway_config(paths, plan, preserved_fragments) {
-        Ok(desired_config) => desired_config,
-        Err(error) => {
-            return Err(record_primary_error(paths, RuntimeSubject::Gateway, error));
-        }
-    };
-    reconcile_gateway_config(
-        paths,
-        listeners,
-        plan,
-        gateway_command,
-        desired_gateway_config,
-    )
-    .await
+    let desired = desired_gateway_config(paths, plan, preserved_fragments)
+        .map_err(|error| record_primary_error(paths, RuntimeSubject::Gateway, error))?;
+    reconcile_gateway_config(paths, listeners, gateway_command, desired).await
 }
 
 async fn reconcile_gateway_config(
     paths: &PvPaths,
     listeners: &GatewayListenerHolder,
-    plan: &RuntimePlan,
-    gateway_command: &CaddyCliCommand,
-    desired_gateway_config: DesiredGatewayConfig,
+    command: &CaddyCliCommand,
+    desired: DesiredRuntimeConfigTree,
 ) -> Result<(), DaemonError> {
-    let supervisor = ProcessSupervisor::new(paths.clone());
-    let gateway_readiness = gateway_readiness_plan(plan, listeners.source());
-    let gateway_spec = gateway_process_spec(paths, gateway_command);
-    if match reconcile_unchanged_runtime(
-        &supervisor,
-        &gateway_spec,
-        &paths.gateway_root_config(),
-        &gateway_readiness,
-        &desired_gateway_config.tree,
+    reconcile_runtime(
+        paths,
+        command,
+        gateway_process_spec(paths, command),
+        gateway_readiness_plan(paths, listeners.source()),
+        caddy_xdg_environment(paths),
+        desired,
+        Some(listeners),
     )
     .await
-    {
-        Ok(ready) => !ready,
-        Err(error) => {
-            return Err(record_primary_error(paths, RuntimeSubject::Gateway, error));
-        }
-    } {
-        let promoted_config = promote_runtime_config_tree(
-            paths,
-            gateway_command,
-            RuntimeSubject::Gateway,
-            paths.gateway_root_config(),
-            caddy_xdg_environment(paths),
-            &desired_gateway_config.tree,
-        )
-        .await?;
-        let runtime = prepare_promoted_runtime(
-            paths,
-            promoted_config,
-            gateway_spec,
-            gateway_readiness,
-            &desired_gateway_config.tree.fingerprint,
-            RuntimeSubject::Gateway,
-            Some(listeners),
-        )
-        .await?;
-        finish_promoted_runtime(runtime.wait().await)?;
-    }
-    record_gateway_runtime_observed(paths)?;
-
-    Ok(())
+    .map_err(|error| record_primary_error(paths, RuntimeSubject::Gateway, error))?;
+    record_runtime_reconciled(paths, RuntimeSubject::Gateway)
 }
 
 pub(crate) fn require_php_restart_eligible(
@@ -1048,25 +994,17 @@ async fn restart_php_worker(
         reason: format!("could not read the active config for PHP worker {runtime_key}"),
     })?;
     // Restart from the existing worker config, keeping the routes already pointed at it.
-    let fingerprint = runtime_config_fingerprint(
-        &config.root,
-        config
-            .fragments
-            .iter()
-            .map(|(name, content)| (name.as_str(), content.as_str())),
-    );
-    let readiness = RuntimeReadinessPlan {
-        check: worker_readiness_check(worker.port),
-        budget: RUNTIME_START_READINESS_TIMEOUT,
-        admin_endpoint: CaddyAdminEndpoint::new(worker.admin_socket_path.clone()),
-    };
-    let started =
-        begin_runtime_transaction(supervisor, &spec, &readiness, &fingerprint, false, None)
-            .await
-            .map_err(|transaction| *transaction.error)?;
-    finish_runtime_transaction(paths, supervisor, &spec, &readiness, &fingerprint, started)
-        .await
-        .map_err(|transaction| *transaction.error)?;
+    let fingerprint = config.fingerprint();
+    start_runtime(
+        paths,
+        supervisor,
+        &spec,
+        &worker_readiness_plan(paths, &worker),
+        &fingerprint,
+        None,
+    )
+    .await
+    .map_err(|transaction| *transaction.error)?;
     record_runtime_observed(
         paths,
         php_runtime_subject(runtime_key),
@@ -1082,126 +1020,32 @@ async fn reconcile_planned_worker(
     preserved_fragments: Option<&BTreeMap<String, String>>,
     moved_fragments: Option<&BTreeMap<String, String>>,
 ) -> Result<(), DaemonError> {
-    let prepared = prepare_planned_worker(
-        paths,
-        worker,
-        worker_runtime,
-        preserved_fragments,
-        moved_fragments,
-    )
-    .await?;
-    match prepared {
-        PreparedWorkerReconciliation::Complete => Ok(()),
-        PreparedWorkerReconciliation::Pending(worker) => {
-            finish_planned_worker(paths, (*worker).wait().await).await
-        }
-    }
-}
-
-enum PreparedWorkerReconciliation {
-    Complete,
-    Pending(Box<PendingPromotedRuntime>),
-}
-
-async fn prepare_planned_worker(
-    paths: &PvPaths,
-    worker: &PhpWorkerRuntimePlan,
-    worker_runtime: &InstalledFrankenphpRuntime,
-    preserved_fragments: Option<&BTreeMap<String, String>>,
-    moved_fragments: Option<&BTreeMap<String, String>>,
-) -> Result<PreparedWorkerReconciliation, DaemonError> {
-    let supervisor = ProcessSupervisor::new(paths.clone());
     let subject = worker_runtime_subject(worker);
-    let process_spec = match worker_process_spec(
+    let record_error = |error| record_primary_error(paths, subject.clone(), error);
+    let spec = worker_process_spec(
         paths,
         worker,
         &worker_runtime.command,
         &worker_runtime.artifact_root,
-    ) {
-        Ok(process_spec) => process_spec,
-        Err(error) => {
-            return Err(record_primary_error(paths, subject.clone(), error));
-        }
-    };
-    let desired_config =
-        match desired_worker_config(paths, worker, preserved_fragments, moved_fragments) {
-            Ok(desired_config) => desired_config,
-            Err(error) => {
-                return Err(record_primary_error(paths, subject.clone(), error));
-            }
-        };
-    let readiness = RuntimeReadinessPlan {
-        check: worker_readiness_check(worker.port),
-        budget: RUNTIME_START_READINESS_TIMEOUT,
-        admin_endpoint: CaddyAdminEndpoint::new(worker.admin_socket_path.clone()),
-    };
-    let private_environment =
-        match worker_config_private_environment(paths, worker, &worker_runtime.artifact_root) {
-            Ok(private_environment) => private_environment,
-            Err(error) => {
-                return Err(record_primary_error(paths, subject.clone(), error));
-            }
-        };
-    match reconcile_unchanged_runtime(
-        &supervisor,
-        &process_spec,
-        &paths.worker_root_config(&worker.runtime_key),
-        &readiness,
-        &desired_config,
     )
-    .await
-    {
-        Ok(true) => {
-            record_runtime_observed(
-                paths,
-                subject,
-                RuntimeObservedStatus::Running,
-                Some(GATEWAY_RUNTIME_RECONCILED),
-            )?;
-            return Ok(PreparedWorkerReconciliation::Complete);
-        }
-        Ok(false) => {}
-        Err(error) => {
-            return Err(record_primary_error(paths, subject.clone(), error));
-        }
-    }
-    let promoted_config = promote_runtime_config_tree(
+    .map_err(record_error)?;
+    let desired = desired_worker_config(paths, worker, preserved_fragments, moved_fragments)
+        .map_err(record_error)?;
+    let private_environment =
+        worker_config_private_environment(paths, worker, &worker_runtime.artifact_root)
+            .map_err(record_error)?;
+    reconcile_runtime(
         paths,
         &worker_runtime.command,
-        subject.clone(),
-        paths.worker_root_config(&worker.runtime_key),
+        spec,
+        worker_readiness_plan(paths, worker),
         private_environment,
-        &desired_config,
-    )
-    .await?;
-    let runtime = prepare_promoted_runtime(
-        paths,
-        promoted_config,
-        process_spec,
-        readiness,
-        &desired_config.fingerprint,
-        subject.clone(),
+        desired,
         None,
     )
-    .await?;
-
-    Ok(PreparedWorkerReconciliation::Pending(Box::new(runtime)))
-}
-
-async fn finish_planned_worker(
-    paths: &PvPaths,
-    completed: CompletedPromotedRuntime,
-) -> Result<(), DaemonError> {
-    let subject = completed.subject.clone();
-    finish_promoted_runtime(completed)?;
-    record_runtime_observed(
-        paths,
-        subject,
-        RuntimeObservedStatus::Running,
-        Some(GATEWAY_RUNTIME_RECONCILED),
-    )?;
-
-    Ok(())
+    .await
+    .map_err(record_error)?;
+    record_runtime_reconciled(paths, subject)
 }
 
 fn combined_runtime_reconciliation_error(mut failures: Vec<(String, DaemonError)>) -> DaemonError {
@@ -1244,23 +1088,23 @@ fn usize_as_u64(value: usize) -> u64 {
 
 /// The Gateway is ready once it answers its health route over HTTP and HTTPS, with a certificate
 /// from PV's CA.
-fn gateway_readiness_plan(
-    plan: &RuntimePlan,
-    source: GatewayListenerSource,
-) -> RuntimeReadinessPlan {
+fn gateway_readiness_plan(paths: &PvPaths, source: GatewayListenerSource) -> RuntimeReadinessPlan {
     let (http_port, https_port) = source.ports();
     RuntimeReadinessPlan {
-        check: gateway_readiness_check(http_port, https_port, &plan.gateway.ca_certificate_path),
-        budget: RUNTIME_START_READINESS_TIMEOUT,
-        admin_endpoint: CaddyAdminEndpoint::new(plan.gateway.admin_socket_path.clone()),
+        check: gateway_readiness_check(http_port, https_port, &paths.ca_certificate()),
+        admin_endpoint: CaddyAdminEndpoint::new(paths.gateway_admin_socket()),
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+fn worker_readiness_plan(paths: &PvPaths, worker: &PhpWorkerRuntimePlan) -> RuntimeReadinessPlan {
+    RuntimeReadinessPlan {
+        check: worker_readiness_check(worker.port),
+        admin_endpoint: CaddyAdminEndpoint::new(paths.worker_admin_socket(&worker.runtime_key)),
+    }
+}
+
 struct RuntimeReadinessPlan {
     check: ReadinessCheck,
-    /// How long a started runtime gets to become ready.
-    budget: Limit,
     admin_endpoint: CaddyAdminEndpoint,
 }
 
@@ -2032,89 +1876,148 @@ pub fn worker_process_spec(
 }
 
 pub fn build_runtime_plan(paths: &PvPaths) -> Result<RuntimePlan, DaemonError> {
-    let mut database = Database::open(paths)?;
-    let mut projects_by_runtime_key: BTreeMap<String, PhpWorkerRuntimePlan> = BTreeMap::new();
-    let mut proxy_routes = Vec::new();
-    let held_project_ids = database.held_project_ids()?;
+    Ok(plan_gateway_projects(paths, GatewayScope::System)?
+        .expect("only a Project scope can request promotion to System"))
+}
 
-    for project in database.projects()? {
-        if project.mode == ProjectMode::ResourceOnly || held_project_ids.contains(&project.id) {
+fn build_target_runtime_plan(
+    paths: &PvPaths,
+    project_id: &str,
+) -> Result<Option<TargetedRuntimePlan>, DaemonError> {
+    Ok(
+        plan_gateway_projects(paths, GatewayScope::Project(project_id))?.map(|plan| {
+            // Only the target has been planned. Peer fragments are checked separately.
+            let current_runtime_key = plan
+                .workers
+                .first()
+                .map(|worker| worker.runtime_key.clone());
+            TargetedRuntimePlan {
+                plan,
+                current_runtime_key,
+            }
+        }),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum GatewayScope<'a> {
+    System,
+    Project(&'a str),
+}
+
+/// A Project scope reads only that Project's config. A valid change of mode,
+/// proxy port or worker returns None so System reconciliation can apply it.
+fn plan_gateway_projects(
+    paths: &PvPaths,
+    scope: GatewayScope<'_>,
+) -> Result<Option<RuntimePlan>, DaemonError> {
+    let mut database = Database::open(paths)?;
+    let mut workers = BTreeMap::new();
+    let mut proxy_routes = Vec::new();
+    let target = match scope {
+        GatewayScope::System => None,
+        GatewayScope::Project(id) => {
+            Some(
+                database
+                    .project_by_id(id)?
+                    .ok_or_else(|| StateError::ProjectNotFound {
+                        target: id.to_owned(),
+                    })?,
+            )
+        }
+    };
+    let held = database.held_project_ids()?;
+    let projects = match target {
+        Some(project) => vec![project],
+        None => database.projects()?,
+    };
+    let targeted = matches!(scope, GatewayScope::Project(_));
+    for project in projects {
+        if project.mode == ProjectMode::ResourceOnly || held.contains(&project.id) {
             continue;
         }
-
-        let config = match project_config_for_gateway(paths, &database, &project) {
-            Ok(file) if file.config.serves_php() && project.proxy_port.is_none() => file.config,
-            Ok(file)
-                if project.proxy_port.is_some()
-                    && file.config.active_proxy_port() == project.proxy_port =>
-            {
-                proxy_routes.extend(persisted_proxy_route(paths, &project)?);
-                continue;
-            }
+        let config = match project_config_for_gateway(paths, &database, &project, scope) {
+            Ok(Some(config)) => config,
+            Ok(None) if targeted => return Ok(None),
+            Err(error) if targeted => return Err(error),
             result => {
-                let config_valid = result.is_ok();
+                let valid = result.is_ok();
                 if let Err(error) = result {
                     record_project_gateway_config_error(&mut database, &project.id, &error)?;
                 }
                 append_persisted_runtime_project(
                     paths,
                     &mut database,
-                    &mut projects_by_runtime_key,
+                    &mut workers,
                     &mut proxy_routes,
                     project,
-                    config_valid,
+                    valid,
                 )?;
                 continue;
             }
         };
-        let primary_hostname =
-            project
-                .primary_hostname
-                .clone()
-                .ok_or_else(|| StateError::ProjectNotServed {
-                    project_id: project.id.clone(),
-                })?;
+        if let Some(route) = persisted_proxy_route(&project)? {
+            proxy_routes.push(route);
+            continue;
+        }
+        let primary_hostname = served_project_hostname(&project)?.to_owned();
         let runtime = resolve_project_php_runtime(paths, &database, &project, &config)?;
+        if targeted
+            && persisted_project_runtime(&project)?
+                .is_none_or(|(_, key)| key != runtime.runtime_key)
+        {
+            return Ok(None);
+        }
         let root = resolve_project_root(&project.path, &config)?;
-        let runtime_project = RuntimeProject {
-            id: project.id,
-            render_config: true,
-            primary_hostname,
-            project_root: project.path,
-            root,
-        };
-
         append_runtime_project(
-            paths,
             &mut database,
-            &mut projects_by_runtime_key,
-            runtime,
-            runtime_project,
+            &mut workers,
+            runtime.track,
+            runtime.runtime_key,
+            RuntimeProject {
+                id: project.id,
+                render_config: true,
+                primary_hostname,
+                root,
+            },
         )?;
     }
+    Ok(Some(RuntimePlan::new(
+        paths,
+        proxy_routes,
+        sorted_runtime_workers(workers),
+    )?))
+}
 
-    let workers = sorted_runtime_workers(projects_by_runtime_key);
-
-    Ok(RuntimePlan {
-        gateway: GatewayRuntimePlan {
-            admin_socket_path: paths.gateway_admin_socket(),
-            ca_certificate_path: paths.ca_certificate(),
-            ca_private_key_path: paths.ca_private_key(),
-            storage_path: gateway_storage_path(paths)?,
+impl RuntimePlan {
+    fn new(
+        paths: &PvPaths,
+        proxy_routes: Vec<GatewayProjectRoute>,
+        workers: Vec<PhpWorkerRuntimePlan>,
+    ) -> Result<Self, DaemonError> {
+        Ok(Self {
+            gateway_storage_path: gateway_storage_path(paths)?,
             proxy_routes,
-        },
-        workers,
-    })
+            workers,
+        })
+    }
 }
 
 fn project_config_for_gateway(
     paths: &PvPaths,
     database: &Database,
     project: &ProjectRecord,
-) -> Result<ProjectConfigFile, DaemonError> {
+    scope: GatewayScope<'_>,
+) -> Result<Option<ProjectConfig>, DaemonError> {
     let file = ProjectConfigFile::read_from_root(&project.path)?;
+    if matches!(scope, GatewayScope::Project(_)) && !file.config.serve {
+        return Ok(None);
+    }
     validate_project_config_for_gateway(paths, database, project, &file)?;
-    Ok(file)
+    Ok(
+        (file.config.serve && file.config.active_proxy_port() == project.proxy_port)
+            .then_some(file.config),
+    )
 }
 
 fn record_project_gateway_config_error(
@@ -2129,86 +2032,6 @@ fn record_project_gateway_config_error(
         &[],
     )?;
     Ok(())
-}
-
-fn build_target_runtime_plan(
-    paths: &PvPaths,
-    project_id: &str,
-) -> Result<Option<TargetedRuntimePlan>, DaemonError> {
-    let mut database = Database::open(paths)?;
-    let mut projects_by_runtime_key: BTreeMap<String, PhpWorkerRuntimePlan> = BTreeMap::new();
-    let mut proxy_routes = Vec::new();
-    let mut current_runtime_key = None;
-    let project =
-        database
-            .project_by_id(project_id)?
-            .ok_or_else(|| StateError::ProjectNotFound {
-                target: project_id.to_owned(),
-            })?;
-    // A held worktree is planned like a resource-only Project: no route and no worker yet.
-    let held = database.held_project_ids()?.contains(&project.id);
-
-    if project.mode == ProjectMode::Served && !held {
-        // Project-to-System promotion is fail-closed: unreadable or invalid Project
-        // config is a typed error, never uncertainty. Only a valid config that
-        // contradicts the stored mode or target hands off to System reconciliation.
-        let config_file = ProjectConfigFile::read_from_root(&project.path)?;
-        if !config_file.config.serve {
-            return Ok(None);
-        }
-        validate_project_config_for_gateway(paths, &database, &project, &config_file)?;
-        if config_file.config.active_proxy_port() != project.proxy_port {
-            return Ok(None);
-        }
-        if let Some(route) = persisted_proxy_route(paths, &project)? {
-            proxy_routes.push(route);
-        } else {
-            let primary_hostname =
-                project
-                    .primary_hostname
-                    .clone()
-                    .ok_or_else(|| StateError::ProjectNotServed {
-                        project_id: project.id.clone(),
-                    })?;
-            let runtime =
-                resolve_project_php_runtime(paths, &database, &project, &config_file.config)?;
-            let persisted_runtime_key = persisted_project_runtime_key(&project)?;
-            if persisted_runtime_key.as_deref() != Some(runtime.runtime_key.as_str()) {
-                return Ok(None);
-            }
-            let root = resolve_project_root(&project.path, &config_file.config)?;
-            let runtime_project = RuntimeProject {
-                id: project.id,
-                render_config: true,
-                primary_hostname,
-                project_root: project.path,
-                root,
-            };
-            current_runtime_key = Some(runtime.runtime_key.clone());
-            append_runtime_project(
-                paths,
-                &mut database,
-                &mut projects_by_runtime_key,
-                runtime,
-                runtime_project,
-            )?;
-        }
-    }
-
-    let workers = sorted_runtime_workers(projects_by_runtime_key);
-    Ok(Some(TargetedRuntimePlan {
-        plan: RuntimePlan {
-            gateway: GatewayRuntimePlan {
-                admin_socket_path: paths.gateway_admin_socket(),
-                ca_certificate_path: paths.ca_certificate(),
-                ca_private_key_path: paths.ca_private_key(),
-                storage_path: gateway_storage_path(paths)?,
-                proxy_routes,
-            },
-            workers,
-        },
-        current_runtime_key,
-    }))
 }
 
 fn complete_targeted_runtime_plan(
@@ -2230,7 +2053,7 @@ fn complete_targeted_runtime_plan(
                 paths,
                 &mut database,
                 &mut projects_by_runtime_key,
-                &mut targeted.plan.gateway.proxy_routes,
+                &mut targeted.plan.proxy_routes,
                 project,
             )?
         {
@@ -2406,7 +2229,6 @@ fn active_worker_plan(
         php_track: track.to_owned(),
         runtime_key: runtime_key.to_owned(),
         port,
-        admin_socket_path: paths.worker_admin_socket(runtime_key),
         projects: Vec::new(),
     }))
 }
@@ -2492,21 +2314,21 @@ fn verified_runtime_config_snapshot(
     fragments_directory: &Utf8Path,
     recorded_fingerprint: &str,
 ) -> Result<Option<ActiveRuntimeConfigSnapshot>, DaemonError> {
-    let Some(snapshot) = active_runtime_config_snapshot(root_path, fragments_directory)? else {
-        return Ok(None);
-    };
-    let active_fingerprint = runtime_config_fingerprint(
-        &snapshot.root,
-        snapshot
-            .fragments
-            .iter()
-            .map(|(name, content)| (name.as_str(), content.as_str())),
-    );
-    if active_fingerprint != recorded_fingerprint {
-        return Ok(None);
-    }
+    Ok(
+        active_runtime_config_snapshot(root_path, fragments_directory)?
+            .filter(|snapshot| snapshot.fingerprint() == recorded_fingerprint),
+    )
+}
 
-    Ok(Some(snapshot))
+impl ActiveRuntimeConfigSnapshot {
+    fn fingerprint(&self) -> String {
+        runtime_config_fingerprint(
+            &self.root,
+            self.fragments
+                .iter()
+                .map(|(name, content)| (name.as_str(), content.as_str())),
+        )
+    }
 }
 
 fn active_runtime_config_snapshot(
@@ -2560,7 +2382,7 @@ fn append_targeted_persisted_runtime_project(
     if project.mode == ProjectMode::ResourceOnly {
         return Ok(true);
     }
-    if let Some(mut route) = persisted_proxy_route(paths, &project)? {
+    if let Some(mut route) = persisted_proxy_route(&project)? {
         if !fs::path_is_directory(&project.path)? {
             return Ok(false);
         }
@@ -2568,14 +2390,19 @@ fn append_targeted_persisted_runtime_project(
             &paths.gateway_projects_config_dir(),
             &project_config_file_name(&project.id),
         )?;
-        if fragment.as_deref() != Some(render_gateway_project_config(&route)?.as_str()) {
+        if fragment.as_deref()
+            != Some(
+                render_gateway_project_config(paths, &route.primary_hostname, route.upstream)?
+                    .as_str(),
+            )
+        {
             return Ok(false);
         }
         route.render_config = false;
         proxy_routes.push(route);
         return Ok(true);
     }
-    let Some(runtime_key) = persisted_project_runtime_key(&project)? else {
+    let Some((track, runtime_key)) = persisted_project_runtime(&project)? else {
         return Ok(false);
     };
     let Some(worker_port) = assigned_worker_port(database, &runtime_key)? else {
@@ -2587,22 +2414,17 @@ fn append_targeted_persisted_runtime_project(
     else {
         return Ok(false);
     };
-    let primary_hostname =
-        project
-            .primary_hostname
-            .clone()
-            .ok_or_else(|| StateError::ProjectNotServed {
-                project_id: project.id.clone(),
-            })?;
+    let primary_hostname = served_project_hostname(&project)?.to_owned();
     let route = GatewayProjectRoute {
         id: project.id.clone(),
         render_config: false,
         primary_hostname,
         upstream: GatewayUpstream::Php(worker_port),
-        access_log_path: paths.gateway_access_log(),
     };
 
-    if gateway_fragment != render_gateway_project_config(&route)? {
+    if gateway_fragment
+        != render_gateway_project_config(paths, &route.primary_hostname, route.upstream)?
+    {
         return Ok(false);
     }
     let Some(worker_fragment) = read_preserved_project_config_fragment(
@@ -2615,35 +2437,29 @@ fn append_targeted_persisted_runtime_project(
     if !worker_project_sites_match(&worker_fragment, &route.primary_hostname, worker_port)? {
         return Ok(false);
     }
-    let Some(runtime) = persisted_project_php_runtime(&project)? else {
-        return Ok(false);
-    };
     append_runtime_project(
-        paths,
         database,
         projects_by_runtime_key,
-        runtime,
+        track,
+        runtime_key,
         RuntimeProject {
             id: project.id,
             render_config: false,
             primary_hostname: route.primary_hostname,
-            project_root: project.path.clone(),
             root: project.path,
         },
     )?;
     Ok(true)
 }
 
-fn persisted_project_runtime_key(
-    project: &state::ProjectRecord,
-) -> Result<Option<String>, DaemonError> {
-    project
-        .php_runtime
-        .track
-        .as_deref()
-        .map(|track| state::php_runtime_key(track, &project.php_runtime.loaded_extensions))
-        .transpose()
-        .map_err(Into::into)
+fn persisted_project_runtime(
+    project: &ProjectRecord,
+) -> Result<Option<(String, String)>, DaemonError> {
+    let Some(track) = &project.php_runtime.track else {
+        return Ok(None);
+    };
+    let runtime_key = state::php_runtime_key(track, &project.php_runtime.loaded_extensions)?;
+    Ok(Some((track.clone(), runtime_key)))
 }
 
 fn sorted_runtime_workers(
@@ -2711,22 +2527,16 @@ fn append_persisted_runtime_project(
     if project.proxy_port.is_some() && !fs::path_is_directory(&project.path)? {
         return Ok(());
     }
-    let primary_hostname =
-        project
-            .primary_hostname
-            .clone()
-            .ok_or_else(|| StateError::ProjectNotServed {
-                project_id: project.id.clone(),
-            })?;
+    let primary_hostname = served_project_hostname(&project)?.to_owned();
     let file_name = project_config_file_name(&project.id);
     let gateway_fragment =
         read_preserved_project_config_fragment(&paths.gateway_projects_config_dir(), &file_name)?;
     // Project Apply records the new PHP runtime before the Gateway switches upstreams.
     // A failed switch can leave the previous proxy route active.
-    let runtime = if let Some(fragment) = gateway_fragment {
+    let (track, runtime_key) = if let Some(fragment) = gateway_fragment {
         match saved_project_upstream(paths, database, &project, &file_name, &fragment)? {
             Some(SavedProjectUpstream::Proxy(port)) => {
-                let mut route = proxy_route(paths, project.id, primary_hostname, port);
+                let mut route = proxy_route(project.id, primary_hostname, port);
                 route.render_config = false;
                 proxy_routes.push(route);
                 return Ok(());
@@ -2735,19 +2545,7 @@ fn append_persisted_runtime_project(
                 let Some(worker) = active_worker_plan(paths, &runtime_key)? else {
                     return Ok(());
                 };
-                let loaded_extensions = runtime_key
-                    .split('+')
-                    .skip(1)
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>();
-                ResolvedPhpRuntime {
-                    track: worker.php_track,
-                    runtime_key,
-                    requested_extensions: loaded_extensions.clone(),
-                    loaded_extensions,
-                    ignored_extensions: Vec::new(),
-                    missing_from_serving_build: BTreeSet::new(),
-                }
+                (worker.php_track, runtime_key)
             }
             None => return Ok(()),
         }
@@ -2756,38 +2554,37 @@ fn append_persisted_runtime_project(
         if !config_valid {
             return Ok(());
         }
-        if let Some(route) = persisted_proxy_route(paths, &project)? {
+        if let Some(route) = persisted_proxy_route(&project)? {
             proxy_routes.push(route);
             return Ok(());
         }
-        let Some(runtime) = persisted_project_php_runtime(&project)? else {
+        let Some((track, runtime_key)) = persisted_project_runtime(&project)? else {
             return Ok(());
         };
         if let Some(fragment) = read_preserved_project_config_fragment(
-            &paths.worker_projects_config_dir(&runtime.runtime_key),
+            &paths.worker_projects_config_dir(&runtime_key),
             &file_name,
         )? {
-            let Some(port) = assigned_worker_port(database, &runtime.runtime_key)? else {
+            let Some(port) = assigned_worker_port(database, &runtime_key)? else {
                 return Ok(());
             };
             if !worker_project_sites_match(&fragment, &primary_hostname, port)? {
                 return Ok(());
             }
         }
-        runtime
+        (track, runtime_key)
     };
     let runtime_project = RuntimeProject {
         id: project.id,
         render_config: false,
         primary_hostname,
-        project_root: project.path.clone(),
         root: project.path,
     };
     append_runtime_project(
-        paths,
         database,
         projects_by_runtime_key,
-        runtime,
+        track,
+        runtime_key,
         runtime_project,
     )?;
 
@@ -2875,50 +2672,30 @@ fn generated_gateway_upstream(gateway_fragment: &str) -> Option<GatewayUpstream>
 }
 
 fn append_runtime_project(
-    paths: &PvPaths,
     database: &mut Database,
     projects_by_runtime_key: &mut BTreeMap<String, PhpWorkerRuntimePlan>,
-    runtime: ResolvedPhpRuntime,
+    track: String,
+    runtime_key: String,
     runtime_project: RuntimeProject,
 ) -> Result<(), DaemonError> {
-    match projects_by_runtime_key.entry(runtime.runtime_key.clone()) {
+    match projects_by_runtime_key.entry(runtime_key.clone()) {
         btree_map::Entry::Occupied(mut entry) => {
             entry.get_mut().projects.push(runtime_project);
         }
         btree_map::Entry::Vacant(entry) => {
-            let port_assignment = database
-                .assign_php_worker_port(&runtime.runtime_key, loopback_tcp_port_available)?;
-            let admin_socket_path = paths.worker_admin_socket(&runtime.runtime_key);
+            let port_assignment =
+                database.assign_php_worker_port(&runtime_key, loopback_tcp_port_available)?;
 
             entry.insert(PhpWorkerRuntimePlan {
-                php_track: runtime.track,
-                runtime_key: runtime.runtime_key,
+                php_track: track,
+                runtime_key,
                 port: port_assignment.port,
-                admin_socket_path,
                 projects: vec![runtime_project],
             });
         }
     }
 
     Ok(())
-}
-
-fn persisted_project_php_runtime(
-    project: &state::ProjectRecord,
-) -> Result<Option<ResolvedPhpRuntime>, DaemonError> {
-    let Some(track) = &project.php_runtime.track else {
-        return Ok(None);
-    };
-    let runtime_key = state::php_runtime_key(track, &project.php_runtime.loaded_extensions)?;
-
-    Ok(Some(ResolvedPhpRuntime {
-        track: track.clone(),
-        runtime_key,
-        requested_extensions: project.php_runtime.requested_extensions.clone(),
-        loaded_extensions: project.php_runtime.loaded_extensions.clone(),
-        ignored_extensions: project.php_runtime.ignored_extensions.clone(),
-        missing_from_serving_build: BTreeSet::new(),
-    }))
 }
 
 struct DesiredRuntimeConfigTree {
@@ -2930,45 +2707,17 @@ struct DesiredRuntimeConfigTree {
     fingerprint: String,
 }
 
-struct DesiredGatewayConfig {
-    tree: DesiredRuntimeConfigTree,
-}
-
 fn desired_gateway_config(
     paths: &PvPaths,
     plan: &RuntimePlan,
     preserved_fragments: Option<&BTreeMap<String, String>>,
-) -> Result<DesiredGatewayConfig, DaemonError> {
-    let routes = gateway_project_routes(paths, plan);
+) -> Result<DesiredRuntimeConfigTree, DaemonError> {
     let active_dir = paths.gateway_projects_config_dir();
-    let candidate_dir = candidate_config_dir_for(&active_dir);
-    let mut fragments = gateway_project_config_fragments(paths, &routes, preserved_fragments)?;
+    let mut fragments = gateway_project_config_fragments(paths, plan, preserved_fragments)?;
     enforce_project_bind_policy(&mut fragments, GATEWAY_HTTPS_LISTENER);
     let import_project_configs = !fragments.is_empty();
-    let mut config_input = GatewayConfigInput {
-        admin_socket_path: plan.gateway.admin_socket_path.clone(),
-        ca_certificate_path: plan.gateway.ca_certificate_path.clone(),
-        ca_private_key_path: plan.gateway.ca_private_key_path.clone(),
-        storage_path: plan.gateway.storage_path.clone(),
-        access_log_path: paths.gateway_access_log(),
-        error_log_path: paths.gateway_error_log(),
-        projects_config_glob: active_dir.join("*.Caddyfile"),
-        import_project_configs,
-    };
-    let active_content = render_gateway_config(&config_input)?;
-    config_input.projects_config_glob = candidate_dir.join("*.Caddyfile");
-    let candidate_content = render_gateway_config(&config_input)?;
-    let fingerprint = desired_runtime_config_fingerprint(&active_content, &fragments);
-
-    Ok(DesiredGatewayConfig {
-        tree: DesiredRuntimeConfigTree {
-            active_dir,
-            candidate_dir,
-            active_content,
-            candidate_content,
-            fragments,
-            fingerprint,
-        },
+    render_config_tree(active_dir, fragments, import_project_configs, |dir| {
+        render_gateway_config(paths, &plan.gateway_storage_path, dir)
     })
 }
 
@@ -2979,7 +2728,6 @@ fn desired_worker_config(
     moved_fragments: Option<&BTreeMap<String, String>>,
 ) -> Result<DesiredRuntimeConfigTree, DaemonError> {
     let active_dir = paths.worker_projects_config_dir(&worker.runtime_key);
-    let candidate_dir = candidate_config_dir_for(&active_dir);
     let mut fragments = worker_project_config_fragments(paths, worker, preserved_fragments)?;
     fragments.extend(
         moved_fragments
@@ -2992,26 +2740,25 @@ fn desired_worker_config(
         .iter()
         .map(|fragment| fragment.project_id.as_str())
         .collect::<BTreeSet<_>>();
-    let projects = worker
+    let import_project_configs = worker
         .projects
         .iter()
-        .filter(|project| fragment_project_ids.contains(project.id.as_str()))
-        .map(|project| PhpWorkerProject {
-            primary_hostname: project.primary_hostname.clone(),
-            project_root: project.project_root.clone(),
-            root: project.root.clone(),
-        })
-        .collect::<Vec<_>>();
-    let mut config_input = PhpWorkerConfigInput {
-        php_track: worker.php_track.clone(),
-        port: worker.port,
-        admin_socket_path: worker.admin_socket_path.clone(),
-        projects_config_glob: active_dir.join("*.Caddyfile"),
-        projects,
-    };
-    let active_content = render_php_worker_config(&config_input)?;
-    config_input.projects_config_glob = candidate_dir.join("*.Caddyfile");
-    let candidate_content = render_php_worker_config(&config_input)?;
+        .any(|project| fragment_project_ids.contains(project.id.as_str()));
+    let admin_socket = paths.worker_admin_socket(&worker.runtime_key);
+    render_config_tree(active_dir, fragments, import_project_configs, |dir| {
+        render_php_worker_config(&admin_socket, worker.port, dir)
+    })
+}
+
+fn render_config_tree(
+    active_dir: Utf8PathBuf,
+    fragments: Vec<ProjectConfigFragment>,
+    import_project_configs: bool,
+    render: impl Fn(Option<&Utf8Path>) -> Result<String, DaemonError>,
+) -> Result<DesiredRuntimeConfigTree, DaemonError> {
+    let candidate_dir = candidate_config_dir_for(&active_dir);
+    let active_content = render(import_project_configs.then_some(&active_dir))?;
+    let candidate_content = render(import_project_configs.then_some(&candidate_dir))?;
     let fingerprint = desired_runtime_config_fingerprint(&active_content, &fragments);
 
     Ok(DesiredRuntimeConfigTree {
@@ -3043,8 +2790,7 @@ fn moved_project_fragments(
             .flat_map(|other| &other.projects)
             .map(|project| (&project.id, &project.primary_hostname))
             .chain(
-                plan.gateway
-                    .proxy_routes
+                plan.proxy_routes
                     .iter()
                     .map(|route| (&route.id, &route.primary_hostname)),
             )
@@ -3091,8 +2837,7 @@ fn enforce_project_bind_policy(fragments: &mut [ProjectConfigFragment], bind: &s
 async fn promote_runtime_config_tree(
     paths: &PvPaths,
     command: &CaddyCliCommand,
-    subject: RuntimeSubject,
-    config_path: Utf8PathBuf,
+    config_path: &Utf8Path,
     private_environment: BTreeMap<String, String>,
     desired: &DesiredRuntimeConfigTree,
 ) -> Result<PromotedConfigTree, DaemonError> {
@@ -3103,7 +2848,7 @@ async fn promote_runtime_config_tree(
     let result = match result {
         Ok(()) => {
             promote_validated_config_tree_async(
-                &config_path,
+                config_path,
                 &desired.candidate_content,
                 &desired.active_content,
                 &desired.active_dir,
@@ -3122,7 +2867,7 @@ async fn promote_runtime_config_tree(
         }
         Err(error) => Err(error),
     };
-    let result = match result {
+    match result {
         Ok(promoted_config) => {
             candidate_dir.disarm();
             Ok(promoted_config)
@@ -3135,9 +2880,7 @@ async fn promote_runtime_config_tree(
                 cleanup_error,
             )),
         },
-    };
-
-    result.map_err(|error| record_primary_error(paths, subject, error))
+    }
 }
 
 struct CandidateConfigDirGuard {
@@ -3190,16 +2933,21 @@ impl Drop for CandidateConfigDirGuard {
 async fn reconcile_unchanged_runtime(
     supervisor: &ProcessSupervisor,
     spec: &ProcessSpec,
-    config_path: &Utf8Path,
     readiness: &RuntimeReadinessPlan,
     desired: &DesiredRuntimeConfigTree,
 ) -> Result<bool, DaemonError> {
-    let Ok(Some(runtime)) = supervisor.verify_ownership(spec) else {
-        return Ok(false);
+    let config_path = &spec.config_path;
+    let matching_runtime = || {
+        supervisor
+            .verify_ownership(spec)
+            .ok()
+            .flatten()
+            .filter(|runtime| {
+                !runtime.replacement_required()
+                    && runtime.applied_config_fingerprint() == Some(desired.fingerprint.as_str())
+            })
     };
-    if runtime.replacement_required()
-        || runtime.applied_config_fingerprint() != Some(desired.fingerprint.as_str())
-    {
+    if matching_runtime().is_none() {
         return Ok(false);
     }
 
@@ -3223,267 +2971,99 @@ async fn reconcile_unchanged_runtime(
         return Ok(false);
     }
 
-    let Ok(Some(runtime)) = supervisor.verify_ownership(spec) else {
+    // Recheck ownership after probing and repairing the on-disk tree.
+    let Some(runtime) = matching_runtime() else {
         return Ok(false);
     };
-    if runtime.replacement_required()
-        || runtime.applied_config_fingerprint() != Some(desired.fingerprint.as_str())
-    {
-        return Ok(false);
-    }
 
-    if !runtime.has_applied_desired_config()
-        && !matches!(
+    Ok(runtime.has_applied_desired_config()
+        || matches!(
             supervisor.record_applied_config(spec, &desired.fingerprint),
             Ok(true)
-        )
-    {
-        return Ok(false);
-    }
-
-    Ok(true)
+        ))
 }
 
-struct PendingPromotedRuntime {
-    paths: PvPaths,
-    promoted_config: PromotedConfigTree,
-    spec: ProcessSpec,
-    readiness: RuntimeReadinessPlan,
-    desired_fingerprint: String,
-    subject: RuntimeSubject,
-    origin: PromotedRuntimeOrigin,
-    started: StartedRuntimeTransaction,
-}
-
-enum PromotedRuntimeOrigin {
-    Fresh,
-    Matching {
-        previous_fingerprint: Option<String>,
-    },
-}
-
-struct CompletedPromotedRuntime {
-    paths: PvPaths,
-    promoted_config: PromotedConfigTree,
-    spec: ProcessSpec,
-    subject: RuntimeSubject,
-    origin: PromotedRuntimeOrigin,
-    result: Result<(), RuntimeTransactionError>,
-}
-
-struct PromotedRuntimeRecovery {
-    paths: PvPaths,
-    promoted_config: PromotedConfigTree,
-    spec: ProcessSpec,
-    subject: RuntimeSubject,
-    previous_fingerprint: Option<String>,
-}
-
-impl PendingPromotedRuntime {
-    async fn wait(self) -> CompletedPromotedRuntime {
-        let Self {
-            paths,
-            promoted_config,
-            spec,
-            readiness,
-            desired_fingerprint,
-            subject,
-            origin,
-            started,
-        } = self;
-        let supervisor = ProcessSupervisor::new(paths.clone());
-        let result = finish_runtime_transaction(
-            &paths,
-            &supervisor,
-            &spec,
-            &readiness,
-            &desired_fingerprint,
-            started,
-        )
-        .await;
-
-        CompletedPromotedRuntime {
-            paths,
-            promoted_config,
-            spec,
-            subject,
-            origin,
-            result,
-        }
-    }
-}
-
-async fn prepare_promoted_runtime(
+async fn reconcile_runtime(
     paths: &PvPaths,
-    promoted_config: PromotedConfigTree,
+    command: &CaddyCliCommand,
     spec: ProcessSpec,
     readiness: RuntimeReadinessPlan,
-    desired_fingerprint: &str,
-    subject: RuntimeSubject,
+    private_environment: BTreeMap<String, String>,
+    desired: DesiredRuntimeConfigTree,
     gateway_listeners: Option<&GatewayListenerHolder>,
-) -> Result<PendingPromotedRuntime, DaemonError> {
+) -> Result<(), DaemonError> {
     let supervisor = ProcessSupervisor::new(paths.clone());
-    let matching_runtime = match supervisor.verify_ownership(&spec) {
-        Ok(Some(runtime)) => (!runtime.replacement_required()
-            && promoted_config
-                .previous_root_content()
-                .is_some_and(|config| {
-                    runtime_config_uses_admin_endpoint(config, &readiness.admin_endpoint)
-                }))
-        .then_some(runtime),
-        Ok(None) => None,
-        Err(error) => {
-            let error = match promoted_config.rollback() {
-                Ok(()) => error,
-                Err(rollback_error) => runtime_config_rollback_failed_error(error, rollback_error),
-            };
-
-            return Err(record_primary_error(paths, subject.clone(), error));
-        }
-    };
-    let origin = matching_runtime
-        .as_ref()
-        .map_or(PromotedRuntimeOrigin::Fresh, |runtime| {
-            PromotedRuntimeOrigin::Matching {
-                previous_fingerprint: runtime.applied_config_fingerprint().map(str::to_owned),
-            }
-        });
-    let matching_runtime = matching_runtime.is_some();
-    let started = match begin_runtime_transaction(
-        &supervisor,
-        &spec,
-        &readiness,
-        desired_fingerprint,
-        matching_runtime,
-        gateway_listeners,
-    )
-    .await
-    {
-        Ok(started) => started,
-        Err(error) => {
-            let previous_fingerprint = match origin {
-                PromotedRuntimeOrigin::Fresh => None,
-                PromotedRuntimeOrigin::Matching {
-                    previous_fingerprint,
-                } => previous_fingerprint,
-            };
-            return Err(recover_promoted_runtime(
-                PromotedRuntimeRecovery {
-                    paths: paths.clone(),
-                    promoted_config,
-                    spec,
-                    subject,
-                    previous_fingerprint,
-                },
-                error,
-            ));
-        }
-    };
-    let pending = PendingPromotedRuntime {
-        paths: paths.clone(),
-        promoted_config,
-        spec,
-        readiness,
-        desired_fingerprint: desired_fingerprint.to_owned(),
-        subject,
-        origin,
-        started,
-    };
-    Ok(pending)
-}
-
-fn finish_promoted_runtime(completed: CompletedPromotedRuntime) -> Result<(), DaemonError> {
-    let CompletedPromotedRuntime {
-        paths,
-        promoted_config,
-        spec,
-        subject,
-        origin,
-        result,
-    } = completed;
-    match result {
-        Ok(()) => {
-            if let Err(error) = promoted_config.cleanup() {
-                structured_log::runtime_config_cleanup_failed(
-                    &paths,
-                    &spec.name,
-                    &error.to_string(),
-                );
-            }
-            Ok(())
-        }
-        Err(error) => {
-            let previous_fingerprint = match origin {
-                PromotedRuntimeOrigin::Fresh => None,
-                PromotedRuntimeOrigin::Matching {
-                    previous_fingerprint,
-                } => previous_fingerprint,
-            };
-            Err(recover_promoted_runtime(
-                PromotedRuntimeRecovery {
-                    paths,
-                    promoted_config,
-                    spec,
-                    subject,
-                    previous_fingerprint,
-                },
-                error,
-            ))
-        }
+    if reconcile_unchanged_runtime(&supervisor, &spec, &readiness, &desired).await? {
+        return Ok(());
     }
-}
 
-fn recover_promoted_runtime(
-    recovery: PromotedRuntimeRecovery,
-    transaction: RuntimeTransactionError,
-) -> DaemonError {
-    let PromotedRuntimeRecovery {
+    let promoted = promote_runtime_config_tree(
         paths,
-        promoted_config,
-        spec,
-        subject,
-        previous_fingerprint,
-    } = recovery;
-    let supervisor = ProcessSupervisor::new(paths.clone());
-    let RuntimeTransactionError { error, recovery } = transaction;
-    let error = *error;
-    let error = match recovery {
-        RuntimeRecovery::Rollback => match promoted_config.rollback() {
-            Ok(()) => error,
-            Err(rollback_error) => runtime_config_rollback_failed_error(error, rollback_error),
-        },
-        // Caddy keeps its previous config when a load is rejected or never arrives.
-        RuntimeRecovery::RollbackPending => match promoted_config.rollback() {
-            Ok(()) => {
-                let recording = match previous_fingerprint.as_deref() {
-                    Some(fingerprint) => supervisor.record_restored_config(&spec, fingerprint),
-                    None => supervisor.clear_replacement_required(&spec),
-                };
-                match recording {
-                    Ok(true) => error,
-                    Ok(false) => runtime_config_rollback_failed_error(
-                        error,
-                        CaddyAdminError::runtime_ownership_changed(spec.name.clone()).into(),
-                    ),
-                    Err(recording) => runtime_config_rollback_failed_error(error, recording),
+        command,
+        &spec.config_path,
+        private_environment,
+        &desired,
+    )
+    .await?;
+    let mut previous_fingerprint = None;
+    let result = match supervisor.verify_ownership(&spec) {
+        Ok(Some(runtime))
+            if !runtime.replacement_required()
+                && promoted.previous_root_content().is_some_and(|config| {
+                    runtime_config_uses_admin_endpoint(config, &readiness.admin_endpoint)
+                }) =>
+        {
+            previous_fingerprint = runtime.applied_config_fingerprint().map(str::to_owned);
+            reload_runtime(&supervisor, &spec, &readiness, &desired.fingerprint).await
+        }
+        Ok(_) => {
+            start_runtime(
+                paths,
+                &supervisor,
+                &spec,
+                &readiness,
+                &desired.fingerprint,
+                gateway_listeners,
+            )
+            .await
+        }
+        Err(error) => Err(error.into()),
+    };
+
+    let outcome = match result {
+        Ok(()) => Ok(()),
+        // An uncertain load keeps the desired tree and its pending marker for the next reconciliation.
+        Err(RuntimeTransactionError {
+            recovery: RuntimeRecovery::PreservePending,
+            error,
+        }) => Err(*error),
+        Err(RuntimeTransactionError { error, recovery }) => {
+            let rollback = promoted.rollback().and_then(|()| {
+                if matches!(recovery, RuntimeRecovery::RollbackPending) {
+                    // A rejected or undelivered load leaves Caddy on its previous config.
+                    let recorded = match previous_fingerprint.as_deref() {
+                        Some(fingerprint) => supervisor.record_restored_config(&spec, fingerprint),
+                        None => supervisor.clear_replacement_required(&spec),
+                    }?;
+                    if !recorded {
+                        return Err(
+                            CaddyAdminError::runtime_ownership_changed(spec.name.clone()).into(),
+                        );
+                    }
                 }
-            }
-            Err(rollback_error) => runtime_config_rollback_failed_error(error, rollback_error),
-        },
-        RuntimeRecovery::PreservePending => {
-            // Keep the desired promoted tree when runtime state is uncertain. The branch that
-            // selected this disposition owns the specific recovery rationale.
-            if let Err(cleanup_error) = promoted_config.cleanup() {
-                structured_log::runtime_config_cleanup_failed(
-                    &paths,
-                    &spec.name,
-                    &cleanup_error.to_string(),
-                );
-            }
-            error
+                Ok(())
+            });
+            return Err(match rollback {
+                Ok(()) => *error,
+                Err(rollback_error) => runtime_config_rollback_failed_error(*error, rollback_error),
+            });
         }
     };
-    record_primary_error(&paths, subject, error)
+
+    if let Err(error) = promoted.cleanup() {
+        structured_log::runtime_config_cleanup_failed(paths, &spec.name, &error.to_string());
+    }
+    outcome
 }
 
 fn runtime_config_uses_admin_endpoint(config: &str, endpoint: &CaddyAdminEndpoint) -> bool {
@@ -3509,53 +3089,51 @@ async fn load_runtime_config(
     }
 }
 
-fn mark_runtime_config_pending(
-    supervisor: &ProcessSupervisor,
-    spec: &ProcessSpec,
-    desired_fingerprint: &str,
-) -> Result<(), RuntimeTransactionError> {
-    match supervisor.mark_replacement_required(spec, desired_fingerprint) {
-        Ok(true) => {}
-        Ok(false) => {
-            return Err(RuntimeTransactionError::new(
-                CaddyAdminError::runtime_ownership_changed(spec.name.clone()).into(),
-            ));
-        }
-        Err(error) => return Err(RuntimeTransactionError::new(error)),
-    }
-
-    Ok(())
-}
-
-enum StartedRuntimeTransaction {
-    Matching,
-    Fresh(Box<ManagedProcess>),
-}
-
-async fn begin_runtime_transaction(
+async fn reload_runtime(
     supervisor: &ProcessSupervisor,
     spec: &ProcessSpec,
     readiness: &RuntimeReadinessPlan,
     desired_fingerprint: &str,
-    matching_runtime: bool,
-    gateway_listeners: Option<&GatewayListenerHolder>,
-) -> Result<StartedRuntimeTransaction, RuntimeTransactionError> {
-    if matching_runtime {
-        if supervisor.verify_ownership(spec)?.is_none() {
-            return Err(RuntimeTransactionError::new(
-                CaddyAdminError::runtime_ownership_changed(spec.name.clone()).into(),
-            ));
-        }
-
-        let active_content = read_config_bytes(&spec.config_path)?;
-        let client = CaddyAdminClient::new();
-        mark_runtime_config_pending(supervisor, spec, desired_fingerprint)?;
-        load_runtime_config(client, &readiness.admin_endpoint, active_content).await?;
-        verify_runtime_ownership(supervisor, spec)
-            .map_err(RuntimeTransactionError::pending_preserve)?;
-
-        return Ok(StartedRuntimeTransaction::Matching);
+) -> Result<(), RuntimeTransactionError> {
+    if supervisor.verify_ownership(spec)?.is_none() {
+        return Err(RuntimeTransactionError::new(
+            CaddyAdminError::runtime_ownership_changed(spec.name.clone()).into(),
+        ));
     }
+
+    let active_content = read_config_bytes(&spec.config_path)?;
+    let client = CaddyAdminClient::new();
+    if !supervisor.mark_replacement_required(spec, desired_fingerprint)? {
+        return Err(RuntimeTransactionError::new(
+            CaddyAdminError::runtime_ownership_changed(spec.name.clone()).into(),
+        ));
+    }
+    load_runtime_config(client, &readiness.admin_endpoint, active_content).await?;
+    verify_runtime_ownership(supervisor, spec)
+        .map_err(RuntimeTransactionError::pending_preserve)?;
+
+    // Caddy ignores an identical /load. If the accepted config is unready, preserve the
+    // pending marker so the next reconciliation replaces this runtime.
+    wait_for_owned_readiness(
+        readiness.check.clone(),
+        &RUNTIME_RELOAD_READINESS_TIMEOUT,
+        || verify_runtime_ownership(supervisor, spec),
+    )
+    .await
+    .map_err(RuntimeTransactionError::pending_preserve)?;
+    verify_runtime_ownership(supervisor, spec)
+        .map_err(RuntimeTransactionError::pending_preserve)?;
+    record_applied_runtime_config(supervisor, spec, desired_fingerprint)
+}
+
+async fn start_runtime(
+    paths: &PvPaths,
+    supervisor: &ProcessSupervisor,
+    spec: &ProcessSpec,
+    readiness: &RuntimeReadinessPlan,
+    desired_fingerprint: &str,
+    gateway_listeners: Option<&GatewayListenerHolder>,
+) -> Result<(), RuntimeTransactionError> {
     // Whatever monitor the subject still has, including one a cancelled start left with no record.
     let stopped_own_runtime = supervisor
         .stop_subject(
@@ -3605,106 +3183,52 @@ async fn begin_runtime_transaction(
         );
     }
 
-    Ok(StartedRuntimeTransaction::Fresh(Box::new(process)))
+    if let Err(error) = wait_for_fresh_runtime(supervisor, spec, readiness, &mut process).await {
+        record_runtime_readiness_diagnostics(paths, spec, &mut process, &error);
+        return Err(
+            cleanup_fresh_runtime(supervisor, spec, process, desired_fingerprint, error).await,
+        );
+    }
+    let error = match process.has_exited() {
+        Ok(false) => return record_applied_runtime_config(supervisor, spec, desired_fingerprint),
+        Ok(true) => runtime_exited_before_readiness_error(&spec.name),
+        Err(error) => error,
+    };
+    Err(cleanup_fresh_runtime(supervisor, spec, process, desired_fingerprint, error).await)
 }
 
-async fn finish_runtime_transaction(
-    paths: &PvPaths,
+async fn wait_for_fresh_runtime(
     supervisor: &ProcessSupervisor,
     spec: &ProcessSpec,
     readiness: &RuntimeReadinessPlan,
-    desired_fingerprint: &str,
-    started: StartedRuntimeTransaction,
-) -> Result<(), RuntimeTransactionError> {
-    let RuntimeReadinessPlan {
-        check,
-        budget,
-        admin_endpoint,
-    } = readiness;
-    let StartedRuntimeTransaction::Fresh(process) = started else {
-        // A start budget shorter than a reload's still applies.
-        let reload_budget = if budget.duration() < RUNTIME_RELOAD_READINESS_TIMEOUT.duration() {
-            budget
-        } else {
-            &RUNTIME_RELOAD_READINESS_TIMEOUT
-        };
-        let readiness_result = wait_for_owned_readiness(check.clone(), reload_budget, || {
-            verify_runtime_ownership(supervisor, spec)
-        })
-        .await;
-        if let Err(error) = readiness_result {
-            // Keep the accepted config pending. Marking it applied could route Projects to an
-            // unready worker. Caddy ignores an identical /load, so leave the marker set to
-            // replace the unready runtime on the next reconciliation.
-            return Err(RuntimeTransactionError::pending_preserve(error));
-        }
-        verify_runtime_ownership(supervisor, spec)
-            .map_err(RuntimeTransactionError::pending_preserve)?;
-        record_applied_runtime_config(supervisor, spec, desired_fingerprint)?;
-
-        return Ok(());
-    };
-    let mut process = *process;
-    // A separate wait from the readiness wait below, with the same budget.
-    let admin_budget = Limit::new(RUNTIME_ADMIN_READINESS_TIMEOUT.name(), budget.duration());
+    process: &mut ManagedProcess,
+) -> Result<(), DaemonError> {
+    // The admin and service probes each get their own start budget.
     let admin_readiness = async {
         CaddyAdminClient::new()
-            .wait_until_ready(admin_endpoint, &admin_budget)
+            .wait_until_ready(&readiness.admin_endpoint, &RUNTIME_ADMIN_READINESS_TIMEOUT)
             .await
             .map_err(DaemonError::from)
     };
-    let admin_result = wait_for_started_runtime_readiness(
-        &mut process,
+    wait_for_started_runtime_readiness(
+        process,
         &spec.name,
         admin_readiness,
         OWNED_READINESS_POLL_INTERVAL,
     )
-    .await;
-    if let Err(error) = admin_result {
-        record_runtime_readiness_diagnostics(paths, spec, &mut process, &error);
-        return Err(
-            cleanup_fresh_runtime(supervisor, spec, process, desired_fingerprint, error).await,
-        );
-    }
-    let service_readiness = wait_for_owned_readiness(check.clone(), budget, || {
-        verify_runtime_ownership(supervisor, spec)
-    });
-    let service_result = wait_for_started_runtime_readiness(
-        &mut process,
+    .await?;
+    let service_readiness = wait_for_owned_readiness(
+        readiness.check.clone(),
+        &RUNTIME_START_READINESS_TIMEOUT,
+        || verify_runtime_ownership(supervisor, spec),
+    );
+    wait_for_started_runtime_readiness(
+        process,
         &spec.name,
         service_readiness,
         OWNED_READINESS_POLL_INTERVAL,
     )
-    .await;
-    if let Err(error) = service_result {
-        record_runtime_readiness_diagnostics(paths, spec, &mut process, &error);
-        return Err(
-            cleanup_fresh_runtime(supervisor, spec, process, desired_fingerprint, error).await,
-        );
-    }
-
-    let process_exited = match process.has_exited() {
-        Ok(process_exited) => process_exited,
-        Err(error) => {
-            return Err(cleanup_fresh_runtime(
-                supervisor,
-                spec,
-                process,
-                desired_fingerprint,
-                error,
-            )
-            .await);
-        }
-    };
-    if process_exited {
-        let error = runtime_exited_before_readiness_error(&spec.name);
-        return Err(
-            cleanup_fresh_runtime(supervisor, spec, process, desired_fingerprint, error).await,
-        );
-    }
-    record_applied_runtime_config(supervisor, spec, desired_fingerprint)?;
-
-    Ok(())
+    .await
 }
 
 fn record_applied_runtime_config(
@@ -3922,7 +3446,7 @@ fn runtime_process_exit_state(process: &mut ManagedProcess) -> String {
     }
 }
 
-fn gateway_project_routes(paths: &PvPaths, plan: &RuntimePlan) -> Vec<GatewayProjectRoute> {
+fn gateway_project_routes(plan: &RuntimePlan) -> impl Iterator<Item = GatewayProjectRoute> {
     plan.workers
         .iter()
         .flat_map(|worker| {
@@ -3931,47 +3455,31 @@ fn gateway_project_routes(paths: &PvPaths, plan: &RuntimePlan) -> Vec<GatewayPro
                 render_config: project.render_config,
                 primary_hostname: project.primary_hostname.clone(),
                 upstream: GatewayUpstream::Php(worker.port),
-                access_log_path: paths.gateway_access_log(),
             })
         })
-        .chain(plan.gateway.proxy_routes.iter().cloned())
-        .collect()
+        .chain(plan.proxy_routes.iter().cloned())
 }
 
 fn persisted_proxy_route(
-    paths: &PvPaths,
     project: &state::ProjectRecord,
 ) -> Result<Option<GatewayProjectRoute>, DaemonError> {
     let Some(port) = project.proxy_port else {
         return Ok(None);
     };
-    let primary_hostname =
-        project
-            .primary_hostname
-            .clone()
-            .ok_or_else(|| StateError::ProjectNotServed {
-                project_id: project.id.clone(),
-            })?;
+    let primary_hostname = served_project_hostname(project)?.to_owned();
     Ok(Some(proxy_route(
-        paths,
         project.id.clone(),
         primary_hostname,
         port,
     )))
 }
 
-fn proxy_route(
-    paths: &PvPaths,
-    id: String,
-    primary_hostname: String,
-    port: u16,
-) -> GatewayProjectRoute {
+fn proxy_route(id: String, primary_hostname: String, port: u16) -> GatewayProjectRoute {
     GatewayProjectRoute {
         id,
         render_config: true,
         primary_hostname,
         upstream: GatewayUpstream::Proxy(port),
-        access_log_path: paths.gateway_access_log(),
     }
 }
 
@@ -4029,40 +3537,53 @@ fn update_fingerprint_component(hasher: &mut Sha256, component: &[u8]) {
     hasher.update(component);
 }
 
+fn preserved_fragment(
+    active_dir: &Utf8Path,
+    file_name: &str,
+    preserved: Option<&BTreeMap<String, String>>,
+    runtime: &str,
+) -> Result<Option<String>, DaemonError> {
+    let Some(verified) = preserved else {
+        return read_preserved_project_config_fragment(active_dir, file_name);
+    };
+    let content =
+        verified
+            .get(file_name)
+            .ok_or_else(|| DaemonError::UnexpectedProtocolResponse {
+                reason: format!(
+                    "verified {runtime} config is missing preserved Project fragment `{file_name}`"
+                ),
+            })?;
+    Ok(Some(content.clone()))
+}
+
 fn gateway_project_config_fragments(
     paths: &PvPaths,
-    routes: &[GatewayProjectRoute],
+    plan: &RuntimePlan,
     preserved_fragments: Option<&BTreeMap<String, String>>,
 ) -> Result<Vec<ProjectConfigFragment>, DaemonError> {
     let active_dir = paths.gateway_projects_config_dir();
     let mut fragments = Vec::new();
 
-    for route in routes {
+    for route in gateway_project_routes(plan) {
         let file_name = project_config_file_name(&route.id);
         let content = if route.render_config {
-            Some(render_gateway_project_config(route)?)
-        } else if let Some(preserved_fragments) = preserved_fragments {
-            Some(
-                preserved_fragments
-                    .get(&file_name)
-                    .cloned()
-                    .ok_or_else(|| DaemonError::UnexpectedProtocolResponse {
-                        reason: format!(
-                            "verified Gateway config is missing preserved Project fragment `{file_name}`"
-                        ),
-                    })?,
-            )
+            Some(render_gateway_project_config(
+                paths,
+                &route.primary_hostname,
+                route.upstream,
+            )?)
         } else {
-            read_preserved_project_config_fragment(&active_dir, &file_name)?
+            preserved_fragment(&active_dir, &file_name, preserved_fragments, "Gateway")?
         };
         let Some(content) = content else {
             continue;
         };
 
         fragments.push(ProjectConfigFragment {
-            project_id: route.id.clone(),
+            project_id: route.id,
             file_name,
-            primary_hostname: route.primary_hostname.clone(),
+            primary_hostname: route.primary_hostname,
             content,
         });
     }
@@ -4081,26 +3602,13 @@ fn worker_project_config_fragments(
     for project in &worker.projects {
         let file_name = project_config_file_name(&project.id);
         let content = if project.render_config {
-            let input = PhpWorkerProject {
-                primary_hostname: project.primary_hostname.clone(),
-                project_root: project.project_root.clone(),
-                root: project.root.clone(),
-            };
-
-            Some(render_php_worker_project_config(&input, worker.port)?)
-        } else if let Some(preserved_fragments) = preserved_fragments {
-            Some(
-                preserved_fragments
-                    .get(&file_name)
-                    .cloned()
-                    .ok_or_else(|| DaemonError::UnexpectedProtocolResponse {
-                        reason: format!(
-                            "verified PHP worker config is missing preserved Project fragment `{file_name}`"
-                        ),
-                    })?,
-            )
+            Some(render_php_worker_project_config(
+                &project.primary_hostname,
+                &project.root,
+                worker.port,
+            )?)
         } else {
-            read_preserved_project_config_fragment(&active_dir, &file_name)?
+            preserved_fragment(&active_dir, &file_name, preserved_fragments, "PHP worker")?
         };
         let Some(content) = content else {
             continue;
@@ -4540,10 +4048,10 @@ fn record_primary_error(
     }
 }
 
-fn record_gateway_runtime_observed(paths: &PvPaths) -> Result<(), DaemonError> {
+fn record_runtime_reconciled(paths: &PvPaths, subject: RuntimeSubject) -> Result<(), DaemonError> {
     record_runtime_observed(
         paths,
-        RuntimeSubject::Gateway,
+        subject,
         RuntimeObservedStatus::Running,
         Some(GATEWAY_RUNTIME_RECONCILED),
     )
@@ -4778,12 +4286,10 @@ mod tests {
             php_track: "8.4".to_owned(),
             runtime_key: "8.4".to_owned(),
             port: 8000,
-            admin_socket_path: paths.worker_admin_socket("8.4"),
             projects: vec![RuntimeProject {
                 id: "project".to_owned(),
                 render_config: false,
                 primary_hostname: "new.test".to_owned(),
-                project_root: Utf8PathBuf::from("/project"),
                 root: Utf8PathBuf::from("/project/new-public"),
             }],
         };

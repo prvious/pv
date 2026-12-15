@@ -3,7 +3,7 @@ use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use state::{StateError, fs};
+use state::{PvPaths, StateError, fs};
 use thiserror::Error;
 
 use crate::{CaddyAdminError, CaddyAdminOperation, DaemonError};
@@ -25,60 +25,35 @@ pub(crate) fn worker_health_response(port: u16) -> String {
     format!("pv-worker-health-v1:{port}")
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct GatewayConfigInput {
-    pub admin_socket_path: Utf8PathBuf,
-    pub ca_certificate_path: Utf8PathBuf,
-    pub ca_private_key_path: Utf8PathBuf,
-    pub storage_path: Utf8PathBuf,
-    pub access_log_path: Utf8PathBuf,
-    pub error_log_path: Utf8PathBuf,
-    pub projects_config_glob: Utf8PathBuf,
-    pub import_project_configs: bool,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct GatewayProjectRoute {
-    pub id: String,
-    pub render_config: bool,
-    pub primary_hostname: String,
-    pub upstream: GatewayUpstream,
-    pub access_log_path: Utf8PathBuf,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GatewayUpstream {
     Php(u16),
     Proxy(u16),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PhpWorkerConfigInput {
-    pub php_track: String,
-    pub port: u16,
-    pub admin_socket_path: Utf8PathBuf,
-    pub projects_config_glob: Utf8PathBuf,
-    pub projects: Vec<PhpWorkerProject>,
-}
+const LOCAL_TLS: &str = "    tls {
+        issuer internal {
+            ca local
+        }
+    }
+";
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PhpWorkerProject {
-    pub primary_hostname: String,
-    pub project_root: Utf8PathBuf,
-    pub root: Utf8PathBuf,
-}
-
-pub fn render_gateway_config(input: &GatewayConfigInput) -> Result<String, DaemonError> {
+pub fn render_gateway_config(
+    paths: &PvPaths,
+    storage_path: &Utf8Path,
+    projects_dir: Option<&Utf8Path>,
+) -> Result<String, DaemonError> {
+    let access_log = paths.gateway_access_log();
     let mut output = String::new();
     output.push_str("{\n");
-    append_admin_socket(&mut output, &input.admin_socket_path)?;
+    append_admin_socket(&mut output, &paths.gateway_admin_socket())?;
     output.push_str("    persist_config off\n");
     output.push_str("    skip_install_trust\n");
-    append_file_log(&mut output, "    ", input.error_log_path.as_str())?;
+    append_file_log(&mut output, paths.gateway_error_log().as_str())?;
     output.push_str("    storage file_system {\n");
     output.push_str(&format!(
         "        root {}\n",
-        quoted_caddyfile_token(input.storage_path.as_str())?
+        quoted_caddyfile_token(storage_path.as_str())?
     ));
     output.push_str("    }\n");
     // HTTP/3 can't use an inherited listener.
@@ -91,11 +66,11 @@ pub fn render_gateway_config(input: &GatewayConfigInput) -> Result<String, Daemo
     output.push_str("                format pem_file\n");
     output.push_str(&format!(
         "                cert {}\n",
-        quoted_caddyfile_token(input.ca_certificate_path.as_str())?
+        quoted_caddyfile_token(paths.ca_certificate().as_str())?
     ));
     output.push_str(&format!(
         "                key {}\n",
-        quoted_caddyfile_token(input.ca_private_key_path.as_str())?
+        quoted_caddyfile_token(paths.ca_private_key().as_str())?
     ));
     output.push_str("            }\n");
     output.push_str("        }\n");
@@ -104,77 +79,74 @@ pub fn render_gateway_config(input: &GatewayConfigInput) -> Result<String, Daemo
     output.push_str(&format!(
         "\nhttp://{GATEWAY_HEALTH_HOSTNAME} {{\n    bind {GATEWAY_HTTP_LISTENER}\n"
     ));
-    append_file_log(&mut output, "    ", input.access_log_path.as_str())?;
+    append_file_log(&mut output, access_log.as_str())?;
     output.push_str(&format!(
         "    respond {HEALTH_PATH} \"{GATEWAY_HEALTH_RESPONSE}\" 200\n}}\n"
     ));
     output.push_str(&format!(
         "\nhttps://{GATEWAY_HEALTH_HOSTNAME} {{\n    bind {GATEWAY_HTTPS_LISTENER}\n"
     ));
-    append_file_log(&mut output, "    ", input.access_log_path.as_str())?;
-    output.push_str("    tls {\n");
-    output.push_str("        issuer internal {\n");
-    output.push_str("            ca local\n");
-    output.push_str("        }\n");
-    output.push_str("    }\n");
+    append_file_log(&mut output, access_log.as_str())?;
+    output.push_str(LOCAL_TLS);
     output.push_str(&format!(
         "    respond {HEALTH_PATH} \"{GATEWAY_HEALTH_RESPONSE}\" 200\n}}\n"
     ));
     // Caddy adds no HTTP-to-HTTPS redirect for inherited listeners, so the Gateway has its own.
     output.push_str(&format!("\nhttp:// {{\n    bind {GATEWAY_HTTP_LISTENER}\n"));
-    append_file_log(&mut output, "    ", input.access_log_path.as_str())?;
+    append_file_log(&mut output, access_log.as_str())?;
     output.push_str("    redir https://{host}{uri} 308\n}\n");
 
-    if input.import_project_configs {
-        output.push('\n');
-        output.push_str(&format!(
-            "import {}\n",
-            quoted_caddyfile_token(input.projects_config_glob.as_str())?
-        ));
-    }
-
+    append_project_import(&mut output, projects_dir)?;
     Ok(output)
 }
 
-pub fn render_php_worker_config(input: &PhpWorkerConfigInput) -> Result<String, DaemonError> {
+pub fn render_php_worker_config(
+    admin_socket: &Utf8Path,
+    port: u16,
+    projects_dir: Option<&Utf8Path>,
+) -> Result<String, DaemonError> {
     let mut output = String::new();
     output.push_str("{\n");
-    append_admin_socket(&mut output, &input.admin_socket_path)?;
+    append_admin_socket(&mut output, admin_socket)?;
     output.push_str("    persist_config off\n");
     output.push_str("}\n");
     // Caddy answers this route itself, so readiness proves the worker serves this config's port.
     output.push_str(&format!(
         "\nhttp://{WORKER_HEALTH_HOSTNAME}:{} {{\n    bind 127.0.0.1\n    respond {HEALTH_PATH} \"{}\" 200\n}}\n",
-        input.port,
-        worker_health_response(input.port)
+        port,
+        worker_health_response(port)
     ));
-    if !input.projects.is_empty() {
-        output.push('\n');
-        output.push_str(&format!(
-            "import {}\n",
-            quoted_caddyfile_token(input.projects_config_glob.as_str())?
-        ));
-    }
-
+    append_project_import(&mut output, projects_dir)?;
     Ok(output)
 }
 
-pub fn render_gateway_project_config(route: &GatewayProjectRoute) -> Result<String, DaemonError> {
+fn append_project_import(
+    output: &mut String,
+    projects_dir: Option<&Utf8Path>,
+) -> Result<(), DaemonError> {
+    if let Some(dir) = projects_dir {
+        let glob = quoted_caddyfile_token(dir.join("*.Caddyfile").as_str())?;
+        output.push_str(&format!("\nimport {glob}\n"));
+    }
+    Ok(())
+}
+
+pub fn render_gateway_project_config(
+    paths: &PvPaths,
+    primary_hostname: &str,
+    upstream: GatewayUpstream,
+) -> Result<String, DaemonError> {
     let mut output = String::new();
 
-    let hostnames = comma_separated_gateway_sites(&route.primary_hostname, route.upstream)?;
-    let port = match route.upstream {
+    let hostnames = comma_separated_gateway_sites(primary_hostname, upstream)?;
+    let port = match upstream {
         GatewayUpstream::Php(port) | GatewayUpstream::Proxy(port) => port,
     };
     output.push_str(&format!("{hostnames} {{\n"));
     output.push_str(&format!("    bind {GATEWAY_HTTPS_LISTENER}\n"));
-    append_file_log(&mut output, "    ", route.access_log_path.as_str())?;
-    output.push_str("    tls {\n");
-    output.push_str("        issuer internal {\n");
-    output.push_str("            ca local\n");
-    output.push_str("        }\n");
-    output.push_str("    }\n");
-    match route.upstream {
+    append_file_log(&mut output, paths.gateway_access_log().as_str())?;
+    output.push_str(LOCAL_TLS);
+    match upstream {
         GatewayUpstream::Php(_) => {
             output.push_str(&format!("    reverse_proxy 127.0.0.1:{port} {{\n"));
             output.push_str("        header_up Host {host}\n");
@@ -197,25 +169,15 @@ pub fn render_gateway_project_config(route: &GatewayProjectRoute) -> Result<Stri
 }
 
 pub fn render_php_worker_project_config(
-    project: &PhpWorkerProject,
+    primary_hostname: &str,
+    root: &Utf8Path,
     port: u16,
 ) -> Result<String, DaemonError> {
-    let mut output = String::new();
-
-    output.push_str(&format!(
-        "{} {{\n",
-        comma_separated_worker_sites(&project.primary_hostname, port)?
-    ));
-    output.push_str("    bind 127.0.0.1\n");
-    output.push_str(&format!(
-        "    root * {}\n",
-        quoted_caddyfile_token(project.root.as_str())?
-    ));
-    output.push_str("    php_server\n");
-    output.push_str("    file_server\n");
-    output.push_str("}\n");
-
-    Ok(output)
+    let sites = comma_separated_worker_sites(primary_hostname, port)?;
+    let root = quoted_caddyfile_token(root.as_str())?;
+    Ok(format!(
+        "{sites} {{\n    bind 127.0.0.1\n    root * {root}\n    php_server\n    file_server\n}}\n"
+    ))
 }
 
 pub(crate) async fn promote_validated_config_tree_async<Validate, Validation>(
@@ -588,10 +550,19 @@ fn quoted_caddyfile_token(value: &str) -> Result<String, DaemonError> {
     Ok(format!("\"{escaped}\""))
 }
 
-fn append_file_log(output: &mut String, indentation: &str, path: &str) -> Result<(), DaemonError> {
+fn append_file_log(output: &mut String, path: &str) -> Result<(), DaemonError> {
     let path = quoted_caddyfile_token(path)?;
     output.push_str(&format!(
-        "{indentation}log {{\n{indentation}    output file {path} {{\n{indentation}        roll_size {LOG_ROLL_SIZE}\n{indentation}        roll_uncompressed\n{indentation}        roll_keep {LOG_ROLL_KEEP}\n{indentation}        roll_keep_for {LOG_ROLL_KEEP_FOR}\n{indentation}    }}\n{indentation}    format json\n{indentation}}}\n"
+        "    log {{
+        output file {path} {{
+            roll_size {LOG_ROLL_SIZE}
+            roll_uncompressed
+            roll_keep {LOG_ROLL_KEEP}
+            roll_keep_for {LOG_ROLL_KEEP_FOR}
+        }}
+        format json
+    }}
+"
     ));
 
     Ok(())

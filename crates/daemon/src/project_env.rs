@@ -1740,7 +1740,7 @@ fn read_optional_project_env_file(
     Ok(state::fs::read_optional_to_string(&path)?)
 }
 
-fn served_project_hostname(project: &ProjectRecord) -> Result<&str, DaemonError> {
+pub(crate) fn served_project_hostname(project: &ProjectRecord) -> Result<&str, DaemonError> {
     project
         .primary_hostname
         .as_deref()

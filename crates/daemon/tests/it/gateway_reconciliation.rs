@@ -9,8 +9,7 @@ use daemon::gateway::{
     reconcile_project_gateway_runtimes_for_test, validate_config, worker_process_spec,
 };
 use daemon::gateway_config::{
-    GatewayProjectRoute, GatewayUpstream, PhpWorkerProject, render_gateway_project_config,
-    render_php_worker_project_config,
+    GatewayUpstream, render_gateway_project_config, render_php_worker_project_config,
 };
 use daemon::{CaddyAdminError, DaemonError, GatewayListenerHolder, ProcessSupervisor, StopSignal};
 use insta::{Settings, allow_duplicates, assert_debug_snapshot};
@@ -4012,24 +4011,11 @@ fn write_saved_php_fragments(
     let filename = format!("{}.Caddyfile", project.id);
     write_fixture(
         &paths.gateway_projects_config_dir().join(&filename),
-        &render_gateway_project_config(&GatewayProjectRoute {
-            id: project.id.clone(),
-            render_config: true,
-            primary_hostname: hostname.to_owned(),
-            upstream: GatewayUpstream::Php(port),
-            access_log_path: paths.gateway_access_log(),
-        })?,
+        &render_gateway_project_config(paths, hostname, GatewayUpstream::Php(port))?,
     )?;
     write_fixture(
         &paths.worker_projects_config_dir(runtime_key).join(filename),
-        &render_php_worker_project_config(
-            &PhpWorkerProject {
-                primary_hostname: hostname.to_owned(),
-                project_root: project.path.clone(),
-                root: project.path.join("public"),
-            },
-            port,
-        )?,
+        &render_php_worker_project_config(hostname, &project.path.join("public"), port)?,
     )?;
     Ok(())
 }
@@ -4967,7 +4953,6 @@ fn php_worker_plan(runtime_key: &str) -> daemon::gateway::PhpWorkerRuntimePlan {
         php_track: "8.4".to_owned(),
         runtime_key: runtime_key.to_owned(),
         port: RUNTIME_PORT_FALLBACK_START,
-        admin_socket_path: Utf8PathBuf::from("/tmp/pv-worker-admin.sock"),
         projects: Vec::new(),
     }
 }
