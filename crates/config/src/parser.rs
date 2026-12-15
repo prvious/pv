@@ -462,13 +462,7 @@ fn validate_env_key(key: &str) -> Result<(), ConfigError> {
 /// Checks a Project config allocation name: a lowercase ASCII letter followed
 /// by lowercase letters, digits, `_`, or `-`.
 pub fn validate_allocation_name(allocation: &str) -> Result<(), ConfigError> {
-    let mut bytes = allocation.bytes();
-    let first_valid = bytes.next().is_some_and(|first| first.is_ascii_lowercase());
-    let rest_valid = bytes.all(|byte| {
-        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
-    });
-
-    if first_valid && rest_valid {
+    if state::identity::is_allocation_name(allocation) {
         Ok(())
     } else {
         Err(ConfigError::InvalidAllocationName {

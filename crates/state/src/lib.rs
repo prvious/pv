@@ -3,6 +3,7 @@ mod backup;
 mod database;
 mod error;
 pub mod fs;
+pub mod identity;
 mod migrations;
 mod paths;
 mod update_lock;

@@ -1154,6 +1154,7 @@ dependencies = [
  "resources",
  "serde",
  "serde_json",
+ "state",
  "thiserror 2.0.18",
  "yaml_serde",
 ]

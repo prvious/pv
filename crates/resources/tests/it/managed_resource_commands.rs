@@ -16,8 +16,9 @@ use resources::{
     ManagedResourceTrack, ManagedResourceUninstallOptions, ManagedResourceUpdate,
     ManagedResourceUpdateCheck, ManagedResourceUpdateCheckTrack, ManagedResourceUpdateStatus,
     NoDownloadProgress, PHP_TRACK_DEFAULT_INI, ResourceAdapter, ResourceHttpClient, ResourceName,
-    ResourcesError, TargetPlatform, TrackName, TrackSelector, composer_adapter, frankenphp_adapter,
-    php_adapter, php_track_defaults,
+    ResourcesError, RuntimeArtifactAdapter, TargetPlatform, TrackName, TrackSelector,
+    caddy_adapter, composer_adapter, frankenphp_adapter, mailpit_adapter, php_adapter,
+    php_track_defaults, redis_adapter, rustfs_adapter,
 };
 use serde_json::json;
 use state::testing::test_home;
@@ -27,11 +28,11 @@ use tar::{Builder, Header};
 use crate::download::{RecordingDownloadProgress, ScriptedClient};
 
 #[test]
-fn managed_resource_commands_install_update_list_and_uninstall_fake_adapter() -> Result<()> {
+fn managed_resource_commands_install_update_list_and_uninstall_redis() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
-    let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
+    let adapter = redis_adapter()?;
     let first_artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let second_artifact = fixture_artifact("7.2.6-pv1", "second")?;
     let first_manifest = manifest_with_artifacts(&[&first_artifact]);
@@ -69,7 +70,7 @@ fn managed_resource_commands_install_redis_when_php_has_an_unknown_load_kind() -
     let (_tempdir, paths) = test_home()?;
     let target = TargetPlatform::DarwinArm64;
     let commands = ManagedResourceCommands::new(paths, MANIFEST_URL, target);
-    let redis = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
+    let redis = redis_adapter()?;
     let redis_artifact = fixture_artifact("7.2.5-pv1", "redis")?;
     let mut php_artifact = runtime_artifact("php", "8.4.8-pv1", "php 8.4")?;
     unknown_php_extension(&mut php_artifact);
@@ -108,7 +109,7 @@ fn managed_resource_commands_report_download_progress() -> Result<()> {
             TargetPlatform::DarwinArm64,
         )
     };
-    let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
+    let adapter = redis_adapter()?;
     let first_artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let second_artifact = fixture_artifact("7.2.6-pv1", "second")?;
     let php_artifact = runtime_artifact("php", "8.4.8-pv1", "php 8.4")?;
@@ -165,7 +166,7 @@ fn managed_resource_commands_report_download_progress() -> Result<()> {
 fn managed_resource_commands_install_uses_prefetched_download_snapshot_without_rehashing()
 -> Result<()> {
     let tempdir = tempdir()?;
-    let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
+    let adapter = redis_adapter()?;
     let artifact = fixture_artifact("7.2.5-pv1", "original")?;
     let replacement = fixture_artifact("7.2.5-pv1", "replacement")?;
     let manifest = manifest_with_artifacts(&[&artifact]);
@@ -204,7 +205,7 @@ fn managed_resource_commands_install_uses_prefetched_download_snapshot_without_r
             &NoDownloadProgress,
         )?;
         let installed_content =
-            fs::read_to_string(&install.current_artifact_path().join("bin/pv-fake-resource"))?;
+            fs::read_to_string(&install.current_artifact_path().join("bin/redis-server"))?;
 
         assert_eq!(installed_content, "fake resource original", "{home}");
         assert_eq!(install.downloaded_from_cache, from_cache);
@@ -220,8 +221,8 @@ fn failed_prefetched_install_does_not_record_desired_state() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
-    let adapter = FakeAdapter::new("redis", &["bin/missing"])?;
-    let artifact = fixture_artifact("7.2.5-pv1", "invalid")?;
+    let adapter = redis_adapter()?;
+    let artifact = fixture_artifact_with_entries("7.2.5-pv1", &[("README.md", "invalid")])?;
     let client = ScriptedClient::default()
         .with_text(&manifest_with_artifacts(&[&artifact]))
         .with_bytes(&artifact.bytes);
@@ -256,8 +257,8 @@ fn managed_resource_commands_install_rolls_back_artifact_when_installed_state_wr
     let (_tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
-    let adapter = FakeAdapter::new("caddy", &["bin/pv-fake-resource"])?;
-    let artifact = fixture_artifact("2.10.2-pv1", "caddy")?;
+    let adapter = caddy_adapter()?;
+    let artifact = runtime_artifact("caddy", "2.10.2-pv1", "caddy")?;
     let manifest = manifest_with_resources(&[single_track("caddy", "2", &[&artifact])]);
     let client = ScriptedClient::default()
         .with_text(&manifest)
@@ -317,7 +318,7 @@ fn managed_resource_commands_keep_installed_state_when_update_validation_fails()
     let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
-    let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
+    let adapter = redis_adapter()?;
     let first_artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let broken_artifact = fixture_artifact_with_entries("7.2.6-pv1", &[("README.md", "broken")])?;
     let first_manifest = manifest_with_artifacts(&[&first_artifact]);
@@ -346,7 +347,7 @@ fn managed_resource_commands_reject_update_when_current_pointer_is_missing() -> 
     let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
-    let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
+    let adapter = redis_adapter()?;
     let first_artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let second_artifact = fixture_artifact("8.0.1-pv1", "8.0")?;
     let first_manifest = manifest_with_artifacts(&[&first_artifact]);
@@ -412,7 +413,7 @@ fn managed_resource_commands_report_revoked_latest_fallback() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
-    let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
+    let adapter = redis_adapter()?;
     let fallback_artifact = fixture_artifact("7.2.6-pv1", "fallback")?;
     let revoked_artifact = fixture_artifact("7.2.7-pv1", "revoked")?.revoked("bad package");
     let manifest = manifest_with_artifacts(&[&fallback_artifact, &revoked_artifact]);
@@ -441,7 +442,7 @@ fn managed_resource_commands_update_all_installed_tracks_from_one_manifest_refre
     let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
-    let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
+    let adapter = redis_adapter()?;
     let first_72_artifact = fixture_artifact("7.2.5-pv1", "7.2 first")?;
     let second_72_artifact = fixture_artifact("7.2.6-pv1", "7.2 second")?;
     let first_80_artifact = fixture_artifact("8.0.1-pv1", "8.0 first")?;
@@ -488,7 +489,7 @@ fn managed_resource_commands_prefetched_update_deduplicates_shared_artifacts_acr
     let (_tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
-    let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
+    let adapter = redis_adapter()?;
     let first_72_artifact = fixture_artifact("7.2.5-pv1", "7.2 first")?;
     let first_80_artifact = fixture_artifact("8.0.1-pv1", "8.0 first")?;
     let shared_artifact = fixture_artifact("7.2.6-pv1", "shared")?;
@@ -547,30 +548,15 @@ fn managed_resource_commands_prefetched_update_reports_blocked_tracks_alongside_
     let (_tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
-    let mailpit = FakeAdapter::new("mailpit", &["bin/pv-fake-resource"])?;
-    let redis = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
-    let rustfs = FakeAdapter::new("rustfs", &["bin/pv-fake-resource"])?;
-    let first_mailpit = runtime_fixture_artifact(
-        "mailpit",
-        "1.0.0-pv1",
-        "bin/pv-fake-resource",
-        "mailpit first",
-    )?;
-    let second_mailpit = runtime_fixture_artifact(
-        "mailpit",
-        "1.0.1-pv1",
-        "bin/pv-fake-resource",
-        "mailpit second",
-    )?;
+    let mailpit = mailpit_adapter()?;
+    let redis = redis_adapter()?;
+    let rustfs = rustfs_adapter()?;
+    let first_mailpit = runtime_artifact("mailpit", "1.0.0-pv1", "mailpit first")?;
+    let second_mailpit = runtime_artifact("mailpit", "1.0.1-pv1", "mailpit second")?;
     let first_72_artifact = fixture_artifact("7.2.5-pv1", "7.2 first")?;
     let first_80_artifact = fixture_artifact("8.0.1-pv1", "8.0 first")?;
     let shared_artifact = fixture_artifact("7.2.6-pv1", "shared")?;
-    let rustfs_artifact = runtime_fixture_artifact(
-        "rustfs",
-        "1.0.0-pv1",
-        "bin/pv-fake-resource",
-        "rustfs first",
-    )?;
+    let rustfs_artifact = runtime_artifact("rustfs", "1.0.0-pv1", "rustfs first")?;
     let initial_manifest = manifest_with_resources(&[
         single_track("mailpit", "1.0", &[&first_mailpit]),
         manifest_resource(
@@ -746,7 +732,7 @@ fn managed_resource_commands_update_without_installed_tracks_does_not_refresh_ma
     let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
-    let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
+    let adapter = redis_adapter()?;
     let client = ScriptedClient::default();
 
     let updated = commands.update(&adapter, &client)?;
@@ -766,7 +752,7 @@ fn managed_resource_commands_check_updates_is_read_only() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
-    let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
+    let adapter = redis_adapter()?;
     let first_artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let second_artifact = fixture_artifact("7.2.6-pv1", "second")?;
     let first_manifest = manifest_with_artifacts(&[&first_artifact]);
@@ -847,7 +833,7 @@ fn managed_resource_commands_check_updates_reports_manifest_blockers() -> Result
     let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
-    let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
+    let adapter = redis_adapter()?;
     let installed = fixture_artifact("7.2.5-pv1", "installed")?;
     let install_client = ScriptedClient::default()
         .with_text(&manifest_with_artifacts(&[&installed]))
@@ -884,8 +870,8 @@ fn managed_resource_commands_skip_artifacts_that_require_newer_pv() -> Result<()
     let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
-    let redis = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
-    let mailpit = FakeAdapter::new("mailpit", &["bin/mailpit"])?;
+    let redis = redis_adapter()?;
+    let mailpit = mailpit_adapter()?;
     let redis_old = fixture_artifact("7.2.5-pv1", "compatible")?;
     let mut redis_new = fixture_artifact("7.2.6-pv1", "future")?;
     redis_new.entry["minimum_pv_version"] = "998.0.0".into();
@@ -1630,7 +1616,7 @@ fn managed_resource_commands_update_requires_fresh_manifest_after_cache_exists()
     let (_tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
-    let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
+    let adapter = redis_adapter()?;
     let artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let manifest = manifest_with_artifacts(&[&artifact]);
     let client = ScriptedClient::default()
@@ -1655,7 +1641,7 @@ fn managed_resource_commands_install_from_saved_manifest_but_cannot_check_after_
     let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
-    let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
+    let adapter = redis_adapter()?;
     let artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let manifest = manifest_with_artifacts(&[&artifact]);
     let server_error = ResourcesError::HttpStatusFailed {
@@ -1690,7 +1676,7 @@ fn managed_resource_commands_install_reports_cached_manifest_fallback() -> Resul
     let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
-    let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
+    let adapter = redis_adapter()?;
     let artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let manifest = manifest_with_artifacts(&[&artifact]);
     let client = ScriptedClient::default()
@@ -1735,7 +1721,7 @@ fn managed_resource_operations_are_announced_before_execution() -> Result<()> {
     let artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let progress = RecordingDownloadProgress::default();
     let adapter = OperationCheckingAdapter {
-        inner: FakeAdapter::new("redis", &["bin/pv-fake-resource"])?,
+        inner: redis_adapter()?,
         operations: &progress.operations,
     };
     let client = OperationCheckingClient {
@@ -1756,7 +1742,7 @@ fn managed_resource_commands_install_uses_existing_release_without_downloading_a
     let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
-    let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
+    let adapter = redis_adapter()?;
     let artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let manifest = manifest_with_artifacts(&[&artifact]);
     let client = ScriptedClient::default()
@@ -1786,7 +1772,7 @@ fn managed_resource_commands_uninstall_rejects_in_use_tracks_without_force() -> 
     let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
-    let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
+    let adapter = redis_adapter()?;
     let artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let manifest = manifest_with_artifacts(&[&artifact]);
     let client = ScriptedClient::default()
@@ -1840,7 +1826,7 @@ fn managed_resource_commands_uninstall_rejects_tracks_that_are_not_installed() -
 }
 
 struct OperationCheckingAdapter<'progress> {
-    inner: FakeAdapter,
+    inner: RuntimeArtifactAdapter,
     operations: &'progress RefCell<Vec<String>>,
 }
 
@@ -1880,39 +1866,6 @@ fn assert_operation_started(operations: &RefCell<Vec<String>>, expected: &str) {
         operations.borrow().last().map(String::as_str),
         Some(expected)
     );
-}
-
-struct FakeAdapter {
-    resource_name: ResourceName,
-    required_paths: Vec<Utf8PathBuf>,
-}
-
-impl FakeAdapter {
-    fn new(resource_name: &str, required_paths: &[&str]) -> Result<Self> {
-        Ok(Self {
-            resource_name: ResourceName::new(resource_name)?,
-            required_paths: required_paths.iter().map(Utf8PathBuf::from).collect(),
-        })
-    }
-}
-
-impl ResourceAdapter for FakeAdapter {
-    fn resource_name(&self) -> &ResourceName {
-        &self.resource_name
-    }
-
-    fn validate_installation(&self, root: &Utf8Path) -> resources::Result<()> {
-        for required_path in &self.required_paths {
-            if !root.join(required_path).exists() {
-                return Err(ResourcesError::InvalidArtifactLayout {
-                    resource: self.resource_name.as_str().to_string(),
-                    reason: format!("missing required path `{required_path}`"),
-                });
-            }
-        }
-
-        Ok(())
-    }
 }
 
 #[derive(Debug)]
@@ -2133,7 +2086,7 @@ fn raw_track_record_summary(
 fn fixture_artifact(version: &str, marker: &str) -> Result<FixtureArtifact> {
     fixture_artifact_with_entries(
         version,
-        &[("bin/pv-fake-resource", &format!("fake resource {marker}"))],
+        &[("bin/redis-server", &format!("fake resource {marker}"))],
     )
 }
 

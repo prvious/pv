@@ -365,7 +365,7 @@ impl ManagedResourceCommands {
         let install = self.install_prefetched_artifact(adapter, resolved, download, progress)?;
         // Prefetched installs do not commit any intent until the artifact is ready.
         let mut database = Database::open(&self.paths)
-            .map_err(|error| self.rollback_after_error(&[&install], error.into()))?;
+            .map_err(|error| Self::rollback_after_error(&[&install], error.into()))?;
         self.record_install(&mut database, install)
     }
 
@@ -413,7 +413,7 @@ impl ManagedResourceCommands {
             progress,
         ) {
             Ok(install) => install,
-            Err(error) => return Err(self.rollback_after_error(&[&php], error)),
+            Err(error) => return Err(Self::rollback_after_error(&[&php], error)),
         };
         self.commit_php_pair(PhpPairInstall { php, frankenphp }, None)
     }
@@ -522,7 +522,7 @@ impl ManagedResourceCommands {
                 install.artifact_version().as_str(),
                 install.current_artifact_path(),
             )
-            .map_err(|error| self.rollback_after_error(&[&install], error.into()))?;
+            .map_err(|error| Self::rollback_after_error(&[&install], error.into()))?;
         install.remove_download();
         Ok(install)
     }
@@ -589,7 +589,7 @@ impl ManagedResourceCommands {
         let installer = ArtifactInstaller::new(self.paths.resources());
         let operation = ResourceOperation::Install(artifact);
         let mut started = start_resource_operation(progress, operation);
-        let result = match installer.install_existing_release(adapter, track, artifact) {
+        let result = match installer.try_install(adapter, track, artifact, None) {
             Ok(Some(install)) => Ok((install, false)),
             Ok(None) => {
                 let fetched;
@@ -647,21 +647,19 @@ impl ManagedResourceCommands {
         let frankenphp =
             match self.prepare_selected_install(frankenphp, frankenphp_selection, context) {
                 Ok(install) => install,
-                Err(error) => return Err(self.rollback_after_error(&[&php], error)),
+                Err(error) => return Err(Self::rollback_after_error(&[&php], error)),
             };
 
         Ok(PhpPairInstall { php, frankenphp })
     }
 
     fn rollback_after_error(
-        &self,
         installs: &[&ManagedResourceInstall],
         original_error: ManagedResourceCommandError,
     ) -> ManagedResourceCommandError {
-        let installer = ArtifactInstaller::new(self.paths.resources());
         let mut first_error = None;
         for install in installs {
-            if let Err(error) = installer.rollback(&install.artifact_install) {
+            if let Err(error) = install.artifact_install.rollback() {
                 first_error.get_or_insert(error);
             }
         }
@@ -693,9 +691,12 @@ impl ManagedResourceCommands {
             // Undo the installs in reverse order. The pair must be restored even if
             // rolling back Composer itself fails.
             if let Some(composer) = composer {
-                error = self.rollback_after_error(&[composer], error);
+                error = Self::rollback_after_error(&[composer], error);
             }
-            return Err(self.rollback_after_error(&[&pair.frankenphp, &pair.php], error));
+            return Err(Self::rollback_after_error(
+                &[&pair.frankenphp, &pair.php],
+                error,
+            ));
         }
         pair.php.remove_download();
         pair.frankenphp.remove_download();
@@ -862,9 +863,10 @@ impl ManagedResourceCommands {
             match self.prepare_selected_install(&composer, composer_selection, context) {
                 Ok(install) => install,
                 Err(error) => {
-                    return Err(
-                        self.rollback_after_error(&[&php_pair.frankenphp, &php_pair.php], error)
-                    );
+                    return Err(Self::rollback_after_error(
+                        &[&php_pair.frankenphp, &php_pair.php],
+                        error,
+                    ));
                 }
             };
         let php_pair = self.commit_php_pair(php_pair, Some(&mut composer))?;
@@ -1432,38 +1434,25 @@ impl ManagedResourceUpdate {
         else {
             return Ok(false);
         };
-        let Some(previous_release) = install.artifact_install.previous_release() else {
+        let Some((previous_release, previous_artifact_path)) =
+            install.artifact_install.previous_release()
+        else {
             return Ok(false);
         };
-        let Some(releases_dir) = install.current_artifact_path().parent() else {
-            return Err(ResourcesError::InvalidArtifactLayout {
-                resource: install.resource_name().as_str().to_string(),
-                reason: format!(
-                    "installed artifact path `{}` has no release directory",
-                    install.current_artifact_path()
-                ),
-            }
-            .into());
-        };
-        let previous_artifact_path = releases_dir.join(previous_release);
-
-        let installer = ArtifactInstaller::new(paths.resources());
-        installer.switch_to_previous_release(&install.artifact_install)?;
+        install.artifact_install.switch_to_previous_release()?;
         let record_previous_release = || -> ManagedResourceCommandResult<()> {
             let mut database = Database::open(paths)?;
             database.record_managed_resource_track_installed(
                 install.resource_name().as_str(),
                 install.track().as_str(),
-                previous_release,
+                previous_release.as_str(),
                 &previous_artifact_path,
             )?;
 
             Ok(())
         };
         if let Err(original_error) = record_previous_release() {
-            if let Err(rollback_error) =
-                installer.switch_to_installed_release(&install.artifact_install)
-            {
+            if let Err(rollback_error) = install.artifact_install.switch_to_installed_release() {
                 return Err(ManagedResourceCommandError::RollbackFailed {
                     original_error: Box::new(original_error),
                     rollback_error,

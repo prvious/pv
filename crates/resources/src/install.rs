@@ -26,8 +26,8 @@ pub struct ArtifactInstall {
     track: TrackName,
     artifact_version: ArtifactVersion,
     release_path: Utf8PathBuf,
-    current_path: Utf8PathBuf,
-    previous_release: Option<String>,
+    track_dir: Utf8PathBuf,
+    previous_release: Option<ArtifactVersion>,
     release_existed_before: bool,
 }
 
@@ -45,103 +45,75 @@ impl ArtifactInstaller {
         artifact: &ManifestArtifact,
         archive_path: &Utf8Path,
     ) -> Result<ArtifactInstall> {
-        validate_artifact_matches_request(adapter.resource_name(), track, artifact)?;
-
-        if let Some(existing_install) = self.install_existing_release(adapter, track, artifact)? {
-            return Ok(existing_install);
-        }
-
-        let track_dir = self
-            .resources_dir
-            .join(adapter.resource_name().as_str())
-            .join(track.as_str());
-        let releases_dir = track_dir.join("releases");
-        let release_path = releases_dir.join(artifact.artifact_version().as_str());
-        let current_path = track_dir.join("current");
-        let previous_release = current_release_name(adapter.resource_name(), &current_path)?;
-
-        fs::create_dir_all(&releases_dir)?;
-        let staging_dir = staging_dir(&track_dir, artifact.artifact_version());
-
-        let result = unpack_validate_and_promote(
-            archive_path,
-            &staging_dir,
-            &release_path,
-            adapter,
-            artifact.artifact_version(),
-        );
-        if let Err(error) = result {
-            if let Err(_cleanup_error) = fs::remove_dir_all_if_exists(&staging_dir) {}
-
-            return Err(error);
-        }
-        fs::remove_dir_all_if_exists(&staging_dir)?;
-
-        prune_old_releases(
-            &releases_dir,
-            artifact.artifact_version(),
-            previous_release.as_deref(),
-        )?;
-        update_current_pointer(&track_dir, artifact.artifact_version())?;
-
-        Ok(ArtifactInstall::new(
-            adapter.resource_name().clone(),
-            track.clone(),
-            artifact.artifact_version().clone(),
-            release_path,
-            current_path,
-            previous_release,
-            false,
-        ))
+        Ok(self
+            .try_install(adapter, track, artifact, Some(archive_path))?
+            .expect("an archive was supplied for a missing or corrupt release"))
     }
 
-    pub fn install_existing_release(
+    /// With no archive, activate an existing release or return None to request a download.
+    /// Check the release again after downloading in case another install finished first.
+    pub(crate) fn try_install(
         &self,
         adapter: &(impl ResourceAdapter + ?Sized),
         track: &TrackName,
         artifact: &ManifestArtifact,
+        archive: Option<&Utf8Path>,
     ) -> Result<Option<ArtifactInstall>> {
-        validate_artifact_matches_request(adapter.resource_name(), track, artifact)?;
-
+        let resource = adapter.resource_name();
+        validate_artifact_matches_request(resource, track, artifact)?;
+        let version = artifact.artifact_version();
         let track_dir = self
             .resources_dir
-            .join(adapter.resource_name().as_str())
+            .join(resource.as_str())
             .join(track.as_str());
         let releases_dir = track_dir.join("releases");
-        let release_path = releases_dir.join(artifact.artifact_version().as_str());
-        let current_path = track_dir.join("current");
-
-        if !release_path.exists() {
+        let release_path = releases_dir.join(version.as_str());
+        let exists = release_path.exists();
+        if !exists && archive.is_none() {
             return Ok(None);
         }
 
-        let previous_release = current_release_name(adapter.resource_name(), &current_path)?;
-        if adapter.validate_installation(&release_path).is_err() {
-            fs::remove_dir_all_if_exists(&release_path)?;
-            fs::sync_directory(&releases_dir)?;
-            if previous_release.as_deref() == Some(artifact.artifact_version().as_str()) {
-                fs::remove_file_if_exists(&current_path)?;
-                fs::sync_directory(&track_dir)?;
+        let mut previous_release = current_release_name(resource, &track_dir)?;
+        let release_existed_before = exists && adapter.validate_installation(&release_path).is_ok();
+        if !release_existed_before {
+            if exists {
+                fs::remove_dir_all_if_exists(&release_path)?;
+                fs::sync_directory(&releases_dir)?;
+                if previous_release.as_ref() == Some(version) {
+                    fs::remove_file_if_exists(&track_dir.join("current"))?;
+                    fs::sync_directory(&track_dir)?;
+                }
             }
-
-            return Ok(None);
+            let Some(archive) = archive else {
+                return Ok(None);
+            };
+            if exists {
+                previous_release = current_release_name(resource, &track_dir)?;
+            }
+            fs::create_dir_all(&releases_dir)?;
+            let staging_dir = staging_dir(&track_dir, version);
+            let result =
+                unpack_validate_and_promote(archive, &staging_dir, &release_path, adapter, version);
+            let cleanup = fs::remove_dir_all_if_exists(&staging_dir);
+            result?;
+            cleanup?;
         }
+
         prune_old_releases(
             &releases_dir,
-            artifact.artifact_version(),
-            previous_release.as_deref(),
+            version,
+            previous_release.as_ref().map(ArtifactVersion::as_str),
         )?;
-        update_current_pointer(&track_dir, artifact.artifact_version())?;
-
-        Ok(Some(ArtifactInstall::new(
-            adapter.resource_name().clone(),
-            track.clone(),
-            artifact.artifact_version().clone(),
+        update_current_pointer(&track_dir, version)?;
+        Ok(Some(ArtifactInstall {
+            resource_name: resource.clone(),
+            track: track.clone(),
+            artifact_version: version.clone(),
             release_path,
-            current_path,
+            track_dir,
             previous_release,
-            true,
-        )))
+            release_existed_before,
+        }))
     }
 
     pub fn has_valid_existing_release(
@@ -161,53 +133,6 @@ impl ArtifactInstaller {
         Ok(release_path.exists() && adapter.validate_installation(&release_path).is_ok())
     }
 
-    pub fn rollback(&self, install: &ArtifactInstall) -> Result<()> {
-        self.switch_to_previous_release(install)?;
-
-        if !install.release_existed_before {
-            fs::remove_dir_all_if_exists(&install.release_path)?;
-            if let Some(releases_dir) = install.release_path.parent() {
-                fs::sync_directory(releases_dir)?;
-            }
-        }
-
-        Ok(())
-    }
-
-    pub(crate) fn switch_to_previous_release(&self, install: &ArtifactInstall) -> Result<()> {
-        let track_dir =
-            install
-                .current_path
-                .parent()
-                .ok_or_else(|| ResourcesError::InvalidArtifactLayout {
-                    resource: install.resource_name.as_str().to_string(),
-                    reason: format!("current pointer `{}` has no parent", install.current_path),
-                })?;
-
-        if let Some(previous_release) = &install.previous_release {
-            let previous_release = ArtifactVersion::new(previous_release.clone())?;
-            update_current_pointer(track_dir, &previous_release)?;
-        } else {
-            fs::remove_file_if_exists(&install.current_path)?;
-            fs::sync_directory(track_dir)?;
-        }
-
-        Ok(())
-    }
-
-    pub(crate) fn switch_to_installed_release(&self, install: &ArtifactInstall) -> Result<()> {
-        let track_dir =
-            install
-                .current_path
-                .parent()
-                .ok_or_else(|| ResourcesError::InvalidArtifactLayout {
-                    resource: install.resource_name.as_str().to_string(),
-                    reason: format!("current pointer `{}` has no parent", install.current_path),
-                })?;
-
-        update_current_pointer(track_dir, &install.artifact_version)
-    }
-
     pub(crate) fn validate_installed_release(
         &self,
         resource_name: &ResourceName,
@@ -220,12 +145,11 @@ impl ArtifactInstaller {
             .join(resource_name.as_str())
             .join(track.as_str());
         let expected_artifact_path = track_dir.join("releases").join(installed_version.as_str());
-        let current_path = track_dir.join("current");
-        let current_release = current_release_name(resource_name, &current_path)?;
+        let current_release = current_release_name(resource_name, &track_dir)?;
 
         if expected_artifact_path.exists()
             && current_artifact_path == expected_artifact_path
-            && current_release.as_deref() == Some(installed_version.as_str())
+            && current_release.as_ref() == Some(installed_version)
         {
             return Ok(());
         }
@@ -261,24 +185,27 @@ pub(crate) fn validate_artifact_matches_request(
 }
 
 impl ArtifactInstall {
-    fn new(
-        resource_name: ResourceName,
-        track: TrackName,
-        artifact_version: ArtifactVersion,
-        release_path: Utf8PathBuf,
-        current_path: Utf8PathBuf,
-        previous_release: Option<String>,
-        release_existed_before: bool,
-    ) -> Self {
-        Self {
-            resource_name,
-            track,
-            artifact_version,
-            release_path,
-            current_path,
-            previous_release,
-            release_existed_before,
+    pub(crate) fn rollback(&self) -> Result<()> {
+        self.switch_to_previous_release()?;
+        if !self.release_existed_before {
+            fs::remove_dir_all_if_exists(&self.release_path)?;
+            fs::sync_directory(&self.track_dir.join("releases"))?;
         }
+        Ok(())
+    }
+
+    pub(crate) fn switch_to_previous_release(&self) -> Result<()> {
+        if let Some(previous) = &self.previous_release {
+            update_current_pointer(&self.track_dir, previous)?;
+        } else {
+            fs::remove_file_if_exists(&self.current_path())?;
+            fs::sync_directory(&self.track_dir)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn switch_to_installed_release(&self) -> Result<()> {
+        update_current_pointer(&self.track_dir, &self.artifact_version)
     }
 
     pub fn resource_name(&self) -> &ResourceName {
@@ -297,12 +224,16 @@ impl ArtifactInstall {
         &self.release_path
     }
 
-    pub fn current_path(&self) -> &Utf8Path {
-        &self.current_path
+    pub fn current_path(&self) -> Utf8PathBuf {
+        self.track_dir.join("current")
     }
 
-    pub(crate) fn previous_release(&self) -> Option<&str> {
-        self.previous_release.as_deref()
+    pub(crate) fn previous_release(&self) -> Option<(&ArtifactVersion, Utf8PathBuf)> {
+        let version = self.previous_release.as_ref()?;
+        Some((
+            version,
+            self.track_dir.join("releases").join(version.as_str()),
+        ))
     }
 }
 
@@ -493,59 +424,25 @@ fn update_current_pointer(track_dir: &Utf8Path, artifact_version: &ArtifactVersi
 
 fn current_release_name(
     resource_name: &ResourceName,
-    current_path: &Utf8Path,
-) -> Result<Option<String>> {
-    if !fs::path_entry_exists(current_path)? {
+    track_dir: &Utf8Path,
+) -> Result<Option<ArtifactVersion>> {
+    let current_path = track_dir.join("current");
+    if !fs::path_entry_exists(&current_path)? {
         return Ok(None);
     }
 
-    let target = read_link(current_path)?;
-    let Some(version) = target.strip_prefix("releases/") else {
-        return Err(invalid_current_pointer(
-            resource_name,
-            current_path,
-            &target,
-        ));
+    let target = read_link(&current_path)?;
+    let invalid = || ResourcesError::InvalidArtifactLayout {
+        resource: resource_name.to_string(),
+        reason: format!("current pointer `{current_path}` targets invalid release `{target}`"),
     };
-    if version.contains('/')
-        || version.is_empty()
-        || ArtifactVersion::new(version.to_string()).is_err()
-    {
-        return Err(invalid_current_pointer(
-            resource_name,
-            current_path,
-            &target,
-        ));
-    }
-
-    let Some(track_dir) = current_path.parent() else {
-        return Err(invalid_current_pointer(
-            resource_name,
-            current_path,
-            &target,
-        ));
-    };
+    let version = target.strip_prefix("releases/").ok_or_else(invalid)?;
+    let version = ArtifactVersion::new(version).map_err(|_| invalid())?;
     let target_path = track_dir.join(&target);
     if !fs::path_entry_exists(&target_path)? || !fs::symlink_metadata(&target_path)?.is_dir() {
-        return Err(invalid_current_pointer(
-            resource_name,
-            current_path,
-            &target,
-        ));
+        return Err(invalid());
     }
-
-    Ok(Some(version.to_string()))
-}
-
-fn invalid_current_pointer(
-    resource_name: &ResourceName,
-    current_path: &Utf8Path,
-    target: &str,
-) -> ResourcesError {
-    ResourcesError::InvalidArtifactLayout {
-        resource: resource_name.as_str().to_string(),
-        reason: format!("current pointer `{current_path}` targets invalid release `{target}`"),
-    }
+    Ok(Some(version))
 }
 
 fn prune_old_releases(
@@ -554,11 +451,11 @@ fn prune_old_releases(
     previous: Option<&str>,
 ) -> Result<()> {
     for release in release_entries(releases_dir)? {
-        if release.name == current.as_str() || Some(release.name.as_str()) == previous {
+        if release.file_name() == Some(current.as_str()) || release.file_name() == previous {
             continue;
         }
 
-        fs::remove_dir_all_if_exists(&release.path)?;
+        fs::remove_dir_all_if_exists(&release)?;
     }
 
     fs::sync_directory(releases_dir)?;
@@ -566,16 +463,11 @@ fn prune_old_releases(
     Ok(())
 }
 
-struct ReleaseEntry {
-    name: String,
-    path: Utf8PathBuf,
-}
-
 #[expect(
     clippy::disallowed_methods,
     reason = "resource installer owns release directory pruning"
 )]
-fn release_entries(path: &Utf8Path) -> Result<Vec<ReleaseEntry>> {
+fn release_entries(path: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
     let mut entries = Vec::new();
 
     for entry in std::fs::read_dir(path).map_err(|source| fs::Error::new(path, source))? {
@@ -588,14 +480,13 @@ fn release_entries(path: &Utf8Path) -> Result<Vec<ReleaseEntry>> {
             continue;
         }
 
-        let name = entry.file_name().to_string_lossy().into_owned();
         let path = Utf8PathBuf::from_path_buf(entry.path()).map_err(|path| {
             ResourcesError::Filesystem {
                 path: path.to_string_lossy().into_owned(),
                 reason: "release path is not valid UTF-8".to_string(),
             }
         })?;
-        entries.push(ReleaseEntry { name, path });
+        entries.push(path);
     }
 
     Ok(entries)

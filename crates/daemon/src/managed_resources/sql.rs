@@ -212,11 +212,7 @@ fn quote_database_identifier(engine: SqlEngine, identifier: &str) -> Result<Stri
         SqlEngine::Postgres => '"',
     };
 
-    if identifier.is_empty()
-        || !identifier
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-    {
+    if !state::identity::is_ascii_word(identifier) {
         return Err(DaemonError::InvalidSqlIdentifier {
             identifier: identifier.to_string(),
         });

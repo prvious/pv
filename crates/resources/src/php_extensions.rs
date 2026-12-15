@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use state::identity::is_ascii_word;
 use state::{PvPaths, StateError, fs};
 
 use crate::{ResourcesError, Result, php_track_environment};
@@ -271,21 +272,29 @@ pub fn php_runtime_exec_environment(
     )
 }
 
+impl PhpExtensionLoadKind {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "extension" => Some(Self::Extension),
+            "zend_extension" => Some(Self::ZendExtension),
+            _ => None,
+        }
+    }
+}
+
 impl PhpExtensionModule {
     fn from_raw(raw: RawPhpExtensionModule, resource: &str) -> Result<Self> {
-        validate_extension_name(&raw.name, resource)?;
-        let relative_path = validate_relative_path(raw.path, resource)?;
-        let load_kind = match raw.load_kind.as_str() {
-            "extension" => PhpExtensionLoadKind::Extension,
-            "zend_extension" => PhpExtensionLoadKind::ZendExtension,
-            _ => {
-                return Err(ResourcesError::InvalidArtifactLayout {
-                    resource: resource.to_string(),
-                    reason: format!("invalid PHP extension load kind `{}`", raw.load_kind),
-                });
-            }
+        let invalid = |reason| ResourcesError::InvalidArtifactLayout {
+            resource: resource.to_owned(),
+            reason,
         };
-
+        let relative_path = extension_path(&raw.name, raw.path).map_err(invalid)?;
+        let load_kind = PhpExtensionLoadKind::parse(&raw.load_kind).ok_or_else(|| {
+            invalid(format!(
+                "invalid PHP extension load kind `{}`",
+                raw.load_kind
+            ))
+        })?;
         Ok(Self {
             name: raw.name,
             load_kind,
@@ -294,37 +303,20 @@ impl PhpExtensionModule {
     }
 }
 
-fn validate_extension_name(name: &str, resource: &str) -> Result<()> {
-    let valid = !name.is_empty()
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-    if valid {
-        return Ok(());
+pub(crate) fn extension_path(name: &str, path: String) -> std::result::Result<Utf8PathBuf, String> {
+    if !is_ascii_word(name) {
+        return Err(format!("invalid PHP extension name `{name}`"));
     }
-
-    Err(ResourcesError::InvalidArtifactLayout {
-        resource: resource.to_string(),
-        reason: format!("invalid PHP extension name `{name}`"),
-    })
-}
-
-fn validate_relative_path(path: String, resource: &str) -> Result<Utf8PathBuf> {
     let path = Utf8PathBuf::from(path);
-    if path.as_str().is_empty()
-        || path.as_str().contains('\\')
+    if path.as_str().contains('\\')
         || path.as_str().split('/').any(str::is_empty)
         || path.is_absolute()
         || path
             .components()
             .any(|component| matches!(component.as_str(), "." | ".."))
     {
-        return Err(ResourcesError::InvalidArtifactLayout {
-            resource: resource.to_string(),
-            reason: format!("invalid PHP extension path `{path}`"),
-        });
+        return Err(format!("invalid PHP extension path `{path}`"));
     }
-
     Ok(path)
 }
 

@@ -10,6 +10,7 @@ use rusqlite::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::identity::{self, MAX_DNS_LABEL_LENGTH, slugify};
 use crate::{PvPaths, StateError, fs, migrations};
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(250);
@@ -21,9 +22,6 @@ const PROJECT_ID_LENGTH: usize = 10;
 const PROJECT_ID_ATTEMPTS: usize = 16;
 const PROJECT_ID_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
 const PROJECT_SLUG_ATTEMPTS: usize = 10_000;
-const MAX_DNS_LABEL_LENGTH: usize = 63;
-const MAX_HOSTNAME_LENGTH: usize = 253;
-const RESERVED_HOSTNAME: &str = "pv.test";
 const RESERVED_TRACK_NAME: &str = "latest";
 const PROJECT_ENV_OBSERVED_SUBJECT_KIND: &str = "project_env";
 const WORKTREE_DISCOVERY_SUBJECT_KIND: &str = "project_worktree_discovery";
@@ -3812,12 +3810,7 @@ fn validate_requested_php_extension(extension: &str) -> Result<(), StateError> {
 }
 
 fn validate_php_extension_identity(extension: &str) -> Result<(), StateError> {
-    let is_valid = !extension.is_empty()
-        && extension
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-
-    if is_valid {
+    if identity::is_ascii_word(extension) {
         Ok(())
     } else {
         Err(StateError::InvalidRuntimeSubject {
@@ -3863,72 +3856,10 @@ fn validate_project_path(kind: &'static str, path: &Utf8Path) -> Result<(), Stat
 }
 
 fn validate_project_hostname(hostname: &str) -> Result<(), StateError> {
-    if hostname.is_empty() {
-        return Err(StateError::InvalidProjectHostname {
-            hostname: hostname.to_string(),
-            reason: "hostname must not be empty",
-        });
-    }
-    if hostname != hostname.to_ascii_lowercase() {
-        return Err(StateError::InvalidProjectHostname {
-            hostname: hostname.to_string(),
-            reason: "hostname must be normalized lowercase",
-        });
-    }
-    if hostname == RESERVED_HOSTNAME {
-        return Err(StateError::InvalidProjectHostname {
-            hostname: hostname.to_string(),
-            reason: "`pv.test` is reserved",
-        });
-    }
-    if !hostname.ends_with(".test") {
-        return Err(StateError::InvalidProjectHostname {
-            hostname: hostname.to_string(),
-            reason: "hostname must end in `.test`",
-        });
-    }
-    if hostname.len() > MAX_HOSTNAME_LENGTH {
-        return Err(StateError::InvalidProjectHostname {
-            hostname: hostname.to_string(),
-            reason: "hostname must be at most 253 bytes",
-        });
-    }
-
-    for label in hostname.split('.') {
-        validate_project_hostname_label(hostname, label)?;
-    }
-
-    Ok(())
-}
-
-fn validate_project_hostname_label(hostname: &str, label: &str) -> Result<(), StateError> {
-    if label.is_empty() {
-        return Err(StateError::InvalidProjectHostname {
-            hostname: hostname.to_string(),
-            reason: "hostname labels must not be empty",
-        });
-    }
-    if label.len() > MAX_DNS_LABEL_LENGTH {
-        return Err(StateError::InvalidProjectHostname {
-            hostname: hostname.to_string(),
-            reason: "hostname labels must be at most 63 bytes",
-        });
-    }
-
-    let is_valid = label
-        .bytes()
-        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-        && !label.starts_with('-')
-        && !label.ends_with('-');
-
-    if is_valid {
-        Ok(())
-    } else {
-        Err(StateError::InvalidProjectHostname {
-            hostname: hostname.to_string(),
-            reason: "hostname labels must contain only lowercase letters, numbers, or interior hyphens",
-        })
-    }
+    identity::validate_hostname(hostname).map_err(|error| StateError::InvalidProjectHostname {
+        hostname: hostname.to_owned(),
+        reason: error.reason(),
+    })
 }
 
 fn project_matches_input(
@@ -4196,28 +4127,6 @@ fn discovered_project_slug_base(source: &ProjectRecord, worktree_name: &str) -> 
     let length = base.len().min(MAX_DNS_LABEL_LENGTH);
 
     base[..length].trim_end_matches('-').to_string()
-}
-
-/// Lowercase ASCII letters and digits, with each run of other characters turned into one `-`.
-fn slugify(name: &str) -> String {
-    let mut slug = String::new();
-    let mut previous_was_hyphen = false;
-
-    for character in name.chars().flat_map(char::to_lowercase) {
-        if character.is_ascii_alphanumeric() {
-            slug.push(character);
-            previous_was_hyphen = false;
-        } else if !previous_was_hyphen && !slug.is_empty() {
-            slug.push('-');
-            previous_was_hyphen = true;
-        }
-    }
-
-    while slug.ends_with('-') {
-        slug.pop();
-    }
-
-    slug
 }
 
 /// PV writes worktree IDs itself, but they're read back from the user's `.git` directory.
@@ -4602,14 +4511,7 @@ fn project_from_row(connection: &Connection, row: &Row<'_>) -> Result<ProjectRec
 }
 
 fn validate_managed_resource_identity(kind: &'static str, value: &str) -> Result<(), StateError> {
-    let is_valid = !value.is_empty()
-        && value != "."
-        && value != ".."
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
-
-    if is_valid {
+    if identity::is_resource_component(value) {
         Ok(())
     } else {
         Err(StateError::InvalidManagedResourceIdentity {
@@ -4636,19 +4538,7 @@ fn validate_concrete_track(track: &str) -> Result<(), StateError> {
 }
 
 fn validate_resource_allocation_name(value: &str) -> Result<(), StateError> {
-    let mut bytes = value.bytes();
-    let Some(first_byte) = bytes.next() else {
-        return Err(StateError::InvalidResourceAllocationIdentity {
-            kind: "allocation",
-            value: value.to_string(),
-        });
-    };
-    let is_valid = first_byte.is_ascii_lowercase()
-        && bytes.all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
-        });
-
-    if is_valid {
+    if identity::is_allocation_name(value) {
         Ok(())
     } else {
         Err(StateError::InvalidResourceAllocationIdentity {
@@ -4662,14 +4552,7 @@ fn validate_resource_allocation_identity(
     kind: &'static str,
     value: &str,
 ) -> Result<(), StateError> {
-    let is_valid = !value.is_empty()
-        && value != "."
-        && value != ".."
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
-
-    if is_valid {
+    if identity::is_resource_component(value) {
         Ok(())
     } else {
         Err(StateError::InvalidResourceAllocationIdentity {

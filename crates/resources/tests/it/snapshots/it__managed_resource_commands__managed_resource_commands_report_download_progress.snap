@@ -6,17 +6,17 @@ expression: "[(\"install\", install_progress.events()), (\"update\", update_prog
     (
         "install",
         [
-            "started redis 7.2 7.2.5-pv1 total=126",
-            "advanced redis 7.2 7.2.5-pv1 downloaded=126/126",
-            "finished redis 7.2 7.2.5-pv1 downloaded=126/126",
+            "started redis 7.2 7.2.5-pv1 total=125",
+            "advanced redis 7.2 7.2.5-pv1 downloaded=125/125",
+            "finished redis 7.2 7.2.5-pv1 downloaded=125/125",
         ],
     ),
     (
         "update",
         [
-            "started redis 7.2 7.2.6-pv1 total=128",
-            "advanced redis 7.2 7.2.6-pv1 downloaded=128/128",
-            "finished redis 7.2 7.2.6-pv1 downloaded=128/128",
+            "started redis 7.2 7.2.6-pv1 total=126",
+            "advanced redis 7.2 7.2.6-pv1 downloaded=126/126",
+            "finished redis 7.2 7.2.6-pv1 downloaded=126/126",
         ],
     ),
     (

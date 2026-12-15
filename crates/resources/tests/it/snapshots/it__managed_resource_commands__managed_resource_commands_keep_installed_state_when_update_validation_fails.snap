@@ -16,7 +16,7 @@ expression: "(install_summary(&installed, tempdir.path())?, failed_update,\ntrac
         Resources(
             InvalidArtifactLayout {
                 resource: "redis",
-                reason: "missing required path `bin/pv-fake-resource`",
+                reason: "missing executable `bin/redis-server`",
             },
         ),
     ),

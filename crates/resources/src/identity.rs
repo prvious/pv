@@ -169,14 +169,7 @@ impl fmt::Display for PvVersion {
 }
 
 fn validate_identity(kind: &'static str, value: String) -> Result<String> {
-    let is_valid = !value.is_empty()
-        && value != "."
-        && value != ".."
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
-
-    if is_valid {
+    if state::identity::is_resource_component(&value) {
         Ok(value)
     } else {
         Err(ResourcesError::InvalidIdentity { kind, value })

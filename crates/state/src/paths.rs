@@ -2,6 +2,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use sha2::{Digest, Sha256};
 
 use crate::StateError;
+use crate::identity::is_ascii_word;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PvPaths {
@@ -158,12 +159,8 @@ impl PvPaths {
     /// A daemon hook subject's log. Terminal runs may have no file at this path.
     pub fn hook_log_for_scope(&self, scope: &str) -> Option<Utf8PathBuf> {
         match scope.split(':').collect::<Vec<_>>().as_slice() {
-            ["project", project] if safe_hook_component(project) => {
-                Some(self.project_hook_log(project))
-            }
-            ["worktree", source, worktree]
-                if safe_hook_component(source) && safe_hook_component(worktree) =>
-            {
+            ["project", project] if is_ascii_word(project) => Some(self.project_hook_log(project)),
+            ["worktree", source, worktree] if is_ascii_word(source) && is_ascii_word(worktree) => {
                 Some(self.worktree_hook_log(source, worktree))
             }
             _ => None,
@@ -317,11 +314,4 @@ fn short_digest(value: &str) -> String {
     let digest = format!("{:x}", Sha256::digest(value.as_bytes()));
 
     digest[..12].to_owned()
-}
-
-fn safe_hook_component(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }

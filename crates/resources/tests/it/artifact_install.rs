@@ -1,61 +1,66 @@
 use std::os::unix::fs::PermissionsExt;
 
 use anyhow::Result;
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use insta::assert_debug_snapshot;
+use resources::testing::{FixtureArtifact, manifest_with_resources, single_track};
 use resources::{
-    ArtifactInstall, ArtifactInstaller, ArtifactManifest, ManifestArtifact, ResourceAdapter,
-    ResourceName, ResourcesError, TargetPlatform, TrackName,
+    ArtifactInstall, ArtifactInstaller, ArtifactManifest, ResourceAdapter, ResourcesError,
+    TargetPlatform, TrackName, redis_adapter,
 };
 use tar::{Builder, EntryType, Header};
 
-#[test]
-fn artifact_installer_unpacks_single_root_archive_and_updates_current_pointer() -> Result<()> {
-    let tempdir = tempdir()?;
-    let archive_path = tempdir.path().join("redis.tar.gz");
+fn install_archive(
+    root: &Utf8Path,
+    version: &str,
+    archive: &Utf8Path,
+) -> resources::Result<ArtifactInstall> {
+    let adapter = redis_adapter()?;
+    let track = TrackName::new("7.2")?;
+    let artifact = FixtureArtifact::new("redis", version, "darwin-arm64", "bin/redis-server");
+    let manifest = ArtifactManifest::parse(&manifest_with_resources(&[single_track(
+        "redis",
+        "7.2",
+        &[&artifact],
+    )]))?;
+    let selected = manifest.select_latest(
+        adapter.resource_name(),
+        &track,
+        TargetPlatform::new("darwin-arm64")?,
+    )?;
+    ArtifactInstaller::new(root.join("resources")).install(
+        &adapter,
+        &track,
+        selected.artifact(),
+        archive,
+    )
+}
+
+fn install_redis(root: &Utf8Path, version: &str) -> Result<ArtifactInstall> {
+    let archive = root.join(format!("{version}.tar.gz"));
     write_fixture_archive(
-        &archive_path,
+        &archive,
         &[(
-            "redis-7.2.5-pv1/bin/redis-server",
-            b"redis executable" as &[u8],
+            &format!("redis-{version}/bin/redis-server"),
+            b"redis executable",
         )],
     )?;
-    let installer = ArtifactInstaller::new(tempdir.path().join("resources"));
-    let adapter = RequiredPathAdapter::new("redis", &["bin/redis-server"])?;
-    let artifact = redis_artifact()?;
-    let track = TrackName::new("7.2")?;
-
-    let install = installer.install(&adapter, &track, &artifact, &archive_path)?;
-
-    assert_debug_snapshot!(install_summary(&install, tempdir.path())?);
-
-    Ok(())
+    Ok(install_archive(root, version, &archive)?)
 }
 
 #[test]
 fn artifact_installer_replaces_corrupt_existing_release_from_archive() -> Result<()> {
     let tempdir = tempdir()?;
-    let archive_path = tempdir.path().join("redis-7.2.5.tar.gz");
-    write_fixture_archive(
-        &archive_path,
-        &[(
-            "redis-7.2.5-pv1/bin/redis-server",
-            b"redis executable" as &[u8],
-        )],
-    )?;
-    let installer = ArtifactInstaller::new(tempdir.path().join("resources"));
-    let adapter = RequiredPathAdapter::new("redis", &["bin/redis-server"])?;
-    let track = TrackName::new("7.2")?;
-    let artifact = redis_artifact()?;
-    let first_install = installer.install(&adapter, &track, &artifact, &archive_path)?;
+    let root = tempdir.path();
+    let first_install = install_redis(root, "7.2.5-pv1")?;
+    let original = install_summary(&first_install, root)?;
     let required_path = first_install.release_path().join("bin/redis-server");
-    remove_fixture_file(&required_path)?;
-
-    let reinstalled = installer.install(&adapter, &track, &artifact, &archive_path)?;
-
+    fs_err::remove_file(&required_path)?;
+    let reinstalled = install_redis(root, "7.2.5-pv1")?;
+    assert_eq!(install_summary(&reinstalled, root)?, original);
     assert_debug_snapshot!((
         install_summary(&reinstalled, tempdir.path())?,
         required_path.exists(),
@@ -72,36 +77,17 @@ fn artifact_installer_replaces_corrupt_existing_release_from_archive() -> Result
 #[test]
 fn artifact_installer_keeps_current_release_when_new_archive_fails_validation() -> Result<()> {
     let tempdir = tempdir()?;
-    let first_archive_path = tempdir.path().join("redis-7.2.5.tar.gz");
-    let broken_archive_path = tempdir.path().join("redis-7.2.6.tar.gz");
+    let root = tempdir.path();
+    let first_install = install_redis(root, "7.2.5-pv1")?;
+    let broken = root.join("redis-7.2.6.tar.gz");
     write_fixture_archive(
-        &first_archive_path,
-        &[(
-            "redis-7.2.5-pv1/bin/redis-server",
-            b"redis executable" as &[u8],
-        )],
+        &broken,
+        &[("redis-7.2.6-pv1/README.md", b"missing redis-server")],
     )?;
-    write_fixture_archive(
-        &broken_archive_path,
-        &[(
-            "redis-7.2.6-pv1/README.md",
-            b"missing redis-server" as &[u8],
-        )],
-    )?;
-    let installer = ArtifactInstaller::new(tempdir.path().join("resources"));
-    let adapter = RequiredPathAdapter::new("redis", &["bin/redis-server"])?;
-    let track = TrackName::new("7.2")?;
-    let first_artifact = redis_artifact()?;
-    let broken_artifact = redis_artifact_with_version("7.2.6-pv1")?;
-
-    let first_install =
-        installer.install(&adapter, &track, &first_artifact, &first_archive_path)?;
-    let failed_install =
-        installer.install(&adapter, &track, &broken_artifact, &broken_archive_path);
-
+    let failed_install = install_archive(root, "7.2.6-pv1", &broken);
     assert_debug_snapshot!((
         failed_install,
-        read_link(first_install.current_path())?,
+        read_link(&first_install.current_path())?,
         first_install.release_path().exists(),
         first_install
             .release_path()
@@ -116,21 +102,8 @@ fn artifact_installer_keeps_current_release_when_new_archive_fails_validation() 
 #[test]
 fn artifact_installer_retains_current_and_previous_releases() -> Result<()> {
     let tempdir = tempdir()?;
-    let installer = ArtifactInstaller::new(tempdir.path().join("resources"));
-    let adapter = RequiredPathAdapter::new("redis", &["bin/redis-server"])?;
-    let track = TrackName::new("7.2")?;
-
     for version in ["7.2.5-pv1", "7.2.6-pv1", "7.2.7-pv1"] {
-        let archive_path = tempdir.path().join(format!("{version}.tar.gz"));
-        write_fixture_archive(
-            &archive_path,
-            &[(
-                &format!("{version}/bin/redis-server"),
-                b"redis executable" as &[u8],
-            )],
-        )?;
-        let artifact = redis_artifact_with_version(version)?;
-        installer.install(&adapter, &track, &artifact, &archive_path)?;
+        install_redis(tempdir.path(), version)?;
     }
 
     let releases_dir = tempdir.path().join("resources/redis/7.2/releases");
@@ -146,114 +119,45 @@ fn artifact_installer_retains_current_and_previous_releases() -> Result<()> {
 }
 
 #[test]
-fn artifact_installer_rejects_entries_that_can_escape_or_create_special_nodes() -> Result<()> {
+fn artifact_installer_rejects_unsafe_entries_and_invalid_roots() -> Result<()> {
     let tempdir = tempdir()?;
-    let resources_dir = tempdir.path().join("resources");
-    let external_dir = tempdir.path().join("outside");
-    fs_err::create_dir_all(&external_dir)?;
-    let installer = ArtifactInstaller::new(&resources_dir);
-    let adapter = RequiredPathAdapter::new("redis", &[])?;
-    let track = TrackName::new("7.2")?;
-
-    let symlink_archive = tempdir.path().join("symlink.tar.gz");
-    write_symlink_escape_archive(&symlink_archive, "redis-7.2.5-pv1", &external_dir)?;
-    let symlink_result = installer.install(&adapter, &track, &redis_artifact()?, &symlink_archive);
-
-    assert!(matches!(
-        symlink_result,
-        Err(ResourcesError::InvalidArtifactArchive { .. })
-    ));
-    assert!(!external_dir.join("redis-server").exists());
-
-    let hardlink_archive = tempdir.path().join("hardlink.tar.gz");
-    write_link_archive(&hardlink_archive, EntryType::Link)?;
-    let hardlink_result = installer.install(
-        &adapter,
-        &track,
-        &redis_artifact_with_version("7.2.6-pv1")?,
-        &hardlink_archive,
-    );
-    assert!(matches!(
-        hardlink_result,
-        Err(ResourcesError::InvalidArtifactArchive { .. })
-    ));
-
-    let fifo_archive = tempdir.path().join("fifo.tar.gz");
-    write_link_archive(&fifo_archive, EntryType::Fifo)?;
-    let fifo_result = installer.install(
-        &adapter,
-        &track,
-        &redis_artifact_with_version("7.2.7-pv1")?,
-        &fifo_archive,
-    );
-    assert!(matches!(
-        fifo_result,
-        Err(ResourcesError::InvalidArtifactArchive { .. })
-    ));
-
-    Ok(())
-}
-
-#[test]
-fn artifact_installer_rejects_relative_and_absolute_archive_paths() -> Result<()> {
-    let tempdir = tempdir()?;
-    let resources_dir = tempdir.path().join("resources");
-    let external_dir = tempdir.path().join("outside");
-    fs_err::create_dir_all(&external_dir)?;
-    let installer = ArtifactInstaller::new(&resources_dir);
-    let adapter = RequiredPathAdapter::new("redis", &[])?;
-    let artifact = redis_artifact()?;
-    let track = TrackName::new("7.2")?;
-
-    let relative_escape_archive = tempdir.path().join("relative-escape.tar.gz");
-    write_unchecked_path_archive(
-        &relative_escape_archive,
-        "redis-7.2.5-pv1/../../outside/redis-server",
-        b"redis executable",
-    )?;
-    let relative_result = installer.install(&adapter, &track, &artifact, &relative_escape_archive);
-
-    assert!(matches!(
-        relative_result,
-        Err(ResourcesError::InvalidArtifactArchive { .. })
-    ));
-    assert!(!external_dir.join("redis-server").exists());
-
-    let absolute_archive = tempdir.path().join("absolute.tar.gz");
-    let absolute_entry_path = format!("/tmp/pv-absolute-artifact-install-{}", std::process::id());
-    write_unchecked_path_archive(&absolute_archive, &absolute_entry_path, b"redis executable")?;
-    let absolute_result = installer.install(&adapter, &track, &artifact, &absolute_archive);
-
-    assert!(matches!(
-        absolute_result,
-        Err(ResourcesError::InvalidArtifactArchive { .. })
-    ));
-    assert!(!Utf8Path::new(&absolute_entry_path).exists());
-
-    Ok(())
-}
-
-#[test]
-fn artifact_installer_rejects_archives_without_one_root_directory() -> Result<()> {
-    let tempdir = tempdir()?;
-    let installer = ArtifactInstaller::new(tempdir.path().join("resources"));
-    let adapter = RequiredPathAdapter::new("redis", &[])?;
-    let artifact = redis_artifact()?;
-    let track = TrackName::new("7.2")?;
-    let assert_rejected = |name: &str, entries: &[(&str, &[u8])]| -> Result<()> {
-        let archive_path = tempdir.path().join(format!("{name}.tar.gz"));
-        write_fixture_archive(&archive_path, entries)?;
-
-        let result = installer.install(&adapter, &track, &artifact, &archive_path);
-
+    let root = tempdir.path();
+    let outside = root.join("outside");
+    fs_err::create_dir_all(&outside)?;
+    let archive = root.join("redis.tar.gz");
+    let reject = |case: &str| {
+        let result = install_archive(root, "7.2.5-pv1", &archive);
         assert!(
             matches!(result, Err(ResourcesError::InvalidArtifactArchive { .. })),
-            "{name} archive should be rejected, got {result:?}",
+            "{case}: {result:?}"
         );
-
-        Ok(())
+        assert!(!outside.join("redis-server").exists(), "{case}");
+        assert!(
+            !root.join("resources/redis/7.2/current").is_symlink(),
+            "{case}"
+        );
     };
 
+    write_symlink_escape_archive(&archive, "redis-7.2.5-pv1", &outside)?;
+    reject("symlink");
+    for kind in [EntryType::Link, EntryType::Fifo] {
+        write_link_archive(&archive, kind)?;
+        reject(&format!("{kind:?}"));
+    }
+    let absolute = outside.join("redis-server");
+    for path in [
+        "redis-7.2.5-pv1/../../outside/redis-server",
+        absolute.as_str(),
+    ] {
+        write_unchecked_path_archive(&archive, path, b"redis executable")?;
+        reject(path);
+    }
+
+    let assert_rejected = |name: &str, entries: &[(&str, &[u8])]| -> Result<()> {
+        write_fixture_archive(&archive, entries)?;
+        reject(name);
+        Ok(())
+    };
     assert_rejected("empty", &[])?;
     assert_rejected(
         "single-top-level-file",
@@ -276,44 +180,19 @@ fn artifact_installer_rejects_archives_without_one_root_directory() -> Result<()
 #[test]
 fn artifact_installer_keeps_current_release_when_pruning_fails() -> Result<()> {
     let tempdir = tempdir()?;
-    let installer = ArtifactInstaller::new(tempdir.path().join("resources"));
-    let adapter = RequiredPathAdapter::new("redis", &["bin/redis-server"])?;
-    let track = TrackName::new("7.2")?;
-    let current_archive = tempdir.path().join("7.2.5-pv1.tar.gz");
-    let next_archive = tempdir.path().join("7.2.6-pv1.tar.gz");
-    write_fixture_archive(
-        &current_archive,
-        &[("7.2.5-pv1/bin/redis-server", b"redis executable" as &[u8])],
-    )?;
-    write_fixture_archive(
-        &next_archive,
-        &[("7.2.6-pv1/bin/redis-server", b"redis executable" as &[u8])],
-    )?;
-    installer.install(
-        &adapter,
-        &track,
-        &redis_artifact_with_version("7.2.5-pv1")?,
-        &current_archive,
-    )?;
+    let first = install_redis(tempdir.path(), "7.2.5-pv1")?;
     let releases_dir = tempdir.path().join("resources/redis/7.2/releases");
     let stale_locked_dir = releases_dir.join("7.2.4-pv1/locked");
     fs_err::create_dir_all(&stale_locked_dir)?;
     fs_err::write(stale_locked_dir.join("file"), b"locked")?;
     set_dir_mode(&stale_locked_dir, 0o500)?;
 
-    let result = installer.install(
-        &adapter,
-        &track,
-        &redis_artifact_with_version("7.2.6-pv1")?,
-        &next_archive,
-    );
-
-    assert!(result.is_err());
-    assert_eq!(
-        read_link(&tempdir.path().join("resources/redis/7.2/current"))?,
-        "releases/7.2.5-pv1"
-    );
-
+    let result = install_redis(tempdir.path(), "7.2.6-pv1");
+    assert!(matches!(
+        result.unwrap_err().downcast_ref::<ResourcesError>(),
+        Some(ResourcesError::Filesystem { .. })
+    ));
+    assert_eq!(read_link(&first.current_path())?, "releases/7.2.5-pv1");
     set_dir_mode(&stale_locked_dir, 0o700)?;
 
     Ok(())
@@ -322,40 +201,15 @@ fn artifact_installer_keeps_current_release_when_pruning_fails() -> Result<()> {
 #[test]
 fn artifact_installer_rejects_malformed_current_pointer_before_pruning() -> Result<()> {
     let tempdir = tempdir()?;
-    let installer = ArtifactInstaller::new(tempdir.path().join("resources"));
-    let adapter = RequiredPathAdapter::new("redis", &["bin/redis-server"])?;
-    let track = TrackName::new("7.2")?;
-    let current_archive = tempdir.path().join("7.2.5-pv1.tar.gz");
-    let next_archive = tempdir.path().join("7.2.6-pv1.tar.gz");
-    write_fixture_archive(
-        &current_archive,
-        &[("7.2.5-pv1/bin/redis-server", b"redis executable" as &[u8])],
-    )?;
-    write_fixture_archive(
-        &next_archive,
-        &[("7.2.6-pv1/bin/redis-server", b"redis executable" as &[u8])],
-    )?;
-    installer.install(
-        &adapter,
-        &track,
-        &redis_artifact_with_version("7.2.5-pv1")?,
-        &current_archive,
-    )?;
+    let first = install_redis(tempdir.path(), "7.2.5-pv1")?;
     let track_dir = tempdir.path().join("resources/redis/7.2");
-    let current_path = track_dir.join("current");
+    let current_path = first.current_path();
     fs_err::remove_file(&current_path)?;
-    symlink_dir("../outside-current", &current_path)?;
-
-    let result = installer.install(
-        &adapter,
-        &track,
-        &redis_artifact_with_version("7.2.6-pv1")?,
-        &next_archive,
-    );
-
+    fs_err::os::unix::fs::symlink("../outside-current", &current_path)?;
+    let error = install_redis(tempdir.path(), "7.2.6-pv1").unwrap_err();
     assert!(matches!(
-        result,
-        Err(ResourcesError::InvalidArtifactLayout { .. })
+        error.downcast_ref::<ResourcesError>(),
+        Some(ResourcesError::InvalidArtifactLayout { .. })
     ));
     assert_eq!(
         sorted_file_names(&track_dir.join("releases"))?,
@@ -366,77 +220,11 @@ fn artifact_installer_rejects_malformed_current_pointer_before_pruning() -> Resu
     Ok(())
 }
 
-struct RequiredPathAdapter {
-    resource_name: ResourceName,
-    required_paths: Vec<Utf8PathBuf>,
-}
-
-impl RequiredPathAdapter {
-    fn new(resource_name: &str, required_paths: &[&str]) -> Result<Self> {
-        Ok(Self {
-            resource_name: ResourceName::new(resource_name)?,
-            required_paths: required_paths.iter().map(Utf8PathBuf::from).collect(),
-        })
-    }
-}
-
-impl ResourceAdapter for RequiredPathAdapter {
-    fn resource_name(&self) -> &ResourceName {
-        &self.resource_name
-    }
-
-    fn validate_installation(&self, root: &Utf8Path) -> resources::Result<()> {
-        for required_path in &self.required_paths {
-            let candidate = root.join(required_path);
-            if !candidate.exists() {
-                return Err(ResourcesError::InvalidArtifactLayout {
-                    resource: self.resource_name.as_str().to_string(),
-                    reason: format!("missing required path `{required_path}`"),
-                });
-            }
-        }
-
-        Ok(())
-    }
-}
-
-fn redis_artifact() -> Result<ManifestArtifact> {
-    manifest_artifact("redis", "7.2", "7.2.5-pv1")
-}
-
-fn redis_artifact_with_version(version: &str) -> Result<ManifestArtifact> {
-    manifest_artifact("redis", "7.2", version)
-}
-
-fn manifest_artifact(
-    resource_name: &str,
-    track_name: &str,
-    version: &str,
-) -> Result<ManifestArtifact> {
-    let manifest = VALID_MANIFEST
-        .replace(
-            "\"name\": \"redis\"",
-            &format!("\"name\": \"{resource_name}\""),
-        )
-        .replace(
-            "\"default_track\": \"7.2\"",
-            &format!("\"default_track\": \"{track_name}\""),
-        )
-        .replace("\"name\": \"7.2\"", &format!("\"name\": \"{track_name}\""))
-        .replace("7.2.5-pv1", version);
-    let parsed = ArtifactManifest::parse(&manifest)?;
-    let resource = ResourceName::new(resource_name)?;
-    let track = TrackName::new(track_name)?;
-    let selected = parsed.select_latest(&resource, &track, TargetPlatform::new("darwin-arm64")?)?;
-
-    Ok(selected.artifact().clone())
-}
-
 fn install_summary(install: &ArtifactInstall, root: &Utf8Path) -> Result<(String, String, String)> {
     Ok((
         relative_path(root, install.release_path())?,
-        relative_path(root, install.current_path())?,
-        read_link(install.current_path())?,
+        relative_path(root, &install.current_path())?,
+        read_link(&install.current_path())?,
     ))
 }
 
@@ -553,48 +341,6 @@ fn set_dir_mode(path: &Utf8Path, mode: u32) -> Result<()> {
     Ok(())
 }
 
-fn remove_fixture_file(path: &Utf8Path) -> Result<()> {
-    fs_err::remove_file(path)?;
-
-    Ok(())
-}
-
-fn symlink_dir(target: &str, link: &Utf8Path) -> Result<()> {
-    fs_err::os::unix::fs::symlink(target, link)?;
-
-    Ok(())
-}
-
 fn read_link(path: &Utf8Path) -> Result<String> {
     Ok(fs_err::read_link(path)?.to_string_lossy().into_owned())
 }
-
-const VALID_MANIFEST: &str = r#"
-{
-  "schema_version": 1,
-  "minimum_pv_version": "0.1.0",
-  "resources": [
-    {
-      "name": "redis",
-      "default_track": "7.2",
-      "tracks": [
-        {
-          "name": "7.2",
-          "artifacts": [
-            {
-              "artifact_version": "7.2.5-pv1",
-              "upstream_version": "7.2.5",
-              "pv_build_revision": "1",
-              "platform": "darwin-arm64",
-              "url": "https://artifacts.example.test/redis-7.2.5-pv1-darwin-arm64.tar.gz",
-              "sha256": "87698b18df0047a6404165a79250f5728ecc25b65fed27077ed9dff23e1232a9",
-              "size": 22,
-              "published_at": "2026-05-26T14:30:00Z"
-            }
-          ]
-        }
-      ]
-    }
-  ]
-}
-"#;

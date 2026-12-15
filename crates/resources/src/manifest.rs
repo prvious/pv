@@ -2,10 +2,9 @@ use crate::error::{ResourcesError, Result};
 use crate::identity::{
     ArtifactVersion, PublishedAt, PvVersion, ResourceName, Sha256Digest, TrackName, TrackSelector,
 };
-use crate::php_extensions::{PhpExtensionLoadKind, PhpExtensionModule};
+use crate::php_extensions::{PhpExtensionLoadKind, PhpExtensionModule, extension_path};
 use crate::platform::{ArtifactPlatform, TargetPlatform};
 use crate::registry;
-use camino::Utf8PathBuf;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
@@ -878,37 +877,18 @@ pub(super) fn download_url(url: String) -> std::result::Result<String, String> {
 }
 
 fn php_extension_from_raw(raw: RawManifestPhpExtension) -> Result<PhpExtensionModule> {
-    let load_kind = match raw.load_kind.as_str() {
-        "extension" => PhpExtensionLoadKind::Extension,
-        "zend_extension" => PhpExtensionLoadKind::ZendExtension,
-        _ => {
-            return Err(ResourcesError::UnknownArtifactValue {
-                field: "php_extensions[].load_kind",
-                value: raw.load_kind,
-            });
-        }
-    };
-
-    validate_manifest_php_extension_name(&raw.name)?;
-    let relative_path = validate_manifest_php_extension_path(raw.path)?;
+    let load_kind = PhpExtensionLoadKind::parse(&raw.load_kind).ok_or(
+        ResourcesError::UnknownArtifactValue {
+            field: "php_extensions[].load_kind",
+            value: raw.load_kind,
+        },
+    )?;
+    let relative_path = extension_path(&raw.name, raw.path)
+        .map_err(|reason| ResourcesError::InvalidManifest { reason })?;
     Ok(PhpExtensionModule {
         name: raw.name,
         load_kind,
         relative_path,
-    })
-}
-
-fn validate_manifest_php_extension_name(name: &str) -> Result<()> {
-    let valid = !name.is_empty()
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-    if valid {
-        return Ok(());
-    }
-
-    Err(ResourcesError::InvalidManifest {
-        reason: format!("invalid PHP extension name `{name}`"),
     })
 }
 
@@ -923,24 +903,6 @@ fn validate_manifest_php_extension_duplicates(extensions: &[PhpExtensionModule])
     }
 
     Ok(())
-}
-
-fn validate_manifest_php_extension_path(path: String) -> Result<Utf8PathBuf> {
-    let path = Utf8PathBuf::from(path);
-    if path.as_str().is_empty()
-        || path.as_str().contains('\\')
-        || path.as_str().split('/').any(str::is_empty)
-        || path.is_absolute()
-        || path
-            .components()
-            .any(|component| matches!(component.as_str(), "." | ".."))
-    {
-        return Err(ResourcesError::InvalidManifest {
-            reason: format!("invalid PHP extension path `{path}`"),
-        });
-    }
-
-    Ok(path)
 }
 
 impl RevocationState {
