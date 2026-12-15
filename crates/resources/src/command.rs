@@ -1367,12 +1367,8 @@ fn validate_uninstall_eligibility(
     track: &TrackName,
     options: ManagedResourceUninstallOptions,
 ) -> ManagedResourceCommandResult<()> {
-    let Some(installed_track) = records
-        .iter()
-        .find(|record| {
-            record.resource_name == resource_name.as_str() && record.track == track.as_str()
-        })
-        .filter(|record| record.is_installed())
+    let Some(installed_track) =
+        ManagedResourceTrackRecord::installed(records, resource_name.as_str(), track.as_str())
     else {
         return Err(ManagedResourceCommandError::TrackNotInstalled {
             resource: resource_name.as_str().to_string(),

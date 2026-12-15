@@ -1042,9 +1042,13 @@ async fn project_link_skip_hooks_still_runs_discovered_first_setup_in_the_daemon
 
 async fn with_daemon<T>(paths: &PvPaths, run: impl Future<Output = Result<T>>) -> Result<T> {
     pv_fake::seed_dns_port(paths)?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), test_host()?)
-            .await?;
+    pv_fake::file_events::wait_for_file_events_before_now().await?;
+    let daemon = daemon::RunningDaemon::start_with_catalog(
+        paths.clone(),
+        daemon::HostIntegration::isolated(pv_fake::ports()?),
+        daemon::RuntimeCatalog::without_adapters()?,
+    )
+    .await?;
     match (run.await, daemon.shutdown().await) {
         (outcome, Ok(())) => outcome,
         (Ok(_), Err(error)) => Err(error.into()),
@@ -1715,19 +1719,4 @@ fn write_executable(path: &Utf8Path, contents: &str) -> Result<()> {
     fs_err::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
 
     Ok(())
-}
-
-/// The daemon's host for a test: two test ports for the Gateway instead of ports 80 and 443.
-fn test_host() -> Result<daemon::HostIntegration> {
-    let [http_port, https_port] = pv_fake::ports()?;
-
-    Ok(daemon::HostIntegration {
-        gateway_listeners: platform::GatewayListenerSource::Bind {
-            http_port,
-            https_port,
-        },
-        dns_repair: daemon::DnsRepair::Off,
-        #[cfg(target_os = "macos")]
-        openssl_ca: None,
-    })
 }

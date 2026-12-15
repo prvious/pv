@@ -227,9 +227,8 @@ async fn start_with_listeners(
 ) -> Result<ManagedProcess, DaemonError> {
     state::fs::ensure_layout(paths)?;
     let subject = monitor_subject(paths, &spec.metadata_path)?;
-    let stop = stop_policy(&spec.resource_name);
     // A monitor left by a cancelled start or an earlier daemon must not outlive its subject.
-    stop_subject(paths, &spec.metadata_path, stop.signal, stop.grace()).await?;
+    stop_subject(paths, &spec.metadata_path).await?;
     if let Some(track) = subject.strip_prefix("resources/postgres/") {
         let _reservation = MonitorReservation::acquire(paths, &subject)?;
         let data = paths.resource_data_dir("postgres", track);
@@ -255,7 +254,7 @@ async fn start_with_listeners(
             arguments: spec.arguments.clone(),
             private_environment: spec.private_environment.clone(),
             log_path: spec.log_path.clone(),
-            fallback_stop: stop,
+            fallback_stop: stop_policy(&subject),
             lifeline_fd: None,
         },
         listeners,
@@ -281,7 +280,7 @@ async fn start_with_listeners(
             paths,
             &process.subject,
             &process.instance,
-            stop,
+            None,
             structured_log::runtime_exited,
         )
         .await;
@@ -315,7 +314,7 @@ pub(crate) async fn stop_monitored_for_shutdown(
         paths,
         subject,
         &instance,
-        stop_policy(subject_resource_name(subject)),
+        None,
         structured_log::shutdown_runtime_exited,
     )
     .await?;
@@ -325,12 +324,7 @@ pub(crate) async fn stop_monitored_for_shutdown(
 /// Stops and releases whatever monitor `metadata_path`'s subject has, including one with no
 /// record beside it, one whose runtime has exited, and one that died. Returns whether there
 /// was one.
-pub async fn stop_subject(
-    paths: &PvPaths,
-    metadata_path: &Utf8Path,
-    signal: StopSignal,
-    grace_period: Duration,
-) -> Result<bool, DaemonError> {
+pub async fn stop_subject(paths: &PvPaths, metadata_path: &Utf8Path) -> Result<bool, DaemonError> {
     let subject = monitor_subject(paths, metadata_path)?;
     let blocked = |source| DaemonError::RuntimeReplacementBlocked {
         subject: subject.clone(),
@@ -352,7 +346,7 @@ pub async fn stop_subject(
         paths,
         &subject,
         &instance,
-        monitor_stop(signal, grace_period),
+        None,
         structured_log::runtime_exited,
     )
     .await
@@ -585,19 +579,11 @@ impl ManagedProcess {
     }
 
     pub async fn stop(self, grace_period: Duration) -> Result<(), DaemonError> {
-        self.stop_with(StopSignal::Terminate, grace_period).await
-    }
-
-    pub async fn stop_with(
-        self,
-        signal: StopSignal,
-        grace_period: Duration,
-    ) -> Result<(), DaemonError> {
         stop_monitored_runtime(
             &self.paths,
             &self.subject,
             &self.instance,
-            monitor_stop(signal, grace_period),
+            Some(grace_period),
             structured_log::runtime_exited,
         )
         .await
@@ -707,7 +693,7 @@ impl OwnedRuntime {
             &self.paths,
             &self.subject,
             &self.instance,
-            monitor_stop(StopSignal::Terminate, grace_period),
+            Some(grace_period),
             structured_log::runtime_exited,
         )
         .await
@@ -1067,22 +1053,14 @@ pub(crate) fn subject_resource_name(subject: &str) -> &str {
     }
 }
 
-/// How a runtime is stopped when nobody chooses otherwise: Postgres by its fast shutdown, and
-/// the Gateway and workers with less grace than the data stores.
-pub(crate) fn stop_policy(resource_name: &str) -> MonitorStop {
-    let (signal, grace_ms) = match resource_name {
+/// Recovery, replacement and shutdown all use the monitored subject's stop policy.
+fn stop_policy(subject: &str) -> MonitorStop {
+    let (signal, grace_ms) = match subject_resource_name(subject) {
         "postgres" => (StopSignal::Interrupt, 60_000),
         "caddy" | "frankenphp" => (StopSignal::Terminate, 1_000),
         _ => (StopSignal::Terminate, 10_000),
     };
     MonitorStop { signal, grace_ms }
-}
-
-fn monitor_stop(signal: StopSignal, grace_period: Duration) -> MonitorStop {
-    MonitorStop {
-        signal,
-        grace_ms: u64::try_from(grace_period.as_millis()).unwrap_or(u64::MAX),
-    }
 }
 
 /// Stops the runtime of `subject`'s monitor `instance`, logs how it exited, and releases the
@@ -1092,11 +1070,11 @@ async fn stop_monitored_runtime(
     paths: &PvPaths,
     subject: &str,
     instance: &str,
-    stop: MonitorStop,
+    grace_period: Option<Duration>,
     log_exit: fn(&PvPaths, &str, &str),
 ) -> Result<(), DaemonError> {
     let postgres = subject_resource_name(subject) == "postgres";
-    match stop_monitor_instance(paths, subject, instance, stop).await? {
+    match stop_monitor_instance(paths, subject, instance, grace_period).await? {
         MonitorStopped::Stopped(state) if postgres && state.exit != Some(MonitorExit::Code(0)) => {
             Err(DaemonError::RuntimeCleanupUnproven {
                 pid: state.runtime_pid,
@@ -1125,7 +1103,7 @@ async fn stop_monitored_runtime(
     }
 }
 
-pub(crate) enum MonitorStopped {
+enum MonitorStopped {
     /// The runtime exited and its whole process group is proven gone; the monitor awaits release.
     Stopped(MonitorState),
     /// The monitor could not be reached; it may have died.
@@ -1136,24 +1114,24 @@ pub(crate) enum MonitorStopped {
 
 /// Has `subject`'s monitor `instance` stop its runtime, allowing time for each shutdown stage.
 /// Cleanup that the monitor cannot prove keeps the monitor and its records, and fails.
-pub(crate) async fn stop_monitor_instance(
+async fn stop_monitor_instance(
     paths: &PvPaths,
     subject: &str,
     instance: &str,
-    stop: MonitorStop,
+    grace_period: Option<Duration>,
 ) -> Result<MonitorStopped, DaemonError> {
     if monitor::recorded_monitor_instance(paths, subject)?.as_deref() != Some(instance) {
         return Ok(MonitorStopped::Gone);
     }
-    let resource_name = subject_resource_name(subject);
-    let (stop, escalation_grace) = if resource_name == "postgres" {
-        // Send the fast shutdown grace with the request, including to surviving monitors.
-        (
-            stop_policy(resource_name),
-            POSTGRES_IMMEDIATE_SHUTDOWN_GRACE.duration(),
-        )
+    let mut stop = stop_policy(subject);
+    let escalation_grace = if subject_resource_name(subject) == "postgres" {
+        // Postgres always gets the full fast shutdown grace, even on a surviving monitor.
+        POSTGRES_IMMEDIATE_SHUTDOWN_GRACE.duration()
     } else {
-        (stop, Duration::ZERO)
+        if let Some(grace) = grace_period {
+            stop.grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+        }
+        Duration::ZERO
     };
     let monitor_stop = Limit::new(
         "monitor stop",

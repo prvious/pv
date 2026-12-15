@@ -5,19 +5,13 @@ expression: "(after_initial, after_switch_and_unlink)"
 (
     (
         [
-            ProjectManagedResourceRecord {
-                project_id: "<project_id>",
+            ResourceTrack {
                 resource_name: "mysql",
                 track: "8.0",
-                created_at: "<timestamp>",
-                updated_at: "<timestamp>",
             },
-            ProjectManagedResourceRecord {
-                project_id: "<project_id>",
+            ResourceTrack {
                 resource_name: "redis",
                 track: "7.2",
-                created_at: "<timestamp>",
-                updated_at: "<timestamp>",
             },
         ],
         [
@@ -49,12 +43,9 @@ expression: "(after_initial, after_switch_and_unlink)"
     ),
     (
         [
-            ProjectManagedResourceRecord {
-                project_id: "<project_id>",
+            ResourceTrack {
                 resource_name: "mysql",
                 track: "8.4",
-                created_at: "<timestamp>",
-                updated_at: "<timestamp>",
             },
         ],
         [

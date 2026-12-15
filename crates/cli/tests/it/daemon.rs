@@ -14,7 +14,7 @@ use std::time::Duration;
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::Utf8TempDir;
 use cli::Environment;
-use daemon::{DAEMON_EXIT_GRACE, ProcessSpec, StopSignal, supervisor};
+use daemon::{DAEMON_EXIT_GRACE, ProcessSpec, supervisor};
 use insta::assert_debug_snapshot;
 use platform::clock::{self, real};
 use platform::{DAEMON_REGISTRATION_LABEL, DaemonRegistrationConfig};
@@ -304,12 +304,7 @@ fn daemon_disable_stops_live_runtimes_without_a_plist_or_database() -> anyhow::R
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    assert!(runtime.block_on(supervisor::stop_subject(
-        &paths,
-        &retained_proof,
-        StopSignal::Terminate,
-        Duration::from_secs(1),
-    ))?);
+    assert!(runtime.block_on(supervisor::stop_subject(&paths, &retained_proof))?);
     stopped.cleanup()?;
     assert!(state::fs::path_entry_exists(&retained_proof)?);
     let mut watch = platform::ProcessExitWatch::new(fixtures[0].descendant_pid()?)?;

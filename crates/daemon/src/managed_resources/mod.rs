@@ -25,8 +25,8 @@ use platform::clock::{self, Deadline, Limit};
 use platform::loopback_tcp_port_available;
 use protocol::ManagedResourceUpdateCheck as ProtocolUpdateCheck;
 use resources::{
-    ManagedResourceCommandError, ManagedResourceCommands, ManifestPolicy, ResolvedInstall,
-    ResourceAdapter, TrackName,
+    ManagedResourceCommandError, ManagedResourceCommands, ManagedResourceUpdate, ManifestPolicy,
+    ResolvedInstall, ResourceAdapter, TrackName,
 };
 use state::{
     Database, EnvContextValues, JobDiagnosticSubject, ManagedResourceDesiredState,
@@ -38,8 +38,8 @@ use state::{
 use crate::jobs::{DaemonDownloadProgress, JobSuccess, ResourceRestartProgress};
 use crate::project_env::PlannedResource;
 use crate::supervisor::{
-    ManagedProcess, RUNTIME_READINESS_CONCURRENCY_LIMIT, StopSignal,
-    runtime_exited_before_readiness_error, stop_policy, wait_for_started_runtime_readiness,
+    ManagedProcess, RUNTIME_READINESS_CONCURRENCY_LIMIT, runtime_exited_before_readiness_error,
+    wait_for_started_runtime_readiness,
 };
 use crate::{DaemonError, ProcessSpec, ReadinessCheck, supervisor, wait_for_readiness};
 
@@ -57,7 +57,7 @@ const RESOURCE_START_ATTEMPTS: usize = 10;
 const RESERVED_RESOURCE_PORT_NAME: &str = "default";
 /// Nothing listens on loopback port 9, so a test daemon's manifest fetch fails at once. The
 /// compiled default is a `.test` host, which a Mac with PV installed resolves to its own Gateway.
-const OFFLINE_MANIFEST_URL: &str = "https://127.0.0.1:9/manifest.json";
+pub(crate) const OFFLINE_MANIFEST_URL: &str = "https://127.0.0.1:9/manifest.json";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ManagedResourceRuntimeContext {
@@ -70,6 +70,17 @@ pub(crate) struct ManagedResourceRuntimeContext {
 }
 
 impl ManagedResourceRuntimeContext {
+    fn from_track(paths: &PvPaths, record: &ManagedResourceTrackRecord) -> Option<Self> {
+        Some(Self {
+            artifact_path: record.current_artifact_path.clone()?,
+            data_dir: paths.resource_data_dir(&record.resource_name, &record.track),
+            resource_name: record.resource_name.clone(),
+            track: record.track.clone(),
+            ports: BTreeMap::new(),
+            env: record.env.clone(),
+        })
+    }
+
     fn required_port(&self, name: &str) -> Result<u16, DaemonError> {
         self.ports
             .get(name)
@@ -193,11 +204,6 @@ pub(crate) trait ManagedResourceRuntimeAdapter: Send + Sync {
         context: &ManagedResourceRuntimeContext,
     ) -> Result<ManagedResourceReadiness, DaemonError>;
 
-    /// The signal that starts this runtime's graceful shutdown whenever PV stops it.
-    fn stop_signal(&self) -> StopSignal {
-        StopSignal::Terminate
-    }
-
     fn resource_env(
         &self,
         context: &ManagedResourceRuntimeContext,
@@ -226,48 +232,18 @@ pub(crate) trait ManagedResourceRuntimeAdapter: Send + Sync {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ManagedResourceInstallOptions {
-    pub manifest_url: String,
-    pub target_platform: resources::TargetPlatform,
-}
-
-pub(crate) struct RuntimeCatalog {
+pub struct RuntimeCatalog {
     adapters: BTreeMap<&'static str, Box<dyn ManagedResourceRuntimeAdapter>>,
-    install_options: ManagedResourceInstallOptions,
+    manifest_url: String,
+    target_platform: resources::TargetPlatform,
     http_client: Arc<dyn resources::ResourceHttpClient + Send + Sync>,
 }
 
 #[derive(Debug)]
 pub(crate) struct ManagedResourceUpdateReport {
     pub installed_count: usize,
-    pub updated_count: usize,
-    update: resources::ManagedResourceUpdate,
-    failure: Option<DaemonError>,
-}
-
-impl ManagedResourceUpdateReport {
-    pub(crate) fn blocked_tracks(&self) -> &[String] {
-        &self.update.blocked_tracks
-    }
-
-    pub(crate) fn rollback_caddy(&self, paths: &PvPaths) -> Result<bool, DaemonError> {
-        self.update.rollback_caddy(paths).map_err(DaemonError::from)
-    }
-
-    pub(crate) fn into_result(self) -> Result<Self, DaemonError> {
-        let Some(source) = self.failure else {
-            return Ok(self);
-        };
-        if self.updated_count == 0 {
-            return Err(source);
-        }
-
-        Err(DaemonError::ManagedResourcePartialUpdateFailed {
-            update: self.update,
-            source: Box::new(source),
-        })
-    }
+    pub update: ManagedResourceUpdate,
+    pub failure: Option<DaemonError>,
 }
 
 impl RuntimeCatalog {
@@ -281,7 +257,8 @@ impl RuntimeCatalog {
             .with_adapter(postgres::PostgresRuntimeAdapter))
     }
 
-    pub(crate) fn without_adapters() -> Result<Self, DaemonError> {
+    /// An empty catalog whose artifact manifest is offline.
+    pub fn without_adapters() -> Result<Self, DaemonError> {
         Self::for_manifest(OFFLINE_MANIFEST_URL)
     }
 
@@ -289,16 +266,15 @@ impl RuntimeCatalog {
         Self::new(manifest_url, resources::UreqResourceHttpClient::default())
     }
 
-    pub(crate) fn new(
+    /// An empty catalog using the supplied manifest and HTTP client.
+    pub fn new(
         manifest_url: impl Into<String>,
         client: impl resources::ResourceHttpClient + Send + Sync + 'static,
     ) -> Result<Self, DaemonError> {
         Ok(Self {
             adapters: BTreeMap::new(),
-            install_options: ManagedResourceInstallOptions {
-                manifest_url: manifest_url.into(),
-                target_platform: resources::TargetPlatform::current()?,
-            },
+            manifest_url: manifest_url.into(),
+            target_platform: resources::TargetPlatform::current()?,
             http_client: Arc::new(client),
         })
     }
@@ -313,11 +289,7 @@ impl RuntimeCatalog {
     }
 
     fn commands(&self, paths: PvPaths) -> ManagedResourceCommands {
-        ManagedResourceCommands::new(
-            paths,
-            self.install_options.manifest_url.clone(),
-            self.install_options.target_platform,
-        )
+        ManagedResourceCommands::new(paths, self.manifest_url.clone(), self.target_platform)
     }
 
     fn adapter(&self, resource_name: &str) -> Option<&dyn ManagedResourceRuntimeAdapter> {
@@ -348,35 +320,24 @@ impl RuntimeCatalog {
         let Some(adapter) = self.adapter(&track.resource_name) else {
             return Ok(None);
         };
-        let Some(artifact_path) = track.current_artifact_path.clone() else {
+        let Some(mut context) = ManagedResourceRuntimeContext::from_track(paths, track) else {
             return Ok(None);
         };
-        let ports = PortAssignment::resource_ports(assignments, &track.resource_name, &track.track);
+        context.ports =
+            PortAssignment::resource_ports(assignments, &track.resource_name, &track.track);
         if adapter
             .port_specs()
             .iter()
-            .any(|(name, _)| !ports.contains_key(*name))
+            .any(|(name, _)| !context.ports.contains_key(*name))
         {
             return Ok(None);
         }
-        let context = ManagedResourceRuntimeContext {
-            resource_name: track.resource_name.clone(),
-            track: track.track.clone(),
-            artifact_path,
-            data_dir: paths.resource_data_dir(&track.resource_name, &track.track),
-            ports,
-            env: track.env.clone(),
-        };
-
         adapter.readiness(&context).map(Some)
     }
 
     fn artifact_adapter(&self, name: &str) -> Result<ResourceAdapter, DaemonError> {
         self.require_adapter(name)?;
-        Ok(ResourceAdapter::for_target(
-            name,
-            self.install_options.target_platform,
-        )?)
+        Ok(ResourceAdapter::for_target(name, self.target_platform)?)
     }
 }
 
@@ -412,11 +373,9 @@ pub(crate) async fn reconcile_persisted_resource_track(
     let mut database = Database::open(paths)?;
 
     if projects.is_empty() {
-        let track_record = database
-            .managed_resource_tracks()?
-            .into_iter()
-            .find(|record| record.resource_name == resource_name && record.track == track);
-        if let Some(track_record) = track_record {
+        let records = database.managed_resource_tracks()?;
+        if let Some(track_record) = ManagedResourceTrackRecord::find(&records, resource_name, track)
+        {
             if track_record.usage_count > 0 {
                 return Err(DaemonError::UnexpectedProtocolResponse {
                     reason: format!(
@@ -424,9 +383,8 @@ pub(crate) async fn reconcile_persisted_resource_track(
                     ),
                 });
             }
-            if let Some(adapter) = catalog.adapter(resource_name) {
-                stop_resource_runtime(paths, &mut database, &track_record, adapter.stop_signal())
-                    .await?;
+            if catalog.has_adapter(resource_name) {
+                stop_resource_runtime(paths, &mut database, track_record).await?;
             }
         }
 
@@ -444,11 +402,10 @@ pub(crate) async fn reconcile_persisted_resource_track(
         )
         .await?;
 
-        reconcile_resource_track(paths, &mut database, catalog, &resource).await?;
-
-        if let Some(adapter) = catalog.adapter(resource_name) {
-            let runtime_context =
-                persisted_resource_runtime_context(paths, &mut database, adapter, &resource)?;
+        if let Some(runtime_context) =
+            reconcile_resource_track(paths, &mut database, catalog, &resource).await?
+        {
+            let adapter = catalog.require_adapter(resource_name)?;
             for project in projects {
                 let allocations = database
                     .resource_allocations(&project.id, resource_name)?
@@ -534,49 +491,19 @@ fn record_allocation_reconciliation_failure(
     error
 }
 
-/// Builds the runtime context for persisted allocation reconciliation.
-fn persisted_resource_runtime_context(
-    paths: &PvPaths,
-    database: &mut Database,
-    adapter: &dyn ManagedResourceRuntimeAdapter,
-    resource: &ResourceTrack,
-) -> Result<ManagedResourceRuntimeContext, DaemonError> {
-    let track = database.managed_resource_track(&resource.resource_name, &resource.track)?;
-    let Some(artifact_path) = track.current_artifact_path else {
-        return Err(DaemonError::ManagedResourceArtifactMissing {
-            resource: resource.resource_name.clone(),
-            track: resource.track.clone(),
-        });
-    };
-    let ports = assign_named_ports(database, adapter, &resource.resource_name, &resource.track)?;
-
-    Ok(ManagedResourceRuntimeContext {
-        resource_name: resource.resource_name.clone(),
-        track: resource.track.clone(),
-        artifact_path,
-        data_dir: paths.resource_data_dir(&resource.resource_name, &resource.track),
-        ports,
-        env: track.env,
-    })
-}
-
 pub(crate) fn require_resource_restart_eligible(
     paths: &PvPaths,
     database: &Database,
     resource_name: &str,
     track: &str,
-) -> Result<(), DaemonError> {
-    match installed_track(database, resource_name, track) {
-        Ok(Some(record)) if record.installed_version.is_some() => {}
-        Ok(_) | Err(DaemonError::ManagedResourceTrackRemoved { .. }) => {
-            return Err(ManagedResourceCommandError::TrackNotInstalled {
-                resource: resource_name.to_owned(),
-                track: track.to_owned(),
-            }
-            .into());
-        }
-        Err(error) => return Err(error),
-    }
+) -> Result<ManagedResourceRuntimeContext, DaemonError> {
+    let records = database.managed_resource_tracks()?;
+    let context = ManagedResourceTrackRecord::installed(&records, resource_name, track)
+        .and_then(|record| ManagedResourceRuntimeContext::from_track(paths, record))
+        .ok_or_else(|| ManagedResourceCommandError::TrackNotInstalled {
+            resource: resource_name.to_owned(),
+            track: track.to_owned(),
+        })?;
     let metadata_path = paths.resource_runtime_metadata(resource_name, track);
     if supervisor::adopt_recorded(paths, &metadata_path)?.is_none() {
         return Err(DaemonError::ManagedResourceNotRunning {
@@ -584,7 +511,7 @@ pub(crate) fn require_resource_restart_eligible(
             track: track.to_owned(),
         });
     }
-    Ok(())
+    Ok(context)
 }
 
 pub(crate) async fn restart_running_resource(
@@ -598,30 +525,31 @@ pub(crate) async fn restart_running_resource(
     let mut database = Database::open(paths)?;
     let resource = ResourceTrack::new(resource_name, track);
     let runtime_subject = runtime_subject(&resource);
-    let skipped = match require_resource_restart_eligible(paths, &database, resource_name, track) {
-        Ok(()) => None,
-        Err(DaemonError::ManagedResourceCommand(
-            ManagedResourceCommandError::TrackNotInstalled { .. },
-        )) => Some("installed"),
-        Err(DaemonError::ManagedResourceNotRunning { .. })
-            if database.runtime_observed_states()?.iter().any(|state| {
-                state.subject == runtime_subject && state.status == RuntimeObservedStatus::Stopped
-            }) =>
-        {
-            Some("running")
-        }
-        Err(error) => return Err(error),
-    };
-    if let Some(state) = skipped {
-        return Ok(JobSuccess::skipped_resource_restart(
+    let skipped = |state| {
+        Ok(JobSuccess::skipped_resource_restart(
             resource_name,
             track,
             state,
-        ));
-    }
-
+        ))
+    };
+    let mut context =
+        match require_resource_restart_eligible(paths, &database, resource_name, track) {
+            Ok(context) => context,
+            Err(DaemonError::ManagedResourceCommand(
+                ManagedResourceCommandError::TrackNotInstalled { .. },
+            )) => return skipped("installed"),
+            Err(DaemonError::ManagedResourceNotRunning { .. })
+                if database.runtime_observed_states()?.iter().any(|state| {
+                    state.subject == runtime_subject
+                        && state.status == RuntimeObservedStatus::Stopped
+                }) =>
+            {
+                return skipped("running");
+            }
+            Err(error) => return Err(error),
+        };
     let metadata_path = paths.resource_runtime_metadata(resource_name, track);
-    let context = persisted_resource_runtime_context(paths, &mut database, adapter, &resource)?;
+    context.ports = assign_named_ports(&mut database, adapter, resource_name, track)?;
     let spec = adapter.build_process_spec(paths, &context)?;
     let readiness = adapter.readiness(&context)?;
     adapter.prepare_runtime(paths, &context).await?;
@@ -636,9 +564,8 @@ pub(crate) async fn restart_running_resource(
     progress
         .log(format!("Stopping {resource_name} track {track}"))
         .await;
-    let stopped = stop_policy(resource_name);
     let result = async {
-        supervisor::stop_subject(paths, &metadata_path, stopped.signal, stopped.grace()).await?;
+        supervisor::stop_subject(paths, &metadata_path).await?;
         progress
             .log(format!(
                 "Starting {resource_name} track {track} and waiting for readiness"
@@ -646,9 +573,7 @@ pub(crate) async fn restart_running_resource(
             .await;
         async {
             // The restart prepared the config before stopping so Postgres could validate it.
-            let runtime =
-                start_or_adopt_runtime(paths, spec, stopped.signal, readiness, async { Ok(()) })
-                    .await?;
+            let runtime = start_or_adopt_runtime(paths, spec, readiness, async { Ok(()) }).await?;
             runtime.wait().await
         }
         .await
@@ -715,7 +640,7 @@ pub(crate) async fn update_installed_with_progress(
         );
         let (update, failure) = match update_result {
             Ok(update) => (update, None),
-            Err(resources::ManagedResourceCommandError::PartialUpdate { source, update }) => {
+            Err(ManagedResourceCommandError::PartialUpdate { source, update }) => {
                 (update, Some((*source).into()))
             }
             Err(error) => return Err(error.into()),
@@ -723,7 +648,6 @@ pub(crate) async fn update_installed_with_progress(
 
         Ok(ManagedResourceUpdateReport {
             installed_count,
-            updated_count: update.installs.len(),
             update,
             failure,
         })
@@ -737,12 +661,7 @@ fn update_artifact_adapters(catalog: &RuntimeCatalog) -> Result<Vec<ResourceAdap
         .keys()
         .copied()
         .chain(["caddy"])
-        .map(|name| {
-            Ok(ResourceAdapter::for_target(
-                name,
-                catalog.install_options.target_platform,
-            )?)
-        })
+        .map(|name| Ok(ResourceAdapter::for_target(name, catalog.target_platform)?))
         .collect()
 }
 
@@ -855,15 +774,14 @@ async fn clean_up_track(
         }
         return Ok(());
     }
-    match installed_track(database, &resource.resource_name, &resource.track) {
-        Ok(Some(_)) => {}
-        Ok(None) | Err(DaemonError::ManagedResourceTrackRemoved { .. }) => {
-            return Err(DaemonError::CleanupTrackNotInstalled {
-                resource: resource.resource_name.clone(),
-                track: resource.track.clone(),
-            });
-        }
-        Err(error) => return Err(error),
+    let records = database.managed_resource_tracks()?;
+    if !ManagedResourceTrackRecord::find(&records, &resource.resource_name, &resource.track)
+        .is_some_and(ManagedResourceTrackRecord::has_desired_artifact)
+    {
+        return Err(DaemonError::CleanupTrackNotInstalled {
+            resource: resource.resource_name.clone(),
+            track: resource.track.clone(),
+        });
     }
     let Some(adapter) = catalog.adapter(&resource.resource_name) else {
         return Err(resources::ResourcesError::UnsupportedResourceAllocation {
@@ -872,8 +790,9 @@ async fn clean_up_track(
         .into());
     };
 
-    reconcile_resource_track(paths, database, catalog, resource).await?;
-    let context = persisted_resource_runtime_context(paths, database, adapter, resource)?;
+    let context = reconcile_resource_track(paths, database, catalog, resource)
+        .await?
+        .expect("only resources without a runtime adapter skip preparation");
 
     for cleanup in cleanups {
         match adapter
@@ -1027,11 +946,8 @@ fn missing_resource_installs(
 
     let installed_tracks = records
         .iter()
-        .filter(|record| {
-            record.desired_state == ManagedResourceDesiredState::Installed
-                && record.current_artifact_path.is_some()
-        })
-        .map(|record| ResourceTrack::new(record.resource_name.clone(), record.track.clone()))
+        .filter(|record| record.has_desired_artifact())
+        .map(|record| ResourceTrack::new(&record.resource_name, &record.track))
         .collect::<BTreeSet<_>>();
     for requested in demanded_tracks.difference(&installed_tracks) {
         let ResourceTrack {
@@ -1226,20 +1142,23 @@ fn resolve_desired_resource_install<'a>(
     }
 }
 
+// Allocation work in this job must use the artifact, ports and credentials that just
+// passed readiness. Only a resource without a runtime adapter can skip preparation.
 async fn reconcile_resource_track(
     paths: &PvPaths,
     database: &mut Database,
     catalog: &RuntimeCatalog,
     resource: &ResourceTrack,
-) -> Result<(), DaemonError> {
+) -> Result<Option<ManagedResourceRuntimeContext>, DaemonError> {
     let Some(readiness) = prepare_resource_track(paths, database, catalog, resource, Vec::new())
         .await
         .map_err(|error| record_resource_runtime_failure(database, resource, error))?
     else {
-        return Ok(());
+        return Ok(None);
     };
     finish_resource_track(paths, database, catalog, readiness.await)
         .await
+        .map(Some)
         .map_err(|error| record_resource_runtime_failure(database, resource, error))
 }
 
@@ -1333,8 +1252,11 @@ async fn prepare_resource_track(
     resource: &ResourceTrack,
     allocations: Vec<ResourceAllocationRecord>,
 ) -> Result<Option<impl Future<Output = CompletedResourceRuntime> + use<>>, DaemonError> {
+    let records = database.managed_resource_tracks()?;
     let Some(adapter) = catalog.adapter(&resource.resource_name) else {
-        if unsupported_resource_has_seeded_env_context(database, resource)? {
+        if ManagedResourceTrackRecord::find(&records, &resource.resource_name, &resource.track)
+            .is_some_and(|record| !record.env.is_empty())
+        {
             return Ok(None);
         }
 
@@ -1343,11 +1265,8 @@ async fn prepare_resource_track(
         });
     };
     // The Resources phase installs every artifact, so a missing one here is a failure.
-    let Some(ManagedResourceTrackRecord {
-        current_artifact_path: Some(artifact_path),
-        env,
-        ..
-    }) = installed_track(database, &resource.resource_name, &resource.track)?
+    let Some(base) = artifact_track(&records, &resource.resource_name, &resource.track)?
+        .and_then(|track| ManagedResourceRuntimeContext::from_track(paths, track))
     else {
         return Err(DaemonError::ManagedResourceArtifactMissing {
             resource: resource.resource_name.clone(),
@@ -1360,8 +1279,7 @@ async fn prepare_resource_track(
         attempt += 1;
         let ports =
             assign_named_ports(database, adapter, &resource.resource_name, &resource.track)?;
-        if ports_occupied_without_recorded_runtime(paths, resource, &ports, adapter.stop_signal())
-            .await?
+        if ports_occupied_without_recorded_runtime(paths, resource, &ports).await?
             && attempt < RESOURCE_START_ATTEMPTS
         {
             cleanup_resource_runtime(paths, database, &resource.resource_name, &resource.track)?;
@@ -1369,12 +1287,8 @@ async fn prepare_resource_track(
             continue;
         }
         let mut context = ManagedResourceRuntimeContext {
-            resource_name: resource.resource_name.clone(),
-            track: resource.track.clone(),
-            artifact_path: artifact_path.clone(),
-            data_dir: paths.resource_data_dir(&resource.resource_name, &resource.track),
             ports,
-            env: env.clone(),
+            ..base.clone()
         };
         context.env = adapter.resource_env(&context)?;
         database.record_managed_resource_track_env_context(
@@ -1387,7 +1301,6 @@ async fn prepare_resource_track(
         match start_or_adopt_runtime(
             paths,
             spec,
-            adapter.stop_signal(),
             readiness,
             adapter.prepare_runtime(paths, &context),
         )
@@ -1429,33 +1342,32 @@ async fn finish_resource_track(
     database: &mut Database,
     catalog: &RuntimeCatalog,
     completed: CompletedResourceRuntime,
-) -> Result<(), DaemonError> {
-    completed.readiness.map_err(|error| {
-        runtime_start_error(
-            paths,
-            &completed.context.resource_name,
-            &completed.context.track,
-            error,
-        )
+) -> Result<ManagedResourceRuntimeContext, DaemonError> {
+    let CompletedResourceRuntime {
+        context,
+        allocations,
+        readiness,
+    } = completed;
+    readiness.map_err(|error| {
+        runtime_start_error(paths, &context.resource_name, &context.track, error)
     })?;
-    let adapter = catalog.require_adapter(&completed.context.resource_name)?;
+    let adapter = catalog.require_adapter(&context.resource_name)?;
     if let Err(error) = adapter
-        .reconcile_allocations(paths, database, &completed.context, &completed.allocations)
+        .reconcile_allocations(paths, database, &context, &allocations)
         .await
     {
         return Err(record_allocation_reconciliation_failure(
             database,
-            &completed.allocations,
+            &allocations,
             error,
         ));
     }
     database.record_runtime_observed_snapshot(
-        RuntimeSubject::resource(completed.context.resource_name, completed.context.track),
+        RuntimeSubject::resource(&context.resource_name, &context.track),
         RuntimeObservedStatus::Running,
         Some("Managed Resource runtime is ready"),
     )?;
-
-    Ok(())
+    Ok(context)
 }
 
 fn runtime_start_error(
@@ -1500,64 +1412,20 @@ fn runtime_subject(resource: &ResourceTrack) -> RuntimeSubject {
     RuntimeSubject::resource(resource.resource_name.clone(), resource.track.clone())
 }
 
-fn unsupported_resource_has_seeded_env_context(
-    database: &Database,
-    resource: &ResourceTrack,
-) -> Result<bool, DaemonError> {
-    let has_context = database
-        .managed_resource_tracks()?
-        .into_iter()
-        .any(|track| {
-            track.resource_name == resource.resource_name
-                && track.track == resource.track
-                && !track.env.is_empty()
-        });
-
-    Ok(has_context)
-}
-
-pub(crate) fn installed_track(
-    database: &Database,
+/// A missing release can be installed. Explicit removal must survive project demand.
+pub(crate) fn artifact_track<'a>(
+    records: &'a [ManagedResourceTrackRecord],
     resource_name: &str,
     track: &str,
-) -> Result<Option<ManagedResourceTrackRecord>, DaemonError> {
-    let Some(record) = database
-        .managed_resource_tracks()?
-        .into_iter()
-        .find(|record| record.resource_name == resource_name && record.track == track)
-    else {
-        return Ok(None);
-    };
-
-    if record.desired_state == ManagedResourceDesiredState::Removed {
+) -> Result<Option<&'a ManagedResourceTrackRecord>, DaemonError> {
+    let record = ManagedResourceTrackRecord::find(records, resource_name, track);
+    if record.is_some_and(|record| record.desired_state == ManagedResourceDesiredState::Removed) {
         return Err(DaemonError::ManagedResourceTrackRemoved {
-            resource: resource_name.to_string(),
-            track: track.to_string(),
+            resource: resource_name.to_owned(),
+            track: track.to_owned(),
         });
     }
-    if record.current_artifact_path.is_none() {
-        return Ok(None);
-    }
-
-    Ok(Some(record))
-}
-
-/// Requires both sides of an installed PHP pair. The Resources phase owns every install, so an
-/// apply that follows one only reports a pair it did not provide.
-pub(crate) fn ensure_installed_php_pair(
-    database: &Database,
-    track: &str,
-) -> Result<(), DaemonError> {
-    for resource_name in ["php", "frankenphp"] {
-        if installed_track(database, resource_name, track)?.is_none() {
-            return Err(DaemonError::ManagedResourceArtifactMissing {
-                resource: resource_name.to_owned(),
-                track: track.to_owned(),
-            });
-        }
-    }
-
-    Ok(())
+    Ok(record.filter(|record| record.current_artifact_path.is_some()))
 }
 
 fn assign_named_ports(
@@ -1597,7 +1465,6 @@ async fn ports_occupied_without_recorded_runtime(
     paths: &PvPaths,
     resource: &ResourceTrack,
     ports: &BTreeMap<String, u16>,
-    stop_signal: StopSignal,
 ) -> Result<bool, DaemonError> {
     if ports
         .values()
@@ -1611,13 +1478,7 @@ async fn ports_occupied_without_recorded_runtime(
     }
     // The listener may belong to a runtime whose monitor died. Recover it before treating the
     // port as foreign and discarding PV's records.
-    supervisor::stop_subject(
-        paths,
-        &metadata_path,
-        stop_signal,
-        RESOURCE_STOP_GRACE_PERIOD,
-    )
-    .await?;
+    supervisor::stop_subject(paths, &metadata_path).await?;
 
     Ok(ports
         .values()
@@ -1627,7 +1488,6 @@ async fn ports_occupied_without_recorded_runtime(
 async fn start_or_adopt_runtime(
     paths: &PvPaths,
     spec: ProcessSpec,
-    stop_signal: StopSignal,
     readiness: ManagedResourceReadiness,
     prepare: impl Future<Output = Result<(), DaemonError>>,
 ) -> Result<PendingManagedResourceReadiness, DaemonError> {
@@ -1635,14 +1495,7 @@ async fn start_or_adopt_runtime(
         None
     } else {
         // Whatever monitor the subject still has, including one a cancelled start left with no record.
-        if supervisor::stop_subject(
-            paths,
-            &spec.metadata_path,
-            stop_signal,
-            RESOURCE_STOP_GRACE_PERIOD,
-        )
-        .await?
-        {
+        if supervisor::stop_subject(paths, &spec.metadata_path).await? {
             state::fs::remove_file_if_exists(&spec.metadata_path)?;
         } else if let ManagedResourceReadiness::TcpHttp(check) = &readiness
             && supervisor::probe_readiness_once(check).await.is_ok()
@@ -1656,7 +1509,6 @@ async fn start_or_adopt_runtime(
 
     Ok(PendingManagedResourceReadiness {
         spec,
-        stop_signal,
         readiness,
         process,
     })
@@ -1664,7 +1516,6 @@ async fn start_or_adopt_runtime(
 
 struct PendingManagedResourceReadiness {
     spec: ProcessSpec,
-    stop_signal: StopSignal,
     readiness: ManagedResourceReadiness,
     process: Option<ManagedProcess>,
 }
@@ -1692,9 +1543,7 @@ impl PendingManagedResourceReadiness {
             }
         };
         // Release the monitor even when the process has already exited.
-        process
-            .stop_with(self.stop_signal, RESOURCE_STOP_GRACE_PERIOD)
-            .await?;
+        process.stop(RESOURCE_STOP_GRACE_PERIOD).await?;
         cleanup_started_runtime_files(&self.spec)?;
         Err(error)
     }
@@ -1738,9 +1587,9 @@ async fn stop_undemanded_catalog_runtimes(
     let tracks = database.managed_resource_tracks()?;
 
     for track in tracks {
-        let Some(adapter) = catalog.adapter(&track.resource_name) else {
+        if !catalog.has_adapter(&track.resource_name) {
             continue;
-        };
+        }
         let prune_postgres_config = track.resource_name == "postgres"
             && track.desired_state == ManagedResourceDesiredState::Removed
             && track.removal_prune;
@@ -1760,7 +1609,7 @@ async fn stop_undemanded_catalog_runtimes(
         {
             resources::ensure_postgres_user_config(paths, &track.track)?;
         }
-        stop_resource_runtime(paths, database, &track, adapter.stop_signal()).await?;
+        stop_resource_runtime(paths, database, &track).await?;
         if prune_postgres_config {
             state::fs::remove_file_if_exists(&resources::postgres_user_config(
                 paths,
@@ -1776,13 +1625,10 @@ async fn stop_resource_runtime(
     paths: &PvPaths,
     database: &mut Database,
     track: &ManagedResourceTrackRecord,
-    stop_signal: StopSignal,
 ) -> Result<(), DaemonError> {
     supervisor::stop_subject(
         paths,
         &paths.resource_runtime_metadata(&track.resource_name, &track.track),
-        stop_signal,
-        RESOURCE_STOP_GRACE_PERIOD,
     )
     .await?;
     database.record_runtime_observed_snapshot(
@@ -1818,17 +1664,4 @@ fn release_resource_track_ports(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-#[doc(hidden)]
-pub(crate) fn rustfs_runtime_catalog(manifest_url: &str) -> Result<RuntimeCatalog, DaemonError> {
-    Ok(RuntimeCatalog::for_manifest(manifest_url)?
-        .with_adapter(rustfs::RustfsRuntimeAdapter::DEFAULT))
-}
-
-#[cfg(test)]
-#[doc(hidden)]
-pub(crate) fn postgres_runtime_catalog(manifest_url: &str) -> Result<RuntimeCatalog, DaemonError> {
-    Ok(RuntimeCatalog::for_manifest(manifest_url)?.with_adapter(postgres::PostgresRuntimeAdapter))
 }

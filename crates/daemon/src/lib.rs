@@ -31,7 +31,6 @@ use std::future::Future;
 use std::io;
 use std::sync::Arc;
 
-use managed_resources::RuntimeCatalog;
 use serde::Serialize;
 use state::{Database, PvPaths, StateError};
 use tokio::runtime::Runtime;
@@ -57,6 +56,7 @@ pub use host::{
     DnsRepair, GatewayListenerHolder, HostIntegration, gateway_failure_is_port_conflict,
 };
 pub use jobs::JobSuccess;
+pub use managed_resources::RuntimeCatalog;
 pub use monitor::{
     LiveRuntime, MONITOR_GATE_COMMAND, MONITOR_RUN_COMMAND, MonitorCleanup, MonitorErrorKind,
     MonitorExit, MonitorHooks, MonitorPause, MonitorStart, MonitorState, MonitorStop, live_runtime,
@@ -96,40 +96,21 @@ pub struct RunningDaemon {
 
 impl RunningDaemon {
     pub async fn start(paths: PvPaths, host: HostIntegration) -> Result<Self, DaemonError> {
-        Self::start_with_runtime_catalog(paths, host, RuntimeCatalog::production()?).await
+        Self::start_with_catalog(paths, host, RuntimeCatalog::production()?).await
     }
 
-    #[doc(hidden)]
-    pub async fn start_without_managed_resource_adapters(
-        paths: PvPaths,
-        host: HostIntegration,
-    ) -> Result<Self, DaemonError> {
-        Self::start_with_runtime_catalog(paths, host, RuntimeCatalog::without_adapters()?).await
-    }
-
-    #[doc(hidden)]
-    pub async fn start_without_managed_resource_adapters_with_manifest_client(
-        paths: PvPaths,
-        host: HostIntegration,
-        manifest_url: impl Into<String>,
-        client: impl resources::ResourceHttpClient + Send + Sync + 'static,
-    ) -> Result<Self, DaemonError> {
-        Self::start_with_runtime_catalog(paths, host, RuntimeCatalog::new(manifest_url, client)?)
-            .await
-    }
-
-    async fn start_with_runtime_catalog(
+    pub async fn start_with_catalog(
         paths: PvPaths,
         host: HostIntegration,
         runtime_catalog: RuntimeCatalog,
     ) -> Result<Self, DaemonError> {
         let _runtime_lifecycle_lock = state::RuntimeLifecycleLock::acquire_shared(&paths)?;
-        Self::start_with_runtime_catalog_inner(paths.clone(), host, runtime_catalog)
+        Self::launch(paths.clone(), host, runtime_catalog)
             .await
             .inspect_err(|error| write_startup_failure_marker(&paths, error))
     }
 
-    async fn start_with_runtime_catalog_inner(
+    async fn launch(
         paths: PvPaths,
         host: HostIntegration,
         runtime_catalog: RuntimeCatalog,
@@ -356,7 +337,7 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::{
-        DaemonError, RunningDaemon, build_runtime, publish_started_daemon,
+        DaemonError, RunningDaemon, RuntimeCatalog, build_runtime, publish_started_daemon,
         startup_error_after_endpoint_cleanup, wait_for_shutdown,
     };
 
@@ -541,9 +522,12 @@ mod tests {
     async fn daemon_start_and_shutdown_write_structured_daemon_log() -> anyhow::Result<()> {
         let (_tempdir, paths) = test_home()?;
         pv_fake::seed_dns_port(&paths)?;
-        let daemon =
-            RunningDaemon::start_without_managed_resource_adapters(paths.clone(), test_host()?)
-                .await?;
+        let daemon = RunningDaemon::start_with_catalog(
+            paths.clone(),
+            test_host()?,
+            RuntimeCatalog::without_adapters()?,
+        )
+        .await?;
 
         daemon.shutdown().await?;
 

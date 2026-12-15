@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use daemon::{HostIntegration, RunningDaemon};
+use daemon::{HostIntegration, RunningDaemon, RuntimeCatalog};
 use platform::clock::{self, real};
 use pv_fake::{FakeSettings, InstalledFake, Persona};
 use serde_json::{Value, json};
@@ -43,7 +43,10 @@ pub(super) async fn start_without_adapters(
 ) -> Result<RunningDaemon> {
     pv_fake::seed_dns_port(paths)?;
     crate::file_events::wait_for_file_events_before_now().await?;
-    Ok(RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?)
+    Ok(
+        RunningDaemon::start_with_catalog(paths.clone(), host, RuntimeCatalog::without_adapters()?)
+            .await?,
+    )
 }
 
 pub(super) fn propagate_after_cleanup<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {

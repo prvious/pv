@@ -62,12 +62,9 @@ expression: snapshot
         "# >>> PV MANAGED\nDATABASE_URL=postgres://root:secret@127.0.0.1:3306/acme_test_app_db\nDB_DATABASE=acme_test_app_db\nDB_HOST=127.0.0.1\nDB_PORT=3306\nDB_USERNAME=root\n# <<< PV MANAGED\n",
     ),
     [
-        ProjectManagedResourceRecord {
-            project_id: "<project_id>",
+        ResourceTrack {
             resource_name: "postgres",
             track: "8.0",
-            created_at: "<timestamp>",
-            updated_at: "<timestamp>",
         },
     ],
     [

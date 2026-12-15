@@ -315,12 +315,25 @@ pub struct ManagedResourceTrackRecord {
 }
 
 impl ManagedResourceTrackRecord {
+    pub fn find<'a>(tracks: &'a [Self], resource_name: &str, track: &str) -> Option<&'a Self> {
+        tracks
+            .iter()
+            .find(|record| record.resource_name == resource_name && record.track == track)
+    }
+
+    pub fn has_desired_artifact(&self) -> bool {
+        self.desired_state == ManagedResourceDesiredState::Installed
+            && self.current_artifact_path.is_some()
+    }
+
+    pub fn installed<'a>(tracks: &'a [Self], resource_name: &str, track: &str) -> Option<&'a Self> {
+        Self::find(tracks, resource_name, track).filter(|record| record.is_installed())
+    }
+
     /// The database records both the version and release of an installed track.
     /// Callers still validate the files before launching the executable.
     pub fn is_installed(&self) -> bool {
-        self.desired_state == ManagedResourceDesiredState::Installed
-            && self.installed_version.is_some()
-            && self.current_artifact_path.is_some()
+        self.has_desired_artifact() && self.installed_version.is_some()
     }
 }
 
@@ -329,11 +342,7 @@ pub fn installed_release<'a>(
     resource_name: &str,
     track: &str,
 ) -> Option<&'a Utf8Path> {
-    tracks
-        .iter()
-        .find(|record| {
-            record.resource_name == resource_name && record.track == track && record.is_installed()
-        })?
+    ManagedResourceTrackRecord::installed(tracks, resource_name, track)?
         .current_artifact_path
         .as_deref()
 }
@@ -490,8 +499,9 @@ pub struct ProjectReconciliationStateInput {
     pub env_warnings: Vec<ProjectEnvObservedWarningInput>,
 }
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct ResourceTrack {
+    #[serde(rename = "resource")]
     pub resource_name: String,
     pub track: String,
 }
@@ -509,15 +519,6 @@ impl ResourceTrack {
             track: track.into(),
         }
     }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ProjectManagedResourceRecord {
-    pub project_id: String,
-    pub resource_name: String,
-    pub track: String,
-    pub created_at: String,
-    pub updated_at: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1571,7 +1572,7 @@ impl Database {
         &mut self,
         project_id: &str,
         requirements: impl IntoIterator<Item = &'a ResourceTrack>,
-    ) -> Result<Vec<ProjectManagedResourceRecord>, StateError> {
+    ) -> Result<Vec<ResourceTrack>, StateError> {
         let requirements = requirements.into_iter().collect::<Vec<_>>();
         let mut desired_resources = BTreeSet::new();
         for requirement in &requirements {
@@ -1626,7 +1627,7 @@ impl Database {
     pub fn project_managed_resources(
         &self,
         project_id: &str,
-    ) -> Result<Vec<ProjectManagedResourceRecord>, StateError> {
+    ) -> Result<Vec<ResourceTrack>, StateError> {
         project_managed_resources_in_connection(&self.connection, project_id)
     }
 
@@ -3091,7 +3092,7 @@ fn write_track_install(
 fn project_managed_resources_in_connection(
     connection: &Connection,
     project_id: &str,
-) -> Result<Vec<ProjectManagedResourceRecord>, StateError> {
+) -> Result<Vec<ResourceTrack>, StateError> {
     let mut statement = connection.prepare(
         "SELECT project_id, resource_name, track, created_at, updated_at
         FROM project_managed_resources
@@ -3767,19 +3768,18 @@ fn managed_resource_track_from_row(
     })
 }
 
-fn project_managed_resource_from_row(
-    row: &Row<'_>,
-) -> Result<ProjectManagedResourceRecord, StateError> {
+fn project_managed_resource_from_row(row: &Row<'_>) -> Result<ResourceTrack, StateError> {
     let resource_name: String = row.get(1)?;
     let track: String = row.get(2)?;
     validate_managed_resource_identity("name", &resource_name)?;
     validate_managed_resource_identity("track", &track)?;
-    Ok(ProjectManagedResourceRecord {
-        project_id: row.get(0)?,
+    // Reject corrupt ownership or timestamps even though only the track leaves this query.
+    for column in [0, 3, 4] {
+        row.get::<_, String>(column)?;
+    }
+    Ok(ResourceTrack {
         resource_name,
         track,
-        created_at: row.get(3)?,
-        updated_at: row.get(4)?,
     })
 }
 

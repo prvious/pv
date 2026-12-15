@@ -96,8 +96,13 @@ async fn real_artifact_gateway_e2e_proxies_local_project() -> Result<()> {
 
     let host = crate::host::test_host()?;
     let (_, https_port) = host.gateway_listeners.ports();
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?;
+    crate::file_events::wait_for_file_events_before_now().await?;
+    let daemon = daemon::RunningDaemon::start_with_catalog(
+        paths.clone(),
+        host,
+        daemon::RuntimeCatalog::without_adapters()?,
+    )
+    .await?;
     let request = async {
         reconcile(&paths, "system").await?;
         let unavailable = request_gateway_https_with_curl(

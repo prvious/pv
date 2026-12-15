@@ -21,12 +21,11 @@ use state::{
     RuntimeLifecycleLock, StateError, fs,
 };
 
-use crate::file_events;
 use crate::support::php_cli::{PhpPair, php83, php84, write_extension_catalog};
 use crate::support::resource_cli::{
     ClosedStderr, ScriptedClient, outside_project, release_path, resource_records,
 };
-use crate::support::test_host;
+use crate::support::start_offline_daemon;
 use crate::support::{ExecCall, TestEnvironment, acme_project, prompts::Step};
 use crate::support::{register_project, register_project_with_mode, run_pv, tempdir_settings};
 
@@ -412,11 +411,7 @@ async fn php_use_refreshes_other_project_cli_overlay_after_track_upgrade() -> an
     Database::open(&paths)?
         .record_managed_resource_track_installed("caddy", "2", "test-pv1", &caddy)?;
 
-    let host = test_host()?;
-    pv_fake::seed_dns_port(&paths)?;
-    file_events::wait_for_file_events_before_now().await?;
-    let daemon =
-        daemon::RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await?;
+    let daemon = start_offline_daemon(&paths).await?;
     let outcome = async {
         let overlay_ini = || -> anyhow::Result<Vec<String>> {
             fs::read_dir_paths(&paths.config().join("php-runtimes/8.4+redis"))?

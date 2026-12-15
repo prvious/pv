@@ -4,8 +4,8 @@
 
 // The shared host imports these from the crate root.
 use daemon::{
-    DaemonError, DnsRepair, GatewayListenerHolder, HostIntegration, ProcessSpec,
-    ReconciliationPhaseLog, gateway, stop_recorded_runtimes,
+    DaemonError, GatewayListenerHolder, HostIntegration, ProcessSpec, ReconciliationPhaseLog,
+    gateway, stop_recorded_runtimes,
 };
 use pv_fake::file_events;
 use resources::testing::{FixtureArtifact, manifest_resource, manifest_track};

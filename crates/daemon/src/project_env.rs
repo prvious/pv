@@ -11,17 +11,17 @@ use resources::{
     resolve_php_extension_catalogs,
 };
 use state::{
-    Database, LinkProjectInput, ManagedResourceDesiredState, ProjectEnvObservedStatus,
-    ProjectEnvObservedWarningInput, ProjectManagedResourceRecord, ProjectMode,
-    ProjectPhpRuntimeInput, ProjectReconciliationStateInput, ProjectRecord, PvPaths,
-    ResourceAllocationInput, ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack,
-    StateError, installed_release,
+    Database, LinkProjectInput, ManagedResourceTrackRecord, ProjectEnvObservedStatus,
+    ProjectEnvObservedWarningInput, ProjectMode, ProjectPhpRuntimeInput,
+    ProjectReconciliationStateInput, ProjectRecord, PvPaths, ResourceAllocationInput,
+    ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack, StateError,
+    installed_release,
 };
 
 use crate::DaemonError;
 
 use crate::hooks::DaemonHooks;
-use crate::managed_resources::RuntimeCatalog;
+use crate::managed_resources::{RuntimeCatalog, artifact_track};
 use crate::structured_log;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -225,7 +225,6 @@ fn persisted_project_demand(
     let mut resource_tracks = database
         .project_managed_resources(&project.id)?
         .into_iter()
-        .map(|resource| ResourceTrack::new(resource.resource_name, resource.track))
         .collect::<BTreeSet<_>>();
     if let Some(track) = &project.php_runtime.track {
         resource_tracks.insert(ResourceTrack::new("php", track.clone()));
@@ -254,6 +253,9 @@ async fn reconcile_loaded_project(
     })?;
     let candidate_project = project_with_config_mode(project, &config_file.config);
     let serves_http = candidate_project.mode == ProjectMode::Served;
+    let installation_failure = |source| DaemonError::ProjectResourceInstallation {
+        source: Box::new(source),
+    };
     let preflight = (|| {
         let (plan, php) = plan_project(
             paths,
@@ -266,11 +268,11 @@ async fn reconcile_loaded_project(
         if discovered_demand.is_some_and(|demand| !demand.used_persisted_state)
             && let Some(php) = &php
         {
-            crate::managed_resources::ensure_installed_php_pair(database, &php.track).map_err(
-                |source| DaemonError::ProjectResourceInstallation {
-                    source: Box::new(source),
-                },
-            )?;
+            require_project_artifacts(
+                database,
+                ["php", "frankenphp"].map(|name| (name, php.track.as_str())),
+            )
+            .map_err(installation_failure)?;
         }
         let runtime = php
             .map(|php| {
@@ -306,11 +308,11 @@ async fn reconcile_loaded_project(
         if matches!(stage, ProjectApplyStage::CompleteStagedApply(_)) {
             // Fail before replacing usage when an artifact the Resources phase should have
             // installed is missing, so the runtime this apply would replace stays demanded.
-            ensure_planned_artifacts_installed(database, &plan, catalog).map_err(|error| {
-                DaemonError::ProjectResourceInstallation {
-                    source: Box::new(error),
-                }
-            })?;
+            let required = plan
+                .iter()
+                .filter(|(resource, _)| catalog.has_adapter(&resource.resource_name))
+                .map(|(resource, _)| (resource.resource_name.as_str(), resource.track.as_str()));
+            require_project_artifacts(database, required).map_err(installation_failure)?;
             // The shims run standalone PHP, so their overlay names the standalone build's modules.
             if let Some(runtime) = &resolved_php_runtime
                 && !runtime.selection.loaded_extensions.is_empty()
@@ -563,7 +565,7 @@ pub(crate) fn check_applied_dependencies(
     paths: &PvPaths,
     database: &Database,
     project: &ProjectRecord,
-    recorded: &[ProjectManagedResourceRecord],
+    recorded: &[ResourceTrack],
 ) -> Result<(), DaemonError> {
     let drift = || {
         DaemonError::ProjectEnvDependenciesNotApplied {
@@ -718,33 +720,24 @@ pub fn resolve_project_php_extensions(
     ))
 }
 
-/// Fails when a planned backing resource with a runtime adapter has no installed
-/// artifact. The staged apply runs this before replacing usage, so a runtime the
-/// apply would replace stays demanded when its artifact is missing. Tracks without
-/// an adapter have nothing to install and are left to the apply itself.
-fn ensure_planned_artifacts_installed(
+/// Check each group against one view of the tracks, in the order requested.
+fn require_project_artifacts<'a>(
     database: &Database,
-    plan: &[PlannedResource],
-    catalog: &RuntimeCatalog,
+    required: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Result<(), DaemonError> {
-    for (resource, _) in plan {
-        if !catalog.has_adapter(&resource.resource_name) {
-            continue;
-        }
-        if crate::managed_resources::installed_track(
-            database,
-            &resource.resource_name,
-            &resource.track,
-        )?
-        .is_none()
-        {
+    let mut required = required.into_iter().peekable();
+    if required.peek().is_none() {
+        return Ok(());
+    }
+    let records = database.managed_resource_tracks()?;
+    for (resource, track) in required {
+        if artifact_track(&records, resource, track)?.is_none() {
             return Err(DaemonError::ManagedResourceArtifactMissing {
-                resource: resource.resource_name.clone(),
-                track: resource.track.clone(),
+                resource: resource.to_owned(),
+                track: track.to_owned(),
             });
         }
     }
-
     Ok(())
 }
 
@@ -752,26 +745,17 @@ fn record_project_php_runtime_resource_requirements(
     database: &mut Database,
     track: &str,
 ) -> Result<(), DaemonError> {
-    // Avoid touching stable removal timestamps when intent is already visible. The sticky batch
-    // below handles removal committed after this pre-check.
     let pair = ["php", "frankenphp"];
-    for resource_name in pair {
-        crate::managed_resources::installed_track(database, resource_name, track)?;
-    }
-
-    let inputs = pair.map(|resource_name| ResourceTrack::new(resource_name, track));
-    let records = database.record_managed_resource_tracks_desired(&inputs)?;
-    if let Some(record) = records
-        .into_iter()
-        .find(|record| record.desired_state == ManagedResourceDesiredState::Removed)
-    {
-        return Err(DaemonError::ManagedResourceTrackRemoved {
-            resource: record.resource_name,
-            track: record.track,
-        });
-    }
-
-    Ok(())
+    let check_removal = |records: &[ManagedResourceTrackRecord]| -> Result<(), DaemonError> {
+        for name in pair {
+            artifact_track(records, name, track)?;
+        }
+        Ok(())
+    };
+    // Don't touch existing removal timestamps. The sticky batch catches concurrent removal.
+    check_removal(&database.managed_resource_tracks()?)?;
+    let inputs = pair.map(|name| ResourceTrack::new(name, track));
+    check_removal(&database.record_managed_resource_tracks_desired(&inputs)?)
 }
 
 fn validate_project_config_and_plan(

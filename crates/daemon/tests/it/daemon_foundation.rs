@@ -9,7 +9,7 @@ use crate::daemon_fixture::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
-use daemon::{DaemonError, HostIntegration, RunningDaemon};
+use daemon::{DaemonError, HostIntegration, RunningDaemon, RuntimeCatalog};
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{DNSClass, Name, RData, RecordType};
@@ -19,6 +19,7 @@ use platform::clock::{self, real};
 #[cfg(target_os = "macos")]
 use platform::{KeychainCertificate, KeychainTrustResult, PlatformError};
 use pv_fake::{EventKind, FakeSettings, InstalledFake, Pause, Persona, write_fixture};
+use resources::ResourceHttpClient;
 use resources::testing::{ObservedClient, Request, ScriptedClient};
 use rusqlite::{Connection, params};
 use rustix::process::{Pid, Signal, kill_process_group};
@@ -450,9 +451,7 @@ async fn openssl_ca_health_caches_hash_and_reports_repair_transitions() -> Resul
     let scratch = tempdir()?;
     let paths = PvPaths::for_home(scratch.path().join("home"));
     seed_foundation_caddy(&paths)?;
-    let ca = platform::generate_local_ca()?;
-    write_fixture(&paths.ca_certificate(), &ca.certificate_pem)?;
-    write_fixture(&paths.ca_private_key(), &ca.private_key_pem)?;
+    let ca = pv_fake::seed_local_ca(&paths)?;
     let openssl = Arc::new(FakeOpenSslCaHost {
         directory: scratch.path().join("certs"),
         certificate: KeychainCertificate {
@@ -673,15 +672,7 @@ async fn daemon_shutdown_keeps_jobs_lock_until_blocking_install_finishes() -> Re
             }
         },
     };
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon = RunningDaemon::start_without_managed_resource_adapters_with_manifest_client(
-        paths.clone(),
-        host,
-        TEST_ARTIFACT_MANIFEST_URL,
-        client,
-    )
-    .await?;
+    let daemon = start_with_manifest(&paths, host, client).await?;
     let release = real::timeout(Duration::from_secs(5), downloads.recv())
         .await?
         .expect("no startup download");
@@ -1066,7 +1057,9 @@ async fn daemon_start_writes_migration_failed_startup_marker() -> Result<()> {
     )?;
 
     crate::file_events::wait_for_file_events_before_now().await?;
-    let result = RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await;
+    let result =
+        RunningDaemon::start_with_catalog(paths.clone(), host, RuntimeCatalog::without_adapters()?)
+            .await;
 
     assert!(result.is_err());
     let marker = state::fs::read_to_string(&paths.daemon_startup_error())?;
@@ -1130,7 +1123,9 @@ async fn duplicate_daemon_start_does_not_fail_live_running_jobs() -> Result<()> 
     let _listener = UnixListener::bind(paths.daemon_socket())?;
 
     crate::file_events::wait_for_file_events_before_now().await?;
-    let result = RunningDaemon::start_without_managed_resource_adapters(paths.clone(), host).await;
+    let result =
+        RunningDaemon::start_with_catalog(paths.clone(), host, RuntimeCatalog::without_adapters()?)
+            .await;
 
     assert!(matches!(
         result,
@@ -1156,15 +1151,7 @@ async fn managed_resource_update_check_returns_success_response() -> Result<()> 
     let manifest_client = ScriptedClient::default()
         .with_text(EMPTY_ARTIFACT_MANIFEST)
         .with_text(EMPTY_ARTIFACT_MANIFEST);
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon = RunningDaemon::start_without_managed_resource_adapters_with_manifest_client(
-        paths.clone(),
-        host,
-        TEST_ARTIFACT_MANIFEST_URL,
-        manifest_client.clone(),
-    )
-    .await?;
+    let daemon = start_with_manifest(&paths, host, manifest_client.clone()).await?;
 
     let lines = request_lines(
         &paths,
@@ -1212,15 +1199,7 @@ async fn update_job_refreshes_manifest_without_installed_tracks_and_persists_suc
     drop(database);
 
     let manifest_client = ScriptedClient::default().with_text(CADDY_ARTIFACT_MANIFEST);
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon = RunningDaemon::start_without_managed_resource_adapters_with_manifest_client(
-        paths.clone(),
-        host,
-        TEST_ARTIFACT_MANIFEST_URL,
-        manifest_client.clone(),
-    )
-    .await?;
+    let daemon = start_with_manifest(&paths, host, manifest_client.clone()).await?;
     let client_paths = paths.clone();
 
     let completed = tokio::task::spawn_blocking(move || {
@@ -1268,15 +1247,7 @@ async fn jobs_lock_rejects_update_jobs_before_manifest_refresh() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
     let jobs_lock = JobsLock::acquire(&paths)?;
     let manifest_client = ScriptedClient::default().with_text(EMPTY_ARTIFACT_MANIFEST);
-    pv_fake::seed_dns_port(&paths)?;
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon = RunningDaemon::start_without_managed_resource_adapters_with_manifest_client(
-        paths.clone(),
-        host,
-        TEST_ARTIFACT_MANIFEST_URL,
-        manifest_client.clone(),
-    )
-    .await?;
+    let daemon = start_with_manifest(&paths, host, manifest_client.clone()).await?;
 
     let lines = request_lines(&paths, job_request("update", "system")).await?;
 
@@ -1497,8 +1468,12 @@ impl<'a> SeededGatewayGuard<'a> {
         assert!(self.daemon.is_none());
         crate::file_events::wait_for_file_events_before_now().await?;
         self.daemon = Some(
-            RunningDaemon::start_without_managed_resource_adapters(self.paths.clone(), host)
-                .await?,
+            RunningDaemon::start_with_catalog(
+                self.paths.clone(),
+                host,
+                RuntimeCatalog::without_adapters()?,
+            )
+            .await?,
         );
         Ok(())
     }
@@ -2068,9 +2043,10 @@ async fn daemon_process_identity_is_scoped_to_the_current_boot() -> Result<()> {
             Err(error) => return Err(error.into()),
         };
         crate::file_events::wait_for_file_events_before_now().await?;
-        let admitted = match RunningDaemon::start_without_managed_resource_adapters(
+        let admitted = match RunningDaemon::start_with_catalog(
             paths.clone(),
             host.clone(),
+            RuntimeCatalog::without_adapters()?,
         )
         .await
         {
@@ -2389,6 +2365,17 @@ fn assert_with_normalized_timestamps(
         assert_debug_snapshot!(name, snapshot);
         Ok::<(), anyhow::Error>(())
     })
+}
+
+async fn start_with_manifest(
+    paths: &PvPaths,
+    host: HostIntegration,
+    client: impl ResourceHttpClient + Send + Sync + 'static,
+) -> Result<RunningDaemon> {
+    pv_fake::seed_dns_port(paths)?;
+    crate::file_events::wait_for_file_events_before_now().await?;
+    let catalog = RuntimeCatalog::new(TEST_ARTIFACT_MANIFEST_URL, client)?;
+    Ok(RunningDaemon::start_with_catalog(paths.clone(), host, catalog).await?)
 }
 
 async fn start_daemon(paths: &PvPaths) -> Result<RunningDaemon> {

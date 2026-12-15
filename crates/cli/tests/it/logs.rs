@@ -1,9 +1,8 @@
 use std::collections::BTreeMap;
 use std::process::ExitCode;
 
-use crate::file_events;
 use crate::support::resource_cli::seed_installed_tracks;
-use crate::support::{cli_home, run_pv};
+use crate::support::{cli_home, run_pv, start_offline_daemon};
 use insta::assert_debug_snapshot;
 use pv_fake::write_fixture;
 use resources::testing::{
@@ -63,13 +62,7 @@ async fn logs_tails_across_daemon_log_rotation_in_order() -> anyhow::Result<()> 
     write_fixture(&paths.daemon_log(), &format!("{marker}{padding}\n"))?;
     let original = state::fs::open_read_file(&paths.daemon_log())?
         .ok_or_else(|| anyhow::anyhow!("missing log fixture"))?;
-    pv_fake::seed_dns_port(&paths)?;
-    file_events::wait_for_file_events_before_now().await?;
-    let daemon = daemon::RunningDaemon::start_without_managed_resource_adapters(
-        paths.clone(),
-        crate::support::test_host()?,
-    )
-    .await?;
+    let daemon = start_offline_daemon(&paths).await?;
     daemon.shutdown().await?;
 
     // A reader still holding the old file can finish reading it after the rename.

@@ -13,7 +13,7 @@ mod update_tests {
 
     use crate::support::daemon_fixture::run_with_daemon_fixture;
     use crate::support::daemon_fixture::scripted::{self, Exchange, health_response};
-    use crate::support::{RunOutput, run_pv, test_host};
+    use crate::support::{RunOutput, run_pv, start_offline_daemon};
     use camino::{Utf8Path, Utf8PathBuf};
     use camino_tempfile::Utf8TempDir;
     use cli::{Environment, HelperReleaseMetadata};
@@ -1149,12 +1149,7 @@ mod update_tests {
         let (tempdir, paths, layout) = installed_app()?;
         let daemon_paths = PvPaths::for_home(tempdir.path().join("updated-daemon"));
         let _jobs_lock = JobsLock::acquire(&daemon_paths)?;
-        pv_fake::seed_dns_port(&daemon_paths)?;
-        let daemon = daemon::RunningDaemon::start_without_managed_resource_adapters(
-            daemon_paths.clone(),
-            test_host()?,
-        )
-        .await?;
+        let daemon = start_offline_daemon(&daemon_paths).await?;
         let listener = UnixListener::bind(paths.daemon_socket())?;
         let cli_paths = paths.clone();
         let update = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {

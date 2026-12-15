@@ -27,6 +27,19 @@ pub struct HostIntegration {
 }
 
 impl HostIntegration {
+    /// Bind on the supplied ports without repairing system DNS or certificate trust.
+    pub fn isolated([http_port, https_port]: [u16; 2]) -> Self {
+        Self {
+            gateway_listeners: GatewayListenerSource::Bind {
+                http_port,
+                https_port,
+            },
+            dns_repair: DnsRepair::Off,
+            #[cfg(target_os = "macos")]
+            openssl_ca: None,
+        }
+    }
+
     pub fn production() -> Self {
         Self {
             gateway_listeners: GatewayListenerSource::production(),

@@ -13,7 +13,7 @@ use crate::managed_resources::{
     ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext,
     RESOURCE_HOST, RESOURCE_READINESS_TIMEOUT,
 };
-use crate::{DaemonError, ProcessSpec, StopSignal};
+use crate::{DaemonError, ProcessSpec};
 
 /// Written before the user include, so the user's settings file overrides them. Eight worktrees
 /// running Pest with 14 parallel processes each peaked at 224 connections (#574).
@@ -227,10 +227,6 @@ impl ManagedResourceRuntimeAdapter for PostgresRuntimeAdapter {
     }
 
     /// Use PostgreSQL's fast shutdown so open clients do not delay stopping the track (#391).
-    fn stop_signal(&self) -> StopSignal {
-        StopSignal::Interrupt
-    }
-
     fn resource_env(
         &self,
         context: &ManagedResourceRuntimeContext,

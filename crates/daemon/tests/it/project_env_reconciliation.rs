@@ -8,7 +8,7 @@ use crate::daemon_fixture::{
     wait_for_job_scope_status, wait_for_jobs,
 };
 use crate::host::{
-    link_project, read_dotenv, read_optional_dotenv, write_project_certificate,
+    link_named_project, link_project, read_dotenv, read_optional_dotenv, write_project_certificate,
     write_project_config,
 };
 use anyhow::{Context, Result, anyhow};
@@ -60,12 +60,7 @@ async fn proxy_project_persists_last_valid_port_and_releases_it_when_disabled() 
         ProjectEnvObservedStatus::Failed
     );
 
-    let sibling = link_project(
-        &paths,
-        &tempdir.path().join("sibling"),
-        "sibling.test",
-        &valid_config,
-    )?;
+    let sibling = link_named_project(&paths, tempdir.path(), "sibling", &valid_config)?;
     run_project_reconciliation(&paths, &sibling).await?;
     assert!(matches!(
         Database::open(&paths)?.validate_project_proxy_port(&sibling.id, port),

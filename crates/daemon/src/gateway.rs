@@ -46,7 +46,7 @@ use crate::supervisor::{
 };
 use crate::{
     CaddyAdminError, CaddyAdminOperation, DaemonError, GatewayListenerHolder, ProcessSpec,
-    ReadinessCheck, StopSignal, load_caddyfile, supervisor, wait_until_ready,
+    ReadinessCheck, load_caddyfile, supervisor, wait_until_ready,
 };
 
 const PHP_INI_ENVIRONMENT_KEYS: [&str; 2] = ["PHPRC", "PHP_INI_SCAN_DIR"];
@@ -692,11 +692,7 @@ fn php_restart_pair(
     track: &str,
 ) -> Result<ManagedResourceTrackRecord, DaemonError> {
     let tracks = database.managed_resource_tracks()?;
-    let installed = |name| {
-        tracks.iter().find(|record| {
-            record.resource_name == name && record.track == track && record.is_installed()
-        })
-    };
+    let installed = |name| ManagedResourceTrackRecord::installed(&tracks, name, track);
     let not_installed = || ManagedResourceCommandError::TrackNotInstalled {
         resource: "php".to_owned(),
         track: track.to_owned(),
@@ -2462,13 +2458,7 @@ async fn start_runtime(
     gateway_listeners: Option<&GatewayListenerHolder>,
 ) -> Result<(), RuntimeTransactionError> {
     // Whatever monitor the subject still has, including one a cancelled start left with no record.
-    let stopped_own_runtime = supervisor::stop_subject(
-        paths,
-        &spec.metadata_path,
-        StopSignal::Terminate,
-        Duration::from_secs(1),
-    )
-    .await?;
+    let stopped_own_runtime = supervisor::stop_subject(paths, &spec.metadata_path).await?;
     // The Gateway's listeners are verified PV sockets, so only a worker's port can be foreign.
     if gateway_listeners.is_none()
         && !stopped_own_runtime
@@ -2841,13 +2831,7 @@ async fn stop_stale_worker_runtimes(
         let subject = RuntimeSubject::php_worker(&runtime_key);
 
         let result: Result<(), DaemonError> = async {
-            supervisor::stop_subject(
-                paths,
-                &paths.worker_runtime_metadata(&runtime_key),
-                StopSignal::Terminate,
-                Duration::from_secs(1),
-            )
-            .await?;
+            supervisor::stop_subject(paths, &paths.worker_runtime_metadata(&runtime_key)).await?;
             record_runtime_observed(
                 paths,
                 subject,
@@ -2873,13 +2857,7 @@ async fn stop_worker_if_undemanded(paths: &PvPaths, runtime_key: &str) -> Result
         return Ok(());
     }
 
-    supervisor::stop_subject(
-        paths,
-        &paths.worker_runtime_metadata(runtime_key),
-        StopSignal::Terminate,
-        Duration::from_secs(1),
-    )
-    .await?;
+    supervisor::stop_subject(paths, &paths.worker_runtime_metadata(runtime_key)).await?;
     record_runtime_observed(
         paths,
         RuntimeSubject::php_worker(runtime_key),

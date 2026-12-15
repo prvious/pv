@@ -7,7 +7,7 @@ use resources::TrackSelector;
 use serde::Serialize;
 use state::{
     Database, LinkProjectInput, LinkProjectStatus, ProjectEnvObservedStateRecord,
-    ProjectEnvObservedStatus, ProjectMode, ProjectRecord, RuntimeLifecycleLock,
+    ProjectEnvObservedStatus, ProjectMode, ProjectRecord, ResourceTrack, RuntimeLifecycleLock,
 };
 
 use super::project_hooks::{self, LinkHookRun};
@@ -703,15 +703,9 @@ struct ProjectListItem {
     config_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     env_detail: Option<String>,
-    resources: Vec<ProjectListResource>,
+    resources: Vec<ResourceTrack>,
     path: String,
     config_path: String,
-}
-
-#[derive(Serialize)]
-struct ProjectListResource {
-    resource: String,
-    track: String,
 }
 
 fn project_list_status(
@@ -784,14 +778,7 @@ fn project_list_item(
 ) -> Result<ProjectListItem, ExecuteError> {
     let status = project_list_status(database, &project)?;
     let env_file = status.config.map(|config| config.env_file.into_string());
-    let resources = database
-        .project_managed_resources(&project.id)?
-        .into_iter()
-        .map(|resource| ProjectListResource {
-            resource: resource.resource_name,
-            track: resource.track,
-        })
-        .collect();
+    let resources = database.project_managed_resources(&project.id)?;
     let php = project_php_label(&project).to_owned();
 
     Ok(ProjectListItem {

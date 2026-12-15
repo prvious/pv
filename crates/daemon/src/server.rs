@@ -544,7 +544,9 @@ impl OpenSslCaHealth {
 
 #[cfg(test)]
 mod tests {
-    use crate::test_host::{link_project, test_gateway_listeners, write_project_certificate};
+    use crate::test_host::{
+        link_named_project, link_project, test_gateway_listeners, write_project_certificate,
+    };
 
     use std::sync::Arc;
     use std::time::Duration;
@@ -705,12 +707,8 @@ mod tests {
         for stop in [false, true] {
             let gateway_listeners = test_gateway_listeners()?;
             let (tempdir, paths) = test_home()?;
-            let project = link_project(
-                &paths,
-                &tempdir.path().join("invalid-project"),
-                "invalid-project.test",
-                "php: [\n",
-            )?;
+            let project =
+                link_named_project(&paths, tempdir.path(), "invalid-project", "php: [\n")?;
             let lock = JobsLock::acquire(&paths)?;
             let queue = ReconciliationQueue::new();
             let (shutdown, receiver) = watch::channel(false);
@@ -782,106 +780,55 @@ mod tests {
     }
 
     #[test]
-    fn tls_health_poll_targets_only_expiring_tls_project() -> Result<()> {
+    fn tls_health_poll_only_targets_existing_or_requested_certificates_due_for_renewal()
+    -> Result<()> {
         let (tempdir, paths) = test_home()?;
-        let local_ca = platform::generate_local_ca()?;
-        state::fs::write_sensitive_file(&paths.ca_certificate(), &local_ca.certificate_pem)?;
-        state::fs::write_sensitive_file(&paths.ca_private_key(), &local_ca.private_key_pem)?;
-
-        let valid_project = link_project(
-            &paths,
-            &tempdir.path().join("valid"),
-            "m-valid.test",
-            "env:\n  CERT: \"${tls.cert}\"\n",
-        )?;
-        let non_tls_project = link_project(
-            &paths,
-            &tempdir.path().join("non-tls"),
-            "n-non-tls.test",
-            "php: \"8.4\"\n",
-        )?;
-        let invalid_project = link_project(
-            &paths,
-            &tempdir.path().join("invalid"),
-            "a-invalid.test",
-            "env: [\n",
-        )?;
-        assert!(config::ProjectConfigFile::read_from_root(&invalid_project.path).is_err());
-        let malformed_cert_only_project = link_project(
-            &paths,
-            &tempdir.path().join("malformed-cert-only"),
-            "b-malformed-cert-only.test",
-            "env: [\n",
-        )?;
-        let malformed_key_only_project = link_project(
-            &paths,
-            &tempdir.path().join("malformed-key-only"),
-            "c-malformed-key-only.test",
-            "env: [\n",
-        )?;
-        let expiring_project = link_project(
-            &paths,
-            &tempdir.path().join("expiring"),
-            "z-expiring.test",
-            "env:\n  CERT: \"${tls.cert}\"\n",
-        )?;
-        write_project_certificate(&paths, &valid_project, &local_ca, 365)?;
-        write_project_certificate(&paths, &expiring_project, &local_ca, 7)?;
-        write_project_certificate(&paths, &invalid_project, &local_ca, 7)?;
-        write_project_certificate(&paths, &malformed_cert_only_project, &local_ca, 7)?;
-        write_project_certificate(&paths, &malformed_key_only_project, &local_ca, 7)?;
-        state::fs::remove_file(&paths.project_tls_private_key(&malformed_cert_only_project.id))?;
-        state::fs::remove_file(&paths.project_tls_certificate(&malformed_key_only_project.id))?;
-
-        let Some(database) = Database::open_read_only(&paths)? else {
-            anyhow::bail!("health test database was not created");
+        let local_ca = pv_fake::seed_local_ca(&paths)?;
+        let link = |order: &str, name: &str, config: &str| {
+            link_project(
+                &paths,
+                &tempdir.path().join(name),
+                &format!("{order}-{name}.test"),
+                config,
+            )
         };
-        let scopes = collect_project_tls_health(&paths, &database.projects()?)?.maintenance_scopes;
-        let mut expected_scopes = vec![
-            ReconciliationScope::project(expiring_project.id.clone())?,
-            ReconciliationScope::project(invalid_project.id.clone())?,
-            ReconciliationScope::project(malformed_cert_only_project.id.clone())?,
-            ReconciliationScope::project(malformed_key_only_project.id.clone())?,
-        ];
-        expected_scopes.sort();
+        let malformed = "env: [\n";
+        let invalid = link("a", "invalid", malformed)?;
+        assert!(config::ProjectConfigFile::read_from_root(&invalid.path).is_err());
+        let database = Database::open_read_only(&paths)?.unwrap();
+        let scopes = || {
+            Ok::<_, anyhow::Error>(
+                collect_project_tls_health(&paths, &database.projects()?)?.maintenance_scopes,
+            )
+        };
+        // Invalid config alone does not trigger initial issuance.
+        assert!(scopes()?.is_empty());
+        assert!(!state::fs::path_entry_exists(
+            &paths.project_tls_certificate(&invalid.id)
+        )?);
 
-        assert_eq!(scopes, expected_scopes);
+        let tls = "env:\n  CERT: \"${tls.cert}\"\n";
+        let valid = link("m", "valid", tls)?;
+        let non_tls = link("n", "non-tls", "php: \"8.4\"\n")?;
+        let cert_only = link("b", "malformed-cert-only", malformed)?;
+        let key_only = link("c", "malformed-key-only", malformed)?;
+        let expiring = link("z", "expiring", tls)?;
+        write_project_certificate(&paths, &valid, &local_ca, 365)?;
+        let mut expected = Vec::new();
+        for project in [&expiring, &invalid, &cert_only, &key_only] {
+            write_project_certificate(&paths, project, &local_ca, 7)?;
+            expected.push(ReconciliationScope::project(&project.id)?);
+        }
+        state::fs::remove_file(&paths.project_tls_private_key(&cert_only.id))?;
+        state::fs::remove_file(&paths.project_tls_certificate(&key_only.id))?;
+        expected.sort();
+        assert_eq!(scopes()?, expected);
         assert!(state::fs::path_entry_exists(
-            &paths.project_tls_certificate(&valid_project.id)
+            &paths.project_tls_certificate(&valid.id)
         )?);
         assert!(!state::fs::path_entry_exists(
-            &paths.project_tls_certificate(&non_tls_project.id)
+            &paths.project_tls_certificate(&non_tls.id)
         )?);
-
-        Ok(())
-    }
-
-    #[test]
-    fn tls_health_collector_skips_malformed_project_without_existing_tls_artifacts() -> Result<()> {
-        let (tempdir, paths) = test_home()?;
-        let local_ca = platform::generate_local_ca()?;
-        state::fs::write_sensitive_file(&paths.ca_certificate(), &local_ca.certificate_pem)?;
-        state::fs::write_sensitive_file(&paths.ca_private_key(), &local_ca.private_key_pem)?;
-
-        let project = link_project(
-            &paths,
-            &tempdir.path().join("invalid"),
-            "invalid.test",
-            "env: [\n",
-        )?;
-
-        let Some(database) = Database::open_read_only(&paths)? else {
-            anyhow::bail!("health test database was not created");
-        };
-        assert!(
-            collect_project_tls_health(&paths, &database.projects()?)?
-                .maintenance_scopes
-                .is_empty()
-        );
-        assert!(!state::fs::path_entry_exists(
-            &paths.project_tls_certificate(&project.id)
-        )?);
-
         Ok(())
     }
 }

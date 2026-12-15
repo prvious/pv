@@ -668,16 +668,7 @@ async fn supervisor_requests_postgres_fast_shutdown_for_replacement_and_disable(
                 if shutdown {
                     daemon::stop_recorded_runtimes(paths.clone()).await?;
                 } else {
-                    // Reconciliation passes the ordinary resource grace to the supervisor.
-                    assert!(
-                        supervisor::stop_subject(
-                            &paths,
-                            &spec.metadata_path,
-                            StopSignal::Interrupt,
-                            Duration::from_secs(10),
-                        )
-                        .await?
-                    );
+                    assert!(supervisor::stop_subject(&paths, &spec.metadata_path).await?);
                 }
                 Ok::<_, anyhow::Error>(())
             },

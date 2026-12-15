@@ -98,13 +98,12 @@ refuses to start and says how to rebuild. Explicit cleanup still applies. To sto
 `descendant_spawned`, instead of marker files. Steer a running Gateway fake
 with `pv_fake::write_gateway_control`, which rejects unknown keys.
 
-Daemons started with
-`RunningDaemon::start_without_managed_resource_adapters` fetch the artifact
-manifest from a closed loopback port, so the fetch fails at once.
+Pass `RuntimeCatalog::without_adapters()` to `RunningDaemon::start_with_catalog`
+to make manifest fetches fail immediately on a closed loopback port. Use
+`RuntimeCatalog::new` with a scripted client to supply a manifest.
 
-Every daemon a test starts takes a `HostIntegration` whose Gateway listeners
-are `GatewayListenerSource::Bind` on two `pv_fake::ports()` and whose
-`dns_repair` is `DnsRepair::Off`; each test crate's `test_host()` builds one.
+Test daemons use `HostIntegration::isolated(pv_fake::ports()?)` to bind the
+Gateway to two test ports and leave system DNS and certificate trust alone.
 Only `pv daemon:run` passes `HostIntegration::production()`, because launchd's
 sockets, ports 80 and 443, and the privileged helper that repairs DNS belong to
 the machine's own PV. A fake's `started` event lists the sockets it

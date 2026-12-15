@@ -89,7 +89,11 @@ async fn real_artifact_resource_matrix_smokes_backing_services_and_composer() ->
     pv_fake::seed_local_ca(&paths)?;
     pv_fake::seed_dns_port(&paths)?;
     pv_fake::file_events::wait_for_file_events_before_now().await?;
-    let daemon = daemon::RunningDaemon::start(paths.clone(), crate::test_host()?).await?;
+    let daemon = daemon::RunningDaemon::start(
+        paths.clone(),
+        daemon::HostIntegration::isolated(pv_fake::ports()?),
+    )
+    .await?;
     let result = real::timeout(TEST_TIMEOUT, async {
         run_reconciliation_job(&paths, &scope).await?;
         assert_resource_matrix_evidence(&paths, &project)?;

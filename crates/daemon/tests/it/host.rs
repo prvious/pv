@@ -5,7 +5,7 @@ use anyhow::{Result, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::Utf8TempDir;
 use platform::clock;
-use platform::{GatewayListenerSource, GeneratedLocalCa, sign_project_certificate};
+use platform::{GeneratedLocalCa, sign_project_certificate};
 use pv_fake::{InstalledFake, Persona, write_fixture};
 use resources::{TargetPlatform, testing::postgres_support_files};
 use rustix::process::{Pid, test_kill_process};
@@ -15,8 +15,8 @@ use state::{Database, ProjectRecord, PvPaths, fs};
 use time::OffsetDateTime;
 
 use crate::{
-    DaemonError, DnsRepair, GatewayListenerHolder, HostIntegration, ProcessSpec,
-    ReconciliationPhaseLog, gateway, stop_recorded_runtimes,
+    DaemonError, GatewayListenerHolder, HostIntegration, ProcessSpec, ReconciliationPhaseLog,
+    gateway, stop_recorded_runtimes,
 };
 
 /// The daemon's host for a test: two test ports for the Gateway instead of ports 80 and 443, and
@@ -24,17 +24,7 @@ use crate::{
 /// Every daemon a test starts shares one, so a Gateway one daemon started is probed where it
 /// listens.
 pub(crate) fn test_host() -> Result<HostIntegration> {
-    let [http_port, https_port] = pv_fake::ports()?;
-
-    Ok(HostIntegration {
-        gateway_listeners: GatewayListenerSource::Bind {
-            http_port,
-            https_port,
-        },
-        dns_repair: DnsRepair::Off,
-        #[cfg(target_os = "macos")]
-        openssl_ca: None,
-    })
+    Ok(HostIntegration::isolated(pv_fake::ports()?))
 }
 
 /// The Gateway's listeners for a test that reconciles without a daemon.
@@ -132,6 +122,15 @@ pub(crate) fn run_test_with_env(
         "nested test {test_name} failed: {output:?}",
     );
     Ok(())
+}
+
+pub(crate) fn link_named_project(
+    paths: &PvPaths,
+    root: &Utf8Path,
+    name: &str,
+    config: &str,
+) -> Result<ProjectRecord> {
+    link_project(paths, &root.join(name), &format!("{name}.test"), config)
 }
 
 pub(crate) fn link_project(

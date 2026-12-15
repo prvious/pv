@@ -134,17 +134,19 @@ pub(crate) struct RunOutput {
 
 /// The daemon's host for a test: two test ports for the Gateway instead of ports 80 and 443.
 pub(crate) fn test_host() -> anyhow::Result<daemon::HostIntegration> {
-    let [http_port, https_port] = pv_fake::ports()?;
+    Ok(daemon::HostIntegration::isolated(pv_fake::ports()?))
+}
 
-    Ok(daemon::HostIntegration {
-        gateway_listeners: platform::GatewayListenerSource::Bind {
-            http_port,
-            https_port,
-        },
-        dns_repair: daemon::DnsRepair::Off,
-        #[cfg(target_os = "macos")]
-        openssl_ca: None,
-    })
+pub(crate) async fn start_offline_daemon(paths: &PvPaths) -> anyhow::Result<daemon::RunningDaemon> {
+    let host = test_host()?;
+    pv_fake::seed_dns_port(paths)?;
+    crate::file_events::wait_for_file_events_before_now().await?;
+    Ok(daemon::RunningDaemon::start_with_catalog(
+        paths.clone(),
+        host,
+        daemon::RuntimeCatalog::without_adapters()?,
+    )
+    .await?)
 }
 
 pub(crate) fn run_pv(args: &[&str], environment: &impl Environment) -> anyhow::Result<RunOutput> {

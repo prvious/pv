@@ -483,7 +483,6 @@ async fn start_wait_and_stop<Held>(
     let pending = start_or_adopt_runtime(
         paths,
         spec,
-        adapter.stop_signal(),
         adapter.readiness(context)?,
         adapter.prepare_runtime(paths, context),
     )

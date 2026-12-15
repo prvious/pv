@@ -1,7 +1,7 @@
 use crate::test_host::{
-    RuntimeGuard, install_postgres_fakes, link_project, read_dotenv, read_optional_dotenv,
-    runtime_pid, test_gateway_listeners, write_postgres_support_files, write_project_certificate,
-    write_project_config,
+    RuntimeGuard, install_postgres_fakes, link_named_project, link_project, read_dotenv,
+    read_optional_dotenv, runtime_metadata, runtime_pid, test_gateway_listeners,
+    write_postgres_support_files, write_project_certificate, write_project_config,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
@@ -18,6 +18,7 @@ use crate::{
         ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext,
         RESOURCE_READINESS_TIMEOUT, RESOURCE_STARTUP_TIMEOUT, RuntimeCatalog,
         mysql_tests::RecordingMysqlAdmin,
+        postgres::PostgresRuntimeAdapter,
         reconcile_persisted_resource_track,
         redis::RedisRuntimeAdapter,
         rustfs::RustfsRuntimeAdapter,
@@ -229,9 +230,7 @@ struct RustfsRuntimeMetadataSnapshot {
 #[tokio::test]
 async fn postgres_reconciliation_creates_database_allocation_and_renders_env() -> Result<()> {
     let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-    let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
-    seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
-    reserve_postgres_port(&paths)?;
+    let (project, _, _) = postgres_fixture(&paths, tempdir.path())?;
 
     reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
     let snapshot = {
@@ -251,7 +250,27 @@ async fn postgres_reconciliation_creates_database_allocation_and_renders_env() -
         "postgres_reconciliation_creates_database_allocation_and_renders_env",
         snapshot,
     );
-    runtimes.cleanup().await
+    let data_config = state::fs::read_to_string(
+        &paths
+            .resource_data_dir("postgres", POSTGRES_TRACK)
+            .join("postgresql.conf"),
+    )?;
+    let runtime_config =
+        state::fs::read_to_string(&paths.resource_runtime_config("postgres", POSTGRES_TRACK))?;
+    let mut metadata =
+        runtime_metadata(&paths.resource_runtime_metadata("postgres", POSTGRES_TRACK))?;
+    let arguments: Vec<String> = serde_json::from_value(metadata["arguments"].take())?;
+
+    runtimes.cleanup().await?;
+
+    assert_eq!(data_config, runtime_config);
+    assert_postgres_snapshot(
+        tempdir.path(),
+        "postgres_reconciliation_writes_tcp_only_runtime_config",
+        (runtime_config, arguments),
+    );
+
+    Ok(())
 }
 
 #[tokio::test]
@@ -263,10 +282,7 @@ async fn postgres_takeover_restarts_only_after_a_proven_stop() -> Result<()> {
         (None, true),
     ] {
         let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-        let project =
-            link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
-        let fake = seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
-        reserve_postgres_port(&paths)?;
+        let (project, fake, _) = postgres_fixture(&paths, tempdir.path())?;
 
         reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
         let metadata = paths.resource_runtime_metadata("postgres", POSTGRES_TRACK);
@@ -372,13 +388,9 @@ async fn postgres_takeover_restarts_only_after_a_proven_stop() -> Result<()> {
 async fn postgres_reconciliation_starts_with_a_stale_cluster_lock() -> Result<()> {
     for (seconds_before_boot, earlier_boot) in [(601, true), (0, false), (599, false)] {
         let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-        let project =
-            link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
-        let fake = seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
-        reserve_postgres_port(&paths)?;
+        let (project, fake, _) = postgres_fixture(&paths, tempdir.path())?;
         reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
-        let original_pid =
-            runtime_pid(&paths.resource_runtime_metadata("postgres", POSTGRES_TRACK))?;
+        let original_pid = postgres_pid(&paths)?;
         runtimes.cleanup().await?;
 
         let boot_time = platform::current_boot_time_secs()?;
@@ -442,9 +454,7 @@ fn write_postgres_lock(paths: &PvPaths, pid: u32, started_at: u64) -> Result<()>
 #[tokio::test]
 async fn cleanup_starts_a_stopped_track_to_drop_listed_databases_then_stops_it() -> Result<()> {
     let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-    let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
-    seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
-    reserve_postgres_port(&paths)?;
+    let (project, _, _) = postgres_fixture(&paths, tempdir.path())?;
     reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
     // The fake keeps one file per database, so it survives the stop below as a real one would.
     let database_file = paths
@@ -475,12 +485,7 @@ async fn cleanup_starts_a_stopped_track_to_drop_listed_databases_then_stops_it()
 async fn cleanup_waits_for_an_uninstalled_track_unless_its_data_is_gone() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     // Postgres 17 was never installed here, as after `pv postgres:uninstall`.
-    let project = link_project_with_postgres_track(
-        &paths,
-        &tempdir.path().join("project"),
-        "acme.test",
-        "17",
-    )?;
+    let project = link_postgres_project(&paths, tempdir.path(), "17")?;
     let mut database = Database::open(&paths)?;
     database.replace_project_resource_allocations(
         &project.id,
@@ -505,48 +510,17 @@ async fn cleanup_waits_for_an_uninstalled_track_unless_its_data_is_gone() -> Res
 }
 
 #[tokio::test]
-async fn postgres_reconciliation_writes_tcp_only_runtime_config() -> Result<()> {
-    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-    let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
-    seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
-    reserve_postgres_port(&paths)?;
-
-    reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
-    let data_config = state::fs::read_to_string(
-        &paths
-            .resource_data_dir("postgres", POSTGRES_TRACK)
-            .join("postgresql.conf"),
-    )?;
-    let runtime_config =
-        state::fs::read_to_string(&paths.resource_runtime_config("postgres", POSTGRES_TRACK))?;
-    let arguments = postgres_runtime_arguments(&paths, POSTGRES_TRACK)?;
-
-    runtimes.cleanup().await?;
-
-    assert_eq!(data_config, runtime_config);
-    assert_postgres_snapshot(
-        tempdir.path(),
-        "postgres_reconciliation_writes_tcp_only_runtime_config",
-        (runtime_config, arguments),
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
 async fn postgres_restart_checks_edits_and_replaces_only_the_running_track() -> Result<()> {
     let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-    let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
-    seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
+    let (project, _, port) = postgres_fixture(&paths, tempdir.path())?;
     let mut database = Database::open(&paths)?;
     seed_postgres_fixture_artifact(&paths, "17")?;
-    let port = reserve_postgres_port(&paths)?;
     let config = resources::postgres_user_config(&paths, POSTGRES_TRACK);
     let auto_config = paths
         .resource_data_dir("postgres", POSTGRES_TRACK)
         .join("postgresql.auto.conf");
     reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
-    let original_pid = runtime_pid(&paths.resource_runtime_metadata("postgres", POSTGRES_TRACK))?;
+    let original_pid = postgres_pid(&paths)?;
     let seeded = state::fs::read_to_string(&config)?;
     database.record_managed_resource_track_desired(
         "postgres",
@@ -577,10 +551,7 @@ async fn postgres_restart_checks_edits_and_replaces_only_the_running_track() -> 
     write_fixture(&config, edits)?;
     reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
     assert_eq!(state::fs::read_to_string(&config)?, edits);
-    assert_eq!(
-        runtime_pid(&paths.resource_runtime_metadata("postgres", POSTGRES_TRACK))?,
-        original_pid
-    );
+    assert_eq!(postgres_pid(&paths)?, original_pid);
     write_fixture(&auto_config, "max_locks_per_transaction = '9000'\n")?;
     let interrupted =
         database.start_job("restart", &format!("resource:postgres:{POSTGRES_TRACK}"))?;
@@ -591,8 +562,7 @@ async fn postgres_restart_checks_edits_and_replaces_only_the_running_track() -> 
 
     let completed = postgres_job_events(&paths, &queue, "restart", POSTGRES_TRACK).await?;
     assert!(database.unresolved_job_failures()?.is_empty());
-    let replacement_pid =
-        runtime_pid(&paths.resource_runtime_metadata("postgres", POSTGRES_TRACK))?;
+    let replacement_pid = postgres_pid(&paths)?;
     assert_ne!(original_pid, replacement_pid);
     connect_postgres_admin(port).await?.close().await;
     assert_eq!(state::fs::read_to_string(&config)?, edits);
@@ -610,10 +580,7 @@ async fn postgres_restart_checks_edits_and_replaces_only_the_running_track() -> 
     );
     assert!(database.unresolved_job_failures()?.is_empty());
     assert_eq!(state::fs::read_to_string(&config)?, invalid_config);
-    assert_eq!(
-        runtime_pid(&paths.resource_runtime_metadata("postgres", POSTGRES_TRACK))?,
-        replacement_pid
-    );
+    assert_eq!(postgres_pid(&paths)?, replacement_pid);
     connect_postgres_admin(port).await?.close().await;
     runtimes.cleanup().await?;
 
@@ -649,9 +616,7 @@ async fn postgres_restart_checks_edits_and_replaces_only_the_running_track() -> 
 #[tokio::test]
 async fn postgres_restart_skips_a_track_stopped_while_queued() -> Result<()> {
     let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-    let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
-    seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
-    reserve_postgres_port(&paths)?;
+    let (project, _, _) = postgres_fixture(&paths, tempdir.path())?;
     reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
 
     let queue = ReconciliationQueue::new();
@@ -706,15 +671,10 @@ async fn postgres_restart_skips_a_track_stopped_while_queued() -> Result<()> {
 #[tokio::test]
 async fn postgres_restart_warns_on_lookup_failure_and_refuses_a_duplicate() -> Result<()> {
     let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-    let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
-    seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
+    let (project, fake, port) = postgres_fixture(&paths, tempdir.path())?;
     let database = Database::open(&paths)?;
-    let artifact = database
-        .managed_resource_track("postgres", POSTGRES_TRACK)?
-        .current_artifact_path
-        .context("missing PostgreSQL fixture artifact")?;
     let fake = pv_fake::install_with_settings(
-        &artifact.join("bin/postgres"),
+        fake.executable(),
         Persona::Postgres,
         FakeSettings {
             postgres_reject_file_settings_lookup: true,
@@ -724,9 +684,8 @@ async fn postgres_restart_warns_on_lookup_failure_and_refuses_a_duplicate() -> R
     )?;
     let monitor_clock = paths.home().join("pv-monitor-clock");
     state::fs::ensure_user_dir(&monitor_clock)?;
-    let port = reserve_postgres_port(&paths)?;
     reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
-    let original_pid = runtime_pid(&paths.resource_runtime_metadata("postgres", POSTGRES_TRACK))?;
+    let original_pid = postgres_pid(&paths)?;
     let queue = ReconciliationQueue::new();
 
     let (completed, duplicate) = tokio::join!(
@@ -746,10 +705,7 @@ async fn postgres_restart_warns_on_lookup_failure_and_refuses_a_duplicate() -> R
         },
     );
     let (completed, duplicate) = (completed?, duplicate?);
-    assert_ne!(
-        runtime_pid(&paths.resource_runtime_metadata("postgres", POSTGRES_TRACK))?,
-        original_pid
-    );
+    assert_ne!(postgres_pid(&paths)?, original_pid);
     connect_postgres_admin(port).await?.close().await;
     runtimes.cleanup().await?;
 
@@ -768,11 +724,9 @@ async fn postgres_restart_warns_on_lookup_failure_and_refuses_a_duplicate() -> R
 #[tokio::test]
 async fn postgres_restart_refuses_a_config_check_that_does_not_finish() -> Result<()> {
     let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-    let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
-    seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
-    let port = reserve_postgres_port(&paths)?;
+    let (project, _, port) = postgres_fixture(&paths, tempdir.path())?;
     reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
-    let original_pid = runtime_pid(&paths.resource_runtime_metadata("postgres", POSTGRES_TRACK))?;
+    let original_pid = postgres_pid(&paths)?;
     // Reading a named pipe nobody writes to never finishes.
     let config = resources::postgres_user_config(&paths, POSTGRES_TRACK);
     state::fs::remove_file(&config)?;
@@ -785,10 +739,7 @@ async fn postgres_restart_refuses_a_config_check_that_does_not_finish() -> Resul
         clock.advance_when_waiting(&RESOURCE_READINESS_TIMEOUT),
     );
     let (failed, ()) = (failed?, advanced?);
-    assert_eq!(
-        runtime_pid(&paths.resource_runtime_metadata("postgres", POSTGRES_TRACK))?,
-        original_pid
-    );
+    assert_eq!(postgres_pid(&paths)?, original_pid);
     connect_postgres_admin(port).await?.close().await;
     runtimes.cleanup().await?;
 
@@ -824,7 +775,7 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
     ] {
         let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
         let catalog = if name == "mysql" {
-            RuntimeCatalog::for_manifest(super::OFFLINE_MANIFEST_URL)?
+            RuntimeCatalog::without_adapters()?
                 .with_adapter(Arc::new(RecordingMysqlAdmin::default()).adapter()?)
         } else {
             RuntimeCatalog::production()?
@@ -1008,7 +959,7 @@ async fn postgres_track_removal_preserves_user_config_except_when_pruning() -> R
     seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
     let config = resources::postgres_user_config(&paths, POSTGRES_TRACK);
     let mut database = Database::open(&paths)?;
-    let catalog = super::postgres_runtime_catalog(super::OFFLINE_MANIFEST_URL)?;
+    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(PostgresRuntimeAdapter);
     super::stop_undemanded_system_resource_runtimes(&paths, &catalog).await?;
     assert!(state::fs::path_is_file(&config)?);
 
@@ -1030,11 +981,9 @@ async fn postgres_track_removal_preserves_user_config_except_when_pruning() -> R
 #[tokio::test]
 async fn postgres_replacement_and_stop_do_not_wait_for_an_open_client() -> Result<()> {
     let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-    let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
-    seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
-    let postgres_port = reserve_postgres_port(&paths)?;
+    let (project, _, postgres_port) = postgres_fixture(&paths, tempdir.path())?;
     reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
-    let original_pid = runtime_pid(&paths.resource_runtime_metadata("postgres", POSTGRES_TRACK))?;
+    let original_pid = postgres_pid(&paths)?;
 
     let first_client = connect_postgres_admin(postgres_port).await?;
     super::release_resource_track_ports(&mut Database::open(&paths)?, "postgres", POSTGRES_TRACK)?;
@@ -1042,8 +991,7 @@ async fn postgres_replacement_and_stop_do_not_wait_for_an_open_client() -> Resul
     let replacement_started = real::now();
     reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
     let replaced_within = real::elapsed(replacement_started);
-    let replacement_pid =
-        runtime_pid(&paths.resource_runtime_metadata("postgres", POSTGRES_TRACK))?;
+    let replacement_pid = postgres_pid(&paths)?;
 
     let second_client = connect_postgres_admin(replacement_port).await?;
     Database::open(&paths)?.replace_project_managed_resources(&project.id, &[])?;
@@ -1052,7 +1000,7 @@ async fn postgres_replacement_and_stop_do_not_wait_for_an_open_client() -> Resul
         &paths,
         "postgres",
         POSTGRES_TRACK,
-        &super::postgres_runtime_catalog(super::OFFLINE_MANIFEST_URL)?,
+        &RuntimeCatalog::without_adapters()?.with_adapter(PostgresRuntimeAdapter),
     )
     .await?;
     let stopped_within = real::elapsed(stop_started);
@@ -1084,7 +1032,7 @@ async fn postgres_replacement_and_stop_do_not_wait_for_an_open_client() -> Resul
 #[tokio::test]
 async fn postgres_reconciliation_cleans_up_after_readiness_failure() -> Result<()> {
     let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-    let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
+    let project = link_postgres_project(&paths, tempdir.path(), POSTGRES_TRACK)?;
     let fake = seed_postgres_fixture_artifact_with(&paths, POSTGRES_TRACK, Persona::LongRunning)?;
     reserve_postgres_port(&paths)?;
 
@@ -1194,10 +1142,10 @@ async fn targeted_resource_reconciliation_preserves_other_tracks_and_stops_final
     let current = FAKE_MAILPIT_TRACK;
     let next = FAKE_MAILPIT_NEXT_TRACK;
     let link = |name: &str, track: &str| {
-        link_project(
+        link_named_project(
             &paths,
-            &tempdir.path().join(name),
-            &format!("{name}.test"),
+            tempdir.path(),
+            name,
             &MAILPIT_ENV.replace(current, track),
         )
     };
@@ -1997,14 +1945,7 @@ async fn failed_ready_allocation_rechecks_block_unrelated_resource_env_refresh()
     for mode in ["targeted", "project", "recording"] {
         let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
         let config = "serve: false\nenv:\n  REVISION: initial\nmailpit:\n  version: '1.0'\n  env:\n    MAIL_HOST: '${smtp_host}'\nrustfs:\n  version: '1.0'\n  allocations:\n    uploads:\n      env:\n        BUCKET: '${bucket}'\n";
-        let link = |name: &str, yaml: &str| {
-            link_project(
-                &paths,
-                &tempdir.path().join(name),
-                &format!("{name}.test"),
-                yaml,
-            )
-        };
+        let link = |name: &str, yaml: &str| link_named_project(&paths, tempdir.path(), name, yaml);
         let broken = link("broken", config)?;
         let healthy = link(
             "healthy",
@@ -2013,7 +1954,8 @@ async fn failed_ready_allocation_rechecks_block_unrelated_resource_env_refresh()
         seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
         seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
         reserve_available_rustfs_ports(&paths)?;
-        let catalog = super::rustfs_runtime_catalog(super::OFFLINE_MANIFEST_URL)?
+        let catalog = RuntimeCatalog::without_adapters()?
+            .with_adapter(RustfsRuntimeAdapter::DEFAULT)
             .with_adapter(super::MailpitRuntimeAdapter);
         let database = Database::open(&paths)?;
         let capture = |project: &ProjectRecord| -> Result<_> {
@@ -2896,7 +2838,8 @@ async fn reconcile_with_mailpit(paths: &PvPaths, project_id: &str) -> Result<(),
 }
 
 async fn reconcile_with_rustfs(paths: &PvPaths, project_id: &str) -> Result<()> {
-    let catalog = super::rustfs_runtime_catalog(resources::default_artifact_manifest_url())?;
+    let catalog = RuntimeCatalog::for_manifest(resources::default_artifact_manifest_url())?
+        .with_adapter(RustfsRuntimeAdapter::DEFAULT);
     reconcile_project_env(paths, project_id, &catalog).await?;
     Ok(())
 }
@@ -2914,7 +2857,8 @@ async fn reconcile_project_env_with_unready_postgres_runtime_catalog(
     project_id: &str,
     fake: &InstalledFake,
 ) -> Result<()> {
-    let catalog = super::postgres_runtime_catalog(resources::default_artifact_manifest_url())?;
+    let catalog = RuntimeCatalog::for_manifest(resources::default_artifact_manifest_url())?
+        .with_adapter(PostgresRuntimeAdapter);
     let fake_clock = clock::install_fake_for_test();
     let (result, timeout) = tokio::join!(
         reconcile_project_env(paths, project_id, &catalog),
@@ -2946,19 +2890,22 @@ fn link_project_with_rustfs_bucket_env(
     link_project(paths, project_path, "acme.test", RUSTFS_BUCKET)
 }
 
-fn link_project_with_postgres_database_env(
-    paths: &PvPaths,
-    project_path: &Utf8Path,
-) -> Result<ProjectRecord> {
-    link_project_with_postgres_track(paths, project_path, "acme.test", POSTGRES_TRACK)
+fn postgres_pid(paths: &PvPaths) -> Result<u32> {
+    runtime_pid(&paths.resource_runtime_metadata("postgres", POSTGRES_TRACK))
 }
 
-fn link_project_with_postgres_track(
+fn postgres_fixture(
     paths: &PvPaths,
-    project_path: &Utf8Path,
-    primary_hostname: &str,
-    track: &str,
-) -> Result<ProjectRecord> {
+    root: &Utf8Path,
+) -> Result<(ProjectRecord, InstalledFake, u16)> {
+    Ok((
+        link_postgres_project(paths, root, POSTGRES_TRACK)?,
+        seed_postgres_fixture_artifact(paths, POSTGRES_TRACK)?,
+        reserve_postgres_port(paths)?,
+    ))
+}
+
+fn link_postgres_project(paths: &PvPaths, root: &Utf8Path, track: &str) -> Result<ProjectRecord> {
     let config = format!(
         r#"postgres:
   version: "{track}"
@@ -2979,7 +2926,7 @@ fn link_project_with_postgres_track(
 "#
     );
 
-    link_project(paths, project_path, primary_hostname, &config)
+    link_project(paths, &root.join("project"), "acme.test", &config)
 }
 
 fn reserve_available_rustfs_ports(paths: &PvPaths) -> Result<[u16; 2]> {
@@ -3137,14 +3084,14 @@ fn setup_plan(
 ) -> Result<(RuntimeCatalog, super::DesiredResourceInstallPlan)> {
     let database = desired_setup_tracks(paths, tracks)?;
     let mut catalog = RuntimeCatalog::production()?;
-    catalog.install_options.manifest_url = TEST_ARTIFACT_MANIFEST_URL.to_owned();
+    catalog.manifest_url = TEST_ARTIFACT_MANIFEST_URL.to_owned();
     let installs = super::missing_desired_resource_installs(&database, &catalog, &BTreeSet::new())?;
     Ok((catalog, installs))
 }
 
 fn offline_catalog() -> Result<RuntimeCatalog> {
     let mut catalog = RuntimeCatalog::production()?;
-    catalog.install_options.manifest_url = super::OFFLINE_MANIFEST_URL.to_owned();
+    catalog.manifest_url = super::OFFLINE_MANIFEST_URL.to_owned();
     Ok(catalog)
 }
 
@@ -3293,12 +3240,6 @@ fn seed_postgres_fixture_artifact_with(
         &format!("{track}.0-pv1"),
         |release| install_postgres_fakes(release, postgres),
     )
-}
-
-fn postgres_runtime_arguments(paths: &PvPaths, track: &str) -> Result<Vec<String>> {
-    let metadata = state::fs::read_to_string(&paths.resource_runtime_metadata("postgres", track))?;
-    let metadata: serde_json::Value = serde_json::from_str(&metadata)?;
-    Ok(serde_json::from_value(metadata["arguments"].clone())?)
 }
 
 fn seed_redis_fixture_artifact(paths: &PvPaths, track: &str) -> Result<()> {

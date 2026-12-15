@@ -60,12 +60,9 @@ expression: snapshot
     ],
     None,
     [
-        ProjectManagedResourceRecord {
-            project_id: "<project_id>",
+        ResourceTrack {
             resource_name: "postgres",
             track: "8.0",
-            created_at: "<timestamp>",
-            updated_at: "<timestamp>",
         },
     ],
     [
