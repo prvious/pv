@@ -15,19 +15,19 @@ use resources::testing::{
 };
 use state::testing::test_home;
 use state::{
-    Database, JobRecord, JobStatus, JobsLock, ProjectMode, ProjectRecord, PvPaths,
-    RuntimeLifecycleLock, StateError, fs, php_runtime_input,
+    Database, JobRecord, JobStatus, JobsLock, ProjectRecord, PvPaths, RuntimeLifecycleLock,
+    StateError, fs, php_runtime_input,
 };
 
 use crate::support::php_cli::{PhpPair, php83, php84, write_extension_catalog};
 use crate::support::resource_cli::{ClosedStderr, ScriptedClient, release_path, resource_records};
 use crate::support::start_offline_daemon;
 use crate::support::{ExecCall, TestEnvironment, prompts::Step};
-use crate::support::{register_project, register_project_with_mode, run_pv, tempdir_settings};
+use crate::support::{register_project, run_pv, tempdir_settings};
 
 fn linked_project(config: &str) -> anyhow::Result<(Utf8TempDir, PvPaths, ProjectRecord)> {
     let (directory, paths, root) = acme_project(config)?;
-    let project = register_project(paths.home(), &root, "acme.test")?;
+    let project = register_project(paths.home(), &root, Some("acme.test"))?;
     Ok((directory, paths, project))
 }
 
@@ -276,12 +276,7 @@ fn php_shim_uses_global_fallback_for_resource_only_project_without_php() -> anyh
     let (tempdir, paths) = test_home()?;
     let project = tempdir.path().join("resources");
     write_fixture(&project.join("pv.yml"), "serve: false\n")?;
-    let project_record = register_project_with_mode(
-        paths.home(),
-        &project,
-        "ignored.test",
-        ProjectMode::ResourceOnly,
-    )?;
+    let project_record = register_project(paths.home(), &project, None)?;
     let release = PhpPair::new("8.3", "8.3.12-pv1").record_cli_only(paths.home())?;
     {
         let mut database = Database::open(&paths)?;
@@ -373,9 +368,8 @@ async fn php_use_refreshes_other_project_cli_overlay_after_track_upgrade() -> an
         &other.join("pv.yml"),
         "serve: false\nphp:\n  version: '8.4'\n  extensions: [redis]\n",
     )?;
-    let project_record =
-        register_project_with_mode(&home, &project, "project.test", ProjectMode::ResourceOnly)?;
-    register_project_with_mode(&home, &other, "other.test", ProjectMode::ResourceOnly)?;
+    let project_record = register_project(&home, &project, None)?;
+    register_project(&home, &other, None)?;
 
     let target = TargetPlatform::current()?;
     let old = PhpPair::for_target("8.4", "8.4.7-pv1", target);
@@ -641,7 +635,7 @@ fn php_uninstall_requires_force_for_a_project_track_and_queues_both_removals() -
     let environment = php84_environment(paths.home(), &project)?;
     let install = run_pv(&["php:install", "8.4"], &environment)?;
     assert_eq!(install.exit_code, ExitCode::SUCCESS);
-    let project_record = register_project(paths.home(), &project, "acme.test")?;
+    let project_record = register_project(paths.home(), &project, Some("acme.test"))?;
     select_project_php_track(paths.home(), &project_record, "8.4")?;
 
     let database = Database::open(&paths)?;
@@ -679,7 +673,7 @@ fn php_uninstall_protects_global_and_inherited_defaults() -> anyhow::Result<()> 
         } else {
             write_fixture(&project.join("pv.yml"), "root: .\n")?;
             cache_manifest(paths.home(), &artifacts.manifest())?;
-            register_project(paths.home(), &project, "acme.test")?;
+            register_project(paths.home(), &project, Some("acme.test"))?;
         }
         let environment = TestEnvironment::offline(paths.home(), &project);
         let uninstall = run_pv(&["php:uninstall", "8.4"], &environment)?;
@@ -730,8 +724,9 @@ fn php_list_marks_global_default_track() -> anyhow::Result<()> {
     let environment = php84_environment(paths.home(), &explicit_project)?;
     let install = run_pv(&["php:install", "8.4"], &environment)?;
     let explicit_project_record =
-        register_project(paths.home(), &explicit_project, "explicit.test")?;
-    let _default_project_record = register_project(paths.home(), &default_project, "default.test")?;
+        register_project(paths.home(), &explicit_project, Some("explicit.test"))?;
+    let _default_project_record =
+        register_project(paths.home(), &default_project, Some("default.test"))?;
     select_project_php_track(paths.home(), &explicit_project_record, "8.4")?;
     // Without a global default, inherited Projects use the manifest default.
     let inherited = run_pv(&["php:list"], &environment)?;

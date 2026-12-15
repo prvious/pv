@@ -1760,13 +1760,15 @@ pub(crate) mod tests {
     use resources::{ManagedResourceCommandError, ResourcesError};
     use rusqlite::{Connection, Error as SqliteError};
     use serde_json::json;
-    use state::testing::{env_context, project_input, rendered_project, test_database, test_home};
+    use state::testing::{
+        env_context, project_input, rendered_project, resource_only_input, test_database, test_home,
+    };
     use state::{
         Database, JobDiagnosticSubject, JobRecord, JobStatus, JobsLock,
-        ManagedResourceDesiredState, PortRequest, ProjectEnvObservedStatus,
-        ProjectEnvObservedWarningInput, ProjectMode, ProjectPhpRuntimeInput,
-        ProjectReconciliationStateInput, ProjectRecord, PvPaths, ResourceTrack,
-        RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock, php_runtime_input,
+        ManagedResourceDesiredState, PortRequest, ProjectEnvObservedStatus, ProjectEnvWarning,
+        ProjectMode, ProjectPhpRuntimeInput, ProjectReconciliationStateInput, ProjectRecord,
+        PvPaths, ResourceTrack, RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock,
+        php_runtime_input,
     };
     use tokio::io::{AsyncRead, AsyncReadExt, DuplexStream, duplex};
     use tokio::net::UnixStream;
@@ -1919,10 +1921,7 @@ pub(crate) mod tests {
         write_fixture(&path.join("pv.yml"), "serve: false\n")?;
         seed_installed_caddy(paths)?;
         Ok(Database::open(paths)?
-            .link_project_with_mode(
-                project_input(&path, "ignored.test", None),
-                ProjectMode::ResourceOnly,
-            )?
+            .link_project(resource_only_input(&path, None))?
             .project)
     }
 
@@ -2061,11 +2060,11 @@ pub(crate) mod tests {
             ProjectEnvObservedStatus::Warning,
             Some("Project runtime has warnings"),
             &[
-                ProjectEnvObservedWarningInput {
+                ProjectEnvWarning {
                     kind: "ignored_php_extension".to_owned(),
                     message: "ignored unsupported PHP extension `unsupported_fixture`".to_owned(),
                 },
-                ProjectEnvObservedWarningInput {
+                ProjectEnvWarning {
                     kind: "duplicate_key".to_owned(),
                     message: "a previously duplicated env key".to_owned(),
                 },
@@ -2282,22 +2281,18 @@ pub(crate) mod tests {
             let (tempdir, paths) = test_home()?;
             let project_path = tempdir.path().join("project");
             let config_path = project_path.join("pv.yml");
-            let serving = if mode == resource_only {
-                "serve: false\n"
+            let track = Some(PHP_TEST_TRACK);
+            let (serving, input) = if mode == resource_only {
+                ("serve: false\n", resource_only_input(&project_path, track))
             } else {
-                ""
+                ("", project_input(&project_path, "project.test", track))
             };
             write_fixture(
                 &config_path,
                 &format!("{serving}{php_config}{MAILPIT_CONFIG}"),
             )?;
             let mut database = Database::open(&paths)?;
-            let project = database
-                .link_project_with_mode(
-                    project_input(&project_path, "project.test", Some(PHP_TEST_TRACK)),
-                    mode,
-                )?
-                .project;
+            let project = database.link_project(input)?.project;
             database.replace_project_managed_resources(
                 &project.id,
                 &[ResourceTrack::new("mailpit", "1.0")],
@@ -2486,10 +2481,7 @@ pub(crate) mod tests {
                 write_fixture(&env_project_path.join(".env"), malformed_env)?;
                 Some(
                     Database::open(&paths)?
-                        .link_project_with_mode(
-                            project_input(&env_project_path, "invalid-env.test", None),
-                            ProjectMode::ResourceOnly,
-                        )?
+                        .link_project(resource_only_input(&env_project_path, None))?
                         .project,
                 )
             } else {

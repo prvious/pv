@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::io;
 
 use camino::{Utf8Path, Utf8PathBuf};
@@ -33,21 +32,6 @@ pub fn ensure_php_track_defaults(paths: &PvPaths, track: &str) -> Result<(), Sta
     ensure_directory_path(&defaults.etc_dir, "etc")?;
     ensure_directory_path(&defaults.conf_dir, "conf.d")?;
     ensure_php_ini_path(&defaults.php_ini)
-}
-
-pub fn php_track_environment(
-    paths: &PvPaths,
-    track: &str,
-) -> Result<BTreeMap<String, String>, StateError> {
-    let defaults = php_track_defaults(paths, track)?;
-
-    Ok(BTreeMap::from([
-        ("PHPRC".to_owned(), defaults.etc_dir.into_string()),
-        (
-            "PHP_INI_SCAN_DIR".to_owned(),
-            defaults.conf_dir.into_string(),
-        ),
-    ]))
 }
 
 fn ensure_directory_path(path: &Utf8Path, name: &'static str) -> Result<(), StateError> {

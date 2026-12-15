@@ -185,7 +185,7 @@ fn composer_shim_execs_installed_phar_through_php_shim() -> anyhow::Result<()> {
 #[test]
 fn composer_shim_inherits_project_php_extension_runtime_overlay() -> anyhow::Result<()> {
     let (_tempdir, paths, project) = acme_project("php:\n  version: 8.4\n  extensions: [redis]\n")?;
-    let project_record = register_project(paths.home(), &project, "acme.test")?;
+    let project_record = register_project(paths.home(), &project, Some("acme.test"))?;
     php84().record_with_extensions(paths.home(), &["redis"])?;
     let composer_release = record_installed_artifact(paths.home(), "2", &composer_artifact())?;
     let composer_phar = composer_release.join("composer.phar");

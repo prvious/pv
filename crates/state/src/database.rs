@@ -361,7 +361,8 @@ pub struct ManagedResourceTrackInstallInput<'a> {
 pub struct LinkProjectInput {
     pub path: Utf8PathBuf,
     pub original_path: Utf8PathBuf,
-    pub primary_hostname: String,
+    /// None links a resource-only Project and keeps any existing hostname reserved.
+    pub serve_as: Option<String>,
     pub config_path: Utf8PathBuf,
     pub desired_php_track: Option<String>,
 }
@@ -512,7 +513,7 @@ pub struct ProjectReconciliationStateInput {
     pub php_runtime: Option<ProjectPhpRuntimeInput>,
     pub env_status: ProjectEnvObservedStatus,
     pub env_message: Option<String>,
-    pub env_warnings: Vec<ProjectEnvObservedWarningInput>,
+    pub env_warnings: Vec<ProjectEnvWarning>,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -598,18 +599,24 @@ stored_status!(
     Failed => "failed",
 );
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ProjectEnvObservedWarningInput {
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ProjectEnvWarning {
     pub kind: String,
     pub message: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ProjectEnvObservedWarningRecord {
-    pub project_id: String,
-    pub kind: String,
-    pub message: String,
-    pub observed_at: String,
+impl ProjectEnvWarning {
+    fn validate(&self) -> Result<(), StateError> {
+        for (kind, value) in [("kind", &self.kind), ("message", &self.message)] {
+            if value.trim().is_empty() {
+                return Err(StateError::InvalidProjectEnvObservedWarning {
+                    kind,
+                    value: value.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -618,7 +625,7 @@ pub struct ProjectEnvObservedStateRecord {
     pub status: ProjectEnvObservedStatus,
     pub message: Option<String>,
     pub observed_at: String,
-    pub warnings: Vec<ProjectEnvObservedWarningRecord>,
+    pub warnings: Vec<ProjectEnvWarning>,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -896,7 +903,7 @@ impl Database {
             "SELECT id, kind, scope, status, started_at, finished_at, summary, error FROM jobs ORDER BY started_at DESC, id DESC LIMIT ?1",
         )?;
         statement
-            .query_and_then(params![RECENT_JOB_LIMIT], job_from_row)?
+            .query_and_then([RECENT_JOB_LIMIT], job_from_row)?
             .collect()
     }
 
@@ -1040,25 +1047,17 @@ impl Database {
         &mut self,
         input: LinkProjectInput,
     ) -> Result<LinkProjectResult, StateError> {
-        self.link_project_with_mode(input, ProjectMode::Served)
-    }
-
-    pub fn link_project_with_mode(
-        &mut self,
-        input: LinkProjectInput,
-        mode: ProjectMode,
-    ) -> Result<LinkProjectResult, StateError> {
-        validate_link_project_input(&input, mode)?;
+        validate_link_project_input(&input)?;
         let transaction = self.begin_write()?;
         let existing = project_by_path_in_connection(&transaction, &input.path)?;
         let (project_id, status) = if let Some(project) = existing {
-            let status = update_project_link(&transaction, &project, input, mode, None)?;
+            let status = update_project_link(&transaction, &project, input, None)?;
             (project.id, status)
         } else {
             let id = generate_project_id(&transaction)?;
             let slug =
                 generate_project_slug(&transaction, &project_slug_base(&input.path)?, false)?;
-            insert_project(&transaction, &id, &slug, input, mode, None)?;
+            insert_project(&transaction, &id, &slug, input, None)?;
             (id, LinkProjectStatus::Created)
         };
         let project = require_project(&transaction, &project_id)?;
@@ -1128,8 +1127,7 @@ impl Database {
                 WORKTREE_DISCOVERY_SUBJECT_KIND
             ],
         )?;
-        let deleted =
-            transaction.execute("DELETE FROM projects WHERE id = ?1", params![project_id])?;
+        let deleted = transaction.execute("DELETE FROM projects WHERE id = ?1", [project_id])?;
         require_project_match(project_id, deleted != 0)?;
         recalculate_managed_resource_usage_counts_in_transaction(&transaction)?;
         Ok(transaction.commit()?)
@@ -1153,7 +1151,7 @@ impl Database {
         let link = LinkProjectInput {
             path: input.path.clone(),
             original_path: input.path,
-            primary_hostname: format!("{project_slug}.test"),
+            serve_as: (input.mode == ProjectMode::Served).then(|| format!("{project_slug}.test")),
             config_path: input.config_path,
             desired_php_track: None,
         };
@@ -1162,7 +1160,6 @@ impl Database {
             &project_id,
             &project_slug,
             link,
-            input.mode,
             Some((&input.source_project_id, &input.worktree_id)),
         )?;
         let project = require_project(&transaction, &project_id)?;
@@ -1395,18 +1392,18 @@ impl Database {
         let link = LinkProjectInput {
             path: project.path.clone(),
             original_path: project.original_path.clone(),
-            primary_hostname: project.hostname_or_default(),
+            serve_as: (input.mode == ProjectMode::Served).then(|| project.hostname_or_default()),
             config_path: input.config_path,
             desired_php_track: input
                 .php_runtime
                 .as_ref()
                 .map(|runtime| runtime.track.clone()),
         };
-        validate_link_project_input(&link, input.mode)?;
-        validate_project_env_observed_warnings(&input.env_warnings)?;
+        validate_link_project_input(&link)?;
+        validate_project_env_warnings(&input.env_warnings)?;
         let runtime = EncodedPhpRuntime::encode(input.php_runtime.as_ref())?;
 
-        update_project_link(&transaction, &project, link, input.mode, Some(runtime))?;
+        update_project_link(&transaction, &project, link, Some(runtime))?;
         if let Some(port) = proxy_port {
             validate_project_proxy_port_owner(&transaction, &project.id, port)?;
         }
@@ -1619,7 +1616,7 @@ impl Database {
             ORDER BY projects.project_slug"
         ))?;
         statement
-            .query_and_then(params![resource_name, track], project_from_row)?
+            .query_and_then([resource_name, track], project_from_row)?
             .collect()
     }
 
@@ -2100,9 +2097,9 @@ impl Database {
         project_id: &str,
         status: ProjectEnvObservedStatus,
         message: Option<&str>,
-        warnings: &[ProjectEnvObservedWarningInput],
+        warnings: &[ProjectEnvWarning],
     ) -> Result<ProjectEnvObservedStateRecord, StateError> {
-        validate_project_env_observed_warnings(warnings)?;
+        validate_project_env_warnings(warnings)?;
         let transaction = self.begin_write()?;
         ensure_project_exists_in_transaction(&transaction, project_id)?;
         record_project_env_observed_snapshot_in_transaction(
@@ -2143,17 +2140,14 @@ impl Database {
         )
     }
 
-    fn project_env_warnings(
-        &self,
-        project_id: &str,
-    ) -> Result<Vec<ProjectEnvObservedWarningRecord>, StateError> {
+    fn project_env_warnings(&self, project_id: &str) -> Result<Vec<ProjectEnvWarning>, StateError> {
         let mut statement = self.connection.prepare(
             "SELECT project_id, warning_kind, message, observed_at
              FROM project_env_observed_warnings WHERE project_id = ?1
              ORDER BY warning_kind, message",
         )?;
         statement
-            .query_and_then([project_id], project_env_observed_warning_from_row)?
+            .query_and_then([project_id], project_env_warning_from_row)?
             .collect()
     }
 
@@ -2168,7 +2162,7 @@ impl Database {
             WHERE observations.subject_kind = ?1
             ORDER BY projects.project_slug, projects.id",
         )?;
-        let mut rows = statement.query(params![WORKTREE_DISCOVERY_SUBJECT_KIND])?;
+        let mut rows = statement.query([WORKTREE_DISCOVERY_SUBJECT_KIND])?;
         let mut observations = Vec::new();
         while let Some(row) = rows.next()? {
             let source_project_id: String = row.get(0)?;
@@ -2267,7 +2261,7 @@ impl Database {
         )?;
         statement
             .query_and_then(
-                params![
+                [
                     RUNTIME_OBSERVED_SUBJECT_KIND,
                     PHP_RUNTIME_WORKER_OBSERVED_SUBJECT_KIND,
                 ],
@@ -2405,11 +2399,11 @@ impl Database {
         )
     }
 
-    fn query_all<T, C: FromIterator<T>>(
+    fn query_all<T>(
         &self,
         sql: &str,
         read: impl FnMut(&Row<'_>) -> Result<T, StateError>,
-    ) -> Result<C, StateError> {
+    ) -> Result<Vec<T>, StateError> {
         self.connection
             .prepare(sql)?
             .query_and_then([], read)?
@@ -2538,7 +2532,7 @@ fn record_project_env_observed_snapshot_in_transaction(
     project_id: &str,
     status: ProjectEnvObservedStatus,
     message: Option<&str>,
-    warnings: &[ProjectEnvObservedWarningInput],
+    warnings: &[ProjectEnvWarning],
 ) -> Result<(), StateError> {
     let observed_at = write_observation(
         transaction,
@@ -2549,7 +2543,7 @@ fn record_project_env_observed_snapshot_in_transaction(
     )?;
     transaction.execute(
         "DELETE FROM project_env_observed_warnings WHERE project_id = ?1",
-        params![project_id],
+        [project_id],
     )?;
 
     for warning in warnings {
@@ -2561,12 +2555,7 @@ fn record_project_env_observed_snapshot_in_transaction(
                 observed_at
             )
             VALUES (?1, ?2, ?3, ?4)",
-            params![
-                project_id,
-                warning.kind.as_str(),
-                warning.message.as_str(),
-                observed_at.as_str(),
-            ],
+            params![project_id, warning.kind, warning.message, observed_at],
         )?;
     }
 
@@ -3030,7 +3019,7 @@ fn project_managed_resources_in_connection(
         ORDER BY resource_name",
     )?;
     statement
-        .query_and_then(params![project_id], project_managed_resource_from_row)?
+        .query_and_then([project_id], project_managed_resource_from_row)?
         .collect()
 }
 
@@ -3143,15 +3132,12 @@ fn ensure_name_available(
     Ok(())
 }
 
-fn validate_project_env_observed_warnings(
-    warnings: &[ProjectEnvObservedWarningInput],
-) -> Result<(), StateError> {
+fn validate_project_env_warnings(warnings: &[ProjectEnvWarning]) -> Result<(), StateError> {
     let mut identities = BTreeSet::new();
 
     for warning in warnings {
-        validate_project_env_observed_warning_component("kind", &warning.kind)?;
-        validate_project_env_observed_warning_component("message", &warning.message)?;
-        if !identities.insert((warning.kind.as_str(), warning.message.as_str())) {
+        warning.validate()?;
+        if !identities.insert(warning) {
             return Err(StateError::InvalidProjectEnvObservedWarning {
                 kind: "warning",
                 value: format!("{}:{}", warning.kind, warning.message),
@@ -3162,15 +3148,12 @@ fn validate_project_env_observed_warnings(
     Ok(())
 }
 
-fn validate_link_project_input(
-    input: &LinkProjectInput,
-    mode: ProjectMode,
-) -> Result<(), StateError> {
+fn validate_link_project_input(input: &LinkProjectInput) -> Result<(), StateError> {
     validate_project_path("path", &input.path)?;
     validate_absolute_project_path("original path", &input.original_path)?;
     validate_project_path("config path", &input.config_path)?;
-    if mode == ProjectMode::Served {
-        validate_project_hostname(&input.primary_hostname)?;
+    if let Some(hostname) = &input.serve_as {
+        validate_project_hostname(hostname)?;
     }
     if let Some(track) = &input.desired_php_track {
         validate_project_php_track(track)?;
@@ -3241,34 +3224,28 @@ fn validate_project_hostname(hostname: &str) -> Result<(), StateError> {
     })
 }
 
-fn project_matches_input(
-    project: &ProjectRecord,
-    input: &LinkProjectInput,
-    mode: ProjectMode,
-) -> bool {
-    project.path == input.path
-        && project.original_path == input.original_path
-        && project.primary_hostname.as_deref()
-            == (!is_internal_project_hostname(&input.primary_hostname))
-                .then_some(input.primary_hostname.as_str())
-        && project.mode == mode
-        && project.config_path == input.config_path
-        && project.php_runtime.track == input.desired_php_track
+fn link_hostname(
+    transaction: &Transaction<'_>,
+    project_id: &str,
+    serve_as: Option<String>,
+    reserved: Option<&str>,
+) -> Result<String, StateError> {
+    if let Some(hostname) = serve_as {
+        validate_project_hostname_owner(transaction, project_id, &hostname)?;
+        return Ok(hostname);
+    }
+    Ok(reserved.map_or_else(|| internal_project_hostname(project_id), str::to_owned))
 }
 
 fn insert_project(
     transaction: &Transaction<'_>,
     project_id: &str,
     project_slug: &str,
-    mut input: LinkProjectInput,
-    mode: ProjectMode,
+    input: LinkProjectInput,
     worktree: Option<(&str, &str)>,
 ) -> Result<(), StateError> {
-    if mode == ProjectMode::ResourceOnly {
-        input.primary_hostname = internal_project_hostname(project_id);
-    } else {
-        validate_project_hostname_owner(transaction, project_id, &input.primary_hostname)?;
-    }
+    let serves_http = input.serve_as.is_some();
+    let hostname = link_hostname(transaction, project_id, input.serve_as, None)?;
     let created_at = timestamp()?;
     transaction.execute(
         "INSERT INTO projects (id, project_slug, serves_http, path, original_path, primary_hostname, config_path, desired_php_track, created_at, updated_at)
@@ -3276,10 +3253,10 @@ fn insert_project(
         params![
             project_id,
             project_slug,
-            mode == ProjectMode::Served,
+            serves_http,
             input.path.as_str(),
             input.original_path.as_str(),
-            input.primary_hostname.as_str(),
+            hostname,
             input.config_path.as_str(),
             input.desired_php_track.as_deref(),
             created_at,
@@ -3292,8 +3269,8 @@ fn insert_project(
             params![source_id, worktree_id, project_id],
         )?;
     }
-    if mode == ProjectMode::Served {
-        insert_project_primary_hostname(transaction, project_id, &input.primary_hostname)?;
+    if serves_http {
+        insert_project_primary_hostname(transaction, project_id, &hostname)?;
     }
     Ok(())
 }
@@ -3301,18 +3278,23 @@ fn insert_project(
 fn update_project_link(
     transaction: &Transaction<'_>,
     project: &ProjectRecord,
-    mut input: LinkProjectInput,
-    mode: ProjectMode,
+    input: LinkProjectInput,
     applied: Option<EncodedPhpRuntime<'_>>,
 ) -> Result<LinkProjectStatus, StateError> {
-    if mode == ProjectMode::ResourceOnly {
-        input.primary_hostname = project
-            .primary_hostname
-            .clone()
-            .unwrap_or_else(|| internal_project_hostname(&project.id));
-    } else {
-        validate_project_hostname_owner(transaction, &project.id, &input.primary_hostname)?;
-    }
+    let same_route = match (project.mode, &input.serve_as) {
+        (ProjectMode::Served, Some(hostname)) => {
+            project.primary_hostname.as_ref() == Some(hostname)
+        }
+        (ProjectMode::ResourceOnly, None) => true,
+        _ => false,
+    };
+    let serves_http = input.serve_as.is_some();
+    let hostname = link_hostname(
+        transaction,
+        &project.id,
+        input.serve_as,
+        project.primary_hostname.as_deref(),
+    )?;
     let updated_at = timestamp()?;
     transaction.execute(
         "UPDATE projects
@@ -3323,8 +3305,8 @@ fn update_project_link(
             updated_at = ?5
         WHERE id = ?6",
         params![
-            input.primary_hostname.as_str(),
-            mode == ProjectMode::Served,
+            hostname,
+            serves_http,
             input.original_path.as_str(),
             input.config_path.as_str(),
             updated_at,
@@ -3340,10 +3322,14 @@ fn update_project_link(
             .write(transaction, &project.id)?;
     }
 
-    if mode == ProjectMode::Served || project.primary_hostname.is_some() {
-        insert_project_primary_hostname(transaction, &project.id, &input.primary_hostname)?;
+    if serves_http || project.primary_hostname.is_some() {
+        insert_project_primary_hostname(transaction, &project.id, &hostname)?;
     }
-    Ok(if project_matches_input(project, &input, mode) {
+    let unchanged = same_route
+        && project.original_path == input.original_path
+        && project.config_path == input.config_path
+        && project.php_runtime.track == input.desired_php_track;
+    Ok(if unchanged {
         LinkProjectStatus::Unchanged
     } else {
         LinkProjectStatus::Updated
@@ -3425,7 +3411,7 @@ fn project_owner_for_hostname(
     Ok(connection
         .query_row(
             "SELECT project_id FROM project_hostnames WHERE hostname = ?1",
-            params![hostname],
+            [hostname],
             |row| row.get(0),
         )
         .optional()?)
@@ -3438,7 +3424,7 @@ fn generate_project_id(transaction: &Transaction<'_>) -> Result<String, StateErr
         let id = random_project_id(&mut rng);
         let count = transaction.query_row(
             "SELECT COUNT(*) FROM projects WHERE id = ?1",
-            params![id.as_str()],
+            [id.as_str()],
             |row| row.get::<_, i64>(0),
         )?;
 
@@ -3475,7 +3461,7 @@ fn generate_project_slug(
             "SELECT
                 (SELECT COUNT(*) FROM projects WHERE project_slug = ?1)
                 + (SELECT COUNT(*) FROM pending_cleanups WHERE project_slug = ?1)",
-            params![slug.as_str()],
+            [slug.as_str()],
             |row| row.get::<_, i64>(0),
         )?;
         if count == 0
@@ -3684,19 +3670,16 @@ fn resource_allocation_from_row(row: &Row<'_>) -> Result<ResourceAllocationRecor
     })
 }
 
-fn project_env_observed_warning_from_row(
-    row: &Row<'_>,
-) -> Result<ProjectEnvObservedWarningRecord, StateError> {
-    let kind: String = row.get(1)?;
-    let message: String = row.get(2)?;
-    validate_project_env_observed_warning_component("kind", &kind)?;
-    validate_project_env_observed_warning_component("message", &message)?;
-    Ok(ProjectEnvObservedWarningRecord {
-        project_id: row.get(0)?,
-        kind,
-        message,
-        observed_at: row.get(3)?,
-    })
+fn project_env_warning_from_row(row: &Row<'_>) -> Result<ProjectEnvWarning, StateError> {
+    let warning = ProjectEnvWarning {
+        kind: row.get(1)?,
+        message: row.get(2)?,
+    };
+    warning.validate()?;
+    // Check the stored owner and timestamp even though the observation already carries both.
+    row.get::<_, String>(0)?;
+    row.get::<_, String>(3)?;
+    Ok(warning)
 }
 
 fn runtime_observed_state_from_row(
@@ -3813,20 +3796,6 @@ fn validate_resource_allocation_identity(
             value: value.to_string(),
         })
     }
-}
-
-fn validate_project_env_observed_warning_component(
-    kind: &'static str,
-    value: &str,
-) -> Result<(), StateError> {
-    if value.trim().is_empty() {
-        return Err(StateError::InvalidProjectEnvObservedWarning {
-            kind,
-            value: value.to_string(),
-        });
-    }
-
-    Ok(())
 }
 
 /// Only loaded extensions become part of a runtime key. Preserve unrecognized

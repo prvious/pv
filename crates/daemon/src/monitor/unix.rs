@@ -28,12 +28,12 @@ use super::{
 };
 use crate::DaemonError;
 use crate::supervisor::{
-    reap_process_if_child, stop_process_group, subject_resource_name, wait_for_process_group_exit,
+    clear_inherited_php_ini, reap_process_if_child, stop_process_group, subject_resource_name,
+    wait_for_process_group_exit,
 };
 use crate::{StopSignal, build_runtime};
 
 const PROTOCOL_VERSION: u32 = 1;
-const PHP_INI_ENVIRONMENT_KEYS: [&str; 2] = ["PHPRC", "PHP_INI_SCAN_DIR"];
 /// macOS keeps a Unix socket path in 104 bytes, including its terminating NUL.
 const SOCKET_PATH_LIMIT: usize = 103;
 const RECORD_FILE: &str = "monitor.json";
@@ -805,9 +805,7 @@ fn spawn_gate(
         .stdin(OwnedFd::from(gate_end))
         .stdout(log.try_clone()?)
         .stderr(log.try_clone()?);
-    for key in PHP_INI_ENVIRONMENT_KEYS {
-        command.env_remove(key);
-    }
+    clear_inherited_php_ini(&mut command);
     command.envs(&start.private_environment);
 
     // Dropping the std child neither waits for nor kills it.

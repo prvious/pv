@@ -33,7 +33,8 @@ use resources::testing::manifest_with_resources;
 use resources::{PHP_TRACK_DEFAULT_INI, ResourcesError, php_track_defaults};
 use serde_json::{Value, json};
 use state::testing::{
-    project_input, relink_input, rendered_project, test_database, test_home, worktree_input,
+    project_input, relink_input, rendered_project, resource_only_input, test_database, test_home,
+    worktree_input,
 };
 use state::{
     Database, JobDiagnosticSubject, JobStatus, LinkProjectInput, PortAssignment, PortOwner,
@@ -1229,11 +1230,11 @@ env:
     write_fixture(&unrelated.config_path, "php: \"8.3\"\n")?;
 
     let fragments = gateway.fragments("8.5", &acme);
-    let link = || relink_input(&acme, "acme.test", Some("8.5"));
+    let link = |serve_as| relink_input(&acme, serve_as, Some("8.5"));
     for missing in [&fragments[..1], &fragments[1..], &fragments[..]] {
         let before_removal = gateway.load_count()?;
         write_fixture(&acme.config_path, "serve: false\nphp: \"8.5\"\n")?;
-        database.link_project_with_mode(link(), ProjectMode::ResourceOnly)?;
+        database.link_project(link(None))?;
         for path in missing {
             fs::remove_file(path)?;
         }
@@ -1245,7 +1246,7 @@ env:
         // Stopping the undemanded worker releases its seeded port. Seed a
         // fresh one for each restart instead of racing parallel tests on defaults.
         seed_worker_port(&mut database, "8.5")?;
-        database.link_project_with_mode(link(), ProjectMode::Served)?;
+        database.link_project(link(Some("acme.test")))?;
         gateway
             .reconcile()
             .await
@@ -1336,10 +1337,7 @@ async fn targeted_project_reconciliation_preserves_old_route_until_new_worker_is
     assert!(!paths.worker_runtime_metadata("8.4").exists());
 
     write_fixture(&project.config_path, "serve: false\nphp: \"8.5\"\n")?;
-    database.link_project_with_mode(
-        relink_input(&project, "ignored.test", Some("8.5")),
-        ProjectMode::ResourceOnly,
-    )?;
+    database.link_project(relink_input(&project, None, Some("8.5")))?;
     gateway
         .reject_load(gateway.reconcile_project(&project.id))
         .await?;
@@ -2475,10 +2473,7 @@ fn runtime_plan_keeps_a_served_project_until_its_resource_only_transition_commit
     let served = database
         .link_project(project_input(&root, "served.test", Some("8.4")))?
         .project;
-    database.link_project_with_mode(
-        project_input(&resource_only, "ignored.test", Some("8.4")),
-        ProjectMode::ResourceOnly,
-    )?;
+    database.link_project(resource_only_input(&resource_only, Some("8.4")))?;
     seed_worker_port(&mut database, "8.4")?;
 
     for pending in [false, true] {
@@ -2523,7 +2518,7 @@ fn runtime_plan_holds_a_discovered_worktree_until_its_first_reconciliation() -> 
     };
     // A terminal relink during this apply records the track without releasing the worktree.
     let hostname = "renamed.test";
-    let mut relink = relink_input(&worktree, hostname, Some("8.4"));
+    let mut relink = relink_input(&worktree, Some(hostname), Some("8.4"));
     relink.original_path = tempdir.path().join("worktree-alias");
     database.link_project(relink)?;
     let worktree = database.require_project(&worktree.id)?;

@@ -7,7 +7,7 @@ pub use state::{
     ProjectEnvResourceContext as ResourceEnvContext,
 };
 
-use crate::{ConfigError, ProjectConfig};
+use crate::{ConfigError, ProjectConfig, resolve_project_env_file_path};
 
 pub const MANAGED_ENV_START_MARKER: &str = "# >>> PV MANAGED";
 pub const MANAGED_ENV_END_MARKER: &str = "# <<< PV MANAGED";
@@ -260,8 +260,15 @@ pub fn transform_managed_env_block(
     })
 }
 
-pub fn validate_managed_env_block(existing_content: Option<&str>) -> Result<(), ConfigError> {
-    user_env_lines(existing_content.unwrap_or_default()).map(drop)
+/// Keep config errors distinct from a failed file read in both CLI and daemon diagnostics.
+pub fn validate_managed_env_block<E: From<ConfigError> + From<pv_fs::Error>>(
+    root: &Utf8Path,
+    config: &ProjectConfig,
+) -> Result<(), E> {
+    let path = resolve_project_env_file_path(root, config)?;
+    let content = state::fs::read_optional_to_string(&path)?;
+    user_env_lines(content.as_deref().unwrap_or_default())?;
+    Ok(())
 }
 
 pub fn write_project_env_file(

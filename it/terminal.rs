@@ -15,8 +15,8 @@ use insta::assert_snapshot;
 use platform::clock::{self, real};
 use portable_pty::{Child, CommandBuilder, PtySize, SlavePty, native_pty_system};
 use pv_fake::{acme_project, laravel_project, register_worktree};
-use state::testing::{project_input, test_home};
-use state::{Database, ProjectMode, PvPaths};
+use state::testing::{resource_only_input, test_home};
+use state::{Database, PvPaths};
 use support::{PREPARE_HOOK, run_pv_in};
 
 mod support;
@@ -246,10 +246,7 @@ fn hooks_trust_approves_exact_commands_without_running_or_linking() -> Result<()
 
     // A linked Project can review an edit without changing its registration or running hooks.
     let linked = database
-        .link_project_with_mode(
-            project_input(&folder, "acme.test", None),
-            ProjectMode::ResourceOnly,
-        )?
+        .link_project(resource_only_input(&folder, None))?
         .project;
     database.record_hook_run(
         &format!("project:{}", linked.id),

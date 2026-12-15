@@ -26,10 +26,10 @@ pub(crate) fn link(
     let original_project_path = resolve_project_path(args.path.as_deref(), environment)?;
     let config_file = ProjectConfigFile::read_from_root(&original_project_path)?;
     config::validate_project_env_shape(&config_file.config)?;
-    let project_path = project_root_from_config_path(&config_file.path)?;
+    let project_path = config_file.project_root()?.to_owned();
     // Applying a config without mappings can still clear an existing managed block.
     if config_file.exists {
-        validate_project_env_block(&project_path, &config_file.config)?;
+        config::validate_managed_env_block::<ExecuteError>(&project_path, &config_file.config)?;
     }
     let desired_php_track = match config_file
         .config
@@ -73,9 +73,9 @@ pub(crate) fn link(
         Some(project) => discovered_source_path(&database, project)?,
         None => None,
     };
-    let mode = config_file.config.project_mode();
-    let explicit_hostname = config_file.config.serve.then_some(args.hostname).flatten();
-    let mut primary_hostname = match (explicit_hostname.as_deref(), existing.as_ref()) {
+    let serve = config_file.config.serve;
+    let explicit_hostname = args.hostname.as_deref().filter(|_| serve);
+    let mut primary_hostname = match (explicit_hostname, existing.as_ref()) {
         (Some(hostname), _) => config::normalize_primary_hostname(hostname)?,
         (None, Some(project)) => project.hostname_or_default(),
         (None, None) => config::hostname_from_project_path(&project_path)?,
@@ -105,16 +105,13 @@ pub(crate) fn link(
         }
         hook_run.set_source_path(discovered_source_path(&database, &project)?);
     }
-    let result = database.link_project_with_mode(
-        LinkProjectInput {
-            path: project_path.clone(),
-            original_path: original_project_path,
-            primary_hostname,
-            config_path: config_file.path,
-            desired_php_track,
-        },
-        mode,
-    )?;
+    let result = database.link_project(LinkProjectInput {
+        path: project_path.clone(),
+        original_path: original_project_path,
+        serve_as: serve.then_some(primary_hostname),
+        config_path: config_file.path,
+        desired_php_track,
+    })?;
     drop(database);
 
     let output = &mut streams.out;
@@ -191,12 +188,11 @@ pub(crate) fn trust_hooks(
             .status(Mark::Idle, "No Project hook commands to approve")?;
         return Ok(());
     }
-    let project_path = project_root_from_config_path(&config_file.path)?;
     let mut database = Database::open(&pv_paths(environment)?)?;
     if approve_hooks(
         &mut database,
         &config_file.config.hooks,
-        &project_path,
+        config_file.project_root()?,
         environment,
         streams,
         "Remember the approval without running hooks?",
@@ -384,7 +380,7 @@ pub(crate) fn env(
     );
     let rendered = config::render_project_env(&config_file.config, &context)?;
     if config_file.config.has_env_mappings() {
-        validate_project_env_block(&project.path, &config_file.config)?;
+        config::validate_managed_env_block::<ExecuteError>(&project.path, &config_file.config)?;
     }
 
     if args.json {
@@ -573,17 +569,6 @@ fn select_project(
     Ok(projects.swap_remove(index))
 }
 
-fn validate_project_env_block(
-    project_path: &Utf8Path,
-    project_config: &ProjectConfig,
-) -> Result<(), ExecuteError> {
-    let env_file_path = config::resolve_project_env_file_path(project_path, project_config)?;
-    let existing_env = state::fs::read_optional_to_string(&env_file_path)?;
-    config::validate_managed_env_block(existing_env.as_deref())?;
-
-    Ok(())
-}
-
 fn resolve_project(
     database: &Database,
     selector: Option<&str>,
@@ -632,13 +617,6 @@ fn resolve_project_selector(
         }
         .into()
     })
-}
-
-fn project_root_from_config_path(config_path: &Utf8Path) -> Result<Utf8PathBuf, ExecuteError> {
-    config_path
-        .parent()
-        .map(Utf8Path::to_path_buf)
-        .ok_or_else(|| CliError::ProjectNotResolved.into())
 }
 
 struct ProjectListStatus {
@@ -820,7 +798,7 @@ fn current_block_error(
 ) -> bool {
     if config_file.exists
         && let Err(ExecuteError::Config(error @ ConfigError::MalformedManagedEnvBlock { .. })) =
-            validate_project_env_block(project_path, &config_file.config)
+            config::validate_managed_env_block::<ExecuteError>(project_path, &config_file.config)
     {
         return message == Some(DaemonError::from(error).to_string().as_str());
     }

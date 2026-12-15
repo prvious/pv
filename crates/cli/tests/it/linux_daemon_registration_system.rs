@@ -12,10 +12,8 @@ use daemon::{ProtocolCheck, block_on, wait_until_healthy};
 use platform::{DaemonRegistrationConfig, PlatformError};
 use pv_fake::{FakeSettings, Persona, Scenario};
 use serde_json::Value;
-use state::testing::project_input;
-use state::{
-    Database, JobStatus, MonitorReservation, PortRequest, ProjectMode, PvPaths, app_release, fs,
-};
+use state::testing::resource_only_input;
+use state::{Database, JobStatus, MonitorReservation, PortRequest, PvPaths, app_release, fs};
 
 const REDIS_SUBJECT: &str = "resources/redis/7.2";
 const GATEWAY_WITHOUT_PORTS: &str = "Ports 80 and 443 are not available to PV";
@@ -170,10 +168,7 @@ fn seed_resources(paths: &PvPaths) -> Result<()> {
     let project = paths.root().join("system-test-project");
     let config = project.join("pv.yml");
     fs::write_sensitive_file(&config, "serve: false\nredis:\n  version: \"7.2\"\n")?;
-    database.link_project_with_mode(
-        project_input(&project, "system-test.test", None),
-        ProjectMode::ResourceOnly,
-    )?;
+    database.link_project(resource_only_input(&project, None))?;
     let port = pv_fake::port()?;
     database.assign_port(PortRequest::resource("redis", "7.2", "redis", port), |_| {
         true

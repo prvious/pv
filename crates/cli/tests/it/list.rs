@@ -6,10 +6,10 @@ use crate::support::{RunOutput, TestEnvironment, cli_home, run_pv, tempdir_setti
 use camino::Utf8Path;
 use insta::{assert_debug_snapshot, assert_snapshot};
 use pv_fake::{acme_project, write_fixture};
-use state::testing::{project_input, test_home};
+use state::testing::{project_input, resource_only_input, test_home};
 use state::{
-    Database, PortRequest, ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, ProjectMode,
-    ResourceTrack, RuntimeObservedStatus, RuntimeSubject,
+    Database, PortRequest, ProjectEnvObservedStatus, ProjectEnvWarning, ResourceTrack,
+    RuntimeObservedStatus, RuntimeSubject,
 };
 
 #[test]
@@ -104,10 +104,7 @@ fn list_on_a_terminal_aligns_columns_or_stacks_records_by_width() -> anyhow::Res
     let environment = TestEnvironment::new(paths.home(), &served);
     let empty = render_list_on_terminal(&environment, 80)?;
     let mut database = Database::open(&paths)?;
-    database.link_project_with_mode(
-        project_input(&resource_only, "ignored.test", None),
-        ProjectMode::ResourceOnly,
-    )?;
+    database.link_project(resource_only_input(&resource_only, None))?;
     let output = run_pv(&["list", "--json"], &environment)?;
     assert!(!output.stdout.contains(".invalid"));
     let json = parse_json_output(output)?;
@@ -125,7 +122,7 @@ fn list_on_a_terminal_aligns_columns_or_stacks_records_by_width() -> anyhow::Res
         &project.id,
         ProjectEnvObservedStatus::Warning,
         Some("rendered with warnings"),
-        &[ProjectEnvObservedWarningInput {
+        &[ProjectEnvWarning {
             kind: "duplicate_key".to_string(),
             message: "APP_URL already exists outside the PV block".to_string(),
         }],

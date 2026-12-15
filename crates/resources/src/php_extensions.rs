@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::Deserialize;
@@ -8,7 +7,7 @@ pub use state::identity::is_ascii_word as valid_extension_name;
 use state::{PvPaths, StateError, fs};
 
 use crate::identity::valid_artifact_path;
-use crate::{ResourcesError, Result, php_track_environment};
+use crate::{ResourcesError, Result, php_track_defaults};
 
 pub const PHP_EXTENSION_METADATA_PATH: &str = "share/pv/php-extensions.json";
 
@@ -224,8 +223,7 @@ pub fn ensure_php_runtime_overlay(
 
     // A shim can reuse a prepared overlay even when its sandbox denies writes to PV's home.
     if fs::read_to_string(&ini_path).ok().as_deref() != Some(ini.as_str()) {
-        fs::write_sensitive_file(&ini_path, &ini)
-            .map_err(|error| resources_error_from_state(error, "php"))?;
+        fs::write_sensitive_file(&ini_path, &ini).map_err(php_state_error)?;
     }
 
     Ok(conf_dir)
@@ -238,35 +236,18 @@ pub fn php_runtime_environment(
     artifact_root: &Utf8Path,
     modules: &[PhpExtensionModule],
 ) -> Result<BTreeMap<String, String>> {
-    let mut environment = php_track_environment(paths, track)
-        .map_err(|error| resources_error_from_state(error, "php"))?;
+    let defaults = php_track_defaults(paths, track).map_err(php_state_error)?;
+    let mut scan_dir = defaults.conf_dir.into_string();
     if !modules.is_empty() {
         let overlay = ensure_php_runtime_overlay(paths, runtime_key, artifact_root, modules)?;
-        let scan_dir = environment
-            .entry("PHP_INI_SCAN_DIR".to_string())
-            .or_default();
-        if !scan_dir.is_empty() {
-            scan_dir.push(':');
-        }
+        scan_dir.push(':');
         scan_dir.push_str(overlay.as_str());
     }
 
-    Ok(environment)
-}
-
-pub fn php_runtime_exec_environment(
-    paths: &PvPaths,
-    track: &str,
-    runtime_key: &str,
-    artifact_root: &Utf8Path,
-    modules: &[PhpExtensionModule],
-) -> Result<Vec<(OsString, OsString)>> {
-    Ok(
-        php_runtime_environment(paths, track, runtime_key, artifact_root, modules)?
-            .into_iter()
-            .map(|(key, value)| (OsString::from(key), OsString::from(value)))
-            .collect(),
-    )
+    Ok(BTreeMap::from([
+        ("PHPRC".to_owned(), defaults.etc_dir.into_string()),
+        ("PHP_INI_SCAN_DIR".to_owned(), scan_dir),
+    ]))
 }
 
 impl PhpExtensionLoadKind {
@@ -310,14 +291,14 @@ pub(crate) fn validate_extension_path(name: &str, path: &str) -> std::result::Re
     Ok(())
 }
 
-fn resources_error_from_state(error: StateError, resource: &str) -> ResourcesError {
+fn php_state_error(error: StateError) -> ResourcesError {
     match error {
         StateError::Filesystem { path, source } => ResourcesError::Filesystem {
-            path: path.to_string(),
+            path: path.into_string(),
             reason: source.to_string(),
         },
         error => ResourcesError::InvalidArtifactLayout {
-            resource: resource.to_string(),
+            resource: "php".to_owned(),
             reason: error.to_string(),
         },
     }

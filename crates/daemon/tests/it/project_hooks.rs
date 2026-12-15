@@ -10,7 +10,7 @@ use camino_tempfile::{Utf8TempDir, tempdir};
 use insta::assert_debug_snapshot;
 use platform::clock::{self, real};
 use pv_fake::{EventKind, FakeSettings, InstalledFake, Pause, Persona, register_worktree};
-use state::testing::{project_input, worktree_input};
+use state::testing::{resource_only_input, worktree_input};
 use state::{
     Database, JobRecord, JobStatus, ProjectEnvObservedStatus, ProjectMode, ProjectRecord, PvPaths,
     WorktreeDiscoveryIssueKind,
@@ -722,10 +722,7 @@ async fn removed_and_ordinary_linked_prepares_clear_running_queued_and_failed_sc
             let worktree_id = state::fs::read_to_string(&entry.join("pv-id"))?;
             let scope = format!("worktree:{}:{}", fixture.source.id, worktree_id.trim());
             if ordinary {
-                database.link_project_with_mode(
-                    project_input(path, &format!("{name}.test"), None),
-                    ProjectMode::ResourceOnly,
-                )?;
+                database.link_project(resource_only_input(path, None))?;
                 skipped.push((scope, "prepare skipped: linked as an ordinary Project"));
             } else {
                 state::fs::delete_dir_all(&entry)?;

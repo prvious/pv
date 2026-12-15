@@ -16,36 +16,24 @@ use config::ProjectConfigFile;
 pub(crate) use environment::{ExecCall, TestEnvironment, cli_home};
 use insta::Settings;
 use platform::{KeychainCertificate, KeychainTrustResult, LocalCaMetadata, PlatformError};
-use state::{Database, LinkProjectInput, ProjectMode, ProjectRecord, PvPaths};
+use state::{Database, LinkProjectInput, ProjectRecord, PvPaths};
 #[cfg(target_os = "macos")]
 use state::{WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus};
 
 pub(crate) fn register_project(
     home: &Utf8Path,
     project: &Utf8Path,
-    primary_hostname: &str,
-) -> anyhow::Result<ProjectRecord> {
-    register_project_with_mode(home, project, primary_hostname, ProjectMode::Served)
-}
-
-pub(crate) fn register_project_with_mode(
-    home: &Utf8Path,
-    project: &Utf8Path,
-    primary_hostname: &str,
-    mode: ProjectMode,
+    serve_as: Option<&str>,
 ) -> anyhow::Result<ProjectRecord> {
     let config_file = ProjectConfigFile::read_from_root(project)?;
     let mut database = Database::open(&PvPaths::for_home(home))?;
-    let result = database.link_project_with_mode(
-        LinkProjectInput {
-            path: config_file.path.parent().unwrap().to_owned(),
-            original_path: project.to_path_buf(),
-            primary_hostname: primary_hostname.to_string(),
-            config_path: config_file.path,
-            desired_php_track: None,
-        },
-        mode,
-    )?;
+    let result = database.link_project(LinkProjectInput {
+        path: config_file.path.parent().unwrap().to_owned(),
+        original_path: project.to_path_buf(),
+        serve_as: serve_as.map(str::to_owned),
+        config_path: config_file.path,
+        desired_php_track: None,
+    })?;
 
     Ok(result.project)
 }

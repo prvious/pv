@@ -3,8 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::host::{IDLE_SHELL_LOOP, process_spec, runtime_metadata, wait_for_process_exit};
-use crate::shell_single_quoted;
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use daemon::gateway::gateway_readiness_check;
@@ -15,10 +14,8 @@ use daemon::{
 use insta::{Settings, assert_debug_snapshot};
 use platform::clock::{self, Limit, real};
 use pv_fake::Persona;
-use pv_fs::set_mode;
 use rustls::pki_types::PrivateKeyDer;
 use serde_json::json;
-use state::PvPaths;
 use state::testing::test_home;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -207,8 +204,14 @@ async fn gateway_identity_readiness_rejects_generic_tcp_listeners() -> Result<()
     Ok(())
 }
 
+#[test]
+fn supervisor_isolates_php_settings_and_captures_logs_and_metadata() -> Result<()> {
+    crate::run_with_parent_php_ini_env("supervisor_foundation::supervised_environment_inner")
+}
+
 #[tokio::test]
-async fn supervisor_captures_logs_and_runtime_metadata_then_stops_child() -> Result<()> {
+#[ignore]
+async fn supervised_environment_inner() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
     state::fs::ensure_layout(&paths)?;
     pv_fake::install_monitor(&paths)?;
@@ -218,27 +221,30 @@ async fn supervisor_captures_logs_and_runtime_metadata_then_stops_child() -> Res
         "/bin/sh",
         vec![
             "-c".to_string(),
-            "printf 'runtime ready\\n'; sleep 30".to_string(),
+            r#"printf 'PHPRC=%s PHP_INI_SCAN_DIR=%s\n' "${PHPRC-unset}" "${PHP_INI_SCAN_DIR-unset}"; sleep 30"#.to_owned(),
         ],
     );
     let process = supervisor::start(&paths, &spec).await?;
-
-    let log = wait_for_file_contains(&spec.log_path, "runtime ready").await?;
-    let mut metadata = runtime_metadata(&spec.metadata_path)?;
     let pid = process.pid();
+    let log = wait_for_line(&spec.log_path).await;
+    let metadata = runtime_metadata(&spec.metadata_path);
+    process.stop(Duration::from_secs(1)).await?;
+
+    let log = log?;
+    let mut metadata = metadata?;
     assert!(pid > 0);
     assert_eq!(metadata["pid"], pid);
+    assert_eq!(metadata["arguments"], json!(spec.arguments));
     assert_eq!(metadata["log_path"], spec.log_path.as_str());
     assert_eq!(metadata["config_path"], spec.config_path.as_str());
     metadata["pid"] = json!("<pid>");
+    metadata["arguments"][1] = json!("<command>");
     metadata["monitor_instance"] = json!("<monitor-instance>");
     metadata["config_path"] = json!("<home>/.pv/config/test-runtime.json");
     metadata["log_path"] = json!("<home>/.pv/logs/test-runtime.log");
     metadata["started_at"] = json!("<timestamp>");
 
-    process.stop(Duration::from_secs(1)).await?;
-
-    assert_debug_snapshot!(("<pid>", log, metadata));
+    assert_debug_snapshot!("supervised_environment", (log, metadata));
     Ok(())
 }
 
@@ -421,73 +427,6 @@ async fn supervisor_rejects_owned_runtime_when_private_environment_changes() -> 
     Ok(())
 }
 
-#[test]
-fn supervisor_start_strips_parent_php_ini_env_when_private_env_omits_it() -> Result<()> {
-    crate::run_with_parent_php_ini_env(
-        "supervisor_foundation::supervisor_start_strips_parent_php_ini_env_inner",
-    )
-}
-
-#[tokio::test]
-#[ignore]
-async fn supervisor_start_strips_parent_php_ini_env_inner() -> Result<()> {
-    let root = Utf8Path::new(".");
-    let paths = PvPaths::for_home(root.join("home"));
-    state::fs::ensure_layout(&paths)?;
-    pv_fake::install_monitor(&paths)?;
-    let runtime = root.join("env-runtime");
-    let ready = root.join("runtime-ready");
-    let observed_phprc = root.join("observed-phprc");
-    let observed_scan_dir = root.join("observed-scan-dir");
-    state::fs::write_sensitive_file(
-        &runtime,
-        &format!(
-            r#"#!/bin/sh
-set -eu
-printf '%s' "${{PHPRC-}}" > {}
-printf '%s' "${{PHP_INI_SCAN_DIR-}}" > {}
-: > {}
-{IDLE_SHELL_LOOP}
-"#,
-            shell_single_quoted(observed_phprc.as_str()),
-            shell_single_quoted(observed_scan_dir.as_str()),
-            shell_single_quoted(ready.as_str()),
-        ),
-    )?;
-    set_mode(&runtime, 0o700)?;
-    let spec = process_spec(&paths, "env-runtime", runtime.clone(), Vec::new());
-    let process = supervisor::start(&paths, &spec).await?;
-
-    let readiness = real::timeout(Duration::from_secs(30), async {
-        while !ready.exists() {
-            ensure!(!process.has_exited()?, "fixture process exited");
-            clock::poll(Duration::from_millis(20)).await;
-        }
-
-        Ok(())
-    })
-    .await
-    .context("timed out waiting for fixture readiness")
-    .and_then(|result| result)
-    .with_context(|| {
-        let log_path = &spec.log_path;
-        let log = state::fs::read_to_string(log_path)
-            .unwrap_or_else(|error| format!("could not read fixture log: {error}"));
-        format!("PHP environment fixture did not write {ready}\n{log_path}:\n{log}")
-    });
-    let cleanup = process.stop(Duration::from_secs(1)).await;
-    readiness?;
-    cleanup?;
-
-    let phprc = state::fs::read_to_string(&observed_phprc)?;
-    let scan_dir = state::fs::read_to_string(&observed_scan_dir)?;
-
-    assert_eq!(phprc, "");
-    assert_eq!(scan_dir, "");
-
-    Ok(())
-}
-
 #[tokio::test]
 async fn supervisor_stop_waits_for_process_group_descendants() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
@@ -506,8 +445,7 @@ async fn supervisor_stop_waits_for_process_group_descendants() -> Result<()> {
             ],
         ))
         .await?;
-    wait_for_path(&child_pid_path).await?;
-    let child_pid = wait_for_file_contains(&child_pid_path, "\n")
+    let child_pid = wait_for_line(&child_pid_path)
         .await?
         .trim()
         .parse::<u32>()?;
@@ -562,28 +500,14 @@ async fn supervisor_requests_postgres_fast_shutdown_for_replacement_and_disable(
     Ok(())
 }
 
-async fn wait_for_file_contains(path: &camino::Utf8Path, needle: &str) -> Result<String> {
+async fn wait_for_line(path: &Utf8Path) -> Result<String> {
     for _attempt in 0..50 {
-        let content = state::fs::read_to_string(path)?;
-
-        if content.contains(needle) {
+        if let Some(content) = state::fs::read_optional_to_string(path)?
+            && content.contains('\n')
+        {
             return Ok(content);
         }
-
         clock::poll(Duration::from_millis(20)).await;
     }
-
-    Err(anyhow!("file {path} did not contain {needle:?}"))
-}
-
-async fn wait_for_path(path: &camino::Utf8Path) -> Result<()> {
-    for _attempt in 0..50 {
-        if path.exists() {
-            return Ok(());
-        }
-
-        clock::poll(Duration::from_millis(20)).await;
-    }
-
-    Err(anyhow!("file {path} did not exist"))
+    Err(anyhow!("no complete line in {path}"))
 }

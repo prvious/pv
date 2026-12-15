@@ -25,4 +25,4 @@ pub use model::{
     AllocationConfig, PhpConfig, ProjectConfig, ProjectConfigFile, ProjectHooks, ResourceConfig,
 };
 pub use parser::validate_allocation_name;
-pub use writer::{update_project_config, write_project_config, write_project_php_track};
+pub use writer::{write_project_config, write_project_php_track};

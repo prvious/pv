@@ -23,12 +23,12 @@ use state::ProjectMode::{ResourceOnly, Served};
 use state::ResourceAllocationStatus::{Desired, Inactive, Ready};
 use state::testing::{
     DEFAULT_MIGRATIONS, Migration, env_context, open_with_migrations, project_input, relink_input,
-    rendered_project, test_database, test_home, worktree_input,
+    rendered_project, resource_only_input, test_database, test_home, worktree_input,
 };
 use state::{
     Database, HelperLifecycleLock, JobDiagnosticSubject, JobStatus, JobsLock, LinkProjectInput,
     ManagedResourceDesiredState, ManagedResourceTrackInstallInput, PortOwner, PortRequest,
-    ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, ProjectPhpRuntimeInput,
+    ProjectEnvObservedStatus, ProjectEnvWarning, ProjectPhpRuntimeInput,
     ProjectReconciliationStateInput, ProjectRecord, PvPaths, RUNTIME_PORTS,
     ResourceAllocationRecord, ResourceTrack, RuntimeLifecycleLock, RuntimeObservedStatus,
     RuntimeSubject, StateError, UpdateLock, app_release, php_runtime_input,
@@ -970,7 +970,7 @@ fn migrated_project_resource_state_round_trips_through_public_apis() -> Result<(
         project_id,
         ProjectEnvObservedStatus::Warning,
         Some("rendered with warnings after migration"),
-        &[ProjectEnvObservedWarningInput {
+        &[ProjectEnvWarning {
             kind: "duplicate_key".to_string(),
             message: "APP_URL already exists outside the PV block".to_string(),
         }],
@@ -980,6 +980,15 @@ fn migrated_project_resource_state_round_trips_through_public_apis() -> Result<(
     assert_eq!(
         database.project_env_observed_state(project_id)?.as_ref(),
         Some(&observed_state)
+    );
+    assert_eq!(
+        state::testing::query_i64(
+            &database,
+            "SELECT COUNT(*) FROM project_env_observed_warnings AS w
+             JOIN observed_states AS s ON s.subject_id = w.project_id
+             WHERE s.subject_kind = 'project_env' AND s.observed_at = w.observed_at",
+        )?,
+        1
     );
     let after = (
         database.projects()?,
@@ -1060,10 +1069,7 @@ fn php_runtime_demand_is_exact_and_excludes_resource_only_projects() -> Result<(
     let acme = link_test_project(&mut database, tempdir.path(), "acme")?;
     let beta_path = tempdir.path().join("beta");
     let beta = database
-        .link_project_with_mode(
-            project_input(&beta_path, "ignored.test", None),
-            ResourceOnly,
-        )?
+        .link_project(resource_only_input(&beta_path, None))?
         .project;
     let other = link_test_project(&mut database, tempdir.path(), "other")?;
 
@@ -1718,10 +1724,7 @@ fn linked_projects_assign_immutable_slugs_and_persist_serving_mode() -> Result<(
         .link_project(project_input(&first_path, "appointment.test", None))?
         .project;
     let second = database
-        .link_project_with_mode(
-            project_input(&second_path, "ignored.test", None),
-            ResourceOnly,
-        )?
+        .link_project(resource_only_input(&second_path, None))?
         .project;
     assert_eq!(first.slug, "appointment");
     assert_eq!(first.mode, Served);
@@ -1735,21 +1738,21 @@ fn linked_projects_assign_immutable_slugs_and_persist_serving_mode() -> Result<(
             .is_none()
     );
 
-    // A disabled project ignores the new hostname and keeps any existing one reserved.
-    for (project, hostname, mode, status) in [
-        (&second, "another-ignored.test", ResourceOnly, Unchanged),
-        (&first, "ignored.test", ResourceOnly, Updated),
-        (&second, "appointment-1.test", Served, Updated),
+    // A disabled project keeps any existing hostname reserved.
+    for (project, serve_as, mode, status) in [
+        (&second, None, ResourceOnly, Unchanged),
+        (&first, None, ResourceOnly, Updated),
+        (&first, Some("appointment.test"), Served, Updated),
+        (&second, Some("appointment-1.test"), Served, Updated),
+        (&second, Some("appointment-1.test"), Served, Unchanged),
     ] {
-        let linked =
-            database.link_project_with_mode(relink_input(project, hostname, None), mode)?;
+        let linked = database.link_project(relink_input(project, serve_as, None))?;
         assert_eq!(linked.status, status);
         let expected = ProjectRecord {
             mode,
-            primary_hostname: match mode {
-                Served => Some(hostname.to_owned()),
-                ResourceOnly => project.primary_hostname.clone(),
-            },
+            primary_hostname: serve_as
+                .map(str::to_owned)
+                .or_else(|| project.primary_hostname.clone()),
             updated_at: linked.project.updated_at.clone(),
             ..project.clone()
         };
@@ -1911,7 +1914,7 @@ fn link_project_rejects_invalid_input_shapes() -> Result<()> {
     ));
     assert!(matches!(
         database.link_project(LinkProjectInput {
-            primary_hostname: "Acme.test".to_owned(),
+            serve_as: Some("Acme.test".to_owned()),
             ..valid.clone()
         }),
         Err(StateError::InvalidProjectHostname { hostname, .. }) if hostname == "Acme.test"

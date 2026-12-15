@@ -580,7 +580,7 @@ mod tests {
     use platform::clock::{self, real};
 
     use pv_fake::register_worktree;
-    use state::testing::{project_input, worktree_input};
+    use state::testing::{resource_only_input, worktree_input};
     use state::{Database, JobStatus, ProjectMode, PvPaths};
 
     use super::DaemonHooks;
@@ -608,10 +608,7 @@ mod tests {
             &["touch setup-ran".to_owned()],
         )?;
         let source = database
-            .link_project_with_mode(
-                project_input(&source_path, "source.test", None),
-                ProjectMode::ResourceOnly,
-            )?
+            .link_project(resource_only_input(&source_path, None))?
             .project;
         let input = worktree_input(
             &source,

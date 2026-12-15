@@ -232,13 +232,15 @@ pub(super) fn shim(
     resources::ensure_php_track_defaults(&paths, &runtime.track)?;
     let loaded_modules =
         resources::resolve_persisted_php_extension_modules(release, &runtime.loaded_extensions)?;
-    env.extend(resources::php_runtime_exec_environment(
+    for (key, value) in resources::php_runtime_environment(
         &paths,
         &runtime.track,
         &runtime.runtime_key,
         release,
         &loaded_modules,
-    )?);
+    )? {
+        env.push((key.into(), value.into()));
+    }
     let executable = adapter.executable_path(release);
 
     // Admission covers initialization, not the lifetime of the PHP command.

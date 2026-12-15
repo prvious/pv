@@ -15,14 +15,13 @@ pub use database::{
     LinkProjectResult, LinkProjectStatus, ManagedResourceDesiredState,
     ManagedResourceTrackInstallInput, ManagedResourceTrackRecord, PendingCleanupRecord,
     PortAssignment, PortOwner, PortRequest, ProjectConfigWatch, ProjectEnvAllocationContext,
-    ProjectEnvObservedStateRecord, ProjectEnvObservedStatus, ProjectEnvObservedWarningInput,
-    ProjectEnvObservedWarningRecord, ProjectEnvResourceContext, ProjectEnvStateContext,
-    ProjectMode, ProjectPhpRuntimeInput, ProjectPhpRuntimeRecord, ProjectReconciliationStateInput,
-    ProjectRecord, RUNTIME_PORTS, ResourceAllocationRecord, ResourceAllocationStatus,
-    ResourceTrack, RuntimeObservedStateRecord, RuntimeObservedStatus, RuntimeSubject,
-    UnresolvedJobFailure, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind,
-    WorktreeDiscoveryObservation, WorktreeDiscoveryStatus, installed_release, php_runtime_input,
-    php_runtime_key, validate_worktree_id,
+    ProjectEnvObservedStateRecord, ProjectEnvObservedStatus, ProjectEnvResourceContext,
+    ProjectEnvStateContext, ProjectEnvWarning, ProjectMode, ProjectPhpRuntimeInput,
+    ProjectPhpRuntimeRecord, ProjectReconciliationStateInput, ProjectRecord, RUNTIME_PORTS,
+    ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack, RuntimeObservedStateRecord,
+    RuntimeObservedStatus, RuntimeSubject, UnresolvedJobFailure, WorktreeDiscoveryIssue,
+    WorktreeDiscoveryIssueKind, WorktreeDiscoveryObservation, WorktreeDiscoveryStatus,
+    installed_release, php_runtime_input, php_runtime_key, validate_worktree_id,
 };
 pub use error::StateError;
 pub use paths::PvPaths;
@@ -78,9 +77,16 @@ pub mod testing {
         php_track: Option<&str>,
     ) -> LinkProjectInput {
         LinkProjectInput {
+            serve_as: Some(hostname.to_owned()),
+            ..resource_only_input(path, php_track)
+        }
+    }
+
+    pub fn resource_only_input(path: &Utf8Path, php_track: Option<&str>) -> LinkProjectInput {
+        LinkProjectInput {
             path: path.to_owned(),
             original_path: path.to_owned(),
-            primary_hostname: hostname.to_owned(),
+            serve_as: None,
             config_path: path.join("pv.yml"),
             desired_php_track: php_track.map(str::to_owned),
         }
@@ -109,13 +115,13 @@ pub mod testing {
     /// A relink keeps both paths, including the path the user originally linked.
     pub fn relink_input(
         project: &ProjectRecord,
-        hostname: &str,
+        serve_as: Option<&str>,
         php_track: Option<&str>,
     ) -> LinkProjectInput {
         LinkProjectInput {
             path: project.path.clone(),
             original_path: project.original_path.clone(),
-            primary_hostname: hostname.to_owned(),
+            serve_as: serve_as.map(str::to_owned),
             config_path: project.config_path.clone(),
             desired_php_track: php_track.map(str::to_owned),
         }

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 use std::{fmt, future::Future, io};
@@ -1253,6 +1254,12 @@ impl RuntimeMetadata {
 
 fn is_false(value: &bool) -> bool {
     !value
+}
+
+/// Validators and monitored runtimes start without the launching shell's PHP settings.
+/// A worker's private environment can then select its own track and extensions.
+pub(crate) fn clear_inherited_php_ini(command: &mut Command) {
+    command.env_remove("PHPRC").env_remove("PHP_INI_SCAN_DIR");
 }
 
 fn private_environment_fingerprint(environment: &BTreeMap<String, String>) -> Option<String> {

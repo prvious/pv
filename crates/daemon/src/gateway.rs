@@ -39,7 +39,7 @@ use crate::gateway_config::{
 };
 use crate::jobs::{JobSuccess, ResourceRestartProgress};
 use crate::project_env::{
-    record_project_env_failure, resolve_project_php_runtime, validate_project_config_for_gateway,
+    plan_project_resources, record_project_env_failure, resolve_project_php_runtime,
 };
 use crate::structured_log::{
     self, PhaseOutcome, ReconciliationPhase, ReconciliationPhaseLog, usize_as_u64,
@@ -54,7 +54,6 @@ use crate::{
     ReadinessCheck, load_caddyfile, supervisor, wait_until_ready,
 };
 
-const PHP_INI_ENVIRONMENT_KEYS: [&str; 2] = ["PHPRC", "PHP_INI_SCAN_DIR"];
 /// How long Caddy or FrankenPHP gets to validate a config before PV stops the validator.
 pub const CONFIG_VALIDATION_TIMEOUT: Limit =
     Limit::new("config validation", Duration::from_secs(10));
@@ -871,9 +870,7 @@ pub async fn validate_config(
         .args(caddyfile_arguments("validate", config_path))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for key in PHP_INI_ENVIRONMENT_KEYS {
-        validator.env_remove(key);
-    }
+    supervisor::clear_inherited_php_ini(validator.as_std_mut());
     validator.envs(
         spec.private_environment
             .iter()
@@ -1325,7 +1322,7 @@ fn project_config_for_gateway(
     if matches!(scope, GatewayScope::Project(_)) && !file.config.serve {
         return Ok(None);
     }
-    validate_project_config_for_gateway(paths, database, project, &file)?;
+    plan_project_resources(paths, database, project, &file, None)?;
     Ok(
         (file.config.serve && file.config.active_proxy_port() == project.proxy_port)
             .then_some(file.config),

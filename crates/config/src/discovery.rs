@@ -9,6 +9,15 @@ impl ProjectConfigFile {
     /// The default filename first, followed by the accepted alternative.
     pub const NAMES: [&'static str; 2] = ["pv.yml", "pv.yaml"];
 
+    /// Canonical directory containing the selected config path, even for a new project.
+    pub fn project_root(&self) -> Result<&Utf8Path, ConfigError> {
+        self.path
+            .parent()
+            .ok_or_else(|| ConfigError::ProjectRootNotDirectory {
+                path: self.path.clone(),
+            })
+    }
+
     pub fn read_from_root(project_root: &Utf8Path) -> Result<Self, ConfigError> {
         let canonical_root = canonicalize_utf8(project_root)?;
         if !metadata(&canonical_root)?.is_dir() {
@@ -41,28 +50,25 @@ impl ProjectConfigFile {
         if !canonicalize_utf8(&path)?.starts_with(&canonical_root) {
             return Err(ConfigError::ConfigPathEscapesRoot { path });
         }
-        let config = ProjectConfig::parse(&read_to_string(&path)?)?;
+        let config = parse_for_root(&canonical_root, &read_to_string(&path)?)?;
         Ok(Self {
             path,
             exists: true,
-            config: validate_config_for_root(&canonical_root, config)?,
+            config,
         })
     }
 }
 
-pub(crate) fn validate_config_for_root(
+pub(crate) fn parse_for_root(
     project_root: &Utf8Path,
-    config: ProjectConfig,
+    content: &str,
 ) -> Result<ProjectConfig, ConfigError> {
+    let config = ProjectConfig::parse(content)?;
     resolve_project_env_file_path(project_root, &config)?;
 
-    let Some(root) = &config.root else {
+    let Some(root) = config.root.as_ref().filter(|_| config.serve) else {
         return Ok(config);
     };
-
-    if !config.serve {
-        return Ok(config);
-    }
     let absolute_root = project_root.join(root);
     let canonical_root = match canonicalize_utf8(&absolute_root) {
         Ok(path) => path,

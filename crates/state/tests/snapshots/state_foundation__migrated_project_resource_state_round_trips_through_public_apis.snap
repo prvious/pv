@@ -276,11 +276,9 @@ expression: "(before, after)"
             ),
             observed_at: "<timestamp>",
             warnings: [
-                ProjectEnvObservedWarningRecord {
-                    project_id: "project_1",
+                ProjectEnvWarning {
                     kind: "duplicate_key",
                     message: "APP_URL already exists outside the PV block",
-                    observed_at: "<timestamp>",
                 },
             ],
         },

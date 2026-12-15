@@ -4,7 +4,8 @@ use anyhow::Result;
 use camino_tempfile::tempdir;
 use insta::assert_debug_snapshot;
 use resources::{
-    PhpTrackDefaults, ensure_php_track_defaults, php_track_defaults, php_track_environment,
+    PhpTrackDefaults, ResourcesError, ensure_php_track_defaults, php_runtime_environment,
+    php_track_defaults,
 };
 use state::testing::test_home;
 use state::{PvPaths, StateError, fs};
@@ -12,13 +13,14 @@ use state::{PvPaths, StateError, fs};
 #[test]
 fn php_track_defaults_reject_unsupported_tracks() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
-    for error in [
+    assert!(matches!(
         ensure_php_track_defaults(&paths, "8.2").unwrap_err(),
-        php_track_defaults(&paths, "8.2").unwrap_err(),
-        php_track_environment(&paths, "8.2").unwrap_err(),
-    ] {
-        assert!(matches!(error, StateError::InvalidProjectTrack { track } if track == "8.2"));
-    }
+        StateError::InvalidProjectTrack { track } if track == "8.2"
+    ));
+    assert!(matches!(
+        php_runtime_environment(&paths, "8.2", "8.2", paths.resources(), &[]).unwrap_err(),
+        ResourcesError::InvalidArtifactLayout { resource, .. } if resource == "php"
+    ));
     Ok(())
 }
 
@@ -61,11 +63,11 @@ fn php_track_defaults_reject_blocking_paths() -> Result<()> {
 }
 
 #[test]
-fn php_track_defaults_env_helpers_point_at_track_etc() -> Result<()> {
+fn php_runtime_without_extensions_uses_only_track_defaults() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
 
     assert_eq!(
-        php_track_environment(&paths, "8.3")?,
+        php_runtime_environment(&paths, "8.3", "8.3", paths.resources(), &[])?,
         BTreeMap::from([
             (
                 "PHPRC".to_owned(),

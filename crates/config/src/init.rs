@@ -4,7 +4,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use resources::php_defaults::SUPPORTED_PHP_TRACKS;
 use serde_json::Value as JsonValue;
 
-use crate::discovery::validate_config_for_root;
+use crate::discovery::parse_for_root;
 use crate::{ConfigError, PhpConfig, ProjectConfig, ProjectConfigFile, validate_project_env_shape};
 use pv_fs::{metadata, path_entry_exists, read_optional_to_string, read_to_string};
 
@@ -75,17 +75,11 @@ impl ProjectInitResourceName {
 
 pub fn detect_project_init(project_root: &Utf8Path) -> Result<ProjectInitDetection, ConfigError> {
     let config_file = ProjectConfigFile::read_from_root(project_root)?;
-    let project_root = config_file
-        .path
-        .parent()
-        .map(Utf8Path::to_path_buf)
-        .ok_or_else(|| ConfigError::ProjectRootNotDirectory {
-            path: project_root.to_path_buf(),
-        })?;
-    let env = read_env_shape(&project_root)?;
+    let project_root = config_file.project_root()?;
+    let env = read_env_shape(project_root)?;
     let composer = read_json_file(&project_root.join("composer.json"))?;
     let package = read_json_file(&project_root.join("package.json"))?;
-    let laravel_detected = is_laravel_project(&project_root, composer.as_ref())?;
+    let laravel_detected = is_laravel_project(project_root, composer.as_ref())?;
     let vite_detected = package_has_key(package.as_ref(), "devDependencies", "vite")
         || package_has_key(package.as_ref(), "dependencies", "vite");
     let mut signals = Vec::new();
@@ -196,14 +190,7 @@ pub fn render_project_init_config(
     }
     merge_resources(&mut config, selection);
 
-    let content = config.to_yaml()?;
-    let config = ProjectConfig::parse(&content)?;
-    let project_root = detection.config_file.path.parent().ok_or_else(|| {
-        ConfigError::ProjectRootNotDirectory {
-            path: detection.config_file.path.clone(),
-        }
-    })?;
-    let config = validate_config_for_root(project_root, config)?;
+    let config = parse_for_root(detection.config_file.project_root()?, &config.to_yaml()?)?;
     validate_project_env_shape(&config)?;
 
     Ok(config)

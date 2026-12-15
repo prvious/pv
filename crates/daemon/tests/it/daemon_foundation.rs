@@ -4,7 +4,7 @@ use crate::daemon_fixture::{
     JOB_STATUS_POLL_INTERVAL, REQUEST_LINES_TIMEOUT, advance_to_health_recovery, job_request,
     open_request, request_lines, request_lines_from_bytes, seed_foundation_caddy,
     seed_foundation_caddy_with, seed_php_pair, seed_worker_port, start_without_adapters,
-    wait_for_finished_job, wait_for_job_scope_status, wait_for_succeeded_job_count,
+    wait_for_finished_job, wait_for_job_scope_status, wait_for_jobs, wait_for_succeeded_job_count,
     wait_for_succeeded_job_scope,
 };
 use crate::host::{
@@ -1673,23 +1673,26 @@ async fn disconnected_job_stream_still_persists_final_status() -> Result<()> {
 #[tokio::test]
 async fn project_config_watcher_follows_projects_linked_before_and_after_startup() -> Result<()> {
     let (tempdir, paths, mut database) = test_database()?;
-    let mut link = |name: &str| -> Result<ProjectRecord> {
-        let path = tempdir.path().join(name);
-        write_fixture(&path.join("pv.yml"), "php: '8.3'\n")?;
-        Ok(database
-            .link_project(project_input(&path, &format!("{name}.test"), None))?
-            .project)
-    };
-    let check = async |project: ProjectRecord, count| -> Result<()> {
-        write_file_after_modified_time_tick(
+    // Publish both fixtures before the daemon's FSEvents barrier. Only the second
+    // link happens after startup, so its initial write cannot look like an edit.
+    let [first, next] = ["first", "next"]
+        .map(|name| project_input(&tempdir.path().join(name), &format!("{name}.test"), None));
+    for project in [&first, &next] {
+        write_fixture(&project.config_path, "php: '8.3'\n")?;
+    }
+    let check = async |project: ProjectRecord| -> Result<()> {
+        write_fixture(
             &project.config_path,
             "env:\n  APP_URL: \"${url}\"\n  APP_NAME: watched\n",
-        )
-        .await?;
+        )?;
         let scope = format!("project:{}", project.id);
-        let job = wait_for_succeeded_job_count(&paths, &scope, count).await?;
+        let job = wait_for_jobs(&paths, 1, |job| {
+            job.scope == scope
+                && job.status == JobStatus::Succeeded
+                && job.summary.as_deref() == Some("Project env rendered")
+        })
+        .await?;
         assert_eq!(job.kind, "reconcile");
-        assert_eq!(job.summary.as_deref(), Some("Project env rendered"));
         let name = project.path.file_name().unwrap();
         assert_eq!(
             state::fs::read_to_string(&project.path.join(".env"))?,
@@ -1700,15 +1703,15 @@ async fn project_config_watcher_follows_projects_linked_before_and_after_startup
         Ok(())
     };
 
-    let first = link("first")?;
+    let first = database.link_project(first)?.project;
     let daemon = start_without_adapters(&paths, crate::host::test_host()?).await?;
-    check(first, 1).await?;
+    check(first).await?;
 
     // `pv link` commits the Project, then asks the daemon to reconcile it.
-    let next = link("next")?;
+    let next = database.link_project(next)?.project;
     let job = daemon::submit_job(&paths, "reconcile", &format!("project:{}", next.id)).await?;
     wait_for_succeeded_job_id(&paths, &job).await?;
-    check(next, 2).await?;
+    check(next).await?;
     Ok(daemon.shutdown().await?)
 }
 
@@ -1932,21 +1935,6 @@ async fn wait_for_job_id_status(paths: &PvPaths, id: &str, status: JobStatus) ->
     let job = wait_for_finished_job(paths, id).await?;
     ensure!(job.status == status, "expected {status:?}, got {job:?}");
     Ok(job)
-}
-
-async fn write_file_after_modified_time_tick(path: &camino::Utf8Path, content: &str) -> Result<()> {
-    let before = state::fs::modified_at(path)?;
-
-    for _attempt in 0..20 {
-        clock::poll(Duration::from_millis(100)).await;
-        write_fixture(path, content)?;
-
-        if state::fs::modified_at(path)? != before {
-            return Ok(());
-        }
-    }
-
-    Err(anyhow!("modified time did not advance for {path}"))
 }
 
 async fn dns_response(port: u16, name: &str, record_type: RecordType) -> Result<Message> {

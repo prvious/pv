@@ -23,17 +23,17 @@ use pv_fake::{
     ChildGuard, Signal, acme_project, laravel_project, register_worktree, write_fixture,
 };
 use serde_json::{Value, json};
-use state::MonitorReservation;
-#[cfg(target_os = "macos")]
-use state::PortRequest;
-use state::testing::{project_input, test_home, worktree_input};
+use state::testing::{resource_only_input, test_home, worktree_input};
 use state::{
-    Database, ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, PvPaths,
-    RuntimeLifecycleLock, UpdateLock,
+    Database, JobRecord, JobStatus, LinkDiscoveredProjectInput, MonitorReservation,
+    ProjectEnvObservedStatus, ProjectEnvWarning, ProjectMode, PvPaths, RuntimeLifecycleLock,
+    UpdateLock,
 };
-use state::{JobRecord, JobStatus, LinkDiscoveredProjectInput, ProjectMode};
 #[cfg(target_os = "macos")]
-use state::{WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus};
+use state::{
+    PortRequest, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus,
+    testing::project_input,
+};
 use support::{PREPARE_HOOK, run_pv_in};
 
 mod real_artifact_resource_matrix;
@@ -324,10 +324,7 @@ async fn project_link_during_daemon_prepare_stays_ordinary_after_prepare_finishe
     let entry = register_worktree(&source_path, "feature", &project)?;
     fs_err::write(source_path.join("pv.yml"), "serve: false\n")?;
     let source = Database::open(&paths)?
-        .link_project_with_mode(
-            project_input(&source_path, "source.test", None),
-            ProjectMode::ResourceOnly,
-        )?
+        .link_project(resource_only_input(&source_path, None))?
         .project;
     let prepare = "if [ -n \"${PV_SOURCE_PATH:-}\" ]; then touch daemon-started; attempt=0; while [ ! -f release ]; do [ \"$attempt\" -lt 1500 ] || exit 91; attempt=$((attempt + 1)); sleep 0.1; done; else printf terminal > terminal-prepare; fi";
     fs_err::write(
@@ -773,10 +770,7 @@ async fn project_link_skip_hooks_still_runs_discovered_first_setup_in_the_daemon
     let paths = PvPaths::for_home(&home);
     let mut database = Database::open(&paths)?;
     let source = database
-        .link_project_with_mode(
-            project_input(&source, "source.test", None),
-            ProjectMode::ResourceOnly,
-        )?
+        .link_project(resource_only_input(&source, None))?
         .project;
     let input = LinkDiscoveredProjectInput {
         worktree_name: "skip".to_string(),
@@ -1194,8 +1188,10 @@ fn project_list_shows_project_and_mode_for_served_and_resource_only_projects() -
     fs_err::create_dir_all(&resource_only)?;
     fs_err::write(resource_only.join("pv.yml"), "serve: false\n")?;
 
-    let link_served = run_with_home(&["link", "--hostname", "alpha"], &served, paths.home())?;
-    let link_resource_only = run_with_home(&["link"], &resource_only, paths.home())?;
+    // The resource-only link must ignore the already reserved hostname.
+    let link = ["link", "--hostname", "alpha"];
+    let link_served = run_with_home(&link, &served, paths.home())?;
+    let link_resource_only = run_with_home(&link, &resource_only, paths.home())?;
     let list = run_with_home(&["list"], &resource_only, paths.home())?;
 
     with_tempdir(tempdir.path(), || {
@@ -1268,7 +1264,7 @@ fn project_list_reports_env_observed_status() -> Result<()> {
             .projects()?
             .try_into()
             .expect("expected one linked Project");
-        let mut observe = |status, message: &str, warnings: &[ProjectEnvObservedWarningInput]| {
+        let mut observe = |status, message: &str, warnings: &[ProjectEnvWarning]| {
             database.record_project_env_observed_snapshot(
                 &linked_project.id,
                 status,
@@ -1278,7 +1274,7 @@ fn project_list_reports_env_observed_status() -> Result<()> {
             run("list")
         };
         if config == Some(extensions) {
-            let warnings = ["missing", "typo"].map(|name| ProjectEnvObservedWarningInput {
+            let warnings = ["missing", "typo"].map(|name| ProjectEnvWarning {
                 kind: "ignored_php_extension".to_string(),
                 message: format!("ignored unsupported PHP extension `{name}`"),
             });
@@ -1306,7 +1302,7 @@ fn project_list_reports_env_observed_status() -> Result<()> {
         let list_warning = observe(
             ProjectEnvObservedStatus::Warning,
             "rendered with warnings",
-            &[ProjectEnvObservedWarningInput {
+            &[ProjectEnvWarning {
                 kind: "duplicate_key".to_string(),
                 message: "APP_URL already exists outside the PV block".to_string(),
             }],

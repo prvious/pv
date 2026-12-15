@@ -1,14 +1,13 @@
 ---
 source: crates/daemon/tests/it/supervisor_foundation.rs
-expression: "(\"<pid>\", log, metadata)"
+expression: "(log, metadata)"
 ---
 (
-    "<pid>",
-    "runtime ready\n",
+    "PHPRC=unset PHP_INI_SCAN_DIR=unset\n",
     Object {
         "arguments": Array [
             String("-c"),
-            String("printf 'runtime ready\\n'; sleep 30"),
+            String("<command>"),
         ],
         "command": String("/bin/sh"),
         "config_path": String("<home>/.pv/config/test-runtime.json"),

@@ -15,17 +15,11 @@ pub struct ProjectConfig {
     pub serve: bool,
     #[serde(rename = "proxy", skip_serializing_if = "Option::is_none")]
     pub proxy_port: Option<u16>,
-    #[serde(
-        skip_serializing_if = "is_default_env_file",
-        serialize_with = "serialize_path"
-    )]
+    #[serde(skip_serializing_if = "is_default_env_file")]
     pub env_file: Utf8PathBuf,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub php: Option<PhpConfig>,
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "serialize_optional_path"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub root: Option<Utf8PathBuf>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
@@ -40,7 +34,7 @@ impl Default for ProjectConfig {
         Self {
             serve: true,
             proxy_port: None,
-            env_file: default_env_file(),
+            env_file: DEFAULT_ENV_FILE.into(),
             php: None,
             root: None,
             env: BTreeMap::new(),
@@ -92,10 +86,6 @@ impl PhpConfig {
 
     pub fn version_selector(&self) -> Option<&str> {
         self.version.as_deref()
-    }
-
-    pub fn requested_extensions(&self) -> &[String] {
-        &self.extensions
     }
 }
 
@@ -152,6 +142,10 @@ impl ProjectConfig {
         self.proxy_port.filter(|_| self.serve)
     }
 
+    pub fn requested_php_extensions(&self) -> &[String] {
+        self.php.as_ref().map_or(&[], |php| &php.extensions)
+    }
+
     pub fn serves_php(&self) -> bool {
         self.serve && self.proxy_port.is_none()
     }
@@ -181,30 +175,10 @@ impl ProjectConfig {
     }
 }
 
-fn serialize_optional_path<S>(path: &Option<Utf8PathBuf>, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    path.as_ref()
-        .map(|path| path.as_str())
-        .serialize(serializer)
-}
-
-fn serialize_path<S>(path: &Utf8PathBuf, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    path.as_str().serialize(serializer)
-}
-
-fn default_env_file() -> Utf8PathBuf {
-    Utf8PathBuf::from(DEFAULT_ENV_FILE)
-}
-
 const fn is_true(value: &bool) -> bool {
     *value
 }
 
-fn is_default_env_file(path: &Utf8PathBuf) -> bool {
+fn is_default_env_file(path: &Utf8Path) -> bool {
     path == Utf8Path::new(DEFAULT_ENV_FILE)
 }

@@ -10,8 +10,8 @@ use resources::{
     resolve_php_extension_catalogs,
 };
 use state::{
-    Database, ManagedResourceTrackRecord, ProjectEnvObservedStatus, ProjectEnvObservedWarningInput,
-    ProjectMode, ProjectPhpRuntimeInput, ProjectReconciliationStateInput, ProjectRecord, PvPaths,
+    Database, ManagedResourceTrackRecord, ProjectEnvObservedStatus, ProjectEnvWarning, ProjectMode,
+    ProjectPhpRuntimeInput, ProjectReconciliationStateInput, ProjectRecord, PvPaths,
     ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack, StateError,
     installed_release,
 };
@@ -29,22 +29,6 @@ pub(crate) struct ProjectEnvReconciliationSummary {
     pub(crate) requested_php_extensions: bool,
     /// Only the Record Requirements pass returns tracks for the Resources phase to install.
     pub(crate) recorded_tracks: BTreeSet<ResourceTrack>,
-}
-
-struct ProjectEnvRender {
-    message: &'static str,
-    warnings: Vec<ProjectEnvObservedWarningInput>,
-    summary: &'static str,
-}
-
-impl ProjectEnvRender {
-    fn status(&self) -> ProjectEnvObservedStatus {
-        if self.warnings.is_empty() {
-            ProjectEnvObservedStatus::Rendered
-        } else {
-            ProjectEnvObservedStatus::Warning
-        }
-    }
 }
 
 /// Which half of a Project Apply to run.
@@ -115,17 +99,6 @@ pub(crate) async fn apply_project_env(
             Err(reconciliation)
         }
     }
-}
-
-pub(crate) fn validate_project_config_for_gateway(
-    paths: &PvPaths,
-    database: &Database,
-    project: &ProjectRecord,
-    config_file: &ProjectConfigFile,
-) -> Result<(), DaemonError> {
-    let _plan = validate_project_config_and_plan(paths, database, project, config_file, None)?;
-
-    Ok(())
 }
 
 #[derive(Debug, Default)]
@@ -211,7 +184,7 @@ fn plan_project(
     file: &ProjectConfigFile,
     discovery: Option<&ProjectSelections>,
 ) -> Result<(Vec<PlannedResource>, Option<ProjectPhpTrackDemand>), DaemonError> {
-    let plan = validate_project_config_and_plan(paths, database, project, file, discovery)?;
+    let plan = plan_project_resources(paths, database, project, file, discovery)?;
     let php = maybe_resolve_project_php_track(
         paths,
         database,
@@ -278,12 +251,7 @@ async fn reconcile_project(
     } else {
         Ok(())
     };
-    let has_env_mappings = config_file.config.has_env_mappings();
-    let requested_php_extensions = config_file
-        .config
-        .php
-        .as_ref()
-        .is_some_and(|php| !php.requested_extensions().is_empty());
+    let requested_php_extensions = !config_file.config.requested_php_extensions().is_empty();
     let pre_render_result = async {
         if let Some(runtime) = &resolved_php_runtime {
             record_project_php_runtime_resource_requirements(database, &runtime.selection.track)?;
@@ -361,22 +329,14 @@ async fn reconcile_project(
         })
         .unwrap_or_default();
 
-    let context = has_env_mappings
-        .then(|| {
-            project_env_context_for_plan(
-                paths,
-                database,
-                &candidate_project,
-                &config_file.config,
-                &plan,
-            )
-        })
-        .transpose()?;
-    let rendered = render_project_env(
+    let has_warnings = !runtime_warnings.is_empty();
+    let (env_message, summary) = render_project_env(
+        paths,
+        database,
         &candidate_project,
         &config_file,
-        context.as_ref(),
-        runtime_warnings,
+        &plan,
+        has_warnings,
     )?;
     let (_, setup_job) =
         database.finalize_project_reconciliation(ProjectReconciliationStateInput {
@@ -387,9 +347,13 @@ async fn reconcile_project(
             setup_hook_log: (!config_file.config.hooks.setup.is_empty())
                 .then(|| paths.project_hook_log(&project.id)),
             php_runtime: resolved_php_runtime.map(|runtime| runtime.selection),
-            env_status: rendered.status(),
-            env_message: Some(rendered.message.to_owned()),
-            env_warnings: rendered.warnings,
+            env_status: if has_warnings {
+                ProjectEnvObservedStatus::Warning
+            } else {
+                ProjectEnvObservedStatus::Rendered
+            },
+            env_message: Some(env_message.to_owned()),
+            env_warnings: runtime_warnings,
         })?;
     if let Some(job_id) = setup_job
         && let Some(hooks) = hooks
@@ -398,7 +362,7 @@ async fn reconcile_project(
     }
 
     Ok(ProjectEnvReconciliationSummary {
-        message: rendered.summary,
+        message: summary,
         requested_php_extensions,
         recorded_tracks: BTreeSet::new(),
     })
@@ -679,11 +643,7 @@ pub fn resolve_project_php_extensions(
     config: &ProjectConfig,
     track: &str,
 ) -> Result<PhpExtensionResolution, DaemonError> {
-    let requested = config
-        .php
-        .as_ref()
-        .map(config::PhpConfig::requested_extensions)
-        .unwrap_or_default();
+    let requested = config.requested_php_extensions();
     if requested.is_empty() {
         return Ok(PhpExtensionResolution::default());
     }
@@ -743,53 +703,22 @@ fn record_project_php_runtime_resource_requirements(
     check_removal(&database.record_managed_resource_tracks_desired(&inputs)?)
 }
 
-fn validate_project_config_and_plan(
+pub(crate) fn plan_project_resources(
     paths: &PvPaths,
     database: &Database,
     project: &ProjectRecord,
     config_file: &ProjectConfigFile,
     discovered_demand: Option<&ProjectSelections>,
 ) -> Result<Vec<PlannedResource>, DaemonError> {
-    if project.mode == ProjectMode::Served && config_file.config.serve {
+    let config = &config_file.config;
+    if project.mode == ProjectMode::Served && config.serve {
         database.validate_project_primary_hostname(&project.id, project.served_hostname()?)?;
-        if let Some(port) = config_file.config.active_proxy_port() {
+        if let Some(port) = config.active_proxy_port() {
             database.validate_project_proxy_port(&project.id, port)?;
         }
     }
-    config::validate_project_env_shape(&config_file.config)?;
+    config::validate_project_env_shape(config)?;
 
-    let plan = project_resource_plan(
-        paths,
-        database,
-        project,
-        &config_file.config,
-        discovered_demand,
-    )?;
-    if config_file.exists {
-        let existing_content = read_optional_project_env_file(project, &config_file.config)?;
-        config::validate_managed_env_block(existing_content.as_deref())?;
-    }
-
-    Ok(plan)
-}
-
-fn project_with_config_mode(project: &ProjectRecord, config: &ProjectConfig) -> ProjectRecord {
-    let mut candidate = project.clone();
-    candidate.mode = config.project_mode();
-    if candidate.mode == ProjectMode::Served && candidate.primary_hostname.is_none() {
-        candidate.primary_hostname = Some(project.hostname_or_default());
-    }
-
-    candidate
-}
-
-fn project_resource_plan(
-    paths: &PvPaths,
-    database: &Database,
-    project: &ProjectRecord,
-    config: &ProjectConfig,
-    discovered_demand: Option<&ProjectSelections>,
-) -> Result<Vec<PlannedResource>, DaemonError> {
     let mut resources = Vec::new();
     let existing_resource_tracks = database
         .project_managed_resources(&project.id)?
@@ -823,7 +752,20 @@ fn project_resource_plan(
         }
         resources.push((ResourceTrack::new(resource, track), allocations));
     }
+    if config_file.exists {
+        config::validate_managed_env_block::<DaemonError>(&project.path, config)?;
+    }
     Ok(resources)
+}
+
+fn project_with_config_mode(project: &ProjectRecord, config: &ProjectConfig) -> ProjectRecord {
+    let mut candidate = project.clone();
+    candidate.mode = config.project_mode();
+    if candidate.mode == ProjectMode::Served && candidate.primary_hostname.is_none() {
+        candidate.primary_hostname = Some(project.hostname_or_default());
+    }
+
+    candidate
 }
 
 fn resolved_project_resource_track(
@@ -880,70 +822,54 @@ fn apply_project_resource_plan(
     Ok(())
 }
 
+/// Returns the persisted observation and the job summary for the same write.
 fn render_project_env(
+    paths: &PvPaths,
+    database: &Database,
     project: &ProjectRecord,
-    config_file: &ProjectConfigFile,
-    context: Option<&ProjectEnvContext>,
-    warnings: Vec<ProjectEnvObservedWarningInput>,
-) -> Result<ProjectEnvRender, DaemonError> {
-    if !config_file.config.has_env_mappings() {
-        // Removing the last mapping still clears PV's block and restores the lines PV commented.
-        let cleared = if config_file.exists {
-            let env_file_path =
-                config::resolve_project_env_file_path(&project.path, &config_file.config)?;
-            config::write_project_env_file(&env_file_path, &RenderedProjectEnv::default())?.changed
-        } else {
-            false
-        };
-        let (message, summary) = match (cleared, warnings.is_empty()) {
-            (false, true) => (
-                "no Project env mappings configured",
-                "Project env unchanged; no mappings configured",
-            ),
-            (true, true) => (
-                "no Project env mappings configured",
-                "Project env block cleared; no mappings configured",
-            ),
-            (false, false) => (
-                "Project runtime has warnings",
-                "Project env unchanged with warnings",
-            ),
-            (true, false) => (
-                "Project runtime has warnings",
-                "Project env block cleared with warnings",
-            ),
-        };
+    file: &ProjectConfigFile,
+    plan: &[PlannedResource],
+    has_warnings: bool,
+) -> Result<(&'static str, &'static str), DaemonError> {
+    let config = &file.config;
+    let mapped = config.has_env_mappings();
+    let rendered = if mapped {
+        let context = project_env_context_for_plan(paths, database, project, config, plan)?;
+        config::render_project_env(config, &context)?
+    } else {
+        // Removing the last mapping clears PV's block and restores the lines PV commented.
+        RenderedProjectEnv::default()
+    };
+    let changed = if mapped || file.exists {
+        let path = config::resolve_project_env_file_path(&project.path, config)?;
+        config::write_project_env_file(&path, &rendered)?.changed
+    } else {
+        false
+    };
 
-        return Ok(ProjectEnvRender {
-            message,
-            warnings,
-            summary,
+    if mapped {
+        return Ok(if has_warnings {
+            (
+                "rendered Project env with warnings",
+                "Project env rendered with warnings",
+            )
+        } else {
+            ("rendered Project env", "Project env rendered")
         });
     }
 
-    let context = context.ok_or_else(|| {
-        DaemonError::unexpected(format!(
-            "missing env context while rendering Project `{}`",
-            project.id
-        ))
-    })?;
-    let rendered = config::render_project_env(&config_file.config, context)?;
-    let env_file_path = config::resolve_project_env_file_path(&project.path, &config_file.config)?;
-    config::write_project_env_file(&env_file_path, &rendered)?;
-    let (message, summary) = if warnings.is_empty() {
-        ("rendered Project env", "Project env rendered")
+    let message = if has_warnings {
+        "Project runtime has warnings"
     } else {
-        (
-            "rendered Project env with warnings",
-            "Project env rendered with warnings",
-        )
+        "no Project env mappings configured"
     };
-
-    Ok(ProjectEnvRender {
-        message,
-        warnings,
-        summary,
-    })
+    let summary = match (changed, has_warnings) {
+        (false, false) => "Project env unchanged; no mappings configured",
+        (true, false) => "Project env block cleared; no mappings configured",
+        (false, true) => "Project env unchanged with warnings",
+        (true, true) => "Project env block cleared with warnings",
+    };
+    Ok((message, summary))
 }
 
 pub(crate) fn planned_allocations(
@@ -1010,21 +936,13 @@ fn project_env_context_for_plan(
     ))
 }
 
-fn read_optional_project_env_file(
-    project: &ProjectRecord,
-    config: &ProjectConfig,
-) -> Result<Option<String>, DaemonError> {
-    let path = config::resolve_project_env_file_path(&project.path, config)?;
-    Ok(state::fs::read_optional_to_string(&path)?)
-}
-
 fn ignored_php_extension_warnings(
     ignored_extensions: &[String],
     missing_from_serving_build: &BTreeSet<String>,
-) -> Vec<ProjectEnvObservedWarningInput> {
+) -> Vec<ProjectEnvWarning> {
     ignored_extensions
         .iter()
-        .map(|extension| ProjectEnvObservedWarningInput {
+        .map(|extension| ProjectEnvWarning {
             kind: "ignored_php_extension".to_string(),
             message: if missing_from_serving_build.contains(extension) {
                 format!(

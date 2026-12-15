@@ -24,7 +24,7 @@ fn terminal(home: &Utf8Path, project: &Utf8Path) -> TestEnvironment {
 #[test]
 fn machine_output_is_undecorated_and_byte_identical_on_and_off_a_terminal() -> anyhow::Result<()> {
     let (_directory, paths, project) = acme_project("env:\n  APP_URL: \"${url}\"\n")?;
-    let project = register_project(paths.home(), &project, "acme.test")?;
+    let project = register_project(paths.home(), &project, Some("acme.test"))?;
     let terminal = terminal(paths.home(), &project.path);
     let piped = TestEnvironment::new(paths.home(), &project.path);
     let commands: &[&[&str]] = &[

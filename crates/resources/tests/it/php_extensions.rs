@@ -6,7 +6,7 @@ use camino_tempfile::tempdir;
 use resources::testing::write_php_extensions;
 use resources::{
     PhpExtensionLoadKind, ResourcesError, ensure_php_runtime_overlay, php_runtime_environment,
-    php_track_environment, read_php_extension_metadata, resolve_persisted_php_extension_modules,
+    read_php_extension_metadata, resolve_persisted_php_extension_modules,
     resolve_php_extension_catalogs,
 };
 use sha2::{Digest, Sha256};
@@ -74,10 +74,7 @@ fn runtime_overlay_loads_only_available_extensions_in_artifact_order() -> Result
             php_runtime_environment(&paths, "8.4", runtime_key, &artifact, &resolution.loaded)?;
         assert_eq!(
             env["PHP_INI_SCAN_DIR"],
-            format!(
-                "{}:{overlay}",
-                php_track_environment(&paths, "8.4")?["PHP_INI_SCAN_DIR"]
-            )
+            format!("{}:{overlay}", paths.resources().join("php/8.4/etc/conf.d"))
         );
     }
     Ok(())

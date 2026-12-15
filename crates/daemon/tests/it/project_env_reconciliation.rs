@@ -21,7 +21,7 @@ use pv_fake::{Persona, propagate_after_cleanup, write_fixture};
 use resources::testing::{manifest_with_resources, write_php_extensions};
 use serde_json::Value;
 use state::fs::{open_read_file, read_dir_paths, read_to_string};
-use state::testing::{env_context, project_input, relink_input, test_home};
+use state::testing::{env_context, project_input, relink_input, resource_only_input, test_home};
 use state::{
     Database, JobRecord, JobStatus, LinkProjectInput, PortRequest, ProjectEnvObservedStatus,
     ProjectMode, ProjectRecord, PvPaths, ResourceTrack, StateError,
@@ -1181,16 +1181,10 @@ fn link_resource_only_project(
     project_path: &Utf8Path,
     config_source: &str,
 ) -> Result<ProjectRecord> {
-    let config_path = project_path.join("pv.yml");
-    write_fixture(&config_path, config_source)?;
-
-    let mut database = Database::open(paths)?;
-    let result = database.link_project_with_mode(
-        project_input(project_path, "ignored.test", None),
-        ProjectMode::ResourceOnly,
-    )?;
-
-    Ok(result.project)
+    write_fixture(&project_path.join("pv.yml"), config_source)?;
+    Ok(Database::open(paths)?
+        .link_project(resource_only_input(project_path, None))?
+        .project)
 }
 
 fn update_project_primary_hostname(
@@ -1201,7 +1195,7 @@ fn update_project_primary_hostname(
     let mut database = Database::open(paths)?;
     let result = database.link_project(relink_input(
         project,
-        primary_hostname,
+        Some(primary_hostname),
         project.php_runtime.track.as_deref(),
     ))?;
 

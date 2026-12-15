@@ -8,7 +8,7 @@ use state::{Database, ResourceTrack, RuntimeObservedStatus, RuntimeSubject};
 #[test]
 fn mailpit_open_opens_running_dashboard_without_mutating_state() -> anyhow::Result<()> {
     let (_tempdir, paths, project) = acme_project("mailpit:\n  version: \"1.0\"\n")?;
-    let project = register_project(paths.home(), &project, "acme.test")?;
+    let project = register_project(paths.home(), &project, Some("acme.test"))?;
     let environment = TestEnvironment::new(paths.home(), &project.path);
     let mut database = Database::open(&paths)?;
     let track = ResourceTrack::new("mailpit", "1.0");

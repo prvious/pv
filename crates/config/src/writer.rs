@@ -1,6 +1,6 @@
 use camino::Utf8Path;
 
-use crate::discovery::{canonicalize_utf8, validate_config_for_root};
+use crate::discovery::{canonicalize_utf8, parse_for_root};
 use crate::{ConfigError, PhpConfig, ProjectConfig, ProjectConfigFile};
 use pv_fs::{file_mode, write_with_mode};
 
@@ -11,16 +11,8 @@ pub fn write_project_config(
     config: &ProjectConfig,
 ) -> Result<ProjectConfigFile, ConfigError> {
     let mut config_file = ProjectConfigFile::read_from_root(project_root)?;
-    let canonical_root = config_file
-        .path
-        .parent()
-        .map(Utf8Path::to_path_buf)
-        .ok_or_else(|| ConfigError::ProjectRootNotDirectory {
-            path: project_root.to_path_buf(),
-        })?;
     let content = config.to_yaml()?;
-    let parsed = ProjectConfig::parse(&content)?;
-    let parsed = validate_config_for_root(&canonical_root, parsed)?;
+    let parsed = parse_for_root(config_file.project_root()?, &content)?;
 
     let (write_path, mode) = if config_file.exists {
         let target = canonicalize_utf8(&config_file.path)?;
@@ -36,22 +28,12 @@ pub fn write_project_config(
     Ok(config_file)
 }
 
-pub fn update_project_config(
-    project_root: &Utf8Path,
-    update: impl FnOnce(&mut ProjectConfig),
-) -> Result<ProjectConfigFile, ConfigError> {
-    let mut config_file = ProjectConfigFile::read_from_root(project_root)?;
-    update(&mut config_file.config);
-
-    write_project_config(project_root, &config_file.config)
-}
-
 pub fn write_project_php_track(
     project_root: &Utf8Path,
     track: &str,
 ) -> Result<ProjectConfigFile, ConfigError> {
-    update_project_config(project_root, |config| {
-        let php = config.php.get_or_insert_with(PhpConfig::default);
-        php.version = Some(track.to_string());
-    })
+    let mut config = ProjectConfigFile::read_from_root(project_root)?.config;
+    let php = config.php.get_or_insert_with(PhpConfig::default);
+    php.version = Some(track.to_owned());
+    write_project_config(project_root, &config)
 }

@@ -9,9 +9,8 @@ use insta::{assert_debug_snapshot, assert_snapshot};
 use pv_fake::write_fixture;
 use state::testing::project_input;
 use state::{
-    Database, JobDiagnosticSubject, PortRequest, ProjectEnvObservedStatus,
-    ProjectEnvObservedWarningInput, PvPaths, RuntimeObservedStatus, RuntimeSubject,
-    WorktreeDiscoveryStatus,
+    Database, JobDiagnosticSubject, PortRequest, ProjectEnvObservedStatus, ProjectEnvWarning,
+    PvPaths, RuntimeObservedStatus, RuntimeSubject, WorktreeDiscoveryStatus,
 };
 
 #[test]
@@ -196,15 +195,15 @@ fn status_prefers_ignored_php_extension_over_other_project_env_warnings() -> any
         ProjectEnvObservedStatus::Warning,
         Some("Project runtime has warnings"),
         &[
-            ProjectEnvObservedWarningInput {
+            ProjectEnvWarning {
                 kind: "duplicate_key".to_string(),
                 message: "APP_URL already exists outside the PV block".to_string(),
             },
-            ProjectEnvObservedWarningInput {
+            ProjectEnvWarning {
                 kind: "ignored_php_extension".to_string(),
                 message: "ignored unsupported PHP extension `missing`".to_string(),
             },
-            ProjectEnvObservedWarningInput {
+            ProjectEnvWarning {
                 kind: "ignored_php_extension".to_string(),
                 message: "ignored unsupported PHP extension `typo`".to_string(),
             },
