@@ -1,11 +1,9 @@
-use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
 use std::io;
-use std::io::Write;
 use std::path::PathBuf;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use cli::Environment;
+pub(crate) use resources::testing::ScriptedClient;
 use resources::{ResourceHttpClient, ResourcesError, TargetPlatform};
 use state::{
     Database, ManagedResourceTrackRecord, PortRequest, PvPaths, RuntimeObservedStatus,
@@ -304,64 +302,6 @@ pub(crate) fn resource_manifest(
 }}
 "#
     )
-}
-
-#[derive(Debug)]
-pub(crate) struct ScriptedClient {
-    text_responses: RefCell<VecDeque<Result<String, ResourcesError>>>,
-    text_request_count: Cell<usize>,
-    byte_request_count: Cell<usize>,
-}
-
-impl ScriptedClient {
-    pub(crate) fn new() -> Self {
-        Self {
-            text_responses: RefCell::new(VecDeque::new()),
-            text_request_count: Cell::new(0),
-            byte_request_count: Cell::new(0),
-        }
-    }
-
-    pub(crate) fn with_text(self, text: &str) -> Self {
-        self.text_responses
-            .borrow_mut()
-            .push_back(Ok(text.to_string()));
-        self
-    }
-
-    pub(crate) fn text_request_count(&self) -> usize {
-        self.text_request_count.get()
-    }
-
-    pub(crate) fn byte_request_count(&self) -> usize {
-        self.byte_request_count.get()
-    }
-}
-
-impl ResourceHttpClient for ScriptedClient {
-    fn get_text(&self, url: &str) -> resources::Result<String> {
-        self.text_request_count
-            .set(self.text_request_count.get() + 1);
-        self.text_responses
-            .borrow_mut()
-            .pop_front()
-            .unwrap_or_else(|| {
-                Err(ResourcesError::HttpRequestFailed {
-                    url: url.to_string(),
-                    reason: "no scripted text response".to_string(),
-                })
-            })
-    }
-
-    fn download(&self, url: &str, writer: &mut dyn Write) -> resources::Result<()> {
-        let _writer = writer;
-        self.byte_request_count
-            .set(self.byte_request_count.get() + 1);
-        Err(ResourcesError::HttpRequestFailed {
-            url: url.to_string(),
-            reason: "no scripted byte response".to_string(),
-        })
-    }
 }
 
 pub(crate) fn pv_paths(home: &Utf8Path) -> PvPaths {

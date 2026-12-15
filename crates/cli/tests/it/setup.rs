@@ -1,6 +1,5 @@
 #![cfg(target_os = "macos")]
 
-use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt as _;
@@ -24,6 +23,7 @@ use platform::{
     PRIVILEGED_HELPER_VERSION, PrivilegedHelperStatus, ResolverConfig, ResolverFileState,
     generate_local_ca,
 };
+use resources::testing::ScriptedClient;
 use resources::{
     ManagedResourceCommands, ResourceHttpClient, ResourcesError, TargetPlatform, TrackSelector,
 };
@@ -175,7 +175,7 @@ impl TestEnvironment {
             shell,
             certificates: Mutex::new(Vec::new()),
             operations: Mutex::new(Vec::new()),
-            client: ScriptedClient::new(),
+            client: ScriptedClient::default(),
             target_platform,
             helper_status: Mutex::new(Some(PrivilegedHelperStatus {
                 version: PRIVILEGED_HELPER_VERSION.to_string(),
@@ -198,11 +198,11 @@ impl TestEnvironment {
     }
 
     fn script_manifest_text(&self, text: String) {
-        self.client.with_text(text);
+        self.client.queue_text(Ok(text));
     }
 
     fn script_manifest_error(&self, error: ResourcesError) {
-        self.client.with_text_error(error);
+        self.client.queue_text(Err(error));
     }
 
     fn text_request_count(&self) -> usize {
@@ -216,56 +216,6 @@ impl TestEnvironment {
     fn set_terminal_surfaces(&self, stdout: bool, stderr: bool, width: usize) {
         *lock(&self.terminal_surfaces) = Some((stdout, stderr));
         *lock(&self.terminal_width) = Some(width);
-    }
-}
-
-#[derive(Debug)]
-struct ScriptedClient {
-    text_responses: Mutex<VecDeque<resources::Result<String>>>,
-    text_request_count: Mutex<usize>,
-    byte_request_count: Mutex<usize>,
-}
-
-impl ScriptedClient {
-    fn new() -> Self {
-        Self {
-            text_responses: Mutex::new(VecDeque::new()),
-            text_request_count: Mutex::new(0),
-            byte_request_count: Mutex::new(0),
-        }
-    }
-
-    fn with_text(&self, text: String) {
-        lock(&self.text_responses).push_back(Ok(text));
-    }
-
-    fn with_text_error(&self, error: ResourcesError) {
-        lock(&self.text_responses).push_back(Err(error));
-    }
-
-    fn text_request_count(&self) -> usize {
-        *lock(&self.text_request_count)
-    }
-}
-
-impl ResourceHttpClient for ScriptedClient {
-    fn get_text(&self, url: &str) -> resources::Result<String> {
-        *lock(&self.text_request_count) += 1;
-        lock(&self.text_responses).pop_front().unwrap_or_else(|| {
-            Err(ResourcesError::HttpRequestFailed {
-                url: url.to_string(),
-                reason: "no scripted text response".to_string(),
-            })
-        })
-    }
-
-    fn download(&self, url: &str, writer: &mut dyn Write) -> resources::Result<()> {
-        let _writer = writer;
-        *lock(&self.byte_request_count) += 1;
-        Err(ResourcesError::HttpRequestFailed {
-            url: url.to_string(),
-            reason: "no scripted byte response".to_string(),
-        })
     }
 }
 

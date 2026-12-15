@@ -20,14 +20,14 @@ use crate::download::{RecordingDownloadProgress, ScriptedClient};
 fn manifest_cache_fetches_latest_and_falls_back_to_cached_manifest() -> Result<()> {
     let tempdir = tempdir()?;
     let cache = ArtifactManifestCache::new(tempdir.path().join("downloads"));
-    let client = ScriptedClient::new().with_text(VALID_MANIFEST);
+    let client = ScriptedClient::default().with_text(VALID_MANIFEST);
 
     let manifest = cache.refresh(MANIFEST_URL, &client)?;
     assert_eq!(manifest.manifest().schema_version(), 1);
     assert_eq!(manifest.source(), &ArtifactManifestSource::Latest);
 
     let fallback_client =
-        ScriptedClient::new().with_text_error(ResourcesError::HttpRequestFailed {
+        ScriptedClient::default().with_text_error(ResourcesError::HttpRequestFailed {
             url: MANIFEST_URL.to_string(),
             reason: "offline".to_string(),
         });
@@ -44,14 +44,15 @@ fn manifest_cache_fetches_latest_and_falls_back_to_cached_manifest() -> Result<(
 fn manifest_cache_refresh_latest_does_not_fall_back_to_cached_manifest() -> Result<()> {
     let tempdir = tempdir()?;
     let cache = ArtifactManifestCache::new(tempdir.path().join("downloads"));
-    let client = ScriptedClient::new().with_text(VALID_MANIFEST);
+    let client = ScriptedClient::default().with_text(VALID_MANIFEST);
 
     cache.refresh(MANIFEST_URL, &client)?;
 
-    let offline_client = ScriptedClient::new().with_text_error(ResourcesError::HttpRequestFailed {
-        url: MANIFEST_URL.to_string(),
-        reason: "offline".to_string(),
-    });
+    let offline_client =
+        ScriptedClient::default().with_text_error(ResourcesError::HttpRequestFailed {
+            url: MANIFEST_URL.to_string(),
+            reason: "offline".to_string(),
+        });
     let result = cache.refresh_latest(MANIFEST_URL, &offline_client);
 
     assert_debug_snapshot!(result);
@@ -65,12 +66,12 @@ fn manifest_cache_rejects_invalid_manifest_url_with_or_without_cached_manifest()
     let cache = ArtifactManifestCache::new(tempdir.path().join("downloads"));
     let invalid_url = "http://artifacts.example.test/manifest.json";
 
-    let without_cache = cache.refresh(invalid_url, &ScriptedClient::new());
+    let without_cache = cache.refresh(invalid_url, &ScriptedClient::default());
     cache.refresh(
         MANIFEST_URL,
-        &ScriptedClient::new().with_text(VALID_MANIFEST),
+        &ScriptedClient::default().with_text(VALID_MANIFEST),
     )?;
-    let with_cache = cache.refresh(invalid_url, &ScriptedClient::new());
+    let with_cache = cache.refresh(invalid_url, &ScriptedClient::default());
 
     assert_debug_snapshot!([without_cache, with_cache]);
 
@@ -84,11 +85,11 @@ fn manifest_cache_falls_back_only_when_latest_manifest_is_unavailable_or_unreada
     let cache = ArtifactManifestCache::new(tempdir.path().join("downloads"));
     cache.refresh(
         MANIFEST_URL,
-        &ScriptedClient::new().with_text(VALID_MANIFEST),
+        &ScriptedClient::default().with_text(VALID_MANIFEST),
     )?;
 
     let status_client = |status_code| {
-        ScriptedClient::new().with_text_error(ResourcesError::HttpStatusFailed {
+        ScriptedClient::default().with_text_error(ResourcesError::HttpStatusFailed {
             url: MANIFEST_URL.to_string(),
             status_code,
         })
@@ -97,10 +98,10 @@ fn manifest_cache_falls_back_only_when_latest_manifest_is_unavailable_or_unreada
         ("status_403", status_client(403)),
         ("status_404", status_client(404)),
         ("status_500", status_client(500)),
-        ("invalid_payload", ScriptedClient::new().with_text("{")),
+        ("invalid_payload", ScriptedClient::default().with_text("{")),
         (
             "newer_minimum_pv_version",
-            ScriptedClient::new().with_text(&VALID_MANIFEST.replacen(
+            ScriptedClient::default().with_text(&VALID_MANIFEST.replacen(
                 "\"minimum_pv_version\": \"0.1.0\"",
                 "\"minimum_pv_version\": \"999.0.0\"",
                 1,
@@ -108,7 +109,7 @@ fn manifest_cache_falls_back_only_when_latest_manifest_is_unavailable_or_unreada
         ),
         (
             "unsupported_schema_version",
-            ScriptedClient::new().with_text(&VALID_MANIFEST.replacen(
+            ScriptedClient::default().with_text(&VALID_MANIFEST.replacen(
                 "\"schema_version\": 1",
                 "\"schema_version\": 2",
                 1,
@@ -139,13 +140,13 @@ fn artifact_downloader_caches_verified_artifacts_by_manifest_checksum() -> Resul
     let downloads_dir = tempdir.path().join("downloads");
     let downloader = ArtifactDownloader::new(&downloads_dir);
     let artifact = redis_artifact()?;
-    let client = ScriptedClient::new().with_bytes(ARTIFACT_BYTES);
+    let client = ScriptedClient::default().with_bytes(ARTIFACT_BYTES);
 
     let downloaded = downloader.download(&artifact, &client)?;
     assert!(!downloaded.is_from_cache());
 
     let cache_only_client =
-        ScriptedClient::new().with_download_error(ResourcesError::HttpRequestFailed {
+        ScriptedClient::default().with_download_error(ResourcesError::HttpRequestFailed {
             url: artifact.url().to_string(),
             reason: "network should not be used".to_string(),
         });
@@ -188,7 +189,7 @@ fn artifact_downloader_expires_only_old_resource_downloads() -> Result<()> {
     }
 
     let artifact = redis_artifact()?;
-    let client = ScriptedClient::new().with_bytes(ARTIFACT_BYTES);
+    let client = ScriptedClient::default().with_bytes(ARTIFACT_BYTES);
     ArtifactDownloader::new(&downloads_dir).download(&artifact, &client)?;
 
     assert!(!old.exists());
@@ -208,7 +209,7 @@ fn artifact_downloader_skips_expiry_in_a_symlinked_download_directory() -> Resul
     let target = tempdir.path().join("target");
     let downloads_dir = tempdir.path().join("downloads");
     let artifact = redis_artifact()?;
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_bytes(ARTIFACT_BYTES)
         .with_bytes(ARTIFACT_BYTES);
     let archive = ArtifactDownloader::new(&target).download(&artifact, &client)?;
@@ -234,7 +235,7 @@ fn artifact_downloader_replaces_corrupt_cached_artifact_with_verified_download()
         .join("87698b18df0047a6404165a79250f5728ecc25b65fed27077ed9dff23e1232a9-redis-7.2.5-pv1-darwin-arm64.tar.gz");
     write_test_file(&cached_path, b"old corrupt cache")?;
 
-    let client = ScriptedClient::new().with_bytes(ARTIFACT_BYTES);
+    let client = ScriptedClient::default().with_bytes(ARTIFACT_BYTES);
     let downloaded = downloader.download(&artifact, &client)?;
 
     assert!(!downloaded.is_from_cache());
@@ -249,7 +250,7 @@ fn artifact_downloader_reports_download_progress_events() -> Result<()> {
     let tempdir = tempdir()?;
     let downloader = ArtifactDownloader::new(tempdir.path().join("downloads"));
     let artifact = redis_artifact()?;
-    let client = ScriptedClient::new().with_bytes(ARTIFACT_BYTES);
+    let client = ScriptedClient::default().with_bytes(ARTIFACT_BYTES);
     let progress = RecordingDownloadProgress::default();
 
     let downloaded = downloader.download_with_progress(&artifact, &client, &progress)?;
@@ -313,7 +314,7 @@ fn artifact_downloader_deletes_bad_downloads_and_reports_checksum_mismatch() -> 
     let downloads_dir = tempdir.path().join("downloads");
     let downloader = ArtifactDownloader::new(downloads_dir.clone());
     let artifact = redis_artifact()?;
-    let client = ScriptedClient::new().with_bytes(b"tampered");
+    let client = ScriptedClient::default().with_bytes(b"tampered");
     let cached_path = downloads_dir
         .join("87698b18df0047a6404165a79250f5728ecc25b65fed27077ed9dff23e1232a9-redis-7.2.5-pv1-darwin-arm64.tar.gz");
 
@@ -362,7 +363,7 @@ fn artifact_downloader_retries_transient_failures_only() -> Result<()> {
                 clock.advance_when_waiting_in_background(&DOWNLOAD_RETRY_BACKOFF);
             }
             let downloader = ArtifactDownloader::new(tempdir.path().join(name));
-            let client = ScriptedClient::new()
+            let client = ScriptedClient::default()
                 .with_download_error(error)
                 .with_bytes(ARTIFACT_BYTES);
             let result = downloader.download(&artifact, &client).map(|downloaded| {

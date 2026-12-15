@@ -76,7 +76,7 @@ fn direct_artifact_mutations_reject_active_daemon_jobs_lock() -> anyhow::Result<
         fs_err::create_dir_all(&current_dir)?;
         let paths = pv_paths(&home);
         let _jobs_lock = JobsLock::acquire(&paths)?;
-        let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
+        let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::default());
 
         let output = run_pv(command, &environment)?;
 
@@ -114,7 +114,11 @@ fn artifact_mutation_releases_jobs_lock_before_daemon_submission() -> anyhow::Re
     let environment = TestEnvironment::new(
         &home,
         &current_dir,
-        ScriptedClient::new().with_text(&resource_manifest(DEFAULT_TRACK, &[&artifact], RESOURCE)),
+        ScriptedClient::default().with_text(&resource_manifest(
+            DEFAULT_TRACK,
+            &[&artifact],
+            RESOURCE,
+        )),
     );
 
     let (output, requests) = run_with_daemon_fixture(
@@ -226,7 +230,11 @@ fn artifact_mutation_retries_reconciliation_after_jobs_lock_handoff() -> anyhow:
     let environment = TestEnvironment::new(
         &home,
         &current_dir,
-        ScriptedClient::new().with_text(&resource_manifest(DEFAULT_TRACK, &[&artifact], RESOURCE)),
+        ScriptedClient::default().with_text(&resource_manifest(
+            DEFAULT_TRACK,
+            &[&artifact],
+            RESOURCE,
+        )),
     );
 
     let mut stdout = Vec::new();

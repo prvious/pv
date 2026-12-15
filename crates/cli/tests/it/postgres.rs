@@ -58,7 +58,11 @@ fn pg_alias_install_records_canonical_postgres_resource() -> anyhow::Result<()> 
     let environment = TestEnvironment::new(
         &home,
         &current_dir,
-        ScriptedClient::new().with_text(&resource_manifest(DEFAULT_TRACK, &[&artifact], RESOURCE)),
+        ScriptedClient::default().with_text(&resource_manifest(
+            DEFAULT_TRACK,
+            &[&artifact],
+            RESOURCE,
+        )),
     );
 
     let output = run_pv(&["pg:install", DEFAULT_TRACK], &environment)?;
@@ -89,7 +93,7 @@ fn postgres_update_preserves_user_config_seeded_by_install() -> anyhow::Result<(
     let install_environment = TestEnvironment::new(
         &home,
         &current_dir,
-        ScriptedClient::new().with_text(&resource_manifest(DEFAULT_TRACK, &[&first], RESOURCE)),
+        ScriptedClient::default().with_text(&resource_manifest(DEFAULT_TRACK, &[&first], RESOURCE)),
     );
     let result = run_pv(&["postgres:install", DEFAULT_TRACK], &install_environment)?;
     assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
@@ -102,7 +106,11 @@ fn postgres_update_preserves_user_config_seeded_by_install() -> anyhow::Result<(
     let update_environment = TestEnvironment::new(
         &home,
         &current_dir,
-        ScriptedClient::new().with_text(&resource_manifest(DEFAULT_TRACK, &[&second], RESOURCE)),
+        ScriptedClient::default().with_text(&resource_manifest(
+            DEFAULT_TRACK,
+            &[&second],
+            RESOURCE,
+        )),
     );
     let result = run_pv(&["postgres:update"], &update_environment)?;
     assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
@@ -176,7 +184,7 @@ async fn resource_restart_commands_stream_daemon_results() -> anyhow::Result<()>
     ] {
         let home = home.clone();
         let output = tokio::task::spawn_blocking(move || {
-            let environment = TestEnvironment::new(&home, &home, ScriptedClient::new());
+            let environment = TestEnvironment::new(&home, &home, ScriptedClient::default());
             run_pv(&[command, track], &environment)
         });
         let (mut stream, _) =

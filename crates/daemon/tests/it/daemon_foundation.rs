@@ -11,6 +11,7 @@ use platform::clock::{self, real};
 #[cfg(target_os = "macos")]
 use platform::{KeychainCertificate, KeychainTrustResult, PlatformError, SystemTrustInspector};
 use pv_fake::{EventKind, FakeSettings, InstalledFake, Pause, Persona, write_fixture};
+use resources::testing::ScriptedClient;
 use rusqlite::{Connection, params};
 use rustix::process::getpgid;
 use rustix::process::{Pid, Signal, kill_process_group};
@@ -1532,8 +1533,9 @@ async fn managed_resource_update_check_returns_success_response() -> Result<()> 
     let tempdir = tempdir()?;
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     let jobs_lock = JobsLock::acquire(&paths)?;
-    let manifest_client = ScriptedManifestClient::new(EMPTY_ARTIFACT_MANIFEST);
-    let manifest_requests = manifest_client.request_count();
+    let manifest_client = ScriptedClient::default()
+        .with_text(EMPTY_ARTIFACT_MANIFEST)
+        .with_text(EMPTY_ARTIFACT_MANIFEST);
     pv_fake::seed_dns_port(&paths)?;
     crate::file_events::wait_for_file_events_before_now().await?;
     let daemon =
@@ -1541,7 +1543,7 @@ async fn managed_resource_update_check_returns_success_response() -> Result<()> 
             paths.clone(),
             host,
             TEST_ARTIFACT_MANIFEST_URL,
-            manifest_client,
+            manifest_client.clone(),
         )
         .await?;
 
@@ -1553,7 +1555,7 @@ async fn managed_resource_update_check_returns_success_response() -> Result<()> 
         }),
     )
     .await?;
-    let raw_manifest_requests = manifest_request_count(&manifest_requests)?;
+    let raw_manifest_requests = manifest_client.text_request_count();
     let client_paths = paths.clone();
     let update_check = tokio::task::spawn_blocking(move || {
         daemon::managed_resource_update_check_blocking(client_paths)
@@ -1568,7 +1570,7 @@ async fn managed_resource_update_check_returns_success_response() -> Result<()> 
         (lines, raw_manifest_requests),
     )?;
     assert!(update_check.managed_resources.is_empty());
-    assert_eq!(manifest_request_count(&manifest_requests)?, 2);
+    assert_eq!(manifest_client.text_request_count(), 2);
 
     Ok(())
 }
@@ -1591,8 +1593,7 @@ async fn update_job_refreshes_manifest_without_installed_tracks_and_persists_suc
     database.record_managed_resource_track_installed("caddy", "2", "2.11.4-pv1", &caddy_path)?;
     drop(database);
 
-    let manifest_client = ScriptedManifestClient::new(CADDY_ARTIFACT_MANIFEST);
-    let manifest_requests = manifest_client.request_count();
+    let manifest_client = ScriptedClient::default().with_text(CADDY_ARTIFACT_MANIFEST);
     pv_fake::seed_dns_port(&paths)?;
     crate::file_events::wait_for_file_events_before_now().await?;
     let daemon =
@@ -1600,7 +1601,7 @@ async fn update_job_refreshes_manifest_without_installed_tracks_and_persists_suc
             paths.clone(),
             host,
             TEST_ARTIFACT_MANIFEST_URL,
-            manifest_client,
+            manifest_client.clone(),
         )
         .await?;
     let client_paths = paths.clone();
@@ -1624,7 +1625,7 @@ async fn update_job_refreshes_manifest_without_installed_tracks_and_persists_suc
     assert_eq!(job.kind, "update");
     assert_eq!(job.scope, "system");
     assert_eq!(job.status, JobStatus::Succeeded);
-    assert_eq!(manifest_request_count(&manifest_requests)?, 1);
+    assert_eq!(manifest_client.text_request_count(), 1);
     assert_eq!(database.recent_jobs()?.len(), 2);
     assert_with_normalized_timestamps(
         "update_job_refreshes_manifest_without_installed_tracks_and_persists_success",
@@ -1634,7 +1635,7 @@ async fn update_job_refreshes_manifest_without_installed_tracks_and_persists_suc
             job.scope,
             job.status,
             job.summary,
-            manifest_request_count(&manifest_requests)?,
+            manifest_client.text_request_count(),
             caddy_record.desired_state,
             caddy_record.installed_version,
             caddy_record.current_artifact_path.is_some(),
@@ -1651,8 +1652,7 @@ async fn jobs_lock_rejects_update_jobs_before_manifest_refresh() -> Result<()> {
     let tempdir = tempdir()?;
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     let jobs_lock = JobsLock::acquire(&paths)?;
-    let manifest_client = ScriptedManifestClient::new(EMPTY_ARTIFACT_MANIFEST);
-    let manifest_requests = manifest_client.request_count();
+    let manifest_client = ScriptedClient::default().with_text(EMPTY_ARTIFACT_MANIFEST);
     pv_fake::seed_dns_port(&paths)?;
     crate::file_events::wait_for_file_events_before_now().await?;
     let daemon =
@@ -1660,7 +1660,7 @@ async fn jobs_lock_rejects_update_jobs_before_manifest_refresh() -> Result<()> {
             paths.clone(),
             host,
             TEST_ARTIFACT_MANIFEST_URL,
-            manifest_client,
+            manifest_client.clone(),
         )
         .await?;
 
@@ -1686,7 +1686,7 @@ async fn jobs_lock_rejects_update_jobs_before_manifest_refresh() -> Result<()> {
         (
             lines,
             database.recent_jobs()?,
-            manifest_request_count(&manifest_requests)?,
+            manifest_client.text_request_count(),
         ),
     )?;
 
@@ -3147,53 +3147,6 @@ fn assert_with_normalized_timestamps(
         assert_debug_snapshot!(name, snapshot);
         Ok::<(), anyhow::Error>(())
     })
-}
-
-#[derive(Debug)]
-struct ScriptedManifestClient {
-    body: &'static str,
-    request_count: Arc<Mutex<usize>>,
-}
-
-impl ScriptedManifestClient {
-    fn new(body: &'static str) -> Self {
-        Self {
-            body,
-            request_count: Arc::new(Mutex::new(0)),
-        }
-    }
-
-    fn request_count(&self) -> Arc<Mutex<usize>> {
-        Arc::clone(&self.request_count)
-    }
-}
-
-impl resources::ResourceHttpClient for ScriptedManifestClient {
-    fn get_text(&self, url: &str) -> resources::Result<String> {
-        let mut request_count = self.request_count.lock().map_err(|_poison| {
-            resources::ResourcesError::HttpRequestFailed {
-                url: url.to_string(),
-                reason: "manifest request count lock poisoned".to_string(),
-            }
-        })?;
-        *request_count += 1;
-
-        Ok(self.body.to_string())
-    }
-
-    fn download(&self, url: &str, _writer: &mut dyn std::io::Write) -> resources::Result<()> {
-        Err(resources::ResourcesError::HttpRequestFailed {
-            url: url.to_string(),
-            reason: "downloads are not used by update checks".to_string(),
-        })
-    }
-}
-
-fn manifest_request_count(request_count: &Arc<Mutex<usize>>) -> Result<usize> {
-    request_count
-        .lock()
-        .map(|count| *count)
-        .map_err(|_poison| anyhow!("manifest request count lock poisoned"))
 }
 
 async fn send_raw_request(paths: &PvPaths, request: &str) -> Result<()> {

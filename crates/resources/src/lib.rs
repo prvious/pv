@@ -15,6 +15,8 @@ pub mod platform;
 mod postgres_config;
 pub mod registry;
 pub mod runtime;
+#[cfg(feature = "test-support")]
+pub mod testing;
 
 pub use allocation::{ResourceAllocationKind, generated_allocation_name};
 pub use cache::{ArtifactManifestCache, ArtifactManifestRefresh, ArtifactManifestSource};

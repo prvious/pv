@@ -34,7 +34,7 @@ fn managed_resource_commands_install_update_list_and_uninstall_fake_adapter() ->
     let second_artifact = fixture_artifact("7.2.6-pv1", "second")?;
     let first_manifest = manifest_with_artifacts(&[&first_artifact]);
     let second_manifest = manifest_with_artifacts(&[&first_artifact, &second_artifact]);
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_text(&first_manifest)
         .with_bytes(first_artifact.bytes())
         .with_text(&second_manifest)
@@ -82,7 +82,7 @@ fn managed_resource_commands_install_redis_when_php_has_an_unknown_load_kind() -
             "php_extensions": [{"name": "redis", "load_kind": "future_extension", "path": "lib/redis.so"}],"#,
         1,
     );
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_text(&manifest)
         .with_bytes(redis_artifact.bytes());
 
@@ -125,7 +125,7 @@ fn managed_resource_commands_report_download_progress() -> Result<()> {
     )?;
 
     let install_progress = RecordingDownloadProgress::default();
-    let install_client = ScriptedClient::new()
+    let install_client = ScriptedClient::default()
         .with_text(&manifest_with_artifacts(&[&first_artifact]))
         .with_bytes(first_artifact.bytes());
     commands_in("install").install_with_progress(
@@ -137,7 +137,7 @@ fn managed_resource_commands_report_download_progress() -> Result<()> {
 
     let update_progress = RecordingDownloadProgress::default();
     let update_commands = commands_in("update");
-    let update_client = ScriptedClient::new()
+    let update_client = ScriptedClient::default()
         .with_text(&manifest_with_artifacts(&[&first_artifact]))
         .with_bytes(first_artifact.bytes())
         .with_text(&manifest_with_artifacts(&[
@@ -149,7 +149,7 @@ fn managed_resource_commands_report_download_progress() -> Result<()> {
     update_commands.update_with_progress(&adapter, &update_client, &update_progress)?;
 
     let php_pair_progress = RecordingDownloadProgress::default();
-    let php_pair_client = ScriptedClient::new()
+    let php_pair_client = ScriptedClient::default()
         .with_text(&manifest_with_resources(&[
             manifest_resource(
                 "php",
@@ -196,7 +196,7 @@ fn managed_resource_commands_install_uses_prefetched_download_snapshot_without_r
         let paths = PvPaths::for_home(tempdir.path().join(home));
         let commands =
             ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
-        let client = ScriptedClient::new()
+        let client = ScriptedClient::default()
             .with_text(&manifest)
             .with_bytes(artifact.bytes());
         let snapshot = commands.manifest_snapshot_with_progress(&client, &NoDownloadProgress)?;
@@ -241,7 +241,7 @@ fn failed_prefetched_install_does_not_record_desired_state() -> Result<()> {
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let adapter = FakeAdapter::new("redis", &["bin/missing"])?;
     let artifact = fixture_artifact("7.2.5-pv1", "invalid")?;
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_text(&manifest_with_artifacts(&[&artifact]))
         .with_bytes(artifact.bytes());
     let snapshot = commands.manifest_snapshot_with_progress(&client, &NoDownloadProgress)?;
@@ -283,7 +283,7 @@ fn managed_resource_commands_install_rolls_back_artifact_when_installed_state_wr
         "2",
         vec![manifest_track("2", vec![&artifact])],
     )]);
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_text(&manifest)
         .with_bytes(artifact.bytes())
         .with_text(&manifest);
@@ -347,7 +347,7 @@ fn managed_resource_commands_keep_installed_state_when_update_validation_fails()
     let broken_artifact = fixture_artifact_with_entries("7.2.6-pv1", &[("README.md", "broken")])?;
     let first_manifest = manifest_with_artifacts(&[&first_artifact]);
     let broken_manifest = manifest_with_artifacts(&[&first_artifact, &broken_artifact]);
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_text(&first_manifest)
         .with_bytes(first_artifact.bytes())
         .with_text(&broken_manifest)
@@ -381,7 +381,7 @@ fn managed_resource_commands_reject_update_when_current_pointer_is_missing() -> 
         "8.0",
         vec![manifest_track("8.0", vec![&second_artifact])],
     )]);
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_text(&first_manifest)
         .with_bytes(first_artifact.bytes())
         .with_text(&second_manifest)
@@ -446,7 +446,7 @@ fn managed_resource_commands_report_revoked_latest_fallback() -> Result<()> {
     let fallback_artifact = fixture_artifact("7.2.6-pv1", "fallback")?;
     let revoked_artifact = revoked_fixture_artifact("7.2.7-pv1", "revoked", "bad package")?;
     let manifest = manifest_with_artifacts(&[&fallback_artifact, &revoked_artifact]);
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_text(&manifest)
         .with_bytes(fallback_artifact.bytes());
     let snapshot = commands.manifest_snapshot_with_progress(&client, &NoDownloadProgress)?;
@@ -485,7 +485,7 @@ fn managed_resource_commands_update_all_installed_tracks_from_one_manifest_refre
         ("7.2", &[&first_72_artifact, &second_72_artifact]),
         ("8.0", &[&first_80_artifact, &second_80_artifact]),
     ]);
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_text(&initial_manifest)
         .with_bytes(first_72_artifact.bytes())
         .with_text(&initial_manifest)
@@ -528,7 +528,7 @@ fn managed_resource_commands_prefetched_update_deduplicates_shared_artifacts_acr
         ("7.2", &[&first_72_artifact]),
         ("8.0", &[&first_80_artifact]),
     ]);
-    let install_client = ScriptedClient::new()
+    let install_client = ScriptedClient::default()
         .with_text(&initial_manifest)
         .with_bytes(first_72_artifact.bytes())
         .with_text(&initial_manifest)
@@ -544,7 +544,7 @@ fn managed_resource_commands_prefetched_update_deduplicates_shared_artifacts_acr
         ("7.2", &[&first_72_artifact, &shared_artifact]),
         ("8.0", &[&first_80_artifact, &shared_artifact]),
     ]);
-    let manifest_client = ScriptedClient::new().with_text(&updated_manifest);
+    let manifest_client = ScriptedClient::default().with_text(&updated_manifest);
     let snapshot =
         commands.manifest_snapshot_with_progress(&manifest_client, &NoDownloadProgress)?;
     let download_client = CountingBytesClient::new(shared_artifact.bytes());
@@ -624,7 +624,7 @@ fn managed_resource_commands_prefetched_update_reports_blocked_tracks_alongside_
             vec![manifest_track("1.0", vec![&rustfs_artifact])],
         ),
     ]);
-    let install_client = ScriptedClient::new()
+    let install_client = ScriptedClient::default()
         .with_text(&initial_manifest)
         .with_bytes(first_mailpit.bytes())
         .with_text(&initial_manifest)
@@ -661,7 +661,7 @@ fn managed_resource_commands_prefetched_update_reports_blocked_tracks_alongside_
             ],
         ),
     ]);
-    let manifest_client = ScriptedClient::new()
+    let manifest_client = ScriptedClient::default()
         .with_text(&updated_manifest)
         .with_text(&updated_manifest);
     let checked = commands.check_updates(&manifest_client)?;
@@ -793,7 +793,7 @@ fn managed_resource_commands_update_without_installed_tracks_does_not_refresh_ma
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
-    let client = ScriptedClient::new();
+    let client = ScriptedClient::default();
 
     let updated = commands.update(&adapter, &client)?;
     let updated_php_pairs = commands.update_php_pairs(&client)?;
@@ -866,7 +866,7 @@ fn managed_resource_commands_check_updates_is_read_only() -> Result<()> {
     let revoked_artifact = &mut frankenphp["tracks"][0]["artifacts"][0];
     revoked_artifact["revoked"] = true.into();
     revoked_artifact["revocation_reason"] = "bad build".into();
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_text(&first_manifest)
         .with_bytes(first_artifact.bytes())
         .with_text(&second_manifest)
@@ -932,7 +932,7 @@ fn managed_resource_commands_check_updates_reports_manifest_blockers() -> Result
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
     let installed = fixture_artifact("7.2.5-pv1", "installed")?;
-    let install_client = ScriptedClient::new()
+    let install_client = ScriptedClient::default()
         .with_text(&manifest_with_artifacts(&[&installed]))
         .with_bytes(installed.bytes());
     commands.install(&adapter, TrackSelector::Latest, &install_client)?;
@@ -953,7 +953,7 @@ fn managed_resource_commands_check_updates_reports_manifest_blockers() -> Result
             manifest_with_artifacts(&[&revoked]),
         ),
     ] {
-        let client = ScriptedClient::new().with_text(&manifest);
+        let client = ScriptedClient::default().with_text(&manifest);
         let checked = commands.check_updates(&client)?;
         assert_debug_snapshot!(
             case,
@@ -1008,7 +1008,7 @@ fn managed_resource_commands_skip_artifacts_that_require_newer_pv() -> Result<()
         ArtifactManifest::parse_strict(&blocked_manifest),
         Err(ResourcesError::InvalidManifest { .. })
     ));
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_text(&blocked_manifest)
         .with_text(&blocked_manifest)
         .with_bytes(mailpit_artifact.bytes())
@@ -1100,7 +1100,7 @@ fn managed_resource_commands_install_php_pair_resolves_latest_once_for_both_reso
                 "php_extensions": [{"name": "redis", "load_kind": "future_extension", "path": "lib/redis.so"}],"#,
             1,
         );
-        let client = ScriptedClient::new()
+        let client = ScriptedClient::default()
             .with_text(&manifest)
             .with_bytes(php_84_artifact.bytes())
             .with_bytes(frankenphp_84_artifact.bytes());
@@ -1127,7 +1127,7 @@ fn managed_resource_commands_install_php_pair_resolves_latest_once_for_both_reso
             ));
         }
 
-        let manifest_client = ScriptedClient::new().with_text(&manifest);
+        let manifest_client = ScriptedClient::default().with_text(&manifest);
         let refresh = commands
             .latest_manifest_snapshot_with_progress(&manifest_client, &NoDownloadProgress)?;
         let client = CountingBytesClient::new(&[]);
@@ -1169,7 +1169,7 @@ fn managed_resource_commands_install_php_pair_seeds_track_defaults() -> Result<(
             vec![manifest_track("8.4", vec![&frankenphp_artifact])],
         ),
     ]);
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_text(&manifest)
         .with_bytes(php_artifact.bytes())
         .with_bytes(frankenphp_artifact.bytes());
@@ -1234,7 +1234,7 @@ fn managed_resource_commands_php_pair_second_artifact_failure_rolls_back_php() -
         MANIFEST_URL,
         TargetPlatform::DarwinArm64,
     );
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_text(&pair_manifest(&invalid_frankenphp_artifact))
         .with_bytes(php_artifact.bytes())
         .with_bytes(invalid_frankenphp_artifact.bytes());
@@ -1256,7 +1256,7 @@ fn managed_resource_commands_php_pair_second_artifact_failure_rolls_back_php() -
     // A direct install whose FrankenPHP download fails.
     let direct_root = tempdir.path().join("direct");
     let direct_paths = PvPaths::for_home(direct_root.join("home"));
-    let direct_client = ScriptedClient::new()
+    let direct_client = ScriptedClient::default()
         .with_text(&pair_manifest(&frankenphp_artifact))
         .with_bytes(php_artifact.bytes());
     let direct_result = ManagedResourceCommands::new(
@@ -1314,7 +1314,7 @@ fn managed_resource_commands_install_php_pair_preflights_frankenphp_track_before
             vec![manifest_track("8.3", vec![&frankenphp_artifact])],
         ),
     ]);
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_text(&manifest)
         .with_bytes(php_artifact.bytes());
 
@@ -1357,7 +1357,7 @@ fn managed_resource_commands_install_composer_failure_removes_prepared_php_pair(
             vec![manifest_track("2", vec![&composer_artifact])],
         ),
     ]);
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_text(&manifest)
         .with_bytes(php_artifact.bytes())
         .with_bytes(frankenphp_artifact.bytes());
@@ -1428,7 +1428,7 @@ fn managed_resource_commands_install_composer_with_php_pair_seeds_track_defaults
             vec![manifest_track("2", vec![&composer_artifact])],
         ),
     ]);
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_text(&manifest)
         .with_bytes(php_artifact.bytes())
         .with_bytes(frankenphp_artifact.bytes())
@@ -1537,7 +1537,7 @@ fn managed_resource_commands_update_php_pairs_uses_installed_track_union_and_one
             ],
         ),
     ]);
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_text(&initial_manifest)
         .with_bytes(php_84_artifact.bytes())
         .with_text(&initial_manifest)
@@ -1604,7 +1604,7 @@ fn managed_resource_commands_update_php_pairs_preserves_existing_php_ini() -> Re
             )],
         ),
     ]);
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_text(&initial_manifest)
         .with_bytes(old_php.bytes())
         .with_bytes(old_frankenphp.bytes())
@@ -1675,7 +1675,7 @@ fn managed_resource_commands_update_php_pairs_preflights_all_pairs_before_mutati
             vec![manifest_track("8.3", vec![&frankenphp_decoy_artifact])],
         ),
     ]);
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_text(&initial_manifest)
         .with_bytes(php_artifact.bytes())
         .with_bytes(frankenphp_artifact.bytes())
@@ -1771,7 +1771,7 @@ fn managed_resource_commands_update_php_pairs_second_artifact_failure_preserves_
             )],
         ),
     ]);
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_text(&initial_manifest)
         .with_bytes(php_artifact.bytes())
         .with_bytes(frankenphp_artifact.bytes())
@@ -1840,7 +1840,7 @@ fn managed_resource_commands_uninstall_php_pair_records_both_removal_intents() -
             vec![manifest_track("8.4", vec![&frankenphp_artifact])],
         ),
     ]);
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_text(&manifest)
         .with_bytes(php_artifact.bytes())
         .with_bytes(frankenphp_artifact.bytes());
@@ -1892,7 +1892,7 @@ fn managed_resource_commands_uninstall_php_pair_refusal_leaves_php_installed() -
         let paths = PvPaths::for_home(root.join("home"));
         let commands =
             ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
-        let client = ScriptedClient::new()
+        let client = ScriptedClient::default()
             .with_text(&manifest)
             .with_bytes(php_artifact.bytes())
             .with_bytes(frankenphp_artifact.bytes());
@@ -1935,7 +1935,7 @@ fn managed_resource_commands_install_update_and_uninstall_composer_track_two() -
         "2",
         vec![manifest_track("2", vec![&first_artifact, &second_artifact])],
     )]);
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_text(&first_manifest)
         .with_bytes(first_artifact.bytes())
         .with_text(&second_manifest)
@@ -1983,7 +1983,7 @@ fn managed_resource_commands_update_composer_ignores_installed_non_v2_tracks() -
             manifest_track("2", vec![&first_v2_artifact, &second_v2_artifact]),
         ],
     )]);
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_text(&initial_manifest)
         .with_bytes(first_v1_artifact.bytes())
         .with_text(&initial_manifest)
@@ -2020,7 +2020,7 @@ fn managed_resource_commands_update_requires_fresh_manifest_after_cache_exists()
     let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
     let artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let manifest = manifest_with_artifacts(&[&artifact]);
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_text(&manifest)
         .with_bytes(artifact.bytes())
         .with_text_error(ResourcesError::HttpRequestFailed {
@@ -2050,7 +2050,7 @@ fn managed_resource_commands_install_from_saved_manifest_but_cannot_check_after_
         url: MANIFEST_URL.to_string(),
         status_code: 503,
     };
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_text(&manifest)
         .with_text_error(server_error.clone())
         .with_bytes(artifact.bytes())
@@ -2082,7 +2082,7 @@ fn managed_resource_commands_install_reports_cached_manifest_fallback() -> Resul
     let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
     let artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let manifest = manifest_with_artifacts(&[&artifact]);
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_text(&manifest)
         .with_bytes(artifact.bytes())
         .with_text_error(ResourcesError::HttpRequestFailed {
@@ -2129,7 +2129,7 @@ fn managed_resource_operations_are_announced_before_execution() -> Result<()> {
         operations: &progress.operations,
     };
     let client = OperationCheckingClient {
-        inner: ScriptedClient::new()
+        inner: ScriptedClient::default()
             .with_text(&manifest_with_artifacts(&[&artifact]))
             .with_bytes(artifact.bytes()),
         operations: &progress.operations,
@@ -2150,7 +2150,7 @@ fn managed_resource_commands_install_uses_existing_release_without_downloading_a
     let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
     let artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let manifest = manifest_with_artifacts(&[&artifact]);
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_text(&manifest)
         .with_bytes(artifact.bytes())
         .with_text(&manifest);
@@ -2181,7 +2181,7 @@ fn managed_resource_commands_uninstall_rejects_in_use_tracks_without_force() -> 
     let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
     let artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let manifest = manifest_with_artifacts(&[&artifact]);
-    let client = ScriptedClient::new()
+    let client = ScriptedClient::default()
         .with_text(&manifest)
         .with_bytes(artifact.bytes());
     let resource_name = ResourceName::new("redis")?;

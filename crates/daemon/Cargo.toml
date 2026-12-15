@@ -48,6 +48,7 @@ fs-err = { workspace = true }
 insta = { workspace = true }
 platform = { path = "../platform", features = ["test-support"] }
 pv-fake = { path = "../pv-fake" }
+resources = { path = "../resources", features = ["test-support"] }
 rcgen = { workspace = true }
 rusqlite = { workspace = true }
 serde_json = { workspace = true }

@@ -56,12 +56,12 @@ fn composer_install_uses_manifest_default_php_track_without_cached_manifest() ->
     let environment = TestEnvironment::new(
         &home,
         &current_dir,
-        ScriptedClient::new().with_text(&manifest),
+        ScriptedClient::default().with_text(&manifest),
     );
     let terminal_environment = TestEnvironment::new(
         &terminal_home,
         &current_dir,
-        ScriptedClient::new().with_text(&manifest),
+        ScriptedClient::default().with_text(&manifest),
     )
     .with_terminal();
 
@@ -115,7 +115,7 @@ fn composer_install_prefers_global_php_default_track() -> anyhow::Result<()> {
     let environment = TestEnvironment::new(
         &home,
         &current_dir,
-        ScriptedClient::new().with_text(&manifest),
+        ScriptedClient::default().with_text(&manifest),
     );
 
     let output = run_pv(&["composer:install"], &environment)?;
@@ -145,7 +145,7 @@ fn composer_uninstall_force_prune_queues_removal_intent() -> anyhow::Result<()> 
     fs_err::create_dir_all(&current_dir)?;
     let composer_artifact = composer_fixture_artifact("2.8.1-pv1");
     record_installed_artifact(&home, "2", &composer_artifact)?;
-    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
+    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::default());
 
     let output = run_pv(&["composer:uninstall", "--force", "--prune"], &environment)?;
     let database = Database::open(&pv_paths(&home))?;
@@ -175,9 +175,10 @@ fn composer_uninstall_reports_preserved_home_on_both_surfaces() -> anyhow::Resul
     fs_err::create_dir_all(&current_dir)?;
     record_installed_artifact(&home, "2", &composer_fixture_artifact("2.8.1-pv1"))?;
     record_installed_artifact(&terminal_home, "2", &composer_fixture_artifact("2.8.1-pv1"))?;
-    let plain_environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
+    let plain_environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::default());
     let terminal_environment =
-        TestEnvironment::new(&terminal_home, &current_dir, ScriptedClient::new()).with_terminal();
+        TestEnvironment::new(&terminal_home, &current_dir, ScriptedClient::default())
+            .with_terminal();
 
     let plain = run_pv(&["composer:uninstall", "--force"], &plain_environment)?;
     let terminal = run_pv(
@@ -201,7 +202,7 @@ fn composer_shim_fails_clearly_when_composer_is_missing() -> anyhow::Result<()> 
     let home = tempdir.path().join("home");
     let current_dir = tempdir.path().join("outside");
     fs_err::create_dir_all(&current_dir)?;
-    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
+    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::default());
 
     let output = run_pv(&["shim:composer", "--version"], &environment)?;
 
@@ -228,7 +229,7 @@ fn composer_shim_execs_installed_phar_through_php_shim() -> anyhow::Result<()> {
         let mut database = Database::open(&pv_paths(&home))?;
         database.record_global_php_default_track("8.4")?;
     }
-    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
+    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::default());
 
     let output = run_pv(&["shim:composer", "install", "--dry-run"], &environment)?;
     let exec_calls = environment.exec_calls();
@@ -285,7 +286,7 @@ fn composer_shim_inherits_project_php_extension_runtime_overlay() -> anyhow::Res
             }),
         )?;
     }
-    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::new());
+    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::default());
 
     let output = run_pv(&["shim:composer", "about"], &environment)?;
     let exec_calls = environment.exec_calls();
@@ -318,7 +319,7 @@ fn composer_shim_sets_pv_owned_env_overlay() -> anyhow::Result<()> {
     let composer_bin = pv_paths(&home).composer().join("vendor/bin").to_string();
     let defaults = resources::php_track_defaults(&pv_paths(&home), "8.4")?;
     let existing_path = format!("/usr/bin:{pv_bin}:/bin:{composer_bin}");
-    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new())
+    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::default())
         .with_var("PATH", existing_path);
 
     let output = run_pv(&["shim:composer", "about"], &environment)?;

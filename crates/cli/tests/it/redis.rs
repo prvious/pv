@@ -40,7 +40,7 @@ fn redis_install_uses_manifest_default_and_installs_without_network_download() -
     let environment = TestEnvironment::new(
         &home,
         &current_dir,
-        ScriptedClient::new().with_text(&manifest),
+        ScriptedClient::default().with_text(&manifest),
     );
 
     let output = run_pv(&["redis:install"], &environment)?;
@@ -76,7 +76,7 @@ fn redis_update_updates_installed_tracks() -> anyhow::Result<()> {
     let environment = TestEnvironment::new(
         &home,
         &current_dir,
-        ScriptedClient::new().with_text(&resource_manifest(
+        ScriptedClient::default().with_text(&resource_manifest(
             DEFAULT_TRACK,
             &[&new_artifact],
             RESOURCE,
@@ -113,7 +113,7 @@ fn redis_list_reports_running_state_ports_and_usage() -> anyhow::Result<()> {
     let artifact = fixture_artifact(NEW_VERSION);
     record_installed_resource(&home, DEFAULT_TRACK, &artifact, RESOURCE)?;
     seed_running_resource(&paths, DEFAULT_TRACK, "tcp", 6379, RESOURCE)?;
-    let mut environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
+    let mut environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::default());
 
     let output = run_pv(&["redis:list"], &environment)?;
     environment.terminal_width = Some(200);
@@ -140,7 +140,7 @@ fn redis_uninstall_force_prune_queues_removal_intent() -> anyhow::Result<()> {
     fs_err::create_dir_all(&current_dir)?;
     let artifact = fixture_artifact(NEW_VERSION);
     record_installed_resource(&home, DEFAULT_TRACK, &artifact, RESOURCE)?;
-    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
+    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::default());
 
     let output = run_pv(
         &["redis:uninstall", DEFAULT_TRACK, "--force", "--prune"],
@@ -159,7 +159,8 @@ fn redis_uninstall_force_prune_queues_removal_intent() -> anyhow::Result<()> {
 
     let terminal_home = tempdir.path().join("terminal-home");
     record_installed_resource(&terminal_home, DEFAULT_TRACK, &artifact, RESOURCE)?;
-    let mut environment = TestEnvironment::new(&terminal_home, &current_dir, ScriptedClient::new());
+    let mut environment =
+        TestEnvironment::new(&terminal_home, &current_dir, ScriptedClient::default());
     environment.terminal_width = Some(120);
     let terminal = run_pv(
         &[
@@ -203,11 +204,11 @@ fn redis_uninstall_reports_preserved_data_on_both_surfaces() -> anyhow::Result<(
         RESOURCE,
     )?;
     fs_err::create_dir_all(pv_paths(&terminal_home).resource_data_dir("redis", DEFAULT_TRACK))?;
-    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
+    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::default());
 
     let plain = run_pv(&["redis:uninstall", DEFAULT_TRACK, "--force"], &environment)?;
     let mut terminal_environment =
-        TestEnvironment::new(&terminal_home, &current_dir, ScriptedClient::new());
+        TestEnvironment::new(&terminal_home, &current_dir, ScriptedClient::default());
     // Sixty columns wrap the data path however long the temporary directory's own path is.
     terminal_environment.terminal_width = Some(60);
     let terminal = run_pv(

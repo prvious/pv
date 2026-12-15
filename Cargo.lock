@@ -3630,6 +3630,7 @@ dependencies = [
  "fs-err",
  "insta",
  "platform",
+ "resources",
  "serde",
  "serde_ignored",
  "serde_json",

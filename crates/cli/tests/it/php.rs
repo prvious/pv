@@ -61,7 +61,7 @@ fn php_shim_does_not_create_state_during_exclusive_shutdown() -> anyhow::Result<
     fs_err::create_dir_all(&home)?;
     let paths = pv_paths(&home);
     let _exclusive = RuntimeLifecycleLock::acquire_exclusive(&paths)?;
-    let environment = TestEnvironment::new(&home, &home, ScriptedClient::new());
+    let environment = TestEnvironment::new(&home, &home, ScriptedClient::default());
 
     let output = run_pv(&["shim:php", "-v"], &environment)?;
 
@@ -84,7 +84,7 @@ fn php_shim_fails_clearly_when_resolved_project_track_is_missing() -> anyhow::Re
     write_fixture(&project.join("pv.yml"), "php: 8.4\n")?;
     let project_record = register_project(&home, &project, "acme.test")?;
     select_project_php_track(&home, &project_record, "8.4")?;
-    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::new());
+    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::default());
 
     let output = run_pv(&["shim:php", "-v"], &environment)?;
 
@@ -108,7 +108,7 @@ fn php_shim_execs_resolved_project_track() -> anyhow::Result<()> {
     let project_record = register_project(&home, &project, "acme.test")?;
     select_project_php_track(&home, &project_record, "8.4")?;
     let release = record_installed_php(&home, "8.4", "8.4.8-pv1")?;
-    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::new());
+    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::default());
 
     let output = run_pv(&["shim:php", "-v"], &environment)?;
     let exec_calls = environment.exec_calls();
@@ -205,7 +205,8 @@ fn php_shim_runtime_follows_project_config_extensions() -> anyhow::Result<()> {
         } else {
             select_project_php_track(&home, &project_record, "8.4")?;
         }
-        let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::new());
+        let environment =
+            TestEnvironment::new(&home, &project_record.path, ScriptedClient::default());
 
         let output = run_pv(&["shim:php", "-m"], &environment)?;
         let exec_calls = environment.exec_calls();
@@ -277,7 +278,7 @@ fn php_shim_uses_persisted_runtime_when_project_config_is_invalid() -> anyhow::R
         )?;
     }
     write_fixture(&project.join("pv.yml"), "php:\n  version: [\n")?;
-    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::new());
+    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::default());
 
     let output = run_pv(&["shim:php", "-m"], &environment)?;
     let exec_calls = environment.exec_calls();
@@ -322,7 +323,7 @@ fn php_shim_resolves_config_track_when_recomputing_extensions() -> anyhow::Resul
             }),
         )?;
     }
-    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::new());
+    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::default());
 
     let output = run_pv(&["shim:php", "-m"], &environment)?;
     let exec_calls = environment.exec_calls();
@@ -382,7 +383,7 @@ fn php_shim_recomputes_latest_extensions_against_persisted_track() -> anyhow::Re
             }),
         )?;
     }
-    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::new());
+    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::default());
 
     let output = run_pv(&["shim:php", "-m"], &environment)?;
     let exec_calls = environment.exec_calls();
@@ -425,7 +426,7 @@ fn php_shim_resolves_global_default_track_for_extension_only_config() -> anyhow:
             }),
         )?;
     }
-    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::new());
+    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::default());
 
     let output = run_pv(&["shim:php", "-m"], &environment)?;
     let exec_calls = environment.exec_calls();
@@ -455,7 +456,7 @@ fn php_shim_execs_global_default_track_outside_project() -> anyhow::Result<()> {
         let mut database = Database::open(&pv_paths(&home))?;
         database.record_global_php_default_track("8.3")?;
     }
-    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
+    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::default());
 
     let output = run_pv(&["shim:php", "-r", "echo 1;"], &environment)?;
     let exec_calls = environment.exec_calls();
@@ -495,7 +496,7 @@ fn php_shim_uses_global_fallback_for_resource_only_project_without_php() -> anyh
         let mut database = Database::open(&pv_paths(&home))?;
         database.record_global_php_default_track("8.3")?;
     }
-    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::new());
+    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::default());
 
     let output = run_pv(&["shim:php", "-v"], &environment)?;
     let exec_calls = environment.exec_calls();
@@ -524,7 +525,7 @@ fn php_shim_forwards_help_and_version_flags() -> anyhow::Result<()> {
         let mut database = Database::open(&pv_paths(&home))?;
         database.record_global_php_default_track("8.4")?;
     }
-    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
+    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::default());
 
     let outputs = [
         run_pv(&["shim:php", "--help"], &environment)?,
@@ -572,7 +573,7 @@ fn php_shim_uses_cached_manifest_default_without_network() -> anyhow::Result<()>
     let artifacts = php_pair_artifacts("8.4.8-pv1");
     cache_manifest(&home, &php_pair_manifest("8.4", &artifacts))?;
     let release = record_installed_php(&home, "8.4", "8.4.8-pv1")?;
-    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
+    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::default());
 
     let output = run_pv(&["shim:php", "--ini"], &environment)?;
     let exec_calls = environment.exec_calls();
@@ -614,7 +615,7 @@ fn php_use_updates_project_config_state_and_reports_missing_daemon() -> anyhow::
     let environment = TestEnvironment::new(
         &home,
         &project_record.path,
-        ScriptedClient::new().with_text(&php_pair_manifest("8.4", &artifacts)),
+        ScriptedClient::default().with_text(&php_pair_manifest("8.4", &artifacts)),
     );
 
     let output = run_pv(&["php:use", "8.4"], &environment)?;
@@ -723,7 +724,7 @@ async fn php_use_refreshes_other_project_cli_overlay_after_track_upgrade() -> an
             let mut environment = TestEnvironment::new(
                 &home,
                 &project_record.path,
-                ScriptedClient::new().with_text(&manifest),
+                ScriptedClient::default().with_text(&manifest),
             );
             environment.target_platform = Some(target);
             run_pv(&["php:use", "8.4"], &environment)
@@ -795,7 +796,7 @@ fn php_use_latest_preserves_alias_in_config_and_records_resolved_track() -> anyh
     let environment = TestEnvironment::new(
         &home,
         &project_record.path,
-        ScriptedClient::new().with_text(&php_pair_manifest("8.4", &artifacts)),
+        ScriptedClient::default().with_text(&php_pair_manifest("8.4", &artifacts)),
     );
 
     let output = run_pv(&["php:use", "latest"], &environment)?;
@@ -845,7 +846,7 @@ fn php_use_global_records_default_and_reports_missing_daemon() -> anyhow::Result
     let environment = TestEnvironment::new(
         &home,
         &current_dir,
-        ScriptedClient::new().with_text(&php_pair_manifest("8.4", &artifacts)),
+        ScriptedClient::default().with_text(&php_pair_manifest("8.4", &artifacts)),
     );
 
     let output = run_pv(&["php:use", "8.4", "--global"], &environment)?;
@@ -891,7 +892,7 @@ fn php_use_global_install_failure_leaves_default_and_state_unchanged() -> anyhow
     let environment = TestEnvironment::new(
         &home,
         &current_dir,
-        ScriptedClient::new().with_text(&php_pair_manifest("8.4", &target_artifacts)),
+        ScriptedClient::default().with_text(&php_pair_manifest("8.4", &target_artifacts)),
     );
 
     let output = run_pv(&["php:use", "8.4", "--global"], &environment)?;
@@ -928,7 +929,7 @@ fn php_use_install_failure_leaves_project_config_and_state_unchanged() -> anyhow
     write_fixture(&project.join("pv.yml"), original_config)?;
     let project_record = register_project(&home, &project, "acme.test")?;
     select_project_php_track(&home, &project_record, "8.3")?;
-    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::new());
+    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::default());
 
     let output = run_pv(&["php:use", "8.4"], &environment)?;
     let config_after = fs_err::read_to_string(project.join("pv.yml"))?;
@@ -975,7 +976,7 @@ fn php_use_config_conflict_leaves_project_config_and_state_unchanged() -> anyhow
     let environment = TestEnvironment::new(
         &home,
         &project_record.path,
-        ScriptedClient::new().with_text(&php_pair_manifest("8.4", &artifacts)),
+        ScriptedClient::default().with_text(&php_pair_manifest("8.4", &artifacts)),
     );
 
     let output = run_pv(&["php:use", "8.4"], &environment)?;
@@ -1022,7 +1023,7 @@ fn php_install_uses_manifest_default_and_installs_pair_without_network() -> anyh
     let environment = TestEnvironment::new(
         &home,
         &current_dir,
-        ScriptedClient::new().with_text(&php_pair_manifest("8.4", &artifacts)),
+        ScriptedClient::default().with_text(&php_pair_manifest("8.4", &artifacts)),
     );
 
     let output = run_pv(&["php:install"], &environment)?;
@@ -1088,7 +1089,7 @@ fn php_install_warns_when_newest_artifact_is_revoked() -> anyhow::Result<()> {
     let environment = TestEnvironment::new(
         &home,
         &current_dir,
-        ScriptedClient::new()
+        ScriptedClient::default()
             .with_text(&manifest)
             .with_text(&manifest),
     );
@@ -1132,7 +1133,7 @@ fn php_update_reports_missing_daemon_after_resource_update() -> anyhow::Result<(
     let environment = TestEnvironment::new(
         &home,
         &current_dir,
-        ScriptedClient::new().with_text(&php_pair_manifest("8.4", &new_artifacts)),
+        ScriptedClient::default().with_text(&php_pair_manifest("8.4", &new_artifacts)),
     );
 
     let output = run_pv(&["php:update"], &environment)?;
@@ -1162,7 +1163,7 @@ fn php_uninstall_refuses_project_selected_track_without_force() -> anyhow::Resul
     let environment = TestEnvironment::new(
         &home,
         &project,
-        ScriptedClient::new().with_text(&php_pair_manifest("8.4", &artifacts)),
+        ScriptedClient::default().with_text(&php_pair_manifest("8.4", &artifacts)),
     );
     let install = run_pv(&["php:install", "8.4"], &environment)?;
     let project_record = register_project(&home, &project, "acme.test")?;
@@ -1199,7 +1200,7 @@ fn php_uninstall_refuses_global_default_track_without_force() -> anyhow::Result<
     let environment = TestEnvironment::new(
         &home,
         &current_dir,
-        ScriptedClient::new().with_text(&php_pair_manifest("8.4", &artifacts)),
+        ScriptedClient::default().with_text(&php_pair_manifest("8.4", &artifacts)),
     );
     let install = run_pv(&["php:install", "8.4"], &environment)?;
     {
@@ -1239,7 +1240,7 @@ fn php_uninstall_refuses_manifest_default_track_inherited_by_project_without_for
     cache_manifest(&home, &php_pair_manifest("8.4", &artifacts))?;
     record_installed_php_pair(&home, "8.4", &artifacts)?;
     let _project_record = register_project(&home, &project, "acme.test")?;
-    let environment = TestEnvironment::new(&home, &project, ScriptedClient::new());
+    let environment = TestEnvironment::new(&home, &project, ScriptedClient::default());
 
     let uninstall = run_pv(&["php:uninstall", "8.4"], &environment)?;
     let database = Database::open(&pv_paths(&home))?;
@@ -1275,7 +1276,7 @@ fn php_uninstall_force_prune_queues_both_removal_intents_for_a_project_track() -
     let environment = TestEnvironment::new(
         &home,
         &project,
-        ScriptedClient::new().with_text(&php_pair_manifest("8.4", &artifacts)),
+        ScriptedClient::default().with_text(&php_pair_manifest("8.4", &artifacts)),
     );
     let install = run_pv(&["php:install", "8.4"], &environment)?;
     let project_record = register_project(&home, &project, "acme.test")?;
@@ -1313,7 +1314,7 @@ fn php_uninstall_prune_refuses_without_terminal() -> anyhow::Result<()> {
     fs_err::create_dir_all(&current_dir)?;
     let artifacts = php_pair_artifacts("8.4.8-pv1");
     record_installed_php_pair(&home, "8.4", &artifacts)?;
-    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
+    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::default());
 
     let output = run_pv(&["php:uninstall", "8.4", "--prune"], &environment)?;
     let database = Database::open(&pv_paths(&home))?;
@@ -1342,7 +1343,7 @@ fn php_uninstall_prune_defaults_to_no_on_a_terminal() -> anyhow::Result<()> {
     fs_err::create_dir_all(&current_dir)?;
     let artifacts = php_pair_artifacts("8.4.8-pv1");
     record_installed_php_pair(&home, "8.4", &artifacts)?;
-    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::new());
+    let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::default());
     environment.terminal_width.set(Some(100));
 
     let output = run_pv(&["php:uninstall", "8.4", "--prune"], &environment)?;
@@ -1375,7 +1376,7 @@ fn php_list_marks_global_default_track() -> anyhow::Result<()> {
     let environment = TestEnvironment::new(
         &home,
         &explicit_project,
-        ScriptedClient::new().with_text(&php_pair_manifest("8.4", &artifacts)),
+        ScriptedClient::default().with_text(&php_pair_manifest("8.4", &artifacts)),
     );
     let install = run_pv(&["php:install", "8.4"], &environment)?;
     let explicit_project_record = register_project(&home, &explicit_project, "explicit.test")?;
