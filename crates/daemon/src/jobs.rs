@@ -21,8 +21,8 @@ use crate::project_env::{
     record_project_env_failure,
 };
 use crate::reconciliation::{
-    EnqueueResult, QueueRequest, QueuedReconciliation, ReconciliationJobTiming,
-    ReconciliationQueue, ReconciliationScope, RunningReconciliation,
+    EnqueueResult, QueueRequest, QueuedReconciliation, ReconciliationQueue, ReconciliationScope,
+    RunningReconciliation,
 };
 use crate::structured_log::{self, PhaseOutcome, ReconciliationPhase, ReconciliationPhaseLog};
 use crate::{DaemonError, GatewayListenerHolder};
@@ -82,18 +82,6 @@ pub struct JobSuccess {
 }
 
 impl JobSuccess {
-    fn record(
-        &self,
-        paths: &PvPaths,
-        job_id: &str,
-        kind: &str,
-        scope: &str,
-    ) -> Result<(), DaemonError> {
-        Database::open(paths)?.finish_job(job_id, Ok(&self.summary), &self.coverage)?;
-        structured_log::job_completed(paths, job_id, kind, scope, &self.summary);
-        Ok(())
-    }
-
     pub(crate) fn skipped_resource_restart(resource_name: &str, track: &str, state: &str) -> Self {
         Self {
             summary: format!(
@@ -141,7 +129,7 @@ struct StreamedJobCompletion<Output> {
 pub(crate) struct DaemonDownloadProgress {
     sender: Option<Sender<ForegroundJobEvent>>,
     phase_sender: Option<watch::Sender<Vec<ReconciliationPhase>>>,
-    phase_log: Option<Arc<Mutex<ReconciliationPhaseLog>>>,
+    phase_log: Option<Arc<ReconciliationPhaseLog>>,
     manifest_snapshot:
         Arc<OnceLock<Result<Arc<resources::ArtifactManifestRefresh>, resources::ResourcesError>>>,
     install_failures: Arc<Mutex<BTreeMap<String, String>>>,
@@ -160,9 +148,21 @@ impl DaemonDownloadProgress {
         }
     }
 
-    fn with_phase_log(mut self, phase_log: ReconciliationPhaseLog) -> Self {
-        self.phase_log = Some(Arc::new(Mutex::new(phase_log)));
-        self
+    fn start_execution(
+        mut self,
+        log: ReconciliationPhaseLog,
+        queue_wait: Duration,
+    ) -> (Self, Arc<ReconciliationPhaseLog>) {
+        let log = Arc::new(log.with_progress(self.phase_sender.take()));
+        log.completed(
+            ReconciliationPhase::Queue,
+            "job",
+            PhaseOutcome::Succeeded,
+            queue_wait,
+            &[],
+        );
+        self.phase_log = Some(Arc::clone(&log));
+        (self, log)
     }
 
     pub(crate) fn set_install_failure(&self, label: String, failure: Option<String>) {
@@ -244,13 +244,11 @@ impl resources::DownloadProgress for DaemonDownloadProgress {
         let Some(phase_log) = &self.phase_log else {
             return;
         };
-        let phase_log = phase_log.lock().unwrap_or_else(PoisonError::into_inner);
         phase_log.report_progress(resource_operation_phase(operation));
     }
 
     fn manifest_warning(&self, warning: &str) {
         if let Some(phase_log) = &self.phase_log {
-            let phase_log = phase_log.lock().unwrap_or_else(PoisonError::into_inner);
             phase_log.artifact_manifest_warning(warning);
         }
     }
@@ -265,7 +263,6 @@ impl resources::DownloadProgress for DaemonDownloadProgress {
             if let resources::ResourceOperation::Manifest = event.operation
                 && let resources::ResourceOperationOutcome::Fallback { reason } = event.outcome
             {
-                let phase_log = phase_log.lock().unwrap_or_else(PoisonError::into_inner);
                 phase_log.artifact_manifest_fallback(reason);
             }
 
@@ -297,7 +294,6 @@ impl resources::DownloadProgress for DaemonDownloadProgress {
                 vec![("manifest_source", "cached"), ("fallback_reason", reason)],
             ),
         };
-        let phase_log = phase_log.lock().unwrap_or_else(PoisonError::into_inner);
         phase_log.completed_with_fields(phase, &subject, outcome, event.elapsed, &counts, &fields);
     }
 }
@@ -319,11 +315,6 @@ fn artifact_subject(artifact: &resources::ManifestArtifact) -> String {
     )
 }
 
-enum ForegroundJob {
-    Reconcile(ReconciliationScope),
-    Update,
-}
-
 pub(crate) async fn run_job(
     paths: PvPaths,
     gateway_listeners: &GatewayListenerHolder,
@@ -333,165 +324,98 @@ pub(crate) async fn run_job(
     scope: &str,
     runtime_catalog: &RuntimeCatalog,
 ) -> Result<(), DaemonError> {
-    let job = match (kind, scope) {
-        ("reconcile", _) => scope
-            .parse()
-            .map(ForegroundJob::Reconcile)
-            .map_err(|error| error.to_string()),
-        ("update", "system") => Ok(ForegroundJob::Update),
-        ("update", _) => Err(format!(
-            "invalid update scope `{scope:.256}`; expected `system`"
-        )),
-        ("restart", _) => {
-            if let Ok(resource_scope) = scope.parse::<ReconciliationScope>()
-                && matches!(&resource_scope, ReconciliationScope::Resource { name, .. }
-                    if matches!(name.as_str(), "postgres" | "mysql" | "redis" | "mailpit" | "rustfs" | "php"))
-            {
-                return run_resource_restart_job(
-                    paths,
-                    queue,
-                    transport,
-                    resource_scope,
-                    runtime_catalog,
-                )
-                .await;
-            }
-            Err(format!(
-                "unsupported daemon job `{kind}` with scope `{scope:.256}`"
-            ))
-        }
-        _ => Err(format!(
-            "unsupported daemon job `{kind:.256}`; if PV was updated, run `pv daemon:restart`"
-        )),
-    };
-    let job = match job {
-        Ok(job) => job,
+    let request = match QueueRequest::foreground(kind, scope) {
+        Ok(request) => request,
         Err(message) => {
             return Ok(write_line(&mut transport, &DaemonResponse::error(message)).await?);
         }
     };
-    let admission = match &job {
-        ForegroundJob::Reconcile(scope) => {
-            enqueue_foreground_reconciliation_job(&paths, &queue, scope.clone())
+    let mut restart = None;
+    let admission = match &request {
+        QueueRequest::Reconcile(scope) => {
+            enqueue_foreground_reconciliation_job(&paths, &queue, scope)
         }
-        ForegroundJob::Update => enqueue_update_job(&paths, &queue),
+        QueueRequest::RestartResource(ReconciliationScope::Resource { name, track }) => {
+            let mut database = Database::open(&paths)?;
+            let result = queue.enqueue_with(&paths, request.clone(), |kind, scope| {
+                if name.as_str() == "php" {
+                    require_php_restart_eligible(&paths, &database, track.as_str())?;
+                } else {
+                    require_resource_restart_eligible(
+                        &paths,
+                        &database,
+                        name.as_str(),
+                        track.as_str(),
+                    )?;
+                }
+                let job = database.start_job(kind, scope)?;
+                structured_log::job_started(&paths, &job.id, kind, scope);
+                Ok(job.id)
+            });
+            restart = Some((database, name, track));
+            result
+        }
+        _ => queue.enqueue(&paths, request.clone()),
     };
     let queued = match admission {
         Ok(EnqueueResult::Queued(queued)) => queued,
         Ok(EnqueueResult::Coalesced(existing)) => {
-            let response = match job {
-                ForegroundJob::Reconcile(_) => DaemonResponse::accepted(
+            let response = if kind == "reconcile" {
+                DaemonResponse::accepted(
                     "reconciliation already queued or running",
                     existing.job_id(),
-                ),
-                ForegroundJob::Update => DaemonResponse::error("update already queued or running"),
+                )
+            } else {
+                DaemonResponse::error(format!("{kind} already queued or running"))
             };
             return Ok(write_line(&mut transport, &response).await?);
         }
-        Err(DaemonError::State(error))
-            if matches!(error, StateError::CoordinationLockHeld { .. })
-                || (kind == "reconcile" && matches!(error, StateError::ProjectNotFound { .. })) =>
-        {
-            write_line(&mut transport, &DaemonResponse::error(error.to_string())).await?;
-            return Ok(());
-        }
-        Err(error) => return Err(error),
-    };
-
-    let accepted = write_line(
-        &mut transport,
-        &DaemonResponse::accepted("job accepted", queued.job_id()),
-    )
-    .await
-    .map_err(DaemonError::from);
-    let (running, stream_is_open) =
-        wait_for_foreground_turn(queued, &mut transport, accepted.is_ok()).await;
-    let result = stream_foreground_job(
-        paths,
-        transport,
-        stream_is_open,
-        running.job_id(),
-        job,
-        runtime_catalog,
-        ForegroundOptions {
-            gateway_listeners,
-            timing: running.timing(),
-            hooks: running.hooks(),
-        },
-    )
-    .await;
-    running.finish();
-    result.and(accepted)
-}
-
-async fn run_resource_restart_job(
-    paths: PvPaths,
-    queue: ReconciliationQueue,
-    mut transport: DaemonTransport<LocalStream>,
-    resource_scope: ReconciliationScope,
-    runtime_catalog: &RuntimeCatalog,
-) -> Result<(), DaemonError> {
-    let scope = resource_scope.to_string();
-    let ReconciliationScope::Resource { name, track } = &resource_scope else {
-        return Err(DaemonError::unexpected(format!(
-            "expected a resource restart scope, got {scope}"
-        )));
-    };
-    let mut database = Database::open(&paths)?;
-    let queued = queue.enqueue(
-        &paths,
-        QueueRequest::RestartResource(resource_scope.clone()),
-        |kind, scope| {
-            if name.as_str() == "php" {
-                require_php_restart_eligible(&paths, &database, track.as_str())?;
-            } else {
-                require_resource_restart_eligible(
-                    &paths,
-                    &database,
-                    name.as_str(),
-                    track.as_str(),
-                )?;
-            }
-            let job = database.start_job(kind, scope)?;
-            structured_log::job_started(&paths, &job.id, kind, scope);
-            Ok(job.id)
-        },
-    );
-    let queued = match queued {
-        Ok(EnqueueResult::Queued(queued)) => queued,
-        Ok(EnqueueResult::Coalesced(_)) => {
-            write_line(
-                &mut transport,
-                &DaemonResponse::error("restart already queued or running"),
-            )
-            .await?;
-            return Ok(());
-        }
         Err(error) => {
             let message = match &error {
+                DaemonError::State(error @ StateError::CoordinationLockHeld { .. }) => {
+                    error.to_string()
+                }
+                DaemonError::State(error @ StateError::ProjectNotFound { .. })
+                    if kind == "reconcile" =>
+                {
+                    error.to_string()
+                }
                 DaemonError::ManagedResourceCommand(
                     error @ ManagedResourceCommandError::TrackNotInstalled { .. },
                 ) => error.to_string(),
                 DaemonError::ManagedResourceNotRunning { .. }
                 | DaemonError::NoRunningPhpWorkers { .. }
                 | DaemonError::PhpWorkerConfigNotApplied { .. } => error.to_string(),
-                DaemonError::State(error @ StateError::CoordinationLockHeld { .. }) => {
-                    error.to_string()
-                }
                 _ => return Err(error),
             };
-            write_line(&mut transport, &DaemonResponse::error(message)).await?;
-            return Ok(());
+            return Ok(write_line(&mut transport, &DaemonResponse::error(message)).await?);
         }
     };
 
-    let accepted = write_foreground_event(
-        &mut transport,
-        &DaemonResponse::accepted("job accepted", queued.job_id()),
-    )
-    .await;
+    let response = DaemonResponse::accepted("job accepted", queued.job_id());
+    let accepted = if restart.is_some() {
+        write_foreground_event(&mut transport, &response).await
+    } else {
+        write_line(&mut transport, &response)
+            .await
+            .map_err(DaemonError::from)
+    };
     let (running, stream_is_open) =
         wait_for_foreground_turn(queued, &mut transport, accepted.is_ok()).await;
+    let Some((mut database, name, track)) = restart else {
+        let result = stream_foreground_job(
+            &paths,
+            &mut transport,
+            stream_is_open,
+            &running,
+            runtime_catalog,
+            gateway_listeners,
+        )
+        .await;
+        running.finish();
+        return result.and(accepted);
+    };
+
     let job_id = running.job_id();
     let started = stream_is_open
         && write_foreground_event(
@@ -499,7 +423,7 @@ async fn run_resource_restart_job(
             &DaemonEvent::JobStarted {
                 job_id,
                 kind: "restart",
-                scope: &scope,
+                scope,
             },
         )
         .await
@@ -539,13 +463,13 @@ async fn run_resource_restart_job(
     let result = match result {
         Ok(JobSuccess { summary, coverage }) => {
             database.finish_job(job_id, Ok(&summary), &coverage)?;
-            structured_log::job_completed(&paths, job_id, "restart", &scope, &summary);
+            structured_log::job_completed(&paths, job_id, "restart", scope, &summary);
             Ok(summary)
         }
         Err(error) => {
             let error = error.to_string();
             database.fail_job(job_id, &error)?;
-            structured_log::job_failed(&paths, job_id, "restart", &scope, &error);
+            structured_log::job_failed(&paths, job_id, "restart", scope, &error);
             Err(error)
         }
     };
@@ -578,10 +502,10 @@ pub(crate) async fn run_background_reconciliation_job(
         runtime_catalog,
     )
     .await
-    .map_err(BackgroundReconciliationError::into_error)
+    .map_err(JobError::into_error)
 }
 
-pub(crate) enum BackgroundReconciliationError {
+pub(crate) enum JobError {
     Admission(Box<DaemonError>),
     Execution {
         job_id: String,
@@ -590,15 +514,19 @@ pub(crate) enum BackgroundReconciliationError {
     },
 }
 
-impl BackgroundReconciliationError {
+impl JobError {
     pub(crate) fn admission(error: impl Into<DaemonError>) -> Self {
         Self::Admission(Box::new(error.into()))
     }
 
-    #[cfg(test)]
     pub(crate) fn into_error(self) -> DaemonError {
         match self {
-            Self::Admission(error) | Self::Execution { error, .. } => *error,
+            Self::Admission(error) => *error,
+            Self::Execution {
+                error,
+                recording_error,
+                ..
+            } => *recording_error.unwrap_or(error),
         }
     }
 }
@@ -614,7 +542,9 @@ pub(crate) fn enqueue_background_reconciliation_job(
         return Ok(None);
     }
 
-    enqueue_reconciliation_job(paths, queue, scope).map(Some)
+    queue
+        .enqueue(paths, QueueRequest::Reconcile(scope))
+        .map(Some)
 }
 
 fn project_exists(paths: &PvPaths, project_id: &str) -> Result<bool, DaemonError> {
@@ -634,7 +564,7 @@ impl ScheduledReconciliation {
         queue: &ReconciliationQueue,
         runtime_catalog: &RuntimeCatalog,
         mut shutdown: watch::Receiver<bool>,
-    ) -> Result<(), BackgroundReconciliationError> {
+    ) -> Result<(), JobError> {
         let mut waiting_for_jobs_lock = false;
         let queued = loop {
             let admission = match &self {
@@ -644,10 +574,10 @@ impl ScheduledReconciliation {
                     let paths = paths.clone();
                     let queue = queue.clone();
                     tokio::task::spawn_blocking(move || {
-                        enqueue_startup_reconciliation_job(&paths, &queue)
+                        queue.enqueue(&paths, QueueRequest::StartupSystem)
                     })
                     .await
-                    .map_err(BackgroundReconciliationError::admission)?
+                    .map_err(JobError::admission)?
                     .map(Some)
                 }
                 Self::Debounced(scope) => {
@@ -679,7 +609,7 @@ impl ScheduledReconciliation {
                         _ = shutdown.wait_for(|stop| *stop) => return Ok(()),
                     }
                 }
-                Err(error) => return Err(BackgroundReconciliationError::admission(error)),
+                Err(error) => return Err(JobError::admission(error)),
             }
         };
 
@@ -714,7 +644,7 @@ pub(crate) async fn complete_queued_background_reconciliation_job(
     gateway_listeners: &GatewayListenerHolder,
     queued: QueuedReconciliation,
     runtime_catalog: &RuntimeCatalog,
-) -> Result<(), BackgroundReconciliationError> {
+) -> Result<(), JobError> {
     let running = queued.wait_for_turn().await;
 
     complete_running_background_reconciliation_job(
@@ -733,16 +663,12 @@ async fn complete_running_background_reconciliation_job(
     running: RunningReconciliation,
     runtime_catalog: &RuntimeCatalog,
     shutdown: Option<&watch::Receiver<bool>>,
-) -> Result<(), BackgroundReconciliationError> {
-    let job_id = running.job_id().to_string();
-    let scope = running.scope().clone();
-    let completion = complete_reconciliation_job_with_progress_outcome(
+) -> Result<(), JobError> {
+    let result = complete_job(
         paths,
-        &job_id,
-        &scope,
+        &running,
         runtime_catalog,
         DaemonDownloadProgress::default(),
-        running.timing(),
         ReconciliationJobOptions {
             gateway_listeners,
             discard_obsolete_project: true,
@@ -751,30 +677,19 @@ async fn complete_running_background_reconciliation_job(
         },
     )
     .await;
-
     running.finish();
-    match completion {
-        ReconciliationJobCompletion::Succeeded(_) => Ok(()),
-        ReconciliationJobCompletion::Failed {
-            error,
-            recording_error,
-        } => Err(BackgroundReconciliationError::Execution {
-            job_id,
-            error,
-            recording_error,
-        }),
-    }
+    result.map(drop)
 }
 
 fn enqueue_foreground_reconciliation_job(
     paths: &PvPaths,
     queue: &ReconciliationQueue,
-    scope: ReconciliationScope,
+    scope: &ReconciliationScope,
 ) -> Result<EnqueueResult, DaemonError> {
-    require_project_scope_exists(paths, &scope)?;
-    let result = enqueue_reconciliation_job(paths, queue, scope.clone())?;
+    require_project_scope_exists(paths, scope)?;
+    let result = queue.enqueue(paths, QueueRequest::Reconcile(scope.clone()))?;
     if matches!(&result, EnqueueResult::Coalesced(_)) {
-        require_project_scope_exists(paths, &scope)?;
+        require_project_scope_exists(paths, scope)?;
     }
 
     Ok(result)
@@ -794,34 +709,6 @@ fn require_project_scope_exists(
     }
 
     Ok(())
-}
-
-pub(crate) fn enqueue_reconciliation_job(
-    paths: &PvPaths,
-    queue: &ReconciliationQueue,
-    scope: ReconciliationScope,
-) -> Result<EnqueueResult, DaemonError> {
-    queue.enqueue(paths, QueueRequest::Reconcile(scope), |kind, scope| {
-        start_job(paths, kind, scope)
-    })
-}
-
-pub(crate) fn enqueue_startup_reconciliation_job(
-    paths: &PvPaths,
-    queue: &ReconciliationQueue,
-) -> Result<EnqueueResult, DaemonError> {
-    queue.enqueue(paths, QueueRequest::StartupSystem, |kind, scope| {
-        start_job(paths, kind, scope)
-    })
-}
-
-pub(crate) fn enqueue_update_job(
-    paths: &PvPaths,
-    queue: &ReconciliationQueue,
-) -> Result<EnqueueResult, DaemonError> {
-    queue.enqueue(paths, QueueRequest::UpdateSystem, |kind, scope| {
-        start_job(paths, kind, scope)
-    })
 }
 
 async fn wait_for_foreground_turn<Stream>(
@@ -856,47 +743,41 @@ where
     }
 }
 
-struct ForegroundOptions<'a> {
-    gateway_listeners: &'a GatewayListenerHolder,
-    timing: ReconciliationJobTiming,
-    hooks: Option<DaemonHooks>,
-}
-
-async fn stream_foreground_job<Stream: AsyncWrite + Unpin>(
-    paths: PvPaths,
-    mut transport: DaemonTransport<Stream>,
+async fn stream_foreground_job(
+    paths: &PvPaths,
+    transport: &mut DaemonTransport<LocalStream>,
     stream_is_open: bool,
-    job_id: &str,
-    job: ForegroundJob,
+    running: &RunningReconciliation,
     runtime_catalog: &RuntimeCatalog,
-    options: ForegroundOptions<'_>,
+    gateway_listeners: &GatewayListenerHolder,
 ) -> Result<(), DaemonError> {
-    let (kind, scope, message, heartbeat) = match &job {
-        ForegroundJob::Reconcile(scope) => (
-            "reconcile",
-            scope.to_string(),
-            reconciliation_started_message(scope),
-            "Reconciliation still running",
-        ),
-        ForegroundJob::Update => (
-            "update",
-            "system".to_owned(),
+    let job_id = running.job_id();
+    let request = running.request();
+    let scope = request.scope();
+    let scope_text = scope.to_string();
+    let (message, heartbeat) = if matches!(request, QueueRequest::UpdateSystem) {
+        (
             "Managed Resource update started",
             "Managed Resource update still running",
-        ),
+        )
+    } else {
+        (
+            reconciliation_started_message(scope),
+            "Reconciliation still running",
+        )
     };
     let started = if stream_is_open {
         async {
             write_line(
-                &mut transport,
+                transport,
                 &DaemonEvent::JobStarted {
                     job_id,
-                    kind,
-                    scope: &scope,
+                    kind: request.kind(),
+                    scope: &scope_text,
                 },
             )
             .await?;
-            write_line(&mut transport, &DaemonEvent::Log { job_id, message }).await
+            write_line(transport, &DaemonEvent::Log { job_id, message }).await
         }
         .await
     } else {
@@ -904,37 +785,18 @@ async fn stream_foreground_job<Stream: AsyncWrite + Unpin>(
     };
 
     let complete = |progress| async move {
-        let timing = options.timing;
-        let options = ReconciliationJobOptions {
-            hooks: options.hooks,
-            ..ReconciliationJobOptions::new(options.gateway_listeners)
-        };
-        match job {
-            ForegroundJob::Reconcile(scope) => {
-                complete_reconciliation_job_with_progress_outcome(
-                    &paths,
-                    job_id,
-                    &scope,
-                    runtime_catalog,
-                    progress,
-                    timing,
-                    options,
-                )
-                .await
-            }
-            ForegroundJob::Update => {
-                complete_update_job_with_progress(
-                    &paths,
-                    job_id,
-                    runtime_catalog,
-                    progress,
-                    timing,
-                    options,
-                )
-                .await
-            }
-        }
-        .into_result()
+        complete_job(
+            paths,
+            running,
+            runtime_catalog,
+            progress,
+            ReconciliationJobOptions {
+                hooks: running.hooks(),
+                ..ReconciliationJobOptions::new(gateway_listeners)
+            },
+        )
+        .await
+        .map_err(JobError::into_error)
     };
     // Admission commits the daemon to finishing the job even if the client has left.
     if !stream_is_open || started.is_err() {
@@ -946,7 +808,7 @@ async fn stream_foreground_job<Stream: AsyncWrite + Unpin>(
     let (sender, events) = channel(FOREGROUND_JOB_PROGRESS_BUFFER);
     let (phase_sender, phases) = watch::channel(Vec::new());
     let completion = stream_progress(
-        &mut transport,
+        transport,
         job_id,
         heartbeat,
         complete(DaemonDownloadProgress::new(sender, phase_sender)),
@@ -958,7 +820,7 @@ async fn stream_foreground_job<Stream: AsyncWrite + Unpin>(
         return completion.result.map(drop);
     }
     write_job_result(
-        &mut transport,
+        transport,
         job_id,
         completion.result.map_err(|error| error.to_string()),
     )
@@ -1113,91 +975,7 @@ where
     }
 }
 
-fn start_job(paths: &PvPaths, kind: &str, scope: &str) -> Result<String, DaemonError> {
-    let job = Database::open(paths)?.start_job(kind, scope)?;
-    structured_log::job_started(paths, &job.id, kind, scope);
-    Ok(job.id)
-}
-
-#[cfg(test)]
-async fn complete_update_job(
-    paths: &PvPaths,
-    gateway_listeners: &GatewayListenerHolder,
-    job_id: &str,
-    runtime_catalog: &RuntimeCatalog,
-) -> Result<String, DaemonError> {
-    complete_update_job_with_progress(
-        paths,
-        job_id,
-        runtime_catalog,
-        DaemonDownloadProgress::default(),
-        ReconciliationJobTiming::immediate(),
-        ReconciliationJobOptions::new(gateway_listeners),
-    )
-    .await
-    .into_result()
-}
-
-async fn complete_update_job_with_progress(
-    paths: &PvPaths,
-    job_id: &str,
-    runtime_catalog: &RuntimeCatalog,
-    progress: DaemonDownloadProgress,
-    timing: ReconciliationJobTiming,
-    options: ReconciliationJobOptions<'_>,
-) -> ReconciliationJobCompletion {
-    let phase_log = ReconciliationPhaseLog::new(paths, job_id, "update", "system")
-        .with_progress(progress.phase_sender.clone());
-    phase_log.completed(
-        ReconciliationPhase::Queue,
-        "job",
-        PhaseOutcome::Succeeded,
-        timing.queue_wait(),
-        &[],
-    );
-    let progress = progress.with_phase_log(phase_log.clone());
-    let result =
-        complete_update_job_inner(paths, runtime_catalog, progress, &phase_log, options).await;
-    let finalization_timer = phase_log.start(ReconciliationPhase::Finalization, "job");
-
-    let completion = match result {
-        Ok(mut completed) => {
-            completed
-                .coverage
-                .insert(0, JobDiagnosticSubject::UpdateAssessment);
-            match completed.record(paths, job_id, "update", "system") {
-                Ok(()) => ReconciliationJobCompletion::Succeeded(completed.summary),
-                Err(error) => {
-                    structured_log::job_recording_failed(
-                        paths,
-                        job_id,
-                        "update",
-                        "system",
-                        Ok(&completed.summary),
-                        &error.to_string(),
-                    );
-                    ReconciliationJobCompletion::Failed {
-                        error: Box::new(error),
-                        recording_error: None,
-                    }
-                }
-            }
-        }
-        Err(failure) => record_job_failure(
-            paths,
-            job_id,
-            "update",
-            "system",
-            failure.error,
-            Some(failure.subject),
-        ),
-    };
-    finalization_timer.finish(PhaseOutcome::from_succeeded(completion.is_succeeded()), &[]);
-
-    completion
-}
-
-async fn complete_update_job_inner(
+async fn apply_update(
     paths: &PvPaths,
     runtime_catalog: &RuntimeCatalog,
     progress: DaemonDownloadProgress,
@@ -1445,8 +1223,8 @@ async fn complete_managed_resource_reconciliation_with_options(
     finish_project_phase(record_timer, &record_result);
     record_result?;
 
-    let resources_timer =
-        phase_log.start(ReconciliationPhase::Resources, format!("{name}:{track}"));
+    let subject = format!("{name}:{track}");
+    let resources_timer = phase_log.start(ReconciliationPhase::Resources, &subject);
     let resources_result = reconcile_persisted_resource_track(
         paths,
         name,
@@ -1501,30 +1279,6 @@ async fn complete_managed_resource_reconciliation_with_options(
     Ok(JobSuccess { summary, coverage })
 }
 
-enum ReconciliationJobCompletion {
-    Succeeded(String),
-    Failed {
-        error: Box<DaemonError>,
-        recording_error: Option<Box<DaemonError>>,
-    },
-}
-
-impl ReconciliationJobCompletion {
-    fn into_result(self) -> Result<String, DaemonError> {
-        match self {
-            Self::Succeeded(summary) => Ok(summary),
-            Self::Failed {
-                error,
-                recording_error,
-            } => Err(*recording_error.unwrap_or(error)),
-        }
-    }
-
-    fn is_succeeded(&self) -> bool {
-        matches!(self, Self::Succeeded(_))
-    }
-}
-
 struct ReconciliationJobOptions<'a> {
     gateway_listeners: &'a GatewayListenerHolder,
     discard_obsolete_project: bool,
@@ -1544,156 +1298,157 @@ impl<'a> ReconciliationJobOptions<'a> {
     }
 }
 
-async fn complete_reconciliation_job_with_progress_outcome(
+async fn complete_job(
     paths: &PvPaths,
-    job_id: &str,
-    scope: &ReconciliationScope,
+    running: &RunningReconciliation,
     runtime_catalog: &RuntimeCatalog,
     progress: DaemonDownloadProgress,
-    timing: ReconciliationJobTiming,
     options: ReconciliationJobOptions<'_>,
-) -> ReconciliationJobCompletion {
+) -> Result<String, JobError> {
+    let job_id = running.job_id();
+    let kind = running.request().kind();
+    let update = matches!(running.request(), QueueRequest::UpdateSystem);
     let gateway_listeners = options.gateway_listeners;
-    let discard_obsolete_project = options.discard_obsolete_project;
+    let scope = running.scope();
     let scope_text = scope.to_string();
-    let phase_log = ReconciliationPhaseLog::new(paths, job_id, "reconcile", &scope_text)
-        .with_progress(progress.phase_sender.clone());
-    phase_log.completed(
-        ReconciliationPhase::Queue,
-        "job",
-        PhaseOutcome::Succeeded,
-        timing.queue_wait(),
-        &[],
+    let (progress, phase_log) = progress.start_execution(
+        ReconciliationPhaseLog::new(paths, job_id, kind, &scope_text),
+        running.queue_wait(),
     );
-    let obsolete_project = match (discard_obsolete_project, scope) {
-        (true, ReconciliationScope::Project { id }) => {
-            project_exists(paths, id.as_str()).map(|exists| !exists)
-        }
-        _ => Ok(false),
-    };
-    let progress = progress.with_phase_log(phase_log.clone());
-    let effective_scope = scope.effective();
     let mut failure_subject = None;
-    let result = match obsolete_project {
-        Err(error) => Err(error),
-        Ok(true) => {
-            if let ReconciliationScope::Project { id } = scope {
-                phase_log.skipped(ReconciliationPhase::ProjectApply, id.as_str(), &[]);
-            }
-            Ok(JobSuccess {
-                summary: "Project was removed before background reconciliation; skipped".to_owned(),
-                coverage: Vec::new(),
-            })
+    let result = match scope.effective() {
+        ReconciliationScope::System if update => {
+            apply_update(paths, runtime_catalog, progress, &phase_log, options)
+                .await
+                .map_err(|failure| {
+                    failure_subject = Some(failure.subject);
+                    *failure.error
+                })
         }
-        Ok(false) => match effective_scope {
-            ReconciliationScope::System => {
-                complete_system_reconciliation_with_progress(
-                    paths,
-                    runtime_catalog,
-                    progress,
-                    &phase_log,
-                    options,
-                    None,
-                )
-                .await
-            }
-            ReconciliationScope::Resource { name, .. }
-                if gateway_runtime_resource(name.as_str()) =>
-            {
-                reconcile_gateway_runtimes(paths, gateway_listeners, &phase_log).await
-            }
-            ReconciliationScope::Resource { name, track } => {
-                complete_managed_resource_reconciliation_with_options(
-                    paths,
-                    name.as_str(),
-                    track.as_str(),
-                    runtime_catalog,
-                    progress,
-                    &phase_log,
-                    options.hooks.as_ref(),
-                )
-                .await
-            }
-            ReconciliationScope::Project { id } => {
-                complete_project_reconciliation_with_options(
-                    paths,
-                    id.as_str(),
-                    runtime_catalog,
-                    progress,
-                    &phase_log,
-                    &mut failure_subject,
-                    ReconciliationJobOptions {
-                        hooks: options.hooks,
-                        ..ReconciliationJobOptions::new(gateway_listeners)
-                    },
-                )
-                .await
-            }
-        },
+        ReconciliationScope::System => {
+            complete_system_reconciliation_with_progress(
+                paths,
+                runtime_catalog,
+                progress,
+                &phase_log,
+                options,
+                None,
+            )
+            .await
+        }
+        ReconciliationScope::Resource { name, .. } if gateway_runtime_resource(name.as_str()) => {
+            reconcile_gateway_runtimes(paths, gateway_listeners, &phase_log).await
+        }
+        ReconciliationScope::Resource { name, track } => {
+            complete_managed_resource_reconciliation_with_options(
+                paths,
+                name.as_str(),
+                track.as_str(),
+                runtime_catalog,
+                progress,
+                &phase_log,
+                options.hooks.as_ref(),
+            )
+            .await
+        }
+        ReconciliationScope::Project { id } => {
+            complete_project_reconciliation_with_options(
+                paths,
+                id.as_str(),
+                runtime_catalog,
+                progress,
+                &phase_log,
+                &mut failure_subject,
+                options,
+            )
+            .await
+        }
     };
 
     let coverage_count = result
         .as_ref()
         .map_or(0, |completed| completed.coverage.len());
     let finalization_timer = phase_log.start(ReconciliationPhase::Finalization, "job");
-    let final_result = match result.and_then(|completed| {
-        completed.record(paths, job_id, "reconcile", &scope_text)?;
-        Ok(completed.summary)
-    }) {
-        Ok(summary) => ReconciliationJobCompletion::Succeeded(summary),
-        Err(error) => record_job_failure(
-            paths,
-            job_id,
-            "reconcile",
-            &scope_text,
-            Box::new(error),
-            failure_subject,
-        ),
-    };
-    finalization_timer.finish(
-        PhaseOutcome::from_succeeded(final_result.is_succeeded()),
-        &[
-            (
-                "total_execution_ms",
-                duration_milliseconds(timing.execution_elapsed()),
-            ),
-            ("coverage_count", usize_as_u64(coverage_count)),
-        ],
-    );
-
-    final_result
+    let completion = record_job_result(paths, running, &scope_text, result, failure_subject);
+    let outcome = PhaseOutcome::from_succeeded(completion.is_ok());
+    if update {
+        finalization_timer.finish(outcome, &[]);
+    } else {
+        finalization_timer.finish(
+            outcome,
+            &[
+                (
+                    "total_execution_ms",
+                    duration_milliseconds(running.execution_elapsed()),
+                ),
+                ("coverage_count", usize_as_u64(coverage_count)),
+            ],
+        );
+    }
+    completion
 }
 
-fn record_job_failure(
+fn record_job_result(
     paths: &PvPaths,
-    job_id: &str,
-    kind: &str,
+    running: &RunningReconciliation,
     scope: &str,
-    error: Box<DaemonError>,
-    subject: Option<JobDiagnosticSubject>,
-) -> ReconciliationJobCompletion {
-    let message = error.to_string();
-    let recorded = Database::open(paths)
-        .and_then(|mut database| database.finish_job(job_id, Err(&message), subject.as_slice()));
-    let recording_error = recorded.err().map(DaemonError::from).map(Box::new);
-    if let Some(recording_error) = &recording_error {
-        if kind == "update" {
-            structured_log::job_recording_failed(
+    result: Result<JobSuccess, DaemonError>,
+    failure_subject: Option<JobDiagnosticSubject>,
+) -> Result<String, JobError> {
+    let job_id = running.job_id();
+    let kind = running.request().kind();
+    let update = matches!(running.request(), QueueRequest::UpdateSystem);
+    let record = |outcome: Result<&str, &str>, subjects: &[JobDiagnosticSubject]| {
+        let recorded = Database::open(paths)
+            .and_then(|mut database| database.finish_job(job_id, outcome, subjects))
+            .map_err(DaemonError::from);
+        match (&recorded, outcome) {
+            (Ok(()), Ok(summary)) => {
+                structured_log::job_completed(paths, job_id, kind, scope, summary)
+            }
+            (Ok(()), Err(message)) => {
+                structured_log::job_failed(paths, job_id, kind, scope, message)
+            }
+            (Err(error), _) if update => structured_log::job_recording_failed(
                 paths,
                 job_id,
                 kind,
                 scope,
-                Err(&message),
-                &recording_error.to_string(),
-            );
+                outcome,
+                &error.to_string(),
+            ),
+            (Err(_), _) => {}
         }
-    } else {
-        structured_log::job_failed(paths, job_id, kind, scope, &message);
-    }
-    ReconciliationJobCompletion::Failed {
-        error,
+        recorded
+    };
+    let failed = |error, recording_error| JobError::Execution {
+        job_id: job_id.to_owned(),
+        error: Box::new(error),
         recording_error,
-    }
+    };
+    let error = match result {
+        Ok(mut completed) => {
+            if update {
+                completed
+                    .coverage
+                    .insert(0, JobDiagnosticSubject::UpdateAssessment);
+            }
+            let Err(error) = record(Ok(&completed.summary), &completed.coverage) else {
+                return Ok(completed.summary);
+            };
+            // A write failure cannot turn already applied updates into a failed update.
+            // Reconciliation still records the failure as a failed job.
+            if update {
+                return Err(failed(error, None));
+            }
+            error
+        }
+        Err(error) => error,
+    };
+    let recording_error = record(Err(&error.to_string()), failure_subject.as_slice())
+        .err()
+        .map(Box::new);
+    Err(failed(error, recording_error))
 }
 
 async fn complete_system_reconciliation_with_progress(
@@ -1836,6 +1591,13 @@ async fn complete_project_reconciliation_with_options(
     failure_subject: &mut Option<JobDiagnosticSubject>,
     options: ReconciliationJobOptions<'_>,
 ) -> Result<JobSuccess, DaemonError> {
+    if options.discard_obsolete_project && !project_exists(paths, id)? {
+        phase_log.skipped(ReconciliationPhase::ProjectApply, id, &[]);
+        return Ok(JobSuccess {
+            summary: "Project was removed before background reconciliation; skipped".to_owned(),
+            coverage: Vec::new(),
+        });
+    }
     let gateway_listeners = options.gateway_listeners;
     let project_result = reconcile_project_env_and_missing_resources_with_progress(
         paths,
@@ -1892,7 +1654,7 @@ async fn complete_project_reconciliation_with_options(
 }
 
 fn finish_project_phase(
-    timer: structured_log::PhaseTimer,
+    timer: structured_log::PhaseTimer<'_>,
     result: &Result<SystemProjectReconciliationReport, DaemonError>,
 ) {
     let (project_count, succeeded_count, failed_count) =
@@ -1913,7 +1675,7 @@ fn finish_project_phase(
 }
 
 fn finish_demand_discovery_phase(
-    timer: structured_log::PhaseTimer,
+    timer: structured_log::PhaseTimer<'_>,
     result: &Result<SystemProjectDemandReport, DaemonError>,
 ) {
     let (outcome, project_count, fallback_count) = match result {
@@ -2353,6 +2115,7 @@ mod tests {
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
 
+    use anyhow::Context;
     use camino::{Utf8Path, Utf8PathBuf};
     use camino_tempfile::tempdir;
     use config::ConfigError;
@@ -2396,29 +2159,24 @@ mod tests {
     };
 
     use super::{
-        BackgroundReconciliationError, DaemonDownloadProgress, FOREGROUND_JOB_HEARTBEAT_INTERVAL,
-        FOREGROUND_JOB_PROGRESS_BUFFER, FOREGROUND_JOB_STREAM_WRITE_TIMEOUT, ForegroundJob,
-        ForegroundJobEvent, ForegroundOptions, JobDownloadProgress, JobSuccess,
-        ReconciliationJobOptions, RuntimeCatalog, ScheduledReconciliation,
+        DaemonDownloadProgress, FOREGROUND_JOB_HEARTBEAT_INTERVAL, FOREGROUND_JOB_PROGRESS_BUFFER,
+        FOREGROUND_JOB_STREAM_WRITE_TIMEOUT, ForegroundJobEvent, JobDownloadProgress, JobError,
+        JobSuccess, ReconciliationJobOptions, RuntimeCatalog, ScheduledReconciliation,
         SystemProjectReconciliationReport, complete_managed_resource_reconciliation_with_options,
         complete_project_reconciliation_with_options,
         complete_queued_background_reconciliation_job,
-        complete_reconciliation_job_with_progress_outcome,
-        complete_system_reconciliation_with_progress, complete_update_job,
-        completed_system_reconciliation_coverage, discover_system_project_demand,
-        enqueue_background_reconciliation_job, enqueue_foreground_reconciliation_job,
-        enqueue_reconciliation_job, enqueue_startup_reconciliation_job, enqueue_update_job,
-        linked_projects, reconcile_project_env, reconcile_project_env_with_runtime_catalog,
-        reconcile_system_projects, record_background_reconciliation_error,
-        run_background_reconciliation_job, run_job, start_job,
-        stop_undemanded_system_resource_runtimes, stream_foreground_job, stream_progress,
+        complete_system_reconciliation_with_progress, completed_system_reconciliation_coverage,
+        discover_system_project_demand, enqueue_background_reconciliation_job,
+        enqueue_foreground_reconciliation_job, linked_projects, reconcile_project_env,
+        reconcile_project_env_with_runtime_catalog, reconcile_system_projects,
+        record_background_reconciliation_error, run_background_reconciliation_job, run_job,
+        stop_undemanded_system_resource_runtimes, stream_progress,
         unready_established_resource_projects, wait_for_background_turn, wait_for_foreground_turn,
         write_job_result,
     };
     use crate::project_env::ProjectApplyStage;
     use crate::reconciliation::{
-        EnqueueResult, QueuedReconciliation, ReconciliationJobTiming, ReconciliationQueue,
-        ReconciliationScope,
+        EnqueueResult, QueueRequest, QueuedReconciliation, ReconciliationQueue, ReconciliationScope,
     };
     use crate::structured_log::{ReconciliationPhase, ReconciliationPhaseLog};
     use crate::{DaemonError, GatewayListenerHolder, supervisor};
@@ -3260,7 +3018,7 @@ mod tests {
             if let Some(env_project) = env_project {
                 let (job, _) = foreground_events(
                     &paths,
-                    ForegroundJob::Reconcile(ReconciliationScope::System),
+                    QueueRequest::Reconcile(ReconciliationScope::System),
                     &catalog,
                     None,
                 )
@@ -4091,58 +3849,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn foreground_update_records_actual_queue_wait() -> anyhow::Result<()> {
-        let gateway_listeners = test_gateway_listeners()?;
-        let (_tempdir, paths) = test_home()?;
-        Database::open(&paths)?;
-        let queue = ReconciliationQueue::new();
-        let blocker = queue_system(&paths, &queue)?;
-        let blocker = blocker.wait_for_turn().await;
-        let update = queued(enqueue_update_job(&paths, &queue)?)?;
-
-        clock::poll(Duration::from_millis(10)).await;
-        blocker.finish();
-        let running = real::timeout(Duration::from_secs(1), update.wait_for_turn()).await?;
-        let job_id = running.job_id().to_owned();
-        let catalog = RuntimeCatalog::new(
-            OFFLINE_MANIFEST_URL,
-            ScriptedClient::serving(manifest(&[]), []),
-        )?;
-        let (_client, daemon) = duplex(64);
-
-        stream_foreground_job(
-            paths.clone(),
-            protocol::transport(daemon),
-            false,
-            &job_id,
-            ForegroundJob::Update,
-            &catalog,
-            ForegroundOptions {
-                timing: running.timing(),
-                gateway_listeners: &gateway_listeners,
-                hooks: None,
-            },
-        )
-        .await?;
-        running.finish();
-
-        let phases = reconciliation_phase_events(&paths, &job_id)?;
-        let queue_phase = phases
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("missing update queue phase"))?;
-        assert_eq!(queue_phase["phase"], "queue");
-        assert!(
-            queue_phase["elapsed_ms"]
-                .as_u64()
-                .is_some_and(|elapsed| elapsed >= 10)
-        );
-
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn no_op_update_preserves_prior_reconciliation_failure_coverage() -> anyhow::Result<()> {
-        let gateway_listeners = test_gateway_listeners()?;
         let (_tempdir, paths) = test_home()?;
         seed_cached_php_pair(&paths)?;
         seed_installed_caddy(&paths)?;
@@ -4168,11 +3875,11 @@ mod tests {
         let manifest = state::fs::read_to_string(&paths.downloads().join("manifest.json"))?;
         let catalog =
             RuntimeCatalog::new(OFFLINE_MANIFEST_URL, ScriptedClient::serving(manifest, []))?;
-        let job_id = start_job(&paths, "update", "system")?;
+        let (job, _) =
+            foreground_events(&paths, QueueRequest::UpdateSystem, &catalog, None).await?;
+        assert_eq!(job.status, JobStatus::Succeeded);
+        assert_eq!(job.summary.as_deref(), Some("current"));
 
-        let summary = complete_update_job(&paths, &gateway_listeners, &job_id, &catalog).await?;
-
-        assert_eq!(summary, "current");
         let database = Database::open(&paths)?;
         let unresolved = database.unresolved_job_failures()?;
         assert_eq!(unresolved.len(), 2);
@@ -4184,11 +3891,7 @@ mod tests {
             failure.job.id == prior_gateway_failure_id
                 && failure.subject == state::JobDiagnosticSubject::GatewayRuntime
         }));
-        let php_track = database
-            .managed_resource_tracks()?
-            .into_iter()
-            .find(|record| record.resource_name == "php" && record.track == PHP_TEST_TRACK)
-            .ok_or_else(|| anyhow::anyhow!("missing desired PHP track"))?;
+        let php_track = database.managed_resource_track("php", PHP_TEST_TRACK)?;
         assert_eq!(
             php_track.desired_state,
             state::ManagedResourceDesiredState::Installed
@@ -4341,7 +4044,8 @@ mod tests {
                     }
                 }
             }
-            let result = foreground_events(&paths, ForegroundJob::Update, &catalog, None).await;
+            let result =
+                foreground_events(&paths, QueueRequest::UpdateSystem, &catalog, None).await;
             let cleanup = runtime_guard.cleanup().await;
             let (job, events) = result?;
             cleanup?;
@@ -4425,7 +4129,8 @@ mod tests {
             "3",
             ManagedResourceDesiredState::Installed,
         )?;
-        let (job, _) = foreground_events(&paths, ForegroundJob::Update, &catalog, None).await?;
+        let (job, _) =
+            foreground_events(&paths, QueueRequest::UpdateSystem, &catalog, None).await?;
         assert_eq!(job.status, JobStatus::Failed);
         let job_id = job.id;
         let streamed_error = job.error.unwrap();
@@ -4465,44 +4170,20 @@ mod tests {
     #[tokio::test]
     async fn caddy_update_rolls_back_artifact_and_recovers_gateway_after_failure()
     -> anyhow::Result<()> {
-        let gateway_listeners = test_gateway_listeners()?;
         let (_tempdir, paths, mut caddy_guard) = RuntimeGuard::home()?;
         seed_installed_caddy(&paths)?;
         let caddy = TestArtifact::stub("caddy", CADDY_TEST_TRACK, "2.11.5-pv1", "bin/caddy")?;
         let client =
             ScriptedClient::serving(manifest(&[caddy.resource]), [(caddy.url, caddy.archive)]);
         let catalog = RuntimeCatalog::new(OFFLINE_MANIFEST_URL, client)?;
-        let job_id = start_job(&paths, "update", "system")?;
-
-        let update_error = complete_update_job(&paths, &gateway_listeners, &job_id, &catalog)
-            .await
-            .err()
-            .ok_or_else(|| anyhow::anyhow!("Caddy update unexpectedly succeeded"))?;
-        assert!(
-            !matches!(
-                &update_error,
-                DaemonError::CaddyUpdateCompensationFailed { .. }
-            ),
-            "Caddy compensation unexpectedly failed: {update_error}"
-        );
-
-        let old_release = paths
-            .resources()
-            .join("caddy")
-            .join(CADDY_TEST_TRACK)
-            .join("releases")
-            .join(CADDY_TEST_ARTIFACT_VERSION);
-        let new_release = paths
-            .resources()
-            .join("caddy")
-            .join(CADDY_TEST_TRACK)
-            .join("releases")
-            .join("2.11.5-pv1");
-        let current_path = paths
-            .resources()
-            .join("caddy")
-            .join(CADDY_TEST_TRACK)
-            .join("current");
+        let (job, _) =
+            foreground_events(&paths, QueueRequest::UpdateSystem, &catalog, None).await?;
+        assert_eq!(job.status, JobStatus::Failed);
+        assert_snapshot!(job.error.unwrap(), @"daemon protocol error: runtime `gateway` exited before readiness was verified");
+        let root = paths.resources().join("caddy").join(CADDY_TEST_TRACK);
+        let old_release = root.join("releases").join(CADDY_TEST_ARTIFACT_VERSION);
+        let new_release = root.join("releases/2.11.5-pv1");
+        let current_path = root.join("current");
         assert_eq!(
             state::fs::read_link(&current_path)?,
             Utf8PathBuf::from(format!("releases/{CADDY_TEST_ARTIFACT_VERSION}")),
@@ -4511,25 +4192,17 @@ mod tests {
         assert!(state::fs::path_entry_exists(&new_release)?);
 
         let database = Database::open(&paths)?;
-        let caddy_track = database
-            .managed_resource_tracks()?
-            .into_iter()
-            .find(|record| record.resource_name == "caddy" && record.track == CADDY_TEST_TRACK)
-            .ok_or_else(|| anyhow::anyhow!("missing Caddy track"))?;
+        let caddy_track = database.managed_resource_track("caddy", CADDY_TEST_TRACK)?;
         assert_eq!(
             caddy_track.installed_version.as_deref(),
             Some(CADDY_TEST_ARTIFACT_VERSION)
         );
         assert_eq!(caddy_track.current_artifact_path, Some(old_release));
-        assert!(
-            state::fs::path_entry_exists(&paths.gateway_runtime_metadata())?,
-            "Gateway PID missing after expected update failure: {update_error}"
-        );
+        assert!(state::fs::path_entry_exists(
+            &paths.gateway_runtime_metadata()
+        )?);
 
-        let job = database
-            .job(&job_id)?
-            .ok_or_else(|| anyhow::anyhow!("missing update job {job_id}"))?;
-        assert_eq!(job.status, JobStatus::Failed);
+        let job_id = job.id;
         let failure = database
             .unresolved_job_failures()?
             .into_iter()
@@ -4553,7 +4226,7 @@ mod tests {
         )?;
         let (job, events) = held_download_events(
             &paths,
-            ForegroundJob::Reconcile(ReconciliationScope::System),
+            QueueRequest::Reconcile(ReconciliationScope::System),
             None,
             composer,
         )
@@ -4578,7 +4251,7 @@ mod tests {
         )?;
         let (job, events) = foreground_events(
             &paths,
-            ForegroundJob::Reconcile(ReconciliationScope::System),
+            QueueRequest::Reconcile(ReconciliationScope::System),
             &catalog,
             None,
         )
@@ -4634,7 +4307,7 @@ mod tests {
         )?;
         let scope = ReconciliationScope::project(project.id)?;
         let (_job, events) =
-            held_download_events(&paths, ForegroundJob::Reconcile(scope), None, mailpit).await?;
+            held_download_events(&paths, QueueRequest::Reconcile(scope), None, mailpit).await?;
 
         assert_live_phases(
             &events,
@@ -4653,7 +4326,8 @@ mod tests {
         seed_installed_mailpit(&paths)?;
         record_composer_demand(&paths)?;
         let (job, events) =
-            held_download_events(&paths, ForegroundJob::Update, Some(mailpit), composer).await?;
+            held_download_events(&paths, QueueRequest::UpdateSystem, Some(mailpit), composer)
+                .await?;
         assert_eq!(job.status, JobStatus::Failed);
         assert_live_phases(
             &events,
@@ -4910,7 +4584,7 @@ mod tests {
     {
         let (_tempdir, paths) = test_home()?;
         let queue = ReconciliationQueue::new();
-        let _update = queued(enqueue_update_job(&paths, &queue)?)?;
+        let _update = queued(queue.enqueue(&paths, QueueRequest::UpdateSystem)?)?;
         let reconcile = queue_system(&paths, &queue)?;
         let listeners = test_gateway_listeners()?;
         let catalog = RuntimeCatalog::production()?;
@@ -5084,7 +4758,7 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(super::BackgroundReconciliationError::Admission(error))
+            Err(super::JobError::Admission(error))
                 if matches!(*error, DaemonError::State(StateError::Sqlite(_)))
         ));
 
@@ -5115,7 +4789,7 @@ mod tests {
         let foreground_result = enqueue_foreground_reconciliation_job(
             &paths,
             &queue,
-            ReconciliationScope::project(project_id.clone())?,
+            &ReconciliationScope::project(project_id.clone())?,
         );
         assert!(matches!(
             foreground_result,
@@ -5131,7 +4805,7 @@ mod tests {
             &RuntimeCatalog::production()?,
         )
         .await
-        .map_err(BackgroundReconciliationError::into_error)?;
+        .map_err(JobError::into_error)?;
         let job = Database::open(&paths)?.job(&job_id)?.unwrap();
         assert_eq!(job.scope, format!("project:{project_id}"));
         assert_eq!(job.status, JobStatus::Succeeded);
@@ -5153,13 +4827,12 @@ mod tests {
     async fn startup_shutdown_wins_ready_queue_handoff() -> anyhow::Result<()> {
         let (_tempdir, paths) = test_home()?;
         let queue = ReconciliationQueue::new();
-        let blocker = queued(enqueue_reconciliation_job(
+        let blocker = queued(queue.enqueue(
             &paths,
-            &queue,
-            ReconciliationScope::project("blocker")?,
+            QueueRequest::Reconcile(ReconciliationScope::project("blocker")?),
         )?)?;
         let running = blocker.wait_for_turn().await;
-        let startup = queued(enqueue_startup_reconciliation_job(&paths, &queue)?)?;
+        let startup = queued(queue.enqueue(&paths, QueueRequest::StartupSystem)?)?;
         let startup_job_id = startup.job_id().to_string();
         let (_sender, mut shutdown_receiver) = watch::channel(true);
         running.finish();
@@ -5213,7 +4886,7 @@ mod tests {
         for disconnect in [false, true] {
             let (_tempdir, paths) = test_home()?;
             let queue = ReconciliationQueue::new();
-            let running = queued(enqueue_update_job(&paths, &queue)?)?
+            let running = queued(queue.enqueue(&paths, QueueRequest::UpdateSystem)?)?
                 .wait_for_turn()
                 .await;
             let waiting = queue_system(&paths, &queue)?;
@@ -5258,63 +4931,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queued_foreground_reconciliation_streams_only_after_its_turn() -> anyhow::Result<()> {
+    async fn queued_foreground_jobs_stream_only_after_their_turn() -> anyhow::Result<()> {
         let clock = clock::install_fake_for_test();
-        let gateway_listeners = test_gateway_listeners()?;
-        let (_tempdir, paths) = test_home()?;
-        let queue = ReconciliationQueue::new();
-        let first = queued(enqueue_update_job(&paths, &queue)?)?;
-        let running = first.wait_for_turn().await;
-        let (client, server) = UnixStream::pair()?;
-        let task_paths = paths.clone();
-        let task_queue = queue.clone();
-        let scope = ReconciliationScope::resource("caddy", "2")?;
-        let task = tokio::spawn(async move {
-            run_job(
-                task_paths,
-                &gateway_listeners,
-                task_queue,
-                protocol::transport(server),
+        let listeners = test_gateway_listeners()?;
+        let catalog = RuntimeCatalog::new(
+            OFFLINE_MANIFEST_URL,
+            ScriptedClient::serving(manifest(&[]), []),
+        )?;
+        for (kind, scope, phases) in [
+            (
                 "reconcile",
-                &scope.to_string(),
-                &RuntimeCatalog::production()?,
-            )
-            .await
-        });
-        let mut reader = protocol::transport(client);
-        let accepted = next_event(&mut reader).await?;
-        assert_eq!(accepted["type"], "response");
-        assert_eq!(accepted["status"], "accepted");
-        // The job waits for the slot the first job holds, so its next line is the queued
-        // heartbeat, not its start.
-        clock
-            .advance_when_waiting(&FOREGROUND_JOB_HEARTBEAT_INTERVAL)
-            .await?;
-        assert_eq!(
-            next_event(&mut reader).await?,
-            json!({
-                "type": "log",
-                "job_id": accepted["job_id"],
-                "message": "Waiting for the reconciliation slot",
-            })
-        );
-
-        running.finish();
-        let mut events = Vec::new();
-        loop {
-            let event = next_event(&mut reader).await?;
-            let completed = event["type"] == "job_completed";
-            events.push(event);
-            if completed {
-                break;
-            }
+                "resource:caddy:2",
+                "workers gateway finalization",
+            ),
+            ("update", "system", "manifest finalization"),
+        ] {
+            let (_tempdir, paths) = test_home()?;
+            let queue = ReconciliationQueue::new();
+            let running = queue_system(&paths, &queue)?.wait_for_turn().await;
+            let (client, server) = UnixStream::pair()?;
+            let job = run_job(
+                paths.clone(),
+                &listeners,
+                queue,
+                protocol::transport(server),
+                kind,
+                scope,
+                &catalog,
+            );
+            let read = async {
+                let mut reader = protocol::transport(client);
+                let id = accepted_job_id(&mut reader).await?;
+                clock
+                    .advance_when_waiting(&FOREGROUND_JOB_HEARTBEAT_INTERVAL)
+                    .await?;
+                assert_eq!(
+                    next_event(&mut reader).await?,
+                    json!({"type": "log", "job_id": id, "message": "Waiting for the reconciliation slot"})
+                );
+                running.finish();
+                let events = collect_foreground_events(reader, None).await?;
+                assert_eq!(events[0]["type"], "job_started");
+                assert_eq!(events[1]["type"], "log");
+                assert_eq!(events.last().unwrap()["type"], "job_completed");
+                assert_live_phases(&events, phases);
+                anyhow::Ok(id)
+            };
+            let (result, id) =
+                real::timeout(Duration::from_secs(10), async { tokio::join!(job, read) }).await?;
+            result?;
+            let queue_phase = &reconciliation_phase_events(&paths, &id?)?[0];
+            assert_eq!(queue_phase["phase"], "queue");
+            assert_eq!(
+                queue_phase["elapsed_ms"],
+                FOREGROUND_JOB_HEARTBEAT_INTERVAL.duration().as_millis() as u64
+            );
         }
-
-        assert_eq!(events[0]["type"], "job_started");
-        assert_eq!(events[1]["type"], "log");
-        assert_live_phases(&events, "workers gateway finalization");
-        task.await??;
-
         Ok(())
     }
 
@@ -5513,11 +5185,7 @@ mod tests {
         paths: &PvPaths,
         queue: &ReconciliationQueue,
     ) -> anyhow::Result<QueuedReconciliation> {
-        queued(enqueue_reconciliation_job(
-            paths,
-            queue,
-            ReconciliationScope::System,
-        )?)
+        queued(queue.enqueue(paths, QueueRequest::Reconcile(ReconciliationScope::System))?)
     }
 
     fn link_background_test_project(
@@ -5597,40 +5265,37 @@ mod tests {
 
     async fn foreground_events(
         paths: &PvPaths,
-        job: ForegroundJob,
+        job: QueueRequest,
         catalog: &RuntimeCatalog,
-        mut download: Option<HeldDownloadProgress>,
+        download: Option<HeldDownloadProgress>,
     ) -> anyhow::Result<(JobRecord, Vec<serde_json::Value>)> {
-        let (kind, scope) = match &job {
-            ForegroundJob::Reconcile(scope) => ("reconcile", scope.to_string()),
-            ForegroundJob::Update => ("update", "system".to_owned()),
-        };
-        let job_id = start_job(paths, kind, &scope)?;
-        if let Some(held) = &mut download {
-            held.expected["job_id"] = json!(job_id);
-        }
-        let gateway_listeners = test_gateway_listeners()?;
-        let (client, daemon) = duplex(64 * 1024);
-
-        let stream = stream_foreground_job(
+        let kind = job.kind();
+        let scope = job.scope().to_string();
+        let listeners = test_gateway_listeners()?;
+        let (client, daemon) = UnixStream::pair()?;
+        let stream = run_job(
             paths.clone(),
+            &listeners,
+            ReconciliationQueue::new(),
             protocol::transport(daemon),
-            true,
-            &job_id,
-            job,
+            kind,
+            &scope,
             catalog,
-            ForegroundOptions {
-                gateway_listeners: &gateway_listeners,
-                timing: ReconciliationJobTiming::immediate(),
-                hooks: None,
-            },
         );
-
+        let read = async {
+            let mut reader = protocol::transport(client);
+            let job_id = accepted_job_id(&mut reader).await?;
+            let mut download = download;
+            if let Some(held) = &mut download {
+                held.expected["job_id"] = json!(job_id);
+            }
+            anyhow::Ok((job_id, collect_foreground_events(reader, download).await?))
+        };
         let (written, read) = real::timeout(Duration::from_secs(10), async {
-            tokio::join!(stream, collect_foreground_events(client, download))
+            tokio::join!(stream, read)
         })
         .await?;
-        let events = read?;
+        let (job_id, events) = read?;
         written?;
 
         let job = Database::open(paths)?
@@ -5666,11 +5331,22 @@ mod tests {
         expected: serde_json::Value,
     }
 
+    async fn accepted_job_id(reader: &mut DaemonTransport<UnixStream>) -> anyhow::Result<String> {
+        let accepted = next_event(reader).await?;
+        let id = accepted["job_id"]
+            .as_str()
+            .with_context(|| format!("job was not accepted: {accepted}"))?;
+        assert_eq!(
+            accepted,
+            json!({"type":"response","protocol_version":protocol::PROTOCOL_VERSION,"status":"accepted","message":"job accepted","job_id":id})
+        );
+        Ok(id.to_string())
+    }
+
     async fn collect_foreground_events(
-        client: DuplexStream,
+        mut reader: DaemonTransport<UnixStream>,
         mut download: Option<HeldDownloadProgress>,
     ) -> anyhow::Result<Vec<serde_json::Value>> {
-        let mut reader = protocol::transport(client);
         let mut events = Vec::new();
         while let Some(line) = reader.next().await {
             let event = serde_json::from_str::<serde_json::Value>(&line?)?;
@@ -5719,37 +5395,21 @@ mod tests {
         );
     }
 
-    /// Returns the job's recorded phases and whether the job itself succeeded, so a scenario
-    /// cannot assert the right phases while the overall outcome is wrong.
     async fn run_scenario_reconciliation_job(
         paths: &PvPaths,
         scope: ReconciliationScope,
     ) -> anyhow::Result<(Vec<serde_json::Value>, bool)> {
-        let catalog = RuntimeCatalog::without_adapters()?;
-
-        run_reconciliation_job_with_catalog(paths, scope, &catalog).await
-    }
-
-    async fn run_reconciliation_job_with_catalog(
-        paths: &PvPaths,
-        scope: ReconciliationScope,
-        catalog: &RuntimeCatalog,
-    ) -> anyhow::Result<(Vec<serde_json::Value>, bool)> {
-        let gateway_listeners = test_gateway_listeners()?;
-        let job_id = start_job(paths, "reconcile", &scope.to_string())?;
-        let succeeded = complete_reconciliation_job_with_progress_outcome(
+        let (job, _) = foreground_events(
             paths,
-            &job_id,
-            &scope,
-            catalog,
-            DaemonDownloadProgress::default(),
-            ReconciliationJobTiming::immediate(),
-            ReconciliationJobOptions::new(&gateway_listeners),
+            QueueRequest::Reconcile(scope),
+            &RuntimeCatalog::without_adapters()?,
+            None,
         )
-        .await
-        .is_succeeded();
-
-        Ok((reconciliation_phase_events(paths, &job_id)?, succeeded))
+        .await?;
+        Ok((
+            reconciliation_phase_events(paths, &job.id)?,
+            job.status == JobStatus::Succeeded,
+        ))
     }
 
     /// Every phase this sums must carry `elapsed_ms`. Staged top-level phases and any emitted
@@ -5943,7 +5603,7 @@ mod tests {
     /// stream exposes the corresponding progress event.
     async fn held_download_events(
         paths: &PvPaths,
-        job: ForegroundJob,
+        job: QueueRequest,
         earlier: Option<TestArtifact>,
         held: TestArtifact,
     ) -> anyhow::Result<(JobRecord, Vec<serde_json::Value>)> {

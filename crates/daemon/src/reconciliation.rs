@@ -54,14 +54,40 @@ pub(crate) enum QueueRequest {
 }
 
 impl QueueRequest {
-    fn scope(&self) -> &ReconciliationScope {
+    pub(crate) fn foreground(kind: &str, scope: &str) -> Result<Self, String> {
+        match (kind, scope) {
+            ("reconcile", _) => scope
+                .parse()
+                .map(Self::Reconcile)
+                .map_err(|error| error.to_string()),
+            ("update", "system") => Ok(Self::UpdateSystem),
+            ("update", _) => Err(format!(
+                "invalid update scope `{scope:.256}`; expected `system`"
+            )),
+            ("restart", _) => {
+                if let Ok(resource) = scope.parse()
+                    && matches!(&resource, ReconciliationScope::Resource { name, .. } if matches!(name.as_str(), "postgres" | "mysql" | "redis" | "mailpit" | "rustfs" | "php"))
+                {
+                    return Ok(Self::RestartResource(resource));
+                }
+                Err(format!(
+                    "unsupported daemon job `{kind}` with scope `{scope:.256}`"
+                ))
+            }
+            _ => Err(format!(
+                "unsupported daemon job `{kind:.256}`; if PV was updated, run `pv daemon:restart`"
+            )),
+        }
+    }
+
+    pub(crate) fn scope(&self) -> &ReconciliationScope {
         match self {
             Self::Reconcile(scope) | Self::RestartResource(scope) => scope,
             Self::StartupSystem | Self::UpdateSystem => &ReconciliationScope::System,
         }
     }
 
-    fn kind(&self) -> &'static str {
+    pub(crate) fn kind(&self) -> &'static str {
         match self {
             Self::Reconcile(_) | Self::StartupSystem => "reconcile",
             Self::UpdateSystem => "update",
@@ -88,12 +114,6 @@ pub struct QueuedReconciliation {
 
 pub struct RunningReconciliation {
     reservation: QueuedReconciliation,
-    started_at: Instant,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ReconciliationJobTiming {
-    enqueued_at: Instant,
     started_at: Instant,
 }
 
@@ -170,6 +190,18 @@ impl ReconciliationQueue {
         &self,
         paths: &PvPaths,
         request: QueueRequest,
+    ) -> Result<EnqueueResult, DaemonError> {
+        self.enqueue_with(paths, request, |kind, scope| {
+            let job = Database::open(paths)?.start_job(kind, scope)?;
+            structured_log::job_started(paths, &job.id, kind, scope);
+            Ok(job.id)
+        })
+    }
+
+    pub(crate) fn enqueue_with(
+        &self,
+        paths: &PvPaths,
+        request: QueueRequest,
         create_job_id: impl FnOnce(&str, &str) -> Result<String, DaemonError>,
     ) -> Result<EnqueueResult, DaemonError> {
         let mut state = lock_queue_state(&self.inner);
@@ -236,26 +268,6 @@ impl QueuedReconciliation {
     }
 }
 
-impl ReconciliationJobTiming {
-    #[cfg(test)]
-    pub(crate) fn immediate() -> Self {
-        let now = clock::now();
-
-        Self {
-            enqueued_at: now,
-            started_at: now,
-        }
-    }
-
-    pub(crate) fn queue_wait(self) -> Duration {
-        self.started_at.saturating_duration_since(self.enqueued_at)
-    }
-
-    pub(crate) fn execution_elapsed(self) -> Duration {
-        clock::elapsed(self.started_at)
-    }
-}
-
 // The same reservation owns the jobs lock throughout the wait and the run.
 impl Drop for QueuedReconciliation {
     fn drop(&mut self) {
@@ -280,6 +292,10 @@ impl Drop for QueuedReconciliation {
 }
 
 impl RunningReconciliation {
+    pub(crate) fn request(&self) -> &QueueRequest {
+        &self.reservation.job.request
+    }
+
     pub(crate) fn hooks(&self) -> Option<DaemonHooks> {
         self.reservation.inner.hooks.clone()
     }
@@ -292,11 +308,13 @@ impl RunningReconciliation {
         self.reservation.job_id()
     }
 
-    pub(crate) fn timing(&self) -> ReconciliationJobTiming {
-        ReconciliationJobTiming {
-            enqueued_at: self.reservation.enqueued_at,
-            started_at: self.started_at,
-        }
+    pub(crate) fn queue_wait(&self) -> Duration {
+        self.started_at
+            .saturating_duration_since(self.reservation.enqueued_at)
+    }
+
+    pub(crate) fn execution_elapsed(&self) -> Duration {
+        clock::elapsed(self.started_at)
     }
 
     pub fn finish(mut self) {
@@ -492,15 +510,12 @@ fn lock_queue_state(inner: &QueueInner) -> MutexGuard<'_, QueueState> {
 mod tests {
     use std::time::Duration;
 
-    use crate::jobs::{
-        enqueue_reconciliation_job, enqueue_startup_reconciliation_job, enqueue_update_job,
-    };
     use platform::clock::{self, Limit, real};
     use state::{Database, JobStatus, JobsLock, testing::test_home};
 
     use super::{
-        EnqueueResult, QueuedReconciliation, ReconciliationDebouncer, ReconciliationQueue,
-        ReconciliationScope, ReconciliationScopeParseError,
+        EnqueueResult, QueueRequest, QueuedReconciliation, ReconciliationDebouncer,
+        ReconciliationQueue, ReconciliationScope, ReconciliationScopeParseError,
     };
 
     #[tokio::test]
@@ -508,7 +523,7 @@ mod tests {
         let clock = clock::install_fake_for_test();
         let (_home, paths) = test_home()?;
         let queue = ReconciliationQueue::new();
-        let system = || enqueue_reconciliation_job(&paths, &queue, ReconciliationScope::System);
+        let system = || queue.enqueue(&paths, QueueRequest::Reconcile(ReconciliationScope::System));
         let active = queued(system()?)?.wait_for_turn().await;
         let trailing = queued(system()?)?;
         assert_ne!(active.job_id(), trailing.job_id());
@@ -517,7 +532,7 @@ mod tests {
         );
 
         let scope = ReconciliationScope::project("project_1")?;
-        let project = queued(enqueue_reconciliation_job(&paths, &queue, scope.clone())?)?;
+        let project = queued(queue.enqueue(&paths, QueueRequest::Reconcile(scope.clone()))?)?;
         let project_id = project.job_id().to_owned();
         let limit = Limit::new("waiting behind an active job", Duration::from_millis(11));
         let (wait, advanced) = tokio::join!(
@@ -526,8 +541,8 @@ mod tests {
         );
         advanced?;
         assert!(wait.is_err());
-        assert_eq!(active.timing().queue_wait(), Duration::ZERO);
-        assert_eq!(active.timing().execution_elapsed(), limit.duration());
+        assert_eq!(active.queue_wait(), Duration::ZERO);
+        assert_eq!(active.execution_elapsed(), limit.duration());
         let database = Database::open(&paths)?;
         assert_eq!(database.recent_jobs()?.len(), 3);
         let cancelled = database.job(&project_id)?.unwrap();
@@ -540,10 +555,9 @@ mod tests {
         active.finish();
         let running = real::timeout(Duration::from_secs(1), trailing.wait_for_turn()).await?;
         assert_eq!(running.scope(), &ReconciliationScope::System);
-        let timing = running.timing();
-        assert_eq!(timing.queue_wait(), limit.duration());
-        assert_eq!(timing.execution_elapsed(), Duration::ZERO);
-        let project = queued(enqueue_reconciliation_job(&paths, &queue, scope.clone())?)?;
+        assert_eq!(running.queue_wait(), limit.duration());
+        assert_eq!(running.execution_elapsed(), Duration::ZERO);
+        let project = queued(queue.enqueue(&paths, QueueRequest::Reconcile(scope.clone()))?)?;
         let running_id = running.job_id().to_owned();
         drop(running);
         assert_eq!(
@@ -562,15 +576,10 @@ mod tests {
         let (_home, paths) = test_home()?;
         let queue = ReconciliationQueue::new();
         let first_scope = ReconciliationScope::resource("php", "8.4")?;
-        let first = queued(enqueue_reconciliation_job(
+        let first = queued(queue.enqueue(&paths, QueueRequest::Reconcile(first_scope.clone()))?)?;
+        let duplicate = queue.enqueue(
             &paths,
-            &queue,
-            first_scope.clone(),
-        )?)?;
-        let duplicate = enqueue_reconciliation_job(
-            &paths,
-            &queue,
-            ReconciliationScope::resource("frankenphp", "8.4")?,
+            QueueRequest::Reconcile(ReconciliationScope::resource("frankenphp", "8.4")?),
         )?;
         assert!(matches!(duplicate, EnqueueResult::Coalesced(job)
             if job.job_id() == first.job_id() && job.scope() == &first_scope));
@@ -582,16 +591,13 @@ mod tests {
     async fn startup_update_and_reconciliation_are_distinct_system_jobs() -> anyhow::Result<()> {
         let (_home, paths) = test_home()?;
         let queue = ReconciliationQueue::new();
-        let startup = queued(enqueue_startup_reconciliation_job(&paths, &queue)?)?;
-        let update = queued(enqueue_update_job(&paths, &queue)?)?;
+        let startup = queued(queue.enqueue(&paths, QueueRequest::StartupSystem)?)?;
+        let update = queued(queue.enqueue(&paths, QueueRequest::UpdateSystem)?)?;
         assert!(
-            matches!(enqueue_update_job(&paths, &queue)?, EnqueueResult::Coalesced(job) if job.job_id() == update.job_id())
+            matches!(queue.enqueue(&paths, QueueRequest::UpdateSystem)?, EnqueueResult::Coalesced(job) if job.job_id() == update.job_id())
         );
-        let reconcile = queued(enqueue_reconciliation_job(
-            &paths,
-            &queue,
-            ReconciliationScope::System,
-        )?)?;
+        let reconcile =
+            queued(queue.enqueue(&paths, QueueRequest::Reconcile(ReconciliationScope::System))?)?;
         for waiting in [startup, update, reconcile] {
             let id = waiting.job_id().to_owned();
             let running = real::timeout(Duration::from_secs(1), waiting.wait_for_turn()).await?;

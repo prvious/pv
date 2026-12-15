@@ -1,12 +1,8 @@
-use std::slice;
 use std::time::Duration;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use platform::hooks::{self, HookCommandContext, HookEnvironment, HookError, HookOutput};
-use state::{
-    Database, JobDiagnosticSubject, JobStatus, ProjectRecord, PvPaths, RuntimeLifecycleLock,
-    StateError,
-};
+use state::{Database, JobStatus, ProjectRecord, PvPaths, RuntimeLifecycleLock};
 use tokio::sync::watch;
 
 use crate::error::{CliError, ExecuteError};
@@ -204,41 +200,23 @@ async fn wait_for_reconciliation_job(paths: &PvPaths, job_id: &str) -> Result<()
     }
 }
 
-fn record_run(
-    paths: &PvPaths,
-    project: &ProjectRecord,
-    result: &Result<(), ExecuteError>,
-    verified: bool,
-) -> Result<(), StateError> {
-    let scope = format!("project:{}", project.id);
-    let subject = JobDiagnosticSubject::Other {
-        kind: "hooks".to_string(),
-        scope: scope.clone(),
-    };
-    let mut database = Database::open(paths)?;
-    let error = result.as_ref().err().map(ToString::to_string);
-    let outcome = match error.as_deref() {
-        Some(error) => Err(error),
-        None if verified => Ok("Project hooks completed"),
-        None => Ok("Prepare hooks completed; setup skipped"),
-    };
-    let subjects = if verified || result.is_err() {
-        slice::from_ref(&subject)
-    } else {
-        &[]
-    };
-    database.record_finished_job("hooks", &scope, outcome, subjects)?;
-    Ok(())
-}
-
 pub(super) fn finish_run(
     paths: &PvPaths,
     project: &ProjectRecord,
     result: Result<(), ExecuteError>,
     verified: bool,
 ) -> Result<(), ExecuteError> {
-    match (record_run(paths, project, &result, verified), result) {
-        (Ok(()), result) => result,
+    let error = result.as_ref().err().map(ToString::to_string);
+    let outcome = match error.as_deref() {
+        Some(error) => Err(error),
+        None if verified => Ok("Project hooks completed"),
+        None => Ok("Prepare hooks completed; setup skipped"),
+    };
+    let recording = Database::open(paths).and_then(|mut database| {
+        database.record_hook_run(&format!("project:{}", project.id), outcome, verified)
+    });
+    match (recording, result) {
+        (Ok(_), result) => result,
         (Err(recording), Ok(())) => Err(recording.into()),
         (Err(recording), Err(original)) => Err(ExecuteError::HookOutcomeRecording {
             original: Box::new(original),

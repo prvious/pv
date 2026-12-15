@@ -38,7 +38,7 @@ impl DaemonLog {
 
 static DAEMON_LOG: Mutex<Option<DaemonLog>> = Mutex::new(None);
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ReconciliationPhaseLog {
     paths: PvPaths,
     job_id: String,
@@ -69,12 +69,11 @@ pub(crate) enum ReconciliationPhase {
     Finalization,
 }
 
-pub(crate) struct PhaseTimer {
-    log: ReconciliationPhaseLog,
+pub(crate) struct PhaseTimer<'a> {
+    log: &'a ReconciliationPhaseLog,
     phase: ReconciliationPhase,
-    subject: String,
-    started_at: Instant,
-    finished: bool,
+    subject: &'a str,
+    started_at: Option<Instant>,
 }
 
 impl ReconciliationPhaseLog {
@@ -96,18 +95,17 @@ impl ReconciliationPhaseLog {
         self
     }
 
-    pub(crate) fn start(
-        &self,
+    pub(crate) fn start<'a>(
+        &'a self,
         phase: ReconciliationPhase,
-        subject: impl Into<String>,
-    ) -> PhaseTimer {
+        subject: &'a str,
+    ) -> PhaseTimer<'a> {
         self.report_progress(phase);
         PhaseTimer {
-            log: self.clone(),
+            log: self,
             phase,
-            subject: subject.into(),
-            started_at: clock::now(),
-            finished: false,
+            subject,
+            started_at: Some(clock::now()),
         }
     }
 
@@ -236,32 +234,27 @@ impl ReconciliationPhase {
     }
 }
 
-impl PhaseTimer {
+impl PhaseTimer<'_> {
     pub(crate) fn finish(mut self, outcome: PhaseOutcome, counts: &[(&str, u64)]) {
-        self.finished = true;
-        self.log.completed(
-            self.phase,
-            &self.subject,
-            outcome,
-            clock::elapsed(self.started_at),
-            counts,
-        );
+        self.record(outcome, counts);
+    }
+
+    fn record(&mut self, outcome: PhaseOutcome, counts: &[(&str, u64)]) {
+        if let Some(started_at) = self.started_at.take() {
+            self.log.completed(
+                self.phase,
+                self.subject,
+                outcome,
+                clock::elapsed(started_at),
+                counts,
+            );
+        }
     }
 }
 
-impl Drop for PhaseTimer {
+impl Drop for PhaseTimer<'_> {
     fn drop(&mut self) {
-        if self.finished {
-            return;
-        }
-
-        self.log.completed(
-            self.phase,
-            &self.subject,
-            PhaseOutcome::Failed,
-            clock::elapsed(self.started_at),
-            &[],
-        );
+        self.record(PhaseOutcome::Failed, &[]);
     }
 }
 

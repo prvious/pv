@@ -109,12 +109,8 @@ fn first_discovered_apply_and_setup_admission_commit_atomically() -> Result<()> 
 
 #[test]
 fn finished_foreground_jobs_are_atomic_with_their_diagnostic_outcomes() -> Result<()> {
-    let temporary = tempdir()?;
-    let mut database = Database::open(&PvPaths::for_home(temporary.path()))?;
-    let subject = JobDiagnosticSubject::Other {
-        kind: "hooks".to_string(),
-        scope: "project:fixture".to_string(),
-    };
+    let (_tempdir, paths) = test_home()?;
+    let mut database = Database::open(&paths)?;
     state::testing::transaction(&mut database, |transaction| {
         transaction.execute_batch(
             "CREATE TRIGGER reject_outcome BEFORE INSERT ON job_diagnostic_outcomes
@@ -122,16 +118,10 @@ fn finished_foreground_jobs_are_atomic_with_their_diagnostic_outcomes() -> Resul
         )
     })?;
     let mut failures = Vec::new();
-    for outcome in [Ok("completed"), Err("setup failed")] {
+    for (outcome, verified) in [(Ok("completed"), true), (Err("setup failed"), false)] {
         let error = database
-            .record_finished_job(
-                "hooks",
-                "project:fixture",
-                outcome,
-                slice::from_ref(&subject),
-            )
-            .err()
-            .ok_or_else(|| anyhow!("expected outcome recording failure"))?;
+            .record_hook_run("project:fixture", outcome, verified)
+            .unwrap_err();
         failures.push(error.to_string());
         assert!(database.recent_jobs()?.is_empty());
         assert!(database.active_hook_job("project:fixture")?.is_none());
@@ -139,18 +129,8 @@ fn finished_foreground_jobs_are_atomic_with_their_diagnostic_outcomes() -> Resul
     state::testing::transaction(&mut database, |transaction| {
         transaction.execute_batch("DROP TRIGGER reject_outcome")
     })?;
-    let failed_id = database.record_finished_job(
-        "hooks",
-        "project:fixture",
-        Err("setup failed"),
-        slice::from_ref(&subject),
-    )?;
-    let succeeded_id = database.record_finished_job(
-        "hooks",
-        "project:fixture",
-        Ok("completed"),
-        slice::from_ref(&subject),
-    )?;
+    let failed_id = database.record_hook_run("project:fixture", Err("setup failed"), true)?;
+    let succeeded_id = database.record_hook_run("project:fixture", Ok("completed"), true)?;
     assert!(database.active_hook_job("project:fixture")?.is_none());
     assert!(database.unresolved_job_failures()?.is_empty());
     let failed = database.job(&failed_id)?.unwrap();
@@ -249,10 +229,7 @@ fn hook_failures_keep_queued_log_paths_and_ignore_unlinked_subjects() -> Result<
     database.finish_job(
         &success.id,
         Ok("hooks completed"),
-        &[JobDiagnosticSubject::Other {
-            kind: "hooks".to_owned(),
-            scope: project_scope,
-        }],
+        &[JobDiagnosticSubject::hooks(&project_scope)],
     )?;
     assert_eq!(database.unresolved_job_failures()?.len(), 1);
     database.unlink_project(&source.id)?;
@@ -296,12 +273,7 @@ fn job_insertions_wait_for_a_writer_before_reading_the_next_id() -> Result<()> {
             let writer = scope.spawn(move || -> Result<_> {
                 started.send(())?;
                 if finished {
-                    let id = database.record_finished_job(
-                        "hooks",
-                        "project:fixture",
-                        Ok("finished"),
-                        &[],
-                    )?;
+                    let id = database.record_hook_run("project:fixture", Ok("finished"), false)?;
                     Ok(database.job(&id)?.unwrap())
                 } else {
                     Ok(database.start_job("reconcile", "system")?)

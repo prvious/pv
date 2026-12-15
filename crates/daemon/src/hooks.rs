@@ -297,11 +297,10 @@ impl DaemonHooks {
         if let Some(active) = active {
             active.cancel.send_replace(true);
         }
-        let subject = hook_subject(scope);
         if let Some(job) = database.active_hook_job(scope)? {
-            database.finish_job(&job.id, Ok(summary), &[subject])?;
+            database.finish_job(&job.id, Ok(summary), &[JobDiagnosticSubject::hooks(scope)])?;
         } else if prepare.outcome == PrepareOutcome::Failed {
-            database.record_finished_job("hooks", scope, Ok(summary), &[subject])?;
+            database.record_hook_run(scope, Ok(summary), true)?;
         }
         state.prepares.remove(scope);
         state.queued.retain(|run| run.scope != scope);
@@ -502,7 +501,11 @@ impl DaemonHooks {
             Err(message.as_str())
         };
         let recording = Database::open(&self.paths).and_then(|mut database| {
-            database.finish_job(&run.job_id, result, &[hook_subject(&run.scope)])
+            database.finish_job(
+                &run.job_id,
+                result,
+                &[JobDiagnosticSubject::hooks(&run.scope)],
+            )
         });
         match (result, recording) {
             (Ok(summary), Ok(())) => structured_log::job_completed(
@@ -536,13 +539,6 @@ pub(crate) fn hooks_approved(
     Ok(database
         .unapproved_hook_commands(&folder, hooks.commands())?
         .is_empty())
-}
-
-fn hook_subject(scope: &str) -> JobDiagnosticSubject {
-    JobDiagnosticSubject::Other {
-        kind: "hooks".to_owned(),
-        scope: scope.to_owned(),
-    }
 }
 
 fn worktree_scope(source: &str, worktree: &str) -> String {

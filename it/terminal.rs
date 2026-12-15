@@ -269,11 +269,10 @@ fn hooks_trust_approves_exact_commands_without_running_or_linking() -> Result<()
             ProjectMode::ResourceOnly,
         )?
         .project;
-    database.record_finished_job(
-        "hooks",
+    database.record_hook_run(
         &format!("project:{}", linked.id),
         Ok("setup skipped: hook commands aren't approved"),
-        &[],
+        false,
     )?;
     let jobs = database.recent_jobs()?;
     fs_err::write(project.join(".env"), "APP_KEY=existing-project-value\n")?;

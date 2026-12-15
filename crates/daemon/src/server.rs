@@ -26,9 +26,8 @@ use crate::health::{
 use crate::hooks::DaemonHooks;
 use crate::ipc::{LocalListener, LocalStream};
 use crate::jobs::{
-    BackgroundReconciliationError, ScheduledReconciliation,
-    complete_queued_background_reconciliation_job, enqueue_background_reconciliation_job,
-    record_background_reconciliation_error, run_job,
+    JobError, ScheduledReconciliation, complete_queued_background_reconciliation_job,
+    enqueue_background_reconciliation_job, record_background_reconciliation_error, run_job,
 };
 use crate::managed_resources::RuntimeCatalog;
 use crate::reconciliation::{EnqueueResult, ReconciliationQueue, ReconciliationScope};
@@ -263,9 +262,9 @@ fn enqueue_runtime_recovery_job(
     now: Instant,
     scan: &RuntimeHealthScan,
     scope: &ReconciliationScope,
-) -> Result<Option<EnqueueResult>, BackgroundReconciliationError> {
+) -> Result<Option<EnqueueResult>, JobError> {
     let result = enqueue_background_reconciliation_job(paths, queue, scope.clone())
-        .map_err(BackgroundReconciliationError::admission)?;
+        .map_err(JobError::admission)?;
     if matches!(&result, Some(EnqueueResult::Queued(_))) {
         recovery_backoff.record_accepted_recovery(now, scan, scope);
     }
@@ -275,7 +274,7 @@ fn enqueue_runtime_recovery_job(
 
 fn handle_startup_task_result(
     paths: &PvPaths,
-    result: Result<Result<(), BackgroundReconciliationError>, tokio::task::JoinError>,
+    result: Result<Result<(), JobError>, tokio::task::JoinError>,
 ) -> Result<(), DaemonError> {
     handle_background_reconciliation_result(paths, "system", result?)
 }
@@ -283,15 +282,15 @@ fn handle_startup_task_result(
 fn handle_background_reconciliation_result(
     paths: &PvPaths,
     scope: &str,
-    result: Result<(), BackgroundReconciliationError>,
+    result: Result<(), JobError>,
 ) -> Result<(), DaemonError> {
     match result {
         Ok(()) => Ok(()),
-        Err(BackgroundReconciliationError::Execution {
+        Err(JobError::Execution {
             recording_error: None,
             ..
         }) => Ok(()),
-        Err(BackgroundReconciliationError::Execution {
+        Err(JobError::Execution {
             job_id,
             error,
             recording_error: Some(recording_error),
@@ -306,7 +305,7 @@ fn handle_background_reconciliation_result(
             );
             Err(*recording_error)
         }
-        Err(BackgroundReconciliationError::Admission(error)) => {
+        Err(JobError::Admission(error)) => {
             let result = record_background_reconciliation_error(paths, scope, &error);
             if let Err(recording_error) = &result {
                 structured_log::background_reconciliation_error_recording_failed(
@@ -327,7 +326,7 @@ impl ServerJobs {
         self,
         request: ScheduledReconciliation,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<(), BackgroundReconciliationError> {
+    ) -> Result<(), JobError> {
         request
             .run(
                 &self.paths,
@@ -563,7 +562,7 @@ mod tests {
     use super::{REQUEST_LINE_TIMEOUT, handle_startup_task_result, read_request_line};
     use crate::health::collect_project_tls_health;
     use crate::health::{RuntimeRecoveryBackoff, scan_runtime_health};
-    use crate::jobs::{BackgroundReconciliationError, ScheduledReconciliation};
+    use crate::jobs::{JobError, ScheduledReconciliation};
     use crate::managed_resources::RuntimeCatalog;
     use crate::reconciliation::EnqueueResult;
     use crate::reconciliation::{ReconciliationQueue, ReconciliationScope};
@@ -615,7 +614,7 @@ mod tests {
             &scan,
             &scope,
         )
-        .map_err(BackgroundReconciliationError::into_error)?;
+        .map_err(JobError::into_error)?;
         let Some(EnqueueResult::Queued(first_queued)) = first_result else {
             return Err(anyhow!("expected the first recovery to be queued"));
         };
@@ -634,7 +633,7 @@ mod tests {
                 &scan,
                 &scope,
             )
-            .map_err(BackgroundReconciliationError::into_error)?,
+            .map_err(JobError::into_error)?,
             Some(EnqueueResult::Coalesced(_))
         ));
         assert_eq!(
@@ -647,7 +646,7 @@ mod tests {
         let rejected_at = coalesced_at + Duration::from_secs(1);
         assert!(matches!(
             enqueue_runtime_recovery_job(&paths, &queue, &mut backoff, rejected_at, &scan, &scope,),
-            Err(BackgroundReconciliationError::Admission(_))
+            Err(JobError::Admission(_))
         ));
         assert_eq!(
             backoff.next_scan_at(rejected_at),
@@ -658,7 +657,7 @@ mod tests {
         let accepted_at = rejected_at + Duration::from_secs(1);
         assert!(matches!(
             enqueue_runtime_recovery_job(&paths, &queue, &mut backoff, accepted_at, &scan, &scope,)
-                .map_err(BackgroundReconciliationError::into_error)?,
+                .map_err(JobError::into_error)?,
             Some(EnqueueResult::Queued(_))
         ));
         assert_eq!(
@@ -671,7 +670,7 @@ mod tests {
         let obsolete_at = accepted_at + Duration::from_secs(15);
         assert!(
             enqueue_runtime_recovery_job(&paths, &queue, &mut backoff, obsolete_at, &scan, &scope,)
-                .map_err(BackgroundReconciliationError::into_error)?
+                .map_err(JobError::into_error)?
                 .is_none()
         );
         assert_eq!(
@@ -729,10 +728,7 @@ mod tests {
                 assert!(result.is_ok());
                 assert!(Database::open(&paths)?.recent_jobs()?.is_empty());
             } else {
-                assert!(matches!(
-                    result,
-                    Err(BackgroundReconciliationError::Execution { .. })
-                ));
+                assert!(matches!(result, Err(JobError::Execution { .. })));
                 assert_eq!(Database::open(&paths)?.recent_jobs()?.len(), 1);
             }
         }
@@ -756,7 +752,7 @@ mod tests {
 
         handle_startup_task_result(
             &paths,
-            Ok(Err(BackgroundReconciliationError::Execution {
+            Ok(Err(JobError::Execution {
                 job_id: failed.id.clone(),
                 error: Box::new(error),
                 recording_error: None,

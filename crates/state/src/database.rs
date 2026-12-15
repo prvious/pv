@@ -199,6 +199,13 @@ pub struct UnresolvedJobFailure {
 }
 
 impl JobDiagnosticSubject {
+    pub fn hooks(scope: &str) -> Self {
+        Self::Other {
+            kind: "hooks".to_owned(),
+            scope: scope.to_owned(),
+        }
+    }
+
     fn from_job_identity(kind: &str, scope: &str) -> Self {
         let components = scope.split(':').collect::<Vec<_>>();
         match (kind, components.as_slice()) {
@@ -771,14 +778,13 @@ impl Database {
         Ok(job)
     }
 
-    /// Records a foreground run after execution, atomically with its terminal status and
-    /// diagnostic outcomes. Callers must pass no subjects for successful but incomplete work.
-    pub fn record_finished_job(
+    /// Inserts a hook run with its terminal status and diagnostic outcome atomically.
+    /// A skipped or partial success must not resolve an earlier failure.
+    pub fn record_hook_run(
         &mut self,
-        kind: &str,
         scope: &str,
         result: Result<&str, &str>,
-        subjects: &[JobDiagnosticSubject],
+        verified: bool,
     ) -> Result<String, StateError> {
         let finished_at = timestamp()?;
         let (status, outcome) = terminal_job_status(result);
@@ -786,10 +792,9 @@ impl Database {
         let id = next_job_id(&transaction)?;
         transaction.execute(
             "INSERT INTO jobs (id, kind, scope, status, started_at, finished_at, summary, error)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)",
+             VALUES (?1, 'hooks', ?2, ?3, ?4, ?4, ?5, ?6)",
             params![
                 id,
-                kind,
                 scope,
                 status.as_str(),
                 finished_at,
@@ -797,7 +802,8 @@ impl Database {
                 result.err()
             ],
         )?;
-        commit_job(transaction, &id, subjects, outcome)?;
+        let subject = (result.is_err() || verified).then(|| JobDiagnosticSubject::hooks(scope));
+        commit_job(transaction, &id, subject.as_slice(), outcome)?;
         Ok(id)
     }
 
@@ -1395,8 +1401,8 @@ impl Database {
         project_id: &str,
         runtime: Option<&ProjectPhpRuntimeInput>,
     ) -> Result<ProjectRecord, StateError> {
-        let runtime = project_php_runtime_database_values(runtime)?;
-        replace_project_php_runtime_in_connection(&self.connection, project_id, &runtime)?;
+        let runtime = encode_php_runtime(runtime)?;
+        write_php_runtime(&self.connection, project_id, runtime)?;
 
         self.require_project(project_id)
     }
@@ -1421,18 +1427,19 @@ impl Database {
             .map(|runtime| runtime.track.clone());
         validate_link_project_input(&input.link, input.mode)?;
         validate_project_env_observed_warnings(&input.env_warnings)?;
-        let runtime = project_php_runtime_database_values(input.php_runtime.as_ref())?;
+        let runtime = encode_php_runtime(input.php_runtime.as_ref())?;
         let transaction = self.begin_write()?;
         let project = require_project(&transaction, &input.project_id)?;
 
         update_project_link(&transaction, &project, input.link, input.mode)?;
-        replace_project_php_runtime_in_connection(&transaction, &project.id, &runtime)?;
+        write_php_runtime(&transaction, &project.id, runtime)?;
         if let Some(port) = proxy_port {
             validate_project_proxy_port_owner(&transaction, &project.id, port)?;
         }
         transaction.execute(
-            "UPDATE projects SET proxy_port = ?1 WHERE id = ?2",
-            params![proxy_port, project.id],
+            "UPDATE projects SET proxy_port = ?1, first_reconciled_at = COALESCE(first_reconciled_at, ?2)
+             WHERE id = ?3",
+            params![proxy_port, timestamp()?, project.id],
         )?;
         record_project_env_observed_snapshot_in_transaction(
             &transaction,
@@ -1441,16 +1448,9 @@ impl Database {
             input.env_message.as_deref(),
             &input.env_warnings,
         )?;
-        // The first full success ends a discovered worktree's wait to be served.
-        let first_reconciled = transaction.execute(
-            "UPDATE projects
-            SET first_reconciled_at = ?1
-            WHERE id = ?2 AND first_reconciled_at IS NULL",
-            params![timestamp()?, project.id],
-        )? > 0;
-        let setup_job = if first_reconciled
+        // Only a worktree held at the start of this transaction can queue setup.
+        let setup_job = if project.is_held()
             && let Some(log) = input.setup_hook_log
-            && project.worktree.is_some()
         {
             Some(
                 start_job_in_transaction(
@@ -2523,42 +2523,37 @@ fn managed_resource_track_in_connection(
     )
 }
 
-struct ProjectPhpRuntimeDatabaseValues {
-    track: Option<String>,
-    requested_extensions_json: String,
-    loaded_extensions_json: String,
-    ignored_extensions_json: String,
+struct EncodedPhpRuntime<'a> {
+    track: Option<&'a str>,
+    requested: String,
+    loaded: String,
+    ignored: String,
 }
 
-fn project_php_runtime_database_values(
+fn encode_php_runtime(
     runtime: Option<&ProjectPhpRuntimeInput>,
-) -> Result<ProjectPhpRuntimeDatabaseValues, StateError> {
-    match runtime {
-        Some(runtime) => {
-            validate_project_php_track(&runtime.track)?;
-
-            Ok(ProjectPhpRuntimeDatabaseValues {
-                track: Some(runtime.track.clone()),
-                requested_extensions_json: PhpExtensions::Requested
-                    .encode(&runtime.requested_extensions)?,
-                loaded_extensions_json: PhpExtensions::Loaded.encode(&runtime.loaded_extensions)?,
-                ignored_extensions_json: PhpExtensions::Ignored
-                    .encode(&runtime.ignored_extensions)?,
-            })
-        }
-        None => Ok(ProjectPhpRuntimeDatabaseValues {
+) -> Result<EncodedPhpRuntime<'_>, StateError> {
+    let Some(runtime) = runtime else {
+        return Ok(EncodedPhpRuntime {
             track: None,
-            requested_extensions_json: "[]".to_string(),
-            loaded_extensions_json: "[]".to_string(),
-            ignored_extensions_json: "[]".to_string(),
-        }),
-    }
+            requested: "[]".into(),
+            loaded: "[]".into(),
+            ignored: "[]".into(),
+        });
+    };
+    validate_project_php_track(&runtime.track)?;
+    Ok(EncodedPhpRuntime {
+        track: Some(&runtime.track),
+        requested: PhpExtensions::Requested.encode(&runtime.requested_extensions)?,
+        loaded: PhpExtensions::Loaded.encode(&runtime.loaded_extensions)?,
+        ignored: PhpExtensions::Ignored.encode(&runtime.ignored_extensions)?,
+    })
 }
 
-fn replace_project_php_runtime_in_connection(
+fn write_php_runtime(
     connection: &Connection,
     project_id: &str,
-    runtime: &ProjectPhpRuntimeDatabaseValues,
+    runtime: EncodedPhpRuntime<'_>,
 ) -> Result<(), StateError> {
     let updated_at = timestamp()?;
     let updated = connection.execute(
@@ -2571,10 +2566,10 @@ fn replace_project_php_runtime_in_connection(
         WHERE id = ?1",
         params![
             project_id,
-            runtime.track.as_deref(),
-            runtime.requested_extensions_json.as_str(),
-            runtime.loaded_extensions_json.as_str(),
-            runtime.ignored_extensions_json.as_str(),
+            runtime.track,
+            runtime.requested,
+            runtime.loaded,
+            runtime.ignored,
             updated_at,
         ],
     )?;

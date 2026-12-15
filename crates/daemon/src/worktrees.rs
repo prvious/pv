@@ -645,14 +645,13 @@ fn apply_change(
                 mode,
             })?;
             if skipped_prepare {
-                database.record_finished_job(
-                    "hooks",
+                database.record_hook_run(
                     &format!("project:{}", linked.id),
                     Ok(&format!(
                         "prepare skipped: hook commands aren't approved; run `pv hooks:trust` in {} to review them",
                         linked.path
                     )),
-                    &[],
+                    false,
                 )?;
             }
             if let Some(hooks) = hooks {

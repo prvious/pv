@@ -331,12 +331,12 @@ fn parse_job_event(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    use futures_util::poll;
     use insta::assert_debug_snapshot;
     use platform::clock::{self, Deadline, Limit};
+    use protocol::{DaemonEvent, write_line};
     use tokio::io::duplex;
 
     use super::{
@@ -347,14 +347,18 @@ mod tests {
     /// Less than the event limit, so two steps outlast it only if each event restarts the wait.
     const STEP: Limit = Limit::new("step", Duration::from_secs(20));
 
-    #[derive(Default)]
+    const STARTED: DaemonEvent<'static> = DaemonEvent::JobStarted {
+        job_id: "job-1",
+        kind: "reconcile",
+        scope: "system",
+    };
+
+    #[derive(Debug, Default, PartialEq)]
     struct RecordingEvents {
         downloads: Vec<JobDownloadProgress>,
         started: Vec<(String, String)>,
         progress: Vec<String>,
         logs: Vec<String>,
-        /// How many log events the reader has handled, for a test running beside it.
-        logs_handled: Arc<AtomicUsize>,
     }
 
     impl JobEventHandler for RecordingEvents {
@@ -368,46 +372,11 @@ mod tests {
 
         fn log(&mut self, message: &str) {
             self.logs.push(message.to_string());
-            self.logs_handled.fetch_add(1, Ordering::SeqCst);
         }
 
         fn download_progress(&mut self, progress: JobDownloadProgress) {
             self.downloads.push(progress);
         }
-    }
-
-    #[test]
-    fn parse_job_event_dispatches_callback_events() -> anyhow::Result<()> {
-        let mut events = RecordingEvents::default();
-
-        for line in [
-            r#"{"type":"job_started","job_id":"job-1","kind":"reconcile","scope":"system"}"#,
-            r#"{"type":"progress","job_id":"job-1","message":"demand_discovery"}"#,
-            r#"{"type":"log","job_id":"job-1","message":"Reconciliation still running"}"#,
-            r#"{"type":"download_progress","job_id":"job-1","resource":"redis","track":"8.8","artifact_version":"8.8.1-pv1","downloaded_bytes":42,"total_bytes":100}"#,
-        ] {
-            assert_eq!(parse_job_event(line, "job-1", &mut events)?, None);
-        }
-
-        assert_eq!(
-            events.started,
-            vec![("reconcile".to_string(), "system".to_string())]
-        );
-        assert_eq!(events.progress, vec!["demand_discovery"]);
-        assert_eq!(events.logs, vec!["Reconciliation still running"]);
-
-        assert_eq!(
-            events.downloads,
-            vec![JobDownloadProgress {
-                resource: "redis".to_string(),
-                track: "8.8".to_string(),
-                artifact_version: "8.8.1-pv1".to_string(),
-                downloaded_bytes: 42,
-                total_bytes: 100,
-            }]
-        );
-
-        Ok(())
     }
 
     #[test]
@@ -426,10 +395,7 @@ mod tests {
             errors.push(
                 parse_job_event(line, "job-1", &mut events).map_err(|error| error.to_string()),
             );
-            assert!(events.started.is_empty());
-            assert!(events.progress.is_empty());
-            assert!(events.logs.is_empty());
-            assert!(events.downloads.is_empty());
+            assert_eq!(events, RecordingEvents::default());
         }
 
         assert_debug_snapshot!(errors, @r#"
@@ -458,69 +424,65 @@ mod tests {
         let clock = clock::install_fake_for_test();
         let (client, server) = duplex(1024);
         let mut reader = protocol::transport(client);
+        let mut writer = protocol::transport(server);
         let mut events = RecordingEvents::default();
-        let logs_handled = Arc::clone(&events.logs_handled);
-        let writer = tokio::spawn(async move {
-            let mut writer = protocol::transport(server);
-            for heartbeat in 1..=2 {
-                while !clock.is_waiting(&DAEMON_EVENT_TIMEOUT) {
-                    tokio::task::yield_now().await;
-                }
+        let waiting = "Waiting for the reconciliation slot";
+        let download = JobDownloadProgress {
+            resource: "redis".to_owned(),
+            track: "8.8".to_owned(),
+            artifact_version: "8.8.1-pv1".to_owned(),
+            downloaded_bytes: 42,
+            total_bytes: 100,
+        };
+        let job_id = "job-1";
+
+        let summary = {
+            let completion = read_job_completion(&mut reader, job_id, &mut events);
+            tokio::pin!(completion);
+            for _ in 0..2 {
+                // Poll through any previous heartbeat to the next read. A single 30-second
+                // deadline for the whole job would expire during the second 20-second step.
+                assert!(poll!(&mut completion).is_pending());
                 let _step = Deadline::after(&STEP);
                 clock.advance_when_waiting(&STEP).await?;
-                // 20 s after the last event, the wait the reader renewed is still running. One
-                // wait for the whole job would have ended at 30 s, before the second step.
-                anyhow::ensure!(
-                    clock.is_waiting(&DAEMON_EVENT_TIMEOUT),
-                    "the event wait ended {heartbeat} steps in"
-                );
-                protocol::write_line(
+                assert!(clock.is_waiting(&DAEMON_EVENT_TIMEOUT));
+                write_line(
                     &mut writer,
-                    &protocol::DaemonEvent::Log {
-                        job_id: "job-1",
-                        message: "Waiting for the reconciliation slot",
+                    &DaemonEvent::Log {
+                        job_id,
+                        message: waiting,
                     },
                 )
                 .await?;
-                // Step again only once the reader has handled this heartbeat and renewed its wait.
-                while logs_handled.load(Ordering::SeqCst) < heartbeat {
-                    tokio::task::yield_now().await;
-                }
             }
-            protocol::write_line(
-                &mut writer,
-                &protocol::DaemonEvent::JobStarted {
-                    job_id: "job-1",
-                    kind: "reconcile",
-                    scope: "system",
+            for event in [
+                STARTED,
+                DaemonEvent::Progress {
+                    job_id,
+                    message: "demand_discovery",
                 },
-            )
-            .await?;
-            protocol::write_line(
-                &mut writer,
-                &protocol::DaemonEvent::JobCompleted {
-                    job_id: "job-1",
+                DaemonEvent::DownloadProgress {
+                    job_id,
+                    progress: &download,
+                },
+                DaemonEvent::JobCompleted {
+                    job_id,
                     summary: "done",
                 },
-            )
-            .await?;
+            ] {
+                write_line(&mut writer, &event).await?;
+            }
+            completion.await?
+        };
 
-            Ok::<(), anyhow::Error>(())
-        });
-
-        let summary = read_job_completion(&mut reader, "job-1", &mut events).await?;
-
-        writer.await??;
         assert_eq!(summary, "done");
         assert_eq!(
             events.started,
-            vec![("reconcile".to_string(), "system".to_string())]
+            [("reconcile".to_owned(), "system".to_owned())]
         );
-        assert_eq!(
-            events.logs,
-            vec!["Waiting for the reconciliation slot".to_string(); 2]
-        );
-
+        assert_eq!(events.logs, [waiting; 2]);
+        assert_eq!(events.progress, ["demand_discovery"]);
+        assert_eq!(events.downloads, [download]);
         Ok(())
     }
 
@@ -530,32 +492,16 @@ mod tests {
         let (client, server) = duplex(1024);
         let mut reader = protocol::transport(client);
         let mut writer = protocol::transport(server);
-        // Written before the read starts, so the only event wait the advance can see is the one
-        // after `job_started`.
-        protocol::write_line(
-            &mut writer,
-            &protocol::DaemonEvent::JobStarted {
-                job_id: "job-1",
-                kind: "reconcile",
-                scope: "system",
-            },
-        )
-        .await?;
+        write_line(&mut writer, &STARTED).await?;
         let mut events = RecordingEvents::default();
-
-        let (result, ()) = tokio::try_join!(
-            async {
-                Ok::<_, anyhow::Error>(read_job_completion(&mut reader, "job-1", &mut events).await)
-            },
-            async { Ok(clock.advance_when_waiting(&DAEMON_EVENT_TIMEOUT).await?) },
-        )?;
-
-        drop(writer);
+        let completion = read_job_completion(&mut reader, "job-1", &mut events);
+        tokio::pin!(completion);
+        assert!(poll!(&mut completion).is_pending());
+        clock.advance_when_waiting(&DAEMON_EVENT_TIMEOUT).await?;
         assert!(matches!(
-            result,
+            completion.await,
             Err(super::DaemonError::ProtocolTimedOut { phase: "job event" })
         ));
-
         Ok(())
     }
 }

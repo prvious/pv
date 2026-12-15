@@ -13,7 +13,7 @@ use std::time::Duration;
 use crate::artifact_fixture::{TestArtifact, seed_mailpit_ports, seed_release, write_stub};
 use crate::{
     DaemonError, ProcessSpec,
-    jobs::{DaemonDownloadProgress, enqueue_reconciliation_job, reconcile_project_env},
+    jobs::{DaemonDownloadProgress, reconcile_project_env},
     managed_resources::{
         ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext,
         RESOURCE_READINESS_TIMEOUT, RESOURCE_STARTUP_TIMEOUT, RuntimeCatalog,
@@ -25,7 +25,7 @@ use crate::{
         sql::{SqlEngine, sql_env},
     },
     project_env::{ProjectApplyStage, reconcile_project_env_with_runtime_catalog},
-    reconciliation::{EnqueueResult, ReconciliationQueue, ReconciliationScope},
+    reconciliation::{EnqueueResult, QueueRequest, ReconciliationQueue, ReconciliationScope},
     supervisor,
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -621,7 +621,7 @@ async fn postgres_restart_skips_a_track_stopped_while_queued() -> Result<()> {
 
     let queue = ReconciliationQueue::new();
     let EnqueueResult::Queued(blocker) =
-        enqueue_reconciliation_job(&paths, &queue, ReconciliationScope::System)?
+        queue.enqueue(&paths, QueueRequest::Reconcile(ReconciliationScope::System))?
     else {
         bail!("system reconciliation did not take the first queue slot");
     };
