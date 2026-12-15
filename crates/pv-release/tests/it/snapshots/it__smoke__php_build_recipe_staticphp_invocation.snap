@@ -1,0 +1,12 @@
+---
+source: crates/pv-release/tests/it/smoke.rs
+expression: "run.spc_log.replace(&run.out_dir, \"<out>\")"
+---
+pwd=<out>/work/php-pair-8.4-darwin-arm64/staticphp
+spc-cflags=-I<out>/work/php-pair-8.4-darwin-arm64/staticphp/buildroot/include/ImageMagick-7
+spc-cxxflags=-I<out>/work/php-pair-8.4-darwin-arm64/staticphp/buildroot/include/ImageMagick-7
+spc-php-extra-ldflags=-Wl,-export_dynamic
+spc-frankenphp-ldflags=-Wl,-export_dynamic
+spc-pkg-config=pkg-config
+spc-pkg-config-libdir=<out>/work/php-pair-8.4-darwin-arm64/staticphp/buildroot/lib/pkgconfig
+argv=[build:php][json,mbregex][--build-shared=redis,xdebug,imagick,rar][--with-packages=freetype,libjpeg,libavif,libwebp][--build-cli][--build-frankenphp][--enable-zts][--with-config-file-path=/var/empty/com.prvious.pv/php][--with-config-file-scan-dir=/var/empty/com.prvious.pv/php/conf.d][--dl-with-php=8.4.20][--dl-retry=3][--dl-custom-url][libtiff:file://<out>/work/php-pair-8.4-darwin-arm64/tiff-4.7.2.tar.xz][--dl-custom-url][libjxl:file://<out>/work/php-pair-8.4-darwin-arm64/libjxl.tar.gz][--dl-custom-local][ext-rar:<out>/sources/php-rar-0123456789abcdef0123456789abcdef01234567-source/php-rar-source][--dl-custom-local][php-src:<out>/sources/php-8.4.20-source/php-source][--dl-custom-local][frankenphp:<out>/sources/frankenphp-8.4.20-frankenphp1.12.3-pv1-source/frankenphp-source]

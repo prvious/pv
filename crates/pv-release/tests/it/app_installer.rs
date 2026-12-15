@@ -1,6 +1,6 @@
+use crate::app_release_records::app_record;
 use crate::{
-    StdCommand, assert_command_success, digest_and_size, run_pv_release, sha256, write_executable,
-    write_file,
+    StdCommand, assert_command_success, run_pv_release, sha256, write_executable, write_file,
 };
 use anyhow::Result;
 use camino::{Utf8Path, Utf8PathBuf};
@@ -245,7 +245,16 @@ impl InstallerFixture {
             } else {
                 fake_pv_binary()
             };
-            write_app_record(&records, platform, binary)?;
+            let record = app_record(
+                APP_VERSION,
+                platform,
+                binary.as_bytes(),
+                ("1.0.0", 1, fake_helper_binary().as_bytes()),
+            );
+            write_file(
+                &records.join(format!("pv-{APP_VERSION}-{platform}.json")),
+                record.to_string(),
+            )?;
         }
         let output = run_pv_release([
             "generate-app-installer",
@@ -359,43 +368,6 @@ impl InstallerFixture {
         );
         Ok(logs)
     }
-}
-
-fn write_app_record(records: &Utf8Path, platform: &str, binary: &str) -> Result<()> {
-    let (sha256, size) = digest_and_size(binary.as_bytes());
-    let object_key = format!("pv/{APP_VERSION}/pv-{platform}");
-    let helper_object_key = format!("pv/{APP_VERSION}/pv-helper-1.0.0-{platform}");
-    let (helper_sha256, helper_size) = digest_and_size(fake_helper_binary().as_bytes());
-    let record = json!({
-        "schema_version": 2,
-        "channel": "stable",
-        "version": APP_VERSION,
-        "minimum_pv_version": "0.1.0",
-        "published_at": "2026-06-13T12:00:00Z",
-        "platform": platform,
-        "object_key": object_key,
-        "sha256": sha256,
-        "size": size,
-        "helper": {
-            "version": "1.0.0",
-            "protocol_version": 1,
-            "object_key": helper_object_key,
-            "sha256": helper_sha256,
-            "size": helper_size,
-        },
-        "provenance": {
-            "source_url": "https://github.com/prvious/pv/archive/refs/tags/v0.9.0.tar.gz",
-            "source_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-            "recipe": ".github/workflows/app-release.yml",
-            "pv_commit": "0123456789abcdef0123456789abcdef01234567",
-            "build_run_id": "installer-contract-test",
-        },
-    });
-    let json = format!("{}\n", serde_json::to_string_pretty(&record)?);
-    write_file(
-        &records.join(format!("pv-{APP_VERSION}-{platform}.json")),
-        json,
-    )
 }
 
 fn command_output_summary(output: &Output) -> String {

@@ -51,7 +51,7 @@ pub fn generate_recipe_fixtures_with_backing(
             .collect::<Vec<_>>();
         for track in &recipe.tracks {
             for &platform in &recipe.header.platforms {
-                fixtures.write(recipe.artifact(track, platform)?, &payloads, Vec::new())?;
+                fixtures.write(recipe.artifact(track, platform), &payloads, Vec::new())?;
             }
         }
     }
@@ -62,8 +62,8 @@ pub fn generate_recipe_fixtures_with_backing(
 fn source_input(artifact: &RecipeArtifact<'_>) -> SourceInput {
     SourceInput {
         name: artifact.resource.to_string(),
-        source_url: artifact.source_url.to_string(),
-        source_sha256: artifact.source_sha256.to_string(),
+        source_url: artifact.source.url.clone(),
+        source_sha256: artifact.source.sha256.as_str().to_string(),
     }
 }
 
@@ -113,8 +113,8 @@ impl Fixtures<'_> {
             notice_files: header.notice_files.clone(),
             php_extensions: Vec::new(),
             provenance: Provenance {
-                source_url: artifact.source_url.to_string(),
-                source_sha256: artifact.source_sha256.to_string(),
+                source_url: artifact.source.url.clone(),
+                source_sha256: artifact.source.sha256.as_str().to_string(),
                 source_inputs,
                 recipe: recipe_provenance_path(&header.path),
                 pv_commit: self.pv_commit.to_string(),

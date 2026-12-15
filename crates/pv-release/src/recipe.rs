@@ -5,7 +5,7 @@ use resources::{
     Sha256Digest, TargetPlatform, TrackName,
 };
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 
 const NATIVE_PLATFORMS: &[&str] = &["darwin-arm64", "darwin-amd64", "linux-amd64", "linux-arm64"];
@@ -34,22 +34,32 @@ pub struct BackingRecipe {
 pub(crate) struct BackingTrack {
     name: TrackName,
     upstream_version: String,
-    sources: Vec<BackingSource>,
+    sources: BTreeMap<ArtifactPlatform, RecipeSource>,
 }
 
 #[derive(Clone, Debug)]
-struct BackingSource {
-    platform: Option<ArtifactPlatform>,
-    source_url: String,
-    source_sha256: Sha256Digest,
+pub(crate) struct RecipeSource {
+    pub url: String,
+    pub sha256: Sha256Digest,
+}
+
+impl RecipeSource {
+    fn parse(path: &Utf8Path, prefix: &str, url: String, sha256: String) -> crate::Result<Self> {
+        validate_https_url(&format!("{prefix}source_url"), &url)
+            .map_err(|reason| invalid(path, reason))?;
+        let sha256 = Sha256Digest::new(sha256)
+            .map_err(|error| invalid_identity(path, &format!("{prefix}source_sha256"), error))?;
+        Ok(Self { url, sha256 })
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct PhpRecipe {
     pub(crate) header: RecipeHeader,
     php: PhpSettings,
-    frankenphp: FrankenphpSettings,
-    pub(crate) tracks: Vec<PhpTrack>,
+    frankenphp_version: String,
+    frankenphp: RecipeSource,
+    pub(crate) tracks: Vec<RecipeTrack>,
 }
 
 #[derive(Clone, Debug)]
@@ -71,37 +81,20 @@ struct PhpSettings {
     optional_extensions: Vec<String>,
     expected_extensions: Vec<String>,
     rar_source_revision: String,
-    rar_source_url: String,
-    rar_source_sha256: Sha256Digest,
+    rar: RecipeSource,
 }
 
 #[derive(Clone, Debug)]
-struct FrankenphpSettings {
-    version: String,
-    source_url: String,
-    source_sha256: Sha256Digest,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct PhpTrack {
+pub(crate) struct RecipeTrack {
     name: TrackName,
-    php_version: String,
-    php_source_url: String,
-    php_source_sha256: Sha256Digest,
+    upstream_version: String,
+    source: RecipeSource,
 }
 
 #[derive(Clone, Debug)]
 pub struct ComposerRecipe {
     pub(crate) header: RecipeHeader,
-    track: ComposerTrack,
-}
-
-#[derive(Clone, Debug)]
-struct ComposerTrack {
-    name: TrackName,
-    upstream_version: String,
-    source_url: String,
-    source_sha256: Sha256Digest,
+    track: RecipeTrack,
 }
 
 #[derive(Debug, Deserialize)]
@@ -238,6 +231,10 @@ impl BackingRecipeKind {
 }
 
 impl BackingRecipe {
+    pub fn load(path: &Utf8Path, kind: BackingRecipeKind) -> crate::Result<Self> {
+        Self::from_toml(path, kind, &read_to_string(path)?)
+    }
+
     pub fn from_toml(
         path: &Utf8Path,
         kind: BackingRecipeKind,
@@ -245,19 +242,6 @@ impl BackingRecipe {
     ) -> crate::Result<Self> {
         let raw: RawBackingRecipe =
             toml::from_str(content).map_err(|error| invalid(path, error))?;
-        Self::from_raw(path, kind, raw)
-    }
-
-    pub fn load(path: &Utf8Path, kind: BackingRecipeKind) -> crate::Result<Self> {
-        let content = read_to_string(path)?;
-        Self::from_toml(path, kind, &content)
-    }
-
-    fn from_raw(
-        path: &Utf8Path,
-        kind: BackingRecipeKind,
-        raw: RawBackingRecipe,
-    ) -> crate::Result<Self> {
         let header = RecipeHeader::from_raw(
             path,
             raw.recipe,
@@ -298,37 +282,68 @@ impl BackingRecipe {
 }
 
 impl BackingTrack {
-    fn source_for_platform(
-        &self,
-        path: &Utf8Path,
-        platform: ArtifactPlatform,
-    ) -> crate::Result<&BackingSource> {
-        self.sources
-            .iter()
-            .find(|source| match source.platform {
-                Some(candidate) => candidate == platform,
-                None => true,
-            })
-            .ok_or_else(|| {
-                invalid(
-                    path,
-                    format!(
-                        "backing recipe track `{}` has no source for platform `{platform}`",
-                        self.name
-                    ),
-                )
-            })
-    }
-
     fn from_raw(
         path: &Utf8Path,
         name: TrackName,
         platforms: &[ArtifactPlatform],
         raw: RawBackingTrack,
     ) -> crate::Result<Self> {
-        let upstream_version =
-            require_non_empty(path, "upstream_version", &raw.upstream_version)?.to_string();
-        let sources = parse_backing_sources(path, platforms, raw)?;
+        let upstream_version = require_non_empty(path, "upstream_version", raw.upstream_version)?;
+        let sources = match (raw.source_url, raw.source_sha256, raw.sources.is_empty()) {
+            (Some(url), Some(sha256), true) => {
+                let source = RecipeSource::parse(path, "", url, sha256)?;
+                Ok(platforms
+                    .iter()
+                    .map(|&platform| (platform, source.clone()))
+                    .collect())
+            }
+            (None, None, false) => {
+                let mut sources = BTreeMap::new();
+                for raw in raw.sources {
+                    let platform = ArtifactPlatform::new(&raw.platform)
+                        .map_err(|error| invalid_identity(path, "sources.platform", error))?;
+                    let source =
+                        RecipeSource::parse(path, "sources.", raw.source_url, raw.source_sha256)?;
+                    if !platforms.contains(&platform) {
+                        return Err(invalid(
+                            path,
+                            format!(
+                                "sources.platform `{platform}` is not listed in recipe.platforms"
+                            ),
+                        ));
+                    }
+                    if sources.insert(platform, source).is_some() {
+                        return Err(invalid(
+                            path,
+                            format!("duplicate source for platform `{platform}`"),
+                        ));
+                    }
+                }
+
+                for platform in platforms {
+                    if !sources.contains_key(platform) {
+                        return Err(invalid(
+                            path,
+                            format!("missing source for platform `{platform}`"),
+                        ));
+                    }
+                }
+
+                Ok(sources)
+            }
+            (Some(_), None, _) | (None, Some(_), _) => Err(invalid(
+                path,
+                "source_url and source_sha256 must be provided together",
+            )),
+            (Some(_), Some(_), false) => Err(invalid(
+                path,
+                "track-level source_url/source_sha256 cannot be combined with sources",
+            )),
+            (None, None, true) => Err(invalid(
+                path,
+                "backing recipe track must define source_url/source_sha256 or sources",
+            )),
+        }?;
 
         Ok(Self {
             name,
@@ -338,38 +353,9 @@ impl BackingTrack {
     }
 }
 
-impl BackingSource {
-    fn common(path: &Utf8Path, source_url: String, source_sha256: String) -> crate::Result<Self> {
-        Ok(Self {
-            platform: None,
-            source_url: parse_https_url(path, "source_url", source_url)?,
-            source_sha256: Sha256Digest::new(source_sha256)
-                .map_err(|error| invalid_identity(path, "source_sha256", error))?,
-        })
-    }
-
-    fn platform_specific(path: &Utf8Path, raw: RawBackingSource) -> crate::Result<Self> {
-        Ok(Self {
-            platform: Some(
-                ArtifactPlatform::new(&raw.platform)
-                    .map_err(|error| invalid_identity(path, "sources.platform", error))?,
-            ),
-            source_url: parse_https_url(path, "sources.source_url", raw.source_url)?,
-            source_sha256: Sha256Digest::new(raw.source_sha256)
-                .map_err(|error| invalid_identity(path, "sources.source_sha256", error))?,
-        })
-    }
-}
-
 impl PhpRecipe {
-    pub fn from_toml(path: &Utf8Path, content: &str) -> crate::Result<Self> {
-        let raw: RawPhpRecipe = toml::from_str(content).map_err(|error| invalid(path, error))?;
-        Self::from_raw(path, raw)
-    }
-
     pub fn load(path: &Utf8Path) -> crate::Result<Self> {
-        let content = read_to_string(path)?;
-        Self::from_toml(path, &content)
+        Self::from_toml(path, &read_to_string(path)?)
     }
 
     pub fn default_extensions(&self) -> &[String] {
@@ -380,7 +366,8 @@ impl PhpRecipe {
         &self.php.expected_extensions
     }
 
-    fn from_raw(path: &Utf8Path, raw: RawPhpRecipe) -> crate::Result<Self> {
+    pub fn from_toml(path: &Utf8Path, content: &str) -> crate::Result<Self> {
+        let raw: RawPhpRecipe = toml::from_str(content).map_err(|error| invalid(path, error))?;
         let header = RecipeHeader::from_raw(
             path,
             raw.recipe,
@@ -391,7 +378,14 @@ impl PhpRecipe {
         )?;
 
         let php = PhpSettings::from_raw(path, raw.php)?;
-        let frankenphp = FrankenphpSettings::from_raw(path, raw.frankenphp)?;
+        let frankenphp_version =
+            require_non_empty(path, "frankenphp.version", raw.frankenphp.version)?;
+        let frankenphp = RecipeSource::parse(
+            path,
+            "frankenphp.",
+            raw.frankenphp.source_url,
+            raw.frankenphp.source_sha256,
+        )?;
         let names = parse_names(
             path,
             "track",
@@ -401,7 +395,21 @@ impl PhpRecipe {
         let tracks = names
             .into_iter()
             .zip(raw.tracks)
-            .map(|(name, track)| PhpTrack::from_raw(path, name, track))
+            .map(|(name, track)| {
+                let upstream_version = require_non_empty(path, "php_version", track.php_version)?;
+                validate_php_track_version(path, &name, &upstream_version)?;
+                let source = RecipeSource::parse(
+                    path,
+                    "php_",
+                    track.php_source_url,
+                    track.php_source_sha256,
+                )?;
+                Ok(RecipeTrack {
+                    name,
+                    upstream_version,
+                    source,
+                })
+            })
             .collect::<crate::Result<Vec<_>>>()?;
         validate_default_track_exists(
             path,
@@ -412,6 +420,7 @@ impl PhpRecipe {
         Ok(Self {
             header,
             php,
+            frankenphp_version,
             frankenphp,
             tracks,
         })
@@ -442,17 +451,26 @@ impl RecipeHeader {
         let minimum_pv_version = PvVersion::parse(raw.minimum_pv_version)
             .map_err(|error| invalid_identity(path, "minimum_pv_version", error))?;
         let pv_build_revision =
-            require_non_empty(path, "pv_build_revision", &raw.pv_build_revision)?.to_string();
+            require_non_empty(path, "pv_build_revision", raw.pv_build_revision)?;
         validate_relative_file_list(path, "license_files", &raw.license_files)?;
         validate_relative_file_list(path, "notice_files", &raw.notice_files)?;
-        match legal_file_policy {
-            LegalFilePolicy::ExactStandard => {
-                validate_exact_file_list(path, "license_files", &raw.license_files, &["LICENSE"])?;
-                validate_exact_file_list(path, "notice_files", &raw.notice_files, &["NOTICE"])?;
-            }
-            LegalFilePolicy::StandardPlusAdditional => {
-                validate_required_file(path, "license_files", &raw.license_files, "LICENSE")?;
-                validate_required_file(path, "notice_files", &raw.notice_files, "NOTICE")?;
+        for (field, files, required) in [
+            ("license_files", &raw.license_files, "LICENSE"),
+            ("notice_files", &raw.notice_files, "NOTICE"),
+        ] {
+            match legal_file_policy {
+                LegalFilePolicy::ExactStandard if files != &[required] => {
+                    return Err(invalid(
+                        path,
+                        format!("{field} must be exactly `{required}`"),
+                    ));
+                }
+                LegalFilePolicy::StandardPlusAdditional
+                    if !files.iter().any(|file| file == required) =>
+                {
+                    return Err(invalid(path, format!("{field} must include `{required}`")));
+                }
+                _ => {}
             }
         }
 
@@ -498,69 +516,27 @@ impl PhpSettings {
             &raw.optional_extensions,
         )?;
         let rar_source_revision =
-            require_non_empty(path, "php.rar_source_revision", &raw.rar_source_revision)?
-                .to_string();
-        let rar_source_url = parse_https_url(path, "php.rar_source_url", raw.rar_source_url)?;
-        let rar_source_sha256 = Sha256Digest::new(raw.rar_source_sha256)
-            .map_err(|error| invalid_identity(path, "php.rar_source_sha256", error))?;
-
+            require_non_empty(path, "php.rar_source_revision", raw.rar_source_revision)?;
+        let rar = RecipeSource::parse(path, "php.rar_", raw.rar_source_url, raw.rar_source_sha256)?;
         Ok(Self {
             deployment_target: raw.deployment_target,
             default_extensions: raw.default_extensions,
             optional_extensions: raw.optional_extensions,
             expected_extensions: raw.expected_extensions,
             rar_source_revision,
-            rar_source_url,
-            rar_source_sha256,
-        })
-    }
-}
-
-impl FrankenphpSettings {
-    fn from_raw(path: &Utf8Path, raw: RawFrankenphpSettings) -> crate::Result<Self> {
-        let version = require_non_empty(path, "frankenphp.version", &raw.version)?.to_string();
-        let source_url = parse_https_url(path, "frankenphp.source_url", raw.source_url)?;
-        let source_sha256 = Sha256Digest::new(raw.source_sha256)
-            .map_err(|error| invalid_identity(path, "frankenphp.source_sha256", error))?;
-
-        Ok(Self {
-            version,
-            source_url,
-            source_sha256,
-        })
-    }
-}
-
-impl PhpTrack {
-    fn from_raw(path: &Utf8Path, name: TrackName, raw: RawPhpTrack) -> crate::Result<Self> {
-        let php_version = require_non_empty(path, "php_version", &raw.php_version)?.to_string();
-        validate_php_track_version(path, &name, &php_version)?;
-        let php_source_url = parse_https_url(path, "php_source_url", raw.php_source_url)?;
-        let php_source_sha256 = Sha256Digest::new(raw.php_source_sha256)
-            .map_err(|error| invalid_identity(path, "php_source_sha256", error))?;
-
-        Ok(Self {
-            name,
-            php_version,
-            php_source_url,
-            php_source_sha256,
+            rar,
         })
     }
 }
 
 impl ComposerRecipe {
+    pub fn load(path: &Utf8Path) -> crate::Result<Self> {
+        Self::from_toml(path, &read_to_string(path)?)
+    }
+
     pub fn from_toml(path: &Utf8Path, content: &str) -> crate::Result<Self> {
         let raw: RawComposerRecipe =
             toml::from_str(content).map_err(|error| invalid(path, error))?;
-        Self::from_raw(path, raw)
-    }
-
-    pub fn load(path: &Utf8Path) -> crate::Result<Self> {
-        let content = read_to_string(path)?;
-        Self::from_toml(path, &content)
-    }
-
-    fn from_raw(path: &Utf8Path, raw: RawComposerRecipe) -> crate::Result<Self> {
         let header = RecipeHeader::from_raw(
             path,
             raw.recipe,
@@ -582,7 +558,16 @@ impl ComposerRecipe {
                     ),
                 )
             })?;
-        let track = ComposerTrack::from_raw(path, raw_track)?;
+        let name = TrackName::new(raw_track.name)
+            .map_err(|error| invalid_identity(path, "track", error))?;
+        let upstream_version =
+            require_non_empty(path, "upstream_version", raw_track.upstream_version)?;
+        let source = RecipeSource::parse(path, "", raw_track.source_url, raw_track.source_sha256)?;
+        let track = RecipeTrack {
+            name,
+            upstream_version,
+            source,
+        };
         if track.name.as_str() != "2" {
             return Err(invalid(path, "Composer recipe track must be `2`"));
         }
@@ -592,33 +577,13 @@ impl ComposerRecipe {
     }
 }
 
-impl ComposerTrack {
-    fn from_raw(path: &Utf8Path, raw: RawComposerTrack) -> crate::Result<Self> {
-        let name =
-            TrackName::new(raw.name).map_err(|error| invalid_identity(path, "track", error))?;
-        let upstream_version =
-            require_non_empty(path, "upstream_version", &raw.upstream_version)?.to_string();
-        let source_url = parse_https_url(path, "source_url", raw.source_url)?;
-        let source_sha256 = Sha256Digest::new(raw.source_sha256)
-            .map_err(|error| invalid_identity(path, "source_sha256", error))?;
-
-        Ok(Self {
-            name,
-            upstream_version,
-            source_url,
-            source_sha256,
-        })
-    }
-}
-
 pub(crate) struct RecipeArtifact<'a> {
     pub header: &'a RecipeHeader,
     pub resource: &'a str,
     pub track: &'a str,
     pub platform: ArtifactPlatform,
     pub upstream_version: String,
-    pub source_url: &'a str,
-    pub source_sha256: &'a str,
+    pub source: &'a RecipeSource,
 }
 
 impl RecipeArtifact<'_> {
@@ -629,7 +594,7 @@ impl RecipeArtifact<'_> {
         )
     }
 
-    fn env(&self, php: Option<(&PhpSettings, &PhpTrack)>) -> crate::Result<String> {
+    fn env(&self, php: Option<(&PhpSettings, &RecipeTrack)>) -> crate::Result<String> {
         let mut env = String::new();
         let mut set = |field: &str, value: &str| -> crate::Result<()> {
             let quoted = shell_quote_assignment_value(&self.header.path, field, value)?;
@@ -641,20 +606,20 @@ impl RecipeArtifact<'_> {
         set("track", self.track)?;
         set("platform", self.platform.as_str())?;
         if let Some((_, track)) = php {
-            set("php_version", &track.php_version)?;
+            set("php_version", &track.upstream_version)?;
         }
         set("upstream_version", &self.upstream_version)?;
         set("artifact_version", &self.version())?;
-        set("source_url", self.source_url)?;
-        set("source_sha256", self.source_sha256)?;
+        set("source_url", &self.source.url)?;
+        set("source_sha256", self.source.sha256.as_str())?;
         if let Some((settings, track)) = php {
             if self.resource == "frankenphp" {
-                set("php_source_url", &track.php_source_url)?;
-                set("php_source_sha256", track.php_source_sha256.as_str())?;
+                set("php_source_url", &track.source.url)?;
+                set("php_source_sha256", track.source.sha256.as_str())?;
             }
             set("rar_source_revision", &settings.rar_source_revision)?;
-            set("rar_source_url", &settings.rar_source_url)?;
-            set("rar_source_sha256", settings.rar_source_sha256.as_str())?;
+            set("rar_source_url", &settings.rar.url)?;
+            set("rar_source_sha256", settings.rar.sha256.as_str())?;
             set("deployment_target", &settings.deployment_target)?;
 
             let default_extensions = settings.default_extensions.join(",");
@@ -692,17 +657,19 @@ impl BackingRecipe {
         &'a self,
         track: &'a BackingTrack,
         platform: ArtifactPlatform,
-    ) -> crate::Result<RecipeArtifact<'a>> {
-        let source = track.source_for_platform(&self.header.path, platform)?;
-        Ok(RecipeArtifact {
+    ) -> RecipeArtifact<'a> {
+        let source = track
+            .sources
+            .get(&platform)
+            .expect("validated recipes cover every declared platform");
+        RecipeArtifact {
             header: &self.header,
             resource: self.kind.resource_name(),
             track: track.name.as_str(),
             platform,
             upstream_version: track.upstream_version.clone(),
-            source_url: &source.source_url,
-            source_sha256: source.source_sha256.as_str(),
-        })
+            source,
+        }
     }
 }
 
@@ -714,8 +681,7 @@ impl ComposerRecipe {
             track: self.track.name.as_str(),
             platform: ArtifactPlatform::Any,
             upstream_version: self.track.upstream_version.clone(),
-            source_url: &self.track.source_url,
-            source_sha256: self.track.source_sha256.as_str(),
+            source: &self.track.source,
         }
     }
 }
@@ -724,22 +690,17 @@ impl PhpRecipe {
     pub(crate) fn artifact<'a>(
         &'a self,
         resource: PhpRecipeResource,
-        track: &'a PhpTrack,
+        track: &'a RecipeTrack,
         platform: ArtifactPlatform,
     ) -> RecipeArtifact<'a> {
-        let (upstream_version, source_url, source_sha256) = match resource {
-            PhpRecipeResource::Php => (
-                track.php_version.clone(),
-                &track.php_source_url,
-                &track.php_source_sha256,
-            ),
+        let (upstream_version, source) = match resource {
+            PhpRecipeResource::Php => (track.upstream_version.clone(), &track.source),
             PhpRecipeResource::Frankenphp => (
                 format!(
                     "{}-frankenphp{}",
-                    track.php_version, self.frankenphp.version
+                    track.upstream_version, self.frankenphp_version
                 ),
-                &self.frankenphp.source_url,
-                &self.frankenphp.source_sha256,
+                &self.frankenphp,
             ),
         };
         RecipeArtifact {
@@ -748,8 +709,7 @@ impl PhpRecipe {
             track: track.name.as_str(),
             platform,
             upstream_version,
-            source_url,
-            source_sha256: source_sha256.as_str(),
+            source,
         }
     }
 }
@@ -773,7 +733,7 @@ pub fn backing_recipe_env(
         resource,
         kind.resource_name(),
     )?;
-    recipe.artifact(track, platform)?.env(None)
+    recipe.artifact(track, platform).env(None)
 }
 
 pub fn composer_recipe_env(
@@ -920,66 +880,6 @@ fn parse_names<T: Clone + Ord + Display>(
         names.push(name);
     }
     Ok(names)
-}
-
-fn parse_backing_sources(
-    path: &Utf8Path,
-    platforms: &[ArtifactPlatform],
-    raw: RawBackingTrack,
-) -> crate::Result<Vec<BackingSource>> {
-    match (raw.source_url, raw.source_sha256, raw.sources.is_empty()) {
-        (Some(source_url), Some(source_sha256), true) => Ok(vec![BackingSource::common(
-            path,
-            source_url,
-            source_sha256,
-        )?]),
-        (None, None, false) => {
-            let mut sources = Vec::with_capacity(raw.sources.len());
-            let mut seen = BTreeSet::new();
-            for raw_source in raw.sources {
-                let source = BackingSource::platform_specific(path, raw_source)?;
-                let Some(platform) = source.platform else {
-                    return Err(invalid(path, "backing source platform is required"));
-                };
-                if !platforms.contains(&platform) {
-                    return Err(invalid(
-                        path,
-                        format!("sources.platform `{platform}` is not listed in recipe.platforms"),
-                    ));
-                }
-                if !seen.insert(platform) {
-                    return Err(invalid(
-                        path,
-                        format!("duplicate source for platform `{platform}`"),
-                    ));
-                }
-                sources.push(source);
-            }
-
-            for platform in platforms {
-                if !seen.contains(platform) {
-                    return Err(invalid(
-                        path,
-                        format!("missing source for platform `{platform}`"),
-                    ));
-                }
-            }
-
-            Ok(sources)
-        }
-        (Some(_), None, _) | (None, Some(_), _) => Err(invalid(
-            path,
-            "source_url and source_sha256 must be provided together",
-        )),
-        (Some(_), Some(_), false) => Err(invalid(
-            path,
-            "track-level source_url/source_sha256 cannot be combined with sources",
-        )),
-        (None, None, true) => Err(invalid(
-            path,
-            "backing recipe track must define source_url/source_sha256 or sources",
-        )),
-    }
 }
 
 fn validate_exact_names<'a>(
@@ -1180,11 +1080,6 @@ fn validate_extension_lists_do_not_overlap(
     Ok(())
 }
 
-fn parse_https_url(path: &Utf8Path, field: &str, value: String) -> crate::Result<String> {
-    validate_https_url(field, &value).map_err(|reason| invalid(path, reason))?;
-    Ok(value)
-}
-
 fn validate_relative_file_list(
     path: &Utf8Path,
     field: &str,
@@ -1202,47 +1097,7 @@ fn validate_relative_file_list(
     Ok(())
 }
 
-fn validate_exact_file_list(
-    path: &Utf8Path,
-    field: &str,
-    values: &[String],
-    expected: &[&str],
-) -> crate::Result<()> {
-    if values
-        .iter()
-        .map(String::as_str)
-        .eq(expected.iter().copied())
-    {
-        return Ok(());
-    }
-
-    Err(invalid(
-        path,
-        format!(
-            "{field} must be exactly {}",
-            expected
-                .iter()
-                .map(|value| format!("`{value}`"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    ))
-}
-
-fn validate_required_file(
-    path: &Utf8Path,
-    field: &str,
-    values: &[String],
-    required: &str,
-) -> crate::Result<()> {
-    if values.iter().any(|value| value == required) {
-        return Ok(());
-    }
-
-    Err(invalid(path, format!("{field} must include `{required}`")))
-}
-
-fn require_non_empty<'a>(path: &Utf8Path, field: &str, value: &'a str) -> crate::Result<&'a str> {
+fn require_non_empty(path: &Utf8Path, field: &str, value: String) -> crate::Result<String> {
     if value.trim().is_empty() {
         Err(invalid(path, format!("{field} must not be empty")))
     } else {

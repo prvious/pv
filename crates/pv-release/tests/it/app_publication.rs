@@ -1,4 +1,5 @@
 use crate::app_installer::assert_staged_installer;
+use crate::app_release_records::{Helper, app_record};
 use crate::{assert_command_success, run_pv_release, sha256, write_file};
 use anyhow::{Context, Result};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -110,7 +111,10 @@ fn stage_app_publication_rejects_bad_app_object_keys_before_write() -> Result<()
 #[test]
 fn stage_app_publication_rejects_record_from_different_source_run() -> Result<()> {
     let fixture = AppPublicationFixture::valid()?;
-    fixture.rewrite_record_build_run_id("pv-darwin-amd64.json", "123456789")?;
+    let path = fixture.candidate_records.join("pv-darwin-amd64.json");
+    let mut record: serde_json::Value = serde_json::from_str(&fs_err::read_to_string(&path)?)?;
+    record["provenance"]["build_run_id"] = json!("123456789");
+    write_file(&path, record.to_string())?;
 
     assert_debug_snapshot!(fixture.rejection(None, &[])?);
     Ok(())
@@ -344,7 +348,6 @@ fn stage_app_publication_rejects_empty_candidates_when_current_stable_is_provide
 
 /// Writes one test case's candidate records and binaries.
 type WriteInputs = fn(&AppPublicationFixture) -> Result<()>;
-type Helper<'a> = (&'a str, u32, &'a [u8]);
 const DEFAULT_HELPER: Helper<'static> = ("1.0.0", 1, b"pv helper");
 
 struct AppPublicationFixture {
@@ -408,60 +411,17 @@ impl AppPublicationFixture {
         platform: &str,
         object_key: &str,
         binary: &[u8],
-        (helper_version, helper_protocol_version, helper_binary): Helper<'_>,
+        helper: Helper<'_>,
     ) -> Result<()> {
-        let binary_path = self.source_binaries.join(object_key);
-        write_file(&binary_path, binary)?;
-        let binary_sha256 = sha256(binary);
-        let size = binary.len();
-        let helper_object_key = format!("pv/0.2.0/pv-helper-{helper_version}-{platform}");
+        let mut record = app_record("0.2.0", platform, binary, helper);
+        record["object_key"] = json!(object_key);
+        write_file(&self.source_binaries.join(object_key), binary)?;
+        let helper_key = record["helper"]["object_key"].as_str().unwrap();
+        write_file(&self.source_binaries.join(helper_key), helper.2)?;
+        let name = object_key.rsplit('/').next().unwrap();
         write_file(
-            &self.source_binaries.join(&helper_object_key),
-            helper_binary,
-        )?;
-        let record_name = object_key.rsplit('/').next().unwrap();
-        let record = json!({
-            "schema_version": 2,
-            "channel": "stable",
-            "version": "0.2.0",
-            "minimum_pv_version": "0.1.0",
-            "published_at": "2026-06-13T15:00:00Z",
-            "platform": platform,
-            "object_key": object_key,
-            "sha256": binary_sha256,
-            "size": size,
-            "helper": {
-                "version": helper_version,
-                "protocol_version": helper_protocol_version,
-                "object_key": helper_object_key,
-                "sha256": sha256(helper_binary),
-                "size": helper_binary.len(),
-            },
-            "provenance": {
-                "source_url": "https://github.com/prvious/pv/actions/runs/987654321",
-                "source_sha256": binary_sha256,
-                "recipe": ".github/workflows/app-release.yml",
-                "pv_commit": "0123456789abcdef0123456789abcdef01234567",
-                "build_run_id": "987654321"
-            }
-        });
-        let record_json = serde_json::to_string_pretty(&record)
-            .context("failed to serialize app release record fixture")?;
-        write_file(
-            &self.candidate_records.join(format!("{record_name}.json")),
-            format!("{record_json}\n"),
-        )
-    }
-
-    fn rewrite_record_build_run_id(&self, record_name: &str, build_run_id: &str) -> Result<()> {
-        let record_path = self.candidate_records.join(record_name);
-        let record = fs_err::read_to_string(&record_path)?;
-        write_file(
-            &record_path,
-            record.replace(
-                "\"build_run_id\": \"987654321\"",
-                &format!("\"build_run_id\": \"{build_run_id}\""),
-            ),
+            &self.candidate_records.join(format!("{name}.json")),
+            record.to_string(),
         )
     }
 
