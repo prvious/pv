@@ -4,8 +4,7 @@ use std::io;
 use std::process::ExitCode;
 
 use resources::{
-    ArtifactManifestCache, ManagedResourceInstall, ManagedResourceTrack, ResourceAdapter,
-    TrackName, TrackSelector,
+    ArtifactManifestCache, ManagedResourceInstall, ManagedResourceTrack, TrackName, TrackSelector,
 };
 use serde::Serialize;
 use state::{

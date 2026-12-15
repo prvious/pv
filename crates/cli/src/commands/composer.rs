@@ -2,9 +2,7 @@ use std::io;
 use std::process::ExitCode;
 
 use platform::hooks::composer_env_overlay;
-use resources::{
-    COMPOSER_TRACK, ManagedResourceUninstallOptions, ResourceAdapter, TrackName, TrackSelector,
-};
+use resources::{COMPOSER_TRACK, ManagedResourceUninstallOptions, TrackName, TrackSelector};
 use state::{Database, RuntimeLifecycleLock, installed_release};
 
 use super::{PhpAction, download_resource, pv_paths, resource_commands};

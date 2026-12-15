@@ -18,8 +18,7 @@ use crate::output::{Line, Mark, Streams, Table, display_resource};
 use crate::progress::DownloadProgressRenderer;
 use crate::prompt;
 
-type Adapter =
-    fn(resources::TargetPlatform) -> resources::Result<resources::RuntimeArtifactAdapter>;
+type Adapter = fn(resources::TargetPlatform) -> resources::Result<resources::ResourceAdapter>;
 
 #[derive(Clone, Copy)]
 pub(super) enum Service {

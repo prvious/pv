@@ -28,7 +28,7 @@ use crate::reconciliation::{
 use crate::structured_log::{self, PhaseOutcome, ReconciliationPhase, ReconciliationPhaseLog};
 use crate::{DaemonError, GatewayListenerHolder};
 use platform::clock::{self, Limit};
-use protocol::{DaemonEvent, DaemonResponse, DaemonTransport, write_line};
+use protocol::{DaemonEvent, DaemonResponse, DaemonTransport, JobDownloadProgress, write_line};
 use resources::ManagedResourceCommandError;
 use state::{
     Database, JobDiagnosticSubject, ManagedResourceDesiredState, ProjectEnvObservedStatus,
@@ -55,13 +55,7 @@ enum ForegroundJobEvent {
         message: String,
         delivered: oneshot::Sender<()>,
     },
-    DownloadProgress {
-        resource: String,
-        track: String,
-        artifact_version: String,
-        downloaded_bytes: u64,
-        total_bytes: u64,
-    },
+    DownloadProgress(JobDownloadProgress),
 }
 
 pub(crate) struct ResourceRestartProgress(Sender<ForegroundJobEvent>);
@@ -212,23 +206,6 @@ impl DaemonDownloadProgress {
         retry
     }
 
-    fn send_download_progress(
-        &self,
-        artifact: &resources::ManifestArtifact,
-        downloaded_bytes: u64,
-    ) {
-        let Some(sender) = &self.sender else {
-            return;
-        };
-        let _sent = sender.try_send(ForegroundJobEvent::DownloadProgress {
-            resource: artifact.resource_name().as_str().to_string(),
-            track: artifact.track().as_str().to_string(),
-            artifact_version: artifact.artifact_version().as_str().to_string(),
-            downloaded_bytes,
-            total_bytes: artifact.size(),
-        });
-    }
-
     pub(crate) fn manifest_snapshot(
         &self,
         commands: &resources::ManagedResourceCommands,
@@ -267,22 +244,21 @@ impl DaemonDownloadProgress {
 }
 
 impl resources::DownloadProgress for DaemonDownloadProgress {
-    fn report(&self, event: resources::DownloadProgressEvent<'_>) {
-        match event {
-            resources::DownloadProgressEvent::Started { artifact } => {
-                self.send_download_progress(artifact, 0);
-            }
-            resources::DownloadProgressEvent::Advanced {
-                artifact,
-                downloaded_bytes,
-            }
-            | resources::DownloadProgressEvent::Finished {
-                artifact,
-                downloaded_bytes,
-            } => {
-                self.send_download_progress(artifact, downloaded_bytes);
-            }
-        }
+    fn report(
+        &self,
+        artifact: &resources::ManifestArtifact,
+        event: resources::DownloadProgressEvent,
+    ) {
+        let Some(sender) = &self.sender else {
+            return;
+        };
+        let _sent = sender.try_send(ForegroundJobEvent::DownloadProgress(JobDownloadProgress {
+            resource: artifact.resource_name().as_str().to_string(),
+            track: artifact.track().as_str().to_string(),
+            artifact_version: artifact.artifact_version().as_str().to_string(),
+            downloaded_bytes: event.downloaded_bytes(),
+            total_bytes: artifact.size(),
+        }));
     }
 
     fn operation_started(&self, operation: resources::ResourceOperation<'_>) {
@@ -1125,23 +1101,9 @@ where
                 },
                 None,
             ),
-            ForegroundJobEvent::DownloadProgress {
-                ref resource,
-                ref track,
-                ref artifact_version,
-                downloaded_bytes,
-                total_bytes,
-            } => (
-                DaemonEvent::DownloadProgress {
-                    job_id,
-                    resource,
-                    track,
-                    artifact_version,
-                    downloaded_bytes,
-                    total_bytes,
-                },
-                None,
-            ),
+            ForegroundJobEvent::DownloadProgress(ref progress) => {
+                (DaemonEvent::DownloadProgress { job_id, progress }, None)
+            }
         };
         let write = write_foreground_event(transport, &message);
         let write_result = if let Some(delivered) = acknowledgement {
@@ -2543,7 +2505,7 @@ mod tests {
 
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
-    use std::io::{self, Write};
+    use std::io;
     use std::net::{Ipv4Addr, SocketAddr, TcpStream};
     use std::os::unix::fs::PermissionsExt;
     use std::pin::Pin;
@@ -2558,8 +2520,10 @@ mod tests {
     use insta::{Settings, assert_debug_snapshot, assert_snapshot};
     use platform::clock::{self, real};
     use pv_fake::{Persona, write_fixture};
-    use resources::testing::{ScriptedClient, manifest_with_resources as manifest};
-    use resources::{ManagedResourceCommandError, ResourceHttpClient, ResourcesError};
+    use resources::testing::{
+        ObservedClient, Request, ScriptedClient, manifest_with_resources as manifest,
+    };
+    use resources::{ManagedResourceCommandError, ResourcesError};
     use rusqlite::{Connection, Error as SqliteError};
     use serde_json::json;
     use state::testing::{php_runtime_input, project_input, rendered_project, test_home};
@@ -2591,8 +2555,8 @@ mod tests {
     use super::{
         BackgroundReconciliationError, DaemonDownloadProgress, FOREGROUND_JOB_HEARTBEAT_INTERVAL,
         FOREGROUND_JOB_PROGRESS_BUFFER, FOREGROUND_JOB_STREAM_WRITE_TIMEOUT, ForegroundJob,
-        ForegroundJobEvent, ForegroundOptions, JobSuccess, ReconciliationJobOptions,
-        RuntimeCatalog, ScheduledReconciliation, StreamedJobCompletion,
+        ForegroundJobEvent, ForegroundOptions, JobDownloadProgress, JobSuccess,
+        ReconciliationJobOptions, RuntimeCatalog, ScheduledReconciliation, StreamedJobCompletion,
         SystemProjectReconciliationReport, complete_managed_resource_reconciliation_with_options,
         complete_project_reconciliation_with_options,
         complete_queued_background_reconciliation_job,
@@ -5229,14 +5193,14 @@ mod tests {
         Ok("job done".to_owned())
     }
 
-    fn download_progress_event() -> ForegroundJobEvent {
-        ForegroundJobEvent::DownloadProgress {
+    fn download_progress_event(downloaded_bytes: u64, total_bytes: u64) -> ForegroundJobEvent {
+        ForegroundJobEvent::DownloadProgress(JobDownloadProgress {
             resource: "redis".to_string(),
             track: "8.8".to_string(),
             artifact_version: "8.8.1-pv1".to_string(),
-            downloaded_bytes: 42,
-            total_bytes: 100,
-        }
+            downloaded_bytes,
+            total_bytes,
+        })
     }
 
     struct StreamingJob {
@@ -5290,7 +5254,7 @@ mod tests {
     async fn streamed_job_writes_download_progress_events() -> anyhow::Result<()> {
         let (client, server) = duplex(1024);
         let job = StreamingJob::start(server);
-        job.events.send(download_progress_event()).await?;
+        job.events.send(download_progress_event(42, 100)).await?;
         let mut reader = protocol::transport(client);
         let line = real::timeout(Duration::from_millis(100), reader.next())
             .await?
@@ -5429,13 +5393,10 @@ mod tests {
         let (event_sender, event_receiver) = channel(FOREGROUND_JOB_PROGRESS_BUFFER);
         let total_bytes = u64::try_from(FOREGROUND_JOB_PROGRESS_BUFFER)?;
         for downloaded_bytes in 0..FOREGROUND_JOB_PROGRESS_BUFFER {
-            event_sender.try_send(ForegroundJobEvent::DownloadProgress {
-                resource: "redis".to_string(),
-                track: "8.8".to_string(),
-                artifact_version: "8.8.1-pv1".to_string(),
-                downloaded_bytes: u64::try_from(downloaded_bytes)?,
+            event_sender.try_send(download_progress_event(
+                u64::try_from(downloaded_bytes)?,
                 total_bytes,
-            })?;
+            ))?;
         }
         let (phase_sender, phase_receiver) = watch::channel(Vec::new());
         phase_sender.send_modify(|phases| {
@@ -5508,7 +5469,7 @@ mod tests {
     {
         let (mut client, server) = duplex(1);
         let job = StreamingJob::start(server);
-        job.events.send(download_progress_event()).await?;
+        job.events.send(download_progress_event(42, 100)).await?;
         wait_for_blocked_write(&mut client).await?;
         job.phase(ReconciliationPhase::Install);
         assert!(job.complete().await?);
@@ -5593,7 +5554,7 @@ mod tests {
         let (client, server) = duplex(1);
         let job = StreamingJob::start(server);
         drop(client);
-        job.events.send(download_progress_event()).await?;
+        job.events.send(download_progress_event(42, 100)).await?;
         // Only the failed write can close the receiver before completion.
         real::timeout(Duration::from_secs(1), job.events.closed()).await?;
         assert!(!job.complete().await?);
@@ -6725,12 +6686,6 @@ mod tests {
         })
     }
 
-    struct HeldArtifactClient {
-        inner: ScriptedClient,
-        held_url: Option<String>,
-        release: Mutex<mpsc::Receiver<()>>,
-    }
-
     /// Block the manifest and then the selected download until the foreground
     /// stream exposes the corresponding progress event.
     async fn held_download_events(
@@ -6764,10 +6719,25 @@ mod tests {
             archives.push((artifact.url, artifact.archive));
         }
         let client = ScriptedClient::serving(manifest(&resources), archives);
-        let transfer = HeldArtifactClient {
-            inner: client.clone(),
-            held_url,
-            release: Mutex::new(receiver),
+        let release = Mutex::new(receiver);
+        let transfer = ObservedClient {
+            client: client.clone(),
+            before: move |request: Request<'_>| {
+                let timeout = match request {
+                    Request::Text => 1,
+                    Request::Download(url)
+                        if held_url.as_deref().is_none_or(|held| held == url) =>
+                    {
+                        10
+                    }
+                    Request::Download(_) => return,
+                };
+                release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(timeout))
+                    .expect("live progress did not release the held request");
+            },
         };
         let mut catalog = RuntimeCatalog::new(OFFLINE_TEST_MANIFEST_URL, transfer)?;
         if resources
@@ -6783,58 +6753,20 @@ mod tests {
         Ok(events)
     }
 
-    impl ResourceHttpClient for HeldArtifactClient {
-        fn get_text(&self, url: &str) -> resources::Result<String> {
-            self.release
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(1))
-                .expect("manifest phase arrived only after held work");
-            self.inner.get_text(url)
-        }
-
-        fn download(&self, url: &str, writer: &mut dyn Write) -> resources::Result<()> {
-            if self
-                .held_url
-                .as_deref()
-                .is_none_or(|held_url| url == held_url)
-            {
-                self.release
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("initial download progress did not release the transfer");
-            }
-            self.inner.download(url, writer)
-        }
-    }
-
     // Simulate the project changing between demand discovery and application.
-    struct RefreshingClient<F> {
-        inner: ScriptedClient,
-        on_refresh: F,
-    }
-
-    impl<F: Fn() -> anyhow::Result<()>> ResourceHttpClient for RefreshingClient<F> {
-        fn get_text(&self, url: &str) -> resources::Result<String> {
-            (self.on_refresh)().expect("change Project during manifest refresh");
-            self.inner.get_text(url)
-        }
-
-        fn download(&self, url: &str, writer: &mut dyn Write) -> resources::Result<()> {
-            self.inner.download(url, writer)
-        }
-    }
-
     fn refreshing_catalog(
         manifest: String,
         on_refresh: impl Fn() -> anyhow::Result<()> + Send + Sync + 'static,
     ) -> Result<RuntimeCatalog, DaemonError> {
         RuntimeCatalog::new(
             OFFLINE_TEST_MANIFEST_URL,
-            RefreshingClient {
-                inner: ScriptedClient::serving(manifest, []),
-                on_refresh,
+            ObservedClient {
+                client: ScriptedClient::serving(manifest, []),
+                before: move |request: Request<'_>| {
+                    if let Request::Text = request {
+                        on_refresh().expect("change Project during manifest refresh");
+                    }
+                },
             },
         )
     }

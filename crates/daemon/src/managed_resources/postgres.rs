@@ -179,7 +179,7 @@ impl ManagedResourceRuntimeAdapter for PostgresRuntimeAdapter {
         "postgres"
     }
 
-    fn artifact_adapter(&self) -> Result<resources::RuntimeArtifactAdapter, DaemonError> {
+    fn artifact_adapter(&self) -> Result<resources::ResourceAdapter, DaemonError> {
         resources::postgres_adapter(self.target_platform).map_err(Into::into)
     }
 

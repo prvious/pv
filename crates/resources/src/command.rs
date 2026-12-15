@@ -116,7 +116,7 @@ pub enum ResolvedInstall<'adapter> {
         frankenphp: Box<ManagedResourceInstallArtifact>,
     },
     Artifact {
-        adapter: &'adapter dyn ResourceAdapter,
+        adapter: &'adapter ResourceAdapter,
         resolved: ManagedResourceInstallArtifact,
     },
 }
@@ -311,7 +311,7 @@ impl ManagedResourceCommands {
 
     pub fn resolve_install_artifact(
         &self,
-        adapter: &(impl ResourceAdapter + ?Sized),
+        adapter: &ResourceAdapter,
         track: TrackName,
         refresh: &ArtifactManifestRefresh,
     ) -> ManagedResourceCommandResult<ManagedResourceInstallArtifact> {
@@ -343,7 +343,7 @@ impl ManagedResourceCommands {
 
     fn resolve_selected_artifact(
         &self,
-        adapter: &(impl ResourceAdapter + ?Sized),
+        adapter: &ResourceAdapter,
         selection: ManifestSelection<'_>,
         manifest_source: &ArtifactManifestSource,
     ) -> ManagedResourceCommandResult<ManagedResourceInstallArtifact> {
@@ -364,7 +364,7 @@ impl ManagedResourceCommands {
 
     pub fn install_resolved_artifact(
         &self,
-        adapter: &(impl ResourceAdapter + ?Sized),
+        adapter: &ResourceAdapter,
         resolved: ManagedResourceInstallArtifact,
         download: Option<&ArtifactDownload>,
         progress: &impl DownloadProgress,
@@ -428,7 +428,7 @@ impl ManagedResourceCommands {
 
     pub fn install(
         &self,
-        adapter: &(impl ResourceAdapter + ?Sized),
+        adapter: &ResourceAdapter,
         selector: TrackSelector,
         client: &dyn ResourceHttpClient,
     ) -> ManagedResourceCommandResult<ManagedResourceInstall> {
@@ -437,7 +437,7 @@ impl ManagedResourceCommands {
 
     pub fn install_with_progress(
         &self,
-        adapter: &(impl ResourceAdapter + ?Sized),
+        adapter: &ResourceAdapter,
         selector: TrackSelector,
         client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
@@ -482,7 +482,7 @@ impl ManagedResourceCommands {
 
     fn install_track(
         &self,
-        adapter: &(impl ResourceAdapter + ?Sized),
+        adapter: &ResourceAdapter,
         track: TrackName,
         refresh: &ArtifactManifestRefresh,
         client: &dyn ResourceHttpClient,
@@ -529,7 +529,7 @@ impl ManagedResourceCommands {
 
     fn prepare_selected_install(
         &self,
-        adapter: &(impl ResourceAdapter + ?Sized),
+        adapter: &ResourceAdapter,
         selection: ManifestSelection<'_>,
         context: ArtifactInstallContext<'_>,
     ) -> ManagedResourceCommandResult<ManagedResourceInstall> {
@@ -547,7 +547,7 @@ impl ManagedResourceCommands {
 
     fn install_prefetched_artifact(
         &self,
-        adapter: &(impl ResourceAdapter + ?Sized),
+        adapter: &ResourceAdapter,
         resolved: ManagedResourceInstallArtifact,
         download: Option<&ArtifactDownload>,
         progress: &impl DownloadProgress,
@@ -567,7 +567,7 @@ impl ManagedResourceCommands {
 
     fn prepare_artifact(
         &self,
-        adapter: &(impl ResourceAdapter + ?Sized),
+        adapter: &ResourceAdapter,
         artifact: &ManifestArtifact,
         revoked_latest: Option<ManagedResourceUpdateRevocation>,
         manifest_source: &ArtifactManifestSource,
@@ -638,8 +638,8 @@ impl ManagedResourceCommands {
 
     fn prepare_php_pair(
         &self,
-        php: &impl ResourceAdapter,
-        frankenphp: &impl ResourceAdapter,
+        php: &ResourceAdapter,
+        frankenphp: &ResourceAdapter,
         (php_selection, frankenphp_selection): (ManifestSelection<'_>, ManifestSelection<'_>),
         context: ArtifactInstallContext<'_>,
     ) -> ManagedResourceCommandResult<PhpPairInstall> {
@@ -708,7 +708,7 @@ impl ManagedResourceCommands {
 
     pub fn update(
         &self,
-        adapter: &(impl ResourceAdapter + ?Sized),
+        adapter: &ResourceAdapter,
         client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
     ) -> ManagedResourceCommandResult<ManagedResourceUpdate> {
@@ -720,7 +720,7 @@ impl ManagedResourceCommands {
 
     fn update_tracks(
         &self,
-        adapter: &(impl ResourceAdapter + ?Sized),
+        adapter: &ResourceAdapter,
         installed_tracks: Vec<ManagedResourceTrack>,
         client: &dyn ResourceHttpClient,
         progress: &impl DownloadProgress,
@@ -875,7 +875,7 @@ impl ManagedResourceCommands {
 
     pub fn update_all_installed(
         &self,
-        resource_adapters: &[&dyn ResourceAdapter],
+        resource_adapters: &[ResourceAdapter],
         refresh: &ArtifactManifestRefresh,
         client: &(impl ResourceHttpClient + Sync + ?Sized),
         progress: &(impl DownloadProgress + Sync),
@@ -936,8 +936,8 @@ impl ManagedResourceCommands {
         let composer_track = composer_track()?;
         let composer_track = &composer_track;
         let composer_name = composer.resource_name();
-        let artifact_updates = std::iter::once(&composer as &dyn ResourceAdapter)
-            .chain(resource_adapters.iter().copied())
+        let artifact_updates = std::iter::once(&composer)
+            .chain(resource_adapters)
             .flat_map(|adapter| {
                 installed_tracks.iter().filter_map(move |installed| {
                     let resource = installed.resource_name();
@@ -1707,7 +1707,7 @@ fn update_revocation_from_artifact(
 
 fn validate_resolved_install_artifact(
     commands: &ManagedResourceCommands,
-    adapter: &(impl ResourceAdapter + ?Sized),
+    adapter: &ResourceAdapter,
     resolved: &ManagedResourceInstallArtifact,
 ) -> ManagedResourceCommandResult<()> {
     registry::resolve_canonical(adapter.resource_name().as_str())?;
@@ -1739,7 +1739,7 @@ fn missing_download(artifact: &ManifestArtifact) -> ResourcesError {
 
 fn validate_prefetched_install(
     commands: &ManagedResourceCommands,
-    adapter: &(impl ResourceAdapter + ?Sized),
+    adapter: &ResourceAdapter,
     resolved: &ManagedResourceInstallArtifact,
     download: Option<&ArtifactDownload>,
 ) -> ManagedResourceCommandResult<()> {

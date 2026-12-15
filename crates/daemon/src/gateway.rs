@@ -14,8 +14,7 @@ use platform::clock::{self, Deadline, Limit};
 use platform::loopback_tcp_port_available;
 use platform::{CommandGroup, GatewayListenerSource, GroupCommand};
 use resources::{
-    ManagedResourceCommandError, ResourceAdapter, caddy_adapter, frankenphp_adapter,
-    read_php_extension_metadata,
+    ManagedResourceCommandError, caddy_adapter, frankenphp_adapter, read_php_extension_metadata,
 };
 use rustix::process::Pid;
 #[cfg(target_os = "macos")]

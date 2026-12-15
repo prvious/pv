@@ -84,7 +84,7 @@ impl ManagedResourceRuntimeContext {
     fn process_spec(
         &self,
         paths: &PvPaths,
-        artifact: &resources::RuntimeArtifactAdapter,
+        artifact: &ResourceAdapter,
         config_path: Utf8PathBuf,
         arguments: Vec<String>,
     ) -> ProcessSpec {
@@ -142,7 +142,7 @@ impl From<ReadinessCheck> for ManagedResourceReadiness {
 pub(crate) trait ManagedResourceRuntimeAdapter: Send + Sync {
     fn resource_name(&self) -> &'static str;
 
-    fn artifact_adapter(&self) -> Result<resources::RuntimeArtifactAdapter, DaemonError>;
+    fn artifact_adapter(&self) -> Result<ResourceAdapter, DaemonError>;
 
     /// Named ports and their preferred numbers, in order of assignment.
     fn port_specs(&self) -> &[(&str, u16)];
@@ -357,7 +357,7 @@ impl RuntimeCatalog {
         adapter.readiness(&context).map(Some)
     }
 
-    fn artifact_adapters(&self) -> Result<Vec<resources::RuntimeArtifactAdapter>, DaemonError> {
+    fn artifact_adapters(&self) -> Result<Vec<ResourceAdapter>, DaemonError> {
         self.adapters
             .values()
             .map(|adapter| adapter.artifact_adapter())
@@ -739,13 +739,9 @@ pub(crate) async fn update_installed_with_progress(
     tokio::task::spawn_blocking(move || {
         let installed_count = commands.list(None)?.len();
         let artifact_adapters = artifact_adapters?;
-        let resource_adapters = artifact_adapters
-            .iter()
-            .map(|adapter| adapter as &dyn resources::ResourceAdapter)
-            .collect::<Vec<_>>();
         let snapshot = progress.latest_manifest_snapshot(&commands, client.as_ref())?;
         let update_result = commands.update_all_installed(
-            &resource_adapters,
+            &artifact_adapters,
             &snapshot,
             client.as_ref(),
             &progress,
@@ -768,9 +764,7 @@ pub(crate) async fn update_installed_with_progress(
     .await?
 }
 
-fn update_artifact_adapters(
-    catalog: &RuntimeCatalog,
-) -> Result<Vec<resources::RuntimeArtifactAdapter>, DaemonError> {
+fn update_artifact_adapters(catalog: &RuntimeCatalog) -> Result<Vec<ResourceAdapter>, DaemonError> {
     let mut artifact_adapters = catalog.artifact_adapters()?;
     artifact_adapters.push(resources::caddy_adapter()?);
 
@@ -976,7 +970,7 @@ enum DesiredResourceInstall {
         track: String,
     },
     Runtime {
-        adapter: resources::RuntimeArtifactAdapter,
+        adapter: ResourceAdapter,
         requested: ResourceTrack,
     },
 }

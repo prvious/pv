@@ -38,20 +38,17 @@ use pv_fake::{
 };
 use regex::escape;
 use resources::testing::{ScriptedClient, manifest_with_resources as manifest};
-use resources::{
-    ManagedResourceCommandError, ResourceAdapter, ResourcesError, RuntimeArtifactAdapter,
-    TargetPlatform,
-};
+use resources::{ManagedResourceCommandError, ResourceAdapter, ResourcesError, TargetPlatform};
 use rusqlite::{Connection, TransactionBehavior};
 use serde::Deserialize;
 
 use sqlx::postgres::PgPool;
 use state::testing::test_home;
 use state::{
-    Database, EnvContextValues, JobDiagnosticSubject, JobStatus, ManagedResourceDesiredState,
-    PortOwner, ProjectEnvObservedStatus, ProjectRecord, PvPaths, ResourceAllocationInput,
-    ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack, RuntimeObservedStatus,
-    RuntimeSubject, StateError,
+    Database, EnvContextValues, JobDiagnosticSubject, JobRecord, JobStatus,
+    ManagedResourceDesiredState, PortOwner, ProjectEnvObservedStatus, ProjectRecord, PvPaths,
+    ResourceAllocationInput, ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack,
+    RuntimeObservedStatus, RuntimeSubject, StateError,
 };
 
 use tokio::net::UnixStream;
@@ -103,26 +100,22 @@ const EMPTY_ARTIFACT_MANIFEST: &str = r#"
 "#;
 
 const DEFAULT_CADDY: SetupDefault = setup_default("caddy", "2", "2.11.4-pv1", "bin/caddy");
-const DEFAULT_COMPOSER: SetupDefault = setup_default("composer", "2", "2.8.0-pv1", "composer.phar");
 const DEFAULT_FRANKENPHP: SetupDefault =
     setup_default("frankenphp", "8.5", "8.5.0-pv1", "bin/frankenphp");
-const DEFAULT_MAILPIT: SetupDefault = setup_default("mailpit", "1", "1.27.0-pv1", "bin/mailpit");
 const DEFAULT_MYSQL: SetupDefault = setup_default("mysql", "8.4", "8.4.0-pv1", "bin/mysqld");
 const DEFAULT_PHP: SetupDefault = setup_default("php", "8.5", "8.5.0-pv1", "bin/php");
-const DEFAULT_POSTGRES: SetupDefault = setup_default("postgres", "18", "18.0-pv1", "bin/postgres");
 const DEFAULT_REDIS: SetupDefault = setup_default("redis", "8.8", "8.8.0-pv1", "bin/redis-server");
-const DEFAULT_RUSTFS: SetupDefault = setup_default("rustfs", "1", "1.0.0-pv1", "bin/rustfs");
 
 const SETUP_DEFAULTS: [SetupDefault; 9] = [
     DEFAULT_CADDY,
-    DEFAULT_COMPOSER,
+    setup_default("composer", "2", "2.8.0-pv1", "composer.phar"),
     DEFAULT_FRANKENPHP,
-    DEFAULT_MAILPIT,
+    setup_default("mailpit", "1", "1.27.0-pv1", "bin/mailpit"),
     DEFAULT_MYSQL,
     DEFAULT_PHP,
-    DEFAULT_POSTGRES,
+    setup_default("postgres", "18", "18.0-pv1", "bin/postgres"),
     DEFAULT_REDIS,
-    DEFAULT_RUSTFS,
+    setup_default("rustfs", "1", "1.0.0-pv1", "bin/rustfs"),
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -1263,7 +1256,7 @@ async fn targeted_resource_reconciliation_preserves_other_tracks_and_stops_final
         "mailpit",
         FAKE_MAILPIT_TRACK,
         &catalog,
-        crate::jobs::DaemonDownloadProgress::default(),
+        DaemonDownloadProgress::default(),
     )
     .await?;
     assert_eq!(
@@ -1284,7 +1277,7 @@ async fn targeted_resource_reconciliation_preserves_other_tracks_and_stops_final
         "mailpit",
         FAKE_MAILPIT_TRACK,
         &catalog,
-        crate::jobs::DaemonDownloadProgress::default(),
+        DaemonDownloadProgress::default(),
     )
     .await?;
     assert_eq!(
@@ -1301,7 +1294,7 @@ async fn targeted_resource_reconciliation_preserves_other_tracks_and_stops_final
         "mailpit",
         FAKE_MAILPIT_TRACK,
         &catalog,
-        crate::jobs::DaemonDownloadProgress::default(),
+        DaemonDownloadProgress::default(),
     )
     .await?;
     assert_eq!(
@@ -1322,7 +1315,7 @@ async fn targeted_resource_reconciliation_preserves_other_tracks_and_stops_final
         "mailpit",
         FAKE_MAILPIT_NEXT_TRACK,
         &catalog,
-        crate::jobs::DaemonDownloadProgress::default(),
+        DaemonDownloadProgress::default(),
     )
     .await?;
 
@@ -1491,7 +1484,7 @@ async fn targeted_resource_reconciliation_isolates_project_allocation_failures()
         "mysql",
         FAKE_SQL_TRACK,
         &catalog,
-        crate::jobs::DaemonDownloadProgress::default(),
+        DaemonDownloadProgress::default(),
     )
     .await?;
 
@@ -1600,12 +1593,9 @@ async fn system_reconciliation_installs_desired_setup_defaults_without_starting_
     let (tempdir, paths) = test_home()?;
 
     seed_setup_default_cached_fixture(&paths, tempdir.path(), &SETUP_DEFAULTS)?;
-    let mut database = Database::open(&paths)?;
     let setup_default_tracks = SETUP_DEFAULTS.map(SetupDefault::key);
-    record_desired_setup_tracks(&mut database, &setup_default_tracks)?;
-    let catalog = offline_catalog()?;
-
-    reconcile_system_resources(&paths, &catalog).await?;
+    let database = desired_setup_tracks(&paths, &setup_default_tracks)?;
+    reconcile_system_resources(&paths, &offline_catalog()?).await?;
 
     for fixture in SETUP_DEFAULTS {
         assert_default_install(&database, fixture.key(), Some(fixture.artifact_version))?;
@@ -1621,11 +1611,7 @@ async fn system_reconciliation_installs_desired_setup_defaults_without_starting_
 fn system_setup_default_downloads_are_parallel_and_bounded_at_four() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let (manifest, archives) = remote_setup_default_fixtures(tempdir.path(), &SETUP_DEFAULTS)?;
-    let mut database = Database::open(&paths)?;
-    record_desired_setup_tracks(&mut database, &SETUP_DEFAULTS.map(SetupDefault::key))?;
-    let catalog = RuntimeCatalog::production()?;
-    let installs = super::missing_desired_resource_installs(&database, &catalog, &BTreeSet::new())?;
-    drop(database);
+    let (catalog, installs) = setup_plan(&paths, &SETUP_DEFAULTS.map(SetupDefault::key))?;
 
     let (started, downloads) = mpsc::channel();
     let client = Arc::new(GatedArtifactClient {
@@ -1641,7 +1627,7 @@ fn system_setup_default_downloads_are_parallel_and_bounded_at_four() -> Result<(
             commands,
             http_client.as_ref(),
             installs,
-            crate::jobs::DaemonDownloadProgress::default(),
+            DaemonDownloadProgress::default(),
         )
     });
 
@@ -1696,12 +1682,7 @@ fn setup_default_download_failures_follow_original_plan_order() -> Result<()> {
         DEFAULT_REDIS,
     ];
     let (manifest, _archives) = remote_setup_default_fixtures(tempdir.path(), &fixtures)?;
-    let mut database = Database::open(&paths)?;
-    record_desired_setup_tracks(&mut database, &fixtures.map(SetupDefault::key))?;
-    let mut catalog = RuntimeCatalog::production()?;
-    catalog.install_options.manifest_url = TEST_ARTIFACT_MANIFEST_URL.to_owned();
-    let installs = super::missing_desired_resource_installs(&database, &catalog, &BTreeSet::new())?;
-    drop(database);
+    let (catalog, installs) = setup_plan(&paths, &fixtures.map(SetupDefault::key))?;
     let mut client = ScriptedClient::default().with_text(&manifest);
     for _ in &fixtures {
         client = client.with_download_status(404);
@@ -1744,63 +1725,39 @@ fn setup_default_download_failures_follow_original_plan_order() -> Result<()> {
 }
 
 #[test]
-fn failure_only_setup_plan_does_not_fetch_manifest() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    let mut database = Database::open(&paths)?;
-    record_desired_setup_tracks(&mut database, &[("unsupported", "1")])?;
-    let catalog = RuntimeCatalog::production()?;
-    let installs = super::missing_desired_resource_installs(&database, &catalog, &BTreeSet::new())?;
-    drop(database);
-    let client = ScriptedClient::default();
-    let result = super::install_missing_desired_resource_tracks_blocking(
-        catalog.commands(paths),
-        &client,
-        installs,
-        crate::jobs::DaemonDownloadProgress::default(),
-    );
+fn setup_plan_keeps_unsupported_tracks_and_only_fetches_a_manifest_for_supported_ones() -> Result<()>
+{
+    let run = |tracks: &[(&str, &str)], requests| -> Result<DaemonError> {
+        let (_tempdir, paths) = test_home()?;
+        let (catalog, installs) = setup_plan(&paths, tracks)?;
+        let client = ScriptedClient::default();
+        let error = super::install_missing_desired_resource_tracks_blocking(
+            catalog.commands(paths),
+            &client,
+            installs,
+            DaemonDownloadProgress::default(),
+        )
+        .unwrap_err();
+        assert_eq!(client.text_request_count(), requests);
+        assert_eq!(client.byte_request_count(), 0);
+        Ok(error)
+    };
 
+    let unsupported = ("unsupported", "1");
     assert!(matches!(
-        result,
-        Err(DaemonError::UnsupportedManagedResourceRuntime { resource })
-            if resource == "unsupported"
+        run(&[unsupported], 0)?,
+        DaemonError::UnsupportedManagedResourceRuntime { resource } if resource == "unsupported"
     ));
-    assert_eq!(client.text_request_count(), 0);
-
-    Ok(())
-}
-
-#[test]
-fn manifest_failure_does_not_hide_existing_setup_plan_failure() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    let mut database = Database::open(&paths)?;
-    record_desired_setup_tracks(&mut database, &[("unsupported", "1"), DEFAULT_REDIS.key()])?;
-    let catalog = RuntimeCatalog::production()?;
-    let installs = super::missing_desired_resource_installs(&database, &catalog, &BTreeSet::new())?;
-    drop(database);
-    let result = super::install_missing_desired_resource_tracks_blocking(
-        catalog.commands(paths),
-        &ScriptedClient::default(),
-        installs,
-        crate::jobs::DaemonDownloadProgress::default(),
-    );
-    let Err(DaemonError::ManagedResourceDefaultInstallFailures { failures }) = result else {
+    let DaemonError::ManagedResourceDefaultInstallFailures { failures } =
+        run(&[unsupported, DEFAULT_REDIS.key()], 1)?
+    else {
         bail!("expected existing and manifest failures to be aggregated");
     };
-    let failure_labels = failures
+    let labels = failures
         .iter()
-        .map(|failure| {
-            failure
-                .split_once(':')
-                .map_or(failure.as_str(), |(label, _message)| label)
-        })
+        .map(|failure| failure.split(':').next().unwrap())
         .collect::<Vec<_>>();
-
-    assert_debug_snapshot!(failure_labels, @r###"
-    [
-        "unsupported 1",
-        "artifact manifest",
-    ]
-    "###);
+    assert_eq!(labels, ["unsupported 1", "artifact manifest"]);
 
     Ok(())
 }
@@ -1811,9 +1768,7 @@ async fn system_reconciliation_upserts_and_installs_caddy_for_existing_state() -
 
     seed_setup_default_cached_fixture(&paths, tempdir.path(), &[DEFAULT_CADDY])?;
     let database = Database::open(&paths)?;
-    let catalog = offline_catalog()?;
-
-    reconcile_system_resources(&paths, &catalog).await?;
+    reconcile_system_resources(&paths, &offline_catalog()?).await?;
 
     assert_default_install(
         &database,
@@ -1825,42 +1780,41 @@ async fn system_reconciliation_upserts_and_installs_caddy_for_existing_state() -
     Ok(())
 }
 
+async fn failed_setup_job(paths: &PvPaths) -> Result<(Database, JobRecord, DaemonError)> {
+    let error = crate::jobs::run_background_reconciliation_job(
+        paths.clone(),
+        &test_gateway_listeners()?,
+        ReconciliationQueue::new(),
+        ReconciliationScope::System,
+        &offline_catalog()?,
+    )
+    .await
+    .unwrap_err();
+    let database = Database::open(paths)?;
+    let job = database
+        .recent_jobs()?
+        .into_iter()
+        .find(|job| job.scope == "system")
+        .context("missing system reconciliation job")?;
+    assert_eq!(job.status, JobStatus::Failed);
+    assert_eq!(job.error.as_deref(), Some(error.to_string().as_str()));
+    Ok((database, job, error))
+}
+
 #[tokio::test]
 async fn system_reconciliation_job_records_missing_gateway_when_caddy_install_fails() -> Result<()>
 {
-    let gateway_listeners = test_gateway_listeners()?;
     let (tempdir, paths) = test_home()?;
-
     seed_setup_default_cached_fixture(&paths, tempdir.path(), &[])?;
-
-    let catalog = offline_catalog()?;
-    let result = crate::jobs::run_background_reconciliation_job(
-        paths.clone(),
-        &gateway_listeners,
-        ReconciliationQueue::new(),
-        ReconciliationScope::System,
-        &catalog,
-    )
-    .await;
-    let Err(DaemonError::ManagedResourceDefaultInstallFailures { failures }) = result else {
-        bail!("expected missing Caddy installation to fail system reconciliation job: {result:#?}");
+    let (database, job, error) = failed_setup_job(&paths).await?;
+    let DaemonError::ManagedResourceDefaultInstallFailures { failures } = error else {
+        bail!("expected missing Caddy installation to fail system reconciliation job: {error:#?}");
     };
     assert_debug_snapshot!(failures, @r#"
     [
         "caddy 2: Managed Resource command failed: artifact manifest does not include Managed Resource `caddy`",
     ]
     "#);
-    let error_message = DaemonError::ManagedResourceDefaultInstallFailures { failures }.to_string();
-
-    let database = Database::open(&paths)?;
-    let job = database
-        .recent_jobs()?
-        .into_iter()
-        .find(|job| job.scope == "system")
-        .ok_or_else(|| anyhow::anyhow!("missing system reconciliation job"))?;
-    assert_eq!(job.status, JobStatus::Failed);
-    assert_eq!(job.error.as_deref(), Some(error_message.as_str()));
-
     assert_default_install(&database, DEFAULT_CADDY.key(), None)?;
     let states = database.runtime_observed_states()?;
     assert!(
@@ -1889,12 +1843,9 @@ async fn system_reconciliation_rejects_incomplete_php_default_pair_without_parti
     let (tempdir, paths) = test_home()?;
 
     seed_setup_default_cached_fixture(&paths, tempdir.path(), &[DEFAULT_CADDY, DEFAULT_PHP])?;
-    let mut database = Database::open(&paths)?;
     let pair = [DEFAULT_FRANKENPHP.key(), DEFAULT_PHP.key()];
-    record_desired_setup_tracks(&mut database, &pair)?;
-    let catalog = offline_catalog()?;
-
-    let result = reconcile_system_resources(&paths, &catalog).await;
+    let database = desired_setup_tracks(&paths, &pair)?;
+    let result = reconcile_system_resources(&paths, &offline_catalog()?).await;
     let Err(DaemonError::ManagedResourceCommand(ManagedResourceCommandError::Resources(
         ResourcesError::ResourceNotInManifest { resource },
     ))) = result
@@ -1914,26 +1865,14 @@ async fn system_reconciliation_rejects_incomplete_php_default_pair_without_parti
 #[tokio::test]
 async fn system_reconciliation_job_fails_unsupported_manifest_track_without_partial_install()
 -> Result<()> {
-    let gateway_listeners = test_gateway_listeners()?;
     let (tempdir, paths) = test_home()?;
     let unsupported_track = "9.9";
-
     seed_setup_default_cached_fixture(&paths, tempdir.path(), &[DEFAULT_CADDY, DEFAULT_MYSQL])?;
-    let mut database = Database::open(&paths)?;
-    record_desired_setup_tracks(&mut database, &[("mysql", unsupported_track)])?;
-    drop(database);
+    desired_setup_tracks(&paths, &[("mysql", unsupported_track)])?;
 
-    let catalog = offline_catalog()?;
-    let result = crate::jobs::run_background_reconciliation_job(
-        paths.clone(),
-        &gateway_listeners,
-        ReconciliationQueue::new(),
-        ReconciliationScope::System,
-        &catalog,
-    )
-    .await;
-    let Err(DaemonError::SystemReconciliationFailures { failures }) = result else {
-        bail!("expected install and Gateway fixture failures: {result:#?}");
+    let (database, _job, error) = failed_setup_job(&paths).await?;
+    let DaemonError::SystemReconciliationFailures { failures } = error else {
+        bail!("expected install and Gateway fixture failures: {error:#?}");
     };
     let [
         DaemonError::ManagedResourceDefaultInstallFailures { failures: pending },
@@ -1947,17 +1886,6 @@ async fn system_reconciliation_job_fails_unsupported_manifest_track_without_part
         "mysql 9.9: Managed Resource command failed: artifact manifest resource `mysql` has no track `9.9`",
     ]
     "#);
-    let error_message = DaemonError::SystemReconciliationFailures { failures }.to_string();
-
-    let database = Database::open(&paths)?;
-    let job = database
-        .recent_jobs()?
-        .into_iter()
-        .find(|job| job.scope == "system")
-        .ok_or_else(|| anyhow::anyhow!("missing system reconciliation job"))?;
-
-    assert_eq!(job.status, JobStatus::Failed);
-    assert_eq!(job.error.as_deref(), Some(error_message.as_str()));
     assert_default_install(&database, ("mysql", unsupported_track), None)
 }
 
@@ -1972,16 +1900,13 @@ async fn system_reconciliation_continues_independent_setup_defaults_after_failur
         tempdir.path(),
         &[DEFAULT_CADDY, DEFAULT_MYSQL, DEFAULT_REDIS],
     )?;
-    let mut database = Database::open(&paths)?;
     let tracks = [
         ("mysql", missing_mysql_track),
         DEFAULT_REDIS.key(),
         ("unsupported", unsupported_track),
     ];
-    record_desired_setup_tracks(&mut database, &tracks)?;
-    let catalog = offline_catalog()?;
-
-    let result = reconcile_system_resources(&paths, &catalog).await;
+    let database = desired_setup_tracks(&paths, &tracks)?;
+    let result = reconcile_system_resources(&paths, &offline_catalog()?).await;
     let Err(DaemonError::ManagedResourceDefaultInstallFailures { failures }) = result else {
         bail!("expected multiple setup default install failures to be aggregated");
     };
@@ -3334,7 +3259,8 @@ async fn reconcile_system_resources(
     .await
 }
 
-fn record_desired_setup_tracks(database: &mut Database, tracks: &[(&str, &str)]) -> Result<()> {
+fn desired_setup_tracks(paths: &PvPaths, tracks: &[(&str, &str)]) -> Result<Database> {
+    let mut database = Database::open(paths)?;
     for (resource_name, track) in tracks {
         database.record_managed_resource_track_desired(
             resource_name,
@@ -3343,7 +3269,18 @@ fn record_desired_setup_tracks(database: &mut Database, tracks: &[(&str, &str)])
         )?;
     }
 
-    Ok(())
+    Ok(database)
+}
+
+fn setup_plan(
+    paths: &PvPaths,
+    tracks: &[(&str, &str)],
+) -> Result<(RuntimeCatalog, super::DesiredResourceInstallPlan)> {
+    let database = desired_setup_tracks(paths, tracks)?;
+    let mut catalog = RuntimeCatalog::production()?;
+    catalog.install_options.manifest_url = TEST_ARTIFACT_MANIFEST_URL.to_owned();
+    let installs = super::missing_desired_resource_installs(&database, &catalog, &BTreeSet::new())?;
+    Ok((catalog, installs))
 }
 
 fn offline_catalog() -> Result<RuntimeCatalog> {
@@ -3639,7 +3576,7 @@ impl ManagedResourceRuntimeAdapter for SqlFixture {
         "mysql"
     }
 
-    fn artifact_adapter(&self) -> Result<RuntimeArtifactAdapter, DaemonError> {
+    fn artifact_adapter(&self) -> Result<ResourceAdapter, DaemonError> {
         Ok(resources::mysql_adapter()?)
     }
 

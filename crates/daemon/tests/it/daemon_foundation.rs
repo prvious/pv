@@ -18,7 +18,7 @@ use platform::clock::{self, real};
 #[cfg(target_os = "macos")]
 use platform::{KeychainCertificate, KeychainTrustResult, PlatformError};
 use pv_fake::{EventKind, FakeSettings, InstalledFake, Pause, Persona, write_fixture};
-use resources::testing::ScriptedClient;
+use resources::testing::{ObservedClient, Request, ScriptedClient};
 use rusqlite::{Connection, params};
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::{Value, json};
@@ -32,12 +32,14 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener, UdpSocket as
 use std::process::Stdio;
 use std::str::FromStr;
 #[cfg(target_os = "macos")]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UdpSocket, UnixListener, UnixStream};
+use tokio::sync::mpsc::unbounded_channel;
 #[cfg(target_os = "linux")]
 use tokio::task::spawn_blocking;
 
@@ -663,46 +665,23 @@ async fn daemon_shutdown_joins_health_triggered_worker_recovery() -> Result<()> 
     Ok(())
 }
 
-struct BlockedStartupDownloadClient {
-    started: Arc<AtomicBool>,
-    release: Mutex<mpsc::Receiver<()>>,
-}
-
-impl resources::ResourceHttpClient for BlockedStartupDownloadClient {
-    fn get_text(&self, _url: &str) -> resources::Result<String> {
-        Ok(CADDY_ARTIFACT_MANIFEST.to_owned())
-    }
-
-    fn download(&self, url: &str, _writer: &mut dyn io::Write) -> resources::Result<()> {
-        self.started.store(true, Ordering::SeqCst);
-        self.release
-            .lock()
-            .map_err(|error| error.to_string())
-            .and_then(|receiver| {
-                receiver
-                    .recv_timeout(Duration::from_secs(10))
-                    .map_err(|error| error.to_string())
-            })
-            .map_err(|reason| resources::ResourcesError::HttpRequestFailed {
-                url: url.to_owned(),
-                reason,
-            })?;
-        Err(resources::ResourcesError::HttpStatusFailed {
-            url: url.to_owned(),
-            status_code: 404,
-        })
-    }
-}
-
 #[tokio::test]
 async fn daemon_shutdown_keeps_jobs_lock_until_blocking_install_finishes() -> Result<()> {
     let host = crate::host::test_host()?;
     let (_tempdir, paths) = test_home()?;
-    let started = Arc::new(AtomicBool::new(false));
-    let (release, blocked) = mpsc::channel();
-    let client = BlockedStartupDownloadClient {
-        started: Arc::clone(&started),
-        release: Mutex::new(blocked),
+    let (started, mut downloads) = unbounded_channel();
+    let client = ObservedClient {
+        client: ScriptedClient::serving(CADDY_ARTIFACT_MANIFEST.to_owned(), [])
+            .with_download_status(404),
+        before: move |request: Request<'_>| {
+            if let Request::Download(_) = request {
+                let (release, blocked) = mpsc::channel();
+                started.send(release).unwrap();
+                blocked
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("startup download was not released");
+            }
+        },
     };
     pv_fake::seed_dns_port(&paths)?;
     crate::file_events::wait_for_file_events_before_now().await?;
@@ -713,12 +692,9 @@ async fn daemon_shutdown_keeps_jobs_lock_until_blocking_install_finishes() -> Re
         client,
     )
     .await?;
-    real::timeout(Duration::from_secs(5), async {
-        while !started.load(Ordering::SeqCst) {
-            clock::poll(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
+    let release = real::timeout(Duration::from_secs(5), downloads.recv())
+        .await?
+        .expect("no startup download");
     let mut shutdown = Box::pin(daemon.shutdown());
     let early_shutdown = real::timeout(Duration::from_millis(100), &mut shutdown).await;
     let jobs_lock_held = matches!(

@@ -8,7 +8,7 @@ mod transport;
 mod update_check;
 
 pub use error::ProtocolError;
-pub use event::DaemonEvent;
+pub use event::{DaemonEvent, JobDownloadProgress};
 pub use request::{DaemonCommand, DaemonRequest};
 pub use response::{DaemonResponse, ResponseStatus};
 pub use transport::{DaemonTransport, transport, write_line};

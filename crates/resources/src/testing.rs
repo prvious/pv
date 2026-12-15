@@ -1,13 +1,61 @@
 //! Download and manifest fixtures shared by the resource, daemon and CLI suites.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io::Write;
+use std::io::{self, Write};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use flate2::{Compression, write::GzEncoder};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tar::{Builder, EntryType, Header};
 
 use crate::{ResourceHttpClient, ResourcesError, Result};
+
+/// Contents shared by the installer and release validator fixtures.
+pub enum TarEntry<'a> {
+    File(&'a str, u32, &'a [u8]),
+    UncheckedPath(&'a str, u32, &'a [u8]),
+    Directory(&'a str),
+    Link(EntryType, &'a str, &'a str),
+    Fifo(&'a str),
+}
+
+pub fn archive_bytes<'a>(entries: impl IntoIterator<Item = TarEntry<'a>>) -> io::Result<Vec<u8>> {
+    let mut tar = Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
+    for entry in entries {
+        let mut header = Header::new_gnu();
+        header.set_size(0);
+        match entry {
+            TarEntry::File(name, mode, bytes) => {
+                header.set_mode(mode);
+                header.set_size(bytes.len() as u64);
+                tar.append_data(&mut header, name, bytes)?;
+            }
+            TarEntry::UncheckedPath(name, mode, bytes) => {
+                // append_data would reject or normalize the path before PV sees it.
+                header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+                header.set_mode(mode);
+                header.set_size(bytes.len() as u64);
+                header.set_cksum();
+                tar.append(&header, bytes)?;
+            }
+            TarEntry::Link(kind, name, target) => {
+                header.set_entry_type(kind);
+                tar.append_link(&mut header, name, target)?;
+            }
+            TarEntry::Directory(name) => {
+                header.set_entry_type(EntryType::Directory);
+                header.set_mode(0o755);
+                tar.append_data(&mut header, name, io::empty())?;
+            }
+            TarEntry::Fifo(name) => {
+                header.set_entry_type(EntryType::Fifo);
+                tar.append_data(&mut header, name, io::empty())?;
+            }
+        }
+    }
+    tar.into_inner()?.finish()
+}
 
 /// Clones observe the same requests and consume the same queue.
 #[derive(Clone, Debug, Default)]
@@ -96,6 +144,28 @@ impl ScriptedClient {
 
     pub fn byte_request_count(&self) -> usize {
         self.responses().byte_requests
+    }
+}
+
+/// Inspect each request before the scripted response is consumed.
+pub struct ObservedClient<F> {
+    pub client: ScriptedClient,
+    pub before: F,
+}
+
+pub enum Request<'a> {
+    Text,
+    Download(&'a str),
+}
+
+impl<F: Fn(Request<'_>)> ResourceHttpClient for ObservedClient<F> {
+    fn get_text(&self, url: &str) -> Result<String> {
+        (self.before)(Request::Text);
+        self.client.get_text(url)
+    }
+    fn download(&self, url: &str, writer: &mut dyn Write) -> Result<()> {
+        (self.before)(Request::Download(url));
+        self.client.download(url, writer)
     }
 }
 

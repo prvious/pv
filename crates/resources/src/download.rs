@@ -45,18 +45,19 @@ pub struct ArtifactDownloader {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum DownloadProgressEvent<'artifact> {
-    Started {
-        artifact: &'artifact ManifestArtifact,
-    },
-    Advanced {
-        artifact: &'artifact ManifestArtifact,
-        downloaded_bytes: u64,
-    },
-    Finished {
-        artifact: &'artifact ManifestArtifact,
-        downloaded_bytes: u64,
-    },
+pub enum DownloadProgressEvent {
+    Started,
+    Advanced(u64),
+    Finished(u64),
+}
+
+impl DownloadProgressEvent {
+    pub fn downloaded_bytes(self) -> u64 {
+        match self {
+            Self::Started => 0,
+            Self::Advanced(bytes) | Self::Finished(bytes) => bytes,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -86,7 +87,7 @@ pub trait DownloadProgress {
     ///
     /// Cache hits emit no [`DownloadProgressEvent`] through this callback. Retried downloads emit a
     /// new [`DownloadProgressEvent::Started`] event for each attempt.
-    fn report(&self, event: DownloadProgressEvent<'_>);
+    fn report(&self, artifact: &ManifestArtifact, event: DownloadProgressEvent);
 
     /// Receives a synchronous event immediately before each overall manifest, download, or install
     /// operation.
@@ -104,7 +105,7 @@ pub trait DownloadProgress {
 pub struct NoDownloadProgress;
 
 impl DownloadProgress for NoDownloadProgress {
-    fn report(&self, _event: DownloadProgressEvent<'_>) {}
+    fn report(&self, _artifact: &ManifestArtifact, _event: DownloadProgressEvent) {}
 }
 
 impl ArtifactDownloader {
@@ -431,21 +432,15 @@ fn write_download(
     path: &Utf8Path,
     progress: &(impl DownloadProgress + ?Sized),
 ) -> Result<()> {
-    progress.report(DownloadProgressEvent::Started { artifact });
+    progress.report(artifact, DownloadProgressEvent::Started);
     let downloaded_bytes = write_atomically_with(path, |writer| {
         let stats = download_and_hash(client, artifact.url(), writer, |downloaded_bytes| {
-            progress.report(DownloadProgressEvent::Advanced {
-                artifact,
-                downloaded_bytes,
-            });
+            progress.report(artifact, DownloadProgressEvent::Advanced(downloaded_bytes));
         })?;
         verify_checksum(artifact, &stats.sha256)?;
         Ok(stats.size)
     })?;
-    progress.report(DownloadProgressEvent::Finished {
-        artifact,
-        downloaded_bytes,
-    });
+    progress.report(artifact, DownloadProgressEvent::Finished(downloaded_bytes));
 
     Ok(())
 }

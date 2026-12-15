@@ -52,7 +52,7 @@ mod update_tests {
 
     struct TestEnvironment {
         paths: PvPaths,
-        client: Box<dyn ResourceHttpClient>,
+        client: ScriptedClient,
         operations: RefCell<Vec<String>>,
         execs: RefCell<Vec<(PathBuf, Vec<String>)>>,
         launch_agent_unloaded: bool,
@@ -65,10 +65,10 @@ mod update_tests {
     }
 
     impl TestEnvironment {
-        fn new(paths: &PvPaths, client: impl ResourceHttpClient + 'static) -> Self {
+        fn new(paths: &PvPaths, client: ScriptedClient) -> Self {
             Self {
                 paths: paths.clone(),
-                client: Box::new(client),
+                client,
                 operations: RefCell::new(Vec::new()),
                 execs: RefCell::new(Vec::new()),
                 launch_agent_unloaded: false,
@@ -79,6 +79,11 @@ mod update_tests {
                 helper_installs: RefCell::default(),
                 terminal_width: Cell::new(None),
             }
+        }
+
+        fn assert_no_requests(&self) {
+            assert!(self.client.text_requests().is_empty());
+            assert_eq!(self.client.byte_request_count(), 0);
         }
 
         fn run_with_daemon(
@@ -251,7 +256,7 @@ mod update_tests {
         }
 
         fn resource_http_client(&self) -> Option<&dyn ResourceHttpClient> {
-            Some(self.client.as_ref())
+            Some(&self.client)
         }
 
         fn enable_daemon_registration(
@@ -511,10 +516,11 @@ mod update_tests {
     #[test]
     fn update_check_reports_missing_daemon_before_fetching_manifests() -> anyhow::Result<()> {
         let (_tempdir, paths) = test_home()?;
-        let environment = TestEnvironment::new(&paths, PanickingClient);
+        let environment = TestEnvironment::new(&paths, ScriptedClient::default());
 
         let output = run_pv(&["update", "--check"], &environment)?;
 
+        environment.assert_no_requests();
         assert_debug_snapshot!(output);
 
         Ok(())
@@ -936,7 +942,7 @@ mod update_tests {
             ),
         ] {
             let (_tempdir, paths, _) = installed_app()?;
-            let environment = TestEnvironment::new(&paths, PanickingClient);
+            let environment = TestEnvironment::new(&paths, ScriptedClient::default());
             let mut arguments = vec!["internal:update-managed-resources"];
             if terminal {
                 environment.terminal_width.set(Some(100));
@@ -951,6 +957,7 @@ mod update_tests {
             )?;
 
             assert!(environment.operations().is_empty(), "{name}");
+            environment.assert_no_requests();
             assert_update_snapshot(name, output);
         }
 
@@ -1006,7 +1013,7 @@ mod update_tests {
     #[test]
     fn update_commands_reject_held_locks_before_any_work() -> anyhow::Result<()> {
         let (_tempdir, paths) = update_home()?;
-        let environment = TestEnvironment::new(&paths, PanickingClient);
+        let environment = TestEnvironment::new(&paths, ScriptedClient::default());
 
         let update_lock = state::UpdateLock::acquire(&paths)?;
         let blocked = "update_lock_blocks_check_and_continuation";
@@ -1044,6 +1051,7 @@ mod update_tests {
         drop(jobs_lock);
 
         assert!(output.stderr.contains(paths.jobs_lock().as_str()));
+        environment.assert_no_requests();
         assert_update_snapshot(
             "update_rejects_concurrent_jobs_lock_before_fetching_manifest",
             output,
@@ -1432,7 +1440,7 @@ mod update_tests {
         for (name, active_version, prepare) in cases {
             let (_tempdir, paths) = update_home()?;
             let layout = prepare(&paths)?;
-            let environment = TestEnvironment::new(&paths, PanickingClient);
+            let environment = TestEnvironment::new(&paths, ScriptedClient::default());
 
             let output = run_pv(&["update"], &environment)?;
 
@@ -1441,28 +1449,11 @@ mod update_tests {
                 Some(active_version),
                 "{name}"
             );
+            environment.assert_no_requests();
             assert_update_snapshot(name, output);
         }
 
         Ok(())
-    }
-
-    struct PanickingClient;
-
-    impl ResourceHttpClient for PanickingClient {
-        fn get_text(&self, url: &str) -> resources::Result<String> {
-            Err(ResourcesError::HttpRequestFailed {
-                url: url.to_string(),
-                reason: "get_text should not be called when daemon is missing".to_string(),
-            })
-        }
-
-        fn download(&self, url: &str, _writer: &mut dyn Write) -> resources::Result<()> {
-            Err(ResourcesError::HttpRequestFailed {
-                url: url.to_string(),
-                reason: "download should not be called when daemon is missing".to_string(),
-            })
-        }
     }
 
     type Exchange = (DaemonCommand, String);

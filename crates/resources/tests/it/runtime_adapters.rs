@@ -1,8 +1,8 @@
 use anyhow::{Result, bail};
 use camino_tempfile::tempdir;
 use resources::{
-    ResourceAdapter, ResourcesError, TargetPlatform, composer_adapter, frankenphp_adapter,
-    mailpit_adapter, mysql_adapter, php_adapter, postgres_adapter, redis_adapter, rustfs_adapter,
+    ResourcesError, TargetPlatform, composer_adapter, frankenphp_adapter, mailpit_adapter,
+    mysql_adapter, php_adapter, postgres_adapter, redis_adapter, rustfs_adapter,
 };
 use state::fs::write_sensitive_file;
 

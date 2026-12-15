@@ -33,14 +33,7 @@ pub struct CompletedJob {
     pub summary: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct JobDownloadProgress {
-    pub resource: String,
-    pub track: String,
-    pub artifact_version: String,
-    pub downloaded_bytes: u64,
-    pub total_bytes: u64,
-}
+pub use protocol::JobDownloadProgress;
 
 pub trait JobEventHandler {
     fn job_accepted(&mut self, _job_id: &str) {}

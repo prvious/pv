@@ -3,15 +3,18 @@ use std::os::unix::fs::PermissionsExt;
 use anyhow::Result;
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
-use flate2::Compression;
-use flate2::write::GzEncoder;
+
 use insta::assert_debug_snapshot;
-use resources::testing::{FixtureArtifact, manifest_with_resources, single_track};
-use resources::{
-    ArtifactInstall, ArtifactInstaller, ArtifactManifest, ResourceAdapter, ResourcesError,
-    TargetPlatform, TrackName, redis_adapter,
+use resources::testing::{
+    FixtureArtifact,
+    TarEntry::{self, Fifo, File, Link, UncheckedPath},
+    archive_bytes, manifest_with_resources, single_track,
 };
-use tar::{Builder, EntryType, Header};
+use resources::{
+    ArtifactInstall, ArtifactInstaller, ArtifactManifest, ResourcesError, TargetPlatform,
+    TrackName, redis_adapter,
+};
+use tar::EntryType;
 
 fn install_archive(
     root: &Utf8Path,
@@ -41,12 +44,10 @@ fn install_archive(
 
 fn install_redis(root: &Utf8Path, version: &str) -> Result<ArtifactInstall> {
     let archive = root.join(format!("{version}.tar.gz"));
-    write_fixture_archive(
+    let path = format!("redis-{version}/bin/redis-server");
+    fs_err::write(
         &archive,
-        &[(
-            &format!("redis-{version}/bin/redis-server"),
-            b"redis executable",
-        )],
+        archive_bytes([File(&path, 0o755, b"redis executable")])?,
     )?;
     Ok(install_archive(root, version, &archive)?)
 }
@@ -80,9 +81,13 @@ fn artifact_installer_keeps_current_release_when_new_archive_fails_validation() 
     let root = tempdir.path();
     let first_install = install_redis(root, "7.2.5-pv1")?;
     let broken = root.join("redis-7.2.6.tar.gz");
-    write_fixture_archive(
+    fs_err::write(
         &broken,
-        &[("redis-7.2.6-pv1/README.md", b"missing redis-server")],
+        archive_bytes([File(
+            "redis-7.2.6-pv1/README.md",
+            0o755,
+            b"missing redis-server",
+        )])?,
     )?;
     let failed_install = install_archive(root, "7.2.6-pv1", &broken);
     assert_debug_snapshot!((
@@ -125,7 +130,8 @@ fn artifact_installer_rejects_unsafe_entries_and_invalid_roots() -> Result<()> {
     let outside = root.join("outside");
     fs_err::create_dir_all(&outside)?;
     let archive = root.join("redis.tar.gz");
-    let reject = |case: &str| {
+    let reject = |case: &str, entries: Vec<TarEntry<'_>>| -> Result<()> {
+        fs_err::write(&archive, archive_bytes(entries)?)?;
         let result = install_archive(root, "7.2.5-pv1", &archive);
         assert!(
             matches!(result, Err(ResourcesError::InvalidArtifactArchive { .. })),
@@ -136,41 +142,40 @@ fn artifact_installer_rejects_unsafe_entries_and_invalid_roots() -> Result<()> {
             !root.join("resources/redis/7.2/current").is_symlink(),
             "{case}"
         );
+        Ok(())
     };
-
-    write_symlink_escape_archive(&archive, "redis-7.2.5-pv1", &outside)?;
-    reject("symlink");
-    for kind in [EntryType::Link, EntryType::Fifo] {
-        write_link_archive(&archive, kind)?;
-        reject(&format!("{kind:?}"));
-    }
+    let executable = |name| File(name, 0o755, b"redis executable");
+    let server = "redis-7.2.5-pv1/bin/redis-server";
+    reject(
+        "symlink",
+        vec![
+            Link(EntryType::Symlink, "redis-7.2.5-pv1/bin", outside.as_str()),
+            executable(server),
+        ],
+    )?;
+    reject(
+        "hardlink",
+        vec![Link(
+            EntryType::Link,
+            "redis-7.2.6-pv1/bin/redis-server",
+            "target",
+        )],
+    )?;
+    reject("fifo", vec![Fifo("redis-7.2.7-pv1/pipe")])?;
     let absolute = outside.join("redis-server");
     for path in [
         "redis-7.2.5-pv1/../../outside/redis-server",
         absolute.as_str(),
     ] {
-        write_unchecked_path_archive(&archive, path, b"redis executable")?;
-        reject(path);
+        reject(path, vec![UncheckedPath(path, 0o755, b"redis executable")])?;
     }
-
-    let assert_rejected = |name: &str, entries: &[(&str, &[u8])]| -> Result<()> {
-        write_fixture_archive(&archive, entries)?;
-        reject(name);
-        Ok(())
-    };
-    assert_rejected("empty", &[])?;
-    assert_rejected(
-        "single-top-level-file",
-        &[("redis-server", b"redis executable")],
-    )?;
-    assert_rejected(
+    reject("empty", vec![])?;
+    reject("single-top-level-file", vec![executable("redis-server")])?;
+    reject(
         "multi-root",
-        &[
-            ("redis-7.2.5-pv1/bin/redis-server", b"redis executable"),
-            (
-                "redis-7.2.5-pv1-extra/bin/redis-server",
-                b"redis executable",
-            ),
+        vec![
+            executable(server),
+            executable("redis-7.2.5-pv1-extra/bin/redis-server"),
         ],
     )?;
 
@@ -244,95 +249,6 @@ fn sorted_file_names(path: &Utf8Path) -> Result<Vec<String>> {
     file_names.sort();
 
     Ok(file_names)
-}
-
-fn write_fixture_archive(path: &Utf8Path, entries: &[(&str, &[u8])]) -> Result<()> {
-    let file = fs_err::File::create(path)?;
-    let encoder = GzEncoder::new(file, Compression::default());
-    let mut builder = Builder::new(encoder);
-
-    for (path, content) in entries {
-        let mut header = Header::new_gnu();
-        header.set_size(content.len() as u64);
-        header.set_mode(0o755);
-        header.set_cksum();
-        builder.append_data(&mut header, path, *content)?;
-    }
-
-    let encoder = builder.into_inner()?;
-    encoder.finish()?;
-
-    Ok(())
-}
-
-fn write_unchecked_path_archive(path: &Utf8Path, entry_path: &str, content: &[u8]) -> Result<()> {
-    let file = fs_err::File::create(path)?;
-    let encoder = GzEncoder::new(file, Compression::default());
-    let mut builder = Builder::new(encoder);
-    let mut header = Header::new_gnu();
-    let entry_path = entry_path.as_bytes();
-
-    header.as_mut_bytes()[..entry_path.len()].copy_from_slice(entry_path);
-    header.set_size(content.len() as u64);
-    header.set_mode(0o755);
-    header.set_cksum();
-    builder.append(&header, content)?;
-
-    let encoder = builder.into_inner()?;
-    encoder.finish()?;
-
-    Ok(())
-}
-
-fn write_symlink_escape_archive(
-    path: &Utf8Path,
-    root: &str,
-    external_dir: &Utf8Path,
-) -> Result<()> {
-    let file = fs_err::File::create(path)?;
-    let encoder = GzEncoder::new(file, Compression::default());
-    let mut builder = Builder::new(encoder);
-    let mut header = Header::new_gnu();
-    header.set_size(0);
-    header.set_entry_type(EntryType::Symlink);
-    header.set_cksum();
-    builder.append_link(&mut header, format!("{root}/bin"), external_dir)?;
-
-    let mut header = Header::new_gnu();
-    header.set_size(b"redis executable".len() as u64);
-    header.set_mode(0o755);
-    header.set_cksum();
-    builder.append_data(
-        &mut header,
-        format!("{root}/bin/redis-server"),
-        b"redis executable" as &[u8],
-    )?;
-
-    let encoder = builder.into_inner()?;
-    encoder.finish()?;
-
-    Ok(())
-}
-
-fn write_link_archive(path: &Utf8Path, entry_type: EntryType) -> Result<()> {
-    let file = fs_err::File::create(path)?;
-    let encoder = GzEncoder::new(file, Compression::default());
-    let mut builder = Builder::new(encoder);
-    let mut header = Header::new_gnu();
-    header.set_size(0);
-    header.set_entry_type(entry_type);
-    header.set_cksum();
-
-    if entry_type.is_hard_link() {
-        builder.append_link(&mut header, "redis-7.2.6-pv1/bin/redis-server", "target")?;
-    } else {
-        builder.append_data(&mut header, "redis-7.2.7-pv1/pipe", &[] as &[u8])?;
-    }
-
-    let encoder = builder.into_inner()?;
-    encoder.finish()?;
-
-    Ok(())
 }
 
 fn set_dir_mode(path: &Utf8Path, mode: u32) -> Result<()> {

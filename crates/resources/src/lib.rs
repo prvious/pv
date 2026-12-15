@@ -42,7 +42,7 @@ pub use http::{ResourceHttpClient, UreqResourceHttpClient};
 pub use identity::{
     ArtifactVersion, PublishedAt, PvVersion, ResourceName, Sha256Digest, TrackName, TrackSelector,
 };
-pub use install::{ArtifactInstall, ArtifactInstaller, ResourceAdapter};
+pub use install::{ArtifactInstall, ArtifactInstaller};
 pub use manifest::{
     ArtifactManifest, ManifestArtifact, ManifestArtifactMetadata, ManifestSelection,
     RevocationState,
@@ -61,6 +61,6 @@ pub use platform::{ArtifactPlatform, TargetPlatform};
 pub use postgres_config::{ensure_postgres_user_config, postgres_user_config};
 pub use registry::ResourceDescriptor;
 pub use runtime::{
-    RuntimeArtifactAdapter, caddy_adapter, composer_adapter, frankenphp_adapter, mailpit_adapter,
+    ResourceAdapter, caddy_adapter, composer_adapter, frankenphp_adapter, mailpit_adapter,
     mysql_adapter, php_adapter, postgres_adapter, redis_adapter, rustfs_adapter,
 };

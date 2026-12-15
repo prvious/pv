@@ -2,18 +2,16 @@ use crate::{StdCommand, assert_command_success, sha256, write_executable, write_
 use anyhow::Result;
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
-use flate2::Compression;
-use flate2::write::GzEncoder;
 use insta::{assert_debug_snapshot, assert_snapshot};
 use platform::clock;
 use pv_release::ReleaseError;
 use pv_release::archive::validate_archive;
 use pv_release::smoke::{SMOKE_HOOK_TIMEOUT, run_smoke_hook};
 use resources::TargetPlatform;
+use resources::testing::{TarEntry, archive_bytes};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::process::Output;
-use tar::{Builder, Header};
 
 #[test]
 fn smoke_hook_reports_success_and_failure() -> Result<()> {
@@ -3968,18 +3966,10 @@ fn write_redis_source_archive_with_options(
 }
 
 fn write_archive(path: &Utf8Path, files: &[(&str, u32, &[u8])]) -> Result<()> {
-    let encoder = GzEncoder::new(fs_err::File::create(path)?, Compression::default());
-    let mut builder = Builder::new(encoder);
-    for &(name, mode, content) in files {
-        let mut header = Header::new_gnu();
-        header.set_path(name)?;
-        header.set_size(content.len() as u64);
-        header.set_mode(mode);
-        header.set_cksum();
-        builder.append(&header, content)?;
-    }
-    builder.into_inner()?.finish()?;
-    Ok(())
+    let entries = files
+        .iter()
+        .map(|&(name, mode, content)| TarEntry::File(name, mode, content));
+    Ok(fs_err::write(path, archive_bytes(entries)?)?)
 }
 
 fn archive_entries(path: &Utf8Path) -> Result<Vec<String>> {

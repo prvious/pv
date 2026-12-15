@@ -5,15 +5,13 @@ use camino::{Utf8Path, Utf8PathBuf};
 use flate2::read::GzDecoder;
 use tar::{Archive, EntryType};
 
-use crate::{ArtifactVersion, ManifestArtifact, ResourceName, ResourcesError, Result, TrackName};
+use crate::{
+    ArtifactVersion, ManifestArtifact, ResourceAdapter, ResourceName, ResourcesError, Result,
+    TrackName,
+};
 use pv_fs as fs;
 
 static INSTALL_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-pub trait ResourceAdapter {
-    fn resource_name(&self) -> &ResourceName;
-    fn validate_installation(&self, root: &Utf8Path) -> Result<()>;
-}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ArtifactInstaller {
@@ -40,7 +38,7 @@ impl ArtifactInstaller {
 
     pub fn install(
         &self,
-        adapter: &(impl ResourceAdapter + ?Sized),
+        adapter: &ResourceAdapter,
         track: &TrackName,
         artifact: &ManifestArtifact,
         archive_path: &Utf8Path,
@@ -54,7 +52,7 @@ impl ArtifactInstaller {
     /// Check the release again after downloading in case another install finished first.
     pub(crate) fn try_install(
         &self,
-        adapter: &(impl ResourceAdapter + ?Sized),
+        adapter: &ResourceAdapter,
         track: &TrackName,
         artifact: &ManifestArtifact,
         archive: Option<&Utf8Path>,
@@ -118,7 +116,7 @@ impl ArtifactInstaller {
 
     pub fn has_valid_existing_release(
         &self,
-        adapter: &(impl ResourceAdapter + ?Sized),
+        adapter: &ResourceAdapter,
         track: &TrackName,
         artifact: &ManifestArtifact,
     ) -> Result<bool> {
@@ -241,7 +239,7 @@ fn unpack_validate_and_promote(
     archive_path: &Utf8Path,
     staging_dir: &Utf8Path,
     release_path: &Utf8Path,
-    adapter: &(impl ResourceAdapter + ?Sized),
+    adapter: &ResourceAdapter,
     artifact_version: &ArtifactVersion,
 ) -> Result<()> {
     fs::remove_dir_all_if_exists(staging_dir)?;

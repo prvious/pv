@@ -42,7 +42,7 @@ impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
         RESOURCE_NAME
     }
 
-    fn artifact_adapter(&self) -> Result<resources::RuntimeArtifactAdapter, DaemonError> {
+    fn artifact_adapter(&self) -> Result<resources::ResourceAdapter, DaemonError> {
         resources::mysql_adapter().map_err(Into::into)
     }
 

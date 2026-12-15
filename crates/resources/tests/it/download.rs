@@ -1,19 +1,49 @@
 //! Progress events for PV's download and install tests.
+use camino::Utf8PathBuf;
 use std::cell::RefCell;
 
 pub(crate) use resources::testing::ScriptedClient;
 use resources::{
-    DownloadProgress, DownloadProgressEvent, ResourceOperation, ResourceOperationEvent,
-    ResourceOperationOutcome,
+    DownloadProgress, DownloadProgressEvent, ManifestArtifact, ResourceOperation,
+    ResourceOperationEvent, ResourceOperationOutcome,
 };
 
 #[derive(Default)]
 pub(crate) struct RecordingDownloadProgress {
     events: RefCell<Vec<String>>,
-    pub(crate) operations: RefCell<Vec<String>>,
+    watch_executable: Option<Utf8PathBuf>,
+    operations: RefCell<Vec<String>>,
 }
 
 impl RecordingDownloadProgress {
+    pub(crate) fn watching(executable: Utf8PathBuf) -> Self {
+        Self {
+            watch_executable: Some(executable),
+            ..Self::default()
+        }
+    }
+
+    fn record_operation(&self, operation: ResourceOperation<'_>, outcome: &str) {
+        let name = resource_operation_name(operation);
+        self.operations
+            .borrow_mut()
+            .push(format!("{name} {outcome}"));
+        if let ResourceOperation::Install(_) = operation
+            && let Some(path) = &self.watch_executable
+        {
+            let state = if path.is_file() {
+                "file"
+            } else if path.is_dir() {
+                "directory"
+            } else {
+                "absent"
+            };
+            self.events
+                .borrow_mut()
+                .push(format!("{name} {outcome}, executable: {state}"));
+        }
+    }
+
     pub(crate) fn events(&self) -> Vec<String> {
         self.events.borrow().clone()
     }
@@ -24,80 +54,50 @@ impl RecordingDownloadProgress {
 }
 
 impl DownloadProgress for RecordingDownloadProgress {
-    fn report(&self, event: DownloadProgressEvent<'_>) {
+    fn report(&self, artifact: &ManifestArtifact, event: DownloadProgressEvent) {
+        let name = format!(
+            "{} {} {}",
+            artifact.resource_name(),
+            artifact.track(),
+            artifact.artifact_version()
+        );
+        let size = artifact.size();
         self.events.borrow_mut().push(match event {
-            DownloadProgressEvent::Started { artifact } => {
-                format!(
-                    "started {} {} {} total={}",
-                    artifact.resource_name(),
-                    artifact.track(),
-                    artifact.artifact_version(),
-                    artifact.size()
-                )
+            DownloadProgressEvent::Started => format!("started {name} total={size}"),
+            DownloadProgressEvent::Advanced(bytes) => {
+                format!("advanced {name} downloaded={bytes}/{size}")
             }
-            DownloadProgressEvent::Advanced {
-                artifact,
-                downloaded_bytes,
-            } => {
-                format!(
-                    "advanced {} {} {} downloaded={}/{}",
-                    artifact.resource_name(),
-                    artifact.track(),
-                    artifact.artifact_version(),
-                    downloaded_bytes,
-                    artifact.size()
-                )
-            }
-            DownloadProgressEvent::Finished {
-                artifact,
-                downloaded_bytes,
-            } => {
-                format!(
-                    "finished {} {} {} downloaded={}/{}",
-                    artifact.resource_name(),
-                    artifact.track(),
-                    artifact.artifact_version(),
-                    downloaded_bytes,
-                    artifact.size()
-                )
+            DownloadProgressEvent::Finished(bytes) => {
+                format!("finished {name} downloaded={bytes}/{size}")
             }
         });
     }
 
     fn operation_started(&self, operation: ResourceOperation<'_>) {
-        self.operations
-            .borrow_mut()
-            .push(format!("{} started", resource_operation_name(operation)));
+        self.record_operation(operation, "started");
     }
 
     fn operation_finished(&self, event: ResourceOperationEvent<'_, '_>) {
-        let operation = resource_operation_name(event.operation);
         let outcome = match event.outcome {
             ResourceOperationOutcome::Succeeded => "succeeded".to_owned(),
             ResourceOperationOutcome::Failed => "failed".to_owned(),
             ResourceOperationOutcome::Skipped => "skipped".to_owned(),
             ResourceOperationOutcome::Fallback { reason } => format!("fallback: {reason}"),
         };
-        self.operations
-            .borrow_mut()
-            .push(format!("{operation} {outcome}"));
+        self.record_operation(event.operation, &outcome);
     }
 }
 
 fn resource_operation_name(operation: ResourceOperation<'_>) -> String {
-    match operation {
-        ResourceOperation::Manifest => "manifest".to_owned(),
-        ResourceOperation::Download(artifact) => format!(
-            "download {}:{}:{}",
-            artifact.resource_name(),
-            artifact.track(),
-            artifact.artifact_version()
-        ),
-        ResourceOperation::Install(artifact) => format!(
-            "install {}:{}:{}",
-            artifact.resource_name(),
-            artifact.track(),
-            artifact.artifact_version()
-        ),
-    }
+    let (action, artifact) = match operation {
+        ResourceOperation::Manifest => return "manifest".to_owned(),
+        ResourceOperation::Download(artifact) => ("download", artifact),
+        ResourceOperation::Install(artifact) => ("install", artifact),
+    };
+    format!(
+        "{action} {}:{}:{}",
+        artifact.resource_name(),
+        artifact.track(),
+        artifact.artifact_version()
+    )
 }

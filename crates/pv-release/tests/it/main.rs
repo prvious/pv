@@ -19,16 +19,14 @@ mod workflow_defaults;
 use anyhow::{Context, Result, bail};
 use camino::Utf8Path;
 use data_encoding::HEXLOWER;
-use flate2::Compression;
-use flate2::write::GzEncoder;
 use insta::Settings;
+use resources::testing::{TarEntry, archive_bytes};
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::fs::Permissions;
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Output;
-use tar::{Builder, Header};
 
 #[expect(
     clippy::disallowed_types,
@@ -65,29 +63,11 @@ fn write_archive_with_directories(
     entries: &[(&str, &[u8])],
     directories: &[&str],
 ) -> Result<()> {
-    let file = fs_err::File::create(path)?;
-    let encoder = GzEncoder::new(file, Compression::default());
-    let mut builder = Builder::new(encoder);
-
-    for directory in directories {
-        let mut header = Header::new_gnu();
-        header.set_size(0);
-        header.set_mode(0o755);
-        header.set_entry_type(tar::EntryType::Directory);
-        header.set_cksum();
-        builder.append_data(&mut header, directory, &[] as &[u8])?;
-    }
-    for (path, content) in entries {
-        let mut header = Header::new_gnu();
-        header.set_size(content.len() as u64);
-        header.set_mode(0o644);
-        header.set_cksum();
-        builder.append_data(&mut header, path, *content)?;
-    }
-
-    let encoder = builder.into_inner()?;
-    encoder.finish()?;
-    Ok(())
+    let dirs = directories.iter().copied().map(TarEntry::Directory);
+    let files = entries
+        .iter()
+        .map(|&(path, content)| TarEntry::File(path, 0o644, content));
+    Ok(fs_err::write(path, archive_bytes(dirs.chain(files))?)?)
 }
 
 fn snapshot_settings(root: &Utf8Path) -> Settings {

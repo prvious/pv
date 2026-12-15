@@ -67,7 +67,7 @@ impl<'output> DownloadProgressRenderer<'output> {
         }
 
         self.update_progress(
-            progress_key("pv", "app", version),
+            format!("pv:app:{version}"),
             || format!("Downloading PV {version}"),
             downloaded_bytes,
             total_bytes,
@@ -86,8 +86,13 @@ impl<'output> DownloadProgressRenderer<'output> {
             return;
         }
 
-        let key = progress_key(resource, track, artifact_version);
-        let label = || progress_label(resource, track, artifact_version);
+        let key = format!("{resource}:{track}:{artifact_version}");
+        let label = || {
+            format!(
+                "Downloading {} track {track} ({artifact_version})",
+                display_resource(resource)
+            )
+        };
         self.update_progress(key, label, downloaded_bytes, total_bytes);
     }
 
@@ -98,10 +103,6 @@ impl<'output> DownloadProgressRenderer<'output> {
         downloaded_bytes: u64,
         total_bytes: u64,
     ) {
-        if !self.enabled {
-            return;
-        }
-
         let mut bars = self.bars.borrow_mut();
         // A report for a finished download must not bring its cleared bar back.
         if downloaded_bytes >= total_bytes {
@@ -114,26 +115,6 @@ impl<'output> DownloadProgressRenderer<'output> {
         bars.entry(key)
             .or_insert_with(|| self.progress.add(progress_bar(total_bytes, label())))
             .set_position(downloaded_bytes);
-    }
-
-    fn start_artifact(&self, artifact: &ManifestArtifact) {
-        self.update_resource_progress(
-            artifact.resource_name().as_str(),
-            artifact.track().as_str(),
-            artifact.artifact_version().as_str(),
-            0,
-            artifact.size(),
-        );
-    }
-
-    fn advance_artifact(&self, artifact: &ManifestArtifact, downloaded_bytes: u64) {
-        self.update_resource_progress(
-            artifact.resource_name().as_str(),
-            artifact.track().as_str(),
-            artifact.artifact_version().as_str(),
-            downloaded_bytes,
-            artifact.size(),
-        );
     }
 
     fn transition(&mut self, message: &str, show_elapsed: bool) {
@@ -176,22 +157,14 @@ impl DownloadProgress for DownloadProgressRenderer<'_> {
         }
     }
 
-    fn report(&self, event: DownloadProgressEvent<'_>) {
-        match event {
-            DownloadProgressEvent::Started { artifact } => {
-                self.start_artifact(artifact);
-            }
-            DownloadProgressEvent::Advanced {
-                artifact,
-                downloaded_bytes,
-            }
-            | DownloadProgressEvent::Finished {
-                artifact,
-                downloaded_bytes,
-            } => {
-                self.advance_artifact(artifact, downloaded_bytes);
-            }
-        }
+    fn report(&self, artifact: &ManifestArtifact, event: DownloadProgressEvent) {
+        self.update_resource_progress(
+            artifact.resource_name().as_str(),
+            artifact.track().as_str(),
+            artifact.artifact_version().as_str(),
+            event.downloaded_bytes(),
+            artifact.size(),
+        );
     }
 }
 
@@ -351,17 +324,6 @@ fn progress_bar(total_bytes: u64, label: String) -> ProgressBar {
     }
 
     bar
-}
-
-fn progress_key(resource: &str, track: &str, artifact_version: &str) -> String {
-    format!("{resource}:{track}:{artifact_version}")
-}
-
-fn progress_label(resource: &str, track: &str, artifact_version: &str) -> String {
-    format!(
-        "Downloading {} track {track} ({artifact_version})",
-        display_resource(resource)
-    )
 }
 
 #[cfg(test)]

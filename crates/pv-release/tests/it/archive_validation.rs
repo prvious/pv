@@ -5,12 +5,11 @@ use crate::{
 use anyhow::Result;
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
-use flate2::Compression;
-use flate2::write::GzEncoder;
 use insta::assert_debug_snapshot;
 use pv_release::archive::{validate_archive, validate_archive_for_record_file};
+use resources::testing::{TarEntry, archive_bytes};
 use serde_json::{Value, json};
-use tar::{Builder, EntryType, Header};
+use tar::EntryType;
 
 fn write_archive_record(archive: &Utf8Path, mut record: Value) -> Result<Utf8PathBuf> {
     let (sha256, size) = digest_and_size(&fs_err::read(archive)?);
@@ -75,7 +74,10 @@ fn archive_validation_rejects_empty_multi_root_rootless_and_escape_entries() -> 
         ("empty-component", "root//LICENSE"),
     ] {
         let path = tempdir.path().join(format!("{name}.tar.gz"));
-        write_unchecked_path_archive(&path, entry, b"license")?;
+        fs_err::write(
+            &path,
+            archive_bytes([TarEntry::UncheckedPath(entry, 0o644, b"license")])?,
+        )?;
         errors.push(validate_archive(&path, &["LICENSE"], &[]).unwrap_err());
     }
     assert_debug_snapshot!(errors);
@@ -88,13 +90,19 @@ fn archive_validation_rejects_special_entries_and_missing_license_files() -> Res
     let tempdir = tempdir()?;
     let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let mut errors = Vec::new();
-    for (name, kind) in [
-        ("symlink", EntryType::Symlink),
-        ("hardlink", EntryType::Link),
-        ("fifo", EntryType::Fifo),
+    for (name, entry) in [
+        (
+            "symlink",
+            TarEntry::Link(EntryType::Symlink, "root/link", "target"),
+        ),
+        (
+            "hardlink",
+            TarEntry::Link(EntryType::Link, "root/link", "target"),
+        ),
+        ("fifo", TarEntry::Fifo("root/fifo")),
     ] {
         let path = tempdir.path().join(format!("{name}.tar.gz"));
-        write_special_archive(&path, kind)?;
+        fs_err::write(&path, archive_bytes([entry])?)?;
         errors.push(validate_archive(&path, &["LICENSE"], &[]).unwrap_err());
     }
     for (name, files, directories) in [
@@ -153,43 +161,5 @@ fn archive_validation_rejects_advertised_php_extension_modules_that_are_not_file
             check("mismatched-extension-metadata", &files, &[])?,
         ]
     );
-    Ok(())
-}
-
-fn write_unchecked_path_archive(path: &Utf8Path, entry_path: &str, content: &[u8]) -> Result<()> {
-    let file = fs_err::File::create(path)?;
-    let encoder = GzEncoder::new(file, Compression::default());
-    let mut builder = Builder::new(encoder);
-    let mut header = Header::new_gnu();
-    let entry_path = entry_path.as_bytes();
-
-    header.as_mut_bytes()[..entry_path.len()].copy_from_slice(entry_path);
-    header.set_size(content.len() as u64);
-    header.set_mode(0o644);
-    header.set_cksum();
-    builder.append(&header, content)?;
-
-    let encoder = builder.into_inner()?;
-    encoder.finish()?;
-    Ok(())
-}
-
-fn write_special_archive(path: &Utf8Path, entry_type: EntryType) -> Result<()> {
-    let file = fs_err::File::create(path)?;
-    let encoder = GzEncoder::new(file, Compression::default());
-    let mut builder = Builder::new(encoder);
-    let mut header = Header::new_gnu();
-    header.set_size(0);
-    header.set_entry_type(entry_type);
-    header.set_cksum();
-
-    if entry_type.is_symlink() || entry_type.is_hard_link() {
-        builder.append_link(&mut header, "root/link", "target")?;
-    } else {
-        builder.append_data(&mut header, "root/fifo", &[] as &[u8])?;
-    }
-
-    let encoder = builder.into_inner()?;
-    encoder.finish()?;
     Ok(())
 }

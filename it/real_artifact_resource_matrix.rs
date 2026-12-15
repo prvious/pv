@@ -6,9 +6,8 @@ use platform::clock::real;
 use pv_fake::real_artifact_manifest_url;
 use resources::{
     ArtifactManifestCache, ManagedResourceCommands, NoDownloadProgress, ResourceAdapter,
-    RuntimeArtifactAdapter, TargetPlatform, TrackName, TrackSelector, composer_adapter,
-    frankenphp_adapter, mailpit_adapter, mysql_adapter, php_adapter, postgres_adapter,
-    redis_adapter, rustfs_adapter,
+    TargetPlatform, TrackName, TrackSelector, composer_adapter, frankenphp_adapter,
+    mailpit_adapter, mysql_adapter, php_adapter, postgres_adapter, redis_adapter, rustfs_adapter,
 };
 use state::testing::{project_input, test_home};
 use state::{
@@ -71,7 +70,7 @@ const SETUP_DEFAULTS: &[SetupDefault] = &[
 struct SetupDefault {
     resource: &'static str,
     track: &'static str,
-    adapter: fn() -> resources::Result<RuntimeArtifactAdapter>,
+    adapter: fn() -> resources::Result<ResourceAdapter>,
     darwin_amd64_required: bool,
 }
 

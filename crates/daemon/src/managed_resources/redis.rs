@@ -32,7 +32,7 @@ impl ManagedResourceRuntimeAdapter for RedisRuntimeAdapter {
         "redis"
     }
 
-    fn artifact_adapter(&self) -> Result<resources::RuntimeArtifactAdapter, DaemonError> {
+    fn artifact_adapter(&self) -> Result<resources::ResourceAdapter, DaemonError> {
         resources::redis_adapter().map_err(Into::into)
     }
 

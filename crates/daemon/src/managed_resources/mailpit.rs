@@ -20,7 +20,7 @@ impl ManagedResourceRuntimeAdapter for MailpitRuntimeAdapter {
         Self::NAME
     }
 
-    fn artifact_adapter(&self) -> Result<resources::RuntimeArtifactAdapter, DaemonError> {
+    fn artifact_adapter(&self) -> Result<resources::ResourceAdapter, DaemonError> {
         resources::mailpit_adapter().map_err(Into::into)
     }
 

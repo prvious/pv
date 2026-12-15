@@ -6,9 +6,13 @@ expression: "[(\"install\", install_progress.events()), (\"update\", update_prog
     (
         "install",
         [
+            "install redis:7.2:7.2.5-pv1 started, executable: directory",
+            "install redis:7.2:7.2.5-pv1 skipped, executable: absent",
             "started redis 7.2 7.2.5-pv1 total=125",
             "advanced redis 7.2 7.2.5-pv1 downloaded=125/125",
             "finished redis 7.2 7.2.5-pv1 downloaded=125/125",
+            "install redis:7.2:7.2.5-pv1 started, executable: absent",
+            "install redis:7.2:7.2.5-pv1 succeeded, executable: file",
         ],
     ),
     (

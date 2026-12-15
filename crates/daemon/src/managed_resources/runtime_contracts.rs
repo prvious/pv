@@ -555,7 +555,7 @@ fn runtime_context<const PORTS: usize>(
 fn install_real_artifact(
     paths: &PvPaths,
     manifest_url: String,
-    adapter: &impl ResourceAdapter,
+    adapter: &ResourceAdapter,
 ) -> Result<ManagedResourceInstall> {
     let commands =
         ManagedResourceCommands::new(paths.clone(), manifest_url, TargetPlatform::current()?);
