@@ -1,15 +1,15 @@
 use std::collections::BTreeMap;
 use std::process::ExitCode;
 
-use crate::support::{RunOutput, TestEnvironment, run_pv, tempdir_settings};
+use crate::support::resource_cli::{REPORT_TRACKS, seed_installed_tracks};
+use crate::support::{RunOutput, TestEnvironment, cli_home, run_pv, tempdir_settings};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use insta::{assert_debug_snapshot, assert_snapshot};
 use state::testing::project_input;
 use state::{
-    Database, ManagedResourceTrackInstallInput, PortRequest, ProjectEnvObservedStatus,
-    ProjectEnvObservedWarningInput, ProjectMode, PvPaths, ResourceTrack, RuntimeObservedStatus,
-    RuntimeSubject,
+    Database, PortRequest, ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, ProjectMode,
+    PvPaths, ResourceTrack, RuntimeObservedStatus, RuntimeSubject,
 };
 
 #[test]
@@ -234,11 +234,23 @@ fn list_reports_global_php_default_on_both_surfaces() -> anyhow::Result<()> {
 
 #[test]
 fn resource_list_json_outputs_installed_tracks_and_aliases() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let paths = PvPaths::for_home(home.clone());
-    let environment = TestEnvironment::at(&home);
-    seed_resource_tracks(&paths)?;
+    let (tempdir, paths, environment) = cli_home()?;
+    let tracks = REPORT_TRACKS.into_iter().chain([
+        ("frankenphp", "8.4", "8.4.8-pv1"),
+        ("composer", "2", "2.8.1-pv1"),
+    ]);
+    let mut database = seed_installed_tracks(&paths, tracks)?;
+    database.record_runtime_observed_snapshot(
+        RuntimeSubject::resource("mysql", "8.0"),
+        RuntimeObservedStatus::Running,
+        Some("Managed Resource runtime is ready"),
+    )?;
+    database.assign_port(
+        PortRequest::resource_port("mysql", "8.0", "tcp", 3306, 45000, 48999),
+        |_| true,
+    )?;
+
+    drop(database);
     let commands = [
         "php:list",
         "redis:list",
@@ -291,48 +303,6 @@ fn seed_project(paths: &PvPaths, project_path: &Utf8Path) -> anyhow::Result<()> 
         .project;
     database
         .replace_project_managed_resources(&project.id, &[ResourceTrack::new("mysql", "8.0")])?;
-
-    Ok(())
-}
-
-fn seed_resource_tracks(paths: &PvPaths) -> anyhow::Result<()> {
-    let mut database = Database::open(paths)?;
-    let installs = [
-        ("php", "8.4", "8.4.8-pv1"),
-        ("frankenphp", "8.4", "8.4.8-pv1"),
-        ("composer", "2", "2.8.1-pv1"),
-        ("redis", "7", "7.2.5-pv1"),
-        ("mysql", "8.0", "8.0.36-pv1"),
-        ("postgres", "16", "16.4-pv1"),
-        ("mailpit", "1", "1.20.0-pv1"),
-        ("rustfs", "1", "1.0.0-pv1"),
-    ];
-
-    for (resource_name, track, installed_version) in installs {
-        let artifact_path = paths
-            .resources()
-            .join(resource_name)
-            .join(track)
-            .join("artifact");
-        database.record_managed_resource_tracks_desired_and_installed(&[
-            ManagedResourceTrackInstallInput {
-                resource_name,
-                track,
-                installed_version,
-                current_artifact_path: &artifact_path,
-            },
-        ])?;
-    }
-
-    database.record_runtime_observed_snapshot(
-        RuntimeSubject::resource("mysql", "8.0"),
-        RuntimeObservedStatus::Running,
-        Some("Managed Resource runtime is ready"),
-    )?;
-    database.assign_port(
-        PortRequest::resource_port("mysql", "8.0", "tcp", 3306, 45000, 48999),
-        |_| true,
-    )?;
 
     Ok(())
 }

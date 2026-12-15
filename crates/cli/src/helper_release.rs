@@ -1,4 +1,5 @@
 use camino::{Utf8Path, Utf8PathBuf};
+use platform::PrivilegedHelperStatus;
 use resources::app_update;
 use serde::{Deserialize, Serialize};
 
@@ -33,12 +34,8 @@ impl HelperReleaseMetadata {
     pub(crate) fn read(helper_path: &Utf8Path) -> Result<Self, ExecuteError> {
         let metadata_path = metadata_path(helper_path);
         let content = state::fs::read_to_string(&metadata_path)?;
-        let metadata = serde_json::from_str::<Self>(&content).map_err(|error| {
-            CliError::InvalidPrivilegedHelperReleaseMetadata {
-                path: metadata_path.to_string(),
-                reason: error.to_string(),
-            }
-        })?;
+        let metadata = serde_json::from_str::<Self>(&content)
+            .map_err(|error| invalid(&metadata_path, error))?;
         metadata.validate(&metadata_path)?;
 
         Ok(metadata)
@@ -66,27 +63,24 @@ impl HelperReleaseMetadata {
         &self.sha256
     }
 
-    fn validate(&self, path: &Utf8Path) -> Result<(), CliError> {
-        app_update::parse_version(&self.version).map_err(|error| {
-            CliError::InvalidPrivilegedHelperReleaseMetadata {
-                path: path.to_string(),
-                reason: error.to_string(),
-            }
-        })?;
-        if self.protocol_version == 0 {
-            return Err(CliError::InvalidPrivilegedHelperReleaseMetadata {
-                path: path.to_string(),
-                reason: "protocol_version must be greater than zero".to_string(),
-            });
-        }
-        app_update::parse_sha256(&self.sha256).map_err(|error| {
-            CliError::InvalidPrivilegedHelperReleaseMetadata {
-                path: path.to_string(),
-                reason: error.to_string(),
-            }
-        })?;
+    pub(crate) fn matches_status(&self, status: &PrivilegedHelperStatus) -> bool {
+        self.version == status.version && self.protocol_version == status.protocol_version
+    }
 
+    fn validate(&self, path: &Utf8Path) -> Result<(), CliError> {
+        app_update::parse_version(&self.version).map_err(|error| invalid(path, error))?;
+        if self.protocol_version == 0 {
+            return Err(invalid(path, "protocol_version must be greater than zero"));
+        }
+        app_update::parse_sha256(&self.sha256).map_err(|error| invalid(path, error))?;
         Ok(())
+    }
+}
+
+fn invalid(path: &Utf8Path, reason: impl ToString) -> CliError {
+    CliError::InvalidPrivilegedHelperReleaseMetadata {
+        path: path.to_string(),
+        reason: reason.to_string(),
     }
 }
 

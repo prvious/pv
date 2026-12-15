@@ -553,13 +553,12 @@ impl<'writer> Output<'writer> {
                 None => Ok(()),
             };
         }
-        self.badge(command)?;
-        let rule = "─".repeat(self.surface.width);
-        writeln!(
-            self.writer,
-            "{}",
-            Tone::Dim.paint(&rule, self.surface.color)
-        )
+        self.line(&self.badge(command))?;
+        self.rule()
+    }
+
+    fn rule(&mut self) -> io::Result<()> {
+        self.line(&Tone::Dim.paint(&"─".repeat(self.surface.width), self.surface.color))
     }
 
     /// A full report heading includes the version shown in the terminal designs.
@@ -568,43 +567,22 @@ impl<'writer> Output<'writer> {
         command: &str,
         plain_title: Option<&str>,
     ) -> io::Result<()> {
-        if !self.surface.decorated {
-            return self.heading(command, plain_title);
-        }
-        let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let version = concat!("v", env!("CARGO_PKG_VERSION"));
         let label_width = 5 + command.chars().count();
-        if label_width + version.len() + 1 > self.surface.width {
+        if !self.surface.decorated || label_width + version.len() + 1 > self.surface.width {
             return self.heading(command, plain_title);
         }
         let padding = " ".repeat(self.surface.width - label_width - version.len());
-        let color = self.surface.color;
-        let badge = if color {
-            let style = Tone::Accent
-                .style()
-                .effects(Effects::INVERT | Effects::BOLD);
-            format!("{style} pv {style:#}")
-        } else {
-            "[pv]".to_string()
-        };
-        writeln!(
-            self.writer,
-            "{badge} {}{padding}{}",
-            Tone::Strong.paint(command, color),
-            Tone::Dim.paint(&version, color),
-        )?;
-        writeln!(
-            self.writer,
-            "{}",
-            Tone::Dim.paint(&"─".repeat(self.surface.width), color)
-        )
+        let badge = self.badge(command);
+        let version = Tone::Dim.paint(version, self.surface.color);
+        writeln!(self.writer, "{badge}{padding}{version}")?;
+        self.rule()
     }
 
-    /// A report section heading, such as `ROUTING`, after a blank line.
-    /// Plain reports stay flat, so a plain surface writes nothing; a report
-    /// whose plain form has its own section labels uses its own plain writer.
+    /// A section heading, uppercase in a terminal or a label in plain text.
     pub(crate) fn section(&mut self, title: &str) -> io::Result<()> {
         if !self.surface.decorated {
-            return Ok(());
+            return writeln!(self.writer, "{title}:");
         }
         let title = title.to_uppercase();
         let title = if self.surface.color {
@@ -616,6 +594,15 @@ impl<'writer> Output<'writer> {
         self.continuation = INDENT.to_string();
         writeln!(self.writer)?;
         writeln!(self.writer, "{title}")
+    }
+
+    /// A marked row in a section, indented under its label in plain text.
+    pub(crate) fn section_row(&mut self, mark: Mark, line: impl Into<Line>) -> io::Result<()> {
+        if self.surface.decorated {
+            self.status(mark, line)
+        } else {
+            self.detail(line)
+        }
     }
 
     /// Opens a multi-step flow: the badge, then `┌  title  ·  subtitle`.
@@ -630,7 +617,7 @@ impl<'writer> Output<'writer> {
             return self.line(title);
         }
         let color = self.surface.color;
-        self.badge(command)?;
+        self.line(&self.badge(command))?;
         writeln!(self.writer)?;
         let subtitle = subtitle
             .map(|subtitle| Tone::Dim.paint(&format!("  ·  {subtitle}"), color))
@@ -711,7 +698,7 @@ impl<'writer> Output<'writer> {
         )
     }
 
-    fn badge(&mut self, command: &str) -> io::Result<()> {
+    fn badge(&self, command: &str) -> String {
         let color = self.surface.color;
         let badge = if color {
             let style = Tone::Accent
@@ -721,11 +708,7 @@ impl<'writer> Output<'writer> {
         } else {
             "[pv]".to_string()
         };
-        writeln!(
-            self.writer,
-            "{badge} {}",
-            Tone::Strong.paint(command, color)
-        )
+        format!("{badge} {}", Tone::Strong.paint(command, color))
     }
 
     fn gutter_prefix(&self) -> String {

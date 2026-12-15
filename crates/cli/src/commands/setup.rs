@@ -511,8 +511,7 @@ fn privileged_helper_installation_required(
     candidate: &PrivilegedHelperCandidate,
 ) -> Result<bool, ExecuteError> {
     match environment.privileged_helper_status() {
-        Ok(status) => Ok(status.version != candidate.metadata.version()
-            || status.protocol_version != candidate.metadata.protocol_version()),
+        Ok(status) => Ok(!candidate.metadata.matches_status(&status)),
         Err(error) if helper_status_error_is_repairable(&error) => Ok(true),
         Err(error) => Err(error.into()),
     }

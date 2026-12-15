@@ -14,6 +14,7 @@ use camino::Utf8Path;
 use cli::{Environment, run_with_environment};
 pub(crate) use environment::{TestEnvironment, cli_home};
 use insta::Settings;
+use platform::{KeychainCertificate, KeychainTrustResult, LocalCaMetadata, PlatformError};
 #[cfg(target_os = "macos")]
 use state::{
     Database, ProjectRecord, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind,
@@ -135,6 +136,22 @@ fn without_app_version(output: &str) -> String {
     normalized.push_str(rest);
 
     normalized.replace(version, "<version>")
+}
+
+pub(crate) fn trust_certificate(
+    certificates: &mut Vec<KeychainCertificate>,
+    path: &Utf8Path,
+) -> Result<String, PlatformError> {
+    let pem = state::fs::read_to_string(path)
+        .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?;
+    let metadata = LocalCaMetadata::from_certificate_pem(&pem)?;
+    let operation = format!("trust {}", metadata.fingerprint);
+    certificates.retain(|certificate| certificate.metadata.fingerprint != metadata.fingerprint);
+    certificates.push(KeychainCertificate {
+        metadata,
+        trust: KeychainTrustResult::TrustRoot,
+    });
+    Ok(operation)
 }
 
 #[cfg(target_os = "macos")]

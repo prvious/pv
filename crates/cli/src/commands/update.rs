@@ -712,9 +712,7 @@ fn prepare_helper_rollback(
     let release_metadata = HelperReleaseMetadata::read(&source)?;
     let registered = match installed {
         InstalledHelperState::Ready(status) => {
-            if status.version != release_metadata.version()
-                || status.protocol_version != release_metadata.protocol_version()
-            {
+            if !release_metadata.matches_status(status) {
                 return Err(CliError::PrivilegedHelperRollbackPreflight {
                     reason: format!(
                         "registered helper {} (protocol {}) does not match active release helper {} (protocol {}); run `pv setup` before updating",
@@ -1109,66 +1107,54 @@ struct UpdateCheckOutput {
 
 impl UpdateCheckOutput {
     fn write(&self, output: &mut Output<'_>) -> Result<(), ExecuteError> {
-        if !output.surface().decorated() {
-            return self.write_plain(output);
-        }
+        let decorated = output.surface().decorated();
         output.report_heading("update --check", None)?;
         self.app.write(output)?;
         output.section("Managed Resources")?;
         if self.managed_resources.is_empty() {
-            output.note("none installed")?;
+            output.section_row(Mark::Idle, "none installed")?;
         }
         for resource in &self.managed_resources {
-            output.status(
-                resource_update_mark(resource.status),
-                match resource.status {
-                    ResourceUpdateStatus::Current => format!(
-                        "{} {}  current {}",
-                        resource.resource, resource.track, resource.current_artifact_version
-                    ),
-                    ResourceUpdateStatus::UpdateAvailable => format!(
-                        "{} {}  {} → {}",
-                        resource.resource,
-                        resource.track,
-                        resource.current_artifact_version,
-                        resource
-                            .latest_artifact_version
-                            .as_deref()
-                            .unwrap_or("unknown")
-                    ),
-                    _ => managed_resource_line(resource),
-                },
-            )?;
+            let line = match resource.status {
+                ResourceUpdateStatus::Current if decorated => format!(
+                    "{} {}  current {}",
+                    resource.resource, resource.track, resource.current_artifact_version
+                ),
+                ResourceUpdateStatus::UpdateAvailable if decorated => format!(
+                    "{} {}  {} → {}",
+                    resource.resource,
+                    resource.track,
+                    resource.current_artifact_version,
+                    resource
+                        .latest_artifact_version
+                        .as_deref()
+                        .unwrap_or("unknown")
+                ),
+                _ => managed_resource_line(resource),
+            };
+            output.section_row(resource_update_mark(resource.status), line)?;
+        }
+        if !decorated {
+            return Ok(());
         }
 
-        let updates = usize::from(matches!(
-            self.app.status,
-            AppUpdateStatusValue::UpdateAvailable
-        )) + self.app.helper.as_ref().map_or(0, |helper| {
-            usize::from(matches!(
-                helper.status,
-                AppUpdateStatusValue::UpdateAvailable
-            ))
-        }) + self
-            .managed_resources
-            .iter()
-            .filter(|resource| resource.status == ResourceUpdateStatus::UpdateAvailable)
-            .count();
-        let needs_attention =
-            usize::from(matches!(self.app.status, AppUpdateStatusValue::Unavailable))
-                + self.app.helper.as_ref().map_or(0, |helper| {
-                    usize::from(matches!(helper.status, AppUpdateStatusValue::Unavailable))
-                })
-                + self
-                    .managed_resources
+        let mut updates = 0;
+        let mut needs_attention = 0;
+        let marks = std::iter::once(self.app.status.mark())
+            .chain(self.app.helper.iter().map(|helper| helper.status.mark()))
+            .chain(
+                self.managed_resources
                     .iter()
-                    .filter(|resource| {
-                        !matches!(
-                            resource.status,
-                            ResourceUpdateStatus::Current | ResourceUpdateStatus::UpdateAvailable
-                        )
-                    })
-                    .count();
+                    .map(|resource| resource_update_mark(resource.status)),
+            );
+        for mark in marks {
+            match mark {
+                Mark::Success => {}
+                Mark::UpdateAvailable => updates += 1,
+                _ => needs_attention += 1,
+            }
+        }
+
         output.line("")?;
         if updates == 0 && needs_attention == 0 {
             output.success("Everything is up to date")?;
@@ -1188,21 +1174,6 @@ impl UpdateCheckOutput {
                 "checks need attention"
             };
             output.status(Mark::Warning, format!("{needs_attention} {label}"))?;
-        }
-
-        Ok(())
-    }
-
-    fn write_plain(&self, output: &mut Output<'_>) -> Result<(), ExecuteError> {
-        self.app.write(output)?;
-        output.line("Managed Resources:")?;
-        if self.managed_resources.is_empty() {
-            output.line("  none installed")?;
-            return Ok(());
-        }
-
-        for resource in &self.managed_resources {
-            output.line(&format!("  {}", managed_resource_line(resource)))?;
         }
 
         Ok(())
@@ -1233,43 +1204,27 @@ struct AppUpdateStatus {
 
 impl AppUpdateStatus {
     fn write(&self, output: &mut Output<'_>) -> Result<(), ExecuteError> {
-        if output.surface().decorated() {
-            let line = match self.status {
-                AppUpdateStatusValue::Current => {
-                    format!("PV application  current {}", self.current_version)
-                }
-                AppUpdateStatusValue::UpdateAvailable => format!(
-                    "PV application  update {} → {} ({})",
-                    self.current_version,
-                    self.latest_version.as_deref().unwrap_or("unknown"),
-                    self.platform,
-                ),
-                AppUpdateStatusValue::Unavailable => format!(
-                    "PV application  unavailable {} ({})",
-                    self.current_version,
-                    self.reason.as_deref().unwrap_or("unknown reason")
-                ),
-            };
-            output.status(self.status.mark(), line)?;
-            if let Some(helper) = &self.helper {
-                helper.write(output)?;
-            }
-            return Ok(());
-        }
+        let decorated = output.surface().decorated();
+        let label = if decorated {
+            "PV application  "
+        } else {
+            "PV application: "
+        };
+        let current = &self.current_version;
         let line = match self.status {
-            AppUpdateStatusValue::Current => {
-                format!("PV application: current {}", self.current_version)
+            AppUpdateStatusValue::Current => format!("{label}current {current}"),
+            AppUpdateStatusValue::UpdateAvailable => {
+                let latest = self.latest_version.as_deref().unwrap_or("unknown");
+                let platform = &self.platform;
+                if decorated {
+                    format!("{label}update {current} → {latest} ({platform})")
+                } else {
+                    format!("{label}update available {current} -> {latest} ({platform})")
+                }
             }
-            AppUpdateStatusValue::UpdateAvailable => format!(
-                "PV application: update available {} -> {} ({})",
-                self.current_version,
-                self.latest_version.as_deref().unwrap_or("unknown"),
-                self.platform,
-            ),
             AppUpdateStatusValue::Unavailable => format!(
-                "PV application: unavailable {} ({})",
-                self.current_version,
-                self.reason.as_deref().unwrap_or("unknown reason"),
+                "{label}unavailable {current} ({})",
+                self.reason.as_deref().unwrap_or("unknown reason")
             ),
         };
         output.status(self.status.mark(), line)?;
@@ -1314,58 +1269,48 @@ struct PrivilegedHelperUpdateStatus {
 
 impl PrivilegedHelperUpdateStatus {
     fn write(&self, output: &mut Output<'_>) -> Result<(), ExecuteError> {
-        if output.surface().decorated() {
-            let line = match self.status {
-                AppUpdateStatusValue::Current => format!(
-                    "Privileged helper  current {}",
-                    self.current_version.as_deref().unwrap_or("unknown")
-                ),
-                AppUpdateStatusValue::UpdateAvailable => format!(
-                    "Privileged helper  update {} → {}",
-                    self.current_version.as_deref().unwrap_or("not installed"),
-                    self.latest_version
-                ),
-                AppUpdateStatusValue::Unavailable => format!(
-                    "Privileged helper  unavailable ({})",
-                    self.reason.as_deref().unwrap_or("unknown reason")
-                ),
-            };
-            output.status(self.status.mark(), line)?;
-            let protocol = match self.status {
-                AppUpdateStatusValue::Current => Some(
+        let decorated = output.surface().decorated();
+        let current = self.current_version.as_deref();
+        let (summary, protocol) = match self.status {
+            AppUpdateStatusValue::Current => (
+                format!("current {}", current.unwrap_or("unknown")),
+                Some(
                     self.current_protocol_version
                         .map_or_else(|| "unknown".to_string(), |version| version.to_string()),
                 ),
-                AppUpdateStatusValue::UpdateAvailable => {
-                    Some(self.latest_protocol_version.to_string())
-                }
-                AppUpdateStatusValue::Unavailable => None,
-            };
+            ),
+            AppUpdateStatusValue::UpdateAvailable => {
+                let current = current.unwrap_or("not installed");
+                let latest = &self.latest_version;
+                let summary = if decorated {
+                    format!("update {current} → {latest}")
+                } else {
+                    format!("update required {current} -> {latest}")
+                };
+                (summary, Some(self.latest_protocol_version.to_string()))
+            }
+            AppUpdateStatusValue::Unavailable => (
+                format!(
+                    "unavailable ({})",
+                    self.reason.as_deref().unwrap_or("unknown reason")
+                ),
+                None,
+            ),
+        };
+        if decorated {
+            output.status(self.status.mark(), format!("Privileged helper  {summary}"))?;
             if let Some(protocol) = protocol {
                 output.detail(format!("protocol {protocol}"))?;
             }
-            return Ok(());
+        } else {
+            let suffix = protocol
+                .map(|version| format!(" (protocol {version})"))
+                .unwrap_or_default();
+            output.status(
+                self.status.mark(),
+                format!("Privileged helper: {summary}{suffix}"),
+            )?;
         }
-        let line = match self.status {
-            AppUpdateStatusValue::Current => format!(
-                "Privileged helper: current {} (protocol {})",
-                self.current_version.as_deref().unwrap_or("unknown"),
-                self.current_protocol_version
-                    .map_or_else(|| "unknown".to_string(), |version| version.to_string())
-            ),
-            AppUpdateStatusValue::UpdateAvailable => format!(
-                "Privileged helper: update required {} -> {} (protocol {})",
-                self.current_version.as_deref().unwrap_or("not installed"),
-                self.latest_version,
-                self.latest_protocol_version
-            ),
-            AppUpdateStatusValue::Unavailable => format!(
-                "Privileged helper: unavailable ({})",
-                self.reason.as_deref().unwrap_or("unknown reason")
-            ),
-        };
-        output.status(self.status.mark(), line)?;
-
         Ok(())
     }
 }

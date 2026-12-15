@@ -2,10 +2,14 @@ use std::collections::BTreeMap;
 use std::process::ExitCode;
 
 use crate::file_events;
+use crate::support::resource_cli::seed_installed_tracks;
 use crate::support::{cli_home, run_pv};
 use insta::assert_debug_snapshot;
 use pv_fake::write_fixture;
-use state::{Database, ManagedResourceTrackInstallInput, PvPaths};
+use resources::testing::{
+    FixtureArtifact, manifest_resource, manifest_track, manifest_with_resources,
+};
+use state::Database;
 
 #[test]
 fn logs_without_daemon_logs_suggests_setup_on_a_terminal() -> anyhow::Result<()> {
@@ -188,7 +192,7 @@ fn logs_worker_latest_uses_manifest_default_track() -> anyhow::Result<()> {
     database.record_global_php_default_track("8.3")?;
     write_fixture(
         &paths.downloads().join("manifest.json"),
-        &manifest_with_default_track("php", ["8.3", "8.4"], "8.4"),
+        &manifest_with_default_track("php", "8.3", "8.4"),
     )?;
     write_fixture(&paths.worker_log("8.4"), "worker ready\n")?;
 
@@ -202,8 +206,10 @@ fn logs_worker_latest_uses_manifest_default_track() -> anyhow::Result<()> {
 #[test]
 fn logs_resource_alias_requires_track_when_ambiguous() -> anyhow::Result<()> {
     let (_tempdir, paths, environment) = cli_home()?;
-    seed_installed_track(&paths, "postgres", "15")?;
-    seed_installed_track(&paths, "postgres", "16")?;
+    seed_installed_tracks(
+        &paths,
+        [("postgres", "15", "1.0.0"), ("postgres", "16", "1.0.0")],
+    )?;
 
     let output = run_pv(&["logs", "--resource", "pg"], &environment)?;
 
@@ -215,11 +221,13 @@ fn logs_resource_alias_requires_track_when_ambiguous() -> anyhow::Result<()> {
 #[test]
 fn logs_resource_latest_resolves_manifest_default_track() -> anyhow::Result<()> {
     let (_tempdir, paths, environment) = cli_home()?;
-    seed_installed_track(&paths, "postgres", "15")?;
-    seed_installed_track(&paths, "postgres", "16")?;
+    seed_installed_tracks(
+        &paths,
+        [("postgres", "15", "1.0.0"), ("postgres", "16", "1.0.0")],
+    )?;
     write_fixture(
         &paths.downloads().join("manifest.json"),
-        &manifest_with_default_track("postgres", ["15", "16"], "16"),
+        &manifest_with_default_track("postgres", "15", "16"),
     )?;
     write_fixture(&paths.resource_log("postgres", "16"), "postgres ready\n")?;
 
@@ -247,7 +255,7 @@ fn logs_resource_filters_canonical_resources_and_aliases() -> anyhow::Result<()>
         ("s3", "rustfs", "1", "rustfs ready"),
     ];
     for (_selector, resource_name, track, message) in resources {
-        seed_installed_track(&paths, resource_name, track)?;
+        seed_installed_tracks(&paths, [(resource_name, track, "1.0.0")])?;
         write_fixture(
             &paths.resource_log(resource_name, track),
             &format!("{message}\n"),
@@ -267,69 +275,11 @@ fn logs_resource_filters_canonical_resources_and_aliases() -> anyhow::Result<()>
     Ok(())
 }
 
-fn seed_installed_track(paths: &PvPaths, resource_name: &str, track: &str) -> anyhow::Result<()> {
-    let artifact_path = paths
-        .resources()
-        .join(resource_name)
-        .join(track)
-        .join("artifact");
-    let mut database = Database::open(paths)?;
-    database.record_managed_resource_tracks_desired_and_installed(&[
-        ManagedResourceTrackInstallInput {
-            resource_name,
-            track,
-            installed_version: "1.0.0",
-            current_artifact_path: &artifact_path,
-        },
-    ])?;
-
-    Ok(())
-}
-
-fn manifest_with_default_track(resource: &str, tracks: [&str; 2], default_track: &str) -> String {
-    let [old, new] = tracks;
-    format!(
-        r#"{{
-  "schema_version": 1,
-  "minimum_pv_version": "0.0.0",
-  "resources": [
-    {{
-      "name": "{resource}",
-      "default_track": "{default_track}",
-      "tracks": [
-        {{
-          "name": "{old}",
-          "artifacts": [
-            {{
-              "artifact_version": "{old}.0-pv1",
-              "upstream_version": "{old}.0",
-              "pv_build_revision": "1",
-              "platform": "any",
-              "url": "https://artifacts.example.test/{resource}-{old}.tar.gz",
-              "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-              "size": 15,
-              "published_at": "2026-01-01T00:00:00Z"
-            }}
-          ]
-        }},
-        {{
-          "name": "{new}",
-          "artifacts": [
-            {{
-              "artifact_version": "{new}.0-pv1",
-              "upstream_version": "{new}.0",
-              "pv_build_revision": "1",
-              "platform": "any",
-              "url": "https://artifacts.example.test/{resource}-{new}.tar.gz",
-              "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-              "size": 16,
-              "published_at": "2026-01-01T00:00:00Z"
-            }}
-          ]
-        }}
-      ]
-    }}
-  ]
-}}"#
-    )
+fn manifest_with_default_track(resource: &str, older: &str, default: &str) -> String {
+    let tracks = [older, default].map(|track| {
+        let version = format!("{track}.0-pv1");
+        let artifact = FixtureArtifact::new(resource, &version, "any", "bin/unused");
+        manifest_track(track, &[&artifact])
+    });
+    manifest_with_resources(&[manifest_resource(resource, default, tracks.into())])
 }

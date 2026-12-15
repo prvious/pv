@@ -11,14 +11,16 @@ use std::sync::{Mutex, MutexGuard};
 
 use crate::support::daemon_fixture::run_with_daemon_fixture;
 use crate::support::prompts::{ScriptedPrompts, Step};
-use crate::support::{RunOutput, TestCommand, run_pv, seed_rotated_openssl_ca, tempdir_settings};
+use crate::support::{
+    RunOutput, TestCommand, run_pv, seed_rotated_openssl_ca, tempdir_settings, trust_certificate,
+};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use cli::{Answer, Environment, Prompt, run_with_environment};
 use insta::{assert_debug_snapshot, assert_snapshot};
 use platform::{
     DAEMON_REGISTRATION_LABEL, DaemonRegistrationConfig, HELPER_PROTOCOL_VERSION,
-    KeychainCertificate, KeychainTrustResult, LocalCaMetadata, LowPortInspection, LowPortState,
+    KeychainCertificate, KeychainTrustResult, LowPortInspection, LowPortState,
     PRIVILEGED_HELPER_VERSION, PrivilegedHelperStatus, ResolverConfig, ResolverFileState,
 };
 use protocol::{DaemonCommand, DaemonEvent, DaemonRequest, DaemonResponse};
@@ -332,18 +334,8 @@ impl Environment for Fixture {
     }
 
     fn trust_system_ca(&self, certificate_path: &Utf8Path) -> Result<(), platform::PlatformError> {
-        let certificate_pem = state::fs::read_to_string(certificate_path)
-            .map_err(|error| platform::PlatformError::SystemIntegration(error.to_string()))?;
-        let metadata = LocalCaMetadata::from_certificate_pem(&certificate_pem)?;
-        let mut certificates = lock(&self.certificates);
-
-        certificates.retain(|certificate| certificate.metadata.fingerprint != metadata.fingerprint);
-        certificates.push(KeychainCertificate {
-            metadata: metadata.clone(),
-            trust: KeychainTrustResult::TrustRoot,
-        });
-        lock(&self.operations).push(format!("trust {}", metadata.fingerprint));
-
+        let operation = trust_certificate(&mut lock(&self.certificates), certificate_path)?;
+        lock(&self.operations).push(operation);
         Ok(())
     }
 

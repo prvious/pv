@@ -141,37 +141,207 @@ impl StatusSnapshot {
     }
 
     fn write(&self, output: &mut Output<'_>) -> Result<(), ExecuteError> {
-        if output.surface().decorated() {
-            return self.write_decorated(output);
+        let decorated = output.surface().decorated();
+        output.report_heading("status", Some("PV status"))?;
+        let gateway = self.runtimes.iter().find(|runtime| {
+            decorated && self.daemon.state == "running" && runtime.subject == "gateway"
+        });
+        let summary = if decorated {
+            output.line("")?;
+            let (mark, summary) = self.summary();
+            output.status(mark, Line::default().toned(Tone::Strong, summary.clone()))?;
+            let mut daemon_line = format!("Daemon {}", self.daemon.state);
+            if let Some(gateway) = gateway {
+                daemon_line.push_str(&format!(" · Gateway {}", gateway.status));
+            }
+            output.status(
+                gateway.map_or(self.daemon.mark, |gateway| gateway.mark),
+                Line::default().toned(Tone::Strong, daemon_line),
+            )?;
+            if let Some(message) = gateway.and_then(|gateway| gateway.message.as_deref()) {
+                output.detail(message)?;
+            }
+            output.detail(
+                Line::field(
+                    &format!("{DAEMON_REGISTRATION_NAME} "),
+                    self.daemon.registration,
+                )
+                .text("  ·  Socket ")
+                .value(self.daemon.socket),
+            )?;
+
+            Some((mark, summary))
+        } else {
+            output.line(&format!("Overall: {}", self.overall))?;
+            output.line(&format!("Daemon: {}", self.daemon.state))?;
+            output.line(&format!(
+                "  {DAEMON_REGISTRATION_NAME}: {}",
+                self.daemon.registration
+            ))?;
+            output.line(&format!("  Socket: {}", self.daemon.socket))?;
+            None
+        };
+
+        self.write_integrations(output)?;
+        self.write_resources(output)?;
+
+        let mut runtimes = self
+            .runtimes
+            .iter()
+            .filter(|runtime| gateway.is_none() || runtime.subject != "gateway")
+            .peekable();
+        if runtimes.peek().is_some() {
+            output.section("Runtimes")?;
+            for runtime in runtimes {
+                let separator = if decorated { "  " } else { " " };
+                let row =
+                    Line::from(format!("{}{separator}", runtime.subject)).text(runtime.status);
+                write_observation(output, runtime.mark, row, runtime.message.as_deref(), "-")?;
+            }
         }
-        output.line("PV status")?;
-        output.line(&format!("Overall: {}", self.overall))?;
-        output.line(&format!("Daemon: {}", self.daemon.state))?;
-        output.line(&format!(
-            "  {DAEMON_REGISTRATION_NAME}: {}",
-            self.daemon.registration
-        ))?;
-        output.line(&format!("  Socket: {}", self.daemon.socket))?;
-        output.line("Integrations:")?;
-        output.line(&format!("  DNS: {}", self.integrations.dns))?;
-        output.line(&format!("  CA: {}", self.integrations.ca))?;
+
+        output.section("Projects")?;
+        if self.projects.is_empty() {
+            output.section_row(Mark::Idle, "none")?;
+        }
+        for project in &self.projects {
+            let separator = if decorated { "  env " } else { " env=" };
+            let row = Line::from(format!("{}{separator}", project.display_name()))
+                .text(project.env_status);
+            write_observation(output, project.mark, row, project.message.as_deref(), "-")?;
+        }
+
+        self.write_worktree_discovery(output)?;
+        if !self.worktree_cleanups.is_empty() {
+            output.section("Worktree cleanup")?;
+            for cleanup in &self.worktree_cleanups {
+                let mark = if cleanup.error.is_some() {
+                    Mark::Warning
+                } else {
+                    Mark::Idle
+                };
+                let separator = if decorated { "  " } else { " " };
+                let row = Line::from(format!("{} {}{separator}", cleanup.resource, cleanup.track))
+                    .value(cleanup.name.as_str());
+                write_observation(output, mark, row, cleanup.error.as_deref(), "pending")?;
+            }
+        }
+
+        output.section("Recent errors")?;
+        if self.recent_errors.is_empty() {
+            output.section_row(Mark::Idle, "none")?;
+        }
+        for job in &self.recent_errors {
+            let time = job.finished_at.as_deref().unwrap_or(&job.started_at);
+            let suffix = if decorated { "" } else { ":" };
+            let row = Line::default().value(job.id.as_str()).text(format!(
+                " {} {} failed at {time}{suffix}",
+                job.kind, job.scope
+            ));
+            write_observation(output, Mark::Failure, row, job.error.as_deref(), "-")?;
+        }
+
+        if let Some((mark, summary)) = summary {
+            output.line("")?;
+            output.status(mark, summary)?;
+            output.detail(Line::field("Logs: ", &self.log_directory))?;
+        }
+        Ok(())
+    }
+
+    fn summary(&self) -> (Mark, String) {
+        let project_attention = self
+            .projects
+            .iter()
+            .filter(|project| matches!(project.mark, Mark::Warning | Mark::Failure))
+            .count();
+        let mut summary = format!("PV is {}", self.daemon.state);
+        if self.system_failure {
+            summary.push_str(" · system needs attention");
+        }
+        if project_attention > 0 {
+            summary.push_str(&format!(
+                " · {project_attention} Project{} need{} attention",
+                if project_attention == 1 { "" } else { "s" },
+                if project_attention == 1 { "s" } else { "" },
+            ));
+        }
+        if !self.worktree_discovery.is_empty() {
+            summary.push_str(" · worktree discovery needs attention");
+        }
+        let mark = if self.has_failure() {
+            Mark::Failure
+        } else if project_attention > 0 || !self.worktree_discovery.is_empty() {
+            Mark::Warning
+        } else {
+            self.daemon.mark
+        };
+        (mark, summary)
+    }
+
+    fn write_integrations(&self, output: &mut Output<'_>) -> Result<(), ExecuteError> {
+        let decorated = output.surface().decorated();
+        output.section("Integrations")?;
+        for (name, state, mark) in [
+            ("DNS", self.integrations.dns, self.integrations.dns_mark),
+            ("CA", self.integrations.ca, self.integrations.ca_mark),
+        ] {
+            if decorated {
+                output.status(mark, Line::from(format!("{name:5}  ")).text(state))?;
+            } else {
+                output.detail(format!("{name}: {state}"))?;
+            }
+        }
         if let Some(detail) = &self.integrations.ca_detail {
             output.detail(detail)?;
         }
         for report in &self.integrations.browser_ca {
-            output.line(&format!(
-                "  Browser CA: {} · {}",
-                report.database,
-                super::ca::trust_state_text(&report.state).1
-            ))?;
+            output.section_row(
+                if report.current() {
+                    Mark::Success
+                } else {
+                    Mark::Failure
+                },
+                Line::field("Browser CA: ", &report.database).text(format!(
+                    " · {}",
+                    super::ca::trust_state_text(&report.state).1
+                )),
+            )?;
             if let Some(detail) = report.detail() {
-                output.line(&format!("    {detail}"))?;
+                if decorated {
+                    output.detail(detail)?;
+                } else {
+                    output.line(&format!("    {detail}"))?;
+                }
             }
         }
-        output.line(&format!("Logs: {}", self.log_directory))?;
-        output.line("Managed Resources:")?;
+        if !decorated {
+            output.line(&format!("Logs: {}", self.log_directory))?;
+        }
+        Ok(())
+    }
+
+    fn write_resources(&self, output: &mut Output<'_>) -> Result<(), ExecuteError> {
+        output.section("Managed Resources")?;
         if self.managed_resources.is_empty() {
-            output.line("  none")?;
+            output.section_row(Mark::Idle, "none")?;
+        } else if output.surface().decorated() {
+            let mut table = Table::new(&["Resource", "Track", "State", "Projects", "Version"]);
+            for resource in &self.managed_resources {
+                table.row(vec![
+                    Line::from(resource.name.as_str()),
+                    Line::from(resource.track.as_str()),
+                    Line::marked(resource.mark, resource.status),
+                    Line::from(resource.projects.to_string()),
+                    Line::default().value(resource.version.as_deref().unwrap_or("-")),
+                ]);
+            }
+            output.table(&table)?;
+            for resource in &self.managed_resources {
+                if let Some(message) = &resource.message {
+                    output.detail(format!("{} {}: {message}", resource.name, resource.track))?;
+                }
+            }
         } else {
             for resource in &self.managed_resources {
                 output.line(&format!(
@@ -187,59 +357,6 @@ impl StatusSnapshot {
                 }
             }
         }
-        if !self.runtimes.is_empty() {
-            output.line("Runtimes:")?;
-            for runtime in &self.runtimes {
-                output.line(&format!(
-                    "  {} {} {}",
-                    runtime.subject,
-                    runtime.status,
-                    runtime.message.as_deref().unwrap_or("-"),
-                ))?;
-            }
-        }
-        output.line("Projects:")?;
-        if self.projects.is_empty() {
-            output.line("  none")?;
-        } else {
-            for project in &self.projects {
-                output.line(&format!(
-                    "  {} env={} {}",
-                    project.display_name(),
-                    project.env_status,
-                    project.message.as_deref().unwrap_or("-"),
-                ))?;
-            }
-        }
-        self.write_worktree_discovery(output)?;
-        if !self.worktree_cleanups.is_empty() {
-            output.line("Worktree cleanup:")?;
-            for cleanup in &self.worktree_cleanups {
-                output.line(&format!(
-                    "  {} {} {} {}",
-                    cleanup.resource,
-                    cleanup.track,
-                    cleanup.name,
-                    cleanup.error.as_deref().unwrap_or("pending"),
-                ))?;
-            }
-        }
-        output.line("Recent errors:")?;
-        if self.recent_errors.is_empty() {
-            output.line("  none")?;
-        } else {
-            for job in &self.recent_errors {
-                output.line(&format!(
-                    "  {} {} {} failed at {}: {}",
-                    job.id,
-                    job.kind,
-                    job.scope,
-                    job.finished_at.as_deref().unwrap_or(&job.started_at),
-                    job.error.as_deref().unwrap_or("-"),
-                ))?;
-            }
-        }
-
         Ok(())
     }
 
@@ -247,23 +364,13 @@ impl StatusSnapshot {
         if self.worktree_discovery.is_empty() {
             return Ok(());
         }
-        let decorated = output.surface().decorated();
-        if decorated {
-            output.section("Worktree discovery")?;
-        } else {
-            output.line("Worktree discovery:")?;
-        }
+        output.section("Worktree discovery")?;
         for source in &self.worktree_discovery {
             let (mark, severity) = match source.status {
                 WorktreeDiscoveryStatus::Partial => (Mark::Warning, "warning"),
                 WorktreeDiscoveryStatus::Blocked => (Mark::Failure, "failed"),
             };
-            let row = format!("{} {severity}", source.display_name());
-            if decorated {
-                output.status(mark, row)?;
-            } else {
-                output.line(&format!("  {row}"))?;
-            }
+            output.section_row(mark, format!("{} {severity}", source.display_name()))?;
             if self.daemon.socket != "healthy" {
                 output.detail(source.last_known())?;
             }
@@ -311,190 +418,24 @@ impl StatusSnapshot {
         }
         Ok(())
     }
+}
 
-    /// The terminal report: the daemon, then one section per area, then the
-    /// overall outcome. It carries the same facts as the plain report.
-    fn write_decorated(&self, output: &mut Output<'_>) -> Result<(), ExecuteError> {
-        output.report_heading("status", None)?;
-        output.line("")?;
-        let project_attention = self
-            .projects
-            .iter()
-            .filter(|project| matches!(project.mark, Mark::Warning | Mark::Failure))
-            .count();
-        let mut summary = format!("PV is {}", self.daemon.state);
-        if self.system_failure {
-            summary.push_str(" · system needs attention");
-        }
-        if project_attention > 0 {
-            summary.push_str(&format!(
-                " · {project_attention} Project{} need{} attention",
-                if project_attention == 1 { "" } else { "s" },
-                if project_attention == 1 { "s" } else { "" },
-            ));
-        }
-        if !self.worktree_discovery.is_empty() {
-            summary.push_str(" · worktree discovery needs attention");
-        }
-        let mark = if self.has_failure() {
-            Mark::Failure
-        } else if project_attention > 0 || !self.worktree_discovery.is_empty() {
-            Mark::Warning
-        } else {
-            self.daemon.mark
-        };
-        output.status(mark, Line::default().toned(Tone::Strong, summary.clone()))?;
-        let gateway = self
-            .runtimes
-            .iter()
-            .find(|runtime| runtime.subject == "gateway" && self.daemon.state == "running");
-        let mut daemon_line = format!("Daemon {}", self.daemon.state);
-        if let Some(gateway) = gateway {
-            daemon_line.push_str(&format!(" · Gateway {}", gateway.status));
-        }
-        output.status(
-            gateway.map_or(self.daemon.mark, |gateway| gateway.mark),
-            Line::default().toned(Tone::Strong, daemon_line),
-        )?;
-        if let Some(message) = gateway.and_then(|gateway| gateway.message.as_deref()) {
+fn write_observation(
+    output: &mut Output<'_>,
+    mark: Mark,
+    row: Line,
+    message: Option<&str>,
+    fallback: &str,
+) -> Result<(), ExecuteError> {
+    if output.surface().decorated() {
+        output.status(mark, row)?;
+        if let Some(message) = message {
             output.detail(message)?;
         }
-        output.detail(
-            Line::field(
-                &format!("{DAEMON_REGISTRATION_NAME} "),
-                self.daemon.registration,
-            )
-            .text("  ·  Socket ")
-            .value(self.daemon.socket),
-        )?;
-
-        output.section("Integrations")?;
-        let integration = |name: &str, state: &str| Line::from(format!("{name:5}  ")).text(state);
-        output.status(
-            self.integrations.dns_mark,
-            integration("DNS", self.integrations.dns),
-        )?;
-        output.status(
-            self.integrations.ca_mark,
-            integration("CA", self.integrations.ca),
-        )?;
-        if let Some(detail) = &self.integrations.ca_detail {
-            output.detail(detail)?;
-        }
-
-        for report in &self.integrations.browser_ca {
-            output.status(
-                if report.current() {
-                    Mark::Success
-                } else {
-                    Mark::Failure
-                },
-                Line::field("Browser CA: ", &report.database).text(format!(
-                    " · {}",
-                    super::ca::trust_state_text(&report.state).1
-                )),
-            )?;
-            if let Some(detail) = report.detail() {
-                output.detail(detail)?;
-            }
-        }
-
-        output.section("Managed Resources")?;
-        if self.managed_resources.is_empty() {
-            output.note("none")?;
-        } else {
-            let mut table = Table::new(&["Resource", "Track", "State", "Projects", "Version"]);
-            for resource in &self.managed_resources {
-                table.row(vec![
-                    Line::from(resource.name.as_str()),
-                    Line::from(resource.track.as_str()),
-                    Line::marked(resource.mark, resource.status),
-                    Line::from(resource.projects.to_string()),
-                    Line::default().value(resource.version.as_deref().unwrap_or("-")),
-                ]);
-            }
-            output.table(&table)?;
-            for resource in &self.managed_resources {
-                if let Some(message) = &resource.message {
-                    output.detail(format!("{} {}: {message}", resource.name, resource.track))?;
-                }
-            }
-        }
-
-        let mut other_runtimes = self
-            .runtimes
-            .iter()
-            .filter(|runtime| gateway.is_none() || runtime.subject != "gateway")
-            .peekable();
-        if other_runtimes.peek().is_some() {
-            output.section("Runtimes")?;
-            for runtime in other_runtimes {
-                output.status(
-                    runtime.mark,
-                    Line::from(format!("{}  ", runtime.subject)).text(runtime.status),
-                )?;
-                if let Some(message) = &runtime.message {
-                    output.detail(message)?;
-                }
-            }
-        }
-
-        output.section("Projects")?;
-        if self.projects.is_empty() {
-            output.note("none")?;
-        }
-        for project in &self.projects {
-            output.status(
-                project.mark,
-                Line::from(format!("{}  env ", project.display_name())).text(project.env_status),
-            )?;
-            if let Some(message) = &project.message {
-                output.detail(message)?;
-            }
-        }
-
-        self.write_worktree_discovery(output)?;
-        if !self.worktree_cleanups.is_empty() {
-            output.section("Worktree cleanup")?;
-            for cleanup in &self.worktree_cleanups {
-                let mark = if cleanup.error.is_some() {
-                    Mark::Warning
-                } else {
-                    Mark::Idle
-                };
-                output.status(
-                    mark,
-                    Line::from(format!("{} {}  ", cleanup.resource, cleanup.track))
-                        .value(cleanup.name.as_str()),
-                )?;
-                if let Some(error) = &cleanup.error {
-                    output.detail(error)?;
-                }
-            }
-        }
-
-        output.section("Recent errors")?;
-        if self.recent_errors.is_empty() {
-            output.note("none")?;
-        }
-        for job in &self.recent_errors {
-            output.failure(Line::default().value(job.id.as_str()).text(format!(
-                " {} {} failed at {}",
-                job.kind,
-                job.scope,
-                job.finished_at.as_deref().unwrap_or(&job.started_at),
-            )))?;
-            if let Some(error) = &job.error {
-                output.detail(error)?;
-            }
-        }
-
-        output.line("")?;
-        output.status(mark, summary)?;
-        output.detail(Line::field("Logs: ", &self.log_directory))?;
-
-        Ok(())
+    } else {
+        output.detail(row.text(" ").text(message.unwrap_or(fallback)))?;
     }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -586,7 +527,7 @@ impl IntegrationStatuses {
 
         let local_ca = super::ca::local_ca(paths);
         let local_metadata = super::ca::metadata_from_local_state(&local_ca);
-        let trust = super::ca::trust_state(environment, local_metadata.as_ref());
+        let trust = super::ca::trust_state(environment, local_metadata);
         let (mut ca, mut ca_mark) = ca_status(&local_ca, &trust);
         #[cfg(target_os = "macos")]
         let ca_detail =
@@ -602,8 +543,7 @@ impl IntegrationStatuses {
             ca = "repair-required";
             ca_mark = Mark::Failure;
         }
-        let browser_ca =
-            super::ca::browser_ca_reports(environment, paths, local_metadata.as_ref())?;
+        let browser_ca = super::ca::browser_ca_reports(environment, paths, local_metadata)?;
         if browser_ca.iter().any(|report| !report.current()) {
             ca_mark = Mark::Failure;
         }

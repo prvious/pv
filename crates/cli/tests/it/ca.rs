@@ -4,7 +4,7 @@ use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::support::{run_pv, tempdir_settings};
+use crate::support::{run_pv, tempdir_settings, trust_certificate};
 #[cfg(target_os = "macos")]
 use crate::support::{seed_openssl_ca, seed_rotated_openssl_ca};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -13,12 +13,13 @@ use insta::assert_debug_snapshot;
 #[cfg(target_os = "macos")]
 use platform::HELPER_PROTOCOL_VERSION;
 use platform::{
-    KeychainCertificate, KeychainTrustResult, LocalCaMetadata, PlatformError, TrustDomainState,
+    CaFileState, KeychainCertificate, KeychainTrustResult, LocalCaMetadata, PlatformError,
+    TrustDomainState,
 };
 use pv_fake::{seed_local_ca, write_fixture};
 use state::testing::test_home;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct TestEnvironment {
     home: PathBuf,
     browser_databases: Vec<Utf8PathBuf>,
@@ -37,21 +38,16 @@ impl TestEnvironment {
     fn new(home: &Utf8Path) -> Self {
         Self {
             home: home.as_std_path().to_path_buf(),
-            browser_databases: Vec::new(),
-            trusted_browsers: RefCell::new(BTreeSet::new()),
-            certificates: RefCell::new(Vec::new()),
-            keychain_error: None,
-            operations: RefCell::new(Vec::new()),
-            terminal_width: None,
-            #[cfg(target_os = "macos")]
-            openssl_ca_directory: None,
             #[cfg(target_os = "macos")]
             helper_protocol_version: HELPER_PROTOCOL_VERSION,
+            ..Self::default()
         }
     }
 
-    fn with_certificate(self, certificate: KeychainCertificate) -> Self {
-        self.certificates.borrow_mut().push(certificate);
+    fn with_certificate(self, metadata: LocalCaMetadata, trust: KeychainTrustResult) -> Self {
+        self.certificates
+            .borrow_mut()
+            .push(KeychainCertificate { metadata, trust });
         self
     }
 
@@ -150,20 +146,8 @@ impl Environment for TestEnvironment {
     }
 
     fn trust_system_ca(&self, certificate_path: &Utf8Path) -> Result<(), PlatformError> {
-        let certificate_pem = state::fs::read_to_string(certificate_path)
-            .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?;
-        let metadata = LocalCaMetadata::from_certificate_pem(&certificate_pem)?;
-        self.certificates
-            .borrow_mut()
-            .retain(|certificate| certificate.metadata.fingerprint != metadata.fingerprint);
-        self.certificates.borrow_mut().push(KeychainCertificate {
-            metadata: metadata.clone(),
-            trust: KeychainTrustResult::TrustRoot,
-        });
-        self.operations
-            .borrow_mut()
-            .push(format!("trust {}", metadata.fingerprint));
-
+        let operation = trust_certificate(&mut self.certificates.borrow_mut(), certificate_path)?;
+        self.operations.borrow_mut().push(operation);
         Ok(())
     }
 
@@ -204,47 +188,41 @@ impl Environment for TestEnvironment {
 }
 
 #[test]
-fn ca_trust_generates_local_ca_and_trusts_system_keychain() -> anyhow::Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let environment = TestEnvironment::new(paths.home());
-
-    let output = run_pv(&["ca:trust"], &environment)?;
-    let certificate = state::fs::read_to_string(&paths.ca_certificate())?;
-    let private_key = state::fs::read_to_string(&paths.ca_private_key())?;
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(output.stderr.is_empty());
-    assert_no_privileged_guidance(&output.stdout);
-    assert!(certificate.contains("BEGIN CERTIFICATE"));
-    assert!(private_key.contains("BEGIN PRIVATE KEY"));
-    assert_eq!(environment.certificates.borrow().len(), 1);
-
-    with_normalized_tempdir(tempdir.path(), || {
-        assert_debug_snapshot!((
-            output,
-            paths.ca_certificate(),
-            paths.ca_private_key(),
-            environment.operations.borrow().clone(),
-        ));
-    });
-
-    Ok(())
-}
-
-#[test]
-fn ca_trust_reuses_existing_current_local_ca() -> anyhow::Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    let environment = TestEnvironment::new(paths.home());
-    let generated = seed_local_ca(&paths)?;
-
-    let output = run_pv(&["ca:trust"], &environment)?;
-    let certificate_after = state::fs::read_to_string(&paths.ca_certificate())?;
-    let private_key_after = state::fs::read_to_string(&paths.ca_private_key())?;
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert_eq!(certificate_after, generated.certificate_pem);
-    assert_eq!(private_key_after, generated.private_key_pem);
-
+fn ca_trust_generates_a_valid_pair_for_missing_or_malformed_files() -> anyhow::Result<()> {
+    for malformed in [false, true] {
+        let (tempdir, paths) = test_home()?;
+        let environment = TestEnvironment::new(paths.home());
+        let certificate = paths.ca_certificate();
+        let key = paths.ca_private_key();
+        if malformed {
+            write_fixture(&certificate, "not a certificate\n")?;
+            write_fixture(&key, "not a private key\n")?;
+        }
+        let output = run_pv(&["ca:trust"], &environment)?;
+        assert_eq!(output.exit_code, ExitCode::SUCCESS);
+        assert!(output.stderr.is_empty());
+        assert_no_privileged_guidance(&output.stdout);
+        let CaFileState::Current { metadata, .. } =
+            platform::inspect_local_ca_files(&certificate, &key)
+        else {
+            panic!("expected a valid certificate and matching key");
+        };
+        assert_eq!(
+            environment.certificates.borrow().as_slice(),
+            [KeychainCertificate {
+                metadata,
+                trust: KeychainTrustResult::TrustRoot
+            }]
+        );
+        if !malformed {
+            with_normalized_tempdir(tempdir.path(), || {
+                assert_debug_snapshot!(
+                    "ca_trust_generates_local_ca_and_trusts_system_keychain",
+                    (output, certificate, key, environment.operations.take())
+                );
+            });
+        }
+    }
     Ok(())
 }
 
@@ -254,11 +232,8 @@ fn ca_trust_repairs_missing_openssl_ca_by_fingerprint() -> anyhow::Result<()> {
     let (_tempdir, paths) = test_home()?;
     let ca = seed_local_ca(&paths)?;
     let fingerprint = ca.metadata.fingerprint.clone();
-    let mut environment =
-        TestEnvironment::new(paths.home()).with_certificate(KeychainCertificate {
-            metadata: ca.metadata,
-            trust: KeychainTrustResult::TrustRoot,
-        });
+    let mut environment = TestEnvironment::new(paths.home())
+        .with_certificate(ca.metadata, KeychainTrustResult::TrustRoot);
     environment.openssl_ca_directory = Some(paths.home().join("etc/ssl/certs"));
 
     let output = run_pv(&["ca:trust"], &environment)?;
@@ -276,10 +251,7 @@ fn ca_trust_and_untrust_on_a_terminal_report_trust_state() -> anyhow::Result<()>
     let (tempdir, paths) = test_home()?;
     let generated = seed_local_ca(&paths)?;
     let current_environment = TestEnvironment::new(paths.home())
-        .with_certificate(KeychainCertificate {
-            metadata: generated.metadata.clone(),
-            trust: KeychainTrustResult::TrustRoot,
-        })
+        .with_certificate(generated.metadata.clone(), KeychainTrustResult::TrustRoot)
         .on_terminal(120);
     let untrusted_environment = TestEnvironment::new(paths.home()).on_terminal(120);
 
@@ -298,31 +270,11 @@ fn ca_trust_and_untrust_on_a_terminal_report_trust_state() -> anyhow::Result<()>
 }
 
 #[test]
-fn ca_trust_repairs_malformed_local_ca_files() -> anyhow::Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    let environment = TestEnvironment::new(paths.home());
-    write_fixture(&paths.ca_certificate(), "not a certificate\n")?;
-    write_fixture(&paths.ca_private_key(), "not a private key\n")?;
-
-    let output = run_pv(&["ca:trust"], &environment)?;
-    let certificate_after = state::fs::read_to_string(&paths.ca_certificate())?;
-    let private_key_after = state::fs::read_to_string(&paths.ca_private_key())?;
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(certificate_after.contains("BEGIN CERTIFICATE"));
-    assert!(private_key_after.contains("BEGIN PRIVATE KEY"));
-
-    Ok(())
-}
-
-#[test]
 fn ca_trust_handles_denied_system_ca() -> anyhow::Result<()> {
     let (_tempdir, paths) = test_home()?;
     let generated = seed_local_ca(&paths)?;
-    let environment = TestEnvironment::new(paths.home()).with_certificate(KeychainCertificate {
-        metadata: generated.metadata.clone(),
-        trust: KeychainTrustResult::Deny,
-    });
+    let environment = TestEnvironment::new(paths.home())
+        .with_certificate(generated.metadata.clone(), KeychainTrustResult::Deny);
 
     let output = run_pv(&["ca:trust"], &environment)?;
 
@@ -363,23 +315,11 @@ fn ca_status_reports_local_and_system_trust_without_creating_files() -> anyhow::
     let key_after_missing = state::fs::read_optional_to_string(&paths.ca_private_key())?;
 
     let generated = seed_local_ca(&paths)?;
-    let current_environment =
-        TestEnvironment::new(paths.home()).with_certificate(KeychainCertificate {
-            metadata: generated.metadata.clone(),
-            trust: KeychainTrustResult::TrustRoot,
-        });
-    let current = run_pv(&["ca:status"], &current_environment)?;
-    let current_on_terminal = run_pv(
-        &["ca:status", "--no-color"],
-        &TestEnvironment::new(paths.home())
-            .with_certificate(KeychainCertificate {
-                metadata: generated.metadata.clone(),
-                trust: KeychainTrustResult::TrustRoot,
-            })
-            // Forty columns hold every label but never a path, however short the temporary
-            // directory's own path is.
-            .on_terminal(40),
-    )?;
+    let environment = TestEnvironment::new(paths.home())
+        .with_certificate(generated.metadata, KeychainTrustResult::TrustRoot);
+    let current = run_pv(&["ca:status"], &environment)?;
+    // Forty columns hold every label but never a temporary path.
+    let current_on_terminal = run_pv(&["ca:status", "--no-color"], &environment.on_terminal(40))?;
 
     let unreadable_environment =
         TestEnvironment::new(paths.home()).with_keychain_error("fixture keychain failure");
@@ -399,36 +339,43 @@ fn ca_status_reports_local_and_system_trust_without_creating_files() -> anyhow::
 }
 
 #[test]
-fn ca_untrust_removes_system_trust_and_keeps_local_ca_files() -> anyhow::Result<()> {
+fn trust_and_untrust_preserve_existing_local_ca_files() -> anyhow::Result<()> {
     let (tempdir, paths) = test_home()?;
     let generated = seed_local_ca(&paths)?;
-    let trusted = TestEnvironment::new(paths.home()).with_certificate(KeychainCertificate {
-        metadata: generated.metadata.clone(),
-        trust: KeychainTrustResult::TrustRoot,
-    });
-    let untrusted = TestEnvironment::new(paths.home());
+    let environment = TestEnvironment::new(paths.home());
+    let assert_unchanged = || -> anyhow::Result<()> {
+        assert_eq!(
+            state::fs::read_to_string(&paths.ca_certificate())?,
+            generated.certificate_pem
+        );
+        assert_eq!(
+            state::fs::read_to_string(&paths.ca_private_key())?,
+            generated.private_key_pem
+        );
+        Ok(())
+    };
+    let trusted = run_pv(&["ca:trust"], &environment)?;
+    assert_eq!(trusted.exit_code, ExitCode::SUCCESS);
+    assert_unchanged()?;
+    assert_eq!(
+        environment.operations.take(),
+        [format!("trust {}", generated.metadata.fingerprint)]
+    );
 
-    let removed = run_pv(&["ca:untrust"], &trusted)?;
-    let absent = run_pv(&["ca:untrust"], &untrusted)?;
-
+    let removed = run_pv(&["ca:untrust"], &environment)?;
+    let absent = run_pv(&["ca:untrust"], &environment)?;
     for output in [&removed, &absent] {
         assert_eq!(output.exit_code, ExitCode::SUCCESS);
         assert_no_privileged_guidance(&output.stdout);
     }
-    assert_eq!(
-        state::fs::read_to_string(&paths.ca_certificate())?,
-        generated.certificate_pem
-    );
-    assert_eq!(
-        state::fs::read_to_string(&paths.ca_private_key())?,
-        generated.private_key_pem
-    );
-    assert!(trusted.certificates.borrow().is_empty());
-
+    assert_unchanged()?;
+    assert!(environment.certificates.borrow().is_empty());
     with_normalized_tempdir(tempdir.path(), || {
-        assert_debug_snapshot!((removed, trusted.operations.borrow().clone(), absent));
+        assert_debug_snapshot!(
+            "ca_untrust_removes_system_trust_and_keeps_local_ca_files",
+            (removed, environment.operations.take(), absent)
+        );
     });
-
     Ok(())
 }
 

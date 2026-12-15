@@ -1,18 +1,18 @@
 #![cfg(target_os = "macos")]
 
-use std::collections::BTreeMap;
 use std::process::ExitCode;
 
 use crate::support::diagnostics::diagnostic_home;
+use crate::support::resource_cli::{REPORT_TRACKS, seed_installed_tracks};
 use crate::support::{run_pv, seed_worktree_discovery, tempdir_settings};
 use camino::Utf8Path;
 use insta::{Settings, assert_debug_snapshot, assert_snapshot};
 use pv_fake::write_fixture;
 use state::testing::project_input;
 use state::{
-    Database, JobDiagnosticSubject, ManagedResourceTrackInstallInput, PortRequest,
-    ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, PvPaths, RuntimeObservedStatus,
-    RuntimeSubject, WorktreeDiscoveryStatus,
+    Database, JobDiagnosticSubject, PortRequest, ProjectEnvObservedStatus,
+    ProjectEnvObservedWarningInput, PvPaths, RuntimeObservedStatus, RuntimeSubject,
+    WorktreeDiscoveryStatus,
 };
 
 #[test]
@@ -267,119 +267,94 @@ fn status_reports_runtime_and_resource_states() -> anyhow::Result<()> {
 
     seed_resource_state(&paths)?;
 
-    let output = run_pv(&["status"], &environment)?;
-
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert!(output.stderr.is_empty());
+    let plain = run_pv(&["status"], &environment)?;
+    let json = run_pv(&["status", "--json"], &environment)?;
+    environment.terminal_width.set(Some(120));
+    let terminal = run_pv(&["status", "--no-color"], &environment)?;
+    for output in [&plain, &json, &terminal] {
+        assert_eq!(output.exit_code, ExitCode::FAILURE);
+        assert!(output.stderr.is_empty());
+        for secret in [
+            "root-secret",
+            "postgres-secret",
+            "redis-secret",
+            "rustfs-secret",
+        ] {
+            assert!(!output.stdout.contains(secret));
+        }
+    }
     assert_status_snapshot(
         "status_reports_runtime_and_resource_states",
         tempdir.path(),
-        output,
+        plain,
     );
-
-    Ok(())
-}
-
-#[test]
-fn status_on_a_terminal_renders_sections_and_a_resource_table() -> anyhow::Result<()> {
-    let (tempdir, paths, environment) = diagnostic_home()?;
-    environment.terminal_width.set(Some(120));
-    seed_resource_state(&paths)?;
-
-    let output = run_pv(&["status", "--no-color"], &environment)?;
-
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert!(output.stderr.is_empty());
+    assert_status_snapshot("status_json_redacts_secret_context", tempdir.path(), json);
     status_settings(tempdir.path()).bind(|| {
-        assert_snapshot!("status_on_a_terminal", output.stdout);
+        assert_snapshot!("status_on_a_terminal", terminal.stdout);
     });
-
-    Ok(())
-}
-
-#[test]
-fn status_json_redacts_secret_context() -> anyhow::Result<()> {
-    let (tempdir, paths, environment) = diagnostic_home()?;
-
-    seed_resource_state(&paths)?;
-
-    let output = run_pv(&["status", "--json"], &environment)?;
-
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert!(output.stderr.is_empty());
-    assert!(!output.stdout.contains("root-secret"));
-    assert!(!output.stdout.contains("postgres-secret"));
-    assert!(!output.stdout.contains("redis-secret"));
-    assert!(!output.stdout.contains("rustfs-secret"));
-    assert_status_snapshot("status_json_redacts_secret_context", tempdir.path(), output);
-
     Ok(())
 }
 
 fn seed_resource_state(paths: &PvPaths) -> anyhow::Result<()> {
-    let mut database = Database::open(paths)?;
-
-    for (resource_name, track, installed_version) in [
-        ("php", "8.4", "8.4.8-pv1"),
-        ("mysql", "8.0", "8.0.36-pv1"),
-        ("postgres", "16", "16.4-pv1"),
-        ("redis", "7", "7.2.5-pv1"),
-        ("mailpit", "1", "1.20.0-pv1"),
-        ("rustfs", "1", "1.0.0-pv1"),
+    let mut database = seed_installed_tracks(paths, REPORT_TRACKS)?;
+    for (name, track, values) in [
+        (
+            "mysql",
+            "8.0",
+            &[
+                ("host", "127.0.0.1"),
+                ("password", "root-secret"),
+                ("port", "3306"),
+                ("username", "root"),
+            ][..],
+        ),
+        (
+            "postgres",
+            "16",
+            &[
+                ("host", "127.0.0.1"),
+                ("password", "postgres-secret"),
+                ("port", "5432"),
+                ("username", "postgres"),
+            ][..],
+        ),
+        (
+            "redis",
+            "7",
+            &[
+                ("host", "127.0.0.1"),
+                ("password", "redis-secret"),
+                ("port", "6379"),
+            ][..],
+        ),
+        (
+            "rustfs",
+            "1",
+            &[
+                ("access_key", "rustfs-access"),
+                ("endpoint", "http://127.0.0.1:9000"),
+                ("secret_key", "rustfs-secret"),
+            ][..],
+        ),
     ] {
-        let artifact_path = paths
-            .resources()
-            .join(resource_name)
-            .join(track)
-            .join("artifact");
-        database.record_managed_resource_tracks_desired_and_installed(&[
-            ManagedResourceTrackInstallInput {
-                resource_name,
-                track,
-                installed_version,
-                current_artifact_path: &artifact_path,
-            },
-        ])?;
+        let context = values
+            .iter()
+            .map(|&(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        database.record_managed_resource_track_env_context(name, track, &context)?;
     }
-
-    database.record_managed_resource_track_env_context(
-        "mysql",
-        "8.0",
-        &BTreeMap::from([
-            ("host".to_string(), "127.0.0.1".to_string()),
-            ("password".to_string(), "root-secret".to_string()),
-            ("port".to_string(), "3306".to_string()),
-            ("username".to_string(), "root".to_string()),
-        ]),
-    )?;
-    database.record_managed_resource_track_env_context(
-        "postgres",
-        "16",
-        &BTreeMap::from([
-            ("host".to_string(), "127.0.0.1".to_string()),
-            ("password".to_string(), "postgres-secret".to_string()),
-            ("port".to_string(), "5432".to_string()),
-            ("username".to_string(), "postgres".to_string()),
-        ]),
-    )?;
-    database.record_managed_resource_track_env_context(
-        "redis",
-        "7",
-        &BTreeMap::from([
-            ("host".to_string(), "127.0.0.1".to_string()),
-            ("password".to_string(), "redis-secret".to_string()),
-            ("port".to_string(), "6379".to_string()),
-        ]),
-    )?;
-    database.record_managed_resource_track_env_context(
-        "rustfs",
-        "1",
-        &BTreeMap::from([
-            ("access_key".to_string(), "rustfs-access".to_string()),
-            ("endpoint".to_string(), "http://127.0.0.1:9000".to_string()),
-            ("secret_key".to_string(), "rustfs-secret".to_string()),
-        ]),
-    )?;
+    for (name, track) in [
+        ("mysql", "8.0"),
+        ("redis", "7"),
+        ("mailpit", "1"),
+        ("rustfs", "1"),
+    ] {
+        database.record_runtime_observed_snapshot(
+            RuntimeSubject::resource(name, track),
+            RuntimeObservedStatus::Running,
+            Some("Managed Resource runtime is ready"),
+        )?;
+    }
     database.record_runtime_observed_snapshot(
         RuntimeSubject::PhpWorker {
             php_track: "8.4".to_string(),
@@ -388,29 +363,9 @@ fn seed_resource_state(paths: &PvPaths) -> anyhow::Result<()> {
         Some("PHP worker is ready"),
     )?;
     database.record_runtime_observed_snapshot(
-        RuntimeSubject::resource("mysql", "8.0"),
-        RuntimeObservedStatus::Running,
-        Some("Managed Resource runtime is ready"),
-    )?;
-    database.record_runtime_observed_snapshot(
         RuntimeSubject::resource("postgres", "16"),
         RuntimeObservedStatus::Failed,
         Some("Cannot prove Postgres stopped. Restart your computer, then run `pv setup`."),
-    )?;
-    database.record_runtime_observed_snapshot(
-        RuntimeSubject::resource("redis", "7"),
-        RuntimeObservedStatus::Running,
-        Some("Managed Resource runtime is ready"),
-    )?;
-    database.record_runtime_observed_snapshot(
-        RuntimeSubject::resource("mailpit", "1"),
-        RuntimeObservedStatus::Running,
-        Some("Managed Resource runtime is ready"),
-    )?;
-    database.record_runtime_observed_snapshot(
-        RuntimeSubject::resource("rustfs", "1"),
-        RuntimeObservedStatus::Running,
-        Some("Managed Resource runtime is ready"),
     )?;
     let job = database.start_job("reconcile", "resource:redis:7")?;
     database.fail_job(&job.id, "Redis failed readiness")?;

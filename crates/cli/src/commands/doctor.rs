@@ -32,19 +32,16 @@ pub(crate) fn run(
     streams: &mut Streams<'_>,
 ) -> Result<ExitCode, ExecuteError> {
     let report = DoctorReport::read(environment)?;
-    let exit_code = if report.has_failures() {
+    if args.json {
+        streams.out.json(&report)?;
+    } else {
+        report.write(&mut streams.out)?;
+    }
+    Ok(if report.count(CheckStatus::Fail) > 0 {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
-    };
-    if args.json {
-        streams.out.json(&report)?;
-
-        return Ok(exit_code);
-    }
-    report.write(&mut streams.out)?;
-
-    Ok(exit_code)
+    })
 }
 
 /// Read-only diagnostics shared by every output surface.
@@ -70,42 +67,44 @@ impl DoctorReport {
             platform::inspect_daemon_registration_file(&daemon_registration_path, None);
         let socket_check = daemon_socket_check(&paths, &registration);
         let last_known_discovery = socket_check.status != CheckStatus::Pass;
-        let mut sections = [
-            DoctorSection {
-                title: "System",
-                checks: vec![
-                    layout_check(&paths),
-                    database_check(&paths, database.as_ref()),
-                    privileged_helper_check(environment, &paths),
-                ],
-            },
-            DoctorSection {
-                title: "Routing",
-                checks: vec![
-                    dns_check(environment, database.as_ref())?,
-                    ports_check(environment, database.as_ref())?,
-                    ca_check(environment, &paths),
-                ],
-            },
-            DoctorSection {
-                title: "Daemon & jobs",
-                checks: vec![
-                    daemon_registration_check(&registration),
-                    socket_check,
-                    recent_jobs_check(database.as_ref())?,
-                    runtime_states_check(database.as_ref())?,
-                    manifest_cache_check(&paths),
-                ],
-            },
-        ];
-        sections[2].checks.extend(worktree_discovery_checks(
-            database.as_ref(),
-            last_known_discovery,
-        )?);
-
+        let database = database.as_ref();
+        let system = DoctorSection {
+            title: "System",
+            checks: vec![
+                layout_check(&paths),
+                database_check(&paths, database),
+                privileged_helper_check(environment, &paths),
+            ],
+        };
+        let mut routing = DoctorSection {
+            title: "Routing",
+            checks: vec![
+                dns_check(environment, database)?,
+                ports_check(environment, database)?,
+            ],
+        };
         let local = super::ca::local_ca(&paths);
         let metadata = super::ca::metadata_from_local_state(&local);
-        match super::ca::browser_ca_reports(environment, &paths, metadata.as_ref()) {
+        let trust = super::ca::trust_state(environment, metadata);
+        #[cfg(target_os = "macos")]
+        let drift = super::ca::openssl_ca_drift(environment, &paths, &trust);
+        #[cfg(target_os = "linux")]
+        let drift = None;
+        routing.checks.push(ca_check(&local, trust, drift));
+        let mut daemon = DoctorSection {
+            title: "Daemon & jobs",
+            checks: vec![
+                daemon_registration_check(&registration),
+                socket_check,
+                recent_jobs_check(database)?,
+                runtime_states_check(database)?,
+                manifest_cache_check(&paths),
+            ],
+        };
+        daemon
+            .checks
+            .extend(worktree_discovery_checks(database, last_known_discovery)?);
+        match super::ca::browser_ca_reports(environment, &paths, metadata) {
             Ok(reports) => {
                 for report in reports {
                     let mut detail = format!(
@@ -117,14 +116,14 @@ impl DoctorReport {
                         detail.push_str(": ");
                         detail.push_str(message);
                     }
-                    sections[1].checks.push(if report.current() {
+                    routing.checks.push(if report.current() {
                         DoctorCheck::pass("Browser CA trust", detail)
                     } else {
                         DoctorCheck::fail("Browser CA trust", detail, "pv ca:trust")
                     });
                 }
             }
-            Err(error) => sections[1].checks.push(DoctorCheck::fail(
+            Err(error) => routing.checks.push(DoctorCheck::fail(
                 "Browser CA trust",
                 error.to_string(),
                 "pv ca:trust",
@@ -134,7 +133,7 @@ impl DoctorReport {
         Ok(Self {
             linux_distribution: cfg!(target_os = "linux")
                 .then(|| LinuxDistribution::read(environment)),
-            sections,
+            sections: [system, routing, daemon],
         })
     }
 
@@ -146,10 +145,6 @@ impl DoctorReport {
 
     fn count(&self, status: CheckStatus) -> usize {
         self.checks().filter(|check| check.status == status).count()
-    }
-
-    fn has_failures(&self) -> bool {
-        self.count(CheckStatus::Fail) > 0
     }
 
     fn write(&self, output: &mut Output<'_>) -> Result<(), ExecuteError> {
@@ -236,59 +231,43 @@ impl DoctorReport {
 }
 
 fn privileged_helper_check(environment: &impl Environment, paths: &PvPaths) -> DoctorCheck {
+    let name = "Privileged helper";
+    let reinstall = |message| DoctorCheck::fail(name, message, "reinstall PV, then run `pv setup`");
     let version = match app_update::current_version() {
         Ok(version) => version,
         Err(error) => {
-            return DoctorCheck::fail(
-                "Privileged helper",
-                format!("could not determine the active PV version: {error}"),
-                "reinstall PV, then run `pv setup`",
-            );
+            return reinstall(format!(
+                "could not determine the active PV version: {error}"
+            ));
         }
     };
     let expected = match HelperReleaseMetadata::read(&paths.app_release_helper(version.as_str())) {
         Ok(expected) => expected,
         Err(error) => {
-            return DoctorCheck::fail(
-                "Privileged helper",
-                format!("active release helper metadata is invalid: {error}"),
-                "reinstall PV, then run `pv setup`",
-            );
+            return reinstall(format!(
+                "active release helper metadata is invalid: {error}"
+            ));
         }
     };
-    let expected_version = expected.version();
-    let expected_protocol = expected.protocol_version();
     match environment.privileged_helper_status() {
-        Ok(status)
-            if status.version == expected_version
-                && status.protocol_version == expected_protocol =>
-        {
-            DoctorCheck::pass(
-                "Privileged helper",
-                format!(
-                    "available at version {} with protocol {}",
-                    status.version, status.protocol_version
-                ),
-            )
+        Ok(status) => {
+            let identity = format!("version {} with protocol {}", status.version, status.protocol_version);
+            if expected.matches_status(&status) {
+                DoctorCheck::pass(name,format!("available at {identity}"))
+            } else {
+                DoctorCheck::fail(name,format!("{identity} is incompatible"),"pv setup")
+            }
         }
-        Ok(status) => DoctorCheck::fail(
-            "Privileged helper",
-            format!(
-                "version {} with protocol {} is incompatible",
-                status.version, status.protocol_version
-            ),
-            "pv setup",
-        ),
         Err(platform::PlatformError::PrivilegedHelperAuthentication(message)) => {
             DoctorCheck::fail(
-                "Privileged helper",
+                name,
                 "helper belongs to a different account",
                 "use the original installing account to run pv uninstall; otherwise perform manual administrator recovery",
             )
             .with_detail(message)
         }
         Err(error) => DoctorCheck::fail(
-            "Privileged helper",
+            name,
             "helper is unavailable or incompatible",
             "pv setup",
         )
@@ -426,46 +405,35 @@ fn daemon_registration_check(state: &DaemonRegistrationFileState) -> DoctorCheck
     } else {
         "Daemon LaunchAgent"
     };
+    let failed = |reason: &str, repair| {
+        DoctorCheck::fail(name, format!("{DAEMON_REGISTRATION_NAME} {reason}"), repair)
+    };
+    let enable = "pv daemon:enable";
     match state {
-        DaemonRegistrationFileState::Current { path, .. }
-            if !platform::daemon_registration_enabled(path) =>
-        {
-            DoctorCheck::fail(
-                name,
-                format!("{DAEMON_REGISTRATION_NAME} is installed but not enabled"),
-                "pv daemon:enable",
-            )
-            .with_detail(format!("path: {path}"))
+        DaemonRegistrationFileState::Current { path, .. } => {
+            let check = if platform::daemon_registration_enabled(path) {
+                DoctorCheck::pass(
+                    name,
+                    format!("PV-owned {DAEMON_REGISTRATION_NAME} is installed"),
+                )
+            } else {
+                failed("is installed but not enabled", enable)
+            };
+            check.with_detail(format!("path: {path}"))
         }
-        DaemonRegistrationFileState::Current { path, .. } => DoctorCheck::pass(
-            name,
-            format!("PV-owned {DAEMON_REGISTRATION_NAME} is installed"),
-        )
-        .with_detail(format!("path: {path}")),
-        DaemonRegistrationFileState::Missing { path } => DoctorCheck::fail(
-            name,
-            format!("{DAEMON_REGISTRATION_NAME} is missing"),
-            "pv daemon:enable",
-        )
-        .with_detail(format!("path: {path}")),
-        DaemonRegistrationFileState::Stale { path, .. } => DoctorCheck::fail(
-            name,
-            format!("{DAEMON_REGISTRATION_NAME} is PV-owned but stale"),
-            "pv daemon:restart",
-        )
-        .with_detail(format!("path: {path}")),
-        DaemonRegistrationFileState::Conflict { path } => DoctorCheck::fail(
-            name,
-            format!("{DAEMON_REGISTRATION_NAME} file is not PV-owned"),
-            "pv daemon:enable",
-        )
-        .with_detail(format!("path: {path}")),
-        DaemonRegistrationFileState::Unreadable { path, message } => DoctorCheck::fail(
-            name,
-            format!("{DAEMON_REGISTRATION_NAME} file could not be inspected"),
-            "pv daemon:enable",
-        )
-        .with_detail(format!("{path}: {message}")),
+        DaemonRegistrationFileState::Missing { path } => {
+            failed("is missing", enable).with_detail(format!("path: {path}"))
+        }
+        DaemonRegistrationFileState::Stale { path, .. } => {
+            failed("is PV-owned but stale", "pv daemon:restart")
+                .with_detail(format!("path: {path}"))
+        }
+        DaemonRegistrationFileState::Conflict { path } => {
+            failed("file is not PV-owned", enable).with_detail(format!("path: {path}"))
+        }
+        DaemonRegistrationFileState::Unreadable { path, message } => {
+            failed("file could not be inspected", enable).with_detail(format!("{path}: {message}"))
+        }
     }
 }
 
@@ -475,29 +443,29 @@ fn daemon_socket_check(paths: &PvPaths, registration: &DaemonRegistrationFileSta
         _ => "pv daemon:enable",
     };
 
-    if !state::fs::path_exists(&paths.daemon_socket()) {
+    let socket = paths.daemon_socket();
+    if !state::fs::path_exists(&socket) {
         return DoctorCheck::fail("Daemon socket", "daemon socket is missing", repair)
-            .with_detail(format!("path: {}", paths.daemon_socket()));
+            .with_detail(format!("path: {socket}"));
     }
 
     match daemon::health_blocking(paths.clone()) {
         Ok(()) => DoctorCheck::pass("Daemon socket", "daemon answered health check")
-            .with_detail(format!("path: {}", paths.daemon_socket())),
+            .with_detail(format!("path: {socket}")),
         Err(error) if super::daemon_connection_denied(&error) => DoctorCheck::warn(
             "Daemon socket",
             "permission to connect to the daemon socket was denied, as inside an agent sandbox",
             None,
         )
         .with_detail(format!(
-            "path: {}; run `pv doctor` outside the sandbox, or allow this socket in its settings",
-            paths.daemon_socket()
+            "path: {socket}; run `pv doctor` outside the sandbox, or allow this socket in its settings"
         )),
         Err(error) => DoctorCheck::fail(
             "Daemon socket",
             "daemon socket is present but daemon did not answer health check",
             repair,
         )
-        .with_detail(format!("path: {}; error: {error}", paths.daemon_socket())),
+        .with_detail(format!("path: {socket}; error: {error}")),
     }
 }
 
@@ -505,44 +473,29 @@ fn dns_check(
     environment: &impl Environment,
     database: Option<&Database>,
 ) -> Result<DoctorCheck, ExecuteError> {
-    let dns_port = super::dns::assigned_dns_port(database)?;
-    let Some(dns_port) = dns_port else {
-        return Ok(DoctorCheck::fail(
-            "DNS config",
-            "no DNS port is assigned",
-            "pv setup",
-        ));
+    let fail = |message| DoctorCheck::fail("DNS config", message, "pv setup");
+    let Some(port) = super::dns::assigned_dns_port(database)? else {
+        return Ok(fail("no DNS port is assigned"));
     };
-    let system = environment.inspect_system_resolver(Some(&ResolverConfig::new(dns_port)));
-
-    let check = match &system {
+    let resolver = environment.inspect_system_resolver(Some(&ResolverConfig::new(port)));
+    let check = match resolver {
         ResolverFileState::Current { port, .. } => {
             DoctorCheck::pass("DNS config", format!("system resolver uses port {port}"))
         }
-        ResolverFileState::Missing { path } => DoctorCheck::fail(
-            "DNS config",
-            "system resolver config is missing",
-            "pv setup",
-        )
-        .with_detail(format!("path: {path}")),
-        ResolverFileState::Stale { path, .. } => DoctorCheck::fail(
-            "DNS config",
-            "system resolver config is PV-owned but stale",
-            "pv setup",
-        )
-        .with_detail(format!("path: {path}")),
-        ResolverFileState::Conflict { path } => DoctorCheck::fail(
-            "DNS config",
-            "system resolver config is not PV-owned",
-            "pv setup",
-        )
-        .with_detail(format!("path: {path}")),
-        ResolverFileState::Unreadable { path, message } => DoctorCheck::fail(
-            "DNS config",
-            "system resolver config could not be inspected",
-            "pv setup",
-        )
-        .with_detail(format!("{path}: {message}")),
+        ResolverFileState::Missing { path } => {
+            fail("system resolver config is missing").with_detail(format!("path: {path}"))
+        }
+        ResolverFileState::Stale { path, .. } => {
+            fail("system resolver config is PV-owned but stale")
+                .with_detail(format!("path: {path}"))
+        }
+        ResolverFileState::Conflict { path } => {
+            fail("system resolver config is not PV-owned").with_detail(format!("path: {path}"))
+        }
+        ResolverFileState::Unreadable { path, message } => {
+            fail("system resolver config could not be inspected")
+                .with_detail(format!("{path}: {message}"))
+        }
     };
 
     // PV's own routing can be right while the host still bypasses systemd-resolved.
@@ -555,98 +508,76 @@ fn dns_check(
     Ok(check)
 }
 
-fn ca_check(environment: &impl Environment, paths: &PvPaths) -> DoctorCheck {
+fn ca_check(
+    local: &CaFileState,
+    trust: TrustDomainState,
+    drift: Option<(String, Option<&'static str>)>,
+) -> DoctorCheck {
     let store = super::ca::SYSTEM_STORE_LABEL;
-    let local_ca = super::ca::local_ca(paths);
-    let local_metadata = super::ca::metadata_from_local_state(&local_ca);
-    let trust = super::ca::trust_state(environment, local_metadata.as_ref());
-
-    #[cfg(target_os = "macos")]
-    if let Some((issue, repair)) = super::ca::openssl_ca_drift(environment, paths, &trust) {
+    let name = "Local CA trust";
+    if let Some((issue, repair)) = drift {
         return DoctorCheck {
             repair: repair.map(str::to_owned),
-            ..DoctorCheck::failure("Local CA trust", issue)
+            ..DoctorCheck::failure(name, issue)
         };
     }
-
-    match (&local_ca, &trust) {
-        (CaFileState::Current { metadata, .. }, TrustDomainState::Current { .. }) => {
-            DoctorCheck::pass(
-                "Local CA trust",
-                format!("system trust matches fingerprint {}", metadata.fingerprint),
-            )
+    let files = |message| DoctorCheck::fail("Local CA files", message, "pv ca:trust");
+    let metadata = match local {
+        CaFileState::Current { metadata, .. } => metadata,
+        CaFileState::Missing {
+            certificate_path,
+            private_key_path,
+        } => {
+            return files("local CA files are missing").with_detail(format!(
+                "certificate: {certificate_path}; private key: {private_key_path}"
+            ));
         }
-        (CaFileState::Current { .. }, TrustDomainState::NotTrusted { fingerprint }) => {
-            DoctorCheck::fail(
-                "Local CA trust",
-                format!("local CA is not trusted in the {store}"),
-                "pv ca:trust",
-            )
-            .with_detail(format!("fingerprint: {fingerprint}"))
+        CaFileState::RepairRequired { reason, .. } => {
+            return files("local CA files require repair")
+                .with_detail(format!("reason: {reason:?}"));
         }
-        (
-            CaFileState::Current { .. },
-            TrustDomainState::Stale {
-                actual_fingerprint, ..
-            },
-        ) => DoctorCheck::fail(
-            "Local CA trust",
+        CaFileState::Unreadable { path, message } => {
+            return files("local CA files could not be inspected")
+                .with_detail(format!("{path}: {message}"));
+        }
+    };
+    match trust {
+        TrustDomainState::Current { .. } => DoctorCheck::pass(
+            name,
+            format!("system trust matches fingerprint {}", metadata.fingerprint),
+        ),
+        TrustDomainState::NotTrusted { fingerprint } => DoctorCheck::fail(
+            name,
+            format!("local CA is not trusted in the {store}"),
+            "pv ca:trust",
+        )
+        .with_detail(format!("fingerprint: {fingerprint}")),
+        TrustDomainState::Stale {
+            actual_fingerprint, ..
+        } => DoctorCheck::fail(
+            name,
             format!("{store} has stale PV CA trust"),
             "pv ca:trust",
         )
         .with_detail(format!("actual fingerprint: {actual_fingerprint}")),
-        (CaFileState::Current { .. }, TrustDomainState::Denied { fingerprint }) => {
-            DoctorCheck::fail(
-                "Local CA trust",
-                format!("{store} denies PV CA trust"),
-                if cfg!(target_os = "macos") {
-                    "pv ca:untrust"
-                } else {
-                    "pv ca:trust"
-                },
-            )
-            .with_detail(format!("fingerprint: {fingerprint}"))
-        }
-        (CaFileState::Current { .. }, TrustDomainState::Unknown { reason }) => {
-            DoctorCheck::failure(
-                "Local CA trust",
-                format!("{store} trust could not be determined"),
-            )
-            .with_detail(reason.clone())
-        }
-        (CaFileState::Current { .. }, TrustDomainState::Unreadable { message }) => {
-            DoctorCheck::failure(
-                "Local CA trust",
-                format!("{store} trust could not be inspected"),
-            )
-            .with_detail(message.clone())
-        }
-        (
-            CaFileState::Missing {
-                certificate_path,
-                private_key_path,
+        TrustDomainState::Denied { fingerprint } => DoctorCheck::fail(
+            name,
+            format!("{store} denies PV CA trust"),
+            if cfg!(target_os = "macos") {
+                "pv ca:untrust"
+            } else {
+                "pv ca:trust"
             },
-            _,
-        ) => DoctorCheck::fail(
-            "Local CA files",
-            "local CA files are missing",
-            "pv ca:trust",
         )
-        .with_detail(format!(
-            "certificate: {certificate_path}; private key: {private_key_path}"
-        )),
-        (CaFileState::RepairRequired { reason, .. }, _) => DoctorCheck::fail(
-            "Local CA files",
-            "local CA files require repair",
-            "pv ca:trust",
-        )
-        .with_detail(format!("reason: {reason:?}")),
-        (CaFileState::Unreadable { path, message }, _) => DoctorCheck::fail(
-            "Local CA files",
-            "local CA files could not be inspected",
-            "pv ca:trust",
-        )
-        .with_detail(format!("{path}: {message}")),
+        .with_detail(format!("fingerprint: {fingerprint}")),
+        TrustDomainState::Unknown { reason } => {
+            DoctorCheck::failure(name, format!("{store} trust could not be determined"))
+                .with_detail(reason)
+        }
+        TrustDomainState::Unreadable { message } => {
+            DoctorCheck::failure(name, format!("{store} trust could not be inspected"))
+                .with_detail(message)
+        }
     }
 }
 

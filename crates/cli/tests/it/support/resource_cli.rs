@@ -12,9 +12,41 @@ pub(crate) use resources::testing::ScriptedClient;
 use resources::testing::{FixtureArtifact, manifest_with_resources, single_track};
 use resources::{ResourceHttpClient, TargetPlatform};
 use state::{
-    Database, ManagedResourceTrackRecord, PortRequest, PvPaths, RuntimeLifecycleLock,
-    RuntimeObservedStatus, RuntimeSubject, StateError, fs,
+    Database, ManagedResourceTrackInstallInput, ManagedResourceTrackRecord, PortRequest, PvPaths,
+    RuntimeLifecycleLock, RuntimeObservedStatus, RuntimeSubject, StateError, fs,
 };
+
+pub(crate) const REPORT_TRACKS: [(&str, &str, &str); 6] = [
+    ("php", "8.4", "8.4.8-pv1"),
+    ("mysql", "8.0", "8.0.36-pv1"),
+    ("postgres", "16", "16.4-pv1"),
+    ("redis", "7", "7.2.5-pv1"),
+    ("mailpit", "1", "1.20.0-pv1"),
+    ("rustfs", "1", "1.0.0-pv1"),
+];
+
+pub(crate) fn seed_installed_tracks<'a>(
+    paths: &PvPaths,
+    tracks: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+) -> anyhow::Result<Database> {
+    let mut database = Database::open(paths)?;
+    for (resource_name, track, installed_version) in tracks {
+        let artifact = paths
+            .resources()
+            .join(resource_name)
+            .join(track)
+            .join("artifact");
+        database.record_managed_resource_tracks_desired_and_installed(&[
+            ManagedResourceTrackInstallInput {
+                resource_name,
+                track,
+                installed_version,
+                current_artifact_path: &artifact,
+            },
+        ])?;
+    }
+    Ok(database)
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct ResourceCliSpec {

@@ -19,14 +19,14 @@ pub(crate) fn status(
     let paths = pv_paths(environment)?;
     let local_state = local_ca(&paths);
     let local_metadata = metadata_from_local_state(&local_state);
-    let trust_state = trust_state(environment, local_metadata.as_ref());
+    let trust_state = trust_state(environment, local_metadata);
     let output = &mut streams.out;
 
     output.heading("ca:status", Some("CA trust status"))?;
     write_local_ca_state(output, &local_state)?;
     write_trust_state(output, &format!("{system_store} trust"), &trust_state)?;
 
-    for report in browser_ca_reports(environment, &paths, local_metadata.as_ref())? {
+    for report in browser_ca_reports(environment, &paths, local_metadata)? {
         write_trust_state(
             output,
             &format!("Browser CA trust: {}", report.database),
@@ -148,7 +148,7 @@ fn untrust_ca(
     if remove_without_local_ca && matches!(local_state, CaFileState::Missing { .. }) {
         return untrust_without_local_ca(environment, &paths, streams);
     }
-    let local_metadata = metadata_from_local_state(&local_state);
+    let local_metadata = metadata_from_local_state(&local_state).cloned();
     #[cfg(target_os = "macos")]
     let local_metadata = local_metadata.or_else(|| {
         // Removing trust only needs the public certificate.
@@ -302,9 +302,9 @@ fn ensure_local_ca(paths: &PvPaths) -> Result<(LocalCaMetadata, Option<String>),
     }
 }
 
-pub(crate) fn metadata_from_local_state(state: &CaFileState) -> Option<LocalCaMetadata> {
+pub(crate) fn metadata_from_local_state(state: &CaFileState) -> Option<&LocalCaMetadata> {
     match state {
-        CaFileState::Current { metadata, .. } => Some(metadata.clone()),
+        CaFileState::Current { metadata, .. } => Some(metadata),
         _ => None,
     }
 }
