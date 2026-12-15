@@ -7,10 +7,10 @@ use crate::host::{
 use crate::shell_single_quoted;
 use anyhow::{Context, Error, Result, bail, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
-use camino_tempfile::{Utf8TempDir, tempdir};
+use camino_tempfile::Utf8TempDir;
 use config::{ConfigError, ProjectConfigFile};
 use daemon::gateway::{
-    CONFIG_VALIDATION_TIMEOUT, CaddyCliCommand, ProjectGatewayReconciliationOutcome,
+    CONFIG_VALIDATION_TIMEOUT, ProjectGatewayReconciliationOutcome,
     RUNTIME_ADMIN_READINESS_TIMEOUT, RUNTIME_RELOAD_READINESS_TIMEOUT,
     RUNTIME_START_READINESS_TIMEOUT, build_runtime_plan, gateway_process_spec,
     reconcile_project_gateway_runtimes, validate_config, worker_process_spec,
@@ -1653,10 +1653,10 @@ async fn gateway_reconciliation_replaces_legacy_admin_off_process_before_admin_c
         &paths.gateway_root_config(),
         &format!("{{\n    admin off\n    http_port {}\n}}\n", http_port),
     )?;
-    let mut legacy_spec = gateway_process_spec(&paths, &CaddyCliCommand::caddy(&legacy_executable));
+    let mut legacy_spec = gateway_process_spec(&paths, &legacy_executable);
     legacy_spec.resource_name = "gateway".to_owned();
     legacy_spec.track = "core".to_owned();
-    let legacy_process = supervisor::start(&paths, legacy_spec).await?;
+    let legacy_process = supervisor::start(&paths, &legacy_spec).await?;
     assert!(
         supervisor::adopt_recorded(&paths, &paths.gateway_runtime_metadata(),)?.is_some(),
         "legacy fixture must be adoptable before reconciliation"
@@ -1724,8 +1724,9 @@ async fn validation_stops_the_process_group_on_exit_timeout_and_cancellation() -
     }
     let clock = clock::install_fake_for_test();
     for finish in [Finish::Exit, Finish::Timeout, Finish::Cancel] {
-        let directory = tempdir()?;
-        let validator = directory.path().join("validator");
+        let (directory, paths) = test_home()?;
+        let spec = worker_process_spec(&paths, &php_worker_plan("8.4"), directory.path())?;
+        let validator = &spec.command;
         let pids = directory.path().join("validator.pids");
         let config = directory.path().join("Caddyfile");
 
@@ -1735,7 +1736,7 @@ async fn validation_stops_the_process_group_on_exit_timeout_and_cancellation() -
             Finish::Timeout | Finish::Cancel => r#"wait "$!""#,
         };
         write_fixture(
-            &validator,
+            validator,
             &format!(
                 r#"#!/bin/sh
 set -eu
@@ -1749,12 +1750,10 @@ mv {temporary} {published}
                 published = shell_single_quoted(pids.as_str()),
             ),
         )?;
-        set_mode(&validator, 0o700)?;
+        set_mode(validator, 0o700)?;
         write_fixture(&config, "{}\n")?;
-        let command = CaddyCliCommand::frankenphp(&validator);
-        let environment = BTreeMap::new();
         {
-            let validation = validate_config(&command, &config, &environment);
+            let validation = validate_config(&paths, &spec, &config);
             tokio::pin!(validation);
             if matches!(finish, Finish::Exit) {
                 real::timeout(Duration::from_secs(5), validation).await??;
@@ -2162,8 +2161,7 @@ async fn gateway_runtime_plan_preserves_a_stale_extension_key_without_saved_frag
     assert_eq!(plan.workers.len(), 1);
     let worker = &plan.workers["8.4+redis"];
     assert_eq!(worker.runtime_key, "8.4+redis");
-    let command = CaddyCliCommand::frankenphp(release.join("bin/frankenphp"));
-    let spec = worker_process_spec(&paths, worker, &command, &release)?;
+    let spec = worker_process_spec(&paths, worker, &release)?;
     assert_eq!(
         spec.private_environment
             .get("PHP_INI_SCAN_DIR")
@@ -2175,7 +2173,7 @@ async fn gateway_runtime_plan_preserves_a_stale_extension_key_without_saved_frag
         &release.join("share/pv/php-extensions.json"),
         "invalid JSON",
     )?;
-    let result = worker_process_spec(&paths, worker, &command, &release);
+    let result = worker_process_spec(&paths, worker, &release);
     assert!(matches!(
         result,
         Err(DaemonError::Resources(ResourcesError::InvalidArtifactLayout { resource, .. }))
@@ -3053,8 +3051,7 @@ async fn gateway_runtime_plan_groups_projects_by_php_track_and_extensions() -> R
             .worker_runtime_metadata("8.4+pdo_sqlsrv+redis")
             .exists()
     );
-    let command = CaddyCliCommand::frankenphp(release.join("bin/frankenphp"));
-    let spec = worker_process_spec(&paths, &plan.workers["8.4+redis"], &command, &release)?;
+    let spec = worker_process_spec(&paths, &plan.workers["8.4+redis"], &release)?;
     let (_, overlay) = spec
         .private_environment
         .get("PHP_INI_SCAN_DIR")
@@ -3115,17 +3112,11 @@ fn runtime_plan_resolves_cached_php_default_and_document_roots() -> Result<()> {
 
 #[tokio::test]
 async fn frankenphp_config_validation_reports_process_failures() -> Result<()> {
-    let tempdir = tempdir()?;
-    let validator = write_failing_validator(&tempdir.path().join("validator"))?;
-    let config_path = tempdir.path().join("Caddyfile");
-    write_fixture(&config_path, "invalid config\n")?;
-
-    let result = validate_config(
-        &CaddyCliCommand::frankenphp(validator),
-        &config_path,
-        &BTreeMap::new(),
-    )
-    .await;
+    let (tempdir, paths) = test_home()?;
+    let spec = worker_process_spec(&paths, &php_worker_plan("8.4"), tempdir.path())?;
+    write_failing_validator(&spec.command)?;
+    write_fixture(&spec.config_path, "invalid config\n")?;
+    let result = validate_config(&paths, &spec, &spec.config_path).await;
 
     assert!(matches!(
         result,
@@ -3136,73 +3127,22 @@ async fn frankenphp_config_validation_reports_process_failures() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn caddy_cli_command_and_process_specs_are_stable() -> Result<()> {
-    let (tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
-    let gateway_command = CaddyCliCommand::caddy(tempdir.path().join("caddy"));
-    let worker_command = CaddyCliCommand::frankenphp(tempdir.path().join("frankenphp"));
-    let gateway = gateway_process_spec(&paths, &gateway_command);
-    let worker_plan = php_worker_plan("8.4");
-    let worker = worker_process_spec(&paths, &worker_plan, &worker_command, tempdir.path())?;
-
+#[test]
+fn caddy_cli_command_and_process_specs_are_stable() -> Result<()> {
+    let (tempdir, paths) = test_home()?;
+    let gateway = gateway_process_spec(&paths, &tempdir.path().join("caddy"));
+    let worker = worker_process_spec(&paths, &php_worker_plan("8.4"), tempdir.path())?;
+    // ProcessSpec redacts values. The validation test below observes both XDG and PHP paths.
     assert_eq!(
-        gateway
-            .private_environment
-            .get("XDG_CONFIG_HOME")
-            .map(String::as_str),
-        Some(paths.config().as_str())
+        gateway.private_environment["PV_GATEWAY_LISTENERS"],
+        "fd:3,4"
     );
-    assert_eq!(
-        gateway
-            .private_environment
-            .get("XDG_DATA_HOME")
-            .map(String::as_str),
-        Some(paths.certificates().as_str())
-    );
-    assert_eq!(
-        worker
-            .private_environment
-            .get("XDG_CONFIG_HOME")
-            .map(String::as_str),
-        Some(paths.config().as_str())
-    );
-    assert_eq!(
-        worker
-            .private_environment
-            .get("XDG_DATA_HOME")
-            .map(String::as_str),
-        Some(paths.certificates().as_str())
-    );
-    assert_eq!(gateway.private_environment.get("PHPRC"), None);
-    assert_eq!(gateway.private_environment.get("PHP_INI_SCAN_DIR"), None);
-    assert_eq!(
-        worker.private_environment.get("PHPRC").map(String::as_str),
-        Some(paths.resources().join("php/8.4/etc").as_str())
-    );
-    assert_eq!(
-        worker
-            .private_environment
-            .get("PHP_INI_SCAN_DIR")
-            .map(String::as_str),
-        Some(paths.resources().join("php/8.4/etc/conf.d").as_str())
-    );
-    assert_eq!(gateway.resource_name, "caddy");
-    assert_eq!(gateway.track, "2");
-    assert_eq!(gateway.log_path, paths.gateway_supervisor_log());
-    assert_eq!(worker.resource_name, "frankenphp");
-    assert_eq!(worker.track, "8.4");
-
-    assert_process_spec_snapshot(
-        tempdir.path(),
-        (
-            gateway_command.validate_arguments(&paths.gateway_root_config()),
-            gateway_command.run_arguments(&paths.gateway_root_config()),
-            gateway,
-            worker,
-        ),
-    );
-
-    runtime_guard.cleanup().await
+    let mut settings = Settings::clone_current();
+    settings.add_filter(tempdir.path().as_str(), "<tempdir>");
+    settings.add_filter("/private<tempdir>", "<tempdir>");
+    let snapshot = (gateway, worker);
+    settings.bind(|| assert_debug_snapshot!(snapshot));
+    Ok(())
 }
 
 #[test]
@@ -3214,37 +3154,39 @@ fn validation_uses_private_xdg_and_php_environment() -> Result<()> {
 #[ignore]
 async fn validation_environment_inner() -> Result<()> {
     let root = Utf8Path::new(".");
-    let validator = root.join("env-validator");
+    let validator = root.join("bin/frankenphp");
     let config_path = root.join("Caddyfile");
     write_fixture(
         &validator,
         r#"#!/bin/sh
 set -eu
-printf '%s\n' "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "${PHPRC-}" "${PHP_INI_SCAN_DIR-}" > observed
+printf '%s\n' "$@" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "${PHPRC-}" "${PHP_INI_SCAN_DIR-}" > observed
 "#,
     )?;
     set_mode(&validator, 0o700)?;
     write_fixture(&config_path, "{}\n")?;
 
     let paths = PvPaths::for_home(root.join("home"));
-    let gateway = CaddyCliCommand::caddy(&validator);
-    let worker = CaddyCliCommand::frankenphp(&validator);
     let php = paths.resources().join("php/8.4/etc");
     let scan_dir = php.join("conf.d");
     let observed = root.join("observed");
-    for (command, spec, phprc, ini_scan_dir) in [
-        (&gateway, gateway_process_spec(&paths, &gateway), "", ""),
+    for (spec, phprc, ini_scan_dir) in [
+        (gateway_process_spec(&paths, &validator), "", ""),
         (
-            &worker,
-            worker_process_spec(&paths, &php_worker_plan("8.4"), &worker, root)?,
+            worker_process_spec(&paths, &php_worker_plan("8.4"), root)?,
             php.as_str(),
             scan_dir.as_str(),
         ),
     ] {
-        validate_config(command, &config_path, &spec.private_environment).await?;
+        validate_config(&paths, &spec, &config_path).await?;
         assert_eq!(
             fs::read_to_string(&observed)?.lines().collect::<Vec<_>>(),
             [
+                "validate",
+                "--config",
+                config_path.as_str(),
+                "--adapter",
+                "caddyfile",
                 paths.config().as_str(),
                 paths.certificates().as_str(),
                 phprc,
@@ -3282,14 +3224,14 @@ fn php_worker_plan(runtime_key: &str) -> daemon::gateway::PhpWorkerRuntimePlan {
     }
 }
 
-fn write_failing_validator(path: &Utf8Path) -> Result<camino::Utf8PathBuf> {
+fn write_failing_validator(path: &Utf8Path) -> Result<()> {
     write_fixture(
         path,
         "#!/bin/sh\necho validator stdout\necho validator stderr >&2\nexit 42\n",
     )?;
     set_mode(path, 0o700)?;
 
-    Ok(path.to_path_buf())
+    Ok(())
 }
 
 fn seed_caddy(paths: &PvPaths, root: &Utf8Path) -> Result<Utf8PathBuf> {
@@ -3559,23 +3501,6 @@ fn assert_runtime_states_snapshot(
     })
 }
 
-fn assert_process_spec_snapshot(
-    tempdir: &Utf8Path,
-    snapshot: (
-        Vec<String>,
-        Vec<String>,
-        daemon::ProcessSpec,
-        daemon::ProcessSpec,
-    ),
-) {
-    let mut settings = Settings::clone_current();
-    settings.add_filter(tempdir.as_str(), "<tempdir>");
-    settings.add_filter("/private<tempdir>", "<tempdir>");
-    settings.bind(|| {
-        assert_debug_snapshot!("caddy_cli_command_and_process_specs_are_stable", snapshot);
-    });
-}
-
 #[tokio::test]
 async fn targeted_inspection_promotes_only_recoverable_uncertainty() -> Result<()> {
     let (tempdir, paths, mut gateway) = TestGateway::home()?;
@@ -3625,8 +3550,7 @@ async fn targeted_reconciliation_reports_alive_unready_worker() -> Result<()> {
     gateway.reconcile().await?;
     let plan = build_runtime_plan(&paths)?;
     let worker = &plan.workers["8.4"];
-    let command = CaddyCliCommand::frankenphp(frankenphp_release.join("bin/frankenphp"));
-    let spec = worker_process_spec(&paths, worker, &command, &frankenphp_release)?;
+    let spec = worker_process_spec(&paths, worker, &frankenphp_release)?;
     let original_pid = gateway.worker_pid("8.4")?;
     pv_fake::write_gateway_control(
         &paths.worker_root_config("8.4"),

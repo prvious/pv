@@ -1,4 +1,3 @@
-use std::fmt::Arguments;
 use std::io::{self, Write as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::sync::Mutex;
@@ -116,7 +115,7 @@ impl ReconciliationPhaseLog {
     /// This is an ordinary structured record, not a phase: the work it describes is already
     /// timed by the phase that owns it.
     pub(crate) fn artifact_manifest_fallback(&self, reason: &str) {
-        append_best_effort(
+        let _append_result = append(
             &self.paths,
             "warn",
             "reconciliation",
@@ -267,7 +266,7 @@ impl Drop for PhaseTimer {
 }
 
 pub(crate) fn artifact_manifest_warning(paths: &PvPaths, warning: &str) {
-    append_best_effort(
+    let _append_result = append(
         paths,
         "warn",
         "resources",
@@ -277,15 +276,27 @@ pub(crate) fn artifact_manifest_warning(paths: &PvPaths, warning: &str) {
     );
 }
 
-// The function name is the log event, and each string argument is a field with the
-// same name. Events with computed fields or a failure fallback are written out below.
+// The function and argument names are the event and field names. Only events
+// with a fallback message report daemon log failures to stderr.
 macro_rules! event {
-    ($name:ident($($field:ident),*), $level:literal, $target:literal, $message:expr $(,)?) => {
+    (
+        $name:ident($($field:ident),*),
+        $level:literal, $target:literal, $message:expr $(, $fallback:literal)? $(,)?
+    ) => {
         pub(crate) fn $name(paths: &PvPaths, $($field: &str),*) {
-            append_best_effort(
+            let _append_result = append(
                 paths, $level, $target, stringify!($name), $message,
                 &[$((stringify!($field), $field)),*],
             );
+            $(
+                if let Err(log_error) = _append_result {
+                    let _fallback_result = writeln!(
+                        io::stderr().lock(),
+                        "{}; additionally failed to write the daemon log: {log_error}",
+                        format_args!($fallback),
+                    );
+                }
+            )?
         }
     };
 }
@@ -362,16 +373,13 @@ pub(crate) fn job_recording_failed(
     }
 }
 
-pub(crate) fn job_abandonment_failed(paths: &PvPaths, job_id: &str, kind: &str, error: &str) {
-    append_with_stderr_fallback(
-        paths,
-        "reconciliation",
-        "job_abandonment_failed",
-        "failed to persist abandoned job status",
-        &[("job_id", job_id), ("kind", kind), ("error", error)],
-        format_args!("PV failed to persist abandoned {kind} job {job_id}: {error}"),
-    );
-}
+event!(
+    job_abandonment_failed(job_id, kind, error),
+    "error",
+    "reconciliation",
+    "failed to persist abandoned job status",
+    "PV failed to persist abandoned {kind} job {job_id}: {error}"
+);
 
 event!(
     runtime_readiness_diagnostics(runtime, readiness, process_exited),
@@ -406,7 +414,7 @@ pub(crate) fn worktree_discovery_issue(
             "worktree discovery skipped an entry",
         ),
     };
-    append_best_effort(
+    let _append_result = append(
         paths,
         level,
         "worktrees",
@@ -492,7 +500,7 @@ event!(
 
 /// Records the daemon moving its DNS resolver off a port another program took.
 pub(crate) fn dns_port_moved(paths: &PvPaths, from: u16, to: u16) {
-    append_best_effort(
+    let _append_result = append(
         paths,
         "warn",
         "dns",
@@ -504,7 +512,7 @@ pub(crate) fn dns_port_moved(paths: &PvPaths, from: u16, to: u16) {
 
 /// Records the health tick pointing the system's `.test` lookups back at PV's DNS port.
 pub(crate) fn dns_resolver_repaired(paths: &PvPaths, port: u16) {
-    append_best_effort(
+    let _append_result = append(
         paths,
         "info",
         "dns",
@@ -517,7 +525,7 @@ pub(crate) fn dns_resolver_repaired(paths: &PvPaths, port: u16) {
 /// Records a system resolver configuration the health tick couldn't repair, or leaves alone because
 /// it isn't PV's.
 pub(crate) fn dns_resolver_not_repaired(paths: &PvPaths, port: u16, reason: &str) {
-    append_best_effort(
+    let _append_result = append(
         paths,
         "warn",
         "dns",
@@ -551,82 +559,29 @@ event!(
     "could not repair the OpenSSL CA directory"
 );
 
-pub(crate) fn runtime_health_scan_failed(paths: &PvPaths, error: &str) {
-    append_with_stderr_fallback(
-        paths,
-        "runtime",
-        "runtime_health_scan_failed",
-        "runtime health scan failed",
-        &[("error", error)],
-        format_args!("PV runtime health scan failed: {error}"),
-    );
-}
+event!(
+    runtime_health_scan_failed(error),
+    "error",
+    "runtime",
+    "runtime health scan failed",
+    "PV runtime health scan failed: {error}"
+);
 
-pub(crate) fn runtime_health_probe_failed(
-    paths: &PvPaths,
-    subject: &str,
-    scope: &str,
-    error: &str,
-) {
-    append_with_stderr_fallback(
-        paths,
-        "runtime",
-        "runtime_health_probe_failed",
-        "runtime health probe failed",
-        &[("subject", subject), ("scope", scope), ("error", error)],
-        format_args!("PV runtime health probe failed for {subject} ({scope}): {error}"),
-    );
-}
+event!(
+    runtime_health_probe_failed(subject, scope, error),
+    "error",
+    "runtime",
+    "runtime health probe failed",
+    "PV runtime health probe failed for {subject} ({scope}): {error}"
+);
 
-pub(crate) fn background_reconciliation_error_recording_failed(
-    paths: &PvPaths,
-    scope: &str,
-    reconciliation_error: &str,
-    recording_error: &str,
-) {
-    append_with_stderr_fallback(
-        paths,
-        "reconciliation",
-        "background_reconciliation_error_recording_failed",
-        "failed to record background reconciliation error",
-        &[
-            ("scope", scope),
-            ("reconciliation_error", reconciliation_error),
-            ("recording_error", recording_error),
-        ],
-        format_args!(
-            "PV background reconciliation failed for {scope}: {reconciliation_error}; additionally failed to record the error: {recording_error}"
-        ),
-    );
-}
-
-fn append_with_stderr_fallback(
-    paths: &PvPaths,
-    target: &str,
-    event: &str,
-    message: &str,
-    fields: &[(&str, &str)],
-    fallback: Arguments<'_>,
-) {
-    if let Err(log_error) = append(paths, "error", target, event, message, fields) {
-        let mut standard_error = io::stderr().lock();
-        let _fallback_result = writeln!(
-            standard_error,
-            "{fallback}; additionally failed to write the daemon log: {log_error}"
-        );
-    }
-}
-
-fn append_best_effort(
-    paths: &PvPaths,
-    level: &str,
-    target: &str,
-    event: &str,
-    message: &str,
-    fields: &[(&str, &str)],
-) {
-    let _append_result = append(paths, level, target, event, message, fields);
-}
+event!(
+    background_reconciliation_error_recording_failed(scope, reconciliation_error, recording_error),
+    "error",
+    "reconciliation",
+    "failed to record background reconciliation error",
+    "PV background reconciliation failed for {scope}: {reconciliation_error}; additionally failed to record the error: {recording_error}"
+);
 
 fn append(
     paths: &PvPaths,

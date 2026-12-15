@@ -38,7 +38,7 @@ impl RuntimeFixture {
             .build()?;
         let process = fixture
             .process
-            .insert(runtime.block_on(supervisor::start(paths, fixture.spec.clone()))?);
+            .insert(runtime.block_on(supervisor::start(paths, &fixture.spec))?);
         let started_at = real::now();
         loop {
             if let Some(pid) = fake

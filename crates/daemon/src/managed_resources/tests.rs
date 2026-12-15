@@ -3422,12 +3422,10 @@ impl ManagedResourceRuntimeAdapter for SqlFixture {
 
         for allocation in allocations {
             if self.failing_allocation == Some(allocation.allocation_name.as_str()) {
-                return Err(DaemonError::UnexpectedProtocolResponse {
-                    reason: format!(
-                        "fixture rejected allocation `{}`",
-                        allocation.allocation_name
-                    ),
-                });
+                return Err(DaemonError::unexpected(format!(
+                    "fixture rejected allocation `{}`",
+                    allocation.allocation_name
+                )));
             }
             database.reconcile_allocation_env(
                 allocation,

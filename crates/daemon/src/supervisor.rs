@@ -206,7 +206,7 @@ struct RuntimeMetadata {
 }
 
 /// Starts `spec`'s runtime under a new monitor, run by the installed `pv`, and records it.
-pub async fn start(paths: &PvPaths, spec: ProcessSpec) -> Result<ManagedProcess, DaemonError> {
+pub async fn start(paths: &PvPaths, spec: &ProcessSpec) -> Result<ManagedProcess, DaemonError> {
     start_with_listeners(paths, spec, None).await
 }
 
@@ -214,7 +214,7 @@ pub async fn start(paths: &PvPaths, spec: ProcessSpec) -> Result<ManagedProcess,
 /// 3 and 4.
 pub async fn start_gateway(
     paths: &PvPaths,
-    spec: ProcessSpec,
+    spec: &ProcessSpec,
     listeners: &platform::GatewayListeners,
 ) -> Result<ManagedProcess, DaemonError> {
     start_with_listeners(paths, spec, Some(listeners)).await
@@ -222,7 +222,7 @@ pub async fn start_gateway(
 
 async fn start_with_listeners(
     paths: &PvPaths,
-    spec: ProcessSpec,
+    spec: &ProcessSpec,
     listeners: Option<&platform::GatewayListeners>,
 ) -> Result<ManagedProcess, DaemonError> {
     state::fs::ensure_layout(paths)?;
@@ -275,7 +275,7 @@ async fn start_with_listeners(
         log_path: spec.log_path.clone(),
         metadata_path: spec.metadata_path.clone(),
     };
-    if let Err(error) = write_runtime_metadata(&spec, process.pid, &process.instance) {
+    if let Err(error) = write_runtime_metadata(spec, process.pid, &process.instance) {
         let _stop_result = stop_monitored_runtime(
             paths,
             &process.subject,
@@ -615,9 +615,9 @@ pub(crate) async fn wait_for_started_runtime_readiness(
 }
 
 pub(crate) fn runtime_exited_before_readiness_error(runtime_name: &str) -> DaemonError {
-    DaemonError::UnexpectedProtocolResponse {
-        reason: format!("runtime `{runtime_name}` exited before readiness was verified"),
-    }
+    DaemonError::unexpected(format!(
+        "runtime `{runtime_name}` exited before readiness was verified"
+    ))
 }
 
 impl OwnedRuntime {
@@ -1361,7 +1361,7 @@ mod tests {
         )
         .await?;
 
-        let process = supervisor::start(&paths, spec.clone()).await?;
+        let process = supervisor::start(&paths, &spec).await?;
         let orphan_exited = wait_for_process_exit(orphan.runtime_pid).await;
         let owned = supervisor::verify_ownership(&paths, &spec)?;
         let replacement_pid = process.pid();
@@ -1380,7 +1380,7 @@ mod tests {
         state::fs::ensure_layout(&paths)?;
         pv_fake::install_monitor(&paths)?;
         let spec = process_spec(&paths, "prior-proof", "/bin/sleep", vec!["60".to_string()]);
-        let process = supervisor::start(&paths, spec.clone()).await?;
+        let process = supervisor::start(&paths, &spec).await?;
         assert!(supervisor::record_applied_config(
             &paths,
             &spec,

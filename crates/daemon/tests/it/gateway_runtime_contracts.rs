@@ -10,8 +10,8 @@ use anyhow::{Context, Result, bail, ensure};
 use camino::Utf8Path;
 use camino_tempfile::Utf8TempDir;
 use daemon::gateway::{
-    CaddyCliCommand, PhpWorkerRuntimePlan, RuntimeProject, gateway_process_spec,
-    gateway_readiness_check, worker_process_spec,
+    PhpWorkerRuntimePlan, RuntimeProject, gateway_process_spec, gateway_readiness_check,
+    validate_config, worker_process_spec,
 };
 use daemon::gateway_config::{
     GatewayUpstream, render_gateway_config, render_gateway_project_config,
@@ -27,12 +27,6 @@ use resources::{
 };
 use state::PvPaths;
 use state::testing::test_home;
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "runtime contracts run the runtime CLI the way PV's validation step does"
-)]
-type RuntimeCommand = std::process::Command;
 
 const READINESS: Limit = Limit::new("contract readiness", Duration::from_secs(30));
 const RELOAD: Limit = Limit::new("contract reload readiness", Duration::from_secs(5));
@@ -118,13 +112,12 @@ async fn gateway_contract(paths: &PvPaths, executable: &Utf8Path) -> Result<()> 
     let config = gateway_config(paths, default_http_port, default_https_port)?;
     let config_path = paths.gateway_root_config();
     state::fs::write_sensitive_file(&config_path, &config)?;
-    let command = CaddyCliCommand::caddy(executable);
+    let spec = gateway_process_spec(paths, executable);
     let endpoint = paths.gateway_admin_socket();
     let identity = gateway_readiness_check(http_port, https_port, &paths.ca_certificate());
 
-    validate_rendered_config(executable, &command, &config_path)?;
-    let process =
-        supervisor::start_gateway(paths, gateway_process_spec(paths, &command), &listeners).await?;
+    validate_config(paths, &spec, &config_path).await?;
+    let process = supervisor::start_gateway(paths, &spec, &listeners).await?;
     let serving = async {
         wait_until_ready(&endpoint, &READINESS).await?;
         wait_for_readiness(identity.clone(), &READINESS).await?;
@@ -172,8 +165,6 @@ async fn worker_contract(paths: &PvPaths, artifact_root: &Utf8Path, php_track: &
         &render_php_worker_project_config("contract.test", &project_root, port)?,
     )?;
     resources::ensure_php_track_defaults(paths, php_track)?;
-    let executable = frankenphp_adapter()?.executable_path(artifact_root);
-    let command = CaddyCliCommand::frankenphp(&executable);
     let worker = PhpWorkerRuntimePlan {
         php_track: php_track.to_owned(),
         runtime_key: runtime_key.clone(),
@@ -187,12 +178,9 @@ async fn worker_contract(paths: &PvPaths, artifact_root: &Utf8Path, php_track: &
     };
     let endpoint = paths.worker_admin_socket(&runtime_key);
 
-    validate_rendered_config(&executable, &command, &config_path)?;
-    let process = supervisor::start(
-        paths,
-        worker_process_spec(paths, &worker, &command, artifact_root)?,
-    )
-    .await?;
+    let spec = worker_process_spec(paths, &worker, artifact_root)?;
+    validate_config(paths, &spec, &config_path).await?;
+    let process = supervisor::start(paths, &spec).await?;
     let serving = async {
         wait_until_ready(&endpoint, &READINESS).await?;
         wait_for_readiness(worker_identity(port), &READINESS).await?;
@@ -208,23 +196,6 @@ async fn worker_contract(paths: &PvPaths, artifact_root: &Utf8Path, php_track: &
     .await;
     process.stop(STOP_GRACE_PERIOD).await?;
     serving.with_context(|| runtime_log(&paths.worker_log(&runtime_key)))
-}
-
-fn validate_rendered_config(
-    executable: &Utf8Path,
-    command: &CaddyCliCommand,
-    config_path: &Utf8Path,
-) -> Result<()> {
-    let valid = RuntimeCommand::new(executable)
-        .args(command.validate_arguments(config_path))
-        .output()?;
-    ensure!(
-        valid.status.success(),
-        "validate rejected the rendered config: {}",
-        String::from_utf8_lossy(&valid.stderr)
-    );
-
-    Ok(())
 }
 
 /// The production root config, with Caddy's default ports moved to `default_http_port` and

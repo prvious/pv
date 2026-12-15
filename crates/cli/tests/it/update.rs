@@ -1088,41 +1088,40 @@ mod update_tests {
 
     #[test]
     fn update_rolls_back_when_daemon_health_fails_after_activation() -> anyhow::Result<()> {
-        enum Marker {
-            Missing,
-            Stale,
-            Fresh,
-        }
         let current = daemon::PROTOCOL_VERSION;
-        for (version, marker) in [
-            (current, Marker::Missing),
-            (current + 1, Marker::Missing),
-            (current, Marker::Stale),
-            (current, Marker::Fresh),
+        let generic = "update_rolls_back_when_daemon_health_fails_after_activation";
+        let migration = "update_reports_migration_failure_marker_after_health_failure";
+        let fresh: KickstartAction = |paths| {
+            state::fs::write_sensitive_file(
+                &paths.daemon_startup_error(),
+                r#"{"kind":"migration_failed","message":"migration 7 (resource_port_roles) failed"}"#,
+            )?;
+            Ok(())
+        };
+        let malformed: KickstartAction = |paths| {
+            state::fs::write_sensitive_file(
+                &paths.daemon_startup_error(),
+                r#"{"kind":{"migration_failed":null},"message":"invalid marker"}"#,
+            )?;
+            Ok(())
+        };
+        for (version, stale, action, name) in [
+            (current, false, None, generic),
+            (current + 1, false, None, generic),
+            (current, true, None, generic),
+            (current, false, Some(malformed), generic),
+            (current, false, Some(fresh), migration),
         ] {
             let (_tempdir, paths, layout) = installed_app()?;
             let mut environment = TestEnvironment::new(&paths, new_app_client());
-            let mut name = "update_rolls_back_when_daemon_health_fails_after_activation";
-            match marker {
-                Marker::Missing => {}
-                Marker::Stale => state::fs::write_sensitive_file(
+            if stale {
+                state::fs::write_sensitive_file(
                     &paths.daemon_startup_error(),
                     r#"{"kind":"migration_failed","message":"stale migration failure"}"#,
-                )?,
-                Marker::Fresh => {
-                    name = "update_reports_migration_failure_marker_after_health_failure";
-                    environment = environment.on_first_kickstart(|paths| {
-                        let failure = json!({
-                            "kind": "migration_failed",
-                            "message": "migration 7 (resource_port_roles) failed"
-                        });
-                        state::fs::write_sensitive_file(
-                            &paths.daemon_startup_error(),
-                            &failure.to_string(),
-                        )?;
-                        Ok(())
-                    });
-                }
+                )?;
+            }
+            if let Some(action) = action {
+                environment = environment.on_first_kickstart(action);
             }
             let output = environment.run_with_daemon(
                 &["update"],

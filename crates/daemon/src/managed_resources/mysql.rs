@@ -248,9 +248,9 @@ pub(super) trait TimeZoneTables {
             .await?;
         // The converter succeeds even if it found no usable zone files.
         if !self.has_time_zones().await? {
-            return Err(DaemonError::UnexpectedProtocolResponse {
-                reason: format!("mysql_tzinfo_to_sql found no time zones in {ZONEINFO}"),
-            });
+            return Err(DaemonError::unexpected(format!(
+                "mysql_tzinfo_to_sql found no time zones in {ZONEINFO}"
+            )));
         }
         Ok(())
     }
@@ -275,13 +275,11 @@ impl TimeZoneTables for MySqlConnection {
             .output()
             .await?;
         if !output.status.success() {
-            return Err(DaemonError::UnexpectedProtocolResponse {
-                reason: format!(
-                    "mysql_tzinfo_to_sql failed with {}: {}",
-                    output.status,
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ),
-            });
+            return Err(DaemonError::unexpected(format!(
+                "mysql_tzinfo_to_sql failed with {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
         }
         // The converter emits a transaction with session variables and unqualified table names.
         let script = String::from_utf8(output.stdout).map_err(io::Error::other)?;
@@ -327,7 +325,7 @@ fn run_initialize_insecure(
         return Ok(());
     }
 
-    Err(DaemonError::UnexpectedProtocolResponse {
-        reason: format!("mysqld initialization failed with status {status}"),
-    })
+    Err(DaemonError::unexpected(format!(
+        "mysqld initialization failed with status {status}"
+    )))
 }

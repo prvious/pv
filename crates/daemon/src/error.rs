@@ -404,6 +404,14 @@ pub enum DaemonError {
     TimeFormat(#[from] time::error::Format),
 }
 
+impl DaemonError {
+    pub(crate) fn unexpected(reason: impl Into<String>) -> Self {
+        Self::UnexpectedProtocolResponse {
+            reason: reason.into(),
+        }
+    }
+}
+
 fn system_reconciliation_failures(failures: &[DaemonError]) -> String {
     failures
         .iter()

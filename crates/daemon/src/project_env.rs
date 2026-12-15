@@ -982,11 +982,11 @@ fn render_project_env(
         });
     }
 
-    let context = context.ok_or_else(|| DaemonError::UnexpectedProtocolResponse {
-        reason: format!(
+    let context = context.ok_or_else(|| {
+        DaemonError::unexpected(format!(
             "missing env context while rendering Project `{}`",
             project.id
-        ),
+        ))
     })?;
     let rendered = config::render_project_env(&config_file.config, context)?;
     let env_file_path = config::resolve_project_env_file_path(&project.path, &config_file.config)?;

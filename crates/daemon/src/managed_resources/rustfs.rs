@@ -294,9 +294,7 @@ fn required_env_value(env: &EnvContextValues, key: &str) -> Result<String, Daemo
     env.get(key)
         .cloned()
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| DaemonError::UnexpectedProtocolResponse {
-            reason: format!("RustFS resource env is missing `{key}`"),
-        })
+        .ok_or_else(|| DaemonError::unexpected(format!("RustFS resource env is missing `{key}`")))
 }
 
 fn generated_secret_key() -> Result<String, DaemonError> {
@@ -305,7 +303,5 @@ fn generated_secret_key() -> Result<String, DaemonError> {
 }
 
 fn rustfs_admin_error(context: impl Into<String>, source: impl std::fmt::Display) -> DaemonError {
-    DaemonError::UnexpectedProtocolResponse {
-        reason: format!("RustFS admin error: {}; {source}", context.into()),
-    }
+    DaemonError::unexpected(format!("RustFS admin error: {}; {source}", context.into()))
 }

@@ -484,10 +484,10 @@ async fn start_wait_and_stop<Held>(
         paths,
         spec,
         adapter.readiness(context)?,
-        adapter.prepare_runtime(paths, context),
+        Some(adapter.prepare_runtime(paths, context)),
     )
     .await?;
-    let checked = match pending.wait().await {
+    let checked = match pending.await {
         Ok(()) => check.await,
         Err(error) => Err(error.into()),
     };

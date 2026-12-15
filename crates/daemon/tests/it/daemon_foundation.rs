@@ -828,15 +828,12 @@ async fn startup_replaces_a_gateway_started_without_inherited_listeners() -> Res
             paths.gateway_admin_socket()
         ),
     )?;
-    let mut old_spec = daemon::gateway::gateway_process_spec(
-        &paths,
-        &daemon::gateway::CaddyCliCommand::caddy(caddy.executable()),
-    );
+    let mut old_spec = daemon::gateway::gateway_process_spec(&paths, caddy.executable());
     old_spec.private_environment.remove("PV_GATEWAY_LISTENERS");
     let mut gateway_guard = SeededGatewayGuard::new(&paths)?;
 
     let result = async {
-        daemon::supervisor::start(&paths, old_spec).await?;
+        daemon::supervisor::start(&paths, &old_spec).await?;
         gateway_guard.start(host).await?;
         wait_for_succeeded_job_id(&paths, "job_000001").await?;
         Ok::<_, anyhow::Error>(())

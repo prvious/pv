@@ -31,7 +31,7 @@ use std::future::Future;
 use std::io;
 use std::sync::Arc;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use state::{Database, PvPaths, StateError};
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
@@ -176,15 +176,15 @@ impl RunningDaemon {
     }
 }
 
-#[derive(Serialize)]
-struct StartupFailureMarker {
-    kind: &'static str,
-    message: String,
+#[derive(Deserialize, Serialize)]
+pub struct StartupFailureMarker {
+    pub kind: String,
+    pub message: String,
 }
 
 fn write_startup_failure_marker(paths: &PvPaths, error: &DaemonError) {
     let marker = StartupFailureMarker {
-        kind: startup_failure_kind(error),
+        kind: startup_failure_kind(error).into(),
         message: error.to_string(),
     };
     let Ok(json) = serde_json::to_string(&marker) else {

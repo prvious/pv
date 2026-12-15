@@ -3,6 +3,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use camino::{Utf8Path, Utf8PathBuf};
+use daemon::StartupFailureMarker;
 use platform::{DaemonRegistrationConfig, DaemonRegistrationFileState};
 use protocol::{
     ManagedResourceUpdateCheckTrack, ManagedResourceUpdateStatus as ResourceUpdateStatus,
@@ -12,7 +13,7 @@ use resources::app_update::{
 };
 use resources::download::download_and_hash;
 use resources::{PvVersion, TargetPlatform};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use state::fs::remove_file_if_exists;
 use state::{PvPaths, StateError};
@@ -936,34 +937,15 @@ fn app_update_failure_message(paths: &PvPaths, error: &ExecuteError) -> String {
 }
 
 fn daemon_startup_failure_message(paths: &PvPaths) -> Option<String> {
-    let marker = read_daemon_startup_failure(paths)?;
-    match marker.kind.as_str() {
-        "migration_failed" => Some(format!(
-            "database migration failed after update: {}",
-            marker.message
-        )),
-        "startup_failed" => Some(format!(
-            "daemon startup failed after update: {}",
-            marker.message
-        )),
-        _ => None,
-    }
-}
-
-fn read_daemon_startup_failure(paths: &PvPaths) -> Option<DaemonStartupFailureMarker> {
     let content = state::fs::read_to_string(&paths.daemon_startup_error()).ok()?;
-    let marker = serde_json::from_str::<DaemonStartupFailureMarker>(&content).ok()?;
-    if marker.kind.is_empty() || marker.message.is_empty() {
-        return None;
-    }
-
-    Some(marker)
-}
-
-#[derive(Deserialize)]
-struct DaemonStartupFailureMarker {
-    kind: String,
-    message: String,
+    let marker: StartupFailureMarker = serde_json::from_str(&content).ok()?;
+    let reason = match marker.kind.as_str() {
+        "migration_failed" => "database migration",
+        "startup_failed" => "daemon startup",
+        _ => return None,
+    };
+    (!marker.message.is_empty())
+        .then(|| format!("{reason} failed after update: {}", marker.message))
 }
 
 #[derive(Serialize)]

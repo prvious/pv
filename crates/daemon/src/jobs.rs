@@ -433,9 +433,9 @@ async fn run_resource_restart_job(
 ) -> Result<(), DaemonError> {
     let scope = resource_scope.to_string();
     let ReconciliationScope::Resource { name, track } = &resource_scope else {
-        return Err(DaemonError::UnexpectedProtocolResponse {
-            reason: format!("expected a resource restart scope, got {scope}"),
-        });
+        return Err(DaemonError::unexpected(format!(
+            "expected a resource restart scope, got {scope}"
+        )));
     };
     let mut database = Database::open(&paths)?;
     let queued = queue.enqueue(

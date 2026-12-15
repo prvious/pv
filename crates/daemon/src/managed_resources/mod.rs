@@ -38,7 +38,7 @@ use state::{
 use crate::jobs::{DaemonDownloadProgress, JobSuccess, ResourceRestartProgress};
 use crate::project_env::PlannedResource;
 use crate::supervisor::{
-    ManagedProcess, RUNTIME_READINESS_CONCURRENCY_LIMIT, runtime_exited_before_readiness_error,
+    RUNTIME_READINESS_CONCURRENCY_LIMIT, runtime_exited_before_readiness_error,
     wait_for_started_runtime_readiness,
 };
 use crate::{DaemonError, ProcessSpec, ReadinessCheck, supervisor, wait_for_readiness};
@@ -377,11 +377,9 @@ pub(crate) async fn reconcile_persisted_resource_track(
         if let Some(track_record) = ManagedResourceTrackRecord::find(&records, resource_name, track)
         {
             if track_record.usage_count > 0 {
-                return Err(DaemonError::UnexpectedProtocolResponse {
-                    reason: format!(
-                        "resource {resource_name} track {track} has usage without dependent Projects"
-                    ),
-                });
+                return Err(DaemonError::unexpected(format!(
+                    "resource {resource_name} track {track} has usage without dependent Projects"
+                )));
             }
             if catalog.has_adapter(resource_name) {
                 stop_resource_runtime(paths, &mut database, track_record).await?;
@@ -548,7 +546,6 @@ pub(crate) async fn restart_running_resource(
             }
             Err(error) => return Err(error),
         };
-    let metadata_path = paths.resource_runtime_metadata(resource_name, track);
     context.ports = assign_named_ports(&mut database, adapter, resource_name, track)?;
     let spec = adapter.build_process_spec(paths, &context)?;
     let readiness = adapter.readiness(&context)?;
@@ -565,7 +562,7 @@ pub(crate) async fn restart_running_resource(
         .log(format!("Stopping {resource_name} track {track}"))
         .await;
     let result = async {
-        supervisor::stop_subject(paths, &metadata_path).await?;
+        supervisor::stop_subject(paths, &spec.metadata_path).await?;
         progress
             .log(format!(
                 "Starting {resource_name} track {track} and waiting for readiness"
@@ -573,8 +570,8 @@ pub(crate) async fn restart_running_resource(
             .await;
         async {
             // The restart prepared the config before stopping so Postgres could validate it.
-            let runtime = start_or_adopt_runtime(paths, spec, readiness, async { Ok(()) }).await?;
-            runtime.wait().await
+            let ready = start_or_adopt_runtime(paths, spec, readiness, None).await?;
+            ready.await
         }
         .await
         .map_err(|error| runtime_start_error(paths, resource_name, track, error))
@@ -991,9 +988,9 @@ fn missing_resource_installs(
             }
             _ => {
                 let adapter = if resource_name == "composer" {
-                    Err(DaemonError::UnexpectedProtocolResponse {
-                        reason: format!("Composer setup default expected track `2`, got `{track}`"),
-                    })
+                    Err(DaemonError::unexpected(format!(
+                        "Composer setup default expected track `2`, got `{track}`"
+                    )))
                 } else {
                     catalog.artifact_adapter(resource_name)
                 };
@@ -1130,12 +1127,10 @@ fn resolve_desired_resource_install<'a>(
                 },
         } => {
             if adapter.resource_name().as_str() != resource_name {
-                return Err(DaemonError::UnexpectedProtocolResponse {
-                    reason: format!(
-                        "runtime adapter resolved `{}` while reconciling `{resource_name}`",
-                        adapter.resource_name()
-                    ),
-                });
+                return Err(DaemonError::unexpected(format!(
+                    "runtime adapter resolved `{}` while reconciling `{resource_name}`",
+                    adapter.resource_name()
+                )));
             }
             Ok(commands.resolve_install_artifact(adapter, &TrackName::new(track)?, manifest)?)
         }
@@ -1302,7 +1297,7 @@ async fn prepare_resource_track(
             paths,
             spec,
             readiness,
-            adapter.prepare_runtime(paths, &context),
+            Some(adapter.prepare_runtime(paths, &context)),
         )
         .await
         {
@@ -1311,7 +1306,7 @@ async fn prepare_resource_track(
                     CompletedResourceRuntime {
                         context,
                         allocations,
-                        readiness: readiness.wait().await,
+                        readiness: readiness.await,
                     }
                 }));
             }
@@ -1489,8 +1484,8 @@ async fn start_or_adopt_runtime(
     paths: &PvPaths,
     spec: ProcessSpec,
     readiness: ManagedResourceReadiness,
-    prepare: impl Future<Output = Result<(), DaemonError>>,
-) -> Result<PendingManagedResourceReadiness, DaemonError> {
+    prepare: Option<BoxFuture<'_, Result<(), DaemonError>>>,
+) -> Result<impl Future<Output = Result<(), DaemonError>> + use<>, DaemonError> {
     let process = if supervisor::verify_ownership(paths, &spec)?.is_some() {
         None
     } else {
@@ -1503,32 +1498,21 @@ async fn start_or_adopt_runtime(
             return Err(DaemonError::NonPvManagedResourceRuntimeListener { name: spec.name });
         }
 
-        prepare.await?;
-        Some(supervisor::start(paths, spec.clone()).await?)
+        if let Some(prepare) = prepare {
+            prepare.await?;
+        }
+        Some(supervisor::start(paths, &spec).await?)
     };
 
-    Ok(PendingManagedResourceReadiness {
-        spec,
-        readiness,
-        process,
-    })
-}
-
-struct PendingManagedResourceReadiness {
-    spec: ProcessSpec,
-    readiness: ManagedResourceReadiness,
-    process: Option<ManagedProcess>,
-}
-
-impl PendingManagedResourceReadiness {
-    async fn wait(self) -> Result<(), DaemonError> {
-        let Some(process) = self.process else {
-            return self.readiness.wait(&RESOURCE_READINESS_TIMEOUT).await;
+    // Only the name and cleanup paths need to outlive the launch.
+    Ok(async move {
+        let Some(process) = process else {
+            return readiness.wait(&RESOURCE_READINESS_TIMEOUT).await;
         };
         let error = match wait_for_started_runtime_readiness(
             &process,
-            &self.spec.name,
-            self.readiness.wait(&RESOURCE_STARTUP_TIMEOUT),
+            &spec.name,
+            readiness.wait(&RESOURCE_STARTUP_TIMEOUT),
             RESOURCE_PROCESS_EXIT_POLL_INTERVAL,
         )
         .await
@@ -1539,21 +1523,15 @@ impl PendingManagedResourceReadiness {
                 if !process.has_exited()? {
                     return Ok(());
                 }
-                runtime_exited_before_readiness_error(&self.spec.name)
+                runtime_exited_before_readiness_error(&spec.name)
             }
         };
         // Release the monitor even when the process has already exited.
         process.stop(RESOURCE_STOP_GRACE_PERIOD).await?;
-        cleanup_started_runtime_files(&self.spec)?;
+        state::fs::remove_file_if_exists(&spec.metadata_path)?;
+        state::fs::remove_file_if_exists(&spec.config_path)?;
         Err(error)
-    }
-}
-
-fn cleanup_started_runtime_files(spec: &ProcessSpec) -> Result<(), DaemonError> {
-    state::fs::remove_file_if_exists(&spec.metadata_path)?;
-    state::fs::remove_file_if_exists(&spec.config_path)?;
-
-    Ok(())
+    })
 }
 
 fn desired_allocations(

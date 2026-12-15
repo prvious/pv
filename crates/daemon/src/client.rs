@@ -104,11 +104,9 @@ pub fn managed_resource_update_check_blocking(
         DaemonCommand::ManagedResourceUpdateCheck,
         Protocol::Current,
     ))?;
-    response
-        .update_check
-        .ok_or_else(|| DaemonError::UnexpectedProtocolResponse {
-            reason: "daemon accepted update check without an update_check payload".to_string(),
-        })
+    response.update_check.ok_or_else(|| {
+        DaemonError::unexpected("daemon accepted update check without an update_check payload")
+    })
 }
 
 pub async fn submit_job(
@@ -134,9 +132,7 @@ async fn start_job(
     let (response, transport) = request(paths, command, Protocol::Current).await?;
     let id = response
         .job_id
-        .ok_or(DaemonError::UnexpectedProtocolResponse {
-            reason: response.message,
-        })?;
+        .ok_or(DaemonError::unexpected(response.message))?;
     Ok((id, transport))
 }
 
@@ -194,16 +190,17 @@ async fn request(
         .await
         .map_err(|_| DaemonError::ProtocolTimedOut { phase: "response" })?
     else {
-        return Err(DaemonError::UnexpectedProtocolResponse {
-            reason: "daemon closed before sending a response".to_string(),
-        });
+        return Err(DaemonError::unexpected(
+            "daemon closed before sending a response",
+        ));
     };
 
     let response: DaemonResponse = serde_json::from_str(&line?)?;
     if response.line_type != "response" {
-        return Err(DaemonError::UnexpectedProtocolResponse {
-            reason: format!("daemon sent unexpected `{}` line", response.line_type),
-        });
+        return Err(DaemonError::unexpected(format!(
+            "daemon sent unexpected `{}` line",
+            response.line_type
+        )));
     }
     if matches!(protocol, Protocol::Current) && response.protocol_version != PROTOCOL_VERSION {
         return Err(DaemonError::ProtocolMismatch {
@@ -252,9 +249,9 @@ where
             .await
             .map_err(|_| DaemonError::ProtocolTimedOut { phase: "job event" })?
         else {
-            return Err(DaemonError::UnexpectedProtocolResponse {
-                reason: "daemon closed before completing the job".to_string(),
-            });
+            return Err(DaemonError::unexpected(
+                "daemon closed before completing the job",
+            ));
         };
 
         if let Some(summary) = parse_job_event(&line?, expected_job_id, events)? {
@@ -269,16 +266,15 @@ fn parse_job_event(
     events: &mut impl JobEventHandler,
 ) -> Result<Option<String>, DaemonError> {
     let value: Value = serde_json::from_str(line)?;
-    let unexpected = |reason| DaemonError::UnexpectedProtocolResponse { reason };
     let line_type = value["type"]
         .as_str()
-        .ok_or_else(|| unexpected("daemon sent event without a type".to_owned()))?;
+        .ok_or_else(|| DaemonError::unexpected("daemon sent event without a type"))?;
     let validate_job = || {
         let id = value["job_id"]
             .as_str()
-            .ok_or_else(|| unexpected("daemon sent job event without a job_id".to_owned()))?;
+            .ok_or_else(|| DaemonError::unexpected("daemon sent job event without a job_id"))?;
         if id != expected_job_id {
-            return Err(unexpected(format!(
+            return Err(DaemonError::unexpected(format!(
                 "daemon sent event for job `{id}` while waiting for `{expected_job_id}`"
             )));
         }
@@ -286,7 +282,7 @@ fn parse_job_event(
     };
     let missing = |field: &str| {
         let article = if field == "error" { "an" } else { "a" };
-        unexpected(format!("daemon sent {line_type} without {article} {field}"))
+        DaemonError::unexpected(format!("daemon sent {line_type} without {article} {field}"))
     };
     let text = |field: &str| value[field].as_str().ok_or_else(|| missing(field));
     let count = |field: &str| value[field].as_u64().ok_or_else(|| missing(field));
@@ -325,7 +321,7 @@ fn parse_job_event(
             });
         }
         _ => {
-            return Err(unexpected(format!(
+            return Err(DaemonError::unexpected(format!(
                 "daemon sent unexpected `{line_type}` line"
             )));
         }

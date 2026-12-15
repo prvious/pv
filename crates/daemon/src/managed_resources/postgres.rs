@@ -328,13 +328,11 @@ fn run_initdb(
         return Ok(());
     }
 
-    Err(DaemonError::UnexpectedProtocolResponse {
-        reason: format!(
-            "{} initdb failed: {}",
-            context.resource_name,
-            String::from_utf8_lossy(&output.stderr)
-        ),
-    })
+    Err(DaemonError::unexpected(format!(
+        "{} initdb failed: {}",
+        context.resource_name,
+        String::from_utf8_lossy(&output.stderr)
+    )))
 }
 
 fn postgres_arguments(context: &ManagedResourceRuntimeContext) -> Result<Vec<String>, DaemonError> {

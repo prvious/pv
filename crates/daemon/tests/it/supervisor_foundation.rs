@@ -322,7 +322,7 @@ async fn supervisor_captures_logs_and_runtime_metadata_then_stops_child() -> Res
     pv_fake::install_monitor(&paths)?;
     let process = supervisor::start(
         &paths,
-        process_spec(
+        &process_spec(
             &paths,
             "test-runtime",
             "/bin/sh",
@@ -400,7 +400,7 @@ async fn supervisor_stops_its_runtime_when_runtime_metadata_persistence_fails() 
 
     let result = supervisor::start(
         &paths,
-        ProcessSpec {
+        &ProcessSpec {
             name: "metadata-failure".to_string(),
             command: fake.executable().to_owned(),
             arguments: Vec::new(),
@@ -432,7 +432,7 @@ async fn supervisor_verifies_and_adopts_owned_runtime_metadata() -> Result<()> {
         Persona::LongRunning,
     )?;
     let spec = process_spec(&paths, "adoptable-runtime", fake.executable(), Vec::new());
-    let process = supervisor::start(&paths, spec.clone()).await?;
+    let process = supervisor::start(&paths, &spec).await?;
 
     let owned = supervisor::verify_ownership(&paths, &spec)?
         .ok_or_else(|| anyhow!("runtime was not verified as PV-owned"))?;
@@ -513,7 +513,7 @@ async fn supervisor_rejects_owned_runtime_when_private_environment_changes() -> 
         "RUSTFS_SECRET_KEY".to_string(),
         "initial-secret".to_string(),
     )]);
-    let process = supervisor::start(&paths, spec.clone()).await?;
+    let process = supervisor::start(&paths, &spec).await?;
     let mut changed_spec = spec.clone();
     changed_spec.private_environment = BTreeMap::from([(
         "RUSTFS_SECRET_KEY".to_string(),
@@ -563,7 +563,7 @@ printf '%s' "${{PHP_INI_SCAN_DIR-}}" > {}
     )?;
     set_mode(&runtime, 0o700)?;
     let spec = process_spec(&paths, "env-runtime", runtime.clone(), Vec::new());
-    let process = supervisor::start(&paths, spec).await?;
+    let process = supervisor::start(&paths, &spec).await?;
 
     let readiness = real::timeout(Duration::from_secs(30), async {
         while !ready.exists() {
@@ -601,7 +601,7 @@ async fn supervisor_stop_waits_for_process_group_descendants() -> Result<()> {
     state::fs::ensure_layout(&paths)?;
     pv_fake::install_monitor(&paths)?;
     let child_pid_path = paths.run().join("descendant.pid");
-    let process = supervisor::start(&paths, process_spec(
+    let process = supervisor::start(&paths, &process_spec(
             &paths,
             "descendant-runtime",
             "/bin/sh",
@@ -639,7 +639,7 @@ async fn adopted_stop_accepts_runtime_already_stopped_by_its_owner() -> Result<(
         fake.executable(),
         Vec::new(),
     );
-    let process = supervisor::start(&paths, spec.clone()).await?;
+    let process = supervisor::start(&paths, &spec).await?;
     let adopted = supervisor::adopt_recorded(&paths, &spec.metadata_path)?
         .ok_or_else(|| anyhow!("runtime was not adoptable before owner cleanup"))?;
 
@@ -660,7 +660,7 @@ async fn supervisor_requests_postgres_fast_shutdown_for_replacement_and_disable(
         let mut spec = process_spec(&paths, "postgres", fake.executable(), arguments);
         spec.metadata_path = paths.resource_runtime_metadata("postgres", "18");
         spec.track = "18".to_owned();
-        let process = supervisor::start(&paths, spec.clone()).await?;
+        let process = supervisor::start(&paths, &spec).await?;
         wait_for_postgres_to_serve(&fake).await?;
 
         tokio::try_join!(

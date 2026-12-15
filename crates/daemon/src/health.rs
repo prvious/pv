@@ -931,8 +931,8 @@ mod tests {
         pv_fake::install_monitor(&paths)?;
         let killed_spec = worker_process_spec(&paths, &killed_runtime, "8.3");
         let healthy_spec = worker_process_spec(&paths, &healthy_runtime, "8.4");
-        let killed_process = supervisor::start(&paths, killed_spec.clone()).await?;
-        let healthy_process = supervisor::start(&paths, healthy_spec.clone()).await?;
+        let killed_process = supervisor::start(&paths, &killed_spec).await?;
+        let healthy_process = supervisor::start(&paths, &healthy_spec).await?;
         record_applied_fixture_config(&paths, &killed_spec, "sha256:v1:killed").await?;
         record_applied_fixture_config(&paths, &healthy_spec, "sha256:v1:healthy").await?;
         killed_process.stop(Duration::from_secs(1)).await?;
@@ -969,7 +969,7 @@ mod tests {
         drop(database);
         pv_fake::install_monitor(&paths)?;
         let spec = worker_process_spec(&paths, &runtime, "8.4");
-        let process = supervisor::start(&paths, spec.clone()).await?;
+        let process = supervisor::start(&paths, &spec).await?;
         let unrecorded_scan = scan_read_only(&paths).await?;
         record_applied_fixture_config(&paths, &spec, "sha256:v1:applied").await?;
         supervisor::mark_replacement_required(&paths, &spec, "sha256:v1:staged")?;

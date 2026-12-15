@@ -19,7 +19,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use config::ProjectConfigFile;
 #[cfg(target_os = "macos")]
-use daemon::gateway::{CaddyCliCommand, build_runtime_plan, worker_process_spec};
+use daemon::gateway::{build_runtime_plan, worker_process_spec};
 use daemon::{MonitorCleanup, MonitorExit, MonitorStart, MonitorStop, StopSignal};
 use insta::assert_debug_snapshot;
 use platform::clock::{self, real};
@@ -1633,13 +1633,12 @@ async fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_th
     assert_eq!(plan.workers.len(), 1);
     let worker = &plan.workers["8.4+redis"];
     assert_eq!(worker.runtime_key, "8.4+redis");
-    let command = CaddyCliCommand::frankenphp(frankenphp_release.join("bin/frankenphp"));
     let Some((_, scan_directories)) = shim.stdout.rsplit_once(" with ") else {
         anyhow::bail!("expected the fake PHP to print its scan directories: {shim:?}");
     };
     assert!(composer.stdout.ends_with(scan_directories), "{composer:?}");
     for preparation in 1..=2 {
-        worker_process_spec(&paths, worker, &command, &frankenphp_release)?;
+        worker_process_spec(&paths, worker, &frankenphp_release)?;
         for arguments in [["shim:php", "-v"], ["shim:composer", "--version"]] {
             let output = sandboxed(&arguments)?;
             assert_eq!(
