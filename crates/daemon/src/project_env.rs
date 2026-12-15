@@ -444,7 +444,7 @@ fn maintain_existing_project_tls_after_config_error(
 }
 
 fn ensure_project_tls_files(paths: &PvPaths, project: &ProjectRecord) -> Result<(), DaemonError> {
-    let primary_hostname = served_project_hostname(project)?;
+    let primary_hostname = project.served_hostname()?;
     let ca_certificate_pem = state::fs::read_to_string(&paths.ca_certificate())?;
     let ca_private_key_pem = state::fs::read_to_string(&paths.ca_private_key())?;
 
@@ -473,7 +473,7 @@ pub(crate) fn project_tls_files_are_current(
     project: &ProjectRecord,
     ca_certificate_pem: &str,
 ) -> Result<bool, DaemonError> {
-    let primary_hostname = served_project_hostname(project)?;
+    let primary_hostname = project.served_hostname()?;
     let certificate_pem =
         state::fs::read_optional_to_string(&paths.project_tls_certificate(&project.id))?;
     let private_key_pem =
@@ -782,8 +782,7 @@ fn validate_project_config_and_plan(
     discovered_demand: Option<&ProjectDemand>,
 ) -> Result<Vec<PlannedResource>, DaemonError> {
     if project.mode == ProjectMode::Served && config_file.config.serve {
-        database
-            .validate_project_primary_hostname(&project.id, served_project_hostname(project)?)?;
+        database.validate_project_primary_hostname(&project.id, project.served_hostname()?)?;
         if let Some(port) = config_file.config.active_proxy_port() {
             database.validate_project_proxy_port(&project.id, port)?;
         }
@@ -1060,7 +1059,7 @@ fn project_env_context_for_plan(
     }
 
     let hostname = if project.mode == ProjectMode::Served && config.serve {
-        Some(served_project_hostname(project)?)
+        Some(project.served_hostname()?)
     } else {
         None
     };
@@ -1106,16 +1105,6 @@ fn read_optional_project_env_file(
 ) -> Result<Option<String>, DaemonError> {
     let path = config::resolve_project_env_file_path(&project.path, config)?;
     Ok(state::fs::read_optional_to_string(&path)?)
-}
-
-pub(crate) fn served_project_hostname(project: &ProjectRecord) -> Result<&str, DaemonError> {
-    project
-        .primary_hostname
-        .as_deref()
-        .ok_or_else(|| StateError::ProjectNotServed {
-            project_id: project.id.clone(),
-        })
-        .map_err(Into::into)
 }
 
 fn ignored_php_extension_warnings(

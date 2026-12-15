@@ -54,6 +54,7 @@ expression: "(output, config_after, config_file.config, project_after, records,\
             loaded_extensions: [],
             ignored_extensions: [],
         },
+        worktree: None,
         created_at: "",
         updated_at: "",
     },

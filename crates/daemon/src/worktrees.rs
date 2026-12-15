@@ -12,7 +12,7 @@ use state::WorktreeDiscoveryIssueKind::{
     RegistrationDirectoryUnreadable, RepeatedPvId,
 };
 use state::{
-    Database, DiscoveredProjectRecord, LinkDiscoveredProjectInput, PvPaths, StateError,
+    Database, LinkDiscoveredProjectInput, ProjectRecord, PvPaths, StateError,
     WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscoveryObservation,
     WorktreeDiscoveryStatus,
 };
@@ -61,7 +61,7 @@ pub(crate) struct WorktreePlan {
 pub(crate) struct DiscoveryUpdate {
     source_project_id: String,
     scan: SourceWorktrees,
-    previous: Option<WorktreeDiscoveryObservation>,
+    previous_issues: Vec<WorktreeDiscoveryIssue>,
 }
 
 /// A worktree Git registers, and where the source Project's path falls inside it.
@@ -105,10 +105,7 @@ impl SourceWorktrees {
             (Some(status), Some(observation)) => {
                 status == observation.status
                     && self.checkout == observation.checkout
-                    && self
-                        .issues
-                        .iter()
-                        .eq(observation.issues.iter().map(|row| &row.issue))
+                    && self.issues == observation.issues
             }
             _ => false,
         }
@@ -121,40 +118,35 @@ pub(crate) fn plan_worktree_changes(
     database: &Database,
     hooks: Option<&DaemonHooks>,
 ) -> Result<WorktreePlan, DaemonError> {
-    let discovered = database.discovered_projects()?;
-    let opt_outs = database.worktree_opt_outs()?;
+    let mut opt_outs = database.worktree_opt_outs()?;
     let mut observations = database
         .worktree_discovery_observations()?
         .into_iter()
         .map(|record| (record.source_project_id.clone(), record))
         .collect::<BTreeMap<_, _>>();
-    let discovered_ids = discovered
-        .iter()
-        .map(|project| project.project_id.as_str())
-        .collect::<BTreeSet<_>>();
+    let projects = database.projects()?;
+    let mut children_by_source = BTreeMap::<_, BTreeMap<_, _>>::new();
+    for project in &projects {
+        if let Some(worktree) = &project.worktree {
+            children_by_source
+                .entry(&worktree.source_project_id)
+                .or_default()
+                .insert(worktree.worktree_id.as_str(), project);
+        }
+    }
     let mut plan = WorktreePlan::default();
 
-    for source in database.projects()? {
-        if discovered_ids.contains(source.id.as_str()) {
-            continue;
-        }
+    for source in projects.iter().filter(|project| project.worktree.is_none()) {
         let mut scan = match source_worktrees(&source.path) {
             Ok(Some(source_worktrees)) => source_worktrees,
             Ok(None) => continue,
             Err(error) => {
-                plan.source_errors.push((source.id, error));
+                plan.source_errors.push((source.id.clone(), error));
                 continue;
             }
         };
-        let children = discovered
-            .iter()
-            .filter(|project| project.source_project_id == source.id)
-            .collect::<Vec<_>>();
-        let opted_out = opt_outs
-            .iter()
-            .filter(|opt_out| opt_out.source_project_id == source.id)
-            .map(|opt_out| opt_out.worktree_id.as_str())
-            .collect::<BTreeSet<_>>();
+        let children = children_by_source.remove(&source.id).unwrap_or_default();
+        let opted_out = opt_outs.remove(&source.id).unwrap_or_default();
         plan_source_changes(
             database,
             &source.id,
@@ -164,19 +156,20 @@ pub(crate) fn plan_worktree_changes(
             &mut plan.changes,
         )?;
         for issue in &mut scan.issues {
-            if issue.worktree_id.as_ref().is_some_and(|id| {
-                !opted_out.contains(id.as_str())
-                    && !children.iter().any(|child| child.worktree_id == *id)
-            }) {
+            if issue
+                .worktree_id
+                .as_ref()
+                .is_some_and(|id| !opted_out.contains(id) && !children.contains_key(id.as_str()))
+            {
                 issue.worktree_id = None;
             }
         }
         let previous = observations.remove(&source.id);
         if !scan.matches(previous.as_ref()) {
             plan.discovery_updates.push(DiscoveryUpdate {
-                source_project_id: source.id,
+                source_project_id: source.id.clone(),
                 scan,
-                previous,
+                previous_issues: previous.map(|record| record.issues).unwrap_or_default(),
             });
         }
     }
@@ -209,7 +202,7 @@ pub(crate) fn discover_worktrees(
     for DiscoveryUpdate {
         source_project_id,
         scan,
-        previous,
+        previous_issues,
     } in plan.discovery_updates
     {
         let Some(status) = scan.status() else {
@@ -219,11 +212,7 @@ pub(crate) fn discover_worktrees(
         let log_issues = scan
             .issues
             .iter()
-            .filter(|issue| {
-                !previous
-                    .as_ref()
-                    .is_some_and(|record| record.issues.iter().any(|old| &old.issue == *issue))
-            })
+            .filter(|issue| !previous_issues.contains(issue))
             .cloned()
             .collect::<Vec<_>>();
         if database.record_worktree_discovery(
@@ -289,8 +278,8 @@ fn plan_source_changes(
     database: &Database,
     source_id: &str,
     scan: &SourceWorktrees,
-    children: &[&DiscoveredProjectRecord],
-    opted_out: &BTreeSet<&str>,
+    children: &BTreeMap<&str, &ProjectRecord>,
+    opted_out: &BTreeSet<String>,
     changes: &mut Vec<WorktreeChange>,
 ) -> Result<(), DaemonError> {
     let mut registered = BTreeSet::new();
@@ -298,19 +287,22 @@ fn plan_source_changes(
     let mut worktree_changes = Vec::new();
 
     for worktree in &scan.worktrees {
-        if let Some(child) = children
-            .iter()
-            .find(|child| worktree.matches(&child.worktree_id, &child.path))
-        {
-            registered.insert(child.worktree_id.as_str());
+        let child = match &worktree.worktree_id {
+            Some(id) => children.get_key_value(id.as_str()),
+            None => children
+                .iter()
+                .find(|(_, child)| child.path == worktree.path),
+        };
+        if let Some((&id, child)) = child {
+            registered.insert(id);
             if worktree.worktree_id.is_none() {
                 worktree_changes.push(WorktreeChange::RestoreId {
                     entry_dir: worktree.entry_dir.clone(),
-                    worktree_id: child.worktree_id.clone(),
+                    worktree_id: id.to_owned(),
                 });
             } else if child.path != worktree.path && path_is_free(database, &worktree.path)? {
                 worktree_changes.push(WorktreeChange::Move {
-                    project_id: child.project_id.clone(),
+                    project_id: child.id.clone(),
                     path: worktree.path.clone(),
                 });
             }
@@ -318,7 +310,7 @@ fn plan_source_changes(
         }
         if let Some(worktree_id) = &worktree.worktree_id {
             registered.insert(worktree_id.as_str());
-            if opted_out.contains(worktree_id.as_str()) {
+            if opted_out.contains(worktree_id) {
                 continue;
             }
         }
@@ -332,18 +324,18 @@ fn plan_source_changes(
 
     // An unreadable entry may belong to any Project or opt-out. Only remove after a complete scan.
     if scan.status().is_none() {
-        for child in children {
-            if !registered.contains(child.worktree_id.as_str()) {
+        for (&id, child) in children {
+            if !registered.contains(id) {
                 changes.push(WorktreeChange::Remove {
-                    project_id: child.project_id.clone(),
+                    project_id: child.id.clone(),
                 });
             }
         }
         for worktree_id in opted_out {
-            if !registered.contains(*worktree_id) {
+            if !registered.contains(worktree_id.as_str()) {
                 changes.push(WorktreeChange::ForgetOptOut {
                     source_project_id: source_id.to_owned(),
-                    worktree_id: (*worktree_id).to_string(),
+                    worktree_id: worktree_id.clone(),
                 });
             }
         }
@@ -685,9 +677,8 @@ fn apply_change(
         }
         WorktreeChange::Remove { project_id } => {
             if let Some(discovered) = database
-                .discovered_projects()?
-                .into_iter()
-                .find(|project| project.project_id == project_id)
+                .project_by_id(&project_id)?
+                .and_then(|project| project.worktree)
             {
                 crate::hooks::delete_log(
                     &paths

@@ -327,12 +327,11 @@ fn collect_runtime_health_probes(
     }
 
     let mut projects_by_runtime = BTreeMap::<String, (&str, BTreeSet<_>)>::new();
-    let held_project_ids = database.held_project_ids()?;
     let projects = database.projects()?;
     for project in &projects {
         if project.mode == ProjectMode::Served
             && project.proxy_port.is_none()
-            && !held_project_ids.contains(&project.id)
+            && !project.is_held()
             && let Some(track) = &project.php_runtime.track
         {
             let runtime_key =

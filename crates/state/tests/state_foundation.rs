@@ -36,7 +36,7 @@ use state::{
 fn first_discovered_apply_and_setup_admission_commit_atomically() -> Result<()> {
     let (directory, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let source = link_test_project(&mut database, directory.path(), "source", "source.test")?;
+    let source = link_test_project(&mut database, directory.path(), "source")?;
     let project = database.link_discovered_project(discovered_input(
         &source,
         directory.path(),
@@ -58,7 +58,7 @@ fn first_discovered_apply_and_setup_admission_commit_atomically() -> Result<()> 
         database.finalize_project_reconciliation(input.clone()),
         Err(StateError::Sqlite(_))
     ));
-    assert!(database.held_project_ids()?.contains(&project.id));
+    assert!(database.require_project(&project.id)?.is_held());
     assert!(database.project_env_observed_state(&project.id)?.is_none());
     assert!(database.recent_jobs()?.is_empty());
     assert_eq!(database.project_by_id(&project.id)?, Some(project.clone()));
@@ -68,7 +68,7 @@ fn first_discovered_apply_and_setup_admission_commit_atomically() -> Result<()> 
     let (_project, queued) = database.finalize_project_reconciliation(input.clone())?;
     let queued = queued.ok_or_else(|| anyhow!("first apply did not admit setup"))?;
     assert_eq!(queued, "job_000001");
-    assert!(!database.held_project_ids()?.contains(&project.id));
+    assert!(!database.require_project(&project.id)?.is_held());
     assert_eq!(
         database
             .project_env_observed_state(&project.id)?
@@ -169,7 +169,7 @@ fn finished_foreground_jobs_are_atomic_with_their_diagnostic_outcomes() -> Resul
 fn worktree_prepare_failures_stop_counting_once_the_worktree_is_linked() -> Result<()> {
     let (temporary, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let source = link_test_project(&mut database, temporary.path(), "source", "source.test")?;
+    let source = link_test_project(&mut database, temporary.path(), "source")?;
     let scope = format!("worktree:{}:tree", source.id);
     let prepare = database.start_job("hooks", &scope)?;
     database.fail_job(&prepare.id, "prepare: `exit 1` exited with status 1")?;
@@ -221,7 +221,7 @@ fn hook_approvals_match_exact_commands_per_folder() -> Result<()> {
 fn hook_failures_keep_queued_log_paths_and_ignore_unlinked_subjects() -> Result<()> {
     let (temporary, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let source = link_test_project(&mut database, temporary.path(), "source", "source.test")?;
+    let source = link_test_project(&mut database, temporary.path(), "source")?;
     let project_scope = format!("project:{}", source.id);
     let worktree_scope = format!("worktree:{}:tree", source.id);
     let project = database.start_job_with_summary(
@@ -1003,6 +1003,12 @@ fn migrated_project_resource_state_round_trips_through_public_apis() -> Result<(
             message: "APP_URL already exists outside the PV block".to_string(),
         }],
     )?;
+    drop(database);
+    let database = Database::open(&paths)?;
+    assert_eq!(
+        database.project_env_observed_state(&project_id)?.as_ref(),
+        Some(&observed_state)
+    );
     let after = (
         database.projects()?,
         database.project_by_hostname("api.acme.test")?,
@@ -1013,7 +1019,6 @@ fn migrated_project_resource_state_round_trips_through_public_apis() -> Result<(
         database.resource_allocations(&project_id, "mysql")?,
         env_state,
         observed_state,
-        database.project_env_observed_warnings(&project_id)?,
     );
 
     let mut settings = state_snapshot_settings();
@@ -1028,8 +1033,8 @@ fn migrated_project_resource_state_round_trips_through_public_apis() -> Result<(
 fn project_managed_resources_recalculate_usage_counts() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let acme = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
-    let other = link_test_project(&mut database, tempdir.path(), "other", "other.test")?;
+    let acme = link_test_project(&mut database, tempdir.path(), "acme")?;
+    let other = link_test_project(&mut database, tempdir.path(), "other")?;
 
     database.replace_project_managed_resources(
         &acme.id,
@@ -1061,9 +1066,9 @@ fn project_managed_resources_recalculate_usage_counts() -> Result<()> {
 fn projects_demanding_managed_resource_track_are_selected_exactly() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let acme = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
-    let beta = link_test_project(&mut database, tempdir.path(), "beta", "beta.test")?;
-    let other = link_test_project(&mut database, tempdir.path(), "other", "other.test")?;
+    let acme = link_test_project(&mut database, tempdir.path(), "acme")?;
+    let beta = link_test_project(&mut database, tempdir.path(), "beta")?;
+    let other = link_test_project(&mut database, tempdir.path(), "other")?;
 
     database.replace_project_managed_resources(&acme.id, &[ResourceTrack::new("mysql", "8.4")])?;
     database.replace_project_managed_resources(&beta.id, &[ResourceTrack::new("mysql", "8.4")])?;
@@ -1089,7 +1094,7 @@ fn projects_demanding_managed_resource_track_are_selected_exactly() -> Result<()
 fn php_runtime_demand_is_exact_and_excludes_resource_only_projects() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let acme = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
+    let acme = link_test_project(&mut database, tempdir.path(), "acme")?;
     let beta_path = tempdir.path().join("beta");
     let beta = database
         .link_project_with_mode(
@@ -1097,7 +1102,7 @@ fn php_runtime_demand_is_exact_and_excludes_resource_only_projects() -> Result<(
             ProjectMode::ResourceOnly,
         )?
         .project;
-    let other = link_test_project(&mut database, tempdir.path(), "other", "other.test")?;
+    let other = link_test_project(&mut database, tempdir.path(), "other")?;
 
     database.replace_project_php_runtime(&acme.id, Some(&php_runtime_input("8.4", &["redis"])))?;
     database.replace_project_php_runtime(&beta.id, Some(&php_runtime_input("8.5", &["redis"])))?;
@@ -1115,7 +1120,7 @@ fn php_runtime_demand_is_exact_and_excludes_resource_only_projects() -> Result<(
 fn resource_allocations_preserve_generated_names_and_env_context() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let project = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
+    let project = link_test_project(&mut database, tempdir.path(), "acme")?;
 
     database
         .replace_project_managed_resources(&project.id, &[ResourceTrack::new("mysql", "8.0")])?;
@@ -1168,7 +1173,7 @@ fn resource_allocations_preserve_generated_names_and_env_context() -> Result<()>
 fn resource_allocations_reject_generated_name_collision_with_inactive_allocation() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let project = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
+    let project = link_test_project(&mut database, tempdir.path(), "acme")?;
 
     database.replace_project_resource_allocations(
         &project.id,
@@ -1205,7 +1210,7 @@ fn resource_allocations_reject_generated_name_collision_with_inactive_allocation
 fn resource_allocation_ready_requires_desired_track() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let project = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
+    let project = link_test_project(&mut database, tempdir.path(), "acme")?;
 
     let allocation = [ResourceAllocationInput::new("app-db", "acme_test_app_db")];
     let mark_ready = |database: &mut Database, track: &str| {
@@ -1253,38 +1258,37 @@ fn resource_allocation_ready_requires_desired_track() -> Result<()> {
 fn resource_allocation_track_switches_retire_previous_track_objects() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let project = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
-    let other = link_test_project(&mut database, tempdir.path(), "other", "other.test")?;
+    let project = link_test_project(&mut database, tempdir.path(), "acme")?;
+    let other = link_test_project(&mut database, tempdir.path(), "other")?;
     let app_db = [ResourceAllocationInput::new("app-db", "acme_test_app_db")];
 
     database.replace_project_resource_allocations(&project.id, "mysql", "8.0", &app_db)?;
     database.replace_project_resource_allocations(&project.id, "mysql", "8.4", &app_db)?;
-    let after_switch = database.retired_resource_allocations(&project.id)?;
-    let reserved =
-        database.replace_project_resource_allocations(&other.id, "mysql", "8.0", &app_db);
-    database.replace_project_resource_allocations(&other.id, "mysql", "5.7", &app_db)?;
-    let switched_onto_reserved =
-        database.replace_project_resource_allocations(&other.id, "mysql", "8.0", &app_db);
-    let other_tracks = database
-        .resource_allocations(&other.id, "mysql")?
-        .into_iter()
-        .map(|allocation| allocation.track)
-        .collect::<Vec<_>>();
+    let claim = |database: &mut Database, track: &str| {
+        database.replace_project_resource_allocations(&other.id, "mysql", track, &app_db)
+    };
+    let assert_reserved = |database: &mut Database, expected: &str| {
+        assert!(matches!(
+            claim(database, expected),
+            Err(StateError::ResourceAllocationGeneratedNameCollision { resource, track, generated })
+                if resource == "mysql" && track == expected && generated == "acme_test_app_db"
+        ));
+    };
+    assert_reserved(&mut database, "8.0");
+    claim(&mut database, "5.7")?;
+    assert_reserved(&mut database, "8.0");
     database.replace_project_resource_allocations(&project.id, "mysql", "8.0", &app_db)?;
-    let after_switch_back = database.retired_resource_allocations(&project.id)?;
-    database.unlink_project(&project.id)?;
-    let after_unlink = database.retired_resource_allocations(&project.id)?;
+    assert_reserved(&mut database, "8.4");
+    let [unchanged]: [_; 1] = database
+        .resource_allocations(&other.id, "mysql")?
+        .try_into()
+        .unwrap();
+    assert_eq!(unchanged.track, "5.7");
 
-    assert!(matches!(
-        reserved,
-        Err(StateError::ResourceAllocationGeneratedNameCollision { track, .. }) if track == "8.0"
-    ));
-    assert!(matches!(
-        switched_onto_reserved,
-        Err(StateError::ResourceAllocationGeneratedNameCollision { track, .. }) if track == "8.0"
-    ));
-    assert_eq!(other_tracks, ["5.7"]);
-    assert_debug_snapshot!((after_switch, after_switch_back, after_unlink));
+    database.unlink_project(&project.id)?;
+    for track in ["8.4", "8.0"] {
+        claim(&mut database, track)?;
+    }
 
     Ok(())
 }
@@ -1293,8 +1297,8 @@ fn resource_allocation_track_switches_retire_previous_track_objects() -> Result<
 fn allocation_readiness_invalidation_is_scoped_and_rolls_back_failed_writes() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let project = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
-    let other = link_test_project(&mut database, tempdir.path(), "other", "other.test")?;
+    let project = link_test_project(&mut database, tempdir.path(), "acme")?;
+    let other = link_test_project(&mut database, tempdir.path(), "other")?;
     let allocations = ["first", "second", "pending", "retired"]
         .map(|name| ResourceAllocationInput::new(name, format!("acme_{name}")));
     database.replace_project_resource_allocations(&project.id, "mysql", "8.0", &allocations)?;
@@ -1404,7 +1408,7 @@ fn allocation_readiness_invalidation_is_scoped_and_rolls_back_failed_writes() ->
 fn project_env_context_uses_ready_allocations_from_required_track_only() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let project = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
+    let project = link_test_project(&mut database, tempdir.path(), "acme")?;
 
     database
         .replace_project_managed_resources(&project.id, &[ResourceTrack::new("mysql", "8.0")])?;
@@ -1448,7 +1452,7 @@ fn project_env_context_uses_ready_allocations_from_required_track_only() -> Resu
 fn resource_allocations_reject_invalid_allocation_names_at_state_boundary() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let project = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
+    let project = link_test_project(&mut database, tempdir.path(), "acme")?;
 
     let invalid_allocations = [
         ("App", "acme_test_uppercase"),
@@ -1487,7 +1491,7 @@ fn resource_allocations_reject_invalid_allocation_names_at_state_boundary() -> R
 fn resource_state_apis_reject_latest_tracks() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let project = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
+    let project = link_test_project(&mut database, tempdir.path(), "acme")?;
 
     assert!(matches!(
         database.record_managed_resource_track_desired(
@@ -1543,9 +1547,10 @@ fn write_new_file_publishes_whole_files_and_never_replaces_one() -> Result<()> {
 fn discovered_projects_take_source_names_and_follow_moves() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let source = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
+    let source = link_test_project(&mut database, tempdir.path(), "acme")?;
     // Another Project already has `acme-feat`'s hostname, so the slug moves on to a free pair.
-    link_test_project(&mut database, tempdir.path(), "other", "acme-feat.test")?;
+    let other = tempdir.path().join("other");
+    database.link_project(project_input(&other, "acme-feat.test", None))?;
 
     let feat = database.link_discovered_project(discovered_input(
         &source,
@@ -1612,9 +1617,13 @@ fn discovered_projects_take_source_names_and_follow_moves() -> Result<()> {
     );
     assert_eq!(
         database
-            .discovered_projects()?
+            .discovered_projects(&source.id)?
             .into_iter()
-            .map(|project| (project.worktree_id, project.source_project_id == source.id))
+            .map(|project| project.worktree.unwrap())
+            .map(|worktree| (
+                worktree.worktree_id,
+                worktree.source_project_id == source.id
+            ))
             .collect::<Vec<_>>(),
         [("w1".to_string(), true), ("w2".to_string(), true)]
     );
@@ -1678,7 +1687,7 @@ fn discovered_projects_of_a_source_linked_before_slugs_take_its_directory_name()
 fn held_worktrees_demand_no_php_worker_until_their_first_reconciliation() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let source = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
+    let source = link_test_project(&mut database, tempdir.path(), "acme")?;
     let worktree = database.link_discovered_project(discovered_input(
         &source,
         tempdir.path(),
@@ -1689,10 +1698,9 @@ fn held_worktrees_demand_no_php_worker_until_their_first_reconciliation() -> Res
     let link = relink_input(&worktree, "acme-feat.test", Some("8.4"));
     // A relink, as `pv link` in the worktree does, records a PHP track before any reconciliation.
     database.link_project(link)?;
-    let held = (
-        database.held_project_ids()?,
-        database.php_runtime_is_demanded("8.4")?,
-    );
+    assert!(!source.is_held());
+    assert!(database.require_project(&worktree.id)?.is_held());
+    assert!(!database.php_runtime_is_demanded("8.4")?);
 
     for _ in 0..2 {
         let (_project, setup_job) =
@@ -1702,14 +1710,13 @@ fn held_worktrees_demand_no_php_worker_until_their_first_reconciliation() -> Res
             })?;
         assert!(setup_job.is_none());
     }
-    let released = (
-        database.held_project_ids()?,
-        database.php_runtime_is_demanded("8.4")?,
+    assert!(
+        database
+            .projects()?
+            .iter()
+            .all(|project| !project.is_held())
     );
-
-    assert_eq!(held, ([worktree.id].into_iter().collect(), false));
-    // Ordinary Projects are never held.
-    assert_eq!(released, (Default::default(), true));
+    assert!(database.php_runtime_is_demanded("8.4")?);
 
     Ok(())
 }
@@ -1718,7 +1725,7 @@ fn held_worktrees_demand_no_php_worker_until_their_first_reconciliation() -> Res
 fn removing_a_discovered_worktree_lists_its_objects_and_keeps_their_names() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let source = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
+    let source = link_test_project(&mut database, tempdir.path(), "acme")?;
     let feat = database.link_discovered_project(discovered_input(
         &source,
         tempdir.path(),
@@ -1752,7 +1759,7 @@ fn removing_a_discovered_worktree_lists_its_objects_and_keeps_their_names() -> R
         "feat",
         ProjectMode::Served,
     ))?;
-    let other = link_test_project(&mut database, tempdir.path(), "other", "other.test")?;
+    let other = link_test_project(&mut database, tempdir.path(), "other")?;
     let reserved_name =
         database.replace_project_resource_allocations(&other.id, "mysql", "8.4", &app_db);
     database.record_cleanup_failure(&listed[0], "mysql 8.0 isn't installed")?;
@@ -1777,7 +1784,7 @@ fn removing_a_discovered_worktree_lists_its_objects_and_keeps_their_names() -> R
 fn cleanup_forgets_a_name_a_linked_project_owns_again() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let source = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
+    let source = link_test_project(&mut database, tempdir.path(), "acme")?;
     let feat = database.link_discovered_project(discovered_input(
         &source,
         tempdir.path(),
@@ -1798,7 +1805,7 @@ fn cleanup_forgets_a_name_a_linked_project_owns_again() -> Result<()> {
         "CREATE TEMP TABLE hidden AS SELECT * FROM pending_cleanups;
         DELETE FROM pending_cleanups;",
     )?;
-    let other = link_test_project(&mut database, tempdir.path(), "other", "other.test")?;
+    let other = link_test_project(&mut database, tempdir.path(), "other")?;
     database.replace_project_resource_allocations(&other.id, "redis", "8.8", &cache)?;
     database.replace_project_resource_allocations(&other.id, "mysql", "8.4", &app_db)?;
     database.replace_project_resource_allocations(&other.id, "mysql", "9.0", &app_db)?;
@@ -1827,7 +1834,7 @@ fn cleanup_forgets_a_name_a_linked_project_owns_again() -> Result<()> {
 fn unlinking_discovered_projects_opts_out_and_unlinking_a_source_unlinks_them() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let source = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
+    let source = link_test_project(&mut database, tempdir.path(), "acme")?;
     let input = |worktree_id: &str| {
         discovered_input(
             &source,
@@ -1837,22 +1844,14 @@ fn unlinking_discovered_projects_opts_out_and_unlinking_a_source_unlinks_them() 
             ProjectMode::Served,
         )
     };
-    let opt_out_ids = |database: &Database| -> Result<Vec<String>> {
-        Ok(database
-            .worktree_opt_outs()?
-            .into_iter()
-            .map(|opt_out| opt_out.worktree_id)
-            .collect())
-    };
-
     // The user unlinks one worktree, and Git removes another.
     let unlinked = database.link_discovered_project(input("w1"))?;
     let removed = database.link_discovered_project(input("w2"))?;
     database.unlink_project(&unlinked.id)?;
     database.remove_discovered_project(&removed.id)?;
-    let after_unlinks = opt_out_ids(&database)?;
+    let after_unlinks = database.worktree_opt_outs()?;
     database.forget_worktree_opt_out(&source.id, "w1")?;
-    let after_forget = opt_out_ids(&database)?;
+    let after_forget = database.worktree_opt_outs()?;
 
     // Unlinking the source unlinks its remaining worktree and drops the opt-outs.
     let kept = database.link_discovered_project(input("w3"))?;
@@ -1866,12 +1865,15 @@ fn unlinking_discovered_projects_opts_out_and_unlinking_a_source_unlinks_them() 
     )?;
     database.unlink_project(&source.id)?;
 
-    assert_eq!(after_unlinks, ["w1"]);
+    assert_eq!(
+        after_unlinks,
+        [(source.id.clone(), ["w1".to_owned()].into())].into()
+    );
     assert!(after_forget.is_empty());
     assert!(database.project_by_id(&kept.id)?.is_none());
     assert!(database.project_env_observed_state(&kept.id)?.is_none());
-    assert!(database.discovered_projects()?.is_empty());
-    assert!(opt_out_ids(&database)?.is_empty());
+    assert!(database.discovered_projects(&source.id)?.is_empty());
+    assert!(database.worktree_opt_outs()?.is_empty());
 
     Ok(())
 }
@@ -2109,7 +2111,7 @@ fn linked_projects_assign_immutable_slugs_and_persist_serving_mode() -> Result<(
 fn project_reconciliation_finalization_rolls_back_gateway_state_on_failure() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let project = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
+    let project = link_test_project(&mut database, tempdir.path(), "acme")?;
     database.replace_project_php_runtime(&project.id, Some(&php_runtime_input("8.4", &[])))?;
     state::testing::transaction(&mut database, |transaction| {
         transaction.execute_batch(
@@ -2140,76 +2142,49 @@ fn project_reconciliation_finalization_rolls_back_gateway_state_on_failure() -> 
 }
 
 #[test]
-fn project_php_runtime_extensions_round_trip_through_state() -> Result<()> {
+fn project_php_extensions_round_trip_and_clear_on_scalar_track_change() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let project = database.link_project(project_input(
-        &tempdir.path().join("acme"),
-        "acme.test",
-        Some("8.4"),
-    ))?;
+    let path = tempdir.path().join("acme");
+    let project = database
+        .link_project(project_input(&path, "acme.test", Some("8.4")))?
+        .project;
 
-    database.replace_project_php_runtime(
-        &project.project.id,
-        Some(&ProjectPhpRuntimeInput {
-            track: "8.4".to_string(),
-            requested_extensions: vec!["xdebug".to_string(), "redis".to_string()],
-            loaded_extensions: vec!["redis".to_string(), "xdebug".to_string()],
-            ignored_extensions: vec!["missing".to_string()],
-        }),
-    )?;
-
-    let project = database.require_project(&project.project.id)?;
-
-    assert_eq!(project.php_runtime.track.as_deref(), Some("8.4"));
+    let loaded = ProjectPhpRuntimeInput {
+        requested_extensions: vec!["xdebug".to_owned(), "redis".to_owned()],
+        ignored_extensions: vec!["missing".to_owned()],
+        ..php_runtime_input("8.4", &["redis", "xdebug"])
+    };
+    let ignored = ProjectPhpRuntimeInput {
+        requested_extensions: vec!["not-supported-yet".to_owned()],
+        ignored_extensions: vec!["not-supported-yet".to_owned()],
+        ..php_runtime_input("8.4", &[])
+    };
+    for (input, key) in [(&loaded, "8.4+redis+xdebug"), (&ignored, "8.4")] {
+        database.replace_project_php_runtime(&project.id, Some(input))?;
+        let stored = database.require_project(&project.id)?.php_runtime;
+        assert_eq!(stored.track.as_deref(), Some(input.track.as_str()));
+        assert_eq!(stored.requested_extensions, input.requested_extensions);
+        assert_eq!(stored.loaded_extensions, input.loaded_extensions);
+        assert_eq!(stored.ignored_extensions, input.ignored_extensions);
+        assert_eq!(
+            state::php_runtime_key("8.4", &stored.loaded_extensions)?,
+            key
+        );
+    }
+    let duplicate = ["xdebug", "redis", "redis"].map(str::to_owned);
     assert_eq!(
-        project.php_runtime.requested_extensions,
-        ["xdebug", "redis"]
-    );
-    assert_eq!(project.php_runtime.loaded_extensions, ["redis", "xdebug"]);
-    assert_eq!(project.php_runtime.ignored_extensions, ["missing"]);
-    assert_eq!(
-        state::php_runtime_key("8.4", &project.php_runtime.loaded_extensions)?,
-        "8.4+redis+xdebug"
-    );
-    assert_eq!(
-        state::php_runtime_key(
-            "8.4",
-            &[
-                "xdebug".to_string(),
-                "redis".to_string(),
-                "redis".to_string()
-            ]
-        )?,
+        state::php_runtime_key("8.4", &duplicate)?,
         "8.4+redis+xdebug"
     );
 
-    database.replace_project_php_runtime(
-        &project.id,
-        Some(&ProjectPhpRuntimeInput {
-            track: "8.4".to_string(),
-            requested_extensions: vec!["not-supported-yet".to_string()],
-            loaded_extensions: Vec::new(),
-            ignored_extensions: vec!["not-supported-yet".to_string()],
-        }),
-    )?;
-
-    let project = database.require_project(&project.id)?;
-
-    assert_eq!(
-        project.php_runtime.requested_extensions,
-        ["not-supported-yet"]
-    );
-    assert!(project.php_runtime.loaded_extensions.is_empty());
-    assert_eq!(
-        project.php_runtime.ignored_extensions,
-        ["not-supported-yet"]
-    );
-    assert_eq!(
-        state::php_runtime_key("8.4", &project.php_runtime.loaded_extensions)?,
-        "8.4"
-    );
-
+    database.replace_project_php_runtime(&project.id, Some(&loaded))?;
+    let updated = database.link_project(project_input(&path, "acme.test", Some("8.3")))?;
+    let runtime = updated.project.php_runtime;
+    assert_eq!(runtime.track.as_deref(), Some("8.3"));
+    assert!(runtime.requested_extensions.is_empty());
+    assert!(runtime.loaded_extensions.is_empty());
+    assert!(runtime.ignored_extensions.is_empty());
     Ok(())
 }
 
@@ -2217,55 +2192,19 @@ fn project_php_runtime_extensions_round_trip_through_state() -> Result<()> {
 fn project_php_runtime_rejects_non_identity_loaded_extensions() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-    let project = database.link_project(project_input(
-        &tempdir.path().join("acme"),
-        "acme.test",
-        Some("8.4"),
-    ))?;
-
-    let error = database.replace_project_php_runtime(
-        &project.project.id,
-        Some(&ProjectPhpRuntimeInput {
-            track: "8.4".to_string(),
-            requested_extensions: Vec::new(),
-            loaded_extensions: vec!["not-supported-yet".to_string()],
-            ignored_extensions: Vec::new(),
-        }),
-    );
-
+    let path = tempdir.path().join("acme");
+    let project = database
+        .link_project(project_input(&path, "acme.test", Some("8.4")))?
+        .project;
+    let invalid = ProjectPhpRuntimeInput {
+        loaded_extensions: vec!["not-supported-yet".to_owned()],
+        ..php_runtime_input("8.4", &[])
+    };
     assert!(matches!(
-        error,
+        database.replace_project_php_runtime(&project.id, Some(&invalid)),
         Err(StateError::InvalidRuntimeSubject { kind: "php_extension", value })
             if value == "not-supported-yet"
     ));
-
-    Ok(())
-}
-
-#[test]
-fn linked_project_scalar_php_update_clears_runtime_extensions() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let mut database = Database::open(&paths)?;
-    let project_path = tempdir.path().join("acme");
-    let project = database.link_project(project_input(&project_path, "acme.test", Some("8.4")))?;
-
-    database.replace_project_php_runtime(
-        &project.project.id,
-        Some(&ProjectPhpRuntimeInput {
-            track: "8.4".to_string(),
-            requested_extensions: vec!["xdebug".to_string(), "redis".to_string()],
-            loaded_extensions: vec!["redis".to_string(), "xdebug".to_string()],
-            ignored_extensions: vec!["missing".to_string()],
-        }),
-    )?;
-
-    let updated = database.link_project(project_input(&project_path, "acme.test", Some("8.3")))?;
-
-    assert_eq!(updated.project.php_runtime.track.as_deref(), Some("8.3"));
-    assert!(updated.project.php_runtime.requested_extensions.is_empty());
-    assert!(updated.project.php_runtime.loaded_extensions.is_empty());
-    assert!(updated.project.php_runtime.ignored_extensions.is_empty());
-
     Ok(())
 }
 
@@ -2333,66 +2272,31 @@ fn link_project_rejects_invalid_input_shapes() -> Result<()> {
 }
 
 #[test]
-fn linked_project_hostname_collisions_are_rejected() -> Result<()> {
+fn hostname_checks_and_links_reject_exact_collisions_but_allow_subdomains() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
-
-    let first = database.link_project(project_input(
-        &tempdir.path().join("acme"),
-        "acme.test",
-        None,
-    ))?;
-    let subdomain = database.link_project(project_input(
-        &tempdir.path().join("api"),
-        "api.acme.test",
-        None,
-    ))?;
-    let collision = database.link_project(project_input(
-        &tempdir.path().join("other"),
-        "acme.test",
-        None,
-    ));
-
+    let root = tempdir.path();
+    let first = link_test_project(&mut database, root, "acme")?;
+    let other = link_test_project(&mut database, root, "other")?;
+    database.validate_project_primary_hostname(&first.id, "acme.test")?;
+    database.validate_project_primary_hostname(&other.id, "api.acme.test")?;
+    let subdomain =
+        database.link_project(project_input(&root.join("api"), "api.acme.test", None))?;
     assert_eq!(subdomain.status, state::LinkProjectStatus::Created);
-    assert!(matches!(
-        collision,
-        Err(StateError::ProjectHostnameCollision {
-            hostname,
-            project_id,
-        }) if hostname == "acme.test" && project_id == first.project.id
-    ));
 
-    Ok(())
-}
-
-#[test]
-fn linked_project_primary_hostname_validation_checks_other_projects() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let mut database = Database::open(&paths)?;
-
-    let first = database.link_project(project_input(
-        &tempdir.path().join("acme"),
-        "acme.test",
-        None,
-    ))?;
-    let second = database.link_project(project_input(
-        &tempdir.path().join("other"),
-        "other.test",
-        None,
-    ))?;
-
-    database.validate_project_primary_hostname(&first.project.id, "acme.test")?;
-    database.validate_project_primary_hostname(&second.project.id, "api.acme.test")?;
-
-    let collision = database.validate_project_primary_hostname(&second.project.id, "acme.test");
-    assert!(matches!(
-        collision,
-        Err(StateError::ProjectHostnameCollision {
-            hostname,
-            project_id,
-        }) if hostname == "acme.test" && project_id == first.project.id
-    ));
-
+    let duplicate = project_input(&root.join("duplicate"), "acme.test", None);
+    for collision in [
+        database
+            .validate_project_primary_hostname(&other.id, "acme.test")
+            .unwrap_err(),
+        database.link_project(duplicate).unwrap_err(),
+    ] {
+        assert!(matches!(
+            collision,
+            StateError::ProjectHostnameCollision { hostname, project_id }
+                if hostname == "acme.test" && project_id == first.id
+        ));
+    }
     Ok(())
 }
 
@@ -2810,14 +2714,10 @@ fn finishing_unknown_job_returns_typed_error() -> Result<()> {
 fn link_test_project(
     database: &mut Database,
     root: &Utf8Path,
-    directory_name: &str,
-    primary_hostname: &str,
+    name: &str,
 ) -> Result<ProjectRecord> {
-    let path = root.join(directory_name);
-
-    Ok(database
-        .link_project(project_input(&path, primary_hostname, None))?
-        .project)
+    let input = project_input(&root.join(name), &format!("{name}.test"), None);
+    Ok(database.link_project(input)?.project)
 }
 
 fn discovered_input(

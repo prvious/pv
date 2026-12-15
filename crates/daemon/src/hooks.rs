@@ -180,38 +180,29 @@ impl DaemonHooks {
         hooks: ProjectHooks,
     ) -> Result<(), DaemonError> {
         let mut database = Database::open(&self.paths)?;
-        let discovered = database
-            .discovered_projects()?
-            .into_iter()
-            .find(|project| project.project_id == project_id);
-        let project = database.project_by_id(project_id)?;
-        let source = if let Some(discovered) = &discovered {
-            database.project_by_id(&discovered.source_project_id)?
-        } else {
-            None
-        };
-        let scope = format!("project:{project_id}");
         let log = self.paths.project_hook_log(project_id);
-        let (Some(discovered), Some(project), Some(source)) = (discovered, project, source) else {
+        if let Some(project) = database.project_by_id(project_id)?
+            && let Some(worktree) = project.worktree
+            && let Some(source) = database.project_by_id(&worktree.source_project_id)?
+        {
+            let run = HookRun {
+                job_id,
+                scope: format!("project:{project_id}"),
+                hooks,
+                project_path: project.path,
+                source_path: source.path,
+                log,
+                project_id: Some(project.id),
+                worktree_id: worktree.worktree_id,
+                source_project_id: worktree.source_project_id,
+            };
+            self.enqueue(&mut self.state(), run);
+        } else {
             database.fail_job(
                 &job_id,
                 &format!("setup interrupted before execution (log: {log})"),
             )?;
-            return Ok(());
-        };
-        let mut state = self.state();
-        let run = HookRun {
-            job_id,
-            scope,
-            hooks,
-            project_path: project.path,
-            source_path: source.path,
-            log,
-            project_id: Some(project_id.to_owned()),
-            worktree_id: discovered.worktree_id,
-            source_project_id: discovered.source_project_id,
-        };
-        self.enqueue(&mut state, run);
+        }
         Ok(())
     }
 

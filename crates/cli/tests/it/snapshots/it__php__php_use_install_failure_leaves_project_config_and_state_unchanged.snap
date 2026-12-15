@@ -32,6 +32,7 @@ expression: "(output, config_after, project_after, records,\nenvironment.text_re
             loaded_extensions: [],
             ignored_extensions: [],
         },
+        worktree: None,
         created_at: "",
         updated_at: "",
     },

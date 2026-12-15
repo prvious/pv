@@ -38,6 +38,7 @@ expression: "(initial_link, invalid_link, linked)"
             loaded_extensions: [],
             ignored_extensions: [],
         },
+        worktree: None,
         created_at: "<timestamp>",
         updated_at: "<timestamp>",
     },

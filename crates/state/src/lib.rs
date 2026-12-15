@@ -10,7 +10,7 @@ mod update_lock;
 
 pub use app_release::{AppReleaseLayout, version_components};
 pub use database::{
-    DNS_PREFERRED_PORT, Database, DatabaseInspection, DiscoveredProjectRecord, EnvContextValues,
+    DNS_PREFERRED_PORT, Database, DatabaseInspection, DiscoveredWorktree, EnvContextValues,
     JobDiagnosticSubject, JobRecord, JobStatus, LinkDiscoveredProjectInput, LinkProjectInput,
     LinkProjectResult, LinkProjectStatus, ManagedResourceDesiredState,
     ManagedResourceTrackInstallInput, ManagedResourceTrackRecord, PendingCleanupRecord,
@@ -19,11 +19,10 @@ pub use database::{
     ProjectEnvObservedWarningRecord, ProjectEnvResourceContext, ProjectEnvStateContext,
     ProjectManagedResourceRecord, ProjectMode, ProjectPhpRuntimeInput, ProjectPhpRuntimeRecord,
     ProjectReconciliationStateInput, ProjectRecord, RUNTIME_PORTS, ResourceAllocationInput,
-    ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack,
-    RetiredResourceAllocationRecord, RuntimeObservedStateRecord, RuntimeObservedStatus,
-    RuntimeSubject, UnresolvedJobFailure, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind,
-    WorktreeDiscoveryIssueRecord, WorktreeDiscoveryObservation, WorktreeDiscoveryStatus,
-    WorktreeOptOutRecord, installed_release, php_runtime_key, validate_worktree_id,
+    ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack, RuntimeObservedStateRecord,
+    RuntimeObservedStatus, RuntimeSubject, UnresolvedJobFailure, WorktreeDiscoveryIssue,
+    WorktreeDiscoveryIssueKind, WorktreeDiscoveryObservation, WorktreeDiscoveryStatus,
+    installed_release, php_runtime_key, validate_worktree_id,
 };
 pub use error::StateError;
 pub use paths::PvPaths;

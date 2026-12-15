@@ -2224,7 +2224,9 @@ async fn worktree_discovery_follows_git_worktree_events() -> Result<()> {
     let main_checkout = root.join("acme");
     state::fs::ensure_user_dir(&main_checkout.join(".git"))?;
     write_fixture(&main_checkout.join("pv.yml"), "serve: false\n")?;
-    Database::open(&paths)?.link_project(project_input(&main_checkout, "acme.test", None))?;
+    let source = Database::open(&paths)?
+        .link_project(project_input(&main_checkout, "acme.test", None))?
+        .project;
     let daemon = start_without_adapters(&paths, host).await?;
     // Startup reconciliation can't install the Gateway without an artifact manifest, so it fails
     // after discovery ran.
@@ -2239,7 +2241,9 @@ async fn worktree_discovery_follows_git_worktree_events() -> Result<()> {
     // The 30-second health scan would find it too, so this waits for less.
     let discovered = real::timeout(Duration::from_secs(10), async {
         loop {
-            match Database::open(&paths).and_then(|database| database.discovered_projects()) {
+            match Database::open(&paths)
+                .and_then(|database| database.discovered_projects(&source.id))
+            {
                 Ok(discovered) if discovered.is_empty() => {}
                 result => return result,
             }

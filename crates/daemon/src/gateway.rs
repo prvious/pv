@@ -37,9 +37,7 @@ use crate::gateway_config::{
     render_php_worker_project_config, worker_health_response, worker_project_sites_match,
 };
 use crate::jobs::{JobSuccess, ResourceRestartProgress};
-use crate::project_env::{
-    resolve_project_php_runtime, served_project_hostname, validate_project_config_for_gateway,
-};
+use crate::project_env::{resolve_project_php_runtime, validate_project_config_for_gateway};
 use crate::structured_log::{self, PhaseOutcome, ReconciliationPhase, ReconciliationPhaseLog};
 use crate::supervisor::{
     ManagedProcess, READINESS_PROBE_TIMEOUT, RUNTIME_READINESS_CONCURRENCY_LIMIT,
@@ -173,7 +171,7 @@ pub struct RuntimeProject {
 impl RuntimeProject {
     fn from_record(project: ProjectRecord, render_config: bool) -> Result<Self, DaemonError> {
         Ok(Self {
-            primary_hostname: served_project_hostname(&project)?.to_owned(),
+            primary_hostname: project.served_hostname()?.to_owned(),
             id: project.id,
             render_config,
             root: project.path,
@@ -1341,18 +1339,13 @@ fn plan_gateway_projects(
     let mut database = Database::open(paths)?;
     let mut workers = BTreeMap::new();
     let mut proxy_routes = Vec::new();
-    let target = match scope {
-        GatewayScope::System => None,
-        GatewayScope::Project(id) => Some(database.require_project(id)?),
-    };
-    let held = database.held_project_ids()?;
-    let projects = match target {
-        Some(project) => vec![project],
-        None => database.projects()?,
+    let projects = match scope {
+        GatewayScope::System => database.projects()?,
+        GatewayScope::Project(id) => vec![database.require_project(id)?],
     };
     let targeted = matches!(scope, GatewayScope::Project(_));
     for project in projects {
-        if project.mode == ProjectMode::ResourceOnly || held.contains(&project.id) {
+        if project.mode == ProjectMode::ResourceOnly || project.is_held() {
             continue;
         }
         let config = match project_config_for_gateway(paths, &database, &project, scope) {
@@ -1379,7 +1372,7 @@ fn plan_gateway_projects(
             proxy_routes.push((RuntimeProject::from_record(project, true)?, port));
             continue;
         }
-        let primary_hostname = served_project_hostname(&project)?.to_owned();
+        let primary_hostname = project.served_hostname()?.to_owned();
         let runtime = resolve_project_php_runtime(paths, &database, &project, &config)?;
         if targeted
             && persisted_project_runtime(&project)?
@@ -1465,11 +1458,10 @@ fn complete_targeted_runtime_plan(
     targeted: &mut RuntimePlan,
 ) -> Result<bool, DaemonError> {
     let mut database = Database::open(paths)?;
-    let held_project_ids = database.held_project_ids()?;
 
     for project in database.projects()? {
         if project.id != project_id
-            && !held_project_ids.contains(&project.id)
+            && !project.is_held()
             && !append_targeted_persisted_runtime_project(
                 paths,
                 &mut database,
@@ -1864,7 +1856,7 @@ fn append_persisted_runtime_project(
     if project.proxy_port.is_some() && !fs::path_is_directory(&project.path)? {
         return Ok(());
     }
-    let primary_hostname = served_project_hostname(&project)?;
+    let primary_hostname = project.served_hostname()?;
     let file_name = project_config_file_name(&project.id);
     let gateway_fragment =
         read_preserved_project_config_fragment(&paths.gateway_projects_config_dir(), &file_name)?;

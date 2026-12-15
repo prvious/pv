@@ -8,8 +8,8 @@ use crate::daemon_fixture::{
     wait_for_job_scope_status, wait_for_jobs,
 };
 use crate::host::{
-    link_project, read_dotenv, read_optional_dotenv, served_project_hostname,
-    write_project_certificate, write_project_config,
+    link_project, read_dotenv, read_optional_dotenv, write_project_certificate,
+    write_project_config,
 };
 use anyhow::{Context, Result, anyhow};
 use camino::Utf8Path;
@@ -495,7 +495,7 @@ async fn daemon_health_renews_expiring_tls_even_when_project_config_is_invalid()
 "#,
         )?;
         let local_ca = pv_fake::seed_local_ca(&paths)?;
-        let hostname = served_project_hostname(&project)?;
+        let hostname = project.served_hostname()?;
         let expire = || -> Result<String> {
             write_project_certificate(&paths, &project, &local_ca, 7)?;
             let (certificate, key) = read_project_tls_files(&paths, &project)?;

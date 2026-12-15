@@ -112,11 +112,13 @@ pub struct WorktreeDiscoveryIssue {
     pub worktree_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
-pub struct WorktreeDiscoveryIssueRecord {
+// The stored message includes the scan timestamp on each issue. Callers use the
+// observation timestamp and compare only the issues across scans.
+#[derive(Deserialize, Serialize)]
+struct WorktreeDiscoveryIssueRecord {
     #[serde(flatten)]
-    pub issue: WorktreeDiscoveryIssue,
-    pub observed_at: String,
+    issue: WorktreeDiscoveryIssue,
+    observed_at: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -132,7 +134,7 @@ pub struct WorktreeDiscoveryObservation {
     pub hostname: Option<String>,
     pub checkout: Utf8PathBuf,
     pub status: WorktreeDiscoveryStatus,
-    pub issues: Vec<WorktreeDiscoveryIssueRecord>,
+    pub issues: Vec<WorktreeDiscoveryIssue>,
     pub observed_at: String,
 }
 
@@ -364,13 +366,12 @@ pub struct LinkDiscoveredProjectInput {
     pub mode: ProjectMode,
 }
 
-/// A Project PV discovered as a Git worktree of a source Project.
+/// The Git registration of a discovered Project, scoped to its source.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DiscoveredProjectRecord {
-    pub project_id: String,
+pub struct DiscoveredWorktree {
     pub source_project_id: String,
     pub worktree_id: String,
-    pub path: Utf8PathBuf,
+    first_reconciliation_pending: bool,
 }
 
 /// An allocation object of a removed worktree Project that PV still has to delete.
@@ -381,13 +382,6 @@ pub struct PendingCleanupRecord {
     pub generated_name: String,
     /// Why the last attempt didn't delete it, if one failed.
     pub last_error: Option<String>,
-}
-
-/// A worktree the user unlinked, which PV doesn't discover again until Git drops it.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WorktreeOptOutRecord {
-    pub source_project_id: String,
-    pub worktree_id: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -444,8 +438,26 @@ pub struct ProjectRecord {
     pub primary_hostname: Option<String>,
     pub config_path: Utf8PathBuf,
     pub php_runtime: ProjectPhpRuntimeRecord,
+    pub worktree: Option<DiscoveredWorktree>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+impl ProjectRecord {
+    /// A discovered worktree gets no Gateway route or PHP worker until its first full success.
+    pub fn is_held(&self) -> bool {
+        self.worktree
+            .as_ref()
+            .is_some_and(|worktree| worktree.first_reconciliation_pending)
+    }
+
+    pub fn served_hostname(&self) -> Result<&str, StateError> {
+        self.primary_hostname
+            .as_deref()
+            .ok_or_else(|| StateError::ProjectNotServed {
+                project_id: self.id.clone(),
+            })
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -543,14 +555,6 @@ pub struct ResourceAllocationRecord {
     pub status: ResourceAllocationStatus,
     pub created_at: String,
     pub updated_at: String,
-}
-
-/// A Resource allocation object left on a track the Project no longer uses.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RetiredResourceAllocationRecord {
-    pub resource_name: String,
-    pub track: String,
-    pub generated_name: String,
 }
 
 impl ResourceAllocationRecord {
@@ -680,7 +684,8 @@ macro_rules! select_projects {
                 projects.config_path, projects.desired_php_track, projects.created_at,
                 projects.updated_at, projects.project_slug, projects.serves_http, projects.proxy_port,
                 projects.desired_php_requested_extensions_json, projects.desired_php_loaded_extensions_json,
-                projects.desired_php_ignored_extensions_json
+                projects.desired_php_ignored_extensions_json,
+                projects.source_project_id, projects.worktree_id, projects.first_reconciled_at IS NULL
              FROM projects ",
             $clause
         )
@@ -955,10 +960,9 @@ impl Database {
                 ["project", project_id] => return Ok(self.project_by_id(project_id)?.is_some()),
                 // A pre-link prepare failure only matters while its worktree waits to be linked.
                 ["worktree", source_project_id, worktree_id] => {
-                    let linked = self.discovered_projects()?.into_iter().any(|project| {
-                        project.source_project_id == *source_project_id
-                            && project.worktree_id == *worktree_id
-                    });
+                    let linked = self.connection.prepare(
+                        "SELECT 1 FROM projects WHERE source_project_id = ?1 AND worktree_id = ?2",
+                    )?.exists([source_project_id, worktree_id])?;
                     return Ok(!linked && self.project_by_id(source_project_id)?.is_some());
                 }
                 _ => {}
@@ -968,22 +972,21 @@ impl Database {
     }
 
     fn job_diagnostic_outcomes(&self) -> Result<Vec<JobDiagnosticOutcome>, StateError> {
-        let mut statement = self.connection.prepare(
+        self.query_all(
             "SELECT job_id, subject_kind, subject_id, outcome
             FROM job_diagnostic_outcomes
             ORDER BY sequence DESC",
-        )?;
-        let rows = statement.query_map([], |row| {
-            let job_id = row.get(0)?;
-            let kind: String = row.get(1)?;
-            let id: String = row.get(2)?;
-            Ok(JobDiagnosticOutcome {
-                job_id,
-                subject: JobDiagnosticSubject::from_database(&kind, &id),
-                outcome: row.get(3)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            |row| {
+                let job_id = row.get(0)?;
+                let kind: String = row.get(1)?;
+                let id: String = row.get(2)?;
+                Ok(JobDiagnosticOutcome {
+                    job_id,
+                    subject: JobDiagnosticSubject::from_database(&kind, &id),
+                    outcome: row.get(3)?,
+                })
+            },
+        )
     }
 
     fn has_newer_healthy_observation(
@@ -1032,49 +1035,22 @@ impl Database {
 
     pub fn link_project_with_mode(
         &mut self,
-        mut input: LinkProjectInput,
+        input: LinkProjectInput,
         mode: ProjectMode,
     ) -> Result<LinkProjectResult, StateError> {
         validate_link_project_input(&input, mode)?;
         let transaction = self.begin_write()?;
         let existing = project_by_path_in_connection(&transaction, &input.path)?;
-        let (project_id, slug) = match &existing {
-            Some(project) => (project.id.clone(), project.slug.clone()),
-            None => (
-                generate_project_id(&transaction)?,
-                generate_project_slug(&transaction, &project_slug_base(&input.path)?, false)?,
-            ),
-        };
-        if mode == ProjectMode::ResourceOnly {
-            input.primary_hostname = existing
-                .as_ref()
-                .and_then(|project| project.primary_hostname.clone())
-                .unwrap_or_else(|| internal_project_hostname(&project_id));
+        let (project_id, status) = if let Some(project) = existing {
+            let status = update_project_link(&transaction, &project, input, mode)?;
+            (project.id, status)
         } else {
-            validate_project_hostname_owner(&transaction, &project_id, &input.primary_hostname)?;
-        }
-        let status = if let Some(project) = &existing {
-            update_project_in_transaction(&transaction, project, &input, mode)?;
-            if project_matches_input(project, &input, mode) {
-                LinkProjectStatus::Unchanged
-            } else {
-                LinkProjectStatus::Updated
-            }
-        } else {
-            insert_project_in_transaction(&transaction, &project_id, &slug, &input, mode)?;
-            LinkProjectStatus::Created
+            let id = generate_project_id(&transaction)?;
+            let slug =
+                generate_project_slug(&transaction, &project_slug_base(&input.path)?, false)?;
+            insert_project(&transaction, &id, &slug, input, mode, None)?;
+            (id, LinkProjectStatus::Created)
         };
-        if mode == ProjectMode::Served
-            || existing
-                .as_ref()
-                .is_some_and(|project| project.primary_hostname.is_some())
-        {
-            insert_project_primary_hostname_in_transaction(
-                &transaction,
-                &project_id,
-                &input.primary_hostname,
-            )?;
-        }
         let project = require_project(&transaction, &project_id)?;
         transaction.commit()?;
 
@@ -1084,17 +1060,14 @@ impl Database {
     /// Unlinks a Project at the user's request. Unlinking a discovered worktree Project also stops
     /// PV from discovering that worktree again, and unlinking a source unlinks its discovered
     /// Projects too.
-    pub fn unlink_project(&mut self, project_id: &str) -> Result<ProjectRecord, StateError> {
+    pub fn unlink_project(&mut self, project_id: &str) -> Result<(), StateError> {
         self.unlink_project_in_transaction(project_id, false)
     }
 
     /// Unlinks a discovered worktree Project whose Git worktree is gone, and lists every
     /// allocation object it owned, on any track, for deletion. Its slug and generated names stay
     /// reserved until each object is deleted.
-    pub fn remove_discovered_project(
-        &mut self,
-        project_id: &str,
-    ) -> Result<ProjectRecord, StateError> {
+    pub fn remove_discovered_project(&mut self, project_id: &str) -> Result<(), StateError> {
         self.unlink_project_in_transaction(project_id, true)
     }
 
@@ -1102,7 +1075,7 @@ impl Database {
         &mut self,
         project_id: &str,
         removed_by_git: bool,
-    ) -> Result<ProjectRecord, StateError> {
+    ) -> Result<(), StateError> {
         let transaction = self.begin_write()?;
         let project = require_project(&transaction, project_id)?;
         if removed_by_git {
@@ -1157,9 +1130,7 @@ impl Database {
             });
         }
         recalculate_managed_resource_usage_counts_in_transaction(&transaction)?;
-        transaction.commit()?;
-
-        Ok(project)
+        Ok(transaction.commit()?)
     }
 
     /// Links a Git worktree of a source Project as its own Project. The slug is
@@ -1177,33 +1148,21 @@ impl Database {
         let project_id = generate_project_id(&transaction)?;
         let base = discovered_project_slug_base(&source, &input.worktree_name);
         let project_slug = generate_project_slug(&transaction, &base, true)?;
-        let primary_hostname = match input.mode {
-            ProjectMode::Served => {
-                let hostname = format!("{project_slug}.test");
-                validate_project_hostname_owner(&transaction, &project_id, &hostname)?;
-                hostname
-            }
-            ProjectMode::ResourceOnly => internal_project_hostname(&project_id),
-        };
         let link = LinkProjectInput {
             path: input.path.clone(),
             original_path: input.path,
-            primary_hostname,
+            primary_hostname: format!("{project_slug}.test"),
             config_path: input.config_path,
             desired_php_track: None,
         };
-        insert_project_in_transaction(&transaction, &project_id, &project_slug, &link, input.mode)?;
-        transaction.execute(
-            "UPDATE projects SET source_project_id = ?1, worktree_id = ?2 WHERE id = ?3",
-            params![input.source_project_id, input.worktree_id, project_id],
+        insert_project(
+            &transaction,
+            &project_id,
+            &project_slug,
+            link,
+            input.mode,
+            Some((&input.source_project_id, &input.worktree_id)),
         )?;
-        if input.mode == ProjectMode::Served {
-            insert_project_primary_hostname_in_transaction(
-                &transaction,
-                &project_id,
-                &link.primary_hostname,
-            )?;
-        }
         let project = require_project(&transaction, &project_id)?;
         transaction.commit()?;
 
@@ -1243,39 +1202,29 @@ impl Database {
         Ok(())
     }
 
-    pub fn discovered_projects(&self) -> Result<Vec<DiscoveredProjectRecord>, StateError> {
-        let mut statement = self.connection.prepare(
-            "SELECT id, source_project_id, worktree_id, path
-            FROM projects
-            WHERE source_project_id IS NOT NULL
-            ORDER BY source_project_id, worktree_id",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok(DiscoveredProjectRecord {
-                project_id: row.get(0)?,
-                source_project_id: row.get(1)?,
-                worktree_id: row.get(2)?,
-                path: Utf8PathBuf::from(row.get::<_, String>(3)?),
-            })
-        })?;
-
-        rows.map(|row| Ok(row?)).collect()
+    pub fn discovered_projects(
+        &self,
+        source_project_id: &str,
+    ) -> Result<Vec<ProjectRecord>, StateError> {
+        self.connection
+            .prepare(select_projects!(
+                "WHERE source_project_id = ?1 ORDER BY worktree_id"
+            ))?
+            .query_and_then([source_project_id], project_from_row)?
+            .collect()
     }
 
-    pub fn worktree_opt_outs(&self) -> Result<Vec<WorktreeOptOutRecord>, StateError> {
-        let mut statement = self.connection.prepare(
-            "SELECT source_project_id, worktree_id
-            FROM worktree_opt_outs
-            ORDER BY source_project_id, worktree_id",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok(WorktreeOptOutRecord {
-                source_project_id: row.get(0)?,
-                worktree_id: row.get(1)?,
-            })
-        })?;
-
-        rows.map(|row| Ok(row?)).collect()
+    /// Worktrees the user unlinked. Discovery skips them until Git drops them.
+    pub fn worktree_opt_outs(&self) -> Result<BTreeMap<String, BTreeSet<String>>, StateError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT source_project_id, worktree_id FROM worktree_opt_outs")?;
+        let mut opt_outs = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            opt_outs.entry(row.get(0)?).or_default().insert(row.get(1)?);
+        }
+        Ok(opt_outs)
     }
 
     /// Drops an opt-out once Git no longer registers its worktree.
@@ -1335,21 +1284,19 @@ impl Database {
 
     /// Allocation objects of removed worktree Projects that PV still has to delete.
     pub fn pending_cleanups(&self) -> Result<Vec<PendingCleanupRecord>, StateError> {
-        let mut statement = self.connection.prepare(
+        self.query_all(
             "SELECT resource_name, track, generated_name, last_error
             FROM pending_cleanups
             ORDER BY resource_name, track, generated_name",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok(PendingCleanupRecord {
-                resource_name: row.get(0)?,
-                track: row.get(1)?,
-                generated_name: row.get(2)?,
-                last_error: row.get(3)?,
-            })
-        })?;
-
-        rows.map(|row| Ok(row?)).collect()
+            |row| {
+                Ok(PendingCleanupRecord {
+                    resource_name: row.get(0)?,
+                    track: row.get(1)?,
+                    generated_name: row.get(2)?,
+                    last_error: row.get(3)?,
+                })
+            },
+        )
     }
 
     /// Forgets cleanups whose names a linked Project owns again, on its current track or as a
@@ -1472,26 +1419,7 @@ impl Database {
         let transaction = self.begin_write()?;
         let project = require_project(&transaction, &input.project_id)?;
 
-        if input.mode == ProjectMode::ResourceOnly {
-            input.link.primary_hostname = project
-                .primary_hostname
-                .clone()
-                .unwrap_or_else(|| internal_project_hostname(&project.id));
-        } else {
-            validate_project_hostname_owner(
-                &transaction,
-                &project.id,
-                &input.link.primary_hostname,
-            )?;
-        }
-        update_project_in_transaction(&transaction, &project, &input.link, input.mode)?;
-        if input.mode == ProjectMode::Served || project.primary_hostname.is_some() {
-            insert_project_primary_hostname_in_transaction(
-                &transaction,
-                &project.id,
-                &input.link.primary_hostname,
-            )?;
-        }
+        update_project_link(&transaction, &project, input.link, input.mode)?;
         replace_project_php_runtime_in_connection(&transaction, &project.id, &runtime)?;
         if let Some(port) = proxy_port {
             validate_project_proxy_port_owner(&transaction, &project.id, port)?;
@@ -1516,11 +1444,8 @@ impl Database {
         )? > 0;
         let setup_job = if first_reconciled
             && let Some(log) = input.setup_hook_log
-            && transaction.query_row(
-                "SELECT source_project_id IS NOT NULL FROM projects WHERE id = ?1",
-                [&project.id],
-                |row| row.get::<_, bool>(0),
-            )? {
+            && project.worktree.is_some()
+        {
             Some(
                 start_job_in_transaction(
                     &transaction,
@@ -1538,20 +1463,6 @@ impl Database {
         transaction.commit()?;
 
         Ok((project, setup_job))
-    }
-
-    /// Discovered worktree Projects that haven't had a full reconciliation succeed yet. They get no
-    /// Gateway route or PHP worker until one does.
-    pub fn held_project_ids(&self) -> Result<BTreeSet<String>, StateError> {
-        let mut statement = self.connection.prepare(
-            "SELECT id
-            FROM projects
-            WHERE source_project_id IS NOT NULL
-            AND first_reconciled_at IS NULL",
-        )?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-
-        rows.map(|row| Ok(row?)).collect()
     }
 
     pub fn project_by_id(&self, project_id: &str) -> Result<Option<ProjectRecord>, StateError> {
@@ -1605,10 +1516,7 @@ impl Database {
     }
 
     pub fn projects(&self) -> Result<Vec<ProjectRecord>, StateError> {
-        let mut statement = self
-            .connection
-            .prepare(select_projects!("ORDER BY project_slug"))?;
-        statement.query_and_then([], project_from_row)?.collect()
+        self.query_all(select_projects!("ORDER BY project_slug"), project_from_row)
     }
 
     pub fn global_php_default_track(&self) -> Result<Option<String>, StateError> {
@@ -1745,16 +1653,10 @@ impl Database {
             AND desired_php_track IS NOT NULL
             AND NOT (source_project_id IS NOT NULL AND first_reconciled_at IS NULL)",
         )?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
-
-        for row in rows {
-            let (project_id, track, loaded_extensions_json) = row?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let (project_id, track, loaded_extensions_json): (String, String, String) =
+                row.try_into()?;
             let loaded_extensions =
                 PhpExtensions::Loaded.parse(&project_id, &loaded_extensions_json)?;
             if php_runtime_key(&track, &loaded_extensions)? == runtime_key {
@@ -1936,14 +1838,13 @@ impl Database {
     }
 
     pub fn managed_resource_tracks(&self) -> Result<Vec<ManagedResourceTrackRecord>, StateError> {
-        let mut statement = self.connection.prepare(
-            "SELECT resource_name, track, desired_state, installed_version, current_artifact_path, env_json, usage_count, removal_prune, removal_force, updated_at
+        self.query_all(
+            "SELECT resource_name, track, desired_state, installed_version,
+                current_artifact_path, env_json, usage_count, removal_prune, removal_force, updated_at
             FROM managed_resource_tracks
             ORDER BY resource_name, track",
-        )?;
-        statement
-            .query_and_then([], managed_resource_track_from_row)?
-            .collect()
+            managed_resource_track_from_row,
+        )
     }
 
     pub fn replace_project_resource_allocations(
@@ -2188,27 +2089,6 @@ impl Database {
         project_allocations(&self.connection, project_id, resource_name)
     }
 
-    pub fn retired_resource_allocations(
-        &self,
-        project_id: &str,
-    ) -> Result<Vec<RetiredResourceAllocationRecord>, StateError> {
-        let mut statement = self.connection.prepare(
-            "SELECT resource_name, track, generated_name
-            FROM retired_resource_allocations
-            WHERE project_id = ?1
-            ORDER BY resource_name, track, generated_name",
-        )?;
-        let rows = statement.query_map(params![project_id], |row| {
-            Ok(RetiredResourceAllocationRecord {
-                resource_name: row.get(0)?,
-                track: row.get(1)?,
-                generated_name: row.get(2)?,
-            })
-        })?;
-
-        rows.map(|row| Ok(row?)).collect()
-    }
-
     pub fn project_env_context(
         &self,
         project_id: &str,
@@ -2280,8 +2160,7 @@ impl Database {
             [PROJECT_ENV_OBSERVED_SUBJECT_KIND, project_id],
             |row| {
                 let project_id: String = row.get(0)?;
-                let warnings =
-                    project_env_observed_warnings_in_connection(&self.connection, &project_id)?;
+                let warnings = self.project_env_warnings(&project_id)?;
                 Ok(ProjectEnvObservedStateRecord {
                     project_id,
                     status: ProjectEnvObservedStatus::from_database(row.get(1)?)?,
@@ -2293,11 +2172,18 @@ impl Database {
         )
     }
 
-    pub fn project_env_observed_warnings(
+    fn project_env_warnings(
         &self,
         project_id: &str,
     ) -> Result<Vec<ProjectEnvObservedWarningRecord>, StateError> {
-        project_env_observed_warnings_in_connection(&self.connection, project_id)
+        let mut statement = self.connection.prepare(
+            "SELECT project_id, warning_kind, message, observed_at
+             FROM project_env_observed_warnings WHERE project_id = ?1
+             ORDER BY warning_kind, message",
+        )?;
+        statement
+            .query_and_then([project_id], project_env_observed_warning_from_row)?
+            .collect()
     }
 
     pub fn worktree_discovery_observations(
@@ -2332,7 +2218,11 @@ impl Database {
                 hostname: (!is_internal_project_hostname(&hostname)).then_some(hostname),
                 checkout: message.checkout,
                 status,
-                issues: message.issues,
+                issues: message
+                    .issues
+                    .into_iter()
+                    .map(|record| record.issue)
+                    .collect(),
                 observed_at: row.get(5)?,
             });
         }
@@ -2527,7 +2417,7 @@ impl Database {
     }
 
     pub fn assigned_ports(&self) -> Result<Vec<PortAssignment>, StateError> {
-        let mut statement = self.connection.prepare(
+        self.query_all(
             "SELECT
                 owner_kind,
                 owner_id,
@@ -2546,25 +2436,32 @@ impl Database {
                 updated_at
             FROM resource_ports
             ORDER BY owner_kind, owner_id, owner_track, owner_port",
-        )?;
-        statement
-            .query_and_then([], port_assignment_from_row)?
-            .collect()
+            port_assignment_from_row,
+        )
     }
 
     pub fn project_config_watches(&self) -> Result<Vec<ProjectConfigWatch>, StateError> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT id, path, source_project_id IS NOT NULL FROM projects ORDER BY id")?;
-        let rows = statement.query_map([], |row| {
-            Ok(ProjectConfigWatch {
-                project_id: row.get(0)?,
-                project_path: Utf8PathBuf::from(row.get::<_, String>(1)?),
-                discovered: row.get(2)?,
-            })
-        })?;
-        rows.collect::<rusqlite::Result<_>>()
-            .map_err(StateError::from)
+        self.query_all(
+            "SELECT id, path, source_project_id IS NOT NULL FROM projects ORDER BY id",
+            |row| {
+                Ok(ProjectConfigWatch {
+                    project_id: row.get(0)?,
+                    project_path: Utf8PathBuf::from(row.get::<_, String>(1)?),
+                    discovered: row.get(2)?,
+                })
+            },
+        )
+    }
+
+    fn query_all<T, C: FromIterator<T>>(
+        &self,
+        sql: &str,
+        read: impl FnMut(&Row<'_>) -> Result<T, StateError>,
+    ) -> Result<C, StateError> {
+        self.connection
+            .prepare(sql)?
+            .query_and_then([], read)?
+            .collect()
     }
 
     fn begin_write(&mut self) -> rusqlite::Result<Transaction<'_>> {
@@ -2605,21 +2502,17 @@ impl Database {
     }
 
     fn applied_migration_names(&self) -> Result<Vec<String>, StateError> {
-        let mut statement = self.connection.prepare(
+        self.query_all(
             "SELECT printf('%03d:%s', version, name) FROM pv_migrations ORDER BY version",
-        )?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        rows.collect::<rusqlite::Result<_>>()
-            .map_err(StateError::from)
+            |row| Ok(row.get(0)?),
+        )
     }
 
     fn table_names(&self) -> Result<Vec<String>, StateError> {
-        let mut statement = self.connection.prepare(
+        self.query_all(
             "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
-        )?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        rows.collect::<rusqlite::Result<_>>()
-            .map_err(StateError::from)
+            |row| Ok(row.get(0)?),
+        )
     }
 
     pub fn managed_resource_track(
@@ -3352,21 +3245,6 @@ fn resource_allocation_by_key(
     })
 }
 
-fn project_env_observed_warnings_in_connection(
-    connection: &Connection,
-    project_id: &str,
-) -> Result<Vec<ProjectEnvObservedWarningRecord>, StateError> {
-    let mut statement = connection.prepare(
-        "SELECT project_id, warning_kind, message, observed_at
-        FROM project_env_observed_warnings
-        WHERE project_id = ?1
-        ORDER BY warning_kind, message",
-    )?;
-    statement
-        .query_and_then(params![project_id], project_env_observed_warning_from_row)?
-        .collect()
-}
-
 fn validate_project_env_observed_warnings(
     warnings: &[ProjectEnvObservedWarningInput],
 ) -> Result<(), StateError> {
@@ -3487,13 +3365,19 @@ fn project_matches_input(
         && project.php_runtime.track == input.desired_php_track
 }
 
-fn insert_project_in_transaction(
+fn insert_project(
     transaction: &Transaction<'_>,
     project_id: &str,
     project_slug: &str,
-    input: &LinkProjectInput,
+    mut input: LinkProjectInput,
     mode: ProjectMode,
+    worktree: Option<(&str, &str)>,
 ) -> Result<(), StateError> {
+    if mode == ProjectMode::ResourceOnly {
+        input.primary_hostname = internal_project_hostname(project_id);
+    } else {
+        validate_project_hostname_owner(transaction, project_id, &input.primary_hostname)?;
+    }
     let created_at = timestamp()?;
     transaction.execute(
         "INSERT INTO projects (id, project_slug, serves_http, path, original_path, primary_hostname, config_path, desired_php_track, created_at, updated_at)
@@ -3511,15 +3395,32 @@ fn insert_project_in_transaction(
         ],
     )?;
 
+    if let Some((source_id, worktree_id)) = worktree {
+        transaction.execute(
+            "UPDATE projects SET source_project_id = ?1, worktree_id = ?2 WHERE id = ?3",
+            params![source_id, worktree_id, project_id],
+        )?;
+    }
+    if mode == ProjectMode::Served {
+        insert_project_primary_hostname(transaction, project_id, &input.primary_hostname)?;
+    }
     Ok(())
 }
 
-fn update_project_in_transaction(
+fn update_project_link(
     transaction: &Transaction<'_>,
     project: &ProjectRecord,
-    input: &LinkProjectInput,
+    mut input: LinkProjectInput,
     mode: ProjectMode,
-) -> Result<(), StateError> {
+) -> Result<LinkProjectStatus, StateError> {
+    if mode == ProjectMode::ResourceOnly {
+        input.primary_hostname = project
+            .primary_hostname
+            .clone()
+            .unwrap_or_else(|| internal_project_hostname(&project.id));
+    } else {
+        validate_project_hostname_owner(transaction, &project.id, &input.primary_hostname)?;
+    }
     let updated_at = timestamp()?;
     transaction.execute(
         "UPDATE projects
@@ -3552,10 +3453,17 @@ fn update_project_in_transaction(
         )?;
     }
 
-    Ok(())
+    if mode == ProjectMode::Served || project.primary_hostname.is_some() {
+        insert_project_primary_hostname(transaction, &project.id, &input.primary_hostname)?;
+    }
+    Ok(if project_matches_input(project, &input, mode) {
+        LinkProjectStatus::Unchanged
+    } else {
+        LinkProjectStatus::Updated
+    })
 }
 
-fn insert_project_primary_hostname_in_transaction(
+fn insert_project_primary_hostname(
     transaction: &Transaction<'_>,
     project_id: &str,
     hostname: &str,
@@ -3956,6 +3864,14 @@ fn project_from_row(row: &Row<'_>) -> Result<ProjectRecord, StateError> {
         primary_hostname: (!is_internal_project_hostname(&hostname)).then_some(hostname),
         config_path,
         php_runtime,
+        worktree: match row.get(14)? {
+            Some(source_project_id) => Some(DiscoveredWorktree {
+                source_project_id,
+                worktree_id: row.get(15)?,
+                first_reconciliation_pending: row.get(16)?,
+            }),
+            None => None,
+        },
         created_at: row.get(6)?,
         updated_at: row.get(7)?,
     })
@@ -4062,6 +3978,9 @@ impl PhpExtensions {
     }
 
     fn parse(self, project_id: &str, json: &str) -> Result<Vec<String>, StateError> {
+        if json == "[]" {
+            return Ok(Vec::new());
+        }
         let names = serde_json::from_str::<Vec<String>>(json).map_err(|source| {
             let kind = match self {
                 Self::Requested => "requested",

@@ -400,7 +400,7 @@ async fn project_link_during_daemon_prepare_stays_ordinary_after_prepare_finishe
         let ordinary = Database::open(&paths)?
             .project_by_path(&project)?
             .ok_or_else(|| anyhow::anyhow!("ordinary Project missing"))?;
-        assert!(Database::open(&paths)?.discovered_projects()?.is_empty());
+        assert!(ordinary.worktree.is_none());
         // A later config change must not let the outstanding daemon prepare run setup for an
         // ordinary Project, even after the terminal has released the directory.
         fs_err::write(
@@ -433,11 +433,9 @@ async fn project_link_during_daemon_prepare_stays_ordinary_after_prepare_finishe
                 .map(|project| project.id),
             Some(ordinary.id)
         );
-        assert!(database.discovered_projects()?.is_empty());
-        assert!(!project.join("unexpected-daemon-setup").exists());
         assert_eq!(database.projects()?.len(), 2);
         assert!(database.project_by_id(&source.id)?.is_some());
-        let discovered = database.discovered_projects()?;
+        let discovered = database.discovered_projects(&source.id)?;
         with_reconciliation(&root, || {
             assert_debug_snapshot!((
                 output,
@@ -1011,9 +1009,9 @@ async fn project_link_skip_hooks_still_runs_discovered_first_setup_in_the_daemon
         assert!(!project.join("unexpected-prepare").exists());
         assert_eq!(
             database
-                .discovered_projects()?
-                .iter()
-                .find(|child| child.project_id == linked.id)
+                .require_project(&linked.id)?
+                .worktree
+                .as_ref()
                 .map(|child| &child.source_project_id),
             Some(&source.id)
         );

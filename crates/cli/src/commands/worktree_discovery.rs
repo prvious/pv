@@ -56,8 +56,7 @@ impl WorktreeDiscoveryDiagnostic {
         let issues = observation
             .issues
             .into_iter()
-            .map(|record| {
-                let issue = record.issue;
+            .map(|issue| {
                 let (path, display_path) = match (issue.kind, issue.worktree_path) {
                     (CheckoutUnreadable, Some(checkout)) => (checkout.clone(), checkout),
                     _ => {

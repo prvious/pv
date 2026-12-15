@@ -59,6 +59,7 @@ expression: "(output, fs_err::read_to_string(project.join(\"pv.yml\"))?, config_
             loaded_extensions: [],
             ignored_extensions: [],
         },
+        worktree: None,
         created_at: "",
         updated_at: "",
     },

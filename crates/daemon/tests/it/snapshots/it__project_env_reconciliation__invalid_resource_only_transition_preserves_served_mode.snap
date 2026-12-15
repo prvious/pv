@@ -65,6 +65,7 @@ expression: snapshot
             loaded_extensions: [],
             ignored_extensions: [],
         },
+        worktree: None,
         created_at: "<timestamp>",
         updated_at: "<timestamp>",
     },

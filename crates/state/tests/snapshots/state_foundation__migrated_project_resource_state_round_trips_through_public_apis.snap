@@ -70,6 +70,7 @@ expression: "(before, after)"
                     loaded_extensions: [],
                     ignored_extensions: [],
                 },
+                worktree: None,
                 created_at: "<timestamp>",
                 updated_at: "<timestamp>",
             },
@@ -114,6 +115,7 @@ expression: "(before, after)"
                     loaded_extensions: [],
                     ignored_extensions: [],
                 },
+                worktree: None,
                 created_at: "<timestamp>",
                 updated_at: "<timestamp>",
             },
@@ -138,6 +140,7 @@ expression: "(before, after)"
                     loaded_extensions: [],
                     ignored_extensions: [],
                 },
+                worktree: None,
                 created_at: "<timestamp>",
                 updated_at: "<timestamp>",
             },
@@ -289,13 +292,5 @@ expression: "(before, after)"
                 },
             ],
         },
-        [
-            ProjectEnvObservedWarningRecord {
-                project_id: "project_1",
-                kind: "duplicate_key",
-                message: "APP_URL already exists outside the PV block",
-                observed_at: "<timestamp>",
-            },
-        ],
     ),
 )

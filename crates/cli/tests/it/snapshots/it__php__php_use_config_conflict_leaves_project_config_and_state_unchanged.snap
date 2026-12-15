@@ -33,6 +33,7 @@ expression: "(output, preferred_after, alternate_after, project_after, records,\
             loaded_extensions: [],
             ignored_extensions: [],
         },
+        worktree: None,
         created_at: "",
         updated_at: "",
     },

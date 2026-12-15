@@ -25,6 +25,7 @@ expression: "(created.status, updated.status, database.projects()?)"
                 loaded_extensions: [],
                 ignored_extensions: [],
             },
+            worktree: None,
             created_at: "<timestamp>",
             updated_at: "<timestamp>",
         },

@@ -7,7 +7,7 @@ use resources::TrackSelector;
 use serde::Serialize;
 use state::{
     Database, LinkProjectInput, LinkProjectStatus, ProjectEnvObservedStateRecord,
-    ProjectEnvObservedStatus, ProjectMode, ProjectRecord, RuntimeLifecycleLock, StateError,
+    ProjectEnvObservedStatus, ProjectMode, ProjectRecord, RuntimeLifecycleLock,
 };
 
 use super::project_hooks::{self, LinkHookRun};
@@ -296,7 +296,7 @@ fn refuse_concurrent_hooks(
     database: &Database,
     project: &ProjectRecord,
 ) -> Result<(), ExecuteError> {
-    if database.held_project_ids()?.contains(&project.id) {
+    if project.is_held() {
         return Err(CliError::ProjectFirstReconciliationPending.into());
     }
     if let Some(job) = database.active_hook_job(&format!("project:{}", project.id))? {
@@ -310,11 +310,7 @@ fn discovered_source_path(
     database: &Database,
     project: &ProjectRecord,
 ) -> Result<Option<Utf8PathBuf>, ExecuteError> {
-    let Some(discovered) = database
-        .discovered_projects()?
-        .into_iter()
-        .find(|discovered| discovered.project_id == project.id)
-    else {
+    let Some(discovered) = &project.worktree else {
         return Ok(None);
     };
     Ok(database
@@ -336,35 +332,23 @@ pub(crate) fn unlink(
 ) -> Result<ExitCode, ExecuteError> {
     let paths = pv_paths(environment)?;
     let mut database = Database::open(&paths)?;
-    let project = resolve_project(&database, args.hostname.as_deref(), environment)?;
+    let project = resolve_project(&database, args.hostname.as_deref(), environment, None)?;
     // Unlinking a source also unlinks the worktree Projects PV discovered for it.
     let project_id = project.id.clone();
     let mut unlinked = vec![project];
-    for discovered in database.discovered_projects()? {
-        if discovered.source_project_id == project_id
-            && let Some(project) = database.project_by_id(&discovered.project_id)?
-        {
-            unlinked.push(project);
-        }
-    }
+    unlinked.extend(database.discovered_projects(&project_id)?);
     for project in &unlinked {
         state::fs::remove_dir_all_if_exists(&paths.project_tls_dir(&project.id))?;
     }
     database.unlink_project(&project_id)?;
+    let output = &mut streams.out;
     for project in &unlinked {
-        if streams.out.surface.decorated {
-            streams.out.success(Line::field(
-                "Unlinked ",
-                super::project_display_name(project),
-            ))?;
-            streams
-                .out
-                .detail(Line::default().value(project.path.as_str()))?;
+        let name = super::project_display_name(project);
+        if output.surface.decorated {
+            output.success(Line::field("Unlinked ", name))?;
+            output.detail(Line::default().value(project.path.as_str()))?;
         } else {
-            streams.out.success(Line::field(
-                &format!("Unlinked {} -> ", super::project_display_name(project)),
-                &project.path,
-            ))?;
+            output.success(Line::field(&format!("Unlinked {name} -> "), &project.path))?;
         }
     }
     super::request_system_reconciliation(&paths, streams)?;
@@ -379,27 +363,27 @@ pub(crate) fn open(
 ) -> Result<ExitCode, ExecuteError> {
     let paths = pv_paths(environment)?;
     let database = super::open_database_for_reading(&paths)?;
-    let (project, hostname) = match args.hostname {
-        Some(selector) => {
-            let project = resolve_project_selector(&database, &selector)?;
-            let hostname = served_project_hostname(&project)?.to_string();
-            (project, hostname)
+    let project = resolve_project(
+        &database,
+        args.hostname.as_deref(),
+        environment,
+        streams.interactive.then_some(streams),
+    )?;
+    if project.mode == ProjectMode::ResourceOnly {
+        return Err(CliError::ResourceOnlyProjectCannotOpen {
+            project: project.slug,
         }
-        None => resolve_open_project(&database, environment, streams)?,
-    };
+        .into());
+    }
+    let hostname = project.served_hostname()?;
     let url = format!("https://{hostname}");
 
     environment.open_url(&url)?;
 
-    let displayed_hostname = if streams.out.surface.decorated {
-        hostname.as_str()
-    } else {
-        super::project_display_name(&project)
-    };
     streams.out.success(
         Line::from("Opened ")
             .value(url)
-            .text(format!(" for {displayed_hostname}")),
+            .text(format!(" for {hostname}")),
     )?;
 
     Ok(ExitCode::SUCCESS)
@@ -412,12 +396,11 @@ pub(crate) fn env(
 ) -> Result<ExitCode, ExecuteError> {
     let paths = pv_paths(environment)?;
     let database = super::open_database_for_reading(&paths)?;
-    let project = resolve_project(&database, args.hostname.as_deref(), environment)?;
+    let project = resolve_project(&database, args.hostname.as_deref(), environment, None)?;
     let config_file = ProjectConfigFile::read_from_root(&project.path)?;
     let serves_http = project.mode == ProjectMode::Served && config_file.config.serve;
     if serves_http {
-        database
-            .validate_project_primary_hostname(&project.id, served_project_hostname(&project)?)?;
+        database.validate_project_primary_hostname(&project.id, project.served_hostname()?)?;
         if let Some(port) = config_file.config.active_proxy_port() {
             database.validate_project_proxy_port(&project.id, port)?;
         }
@@ -595,21 +578,11 @@ pub(crate) fn list(
     Ok(ExitCode::SUCCESS)
 }
 
-fn resolve_open_project(
+fn select_project(
     database: &Database,
     environment: &impl Environment,
     streams: &mut Streams<'_>,
-) -> Result<(ProjectRecord, String), ExecuteError> {
-    let current_dir = current_dir(environment)?;
-    if let Some(project) = database.nearest_project_for_path(&current_dir)? {
-        let hostname = served_project_hostname(&project)?.to_string();
-        return Ok((project, hostname));
-    }
-
-    if !streams.interactive {
-        return Err(super::unresolved_project_error(database, &current_dir)?);
-    }
-
+) -> Result<ProjectRecord, ExecuteError> {
     let mut projects = database
         .projects()?
         .into_iter()
@@ -620,17 +593,6 @@ fn resolve_open_project(
             .cmp(&right.primary_hostname)
             .then_with(|| left.id.cmp(&right.id))
     });
-    let project = select_project(projects, environment, streams)?;
-    let hostname = served_project_hostname(&project)?.to_string();
-
-    Ok((project, hostname))
-}
-
-fn select_project(
-    mut projects: Vec<ProjectRecord>,
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> Result<ProjectRecord, ExecuteError> {
     if projects.is_empty() {
         return Err(CliError::NoServedProjects.into());
     }
@@ -658,6 +620,7 @@ fn resolve_project(
     database: &Database,
     selector: Option<&str>,
     environment: &impl Environment,
+    picker: Option<&mut Streams<'_>>,
 ) -> Result<ProjectRecord, ExecuteError> {
     if let Some(selector) = selector {
         return resolve_project_selector(database, selector);
@@ -666,7 +629,10 @@ fn resolve_project(
     let current_dir = current_dir(environment)?;
     match database.nearest_project_for_path(&current_dir)? {
         Some(project) => Ok(project),
-        None => Err(super::unresolved_project_error(database, &current_dir)?),
+        None => match picker {
+            Some(streams) => select_project(database, environment, streams),
+            None => Err(super::unresolved_project_error(database, &current_dir)?),
+        },
     }
 }
 
@@ -674,18 +640,11 @@ fn resolve_project_selector(
     database: &Database,
     selector: &str,
 ) -> Result<ProjectRecord, ExecuteError> {
-    if selector.contains('.') {
-        let hostname = config::normalize_primary_hostname(selector)?;
-
-        return database.project_by_hostname(&hostname)?.ok_or_else(|| {
-            CliError::ProjectSelectorNotFound {
-                selector: selector.to_string(),
-            }
-            .into()
-        });
-    }
-
-    let slug_project = database.project_by_slug(selector)?;
+    let slug_project = if selector.contains('.') {
+        None
+    } else {
+        database.project_by_slug(selector)?
+    };
     let hostname = config::normalize_primary_hostname(selector)?;
     let hostname_project = database.project_by_hostname(&hostname)?;
 
@@ -699,31 +658,12 @@ fn resolve_project_selector(
         .into());
     }
 
-    if let Some(project) = slug_project.or(hostname_project) {
-        return Ok(project);
-    }
-
-    Err(CliError::ProjectSelectorNotFound {
-        selector: selector.to_string(),
-    }
-    .into())
-}
-
-fn served_project_hostname(project: &ProjectRecord) -> Result<&str, ExecuteError> {
-    if project.mode == ProjectMode::ResourceOnly {
-        return Err(CliError::ResourceOnlyProjectCannotOpen {
-            project: project.slug.clone(),
+    slug_project.or(hostname_project).ok_or_else(|| {
+        CliError::ProjectSelectorNotFound {
+            selector: selector.to_owned(),
         }
-        .into());
-    }
-
-    project
-        .primary_hostname
-        .as_deref()
-        .ok_or_else(|| StateError::ProjectNotServed {
-            project_id: project.id.clone(),
-        })
-        .map_err(Into::into)
+        .into()
+    })
 }
 
 fn project_root_from_config_path(config_path: &Utf8Path) -> Result<Utf8PathBuf, ExecuteError> {

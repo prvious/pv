@@ -204,7 +204,7 @@ pub(crate) fn write_project_certificate(
 ) -> Result<()> {
     let now = OffsetDateTime::now_utc();
     let generated = sign_project_certificate(
-        served_project_hostname(project)?,
+        project.served_hostname()?,
         &local_ca.certificate_pem,
         &local_ca.private_key_pem,
         now - time::Duration::days(1),
@@ -218,13 +218,6 @@ pub(crate) fn write_project_certificate(
         &paths.project_tls_private_key(&project.id),
         &generated.private_key_pem,
     )
-}
-
-pub(crate) fn served_project_hostname(project: &ProjectRecord) -> Result<&str> {
-    project
-        .primary_hostname
-        .as_deref()
-        .ok_or_else(|| anyhow!("expected Project `{}` to have a hostname", project.slug))
 }
 
 /// Keeps a shell alive until it is stopped, but for 150 s at most, so a test that dies before

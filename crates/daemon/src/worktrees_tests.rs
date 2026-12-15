@@ -64,21 +64,18 @@ impl Fixture {
     }
 
     fn discovered(&self) -> Result<Vec<Discovered>> {
-        let database = Database::open(&self.paths)?;
-
-        database
-            .discovered_projects()?
-            .into_iter()
-            .map(|discovered| {
-                let project = database.require_project(&discovered.project_id)?;
-                Ok((
-                    discovered.worktree_id,
+        let mut discovered = Vec::new();
+        for project in Database::open(&self.paths)?.projects()? {
+            if let Some(worktree) = project.worktree {
+                discovered.push((
+                    worktree.worktree_id,
                     project.slug,
                     project.primary_hostname,
                     project.path.strip_prefix(&self.root)?.to_string(),
-                ))
-            })
-            .collect()
+                ));
+            }
+        }
+        Ok(discovered)
     }
 
     fn pending_changes(&self) -> Result<Vec<WorktreeChange>> {
@@ -234,6 +231,11 @@ fn discovery_removes_nothing_but_still_links_while_an_entry_is_unreadable() -> R
         .project_by_path(&fixture.root.join("worktrees/opted-out"))?
         .ok_or_else(|| anyhow!("missing opted-out Project"))?;
     database.unlink_project(&opted_out_project.id)?;
+    let expected_opt_outs = [(
+        source.id.clone(),
+        [opted_out_project.worktree.unwrap().worktree_id].into(),
+    )]
+    .into();
 
     // Some tools leave the entry directories and PV IDs when they discard checkouts.
     for (entry, path) in entries.iter().zip(&paths) {
@@ -270,16 +272,9 @@ fn discovery_removes_nothing_but_still_links_while_an_entry_is_unreadable() -> R
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    assert_eq!(
-        observation
-            .issues
-            .iter()
-            .map(|record| &record.issue)
-            .collect::<Vec<_>>(),
-        expected.iter().collect::<Vec<_>>()
-    );
+    assert_eq!(observation.issues, expected);
     assert_eq!(fixture.discovered()?.len(), 9);
-    assert_eq!(database.worktree_opt_outs()?.len(), 1);
+    assert_eq!(database.worktree_opt_outs()?, expected_opt_outs);
     assert!(database.pending_cleanups()?.is_empty());
     for name in added {
         assert!(
@@ -297,16 +292,9 @@ fn discovery_removes_nothing_but_still_links_while_an_entry_is_unreadable() -> R
     )?;
     fixture.discover()?;
     let remaining = database.worktree_discovery_observations()?;
-    assert_eq!(
-        remaining[0]
-            .issues
-            .iter()
-            .map(|record| &record.issue)
-            .collect::<Vec<_>>(),
-        expected[1..].iter().collect::<Vec<_>>()
-    );
+    assert_eq!(remaining[0].issues, expected[1..]);
     assert_eq!(fixture.discovered()?.len(), 9);
-    assert_eq!(database.worktree_opt_outs()?.len(), 1);
+    assert_eq!(database.worktree_opt_outs()?, expected_opt_outs);
     assert!(database.pending_cleanups()?.is_empty());
 
     for entry in &entries[1..] {
@@ -344,10 +332,10 @@ fn blocked_discovery_is_kept_while_the_source_is_unavailable_and_cleared_on_unli
     };
     assert_eq!(blocked.status, WorktreeDiscoveryStatus::Blocked);
     assert_eq!(
-        blocked.issues[0].issue.kind,
+        blocked.issues[0].kind,
         WorktreeDiscoveryIssueKind::RegistrationDirectoryUnreadable
     );
-    assert_eq!(blocked.issues[0].issue.entry_dir, registrations);
+    assert_eq!(blocked.issues[0].entry_dir, registrations);
     assert_eq!(fixture.discovered()?, before);
 
     state::fs::rename(&fixture.repo, &fixture.root.join("unavailable"))?;
@@ -360,11 +348,7 @@ fn blocked_discovery_is_kept_while_the_source_is_unavailable_and_cleared_on_unli
         &source.id,
         &fixture.repo,
         blocked.status,
-        blocked
-            .issues
-            .iter()
-            .map(|record| record.issue.clone())
-            .collect(),
+        blocked.issues.clone(),
     )?;
     assert!(!recorded);
     assert_eq!(
@@ -397,7 +381,7 @@ fn discovery_changes_nothing_while_an_entry_is_half_written_or_corrupt() -> Resu
         assert_eq!(fixture.discovered()?, before, "gitdir {contents:?}");
         let observation = database.worktree_discovery_observations()?;
         assert_eq!(
-            observation[0].issues[0].issue.kind,
+            observation[0].issues[0].kind,
             WorktreeDiscoveryIssueKind::GitdirUnreadable
         );
     }
@@ -408,7 +392,7 @@ fn discovery_changes_nothing_while_an_entry_is_half_written_or_corrupt() -> Resu
     let after_corrupt_id = fixture.discovered()?;
     let invalid = database.worktree_discovery_observations()?;
     assert_eq!(
-        invalid[0].issues[0].issue,
+        invalid[0].issues[0],
         WorktreeDiscoveryIssue {
             entry_dir: entry.clone(),
             kind: WorktreeDiscoveryIssueKind::InvalidPvId,
@@ -430,11 +414,11 @@ fn discovery_changes_nothing_while_an_entry_is_half_written_or_corrupt() -> Resu
     let repeated = repeated[0]
         .issues
         .iter()
-        .map(|record| {
+        .map(|issue| {
             (
-                record.issue.kind,
-                record.issue.entry_dir.as_path(),
-                record.issue.worktree_id.as_deref(),
+                issue.kind,
+                issue.entry_dir.as_path(),
+                issue.worktree_id.as_deref(),
             )
         })
         .collect::<Vec<_>>();
@@ -628,15 +612,17 @@ fn a_held_worktree_stays_eligible_for_tls_repair() -> Result<()> {
     let database = Database::open(&fixture.paths)?;
 
     // Its first reconciliation hasn't written TLS files yet, so the health scan retries it.
-    let held = database.held_project_ids()?;
-    let scopes = crate::health::collect_project_tls_health(&fixture.paths, &database.projects()?)?
-        .maintenance_scopes;
-
-    let Some(worktree_id) = held.iter().next() else {
-        return Err(anyhow!("the worktree isn't held"));
+    let projects = database.projects()?;
+    let held = projects
+        .iter()
+        .filter(|project| project.is_held())
+        .collect::<Vec<_>>();
+    let [worktree] = held.as_slice() else {
+        return Err(anyhow!("expected one held worktree"));
     };
-    assert_eq!(held.len(), 1);
-    assert_eq!(scopes, [crate::ReconciliationScope::project(worktree_id)?]);
+    let scopes =
+        crate::health::collect_project_tls_health(&fixture.paths, &projects)?.maintenance_scopes;
+    assert_eq!(scopes, [crate::ReconciliationScope::project(&worktree.id)?]);
 
     Ok(())
 }

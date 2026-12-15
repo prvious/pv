@@ -97,6 +97,10 @@ impl Fixture {
             .context("start four hooks")
     }
 
+    fn discovered(&self) -> Result<Vec<ProjectRecord>> {
+        Ok(Database::open(&self.paths)?.discovered_projects(&self.source.id)?)
+    }
+
     fn hook_jobs(&self) -> Result<Vec<JobRecord>> {
         Ok(Database::open(&self.paths)?
             .recent_jobs()?
@@ -216,10 +220,10 @@ async fn health_scan_reconciles_only_when_worktree_discovery_findings_change() -
             initial[0]
                 .issues
                 .iter()
-                .map(|record| (
-                    record.issue.kind,
-                    record.issue.entry_dir.as_path(),
-                    record.issue.worktree_id.as_deref()
+                .map(|issue| (
+                    issue.kind,
+                    issue.entry_dir.as_path(),
+                    issue.worktree_id.as_deref()
                 ))
                 .collect::<Vec<_>>(),
             entries
@@ -265,9 +269,9 @@ async fn health_scan_reconciles_only_when_worktree_discovery_findings_change() -
             assert_eq!(observations.len(), usize::from(remaining != 0));
             if let [observation] = observations.as_slice() {
                 assert_eq!(observation.issues.len(), remaining);
-                assert_eq!(observation.issues[0].issue.entry_dir, entries[index + 1]);
+                assert_eq!(observation.issues[0].entry_dir, entries[index + 1]);
             }
-            assert_eq!(database.discovered_projects()?.len(), 1);
+            assert_eq!(database.discovered_projects(&fixture.source.id)?.len(), 1);
             assert_eq!(
                 database.project_by_path(&fresh)?.map(|project| project.id),
                 Some(child.id.clone())
@@ -309,11 +313,7 @@ async fn setup_runs_after_own_apply_when_an_unrelated_project_fails() -> Result<
         let project = Database::open(&fixture.paths)?
             .project_by_path(&path)?
             .ok_or_else(|| anyhow!("ready Project missing"))?;
-        assert!(
-            !Database::open(&fixture.paths)?
-                .held_project_ids()?
-                .contains(&project.id)
-        );
+        assert!(!project.is_held());
         fixture.wait_for_hooks(1, JobStatus::Succeeded).await?;
         Ok(())
     })
@@ -368,8 +368,7 @@ async fn hooks_run_four_at_a_time_in_fifo_order_and_prepared_worktrees_link_once
             file_exists(&path.join("setup-done")).await?;
         }
         fixture.wait_for_hooks(12, JobStatus::Succeeded).await?;
-        let database = Database::open(&fixture.paths)?;
-        let discovered = database.discovered_projects()?;
+        let discovered = fixture.discovered()?;
         let runs = worktrees
             .iter()
             .map(|path| {
@@ -379,7 +378,7 @@ async fn hooks_run_four_at_a_time_in_fifo_order_and_prepared_worktrees_link_once
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        let log = fixture.paths.project_hook_log(&discovered[0].project_id);
+        let log = fixture.paths.project_hook_log(&discovered[0].id);
         for (path, mode) in [(log.as_path(), 0o600), (log.parent().unwrap(), 0o700)] {
             assert_eq!(
                 fs_err::symlink_metadata(path)?.permissions().mode() & 0o777,
@@ -404,10 +403,7 @@ async fn unapproved_hooks_are_skipped_and_the_worktree_is_still_provisioned() ->
     with_daemon(&fixture.paths, async {
         let skipped = fixture.wait_for_hooks(2, JobStatus::Succeeded).await?;
         // Linking didn't wait, and neither list ran.
-        assert_eq!(
-            Database::open(&fixture.paths)?.discovered_projects()?.len(),
-            1
-        );
+        assert_eq!(fixture.discovered()?.len(), 1);
         assert!(!path.join("prepared").exists());
         assert!(!path.join("changed-set-up").exists());
         let mut phases = skipped
@@ -441,11 +437,7 @@ async fn failed_prepare_waits_for_restart_and_a_success_clears_its_failure() -> 
         fixture.wait_for_hooks(1, JobStatus::Failed).await?;
         reconcile(&fixture.paths, "system").await?;
         assert_eq!(fixture.hook_jobs()?.len(), 1);
-        assert!(
-            Database::open(&fixture.paths)?
-                .discovered_projects()?
-                .is_empty()
-        );
+        assert!(fixture.discovered()?.is_empty());
         state::fs::write_sensitive_file(&fixture.source.path.join("fixed"), "")?;
         Ok(())
     })
@@ -500,11 +492,9 @@ async fn queued_setup_is_recorded_and_interrupted_startup_keeps_its_log_path() -
             .iter()
             .all(|job| job.status == JobStatus::Failed)
     );
-    let project = Database::open(&fixture.paths)?
-        .discovered_projects()?
-        .remove(0);
-    let scope = format!("project:{}", project.project_id);
-    let log = fixture.paths.project_hook_log(&project.project_id);
+    let project = fixture.discovered()?.remove(0);
+    let scope = format!("project:{}", project.id);
+    let log = fixture.paths.project_hook_log(&project.id);
     let lost = Database::open(&fixture.paths)?.start_job_with_summary(
         "hooks",
         &scope,
@@ -540,18 +530,16 @@ async fn removed_worktree_stops_its_hook_before_removing_the_project_and_logs() 
         let pid = state::fs::read_to_string(&path.join("pid"))?
             .trim()
             .parse()?;
-        let project = Database::open(&fixture.paths)?
-            .discovered_projects()?
-            .remove(0);
+        let project = fixture.discovered()?.remove(0);
         let setup_job = fixture
             .hook_jobs()?
             .into_iter()
-            .find(|job| job.scope == format!("project:{}", project.project_id))
+            .find(|job| job.scope == format!("project:{}", project.id))
             .ok_or_else(|| anyhow!("setup job missing"))?;
         state::fs::delete_dir_all(&fixture.source.path.join(".git/worktrees/removed"))?;
         eventually(|| {
             Ok(Database::open(&fixture.paths)?
-                .project_by_id(&project.project_id)?
+                .project_by_id(&project.id)?
                 .is_none()
                 .then_some(()))
         })
@@ -561,11 +549,11 @@ async fn removed_worktree_stops_its_hook_before_removing_the_project_and_logs() 
             .job(&setup_job.id)?
             .ok_or_else(|| anyhow!("setup job missing"))?;
         assert_eq!(job.status, JobStatus::Failed);
-        assert!(!fixture.paths.project_hook_log(&project.project_id).exists());
+        assert!(!fixture.paths.project_hook_log(&project.id).exists());
         assert!(
             !fixture
                 .paths
-                .worktree_hook_log(&fixture.source.id, &project.worktree_id)
+                .worktree_hook_log(&fixture.source.id, &project.worktree.unwrap().worktree_id)
                 .exists()
         );
         Ok(())
@@ -795,7 +783,7 @@ async fn removed_and_ordinary_linked_prepares_clear_running_queued_and_failed_sc
         ];
         assert!(
             database
-                .discovered_projects()?
+                .discovered_projects(&fixture.source.id)?
                 .iter()
                 .all(|project| !cleared.contains(&&project.path))
         );
