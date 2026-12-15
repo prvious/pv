@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use camino::Utf8PathBuf;
-use daemon::{ManagedProcess, OwnedRuntime, ProcessSpec, ProcessSupervisor};
+use daemon::{ManagedProcess, OwnedRuntime, ProcessSpec, supervisor};
 use platform::clock::{self, real};
 use pv_fake::{EventKind, FakeSettings, Persona};
 use state::{PvPaths, fs};
@@ -36,10 +36,9 @@ impl RuntimeFixture {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let supervisor = ProcessSupervisor::new(paths.clone());
         let process = fixture
             .process
-            .insert(runtime.block_on(supervisor.start(fixture.spec.clone()))?);
+            .insert(runtime.block_on(supervisor::start(paths, fixture.spec.clone()))?);
         let started_at = real::now();
         loop {
             if let Some(pid) = fake
@@ -70,8 +69,7 @@ impl RuntimeFixture {
             clock::poll_blocking(Duration::from_millis(10));
         }
         fixture.ownership = Some(
-            supervisor
-                .adopt_recorded(&fixture.spec.metadata_path)?
+            supervisor::adopt_recorded(paths, &fixture.spec.metadata_path)?
                 .ok_or_else(|| anyhow!("fixture did not publish ownership"))?,
         );
 

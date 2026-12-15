@@ -107,11 +107,6 @@ impl fmt::Debug for PrivateEnvironmentDebug<'_> {
     }
 }
 
-#[derive(Debug)]
-pub struct ProcessSupervisor {
-    paths: PvPaths,
-}
-
 /// A runtime this supervisor has just started under a monitor.
 pub struct ManagedProcess {
     paths: PvPaths,
@@ -210,372 +205,360 @@ struct RuntimeMetadata {
     started_at: String,
 }
 
-impl ProcessSupervisor {
-    pub fn new(paths: PvPaths) -> Self {
-        Self { paths }
-    }
+/// Starts `spec`'s runtime under a new monitor, run by the installed `pv`, and records it.
+pub async fn start(paths: &PvPaths, spec: ProcessSpec) -> Result<ManagedProcess, DaemonError> {
+    start_with_listeners(paths, spec, None).await
+}
 
-    /// Starts `spec`'s runtime under a new monitor, run by the installed `pv`, and records it.
-    pub async fn start(&self, spec: ProcessSpec) -> Result<ManagedProcess, DaemonError> {
-        self.start_with_listeners(spec, None).await
-    }
+/// Starts the Gateway as [`start`] does, serving `listeners` at descriptors
+/// 3 and 4.
+pub async fn start_gateway(
+    paths: &PvPaths,
+    spec: ProcessSpec,
+    listeners: &platform::GatewayListeners,
+) -> Result<ManagedProcess, DaemonError> {
+    start_with_listeners(paths, spec, Some(listeners)).await
+}
 
-    /// Starts the Gateway as [`ProcessSupervisor::start`] does, serving `listeners` at descriptors
-    /// 3 and 4.
-    pub async fn start_gateway(
-        &self,
-        spec: ProcessSpec,
-        listeners: &platform::GatewayListeners,
-    ) -> Result<ManagedProcess, DaemonError> {
-        self.start_with_listeners(spec, Some(listeners)).await
-    }
-
-    async fn start_with_listeners(
-        &self,
-        spec: ProcessSpec,
-        listeners: Option<&platform::GatewayListeners>,
-    ) -> Result<ManagedProcess, DaemonError> {
-        state::fs::ensure_layout(&self.paths)?;
-        let subject = monitor_subject(&self.paths, &spec.metadata_path)?;
-        let stop = stop_policy(&spec.resource_name);
-        // A monitor left by a cancelled start or an earlier daemon must not outlive its subject.
-        self.stop_subject(&spec.metadata_path, stop.signal, stop.grace())
-            .await?;
-        if let Some(track) = subject.strip_prefix("resources/postgres/") {
-            let _reservation = MonitorReservation::acquire(&self.paths, &subject)?;
-            let data = self.paths.resource_data_dir("postgres", track);
-            match read_postgres_lock(&data)? {
-                Some(PostgresLock::EarlierBoot(path)) => {
-                    let timestamp = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
-                    fs::rename(&path, &data.join(format!("postmaster.pid.{timestamp}")))?;
-                }
-                Some(PostgresLock::Live(path)) => {
-                    return Err(DaemonError::UnprovenPostgresLock { path });
-                }
-                // Postgres handles stale locks and checks for surviving backends on startup.
-                Some(PostgresLock::Stale) | None => {}
+async fn start_with_listeners(
+    paths: &PvPaths,
+    spec: ProcessSpec,
+    listeners: Option<&platform::GatewayListeners>,
+) -> Result<ManagedProcess, DaemonError> {
+    state::fs::ensure_layout(paths)?;
+    let subject = monitor_subject(paths, &spec.metadata_path)?;
+    let stop = stop_policy(&spec.resource_name);
+    // A monitor left by a cancelled start or an earlier daemon must not outlive its subject.
+    stop_subject(paths, &spec.metadata_path, stop.signal, stop.grace()).await?;
+    if let Some(track) = subject.strip_prefix("resources/postgres/") {
+        let _reservation = MonitorReservation::acquire(paths, &subject)?;
+        let data = paths.resource_data_dir("postgres", track);
+        match read_postgres_lock(&data)? {
+            Some(PostgresLock::EarlierBoot(path)) => {
+                let timestamp = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
+                fs::rename(&path, &data.join(format!("postmaster.pid.{timestamp}")))?;
             }
+            Some(PostgresLock::Live(path)) => {
+                return Err(DaemonError::UnprovenPostgresLock { path });
+            }
+            // Postgres handles stale locks and checks for surviving backends on startup.
+            Some(PostgresLock::Stale) | None => {}
         }
-
-        let state = monitor::start_monitor_with_listeners(
-            &self.paths,
-            &self.paths.active_pv_binary(),
-            MonitorStart {
-                subject: subject.clone(),
-                command: spec.command.clone(),
-                arguments: spec.arguments.clone(),
-                private_environment: spec.private_environment.clone(),
-                log_path: spec.log_path.clone(),
-                fallback_stop: stop,
-                lifeline_fd: None,
-            },
-            listeners,
-        )
-        .await?;
-        let instance =
-            monitor::recorded_monitor_instance(&self.paths, &subject)?.ok_or_else(|| {
-                DaemonError::MonitorUnavailable {
-                    subject: subject.clone(),
-                    reason: "the monitor published no record".to_owned(),
-                }
-            })?;
-        let process = ManagedProcess {
-            paths: self.paths.clone(),
-            pid: state.runtime_pid,
-            start_identity: platform::inspect_process_start_identity(state.runtime_pid)?,
-            subject,
-            instance,
-            log_path: spec.log_path.clone(),
-            metadata_path: spec.metadata_path.clone(),
-        };
-        if let Err(error) = write_runtime_metadata(&spec, process.pid, &process.instance) {
-            let _stop_result = stop_monitored_runtime(
-                &self.paths,
-                &process.subject,
-                &process.instance,
-                stop,
-                structured_log::runtime_exited,
-            )
-            .await;
-            return Err(error);
-        }
-
-        Ok(process)
     }
 
-    /// Whether a monitor for `metadata_path`'s subject still runs its runtime, recorded or not.
-    pub(crate) fn subject_runtime_is_live(
-        &self,
-        metadata_path: &Utf8Path,
-    ) -> Result<bool, DaemonError> {
-        let subject = monitor_subject(&self.paths, metadata_path)?;
-
-        Ok(monitor::live_runtime(&self.paths, &subject)?.is_some())
-    }
-
-    /// Stops `subject`'s monitored runtime for disable or uninstall, by its usual stop. Postgres
-    /// counts as stopped only once it has exited 0: its backends can leave its process group,
-    /// and the postmaster exits successfully only after they have.
-    pub(crate) async fn stop_monitored_for_shutdown(
-        &self,
-        subject: &str,
-    ) -> Result<bool, DaemonError> {
-        let Some(instance) = monitor::recorded_monitor_instance(&self.paths, subject)? else {
-            return Ok(false);
-        };
-        stop_monitored_runtime(
-            &self.paths,
-            subject,
-            &instance,
-            stop_policy(subject_resource_name(subject)),
-            structured_log::shutdown_runtime_exited,
-        )
-        .await?;
-        Ok(true)
-    }
-
-    /// Stops and releases whatever monitor `metadata_path`'s subject has, including one with no
-    /// record beside it, one whose runtime has exited, and one that died. Returns whether there
-    /// was one.
-    pub async fn stop_subject(
-        &self,
-        metadata_path: &Utf8Path,
-        signal: StopSignal,
-        grace_period: Duration,
-    ) -> Result<bool, DaemonError> {
-        let subject = monitor_subject(&self.paths, metadata_path)?;
-        let blocked = |source| DaemonError::RuntimeReplacementBlocked {
+    let state = monitor::start_monitor_with_listeners(
+        paths,
+        &paths.active_pv_binary(),
+        MonitorStart {
             subject: subject.clone(),
-            source: Box::new(source),
-        };
-        let Some(instance) = monitor::recorded_monitor_instance(&self.paths, &subject)? else {
-            let _reservation = MonitorReservation::acquire(&self.paths, &subject)
-                .map_err(|error| blocked(error.into()))?;
-            if let Some(instance) = monitor::recorded_monitor_instance(&self.paths, &subject)? {
-                return Err(blocked(DaemonError::MonitorUnresolved {
-                    subject: subject.clone(),
-                    instance,
-                }));
-            }
-            self.require_no_unmonitored_runtime(metadata_path, &subject)?;
-            return Ok(false);
-        };
-        stop_monitored_runtime(
-            &self.paths,
-            &subject,
-            &instance,
-            monitor_stop(signal, grace_period),
+            command: spec.command.clone(),
+            arguments: spec.arguments.clone(),
+            private_environment: spec.private_environment.clone(),
+            log_path: spec.log_path.clone(),
+            fallback_stop: stop,
+            lifeline_fd: None,
+        },
+        listeners,
+    )
+    .await?;
+    let instance = monitor::recorded_monitor_instance(paths, &subject)?.ok_or_else(|| {
+        DaemonError::MonitorUnavailable {
+            subject: subject.clone(),
+            reason: "the monitor published no record".to_owned(),
+        }
+    })?;
+    let process = ManagedProcess {
+        paths: paths.clone(),
+        pid: state.runtime_pid,
+        start_identity: platform::inspect_process_start_identity(state.runtime_pid)?,
+        subject,
+        instance,
+        log_path: spec.log_path.clone(),
+        metadata_path: spec.metadata_path.clone(),
+    };
+    if let Err(error) = write_runtime_metadata(&spec, process.pid, &process.instance) {
+        let _stop_result = stop_monitored_runtime(
+            paths,
+            &process.subject,
+            &process.instance,
+            stop,
             structured_log::runtime_exited,
         )
-        .await
-        .map_err(blocked)?;
-        if let Some(PostgresLock::Live(path)) = self.postgres_lock(&subject)? {
-            return Err(DaemonError::UnprovenPostgresLock { path });
+        .await;
+        return Err(error);
+    }
+
+    Ok(process)
+}
+
+/// Whether a monitor for `metadata_path`'s subject still runs its runtime, recorded or not.
+pub(crate) fn subject_runtime_is_live(
+    paths: &PvPaths,
+    metadata_path: &Utf8Path,
+) -> Result<bool, DaemonError> {
+    let subject = monitor_subject(paths, metadata_path)?;
+
+    Ok(monitor::live_runtime(paths, &subject)?.is_some())
+}
+
+/// Stops `subject`'s monitored runtime for disable or uninstall, by its usual stop. Postgres
+/// counts as stopped only once it has exited 0: its backends can leave its process group,
+/// and the postmaster exits successfully only after they have.
+pub(crate) async fn stop_monitored_for_shutdown(
+    paths: &PvPaths,
+    subject: &str,
+) -> Result<bool, DaemonError> {
+    let Some(instance) = monitor::recorded_monitor_instance(paths, subject)? else {
+        return Ok(false);
+    };
+    stop_monitored_runtime(
+        paths,
+        subject,
+        &instance,
+        stop_policy(subject_resource_name(subject)),
+        structured_log::shutdown_runtime_exited,
+    )
+    .await?;
+    Ok(true)
+}
+
+/// Stops and releases whatever monitor `metadata_path`'s subject has, including one with no
+/// record beside it, one whose runtime has exited, and one that died. Returns whether there
+/// was one.
+pub async fn stop_subject(
+    paths: &PvPaths,
+    metadata_path: &Utf8Path,
+    signal: StopSignal,
+    grace_period: Duration,
+) -> Result<bool, DaemonError> {
+    let subject = monitor_subject(paths, metadata_path)?;
+    let blocked = |source| DaemonError::RuntimeReplacementBlocked {
+        subject: subject.clone(),
+        source: Box::new(source),
+    };
+    let Some(instance) = monitor::recorded_monitor_instance(paths, &subject)? else {
+        let _reservation =
+            MonitorReservation::acquire(paths, &subject).map_err(|error| blocked(error.into()))?;
+        if let Some(instance) = monitor::recorded_monitor_instance(paths, &subject)? {
+            return Err(blocked(DaemonError::MonitorUnresolved {
+                subject: subject.clone(),
+                instance,
+            }));
         }
-        // Failed adoption may leave unreadable metadata. The monitor has now proved the stop.
-        if subject_resource_name(&subject) == "postgres"
-            || matches!(
-                read_runtime_metadata(metadata_path),
-                Err(DaemonError::Json(_))
-            )
-        {
-            fs::remove_file_if_exists(metadata_path)?;
-        }
-
-        Ok(true)
+        require_no_unmonitored_runtime(paths, metadata_path, &subject)?;
+        return Ok(false);
+    };
+    stop_monitored_runtime(
+        paths,
+        &subject,
+        &instance,
+        monitor_stop(signal, grace_period),
+        structured_log::runtime_exited,
+    )
+    .await
+    .map_err(blocked)?;
+    if let Some(PostgresLock::Live(path)) = postgres_lock(paths, &subject)? {
+        return Err(DaemonError::UnprovenPostgresLock { path });
+    }
+    // Failed adoption may leave unreadable metadata. The monitor has now proved the stop.
+    if subject_resource_name(&subject) == "postgres"
+        || matches!(
+            read_runtime_metadata(metadata_path),
+            Err(DaemonError::Json(_))
+        )
+    {
+        fs::remove_file_if_exists(metadata_path)?;
     }
 
-    pub(crate) fn require_no_unmonitored_runtime(
-        &self,
-        metadata_path: &Utf8Path,
-        subject: &str,
-    ) -> Result<(), DaemonError> {
-        if let Some(PostgresLock::Live(path)) = self.postgres_lock(subject)? {
-            return Err(DaemonError::UnprovenPostgresLock { path });
-        }
-        let pid_path = metadata_path.with_extension("pid");
-        if fs::path_entry_exists(&pid_path)? {
-            return Err(DaemonError::UnprovenUnmonitoredRuntime { path: pid_path });
-        }
-        let Some(content) = fs::read_optional_to_string(metadata_path)? else {
-            return Ok(());
-        };
-        let unproven = || DaemonError::UnprovenUnmonitoredRuntime {
-            path: metadata_path.to_owned(),
-        };
-        let record: serde_json::Value = serde_json::from_str(&content).map_err(|_| unproven())?;
-        let pid = record["pid"]
-            .as_u64()
-            .and_then(|pid| u32::try_from(pid).ok())
-            .filter(|pid| *pid != 0)
-            .ok_or_else(unproven)?;
-        if platform::inspect_process_start_identity(pid)?.is_some()
-            || !process_group_has_exited(pid)?
-        {
-            return Err(unproven());
-        }
-        Ok(())
+    Ok(true)
+}
+
+pub(crate) fn require_no_unmonitored_runtime(
+    paths: &PvPaths,
+    metadata_path: &Utf8Path,
+    subject: &str,
+) -> Result<(), DaemonError> {
+    if let Some(PostgresLock::Live(path)) = postgres_lock(paths, subject)? {
+        return Err(DaemonError::UnprovenPostgresLock { path });
+    }
+    let pid_path = metadata_path.with_extension("pid");
+    if fs::path_entry_exists(&pid_path)? {
+        return Err(DaemonError::UnprovenUnmonitoredRuntime { path: pid_path });
+    }
+    let Some(content) = fs::read_optional_to_string(metadata_path)? else {
+        return Ok(());
+    };
+    let unproven = || DaemonError::UnprovenUnmonitoredRuntime {
+        path: metadata_path.to_owned(),
+    };
+    let record: serde_json::Value = serde_json::from_str(&content).map_err(|_| unproven())?;
+    let pid = record["pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .filter(|pid| *pid != 0)
+        .ok_or_else(unproven)?;
+    if platform::inspect_process_start_identity(pid)?.is_some() || !process_group_has_exited(pid)? {
+        return Err(unproven());
+    }
+    Ok(())
+}
+
+fn postgres_lock(paths: &PvPaths, subject: &str) -> Result<Option<PostgresLock>, DaemonError> {
+    let Some(track) = subject.strip_prefix("resources/postgres/") else {
+        return Ok(None);
+    };
+    read_postgres_lock(&paths.resource_data_dir("postgres", track))
+}
+
+/// The runtime `spec` describes, if its monitor still runs it as recorded.
+pub fn verify_ownership(
+    paths: &PvPaths,
+    spec: &ProcessSpec,
+) -> Result<Option<OwnedRuntime>, DaemonError> {
+    let Some(metadata) = runtime_metadata_for_adoption(&spec.metadata_path)? else {
+        return Ok(None);
+    };
+    if !metadata.matches(spec) {
+        return Ok(None);
     }
 
-    fn postgres_lock(&self, subject: &str) -> Result<Option<PostgresLock>, DaemonError> {
-        let Some(track) = subject.strip_prefix("resources/postgres/") else {
-            return Ok(None);
-        };
-        read_postgres_lock(&self.paths.resource_data_dir("postgres", track))
+    owned_runtime(paths, &spec.metadata_path, metadata)
+}
+
+/// Returns recorded config identity without proving that a process is alive.
+pub(crate) fn recorded_config_fingerprint(
+    paths: &PvPaths,
+    spec: &ProcessSpec,
+) -> Result<Option<RecordedConfigFingerprint>, DaemonError> {
+    let Some(metadata) = runtime_metadata_for_adoption(&spec.metadata_path)? else {
+        return Ok(None);
+    };
+    // A record that names no monitor is incomplete.
+    if metadata.matches(spec) && metadata.monitor_instance.is_some() {
+        return Ok(metadata.recorded_config_fingerprint());
     }
 
-    /// The runtime `spec` describes, if its monitor still runs it as recorded.
-    pub fn verify_ownership(
-        &self,
-        spec: &ProcessSpec,
-    ) -> Result<Option<OwnedRuntime>, DaemonError> {
-        let Some(metadata) = runtime_metadata_for_adoption(&spec.metadata_path)? else {
-            return Ok(None);
-        };
-        if !metadata.matches(spec) {
-            return Ok(None);
-        }
+    // The installed artifact changed under a live runtime: prove the prior recording
+    // against its recorded spec so old applied fingerprints stay readable. Live
+    // ownership decisions still use verify_ownership against the current spec.
+    Ok(adopt_recorded(paths, &spec.metadata_path)?
+        .and_then(|runtime| runtime.applied_config_fingerprint)
+        .map(RecordedConfigFingerprint::Applied))
+}
 
-        self.owned_runtime(&spec.metadata_path, metadata)
+pub fn mark_replacement_required(
+    paths: &PvPaths,
+    spec: &ProcessSpec,
+    desired_config_fingerprint: &str,
+) -> Result<bool, DaemonError> {
+    set_config_application_state(paths, spec, true, None, Some(desired_config_fingerprint))
+}
+
+pub fn clear_replacement_required(
+    paths: &PvPaths,
+    spec: &ProcessSpec,
+) -> Result<bool, DaemonError> {
+    set_config_application_state(paths, spec, false, None, None)
+}
+
+pub fn record_applied_config(
+    paths: &PvPaths,
+    spec: &ProcessSpec,
+    fingerprint: &str,
+) -> Result<bool, DaemonError> {
+    set_config_application_state(paths, spec, false, Some(fingerprint), Some(fingerprint))
+}
+
+pub(crate) fn record_restored_config(
+    paths: &PvPaths,
+    spec: &ProcessSpec,
+    fingerprint: &str,
+) -> Result<bool, DaemonError> {
+    set_config_application_state(paths, spec, false, Some(fingerprint), None)
+}
+
+fn set_config_application_state(
+    paths: &PvPaths,
+    spec: &ProcessSpec,
+    replacement_required: bool,
+    applied_config_fingerprint: Option<&str>,
+    desired_config_fingerprint: Option<&str>,
+) -> Result<bool, DaemonError> {
+    let Some(mut metadata) = read_runtime_metadata(&spec.metadata_path)? else {
+        return Ok(false);
+    };
+    if !metadata.matches(spec) || owned_monitor(paths, &spec.metadata_path, &metadata)?.is_none() {
+        return Ok(false);
     }
 
-    /// Returns recorded config identity without proving that a process is alive.
-    pub(crate) fn recorded_config_fingerprint(
-        &self,
-        spec: &ProcessSpec,
-    ) -> Result<Option<RecordedConfigFingerprint>, DaemonError> {
-        let Some(metadata) = runtime_metadata_for_adoption(&spec.metadata_path)? else {
-            return Ok(None);
-        };
-        // A record that names no monitor is incomplete.
-        if metadata.matches(spec) && metadata.monitor_instance.is_some() {
-            return Ok(metadata.recorded_config_fingerprint());
-        }
-
-        // The installed artifact changed under a live runtime: prove the prior recording
-        // against its recorded spec so old applied fingerprints stay readable. Live
-        // ownership decisions still use verify_ownership against the current spec.
-        Ok(self
-            .adopt_recorded(&spec.metadata_path)?
-            .and_then(|runtime| runtime.applied_config_fingerprint)
-            .map(RecordedConfigFingerprint::Applied))
+    metadata.replacement_required = replacement_required;
+    metadata.applied_config_fingerprint = applied_config_fingerprint.map(str::to_owned);
+    if let Some(desired_config_fingerprint) = desired_config_fingerprint {
+        metadata.desired_config_fingerprint = Some(desired_config_fingerprint.to_owned());
+    } else if metadata.desired_config_fingerprint.is_none()
+        && let Some(applied_config_fingerprint) = applied_config_fingerprint
+    {
+        metadata.desired_config_fingerprint = Some(applied_config_fingerprint.to_owned());
     }
+    let encoded = serde_json::to_string(&metadata)?;
+    fs::write_sensitive_file(&spec.metadata_path, &encoded)?;
 
-    pub fn mark_replacement_required(
-        &self,
-        spec: &ProcessSpec,
-        desired_config_fingerprint: &str,
-    ) -> Result<bool, DaemonError> {
-        self.set_config_application_state(spec, true, None, Some(desired_config_fingerprint))
-    }
+    Ok(true)
+}
 
-    pub fn clear_replacement_required(&self, spec: &ProcessSpec) -> Result<bool, DaemonError> {
-        self.set_config_application_state(spec, false, None, None)
-    }
+/// The runtime recorded at `metadata_path`, if its monitor still runs it, whatever its
+/// current spec.
+pub fn adopt_recorded(
+    paths: &PvPaths,
+    metadata_path: &Utf8Path,
+) -> Result<Option<OwnedRuntime>, DaemonError> {
+    let Some(metadata) = runtime_metadata_for_adoption(metadata_path)? else {
+        return Ok(None);
+    };
 
-    pub fn record_applied_config(
-        &self,
-        spec: &ProcessSpec,
-        fingerprint: &str,
-    ) -> Result<bool, DaemonError> {
-        self.set_config_application_state(spec, false, Some(fingerprint), Some(fingerprint))
-    }
+    owned_runtime(paths, metadata_path, metadata)
+}
 
-    pub(crate) fn record_restored_config(
-        &self,
-        spec: &ProcessSpec,
-        fingerprint: &str,
-    ) -> Result<bool, DaemonError> {
-        self.set_config_application_state(spec, false, Some(fingerprint), None)
-    }
+fn owned_runtime(
+    paths: &PvPaths,
+    metadata_path: &Utf8Path,
+    metadata: RuntimeMetadata,
+) -> Result<Option<OwnedRuntime>, DaemonError> {
+    let Some((subject, instance)) = owned_monitor(paths, metadata_path, &metadata)? else {
+        return Ok(None);
+    };
 
-    fn set_config_application_state(
-        &self,
-        spec: &ProcessSpec,
-        replacement_required: bool,
-        applied_config_fingerprint: Option<&str>,
-        desired_config_fingerprint: Option<&str>,
-    ) -> Result<bool, DaemonError> {
-        let Some(mut metadata) = read_runtime_metadata(&spec.metadata_path)? else {
-            return Ok(false);
-        };
-        if !metadata.matches(spec)
-            || self
-                .owned_monitor(&spec.metadata_path, &metadata)?
-                .is_none()
-        {
-            return Ok(false);
-        }
+    Ok(Some(OwnedRuntime {
+        paths: paths.clone(),
+        pid: metadata.pid,
+        subject,
+        instance,
+        command: metadata.command.into(),
+        replacement_required: metadata.replacement_required,
+        applied_config_fingerprint: if metadata.replacement_required {
+            None
+        } else {
+            metadata.applied_config_fingerprint
+        },
+        desired_config_fingerprint: metadata.desired_config_fingerprint,
+    }))
+}
 
-        metadata.replacement_required = replacement_required;
-        metadata.applied_config_fingerprint = applied_config_fingerprint.map(str::to_owned);
-        if let Some(desired_config_fingerprint) = desired_config_fingerprint {
-            metadata.desired_config_fingerprint = Some(desired_config_fingerprint.to_owned());
-        } else if metadata.desired_config_fingerprint.is_none()
-            && let Some(applied_config_fingerprint) = applied_config_fingerprint
-        {
-            metadata.desired_config_fingerprint = Some(applied_config_fingerprint.to_owned());
-        }
-        let encoded = serde_json::to_string(&metadata)?;
-        fs::write_sensitive_file(&spec.metadata_path, &encoded)?;
+/// The subject and instance of the monitor `metadata` names, while it still runs the
+/// recorded runtime.
+fn owned_monitor(
+    paths: &PvPaths,
+    metadata_path: &Utf8Path,
+    metadata: &RuntimeMetadata,
+) -> Result<Option<(String, String)>, DaemonError> {
+    let Some(instance) = &metadata.monitor_instance else {
+        return Ok(None);
+    };
+    let subject = monitor_subject(paths, metadata_path)?;
+    let owned = monitor::live_runtime(paths, &subject)?
+        .is_some_and(|live| &live.instance == instance && live.runtime_pid == metadata.pid);
 
-        Ok(true)
-    }
-
-    /// The runtime recorded at `metadata_path`, if its monitor still runs it, whatever its
-    /// current spec.
-    pub fn adopt_recorded(
-        &self,
-        metadata_path: &Utf8Path,
-    ) -> Result<Option<OwnedRuntime>, DaemonError> {
-        let Some(metadata) = runtime_metadata_for_adoption(metadata_path)? else {
-            return Ok(None);
-        };
-
-        self.owned_runtime(metadata_path, metadata)
-    }
-
-    fn owned_runtime(
-        &self,
-        metadata_path: &Utf8Path,
-        metadata: RuntimeMetadata,
-    ) -> Result<Option<OwnedRuntime>, DaemonError> {
-        let Some((subject, instance)) = self.owned_monitor(metadata_path, &metadata)? else {
-            return Ok(None);
-        };
-
-        Ok(Some(OwnedRuntime {
-            paths: self.paths.clone(),
-            pid: metadata.pid,
-            subject,
-            instance,
-            command: metadata.command.into(),
-            replacement_required: metadata.replacement_required,
-            applied_config_fingerprint: if metadata.replacement_required {
-                None
-            } else {
-                metadata.applied_config_fingerprint
-            },
-            desired_config_fingerprint: metadata.desired_config_fingerprint,
-        }))
-    }
-
-    /// The subject and instance of the monitor `metadata` names, while it still runs the
-    /// recorded runtime.
-    fn owned_monitor(
-        &self,
-        metadata_path: &Utf8Path,
-        metadata: &RuntimeMetadata,
-    ) -> Result<Option<(String, String)>, DaemonError> {
-        let Some(instance) = &metadata.monitor_instance else {
-            return Ok(None);
-        };
-        let subject = monitor_subject(&self.paths, metadata_path)?;
-        let owned = monitor::live_runtime(&self.paths, &subject)?
-            .is_some_and(|live| &live.instance == instance && live.runtime_pid == metadata.pid);
-
-        Ok(owned.then(|| (subject, instance.clone())))
-    }
+    Ok(owned.then(|| (subject, instance.clone())))
 }
 
 impl ManagedProcess {
@@ -1367,9 +1350,9 @@ mod tests {
     use anyhow::Result;
     use state::testing::test_home;
 
-    use super::{ProcessSupervisor, RecordedConfigFingerprint, monitor_subject};
-    use crate::StopSignal;
+    use super::{RecordedConfigFingerprint, monitor_subject};
     use crate::monitor::{self, MonitorStart, MonitorStop};
+    use crate::{StopSignal, supervisor};
     #[tokio::test]
     async fn start_replaces_a_monitor_left_without_a_record() -> Result<()> {
         let (_tempdir, paths) = test_home()?;
@@ -1399,11 +1382,10 @@ mod tests {
             },
         )
         .await?;
-        let supervisor = ProcessSupervisor::new(paths.clone());
 
-        let process = supervisor.start(spec.clone()).await?;
+        let process = supervisor::start(&paths, spec.clone()).await?;
         let orphan_exited = wait_for_process_exit(orphan.runtime_pid).await;
-        let owned = supervisor.verify_ownership(&spec)?;
+        let owned = supervisor::verify_ownership(&paths, &spec)?;
         let replacement_pid = process.pid();
         process.stop(Duration::from_secs(5)).await?;
 
@@ -1419,17 +1401,20 @@ mod tests {
         let (_tempdir, paths) = test_home()?;
         state::fs::ensure_layout(&paths)?;
         pv_fake::install_monitor(&paths)?;
-        let supervisor = ProcessSupervisor::new(paths.clone());
         let spec = process_spec(&paths, "prior-proof", "/bin/sleep", vec!["60".to_string()]);
-        let process = supervisor.start(spec.clone()).await?;
-        assert!(supervisor.record_applied_config(&spec, "sha256:v1:applied")?);
+        let process = supervisor::start(&paths, spec.clone()).await?;
+        assert!(supervisor::record_applied_config(
+            &paths,
+            &spec,
+            "sha256:v1:applied"
+        )?);
 
         // The installed artifact changed: strict proof against the new spec fails, but the
         // live prior recording still proves the old applied fingerprint.
         let mut changed_spec = spec.clone();
         changed_spec.command = "/bin/changed-artifact".into();
         assert_eq!(
-            supervisor.recorded_config_fingerprint(&changed_spec)?,
+            supervisor::recorded_config_fingerprint(&paths, &changed_spec)?,
             Some(RecordedConfigFingerprint::Applied(
                 "sha256:v1:applied".to_owned()
             ))
@@ -1439,11 +1424,7 @@ mod tests {
         // record is intact.
         process.stop(Duration::from_secs(5)).await?;
         assert!(spec.metadata_path.exists());
-        assert!(
-            supervisor
-                .recorded_config_fingerprint(&changed_spec)?
-                .is_none()
-        );
+        assert!(supervisor::recorded_config_fingerprint(&paths, &changed_spec)?.is_none());
 
         Ok(())
     }

@@ -17,9 +17,7 @@ use daemon::gateway_config::{
     GatewayUpstream, render_gateway_config, render_gateway_project_config,
     render_php_worker_config, render_php_worker_project_config,
 };
-use daemon::{
-    ProcessSupervisor, ReadinessCheck, load_caddyfile, wait_for_readiness, wait_until_ready,
-};
+use daemon::{ReadinessCheck, load_caddyfile, supervisor, wait_for_readiness, wait_until_ready};
 use platform::GatewayListenerSource;
 use platform::clock::Limit;
 use pv_fake::{Persona, real_artifact_manifest_url};
@@ -125,9 +123,8 @@ async fn gateway_contract(paths: &PvPaths, executable: &Utf8Path) -> Result<()> 
     let identity = gateway_readiness_check(http_port, https_port, &paths.ca_certificate());
 
     validate_rendered_config(executable, &command, &config_path)?;
-    let process = ProcessSupervisor::new(paths.clone())
-        .start_gateway(gateway_process_spec(paths, &command), &listeners)
-        .await?;
+    let process =
+        supervisor::start_gateway(paths, gateway_process_spec(paths, &command), &listeners).await?;
     let serving = async {
         wait_until_ready(&endpoint, &READINESS).await?;
         wait_for_readiness(identity.clone(), &READINESS).await?;
@@ -191,14 +188,11 @@ async fn worker_contract(paths: &PvPaths, artifact_root: &Utf8Path, php_track: &
     let endpoint = paths.worker_admin_socket(&runtime_key);
 
     validate_rendered_config(&executable, &command, &config_path)?;
-    let process = ProcessSupervisor::new(paths.clone())
-        .start(worker_process_spec(
-            paths,
-            &worker,
-            &command,
-            artifact_root,
-        )?)
-        .await?;
+    let process = supervisor::start(
+        paths,
+        worker_process_spec(paths, &worker, &command, artifact_root)?,
+    )
+    .await?;
     let serving = async {
         wait_until_ready(&endpoint, &READINESS).await?;
         wait_for_readiness(worker_identity(port), &READINESS).await?;

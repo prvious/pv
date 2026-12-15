@@ -24,7 +24,7 @@ use super::mysql_tests::RecordingMysqlAdmin;
 use super::sql::{self, DatabaseAction, SqlEngine};
 use super::{ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, start_or_adopt_runtime};
 use crate::test_host::RuntimeGuard;
-use crate::{DaemonError, ProcessSupervisor};
+use crate::{DaemonError, supervisor};
 
 enum Artifact {
     Fake,
@@ -158,8 +158,7 @@ async fn postgres_forced_exit_keeps_recovery_records() -> Result<()> {
 
     run_contract(&paths, &adapter, context, async {
         let metadata = paths.resource_runtime_metadata("postgres", "18");
-        let postmaster = ProcessSupervisor::new(paths.clone())
-            .adopt_recorded(&metadata)?
+        let postmaster = supervisor::adopt_recorded(&paths, &metadata)?
             .context("Postgres ownership was not verified")?;
         postmaster.kill_and_wait_for_test(Duration::from_secs(2))?;
 
@@ -481,9 +480,8 @@ async fn start_wait_and_stop<Held>(
 ) -> Result<()> {
     let spec = adapter.build_process_spec(paths, context)?;
     let (log_path, metadata_path) = (spec.log_path.clone(), spec.metadata_path.clone());
-    let supervisor = ProcessSupervisor::new(paths.clone());
     let pending = start_or_adopt_runtime(
-        &supervisor,
+        paths,
         spec,
         adapter.stop_signal(),
         adapter.readiness(context)?,

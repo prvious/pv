@@ -17,7 +17,7 @@ use daemon::gateway_config::{
     GatewayUpstream, render_gateway_project_config, render_php_worker_project_config,
 };
 use daemon::{
-    CaddyAdminError, DaemonError, GatewayListenerHolder, ProcessSupervisor, ReconciliationPhaseLog,
+    CaddyAdminError, DaemonError, GatewayListenerHolder, ReconciliationPhaseLog, supervisor,
 };
 use insta::{Settings, allow_duplicates, assert_debug_snapshot};
 use platform::clock::{self, Limit, real};
@@ -1735,12 +1735,9 @@ async fn gateway_reconciliation_replaces_legacy_admin_off_process_before_admin_c
     let mut legacy_spec = gateway_process_spec(&paths, &CaddyCliCommand::caddy(&legacy_executable));
     legacy_spec.resource_name = "gateway".to_owned();
     legacy_spec.track = "core".to_owned();
-    let supervisor = ProcessSupervisor::new(paths.clone());
-    let legacy_process = supervisor.start(legacy_spec).await?;
+    let legacy_process = supervisor::start(&paths, legacy_spec).await?;
     assert!(
-        supervisor
-            .adopt_recorded(&paths.gateway_runtime_metadata(),)?
-            .is_some(),
+        supervisor::adopt_recorded(&paths, &paths.gateway_runtime_metadata(),)?.is_some(),
         "legacy fixture must be adoptable before reconciliation"
     );
 
@@ -1781,8 +1778,7 @@ async fn gateway_reconciliation_replaces_dead_gateway_process() -> Result<()> {
     let first_metadata = state::fs::read_to_string(&paths.gateway_runtime_metadata())?;
     let first_metadata_json: serde_json::Value = serde_json::from_str(&first_metadata)?;
     let first_gateway_pid = metadata_pid(&first_metadata_json)?;
-    let first_gateway = ProcessSupervisor::new(paths.clone())
-        .adopt_recorded(&paths.gateway_runtime_metadata())?
+    let first_gateway = supervisor::adopt_recorded(&paths, &paths.gateway_runtime_metadata())?
         .ok_or_else(|| anyhow::anyhow!("first Gateway was not adoptable"))?;
     assert_eq!(first_gateway.pid(), first_gateway_pid);
     first_gateway.stop(Duration::from_secs(1)).await?;
@@ -1805,8 +1801,7 @@ async fn gateway_reconciliation_replaces_a_gateway_whose_record_was_lost() -> Re
     let first_metadata_json: serde_json::Value = serde_json::from_str(&first_metadata)?;
     let first_gateway_pid = metadata_pid(&first_metadata_json)?;
     assert_eq!(
-        ProcessSupervisor::new(paths.clone())
-            .adopt_recorded(&paths.gateway_runtime_metadata())?
+        supervisor::adopt_recorded(&paths, &paths.gateway_runtime_metadata())?
             .context("gateway is not adoptable")?
             .pid(),
         first_gateway_pid
@@ -3700,9 +3695,7 @@ async fn stop_recorded_runtime_preserving_files(
     paths: &PvPaths,
     metadata_path: &Utf8Path,
 ) -> Result<()> {
-    let supervisor = ProcessSupervisor::new(paths.clone());
-    let runtime = supervisor
-        .adopt_recorded(metadata_path)?
+    let runtime = supervisor::adopt_recorded(paths, metadata_path)?
         .ok_or_else(|| anyhow::anyhow!("runtime at {metadata_path} was not adoptable"))?;
     runtime.stop(Duration::from_secs(1)).await?;
 
@@ -3821,7 +3814,6 @@ async fn targeted_reconciliation_reports_alive_unready_worker() -> Result<()> {
     let worker = plan.workers.first().context("expected worker")?;
     let command = CaddyCliCommand::frankenphp(frankenphp_release.join("bin/frankenphp"));
     let spec = worker_process_spec(&paths, worker, &command, &frankenphp_release)?;
-    let supervisor = ProcessSupervisor::new(paths.clone());
     let original_pid = gateway.worker_pid("8.4")?;
     pv_fake::write_gateway_control(
         &paths.worker_root_config("8.4"),
@@ -3840,13 +3832,13 @@ async fn targeted_reconciliation_reports_alive_unready_worker() -> Result<()> {
     })
     .await
     .context("worker listener stayed up")?;
-    assert!(supervisor.verify_ownership(&spec)?.is_some());
+    assert!(supervisor::verify_ownership(&paths, &spec)?.is_some());
     let result = reconcile_past(
         &RUNTIME_RELOAD_READINESS_TIMEOUT,
         gateway.reconcile_project(&project.id),
     )
     .await?;
-    let still_owned = supervisor.verify_ownership(&spec)?.is_some();
+    let still_owned = supervisor::verify_ownership(&paths, &spec)?.is_some();
     let still_unready = TcpStream::connect(("127.0.0.1", worker_port))
         .await
         .is_err();

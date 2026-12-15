@@ -11,9 +11,8 @@ use crate::gateway::{
 use crate::hooks::DaemonHooks;
 use crate::ipc::LocalStream;
 use crate::managed_resources::{
-    ManagedResourceUpdateReport, RuntimeCatalog,
-    reconcile_persisted_resource_track_for_projects_with_progress, reconcile_system_resources,
-    require_resource_restart_eligible, restart_running_resource,
+    ManagedResourceUpdateReport, RuntimeCatalog, reconcile_persisted_resource_track,
+    reconcile_system_resources, require_resource_restart_eligible, restart_running_resource,
     stop_undemanded_system_resource_runtimes, verify_system_resource_installations,
 };
 use crate::project_env::{
@@ -1540,7 +1539,7 @@ async fn complete_managed_resource_reconciliation_with_options(
 
     let resources_timer =
         phase_log.start(ReconciliationPhase::Resources, format!("{name}:{track}"));
-    let resources_result = reconcile_persisted_resource_track_for_projects_with_progress(
+    let resources_result = reconcile_persisted_resource_track(
         paths,
         name,
         track,
@@ -2495,7 +2494,7 @@ mod tests {
     use crate::managed_resources::MailpitRuntimeAdapter;
     use crate::test_host::{
         RuntimeGuard, link_project, read_dotenv, reconcile_installed_gateway,
-        test_gateway_listeners,
+        test_gateway_listeners, write_project_config,
     };
 
     use super::{
@@ -2524,7 +2523,7 @@ mod tests {
         ReconciliationScope,
     };
     use crate::structured_log::{ReconciliationPhase, ReconciliationPhaseLog};
-    use crate::{DaemonError, GatewayListenerHolder, ProcessSupervisor};
+    use crate::{DaemonError, GatewayListenerHolder, supervisor};
 
     const OFFLINE_TEST_MANIFEST_URL: &str = "https://127.0.0.1:9/manifest.json";
     const CADDY_TEST_TRACK: &str = "2";
@@ -2561,9 +2560,7 @@ mod tests {
         database.assign_port(PortRequest::php_worker("8.4", worker_port), |_port| true)?;
         drop(database);
         reconcile_installed_gateway(&paths, &gateway_listeners).await?;
-        let supervisor = ProcessSupervisor::new(paths.clone());
-        let worker = supervisor
-            .adopt_recorded(&paths.worker_runtime_metadata("8.4"))?
+        let worker = supervisor::adopt_recorded(&paths, &paths.worker_runtime_metadata("8.4"))?
             .ok_or_else(|| anyhow::anyhow!("worker not running after setup"))?;
         worker.stop(Duration::from_secs(1)).await?;
         write_fixture(&config_path, "php: [\n")?;
@@ -2576,7 +2573,7 @@ mod tests {
             &RuntimeCatalog::production()?,
         )
         .await;
-        let recovered = supervisor.adopt_recorded(&paths.worker_runtime_metadata("8.4"))?;
+        let recovered = supervisor::adopt_recorded(&paths, &paths.worker_runtime_metadata("8.4"))?;
         let worker_recovered = recovered.is_some();
         drop(recovered);
         let database = Database::open(&paths)?;
@@ -2585,9 +2582,7 @@ mod tests {
             .into_iter()
             .map(|job| job.status)
             .collect::<Vec<_>>();
-        let project_status = database
-            .project_env_observed_state(&project.id)?
-            .map(|state| state.status);
+        let project_status = env_status(&database, &project)?;
         assert!(
             matches!(result, Err(DaemonError::Config(ConfigError::Parse { .. }))),
             "unexpected Project failure: {result:?}"
@@ -2785,11 +2780,7 @@ mod tests {
         let statuses = |database: &Database| {
             projects
                 .iter()
-                .map(|project| {
-                    Ok(database
-                        .project_env_observed_state(&project.id)?
-                        .map(|state| state.status))
-                })
+                .map(|project| env_status(database, project))
                 .collect::<Result<Vec<_>, StateError>>()
         };
         ready_mailpit(&mut database)?;
@@ -3434,9 +3425,7 @@ mod tests {
                 assert_snapshot!(job.error.unwrap(), @r#"System reconciliation failed: Managed Resource default installs failed: php/frankenphp 8.5: php 8.5: Managed Resource command failed: HTTP request failed for `https://artifacts.example.test/php-8.5.0-pv1-any.tar.gz`: missing scripted archive; invalid-env: Project config error: malformed PV-managed .env block: start marker without end marker; late.test: Project application stopped after resource installation failed"#);
                 assert_eq!(read_dotenv(&env_project)?, malformed_env);
                 assert_eq!(
-                    Database::open(&paths)?
-                        .project_env_observed_state(&env_project.id)?
-                        .map(|state| state.status),
+                    env_status(&Database::open(&paths)?, &env_project)?,
                     Some(ProjectEnvObservedStatus::Failed)
                 );
             } else {
@@ -3565,30 +3554,23 @@ mod tests {
     async fn system_install_failure_preserves_unrelated_php_project_application()
     -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        let (tempdir, paths) = test_home()?;
+        let (tempdir, paths, mut caddy_guard) = RuntimeGuard::home()?;
         seed_cached_php_pair(&paths)?;
         seed_installed_caddy(&paths)?;
-        let mut caddy_guard = RuntimeGuard::new(&paths)?;
         let manifest = state::fs::read_to_string(&paths.downloads().join("manifest.json"))?;
+        let ready = link_project(
+            &paths,
+            &tempdir.path().join("ready"),
+            "ready.test",
+            "serve: false\nphp:\n  version: \"8.5\"\nenv:\n  APP_NAME: applied\n",
+        )?;
+        let failed = link_project(
+            &paths,
+            &tempdir.path().join("failed"),
+            "failed.test",
+            "serve: false\nmailpit:\n  version: \"1.0\"\n",
+        )?;
         let mut database = Database::open(&paths)?;
-        let mut projects = Vec::new();
-        for (name, config) in [
-            (
-                "ready",
-                "serve: false\nphp:\n  version: \"8.5\"\nenv:\n  APP_NAME: applied\n",
-            ),
-            ("failed", "serve: false\nmailpit:\n  version: \"1.0\"\n"),
-        ] {
-            let project_path = tempdir.path().join(name);
-            let config_path = project_path.join("pv.yml");
-            write_fixture(&config_path, config)?;
-            let linked = database.link_project(project_input(
-                &project_path,
-                &format!("{name}.test"),
-                None,
-            ))?;
-            projects.push(linked.project);
-        }
         database.record_managed_resource_track_desired(
             "mailpit",
             MAILPIT_TEST_TRACK,
@@ -3611,16 +3593,16 @@ mod tests {
         let message = installation_failure(result, "failed.test", "mailpit", MAILPIT_TEST_TRACK);
         assert_snapshot!(message, @r#"System reconciliation failed: Managed Resource default installs failed: mailpit 1.0: Managed Resource command failed: artifact manifest does not include Managed Resource `mailpit`; failed.test: Project application stopped after resource installation failed"#);
         let database = Database::open(&paths)?;
-        for (project, expected_status) in projects.iter().zip([
-            ProjectEnvObservedStatus::Rendered,
-            ProjectEnvObservedStatus::Failed,
-        ]) {
-            let state = database.project_env_observed_state(&project.id)?;
-            assert_eq!(state.map(|state| state.status), Some(expected_status));
-        }
-        assert_snapshot!(
-            state::fs::read_to_string(&projects[0].path.join(".env"))?,
-            @r"
+        assert_eq!(
+            env_status(&database, &ready)?,
+            Some(ProjectEnvObservedStatus::Rendered)
+        );
+        assert_eq!(
+            env_status(&database, &failed)?,
+            Some(ProjectEnvObservedStatus::Failed)
+        );
+        assert!(!failed.path.join(".env").exists());
+        assert_snapshot!(read_dotenv(&ready)?, @r"
         # >>> PV MANAGED
         APP_NAME=applied
         # <<< PV MANAGED
@@ -3648,103 +3630,81 @@ mod tests {
             ScriptedClient::serving(manifest, []),
         )?
         .with_adapter(MailpitRuntimeAdapter);
-        let project_path = tempdir.path().join("project");
-        let config_path = project_path.join("pv.yml");
         let config =
             "serve: false\nmailpit:\n  version: \"1.0\"\n  env:\n    MAIL_PORT: \"${smtp_port}\"\n";
-        write_fixture(&config_path, config)?;
-        let mut database = Database::open(&paths)?;
-        let linked = database.link_project(project_input(&project_path, "project.test", None))?;
-        let [smtp_port, _] = seed_mailpit_ports(&mut database, MAILPIT_TEST_TRACK)?;
+        let project = link_project(
+            &paths,
+            &tempdir.path().join("project"),
+            "project.test",
+            config,
+        )?;
+        let [smtp_port, _] = seed_mailpit_ports(&mut Database::open(&paths)?, MAILPIT_TEST_TRACK)?;
         let smtp_address = SocketAddr::from((Ipv4Addr::LOCALHOST, smtp_port));
-        drop(database);
-        reconcile_project_env(&paths, &linked.project.id, &catalog).await?;
-        let verification = async {
-            let previous_env = state::fs::read_to_string(&project_path.join(".env"))?;
-            let previous_metadata = state::fs::read_to_string(
-                &paths.resource_runtime_metadata("mailpit", MAILPIT_TEST_TRACK),
-            )?;
-            let ready_path = tempdir.path().join("ready");
-            let ready_config = ready_path.join("pv.yml");
-            write_fixture(
-                &ready_config,
-                "serve: false\nenv:\n  APP_NAME: independent\n",
-            )?;
-            Database::open(&paths)?.link_project(project_input(&ready_path, "ready.test", None))?;
-            write_fixture(&config_path, &config.replace("1.0", "1.1"))?;
-            let result = reconcile_system(
-                &paths,
-                &gateway_listeners,
-                &catalog,
-                "system-replacement-failure-test",
-            )
-            .await;
-            let database = Database::open(&paths)?;
-            let resources = database.project_managed_resources(&linked.project.id)?;
-            let snapshot = (
-                resources
-                    .into_iter()
-                    .map(|resource| (resource.resource_name, resource.track))
-                    .collect::<Vec<_>>(),
-                database
-                    .managed_resource_track("mailpit", MAILPIT_TEST_TRACK)?
-                    .usage_count,
-                database.managed_resource_tracks()?.iter().all(|track| {
-                    track.resource_name != "mailpit"
-                        || track.track != "1.1"
-                        || track.current_artifact_path.is_none()
-                }),
-                state::fs::read_to_string(&project_path.join(".env"))? == previous_env,
-                ProcessSupervisor::new(paths.clone()).subject_runtime_is_live(
-                    &paths.resource_runtime_metadata("mailpit", MAILPIT_TEST_TRACK),
-                )?,
-                state::fs::read_to_string(
-                    &paths.resource_runtime_metadata("mailpit", MAILPIT_TEST_TRACK),
-                )
-                .ok()
-                .as_deref()
-                    == Some(&previous_metadata),
-                TcpStream::connect(smtp_address).is_ok(),
-                database
-                    .project_env_observed_state(&linked.project.id)?
-                    .map(|state| state.status),
-                state::fs::read_to_string(&ready_path.join(".env"))?,
-            );
-            Ok::<_, anyhow::Error>((result, snapshot))
-        }
+        reconcile_project_env(&paths, &project.id, &catalog).await?;
+        let previous_env = read_dotenv(&project)?;
+        let metadata = paths.resource_runtime_metadata("mailpit", MAILPIT_TEST_TRACK);
+        let previous_metadata = state::fs::read_to_string(&metadata)?;
+        let ready = link_project(
+            &paths,
+            &tempdir.path().join("ready"),
+            "ready.test",
+            "serve: false\nenv:\n  APP_NAME: independent\n",
+        )?;
+        write_project_config(&project, &config.replace("1.0", "1.1"))?;
+        let result = reconcile_system(
+            &paths,
+            &gateway_listeners,
+            &catalog,
+            "system-replacement-failure-test",
+        )
         .await;
-        Database::open(&paths)?.replace_project_managed_resources(&linked.project.id, &[])?;
-        let (result, snapshot) = verification?;
         let message = installation_failure(result, "project.test", "mailpit", "1.1");
         assert_snapshot!(message, @r#"System reconciliation failed: Managed Resource default installs failed: mailpit 1.1: Managed Resource command failed: HTTP request failed for `https://artifacts.example.test/mailpit-1.1.0-pv1-any.tar.gz`: missing scripted archive; project.test: Project application stopped after resource installation failed"#);
-        assert_debug_snapshot!(snapshot, @r##"
-        (
-            [
-                (
-                    "mailpit",
-                    "1.0",
-                ),
-            ],
-            1,
-            true,
-            true,
-            true,
-            true,
-            true,
-            Some(
-                Failed,
-            ),
-            "# >>> PV MANAGED\nAPP_NAME=independent\n# <<< PV MANAGED\n",
-        )
-        "##);
-        caddy_guard.cleanup().await?;
-        assert!(
-            !paths
-                .resource_runtime_metadata("mailpit", MAILPIT_TEST_TRACK)
-                .exists()
+        let mut database = Database::open(&paths)?;
+        let resources = database.project_managed_resources(&project.id)?;
+        let [resource] = resources.as_slice() else {
+            panic!("expected only Mailpit, got {resources:?}")
+        };
+        assert_eq!(resource.resource_name, "mailpit");
+        assert_eq!(resource.track, MAILPIT_TEST_TRACK);
+        assert_eq!(
+            database
+                .managed_resource_track("mailpit", MAILPIT_TEST_TRACK)?
+                .usage_count,
+            1
         );
+        assert!(database.managed_resource_tracks()?.iter().all(|track| {
+            track.resource_name != "mailpit"
+                || track.track != "1.1"
+                || track.current_artifact_path.is_none()
+        }));
+        assert_eq!(read_dotenv(&project)?, previous_env);
+        assert!(supervisor::subject_runtime_is_live(&paths, &metadata)?);
+        assert_eq!(state::fs::read_to_string(&metadata)?, previous_metadata);
+        TcpStream::connect(smtp_address)?;
+        assert_eq!(
+            env_status(&database, &project)?,
+            Some(ProjectEnvObservedStatus::Failed)
+        );
+        assert_snapshot!(read_dotenv(&ready)?, @r"
+        # >>> PV MANAGED
+        APP_NAME=independent
+        # <<< PV MANAGED
+        ");
+        database.replace_project_managed_resources(&project.id, &[])?;
+        caddy_guard.cleanup().await?;
+        assert!(!metadata.exists());
         assert!(TcpStream::connect(smtp_address).is_err());
         Ok(())
+    }
+
+    fn env_status(
+        database: &Database,
+        project: &ProjectRecord,
+    ) -> Result<Option<ProjectEnvObservedStatus>, StateError> {
+        Ok(database
+            .project_env_observed_state(&project.id)?
+            .map(|state| state.status))
     }
 
     fn assert_php_application(
@@ -3768,10 +3728,7 @@ mod tests {
             "phases were {events:?}"
         );
         let database = Database::open(paths)?;
-        let status = database
-            .project_env_observed_state(&project.id)?
-            .unwrap()
-            .status;
+        let status = env_status(&database, project)?.unwrap();
         if failed {
             assert_eq!(status, ProjectEnvObservedStatus::Failed);
             assert!(!state::fs::path_exists(&project.path.join(".env")));
@@ -3887,28 +3844,23 @@ mod tests {
                 let message = installation_failure(result, "project.test", "mailpit", "1.1");
                 assert_snapshot!(message, @r#"System reconciliation failed: Managed Resource default installs failed: mailpit 1.1: installation is still pending; project.test: Project application stopped after resource installation failed"#);
                 assert_eq!(
-                    database
-                        .project_env_observed_state(&project.id)?
-                        .map(|state| state.status),
+                    env_status(&database, &project)?,
                     Some(ProjectEnvObservedStatus::Failed)
                 );
                 assert!(!state::fs::path_exists(&project.path.join(".env")));
-                caddy_guard.cleanup().await?;
-                continue;
-            }
-            result?;
-            assert_eq!(
-                database
-                    .project_env_observed_state(&project.id)?
-                    .map(|state| state.status),
-                Some(ProjectEnvObservedStatus::Rendered)
-            );
-            let env = read_dotenv(&project)?;
-            assert_snapshot!(env, @r"
+            } else {
+                result?;
+                assert_eq!(
+                    env_status(&database, &project)?,
+                    Some(ProjectEnvObservedStatus::Rendered)
+                );
+                let env = read_dotenv(&project)?;
+                assert_snapshot!(env, @r"
             # >>> PV MANAGED
             APP_NAME=current
             # <<< PV MANAGED
             ");
+            }
             caddy_guard.cleanup().await?;
         }
         Ok(())
@@ -6154,13 +6106,13 @@ mod tests {
 
     /// Stops the seeded Gateway through its monitor and removes its record.
     async fn stop_seeded_caddy(paths: &PvPaths) -> anyhow::Result<()> {
-        ProcessSupervisor::new(paths.clone())
-            .stop_subject(
-                &paths.gateway_runtime_metadata(),
-                crate::StopSignal::Terminate,
-                Duration::from_secs(1),
-            )
-            .await?;
+        supervisor::stop_subject(
+            paths,
+            &paths.gateway_runtime_metadata(),
+            crate::StopSignal::Terminate,
+            Duration::from_secs(1),
+        )
+        .await?;
         state::fs::remove_file_if_exists(&paths.gateway_runtime_metadata())?;
 
         Ok(())

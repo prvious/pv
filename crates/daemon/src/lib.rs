@@ -18,7 +18,7 @@ mod reconciliation;
 mod runtime_stop;
 mod server;
 mod structured_log;
-mod supervisor;
+pub mod supervisor;
 #[cfg(test)]
 #[path = "../tests/it/host.rs"]
 mod test_host;
@@ -75,8 +75,8 @@ pub use runtime_stop::{
 };
 pub use structured_log::ReconciliationPhaseLog;
 pub use supervisor::{
-    ManagedProcess, OwnedRuntime, ProcessSpec, ProcessSupervisor, READINESS_PROBE_TIMEOUT,
-    ReadinessCheck, StopSignal, wait_for_readiness,
+    ManagedProcess, OwnedRuntime, ProcessSpec, READINESS_PROBE_TIMEOUT, ReadinessCheck, StopSignal,
+    wait_for_readiness,
 };
 pub use worktrees::hook_approval_folder;
 

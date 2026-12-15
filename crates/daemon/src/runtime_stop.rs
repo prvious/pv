@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use state::{MonitorReservation, PvPaths, StateError, fs};
 
 use crate::supervisor::{PostgresLock, monitor_subject, read_postgres_lock};
-use crate::{DaemonError, ProcessSupervisor, monitor};
+use crate::{DaemonError, monitor, supervisor};
 
 /// How long the previous daemon gets to exit after PV unloads its LaunchAgent.
 pub const DAEMON_EXIT_GRACE: Limit = Limit::new("daemon exit", Duration::from_secs(10));
@@ -178,12 +178,11 @@ pub async fn stop_recorded_runtimes(paths: PvPaths) -> Result<(), DaemonError> {
     require_directory(paths.run())?;
     let _jobs_lock = state::JobsLock::acquire(&paths)?;
     let records = runtime_records(&paths)?;
-    let supervisor = ProcessSupervisor::new(paths.clone());
     let mut failures = Vec::new();
     let mut stopped_subjects = BTreeSet::new();
     // A published monitor record is enough even when the runtime metadata was never written.
     for subject in monitor::recorded_monitor_subjects(&paths)? {
-        match supervisor.stop_monitored_for_shutdown(&subject).await {
+        match supervisor::stop_monitored_for_shutdown(&paths, &subject).await {
             Ok(true) => {
                 stopped_subjects.insert(subject);
             }
@@ -196,7 +195,6 @@ pub async fn stop_recorded_runtimes(paths: PvPaths) -> Result<(), DaemonError> {
         let subject = monitor_subject(&paths, &metadata_path)?;
         if let Err(error) = remove_record_without_monitor(
             &paths,
-            &supervisor,
             &metadata_path,
             &subject,
             stopped_subjects.contains(&subject),
@@ -250,13 +248,12 @@ async fn stop_recorded_gateway(paths: PvPaths) -> Result<(), DaemonError> {
     }
     let metadata_path = paths.gateway_runtime_metadata();
     let subject = monitor_subject(&paths, &metadata_path)?;
-    let supervisor = ProcessSupervisor::new(paths.clone());
     // A monitor that is still starting holds the listeners and its reservation before it publishes
     // the record a stop needs, so stop until no monitor holds the reservation.
     let deadline = Deadline::after(&GATEWAY_MONITOR_START);
     let mut stop_proven = false;
     loop {
-        stop_proven |= supervisor.stop_monitored_for_shutdown(&subject).await?;
+        stop_proven |= supervisor::stop_monitored_for_shutdown(&paths, &subject).await?;
         match MonitorReservation::acquire(&paths, &subject) {
             Ok(_reservation) => break,
             Err(StateError::CoordinationLockHeld { .. }) if !deadline.is_expired() => {
@@ -266,12 +263,11 @@ async fn stop_recorded_gateway(paths: PvPaths) -> Result<(), DaemonError> {
         }
     }
 
-    remove_record_without_monitor(&paths, &supervisor, &metadata_path, &subject, stop_proven)
+    remove_record_without_monitor(&paths, &metadata_path, &subject, stop_proven)
 }
 
 fn remove_record_without_monitor(
     paths: &PvPaths,
-    supervisor: &ProcessSupervisor,
     metadata_path: &Utf8Path,
     subject: &str,
     stop_proven: bool,
@@ -285,7 +281,7 @@ fn remove_record_without_monitor(
         return Ok(());
     }
     if !stop_proven {
-        supervisor.require_no_unmonitored_runtime(metadata_path, subject)?;
+        supervisor::require_no_unmonitored_runtime(paths, metadata_path, subject)?;
     }
     Ok(fs::remove_file_if_exists(metadata_path)?)
 }

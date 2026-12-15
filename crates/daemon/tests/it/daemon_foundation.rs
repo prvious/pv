@@ -558,10 +558,9 @@ async fn runtime_health_scanning_waits_for_startup_completion() -> Result<()> {
     let operation_result = async {
         wait_for_succeeded_job_scope(&paths, "system").await?;
         clock::poll(Duration::from_millis(100)).await;
-        let supervisor = daemon::ProcessSupervisor::new(paths.clone());
-        let gateway = supervisor
-            .adopt_recorded(&paths.gateway_runtime_metadata())?
-            .ok_or_else(|| anyhow!("Gateway was not running after startup"))?;
+        let gateway =
+            daemon::supervisor::adopt_recorded(&paths, &paths.gateway_runtime_metadata())?
+                .ok_or_else(|| anyhow!("Gateway was not running after startup"))?;
         let gateway_pid = gateway.pid();
         gateway.stop(Duration::from_secs(1)).await?;
 
@@ -574,9 +573,9 @@ async fn runtime_health_scanning_waits_for_startup_completion() -> Result<()> {
             .advance_when_waiting(&daemon::RUNTIME_HEALTH_SCAN)
             .await?;
         wait_for_succeeded_job_scope(&paths, "resource:caddy:2").await?;
-        let recovered_gateway = supervisor
-            .adopt_recorded(&paths.gateway_runtime_metadata())?
-            .ok_or_else(|| anyhow!("health recovery did not restart the Gateway"))?;
+        let recovered_gateway =
+            daemon::supervisor::adopt_recorded(&paths, &paths.gateway_runtime_metadata())?
+                .ok_or_else(|| anyhow!("health recovery did not restart the Gateway"))?;
         let (http_port, _https_port) = host.gateway_listeners.ports();
         daemon::wait_for_readiness(
             daemon::ReadinessCheck::Http {
@@ -621,9 +620,7 @@ async fn daemon_shutdown_joins_health_triggered_worker_recovery() -> Result<()> 
     wait_for_succeeded_job_scope(&paths, "system").await?;
     wait_for_seeded_worker(&paths, "8.4", worker_port).await?;
     let (worker_fake, release_validation) = install_worker_validation_barrier(&paths)?;
-    let supervisor = daemon::ProcessSupervisor::new(paths.clone());
-    let worker = supervisor
-        .adopt_recorded(&paths.worker_runtime_metadata("8.4"))?
+    let worker = daemon::supervisor::adopt_recorded(&paths, &paths.worker_runtime_metadata("8.4"))?
         .ok_or_else(|| anyhow!("worker was not running before health recovery"))?;
     worker.stop(Duration::from_secs(1)).await?;
     state::fs::remove_file_if_exists(&paths.worker_runtime_metadata("8.4"))?;
@@ -854,9 +851,7 @@ async fn startup_replaces_a_gateway_started_without_inherited_listeners() -> Res
     let mut gateway_guard = SeededGatewayGuard::new(&paths)?;
 
     let result = async {
-        daemon::ProcessSupervisor::new(paths.clone())
-            .start(old_spec)
-            .await?;
+        daemon::supervisor::start(&paths, old_spec).await?;
         gateway_guard.start(host).await?;
         wait_for_succeeded_job_id(&paths, "job_000001").await?;
         Ok::<_, anyhow::Error>(())
@@ -1238,8 +1233,9 @@ async fn update_job_refreshes_manifest_without_installed_tracks_and_persists_suc
         daemon::run_job_blocking(client_paths, "update", "system")
     })
     .await??;
-    let supervisor = daemon::ProcessSupervisor::new(paths.clone());
-    if let Some(gateway) = supervisor.adopt_recorded(&paths.gateway_runtime_metadata())? {
+    if let Some(gateway) =
+        daemon::supervisor::adopt_recorded(&paths, &paths.gateway_runtime_metadata())?
+    {
         gateway.stop(Duration::from_secs(1)).await?;
     }
     daemon.shutdown().await?;
@@ -1459,11 +1455,10 @@ fn fake_ran_after_hold(fake: &InstalledFake) -> Result<bool> {
 /// Waits until the seeded worker is adoptable and serving `port`, and returns its PID, which must
 /// not change while it becomes ready.
 async fn wait_for_seeded_worker(paths: &PvPaths, php_track: &str, port: u16) -> Result<u32> {
-    let supervisor = daemon::ProcessSupervisor::new(paths.clone());
-    let recorded_pid = supervisor
-        .adopt_recorded(&paths.worker_runtime_metadata(php_track))?
-        .ok_or_else(|| anyhow!("seeded FrankenPHP runtime was not adoptable"))?
-        .pid();
+    let recorded_pid =
+        daemon::supervisor::adopt_recorded(paths, &paths.worker_runtime_metadata(php_track))?
+            .ok_or_else(|| anyhow!("seeded FrankenPHP runtime was not adoptable"))?
+            .pid();
     daemon::wait_for_readiness(
         daemon::ReadinessCheck::Tcp {
             host: Ipv4Addr::LOCALHOST.to_string(),
@@ -1472,10 +1467,10 @@ async fn wait_for_seeded_worker(paths: &PvPaths, php_track: &str, port: u16) -> 
         &RUNTIME_READINESS,
     )
     .await?;
-    let published_pid = supervisor
-        .adopt_recorded(&paths.worker_runtime_metadata(php_track))?
-        .ok_or_else(|| anyhow!("seeded FrankenPHP runtime was not adoptable after readiness"))?
-        .pid();
+    let published_pid =
+        daemon::supervisor::adopt_recorded(paths, &paths.worker_runtime_metadata(php_track))?
+            .ok_or_else(|| anyhow!("seeded FrankenPHP runtime was not adoptable after readiness"))?
+            .pid();
     if published_pid != recorded_pid {
         return Err(anyhow!(
             "seeded FrankenPHP runtime changed during publication from PID {recorded_pid} to {published_pid}"
@@ -1806,10 +1801,9 @@ async fn daemon_health_automatically_recovers_killed_worker_with_invalid_project
     gateway_guard.start(host.clone()).await?;
     wait_for_succeeded_job_scope(&paths, "system").await?;
     gateway_guard.shutdown_daemon().await?;
-    let supervisor = daemon::ProcessSupervisor::new(paths.clone());
-    let initial_worker = supervisor
-        .adopt_recorded(&paths.worker_runtime_metadata("8.4"))?
-        .ok_or_else(|| anyhow!("worker was not running before health recovery"))?;
+    let initial_worker =
+        daemon::supervisor::adopt_recorded(&paths, &paths.worker_runtime_metadata("8.4"))?
+            .ok_or_else(|| anyhow!("worker was not running before health recovery"))?;
     let initial_worker_pid = initial_worker.pid();
     write_fixture(&config_path, "php: [\n")?;
 

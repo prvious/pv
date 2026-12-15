@@ -48,7 +48,7 @@ use crate::supervisor::{
 };
 use crate::{
     CaddyAdminError, CaddyAdminOperation, DaemonError, GatewayListenerHolder, ProcessSpec,
-    ProcessSupervisor, ReadinessCheck, StopSignal, load_caddyfile, wait_until_ready,
+    ReadinessCheck, StopSignal, load_caddyfile, supervisor, wait_until_ready,
 };
 
 const PHP_INI_ENVIRONMENT_KEYS: [&str; 2] = ["PHPRC", "PHP_INI_SCAN_DIR"];
@@ -234,14 +234,8 @@ pub async fn reconcile_project_gateway_runtimes(
     else {
         return Ok(ProjectGatewayReconciliationOutcome::PromoteSystem);
     };
-    let supervisor = ProcessSupervisor::new(paths.clone());
-    let Some(target_active_impact) = verified_active_project_gateway_impact(
-        paths,
-        &supervisor,
-        &gateway_command,
-        &targeted,
-        project_id,
-    )?
+    let Some(target_active_impact) =
+        verified_active_project_gateway_impact(paths, &gateway_command, &targeted, project_id)?
     else {
         return Ok(ProjectGatewayReconciliationOutcome::PromoteSystem);
     };
@@ -272,13 +266,8 @@ pub async fn reconcile_project_gateway_runtimes(
     if !complete_targeted_runtime_plan(paths, project_id, &mut targeted)? {
         return Ok(ProjectGatewayReconciliationOutcome::PromoteSystem);
     }
-    let Some(active_impact) = verified_active_project_gateway_impact(
-        paths,
-        &supervisor,
-        &gateway_command,
-        &targeted,
-        project_id,
-    )?
+    let Some(active_impact) =
+        verified_active_project_gateway_impact(paths, &gateway_command, &targeted, project_id)?
     else {
         return Ok(ProjectGatewayReconciliationOutcome::PromoteSystem);
     };
@@ -366,9 +355,7 @@ pub async fn reconcile_project_gateway_runtimes(
             )
             .await?;
         } else {
-            if let Err(error) =
-                stop_worker_if_undemanded(paths, &supervisor, previous_runtime_key).await
-            {
+            if let Err(error) = stop_worker_if_undemanded(paths, previous_runtime_key).await {
                 return Err(record_primary_error(
                     paths,
                     RuntimeSubject::php_worker(previous_runtime_key),
@@ -453,9 +440,8 @@ pub async fn reconcile_gateway_runtimes(
     };
 
     let worker_timer = phase_log.start(ReconciliationPhase::Workers, "php_workers");
-    let supervisor = ProcessSupervisor::new(paths.clone());
     let previous_gateway = match verified_recorded_applied_runtime_config(
-        &supervisor,
+        paths,
         &gateway_process_spec(paths, &gateway_command),
         &paths.gateway_root_config(),
         &paths.gateway_projects_config_dir(),
@@ -506,14 +492,7 @@ pub async fn reconcile_gateway_runtimes(
                 continue;
             }
         };
-        match moved_project_fragments(
-            paths,
-            &supervisor,
-            &plan,
-            worker,
-            &runtime,
-            previous_gateway.as_ref(),
-        ) {
+        match moved_project_fragments(paths, &plan, worker, &runtime, previous_gateway.as_ref()) {
             Ok(moved) => {
                 if !moved.is_empty() {
                     moved_workers.push(worker);
@@ -593,7 +572,7 @@ pub async fn reconcile_gateway_runtimes(
             cleanup_failures.push((worker.runtime_key.clone(), error));
         }
     }
-    cleanup_failures.extend(stop_stale_worker_runtimes(paths, &supervisor, &plan).await?);
+    cleanup_failures.extend(stop_stale_worker_runtimes(paths, &plan).await?);
     cleanup_timer.finish(
         PhaseOutcome::from_succeeded(cleanup_failures.is_empty()),
         &[],
@@ -629,7 +608,6 @@ async fn recover_previous_gateway(
     plan: Option<&RuntimePlan>,
     snapshot: Option<&ActiveRuntimeConfigSnapshot>,
 ) -> Result<(), DaemonError> {
-    let supervisor = ProcessSupervisor::new(paths.clone());
     let gateway_spec = gateway_process_spec(paths, gateway_command);
     let Some(snapshot) = snapshot else {
         // Prior bytes are unprovable: only a previously recorded Gateway that is now
@@ -639,13 +617,10 @@ async fn recover_previous_gateway(
         let Some(plan) = plan else {
             return Ok(());
         };
-        if supervisor
-            .recorded_config_fingerprint(&gateway_spec)?
-            .is_none()
-        {
+        if supervisor::recorded_config_fingerprint(paths, &gateway_spec)?.is_none() {
             return Ok(());
         }
-        match supervisor.verify_ownership(&gateway_spec) {
+        match supervisor::verify_ownership(paths, &gateway_spec) {
             Ok(None) => {
                 return reconcile_planned_gateway(paths, listeners, plan, gateway_command, None)
                     .await;
@@ -656,7 +631,7 @@ async fn recover_previous_gateway(
     let mut fragments = snapshot.fragments.clone();
     // Leave a live Gateway on its previous config. A fresh start must not serve
     // a retired site simply because it was part of the last applied snapshot.
-    if !fragments.is_empty() && supervisor.verify_ownership(&gateway_spec)?.is_none() {
+    if !fragments.is_empty() && supervisor::verify_ownership(paths, &gateway_spec)?.is_none() {
         let mut database = Database::open(paths)?;
         for project in database.projects()? {
             let file_name = project_config_file_name(&project.id);
@@ -754,7 +729,6 @@ fn php_restart_pair(
 
 /// Select the track's live, PV-owned workers even when current Project config is invalid.
 fn php_restart_worker_keys(paths: &PvPaths, track: &str) -> Result<Vec<String>, DaemonError> {
-    let supervisor = ProcessSupervisor::new(paths.clone());
     let mut running = Vec::new();
     for runtime_key in runtime_worker_tracks(paths)? {
         let worker_track = runtime_key
@@ -762,7 +736,7 @@ fn php_restart_worker_keys(paths: &PvPaths, track: &str) -> Result<Vec<String>, 
             .map_or(runtime_key.as_str(), |(track, _)| track);
         if worker_track == track
             && let Some(worker) =
-                supervisor.adopt_recorded(&paths.worker_runtime_metadata(&runtime_key))?
+                supervisor::adopt_recorded(paths, &paths.worker_runtime_metadata(&runtime_key))?
         {
             if worker.has_unapplied_config_change() {
                 return Err(DaemonError::PhpWorkerConfigNotApplied {
@@ -805,7 +779,6 @@ pub(crate) async fn restart_running_php_workers(
         "warning: Requests to Projects on PHP track {track} may receive a 502 Bad Gateway while their workers restart."
     )).await;
 
-    let supervisor = ProcessSupervisor::new(paths.clone());
     let mut failures = Vec::new();
     for runtime_key in keys {
         progress
@@ -813,7 +786,7 @@ pub(crate) async fn restart_running_php_workers(
                 "Restarting PHP worker {runtime_key} and waiting for readiness"
             ))
             .await;
-        if let Err(source) = restart_php_worker(paths, &supervisor, &runtime_key, &runtime).await {
+        if let Err(source) = restart_php_worker(paths, &runtime_key, &runtime).await {
             let error = DaemonError::PhpWorkerRestartFailed {
                 log: paths.worker_log(&runtime_key),
                 runtime_key: runtime_key.clone(),
@@ -838,7 +811,6 @@ pub(crate) async fn restart_running_php_workers(
 
 async fn restart_php_worker(
     paths: &PvPaths,
-    supervisor: &ProcessSupervisor,
     runtime_key: &str,
     runtime: &InstalledFrankenphpRuntime,
 ) -> Result<(), DaemonError> {
@@ -859,7 +831,6 @@ async fn restart_php_worker(
     let fingerprint = runtime_config_fingerprint(&config.root, &config.fragments);
     start_runtime(
         paths,
-        supervisor,
         &spec,
         &worker_readiness_plan(paths, &worker),
         &fingerprint,
@@ -1574,14 +1545,13 @@ fn skipped_project_gateway_outcome(
 
 fn verified_active_project_gateway_impact(
     paths: &PvPaths,
-    supervisor: &ProcessSupervisor,
     gateway_command: &CaddyCliCommand,
     targeted: &TargetedRuntimePlan,
     project_id: &str,
 ) -> Result<Option<ActiveProjectGatewayImpact>, DaemonError> {
     let file_name = project_config_file_name(project_id);
     let Some(snapshot) = verified_active_runtime_config(
-        supervisor,
+        paths,
         &gateway_process_spec(paths, gateway_command),
         &paths.gateway_root_config(),
         &paths.gateway_projects_config_dir(),
@@ -1608,7 +1578,7 @@ fn verified_active_project_gateway_impact(
             };
             worker
         };
-        let Some(snapshot) = verified_active_worker_config(paths, supervisor, &worker)? else {
+        let Some(snapshot) = verified_active_worker_config(paths, &worker)? else {
             return Ok(None);
         };
         if snapshot.fragments.contains_key(&file_name) {
@@ -1644,7 +1614,7 @@ fn verified_active_project_gateway_impact(
         if worker.projects.iter().any(|project| !project.render_config)
             && !worker_fragments.contains_key(current_runtime_key)
         {
-            let Some(snapshot) = verified_active_worker_config(paths, supervisor, worker)? else {
+            let Some(snapshot) = verified_active_worker_config(paths, worker)? else {
                 return Ok(None);
             };
             worker_fragments.insert(current_runtime_key.to_owned(), snapshot.fragments);
@@ -1728,7 +1698,6 @@ fn assigned_worker_port(
 
 fn verified_active_worker_config(
     paths: &PvPaths,
-    supervisor: &ProcessSupervisor,
     worker: &PhpWorkerRuntimePlan,
 ) -> Result<Option<ActiveRuntimeConfigSnapshot>, DaemonError> {
     let spec =
@@ -1747,7 +1716,7 @@ fn verified_active_worker_config(
     };
 
     verified_active_runtime_config(
-        supervisor,
+        paths,
         &spec,
         &paths.worker_root_config(&worker.runtime_key),
         &paths.worker_projects_config_dir(&worker.runtime_key),
@@ -1755,12 +1724,12 @@ fn verified_active_worker_config(
 }
 
 fn verified_active_runtime_config(
-    supervisor: &ProcessSupervisor,
+    paths: &PvPaths,
     spec: &ProcessSpec,
     root_path: &Utf8Path,
     fragments_directory: &Utf8Path,
 ) -> Result<Option<ActiveRuntimeConfigSnapshot>, DaemonError> {
-    let Some(runtime) = supervisor.verify_ownership(spec)? else {
+    let Some(runtime) = supervisor::verify_ownership(paths, spec)? else {
         return Ok(None);
     };
     let Some(recorded_fingerprint) = runtime.applied_config_fingerprint() else {
@@ -1773,13 +1742,13 @@ fn verified_active_runtime_config(
 }
 
 fn verified_recorded_applied_runtime_config(
-    supervisor: &ProcessSupervisor,
+    paths: &PvPaths,
     spec: &ProcessSpec,
     root_path: &Utf8Path,
     fragments_directory: &Utf8Path,
 ) -> Result<Option<ActiveRuntimeConfigSnapshot>, DaemonError> {
     let Some(RecordedConfigFingerprint::Applied(recorded_fingerprint)) =
-        supervisor.recorded_config_fingerprint(spec)?
+        supervisor::recorded_config_fingerprint(paths, spec)?
     else {
         return Ok(None);
     };
@@ -2243,7 +2212,6 @@ fn render_config_tree(
 /// the site working where it was. A renamed Project keeps nothing, so no hostname is defined twice.
 fn moved_project_fragments(
     paths: &PvPaths,
-    supervisor: &ProcessSupervisor,
     plan: &RuntimePlan,
     worker: &PhpWorkerRuntimePlan,
     runtime: &InstalledFrankenphpRuntime,
@@ -2251,7 +2219,7 @@ fn moved_project_fragments(
 ) -> Result<ProjectFragments, DaemonError> {
     let spec = worker_process_spec(paths, worker, &runtime.command, &runtime.artifact_root)?;
     let Some(snapshot) = verified_recorded_applied_runtime_config(
-        supervisor,
+        paths,
         &spec,
         &spec.config_path,
         &paths.worker_projects_config_dir(&worker.runtime_key),
@@ -2408,15 +2376,14 @@ impl Drop for CandidateConfigDirGuard {
 }
 
 async fn reconcile_unchanged_runtime(
-    supervisor: &ProcessSupervisor,
+    paths: &PvPaths,
     spec: &ProcessSpec,
     readiness: &RuntimeReadinessPlan,
     desired: &DesiredRuntimeConfigTree,
 ) -> Result<bool, DaemonError> {
     let config_path = &spec.config_path;
     let matching_runtime = || {
-        supervisor
-            .verify_ownership(spec)
+        supervisor::verify_ownership(paths, spec)
             .ok()
             .flatten()
             .filter(|runtime| {
@@ -2455,7 +2422,7 @@ async fn reconcile_unchanged_runtime(
 
     Ok(runtime.has_applied_desired_config()
         || matches!(
-            supervisor.record_applied_config(spec, &desired.fingerprint),
+            supervisor::record_applied_config(paths, spec, &desired.fingerprint),
             Ok(true)
         ))
 }
@@ -2469,8 +2436,7 @@ async fn reconcile_runtime(
     desired: DesiredRuntimeConfigTree,
     gateway_listeners: Option<&GatewayListenerHolder>,
 ) -> Result<(), DaemonError> {
-    let supervisor = ProcessSupervisor::new(paths.clone());
-    if reconcile_unchanged_runtime(&supervisor, &spec, &readiness, &desired).await? {
+    if reconcile_unchanged_runtime(paths, &spec, &readiness, &desired).await? {
         return Ok(());
     }
 
@@ -2483,7 +2449,7 @@ async fn reconcile_runtime(
     )
     .await?;
     let mut previous_fingerprint = None;
-    let result = match supervisor.verify_ownership(&spec) {
+    let result = match supervisor::verify_ownership(paths, &spec) {
         Ok(Some(runtime))
             if !runtime.replacement_required()
                 && promoted.previous_root_content().is_some_and(|config| {
@@ -2491,12 +2457,11 @@ async fn reconcile_runtime(
                 }) =>
         {
             previous_fingerprint = runtime.applied_config_fingerprint().map(str::to_owned);
-            reload_runtime(&supervisor, &spec, &readiness, &desired.fingerprint).await
+            reload_runtime(paths, &spec, &readiness, &desired.fingerprint).await
         }
         Ok(_) => {
             start_runtime(
                 paths,
-                &supervisor,
                 &spec,
                 &readiness,
                 &desired.fingerprint,
@@ -2519,8 +2484,10 @@ async fn reconcile_runtime(
                 if matches!(recovery, RuntimeRecovery::RollbackPending) {
                     // A rejected or undelivered load leaves Caddy on its previous config.
                     let recorded = match previous_fingerprint.as_deref() {
-                        Some(fingerprint) => supervisor.record_restored_config(&spec, fingerprint),
-                        None => supervisor.clear_replacement_required(&spec),
+                        Some(fingerprint) => {
+                            supervisor::record_restored_config(paths, &spec, fingerprint)
+                        }
+                        None => supervisor::clear_replacement_required(paths, &spec),
                     }?;
                     if !recorded {
                         return Err(
@@ -2570,12 +2537,12 @@ async fn load_runtime_config(
 }
 
 async fn reload_runtime(
-    supervisor: &ProcessSupervisor,
+    paths: &PvPaths,
     spec: &ProcessSpec,
     readiness: &RuntimeReadinessPlan,
     desired_fingerprint: &str,
 ) -> Result<(), RuntimeTransactionError> {
-    if supervisor.verify_ownership(spec)?.is_none() {
+    if supervisor::verify_ownership(paths, spec)?.is_none() {
         return Err(RuntimeTransactionError::new(
             CaddyAdminError::runtime_ownership_changed(spec.name.clone()).into(),
         ));
@@ -2583,46 +2550,43 @@ async fn reload_runtime(
 
     let active_content =
         pv_fs::read_bytes(&spec.config_path).map_err(|error| DaemonError::from(error.source))?;
-    if !supervisor.mark_replacement_required(spec, desired_fingerprint)? {
+    if !supervisor::mark_replacement_required(paths, spec, desired_fingerprint)? {
         return Err(RuntimeTransactionError::new(
             CaddyAdminError::runtime_ownership_changed(spec.name.clone()).into(),
         ));
     }
     load_runtime_config(&readiness.admin_endpoint, active_content).await?;
-    verify_runtime_ownership(supervisor, spec)
-        .map_err(RuntimeTransactionError::pending_preserve)?;
+    verify_runtime_ownership(paths, spec).map_err(RuntimeTransactionError::pending_preserve)?;
 
     // Caddy ignores an identical /load. If the accepted config is unready, preserve the
     // pending marker so the next reconciliation replaces this runtime.
     wait_for_readiness_while(
         &readiness.check,
         &RUNTIME_RELOAD_READINESS_TIMEOUT,
-        || verify_runtime_ownership(supervisor, spec),
+        || verify_runtime_ownership(paths, spec),
         |check| format!("{check:?}"),
     )
     .await
     .map_err(RuntimeTransactionError::pending_preserve)?;
-    verify_runtime_ownership(supervisor, spec)
-        .map_err(RuntimeTransactionError::pending_preserve)?;
-    record_applied_runtime_config(supervisor, spec, desired_fingerprint)
+    verify_runtime_ownership(paths, spec).map_err(RuntimeTransactionError::pending_preserve)?;
+    record_applied_runtime_config(paths, spec, desired_fingerprint)
 }
 
 async fn start_runtime(
     paths: &PvPaths,
-    supervisor: &ProcessSupervisor,
     spec: &ProcessSpec,
     readiness: &RuntimeReadinessPlan,
     desired_fingerprint: &str,
     gateway_listeners: Option<&GatewayListenerHolder>,
 ) -> Result<(), RuntimeTransactionError> {
     // Whatever monitor the subject still has, including one a cancelled start left with no record.
-    let stopped_own_runtime = supervisor
-        .stop_subject(
-            &spec.metadata_path,
-            StopSignal::Terminate,
-            Duration::from_secs(1),
-        )
-        .await?;
+    let stopped_own_runtime = supervisor::stop_subject(
+        paths,
+        &spec.metadata_path,
+        StopSignal::Terminate,
+        Duration::from_secs(1),
+    )
+    .await?;
     // The Gateway's listeners are verified PV sockets, so only a worker's port can be foreign.
     if gateway_listeners.is_none()
         && !stopped_own_runtime
@@ -2644,42 +2608,39 @@ async fn start_runtime(
         // Bound only now, once the previous Gateway has released the ports.
         Some(holder) => {
             let listeners = holder.for_start().map_err(RuntimeTransactionError::new)?;
-            supervisor.start_gateway(spec.clone(), &listeners).await?
+            supervisor::start_gateway(paths, spec.clone(), &listeners).await?
         }
-        None => supervisor.start(spec.clone()).await?,
+        None => supervisor::start(paths, spec.clone()).await?,
     };
-    let marking_error = match supervisor.mark_replacement_required(spec, desired_fingerprint) {
-        Ok(true) => None,
-        // A runtime that exits right after it starts is no longer PV's to mark.
-        Ok(false) => Some(match process.has_exited() {
-            Ok(true) => runtime_exited_before_readiness_error(&spec.name),
-            Ok(false) => CaddyAdminError::runtime_ownership_changed(spec.name.clone()).into(),
-            Err(error) => error,
-        }),
-        Err(error) => Some(error),
-    };
+    let marking_error =
+        match supervisor::mark_replacement_required(paths, spec, desired_fingerprint) {
+            Ok(true) => None,
+            // A runtime that exits right after it starts is no longer PV's to mark.
+            Ok(false) => Some(match process.has_exited() {
+                Ok(true) => runtime_exited_before_readiness_error(&spec.name),
+                Ok(false) => CaddyAdminError::runtime_ownership_changed(spec.name.clone()).into(),
+                Err(error) => error,
+            }),
+            Err(error) => Some(error),
+        };
     if let Some(error) = marking_error {
-        return Err(
-            cleanup_fresh_runtime(supervisor, spec, process, desired_fingerprint, error).await,
-        );
+        return Err(cleanup_fresh_runtime(paths, spec, process, desired_fingerprint, error).await);
     }
 
-    if let Err(error) = wait_for_fresh_runtime(supervisor, spec, readiness, &process).await {
+    if let Err(error) = wait_for_fresh_runtime(paths, spec, readiness, &process).await {
         record_runtime_readiness_diagnostics(paths, spec, &process, &error);
-        return Err(
-            cleanup_fresh_runtime(supervisor, spec, process, desired_fingerprint, error).await,
-        );
+        return Err(cleanup_fresh_runtime(paths, spec, process, desired_fingerprint, error).await);
     }
     let error = match process.has_exited() {
-        Ok(false) => return record_applied_runtime_config(supervisor, spec, desired_fingerprint),
+        Ok(false) => return record_applied_runtime_config(paths, spec, desired_fingerprint),
         Ok(true) => runtime_exited_before_readiness_error(&spec.name),
         Err(error) => error,
     };
-    Err(cleanup_fresh_runtime(supervisor, spec, process, desired_fingerprint, error).await)
+    Err(cleanup_fresh_runtime(paths, spec, process, desired_fingerprint, error).await)
 }
 
 async fn wait_for_fresh_runtime(
-    supervisor: &ProcessSupervisor,
+    paths: &PvPaths,
     spec: &ProcessSpec,
     readiness: &RuntimeReadinessPlan,
     process: &ManagedProcess,
@@ -2700,7 +2661,7 @@ async fn wait_for_fresh_runtime(
     let service_readiness = wait_for_readiness_while(
         &readiness.check,
         &RUNTIME_START_READINESS_TIMEOUT,
-        || verify_runtime_ownership(supervisor, spec),
+        || verify_runtime_ownership(paths, spec),
         |check| format!("{check:?}"),
     );
     wait_for_started_runtime_readiness(
@@ -2713,11 +2674,11 @@ async fn wait_for_fresh_runtime(
 }
 
 fn record_applied_runtime_config(
-    supervisor: &ProcessSupervisor,
+    paths: &PvPaths,
     spec: &ProcessSpec,
     fingerprint: &str,
 ) -> Result<(), RuntimeTransactionError> {
-    match supervisor.record_applied_config(spec, fingerprint) {
+    match supervisor::record_applied_config(paths, spec, fingerprint) {
         Ok(true) => Ok(()),
         Ok(false) => Err(RuntimeTransactionError::pending_preserve(
             CaddyAdminError::runtime_ownership_changed(spec.name.clone()).into(),
@@ -2727,14 +2688,14 @@ fn record_applied_runtime_config(
 }
 
 async fn cleanup_fresh_runtime(
-    supervisor: &ProcessSupervisor,
+    paths: &PvPaths,
     spec: &ProcessSpec,
     process: ManagedProcess,
     desired_fingerprint: &str,
     readiness_error: DaemonError,
 ) -> RuntimeTransactionError {
     if let Err(cleanup_error) = process.stop(Duration::from_secs(1)).await {
-        match supervisor.mark_replacement_required(spec, desired_fingerprint) {
+        match supervisor::mark_replacement_required(paths, spec, desired_fingerprint) {
             Ok(true) => {
                 // Keep the promoted config and marked runtime metadata when the process may still
                 // be alive. The next reconciliation replaces it without a disk/runtime split.
@@ -2807,11 +2768,8 @@ impl From<DaemonError> for RuntimeTransactionError {
     }
 }
 
-fn verify_runtime_ownership(
-    supervisor: &ProcessSupervisor,
-    spec: &ProcessSpec,
-) -> Result<(), DaemonError> {
-    match supervisor.verify_ownership(spec) {
+fn verify_runtime_ownership(paths: &PvPaths, spec: &ProcessSpec) -> Result<(), DaemonError> {
+    match supervisor::verify_ownership(paths, spec) {
         Ok(Some(_runtime)) => Ok(()),
         Ok(None) => Err(CaddyAdminError::runtime_ownership_changed(spec.name.clone()).into()),
         Err(error) => Err(CaddyAdminError::TaskFailed {
@@ -3011,7 +2969,6 @@ fn write_project_config_fragments(
 
 async fn stop_stale_worker_runtimes(
     paths: &PvPaths,
-    supervisor: &ProcessSupervisor,
     plan: &RuntimePlan,
 ) -> Result<Vec<(String, DaemonError)>, DaemonError> {
     let desired_runtime_keys = plan
@@ -3028,13 +2985,13 @@ async fn stop_stale_worker_runtimes(
         let subject = RuntimeSubject::php_worker(&runtime_key);
 
         let result: Result<(), DaemonError> = async {
-            supervisor
-                .stop_subject(
-                    &paths.worker_runtime_metadata(&runtime_key),
-                    StopSignal::Terminate,
-                    Duration::from_secs(1),
-                )
-                .await?;
+            supervisor::stop_subject(
+                paths,
+                &paths.worker_runtime_metadata(&runtime_key),
+                StopSignal::Terminate,
+                Duration::from_secs(1),
+            )
+            .await?;
             record_runtime_observed(
                 paths,
                 subject,
@@ -3052,11 +3009,7 @@ async fn stop_stale_worker_runtimes(
     Ok(failures)
 }
 
-async fn stop_worker_if_undemanded(
-    paths: &PvPaths,
-    supervisor: &ProcessSupervisor,
-    runtime_key: &str,
-) -> Result<(), DaemonError> {
+async fn stop_worker_if_undemanded(paths: &PvPaths, runtime_key: &str) -> Result<(), DaemonError> {
     let database = Database::open(paths)?;
     let is_demanded = database.php_runtime_is_demanded(runtime_key)?;
     drop(database);
@@ -3064,13 +3017,13 @@ async fn stop_worker_if_undemanded(
         return Ok(());
     }
 
-    supervisor
-        .stop_subject(
-            &paths.worker_runtime_metadata(runtime_key),
-            StopSignal::Terminate,
-            Duration::from_secs(1),
-        )
-        .await?;
+    supervisor::stop_subject(
+        paths,
+        &paths.worker_runtime_metadata(runtime_key),
+        StopSignal::Terminate,
+        Duration::from_secs(1),
+    )
+    .await?;
     record_runtime_observed(
         paths,
         RuntimeSubject::php_worker(runtime_key),

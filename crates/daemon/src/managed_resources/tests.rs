@@ -12,19 +12,20 @@ use std::time::Duration;
 
 use crate::artifact_fixture::{TestArtifact, seed_mailpit_ports, seed_release, write_stub};
 use crate::{
-    DaemonError, ProcessSpec, ProcessSupervisor,
+    DaemonError, ProcessSpec,
     jobs::{DaemonDownloadProgress, enqueue_reconciliation_job, reconcile_project_env},
     managed_resources::{
         ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext,
         RESOURCE_READINESS_TIMEOUT, RESOURCE_STARTUP_TIMEOUT, RuntimeCatalog,
         mysql_tests::RecordingMysqlAdmin,
-        reconcile_persisted_resource_track_for_projects_with_progress,
+        reconcile_persisted_resource_track,
         redis::RedisRuntimeAdapter,
         rustfs::RustfsRuntimeAdapter,
         sql::{SqlEngine, sql_env},
     },
     project_env::{ProjectApplyStage, reconcile_project_env_with_runtime_catalog},
     reconciliation::{EnqueueResult, ReconciliationQueue, ReconciliationScope},
+    supervisor,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -864,7 +865,7 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
         {
             pv_fake::seed_resource_port(&mut database, name, track, port_name)?;
         }
-        let (_, failures) = reconcile_persisted_resource_track_for_projects_with_progress(
+        let (_, failures) = reconcile_persisted_resource_track(
             &paths,
             name,
             track,
@@ -1052,12 +1053,11 @@ async fn postgres_replacement_and_stop_do_not_wait_for_an_open_client() -> Resul
     let second_client = connect_postgres_admin(replacement_port).await?;
     Database::open(&paths)?.replace_project_managed_resources(&project.id, &[])?;
     let stop_started = real::now();
-    super::reconcile_persisted_resource_track_with_progress(
+    reconcile_track(
         &paths,
         "postgres",
         POSTGRES_TRACK,
         &super::postgres_runtime_catalog(super::OFFLINE_MANIFEST_URL)?,
-        DaemonDownloadProgress::default(),
     )
     .await?;
     let stopped_within = real::elapsed(stop_started);
@@ -1177,16 +1177,10 @@ async fn demanded_resource_starts_fake_multi_port_runtime_before_env_rendering()
     reconcile_project_env(&paths, &project.id, &catalog)
         .await
         .map_err(|error| mailpit_fixture_error(&paths, &error))?;
-    let started = snapshot()?;
-    assert_runtime_status(
-        &started.3,
-        FAKE_MAILPIT_TRACK,
-        RuntimeObservedStatus::Running,
-    );
     assert_runtime_snapshot(
         tempdir.path(),
         "demanded_resource_starts_fake_multi_port_runtime_before_env_rendering",
-        started,
+        snapshot()?,
     );
     write_project_config(&project, NO_RESOURCES)?;
     reconcile_project_env(&paths, &project.id, &catalog).await?;
@@ -1202,132 +1196,60 @@ async fn demanded_resource_starts_fake_multi_port_runtime_before_env_rendering()
 async fn targeted_resource_reconciliation_preserves_other_tracks_and_stops_final_consumer()
 -> Result<()> {
     let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
-    let first = link_project(
-        &paths,
-        &tempdir.path().join("first"),
-        "first.test",
-        r#"mailpit:
-  version: "1.0"
-  env:
-    MAIL_HOST: "${smtp_host}"
-    MAIL_PORT: "${smtp_port}"
-"#,
-    )?;
-    let second = link_project(
-        &paths,
-        &tempdir.path().join("second"),
-        "second.test",
-        r#"mailpit:
-  version: "1.0"
-  env:
-    MAIL_HOST: "${smtp_host}"
-    MAIL_PORT: "${smtp_port}"
-"#,
-    )?;
-    let other_track = link_project(
-        &paths,
-        &tempdir.path().join("other-track"),
-        "other.test",
-        r#"mailpit:
-  version: "1.1"
-  env:
-    MAIL_HOST: "${smtp_host}"
-    MAIL_PORT: "${smtp_port}"
-"#,
-    )?;
-    seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
-    seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_NEXT_TRACK)?;
-
-    reconcile_with_mailpit(&paths, &first.id).await?;
-    reconcile_with_mailpit(&paths, &second.id).await?;
-    reconcile_with_mailpit(&paths, &other_track.id).await?;
-    let original_current_pid =
-        resource_runtime_metadata_pid(&paths, "mailpit", FAKE_MAILPIT_TRACK)?;
-    let original_other_pid =
-        resource_runtime_metadata_pid(&paths, "mailpit", FAKE_MAILPIT_NEXT_TRACK)?;
-    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(super::MailpitRuntimeAdapter);
-
-    super::reconcile_persisted_resource_track_with_progress(
-        &paths,
-        "mailpit",
-        FAKE_MAILPIT_TRACK,
-        &catalog,
-        DaemonDownloadProgress::default(),
-    )
-    .await?;
-    assert_eq!(
-        resource_runtime_metadata_pid(&paths, "mailpit", FAKE_MAILPIT_TRACK)?,
-        original_current_pid
-    );
-    assert_eq!(
-        resource_runtime_metadata_pid(&paths, "mailpit", FAKE_MAILPIT_NEXT_TRACK)?,
-        original_other_pid
-    );
-
-    {
-        let mut database = Database::open(&paths)?;
-        database.replace_project_managed_resources(&first.id, &[])?;
-    }
-    super::reconcile_persisted_resource_track_with_progress(
-        &paths,
-        "mailpit",
-        FAKE_MAILPIT_TRACK,
-        &catalog,
-        DaemonDownloadProgress::default(),
-    )
-    .await?;
-    assert_eq!(
-        resource_runtime_metadata_pid(&paths, "mailpit", FAKE_MAILPIT_TRACK)?,
-        original_current_pid
-    );
-
-    {
-        let mut database = Database::open(&paths)?;
-        database.replace_project_managed_resources(&second.id, &[])?;
-    }
-    super::reconcile_persisted_resource_track_with_progress(
-        &paths,
-        "mailpit",
-        FAKE_MAILPIT_TRACK,
-        &catalog,
-        DaemonDownloadProgress::default(),
-    )
-    .await?;
-    assert_eq!(
-        runtime_files_exist(&paths, FAKE_MAILPIT_TRACK)?,
-        RuntimeFilePresence::default()
-    );
-    assert_eq!(
-        resource_runtime_metadata_pid(&paths, "mailpit", FAKE_MAILPIT_NEXT_TRACK)?,
-        original_other_pid
-    );
-
-    {
-        let mut database = Database::open(&paths)?;
-        database.replace_project_managed_resources(&other_track.id, &[])?;
-    }
-    super::reconcile_persisted_resource_track_with_progress(
-        &paths,
-        "mailpit",
-        FAKE_MAILPIT_NEXT_TRACK,
-        &catalog,
-        DaemonDownloadProgress::default(),
-    )
-    .await?;
-
-    let database = Database::open(&paths)?;
-    assert_runtime_status(
-        &database.runtime_observed_states()?,
-        FAKE_MAILPIT_TRACK,
-        RuntimeObservedStatus::Stopped,
-    );
-    assert!(database.assigned_ports()?.into_iter().all(|assignment| {
-        !matches!(
-            assignment.owner,
-            PortOwner::Resource { name, track, .. }
-                if name == "mailpit" && track == FAKE_MAILPIT_TRACK
+    let current = FAKE_MAILPIT_TRACK;
+    let next = FAKE_MAILPIT_NEXT_TRACK;
+    let link = |name: &str, track: &str| {
+        link_project(
+            &paths,
+            &tempdir.path().join(name),
+            &format!("{name}.test"),
+            &MAILPIT_ENV.replace(current, track),
         )
-    }));
+    };
+    let first = link("first", current)?;
+    let second = link("second", current)?;
+    let other = link("other", next)?;
+    for track in [current, next] {
+        seed_fake_mailpit_artifact(&paths, track)?;
+    }
+    for project in [&first, &second, &other] {
+        reconcile_with_mailpit(&paths, &project.id).await?;
+    }
+    let pid = |track| resource_runtime_metadata_pid(&paths, "mailpit", track);
+    let current_pid = pid(current)?;
+    let other_pid = pid(next)?;
+    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(super::MailpitRuntimeAdapter);
+    let reconcile = |track| reconcile_track(&paths, "mailpit", track, &catalog);
+    reconcile(current).await?;
+    assert_eq!(pid(current)?, current_pid);
+    assert_eq!(pid(next)?, other_pid);
+
+    Database::open(&paths)?.replace_project_managed_resources(&first.id, &[])?;
+    reconcile(current).await?;
+    assert_eq!(pid(current)?, current_pid);
+    assert_eq!(pid(next)?, other_pid);
+
+    for (project, track) in [(&second, current), (&other, next)] {
+        Database::open(&paths)?.replace_project_managed_resources(&project.id, &[])?;
+        reconcile(track).await?;
+        let database = Database::open(&paths)?;
+        assert_eq!(
+            runtime_files_exist(&paths, track)?,
+            RuntimeFilePresence::default()
+        );
+        assert_runtime_status(
+            &database.runtime_observed_states()?,
+            "mailpit",
+            track,
+            RuntimeObservedStatus::Stopped,
+        );
+        assert!(database.assigned_ports()?.into_iter().all(|assignment| {
+            !matches!(assignment.owner, PortOwner::Resource { name, track: owner, .. } if name == "mailpit" && owner == track)
+        }));
+        if track == current {
+            assert_eq!(pid(next)?, other_pid);
+        }
+    }
     runtimes.cleanup().await
 }
 
@@ -1473,14 +1395,7 @@ async fn targeted_resource_reconciliation_isolates_project_allocation_failures()
     database.replace_project_managed_resources(&broken.id, &[])?;
     database.replace_project_managed_resources(&healthy.id, &[])?;
     drop(database);
-    super::reconcile_persisted_resource_track_with_progress(
-        &paths,
-        "mysql",
-        FAKE_SQL_TRACK,
-        &catalog,
-        DaemonDownloadProgress::default(),
-    )
-    .await?;
+    reconcile_track(&paths, "mysql", FAKE_SQL_TRACK, &catalog).await?;
 
     runtimes.cleanup().await
 }
@@ -1559,16 +1474,6 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
         )
     };
 
-    assert_runtime_status(
-        &cleanup_snapshot.2,
-        FAKE_MAILPIT_TRACK,
-        RuntimeObservedStatus::Stopped,
-    );
-    assert_eq!(
-        cleanup_snapshot.3,
-        RuntimeFilePresence::default(),
-        "expected system cleanup to remove runtime files"
-    );
     assert_runtime_snapshot(
         tempdir.path(),
         "system_resource_reconciliation_stops_unlinked_project_runtime",
@@ -1969,11 +1874,6 @@ async fn demanded_resource_reassigns_persisted_port_when_non_pv_listener_occupie
         !stale_port_still_assigned,
         "expected stale non-PV listener ports {stale_smtp_port} and {stale_dashboard_port} to be released"
     );
-    assert_runtime_status(
-        &reassign_snapshot.3,
-        FAKE_MAILPIT_TRACK,
-        RuntimeObservedStatus::Running,
-    );
     assert_runtime_snapshot(
         tempdir.path(),
         "demanded_resource_reassigns_persisted_port_when_non_pv_listener_occupies_it",
@@ -2216,7 +2116,7 @@ async fn failed_ready_allocation_rechecks_block_unrelated_resource_env_refresh()
             assert!(
                 matches!(error, DaemonError::UnexpectedProtocolResponse { reason: cause } if cause == reason(bucket))
             );
-            assert_runtime_status_for_resource(
+            assert_runtime_status(
                 &database.runtime_observed_states()?,
                 "rustfs",
                 RUSTFS_TRACK,
@@ -2261,7 +2161,7 @@ async fn failed_ready_allocation_rechecks_block_unrelated_resource_env_refresh()
         if mode == "project" {
             reconcile_project_env(&paths, &healthy.id, &catalog).await?;
         }
-        assert_runtime_status_for_resource(
+        assert_runtime_status(
             &database.runtime_observed_states()?,
             "rustfs",
             RUSTFS_TRACK,
@@ -2458,15 +2358,6 @@ async fn failed_mailpit_start_leaves_no_runtime_or_rendered_environment() -> Res
             }
         };
         let database = Database::open(&paths)?;
-        let states = database.runtime_observed_states()?;
-        let files = runtime_files_exist(&paths, track)?;
-        assert!(result.is_err(), "{name}: {result:?}");
-        if matches!(failure, Failure::Removed) {
-            assert!(states.is_empty(), "{name}: {states:?}");
-        } else {
-            assert_runtime_status(&states, track, RuntimeObservedStatus::Failed);
-        }
-        assert_eq!(files, RuntimeFilePresence::default(), "{name}");
         assert!(
             !state::fs::path_entry_exists(
                 &paths.monitor_dir(&format!("resources/mailpit/{track}"))
@@ -2481,8 +2372,8 @@ async fn failed_mailpit_start_leaves_no_runtime_or_rendered_environment() -> Res
                 read_optional_dotenv(&project)?,
                 database.managed_resource_track("mailpit", track)?,
                 database.assigned_ports()?,
-                states,
-                files,
+                database.runtime_observed_states()?,
+                runtime_files_exist(&paths, track)?,
                 database.project_env_observed_state(&project.id)?,
             ),
         );
@@ -2598,13 +2489,7 @@ async fn demand_change_stops_previous_runtime_when_new_runtime_readiness_fails()
 
     write_project_config(
         &project,
-        r#"mailpit:
-  version: "1.1"
-  env:
-    MAIL_HOST: "${smtp_host}"
-    MAIL_PORT: "${smtp_port}"
-    MAILPIT_DASHBOARD: "${dashboard_url}"
-"#,
+        &MAILPIT_ENV.replace(FAKE_MAILPIT_TRACK, FAKE_MAILPIT_NEXT_TRACK),
     )?;
     seed_unready_fake_mailpit_artifact(&paths, FAKE_MAILPIT_NEXT_TRACK)?;
 
@@ -2622,20 +2507,6 @@ async fn demand_change_stops_previous_runtime_when_new_runtime_readiness_fails()
             runtime_states,
         )
     };
-    assert!(
-        result.is_err(),
-        "expected readiness failure, got {result:#?}"
-    );
-    assert_runtime_status(
-        &failure_snapshot.5,
-        FAKE_MAILPIT_TRACK,
-        RuntimeObservedStatus::Stopped,
-    );
-    assert_runtime_status(
-        &failure_snapshot.5,
-        FAKE_MAILPIT_NEXT_TRACK,
-        RuntimeObservedStatus::Failed,
-    );
     assert_runtime_snapshot(
         tempdir.path(),
         "demand_change_stops_previous_runtime_when_new_runtime_readiness_fails",
@@ -2702,14 +2573,9 @@ async fn resource_readiness_slots_include_start_and_poll_during_preparation() ->
     let adapter = SqlFixture::gated(&gate);
     let catalog = RuntimeCatalog::without_adapters()?.with_adapter(adapter.clone());
     let plan = tracks.map(|track| (ResourceTrack::new("mysql", track), Vec::new()));
-    let supervisor = ProcessSupervisor::new(paths.clone());
     let mut database = Database::open(&paths)?;
-    let mut context = super::ResourceTrackReconciliationContext {
-        catalog: &catalog,
-        supervisor: &supervisor,
-    };
     let reconciliation =
-        super::reconcile_resource_tracks(&paths, &mut database, &mut context, &project, &plan);
+        super::reconcile_resource_tracks(&paths, &mut database, &catalog, &project, &plan);
     tokio::pin!(reconciliation);
 
     drive_until(&mut reconciliation, 5, || {
@@ -2761,15 +2627,15 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
         (ResourceTrack::new("mysql", ready_tracks[0]), Vec::new()),
         (ResourceTrack::new("mysql", ready_tracks[1]), Vec::new()),
     ];
-    let supervisor = ProcessSupervisor::new(paths.clone());
     let mut database = Database::open(&paths)?;
     {
-        let mut context = super::ResourceTrackReconciliationContext {
-            catalog: &cancelled_catalog,
-            supervisor: &supervisor,
-        };
-        let reconciliation =
-            super::reconcile_resource_tracks(&paths, &mut database, &mut context, &project, &plan);
+        let reconciliation = super::reconcile_resource_tracks(
+            &paths,
+            &mut database,
+            &cancelled_catalog,
+            &project,
+            &plan,
+        );
         tokio::pin!(reconciliation);
 
         drive_until(&mut reconciliation, 5, || {
@@ -2796,9 +2662,9 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
             committed_events.contains(&format!("allocation:{track}"))
         );
         let pid = resource_runtime_metadata_pid(&paths, "mysql", track)?;
-        let adopted = supervisor
-            .adopt_recorded(&paths.resource_runtime_metadata("mysql", track))?
-            .ok_or_else(|| anyhow!("cancelled mysql {track} runtime was not live"))?;
+        let adopted =
+            supervisor::adopt_recorded(&paths, &paths.resource_runtime_metadata("mysql", track))?
+                .ok_or_else(|| anyhow!("cancelled mysql {track} runtime was not live"))?;
         assert_eq!(u64::from(adopted.pid()), pid);
         cancelled_pids.insert(track, pid);
     }
@@ -2810,13 +2676,9 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
         allocation_gate: Some(Arc::clone(&allocation_gate)),
         ..adapter.clone()
     });
-    let mut context = super::ResourceTrackReconciliationContext {
-        catalog: &catalog,
-        supervisor: &supervisor,
-    };
     let result = {
         let reconciliation =
-            super::reconcile_resource_tracks(&paths, &mut database, &mut context, &project, &plan);
+            super::reconcile_resource_tracks(&paths, &mut database, &catalog, &project, &plan);
         tokio::pin!(reconciliation);
 
         drive_until(&mut reconciliation, 5, || {
@@ -2872,7 +2734,7 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
     expected_events.sort();
     assert_eq!(allocation_events, expected_events);
     for track in ready_tracks {
-        assert_runtime_status_for_resource(
+        assert_runtime_status(
             &runtime_states,
             "mysql",
             track,
@@ -3005,6 +2867,26 @@ async fn redis_reuses_ready_prefix_and_refreshes_env_on_port_reassignment() -> R
     write_project_config(&project, NO_RESOURCES)?;
     reconcile_project_env(&paths, &project.id, &production).await?;
     runtimes.cleanup().await
+}
+
+async fn reconcile_track(
+    paths: &PvPaths,
+    name: &str,
+    track: &str,
+    catalog: &RuntimeCatalog,
+) -> Result<()> {
+    let projects = Database::open(paths)?.projects_demanding_managed_resource_track(name, track)?;
+    let (_, failures) = reconcile_persisted_resource_track(
+        paths,
+        name,
+        track,
+        catalog,
+        &projects,
+        DaemonDownloadProgress::default(),
+    )
+    .await?;
+    assert!(failures.is_empty(), "{failures:#?}");
+    Ok(())
 }
 
 fn link_mailpit_project(paths: &PvPaths, root: &Utf8Path) -> Result<ProjectRecord> {
@@ -3151,8 +3033,8 @@ fn rustfs_client(paths: &PvPaths) -> Result<aws_sdk_s3::Client> {
 }
 
 async fn stop_recorded_runtime(paths: &PvPaths, resource: &str, track: &str) -> Result<()> {
-    if let Some(process) = ProcessSupervisor::new(paths.clone())
-        .adopt_recorded(&paths.resource_runtime_metadata(resource, track))?
+    if let Some(process) =
+        supervisor::adopt_recorded(paths, &paths.resource_runtime_metadata(resource, track))?
     {
         process.stop(Duration::from_secs(1)).await?;
     }
@@ -3739,14 +3621,6 @@ fn assert_runtime_snapshot(tempdir: &Utf8Path, name: &'static str, snapshot: imp
 }
 
 fn assert_runtime_status(
-    states: &[state::RuntimeObservedStateRecord],
-    track: &str,
-    status: RuntimeObservedStatus,
-) {
-    assert_runtime_status_for_resource(states, "mailpit", track, status);
-}
-
-fn assert_runtime_status_for_resource(
     states: &[state::RuntimeObservedStateRecord],
     resource_name: &str,
     track: &str,

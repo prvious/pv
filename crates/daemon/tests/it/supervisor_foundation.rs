@@ -10,7 +10,7 @@ use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use daemon::{MonitorStop, StopSignal};
 use daemon::{
-    ProcessSpec, ProcessSupervisor, READINESS_PROBE_TIMEOUT, ReadinessCheck, wait_for_readiness,
+    ProcessSpec, READINESS_PROBE_TIMEOUT, ReadinessCheck, supervisor, wait_for_readiness,
 };
 use insta::{Settings, assert_debug_snapshot};
 use platform::clock::{self, Limit, real};
@@ -320,9 +320,9 @@ async fn supervisor_captures_logs_and_runtime_metadata_then_stops_child() -> Res
     let (_tempdir, paths) = test_home()?;
     state::fs::ensure_layout(&paths)?;
     pv_fake::install_monitor(&paths)?;
-    let supervisor = ProcessSupervisor::new(paths.clone());
-    let process = supervisor
-        .start(process_spec(
+    let process = supervisor::start(
+        &paths,
+        process_spec(
             &paths,
             "test-runtime",
             "/bin/sh",
@@ -330,8 +330,9 @@ async fn supervisor_captures_logs_and_runtime_metadata_then_stops_child() -> Res
                 "-c".to_string(),
                 "printf 'runtime ready\\n'; sleep 30".to_string(),
             ],
-        ))
-        .await?;
+        ),
+    )
+    .await?;
 
     let log = wait_for_file_contains(process.log_path(), "runtime ready").await?;
     let mut metadata = runtime_metadata(process.metadata_path())?;
@@ -394,12 +395,12 @@ async fn supervisor_stops_its_runtime_when_runtime_metadata_persistence_fails() 
         &paths.root().join("fake-release/bin/runtime"),
         Persona::LongRunning,
     )?;
-    let supervisor = ProcessSupervisor::new(paths.clone());
     let metadata_parent_blocker = paths.run().join("metadata-parent");
     state::fs::write_sensitive_file(&metadata_parent_blocker, "not a directory")?;
 
-    let result = supervisor
-        .start(ProcessSpec {
+    let result = supervisor::start(
+        &paths,
+        ProcessSpec {
             name: "metadata-failure".to_string(),
             command: fake.executable().to_owned(),
             arguments: Vec::new(),
@@ -410,8 +411,9 @@ async fn supervisor_stops_its_runtime_when_runtime_metadata_persistence_fails() 
             metadata_path: metadata_parent_blocker.join("metadata.json"),
             resource_name: "metadata-failure".to_string(),
             track: "test".to_string(),
-        })
-        .await;
+        },
+    )
+    .await;
 
     assert!(result.is_err());
     // A monitor is released only once its runtime's whole process group is proven gone.
@@ -429,17 +431,18 @@ async fn supervisor_verifies_and_adopts_owned_runtime_metadata() -> Result<()> {
         &paths.root().join("fake-release/bin/runtime"),
         Persona::LongRunning,
     )?;
-    let supervisor = ProcessSupervisor::new(paths.clone());
     let spec = process_spec(&paths, "adoptable-runtime", fake.executable(), Vec::new());
-    let process = supervisor.start(spec.clone()).await?;
+    let process = supervisor::start(&paths, spec.clone()).await?;
 
-    let owned = supervisor
-        .verify_ownership(&spec)?
+    let owned = supervisor::verify_ownership(&paths, &spec)?
         .ok_or_else(|| anyhow!("runtime was not verified as PV-owned"))?;
     assert_eq!(owned.pid(), process.pid());
-    assert!(supervisor.record_applied_config(&spec, "sha256:v1:applied")?);
-    let applied = supervisor
-        .verify_ownership(&spec)?
+    assert!(supervisor::record_applied_config(
+        &paths,
+        &spec,
+        "sha256:v1:applied"
+    )?);
+    let applied = supervisor::verify_ownership(&paths, &spec)?
         .ok_or_else(|| anyhow!("runtime with applied config lost ownership"))?;
     assert_eq!(
         applied.applied_config_fingerprint(),
@@ -451,12 +454,19 @@ async fn supervisor_verifies_and_adopts_owned_runtime_metadata() -> Result<()> {
         process.metadata_path(),
         &serde_json::to_string(&invalid_metadata)?,
     )?;
-    let invalid = supervisor
-        .verify_ownership(&spec)?
+    let invalid = supervisor::verify_ownership(&paths, &spec)?
         .ok_or_else(|| anyhow!("runtime with invalid config state lost ownership"))?;
     assert!(invalid.applied_config_fingerprint().is_none());
-    assert!(supervisor.record_applied_config(&spec, "sha256:v1:applied")?);
-    assert!(supervisor.mark_replacement_required(&spec, "sha256:v1:pending")?);
+    assert!(supervisor::record_applied_config(
+        &paths,
+        &spec,
+        "sha256:v1:applied"
+    )?);
+    assert!(supervisor::mark_replacement_required(
+        &paths,
+        &spec,
+        "sha256:v1:pending"
+    )?);
     let pending_metadata = runtime_metadata(process.metadata_path())?;
     assert_eq!(pending_metadata["replacement_required"], true);
     assert!(pending_metadata["applied_config_fingerprint"].is_null());
@@ -464,30 +474,27 @@ async fn supervisor_verifies_and_adopts_owned_runtime_metadata() -> Result<()> {
         pending_metadata["desired_config_fingerprint"],
         "sha256:v1:pending"
     );
-    let replacement = supervisor
-        .verify_ownership(&spec)?
+    let replacement = supervisor::verify_ownership(&paths, &spec)?
         .ok_or_else(|| anyhow!("replacement-required runtime lost ownership"))?;
     assert!(replacement.replacement_required());
-    let replacement = supervisor
-        .adopt_recorded(&spec.metadata_path)?
+    let replacement = supervisor::adopt_recorded(&paths, &spec.metadata_path)?
         .ok_or_else(|| anyhow!("replacement-required runtime was not adoptable by its record"))?;
     assert_eq!(replacement.pid(), process.pid());
-    assert!(supervisor.clear_replacement_required(&spec)?);
+    assert!(supervisor::clear_replacement_required(&paths, &spec)?);
     let cleared_metadata = runtime_metadata(process.metadata_path())?;
     assert_eq!(
         cleared_metadata["desired_config_fingerprint"],
         "sha256:v1:pending"
     );
     assert!(
-        !supervisor
-            .verify_ownership(&spec)?
+        !supervisor::verify_ownership(&paths, &spec)?
             .ok_or_else(|| anyhow!("cleared runtime lost ownership"))?
             .replacement_required()
     );
 
     process.stop(Duration::from_secs(1)).await?;
 
-    assert!(supervisor.verify_ownership(&spec)?.is_none());
+    assert!(supervisor::verify_ownership(&paths, &spec)?.is_none());
 
     Ok(())
 }
@@ -501,21 +508,20 @@ async fn supervisor_rejects_owned_runtime_when_private_environment_changes() -> 
         &paths.root().join("fake-release/bin/runtime"),
         Persona::LongRunning,
     )?;
-    let supervisor = ProcessSupervisor::new(paths.clone());
     let mut spec = process_spec(&paths, "private-env-runtime", fake.executable(), Vec::new());
     spec.private_environment = BTreeMap::from([(
         "RUSTFS_SECRET_KEY".to_string(),
         "initial-secret".to_string(),
     )]);
-    let process = supervisor.start(spec.clone()).await?;
+    let process = supervisor::start(&paths, spec.clone()).await?;
     let mut changed_spec = spec.clone();
     changed_spec.private_environment = BTreeMap::from([(
         "RUSTFS_SECRET_KEY".to_string(),
         "changed-secret".to_string(),
     )]);
 
-    assert!(supervisor.verify_ownership(&spec)?.is_some());
-    assert!(supervisor.verify_ownership(&changed_spec)?.is_none());
+    assert!(supervisor::verify_ownership(&paths, &spec)?.is_some());
+    assert!(supervisor::verify_ownership(&paths, &changed_spec)?.is_none());
 
     process.stop(Duration::from_secs(1)).await?;
 
@@ -557,7 +563,7 @@ printf '%s' "${{PHP_INI_SCAN_DIR-}}" > {}
     )?;
     set_mode(&runtime, 0o700)?;
     let spec = process_spec(&paths, "env-runtime", runtime.clone(), Vec::new());
-    let process = ProcessSupervisor::new(paths).start(spec).await?;
+    let process = supervisor::start(&paths, spec).await?;
 
     let readiness = real::timeout(Duration::from_secs(30), async {
         while !ready.exists() {
@@ -595,8 +601,7 @@ async fn supervisor_stop_waits_for_process_group_descendants() -> Result<()> {
     state::fs::ensure_layout(&paths)?;
     pv_fake::install_monitor(&paths)?;
     let child_pid_path = paths.run().join("descendant.pid");
-    let process = ProcessSupervisor::new(paths.clone())
-        .start(process_spec(
+    let process = supervisor::start(&paths, process_spec(
             &paths,
             "descendant-runtime",
             "/bin/sh",
@@ -628,16 +633,14 @@ async fn adopted_stop_accepts_runtime_already_stopped_by_its_owner() -> Result<(
         &paths.root().join("fake-release/bin/runtime"),
         Persona::LongRunning,
     )?;
-    let supervisor = ProcessSupervisor::new(paths.clone());
     let spec = process_spec(
         &paths,
         "already-stopped-runtime",
         fake.executable(),
         Vec::new(),
     );
-    let process = supervisor.start(spec.clone()).await?;
-    let adopted = supervisor
-        .adopt_recorded(&spec.metadata_path)?
+    let process = supervisor::start(&paths, spec.clone()).await?;
+    let adopted = supervisor::adopt_recorded(&paths, &spec.metadata_path)?
         .ok_or_else(|| anyhow!("runtime was not adoptable before owner cleanup"))?;
 
     process.stop(Duration::from_secs(1)).await?;
@@ -654,11 +657,10 @@ async fn supervisor_requests_postgres_fast_shutdown_for_replacement_and_disable(
         pv_fake::install_monitor(&paths)?;
         let clock = monitor_clock(&paths)?;
         let (fake, arguments) = postgres_stop_fixture(&paths, true, false)?;
-        let supervisor = ProcessSupervisor::new(paths.clone());
         let mut spec = process_spec(&paths, "postgres", fake.executable(), arguments);
         spec.metadata_path = paths.resource_runtime_metadata("postgres", "18");
         spec.track = "18".to_owned();
-        let process = supervisor.start(spec.clone()).await?;
+        let process = supervisor::start(&paths, spec.clone()).await?;
         wait_for_postgres_to_serve(&fake).await?;
 
         tokio::try_join!(
@@ -668,13 +670,13 @@ async fn supervisor_requests_postgres_fast_shutdown_for_replacement_and_disable(
                 } else {
                     // Reconciliation passes the ordinary resource grace to the supervisor.
                     assert!(
-                        supervisor
-                            .stop_subject(
-                                &spec.metadata_path,
-                                StopSignal::Interrupt,
-                                Duration::from_secs(10),
-                            )
-                            .await?
+                        supervisor::stop_subject(
+                            &paths,
+                            &spec.metadata_path,
+                            StopSignal::Interrupt,
+                            Duration::from_secs(10),
+                        )
+                        .await?
                     );
                 }
                 Ok::<_, anyhow::Error>(())

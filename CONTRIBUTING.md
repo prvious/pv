@@ -73,7 +73,7 @@ assertions while the runtime is live, then use explicit cleanup where the guard
 exposes it so cleanup failures fail the test. If an operation has already
 failed, preserve that primary failure while also reporting cleanup failures.
 Cleanup goes through `stop_recorded_runtimes` or
-`ProcessSupervisor::stop_subject`. The runtime's monitor stops its whole
+`supervisor::stop_subject`. The runtime's monitor stops its whole
 process group and waits for the members to exit. PV removes the records only
 after that verified stop.
 

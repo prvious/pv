@@ -17,7 +17,7 @@ use crate::hooks::DaemonHooks;
 use crate::managed_resources::{ManagedResourceReadiness, RuntimeCatalog};
 use crate::project_env::{project_tls_artifact_exists, project_tls_files_are_current};
 use crate::reconciliation::ReconciliationScope;
-use crate::supervisor::{ProcessSupervisor, ReadinessCheck, probe_readiness_once};
+use crate::supervisor::{self, ReadinessCheck, probe_readiness_once};
 
 pub(crate) const RUNTIME_HEALTH_INTERVAL: Duration = Duration::from_secs(30);
 /// The daemon's wait until its next health scan: the 30 s interval, or a sooner recovery retry
@@ -333,7 +333,6 @@ fn collect_runtime_health_probes(
     };
     let assignments = database.assigned_ports()?;
     let tracks = database.managed_resource_tracks()?;
-    let supervisor = ProcessSupervisor::new(paths.clone());
     let mut probes = Vec::new();
 
     if let Some(caddy) = tracks
@@ -346,7 +345,7 @@ fn collect_runtime_health_probes(
         });
         let scope = ReconciliationScope::resource("caddy", "2")?;
         let (current, error) = recorded_runtime_is_current(
-            &supervisor,
+            paths,
             &paths.gateway_runtime_metadata(),
             caddy.current_artifact_path.as_deref(),
             true,
@@ -402,7 +401,7 @@ fn collect_runtime_health_probes(
                 _ => None,
             });
         let (current, error) = recorded_runtime_is_current(
-            &supervisor,
+            paths,
             &paths.worker_runtime_metadata(&runtime_key),
             Some(artifact_root),
             true,
@@ -434,7 +433,7 @@ fn collect_runtime_health_probes(
             Err(error) => (None, Some(error.to_string())),
         };
         let (current, ownership_error) = recorded_runtime_is_current(
-            &supervisor,
+            paths,
             &paths.resource_runtime_metadata(&track.resource_name, &track.track),
             track.current_artifact_path.as_deref(),
             false,
@@ -553,7 +552,7 @@ fn collect_project_tls_health(
 }
 
 fn recorded_runtime_is_current(
-    supervisor: &ProcessSupervisor,
+    paths: &PvPaths,
     metadata_path: &Utf8Path,
     artifact_root: Option<&Utf8Path>,
     requires_applied_config: bool,
@@ -561,7 +560,7 @@ fn recorded_runtime_is_current(
     let Some(artifact_root) = artifact_root else {
         return (false, None);
     };
-    match supervisor.adopt_recorded(metadata_path) {
+    match supervisor::adopt_recorded(paths, metadata_path) {
         Ok(Some(runtime)) => (
             runtime.uses_current_artifact(artifact_root)
                 && (!requires_applied_config || runtime.has_applied_desired_config()),
@@ -665,7 +664,7 @@ mod tests {
     use crate::gateway_config::worker_health_response;
     use crate::managed_resources::ManagedResourceReadiness;
     use crate::managed_resources::RuntimeCatalog;
-    use crate::{ProcessSpec, ProcessSupervisor};
+    use crate::{ProcessSpec, supervisor};
 
     fn scan(healthy: bool) -> anyhow::Result<RuntimeHealthScan> {
         Ok(RuntimeHealthScan {
@@ -1190,13 +1189,12 @@ mod tests {
         let _healthy_listener = assign_php_worker_listener(&mut database, "8.4")?;
         drop(database);
         pv_fake::install_monitor(&paths)?;
-        let supervisor = ProcessSupervisor::new(paths.clone());
         let killed_spec = worker_process_spec(&paths, &killed_runtime, "8.3");
         let healthy_spec = worker_process_spec(&paths, &healthy_runtime, "8.4");
-        let killed_process = supervisor.start(killed_spec.clone()).await?;
-        let healthy_process = supervisor.start(healthy_spec.clone()).await?;
-        record_applied_fixture_config(&supervisor, &killed_spec, "sha256:v1:killed").await?;
-        record_applied_fixture_config(&supervisor, &healthy_spec, "sha256:v1:healthy").await?;
+        let killed_process = supervisor::start(&paths, killed_spec.clone()).await?;
+        let healthy_process = supervisor::start(&paths, healthy_spec.clone()).await?;
+        record_applied_fixture_config(&paths, &killed_spec, "sha256:v1:killed").await?;
+        record_applied_fixture_config(&paths, &healthy_spec, "sha256:v1:healthy").await?;
         killed_process.stop(Duration::from_secs(1)).await?;
 
         let scan_result = scan_runtime_health(
@@ -1243,9 +1241,8 @@ mod tests {
         let _listener = assign_php_worker_listener(&mut database, "8.4")?;
         drop(database);
         pv_fake::install_monitor(&paths)?;
-        let supervisor = ProcessSupervisor::new(paths.clone());
         let spec = worker_process_spec(&paths, &runtime, "8.4");
-        let process = supervisor.start(spec.clone()).await?;
+        let process = supervisor::start(&paths, spec.clone()).await?;
         let unrecorded_scan = scan_runtime_health(
             paths.clone(),
             Arc::new(RuntimeCatalog::without_adapters()?),
@@ -1253,8 +1250,8 @@ mod tests {
             gateway_listeners.source().ports(),
         )
         .await?;
-        record_applied_fixture_config(&supervisor, &spec, "sha256:v1:applied").await?;
-        supervisor.mark_replacement_required(&spec, "sha256:v1:staged")?;
+        record_applied_fixture_config(&paths, &spec, "sha256:v1:applied").await?;
+        supervisor::mark_replacement_required(&paths, &spec, "sha256:v1:staged")?;
 
         let replacement_scan = scan_runtime_health(
             paths.clone(),
@@ -1263,7 +1260,7 @@ mod tests {
             gateway_listeners.source().ports(),
         )
         .await?;
-        supervisor.record_restored_config(&spec, "sha256:v1:applied")?;
+        supervisor::record_restored_config(&paths, &spec, "sha256:v1:applied")?;
         let unapplied_scan = scan_runtime_health(
             paths.clone(),
             Arc::new(RuntimeCatalog::without_adapters()?),
@@ -1271,7 +1268,7 @@ mod tests {
             gateway_listeners.source().ports(),
         )
         .await?;
-        record_applied_fixture_config(&supervisor, &spec, "sha256:v1:staged").await?;
+        record_applied_fixture_config(&paths, &spec, "sha256:v1:staged").await?;
         let mut database = Database::open(&paths)?;
         let new_artifact_root = tempdir.path().join("frankenphp-8.4-new");
         database.record_managed_resource_track_installed(
@@ -1420,13 +1417,13 @@ mod tests {
     }
 
     async fn record_applied_fixture_config(
-        supervisor: &ProcessSupervisor,
+        paths: &PvPaths,
         spec: &ProcessSpec,
         fingerprint: &str,
     ) -> anyhow::Result<()> {
         let deadline = real::now() + Duration::from_secs(5);
         loop {
-            if supervisor.record_applied_config(spec, fingerprint)? {
+            if supervisor::record_applied_config(paths, spec, fingerprint)? {
                 return Ok(());
             }
             if real::now() >= deadline {
