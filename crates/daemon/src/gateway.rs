@@ -22,9 +22,9 @@ use rustix::process::Pid;
 use rustix::process::test_kill_process_group;
 use sha2::{Digest, Sha256};
 use state::{
-    Database, JobDiagnosticSubject, ManagedResourceDesiredState, ManagedResourceTrackRecord,
-    PortOwner, ProjectEnvObservedStatus, ProjectMode, ProjectRecord, PvPaths,
-    RuntimeObservedStatus, RuntimeSubject, StateError, fs,
+    Database, JobDiagnosticSubject, ManagedResourceTrackRecord, PortOwner,
+    ProjectEnvObservedStatus, ProjectMode, ProjectRecord, PvPaths, RuntimeObservedStatus,
+    RuntimeSubject, StateError, fs, installed_release,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Child;
@@ -861,11 +861,7 @@ fn php_restart_pair(
     let tracks = database.managed_resource_tracks()?;
     let installed = |name| {
         tracks.iter().find(|record| {
-            record.resource_name == name
-                && record.track == track
-                && record.desired_state == ManagedResourceDesiredState::Installed
-                && record.installed_version.is_some()
-                && record.current_artifact_path.is_some()
+            record.resource_name == name && record.track == track && record.is_installed()
         })
     };
     let not_installed = || ManagedResourceCommandError::TrackNotInstalled {
@@ -3480,29 +3476,16 @@ fn read_config_bytes(path: &Utf8Path) -> Result<Vec<u8>, DaemonError> {
 }
 
 fn first_installed_caddy_command(paths: &PvPaths) -> Result<Option<CaddyCliCommand>, DaemonError> {
-    let database = Database::open(paths)?;
-    let Some(record) = database
-        .managed_resource_tracks()?
-        .into_iter()
-        .find(|record| {
-            record.resource_name == "caddy"
-                && record.track == "2"
-                && record.desired_state == ManagedResourceDesiredState::Installed
-                && record.installed_version.is_some()
-                && record.current_artifact_path.is_some()
-        })
-    else {
-        return Ok(None);
-    };
-    let Some(artifact_path) = record.current_artifact_path else {
+    let tracks = Database::open(paths)?.managed_resource_tracks()?;
+    let Some(artifact_path) = installed_release(&tracks, "caddy", "2") else {
         return Ok(None);
     };
     let adapter = caddy_adapter()?;
 
-    adapter.validate_installation(&artifact_path)?;
+    adapter.validate_installation(artifact_path)?;
 
     Ok(Some(CaddyCliCommand::caddy(
-        adapter.executable_path(&artifact_path),
+        adapter.executable_path(artifact_path),
     )))
 }
 
@@ -3526,12 +3509,7 @@ fn installed_frankenphp_tracks(
     Ok(database
         .managed_resource_tracks()?
         .into_iter()
-        .filter(|record| {
-            record.resource_name == "frankenphp"
-                && record.desired_state == ManagedResourceDesiredState::Installed
-                && record.installed_version.is_some()
-                && record.current_artifact_path.is_some()
-        })
+        .filter(|record| record.resource_name == "frankenphp" && record.is_installed())
         .collect())
 }
 

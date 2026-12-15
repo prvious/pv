@@ -9,7 +9,7 @@ use resources::{ManagedResourceUninstallOptions, ResourceName, TrackName, TrackS
 use serde::Serialize;
 use state::{Database, PortAssignment, PortOwner, RuntimeObservedStatus, RuntimeSubject};
 
-use super::{daemon_is_unavailable, pv_paths, resource_commands, with_resource_http_client};
+use super::{daemon_is_unavailable, download_resource, pv_paths, resource_commands};
 use crate::args::{ListArgs, ServiceAction};
 use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError};
@@ -91,31 +91,15 @@ impl Service {
             None => TrackSelector::Latest,
         };
         let adapter = (self.adapter)(environment.resolve_target_platform()?)?;
-        let commands = resource_commands(&paths, environment)?;
-        let jobs_lock = super::acquire_jobs_lock(&paths)?;
-        let progress = DownloadProgressRenderer::with_output(&mut streams.err);
-        let installed = with_resource_http_client(environment, |client| {
-            commands.install_with_progress(&adapter, selector, client, &progress)
-        })?;
-        drop(progress);
-        drop(jobs_lock);
-        let output = &mut streams.out;
-
-        super::write_revoked_latest_warning(&installed, &mut streams.err);
-        let mut summary = Line::field(
-            &format!("Installed {} track ", self.display_name),
-            installed.track(),
-        );
-        if !output.surface().decorated() {
-            summary = summary
-                .text(" (")
-                .value(installed.artifact_version().as_str())
-                .text(")");
-        }
-        output.success(summary)?;
-        if output.surface().decorated() {
-            output.detail(Line::from("·  ").value(installed.artifact_version().as_str()))?;
-        }
+        let installed = download_resource(
+            &paths,
+            environment,
+            &mut streams.err,
+            |commands, client, progress| {
+                Ok(commands.install_with_progress(&adapter, selector, client, progress)?)
+            },
+        )?;
+        super::write_track_install(self.display_name, &installed, streams)?;
         super::request_system_reconciliation(&paths, streams)?;
 
         Ok(ExitCode::SUCCESS)
@@ -128,38 +112,18 @@ impl Service {
     ) -> Result<ExitCode, ExecuteError> {
         let paths = pv_paths(environment)?;
         let adapter = (self.adapter)(environment.resolve_target_platform()?)?;
-        let commands = resource_commands(&paths, environment)?;
-        let jobs_lock = super::acquire_jobs_lock(&paths)?;
-        let progress = DownloadProgressRenderer::with_output(&mut streams.err);
-        let updated = with_resource_http_client(environment, |client| {
-            commands.update(&adapter, client, &progress)
-        })?;
-        drop(progress);
-        drop(jobs_lock);
-        let output = &mut streams.out;
-
-        super::write_revoked_latest_warnings(&updated.installs, &mut streams.err);
-        if output.surface().decorated() && updated.installs.is_empty() {
-            output.success(format!("{} is up to date.", self.display_name))?;
-        } else if output.surface().decorated() && updated.installs.len() == 1 {
-            output.success(
-                Line::from(format!("{} updated · ", self.display_name))
-                    .value(updated.installs[0].artifact_version().as_str()),
-            )?;
+        let updated = download_resource(
+            &paths,
+            environment,
+            &mut streams.err,
+            |commands, client, progress| Ok(commands.update(&adapter, client, progress)?),
+        )?;
+        if streams.out.surface().decorated() && updated.installs.is_empty() {
+            streams
+                .out
+                .success(format!("{} is up to date.", self.display_name))?;
         } else {
-            super::write_updated(
-                output,
-                updated.installs.len(),
-                &format!("{} track(s)", self.display_name),
-            )?;
-        }
-        if !output.surface().decorated() || updated.installs.len() > 1 {
-            for install in &updated.installs {
-                output.detail(
-                    Line::from(format!("{}  ", install.track()))
-                        .value(install.artifact_version().as_str()),
-                )?;
-            }
+            super::write_track_update(self.display_name, &updated.installs, streams)?;
         }
         super::request_system_reconciliation(&paths, streams)?;
 

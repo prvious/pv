@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use camino::Utf8Path;
 use config::{
     AllocationEnvContext, ProjectConfig, ProjectConfigFile, ProjectEnvContext, RenderedProjectEnv,
     ResourceEnvContext,
@@ -12,11 +11,11 @@ use resources::{
     resolve_php_extension_catalogs,
 };
 use state::{
-    Database, LinkProjectInput, ManagedResourceDesiredState, ManagedResourceTrackRecord,
-    ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, ProjectManagedResourceRecord,
-    ProjectMode, ProjectPhpRuntimeInput, ProjectReconciliationStateInput, ProjectRecord, PvPaths,
+    Database, LinkProjectInput, ManagedResourceDesiredState, ProjectEnvObservedStatus,
+    ProjectEnvObservedWarningInput, ProjectManagedResourceRecord, ProjectMode,
+    ProjectPhpRuntimeInput, ProjectReconciliationStateInput, ProjectRecord, PvPaths,
     ResourceAllocationInput, ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack,
-    StateError,
+    StateError, installed_release,
 };
 
 use crate::DaemonError;
@@ -320,7 +319,7 @@ async fn reconcile_loaded_project(
             // The shims run standalone PHP, so their overlay names the standalone build's modules.
             if let Some(runtime) = &resolved_php_runtime
                 && !runtime.selection.loaded_extensions.is_empty()
-                && let Some(release) = installed_php_release(
+                && let Some(release) = installed_release(
                     &database.managed_resource_tracks()?,
                     "php",
                     &runtime.selection.track,
@@ -620,7 +619,7 @@ fn php_identity_matches_config(
         return Ok(*applied == Default::default());
     };
     if project.mode == ProjectMode::Served
-        && installed_php_release(&database.managed_resource_tracks()?, "php", &track).is_none()
+        && installed_release(&database.managed_resource_tracks()?, "php", &track).is_none()
     {
         return Ok(false);
     }
@@ -705,7 +704,7 @@ pub fn resolve_project_php_extensions(
     }
     let tracks = database.managed_resource_tracks()?;
     let read_catalog = |resource_name| -> Result<_, DaemonError> {
-        Ok(installed_php_release(&tracks, resource_name, track)
+        Ok(installed_release(&tracks, resource_name, track)
             .map(|release| read_php_extension_metadata(release, resource_name))
             .transpose()?
             .unwrap_or_default())
@@ -749,24 +748,6 @@ fn ensure_planned_artifacts_installed(
     }
 
     Ok(())
-}
-
-fn installed_php_release<'a>(
-    tracks: &'a [ManagedResourceTrackRecord],
-    resource_name: &str,
-    track: &str,
-) -> Option<&'a Utf8Path> {
-    tracks.iter().find_map(|record| {
-        if record.resource_name == resource_name
-            && record.track == track
-            && record.desired_state == ManagedResourceDesiredState::Installed
-            && record.installed_version.is_some()
-        {
-            return record.current_artifact_path.as_deref();
-        }
-
-        None
-    })
 }
 
 fn record_project_php_runtime_resource_requirements(

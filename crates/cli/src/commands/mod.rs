@@ -4,13 +4,17 @@ use std::time::Duration;
 
 use ::daemon::DaemonError;
 use camino::{Utf8Path, Utf8PathBuf};
-use resources::{ManagedResourceCommands, ResourceHttpClient, UreqResourceHttpClient};
+use resources::{
+    ArtifactManifestCache, ManagedResourceCommands, ManagedResourceInstall, PhpPairInstall,
+    ResourceHttpClient, ResourceName, TrackSelector, UreqResourceHttpClient,
+};
 use state::{Database, PvPaths, RuntimeObservedStatus, RuntimeSubject, StateError};
 
 use crate::args::{Cli, Command};
 use crate::environment::{Environment, artifact_manifest_url};
 use crate::error::{CliError, ExecuteError};
 use crate::output::{Line, Mark, Output, Streams};
+use crate::progress::DownloadProgressRenderer;
 
 mod ca;
 mod completions;
@@ -375,38 +379,81 @@ fn write_reconciliation_requested(output: &mut Output<'_>, job_id: &str) -> io::
     output.follow_up(Line::field("System reconciliation requested: ", job_id))
 }
 
-fn write_php_pair_install_lines(
-    installed: &resources::PhpPairInstall,
+enum PhpAction {
+    Install,
+    Use,
+}
+
+fn write_php_install(
+    installed: &PhpPairInstall,
+    action: PhpAction,
     streams: &mut Streams<'_>,
-) -> Result<(), ExecuteError> {
+) -> io::Result<()> {
     write_revoked_latest_warning(&installed.php, &mut streams.err);
     write_revoked_latest_warning(&installed.frankenphp, &mut streams.err);
-    let label = if streams.out.surface().decorated() {
-        "Installed PHP and FrankenPHP track "
-    } else {
-        "Installed PHP track "
-    };
-    let track = if streams.out.surface().decorated() {
-        installed.php.track().to_string()
-    } else {
-        format!(
-            "{} ({})",
-            installed.php.track(),
-            installed.php.artifact_version().as_str()
-        )
-    };
-    streams.out.success(Line::field(label, track))?;
-    if streams.out.surface().decorated() {
-        streams
-            .out
-            .detail(Line::from("·  ").value(installed.php.artifact_version().as_str()))?;
-        return Ok(());
+    let output = &mut streams.out;
+    let track = installed.php.track();
+    let version = installed.php.artifact_version().as_str();
+    if !output.surface().decorated() {
+        output.success(Line::field(
+            "Installed PHP track ",
+            format!("{track} ({version})"),
+        ))?;
+        return output.success(Line::field(
+            "Installed FrankenPHP track ",
+            installed.frankenphp.track(),
+        ));
     }
-    streams.out.success(Line::field(
-        "Installed FrankenPHP track ",
-        installed.frankenphp.track(),
-    ))?;
+    match action {
+        PhpAction::Install => {
+            output.success(Line::field("PHP ", track).text(" installed · includes FrankenPHP"))
+        }
+        PhpAction::Use => {
+            output.success(Line::field("Installed PHP and FrankenPHP track ", track))?;
+            output.detail(Line::field("·  ", version))
+        }
+    }
+}
 
+fn write_track_install(
+    name: &str,
+    installed: &ManagedResourceInstall,
+    streams: &mut Streams<'_>,
+) -> io::Result<()> {
+    write_revoked_latest_warning(installed, &mut streams.err);
+    let output = &mut streams.out;
+    let summary = Line::field(&format!("Installed {name} track "), installed.track());
+    let version = installed.artifact_version().as_str();
+    if output.surface().decorated() {
+        output.success(summary)?;
+        output.detail(Line::field("·  ", version))
+    } else {
+        output.success(summary.text(" (").value(version).text(")"))
+    }
+}
+
+fn write_track_update(
+    name: &str,
+    installs: &[ManagedResourceInstall],
+    streams: &mut Streams<'_>,
+) -> io::Result<()> {
+    write_revoked_latest_warnings(installs, &mut streams.err);
+    let output = &mut streams.out;
+    if output.surface().decorated()
+        && let [install] = installs
+    {
+        return output.success(Line::field(
+            &format!("{name} updated · "),
+            install.artifact_version().as_str(),
+        ));
+    }
+    write_updated(output, installs.len(), &format!("{name} track(s)"))?;
+    for install in installs {
+        output.detail(Line::field(
+            &format!("{}  ", install.track()),
+            install.artifact_version().as_str(),
+        ))?;
+    }
     Ok(())
 }
 
@@ -479,6 +526,14 @@ fn pv_paths(environment: &impl Environment) -> Result<PvPaths, ExecuteError> {
     Ok(PvPaths::for_home(home))
 }
 
+fn cached_default_track(paths: &PvPaths, resource: &str) -> Result<String, ExecuteError> {
+    let name = ResourceName::new(resource)?;
+    let manifest = ArtifactManifestCache::new(paths.downloads()).load_cached()?;
+    Ok(manifest
+        .resolve_track(&name, TrackSelector::Latest)?
+        .to_string())
+}
+
 fn current_dir(environment: &impl Environment) -> Result<Utf8PathBuf, ExecuteError> {
     Utf8PathBuf::from_path_buf(environment.current_dir()?)
         .map_err(|path| CliError::NonUtf8Path { path }.into())
@@ -506,6 +561,25 @@ fn resource_commands(
     ))
 }
 
+/// Keep the mutation lock through installation and release it before asking the daemon to reconcile.
+fn download_resource<T>(
+    paths: &PvPaths,
+    environment: &impl Environment,
+    stderr: &mut Output<'_>,
+    operation: impl FnOnce(
+        &ManagedResourceCommands,
+        &dyn ResourceHttpClient,
+        &DownloadProgressRenderer<'_>,
+    ) -> Result<T, ExecuteError>,
+) -> Result<T, ExecuteError> {
+    let commands = resource_commands(paths, environment)?;
+    let _lock = acquire_jobs_lock(paths)?;
+    let progress = DownloadProgressRenderer::with_output(stderr);
+    with_resource_http_client(environment, |client| {
+        operation(&commands, client, &progress)
+    })
+}
+
 fn with_resource_http_client<T>(
     environment: &impl Environment,
     operation: impl FnOnce(&dyn ResourceHttpClient) -> T,
@@ -516,19 +590,13 @@ fn with_resource_http_client<T>(
     }
 }
 
-fn write_revoked_latest_warnings(
-    installs: &[resources::ManagedResourceInstall],
-    stderr: &mut Output<'_>,
-) {
+fn write_revoked_latest_warnings(installs: &[ManagedResourceInstall], stderr: &mut Output<'_>) {
     for install in installs {
         write_revoked_latest_warning(install, stderr);
     }
 }
 
-fn write_revoked_latest_warning(
-    install: &resources::ManagedResourceInstall,
-    stderr: &mut Output<'_>,
-) {
+fn write_revoked_latest_warning(install: &ManagedResourceInstall, stderr: &mut Output<'_>) {
     let Some(revoked_latest) = install.revoked_latest.as_ref() else {
         return;
     };

@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use camino::{Utf8Path, Utf8PathBuf};
 use notify::event::Flag;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
-use resources::{ArtifactManifestCache, ResourceName, TrackSelector};
+use resources::TrackSelector;
 use state::{Database, PvPaths};
 
 use super::pv_paths;
@@ -90,7 +90,7 @@ fn select_sources(args: &LogsArgs, paths: &PvPaths) -> Result<LogSelection, Exec
     }
 
     if let Some(worker) = &args.worker {
-        let worker = resolve_worker_track(paths, worker)?;
+        let worker = resolve_resource_track(paths, "php", Some(worker))?;
 
         return Ok(LogSelection {
             sources: vec![LogSource {
@@ -223,11 +223,7 @@ fn resolve_resource_track(
 ) -> Result<String, ExecuteError> {
     if let Some(track) = requested_track {
         if TrackSelector::is_reserved_alias(track) {
-            let resource = ResourceName::new(resource_name)?;
-            let manifest = ArtifactManifestCache::new(paths.downloads()).load_cached()?;
-            let track = manifest.resolve_track(&resource, TrackSelector::Latest)?;
-
-            return Ok(track.as_str().to_string());
+            return super::cached_default_track(paths, resource_name);
         }
 
         return Ok(track.to_string());
@@ -258,18 +254,6 @@ fn resolve_resource_track(
         }
         .into()),
     }
-}
-
-fn resolve_worker_track(paths: &PvPaths, worker: &str) -> Result<String, ExecuteError> {
-    if !TrackSelector::is_reserved_alias(worker) {
-        return Ok(worker.to_string());
-    }
-
-    let php = ResourceName::new("php")?;
-    let manifest = ArtifactManifestCache::new(paths.downloads()).load_cached()?;
-    let track = manifest.resolve_track(&php, TrackSelector::Latest)?;
-
-    Ok(track.as_str().to_string())
 }
 
 fn write_initial_tail(

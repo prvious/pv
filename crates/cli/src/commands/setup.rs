@@ -8,7 +8,7 @@ use resources::{
     ArtifactManifest, ArtifactManifestCache, ArtifactManifestSource, ResourceName, TargetPlatform,
     TrackName, TrackSelector,
 };
-use state::{Database, ManagedResourceDesiredState, PortOwner, PvPaths, StateError};
+use state::{Database, PortOwner, PvPaths, StateError};
 
 use super::{ca, daemon as daemon_command, dns};
 use super::{pv_paths, with_resource_http_client};
@@ -752,11 +752,7 @@ fn initialize_installed_php_default(
         .php_default_track
         .as_ref()
         .map(TrackName::as_str);
-    let installed = tracks.iter().filter(|track| {
-        track.desired_state == ManagedResourceDesiredState::Installed
-            && track.installed_version.is_some()
-            && track.current_artifact_path.is_some()
-    });
+    let installed = tracks.iter().filter(|track| track.is_installed());
     let selected = installed
         .clone()
         .filter(|track| track.resource_name == "php")

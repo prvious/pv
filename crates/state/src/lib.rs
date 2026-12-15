@@ -23,8 +23,8 @@ pub use database::{
     ResourceAllocationStatus, ResourceTrack, RetiredResourceAllocationRecord,
     RuntimeObservedStateRecord, RuntimeObservedStatus, RuntimeSubject, UnresolvedJobFailure,
     WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscoveryIssueRecord,
-    WorktreeDiscoveryObservation, WorktreeDiscoveryStatus, WorktreeOptOutRecord, php_runtime_key,
-    validate_worktree_id,
+    WorktreeDiscoveryObservation, WorktreeDiscoveryStatus, WorktreeOptOutRecord, installed_release,
+    php_runtime_key, validate_worktree_id,
 };
 pub use error::StateError;
 pub use paths::PvPaths;

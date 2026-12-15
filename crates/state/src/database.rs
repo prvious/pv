@@ -319,6 +319,30 @@ pub struct ManagedResourceTrackRecord {
     pub updated_at: String,
 }
 
+impl ManagedResourceTrackRecord {
+    /// The database records both the version and release of an installed track.
+    /// Callers still validate the files before launching the executable.
+    pub fn is_installed(&self) -> bool {
+        self.desired_state == ManagedResourceDesiredState::Installed
+            && self.installed_version.is_some()
+            && self.current_artifact_path.is_some()
+    }
+}
+
+pub fn installed_release<'a>(
+    tracks: &'a [ManagedResourceTrackRecord],
+    resource_name: &str,
+    track: &str,
+) -> Option<&'a Utf8Path> {
+    tracks
+        .iter()
+        .find(|record| {
+            record.resource_name == resource_name && record.track == track && record.is_installed()
+        })?
+        .current_artifact_path
+        .as_deref()
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ManagedResourceTrackInstallInput<'a> {
     pub resource_name: &'a str,

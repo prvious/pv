@@ -336,13 +336,10 @@ fn collect_runtime_health_probes(
     let supervisor = ProcessSupervisor::new(paths.clone());
     let mut probes = Vec::new();
 
-    if let Some(caddy) = tracks.iter().find(|track| {
-        track.resource_name == "caddy"
-            && track.track == "2"
-            && track.desired_state == ManagedResourceDesiredState::Installed
-            && track.installed_version.is_some()
-            && track.current_artifact_path.is_some()
-    }) {
+    if let Some(caddy) = tracks
+        .iter()
+        .find(|track| track.resource_name == "caddy" && track.track == "2" && track.is_installed())
+    {
         let readiness = Some(RuntimeReadinessProbe::Gateway {
             http_port: gateway_http_port,
             https_port: gateway_https_port,

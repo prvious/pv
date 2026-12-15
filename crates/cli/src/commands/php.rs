@@ -2,15 +2,20 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-use camino::{Utf8Path, Utf8PathBuf};
 use resources::{
     ArtifactManifestCache, ConcreteTrackName, ManagedResourceUninstallOptions, ResourceAdapter,
     ResourceName, TrackName, TrackSelector,
 };
 use serde::Serialize;
-use state::{Database, ManagedResourceDesiredState, ProjectRecord, PvPaths, RuntimeLifecycleLock};
+use state::{
+    Database, ManagedResourceDesiredState, ProjectRecord, PvPaths, RuntimeLifecycleLock,
+    installed_release,
+};
 
-use super::{current_dir, pv_paths, resource_commands, with_resource_http_client};
+use super::{
+    PhpAction, current_dir, download_resource, pv_paths, resource_commands,
+    with_resource_http_client,
+};
 use crate::args::{ListArgs, PhpInstallArgs, PhpUninstallArgs, PhpUseArgs, ShimArgs};
 use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError};
@@ -36,17 +41,18 @@ pub(crate) fn use_track(
         })?;
         drop(progress);
         let output = &mut streams.out;
-        let track = installed.php.track().as_str().to_string();
+        let track = installed.php.track().as_str();
         let mut database = Database::open(&paths)?;
-        database.record_global_php_default_track(&track)?;
+        database.record_global_php_default_track(track)?;
         drop(jobs_lock);
 
-        if output.surface().decorated() {
-            output.success(Line::field("Global PHP set to ", track))?;
+        let label = if output.surface().decorated() {
+            "Global PHP set to "
         } else {
-            output.success(Line::field("Set global PHP track to ", track))?;
-        }
-        super::write_php_pair_install_lines(&installed, streams)?;
+            "Set global PHP track to "
+        };
+        output.success(Line::field(label, track))?;
+        super::write_php_install(&installed, PhpAction::Use, streams)?;
         super::request_system_reconciliation(&paths, streams)?;
 
         return Ok(ExitCode::SUCCESS);
@@ -75,27 +81,20 @@ pub(crate) fn use_track(
         });
     drop(progress);
     let output = &mut streams.out;
-    let track = installed.php.track().as_str().to_string();
+    let track = installed.php.track().as_str();
     let config_file = config::write_project_php_track(&project.path, &requested_track)?;
-    let project = database.replace_project_desired_php_track(&project.id, Some(&track))?;
+    let project = database.replace_project_desired_php_track(&project.id, Some(track))?;
     drop(jobs_lock);
 
-    if output.surface().decorated() {
-        output.success(Line::field(
-            &format!("{} · PHP ", super::project_display_name(&project)),
-            &track,
-        ))?;
+    let name = super::project_display_name(&project);
+    let label = if output.surface().decorated() {
+        format!("{name} · PHP ")
     } else {
-        output.success(Line::field(
-            &format!(
-                "Set {} PHP track to ",
-                super::project_display_name(&project)
-            ),
-            &track,
-        ))?;
-    }
+        format!("Set {name} PHP track to ")
+    };
+    output.success(Line::field(&label, track))?;
     output.detail(Line::field("Updated Project config: ", config_file.path))?;
-    super::write_php_pair_install_lines(&installed, streams)?;
+    super::write_php_install(&installed, PhpAction::Use, streams)?;
     if artifacts_changed {
         super::request_system_reconciliation(&paths, streams)?;
     } else {
@@ -115,26 +114,13 @@ pub(crate) fn install(
         Some(track) => TrackSelector::parse(track)?,
         None => TrackSelector::Latest,
     };
-    let commands = resource_commands(&paths, environment)?;
-    let jobs_lock = super::acquire_jobs_lock(&paths)?;
-    let progress = DownloadProgressRenderer::with_output(&mut streams.err);
-    let installed = with_resource_http_client(environment, |client| {
-        commands.install_php_pair(selector, client, &progress)
-    })?;
-    drop(progress);
-    drop(jobs_lock);
-
-    if streams.out.surface().decorated() {
-        super::write_revoked_latest_warning(&installed.php, &mut streams.err);
-        super::write_revoked_latest_warning(&installed.frankenphp, &mut streams.err);
-        streams.out.success(
-            Line::from("PHP ")
-                .value(installed.php.track().as_str())
-                .text(" installed · includes FrankenPHP"),
-        )?;
-    } else {
-        super::write_php_pair_install_lines(&installed, streams)?;
-    }
+    let installed = download_resource(
+        &paths,
+        environment,
+        &mut streams.err,
+        |commands, client, progress| Ok(commands.install_php_pair(selector, client, progress)?),
+    )?;
+    super::write_php_install(&installed, PhpAction::Install, streams)?;
     super::request_system_reconciliation(&paths, streams)?;
 
     Ok(ExitCode::SUCCESS)
@@ -145,14 +131,12 @@ pub(crate) fn update(
     streams: &mut Streams<'_>,
 ) -> Result<ExitCode, ExecuteError> {
     let paths = pv_paths(environment)?;
-    let commands = resource_commands(&paths, environment)?;
-    let jobs_lock = super::acquire_jobs_lock(&paths)?;
-    let progress = DownloadProgressRenderer::with_output(&mut streams.err);
-    let updated = with_resource_http_client(environment, |client| {
-        commands.update_php_pairs(client, &progress)
-    })?;
-    drop(progress);
-    drop(jobs_lock);
+    let updated = download_resource(
+        &paths,
+        environment,
+        &mut streams.err,
+        |commands, client, progress| Ok(commands.update_php_pairs(client, progress)?),
+    )?;
     let output = &mut streams.out;
 
     super::write_revoked_latest_warnings(&updated.installs, &mut streams.err);
@@ -328,20 +312,25 @@ pub(crate) fn shim_with_args_and_env(
     let paths = pv_paths(environment)?;
     let database = super::open_database_for_reading(&paths)?;
     let runtime = resolve_php_runtime_for_shim(&paths, &database, environment)?;
-    let installed = installed_php(&database, &runtime.track)?;
+    let tracks = database.managed_resource_tracks()?;
+    let release = installed_release(&tracks, "php", &runtime.track).ok_or_else(|| {
+        CliError::MissingPhpTrack {
+            track: runtime.track.clone(),
+        }
+    })?;
+    let adapter = resources::php_adapter()?;
+    adapter.validate_installation(release)?;
     resources::ensure_php_track_defaults(&paths, &runtime.track)?;
-    let loaded_modules = resources::resolve_persisted_php_extension_modules(
-        installed.release_path(),
-        &runtime.loaded_extensions,
-    )?;
+    let loaded_modules =
+        resources::resolve_persisted_php_extension_modules(release, &runtime.loaded_extensions)?;
     env.extend(resources::php_runtime_exec_environment(
         &paths,
         &runtime.track,
         &runtime.runtime_key,
-        installed.release_path(),
+        release,
         &loaded_modules,
     )?);
-    let executable = installed.executable()?;
+    let executable = adapter.executable_path(release);
 
     // Admission covers initialization, not the lifetime of the PHP command.
     drop(runtime_lifecycle_lock);
@@ -356,68 +345,48 @@ struct PhpShimRuntime {
     loaded_extensions: Vec<String>,
 }
 
+impl PhpShimRuntime {
+    fn project(track: String, loaded_extensions: Vec<String>) -> Result<Self, ExecuteError> {
+        Ok(Self {
+            runtime_key: state::php_runtime_key(&track, &loaded_extensions)?,
+            track,
+            loaded_extensions,
+        })
+    }
+}
+
 fn resolve_php_runtime_for_shim(
     paths: &PvPaths,
     database: &Database,
     environment: &impl Environment,
 ) -> Result<PhpShimRuntime, ExecuteError> {
-    let current_dir = current_dir(environment)?;
-    if let Some(project) = database.nearest_project_for_path(&current_dir)? {
-        let config_file = match config::ProjectConfigFile::read_from_root(&project.path) {
-            Ok(config_file) => config_file,
+    if let Some(project) = database.nearest_project_for_path(&current_dir(environment)?)? {
+        let stored = project.php_runtime;
+        let config = match config::ProjectConfigFile::read_from_root(&project.path) {
+            Ok(file) => file.config,
             Err(error) => {
-                if let Some(runtime) = persisted_project_php_runtime_for_shim(&project)? {
-                    return Ok(runtime);
-                }
-
-                return Err(error.into());
+                return PhpShimRuntime::project(
+                    stored.track.ok_or(error)?,
+                    stored.loaded_extensions,
+                );
             }
         };
-        if let Some(track) = project.php_runtime.track.clone() {
-            let track = if let Some(php) = config_file.config.php.as_ref() {
-                match php.version_selector() {
-                    Some(selector) if selector != "latest" && selector != track => {
-                        resolve_project_config_php_track_for_shim(paths, database, php)?
-                    }
-                    None if database.global_php_default_track()?.is_some()
-                        || paths.downloads().join("manifest.json").exists() =>
-                    {
-                        resolve_project_config_php_track_for_shim(paths, database, php)?
-                    }
-                    _ => track,
-                }
-            } else {
-                track
-            };
-            return resolve_project_config_php_runtime_for_shim(
-                database,
-                &track,
-                &config_file.config,
-            );
-        } else if let Some(php) = config_file.config.php.as_ref() {
-            let track = resolve_project_config_php_track_for_shim(paths, database, php)?;
-
-            return resolve_project_config_php_runtime_for_shim(
-                database,
-                &track,
-                &config_file.config,
-            );
+        let track = match &config.php {
+            Some(php) => Some(project_shim_track(paths, database, php, stored.track)?),
+            None => stored.track,
+        };
+        if let Some(track) = track {
+            let extensions = daemon::resolve_project_php_extensions(database, &config, &track)?;
+            let loaded = extensions
+                .loaded
+                .into_iter()
+                .map(|module| module.name)
+                .collect();
+            return PhpShimRuntime::project(track, loaded);
         }
     }
 
-    let track = match database.global_php_default_track()? {
-        Some(track) => track,
-        None => {
-            let manifest = ArtifactManifestCache::new(paths.downloads()).load_cached()?;
-            let php = ResourceName::new("php")?;
-
-            manifest
-                .resolve_track(&php, TrackSelector::Latest)?
-                .as_str()
-                .to_string()
-        }
-    };
-
+    let track = default_shim_track(paths, database)?;
     Ok(PhpShimRuntime {
         runtime_key: track.clone(),
         track,
@@ -425,78 +394,39 @@ fn resolve_php_runtime_for_shim(
     })
 }
 
-fn persisted_project_php_runtime_for_shim(
-    project: &ProjectRecord,
-) -> Result<Option<PhpShimRuntime>, ExecuteError> {
-    let Some(track) = project.php_runtime.track.clone() else {
-        return Ok(None);
-    };
-    let loaded_extensions = project.php_runtime.loaded_extensions.clone();
-    let runtime_key = state::php_runtime_key(&track, &loaded_extensions)?;
-
-    Ok(Some(PhpShimRuntime {
-        track,
-        runtime_key,
-        loaded_extensions,
-    }))
-}
-
-fn resolve_project_config_php_track_for_shim(
+fn project_shim_track(
     paths: &PvPaths,
     database: &Database,
     php: &config::PhpConfig,
+    stored: Option<String>,
 ) -> Result<String, ExecuteError> {
-    let selector = php
-        .version_selector()
-        .map(TrackSelector::parse)
-        .transpose()?;
-    let track = match selector {
-        Some(TrackSelector::Latest) => {
-            let manifest = ArtifactManifestCache::new(paths.downloads()).load_cached()?;
-            let php = ResourceName::new("php")?;
-
-            manifest
-                .resolve_track(&php, TrackSelector::Latest)?
-                .as_str()
-                .to_string()
+    let track = match (php.version_selector(), stored) {
+        // An installed Project keeps its resolved `latest` until reconciliation.
+        (Some(selector), Some(track))
+            if selector == track || TrackSelector::is_reserved_alias(selector) =>
+        {
+            return Ok(track);
         }
-        Some(TrackSelector::Track(track)) => track.as_str().to_string(),
-        None => match database.global_php_default_track()? {
-            Some(track) => track,
-            None => {
-                let manifest = ArtifactManifestCache::new(paths.downloads()).load_cached()?;
-                let php = ResourceName::new("php")?;
-
-                manifest
-                    .resolve_track(&php, TrackSelector::Latest)?
-                    .as_str()
-                    .to_string()
-            }
-        },
+        (Some(selector), _) if TrackSelector::is_reserved_alias(selector) => {
+            super::cached_default_track(paths, "php")?
+        }
+        (Some(selector), _) => selector.to_owned(),
+        (None, Some(track)) => {
+            let Some(default) = effective_global_php_default_track(paths, database)? else {
+                return Ok(track);
+            };
+            default
+        }
+        (None, None) => default_shim_track(paths, database)?,
     };
-    let track = ConcreteTrackName::new(track)?;
-
-    Ok(track.as_str().to_string())
+    Ok(ConcreteTrackName::new(track)?.as_str().to_owned())
 }
 
-fn resolve_project_config_php_runtime_for_shim(
-    database: &Database,
-    track: &str,
-    config: &config::ProjectConfig,
-) -> Result<PhpShimRuntime, ExecuteError> {
-    let resolution = daemon::resolve_project_php_extensions(database, config, track)?;
-    let loaded_extensions = resolution
-        .loaded
-        .iter()
-        .map(|module| module.name.clone())
-        .collect::<Vec<_>>();
-    let runtime_key = state::php_runtime_key(track, &loaded_extensions)?;
-
-    Ok(PhpShimRuntime {
-        track: track.to_string(),
-        runtime_key,
-        loaded_extensions,
-    })
+fn default_shim_track(paths: &PvPaths, database: &Database) -> Result<String, ExecuteError> {
+    match database.global_php_default_track()? {
+        Some(track) => Ok(track),
+        None => super::cached_default_track(paths, "php"),
+    }
 }
 
 fn effective_global_php_default_track(
@@ -506,59 +436,13 @@ fn effective_global_php_default_track(
     if let Some(track) = database.global_php_default_track()? {
         return Ok(Some(track));
     }
-    if !paths.downloads().join("manifest.json").exists() {
+    if !ArtifactManifestCache::new(paths.downloads())
+        .path()
+        .exists()
+    {
         return Ok(None);
     }
-
-    let manifest = ArtifactManifestCache::new(paths.downloads()).load_cached()?;
-    let php = ResourceName::new("php")?;
-    let track = manifest.resolve_track(&php, TrackSelector::Latest)?;
-
-    Ok(Some(track.as_str().to_string()))
-}
-
-struct InstalledPhp {
-    release: Utf8PathBuf,
-}
-
-impl InstalledPhp {
-    fn executable(&self) -> Result<Utf8PathBuf, ExecuteError> {
-        let adapter = resources::php_adapter()?;
-
-        Ok(adapter.executable_path(&self.release))
-    }
-
-    fn release_path(&self) -> &Utf8Path {
-        &self.release
-    }
-}
-
-fn installed_php(database: &Database, track: &str) -> Result<InstalledPhp, ExecuteError> {
-    let Some(record) = database
-        .managed_resource_tracks()?
-        .into_iter()
-        .find(|record| {
-            record.resource_name == "php"
-                && record.track == track
-                && record.desired_state == ManagedResourceDesiredState::Installed
-                && record.installed_version.is_some()
-                && record.current_artifact_path.is_some()
-        })
-    else {
-        return Err(CliError::MissingPhpTrack {
-            track: track.to_string(),
-        }
-        .into());
-    };
-    let release = record
-        .current_artifact_path
-        .ok_or_else(|| CliError::MissingPhpTrack {
-            track: track.to_string(),
-        })?;
-    let adapter = resources::php_adapter()?;
-    adapter.validate_installation(&release)?;
-
-    Ok(InstalledPhp { release })
+    super::cached_default_track(paths, "php").map(Some)
 }
 
 fn resolve_current_project(

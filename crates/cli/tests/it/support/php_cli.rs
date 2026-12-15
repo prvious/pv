@@ -1,10 +1,10 @@
 //! PHP and Composer launch the same PHP installations and share the same lock contract.
 use camino::{Utf8Path, Utf8PathBuf};
 use config::ProjectConfigFile;
-use resources::TargetPlatform;
 pub(crate) use resources::testing::{
-    FixtureArtifact, manifest_resource, manifest_track, manifest_with_resources, single_track,
+    manifest_resource, manifest_track, manifest_with_resources, single_track,
 };
+use resources::{TargetPlatform, testing::FixtureArtifact};
 use serde_json::json;
 use state::{Database, LinkProjectInput, ProjectMode, ProjectRecord, PvPaths};
 

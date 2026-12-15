@@ -69,6 +69,11 @@ impl TestEnvironment {
         self.client.byte_request_count()
     }
 
+    pub(crate) fn assert_offline(&self) {
+        assert_eq!(self.text_request_count(), 0);
+        assert_eq!(self.byte_request_count(), 0);
+    }
+
     pub(crate) fn exec_calls(&self) -> Vec<ExecCall> {
         self.exec_calls.borrow().clone()
     }
