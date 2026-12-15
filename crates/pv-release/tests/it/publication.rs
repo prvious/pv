@@ -1,9 +1,8 @@
+use crate::write_archive;
 use anyhow::{Context, Result};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use data_encoding::HEXLOWER;
-use flate2::Compression;
-use flate2::write::GzEncoder;
 use insta::{assert_debug_snapshot, assert_snapshot};
 use pv_release::ReleaseError;
 use pv_release::publication::{PublicationRequest, prepare_publication};
@@ -12,7 +11,6 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::iter;
 use std::process::Output;
-use tar::{Builder, Header};
 
 #[expect(
     clippy::disallowed_types,
@@ -826,24 +824,6 @@ fn write_file(path: &Utf8Path, content: &str) -> Result<()> {
 
 fn path_exists(path: &Utf8Path) -> bool {
     path.exists()
-}
-
-fn write_archive(path: &Utf8Path, entries: &[(&str, &[u8])]) -> Result<()> {
-    let file = fs_err::File::create(path)?;
-    let encoder = GzEncoder::new(file, Compression::default());
-    let mut builder = Builder::new(encoder);
-
-    for (path, content) in entries {
-        let mut header = Header::new_gnu();
-        header.set_size(content.len() as u64);
-        header.set_mode(0o644);
-        header.set_cksum();
-        builder.append_data(&mut header, path, *content)?;
-    }
-
-    let encoder = builder.into_inner()?;
-    encoder.finish()?;
-    Ok(())
 }
 
 fn archive_digest_and_size(path: &Utf8Path) -> Result<(String, u64)> {

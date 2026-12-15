@@ -17,8 +17,12 @@ mod smoke;
 mod workflow_defaults;
 
 use anyhow::{Context, Result, bail};
+use camino::Utf8Path;
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use std::ffi::OsStr;
 use std::process::Output;
+use tar::{Builder, Header};
 
 #[expect(
     clippy::disallowed_types,
@@ -44,4 +48,22 @@ fn assert_command_success(output: &Output, label: &str) -> Result<()> {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn write_archive(path: &Utf8Path, entries: &[(&str, &[u8])]) -> Result<()> {
+    let file = fs_err::File::create(path)?;
+    let encoder = GzEncoder::new(file, Compression::default());
+    let mut builder = Builder::new(encoder);
+
+    for (path, content) in entries {
+        let mut header = Header::new_gnu();
+        header.set_size(content.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, path, *content)?;
+    }
+
+    let encoder = builder.into_inner()?;
+    encoder.finish()?;
+    Ok(())
 }

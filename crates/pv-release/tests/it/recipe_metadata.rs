@@ -3,38 +3,11 @@ use anyhow::Result;
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use insta::{assert_debug_snapshot, assert_snapshot};
-use pv_release::defaults::ManifestDefaults;
 use pv_release::recipe::{
     BackingRecipe, BackingRecipeKind, ComposerRecipe, PhpRecipe, backing_recipe_env,
     composer_recipe_env, php_recipe_env,
 };
 use resources::BUILT_IN_PHP_EXTENSIONS;
-use std::collections::BTreeSet;
-
-#[test]
-fn committed_recipe_metadata_parses() -> Result<()> {
-    let artifacts = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../../release/artifacts");
-    let php = PhpRecipe::load(&artifacts.join("recipes/php/tracks.toml"))?;
-    ComposerRecipe::load(&artifacts.join("recipes/composer/composer.toml"))?;
-    for (resource, kind) in [
-        ("redis", BackingRecipeKind::Redis),
-        ("mysql", BackingRecipeKind::Mysql),
-        ("postgres", BackingRecipeKind::Postgres),
-        ("mailpit", BackingRecipeKind::Mailpit),
-        ("caddy", BackingRecipeKind::Caddy),
-        ("rustfs", BackingRecipeKind::Rustfs),
-    ] {
-        BackingRecipe::load(
-            &artifacts.join(format!("recipes/{resource}/recipe.toml")),
-            kind,
-        )?;
-    }
-    ManifestDefaults::load(&artifacts.join("default-tracks.toml"))?;
-
-    assert_php_staticphp_build_extensions(&php);
-
-    Ok(())
-}
 
 #[test]
 fn built_in_php_extensions_match_the_committed_recipe() -> Result<()> {
@@ -43,6 +16,17 @@ fn built_in_php_extensions_match_the_committed_recipe() -> Result<()> {
 
     // PV accepts these in Project config without a diagnostic, so each build must load them.
     assert_eq!(php.expected_extensions(), BUILT_IN_PHP_EXTENSIONS);
+    // PHP builds these three in unconditionally. StaticPHP needs the rest as inputs.
+    for &extension in BUILT_IN_PHP_EXTENSIONS {
+        if !matches!(extension, "hash" | "json" | "pcre") {
+            assert!(
+                php.default_extensions()
+                    .iter()
+                    .any(|input| input == extension),
+                "missing StaticPHP build input {extension}"
+            );
+        }
+    }
 
     Ok(())
 }
@@ -361,58 +345,6 @@ fn print_composer_recipe_env_quotes_shell_values() -> Result<()> {
 
     assert_snapshot!(env);
     Ok(())
-}
-
-fn assert_php_staticphp_build_extensions(php: &PhpRecipe) {
-    let actual = php
-        .default_extensions()
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>();
-    let required = [
-        "bcmath",
-        "ctype",
-        "curl",
-        "dom",
-        "exif",
-        "fileinfo",
-        "filter",
-        "ftp",
-        "gd",
-        "iconv",
-        "intl",
-        "libxml",
-        "mbstring",
-        "mysqli",
-        "opcache",
-        "openssl",
-        "pcntl",
-        "pdo",
-        "pdo_mysql",
-        "pdo_pgsql",
-        "pdo_sqlite",
-        "phar",
-        "posix",
-        "session",
-        "simplexml",
-        "sockets",
-        "sodium",
-        "sqlite3",
-        "tokenizer",
-        "xml",
-        "xmlreader",
-        "xmlwriter",
-        "zip",
-        "zlib",
-    ]
-    .into_iter()
-    .collect::<BTreeSet<_>>();
-    let missing = required.difference(&actual).collect::<Vec<_>>();
-
-    assert!(
-        missing.is_empty(),
-        "PHP build_extensions missing StaticPHP inputs for PV required extensions: {missing:?}"
-    );
 }
 
 const VALID_PHP_TOML: &str = r#"

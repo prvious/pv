@@ -1,53 +1,14 @@
 use crate::validation::{relative_path_is_valid, validate_https_url};
 use camino::{Utf8Path, Utf8PathBuf};
 use resources::{
-    ArtifactPlatform, PvVersion, ResourceName, ResourcesError, Sha256Digest, TrackName,
+    ArtifactPlatform, BUILT_IN_PHP_EXTENSIONS, PvVersion, ResourceName, ResourcesError,
+    Sha256Digest, TrackName,
 };
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::fmt::Display;
 
 const NATIVE_PLATFORMS: &[&str] = &["darwin-arm64", "darwin-amd64", "linux-amd64", "linux-arm64"];
-
-const REQUIRED_PHP_EXTENSIONS: &[&str] = &[
-    "bcmath",
-    "ctype",
-    "curl",
-    "dom",
-    "exif",
-    "fileinfo",
-    "filter",
-    "ftp",
-    "gd",
-    "hash",
-    "iconv",
-    "intl",
-    "json",
-    "libxml",
-    "mbstring",
-    "mysqli",
-    "opcache",
-    "openssl",
-    "pcntl",
-    "pcre",
-    "pdo",
-    "pdo_mysql",
-    "pdo_pgsql",
-    "pdo_sqlite",
-    "phar",
-    "posix",
-    "session",
-    "simplexml",
-    "sockets",
-    "sodium",
-    "sqlite3",
-    "tokenizer",
-    "xml",
-    "xmlreader",
-    "xmlwriter",
-    "zip",
-    "zlib",
-];
 
 const PHP_DEPLOYMENT_TARGET: &str = "13.0";
 
@@ -1109,7 +1070,7 @@ fn validate_deployment_target(path: &Utf8Path, value: &str) -> crate::Result<()>
 
 fn validate_expected_extensions(path: &Utf8Path, values: &[String]) -> crate::Result<()> {
     let actual: BTreeSet<&str> = values.iter().map(String::as_str).collect();
-    let missing = REQUIRED_PHP_EXTENSIONS
+    let missing = BUILT_IN_PHP_EXTENSIONS
         .iter()
         .copied()
         .filter(|extension| !actual.contains(extension))
@@ -1125,7 +1086,7 @@ fn validate_expected_extensions(path: &Utf8Path, values: &[String]) -> crate::Re
         ));
     }
 
-    let required = REQUIRED_PHP_EXTENSIONS
+    let required = BUILT_IN_PHP_EXTENSIONS
         .iter()
         .copied()
         .collect::<BTreeSet<_>>();
