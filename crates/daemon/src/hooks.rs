@@ -585,7 +585,6 @@ pub(crate) fn delete_log(path: &Utf8Path) -> Result<(), DaemonError> {
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-    use std::collections::BTreeSet;
 
     use std::time::Duration;
 
@@ -599,7 +598,7 @@ mod tests {
 
     use super::DaemonHooks;
     use crate::managed_resources::RuntimeCatalog;
-    use crate::project_env::{ProjectApplyStage, reconcile_project_env_with_runtime_catalog};
+    use crate::project_env::{ProjectApplyStage, SystemDemand, apply_project_env};
     use crate::reconciliation::ReconciliationDebouncer;
 
     #[tokio::test]
@@ -638,12 +637,12 @@ mod tests {
             mode: ProjectMode::ResourceOnly,
         })?;
         let hooks = DaemonHooks::new(paths.clone());
-        reconcile_project_env_with_runtime_catalog(
+        apply_project_env(
             &paths,
+            &mut database,
             &project.id,
             &RuntimeCatalog::production()?,
-            None,
-            &BTreeSet::new(),
+            &SystemDemand::default(),
             ProjectApplyStage::CompleteStagedApply(Some(&hooks)),
         )
         .await?;

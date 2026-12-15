@@ -69,14 +69,10 @@ pub(crate) type PlannedResource = (ResourceTrack, Vec<ResourceAllocationInput>);
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct ProjectSelections {
-    resources: BTreeMap<String, ProjectResourceTrackDemand>,
+    // Only defaults can move between discovery and apply. A concrete selector
+    // in the current config always names its own track.
+    latest: BTreeMap<String, String>,
     php_track: Option<ProjectPhpTrackDemand>,
-}
-
-#[derive(Debug, Eq, PartialEq)]
-struct ProjectResourceTrackDemand {
-    version_selector: Option<String>,
-    track: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -93,40 +89,22 @@ pub(crate) struct ResolvedPhpRuntime {
     pub(crate) missing_from_serving_build: BTreeSet<String>,
 }
 
-pub(crate) async fn reconcile_project_env_with_runtime_catalog(
+pub(crate) async fn apply_project_env(
     paths: &PvPaths,
+    database: &mut Database,
     project_id: &str,
     catalog: &RuntimeCatalog,
-    discovered_demand: Option<&ProjectSelections>,
-    demanded_tracks: &BTreeSet<ResourceTrack>,
+    demand: &SystemDemand,
     stage: ProjectApplyStage<'_>,
 ) -> Result<ProjectEnvReconciliationSummary, DaemonError> {
-    let mut database = Database::open(paths)?;
-    let result: Result<ProjectEnvReconciliationSummary, DaemonError> = async {
-        let project = database.require_project(project_id)?;
-        reconcile_loaded_project(
-            paths,
-            &mut database,
-            &project,
-            catalog,
-            discovered_demand,
-            demanded_tracks,
-            stage,
-        )
-        .await
-    }
-    .await;
+    let result = reconcile_project(paths, database, project_id, catalog, demand, stage).await;
     match result {
-        Ok(outcome) => Ok(outcome),
         // No project row exists, so there is no env to attribute a failure to;
-        // propagate bare as reviewed instead of recording against nothing.
-        Err(reconciliation @ DaemonError::State(StateError::ProjectNotFound { .. })) => {
-            Err(reconciliation)
-        }
+        // propagate the original lookup error.
+        Ok(_) | Err(DaemonError::State(StateError::ProjectNotFound { .. })) => result,
         Err(reconciliation) => {
             let message = reconciliation.to_string();
-            if let Err(recording) = record_project_env_failure(&mut database, project_id, &message)
-            {
+            if let Err(recording) = record_project_env_failure(database, project_id, &message) {
                 return Err(DaemonError::ProjectEnvFailureRecordingFailed {
                     project_id: project_id.to_owned(),
                     reconciliation: Box::new(reconciliation),
@@ -150,6 +128,40 @@ pub(crate) fn validate_project_config_for_gateway(
     Ok(())
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct SystemDemand {
+    pub(crate) tracks: BTreeSet<ResourceTrack>,
+    // Keep a key even after fallback so the second pass only discovers new Projects.
+    pub(crate) projects: BTreeMap<String, Option<ProjectSelections>>,
+    pub(crate) fallback_count: usize,
+}
+
+impl SystemDemand {
+    pub(crate) fn discover(paths: &PvPaths) -> Result<Self, DaemonError> {
+        let mut demand = Self::default();
+        demand.discover_new_projects(paths)?;
+        Ok(demand)
+    }
+
+    /// Pin each Project's demand once. A Project linked during Resources can require a
+    /// second pass, but an existing selection must survive a manifest refresh.
+    pub(crate) fn discover_new_projects(&mut self, paths: &PvPaths) -> Result<bool, DaemonError> {
+        let database = Database::open(paths)?;
+        let mut added_resources = false;
+        for project in database.projects()? {
+            if self.projects.contains_key(&project.id) {
+                continue;
+            }
+            let (tracks, selections) = discover_project_demand(paths, &database, &project)?;
+            added_resources |= !tracks.is_empty();
+            self.fallback_count += usize::from(selections.is_none());
+            self.tracks.extend(tracks);
+            self.projects.insert(project.id, selections);
+        }
+        Ok(added_resources)
+    }
+}
+
 pub(crate) fn discover_project_demand(
     paths: &PvPaths,
     database: &Database,
@@ -157,21 +169,13 @@ pub(crate) fn discover_project_demand(
 ) -> Result<(BTreeSet<ResourceTrack>, Option<ProjectSelections>), DaemonError> {
     // A failed discovery keeps the last applied tracks alive, but cannot pin
     // selections or promise that Resources installed the current PHP pair.
-    let Ok(selections) = current_project_selections(paths, database, project) else {
+    let Ok((tracks, selections)) = current_project_selections(paths, database, project) else {
         let persisted = database.project_managed_resources(&project.id)?;
         return Ok((
             demand_tracks(persisted, project.php_runtime.track.as_deref()),
             None,
         ));
     };
-    let resources = selections
-        .resources
-        .iter()
-        .map(|(name, selected)| ResourceTrack::new(name, &selected.track));
-    let tracks = demand_tracks(
-        resources,
-        selections.php_track.as_ref().map(|php| php.track.as_str()),
-    );
     Ok((tracks, Some(selections)))
 }
 
@@ -179,29 +183,25 @@ fn current_project_selections(
     paths: &PvPaths,
     database: &Database,
     project: &ProjectRecord,
-) -> Result<ProjectSelections, DaemonError> {
-    let mut file = ProjectConfigFile::read_from_root(&project.path)?;
+) -> Result<(BTreeSet<ResourceTrack>, ProjectSelections), DaemonError> {
+    let file = ProjectConfigFile::read_from_root(&project.path)?;
     let candidate = project_with_config_mode(project, &file.config);
     let (plan, php_track) = plan_project(paths, database, &candidate, &file, None)?;
-    let mut resources = BTreeMap::new();
-    for (resource, _) in plan {
-        let version_selector = file
-            .config
-            .resources
-            .remove(&resource.resource_name)
-            .and_then(|config| config.track);
-        resources.insert(
-            resource.resource_name,
-            ProjectResourceTrackDemand {
-                version_selector,
-                track: resource.track,
-            },
-        );
+    let mut latest = BTreeMap::new();
+    for (resource, _) in &plan {
+        if file.config.resources[&resource.resource_name]
+            .track
+            .as_deref()
+            .is_none_or(TrackSelector::is_reserved_alias)
+        {
+            latest.insert(resource.resource_name.clone(), resource.track.clone());
+        }
     }
-    Ok(ProjectSelections {
-        resources,
-        php_track,
-    })
+    let tracks = demand_tracks(
+        plan.into_iter().map(|(resource, _)| resource),
+        php_track.as_ref().map(|php| php.track.as_str()),
+    );
+    Ok((tracks, ProjectSelections { latest, php_track }))
 }
 
 fn plan_project(
@@ -222,15 +222,17 @@ fn plan_project(
     Ok((plan, php))
 }
 
-async fn reconcile_loaded_project(
+async fn reconcile_project(
     paths: &PvPaths,
     database: &mut Database,
-    project: &ProjectRecord,
+    project_id: &str,
     catalog: &RuntimeCatalog,
-    discovered_demand: Option<&ProjectSelections>,
-    demanded_tracks: &BTreeSet<ResourceTrack>,
+    demand: &SystemDemand,
     stage: ProjectApplyStage<'_>,
 ) -> Result<ProjectEnvReconciliationSummary, DaemonError> {
+    // Another command may have changed or unlinked this Project since discovery.
+    let project = &database.require_project(project_id)?;
+    let discovered_demand = demand.projects.get(project_id).and_then(Option::as_ref);
     let config_file = ProjectConfigFile::read_from_root(&project.path).inspect_err(|_| {
         maintain_existing_project_tls_after_config_error(paths, project, false);
     })?;
@@ -319,7 +321,7 @@ async fn reconcile_loaded_project(
                 &candidate_project,
                 &plan,
                 catalog,
-                demanded_tracks,
+                &demand.tracks,
             )
             .await?;
         }
@@ -829,24 +831,15 @@ fn project_resource_plan(
 
     for (resource, resource_config) in &config.resources {
         let resource_name = ResourceName::new(resource.clone())?;
-        let existing_track = existing_resource_tracks.get(resource);
-        let discovered_track = discovered_demand
-            .and_then(|demand| demand.resources.get(resource))
-            .filter(|selection| {
-                selection.version_selector.as_deref().unwrap_or("latest")
-                    == resource_config.track.as_deref().unwrap_or("latest")
-            });
-        let track = if let Some(selection) = discovered_track {
-            selection.track.clone()
-        } else {
-            resolved_project_resource_track(
-                paths,
-                &resource_name,
-                resource_config.track.as_deref(),
-                existing_track.map(String::as_str),
-            )?
-        };
-
+        let existing_track = discovered_demand
+            .and_then(|demand| demand.latest.get(resource))
+            .or_else(|| existing_resource_tracks.get(resource));
+        let track = resolved_project_resource_track(
+            paths,
+            &resource_name,
+            resource_config.track.as_deref(),
+            existing_track.map(String::as_str),
+        )?;
         let mut existing_names = database
             .resource_allocations(&project.id, resource)?
             .into_iter()

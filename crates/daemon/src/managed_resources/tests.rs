@@ -25,7 +25,7 @@ use crate::{
         rustfs::RustfsRuntimeAdapter,
         sql::{SqlEngine, sql_env},
     },
-    project_env::{ProjectApplyStage, reconcile_project_env_with_runtime_catalog},
+    project_env::{ProjectApplyStage, SystemDemand, apply_project_env},
     reconciliation::{EnqueueResult, QueueRequest, ReconciliationQueue, ReconciliationScope},
     supervisor,
 };
@@ -798,6 +798,7 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
         }
         let (_, failures) = reconcile_persisted_resource_track(
             &paths,
+            &mut database,
             name,
             track,
             &catalog,
@@ -1272,20 +1273,19 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
         "first.test",
         "serve: false\n",
     )?;
-    let demanded_tracks = BTreeSet::from([ResourceTrack::new("mailpit", FAKE_MAILPIT_TRACK)]);
+    let demand = SystemDemand::discover(&paths)?;
     let mut database = Database::open(&paths)?;
     database.replace_project_managed_resources(&project.id, &[])?;
-    drop(database);
     let catalog = RuntimeCatalog::without_adapters()?.with_adapter(super::MailpitRuntimeAdapter);
     let pid_before_apply =
         state::fs::read_to_string(&paths.resource_runtime_metadata("mailpit", FAKE_MAILPIT_TRACK))?;
 
-    reconcile_project_env_with_runtime_catalog(
+    apply_project_env(
         &paths,
+        &mut database,
         &first_project.id,
         &catalog,
-        None,
-        &demanded_tracks,
+        &demand,
         ProjectApplyStage::CompleteStagedApply(None),
     )
     .await?;
@@ -1310,7 +1310,7 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
         super::reconcile_system_resources(
             &paths,
             &catalog,
-            &demanded_tracks,
+            &demand.tracks,
             DaemonDownloadProgress::default(),
         )
         .await?;
@@ -1467,8 +1467,13 @@ fn setup_default_download_failures_follow_original_plan_order() -> Result<()> {
     ]
     "###);
 
-    let verification =
-        super::verify_system_resource_installations(&paths, &catalog, BTreeSet::new(), &progress);
+    let verification = super::verify_system_resource_installations(
+        &paths,
+        &Database::open(&paths)?,
+        &catalog,
+        BTreeSet::new(),
+        &progress,
+    );
     let Err(DaemonError::ManagedResourceDefaultInstallFailures { failures }) = verification else {
         bail!("expected current installation failures: {verification:?}");
     };
@@ -2560,9 +2565,11 @@ async fn reconcile_track(
     track: &str,
     catalog: &RuntimeCatalog,
 ) -> Result<()> {
-    let projects = Database::open(paths)?.projects_demanding_managed_resource_track(name, track)?;
+    let mut database = Database::open(paths)?;
+    let projects = database.projects_demanding_managed_resource_track(name, track)?;
     let (_, failures) = reconcile_persisted_resource_track(
         paths,
+        &mut database,
         name,
         track,
         catalog,

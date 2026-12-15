@@ -1,15 +1,27 @@
 ---
 source: crates/daemon/src/jobs.rs
-expression: coverage
+expression: "(summary, coverage, statuses, rendered)"
 ---
-[
-    SystemReconciliation,
-    GatewayRuntime,
-    Project {
-        id: "<successful>",
-    },
-    Resource {
-        name: "redis",
-        track: "8.0",
-    },
-]
+(
+    "Project env reconciled for 1 of 2 Projects; failures: project.test: Project config error: malformed PV-managed .env block: start marker without end marker; Gateway runtime reconciled",
+    [
+        SystemReconciliation,
+        GatewayRuntime,
+        Project {
+            id: "<successful>",
+        },
+        Resource {
+            name: "redis",
+            track: "8.0",
+        },
+    ],
+    (
+        Some(
+            Failed,
+        ),
+        Some(
+            Rendered,
+        ),
+    ),
+    "# >>> PV MANAGED\nAPP_NAME=recovered\n# <<< PV MANAGED\n",
+)

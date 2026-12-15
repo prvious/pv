@@ -1,0 +1,60 @@
+---
+source: crates/daemon/src/reconciliation.rs
+expression: "[parse(\"resource:mysql:8.4\"), parse(\"project:\"), parse(\"project:one:extra\"),\nparse(\"resource:mysql\"), parse(\"resource:mysql:\"), parse(\"resource::8.4\"),\nparse(\"resource:mysql:8.4:extra\"), parse(\"unknown:scope\"),]"
+---
+[
+    Ok(
+        Resource {
+            name: ReconciliationScopeComponent(
+                "mysql",
+            ),
+            track: ReconciliationScopeComponent(
+                "8.4",
+            ),
+        },
+    ),
+    Err(
+        EmptyComponent {
+            scope: "project:",
+            component: "id",
+        },
+    ),
+    Err(
+        InvalidComponentCount {
+            scope: "project:one:extra",
+            expected: 2,
+            actual: 3,
+        },
+    ),
+    Err(
+        InvalidComponentCount {
+            scope: "resource:mysql",
+            expected: 3,
+            actual: 2,
+        },
+    ),
+    Err(
+        EmptyComponent {
+            scope: "resource:mysql:",
+            component: "track",
+        },
+    ),
+    Err(
+        EmptyComponent {
+            scope: "resource::8.4",
+            component: "name",
+        },
+    ),
+    Err(
+        InvalidComponentCount {
+            scope: "resource:mysql:8.4:extra",
+            expected: 3,
+            actual: 4,
+        },
+    ),
+    Err(
+        UnknownScope {
+            scope: "unknown:scope",
+        },
+    ),
+]

@@ -1,7 +1,7 @@
 use std::io::Write as _;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::Utf8TempDir;
 use platform::clock;
@@ -126,6 +126,36 @@ pub(crate) fn reconciliation_phase_events(paths: &PvPaths, job_id: &str) -> Resu
             event["event"] == "reconciliation_phase_completed" && event["job_id"] == job_id
         })
         .collect())
+}
+
+/// Counting nested work twice catches artifact operations inside the final apply.
+/// Queueing precedes execution and finalization supplies the total.
+pub(crate) fn assert_phase_time_within_execution(events: &[Value]) -> Result<()> {
+    let mut phase_total = 0;
+    let mut total_execution = None;
+    for event in events {
+        let elapsed = event["elapsed_ms"]
+            .as_u64()
+            .with_context(|| format!("phase {} is missing elapsed_ms", event["phase"]))?;
+        match event["phase"].as_str() {
+            Some("queue") => {}
+            Some("finalization") => {
+                assert!(total_execution.is_none(), "repeated finalization phase");
+                total_execution = Some(
+                    event["total_execution_ms"]
+                        .as_u64()
+                        .context("missing total_execution_ms")?,
+                );
+            }
+            _ => phase_total += elapsed,
+        }
+    }
+    let total_execution = total_execution.context("missing finalization phase")?;
+    assert!(
+        phase_total <= total_execution,
+        "phases overlap: {phase_total}ms of phase time exceeds {total_execution}ms of execution"
+    );
+    Ok(())
 }
 
 pub(crate) fn daemon_log_events(paths: &PvPaths) -> Result<Vec<Value>> {

@@ -11,14 +11,14 @@ use crate::gateway::{
 use crate::hooks::DaemonHooks;
 use crate::ipc::LocalStream;
 use crate::managed_resources::{
-    ManagedResourceUpdateReport, RuntimeCatalog, reconcile_persisted_resource_track,
-    reconcile_system_resources, require_resource_restart_eligible, restart_running_resource,
+    ManagedResourceUpdateReport, RuntimeCatalog, install_missing_resource_tracks,
+    reconcile_persisted_resource_track, reconcile_system_resources,
+    require_resource_restart_eligible, restart_running_resource,
     stop_undemanded_system_resource_runtimes, verify_system_resource_installations,
 };
 use crate::project_env::{
-    ProjectApplyStage, ProjectEnvReconciliationSummary, ProjectSelections,
-    check_applied_dependencies, discover_project_demand,
-    reconcile_project_env_with_runtime_catalog, record_project_env_failure,
+    ProjectApplyStage, ProjectEnvReconciliationSummary, SystemDemand, apply_project_env,
+    check_applied_dependencies, discover_project_demand, record_project_env_failure,
 };
 use crate::reconciliation::{
     EnqueueResult, QueueRequest, QueuedReconciliation, ReconciliationQueue, ReconciliationScope,
@@ -31,7 +31,7 @@ use protocol::{DaemonEvent, DaemonResponse, DaemonTransport, JobDownloadProgress
 use resources::{ManagedResourceCommandError, ManagedResourceUpdate};
 use state::{
     Database, JobDiagnosticSubject, ManagedResourceDesiredState, ManagedResourceTrackRecord,
-    ProjectEnvObservedStatus, ProjectRecord, PvPaths, ResourceAllocationStatus, ResourceTrack,
+    ProjectEnvObservedStatus, ProjectRecord, PvPaths, ResourceAllocationStatus,
     RuntimeObservedStatus, RuntimeSubject, StateError,
 };
 use tokio::io::AsyncWrite;
@@ -1056,11 +1056,11 @@ async fn compensate_caddy_update_failure(
 /// New demands without allocations or environment values can still be provisioned.
 fn unready_established_resource_projects<'a>(
     paths: &PvPaths,
+    database: &Database,
     projects: &'a [ProjectRecord],
     reconciled_resource: &str,
     reconciled_track: &str,
 ) -> Result<Vec<(&'a ProjectRecord, DaemonError)>, DaemonError> {
-    let database = Database::open(paths)?;
     let tracks = database.managed_resource_tracks()?;
     let observations = database.runtime_observed_states()?;
     let mut failures = Vec::new();
@@ -1069,7 +1069,7 @@ fn unready_established_resource_projects<'a>(
         if demands.is_empty() {
             continue;
         }
-        if let Err(error) = check_applied_dependencies(paths, &database, project, &demands) {
+        if let Err(error) = check_applied_dependencies(paths, database, project, &demands) {
             failures.push((project, error));
             continue;
         }
@@ -1148,32 +1148,30 @@ async fn complete_managed_resource_reconciliation_with_options(
     phase_log: &ReconciliationPhaseLog,
     hooks: Option<&DaemonHooks>,
 ) -> Result<JobSuccess, DaemonError> {
-    let dependent_projects =
-        Database::open(paths)?.projects_demanding_managed_resource_track(name, track)?;
+    let mut database = Database::open(paths)?;
+    let dependent_projects = database.projects_demanding_managed_resource_track(name, track)?;
     let strict_failures =
-        unready_established_resource_projects(paths, &dependent_projects, name, track)?;
-    let mut skip_projects: BTreeSet<String> = BTreeSet::new();
-    if !strict_failures.is_empty() {
-        let mut database = Database::open(paths)?;
-        for (project, error) in &strict_failures {
-            // Keep an existing failure cause rather than replacing it with this recheck's refusal.
-            let has_existing_failure = database
-                .project_env_observed_state(&project.id)?
-                .is_some_and(|observed| observed.status == ProjectEnvObservedStatus::Failed);
-            if !has_existing_failure {
-                record_project_env_failure(&mut database, &project.id, &error.to_string())?;
-            }
-            skip_projects.insert(project.id.clone());
+        unready_established_resource_projects(paths, &database, &dependent_projects, name, track)?;
+    let mut skip_projects = BTreeSet::new();
+    for (project, error) in &strict_failures {
+        // Keep the original cause when the recheck finds an already failed Project.
+        if database
+            .project_env_observed_state(&project.id)?
+            .is_none_or(|observed| observed.status != ProjectEnvObservedStatus::Failed)
+        {
+            record_project_env_failure(&mut database, &project.id, &error.to_string())?;
         }
+        skip_projects.insert(project.id.as_str());
     }
 
     let record_timer = phase_log.start(ReconciliationPhase::ProjectApply, "linked_projects");
     let record_result = reconcile_system_projects(
         paths,
+        &database.projects()?,
+        &mut database,
         runtime_catalog,
-        &SystemProjectDemandReport::default(),
+        &SystemDemand::default(),
         ProjectApplyStage::RecordRequirements,
-        &linked_projects(paths)?,
         &skip_projects,
     )
     .await;
@@ -1184,11 +1182,12 @@ async fn complete_managed_resource_reconciliation_with_options(
     let resources_timer = phase_log.start(ReconciliationPhase::Resources, &subject);
     let resources_result = reconcile_persisted_resource_track(
         paths,
+        &mut database,
         name,
         track,
         runtime_catalog,
         &dependent_projects,
-        progress.clone().suppressing_operation_phases(),
+        progress.suppressing_operation_phases(),
     )
     .await;
     resources_timer.finish(
@@ -1200,12 +1199,9 @@ async fn complete_managed_resource_reconciliation_with_options(
         &[("resource_count", 1)],
     );
     let (_, resource_failures) = resources_result?;
-    if !resource_failures.is_empty() {
-        let mut database = Database::open(paths)?;
-        for (project_id, error) in &resource_failures {
-            record_project_env_failure(&mut database, project_id, &error.to_string())?;
-            skip_projects.insert(project_id.clone());
-        }
+    for (project_id, error) in &resource_failures {
+        record_project_env_failure(&mut database, project_id, &error.to_string())?;
+        skip_projects.insert(project_id.as_str());
     }
 
     let project_timer = phase_log.start(ReconciliationPhase::ProjectApply, "linked_projects");
@@ -1214,10 +1210,11 @@ async fn complete_managed_resource_reconciliation_with_options(
     // requirements above must not pull them into this scope's apply.
     let project_result = reconcile_system_projects(
         paths,
-        runtime_catalog,
-        &SystemProjectDemandReport::default(),
-        ProjectApplyStage::CompleteStagedApply(hooks),
         &dependent_projects,
+        &mut database,
+        runtime_catalog,
+        &SystemDemand::default(),
+        ProjectApplyStage::CompleteStagedApply(hooks),
         &skip_projects,
     )
     .await;
@@ -1226,12 +1223,16 @@ async fn complete_managed_resource_reconciliation_with_options(
     for (project, error) in strict_failures {
         project_report.fail(project, error);
     }
-    let summary = managed_resource_reconciliation_summary(name, track, &project_report);
+    let resource = format!("Managed Resource {name} track {track} reconciled");
+    let summary = match project_report.summary() {
+        Some(projects) => format!("{resource}; {projects}"),
+        None => resource,
+    };
     let mut coverage = vec![JobDiagnosticSubject::Resource {
         name: name.to_owned(),
         track: track.to_owned(),
     }];
-    coverage.extend(project_report.successful_project_coverage());
+    coverage.extend(project_report.into_project_coverage());
 
     Ok(JobSuccess { summary, coverage })
 }
@@ -1423,16 +1424,16 @@ async fn complete_system_reconciliation_with_progress(
     }
     crate::worktrees::discover_worktrees(paths, options.hooks)?;
     let discovery_timer = phase_log.start(ReconciliationPhase::DemandDiscovery, "linked_projects");
-    let discovery_result = discover_system_project_demand(paths);
+    let discovery_result = SystemDemand::discover(paths);
     finish_demand_discovery_phase(discovery_timer, &discovery_result);
     let mut demand = discovery_result?;
 
-    let install = async |demand: &SystemProjectDemandReport, progress: &DaemonDownloadProgress| {
+    let install = async |demand: &SystemDemand, progress: &DaemonDownloadProgress| {
         let timer = phase_log.start(ReconciliationPhase::Resources, "desired_resources");
         let result = reconcile_system_resources(
             paths,
             runtime_catalog,
-            &demand.resource_tracks,
+            &demand.tracks,
             progress.clone().suppressing_operation_phases(),
         )
         .await;
@@ -1455,18 +1456,21 @@ async fn complete_system_reconciliation_with_progress(
     if demand.discover_new_projects(paths)? {
         resources_result = install(&demand, &resources_progress).await;
     }
-    let projects = linked_projects(paths)?;
+    let mut database = Database::open(paths)?;
+    let projects = database.projects()?;
     let project_timer = phase_log.start(ReconciliationPhase::ProjectApply, "linked_projects");
     let project_result = reconcile_system_projects(
         paths,
+        &projects,
+        &mut database,
         runtime_catalog,
         &demand,
         ProjectApplyStage::CompleteStagedApply(options.hooks),
-        &projects,
         &BTreeSet::new(),
     )
     .await;
     finish_project_phase(project_timer, &project_result);
+    drop(database);
     let cleanup_result = stop_undemanded_system_resource_runtimes(paths, runtime_catalog).await;
     if resources_result.is_err()
         || project_result
@@ -1480,11 +1484,6 @@ async fn complete_system_reconciliation_with_progress(
             &progress,
         );
     }
-    let has_system_failure = resources_result.is_err()
-        || project_result
-            .as_ref()
-            .map_or(true, |report| !report.failures.is_empty())
-        || cleanup_result.is_err();
     if let Some(subject) = failure_subject.as_deref_mut() {
         *subject = JobDiagnosticSubject::GatewayRuntime;
     }
@@ -1510,33 +1509,29 @@ async fn complete_system_reconciliation_with_progress(
         gateway_result,
     ) {
         (Ok(()), Ok(project_report), Ok(()), Ok(gateway)) => (project_report, gateway),
-        (resources_result, project_result, cleanup_result, gateway_result) => {
-            if has_system_failure && let Some(subject) = failure_subject.as_deref_mut() {
+        (resources, projects, cleanup, gateway) => {
+            // Project failures alone narrow successful coverage. Include them when another
+            // phase fails the job, preserving the order in which the phases ran.
+            let mut failures = Vec::new();
+            failures.extend(resources.err());
+            match projects {
+                Ok(report) => failures.extend(report.failures),
+                Err(error) => failures.push(error),
+            }
+            failures.extend(cleanup.err());
+            if !failures.is_empty()
+                && let Some(subject) = failure_subject
+            {
                 *subject = JobDiagnosticSubject::SystemReconciliation;
             }
-            let project_failures = match project_result {
-                Ok(report) => report.failures,
-                Err(error) => vec![error],
-            };
-            return Err(combined_system_reconciliation_error(
-                resources_result
-                    .err()
-                    .into_iter()
-                    .chain(project_failures)
-                    .chain(cleanup_result.err())
-                    .chain(gateway_result.err())
-                    .collect(),
-            ));
+            failures.extend(gateway.err());
+            return Err(combined_system_reconciliation_error(failures));
         }
     };
-    let summary = system_reconciliation_summary(&project_report, &gateway.summary);
     if let Some(subject) = failure_subject {
         *subject = JobDiagnosticSubject::SystemReconciliation;
     }
-    let coverage =
-        completed_system_reconciliation_coverage(paths, &project_report, gateway.coverage)?;
-
-    Ok(JobSuccess { summary, coverage })
+    project_report.complete_system(paths, gateway)
 }
 
 async fn complete_project_reconciliation_with_options(
@@ -1633,15 +1628,15 @@ fn finish_project_phase(
 
 fn finish_demand_discovery_phase(
     timer: structured_log::PhaseTimer<'_>,
-    result: &Result<SystemProjectDemandReport, DaemonError>,
+    result: &Result<SystemDemand, DaemonError>,
 ) {
     let (outcome, project_count, fallback_count) = match result {
         Ok(report) if report.fallback_count > 0 => (
             PhaseOutcome::Fallback,
-            report.project_selections.len(),
+            report.projects.len(),
             report.fallback_count,
         ),
-        Ok(report) => (PhaseOutcome::Succeeded, report.project_selections.len(), 0),
+        Ok(report) => (PhaseOutcome::Succeeded, report.projects.len(), 0),
         Err(_) => (PhaseOutcome::Failed, 0, 0),
     };
     timer.finish(
@@ -1693,14 +1688,17 @@ async fn reconcile_project_env_and_missing_resources_with_progress(
 ) -> Result<ProjectEnvReconciliationSummary, DaemonError> {
     let apply = async |stage| {
         let timer = phase_log.start(ReconciliationPhase::ProjectApply, project_id);
-        let result = reconcile_project_env_with_runtime_catalog(
-            paths,
-            project_id,
-            runtime_catalog,
-            None,
-            &BTreeSet::new(),
-            stage,
-        )
+        let result = async {
+            apply_project_env(
+                paths,
+                &mut Database::open(paths)?,
+                project_id,
+                runtime_catalog,
+                &SystemDemand::default(),
+                stage,
+            )
+            .await
+        }
         .await;
         timer.finish(
             PhaseOutcome::from_succeeded(result.is_ok()),
@@ -1709,83 +1707,39 @@ async fn reconcile_project_env_and_missing_resources_with_progress(
         result
     };
     let recorded = apply(ProjectApplyStage::RecordRequirements).await?;
-    let resources_timer = phase_log.start(ReconciliationPhase::Resources, "desired_resources");
-    let resources_result =
-        install_project_resources(paths, &recorded, runtime_catalog, progress).await;
-    resources_timer.finish(
-        match &resources_result {
-            Ok(install) if install.deferred_error.is_some() => PhaseOutcome::Failed,
-            Ok(install) if install.installed => PhaseOutcome::Succeeded,
-            Ok(_) => PhaseOutcome::Skipped,
-            Err(_) => PhaseOutcome::Failed,
-        },
-        &[],
-    );
-    let deferred_resources_error = resources_result?.deferred_error;
-
-    let apply_result = apply(ProjectApplyStage::CompleteStagedApply(hooks)).await;
-    match (apply_result, deferred_resources_error) {
-        (result, None) => result,
-        (Ok(_), Some(repair_error)) => Err(repair_error),
-        // Both stages failed. The apply is reported as primary because it is the later,
-        // Project-scoped failure, and the earlier repair failure is retained rather than
-        // dropped.
-        (Err(apply_error), Some(repair_error)) => {
-            Err(DaemonError::ProjectApplyAfterResourceRepairFailed {
-                source: Box::new(apply_error),
-                repair: Box::new(repair_error),
-            })
-        }
-    }
-}
-
-/// Installs the Managed Resource tracks the Project declares, then, under the original
-/// optional-extension gate, may run the unchanged system-wide repair pass. That pass installs
-/// every desired track that is missing, so it can still install and fail on tracks unrelated to
-/// this Project.
-///
-/// A declared-track failure short-circuits, but a repair-pass failure is returned as
-/// [`ProjectResourceInstall::deferred_error`] so the caller can still complete the apply that
-/// used to run before the repair. `installed` means an install ran, not that an artifact was
-/// downloaded.
-struct ProjectResourceInstall {
-    installed: bool,
-    deferred_error: Option<DaemonError>,
-}
-
-async fn install_project_resources(
-    paths: &PvPaths,
-    recorded: &ProjectEnvReconciliationSummary,
-    runtime_catalog: &RuntimeCatalog,
-    progress: DaemonDownloadProgress,
-) -> Result<ProjectResourceInstall, DaemonError> {
-    let installed = crate::managed_resources::install_missing_resource_tracks(
+    let timer = phase_log.start(ReconciliationPhase::Resources, "desired_resources");
+    let progress = progress.suppressing_operation_phases();
+    let installed = install_missing_resource_tracks(
         paths,
         runtime_catalog,
         &recorded.recorded_tracks,
-        progress.clone().suppressing_operation_phases(),
+        progress.clone(),
     )
     .await?;
 
-    if !recorded.requested_php_extensions || !missing_gateway_runtime_resource(paths)? {
-        return Ok(ProjectResourceInstall {
-            installed,
-            deferred_error: None,
-        });
+    // The system repair can fail on an unrelated track. Still apply this Project
+    // and keep its error primary if both fail.
+    let mut repair = Ok(());
+    let outcome = if recorded.requested_php_extensions && missing_gateway_runtime_resource(paths)? {
+        repair =
+            reconcile_system_resources(paths, runtime_catalog, &BTreeSet::new(), progress).await;
+        PhaseOutcome::from_succeeded(repair.is_ok())
+    } else if installed {
+        PhaseOutcome::Succeeded
+    } else {
+        PhaseOutcome::Skipped
+    };
+    timer.finish(outcome, &[]);
+
+    let applied = apply(ProjectApplyStage::CompleteStagedApply(hooks)).await;
+    match (applied, repair) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(error)) => Err(error),
+        (Err(source), Err(repair)) => Err(DaemonError::ProjectApplyAfterResourceRepairFailed {
+            source: Box::new(source),
+            repair: Box::new(repair),
+        }),
     }
-
-    let repair_result = reconcile_system_resources(
-        paths,
-        runtime_catalog,
-        &BTreeSet::new(),
-        progress.suppressing_operation_phases(),
-    )
-    .await;
-
-    Ok(ProjectResourceInstall {
-        installed: true,
-        deferred_error: repair_result.err(),
-    })
 }
 
 fn missing_gateway_runtime_resource(paths: &PvPaths) -> Result<bool, DaemonError> {
@@ -1807,14 +1761,6 @@ struct SystemProjectReconciliationReport {
     failures: Vec<DaemonError>,
 }
 
-#[derive(Debug, Default)]
-struct SystemProjectDemandReport {
-    fallback_count: usize,
-    resource_tracks: BTreeSet<ResourceTrack>,
-    // Keep a key even after fallback so the second pass only discovers new Projects.
-    project_selections: BTreeMap<String, Option<ProjectSelections>>,
-}
-
 impl SystemProjectReconciliationReport {
     fn fail(&mut self, project: &ProjectRecord, error: DaemonError) {
         self.failures.push(DaemonError::ProjectReconciliation {
@@ -1827,20 +1773,73 @@ impl SystemProjectReconciliationReport {
         });
     }
 
-    fn successful_project_coverage(&self) -> impl Iterator<Item = JobDiagnosticSubject> + '_ {
+    fn into_project_coverage(self) -> impl Iterator<Item = JobDiagnosticSubject> {
         self.successes
-            .iter()
-            .map(|(id, _)| JobDiagnosticSubject::Project { id: id.clone() })
+            .into_iter()
+            .map(|(id, _)| JobDiagnosticSubject::Project { id })
+    }
+
+    fn summary(&self) -> Option<String> {
+        if self.total == 0 {
+            return None;
+        }
+        let count = self.successes.len();
+        if !self.failures.is_empty() {
+            let failures = self
+                .failures
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Some(format!(
+                "Project env reconciled for {count} of {} Projects; failures: {failures}",
+                self.total
+            ));
+        }
+        Some(match self.successes.as_slice() {
+            [(_, summary)] => (*summary).to_owned(),
+            _ => format!("Project env reconciled for {count} Projects"),
+        })
+    }
+
+    fn complete_system(
+        self,
+        paths: &PvPaths,
+        gateway: JobSuccess,
+    ) -> Result<JobSuccess, DaemonError> {
+        let summary = match self.summary() {
+            None => gateway.summary,
+            Some(projects) if gateway.summary == CADDY_NOT_INSTALLED => projects,
+            Some(projects) => format!("{projects}; {}", gateway.summary),
+        };
+        let database = Database::open(paths)?;
+        let mut resources = BTreeSet::new();
+        for (id, _) in &self.successes {
+            resources.extend(database.project_managed_resources(id)?);
+        }
+        let mut coverage = vec![JobDiagnosticSubject::SystemReconciliation];
+        coverage.extend(gateway.coverage);
+        coverage.extend(self.into_project_coverage());
+        coverage.extend(
+            resources
+                .into_iter()
+                .map(|resource| JobDiagnosticSubject::Resource {
+                    name: resource.resource_name,
+                    track: resource.track,
+                }),
+        );
+        Ok(JobSuccess { summary, coverage })
     }
 }
 
 async fn reconcile_system_projects(
     paths: &PvPaths,
-    runtime_catalog: &RuntimeCatalog,
-    demand: &SystemProjectDemandReport,
-    stage: ProjectApplyStage<'_>,
     projects: &[ProjectRecord],
-    skip_project_ids: &BTreeSet<String>,
+    database: &mut Database,
+    runtime_catalog: &RuntimeCatalog,
+    demand: &SystemDemand,
+    stage: ProjectApplyStage<'_>,
+    skip_project_ids: &BTreeSet<&str>,
 ) -> Result<SystemProjectReconciliationReport, DaemonError> {
     let mut report = SystemProjectReconciliationReport {
         total: projects.len(),
@@ -1848,21 +1847,10 @@ async fn reconcile_system_projects(
     };
 
     for project in projects {
-        if skip_project_ids.contains(&project.id) {
+        if skip_project_ids.contains(project.id.as_str()) {
             continue;
         }
-        match reconcile_project_env_with_runtime_catalog(
-            paths,
-            &project.id,
-            runtime_catalog,
-            demand
-                .project_selections
-                .get(&project.id)
-                .and_then(Option::as_ref),
-            &demand.resource_tracks,
-            stage,
-        )
-        .await
+        match apply_project_env(paths, database, &project.id, runtime_catalog, demand, stage).await
         {
             Ok(summary) => {
                 report.successes.push((project.id.clone(), summary.message));
@@ -1877,34 +1865,14 @@ async fn reconcile_system_projects(
     Ok(report)
 }
 
-impl SystemProjectDemandReport {
-    /// Pin each Project's demand once. A Project linked during Resources can require a
-    /// second pass, but an existing selection must survive a manifest refresh.
-    fn discover_new_projects(&mut self, paths: &PvPaths) -> Result<bool, DaemonError> {
-        let database = Database::open(paths)?;
-        let mut added_resources = false;
-        for project in database.projects()? {
-            if self.project_selections.contains_key(&project.id) {
-                continue;
-            }
-            let (tracks, selections) = discover_project_demand(paths, &database, &project)?;
-            added_resources |= !tracks.is_empty();
-            self.fallback_count += usize::from(selections.is_none());
-            self.resource_tracks.extend(tracks);
-            self.project_selections.insert(project.id, selections);
-        }
-        Ok(added_resources)
-    }
-}
-
 fn verify_system_resources_after_project_application(
     paths: &PvPaths,
-    runtime_catalog: &RuntimeCatalog,
+    catalog: &RuntimeCatalog,
     project_report: Option<&SystemProjectReconciliationReport>,
     progress: &DaemonDownloadProgress,
 ) -> Result<(), DaemonError> {
     let database = Database::open(paths)?;
-    let mut demanded_tracks = BTreeSet::new();
+    let mut demand = BTreeSet::new();
     for project in database.projects()? {
         // Successful application persisted its selected tracks; rediscovery could reselect PHP.
         if project_report
@@ -1913,9 +1881,9 @@ fn verify_system_resources_after_project_application(
             continue;
         }
         let (tracks, _) = discover_project_demand(paths, &database, &project)?;
-        demanded_tracks.extend(tracks);
+        demand.extend(tracks);
     }
-    verify_system_resource_installations(paths, runtime_catalog, demanded_tracks, progress)
+    verify_system_resource_installations(paths, &database, catalog, demand, progress)
 }
 
 fn combined_system_reconciliation_error(mut failures: Vec<DaemonError>) -> DaemonError {
@@ -1924,101 +1892,6 @@ fn combined_system_reconciliation_error(mut failures: Vec<DaemonError>) -> Daemo
     } else {
         DaemonError::SystemReconciliationFailures { failures }
     }
-}
-
-fn discover_system_project_demand(
-    paths: &PvPaths,
-) -> Result<SystemProjectDemandReport, DaemonError> {
-    let mut demand = SystemProjectDemandReport::default();
-    demand.discover_new_projects(paths)?;
-    Ok(demand)
-}
-
-pub(crate) fn linked_projects(paths: &PvPaths) -> Result<Vec<ProjectRecord>, DaemonError> {
-    let database = Database::open(paths)?;
-
-    Ok(database.projects()?)
-}
-
-fn completed_system_reconciliation_coverage(
-    paths: &PvPaths,
-    project_report: &SystemProjectReconciliationReport,
-    gateway_coverage: Vec<JobDiagnosticSubject>,
-) -> Result<Vec<JobDiagnosticSubject>, DaemonError> {
-    let database = Database::open(paths)?;
-    let mut resource_subjects = BTreeSet::new();
-    for (project_id, _) in &project_report.successes {
-        for resource in database.project_managed_resources(project_id)? {
-            resource_subjects.insert((resource.resource_name, resource.track));
-        }
-    }
-
-    let mut coverage = vec![JobDiagnosticSubject::SystemReconciliation];
-    coverage.extend(gateway_coverage);
-    coverage.extend(project_report.successful_project_coverage());
-    coverage.extend(
-        resource_subjects
-            .into_iter()
-            .map(|(name, track)| JobDiagnosticSubject::Resource { name, track }),
-    );
-
-    Ok(coverage)
-}
-
-fn system_reconciliation_summary(
-    project_report: &SystemProjectReconciliationReport,
-    gateway_summary: &str,
-) -> String {
-    let Some(project_summary) = system_project_summary(project_report) else {
-        return gateway_summary.to_owned();
-    };
-
-    if gateway_summary == CADDY_NOT_INSTALLED {
-        project_summary
-    } else {
-        format!("{project_summary}; {gateway_summary}")
-    }
-}
-
-fn system_project_summary(report: &SystemProjectReconciliationReport) -> Option<String> {
-    if report.total == 0 {
-        return None;
-    }
-
-    if !report.failures.is_empty() {
-        return Some(format!(
-            "Project env reconciled for {} of {} Projects; failures: {}",
-            report.successes.len(),
-            report.total,
-            report
-                .failures
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
-
-    if let [(_, summary)] = report.successes.as_slice() {
-        return Some((*summary).to_owned());
-    }
-
-    Some(format!(
-        "Project env reconciled for {} Projects",
-        report.successes.len()
-    ))
-}
-
-fn managed_resource_reconciliation_summary(
-    resource_name: &str,
-    track: &str,
-    project_report: &SystemProjectReconciliationReport,
-) -> String {
-    let Some(project_summary) = system_project_summary(project_report) else {
-        return format!("Managed Resource {resource_name} track {track} reconciled");
-    };
-
-    format!("Managed Resource {resource_name} track {track} reconciled; {project_summary}")
 }
 
 fn reconciliation_started_message(scope: &ReconciliationScope) -> &'static str {
@@ -2091,7 +1964,7 @@ pub(crate) mod tests {
     use rusqlite::{Connection, Error as SqliteError};
     use serde_json::json;
     use state::testing::{
-        php_runtime_input, project_input, rendered_project, test_database, test_home,
+        env_context, php_runtime_input, project_input, rendered_project, test_database, test_home,
     };
     use state::{
         Database, JobDiagnosticSubject, JobRecord, JobStatus, JobsLock,
@@ -2114,27 +1987,25 @@ pub(crate) mod tests {
     use crate::gateway::{ProjectGatewayReconciliationOutcome, reconcile_project_gateway_runtimes};
     use crate::managed_resources::{MailpitRuntimeAdapter, OFFLINE_MANIFEST_URL};
     use crate::test_host::{
-        RuntimeGuard, daemon_log_events, link_named_project, read_dotenv,
-        reconcile_installed_gateway, reconciliation_phase_events, test_gateway_listeners,
-        write_project_config,
+        RuntimeGuard, assert_phase_time_within_execution, daemon_log_events, link_named_project,
+        read_dotenv, reconcile_installed_gateway, reconciliation_phase_events,
+        test_gateway_listeners, write_project_config,
     };
 
     use super::{
         DaemonDownloadProgress, FOREGROUND_JOB_HEARTBEAT_INTERVAL, FOREGROUND_JOB_PROGRESS_BUFFER,
         FOREGROUND_JOB_STREAM_WRITE_TIMEOUT, ForegroundJobEvent, JobDownloadProgress, JobError,
         JobSuccess, ReconciliationJobOptions, RuntimeCatalog, ScheduledReconciliation,
-        SystemProjectReconciliationReport, complete_managed_resource_reconciliation_with_options,
+        apply_project_env, complete_managed_resource_reconciliation_with_options,
         complete_project_reconciliation_with_options,
         complete_queued_background_reconciliation_job,
-        complete_system_reconciliation_with_progress, completed_system_reconciliation_coverage,
-        discover_system_project_demand, enqueue_background_reconciliation_job,
-        enqueue_foreground_reconciliation_job, linked_projects, reconcile_project_env,
-        reconcile_project_env_with_runtime_catalog, reconcile_system_projects,
+        complete_system_reconciliation_with_progress, enqueue_background_reconciliation_job,
+        enqueue_foreground_reconciliation_job, reconcile_project_env, reconcile_system_projects,
         record_background_reconciliation_error, run_job, stop_undemanded_system_resource_runtimes,
         stream_progress, unready_established_resource_projects, wait_for_background_turn,
         wait_for_foreground_turn, write_job_result,
     };
-    use crate::project_env::{ProjectApplyStage, discover_project_demand};
+    use crate::project_env::{ProjectApplyStage, SystemDemand, discover_project_demand};
     use crate::reconciliation::tests::queued;
     use crate::reconciliation::{
         EnqueueResult, QueueRequest, QueuedReconciliation, ReconciliationQueue, ReconciliationScope,
@@ -2264,103 +2135,88 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn resource_only_target_promotes_uncertain_gateway_plan_only_with_active_route()
+    async fn stale_target_route_promotes_resource_only_job_to_system_reconciliation()
     -> anyhow::Result<()> {
         let listeners = test_gateway_listeners()?;
-        for active_route in [false, true] {
-            let (directory, paths, mut runtimes) = RuntimeGuard::home()?;
-            let target = resource_only_target(&paths, directory.path())?;
-            if active_route {
-                write_fixture(
-                    &paths
-                        .gateway_projects_config_dir()
-                        .join(format!("{}.Caddyfile", target.id)),
-                    "# stale active target route\n",
-                )?;
-            } else {
-                reconcile_installed_gateway(&paths, &listeners).await?;
-            }
-            // Its persisted serving mode disagrees with its configuration.
-            let uncertain =
-                link_named_project(&paths, directory.path(), "uncertain", "serve: false\n")?;
-            let job = "resource-only-project-test";
-            let completed = reconcile_linked_project(&paths, &listeners, &target.id, job).await?;
-            let mode = Database::open(&paths)?.require_project(&uncertain.id)?.mode;
-            let project = JobDiagnosticSubject::Project { id: target.id };
-            assert!(paths.gateway_runtime_metadata().exists());
-            if active_route {
-                assert_eq!(mode, ProjectMode::ResourceOnly);
-                assert_eq!(completed.coverage.len(), 4);
-                for subject in [
-                    JobDiagnosticSubject::SystemReconciliation,
-                    JobDiagnosticSubject::GatewayRuntime,
-                    project,
-                    JobDiagnosticSubject::Project { id: uncertain.id },
-                ] {
-                    assert!(
-                        completed.coverage.contains(&subject),
-                        "{:?}",
-                        completed.coverage
-                    );
-                }
-            } else {
-                assert_eq!(mode, ProjectMode::Served);
-                assert_eq!(completed.coverage, [project]);
-                let events = reconciliation_phase_events(&paths, job)?;
-                for phase in ["workers", "gateway"] {
-                    let event = events.iter().find(|event| event["phase"] == phase).unwrap();
-                    assert_eq!(event["outcome"], "skipped");
-                    assert_eq!(event["elapsed_ms"], 0);
-                    assert_eq!(event["subject"], "target_project");
-                }
-            }
-            runtimes.cleanup().await?;
-        }
-        Ok(())
+        let (directory, paths, mut runtimes) = RuntimeGuard::home()?;
+        let target = resource_only_target(&paths, directory.path())?;
+        write_fixture(
+            &paths
+                .gateway_projects_config_dir()
+                .join(format!("{}.Caddyfile", target.id)),
+            "# stale active target route\n",
+        )?;
+        let peer = link_named_project(&paths, directory.path(), "uncertain", "serve: false\n")?;
+        let result =
+            reconcile_linked_project(&paths, &listeners, &target.id, "stale-route").await?;
+        assert!(paths.gateway_runtime_metadata().exists());
+        assert_eq!(
+            Database::open(&paths)?.require_project(&peer.id)?.mode,
+            ProjectMode::ResourceOnly
+        );
+        assert_eq!(
+            result.coverage,
+            [
+                JobDiagnosticSubject::SystemReconciliation,
+                JobDiagnosticSubject::GatewayRuntime,
+                JobDiagnosticSubject::Project { id: target.id },
+                JobDiagnosticSubject::Project { id: peer.id },
+            ]
+        );
+        runtimes.cleanup().await
     }
 
     #[tokio::test]
-    async fn targeted_skip_refreshes_failed_gateway_observation() -> anyhow::Result<()> {
+    async fn resource_only_job_skips_peers_but_checks_the_live_gateway() -> anyhow::Result<()> {
         let listeners = test_gateway_listeners()?;
         let (directory, paths, mut runtimes) = RuntimeGuard::home()?;
         let target = resource_only_target(&paths, directory.path())?;
         reconcile_installed_gateway(&paths, &listeners).await?;
-        let record_failure = || {
-            Database::open(&paths)?.record_runtime_observed_snapshot(
+        // The peer's persisted serving mode disagrees with its configuration.
+        let peer = link_named_project(&paths, directory.path(), "uncertain", "serve: false\n")?;
+        let mut database = Database::open(&paths)?;
+        let record_failure = |database: &mut Database| {
+            database.record_runtime_observed_snapshot(
                 RuntimeSubject::Gateway,
                 RuntimeObservedStatus::Failed,
                 Some("previous gateway failure"),
             )
         };
-        let observation = || -> anyhow::Result<_> {
-            Ok(Database::open(&paths)?
-                .runtime_observed_states()?
-                .into_iter()
-                .find(|state| state.subject == RuntimeSubject::Gateway)
-                .unwrap())
-        };
-
-        record_failure()?;
-        let completed =
-            reconcile_linked_project(&paths, &listeners, &target.id, "targeted-skip-gateway")
-                .await?;
+        record_failure(&mut database)?;
+        let job = "targeted-skip-gateway";
+        let result = reconcile_linked_project(&paths, &listeners, &target.id, job).await?;
+        assert!(paths.gateway_runtime_metadata().exists());
         assert_eq!(
-            completed.coverage,
+            database.require_project(&peer.id)?.mode,
+            ProjectMode::Served
+        );
+        assert_eq!(
+            result.coverage,
             [JobDiagnosticSubject::Project {
                 id: target.id.clone()
             }]
         );
-        let refreshed = observation()?;
+        let events = reconciliation_phase_events(&paths, job)?;
+        for phase in ["workers", "gateway"] {
+            let event = events.iter().find(|event| event["phase"] == phase).unwrap();
+            assert_eq!(event["outcome"], "skipped");
+            assert_eq!(event["elapsed_ms"], 0);
+            assert_eq!(event["subject"], "target_project");
+        }
+        let [refreshed]: [_; 1] = database.runtime_observed_states()?.try_into().unwrap();
+        assert_eq!(refreshed.subject, RuntimeSubject::Gateway);
         assert_eq!(refreshed.status, RuntimeObservedStatus::Running);
         assert_eq!(
             refreshed.message.as_deref(),
             Some("Gateway runtime reconciled")
         );
 
-        stop_seeded_caddy(&paths).await?;
-        record_failure()?;
-        let failed = observation()?;
-        assert_eq!(failed.status, RuntimeObservedStatus::Failed);
+        // First the live Gateway no longer presents a trusted certificate, then its
+        // monitor and metadata disappear. Neither case may clear the saved failure.
+        pv_fake::seed_local_ca(&paths)?;
+        record_failure(&mut database)?;
+        let failed = database.runtime_observed_states()?;
+        assert_eq!(failed[0].status, RuntimeObservedStatus::Failed);
 
         let log = ReconciliationPhaseLog::new(
             &paths,
@@ -2368,13 +2224,22 @@ pub(crate) mod tests {
             "reconcile",
             &format!("project:{}", target.id),
         );
-        let outcome =
-            reconcile_project_gateway_runtimes(&paths, &listeners, &target.id, &log).await?;
-        assert!(matches!(
-            outcome,
-            ProjectGatewayReconciliationOutcome::PromoteSystem
-        ));
-        assert_eq!(observation()?, failed);
+        let metadata = paths.gateway_runtime_metadata();
+        for stopped in [false, true] {
+            if stopped {
+                assert!(supervisor::stop_subject(&paths, &metadata).await?);
+                state::fs::remove_file_if_exists(&metadata)?;
+            }
+            assert_eq!(
+                supervisor::subject_runtime_is_live(&paths, &metadata)?,
+                !stopped
+            );
+            assert!(matches!(
+                reconcile_project_gateway_runtimes(&paths, &listeners, &target.id, &log).await?,
+                ProjectGatewayReconciliationOutcome::PromoteSystem
+            ));
+            assert_eq!(database.runtime_observed_states()?, failed);
+        }
         runtimes.cleanup().await
     }
 
@@ -2729,6 +2594,7 @@ pub(crate) mod tests {
                 database.replace_project_resource_allocations(&project.id, "mysql", "8.0", &[])?;
                 let failures = unready_established_resource_projects(
                     &paths,
+                    &database,
                     std::slice::from_ref(&project),
                     "mailpit",
                     "1.0",
@@ -2738,7 +2604,7 @@ pub(crate) mod tests {
             database.record_managed_resource_track_env_context(
                 "mysql",
                 "8.0",
-                &BTreeMap::from([("smtp_host".to_owned(), "127.0.0.1".to_owned())]),
+                &env_context(&[("smtp_host", "127.0.0.1")]),
             )?;
             for status in [
                 None,
@@ -2802,71 +2668,6 @@ pub(crate) mod tests {
             }
         }
         assert_snapshot!(outcomes.join("\n"));
-        Ok(())
-    }
-
-    #[test]
-    fn unsafe_resource_scopes_are_promoted_exactly() -> anyhow::Result<()> {
-        let scopes = [
-            ReconciliationScope::resource("php", "8.4")?,
-            ReconciliationScope::resource("frankenphp", "8.4")?,
-            ReconciliationScope::resource("caddy", "2")?,
-            ReconciliationScope::resource("mailpit", "1.0")?,
-        ];
-        let effective_scopes = scopes
-            .iter()
-            .map(|scope| (scope.clone(), scope.effective()))
-            .collect::<Vec<_>>();
-
-        assert_debug_snapshot!(effective_scopes);
-
-        Ok(())
-    }
-
-    #[test]
-    fn system_coverage_excludes_failed_projects_and_their_resources() -> anyhow::Result<()> {
-        let (tempdir, paths, mut database) = test_database()?;
-        let successful_path = tempdir.path().join("successful");
-        let successful =
-            database.link_project(project_input(&successful_path, "successful.test", None))?;
-        database.replace_project_managed_resources(
-            &successful.project.id,
-            &[ResourceTrack::new("redis", "8.0")],
-        )?;
-        let failed_path = tempdir.path().join("failed");
-        let failed = database.link_project(project_input(&failed_path, "failed.test", None))?;
-        database.replace_project_managed_resources(
-            &failed.project.id,
-            &[ResourceTrack::new("mailpit", "1.0")],
-        )?;
-        drop(database);
-
-        let mut settings = Settings::clone_current();
-        settings.add_filter(&successful.project.id, "<successful>");
-        settings.add_filter(&failed.project.id, "<failed>");
-        let report = SystemProjectReconciliationReport {
-            total: 2,
-            successes: vec![(successful.project.id, "Project env current")],
-            failures: vec![DaemonError::ProjectReconciliation {
-                project_label: "failed.test".to_owned(),
-                source: Box::new(
-                    StateError::ProjectNotFound {
-                        target: failed.project.id,
-                    }
-                    .into(),
-                ),
-            }],
-        };
-
-        let coverage = completed_system_reconciliation_coverage(
-            &paths,
-            &report,
-            vec![JobDiagnosticSubject::GatewayRuntime],
-        )?;
-        settings.bind(|| {
-            assert_debug_snapshot!(coverage);
-        });
-
         Ok(())
     }
 
@@ -3135,7 +2936,8 @@ pub(crate) mod tests {
         let config =
             "serve: false\nmailpit:\n  version: \"1.0\"\n  env:\n    MAIL_PORT: \"${smtp_port}\"\n";
         let project = link_named_project(&paths, tempdir.path(), "project", config)?;
-        let [smtp_port, _] = seed_mailpit_ports(&mut Database::open(&paths)?, MAILPIT_TEST_TRACK)?;
+        let mut database = Database::open(&paths)?;
+        let [smtp_port, _] = seed_mailpit_ports(&mut database, MAILPIT_TEST_TRACK)?;
         let smtp_address = SocketAddr::from((Ipv4Addr::LOCALHOST, smtp_port));
         reconcile_project_env(&paths, &project.id, &catalog).await?;
         let previous_env = read_dotenv(&project)?;
@@ -3157,13 +2959,11 @@ pub(crate) mod tests {
         .await;
         let message = installation_failure(result, "project.test", "mailpit", "1.1");
         assert_snapshot!(message, @r#"System reconciliation failed: Managed Resource default installs failed: mailpit 1.1: Managed Resource command failed: HTTP request failed for `https://artifacts.example.test/mailpit-1.1.0-pv1-any.tar.gz`: missing scripted archive; project.test: Project application stopped after resource installation failed"#);
-        let mut database = Database::open(&paths)?;
         let resources = database.project_managed_resources(&project.id)?;
-        let [resource] = resources.as_slice() else {
-            panic!("expected only Mailpit, got {resources:?}")
-        };
-        assert_eq!(resource.resource_name, "mailpit");
-        assert_eq!(resource.track, MAILPIT_TEST_TRACK);
+        assert_eq!(
+            resources,
+            [ResourceTrack::new("mailpit", MAILPIT_TEST_TRACK)]
+        );
         assert_eq!(
             database
                 .managed_resource_track("mailpit", MAILPIT_TEST_TRACK)?
@@ -3188,6 +2988,37 @@ pub(crate) mod tests {
         APP_NAME=independent
         # <<< PV MANAGED
         ");
+        // A malformed .env keeps the last good Mailpit demand. Only the independent
+        // Project and its Redis track should receive credit for the next reconciliation.
+        write_fixture(&project.path.join(".env"), "# >>> PV MANAGED\n")?;
+        seed_installed_stub(&paths, "redis", "8.0", "8.0.0-pv1")?;
+        database.record_managed_resource_track_env_context(
+            "redis",
+            "8.0",
+            &env_context(&[("host", "127.0.0.1")]),
+        )?;
+        write_project_config(
+            &ready,
+            "serve: false\nredis:\n  version: '8.0'\nenv:\n  APP_NAME: recovered\n",
+        )?;
+        let JobSuccess { summary, coverage } =
+            reconcile_system(&paths, &gateway_listeners, &catalog, "partial-system").await?;
+        assert_eq!(database.project_managed_resources(&project.id)?, resources);
+        let mut settings = Settings::clone_current();
+        settings.add_filter(&ready.id, "<successful>");
+        settings.add_filter(&project.id, "<failed>");
+        let rendered = read_dotenv(&ready)?;
+        let statuses = (
+            env_status(&database, &project)?,
+            env_status(&database, &ready)?,
+        );
+        settings.bind(|| {
+            assert_debug_snapshot!(
+                "system_coverage_excludes_failed_projects_and_their_resources",
+                (summary, coverage, statuses, rendered)
+            )
+        });
+
         database.replace_project_managed_resources(&project.id, &[])?;
         caddy_guard.cleanup().await?;
         assert!(!metadata.exists());
@@ -3471,7 +3302,7 @@ pub(crate) mod tests {
         let projects = database.projects()?;
         let tracks = database.managed_resource_tracks()?;
         let previous = database.project_managed_resources(&invalid.id)?;
-        let demand = discover_system_project_demand(&paths)?;
+        let demand = SystemDemand::discover(&paths)?;
         let shared = BTreeSet::from([ResourceTrack::new("mailpit", MAILPIT_TEST_TRACK)]);
         let persisted = BTreeSet::from([
             ResourceTrack::new("frankenphp", "8.5"),
@@ -3479,13 +3310,13 @@ pub(crate) mod tests {
             ResourceTrack::new("redis", "8.0"),
         ]);
         assert_eq!(demand.fallback_count, 1);
-        assert_eq!(demand.project_selections.len(), 3);
-        assert_eq!(demand.resource_tracks, &shared | &persisted);
+        assert_eq!(demand.projects.len(), 3);
+        assert_eq!(demand.tracks, &shared | &persisted);
         assert_eq!(database.projects()?, projects);
         assert_eq!(database.managed_resource_tracks()?, tracks);
         for project in projects {
             let (tracks, selections) = discover_project_demand(&paths, &database, &project)?;
-            assert_eq!(demand.project_selections[&project.id], selections);
+            assert_eq!(demand.projects[&project.id], selections);
             let resources = database.project_managed_resources(&project.id)?;
             assert!(database.project_env_observed_state(&project.id)?.is_none());
             assert_eq!(selections.is_none(), project.id == invalid.id);
@@ -3501,11 +3332,18 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn project_application_rereads_global_php_after_discovery() -> anyhow::Result<()> {
-        let mut applied_tracks = Vec::new();
-        for (name, config) in [
-            ("served", "root: .\n"),
-            ("latest", "serve: false\nphp: latest\n"),
+    async fn project_application_respects_selector_edits_after_discovery() -> anyhow::Result<()> {
+        let mut applied = Vec::new();
+        let latest = "{version: latest}";
+        for (name, config, initial, edited) in [
+            ("served", "root: .", "{}", latest),
+            (
+                "latest",
+                "serve: false\nphp: latest",
+                "{version: '8.0'}",
+                "{}",
+            ),
+            ("explicit", "root: .", latest, "{version: '8.4'}"),
         ] {
             let (tempdir, paths) = test_home()?;
             seed_cached_php_pair(&paths)?;
@@ -3514,59 +3352,66 @@ pub(crate) mod tests {
                     seed_installed_stub(&paths, resource, track, artifact_version)?;
                 }
             }
-            let linked = link_named_project(&paths, tempdir.path(), "project", config)?;
+            let source = |mysql: &str| format!("{config}\nmysql: {mysql}\n");
+            let linked = link_named_project(&paths, tempdir.path(), "project", &source(initial))?;
             let mut database = Database::open(&paths)?;
             database.record_global_php_default_track("8.5")?;
-            let demand = discover_system_project_demand(&paths)?;
+            database.replace_project_managed_resources(
+                &linked.id,
+                &[ResourceTrack::new("mysql", "8.0")],
+            )?;
+            let demand = SystemDemand::discover(&paths)?;
             assert_eq!(
-                demand.resource_tracks,
+                demand.tracks,
                 BTreeSet::from([
                     ResourceTrack::new("php", "8.5"),
                     ResourceTrack::new("frankenphp", "8.5"),
+                    ResourceTrack::new("mysql", "8.0"),
                 ])
             );
 
+            // Change both the config and the persisted fallback between phases.
+            write_project_config(&linked, &source(edited))?;
+            database.replace_project_managed_resources(
+                &linked.id,
+                &[ResourceTrack::new("mysql", "9.7")],
+            )?;
+            for track in ["8.0", "8.4", "9.7"] {
+                database.record_managed_resource_track_env_context(
+                    "mysql",
+                    track,
+                    &env_context(&[("host", "127.0.0.1")]),
+                )?;
+            }
             database.record_global_php_default_track("8.4")?;
             if name == "latest" {
                 let manifest_path = paths.downloads().join("manifest.json");
                 let manifest = state::fs::read_to_string(&manifest_path)?;
                 write_fixture(&manifest_path, &manifest.replace("\"8.5\"", "\"8.4\""))?;
             }
-            drop(database);
             let catalog = RuntimeCatalog::without_adapters()?.with_adapter(MailpitRuntimeAdapter);
             let report = reconcile_system_projects(
                 &paths,
+                &database.projects()?,
+                &mut database,
                 &catalog,
                 &demand,
                 ProjectApplyStage::CompleteStagedApply(None),
-                &linked_projects(&paths)?,
                 &BTreeSet::new(),
             )
             .await?;
 
+            assert!(report.failures.is_empty(), "{report:?}");
             assert_eq!((report.total, report.successes.len()), (1, 1));
-            assert!(report.failures.is_empty());
-            let database = Database::open(&paths)?;
             assert_eq!(database.global_php_default_track()?.as_deref(), Some("8.4"));
             let project = database.require_project(&linked.id)?;
-            applied_tracks.push((name, project.php_runtime.track));
+            applied.push((
+                name,
+                project.php_runtime.track,
+                database.project_managed_resources(&linked.id)?,
+            ));
         }
-        assert_debug_snapshot!(applied_tracks, @r#"
-        [
-            (
-                "served",
-                Some(
-                    "8.4",
-                ),
-            ),
-            (
-                "latest",
-                Some(
-                    "8.5",
-                ),
-            ),
-        ]
-        "#);
+        assert_debug_snapshot!("project_tracks_after_discovery", applied);
         Ok(())
     }
 
@@ -3719,12 +3564,12 @@ pub(crate) mod tests {
         let catalog = RuntimeCatalog::new(OFFLINE_MANIFEST_URL, resource_client)?
             .with_adapter(MailpitRuntimeAdapter);
 
-        let staged = reconcile_project_env_with_runtime_catalog(
+        let staged = apply_project_env(
             &paths,
+            &mut Database::open(&paths)?,
             &linked.id,
             &catalog,
-            None,
-            &BTreeSet::new(),
+            &SystemDemand::default(),
             ProjectApplyStage::CompleteStagedApply(None),
         )
         .await;
@@ -3764,7 +3609,7 @@ pub(crate) mod tests {
             database.finish_job(
                 &gateway_failure.id,
                 Err("prior gateway reconciliation failure"),
-                &[state::JobDiagnosticSubject::GatewayRuntime],
+                &[JobDiagnosticSubject::GatewayRuntime],
             )?;
             database.record_managed_resource_track_desired(
                 "php",
@@ -3787,11 +3632,11 @@ pub(crate) mod tests {
         assert_eq!(unresolved.len(), 2);
         assert!(unresolved.iter().any(|failure| {
             failure.job.id == prior_system_failure_id
-                && failure.subject == state::JobDiagnosticSubject::SystemReconciliation
+                && failure.subject == JobDiagnosticSubject::SystemReconciliation
         }));
         assert!(unresolved.iter().any(|failure| {
             failure.job.id == prior_gateway_failure_id
-                && failure.subject == state::JobDiagnosticSubject::GatewayRuntime
+                && failure.subject == JobDiagnosticSubject::GatewayRuntime
         }));
         let php_track = database.managed_resource_track("php", PHP_TEST_TRACK)?;
         assert_eq!(
@@ -4469,7 +4314,7 @@ pub(crate) mod tests {
         database.finish_job(
             &success.id,
             Ok("Project reconciled"),
-            &[state::JobDiagnosticSubject::Project {
+            &[JobDiagnosticSubject::Project {
                 id: "project_1".to_owned(),
             }],
         )?;
@@ -4941,7 +4786,7 @@ pub(crate) mod tests {
         database.record_managed_resource_track_env_context(
             "mailpit",
             MAILPIT_TEST_TRACK,
-            &BTreeMap::from([("smtp_host".to_owned(), "127.0.0.1".to_owned())]),
+            &env_context(&[("smtp_host", "127.0.0.1")]),
         )?;
         database.record_runtime_observed_snapshot(
             RuntimeSubject::resource("mailpit", MAILPIT_TEST_TRACK),
@@ -5250,36 +5095,6 @@ pub(crate) mod tests {
         ))
     }
 
-    /// Every phase this sums must carry `elapsed_ms`. Staged top-level phases and any emitted
-    /// operation records are expected not to nest, so their total cannot exceed the job's own
-    /// execution time; this assertion trips if `CompleteApply` performs artifact work. Queue
-    /// time is excluded because it is measured before execution begins, and finalization
-    /// supplies the total rather than contributing to it.
-    fn assert_phase_time_within_execution(events: &[serde_json::Value]) -> anyhow::Result<()> {
-        let mut phase_total = 0;
-        for event in events
-            .iter()
-            .filter(|event| event["phase"] != "queue" && event["phase"] != "finalization")
-        {
-            let elapsed = event["elapsed_ms"]
-                .as_u64()
-                .ok_or_else(|| anyhow::anyhow!("phase {} is missing elapsed_ms", event["phase"]))?;
-            phase_total += elapsed;
-        }
-        let total_execution = events
-            .iter()
-            .find(|event| event["phase"] == "finalization")
-            .and_then(|event| event["total_execution_ms"].as_u64())
-            .context("missing finalization total_execution_ms")?;
-
-        assert!(
-            phase_total <= total_execution,
-            "phases overlap: {phase_total}ms of phase time exceeds {total_execution}ms of execution"
-        );
-
-        Ok(())
-    }
-
     /// The `phase/subject` of every phase the job recorded as failed, which pins the job's
     /// outcome so a correct phase order cannot hide a wrong result.
     fn failed_phases(events: &[serde_json::Value]) -> Vec<String> {
@@ -5364,14 +5179,6 @@ pub(crate) mod tests {
             },
         )?;
         pv_fake::seed_local_ca(paths)?;
-        Ok(())
-    }
-
-    /// Stops the seeded Gateway through its monitor and removes its record.
-    async fn stop_seeded_caddy(paths: &PvPaths) -> anyhow::Result<()> {
-        supervisor::stop_subject(paths, &paths.gateway_runtime_metadata()).await?;
-        state::fs::remove_file_if_exists(&paths.gateway_runtime_metadata())?;
-
         Ok(())
     }
 

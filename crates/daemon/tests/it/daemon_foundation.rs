@@ -7,7 +7,10 @@ use crate::daemon_fixture::{
     wait_for_finished_job, wait_for_job_scope_status, wait_for_succeeded_job_count,
     wait_for_succeeded_job_scope,
 };
-use crate::host::{daemon_log_events, reconciliation_phase_events};
+use crate::host::{
+    assert_phase_time_within_execution, daemon_log_events, link_named_project,
+    reconciliation_phase_events,
+};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
@@ -116,11 +119,8 @@ async fn socket_protocol_streams_job_progress_and_persists_final_status() -> Res
         .map(|job| job.id.as_str())
         .context("missing system reconciliation job")?;
     let mut phase_events = reconciliation_phase_events(&paths, job_id)?;
+    assert_phase_time_within_execution(&phase_events)?;
     for event in &mut phase_events {
-        assert!(event["elapsed_ms"].as_u64().is_some());
-        if event["phase"] == "finalization" {
-            assert!(event["total_execution_ms"].as_u64().is_some());
-        }
         if let Some(record) = event.as_object_mut() {
             for field in ["timestamp", "job_id", "elapsed_ms", "total_execution_ms"] {
                 record.remove(field);
@@ -158,50 +158,24 @@ async fn gateway_lookup_failure_streams_and_records_failed_gateway_phase() -> Re
         .context("missing Gateway reconciliation job")?;
     assert_eq!(job.status, JobStatus::Failed);
 
-    let selected_events = lines
-        .iter()
-        .filter(|event| {
-            (event["type"] == "progress" && event["message"] == "gateway")
-                || event["type"] == "job_failed"
-        })
-        .collect::<Vec<_>>();
-    let selected_sequence = selected_events
-        .iter()
-        .map(|event| {
-            if event["type"] == "progress" {
-                "gateway"
-            } else {
-                "job_failed"
-            }
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(selected_sequence, ["gateway", "job_failed"]);
-    for event in selected_events {
+    let sequence = lines.iter().filter_map(|event| {
+        let step = match event["type"].as_str()? {
+            "progress" if event["message"] == "gateway" => "gateway",
+            "job_failed" => "job_failed",
+            _ => return None,
+        };
         assert_eq!(event["job_id"], job.id);
-    }
+        Some(step)
+    });
+    assert_eq!(sequence.collect::<Vec<_>>(), ["gateway", "job_failed"]);
 
-    let phases = reconciliation_phase_events(&paths, &job.id)?
-        .into_iter()
-        .filter(|event| event["phase"] == "gateway")
-        .map(|event| {
-            assert!(event["elapsed_ms"].as_u64().is_some());
-            (
-                event["phase"].clone(),
-                event["subject"].clone(),
-                event["outcome"].clone(),
-            )
-        })
-        .collect::<Vec<_>>();
-    assert_debug_snapshot!(phases, @r#"
-    [
-        (
-            String("gateway"),
-            String("gateway"),
-            String("failed"),
-        ),
-    ]
-    "#);
-
+    let phases = reconciliation_phase_events(&paths, &job.id)?;
+    assert_phase_time_within_execution(&phases)?;
+    let mut gateway = phases.iter().filter(|event| event["phase"] == "gateway");
+    let failed = gateway.next().context("missing Gateway phase")?;
+    assert_eq!(failed["subject"], "gateway");
+    assert_eq!(failed["outcome"], "failed");
+    assert!(gateway.next().is_none());
     Ok(())
 }
 
@@ -1110,14 +1084,11 @@ async fn update_job_refreshes_the_manifest_and_persists_a_current_install() -> R
 
 fn normalize_lock_path(mut lines: Vec<Value>, lock_path: &str, placeholder: &str) -> Vec<Value> {
     for line in &mut lines {
-        let Some(message) = line.get_mut("message") else {
-            continue;
-        };
-        let Some(message_text) = message.as_str() else {
-            continue;
-        };
-
-        *message = json!(message_text.replace(lock_path, placeholder));
+        if let Some(message) = line.get_mut("message")
+            && let Some(text) = message.as_str()
+        {
+            *message = json!(text.replace(lock_path, placeholder));
+        }
     }
 
     lines
@@ -1426,7 +1397,7 @@ async fn system_reconciliation_reconciles_linked_project_env() -> Result<()> {
     let host = crate::host::test_host()?;
     let (tempdir, paths) = test_home()?;
     let project_path = tempdir.path().join("project");
-    let (_project_id, worker_port) = seed_foundation_php_project(
+    let (project_id, worker_port) = seed_foundation_php_project(
         &paths,
         &project_path,
         "php: \"8.4\"\nenv:\n  APP_URL: \"${url}\"\n  APP_NAME: setup\n",
@@ -1445,140 +1416,64 @@ async fn system_reconciliation_reconciles_linked_project_env() -> Result<()> {
 
     let database = Database::open(&paths)?;
     let job = wait_for_succeeded_job_id(&paths, &completed.id).await?;
-    let project = database
-        .projects()?
-        .into_iter()
-        .next()
-        .context("expected linked project")?;
-
     assert_eq!(
         completed.summary,
         "Project env rendered; Gateway runtime reconciled"
     );
-    assert_eq!(
-        job.summary.as_deref(),
-        Some("Project env rendered; Gateway runtime reconciled")
-    );
+    assert_eq!(job.summary.as_deref(), Some(completed.summary.as_str()));
     assert_eq!(
         state::fs::read_to_string(&project_path.join(".env"))?,
         "# >>> PV MANAGED\nAPP_NAME=setup\nAPP_URL=https://project.test\n# <<< PV MANAGED\n"
     );
-    assert!(database.project_env_observed_state(&project.id)?.is_some());
+    assert!(database.project_env_observed_state(&project_id)?.is_some());
 
     Ok(())
 }
 
 #[tokio::test]
 async fn targeted_gateway_phases_are_disjoint() -> Result<()> {
-    let (status, phases) = run_targeted_gateway_phase_scenario().await?;
-
-    assert_eq!(status, JobStatus::Succeeded);
-    assert_eq!(
-        phases
-            .iter()
-            .filter(|event| {
-                event["subject"] == "target_project" || event["subject"] == "stale_workers"
-            })
-            .map(|event| {
-                (
-                    event["phase"].as_str().unwrap_or_default(),
-                    event["subject"].as_str().unwrap_or_default(),
-                    event["outcome"].as_str().unwrap_or_default(),
-                )
-            })
-            .collect::<Vec<_>>(),
-        [
-            ("workers", "target_project", "succeeded"),
-            ("gateway", "target_project", "succeeded"),
-            ("workers", "stale_workers", "succeeded"),
-        ]
-    );
-    let target_workers = phases
-        .iter()
-        .find(|event| event["phase"] == "workers" && event["subject"] == "target_project")
-        .context("missing target Project Workers phase")?;
-    assert_eq!(target_workers["worker_count"], 0);
-    assert_eq!(target_workers["project_count"], 0);
-    let stale_workers = phases
-        .iter()
-        .find(|event| event["phase"] == "workers" && event["subject"] == "stale_workers")
-        .context("missing stale Workers phase")?;
-    assert_eq!(stale_workers["worker_count"], 1);
-    assert_eq!(stale_workers["project_count"], 1);
-    assert!(
-        phases
-            .iter()
-            .all(|event| event["elapsed_ms"].as_u64().is_some())
-    );
-
-    let phase_total = phases
-        .iter()
-        .filter(|event| event["phase"] != "queue" && event["phase"] != "finalization")
-        .map(|event| event["elapsed_ms"].as_u64().unwrap_or_default())
-        .sum::<u64>();
-    let total_execution = phases
-        .iter()
-        .find(|event| event["phase"] == "finalization")
-        .and_then(|event| event["total_execution_ms"].as_u64())
-        .context("missing finalization total_execution_ms")?;
-    assert!(phase_total <= total_execution);
-
-    Ok(())
-}
-
-async fn run_targeted_gateway_phase_scenario() -> Result<(JobStatus, Vec<Value>)> {
     let host = crate::host::test_host()?;
     let (tempdir, paths) = test_home()?;
-    seed_foundation_caddy(&paths)?;
-    let mut database = Database::open(&paths)?;
-    seed_worker(&paths, &mut database)?;
-
     let target_path = tempdir.path().join("target-project");
-    let target_config_path = target_path.join("pv.yml");
-    write_fixture(&target_config_path, "php: \"8.4\"\n")?;
-    let target = database
-        .link_project(project_input(&target_path, "target.test", None))?
-        .project;
-    let retained_path = tempdir.path().join("retained-project");
-    let retained_config_path = retained_path.join("pv.yml");
-    write_fixture(&retained_config_path, "php: \"8.4\"\n")?;
-    database.link_project(project_input(&retained_path, "retained.test", None))?;
-    drop(database);
+    let config = "php: \"8.4\"\n";
+    let (target, _) = seed_foundation_php_project(&paths, &target_path, config)?;
+    link_named_project(&paths, tempdir.path(), "retained", config)?;
 
-    let mut gateway_guard = SeededGatewayGuard::new(&paths)?;
-    gateway_guard.start(host).await?;
-    let operation_result = real::timeout(TARGETED_SCENARIO_TIMEOUT, async {
-        let initial_lines = request_lines(&paths, job_request("reconcile", "system")).await?;
-        let initial_job_id = required_response_job_id(&initial_lines)?;
-        wait_for_succeeded_job_id(&paths, initial_job_id).await?;
-
-        write_fixture(&target_config_path, "serve: false\n")?;
-
-        let lines = request_lines(
-            &paths,
-            job_request("reconcile", &format!("project:{}", target.id)),
-        )
-        .await?;
-        required_response_job_id(&lines).map(str::to_owned)
+    let mut guard = SeededGatewayGuard::new(&paths)?;
+    guard.start(host).await?;
+    let result = real::timeout(TARGETED_SCENARIO_TIMEOUT, async {
+        let initial = daemon::run_job(&paths, "reconcile", "system", &mut ()).await?;
+        wait_for_succeeded_job_id(&paths, &initial.id).await?;
+        write_fixture(&target_path.join("pv.yml"), "serve: false\n")?;
+        let scope = format!("project:{target}");
+        let job = daemon::run_job(&paths, "reconcile", &scope, &mut ()).await?;
+        wait_for_succeeded_job_id(&paths, &job.id).await
     })
     .await
-    .map_err(|_elapsed| {
-        anyhow!("targeted gateway scenario timed out after {TARGETED_SCENARIO_TIMEOUT:?}")
-    })
+    .context("targeted gateway scenario timed out")
     .and_then(|result| result);
-    let job_id = gateway_guard.finish(operation_result).await?;
-
-    let job = Database::open(&paths)?
-        .job(&job_id)?
-        .with_context(|| format!("missing targeted reconciliation job {job_id}"))?;
-    Ok((job.status, reconciliation_phase_events(&paths, &job_id)?))
-}
-
-fn required_response_job_id(lines: &[Value]) -> Result<&str> {
-    lines
-        .iter()
-        .find_map(|line| line["job_id"].as_str())
-        .context("daemon response did not include a job id")
+    let job = guard.finish(result).await?;
+    let phases = reconciliation_phase_events(&paths, &job.id)?;
+    assert_phase_time_within_execution(&phases)?;
+    let mut targeted = phases.iter().filter(|event| {
+        event["subject"] == "target_project" || event["subject"] == "stale_workers"
+    });
+    for (phase, subject, workers, projects) in [
+        ("workers", "target_project", Some(0), 0),
+        ("gateway", "target_project", None, 1),
+        ("workers", "stale_workers", Some(1), 1),
+    ] {
+        let event = targeted
+            .next()
+            .with_context(|| format!("missing {phase}/{subject}"))?;
+        assert_eq!(event["phase"], phase);
+        assert_eq!(event["subject"], subject);
+        assert_eq!(event["outcome"], "succeeded");
+        assert_eq!(event["worker_count"].as_u64(), workers);
+        assert_eq!(event["project_count"], projects);
+    }
+    assert!(targeted.next().is_none());
+    Ok(())
 }
 
 #[tokio::test]

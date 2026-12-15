@@ -25,8 +25,8 @@ use platform::clock::{self, Deadline, Limit};
 use platform::loopback_tcp_port_available;
 use protocol::ManagedResourceUpdateCheck as ProtocolUpdateCheck;
 use resources::{
-    ManagedResourceCommandError, ManagedResourceCommands, ManagedResourceUpdate, ManifestPolicy,
-    ResolvedInstall, ResourceAdapter, TrackName,
+    ManagedResourceCommandError, ManagedResourceCommands, ManagedResourceTrack,
+    ManagedResourceUpdate, ManifestPolicy, ResolvedInstall, ResourceAdapter, TrackName,
 };
 use state::{
     Database, EnvContextValues, JobDiagnosticSubject, ManagedResourceDesiredState,
@@ -362,14 +362,13 @@ pub(crate) async fn reconcile_project_resources(
 /// whether an install ran alongside any per-Project allocation failures.
 pub(crate) async fn reconcile_persisted_resource_track(
     paths: &PvPaths,
+    database: &mut Database,
     resource_name: &str,
     track: &str,
     catalog: &RuntimeCatalog,
     projects: &[ProjectRecord],
     progress: DaemonDownloadProgress,
 ) -> Result<(bool, BTreeMap<String, DaemonError>), DaemonError> {
-    let mut database = Database::open(paths)?;
-
     if projects.is_empty() {
         let records = database.managed_resource_tracks()?;
         if let Some(track_record) = ManagedResourceTrackRecord::find(&records, resource_name, track)
@@ -380,7 +379,7 @@ pub(crate) async fn reconcile_persisted_resource_track(
                 )));
             }
             if catalog.has_adapter(resource_name) {
-                stop_resource_runtime(paths, &mut database, track_record).await?;
+                stop_resource_runtime(paths, database, track_record).await?;
             }
         }
 
@@ -397,8 +396,7 @@ pub(crate) async fn reconcile_persisted_resource_track(
             progress,
         )
         .await?;
-        let Some(context) =
-            reconcile_resource_track(paths, &mut database, catalog, &resource).await?
+        let Some(context) = reconcile_resource_track(paths, database, catalog, &resource).await?
         else {
             return Ok(installed);
         };
@@ -413,7 +411,7 @@ pub(crate) async fn reconcile_persisted_resource_track(
                         && allocation.status != ResourceAllocationStatus::Inactive
                 })
                 .collect::<Vec<_>>();
-            match apply_allocations(paths, &mut database, adapter, &context, &allocations).await {
+            match apply_allocations(paths, database, adapter, &context, &allocations).await {
                 Ok(()) => {}
                 Err(error @ DaemonError::ProjectAllocationFailureRecordingFailed { .. }) => {
                     return Err(error);
@@ -441,7 +439,7 @@ pub(crate) async fn reconcile_persisted_resource_track(
             continue;
         }
         if let Err(recording) =
-            record_project_env_failure(&mut database, &project.id, &error.to_string())
+            record_project_env_failure(database, &project.id, &error.to_string())
         {
             return Err(DaemonError::ProjectEnvFailureRecordingFailed {
                 project_id: project.id.clone(),
@@ -677,35 +675,29 @@ pub(crate) async fn reconcile_system_resources(
 
 pub(crate) fn verify_system_resource_installations(
     paths: &PvPaths,
+    database: &Database,
     catalog: &RuntimeCatalog,
     mut demanded_tracks: BTreeSet<ResourceTrack>,
     progress: &DaemonDownloadProgress,
 ) -> Result<(), DaemonError> {
-    let database = Database::open(paths)?;
     demanded_tracks.insert(ResourceTrack::new("caddy", "2"));
-    let plan = missing_desired_resource_installs(&database, catalog, &demanded_tracks)?;
-    if !plan.is_empty() {
-        let failures = plan
-            .installs
-            .iter()
-            .map(|install| {
-                let label = install.label();
-                let cause = progress
-                    .install_failure(&label)
-                    .unwrap_or_else(|| "installation is still pending".to_owned());
-                format!("{label}: {cause}")
-            })
-            .chain(
-                plan.failures
-                    .iter()
-                    .map(|(label, error)| format!("{label}: {error}")),
-            )
-            .collect();
+    let plan = missing_desired_resource_installs(database, catalog, &demanded_tracks)?;
+    let mut failures = Vec::new();
+    for install in plan.installs {
+        let label = install.label();
+        let cause = progress.install_failure(&label);
+        let cause = cause.as_deref().unwrap_or("installation is still pending");
+        failures.push(format!("{label}: {cause}"));
+    }
+    for (label, error) in plan.failures {
+        failures.push(format!("{label}: {error}"));
+    }
+    if !failures.is_empty() {
         return Err(DaemonError::ManagedResourceDefaultInstallFailures { failures });
     }
 
     let commands = catalog.commands(paths.clone());
-    for installed in commands.list(None)? {
+    for installed in ManagedResourceTrack::load(database, None)? {
         commands.validate_installed_track(&installed)?;
     }
     Ok(())
@@ -811,21 +803,16 @@ pub(crate) async fn stop_undemanded_system_resource_runtimes(
 async fn install_missing_desired_resource_tracks(
     paths: &PvPaths,
     catalog: &RuntimeCatalog,
-    installs: DesiredResourceInstallPlan,
+    plan: DesiredResourceInstallPlan,
     progress: DaemonDownloadProgress,
 ) -> Result<bool, DaemonError> {
-    if installs.is_empty() {
+    if plan.installs.is_empty() && plan.failures.is_empty() {
         return Ok(false);
     }
     let commands = catalog.commands(paths.clone());
     let client = catalog.http_client.clone();
     tokio::task::spawn_blocking(move || {
-        install_missing_desired_resource_tracks_blocking(
-            commands,
-            client.as_ref(),
-            installs,
-            progress,
-        )
+        install_missing_desired_resource_tracks_blocking(commands, client.as_ref(), plan, progress)
     })
     .await??;
     Ok(true)
@@ -865,12 +852,6 @@ struct DesiredResourceInstallPlan {
     failures: Vec<(String, DaemonError)>,
 }
 
-impl DesiredResourceInstallPlan {
-    fn is_empty(&self) -> bool {
-        self.installs.is_empty() && self.failures.is_empty()
-    }
-}
-
 /// Installs the missing artifacts of the named Managed Resource tracks, and reports whether any
 /// install ran. Unlike the system pass this records no defaults and stops no runtimes.
 /// Tracks with no runtime adapter have no artifact to install and are skipped.
@@ -883,14 +864,14 @@ pub(crate) async fn install_missing_resource_tracks(
     let tracks = tracks
         .iter()
         .filter(|track| catalog.has_adapter(track.resource_name.as_str()))
-        .cloned()
+        .map(|track| (track.resource_name.as_str(), track.track.as_str()))
         .collect::<BTreeSet<_>>();
     if tracks.is_empty() {
         return Ok(false);
     }
 
     let records = Database::open(paths)?.managed_resource_tracks()?;
-    let installs = missing_resource_installs(&records, catalog, &tracks)?;
+    let installs = missing_resource_installs(&records, catalog, tracks)?;
     install_missing_desired_resource_tracks(paths, catalog, installs, progress).await
 }
 
@@ -900,20 +881,23 @@ fn missing_desired_resource_installs(
     demanded_tracks: &BTreeSet<ResourceTrack>,
 ) -> Result<DesiredResourceInstallPlan, DaemonError> {
     let records = database.managed_resource_tracks()?;
-    let mut demanded_tracks = demanded_tracks.clone();
-    demanded_tracks.extend(
-        records
-            .iter()
-            .filter(|record| record.desired_state == ManagedResourceDesiredState::Installed)
-            .map(|record| ResourceTrack::new(&record.resource_name, &record.track)),
-    );
-    missing_resource_installs(&records, catalog, &demanded_tracks)
+    let demanded_tracks = demanded_tracks
+        .iter()
+        .map(|track| (track.resource_name.as_str(), track.track.as_str()))
+        .chain(
+            records
+                .iter()
+                .filter(|record| record.desired_state == ManagedResourceDesiredState::Installed)
+                .map(|record| (record.resource_name.as_str(), record.track.as_str())),
+        )
+        .collect();
+    missing_resource_installs(&records, catalog, demanded_tracks)
 }
 
-fn missing_resource_installs(
-    records: &[ManagedResourceTrackRecord],
+fn missing_resource_installs<'a>(
+    records: &'a [ManagedResourceTrackRecord],
     catalog: &RuntimeCatalog,
-    demanded_tracks: &BTreeSet<ResourceTrack>,
+    mut demanded_tracks: BTreeSet<(&'a str, &'a str)>,
 ) -> Result<DesiredResourceInstallPlan, DaemonError> {
     let mut installs = Vec::new();
     let mut php_pair_tracks = BTreeSet::new();
@@ -921,21 +905,17 @@ fn missing_resource_installs(
     let mut runtimes = Vec::new();
     let mut failures = Vec::new();
 
-    let installed_tracks = records
-        .iter()
-        .filter(|record| record.has_desired_artifact())
-        .map(|record| ResourceTrack::new(&record.resource_name, &record.track))
-        .collect::<BTreeSet<_>>();
-    for requested in demanded_tracks.difference(&installed_tracks) {
-        let ResourceTrack {
-            resource_name,
-            track,
-        } = requested;
-        let php_pair = matches!(resource_name.as_str(), "php" | "frankenphp");
+    for record in records {
+        if record.has_desired_artifact() {
+            demanded_tracks.remove(&(record.resource_name.as_str(), record.track.as_str()));
+        }
+    }
+    for (resource_name, track) in demanded_tracks {
+        let php_pair = matches!(resource_name, "php" | "frankenphp");
         if let Some(removed) = records.iter().find(|record| {
-            record.track == *track
+            record.track == track
                 && record.desired_state == ManagedResourceDesiredState::Removed
-                && (record.resource_name == *resource_name
+                && (record.resource_name == resource_name
                     || (php_pair && matches!(record.resource_name.as_str(), "php" | "frankenphp")))
         }) {
             let label = format!("{} {track}", removed.resource_name);
@@ -944,34 +924,31 @@ fn missing_resource_installs(
                     label,
                     DaemonError::ManagedResourceTrackRemoved {
                         resource: removed.resource_name.clone(),
-                        track: track.clone(),
+                        track: track.to_owned(),
                     },
                 ));
             }
             continue;
         }
-        let runtime = |adapter| DesiredResourceInstall::Artifact(adapter, track.clone());
-        match resource_name.as_str() {
+        let runtime = |adapter| DesiredResourceInstall::Artifact(adapter, track.to_owned());
+        match resource_name {
             "caddy" => installs.push(runtime(resources::caddy_adapter()?)),
             "php" | "frankenphp" => {
-                php_pair_tracks.insert(track.clone());
+                php_pair_tracks.insert(track.to_owned());
             }
             "composer" if track == resources::COMPOSER_TRACK => {
                 composer = Some(runtime(resources::composer_adapter()?));
             }
-            _ => {
-                let adapter = if resource_name == "composer" {
-                    Err(DaemonError::unexpected(format!(
-                        "Composer setup default expected track `2`, got `{track}`"
-                    )))
-                } else {
-                    catalog.artifact_adapter(resource_name)
-                };
-                match adapter {
-                    Ok(adapter) => runtimes.push(runtime(adapter)),
-                    Err(error) => failures.push((requested.to_string(), error)),
-                }
-            }
+            "composer" => failures.push((
+                format!("composer {track}"),
+                DaemonError::unexpected(format!(
+                    "Composer setup default expected track `2`, got `{track}`"
+                )),
+            )),
+            _ => match catalog.artifact_adapter(resource_name) {
+                Ok(adapter) => runtimes.push(runtime(adapter)),
+                Err(error) => failures.push((format!("{resource_name} {track}"), error)),
+            },
         }
     }
 
