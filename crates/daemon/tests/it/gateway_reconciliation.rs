@@ -5,8 +5,8 @@ use crate::daemon_fixture::{
     wait_for_jobs,
 };
 use crate::host::{
-    RuntimeGuard, process_is_alive, reconcile_installed_gateway, reconciliation_phase_events,
-    runtime_metadata, runtime_pid, wait_for_process_exit,
+    RuntimeGuard, poll_until, process_is_alive, reconcile_installed_gateway,
+    reconciliation_phase_events, runtime_metadata, runtime_pid, wait_for_process_exit, wait_until,
 };
 use crate::shell_single_quoted;
 use anyhow::{Context, Error, Result, bail, ensure};
@@ -910,20 +910,20 @@ async fn failed_worker_readiness_does_not_cancel_siblings_or_reload_gateway() ->
     let xdebug_probe = readiness_marker(&paths, &xdebug_runtime_key, "probed");
     write_fixture(&xdebug_gate, "wait\n")?;
     let release_sibling_after_failure = async {
-        real::timeout(Duration::from_secs(5), async {
-            loop {
-                let redis_failed = projects
-                    .status(RuntimeSubject::php_worker(&redis_runtime_key))?
-                    == Some(RuntimeObservedStatus::Failed);
-                if redis_failed && xdebug_probe.exists() {
-                    fs::remove_file(&xdebug_gate)?;
-                    return Ok::<(), Error>(());
-                }
-                clock::poll(Duration::from_millis(5)).await;
-            }
-        })
+        poll_until(
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+            async || {
+                let status = projects.status(RuntimeSubject::php_worker(&redis_runtime_key))?;
+                Ok(
+                    (status == Some(RuntimeObservedStatus::Failed) && xdebug_probe.exists())
+                        .then_some(()),
+                )
+            },
+        )
         .await
-        .context("failing sibling did not finish while xdebug was gated")?
+        .context("failing sibling did not finish while xdebug was gated")?;
+        Ok::<_, Error>(fs::remove_file(&xdebug_gate)?)
     };
     let (result, release_result) =
         tokio::join!(gateway.reconcile(), release_sibling_after_failure,);
@@ -1514,16 +1514,11 @@ async fn gateway_reconciliation_replaces_legacy_admin_off_process_before_admin_c
 
     let summary = reconcile_installed_gateway(&paths, &gateway_listeners).await?;
     assert_eq!(summary, GATEWAY_RECONCILIATION_SUMMARY);
-    real::timeout(Duration::from_secs(1), async {
-        loop {
-            if legacy_process.has_exited()? {
-                return Ok::<(), DaemonError>(());
-            }
-            clock::poll(Duration::from_millis(10)).await;
-        }
+    wait_until(Duration::from_secs(1), async || {
+        Ok(legacy_process.has_exited()?)
     })
     .await
-    .map_err(|_elapsed| anyhow::anyhow!("legacy Gateway was not reaped after replacement"))??;
+    .context("legacy Gateway was not reaped after replacement")?;
 
     let replacement_pid = runtime_pid(&paths.gateway_runtime_metadata())?;
     let root_config = fs::read_to_string(&paths.gateway_root_config())?;
@@ -2752,15 +2747,8 @@ fn fake_admin_current_bytes(config_path: &Utf8Path) -> Result<Vec<u8>> {
 }
 
 async fn wait_for_existing_path_count(paths: &[Utf8PathBuf], expected: usize) -> Result<()> {
-    real::timeout(Duration::from_secs(10), async {
-        loop {
-            let existing = paths.iter().filter(|path| path.exists()).count();
-            if existing == expected {
-                return;
-            }
-
-            clock::poll(Duration::from_millis(10)).await;
-        }
+    wait_until(Duration::from_secs(10), async || {
+        Ok(paths.iter().filter(|path| path.exists()).count() == expected)
     })
     .await
     .with_context(|| format!("expected {expected} readiness probes"))
@@ -2842,16 +2830,10 @@ async fn targeted_reconciliation_reports_alive_unready_worker() -> Result<()> {
         &paths.worker_root_config("8.4"),
         json!({"stop_service": true}),
     )?;
-    real::timeout(Duration::from_secs(5), async {
-        loop {
-            if TcpStream::connect(("127.0.0.1", worker_port))
-                .await
-                .is_err()
-            {
-                return;
-            }
-            clock::poll(Duration::from_millis(10)).await;
-        }
+    wait_until(Duration::from_secs(5), async || {
+        Ok(TcpStream::connect(("127.0.0.1", worker_port))
+            .await
+            .is_err())
     })
     .await
     .context("worker listener stayed up")?;

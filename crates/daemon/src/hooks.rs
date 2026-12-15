@@ -577,8 +577,6 @@ mod tests {
 
     use anyhow::{Context, Result};
     use camino_tempfile::tempdir;
-    use platform::clock::{self, real};
-
     use pv_fake::register_worktree;
     use state::testing::{resource_only_input, worktree_input};
     use state::{Database, JobStatus, ProjectMode, PvPaths};
@@ -587,6 +585,7 @@ mod tests {
     use crate::managed_resources::RuntimeCatalog;
     use crate::project_env::{ProjectApplyStage, SystemDemand, apply_project_env};
     use crate::reconciliation::ReconciliationDebouncer;
+    use crate::test_host::poll_until;
 
     #[tokio::test]
     async fn setup_uses_applied_commands_after_the_config_disappears() -> Result<()> {
@@ -633,20 +632,19 @@ mod tests {
             .context("setup was not queued")?;
         let (debouncer, _scopes) = ReconciliationDebouncer::channel();
         let (shutdown, task) = hooks.start(debouncer);
-        let completed = real::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Some(job) = database.job(&queued.id)?
-                    && job.status != JobStatus::Running
-                {
-                    return Ok::<_, state::StateError>(job);
-                }
-                clock::poll(Duration::from_millis(10)).await;
-            }
-        })
+        let completed = poll_until(
+            Duration::from_secs(10),
+            Duration::from_millis(10),
+            async || {
+                Ok(database
+                    .job(&queued.id)?
+                    .filter(|job| job.status != JobStatus::Running))
+            },
+        )
         .await;
         drop(shutdown);
         task.await?;
-        let completed = completed??;
+        let completed = completed?;
         anyhow::ensure!(
             completed.status == JobStatus::Succeeded,
             "setup failed: {:?}",

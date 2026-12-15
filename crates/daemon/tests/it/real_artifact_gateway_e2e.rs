@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 use std::process::Command;
 use std::time::Duration;
 
+use crate::daemon_fixture::{shutdown_after, start_without_adapters};
 use crate::host::{
-    install_latest, link_project, real_artifact_home, reconcile_installed_gateway,
+    RuntimeGuard, install_latest, link_project, real_artifact_home, reconcile_installed_gateway,
     reconciliation_phase_events,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -19,7 +20,7 @@ async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
     let Some((tempdir, paths, commands)) = real_artifact_home()? else {
         return Ok(());
     };
-    pv_fake::install_monitor(&paths)?;
+    let mut runtimes = RuntimeGuard::new(&paths)?;
     install_latest(&commands, "caddy")?;
     let php_install = crate::install_php_pair(&commands)?.php;
     pv_fake::seed_local_ca(&paths)?;
@@ -48,7 +49,7 @@ async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
     ];
     let gateway_listeners = crate::host::test_gateway_listeners()?;
     let request = verify_worker_routing(&paths, &gateway_listeners, &worker_runtime_keys[1]).await;
-    let cleanup = daemon::stop_recorded_runtimes(&paths).await;
+    let cleanup = runtimes.cleanup().await;
     pv_fake::propagate_after_cleanup(
         request.with_context(|| real_artifact_diagnostics(&paths, &worker_runtime_keys)),
         cleanup.context("gateway runtime cleanup failed"),
@@ -62,7 +63,6 @@ async fn real_artifact_gateway_e2e_proxies_local_project() -> Result<()> {
         return Ok(());
     };
     pv_fake::install_monitor(&paths)?;
-    pv_fake::seed_dns_port(&paths)?;
     install_latest(&commands, "caddy")?;
     pv_fake::seed_local_ca(&paths)?;
 
@@ -78,28 +78,28 @@ async fn real_artifact_gateway_e2e_proxies_local_project() -> Result<()> {
 
     let host = crate::host::test_host()?;
     let (_, https_port) = host.gateway_listeners.ports();
-    crate::file_events::wait_for_file_events_before_now().await?;
-    let daemon = daemon::RunningDaemon::start_with_catalog(
-        paths.clone(),
-        host,
-        daemon::RuntimeCatalog::without_adapters()?,
-    )
-    .await?;
+    let daemon = start_without_adapters(&paths, host).await?;
     let request = async {
         reconcile(&paths, "system").await?;
         let unavailable = request_gateway_https_with_curl(
-            &paths, https_port, hostname,
+            &paths,
+            https_port,
+            hostname,
             &["--no-fail", "--write-out", "\n%{http_code}"],
         )?;
         ensure!(
-            unavailable == format!(
-                "PV could not reach http://127.0.0.1:{upstream_port}. Start your app and check that it listens on this address.\n502"
-            ),
+            unavailable
+                == format!(
+                    "PV could not reach http://127.0.0.1:{upstream_port}. Start your app and check that it listens on this address.\n502"
+                ),
             "an offline upstream returned {unavailable:?}"
         );
 
         state::fs::write_sensitive_file(&project.config_path, "proxy: 0\n")?;
-        ensure!(reconcile(&paths, &scope).await.is_err(), "an invalid proxy port was applied");
+        ensure!(
+            reconcile(&paths, &scope).await.is_err(),
+            "an invalid proxy port was applied"
+        );
 
         let upstream = TcpListener::bind(("127.0.0.1", upstream_port)).await?;
         let request_paths = paths.clone();
@@ -118,29 +118,44 @@ async fn real_artifact_gateway_e2e_proxies_local_project() -> Result<()> {
             "the upstream received {response:?}"
         );
         let database = Database::open(&paths)?;
-        ensure!(database.managed_resource_tracks()?.iter().all(|track| track.resource_name == "caddy"));
-        ensure!(database.assigned_ports()?.iter().all(|port| !matches!(port.owner, PortOwner::PhpWorker { .. })));
+        let tracks = database.managed_resource_tracks()?;
+        let ports = database.assigned_ports()?;
+        ensure!(tracks.iter().all(|track| track.resource_name == "caddy"));
+        ensure!(
+            ports
+                .iter()
+                .all(|port| !matches!(port.owner, PortOwner::PhpWorker { .. }))
+        );
         drop(database);
 
-        state::fs::write_sensitive_file(&project.config_path, &format!("serve: false\nproxy: {upstream_port}\n"))?;
+        state::fs::write_sensitive_file(
+            &project.config_path,
+            &format!("serve: false\nproxy: {upstream_port}\n"),
+        )?;
         let stopped = reconcile(&paths, &scope).await?;
         let removed = request_gateway_https_with_curl(&paths, https_port, hostname, &["--no-fail"]);
-        ensure!(removed.is_err(), "{hostname} still answered after serving was disabled: {removed:?}");
-        ensure!(!paths.gateway_projects_config_dir().join(format!("{}.Caddyfile", project.id)).exists());
+        ensure!(
+            removed.is_err(),
+            "{hostname} still answered after serving was disabled: {removed:?}"
+        );
+        ensure!(
+            !paths
+                .gateway_projects_config_dir()
+                .join(format!("{}.Caddyfile", project.id))
+                .exists()
+        );
         let targeted_gateway = reconciliation_phase_events(&paths, &stopped.id)?
             .iter()
             .any(|record| record["phase"] == "gateway" && record["subject"] == "target_project");
-        ensure!(targeted_gateway, "proxy removal should reconcile only the target Project");
+        ensure!(
+            targeted_gateway,
+            "proxy removal should reconcile only the target Project"
+        );
         Ok(())
-    }.await;
-    let shutdown = daemon.shutdown().await;
-    let stop = daemon::stop_recorded_runtimes(&paths).await;
-    let cleanup =
-        pv_fake::propagate_after_cleanup(shutdown.map_err(Into::into), stop.map_err(Into::into));
-    pv_fake::propagate_after_cleanup(
-        request.with_context(|| real_artifact_diagnostics(&paths, &[])),
-        cleanup.context("gateway runtime cleanup failed"),
-    )
+    };
+    shutdown_after(daemon, &paths, request)
+        .await
+        .with_context(|| real_artifact_diagnostics(&paths, &[]))
 }
 
 async fn reconcile(paths: &PvPaths, scope: &str) -> Result<daemon::CompletedJob> {

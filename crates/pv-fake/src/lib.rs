@@ -36,6 +36,7 @@ pub use install::{
     install_with_settings, laravel_project, lifeline_fd, real_artifact_manifest_url,
     register_worktree, seed_local_ca, write_fixture,
 };
+pub use lifeline::Lifeline;
 pub use port::{port, ports, seed_dns_port, seed_resource_port};
 pub use rustix::process::Signal;
 pub use tcp_holder::{TcpHolder, TcpHolderConfig};

@@ -15,8 +15,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use command_fds::{CommandFdExt, FdMapping};
 use platform::clock::{self, real};
-use pv_fake::{ChildGuard, EventKind, FakeSettings, InstalledFake, Persona, Scenario};
-use rustix::io::{FdFlags, fcntl_setfd};
+use pv_fake::{ChildGuard, EventKind, FakeSettings, InstalledFake, Lifeline, Persona, Scenario};
 use rustix::process::{Pid, Signal};
 use serde_json::json;
 
@@ -54,7 +53,7 @@ fn closing_the_lifeline_kills_the_fake_without_killing_a_shared_process_group() 
     // In the shared case, signalling the whole group would kill this test too.
     for own_group in [true, false] {
         let tempdir = tempdir()?;
-        let (read, write) = lifeline_pipe()?;
+        let Lifeline { read, write } = Lifeline::new()?;
         let fake = install(
             tempdir.path(),
             "frankenphp",
@@ -220,8 +219,8 @@ fn descendant_joins_the_process_group_and_exits_with_its_parent() -> Result<()> 
         EventKind::DescendantSpawned { descendant_pid } => Some(*descendant_pid),
         _ => None,
     })?;
-    let descendant_pid =
-        Pid::from_raw(descendant).ok_or_else(|| anyhow!("invalid descendant pid {descendant}"))?;
+    let descendant_pid = Pid::from_raw(descendant.try_into()?)
+        .ok_or_else(|| anyhow!("invalid descendant pid {descendant}"))?;
     let descendant_group = rustix::process::getpgid(Some(descendant_pid))?;
     parent.signal(Signal::TERM)?;
     parent.wait_for_exit(WAIT_TIMEOUT)?;
@@ -245,7 +244,7 @@ fn descendant_joins_the_process_group_and_exits_with_its_parent() -> Result<()> 
 #[test]
 fn fake_whose_lifeline_closed_before_it_started_exits_at_once() -> Result<()> {
     let tempdir = tempdir()?;
-    let (read, write) = lifeline_pipe()?;
+    let Lifeline { read, write } = Lifeline::new()?;
     let fake = install(
         tempdir.path(),
         "redis-server",
@@ -840,14 +839,6 @@ fn spawn(fake: &InstalledFake, own_process_group: bool) -> Result<ChildGuard> {
 
 fn stderr_path(fake: &InstalledFake) -> Utf8PathBuf {
     Utf8PathBuf::from(format!("{}.stderr", fake.executable()))
-}
-
-/// A pipe whose read end children inherit and whose write end they never do.
-fn lifeline_pipe() -> Result<(OwnedFd, OwnedFd)> {
-    let (read, write) = rustix::pipe::pipe()?;
-    fcntl_setfd(&write, FdFlags::CLOEXEC)?;
-
-    Ok((read, write))
 }
 
 /// Waits for the fake's `started` event and returns whether its lifeline is armed.

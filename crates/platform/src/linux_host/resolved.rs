@@ -19,32 +19,25 @@ pub(super) fn check_active() -> Result<(), PlatformError> {
         .enable_all()
         .build()
         .map_err(resolved_error)?;
-    runtime.block_on(async {
-        clock::timeout(&INSPECTION, async {
-            let connection = Connection::system().await.map_err(resolved_error)?;
-            let manager = systemd::manager_proxy(&connection)
-                .await
-                .map_err(resolved_error)?;
-            let path: OwnedObjectPath = manager
-                .call("GetUnit", &("systemd-resolved.service",))
-                .await
-                .map_err(resolved_error)?;
-            let unit = systemd::native_proxy(&connection, path, "org.freedesktop.systemd1.Unit")
-                .await
-                .map_err(resolved_error)?;
-            let active: String = unit
-                .get_property("ActiveState")
-                .await
-                .map_err(resolved_error)?;
-            if active == "active" {
-                Ok(())
-            } else {
-                Err(resolved_error(format!("service is {active}")))
-            }
-        })
-        .await
+    let active = runtime
+        .block_on(clock::timeout(&INSPECTION, active_state()))
         .map_err(resolved_error)?
-    })
+        .map_err(resolved_error)?;
+    if active == "active" {
+        Ok(())
+    } else {
+        Err(resolved_error(format!("service is {active}")))
+    }
+}
+
+async fn active_state() -> zbus::Result<String> {
+    let connection = Connection::system().await?;
+    let manager = systemd::manager_proxy(&connection).await?;
+    let path: OwnedObjectPath = manager
+        .call("GetUnit", &("systemd-resolved.service",))
+        .await?;
+    let unit = systemd::native_proxy(&connection, path, "org.freedesktop.systemd1.Unit").await?;
+    unit.get_property("ActiveState").await
 }
 
 /// Checks systemd-resolved is running and `/etc/resolv.conf` asks its stub first, so `.test`

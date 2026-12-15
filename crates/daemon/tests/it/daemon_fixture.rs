@@ -1,10 +1,13 @@
+use crate::host::{poll_until, wait_until};
+use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use camino::Utf8Path;
 use daemon::{HostIntegration, RunningDaemon, RuntimeCatalog};
+use futures_util::FutureExt;
 use platform::clock::{self, real};
-use pv_fake::{FakeSettings, InstalledFake, Persona, write_fixture};
+use pv_fake::{FakeSettings, InstalledFake, Persona, propagate_after_cleanup, write_fixture};
 use resources::testing::write_php_extensions;
 use serde_json::{Value, json};
 use state::{Database, JobRecord, JobStatus, PortRequest, PvPaths};
@@ -108,12 +111,56 @@ pub(super) async fn start_without_adapters(
     )
 }
 
+pub(super) async fn with_daemon<T>(
+    paths: &PvPaths,
+    checks: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let daemon = start_without_adapters(paths, crate::host::test_host()?).await?;
+    shutdown_after(daemon, paths, checks).await
+}
+
+pub(super) async fn eventually<T>(mut inspect: impl FnMut() -> Result<Option<T>>) -> Result<T> {
+    poll_until(
+        Duration::from_secs(20),
+        Duration::from_millis(25),
+        async || inspect(),
+    )
+    .await
+}
+
+/// Stop the daemon before its runtimes, including when a check panics.
+pub(super) async fn shutdown_after<T>(
+    daemon: RunningDaemon,
+    paths: &PvPaths,
+    checks: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let result = AssertUnwindSafe(checks).catch_unwind().await;
+    let shutdown = daemon.shutdown().await.context("daemon shutdown failed");
+    let stop = daemon::stop_recorded_runtimes(paths)
+        .await
+        .context("runtime cleanup failed");
+    finish_checks(result, propagate_after_cleanup(shutdown, stop))
+}
+
+pub(super) fn finish_checks<T>(
+    result: std::thread::Result<Result<T>>,
+    cleanup: Result<()>,
+) -> Result<T> {
+    match result {
+        Ok(result) => propagate_after_cleanup(result, cleanup),
+        Err(panic) => {
+            if let Err(error) = cleanup {
+                eprintln!("fixture cleanup also failed: {error:#}");
+            }
+            resume_unwind(panic);
+        }
+    }
+}
+
 /// A scheduled scan means startup or the preceding scan has finished.
 pub(super) async fn wait_for_health_scan(clock: &clock::FakeClock) -> Result<()> {
-    real::timeout(JOB_STATUS_WAIT_TIMEOUT, async {
-        while !clock.is_waiting(&daemon::RUNTIME_HEALTH_SCAN) {
-            clock::poll(Duration::from_millis(10)).await;
-        }
+    wait_until(JOB_STATUS_WAIT_TIMEOUT, async || {
+        Ok(clock.is_waiting(&daemon::RUNTIME_HEALTH_SCAN))
     })
     .await
     .context("waiting for the next runtime health scan")
@@ -138,33 +185,17 @@ pub(super) async fn wait_for_finished_job(paths: &PvPaths, id: &str) -> Result<J
     .with_context(|| format!("expected job {id:?} to finish"))
 }
 
-pub(super) async fn wait_for_succeeded_job_scope(
+pub(super) async fn wait_for_scope(
     paths: &PvPaths,
-    scope: &str,
-) -> Result<JobRecord> {
-    wait_for_job_scope_status(paths, scope, JobStatus::Succeeded).await
-}
-
-pub(super) async fn wait_for_job_scope_status(
-    paths: &PvPaths,
+    count: usize,
     scope: &str,
     status: JobStatus,
 ) -> Result<JobRecord> {
-    wait_for_jobs(paths, 1, |job| job.scope == scope && job.status == status)
-        .await
-        .with_context(|| format!("expected {status:?} job with scope {scope:?}"))
-}
-
-pub(super) async fn wait_for_succeeded_job_count(
-    paths: &PvPaths,
-    scope: &str,
-    count: usize,
-) -> Result<JobRecord> {
     wait_for_jobs(paths, count, |job| {
-        job.scope == scope && job.status == JobStatus::Succeeded
+        job.scope == scope && job.status == status
     })
     .await
-    .with_context(|| format!("expected {count} succeeded jobs with scope {scope:?}"))
+    .with_context(|| format!("expected {count} {status:?} jobs with scope {scope:?}"))
 }
 
 /// Returns the most recent match once at least `count` jobs match.
@@ -173,22 +204,21 @@ pub(super) async fn wait_for_jobs(
     count: usize,
     matches: impl Fn(&JobRecord) -> bool,
 ) -> Result<JobRecord> {
-    let deadline = real::now() + JOB_STATUS_WAIT_TIMEOUT;
-    loop {
-        let jobs = Database::open(paths)?.recent_jobs()?;
-        let mut matching = jobs.iter().filter(|job| matches(job));
-        if let Some(job) = matching.next()
-            && 1 + matching.count() >= count
-        {
-            return Ok(job.clone());
-        }
-        if real::now() >= deadline {
-            bail!(
-                "timed out after {JOB_STATUS_WAIT_TIMEOUT:?} waiting for {count} jobs; recent jobs: {jobs:#?}"
-            );
-        }
-        clock::poll(JOB_STATUS_POLL_INTERVAL).await;
-    }
+    let mut jobs = Vec::new();
+    poll_until(
+        JOB_STATUS_WAIT_TIMEOUT,
+        JOB_STATUS_POLL_INTERVAL,
+        async || {
+            jobs = Database::open(paths)?.recent_jobs()?;
+            let mut matching = jobs.iter().filter(|job| matches(job));
+            Ok(matching
+                .next()
+                .filter(|_| 1 + matching.count() >= count)
+                .cloned())
+        },
+    )
+    .await
+    .with_context(|| format!("waiting for {count} jobs; recent jobs: {jobs:#?}"))
 }
 
 pub(super) fn job_request(kind: &str, scope: &str) -> Value {

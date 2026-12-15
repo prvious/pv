@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::Utf8TempDir;
-use platform::clock;
+use platform::clock::{self, real};
 use platform::{GeneratedLocalCa, sign_project_certificate};
 use pv_fake::{InstalledFake, Persona, write_fixture};
 use resources::{
@@ -318,6 +318,33 @@ pub(crate) fn process_is_alive(pid: u32) -> Result<bool> {
         Err(rustix::io::Errno::SRCH) => Ok(false),
         Err(error) => Err(anyhow!("failed to inspect process {pid}: {error}")),
     }
+}
+
+pub(crate) async fn wait_until(
+    timeout: Duration,
+    mut ready: impl AsyncFnMut() -> Result<bool>,
+) -> Result<()> {
+    poll_until(timeout, Duration::from_millis(10), async || {
+        Ok(ready().await?.then_some(()))
+    })
+    .await
+}
+
+pub(crate) async fn poll_until<T>(
+    timeout: Duration,
+    interval: Duration,
+    mut inspect: impl AsyncFnMut() -> Result<Option<T>>,
+) -> Result<T> {
+    real::timeout(timeout, async {
+        loop {
+            if let Some(value) = inspect().await? {
+                return Ok(value);
+            }
+            clock::poll(interval).await;
+        }
+    })
+    .await
+    .context("timed out waiting for the daemon")?
 }
 
 pub(crate) async fn wait_for_process_exit(pid: u32) -> Result<()> {

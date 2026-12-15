@@ -644,26 +644,6 @@ impl OwnedRuntime {
         self.desired_config_fingerprint != self.applied_config_fingerprint
     }
 
-    /// Force a fixture crash without releasing the monitor or discarding its exit record.
-    #[doc(hidden)]
-    pub async fn kill_and_wait_for_test(&self) -> Result<(), DaemonError> {
-        let pid = self.pid();
-        if monitor::live_runtime(&self.paths, &self.subject)?.as_ref() == Some(&self.live) {
-            return kill_and_wait(
-                pid,
-                &Limit::new("test process group kill", Duration::from_secs(2)),
-            )
-            .await;
-        }
-        if process_group_has_exited(pid)? {
-            return Ok(());
-        }
-        Err(io::Error::other(format!(
-            "process {pid} remained after its recorded identity stopped matching"
-        ))
-        .into())
-    }
-
     pub async fn stop(self, grace_period: Duration) -> Result<(), DaemonError> {
         stop_monitored_runtime(
             &self.paths,
@@ -986,12 +966,8 @@ pub(crate) async fn stop_process_group(
         }
     }
     prove_ownership()?;
-    kill_and_wait(pid, &PROCESS_GROUP_KILL_TIMEOUT).await
-}
-
-async fn kill_and_wait(pid: u32, limit: &Limit) -> Result<(), DaemonError> {
     signal_process_group(pid, Signal::KILL)?;
-    if wait_for_process_group_exit(pid, limit).await? {
+    if wait_for_process_group_exit(pid, &PROCESS_GROUP_KILL_TIMEOUT).await? {
         return Ok(());
     }
 

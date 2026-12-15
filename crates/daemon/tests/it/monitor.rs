@@ -6,13 +6,13 @@
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::net::SocketAddr;
-use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::os::fd::AsRawFd as _;
 use std::os::unix::process::CommandExt as _;
 use std::pin::pin;
 use std::process::Command;
 use std::time::Duration;
 
-use crate::host::{pid_of, process_is_alive};
+use crate::host::{pid_of, poll_until, process_is_alive, wait_until};
 use anyhow::{Context, Result, anyhow, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
@@ -22,9 +22,7 @@ use daemon::{
 };
 use futures_util::poll;
 use insta::{Settings, assert_snapshot};
-use platform::clock;
-use pv_fake::{ChildGuard, EventKind, FakeSettings, InstalledFake, Persona, Scenario};
-use rustix::io::{FdFlags, fcntl_setfd};
+use pv_fake::{ChildGuard, EventKind, FakeSettings, InstalledFake, Lifeline, Persona, Scenario};
 use rustix::process::{Signal, kill_process, kill_process_group};
 use sqlx::{Connection, PgConnection};
 use state::testing::test_home;
@@ -34,7 +32,7 @@ use tokio::net::UnixStream;
 
 const SUBJECT: &str = "gateway";
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
-const WAIT_ATTEMPTS: usize = 1_000;
+const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const FALLBACK: MonitorStop = MonitorStop {
     signal: StopSignal::Terminate,
     grace_ms: 1_000,
@@ -202,7 +200,10 @@ async fn exec_then_exit_before_confirmation_preserves_the_status() -> Result<()>
             .as_u64()
             .and_then(|pid| u32::try_from(pid).ok())
             .context("record has no runtime pid")?;
-        wait_until(|| Ok(platform::process_is_zombie(runtime_pid)?)).await?;
+        wait_until(WAIT_TIMEOUT, async || {
+            Ok(platform::process_is_zombie(runtime_pid)?)
+        })
+        .await?;
         harness.resume(MonitorPause::AfterPermission)
     });
     resumed?;
@@ -237,7 +238,7 @@ async fn monitor_retains_an_exit_nobody_was_connected_for() -> Result<()> {
             r#"{{"version":1,"instance":"{instance}","op":"release"}}"#
         ))
         .await?;
-    wait_until(|| harness.reservation_is_free()).await?;
+    wait_until(WAIT_TIMEOUT, async || harness.reservation_is_free()).await?;
 
     assert_eq!(exited.exit, Some(MonitorExit::Code(7)));
     assert_eq!(exited.stop, None);
@@ -438,7 +439,7 @@ async fn monitor_keeps_its_records_when_group_cleanup_is_unproven() -> Result<()
     let records_kept = harness.monitor_dir().join("monitor.json").exists();
     let leader_held = platform::process_is_zombie(started.runtime_pid)?;
     kill(started.monitor_pid, Signal::KILL)?;
-    wait_until(|| harness.reservation_is_free()).await?;
+    wait_until(WAIT_TIMEOUT, async || harness.reservation_is_free()).await?;
     daemon::recover_monitor(&harness.paths, SUBJECT).await?;
 
     assert_eq!(stopped.exit, Some(MonitorExit::Code(0)));
@@ -489,7 +490,7 @@ async fn recovery_refuses_a_live_monitor_and_stops_a_killed_monitors_runtime() -
     kill(started.monitor_pid, Signal::STOP)?;
     let refused = daemon::recover_monitor(&harness.paths, SUBJECT).await;
     kill(started.monitor_pid, Signal::KILL)?;
-    wait_until(|| harness.reservation_is_free()).await?;
+    wait_until(WAIT_TIMEOUT, async || harness.reservation_is_free()).await?;
     daemon::recover_monitor(&harness.paths, SUBJECT).await?;
 
     assert!(matches!(
@@ -497,7 +498,10 @@ async fn recovery_refuses_a_live_monitor_and_stops_a_killed_monitors_runtime() -
         Err(DaemonError::MonitorUnavailable { .. })
     ));
     // launchd reaps the orphaned runtime.
-    wait_until(|| Ok(!process_is_alive(started.runtime_pid)?)).await?;
+    wait_until(WAIT_TIMEOUT, async || {
+        Ok(!process_is_alive(started.runtime_pid)?)
+    })
+    .await?;
 
     assert_eq!(signals(&fake)?, ["SIGTERM"]);
     assert!(!harness.monitor_dir().exists());
@@ -606,11 +610,10 @@ async fn concurrent_spawns_never_inherit_the_reservation() -> Result<()> {
 
 #[tokio::test]
 async fn closed_lifeline_stops_the_runtime_and_releases_the_monitor() -> Result<()> {
-    let (read, write) = rustix::pipe::pipe()?;
-    fcntl_setfd(&write, FdFlags::CLOEXEC)?;
+    let lifeline = Lifeline::new()?;
     // Through the hooks, as for a daemon running inside a test, whose starts pass no lifeline.
     let harness = Harness::with_hooks(MonitorHooks {
-        lifeline_fd: Some(read.as_raw_fd()),
+        lifeline_fd: Some(lifeline.read.as_raw_fd()),
         ..MonitorHooks::default()
     })?;
     let executable = harness.paths.root().join("runtime/bin/runtime");
@@ -627,13 +630,12 @@ async fn closed_lifeline_stops_the_runtime_and_releases_the_monitor() -> Result<
     let mut start = harness.start_for(fake.executable(), &[])?;
     start.lifeline_fd = None;
     let started = harness.start(start).await?;
-    drop(read);
     fake.wait_for_start().await?;
 
     // The controller dies.
-    drop::<OwnedFd>(write);
-    wait_until(|| Ok(!harness.monitor_dir().exists())).await?;
-    wait_until(|| harness.reservation_is_free()).await?;
+    drop(lifeline);
+    wait_until(WAIT_TIMEOUT, async || Ok(!harness.monitor_dir().exists())).await?;
+    wait_until(WAIT_TIMEOUT, async || harness.reservation_is_free()).await?;
 
     assert_eq!(signals(&fake)?, ["SIGTERM"]);
     assert!(!process_is_alive(started.runtime_pid)?);
@@ -840,21 +842,18 @@ impl Harness {
     }
 
     async fn wait_for_state(&self, done: impl Fn(&MonitorState) -> bool) -> Result<MonitorState> {
-        for _attempt in 0..WAIT_ATTEMPTS {
+        poll_until(WAIT_TIMEOUT, POLL_INTERVAL, async || {
             let state = daemon::monitor_state(&self.paths, SUBJECT).await?;
-            if done(&state) {
-                return Ok(state);
-            }
-            clock::poll(POLL_INTERVAL).await;
-        }
-
-        Err(anyhow!("monitor never reached the expected state"))
+            Ok(done(&state).then_some(state))
+        })
+        .await
+        .context("monitor never reached the expected state")
     }
 
     /// Waits for the monitor or gate to pause at `point`, and returns the paused pid.
     async fn reached(&self, point: MonitorPause) -> Result<u32> {
         let reached = self.pause_file(point, "reached")?;
-        wait_until(|| Ok(reached.exists())).await?;
+        wait_until(WAIT_TIMEOUT, async || Ok(reached.exists())).await?;
 
         Ok(state::fs::read_to_string(&reached)?.trim().parse()?)
     }
@@ -980,24 +979,13 @@ async fn advance_monitor_clock(directory: &Utf8Path, stage: &str, expected_ms: u
     let request = directory.join(stage);
     state::fs::write_sensitive_file(&request, "")?;
     let elapsed = request.with_extension("elapsed");
-    wait_until(|| Ok(elapsed.exists())).await?;
+    wait_until(WAIT_TIMEOUT, async || Ok(elapsed.exists())).await?;
     assert_eq!(
         state::fs::read_to_string(&elapsed)?.parse::<u64>()?,
         expected_ms
     );
 
     Ok(())
-}
-
-async fn wait_until(done: impl Fn() -> Result<bool>) -> Result<()> {
-    for _attempt in 0..WAIT_ATTEMPTS {
-        if done()? {
-            return Ok(());
-        }
-        clock::poll(POLL_INTERVAL).await;
-    }
-
-    Err(anyhow!("condition never held"))
 }
 
 fn kill(pid: u32, signal: Signal) -> Result<()> {

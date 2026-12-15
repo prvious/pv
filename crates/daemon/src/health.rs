@@ -531,9 +531,10 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use anyhow::anyhow;
-    use camino::{Utf8Path, Utf8PathBuf};
-    use platform::clock::{self, real};
+    use anyhow::Context;
+    use camino::Utf8Path;
+    use camino_tempfile::Utf8TempDir;
+    use platform::clock;
     use pv_fake::Persona;
     use state::testing::{project_input, test_database, test_home};
     use state::{Database, PortRequest, ResourceTrack};
@@ -554,7 +555,7 @@ mod tests {
     use crate::ReconciliationScope;
     use crate::gateway_config::worker_health_response;
     use crate::managed_resources::RuntimeCatalog;
-    use crate::test_host::test_gateway_listeners;
+    use crate::test_host::{RuntimeGuard, test_gateway_listeners, wait_until};
     use crate::{ProcessSpec, supervisor};
 
     fn scan(healthy: bool) -> anyhow::Result<RuntimeHealthScan> {
@@ -784,6 +785,13 @@ mod tests {
         Ok(())
     }
 
+    fn health_database() -> anyhow::Result<(Utf8TempDir, PvPaths, Database)> {
+        let (tempdir, paths, database) = test_database()?;
+        state::fs::write_sensitive_file(&paths.ca_certificate(), "unused certificate")?;
+        state::fs::write_sensitive_file(&paths.ca_private_key(), "unused private key")?;
+        Ok((tempdir, paths, database))
+    }
+
     async fn scan_read_only(paths: &PvPaths) -> anyhow::Result<RuntimeHealthScan> {
         let gateway_listeners = test_gateway_listeners()?;
         let database = Database::open(paths)?;
@@ -822,10 +830,7 @@ mod tests {
 
     #[tokio::test]
     async fn scanner_requires_complete_artifacts_and_only_probes_caddy_two() -> anyhow::Result<()> {
-        let (tempdir, paths) = test_home()?;
-        state::fs::write_sensitive_file(&paths.ca_certificate(), "unused certificate")?;
-        state::fs::write_sensitive_file(&paths.ca_private_key(), "unused private key")?;
-        let mut database = Database::open(&paths)?;
+        let (tempdir, paths, mut database) = health_database()?;
         link_runtime_project(&mut database, tempdir.path(), "health", "8.4")?;
         for (resource, track) in [("caddy", "1"), ("caddy", "2"), ("frankenphp", "8.4")] {
             database.request_managed_resource_install(resource, track)?;
@@ -878,10 +883,7 @@ mod tests {
 
     #[tokio::test]
     async fn killed_shared_worker_selects_one_project_scope() -> anyhow::Result<()> {
-        let (tempdir, paths) = test_home()?;
-        state::fs::write_sensitive_file(&paths.ca_certificate(), "unused certificate")?;
-        state::fs::write_sensitive_file(&paths.ca_private_key(), "unused private key")?;
-        let mut database = Database::open(&paths)?;
+        let (tempdir, paths, mut database) = health_database()?;
         let killed_project_id =
             link_runtime_project(&mut database, tempdir.path(), "killed", "8.3")?;
         let shared_project_path = tempdir.path().join("shared-invalid");
@@ -890,24 +892,18 @@ mod tests {
         state::fs::write_sensitive_file(&shared_project_path.join("pv.yml"), "php: [\n")?;
         let healthy_project_id =
             link_runtime_project(&mut database, tempdir.path(), "healthy", "8.4")?;
-        let killed_runtime = prepare_worker_artifact(&mut database, tempdir.path(), "8.3")?;
-        let healthy_runtime = prepare_worker_artifact(&mut database, tempdir.path(), "8.4")?;
-        let _killed_listener = assign_php_worker_listener(&mut database, "8.3")?;
-        let _healthy_listener = assign_php_worker_listener(&mut database, "8.4")?;
+        let killed_spec = prepare_worker(&paths, &mut database, tempdir.path(), "8.3")?;
+        let healthy_spec = prepare_worker(&paths, &mut database, tempdir.path(), "8.4")?;
         drop(database);
-        pv_fake::install_monitor(&paths)?;
-        let killed_spec = worker_process_spec(&paths, &killed_runtime, "8.3");
-        let healthy_spec = worker_process_spec(&paths, &healthy_runtime, "8.4");
+        let mut runtimes = RuntimeGuard::new(&paths)?;
         let killed_process = supervisor::start(&paths, &killed_spec).await?;
-        let healthy_process = supervisor::start(&paths, &healthy_spec).await?;
+        supervisor::start(&paths, &healthy_spec).await?;
         record_applied_fixture_config(&paths, &killed_spec, "sha256:v1:killed").await?;
         record_applied_fixture_config(&paths, &healthy_spec, "sha256:v1:healthy").await?;
         killed_process.stop(Duration::from_secs(1)).await?;
 
-        let scan_result = scan_read_only(&paths).await;
-        let cleanup_result = healthy_process.stop(Duration::from_secs(1)).await;
-        let scan = scan_result?;
-        cleanup_result?;
+        let scan = scan_read_only(&paths).await?;
+        runtimes.cleanup().await?;
         let mut backoff = RuntimeRecoveryBackoff::default();
         let detected_at = clock::now();
         assert!(backoff.scopes_due(detected_at, &scan).is_empty());
@@ -926,17 +922,12 @@ mod tests {
     #[tokio::test]
     async fn scanner_rejects_replacement_required_and_stale_worker_artifacts() -> anyhow::Result<()>
     {
-        let (tempdir, paths) = test_home()?;
-        state::fs::write_sensitive_file(&paths.ca_certificate(), "unused certificate")?;
-        state::fs::write_sensitive_file(&paths.ca_private_key(), "unused private key")?;
-        let mut database = Database::open(&paths)?;
+        let (tempdir, paths, mut database) = health_database()?;
         let id = link_runtime_project(&mut database, tempdir.path(), "project", "8.4")?;
-        let runtime = prepare_worker_artifact(&mut database, tempdir.path(), "8.4")?;
-        let _listener = assign_php_worker_listener(&mut database, "8.4")?;
+        let spec = prepare_worker(&paths, &mut database, tempdir.path(), "8.4")?;
         drop(database);
-        pv_fake::install_monitor(&paths)?;
-        let spec = worker_process_spec(&paths, &runtime, "8.4");
-        let process = supervisor::start(&paths, &spec).await?;
+        let mut runtimes = RuntimeGuard::new(&paths)?;
+        supervisor::start(&paths, &spec).await?;
         let unrecorded_scan = scan_read_only(&paths).await?;
         record_applied_fixture_config(&paths, &spec, "sha256:v1:applied").await?;
         supervisor::mark_replacement_required(&paths, &spec, "sha256:v1:staged")?;
@@ -954,10 +945,8 @@ mod tests {
             &new_artifact_root,
         )?;
         drop(database);
-        let stale_scan_result = scan_read_only(&paths).await;
-        let cleanup_result = process.stop(Duration::from_secs(1)).await;
-        let stale_scan = stale_scan_result?;
-        cleanup_result?;
+        let stale_scan = scan_read_only(&paths).await?;
+        runtimes.cleanup().await?;
 
         for scan in [
             unrecorded_scan,
@@ -977,10 +966,7 @@ mod tests {
 
     #[tokio::test]
     async fn managed_resource_scan_does_not_prepare_or_write_runtime_files() -> anyhow::Result<()> {
-        let (tempdir, paths) = test_home()?;
-        state::fs::write_sensitive_file(&paths.ca_certificate(), "unused certificate")?;
-        state::fs::write_sensitive_file(&paths.ca_private_key(), "unused private key")?;
-        let mut database = Database::open(&paths)?;
+        let (tempdir, paths, mut database) = health_database()?;
         let project_id =
             link_runtime_project(&mut database, tempdir.path(), "redis-project", "8.4")?;
         database.replace_project_managed_resources(
@@ -1037,10 +1023,7 @@ mod tests {
     }
 
     /// Holds the assigned PHP worker port and answers its health route, as a running worker does.
-    fn assign_php_worker_listener(
-        database: &mut Database,
-        php_track: &str,
-    ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    fn assign_php_worker_listener(database: &mut Database, php_track: &str) -> anyhow::Result<()> {
         let port = pv_fake::port()?;
         let assignment =
             database.assign_port(PortRequest::php_worker(php_track, port), |_port| true)?;
@@ -1049,7 +1032,8 @@ mod tests {
         listener.set_nonblocking(true)?;
         let listener = tokio::net::TcpListener::from_std(listener)?;
 
-        Ok(tokio::spawn(async move {
+        // Keep answering even after a worker dies. Its port alone cannot prove ownership.
+        tokio::spawn(async move {
             while let Ok((mut stream, _address)) = listener.accept().await {
                 let mut request = [0_u8; 1024];
                 let _read = stream.read(&mut request).await;
@@ -1059,7 +1043,8 @@ mod tests {
                 );
                 let _write = stream.write_all(response.as_bytes()).await;
             }
-        }))
+        });
+        Ok(())
     }
 
     async fn record_applied_fixture_config(
@@ -1067,26 +1052,19 @@ mod tests {
         spec: &ProcessSpec,
         fingerprint: &str,
     ) -> anyhow::Result<()> {
-        let deadline = real::now() + Duration::from_secs(5);
-        loop {
-            if supervisor::record_applied_config(paths, spec, fingerprint)? {
-                return Ok(());
-            }
-            if real::now() >= deadline {
-                return Err(anyhow!(
-                    "runtime {} did not remain owned while recording applied config",
-                    spec.name
-                ));
-            }
-            clock::poll(Duration::from_millis(10)).await;
-        }
+        wait_until(Duration::from_secs(5), async || {
+            Ok(supervisor::record_applied_config(paths, spec, fingerprint)?)
+        })
+        .await
+        .with_context(|| format!("lost ownership of {} while recording config", spec.name))
     }
 
-    fn prepare_worker_artifact(
+    fn prepare_worker(
+        paths: &PvPaths,
         database: &mut Database,
         root: &Utf8Path,
         php_track: &str,
-    ) -> anyhow::Result<Utf8PathBuf> {
+    ) -> anyhow::Result<ProcessSpec> {
         let artifact_root = root.join(format!("frankenphp-{php_track}"));
         let runtime = artifact_root.join("bin/frankenphp");
         pv_fake::install(&runtime, Persona::LongRunning)?;
@@ -1097,13 +1075,10 @@ mod tests {
             &artifact_root,
         )?;
 
-        Ok(runtime)
-    }
-
-    fn worker_process_spec(paths: &PvPaths, runtime: &Utf8Path, php_track: &str) -> ProcessSpec {
-        ProcessSpec {
+        assign_php_worker_listener(database, php_track)?;
+        Ok(ProcessSpec {
             name: format!("php-worker-{php_track}"),
-            command: Utf8PathBuf::from(runtime),
+            command: runtime,
             arguments: vec!["300".to_owned()],
             private_environment: Default::default(),
             config_path: paths.worker_root_config(php_track),
@@ -1112,6 +1087,6 @@ mod tests {
             metadata_path: paths.worker_runtime_metadata(php_track),
             resource_name: "frankenphp".to_owned(),
             track: php_track.to_owned(),
-        }
+        })
     }
 }

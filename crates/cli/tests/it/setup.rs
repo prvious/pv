@@ -38,21 +38,19 @@ use state::{
     StateError, app_release,
 };
 
-use crate::support::runtime::{ForeignMonitorRecord, RuntimeFixture, gateway_spec};
+use crate::support::runtime::{RuntimeFixture, gateway_spec, write_foreign_gateway_record};
 
 #[test]
 fn uninstall_stops_live_runtime_before_removing_files() -> anyhow::Result<()> {
     for arguments in [&["uninstall"][..], &["uninstall", "--prune", "--force"][..]] {
         let fixture = Fixture::new()?;
         seed_uninstall_files(&fixture.paths)?;
-        let mut runtime = RuntimeFixture::start(&fixture.paths, gateway_spec(&fixture.paths))?;
-        let pid = runtime.pid()?;
-        let descendant_pid = runtime.descendant_pid()?;
+        let runtime = RuntimeFixture::start(&fixture.paths, gateway_spec(&fixture.paths))?;
         let output = run_pv(arguments, &fixture)?;
         assert_eq!(output.exit_code, ExitCode::SUCCESS);
-        assert!(!platform::process_group_has_live_members(pid)?);
-        assert!(platform::inspect_process_start_identity(descendant_pid)?.is_none());
-        assert!(runtime.records_absent()?);
+        assert!(!platform::process_group_has_live_members(runtime.pid)?);
+        assert!(platform::inspect_process_start_identity(runtime.descendant_pid)?.is_none());
+        assert!(!runtime.records_exist()?);
         assert!(!state::fs::path_entry_exists(fixture.paths.run())?);
         runtime.cleanup()?;
     }
@@ -121,19 +119,18 @@ fn uninstall_keeps_recovery_files_when_runtime_identity_is_unproven() -> anyhow:
     for arguments in [&["uninstall"][..], &["uninstall", "--prune", "--force"][..]] {
         let fixture = Fixture::new()?;
         seed_uninstall_files(&fixture.paths)?;
-        let mut runtime = RuntimeFixture::start(&fixture.paths, gateway_spec(&fixture.paths))?;
-        let monitor_record = ForeignMonitorRecord::write(&fixture.paths, "gateway")?;
+        let runtime = RuntimeFixture::start(&fixture.paths, gateway_spec(&fixture.paths))?;
+        write_foreign_gateway_record(&fixture.paths)?;
         let output = run_pv(arguments, &fixture)?;
         assert_eq!(output.exit_code, ExitCode::FAILURE);
         assert!(runtime.records_exist()?);
-        assert!(platform::process_group_has_live_members(runtime.pid()?)?);
+        assert!(platform::process_group_has_live_members(runtime.pid)?);
         assert!(state::fs::path_entry_exists(
             &fixture.paths.bin().join("pv")
         )?);
         assert!(state::fs::path_entry_exists(
             &gateway_spec(&fixture.paths).command
         )?);
-        monitor_record.restore()?;
         runtime.cleanup()?;
     }
     Ok(())

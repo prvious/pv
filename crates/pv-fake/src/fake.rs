@@ -8,13 +8,12 @@ use platform::clock;
 use rustix::fs::FileType;
 #[cfg(target_os = "macos")]
 use rustix::fs::{Mode, OFlags};
-use rustix::io::{FdFlags, fcntl_setfd};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use crate::events::{EventKind, EventLog};
 use crate::{
-    BUILD_ID, DESCENDANT_FLAG, Persona, Scenario, ScenarioFile, events_path, gateway, lifeline,
-    mailpit, mysql, postgres, redis, rustfs, scenario_path, tcp_holder,
+    BUILD_ID, DESCENDANT_FLAG, Lifeline, Persona, Scenario, ScenarioFile, events_path, gateway,
+    lifeline, mailpit, mysql, postgres, redis, rustfs, scenario_path, tcp_holder,
 };
 
 pub(crate) fn run() -> Result<ExitCode> {
@@ -240,17 +239,14 @@ fn spawn_descendant(argv: &[String], events: &EventLog) -> Result<Descendant> {
     let Some(executable) = argv.first() else {
         bail!("started without an argv[0]");
     };
-    let (read, write) = rustix::pipe::pipe()?;
-    // ponytail: close-on-exec lands one syscall late, as for the lifeline; nothing else in this
-    // process spawns, so no other child can inherit the write end in between.
-    fcntl_setfd(&write, FdFlags::CLOEXEC)?;
+    let Lifeline { read, write } = Lifeline::new()?;
     let process = Command::new(executable)
         .args([DESCENDANT_FLAG, &read.as_raw_fd().to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .spawn()?;
     events.record(EventKind::DescendantSpawned {
-        descendant_pid: i32::try_from(process.id())?,
+        descendant_pid: process.id(),
     })?;
 
     Ok(Descendant {

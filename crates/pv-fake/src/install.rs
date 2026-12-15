@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -11,7 +12,8 @@ use state::testing::test_home;
 
 use crate::events::{Event, EventKind, read_records};
 use crate::{
-    BUILD_ID, FakeSettings, Persona, Scenario, ScenarioFile, events_path, lifeline, scenario_path,
+    BUILD_ID, FakeSettings, Lifeline, Persona, Scenario, ScenarioFile, events_path, lifeline,
+    scenario_path,
 };
 
 /// Atomically publish an owner-only file in a disposable test home. A fake and a
@@ -135,12 +137,10 @@ impl InstalledFake {
     }
 
     pub async fn wait_for_start(&self) -> Result<u32> {
-        let pid = self
-            .wait_for_event(Duration::from_secs(10), |event| {
-                matches!(event.kind, EventKind::Started { .. }).then_some(event.pid)
-            })
-            .await?;
-        Ok(pid.try_into()?)
+        self.wait_for_event(Duration::from_secs(10), |event| {
+            matches!(event.kind, EventKind::Started { .. }).then_some(event.pid)
+        })
+        .await
     }
 
     pub async fn wait_for_signal(&self, expected: &str) -> Result<()> {
@@ -151,13 +151,10 @@ impl InstalledFake {
     }
 
     pub async fn wait_for_hold(&self, gate: &Utf8Path) -> Result<u32> {
-        let pid = self
-            .wait_for_event(Duration::from_secs(60), |event| {
-                matches!(&event.kind, EventKind::Held { until } if until == gate)
-                    .then_some(event.pid)
-            })
-            .await?;
-        Ok(pid.try_into()?)
+        self.wait_for_event(Duration::from_secs(60), |event| {
+            matches!(&event.kind, EventKind::Held { until } if until == gate).then_some(event.pid)
+        })
+        .await
     }
 }
 
@@ -172,13 +169,23 @@ pub fn install_with_settings(
     persona: Persona,
     settings: FakeSettings,
 ) -> Result<InstalledFake> {
-    let scenario = Scenario {
-        persona,
-        lifeline_fd: Some(lifeline::test_process_read_fd()?),
-        settings,
-    };
+    lifeline::shared()?.install(executable, persona, settings)
+}
 
-    install_with(&binary()?, executable, &scenario)
+impl Lifeline {
+    pub fn install(
+        &self,
+        executable: &Utf8Path,
+        persona: Persona,
+        settings: FakeSettings,
+    ) -> Result<InstalledFake> {
+        let scenario = Scenario {
+            persona,
+            lifeline_fd: Some(self.read.as_raw_fd()),
+            settings,
+        };
+        install_with(&binary()?, executable, &scenario)
+    }
 }
 
 /// Installs `binary` at `executable` and writes `scenario` next to it. An `executable` inside a PV
@@ -247,7 +254,7 @@ pub fn example_binary(name: &str) -> Result<Utf8PathBuf> {
 /// The inheritable read end of this test process's lifeline, for processes a test starts
 /// outside a fake, such as a runtime monitor.
 pub fn lifeline_fd() -> Result<i32> {
-    lifeline::test_process_read_fd()
+    Ok(lifeline::shared()?.read.as_raw_fd())
 }
 
 /// Puts the daemon's `pv-monitor` example where PV starts runtime monitors from,
@@ -267,7 +274,7 @@ pub fn install_monitor(paths: &PvPaths) -> Result<()> {
     // A test that set its own hooks keeps them.
     let hooks_path = paths.home().join("pv-monitor-hooks.json");
     if !hooks_path.exists() {
-        let hooks = serde_json::json!({ "lifeline_fd": lifeline::test_process_read_fd()? });
+        let hooks = serde_json::json!({ "lifeline_fd": lifeline_fd()? });
         write_fixture(&hooks_path, &hooks.to_string())?;
     }
 

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, ensure};
 use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use camino::{Utf8Path, Utf8PathBuf};
-use pv_fake::Persona;
+use pv_fake::{Lifeline, Persona};
 use sqlx::mysql::{MySqlDatabaseError, MySqlPool};
 use sqlx::postgres::PgPool;
 use state::{Database, PvPaths};
@@ -27,11 +27,9 @@ enum Artifact {
 #[tokio::test]
 async fn fake_redis_satisfies_the_runtime_contract() -> Result<()> {
     let (_tempdir, paths) = runtime_home()?;
-    let artifact_path = fake_artifact(
-        &paths,
-        "redis",
-        "8.8",
-        "bin/redis-server",
+    let artifact_path = paths.resources().join("redis/8.8/releases/fake");
+    pv_fake::install(
+        &artifact_path.join("bin/redis-server"),
         Persona::RedisServer,
     )?;
 
@@ -58,7 +56,8 @@ async fn real_redis_satisfies_the_runtime_contract() -> Result<()> {
 #[tokio::test]
 async fn fake_rustfs_satisfies_the_runtime_contract() -> Result<()> {
     let (_tempdir, paths) = runtime_home()?;
-    let artifact_path = fake_artifact(&paths, "rustfs", "1", "bin/rustfs", Persona::Rustfs)?;
+    let artifact_path = paths.resources().join("rustfs/1/releases/fake");
+    pv_fake::install(&artifact_path.join("bin/rustfs"), Persona::Rustfs)?;
 
     let adapter = super::rustfs::RustfsRuntimeAdapter::DEFAULT;
     run_contract(&paths, &adapter, &artifact_path, "1", async |context| {
@@ -67,16 +66,22 @@ async fn fake_rustfs_satisfies_the_runtime_contract() -> Result<()> {
     .await
 }
 
-fn fake_postgres_artifact(paths: &PvPaths) -> Result<Utf8PathBuf> {
-    let artifact_path = fake_artifact(paths, "postgres", "18", "bin/postgres", Persona::Postgres)?;
+fn fake_postgres_artifact(paths: &PvPaths) -> Result<(Utf8PathBuf, Lifeline)> {
+    let artifact_path = paths.resources().join("postgres/18/releases/fake");
+    let lifeline = Lifeline::new()?;
+    lifeline.install(
+        &artifact_path.join("bin/postgres"),
+        Persona::Postgres,
+        Default::default(),
+    )?;
     pv_fake::install(&artifact_path.join("bin/initdb"), Persona::Initdb)?;
-    Ok(artifact_path)
+    Ok((artifact_path, lifeline))
 }
 
 #[tokio::test]
 async fn fake_postgres_satisfies_the_runtime_contract() -> Result<()> {
     let (_tempdir, paths) = runtime_home()?;
-    let artifact_path = fake_postgres_artifact(&paths)?;
+    let (artifact_path, _lifeline) = fake_postgres_artifact(&paths)?;
 
     postgres_contract(&paths, &artifact_path, "18", Artifact::Fake).await
 }
@@ -101,13 +106,13 @@ async fn real_postgres_satisfies_the_runtime_contract() -> Result<()> {
 #[tokio::test]
 async fn postgres_forced_exit_keeps_recovery_records() -> Result<()> {
     let (_tempdir, paths) = runtime_home()?;
-    let artifact_path = fake_postgres_artifact(&paths)?;
+    let (artifact_path, lifeline) = fake_postgres_artifact(&paths)?;
     let adapter = SqlEngine::Postgres.adapter();
     run_contract(&paths, &adapter, &artifact_path, "18", async |_| {
         let metadata = paths.resource_runtime_metadata("postgres", "18");
         let postmaster = supervisor::adopt_recorded(&paths, &metadata)?
             .context("Postgres ownership was not verified")?;
-        postmaster.kill_and_wait_for_test().await?;
+        lifeline.close_and_wait(postmaster.pid()).await?;
 
         let stopped = crate::stop_recorded_runtimes(&paths).await;
         ensure!(
@@ -415,23 +420,4 @@ async fn run_contract<Held>(
         "runtime metadata remains after stop"
     );
     Ok(())
-}
-
-/// Installs a fake as an artifact in the resource's directory, where the fixture guard expects a
-/// runtime's command.
-fn fake_artifact(
-    paths: &PvPaths,
-    resource_name: &str,
-    track: &str,
-    executable: &str,
-    persona: Persona,
-) -> Result<Utf8PathBuf> {
-    let artifact_path = paths
-        .resources()
-        .join(resource_name)
-        .join(track)
-        .join("releases/fake");
-    pv_fake::install(&artifact_path.join(executable), persona)?;
-
-    Ok(artifact_path)
 }

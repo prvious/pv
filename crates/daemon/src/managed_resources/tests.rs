@@ -1,7 +1,7 @@
 use crate::test_host::{
     RuntimeGuard, install_postgres_fakes, link_named_project, link_project, read_dotenv,
     read_optional_dotenv, runtime_log, runtime_metadata, runtime_pid, test_gateway_listeners,
-    write_project_certificate, write_project_config,
+    wait_until, write_project_certificate, write_project_config,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
@@ -547,17 +547,13 @@ async fn postgres_restart_skips_a_track_stopped_while_queued() -> Result<()> {
     let (events, ()) = tokio::try_join!(
         postgres_job_events(&queue, "restart", POSTGRES_TRACK),
         async {
-            real::timeout(Duration::from_secs(5), async {
-                while !database
+            wait_until(Duration::from_secs(5), async || {
+                Ok(database
                     .recent_jobs()?
                     .iter()
-                    .any(|job| job.kind == "restart")
-                {
-                    clock::poll(Duration::from_millis(10)).await;
-                }
-                Ok::<_, anyhow::Error>(())
+                    .any(|job| job.kind == "restart"))
             })
-            .await??;
+            .await?;
             database.unlink_project(&project.id)?;
             super::stop_undemanded_system_resource_runtimes(&paths, &RuntimeCatalog::production()?)
                 .await?;

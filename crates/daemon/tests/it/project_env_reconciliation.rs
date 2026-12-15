@@ -4,7 +4,7 @@ use std::os::unix::fs::MetadataExt;
 
 use crate::catalog_resource;
 use crate::daemon_fixture::{
-    job_request, request_lines, start_without_adapters, wait_for_job_scope_status, wait_for_jobs,
+    job_request, request_lines, wait_for_jobs, wait_for_scope, with_daemon,
 };
 use crate::host::{
     link_named_project, link_project, read_dotenv, read_optional_dotenv, write_project_certificate,
@@ -17,7 +17,7 @@ use config::ProjectConfigFile;
 use insta::{Settings, assert_debug_snapshot, assert_snapshot};
 use platform::GeneratedLocalCa;
 use platform::clock;
-use pv_fake::{Persona, propagate_after_cleanup, write_fixture};
+use pv_fake::{Persona, write_fixture};
 use resources::testing::{manifest_with_resources, write_php_extensions};
 use serde_json::Value;
 use state::fs::{open_read_file, read_dir_paths, read_to_string};
@@ -514,7 +514,7 @@ async fn daemon_health_renews_expiring_tls_even_when_project_config_is_invalid()
             clock
                 .advance_when_waiting(&daemon::RUNTIME_HEALTH_SCAN)
                 .await?;
-            let job = wait_for_job_scope_status(&paths, &scope, expected_status).await?;
+            let job = wait_for_scope(&paths, 1, &scope, expected_status).await?;
             let (certificate, key) = read_project_tls_files(&paths, &project)?;
             assert_ne!(certificate, stale);
             assert_project_certificate_matches(&certificate, &key, hostname, &local_ca);
@@ -1160,15 +1160,13 @@ async fn with_reconciled_daemon<T>(
         .into_iter()
         .filter(finished_system_job)
         .count();
-    let daemon = start_without_adapters(paths, crate::host::test_host()?).await?;
-    let result = async {
+    with_daemon(paths, async {
         wait_for_jobs(paths, previous + 1, finished_system_job)
             .await
             .context("new finished startup System job was not recorded")?;
         checks.await
-    }
-    .await;
-    propagate_after_cleanup(result, daemon.shutdown().await.map_err(Into::into))
+    })
+    .await
 }
 
 fn link_resource_only_project(

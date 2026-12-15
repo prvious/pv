@@ -3,7 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::host::{
-    IDLE_SHELL_LOOP, RuntimeGuard, process_spec, runtime_metadata, wait_for_process_exit,
+    IDLE_SHELL_LOOP, RuntimeGuard, process_spec, runtime_home, runtime_metadata,
+    wait_for_process_exit,
 };
 use anyhow::{Context, Result, anyhow};
 use camino::Utf8Path;
@@ -207,9 +208,7 @@ fn supervisor_isolates_php_settings_and_captures_logs_and_metadata() -> Result<(
 #[tokio::test]
 #[ignore]
 async fn supervised_environment_inner() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    state::fs::ensure_layout(&paths)?;
-    pv_fake::install_monitor(&paths)?;
+    let (_tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let spec = process_spec(
         &paths,
         "test-runtime",
@@ -225,6 +224,7 @@ async fn supervised_environment_inner() -> Result<()> {
     let metadata = runtime_metadata(&spec.metadata_path);
     process.stop(Duration::from_secs(1)).await?;
 
+    runtimes.cleanup().await?;
     let log = log?;
     let mut metadata = metadata?;
     assert!(pid > 0);
@@ -246,18 +246,16 @@ async fn supervised_environment_inner() -> Result<()> {
 #[test]
 fn process_spec_debug_omits_empty_private_environment_and_redacts_values() -> Result<()> {
     let (tempdir, paths) = test_home()?;
-    let empty_private_env = process_spec(
-        &paths,
-        "empty-private-env",
-        "/bin/sh",
-        vec!["-c".to_string(), "sleep 30".to_string()],
-    );
-    let mut private_env = process_spec(
-        &paths,
-        "private-env",
-        "/bin/sh",
-        vec!["-c".to_string(), "sleep 30".to_string()],
-    );
+    let spec = |name| {
+        process_spec(
+            &paths,
+            name,
+            "/bin/sh",
+            vec!["-c".to_string(), "sleep 30".to_string()],
+        )
+    };
+    let empty_private_env = spec("empty-private-env");
+    let mut private_env = spec("private-env");
     private_env.private_environment = BTreeMap::from([
         ("RUSTFS_ACCESS_KEY".to_string(), "pv-rustfs".to_string()),
         (
@@ -270,10 +268,7 @@ fn process_spec_debug_omits_empty_private_environment_and_redacts_values() -> Re
     settings.add_filter(tempdir.path().as_str(), "<tempdir>");
     settings.add_filter("/private<tempdir>", "<tempdir>");
     settings.bind(|| {
-        assert_debug_snapshot!(
-            "process_spec_debug_omits_empty_private_environment_and_redacts_values",
-            (empty_private_env, private_env)
-        );
+        assert_debug_snapshot!((empty_private_env, private_env));
     });
 
     Ok(())
@@ -305,129 +300,71 @@ async fn supervisor_stops_its_runtime_when_runtime_metadata_persistence_fails() 
 
 #[tokio::test]
 async fn supervisor_verifies_and_adopts_owned_runtime_metadata() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    state::fs::ensure_layout(&paths)?;
-    pv_fake::install_monitor(&paths)?;
+    let (_tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let fake = pv_fake::install(
         &paths.root().join("fake-release/bin/runtime"),
         Persona::LongRunning,
     )?;
-    let spec = process_spec(&paths, "adoptable-runtime", fake.executable(), Vec::new());
+    let environment =
+        |key: &str| BTreeMap::from([("RUSTFS_SECRET_KEY".to_string(), key.to_string())]);
+    let mut spec = process_spec(&paths, "adoptable-runtime", fake.executable(), Vec::new());
+    spec.private_environment = environment("initial-secret");
     let process = supervisor::start(&paths, &spec).await?;
+    let owned = || supervisor::verify_ownership(&paths, &spec)?.context("runtime lost ownership");
+    assert_eq!(owned()?.pid(), process.pid());
+    let mut changed = spec.clone();
+    changed.private_environment = environment("changed-secret");
+    assert!(supervisor::verify_ownership(&paths, &changed)?.is_none());
 
-    let owned = supervisor::verify_ownership(&paths, &spec)?
-        .context("runtime was not verified as PV-owned")?;
-    assert_eq!(owned.pid(), process.pid());
-    assert!(supervisor::record_applied_config(
-        &paths,
-        &spec,
-        "sha256:v1:applied"
-    )?);
-    let applied = supervisor::verify_ownership(&paths, &spec)?
-        .context("runtime with applied config lost ownership")?;
-    assert_eq!(
-        applied.applied_config_fingerprint(),
-        Some("sha256:v1:applied")
-    );
+    let applied = "sha256:v1:applied";
+    let pending = "sha256:v1:pending";
+    assert!(supervisor::record_applied_config(&paths, &spec, applied)?);
+    assert_eq!(owned()?.applied_config_fingerprint(), Some(applied));
     let mut invalid_metadata = runtime_metadata(&spec.metadata_path)?;
     invalid_metadata["replacement_required"] = json!(true);
     state::fs::write_sensitive_file(
         &spec.metadata_path,
         &serde_json::to_string(&invalid_metadata)?,
     )?;
-    let invalid = supervisor::verify_ownership(&paths, &spec)?
-        .context("runtime with invalid config state lost ownership")?;
-    assert!(invalid.applied_config_fingerprint().is_none());
-    assert!(supervisor::record_applied_config(
-        &paths,
-        &spec,
-        "sha256:v1:applied"
-    )?);
+    assert!(owned()?.applied_config_fingerprint().is_none());
+    assert!(supervisor::record_applied_config(&paths, &spec, applied)?);
     assert!(supervisor::mark_replacement_required(
-        &paths,
-        &spec,
-        "sha256:v1:pending"
+        &paths, &spec, pending
     )?);
     let pending_metadata = runtime_metadata(&spec.metadata_path)?;
     assert_eq!(pending_metadata["replacement_required"], true);
     assert!(pending_metadata["applied_config_fingerprint"].is_null());
-    assert_eq!(
-        pending_metadata["desired_config_fingerprint"],
-        "sha256:v1:pending"
-    );
-    let replacement = supervisor::verify_ownership(&paths, &spec)?
-        .context("replacement-required runtime lost ownership")?;
-    assert!(replacement.replacement_required());
+    assert_eq!(pending_metadata["desired_config_fingerprint"], pending);
+    assert!(owned()?.replacement_required());
     let replacement = supervisor::adopt_recorded(&paths, &spec.metadata_path)?
         .context("replacement-required runtime was not adoptable by its record")?;
     assert_eq!(replacement.pid(), process.pid());
     assert!(supervisor::clear_replacement_required(&paths, &spec)?);
     let cleared_metadata = runtime_metadata(&spec.metadata_path)?;
-    assert_eq!(
-        cleared_metadata["desired_config_fingerprint"],
-        "sha256:v1:pending"
-    );
-    assert!(
-        !supervisor::verify_ownership(&paths, &spec)?
-            .context("cleared runtime lost ownership")?
-            .replacement_required()
-    );
+    assert_eq!(cleared_metadata["desired_config_fingerprint"], pending);
+    assert!(!owned()?.replacement_required());
 
     process.stop(Duration::from_secs(1)).await?;
     // The owner already released the monitor. An adopted handle can finish too.
     replacement.stop(Duration::from_secs(1)).await?;
     assert!(supervisor::verify_ownership(&paths, &spec)?.is_none());
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn supervisor_rejects_owned_runtime_when_private_environment_changes() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    state::fs::ensure_layout(&paths)?;
-    pv_fake::install_monitor(&paths)?;
-    let fake = pv_fake::install(
-        &paths.root().join("fake-release/bin/runtime"),
-        Persona::LongRunning,
-    )?;
-    let mut spec = process_spec(&paths, "private-env-runtime", fake.executable(), Vec::new());
-    spec.private_environment = BTreeMap::from([(
-        "RUSTFS_SECRET_KEY".to_string(),
-        "initial-secret".to_string(),
-    )]);
-    let process = supervisor::start(&paths, &spec).await?;
-    let mut changed_spec = spec.clone();
-    changed_spec.private_environment = BTreeMap::from([(
-        "RUSTFS_SECRET_KEY".to_string(),
-        "changed-secret".to_string(),
-    )]);
-
-    assert!(supervisor::verify_ownership(&paths, &spec)?.is_some());
-    assert!(supervisor::verify_ownership(&paths, &changed_spec)?.is_none());
-
-    process.stop(Duration::from_secs(1)).await?;
-
-    Ok(())
+    runtimes.cleanup().await
 }
 
 #[tokio::test]
 async fn supervisor_stop_waits_for_process_group_descendants() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    state::fs::ensure_layout(&paths)?;
-    pv_fake::install_monitor(&paths)?;
+    let (_tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let child_pid_path = paths.run().join("descendant.pid");
-    let process = supervisor::start(&paths, &process_spec(
-            &paths,
-            "descendant-runtime",
-            "/bin/sh",
-            vec![
-                "-c".to_string(),
-                format!(
-                    "trap 'exit 0' TERM; sh -c 'trap \"\" TERM; {IDLE_SHELL_LOOP}' & echo $! > \"{child_pid_path}\"; {IDLE_SHELL_LOOP}"
-                ),
-            ],
-        ))
-        .await?;
+    let script = format!(
+        "trap 'exit 0' TERM; sh -c 'trap \"\" TERM; {IDLE_SHELL_LOOP}' & echo $! > \"{child_pid_path}\"; {IDLE_SHELL_LOOP}"
+    );
+    let spec = process_spec(
+        &paths,
+        "descendant-runtime",
+        "/bin/sh",
+        vec!["-c".to_string(), script],
+    );
+    let process = supervisor::start(&paths, &spec).await?;
     let child_pid = wait_for_line(&child_pid_path)
         .await?
         .trim()
@@ -435,15 +372,14 @@ async fn supervisor_stop_waits_for_process_group_descendants() -> Result<()> {
 
     process.stop(Duration::from_millis(50)).await?;
 
-    wait_for_process_exit(child_pid).await
+    wait_for_process_exit(child_pid).await?;
+    runtimes.cleanup().await
 }
 
 #[tokio::test]
 async fn supervisor_requests_postgres_fast_shutdown_for_replacement_and_disable() -> Result<()> {
     for shutdown in [false, true] {
-        let (_tempdir, paths) = test_home()?;
-        state::fs::ensure_layout(&paths)?;
-        pv_fake::install_monitor(&paths)?;
+        let (_tempdir, paths) = runtime_home()?;
         let clock = monitor_clock(&paths)?;
         let (fake, arguments) = postgres_stop_fixture(&paths, true, false)?;
         let mut spec = process_spec(&paths, "postgres", fake.executable(), arguments);

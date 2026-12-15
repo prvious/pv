@@ -23,7 +23,7 @@ use serde_json::json;
 use state::{PvPaths, testing::test_home};
 
 use crate::support::daemon_fixture::{self, health_response};
-use crate::support::runtime::{ForeignMonitorRecord, RuntimeFixture, gateway_spec};
+use crate::support::runtime::{RuntimeFixture, gateway_spec, write_foreign_gateway_record};
 use crate::support::{RunOutput, run_pv, tempdir_settings};
 
 #[derive(Debug, Default)]
@@ -199,18 +199,15 @@ fn daemon_restart_stops_the_gateway_before_loading_the_launch_agent_again() -> a
     environment.install(&paths, paths.active_pv_binary())?;
     let gateway = gateway_spec(&paths);
     let worker = worker_spec(&paths);
-    let mut gateway = RuntimeFixture::start(&paths, gateway)?;
-    let mut worker = RuntimeFixture::start(&paths, worker)?;
+    let gateway = RuntimeFixture::start(&paths, gateway)?;
+    let worker = RuntimeFixture::start(&paths, worker)?;
     // Health after the restart, health again, then the reconciliation request.
     let output = run_with_daemon(&paths, "daemon:restart", &environment, 2)?;
-    let gateway_stopped = gateway.records_absent()?;
-    let worker_running = worker.records_exist()?;
+    assert_eq!(output.exit_code, ExitCode::SUCCESS);
+    assert!(!gateway.records_exist()?);
+    assert!(worker.records_exist()?);
     worker.cleanup()?;
     gateway.cleanup()?;
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(gateway_stopped);
-    assert!(worker_running);
     assert_eq!(
         environment.operations(),
         vec![
@@ -271,11 +268,11 @@ fn daemon_disable_stops_live_runtimes_without_a_plist_or_database() -> anyhow::R
     let _mysql_socket = UnixListener::bind(paths.run().join("resources/mysql-8.4.sock"))?;
     // A runtime that stopped earlier leaves only its config proofs.
     let retained_proof = resource.metadata_path.clone();
-    let mut stopped = RuntimeFixture::start(&paths, resource)?;
+    let stopped = RuntimeFixture::start(&paths, resource)?;
     assert!(block_on(supervisor::stop_subject(&paths, &retained_proof))?);
     stopped.cleanup()?;
     assert!(state::fs::path_entry_exists(&retained_proof)?);
-    let mut watch = platform::ProcessExitWatch::new(fixtures[0].descendant_pid()?)?;
+    let mut watch = platform::ProcessExitWatch::new(fixtures[0].descendant_pid)?;
     // Maintenance stop must work even when the database cannot be opened.
     state::fs::write_sensitive_file(paths.db(), "invalid database")?;
     let output = run_pv(&["daemon:disable"], &environment)?;
@@ -295,9 +292,9 @@ fn daemon_disable_stops_live_runtimes_without_a_plist_or_database() -> anyhow::R
             .exit
             .is_some_and(|status| status.success())
     );
-    for fixture in &mut fixtures {
-        assert!(!platform::process_group_has_live_members(fixture.pid()?)?);
-        assert!(fixture.records_absent()?);
+    for fixture in fixtures {
+        assert!(!platform::process_group_has_live_members(fixture.pid)?);
+        assert!(!fixture.records_exist()?);
         fixture.cleanup()?;
     }
     assert_eq!(state::fs::read_to_string(paths.db())?, "invalid database");
@@ -308,8 +305,8 @@ fn daemon_disable_stops_live_runtimes_without_a_plist_or_database() -> anyhow::R
 fn daemon_disable_waits_for_process_death_after_its_socket_is_gone() -> anyhow::Result<()> {
     let (_tempdir, paths, environment) = TestEnvironment::launch_agent()?;
     environment.install(&paths, paths.active_pv_binary())?;
-    let mut daemon = start_daemon_fixture(&paths)?;
-    let pid = daemon.pid()?;
+    let daemon = start_daemon_fixture(&paths)?;
+    let pid = daemon.pid;
     state::fs::write_sensitive_file(
         &paths.daemon_process_record(),
         &serde_json::to_string(&json!({
@@ -317,7 +314,7 @@ fn daemon_disable_waits_for_process_death_after_its_socket_is_gone() -> anyhow::
             "start_identity": platform::inspect_process_start_identity(pid)?,
         }))?,
     )?;
-    let mut runtime = RuntimeFixture::start(&paths, gateway_spec(&paths))?;
+    let runtime = RuntimeFixture::start(&paths, gateway_spec(&paths))?;
     let daemon_record = state::fs::read_to_string(&paths.daemon_process_record())?;
     assert!(
         matches!(block_on(daemon::RunningDaemon::start(paths.clone(), crate::support::test_host()?)),
@@ -331,36 +328,28 @@ fn daemon_disable_waits_for_process_death_after_its_socket_is_gone() -> anyhow::
     let output = run_pv(&["daemon:disable"], &environment)?;
     assert_eq!(output.exit_code, ExitCode::FAILURE);
     assert!(runtime.records_exist()?);
-    assert!(platform::process_group_has_live_members(runtime.pid()?)?);
+    assert!(platform::process_group_has_live_members(runtime.pid)?);
     assert!(state::fs::path_entry_exists(&environment.plist)?);
     daemon.cleanup()?;
     // Once the captured daemon actually exits, its stale record must not block stop.
     let stopped = run_pv(&["daemon:disable"], &environment)?;
     assert_eq!(stopped.exit_code, ExitCode::SUCCESS, "{stopped:?}");
-    assert!(runtime.records_absent()?);
+    assert!(!runtime.records_exist()?);
     runtime.cleanup()
 }
 
 #[test]
 fn daemon_disable_keeps_a_live_runtime_record_without_a_monitor_record() -> anyhow::Result<()> {
     let (tempdir, paths, environment) = TestEnvironment::launch_agent()?;
-    let mut runtime = RuntimeFixture::start(&paths, gateway_spec(&paths))?;
+    let runtime = RuntimeFixture::start(&paths, gateway_spec(&paths))?;
     let held_monitors = tempdir.path().join("held-monitors");
     state::fs::rename(&paths.monitors(), &held_monitors)?;
 
-    let output = run_pv(&["daemon:disable"], &environment);
-    if state::fs::path_entry_exists(&paths.monitors())? {
-        state::fs::delete_dir_all(&paths.monitors())?;
-    }
-    state::fs::rename(&held_monitors, &paths.monitors())?;
-    let record_kept = runtime.records_exist()?;
-    let runtime_live = platform::process_group_has_live_members(runtime.pid()?)?;
-    let cleanup = runtime.cleanup();
-    assert_eq!(output?.exit_code, ExitCode::FAILURE);
-    assert!(record_kept);
-    assert!(runtime_live);
-    cleanup?;
-    Ok(())
+    let output = run_pv(&["daemon:disable"], &environment)?;
+    assert_eq!(output.exit_code, ExitCode::FAILURE);
+    assert!(runtime.records_exist()?);
+    assert!(platform::process_group_has_live_members(runtime.pid)?);
+    runtime.cleanup()
 }
 
 #[test]
@@ -371,7 +360,7 @@ fn daemon_disable_keeps_unproven_postgres_records_until_reboot_and_spares_a_reus
     spec.resource_name = "postgres".to_owned();
     spec.track = "18".to_owned();
     spec.metadata_path = paths.resource_runtime_metadata("postgres", "18");
-    let mut runtime = RuntimeFixture::start(&paths, spec)?;
+    let runtime = RuntimeFixture::start(&paths, spec)?;
     // Killed, Postgres exits by signal, which proves nothing about its backends.
     runtime.cleanup()?;
     let metadata_path = paths.resource_runtime_metadata("postgres", "18");
@@ -396,7 +385,7 @@ fn daemon_disable_keeps_unproven_postgres_records_until_reboot_and_spares_a_reus
 
     let output = run_pv(&["daemon:disable"], &environment)?;
     assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
-    assert!(runtime.records_absent()?);
+    assert!(!state::fs::path_entry_exists(&metadata_path)?);
     assert!(!state::fs::path_entry_exists(&paths.monitor_dir(subject))?);
     assert!(platform::process_group_has_live_members(reused.0.id())?);
     Ok(())
@@ -408,8 +397,8 @@ fn daemon_replacement_waits_for_delayed_exit_before_bootstrap() -> anyhow::Resul
     for publish_during_bootout in [false, true] {
         let (tempdir, paths, mut environment) = TestEnvironment::launch_agent()?;
         environment.install(&paths, tempdir.path().join("old-pv"))?;
-        let mut previous = start_daemon_fixture(&paths)?;
-        let pid = previous.pid()?;
+        let previous = start_daemon_fixture(&paths)?;
+        let pid = previous.pid;
         let record = serde_json::to_string(&json!({
             "pid": pid, "start_identity": platform::inspect_process_start_identity(pid)?,
         }))?;
@@ -470,14 +459,13 @@ fn daemon_replacement_waits_for_delayed_exit_before_bootstrap() -> anyhow::Resul
 fn daemon_disable_keeps_foreign_runtime_records_and_owned_plist() -> anyhow::Result<()> {
     let (_tempdir, paths, environment) = TestEnvironment::launch_agent()?;
     environment.install(&paths, paths.active_pv_binary())?;
-    let mut fixture = RuntimeFixture::start(&paths, gateway_spec(&paths))?;
-    let monitor_record = ForeignMonitorRecord::write(&paths, "gateway")?;
+    let fixture = RuntimeFixture::start(&paths, gateway_spec(&paths))?;
+    write_foreign_gateway_record(&paths)?;
     let output = run_pv(&["daemon:disable"], &environment)?;
     assert_eq!(output.exit_code, ExitCode::FAILURE);
     assert!(fixture.records_exist()?);
-    assert!(platform::process_group_has_live_members(fixture.pid()?)?);
+    assert!(platform::process_group_has_live_members(fixture.pid)?);
     assert!(state::fs::path_entry_exists(&environment.plist)?);
-    monitor_record.restore()?;
     fixture.cleanup()
 }
 

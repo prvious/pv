@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 
 use anyhow::Result;
 use camino::{Utf8Path, Utf8PathBuf};
-use rustix::process::{getpgrp, getpid, getppid};
+use rustix::process::{getpgrp, getppid};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -14,7 +14,7 @@ use crate::Persona;
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Event {
     pub at: String,
-    pub pid: i32,
+    pub pid: u32,
     pub process_group: i32,
     pub parent_pid: Option<i32>,
     #[serde(flatten)]
@@ -44,7 +44,7 @@ pub enum EventKind {
         until: Utf8PathBuf,
     },
     DescendantSpawned {
-        descendant_pid: i32,
+        descendant_pid: u32,
     },
     /// Recorded by a descendant once its `descendant_resident_mib` of memory is resident.
     DescendantResident,
@@ -69,7 +69,7 @@ impl EventLog {
     pub(crate) fn record(&self, kind: EventKind) -> Result<()> {
         let event = Event {
             at: OffsetDateTime::now_utc().format(&Rfc3339)?,
-            pid: getpid().as_raw_nonzero().get(),
+            pid: std::process::id(),
             process_group: getpgrp().as_raw_nonzero().get(),
             parent_pid: getppid().map(|pid| pid.as_raw_nonzero().get()),
             kind,

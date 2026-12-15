@@ -2,6 +2,7 @@ use std::future::Future;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use futures_util::StreamExt;
+use zbus::names::BusName;
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::OwnedObjectPath;
 use zbus::{Connection, Proxy, connection, proxy};
@@ -46,8 +47,23 @@ pub(crate) async fn native_proxy(
     path: OwnedObjectPath,
     interface: &'static str,
 ) -> zbus::Result<Proxy<'static>> {
+    uncached_proxy(
+        connection,
+        "org.freedesktop.systemd1".try_into()?,
+        path,
+        interface,
+    )
+    .await
+}
+
+pub(crate) async fn uncached_proxy(
+    connection: &Connection,
+    destination: BusName<'static>,
+    path: OwnedObjectPath,
+    interface: &'static str,
+) -> zbus::Result<Proxy<'static>> {
     proxy::Builder::new(connection)
-        .destination("org.freedesktop.systemd1")?
+        .destination(destination)?
         .path(path)?
         .interface(interface)?
         .cache_properties(CacheProperties::No)
