@@ -141,3 +141,12 @@ pub enum ResourcesError {
 }
 
 pub type Result<T> = std::result::Result<T, ResourcesError>;
+
+impl From<pv_fs::Error> for ResourcesError {
+    fn from(error: pv_fs::Error) -> Self {
+        Self::Filesystem {
+            path: error.path.into_string(),
+            reason: error.source.to_string(),
+        }
+    }
+}

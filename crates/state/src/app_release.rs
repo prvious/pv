@@ -1,10 +1,6 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use camino::{Utf8Path, Utf8PathBuf};
 
 use crate::{PvPaths, StateError, fs};
-
-static APP_RELEASE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AppReleaseLayout {
@@ -63,16 +59,10 @@ impl AppReleaseLayout {
             });
         }
 
-        let active_path = self.paths.active_pv_binary();
-        let temporary_path = temporary_active_symlink(&active_path);
-        fs::remove_file_if_exists(&temporary_path)?;
-        fs::symlink_file(
+        pv_fs::replace_symlink(
             Utf8Path::new(&format!("releases/{version}/pv")),
-            &temporary_path,
+            &self.paths.active_pv_binary(),
         )?;
-        fs::rename(&temporary_path, &active_path)?;
-        fs::sync_directory(self.paths.bin())?;
-
         Ok(())
     }
 
@@ -128,15 +118,8 @@ impl AppReleaseLayout {
     pub fn remove_release(&self, version: &str) -> Result<(), StateError> {
         validate_app_release_version(version)?;
         let release_path = self.paths.app_releases_dir().join(version);
-        match fs::delete_dir_all(&release_path) {
-            Ok(()) => Ok(()),
-            Err(StateError::Filesystem { source, .. })
-                if source.kind() == std::io::ErrorKind::NotFound =>
-            {
-                Ok(())
-            }
-            Err(error) => Err(error),
-        }
+        fs::remove_dir_all_if_exists(&release_path)?;
+        Ok(())
     }
 }
 
@@ -148,14 +131,6 @@ impl AppReleaseInstall {
     pub fn binary_path(&self) -> &Utf8Path {
         &self.binary_path
     }
-}
-
-fn temporary_active_symlink(active_path: &Utf8Path) -> Utf8PathBuf {
-    let file_name = active_path.file_name().unwrap_or("pv");
-    let process_id = std::process::id();
-    let counter = APP_RELEASE_COUNTER.fetch_add(1, Ordering::Relaxed);
-
-    active_path.with_file_name(format!("{file_name}.{process_id}.{counter}.tmp"))
 }
 
 fn validate_app_release_version(version: &str) -> Result<(), StateError> {

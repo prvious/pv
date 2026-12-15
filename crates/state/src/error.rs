@@ -244,3 +244,12 @@ impl StateError {
         }
     }
 }
+
+impl From<pv_fs::Error> for StateError {
+    fn from(error: pv_fs::Error) -> Self {
+        Self::Filesystem {
+            path: error.path,
+            source: error.source,
+        }
+    }
+}

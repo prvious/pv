@@ -19,6 +19,7 @@ serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = "0.10"
 flate2 = "1.1.9"
 platform = { path = "../platform" }
+pv-fs = { path = "../pv-fs" }
 state = { path = "../state" }
 tar = "0.4.45"
 thiserror = { workspace = true }

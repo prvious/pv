@@ -14,6 +14,7 @@ members = [
     "crates/privileged-helper",
     "crates/protocol",
     "crates/pv-fake",
+    "crates/pv-fs",
     "crates/pv-release",
     "crates/resources",
     "crates/self-update",

@@ -9,7 +9,6 @@ use state::{
 };
 use thiserror::Error;
 
-use crate::fs;
 use crate::http::ResourceHttpClient;
 use crate::install::validate_artifact_matches_request;
 use crate::registry;
@@ -1389,7 +1388,7 @@ impl ManagedResourceInstall {
             && matches!(state::fs::path_is_file(&path), Ok(true))
         {
             // Installation has committed. Any leftover can be removed by download expiry.
-            let _cleanup = fs::remove_file_if_exists(&path);
+            let _cleanup = pv_fs::remove_file_if_exists(&path);
         }
     }
 

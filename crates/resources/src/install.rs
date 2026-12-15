@@ -5,8 +5,8 @@ use camino::{Utf8Path, Utf8PathBuf};
 use flate2::read::GzDecoder;
 use tar::{Archive, EntryType};
 
-use crate::fs;
 use crate::{ArtifactVersion, ManifestArtifact, ResourceName, ResourcesError, Result, TrackName};
+use pv_fs as fs;
 
 static INSTALL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -111,7 +111,7 @@ impl ArtifactInstaller {
         let release_path = releases_dir.join(artifact.artifact_version().as_str());
         let current_path = track_dir.join("current");
 
-        if !fs::path_exists(&release_path) {
+        if !release_path.exists() {
             return Ok(None);
         }
 
@@ -158,7 +158,7 @@ impl ArtifactInstaller {
             .join("releases")
             .join(artifact.artifact_version().as_str());
 
-        Ok(fs::path_exists(&release_path) && adapter.validate_installation(&release_path).is_ok())
+        Ok(release_path.exists() && adapter.validate_installation(&release_path).is_ok())
     }
 
     pub fn rollback(&self, install: &ArtifactInstall) -> Result<()> {
@@ -223,7 +223,7 @@ impl ArtifactInstaller {
         let current_path = track_dir.join("current");
         let current_release = current_release_name(resource_name, &current_path)?;
 
-        if fs::path_exists(&expected_artifact_path)
+        if expected_artifact_path.exists()
             && current_artifact_path == expected_artifact_path
             && current_release.as_deref() == Some(installed_version.as_str())
         {
@@ -323,7 +323,7 @@ fn unpack_validate_and_promote(
         fs::sync_directory(parent)?;
     }
 
-    if !fs::path_exists(release_path) {
+    if !release_path.exists() {
         return Err(ResourcesError::InvalidArtifactLayout {
             resource: adapter.resource_name().as_str().to_string(),
             reason: format!("artifact `{artifact_version}` was not installed"),
@@ -337,7 +337,7 @@ fn unpack_single_root_archive(
     archive_path: &Utf8Path,
     staging_dir: &Utf8Path,
 ) -> Result<Utf8PathBuf> {
-    let file = open_archive_file(archive_path)?;
+    let file = fs::open_file(archive_path)?;
     let decoder = GzDecoder::new(file);
     let mut archive = Archive::new(decoder);
     let mut root_name: Option<String> = None;
@@ -388,7 +388,7 @@ fn unpack_single_root_archive(
     };
 
     let root_path = staging_dir.join(root_name);
-    if !fs::path_is_directory(&root_path)? {
+    if !fs::symlink_metadata(&root_path)?.is_dir() {
         return Err(ResourcesError::InvalidArtifactArchive {
             path: archive_path.to_string(),
             reason: "archive root is not a directory".to_string(),
@@ -484,21 +484,10 @@ fn staging_dir(track_dir: &Utf8Path, artifact_version: &ArtifactVersion) -> Utf8
 }
 
 fn update_current_pointer(track_dir: &Utf8Path, artifact_version: &ArtifactVersion) -> Result<()> {
-    let current_path = track_dir.join("current");
-    let temporary_path = track_dir.join(format!(
-        "current.{}.{}.tmp",
-        std::process::id(),
-        INSTALL_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-
-    fs::remove_file_if_exists(&temporary_path)?;
-    symlink_dir(
+    fs::replace_symlink(
         Utf8Path::new(&format!("releases/{}", artifact_version.as_str())),
-        &temporary_path,
+        &track_dir.join("current"),
     )?;
-    fs::rename(&temporary_path, &current_path)?;
-    fs::sync_directory(track_dir)?;
-
     Ok(())
 }
 
@@ -537,7 +526,7 @@ fn current_release_name(
         ));
     };
     let target_path = track_dir.join(&target);
-    if !fs::path_entry_exists(&target_path)? || !fs::path_is_directory(&target_path)? {
+    if !fs::path_entry_exists(&target_path)? || !fs::symlink_metadata(&target_path)?.is_dir() {
         return Err(invalid_current_pointer(
             resource_name,
             current_path,
@@ -589,20 +578,11 @@ struct ReleaseEntry {
 fn release_entries(path: &Utf8Path) -> Result<Vec<ReleaseEntry>> {
     let mut entries = Vec::new();
 
-    for entry in std::fs::read_dir(path).map_err(|source| ResourcesError::Filesystem {
-        path: path.to_string(),
-        reason: source.to_string(),
-    })? {
-        let entry = entry.map_err(|source| ResourcesError::Filesystem {
-            path: path.to_string(),
-            reason: source.to_string(),
-        })?;
+    for entry in std::fs::read_dir(path).map_err(|source| fs::Error::new(path, source))? {
+        let entry = entry.map_err(|source| fs::Error::new(path, source))?;
         if !entry
             .file_type()
-            .map_err(|source| ResourcesError::Filesystem {
-                path: path.to_string(),
-                reason: source.to_string(),
-            })?
+            .map_err(|source| fs::Error::new(path, source))?
             .is_dir()
         {
             continue;
@@ -619,17 +599,6 @@ fn release_entries(path: &Utf8Path) -> Result<Vec<ReleaseEntry>> {
     }
 
     Ok(entries)
-}
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "resource installer owns archive file handles"
-)]
-fn open_archive_file(path: &Utf8Path) -> Result<std::fs::File> {
-    std::fs::File::open(path).map_err(|source| ResourcesError::Filesystem {
-        path: path.to_string(),
-        reason: source.to_string(),
-    })
 }
 
 fn invalid_archive(path: &Utf8Path, source: std::io::Error) -> ResourcesError {
@@ -650,15 +619,4 @@ fn read_link(path: &Utf8Path) -> Result<String> {
             path: path.to_string(),
             reason: source.to_string(),
         })
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "resource installer owns current symlink updates"
-)]
-fn symlink_dir(target: &Utf8Path, link: &Utf8Path) -> Result<()> {
-    std::os::unix::fs::symlink(target, link).map_err(|source| ResourcesError::Filesystem {
-        path: link.to_string(),
-        reason: source.to_string(),
-    })
 }

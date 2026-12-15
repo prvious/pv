@@ -34,8 +34,6 @@ pub use update_lock::{
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod testing {
-    use std::sync::mpsc::{Receiver, channel};
-
     use camino::Utf8Path;
     use camino_tempfile::{Utf8TempDir, tempdir};
     use rusqlite::Transaction;
@@ -74,15 +72,6 @@ pub mod testing {
 
     pub fn query_i64(database: &Database, sql: &str) -> Result<i64, StateError> {
         database.query_i64(sql)
-    }
-
-    pub fn remove_database_auxiliary_file_before_hardening(
-        path: camino::Utf8PathBuf,
-    ) -> Receiver<()> {
-        let (sender, receiver) = channel();
-        crate::fs::remove_database_auxiliary_file_before_hardening(path, sender);
-
-        receiver
     }
 
     pub fn transaction<T>(

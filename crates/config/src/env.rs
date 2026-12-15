@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use camino::Utf8Path;
 
-use crate::{ConfigError, ProjectConfig, filesystem};
+use crate::{ConfigError, ProjectConfig};
 
 pub const MANAGED_ENV_START_MARKER: &str = "# >>> PV MANAGED";
 pub const MANAGED_ENV_END_MARKER: &str = "# <<< PV MANAGED";
@@ -239,9 +239,9 @@ pub fn write_project_env_file(
     path: &Utf8Path,
     rendered: &RenderedProjectEnv,
 ) -> Result<ManagedEnvBlockTransform, ConfigError> {
-    let existing_content = filesystem::read_optional_to_string(path)?;
+    let existing_content = pv_fs::read_optional_to_string(path)?;
     let existing_mode = if existing_content.is_some() {
-        Some(filesystem::file_mode(path)?)
+        Some(pv_fs::file_mode(path)?)
     } else {
         None
     };
@@ -249,7 +249,7 @@ pub fn write_project_env_file(
 
     if transform.changed {
         let mode = existing_mode.unwrap_or(CREATED_PROJECT_ENV_FILE_MODE);
-        filesystem::write_string_atomically_with_mode(path, &transform.content, mode)?;
+        pv_fs::write_with_mode(path, &transform.content, mode)?;
     }
 
     Ok(transform)

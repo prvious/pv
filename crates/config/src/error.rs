@@ -166,3 +166,12 @@ pub enum ConfigError {
     #[error("malformed PV-managed .env block: {reason}")]
     MalformedManagedEnvBlock { reason: &'static str },
 }
+
+impl From<pv_fs::Error> for ConfigError {
+    fn from(error: pv_fs::Error) -> Self {
+        Self::Filesystem {
+            path: error.path,
+            source: error.source,
+        }
+    }
+}

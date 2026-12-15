@@ -1,8 +1,8 @@
 use camino::Utf8Path;
 
-use crate::discovery::validate_config_for_root;
-use crate::filesystem::{canonicalize_utf8, file_mode, write_string_atomically_with_mode};
+use crate::discovery::{canonicalize_utf8, validate_config_for_root};
 use crate::{ConfigError, PhpConfig, ProjectConfig, ProjectConfigFile};
+use pv_fs::{file_mode, write_with_mode};
 
 const PROJECT_CONFIG_FILE_MODE: u32 = 0o644;
 
@@ -29,7 +29,7 @@ pub fn write_project_config(
     } else {
         (config_file.path.clone(), PROJECT_CONFIG_FILE_MODE)
     };
-    write_string_atomically_with_mode(&write_path, &content, mode)?;
+    write_with_mode(&write_path, &content, mode)?;
 
     config_file.exists = true;
     config_file.config = parsed;

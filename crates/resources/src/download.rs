@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -10,7 +10,7 @@ use camino_tempfile::Utf8TempDir;
 use platform::clock::{self, Limit};
 use sha2::{Digest, Sha256};
 
-use crate::fs;
+use crate::fs::write_atomically_with;
 use crate::http::ResourceHttpClient;
 use crate::{
     ArtifactVersion, ManifestArtifact, ResourceName, ResourcesError, Result, Sha256Digest,
@@ -219,7 +219,7 @@ impl ArtifactDownloader {
                     .duration_since(modified)
                     .is_ok_and(|age| age > DOWNLOAD_RETENTION)
             {
-                let _cleanup = fs::remove_file_if_exists(&path);
+                let _cleanup = pv_fs::remove_file_if_exists(&path);
             }
         }
     }
@@ -229,7 +229,7 @@ impl ArtifactDownloader {
         artifact: &ManifestArtifact,
         path: &Utf8Path,
     ) -> Result<Option<ArtifactDownload>> {
-        if !fs::path_exists(path) {
+        if !path.exists() {
             return Ok(None);
         }
 
@@ -243,7 +243,7 @@ impl ArtifactDownloader {
             )));
         }
 
-        fs::remove_file_if_exists(path)?;
+        pv_fs::remove_file_if_exists(path)?;
         Ok(None)
     }
 
@@ -373,47 +373,33 @@ impl VerifiedArtifactFile {
     fn copy_and_hash(source_path: &Utf8Path) -> Result<(Arc<Self>, String)> {
         let verified_file = Self::new_for(source_path)?;
         let path = &verified_file.path;
-        let mut hasher = Sha256::new();
-        fs::write_atomically_with(path, |writer| {
-            fs::read_with(source_path, |reader| {
-                let mut buffer = [0_u8; 8192];
-                loop {
-                    let read =
-                        reader
-                            .read(&mut buffer)
-                            .map_err(|source| ResourcesError::Filesystem {
-                                path: source_path.to_string(),
-                                reason: source.to_string(),
-                            })?;
-                    if read == 0 {
-                        return Ok(());
-                    }
-                    writer.write_all(&buffer[..read]).map_err(|source| {
-                        ResourcesError::Filesystem {
-                            path: path.to_string(),
-                            reason: source.to_string(),
-                        }
-                    })?;
-                    hasher.update(&buffer[..read]);
+        let actual = write_atomically_with(path, |writer| {
+            let mut source_file = pv_fs::open_file(source_path)?;
+            let mut writer = HashingWriter::new(writer);
+            let mut buffer = [0_u8; 8192];
+            loop {
+                let read = source_file
+                    .read(&mut buffer)
+                    .map_err(|source| pv_fs::Error::new(source_path, source))?;
+                if read == 0 {
+                    return Ok(writer.finish());
                 }
-            })
+                writer
+                    .write_all(&buffer[..read])
+                    .map_err(|source| pv_fs::Error::new(path, source))?;
+            }
         })?;
-        let actual = sha256_digest_hex(hasher.finalize());
 
         Ok((verified_file, actual))
     }
 }
 
 fn copy_file_atomically(source_path: &Utf8Path, destination_path: &Utf8Path) -> Result<()> {
-    fs::write_atomically_with(destination_path, |writer| {
-        fs::read_with(source_path, |reader| {
-            std::io::copy(reader, writer)
-                .map(|_copied| ())
-                .map_err(|source| ResourcesError::Filesystem {
-                    path: destination_path.to_string(),
-                    reason: source.to_string(),
-                })
-        })
+    write_atomically_with(destination_path, |writer| {
+        let mut reader = pv_fs::open_file(source_path)?;
+        std::io::copy(&mut reader, writer)
+            .map_err(|source| pv_fs::Error::new(destination_path, source))?;
+        Ok(())
     })
 }
 
@@ -446,8 +432,7 @@ fn write_download(
     progress: &(impl DownloadProgress + ?Sized),
 ) -> Result<()> {
     progress.report(DownloadProgressEvent::Started { artifact });
-    let mut downloaded_bytes = 0;
-    fs::write_atomically_with(path, |writer| {
+    let downloaded_bytes = write_atomically_with(path, |writer| {
         let mut writer = ProgressWriter::new(writer, artifact, progress);
         let actual = {
             let mut hashing_writer = HashingWriter::new(&mut writer);
@@ -455,9 +440,8 @@ fn write_download(
 
             hashing_writer.finish()
         };
-        downloaded_bytes = writer.downloaded_bytes();
-
-        verify_checksum(artifact, &actual)
+        verify_checksum(artifact, &actual)?;
+        Ok(writer.downloaded_bytes())
     })?;
     progress.report(DownloadProgressEvent::Finished {
         artifact,
@@ -479,18 +463,6 @@ fn verify_checksum(artifact: &ManifestArtifact, actual: &str) -> Result<()> {
     })
 }
 
-fn sha256_digest_hex(digest: impl IntoIterator<Item = u8>) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut hex = String::with_capacity(64);
-
-    for byte in digest {
-        hex.push(HEX[(byte >> 4) as usize] as char);
-        hex.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-
-    hex
-}
-
 struct HashingWriter<'a> {
     inner: &'a mut dyn Write,
     hasher: Sha256,
@@ -505,7 +477,7 @@ impl<'a> HashingWriter<'a> {
     }
 
     fn finish(self) -> String {
-        sha256_digest_hex(self.hasher.finalize())
+        format!("{:x}", self.hasher.finalize())
     }
 }
 

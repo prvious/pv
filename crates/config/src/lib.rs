@@ -1,7 +1,6 @@
 mod discovery;
 mod env;
 mod error;
-mod filesystem;
 mod hostname;
 mod init;
 mod model;

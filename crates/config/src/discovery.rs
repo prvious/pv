@@ -2,8 +2,8 @@ use std::io;
 
 use camino::{Utf8Path, Utf8PathBuf};
 
-use crate::filesystem::{canonicalize_utf8, is_directory, path_present, read_to_string};
 use crate::{ConfigError, ProjectConfig, ProjectConfigFile};
+use pv_fs::{metadata, path_entry_exists, read_to_string};
 
 const PREFERRED_CONFIG_FILE: &str = "pv.yml";
 const ALTERNATE_CONFIG_FILE: &str = "pv.yaml";
@@ -11,7 +11,7 @@ const ALTERNATE_CONFIG_FILE: &str = "pv.yaml";
 impl ProjectConfigFile {
     pub fn read_from_root(project_root: &Utf8Path) -> Result<Self, ConfigError> {
         let canonical_root = canonicalize_utf8(project_root)?;
-        if !is_directory(&canonical_root)? {
+        if !metadata(&canonical_root)?.is_dir() {
             return Err(ConfigError::ProjectRootNotDirectory {
                 path: canonical_root,
             });
@@ -19,8 +19,8 @@ impl ProjectConfigFile {
 
         let preferred = canonical_root.join(PREFERRED_CONFIG_FILE);
         let alternate = canonical_root.join(ALTERNATE_CONFIG_FILE);
-        let preferred_exists = path_present(&preferred)?;
-        let alternate_exists = path_present(&alternate)?;
+        let preferred_exists = path_entry_exists(&preferred)?;
+        let alternate_exists = path_entry_exists(&alternate)?;
 
         if preferred_exists && alternate_exists {
             return Err(ConfigError::ConfigFileConflict {
@@ -92,7 +92,7 @@ fn validate_project_paths(
         return Err(ConfigError::RootEscapesProject { root: root.clone() });
     }
 
-    if !is_directory(&canonical_root)? {
+    if !metadata(&canonical_root)?.is_dir() {
         return Err(ConfigError::RootNotDirectory { root: root.clone() });
     }
 
@@ -136,14 +136,14 @@ pub fn resolve_project_env_file_path(
     let env_file = &config.env_file;
     let target = canonical_root.join(env_file);
 
-    if path_present(&target)? {
+    if path_entry_exists(&target)? {
         let canonical_target = canonicalize_utf8(&target)?;
         if !canonical_target.starts_with(&canonical_root) {
             return Err(ConfigError::EnvFileEscapesProject {
                 env_file: env_file.clone(),
             });
         }
-        if is_directory(&canonical_target)? {
+        if metadata(&canonical_target)?.is_dir() {
             return Err(ConfigError::EnvFileNotFile {
                 env_file: env_file.clone(),
             });
@@ -176,7 +176,7 @@ pub fn resolve_project_env_file_path(
             env_file: env_file.clone(),
         });
     }
-    if !is_directory(&canonical_parent)? {
+    if !metadata(&canonical_parent)?.is_dir() {
         return Err(ConfigError::EnvFileParentNotDirectory {
             env_file: env_file.clone(),
         });
@@ -203,4 +203,17 @@ fn validate_config_path(
             path: config_path.to_path_buf(),
         })
     }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Project config parser owns canonical path validation"
+)]
+pub(crate) fn canonicalize_utf8(path: &Utf8Path) -> Result<Utf8PathBuf, ConfigError> {
+    let path = std::fs::canonicalize(path).map_err(|source| ConfigError::Filesystem {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    Utf8PathBuf::from_path_buf(path).map_err(|path| ConfigError::NonUtf8Path { path })
 }

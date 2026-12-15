@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::os::fd::AsRawFd as _;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -906,11 +906,13 @@ fn legacy_alias_rows_keep_reserving_their_hostnames() -> Result<()> {
 #[test]
 fn database_files_are_restricted_to_the_current_user() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
-    state::fs::ensure_layout(&paths)?;
-
     let _database = Database::open(&paths)?;
 
-    assert_debug_snapshot!(state::fs::inspect_database_files(&paths)?);
+    for name in ["pv.db", "pv.db-wal", "pv.db-shm"] {
+        let metadata = fs_err::metadata(paths.root().join(name))?;
+        assert_eq!(metadata.mode() & 0o777, 0o600, "{name}");
+        assert_eq!(metadata.uid(), rustix::process::getuid().as_raw(), "{name}");
+    }
 
     Ok(())
 }

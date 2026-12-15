@@ -1151,6 +1151,7 @@ dependencies = [
  "codspeed-divan-compat",
  "fs-err",
  "insta",
+ "pv-fs",
  "resources",
  "serde",
  "serde_json",
@@ -3425,6 +3426,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pv-fs"
+version = "0.3.1"
+dependencies = [
+ "camino",
+ "camino-tempfile",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "pv-privileged-helper"
 version = "5.0.0"
 dependencies = [
@@ -3631,6 +3641,7 @@ dependencies = [
  "fs-err",
  "insta",
  "platform",
+ "pv-fs",
  "resources",
  "serde",
  "serde_ignored",
@@ -4462,6 +4473,7 @@ dependencies = [
  "fs-err",
  "home",
  "insta",
+ "pv-fs",
  "rusqlite",
  "rustix",
  "serde",

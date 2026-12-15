@@ -1,6 +1,5 @@
 use camino::{Utf8Path, Utf8PathBuf};
 
-use crate::fs;
 use crate::{ResourceAdapter, ResourceName, ResourcesError, Result, TargetPlatform};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -39,9 +38,9 @@ impl ResourceAdapter for RuntimeArtifactAdapter {
 
     fn validate_installation(&self, root: &Utf8Path) -> Result<()> {
         let executable_path = self.executable_path(root);
-        if fs::path_is_file(&executable_path)? {
+        if pv_fs::path_is_file(&executable_path)? {
             for required_file in &self.required_file_relative_paths {
-                if !fs::path_is_file(&root.join(required_file))? {
+                if !pv_fs::path_is_file(&root.join(required_file))? {
                     return Err(ResourcesError::InvalidArtifactLayout {
                         resource: self.resource_name.as_str().to_string(),
                         reason: format!("missing required file `{required_file}`"),

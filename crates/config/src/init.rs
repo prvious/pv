@@ -1,15 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde_json::Value as JsonValue;
 
 use crate::discovery::validate_config_for_root;
-use crate::filesystem::{is_directory, path_present, read_to_string};
 use crate::{
     ConfigError, PhpConfig, ProjectConfig, ProjectConfigFile, ResourceConfig,
     validate_project_env_shape,
 };
+use pv_fs::{metadata, path_entry_exists, read_optional_to_string, read_to_string};
 
 const SUPPORTED_PHP_TRACKS: &[&str] = &["8.3", "8.4", "8.5"];
 /// Client settings rather than connection keys. An inherited value, such as a project-wide AWS
@@ -112,7 +111,7 @@ pub fn detect_project_init(project_root: &Utf8Path) -> Result<ProjectInitDetecti
         .and_then(detect_php_track_from_composer)
         .unwrap_or_else(|| "latest".to_string());
     let public = project_root.join("public");
-    let suggested_root = if path_present(&public)? && is_directory(&public)? {
+    let suggested_root = if path_entry_exists(&public)? && metadata(&public)?.is_dir() {
         Some(Utf8PathBuf::from("public"))
     } else {
         None
@@ -228,28 +227,25 @@ pub fn render_project_init_config(
 }
 
 fn read_json_file(path: &Utf8Path) -> Result<Option<JsonValue>, ConfigError> {
-    match read_to_string(path) {
-        Ok(contents) => serde_json::from_str(&contents).map(Some).map_err(|source| {
-            ConfigError::InvalidInitJson {
-                path: path.to_path_buf(),
-                reason: source.to_string(),
-            }
-        }),
-        Err(ConfigError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
+    let Some(contents) = read_optional_to_string(path)? else {
+        return Ok(None);
+    };
+    serde_json::from_str(&contents)
+        .map(Some)
+        .map_err(|source| ConfigError::InvalidInitJson {
+            path: path.to_owned(),
+            reason: source.to_string(),
+        })
 }
 
 fn read_env_shape(project_root: &Utf8Path) -> Result<BTreeMap<String, String>, ConfigError> {
     let example = project_root.join(".env.example");
-    if path_present(&example)? {
+    if path_entry_exists(&example)? {
         return read_env_file(&example);
     }
 
     let env = project_root.join(".env");
-    if path_present(&env)? {
+    if path_entry_exists(&env)? {
         return read_env_file(&env);
     }
 
@@ -284,13 +280,13 @@ fn is_laravel_project(
     composer: Option<&JsonValue>,
 ) -> Result<bool, ConfigError> {
     if !package_has_key(composer, "require", "laravel/framework")
-        || !path_present(&project_root.join("artisan"))?
+        || !path_entry_exists(&project_root.join("artisan"))?
     {
         return Ok(false);
     }
 
     for relative_path in ["bootstrap/app.php", "config/app.php", "public/index.php"] {
-        if path_present(&project_root.join(relative_path))? {
+        if path_entry_exists(&project_root.join(relative_path))? {
             return Ok(true);
         }
     }

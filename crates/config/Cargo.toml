@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 camino = { workspace = true }
+pv-fs = { path = "../pv-fs" }
 resources = { path = "../resources" }
 serde = { workspace = true }
 serde_json = { workspace = true }

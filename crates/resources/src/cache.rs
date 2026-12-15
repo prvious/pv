@@ -1,7 +1,7 @@
 use camino::{Utf8Path, Utf8PathBuf};
 use url::Url;
 
-use crate::fs;
+use crate::fs::write_atomically_with;
 use crate::http::ResourceHttpClient;
 use crate::{ArtifactManifest, ResourcesError, Result};
 
@@ -106,7 +106,11 @@ impl ArtifactManifestCache {
             Err(error) if allow_cached => return self.fallback(manifest_url, error),
             Err(error) => return Err(error),
         };
-        fs::write_string_atomically(&self.cache_path, &json)?;
+        write_atomically_with(&self.cache_path, |writer| {
+            writer
+                .write_all(json.as_bytes())
+                .map_err(|source| pv_fs::Error::new(&self.cache_path, source).into())
+        })?;
 
         Ok(ArtifactManifestRefresh::latest(manifest))
     }
@@ -130,7 +134,7 @@ impl ArtifactManifestCache {
     }
 
     pub fn load_cached(&self) -> Result<ArtifactManifest> {
-        let json = fs::read_to_string(&self.cache_path)?;
+        let json = pv_fs::read_to_string(&self.cache_path)?;
 
         ArtifactManifest::parse(&json)
     }
