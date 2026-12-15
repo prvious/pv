@@ -1132,7 +1132,6 @@ fn event_names(fake: &InstalledFake) -> Result<Vec<String>> {
             EventKind::Signal { signal } => format!("signal {signal}"),
             EventKind::LifelineFired => "lifeline_fired".to_owned(),
             EventKind::Held { .. } => "held".to_owned(),
-            EventKind::PortBusy { port } => format!("port_busy {port}"),
             EventKind::DescendantSpawned { .. } => "descendant_spawned".to_owned(),
             EventKind::DescendantResident => "descendant_resident".to_owned(),
             EventKind::ParentExited => "parent_exited".to_owned(),

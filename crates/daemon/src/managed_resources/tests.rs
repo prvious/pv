@@ -6,39 +6,41 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
-use crate::artifact_fixture::{TestArtifact, manifest, write_stub};
+use crate::artifact_fixture::{TestArtifact, manifest, seed_mailpit_ports, write_stub};
 use crate::{
     DaemonError, ProcessSpec, ProcessSupervisor,
     jobs::{DaemonDownloadProgress, enqueue_reconciliation_job, reconcile_project_env},
     managed_resources::{
-        ManagedResourceAllocationFuture, ManagedResourcePortSpec, ManagedResourceReadiness,
-        ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_READINESS_TIMEOUT,
-        RESOURCE_STARTUP_TIMEOUT, RuntimeCatalog,
+        ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext,
+        RESOURCE_READINESS_TIMEOUT, RESOURCE_STARTUP_TIMEOUT, RuntimeCatalog,
         mysql::{RecordingMysqlAdmin, mysql_runtime_catalog_with_recording_admin},
         reconcile_persisted_resource_track_for_projects_with_progress,
         redis::RedisRuntimeAdapter,
         rustfs::RustfsRuntimeAdapter,
+        sql::{SqlEngine, sql_env},
     },
     project_env::reconcile_project_env_with_runtime_catalog,
     reconciliation::{EnqueueResult, ReconciliationQueue, ReconciliationScope},
 };
 use anyhow::{Context, Result, anyhow, bail};
+use async_trait::async_trait;
 use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use futures_util::StreamExt;
 use insta::{Settings, assert_debug_snapshot};
 use platform::clock::{self, real};
-use platform::loopback_tcp_port_available;
 use protocol::{DaemonResponse, ResponseStatus};
-use pv_fake::{EventKind, FakeSettings, InstalledFake, Pause, Persona, write_fixture};
+use pv_fake::{
+    EventKind, FakeSettings, InstalledFake, MailpitAfterResponse, Pause, Persona, write_fixture,
+};
 use rcgen::{
     CertificateParams, DnType, ExtendedKeyUsagePurpose, Issuer, KeyPair, KeyUsagePurpose,
     PKCS_ECDSA_P256_SHA256,
 };
 use resources::{
-    ManagedResourceCommandError, ResourceAdapter, ResourceName, ResourcesError,
-    RuntimeArtifactAdapter, TargetPlatform,
+    ManagedResourceCommandError, ResourceAdapter, ResourcesError, RuntimeArtifactAdapter,
+    TargetPlatform,
 };
 use rusqlite::{Connection, TransactionBehavior};
 use serde::Deserialize;
@@ -47,9 +49,9 @@ use sqlx::postgres::PgPool;
 use state::testing::project_input;
 use state::{
     Database, EnvContextValues, JobDiagnosticSubject, JobStatus, ManagedResourceDesiredState,
-    PortOwner, PortRequest, ProjectEnvObservedStatus, ProjectRecord, PvPaths,
-    ResourceAllocationInput, ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack,
-    RuntimeObservedStatus, RuntimeSubject, StateError,
+    PortOwner, ProjectEnvObservedStatus, ProjectRecord, PvPaths, ResourceAllocationInput,
+    ResourceAllocationRecord, ResourceAllocationStatus, ResourceTrack, RuntimeObservedStatus,
+    RuntimeSubject, StateError,
 };
 use time::{Duration as CertificateDuration, OffsetDateTime};
 use tokio::net::UnixStream;
@@ -157,7 +159,7 @@ struct SetupDefaultFixture {
 
 #[test]
 fn caddy_updates_after_other_managed_resources() -> Result<()> {
-    let catalog = super::fake_runtime_catalog(OFFLINE_TEST_MANIFEST_URL)?;
+    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(super::MailpitRuntimeAdapter);
     let resource_names = super::update_artifact_adapters(&catalog)?
         .into_iter()
         .map(|adapter| adapter.resource_name().as_str().to_owned())
@@ -1019,16 +1021,12 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
         assert!(database.recent_jobs()?.is_empty());
 
         let project = link_project(&paths, &tempdir.path().join("project"), "acme.test", "")?;
-        for port_spec in catalog
+        for &(port_name, _) in catalog
             .adapter(name)
             .context("missing fixture adapter")?
             .port_specs()
         {
-            let port = pv_fake::port()?;
-            database.assign_port(
-                PortRequest::resource_port(name, track, port_spec.name, port, port, port),
-                |candidate| candidate == port,
-            )?;
+            pv_fake::seed_resource_port(&mut database, name, track, port_name)?;
         }
         let (_, failures) = reconcile_persisted_resource_track_for_projects_with_progress(
             &paths,
@@ -1306,8 +1304,7 @@ async fn mailpit_reconciliation_records_smtp_and_dashboard_env() -> Result<()> {
 "#,
     )?;
     let mut runtimes = RuntimeGuard::new(&paths)?;
-    seed_mailpit_fixture_artifact(&paths, FAKE_MAILPIT_TRACK)?;
-    seed_mailpit_runtime_ports(&paths, FAKE_MAILPIT_TRACK)?;
+    seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
 
     mailpit_fixture_result(
         &paths,
@@ -1367,7 +1364,7 @@ fn mailpit_process_spec_uses_persistent_database_and_disables_version_check() ->
         ports: BTreeMap::from([("smtp".to_string(), 1025), ("dashboard".to_string(), 8025)]),
         env: BTreeMap::new(),
     };
-    let adapter = super::mailpit::MailpitRuntimeAdapter::new();
+    let adapter = super::MailpitRuntimeAdapter;
 
     let spec = adapter.build_process_spec(&paths, &context)?;
 
@@ -1415,7 +1412,6 @@ async fn demanded_resource_starts_fake_multi_port_runtime_before_env_rendering()
     )?;
     let mut runtimes = RuntimeGuard::new(&paths)?;
     seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
-    seed_mailpit_runtime_ports(&paths, FAKE_MAILPIT_TRACK)?;
 
     reconcile_with_mailpit(&paths, &project.id).await?;
     let started_snapshot = {
@@ -1502,8 +1498,6 @@ async fn targeted_resource_reconciliation_preserves_other_tracks_and_stops_final
     )?;
     seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
     seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_NEXT_TRACK)?;
-    seed_mailpit_runtime_ports(&paths, FAKE_MAILPIT_TRACK)?;
-    seed_mailpit_runtime_ports(&paths, FAKE_MAILPIT_NEXT_TRACK)?;
 
     reconcile_with_mailpit(&paths, &first.id).await?;
     reconcile_with_mailpit(&paths, &second.id).await?;
@@ -1512,7 +1506,7 @@ async fn targeted_resource_reconciliation_preserves_other_tracks_and_stops_final
         resource_runtime_metadata_pid(&paths, "mailpit", FAKE_MAILPIT_TRACK)?;
     let original_other_pid =
         resource_runtime_metadata_pid(&paths, "mailpit", FAKE_MAILPIT_NEXT_TRACK)?;
-    let catalog = super::fake_runtime_catalog(OFFLINE_TEST_MANIFEST_URL)?;
+    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(super::MailpitRuntimeAdapter);
 
     super::reconcile_persisted_resource_track_with_progress(
         &paths,
@@ -1667,11 +1661,11 @@ async fn targeted_resource_reconciliation_isolates_project_allocation_failures()
         &[desired_healthy],
     )?;
     drop(database);
-    seed_fake_sql_artifact(&paths, "mysql", FAKE_SQL_TRACK)?;
-    let hook_events = Arc::new(Mutex::new(Vec::new()));
-    let catalog = RuntimeCatalog::for_manifest(OFFLINE_TEST_MANIFEST_URL)?.with_adapter(
-        AsyncSqlHookRuntimeAdapter::failing_allocation(Arc::clone(&hook_events), "broken")?,
-    );
+    seed_fake_mysql(&paths, FAKE_SQL_TRACK)?;
+    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(SqlFixture {
+        failing_allocation: Some("broken"),
+        ..SqlFixture::default()
+    });
 
     let (projects, failures) = super::reconcile_persisted_resource_track_with_progress(
         &paths,
@@ -1751,7 +1745,6 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
 "#,
     )?;
     seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
-    seed_mailpit_runtime_ports(&paths, FAKE_MAILPIT_TRACK)?;
 
     reconcile_with_mailpit(&paths, &project.id).await?;
     let first_project = link_project(
@@ -1764,7 +1757,7 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
     let mut database = Database::open(&paths)?;
     database.replace_project_managed_resources(&project.id, &[])?;
     drop(database);
-    let catalog = super::fake_runtime_catalog(OFFLINE_TEST_MANIFEST_URL)?;
+    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(super::MailpitRuntimeAdapter);
     let pid_before_apply =
         state::fs::read_to_string(&paths.resource_runtime_metadata("mailpit", FAKE_MAILPIT_TRACK))?;
 
@@ -1785,7 +1778,12 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
         pid_before_apply,
         "applying an earlier Project should preserve a later Project's discovered runtime"
     );
-    seed_mailpit_runtime_port(&paths, FAKE_MAILPIT_TRACK, "obsolete")?;
+    pv_fake::seed_resource_port(
+        &mut Database::open(&paths)?,
+        "mailpit",
+        FAKE_MAILPIT_TRACK,
+        "obsolete",
+    )?;
     let caddy_fixture = setup_default_fixture("caddy")?;
     seed_setup_default_cached_fixture(&paths, tempdir.path(), &[caddy_fixture])?;
 
@@ -2517,10 +2515,9 @@ async fn demanded_resource_reassigns_persisted_port_when_non_pv_listener_occupie
 "#,
     )?;
     let mut runtimes = RuntimeGuard::new(&paths)?;
-    seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
-    let stale_smtp_port = seed_mailpit_runtime_port(&paths, FAKE_MAILPIT_TRACK, "smtp")?;
+    let [stale_smtp_port, stale_dashboard_port] =
+        seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
     let _stale_smtp_guard = TcpListener::bind(("127.0.0.1", stale_smtp_port))?;
-    let stale_dashboard_port = seed_mailpit_runtime_port(&paths, FAKE_MAILPIT_TRACK, "dashboard")?;
     let _stale_dashboard_guard = TcpListener::bind(("127.0.0.1", stale_dashboard_port))?;
 
     let result = reconcile_with_mailpit(&paths, &project.id).await;
@@ -2695,10 +2692,8 @@ async fn rustfs_port_reassignment_renders_current_endpoint_for_ready_allocation(
     seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
     let [initial_api_port, initial_console_port] = reserve_available_rustfs_ports(&paths)?;
     let [api_port, console_port] = pv_fake::ports()?;
-    let catalog = reassignment_catalog(
-        RustfsRuntimeAdapter,
-        &[("api", api_port), ("console", console_port)],
-    )?;
+    let catalog = RuntimeCatalog::without_adapters()?
+        .with_adapter(RustfsRuntimeAdapter::new(api_port, console_port));
 
     reconcile_project_env(&paths, &project.id, &catalog).await?;
     let (bucket, initial_endpoint) = {
@@ -2880,7 +2875,7 @@ async fn failed_ready_allocation_rechecks_block_unrelated_resource_env_refresh()
         seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
         reserve_available_rustfs_ports(&paths)?;
         let catalog = super::rustfs_runtime_catalog(OFFLINE_TEST_MANIFEST_URL)?
-            .with_adapter(super::fake::FakeMailpitRuntimeAdapter::new()?);
+            .with_adapter(super::MailpitRuntimeAdapter);
         let mut database = Database::open(&paths)?;
         let capture = || -> Result<_> {
             let database = Database::open(&paths)?;
@@ -3195,12 +3190,19 @@ async fn adopted_resource_keeps_the_short_readiness_timeout() -> Result<()> {
         "mailpit:\n  version: '1.0'\n",
     )?;
     let mut runtimes = RuntimeGuard::new(&paths)?;
-    seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
-    seed_mailpit_runtime_ports(&paths, FAKE_MAILPIT_TRACK)?;
+    seed_fake_mailpit_artifact_with(
+        &paths,
+        FAKE_MAILPIT_TRACK,
+        Persona::Mailpit,
+        FakeSettings {
+            mailpit_after_response: MailpitAfterResponse::Unavailable,
+            ..FakeSettings::default()
+        },
+    )?;
     reconcile_with_mailpit(&paths, &project.id).await?;
 
-    // Keep the process spec identical but request a route the running fake does not serve.
-    let catalog = super::fake_unready_runtime_catalog(OFFLINE_TEST_MANIFEST_URL)?;
+    // The same process answered the first probe but no longer serves the dashboard.
+    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(super::MailpitRuntimeAdapter);
     let clock = clock::install_fake_for_test();
     let (result, advanced) = tokio::join!(
         reconcile_project_env(&paths, &project.id, &catalog),
@@ -3239,7 +3241,7 @@ async fn demanded_resource_records_failed_runtime_when_readiness_fails_before_en
     let mut runtimes = RuntimeGuard::new(&paths)?;
     seed_unready_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
 
-    let result = reconcile_project_env_with_unready_fake_runtime_catalog(&paths, &project.id).await;
+    let result = reconcile_with_unready_mailpit(&paths, &project.id).await;
     let failure_snapshot = {
         let database = Database::open(&paths)?;
         let runtime_states = database.runtime_observed_states()?;
@@ -3306,7 +3308,7 @@ mailpit:
     write_expiring_project_certificate(&paths, &project, &local_ca)?;
     seed_unready_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
 
-    let result = reconcile_project_env_with_unready_fake_runtime_catalog(&paths, &project.id).await;
+    let result = reconcile_with_unready_mailpit(&paths, &project.id).await;
     let database = Database::open(&paths)?;
     let observed = database
         .project_env_observed_state(&project.id)?
@@ -3349,7 +3351,6 @@ async fn demanded_resource_cleans_runtime_files_when_process_exits_after_readine
     )?;
     let mut runtimes = RuntimeGuard::new(&paths)?;
     seed_fast_exit_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
-    seed_mailpit_runtime_ports(&paths, FAKE_MAILPIT_TRACK)?;
 
     let result = reconcile_with_mailpit(&paths, &project.id).await;
     if let Err(error) = &result
@@ -3421,7 +3422,8 @@ async fn system_reconciliation_preserves_removed_demanded_tracks() -> Result<()>
             false,
             true,
         )?;
-        let catalog = super::fake_runtime_catalog(OFFLINE_TEST_MANIFEST_URL)?;
+        let catalog =
+            RuntimeCatalog::without_adapters()?.with_adapter(super::MailpitRuntimeAdapter);
         let demands = BTreeSet::from([ResourceTrack::new(demanded_resource, "1.0")]);
 
         let result = super::reconcile_system_resources_with_catalog_and_progress(
@@ -3477,7 +3479,6 @@ async fn demanded_removed_track_fails_without_starting_runtime() -> Result<()> {
             true,
         )?;
     }
-    seed_mailpit_runtime_ports(&paths, FAKE_MAILPIT_TRACK)?;
 
     let result = reconcile_with_mailpit(&paths, &project.id).await;
     let failure_snapshot = {
@@ -3535,7 +3536,6 @@ async fn demand_change_stops_previous_runtime_when_new_runtime_readiness_fails()
     )?;
     let mut runtimes = RuntimeGuard::new(&paths)?;
     seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
-    seed_mailpit_runtime_ports(&paths, FAKE_MAILPIT_TRACK)?;
 
     reconcile_with_mailpit(&paths, &project.id).await?;
 
@@ -3551,7 +3551,7 @@ async fn demand_change_stops_previous_runtime_when_new_runtime_readiness_fails()
     )?;
     seed_unready_fake_mailpit_artifact(&paths, FAKE_MAILPIT_NEXT_TRACK)?;
 
-    let result = reconcile_project_env_with_unready_fake_runtime_catalog(&paths, &project.id).await;
+    let result = reconcile_with_unready_mailpit(&paths, &project.id).await;
     let failure_snapshot = {
         let database = Database::open(&paths)?;
         let runtime_states = database.runtime_observed_states()?;
@@ -3606,10 +3606,9 @@ async fn demanded_resource_uses_async_readiness_and_allocation_hooks() -> Result
 "#,
     )?;
     let mut runtimes = RuntimeGuard::new(&paths)?;
-    seed_fake_sql_artifact(&paths, "mysql", FAKE_SQL_TRACK)?;
-    let hook_events = Arc::new(Mutex::new(Vec::new()));
-    let catalog = RuntimeCatalog::for_manifest(resources::default_artifact_manifest_url())?
-        .with_adapter(AsyncSqlHookRuntimeAdapter::new(Arc::clone(&hook_events))?);
+    seed_fake_mysql(&paths, FAKE_SQL_TRACK)?;
+    let adapter = SqlFixture::default();
+    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(adapter.clone());
     let database = Database::open(&paths)?;
 
     reconcile_project_env(&paths, &project.id, &catalog).await?;
@@ -3617,7 +3616,7 @@ async fn demanded_resource_uses_async_readiness_and_allocation_hooks() -> Result
         read_dotenv(&project)?,
         database.resource_allocations(&project.id, "mysql")?,
         database.runtime_observed_states()?,
-        cloned_hook_events(&hook_events)?,
+        adapter.events(),
     );
 
     write_project_config(
@@ -3651,19 +3650,11 @@ async fn resource_readiness_slots_include_start_and_poll_during_preparation() ->
     let tracks = ["8.0", "8.1", "8.2", "8.3", "8.4"];
     let mut runtimes = RuntimeGuard::new(&paths)?;
     for track in tracks {
-        seed_fake_sql_artifact(&paths, "mysql", track)?;
-        let port = pv_fake::port()?;
-        Database::open(&paths)?.assign_port(
-            PortRequest::resource_port("mysql", track, "mysql", port, port, port),
-            |candidate| candidate == port,
-        )?;
+        seed_fake_mysql(&paths, track)?;
     }
     let gate = Arc::new(ReadinessWaveGate::with_gated_preparation("8.4"));
-    let allocation_events = Arc::new(Mutex::new(Vec::new()));
-    let catalog =
-        RuntimeCatalog::for_manifest(resources::default_artifact_manifest_url())?.with_adapter(
-            GatedSqlRuntimeAdapter::new(Arc::clone(&gate), Arc::clone(&allocation_events))?,
-        );
+    let adapter = SqlFixture::gated(&gate);
+    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(adapter.clone());
     let plan = crate::project_env::ProjectResourcePlan {
         resources: tracks
             .into_iter()
@@ -3681,51 +3672,31 @@ async fn resource_readiness_slots_include_start_and_poll_during_preparation() ->
         super::reconcile_resource_tracks(&paths, &mut database, &mut context, &project, &plan);
     tokio::pin!(reconciliation);
 
-    real::timeout(Duration::from_secs(5), async {
-        loop {
-            if gate.started.load(Ordering::SeqCst) == 4 {
-                return Ok(());
-            }
-            tokio::select! {
-                result = &mut reconciliation => return Err(anyhow!("resource reconciliation finished before filling readiness slots: {result:#?}")),
-                () = tokio::task::yield_now() => {}
-            }
-        }
+    drive_until(&mut reconciliation, 5, || {
+        gate.started.load(Ordering::SeqCst) == 4
     })
-    .await??;
+    .await?;
     assert_eq!(gate.preparation_started.load(Ordering::SeqCst), 0);
     assert_eq!(gate.maximum_active.load(Ordering::SeqCst), 4);
 
     gate.proceed.add_permits(1);
     gate.finish.add_permits(1);
-    real::timeout(Duration::from_secs(5), async {
-        while gate.preparation_started.load(Ordering::SeqCst) == 0 {
-            tokio::select! {
-                result = &mut reconciliation => return Err(anyhow!("resource reconciliation finished before later preparation: {result:#?}")),
-                () = tokio::task::yield_now() => {}
-            }
-        }
-        Ok(())
+    drive_until(&mut reconciliation, 5, || {
+        gate.preparation_started.load(Ordering::SeqCst) > 0
     })
-    .await??;
+    .await?;
     assert_eq!(gate.started.load(Ordering::SeqCst), 4);
 
     gate.preparation.add_permits(1);
-    real::timeout(Duration::from_secs(5), async {
-        while gate.started.load(Ordering::SeqCst) < tracks.len() {
-            tokio::select! {
-                result = &mut reconciliation => return Err(anyhow!("resource reconciliation finished before final readiness start: {result:#?}")),
-                () = tokio::task::yield_now() => {}
-            }
-        }
-        Ok(())
+    drive_until(&mut reconciliation, 5, || {
+        gate.started.load(Ordering::SeqCst) >= tracks.len()
     })
-    .await??;
+    .await?;
     gate.proceed.add_permits(tracks.len() - 1);
     gate.finish.add_permits(tracks.len() - 1);
     real::timeout(Duration::from_secs(5), &mut reconciliation).await??;
 
-    assert_eq!(cloned_hook_events(&allocation_events)?.len(), tracks.len());
+    assert_eq!(adapter.events().len(), tracks.len());
     runtimes.cleanup().await?;
 
     Ok(())
@@ -3744,38 +3715,16 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
     let ready_tracks = ["8.0", "8.1"];
     let mut runtimes = RuntimeGuard::new(&paths)?;
     for track in ready_tracks {
-        seed_fake_sql_artifact(&paths, "mysql", track)?;
-    }
-    for track in ready_tracks {
-        let port = pv_fake::port()?;
-        Database::open(&paths)?.assign_port(
-            PortRequest::resource_port("mysql", track, "mysql", port, port, port),
-            |candidate| candidate == port,
-        )?;
+        seed_fake_mysql(&paths, track)?;
     }
     let cancelled_gate = Arc::new(ReadinessWaveGate::new());
-    let allocation_events = Arc::new(Mutex::new(Vec::new()));
-    let cancelled_catalog = RuntimeCatalog::for_manifest(
-        resources::default_artifact_manifest_url(),
-    )?
-    .with_adapter(GatedSqlRuntimeAdapter::new(
-        Arc::clone(&cancelled_gate),
-        Arc::clone(&allocation_events),
-    )?);
+    let adapter = SqlFixture::gated(&cancelled_gate);
+    let cancelled_catalog = RuntimeCatalog::without_adapters()?.with_adapter(adapter.clone());
     let plan = crate::project_env::ProjectResourcePlan {
         resources: vec![
-            ResourceTrack {
-                resource_name: "unsupported".to_owned(),
-                track: "1".to_owned(),
-            },
-            ResourceTrack {
-                resource_name: "mysql".to_owned(),
-                track: ready_tracks[0].to_owned(),
-            },
-            ResourceTrack {
-                resource_name: "mysql".to_owned(),
-                track: ready_tracks[1].to_owned(),
-            },
+            ResourceTrack::new("unsupported", "1"),
+            ResourceTrack::new("mysql", ready_tracks[0]),
+            ResourceTrack::new("mysql", ready_tracks[1]),
         ],
         allocations: BTreeMap::new(),
     };
@@ -3790,37 +3739,15 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
             super::reconcile_resource_tracks(&paths, &mut database, &mut context, &project, &plan);
         tokio::pin!(reconciliation);
 
-        real::timeout(Duration::from_secs(5), async {
-            loop {
-                if cancelled_gate.started.load(Ordering::SeqCst) == ready_tracks.len() {
-                    return Ok(());
-                }
-                tokio::select! {
-                    result = &mut reconciliation => {
-                        return Err(anyhow!("resource reconciliation finished before cancellation: {result:#?}"));
-                    }
-                    () = tokio::task::yield_now() => {}
-                }
-            }
+        drive_until(&mut reconciliation, 5, || {
+            cancelled_gate.started.load(Ordering::SeqCst) == ready_tracks.len()
         })
-        .await??;
+        .await?;
         cancelled_gate.proceed.add_permits(1);
         cancelled_gate.finish.add_permits(1);
-        real::timeout(Duration::from_secs(5), async {
-            loop {
-                if cloned_hook_events(&allocation_events)?.len() == 1 {
-                    return Ok(());
-                }
-                tokio::select! {
-                    result = &mut reconciliation => {
-                        return Err(anyhow!("resource reconciliation finished with a sibling pending: {result:#?}"));
-                    }
-                    () = tokio::task::yield_now() => {}
-                }
-            }
-        }).await??;
+        drive_until(&mut reconciliation, 5, || adapter.events().len() == 1).await?;
     }
-    let committed_events = cloned_hook_events(&allocation_events)?;
+    let committed_events = adapter.events();
     assert_eq!(committed_events.len(), 1);
     let cancelled_runtime_states = database.runtime_observed_states()?;
     let mut cancelled_pids = BTreeMap::new();
@@ -3845,11 +3772,11 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
 
     let gate = Arc::new(ReadinessWaveGate::new());
     let allocation_gate = Arc::new(Semaphore::new(0));
-    let mut adapter =
-        GatedSqlRuntimeAdapter::new(Arc::clone(&gate), Arc::clone(&allocation_events))?;
-    adapter.allocation_gate = Some(Arc::clone(&allocation_gate));
-    let catalog = RuntimeCatalog::for_manifest(resources::default_artifact_manifest_url())?
-        .with_adapter(adapter);
+    let catalog = RuntimeCatalog::without_adapters()?.with_adapter(SqlFixture {
+        gate: Some(Arc::clone(&gate)),
+        allocation_gate: Some(Arc::clone(&allocation_gate)),
+        ..adapter.clone()
+    });
     let mut context = super::ResourceTrackReconciliationContext {
         catalog: &catalog,
         supervisor: &supervisor,
@@ -3859,20 +3786,10 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
             super::reconcile_resource_tracks(&paths, &mut database, &mut context, &project, &plan);
         tokio::pin!(reconciliation);
 
-        real::timeout(Duration::from_secs(5), async {
-            loop {
-                if gate.started.load(Ordering::SeqCst) == ready_tracks.len() {
-                    return Ok(());
-                }
-                tokio::select! {
-                    result = &mut reconciliation => {
-                        return Err(anyhow!("resource reconciliation finished before the readiness wave: {result:#?}"));
-                    }
-                    () = tokio::task::yield_now() => {}
-                }
-            }
+        drive_until(&mut reconciliation, 5, || {
+            gate.started.load(Ordering::SeqCst) == ready_tracks.len()
         })
-        .await??;
+        .await?;
         assert_eq!(gate.active.load(Ordering::SeqCst), 2);
         assert_eq!(gate.maximum_active.load(Ordering::SeqCst), 2);
 
@@ -3880,53 +3797,30 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
         let write_lock =
             lock_connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         gate.proceed.add_permits(ready_tracks.len());
-        real::timeout(Duration::from_secs(1), async {
-            loop {
-                if gate.ready_to_return.load(Ordering::SeqCst) == ready_tracks.len() {
-                    return Ok(());
-                }
-                tokio::select! {
-                    result = &mut reconciliation => {
-                        return Err(anyhow!("resource reconciliation wrote while readiness was pending: {result:#?}"));
-                    }
-                    () = tokio::task::yield_now() => {}
-                }
-            }
+        drive_until(&mut reconciliation, 1, || {
+            gate.ready_to_return.load(Ordering::SeqCst) == ready_tracks.len()
         })
-        .await??;
-        assert_eq!(cloned_hook_events(&allocation_events)?, committed_events);
+        .await?;
+        assert_eq!(adapter.events(), committed_events);
 
         drop(write_lock);
         gate.finish.add_permits(1);
-        real::timeout(Duration::from_secs(5), async {
-            loop {
-                if cloned_hook_events(&allocation_events)?.len() == committed_events.len() + 1 {
-                    return Ok(());
-                }
-                tokio::select! {
-                    result = &mut reconciliation => return Err(anyhow!("resource allocation was not gated: {result:#?}")),
-                    () = tokio::task::yield_now() => {}
-                }
-            }
-        }).await??;
+        drive_until(&mut reconciliation, 5, || {
+            adapter.events().len() == committed_events.len() + 1
+        })
+        .await?;
         assert_eq!(gate.active.load(Ordering::SeqCst), 1);
         gate.finish.add_permits(1);
-        real::timeout(Duration::from_secs(1), async {
-            loop {
-                if gate.active.load(Ordering::SeqCst) == 0 {
-                    return Ok(());
-                }
-                tokio::select! {
-                    result = &mut reconciliation => return Err(anyhow!("resource allocation finished before release: {result:#?}")),
-                    () = tokio::task::yield_now() => {}
-                }
-            }
-        }).await.context("sibling readiness stopped during allocation")??;
+        drive_until(&mut reconciliation, 1, || {
+            gate.active.load(Ordering::SeqCst) == 0
+        })
+        .await
+        .context("sibling readiness stopped during allocation")?;
         allocation_gate.add_permits(ready_tracks.len());
         real::timeout(Duration::from_secs(5), &mut reconciliation).await?
     };
     let runtime_states = database.runtime_observed_states()?;
-    let mut allocation_events = cloned_hook_events(&allocation_events)?;
+    let mut allocation_events = adapter.events();
 
     for track in ready_tracks {
         assert_eq!(
@@ -4032,8 +3926,8 @@ async fn redis_reconciliation_reuses_ready_prefix_allocation() -> Result<()> {
         REDIS_TRACK,
         &[ResourceAllocationInput::new("cache", "acme-test-cache-")],
     )?;
-    let adapter = super::redis::RedisRuntimeAdapter::new();
-    let context = super::ManagedResourceRuntimeContext {
+    let adapter = RedisRuntimeAdapter::DEFAULT;
+    let context = ManagedResourceRuntimeContext {
         resource_name: "redis".to_string(),
         track: REDIS_TRACK.to_string(),
         artifact_path: paths
@@ -4045,33 +3939,20 @@ async fn redis_reconciliation_reuses_ready_prefix_allocation() -> Result<()> {
         ports: BTreeMap::from([("redis".to_string(), 6379)]),
         env: BTreeMap::new(),
     };
-    let resource_env = BTreeMap::new();
 
     let desired_allocations = database.resource_allocations(&project.id, "redis")?;
-    super::ManagedResourceRuntimeAdapter::reconcile_allocations(
-        &adapter,
-        &paths,
-        &mut database,
-        &context,
-        &resource_env,
-        &desired_allocations,
-    )
-    .await?;
+    adapter
+        .reconcile_allocations(&paths, &mut database, &context, &desired_allocations)
+        .await?;
     let first_snapshot = (
         database.resource_allocations(&project.id, "redis")?,
         database.project_env_context(&project.id)?,
     );
 
     let ready_allocations = database.resource_allocations(&project.id, "redis")?;
-    super::ManagedResourceRuntimeAdapter::reconcile_allocations(
-        &adapter,
-        &paths,
-        &mut database,
-        &context,
-        &resource_env,
-        &ready_allocations,
-    )
-    .await?;
+    adapter
+        .reconcile_allocations(&paths, &mut database, &context, &ready_allocations)
+        .await?;
     let second_snapshot = (
         database.resource_allocations(&project.id, "redis")?,
         database.project_env_context(&project.id)?,
@@ -4113,8 +3994,8 @@ async fn redis_reconciliation_reuses_ready_prefix_allocation() -> Result<()> {
 fn redis_process_spec_disables_rdb_enables_aof_and_preserves_process_title() -> Result<()> {
     let tempdir = tempdir()?;
     let paths = PvPaths::for_home(tempdir.path().join("home"));
-    let adapter = super::redis::RedisRuntimeAdapter::new();
-    let context = super::ManagedResourceRuntimeContext {
+    let adapter = RedisRuntimeAdapter::DEFAULT;
+    let context = ManagedResourceRuntimeContext {
         resource_name: "redis".to_string(),
         track: REDIS_TRACK.to_string(),
         artifact_path: tempdir.path().join("redis-artifact"),
@@ -4123,8 +4004,7 @@ fn redis_process_spec_disables_rdb_enables_aof_and_preserves_process_title() -> 
         env: BTreeMap::new(),
     };
 
-    let spec =
-        super::ManagedResourceRuntimeAdapter::build_process_spec(&adapter, &paths, &context)?;
+    let spec = ManagedResourceRuntimeAdapter::build_process_spec(&adapter, &paths, &context)?;
 
     assert!(
         !spec.arguments.iter().any(String::is_empty),
@@ -4171,7 +4051,8 @@ async fn redis_port_reassignment_refreshes_ready_allocation_env() -> Result<()> 
     seed_redis_fixture_artifact(&paths, REDIS_TRACK)?;
     let initial_port = seed_redis_runtime_port(&paths)?;
     let replacement_port = pv_fake::port()?;
-    let catalog = reassignment_catalog(RedisRuntimeAdapter::new(), &[("redis", replacement_port)])?;
+    let catalog = RuntimeCatalog::without_adapters()?
+        .with_adapter(RedisRuntimeAdapter::new(replacement_port));
 
     reconcile_project_env(&paths, &project.id, &catalog).await?;
     let prefix = {
@@ -4255,86 +4136,9 @@ async fn redis_port_reassignment_refreshes_ready_allocation_env() -> Result<()> 
     Ok(())
 }
 
-/// Reassignment checks use test-owned preferred ports with the real runtime and allocation logic.
-fn reassignment_catalog(
-    adapter: impl ManagedResourceRuntimeAdapter + 'static,
-    ports: &[(&'static str, u16)],
-) -> Result<RuntimeCatalog> {
-    let ports = ports
-        .iter()
-        .map(|&(name, preferred_port)| ManagedResourcePortSpec {
-            name,
-            preferred_port,
-        })
-        .collect::<Box<[_]>>();
-
-    Ok(
-        RuntimeCatalog::for_manifest(resources::default_artifact_manifest_url())?.with_adapter(
-            ReassignmentAdapter {
-                adapter,
-                ports: Box::leak(ports),
-            },
-        ),
-    )
-}
-
-struct ReassignmentAdapter<Adapter> {
-    adapter: Adapter,
-    ports: &'static [ManagedResourcePortSpec],
-}
-
-impl<Adapter: ManagedResourceRuntimeAdapter> ManagedResourceRuntimeAdapter
-    for ReassignmentAdapter<Adapter>
-{
-    fn resource_name(&self) -> &'static str {
-        self.adapter.resource_name()
-    }
-
-    fn artifact_adapter(&self) -> Result<RuntimeArtifactAdapter, DaemonError> {
-        self.adapter.artifact_adapter()
-    }
-
-    fn port_specs(&self) -> &'static [ManagedResourcePortSpec] {
-        self.ports
-    }
-
-    fn build_process_spec(
-        &self,
-        paths: &PvPaths,
-        context: &ManagedResourceRuntimeContext,
-    ) -> Result<ProcessSpec, DaemonError> {
-        self.adapter.build_process_spec(paths, context)
-    }
-
-    fn readiness(
-        &self,
-        context: &ManagedResourceRuntimeContext,
-    ) -> Result<ManagedResourceReadiness, DaemonError> {
-        self.adapter.readiness(context)
-    }
-
-    fn resource_env(
-        &self,
-        context: &ManagedResourceRuntimeContext,
-    ) -> Result<EnvContextValues, DaemonError> {
-        self.adapter.resource_env(context)
-    }
-
-    fn reconcile_allocations<'a>(
-        &'a self,
-        paths: &'a PvPaths,
-        database: &'a mut Database,
-        context: &'a ManagedResourceRuntimeContext,
-        resource_env: &'a EnvContextValues,
-        allocations: &'a [ResourceAllocationRecord],
-    ) -> ManagedResourceAllocationFuture<'a> {
-        self.adapter
-            .reconcile_allocations(paths, database, context, resource_env, allocations)
-    }
-}
-
 async fn reconcile_with_mailpit(paths: &PvPaths, project_id: &str) -> Result<()> {
-    let catalog = super::fake_runtime_catalog(resources::default_artifact_manifest_url())?;
+    let catalog = RuntimeCatalog::for_manifest(resources::default_artifact_manifest_url())?
+        .with_adapter(super::MailpitRuntimeAdapter);
     reconcile_project_env(paths, project_id, &catalog).await?;
     Ok(())
 }
@@ -4345,11 +4149,12 @@ async fn reconcile_with_rustfs(paths: &PvPaths, project_id: &str) -> Result<()> 
     Ok(())
 }
 
-async fn reconcile_project_env_with_unready_fake_runtime_catalog(
+async fn reconcile_with_unready_mailpit(
     paths: &PvPaths,
     project_id: &str,
 ) -> Result<(), DaemonError> {
-    let catalog = super::fake_unready_runtime_catalog(resources::default_artifact_manifest_url())?;
+    let catalog = RuntimeCatalog::for_manifest(resources::default_artifact_manifest_url())?
+        .with_adapter(super::MailpitRuntimeAdapter);
     clock::install_fake_for_test().advance_when_waiting_in_background(&RESOURCE_STARTUP_TIMEOUT);
 
     reconcile_project_env(paths, project_id, &catalog).await?;
@@ -4517,39 +4322,21 @@ fn read_optional_dotenv(project: &ProjectRecord) -> Result<Option<String>> {
     )?)
 }
 
-fn reserve_rustfs_ports(paths: &PvPaths, api_port: u16, console_port: u16) -> Result<()> {
-    let mut database = Database::open(paths)?;
-
-    reserve_rustfs_port(&mut database, "api", api_port)?;
-    reserve_rustfs_port(&mut database, "console", console_port)?;
-
-    Ok(())
-}
-
 fn reserve_available_rustfs_ports(paths: &PvPaths) -> Result<[u16; 2]> {
-    let [api_port, console_port] = pv_fake::ports()?;
-    reserve_rustfs_ports(paths, api_port, console_port)?;
-
-    Ok([api_port, console_port])
-}
-
-fn reserve_rustfs_port(database: &mut Database, port_name: &str, port: u16) -> Result<()> {
-    database.assign_port(
-        PortRequest::resource_port("rustfs", RUSTFS_TRACK, port_name, port, port, port),
-        loopback_tcp_port_available,
-    )?;
-
-    Ok(())
+    let mut database = Database::open(paths)?;
+    Ok([
+        pv_fake::seed_resource_port(&mut database, "rustfs", RUSTFS_TRACK, "api")?,
+        pv_fake::seed_resource_port(&mut database, "rustfs", RUSTFS_TRACK, "console")?,
+    ])
 }
 
 fn reserve_postgres_port(paths: &PvPaths) -> Result<u16> {
-    let port = pv_fake::port()?;
-    Database::open(paths)?.assign_port(
-        PortRequest::resource_port("postgres", POSTGRES_TRACK, "postgres", port, port, port),
-        loopback_tcp_port_available,
-    )?;
-
-    Ok(port)
+    pv_fake::seed_resource_port(
+        &mut Database::open(paths)?,
+        "postgres",
+        POSTGRES_TRACK,
+        "postgres",
+    )
 }
 
 async fn connect_postgres_admin(port: u16) -> Result<PgPool> {
@@ -4730,32 +4517,8 @@ fn assert_rustfs_runtime_uses_supported_arguments(snapshot: &RustfsRuntimeCreden
     );
 }
 
-fn seed_fake_mailpit_artifact(paths: &PvPaths, track: &str) -> Result<()> {
-    seed_fake_mailpit_artifact_with(
-        paths,
-        track,
-        Persona::PvFakeMailpit,
-        FakeSettings::default(),
-    )
-}
-
-fn seed_mailpit_fixture_artifact(paths: &PvPaths, track: &str) -> Result<()> {
-    let release_path = paths
-        .resources()
-        .join("mailpit")
-        .join(track)
-        .join(format!("releases/{FAKE_MAILPIT_ARTIFACT_VERSION}"));
-
-    pv_fake::install(&release_path.join("bin/mailpit"), Persona::Mailpit)?;
-    let mut database = Database::open(paths)?;
-    database.record_managed_resource_track_installed(
-        "mailpit",
-        track,
-        FAKE_MAILPIT_ARTIFACT_VERSION,
-        &release_path,
-    )?;
-
-    Ok(())
+fn seed_fake_mailpit_artifact(paths: &PvPaths, track: &str) -> Result<[u16; 2]> {
+    seed_fake_mailpit_artifact_with(paths, track, Persona::Mailpit, FakeSettings::default())
 }
 
 fn record_desired_setup_tracks(database: &mut Database, tracks: &[(&str, &str)]) -> Result<()> {
@@ -4847,20 +4610,19 @@ fn setup_default_artifact(
     )
 }
 
-/// Installs a fake as the `bin/pv-fake-mailpit` that PV's fake Mailpit adapter starts.
 fn seed_fake_mailpit_artifact_with(
     paths: &PvPaths,
     track: &str,
     persona: Persona,
     settings: FakeSettings,
-) -> Result<()> {
+) -> Result<[u16; 2]> {
     let release_path = paths
         .resources()
         .join("mailpit")
         .join(track)
         .join(format!("releases/{FAKE_MAILPIT_ARTIFACT_VERSION}"));
 
-    pv_fake::install_with_settings(&release_path.join("bin/pv-fake-mailpit"), persona, settings)?;
+    pv_fake::install_with_settings(&release_path.join("bin/mailpit"), persona, settings)?;
     let mut database = Database::open(paths)?;
     database.record_managed_resource_track_installed(
         "mailpit",
@@ -4869,62 +4631,42 @@ fn seed_fake_mailpit_artifact_with(
         &release_path,
     )?;
 
-    Ok(())
+    seed_mailpit_ports(&mut database, track)
 }
 
 /// A runtime that stays alive and never serves its dashboard.
-fn seed_unready_fake_mailpit_artifact(paths: &PvPaths, track: &str) -> Result<()> {
+fn seed_unready_fake_mailpit_artifact(paths: &PvPaths, track: &str) -> Result<[u16; 2]> {
     seed_fake_mailpit_artifact_with(paths, track, Persona::LongRunning, FakeSettings::default())
 }
 
 /// A runtime that exits right after answering its readiness check.
-fn seed_fast_exit_fake_mailpit_artifact(paths: &PvPaths, track: &str) -> Result<()> {
+fn seed_fast_exit_fake_mailpit_artifact(paths: &PvPaths, track: &str) -> Result<[u16; 2]> {
     seed_fake_mailpit_artifact_with(
         paths,
         track,
-        Persona::PvFakeMailpit,
+        Persona::Mailpit,
         FakeSettings {
-            exit_after_first_http_response: true,
+            mailpit_after_response: MailpitAfterResponse::Exit,
             ..FakeSettings::default()
         },
     )
 }
 
-fn seed_mailpit_runtime_ports(paths: &PvPaths, track: &str) -> Result<[u16; 2]> {
-    Ok([
-        seed_mailpit_runtime_port(paths, track, "smtp")?,
-        seed_mailpit_runtime_port(paths, track, "dashboard")?,
-    ])
-}
-
-fn seed_mailpit_runtime_port(paths: &PvPaths, track: &str, port_name: &str) -> Result<u16> {
-    let port = pv_fake::port()?;
-    let mut database = Database::open(paths)?;
-    database.assign_port(
-        PortRequest::resource_port("mailpit", track, port_name, port, port, port),
-        |candidate| candidate == port,
-    )?;
-
-    Ok(port)
-}
-
-fn seed_fake_sql_artifact(paths: &PvPaths, resource: &str, track: &str) -> Result<()> {
-    let release_path = paths
+fn seed_fake_mysql(paths: &PvPaths, track: &str) -> Result<()> {
+    let release = paths
         .resources()
-        .join(resource)
+        .join("mysql")
         .join(track)
         .join(format!("releases/{FAKE_SQL_ARTIFACT_VERSION}"));
-    let executable = release_path.join("bin/pv-fake-sql");
-
-    pv_fake::install(&executable, Persona::LongRunning)?;
+    pv_fake::install(&release.join("bin/mysqld"), Persona::LongRunning)?;
     let mut database = Database::open(paths)?;
     database.record_managed_resource_track_installed(
-        resource,
+        "mysql",
         track,
         FAKE_SQL_ARTIFACT_VERSION,
-        &release_path,
+        &release,
     )?;
-
+    pv_fake::seed_resource_port(&mut database, "mysql", track, "mysql")?;
     Ok(())
 }
 
@@ -5031,14 +4773,7 @@ fn seed_rustfs_fixture_artifact_with(
 }
 
 fn seed_redis_runtime_port(paths: &PvPaths) -> Result<u16> {
-    let port = pv_fake::port()?;
-    let mut database = Database::open(paths)?;
-    database.assign_port(
-        PortRequest::resource_port("redis", REDIS_TRACK, "redis", port, port, port),
-        |candidate| candidate == port,
-    )?;
-
-    Ok(port)
+    pv_fake::seed_resource_port(&mut Database::open(paths)?, "redis", REDIS_TRACK, "redis")
 }
 
 /// The fakes and their scenario files, which an archive carries and PV extracts together.
@@ -5074,101 +4809,116 @@ fn write_postgres_support_files(release_path: &Utf8Path) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Debug)]
-struct AsyncSqlHookRuntimeAdapter {
-    artifact_adapter: RuntimeArtifactAdapter,
-    hook_events: Arc<Mutex<Vec<String>>>,
-    failing_allocation: Option<String>,
+/// Polls the reconciliation in the test task so dropping the future exercises cancellation.
+async fn drive_until<T: Debug>(
+    reconciliation: &mut (impl Future<Output = T> + Unpin),
+    timeout_seconds: u64,
+    ready: impl Fn() -> bool,
+) -> Result<()> {
+    real::timeout(Duration::from_secs(timeout_seconds), async {
+        while !ready() {
+            tokio::select! {
+                result = &mut *reconciliation => bail!("reconciliation finished early: {result:#?}"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        Ok(())
+    }).await?
 }
 
-impl AsyncSqlHookRuntimeAdapter {
-    fn new(hook_events: Arc<Mutex<Vec<String>>>) -> Result<Self> {
-        Ok(Self {
-            artifact_adapter: RuntimeArtifactAdapter::new(
-                ResourceName::new("mysql")?,
-                "bin/pv-fake-sql",
-            ),
-            hook_events,
-            failing_allocation: None,
-        })
+#[derive(Clone, Default)]
+struct SqlFixture {
+    events: Arc<Mutex<Vec<String>>>,
+    failing_allocation: Option<&'static str>,
+    gate: Option<Arc<ReadinessWaveGate>>,
+    allocation_gate: Option<Arc<Semaphore>>,
+}
+
+impl SqlFixture {
+    fn gated(gate: &Arc<ReadinessWaveGate>) -> Self {
+        Self {
+            gate: Some(Arc::clone(gate)),
+            ..Self::default()
+        }
     }
 
-    fn failing_allocation(
-        hook_events: Arc<Mutex<Vec<String>>>,
-        allocation_name: &str,
-    ) -> Result<Self> {
-        let mut adapter = Self::new(hook_events)?;
-        adapter.failing_allocation = Some(allocation_name.to_owned());
+    fn record(&self, event: impl Into<String>) {
+        self.events.lock().unwrap().push(event.into());
+    }
 
-        Ok(adapter)
+    fn events(&self) -> Vec<String> {
+        self.events.lock().unwrap().clone()
     }
 }
 
-impl super::ManagedResourceRuntimeAdapter for AsyncSqlHookRuntimeAdapter {
+#[async_trait]
+impl ManagedResourceRuntimeAdapter for SqlFixture {
     fn resource_name(&self) -> &'static str {
         "mysql"
     }
 
-    fn artifact_adapter(&self) -> Result<RuntimeArtifactAdapter, crate::DaemonError> {
-        Ok(self.artifact_adapter.clone())
+    fn artifact_adapter(&self) -> Result<RuntimeArtifactAdapter, DaemonError> {
+        Ok(resources::mysql_adapter()?)
     }
 
-    fn port_specs(&self) -> &'static [super::ManagedResourcePortSpec] {
-        &[super::ManagedResourcePortSpec {
-            name: "mysql",
-            preferred_port: 3306,
-        }]
+    fn port_specs(&self) -> &[(&str, u16)] {
+        &[("mysql", 3306)]
+    }
+
+    async fn prepare_runtime(
+        &self,
+        _paths: &PvPaths,
+        context: &ManagedResourceRuntimeContext,
+    ) -> Result<(), DaemonError> {
+        if let Some(gate) = &self.gate
+            && gate.preparation_track.as_deref() == Some(context.track.as_str())
+        {
+            gate.preparation_started.fetch_add(1, Ordering::SeqCst);
+            gate.preparation.acquire().await.unwrap().forget();
+        }
+        Ok(())
     }
 
     fn build_process_spec(
         &self,
         paths: &PvPaths,
-        context: &super::ManagedResourceRuntimeContext,
-    ) -> Result<crate::ProcessSpec, crate::DaemonError> {
+        context: &ManagedResourceRuntimeContext,
+    ) -> Result<ProcessSpec, DaemonError> {
+        if self.gate.is_none() {
+            let track = Database::open(paths)?
+                .managed_resource_track(&context.resource_name, &context.track)?;
+            self.record(if track.env.contains_key("host") {
+                "build_process_spec:persisted_env"
+            } else {
+                "build_process_spec:missing_env"
+            });
+        }
         let config_path = paths.resource_runtime_config(&context.resource_name, &context.track);
-        let track_env_persisted = Database::open(paths)?
-            .managed_resource_track(&context.resource_name, &context.track)?
-            .env
-            .contains_key("host");
-        let event = if track_env_persisted {
-            "build_process_spec:persisted_env"
-        } else {
-            "build_process_spec:missing_env"
-        };
-
-        push_hook_event(&self.hook_events, event)?;
         state::fs::write_sensitive_file(&config_path, "{}")?;
-
-        Ok(crate::ProcessSpec {
-            name: format!("{}-{}", context.resource_name, context.track),
-            command: self
-                .artifact_adapter
-                .executable_path(&context.artifact_path),
-            arguments: Vec::new(),
-            private_environment: BTreeMap::new(),
-            config_path,
-            config_fingerprint: None,
-            log_path: paths.resource_log(&context.resource_name, &context.track),
-            metadata_path: paths.resource_runtime_metadata(&context.resource_name, &context.track),
-            resource_name: context.resource_name.clone(),
-            track: context.track.clone(),
-        })
+        Ok(context.process_spec(paths, &self.artifact_adapter()?, config_path, Vec::new()))
     }
 
     fn readiness(
         &self,
-        _context: &super::ManagedResourceRuntimeContext,
-    ) -> Result<super::ManagedResourceReadiness, crate::DaemonError> {
-        let hook_events = Arc::clone(&self.hook_events);
-
-        Ok(super::ManagedResourceReadiness::async_check(
-            "sql:mysql:admin",
+        context: &ManagedResourceRuntimeContext,
+    ) -> Result<ManagedResourceReadiness, DaemonError> {
+        let adapter = self.clone();
+        Ok(ManagedResourceReadiness::async_check(
+            format!("mysql:{}", context.track),
             move || {
-                let hook_events = Arc::clone(&hook_events);
-
+                let adapter = adapter.clone();
                 Box::pin(async move {
-                    push_hook_event(&hook_events, "readiness")?;
-
+                    if let Some(gate) = &adapter.gate {
+                        gate.started.fetch_add(1, Ordering::SeqCst);
+                        let active = gate.active.fetch_add(1, Ordering::SeqCst) + 1;
+                        gate.maximum_active.fetch_max(active, Ordering::SeqCst);
+                        gate.proceed.acquire().await.unwrap().forget();
+                        gate.ready_to_return.fetch_add(1, Ordering::SeqCst);
+                        gate.finish.acquire().await.unwrap().forget();
+                        gate.active.fetch_sub(1, Ordering::SeqCst);
+                    } else {
+                        adapter.record("readiness");
+                    }
                     Ok(())
                 })
             },
@@ -5177,61 +4927,51 @@ impl super::ManagedResourceRuntimeAdapter for AsyncSqlHookRuntimeAdapter {
 
     fn resource_env(
         &self,
-        context: &super::ManagedResourceRuntimeContext,
-    ) -> Result<EnvContextValues, crate::DaemonError> {
-        Ok(BTreeMap::from([
-            ("host".to_string(), "127.0.0.1".to_string()),
-            ("port".to_string(), required_sql_port(context)?.to_string()),
-        ]))
+        context: &ManagedResourceRuntimeContext,
+    ) -> Result<EnvContextValues, DaemonError> {
+        Ok(sql_env(
+            SqlEngine::Mysql,
+            context.required_port("mysql")?,
+            None,
+        ))
     }
 
-    fn reconcile_allocations<'a>(
-        &'a self,
-        _paths: &'a PvPaths,
-        database: &'a mut Database,
-        context: &'a super::ManagedResourceRuntimeContext,
-        _resource_env: &'a EnvContextValues,
-        allocations: &'a [ResourceAllocationRecord],
-    ) -> super::ManagedResourceAllocationFuture<'a> {
-        let hook_events = Arc::clone(&self.hook_events);
-
-        Box::pin(async move {
-            push_hook_event(&hook_events, "allocation")?;
-            let port = required_sql_port(context)?;
-
-            for allocation in allocations {
-                if self.failing_allocation.as_deref() == Some(allocation.allocation_name.as_str()) {
-                    return Err(crate::DaemonError::UnexpectedProtocolResponse {
-                        reason: format!(
-                            "fixture rejected allocation `{}`",
-                            allocation.allocation_name
-                        ),
-                    });
-                }
-                database.mark_resource_allocation_ready(
-                    &allocation.project_id,
-                    &allocation.resource_name,
-                    &allocation.track,
-                    &allocation.allocation_name,
-                    &BTreeMap::from([
-                        ("database".to_string(), allocation.generated_name.clone()),
-                        ("host".to_string(), "127.0.0.1".to_string()),
-                        ("password".to_string(), "secret".to_string()),
-                        ("port".to_string(), port.to_string()),
-                        (
-                            "url".to_string(),
-                            format!(
-                                "mysql://root:secret@127.0.0.1:{port}/{}",
-                                allocation.generated_name
-                            ),
-                        ),
-                        ("username".to_string(), "root".to_string()),
-                    ]),
-                )?;
+    async fn reconcile_allocations(
+        &self,
+        _paths: &PvPaths,
+        database: &mut Database,
+        context: &ManagedResourceRuntimeContext,
+        allocations: &[ResourceAllocationRecord],
+    ) -> Result<(), DaemonError> {
+        if self.gate.is_some() {
+            self.record(format!("allocation:{}", context.track));
+            if let Some(gate) = &self.allocation_gate {
+                gate.acquire().await.unwrap().forget();
             }
+            return Ok(());
+        }
+        self.record("allocation");
+        let port = context.required_port("mysql")?;
 
-            Ok(())
-        })
+        for allocation in allocations {
+            if self.failing_allocation == Some(allocation.allocation_name.as_str()) {
+                return Err(DaemonError::UnexpectedProtocolResponse {
+                    reason: format!(
+                        "fixture rejected allocation `{}`",
+                        allocation.allocation_name
+                    ),
+                });
+            }
+            database.mark_resource_allocation_ready(
+                &allocation.project_id,
+                &allocation.resource_name,
+                &allocation.track,
+                &allocation.allocation_name,
+                &sql_env(SqlEngine::Mysql, port, Some(&allocation.generated_name)),
+            )?;
+        }
+
+        Ok(())
     }
 }
 
@@ -5240,12 +4980,11 @@ struct ReadinessWaveGate {
     active: AtomicUsize,
     maximum_active: AtomicUsize,
     ready_to_return: AtomicUsize,
-    proceed: Arc<Semaphore>,
-    finish: Arc<Semaphore>,
+    proceed: Semaphore,
+    finish: Semaphore,
     preparation_track: Option<String>,
     preparation_started: AtomicUsize,
-    preparation: Arc<Semaphore>,
-    readiness_error: Option<String>,
+    preparation: Semaphore,
 }
 
 impl ReadinessWaveGate {
@@ -5255,12 +4994,11 @@ impl ReadinessWaveGate {
             active: AtomicUsize::new(0),
             maximum_active: AtomicUsize::new(0),
             ready_to_return: AtomicUsize::new(0),
-            proceed: Arc::new(Semaphore::new(0)),
-            finish: Arc::new(Semaphore::new(0)),
+            proceed: Semaphore::new(0),
+            finish: Semaphore::new(0),
             preparation_track: None,
             preparation_started: AtomicUsize::new(0),
-            preparation: Arc::new(Semaphore::new(0)),
-            readiness_error: None,
+            preparation: Semaphore::new(0),
         }
     }
 
@@ -5270,162 +5008,6 @@ impl ReadinessWaveGate {
             ..Self::new()
         }
     }
-}
-
-#[derive(Clone)]
-struct GatedSqlRuntimeAdapter {
-    artifact_adapter: RuntimeArtifactAdapter,
-    gate: Arc<ReadinessWaveGate>,
-    allocation_events: Arc<Mutex<Vec<String>>>,
-    allocation_gate: Option<Arc<Semaphore>>,
-}
-
-impl GatedSqlRuntimeAdapter {
-    fn new(
-        gate: Arc<ReadinessWaveGate>,
-        allocation_events: Arc<Mutex<Vec<String>>>,
-    ) -> Result<Self> {
-        Ok(Self {
-            artifact_adapter: RuntimeArtifactAdapter::new(
-                ResourceName::new("mysql")?,
-                "bin/pv-fake-sql",
-            ),
-            gate,
-            allocation_events,
-            allocation_gate: None,
-        })
-    }
-}
-
-impl super::ManagedResourceRuntimeAdapter for GatedSqlRuntimeAdapter {
-    fn resource_name(&self) -> &'static str {
-        "mysql"
-    }
-
-    fn artifact_adapter(&self) -> Result<RuntimeArtifactAdapter, crate::DaemonError> {
-        Ok(self.artifact_adapter.clone())
-    }
-
-    fn port_specs(&self) -> &'static [super::ManagedResourcePortSpec] {
-        &[super::ManagedResourcePortSpec {
-            name: "mysql",
-            preferred_port: 3306,
-        }]
-    }
-
-    fn prepare_runtime<'a>(
-        &'a self,
-        _paths: &'a PvPaths,
-        context: &'a super::ManagedResourceRuntimeContext,
-    ) -> super::ManagedResourcePreparationFuture<'a> {
-        Box::pin(async move {
-            if self.gate.preparation_track.as_deref() == Some(context.track.as_str()) {
-                self.gate.preparation_started.fetch_add(1, Ordering::SeqCst);
-                acquire_test_gate(Arc::clone(&self.gate.preparation)).await?;
-            }
-
-            Ok(())
-        })
-    }
-
-    fn build_process_spec(
-        &self,
-        paths: &PvPaths,
-        context: &super::ManagedResourceRuntimeContext,
-    ) -> Result<crate::ProcessSpec, crate::DaemonError> {
-        let config_path = paths.resource_runtime_config(&context.resource_name, &context.track);
-        state::fs::write_sensitive_file(&config_path, "{}")?;
-
-        Ok(crate::ProcessSpec {
-            name: format!("{}-{}", context.resource_name, context.track),
-            command: self
-                .artifact_adapter
-                .executable_path(&context.artifact_path),
-            arguments: Vec::new(),
-            private_environment: BTreeMap::new(),
-            config_path,
-            config_fingerprint: None,
-            log_path: paths.resource_log(&context.resource_name, &context.track),
-            metadata_path: paths.resource_runtime_metadata(&context.resource_name, &context.track),
-            resource_name: context.resource_name.clone(),
-            track: context.track.clone(),
-        })
-    }
-
-    fn readiness(
-        &self,
-        context: &super::ManagedResourceRuntimeContext,
-    ) -> Result<super::ManagedResourceReadiness, crate::DaemonError> {
-        let gate = Arc::clone(&self.gate);
-        let track = context.track.clone();
-
-        Ok(super::ManagedResourceReadiness::async_check(
-            format!("gated:mysql:{track}"),
-            move || {
-                let gate = Arc::clone(&gate);
-
-                Box::pin(async move {
-                    let attempt = gate.started.fetch_add(1, Ordering::SeqCst);
-                    if gate.readiness_error.is_none() || attempt == 0 {
-                        let active = gate.active.fetch_add(1, Ordering::SeqCst) + 1;
-                        gate.maximum_active.fetch_max(active, Ordering::SeqCst);
-                        acquire_test_gate(Arc::clone(&gate.proceed)).await?;
-                        gate.ready_to_return.fetch_add(1, Ordering::SeqCst);
-                        acquire_test_gate(Arc::clone(&gate.finish)).await?;
-                        gate.active.fetch_sub(1, Ordering::SeqCst);
-                    }
-                    if let Some(reason) = &gate.readiness_error {
-                        return Err(crate::DaemonError::UnexpectedProtocolResponse {
-                            reason: reason.clone(),
-                        });
-                    }
-
-                    Ok(())
-                })
-            },
-        ))
-    }
-
-    fn resource_env(
-        &self,
-        context: &super::ManagedResourceRuntimeContext,
-    ) -> Result<EnvContextValues, crate::DaemonError> {
-        Ok(BTreeMap::from([
-            ("host".to_owned(), "127.0.0.1".to_owned()),
-            ("port".to_owned(), required_sql_port(context)?.to_string()),
-        ]))
-    }
-
-    fn reconcile_allocations<'a>(
-        &'a self,
-        _paths: &'a PvPaths,
-        _database: &'a mut Database,
-        context: &'a super::ManagedResourceRuntimeContext,
-        _resource_env: &'a EnvContextValues,
-        _allocations: &'a [ResourceAllocationRecord],
-    ) -> super::ManagedResourceAllocationFuture<'a> {
-        Box::pin(async move {
-            push_hook_event(
-                &self.allocation_events,
-                &format!("allocation:{}", context.track),
-            )?;
-            if let Some(gate) = &self.allocation_gate {
-                acquire_test_gate(Arc::clone(gate)).await?;
-            }
-            Ok(())
-        })
-    }
-}
-
-async fn acquire_test_gate(gate: Arc<Semaphore>) -> Result<(), crate::DaemonError> {
-    let permit = gate.acquire_owned().await.map_err(|error| {
-        crate::DaemonError::UnexpectedProtocolResponse {
-            reason: format!("test readiness gate closed: {error}"),
-        }
-    })?;
-    permit.forget();
-
-    Ok(())
 }
 
 fn assert_with_normalized_postgres_runtime(
@@ -5541,16 +5123,8 @@ fn assert_with_normalized_runtime(
     }
     settings.add_filter(r"tcp:127\.0\.0\.1:\d+", "tcp:127.0.0.1:<readiness_port>");
     settings.add_filter(
-        r"http:127\.0\.0\.1:\d+/__pv_unready_fixture__",
-        "http:127.0.0.1:<readiness_port>/__pv_unready_fixture__",
-    );
-    settings.add_filter(
-        r"DATABASE_URL=mysql://root:secret@127\.0\.0\.1:\d+/acme_test_app_db",
-        "DATABASE_URL=mysql://root:secret@127.0.0.1:<mysql_port>/acme_test_app_db",
-    );
-    settings.add_filter(
-        r#"mysql://root:secret@127\.0\.0\.1:\d+/acme_test_app_db"#,
-        "mysql://root:secret@127.0.0.1:<mysql_port>/acme_test_app_db",
+        r"http:127\.0\.0\.1:\d+/",
+        "http:127.0.0.1:<readiness_port>/",
     );
     settings.add_filter(r"http:127\.0\.0\.1:\d+/", "http:127.0.0.1:<api_port>/");
     settings.add_filter(r"http://127\.0\.0\.1:\d+/", "http://127.0.0.1:<api_port>/");
@@ -5572,41 +5146,6 @@ fn assert_with_normalized_runtime(
 
 fn assert_failed_mailpit_runtime(states: &[state::RuntimeObservedStateRecord]) {
     assert_runtime_status(states, FAKE_MAILPIT_TRACK, RuntimeObservedStatus::Failed);
-}
-
-fn push_hook_event(
-    hook_events: &Arc<Mutex<Vec<String>>>,
-    event: &str,
-) -> Result<(), crate::DaemonError> {
-    let mut events =
-        hook_events
-            .lock()
-            .map_err(|_error| crate::DaemonError::UnexpectedProtocolResponse {
-                reason: "async hook event log was poisoned".to_string(),
-            })?;
-    events.push(event.to_string());
-
-    Ok(())
-}
-
-fn cloned_hook_events(hook_events: &Arc<Mutex<Vec<String>>>) -> Result<Vec<String>> {
-    let events = hook_events
-        .lock()
-        .map_err(|_error| anyhow::anyhow!("async hook event log was poisoned"))?;
-
-    Ok(events.clone())
-}
-
-fn required_sql_port(
-    context: &super::ManagedResourceRuntimeContext,
-) -> Result<u16, crate::DaemonError> {
-    context.ports.get("mysql").copied().ok_or_else(|| {
-        crate::DaemonError::ManagedResourcePortMissing {
-            resource: context.resource_name.clone(),
-            track: context.track.clone(),
-            port: "mysql".to_string(),
-        }
-    })
 }
 
 fn assert_runtime_status(

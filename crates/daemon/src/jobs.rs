@@ -2916,8 +2916,11 @@ mod tests {
     };
     use tokio::task::JoinHandle;
 
-    use crate::artifact_fixture::{TestArtifact, manifest, manifest_artifact, write_stub};
+    use crate::artifact_fixture::{
+        TestArtifact, manifest, manifest_artifact, seed_mailpit_ports, write_stub,
+    };
     use crate::gateway::reconcile_gateway_runtimes;
+    use crate::managed_resources::MailpitRuntimeAdapter;
     use crate::project_env::reconcile_project_env_from_persisted_state;
 
     #[cfg(target_os = "macos")]
@@ -3581,15 +3584,14 @@ mod tests {
                 "mailpit",
                 MAILPIT_TEST_TRACK,
                 MAILPIT_TEST_ARTIFACT_VERSION,
-                "bin/pv-fake-mailpit",
+                "bin/mailpit",
             )?;
             pv_fake::install(
-                &paths
-                    .resources()
-                    .join("mailpit/1.0/current/bin/pv-fake-mailpit"),
-                Persona::PvFakeMailpit,
+                &paths.resources().join("mailpit/1.0/current/bin/mailpit"),
+                Persona::LongRunning,
             )?;
             let mut database = Database::open(&paths)?;
+            seed_mailpit_ports(&mut database, MAILPIT_TEST_TRACK)?;
             let mut projects = Vec::new();
             let previous_env =
                 "USER_VALUE=kept\n# >>> PV MANAGED\nMAIL_HOST=previous\n# <<< PV MANAGED\n";
@@ -3626,8 +3628,7 @@ mod tests {
                      BEGIN SELECT RAISE(FAIL, 'fixture rejected Project failure observation'); END;"
                 )?;
             }
-            let catalog =
-                crate::managed_resources::fake_unready_runtime_catalog(OFFLINE_TEST_MANIFEST_URL)?;
+            let catalog = RuntimeCatalog::without_adapters()?.with_adapter(MailpitRuntimeAdapter);
             clock::install_fake_for_test().advance_when_waiting_in_background(
                 &crate::managed_resources::RESOURCE_STARTUP_TIMEOUT,
             );
@@ -4811,13 +4812,14 @@ mod tests {
             ManagedResourceDesiredState::Installed,
         )?;
         drop(database);
-        let catalog = crate::managed_resources::fake_runtime_catalog_with_manifest_client(
+        let catalog = RuntimeCatalog::new(
             OFFLINE_TEST_MANIFEST_URL,
             MultiArtifactClient {
                 manifest,
                 archives: BTreeMap::new(),
             },
-        )?;
+        )?
+        .with_adapter(MailpitRuntimeAdapter);
         let result = reconcile_system(
             &paths,
             &gateway_listeners,
@@ -4893,24 +4895,22 @@ mod tests {
             "mailpit",
             MAILPIT_TEST_TRACK,
             MAILPIT_TEST_ARTIFACT_VERSION,
-            "bin/pv-fake-mailpit",
+            "bin/mailpit",
         )?;
         pv_fake::install(
-            &paths
-                .resources()
-                .join("mailpit/1.0/current/bin/pv-fake-mailpit"),
-            Persona::PvFakeMailpit,
+            &paths.resources().join("mailpit/1.0/current/bin/mailpit"),
+            Persona::Mailpit,
         )?;
-        let (client, _) =
-            scripted_artifact_client("mailpit", "1.1", "1.1.0-pv1", "bin/pv-fake-mailpit")?;
+        let (client, _) = scripted_artifact_client("mailpit", "1.1", "1.1.0-pv1", "bin/mailpit")?;
         write_fixture(&paths.downloads().join("manifest.json"), &client.manifest)?;
-        let catalog = crate::managed_resources::fake_runtime_catalog_with_manifest_client(
+        let catalog = RuntimeCatalog::new(
             OFFLINE_TEST_MANIFEST_URL,
             MultiArtifactClient {
                 manifest: client.manifest,
                 archives: BTreeMap::new(),
             },
-        )?;
+        )?
+        .with_adapter(MailpitRuntimeAdapter);
         let project_path = tempdir.path().join("project");
         let config_path = project_path.join("pv.yml");
         let config =
@@ -4918,20 +4918,7 @@ mod tests {
         write_fixture(&config_path, config)?;
         let mut database = Database::open(&paths)?;
         let linked = database.link_project(project_input(&project_path, "project.test", None))?;
-        let [smtp_port, dashboard_port] = pv_fake::ports()?;
-        for (port_name, port) in [("smtp", smtp_port), ("dashboard", dashboard_port)] {
-            database.assign_port(
-                PortRequest::resource_port(
-                    "mailpit",
-                    MAILPIT_TEST_TRACK,
-                    port_name,
-                    port,
-                    port,
-                    port,
-                ),
-                |candidate| candidate == port,
-            )?;
-        }
+        let [smtp_port, _] = seed_mailpit_ports(&mut database, MAILPIT_TEST_TRACK)?;
         let smtp_address = SocketAddr::from((Ipv4Addr::LOCALHOST, smtp_port));
         drop(database);
         reconcile_project_env(&paths, &linked.project.id, &catalog).await?;
@@ -5201,7 +5188,7 @@ mod tests {
                 "mailpit",
                 MAILPIT_TEST_TRACK,
                 MAILPIT_TEST_ARTIFACT_VERSION,
-                "bin/pv-fake-mailpit",
+                "bin/mailpit",
             )?;
             write_fixture(&paths.downloads().join("manifest.json"), &client.manifest)?;
             let project_path = tempdir.path().join("project");
@@ -5212,7 +5199,7 @@ mod tests {
                 "project.test",
                 None,
             ))?;
-            let catalog = crate::managed_resources::fake_runtime_catalog_with_manifest_client(
+            let catalog = RuntimeCatalog::new(
                 OFFLINE_TEST_MANIFEST_URL,
                 ReconfiguringProjectArtifactClient {
                     inner: MultiArtifactClient {
@@ -5226,7 +5213,8 @@ mod tests {
                         "serve: false\nenv:\n  APP_NAME: current\n".to_owned()
                     },
                 },
-            )?;
+            )?
+            .with_adapter(MailpitRuntimeAdapter);
             let result = reconcile_system(
                 &paths,
                 &gateway_listeners,
@@ -5348,7 +5336,7 @@ mod tests {
                 "mailpit",
                 MAILPIT_TEST_TRACK,
                 MAILPIT_TEST_ARTIFACT_VERSION,
-                "bin/pv-fake-mailpit",
+                "bin/mailpit",
             )?;
             if fail_gateway {
                 let caddy_path = paths.resources().join("caddy/2/current/bin/caddy");
@@ -5370,7 +5358,7 @@ mod tests {
             let broken_monitor =
                 paths.monitor_dir(&format!("resources/mailpit/{MAILPIT_TEST_TRACK}"));
             write_fixture(&broken_monitor.join("monitor.json"), "not JSON")?;
-            let catalog = crate::managed_resources::fake_runtime_catalog_with_manifest_client(
+            let catalog = RuntimeCatalog::new(
                 OFFLINE_TEST_MANIFEST_URL,
                 ReconfiguringProjectArtifactClient {
                     inner: MultiArtifactClient {
@@ -5380,7 +5368,8 @@ mod tests {
                     config_path,
                     config: "serve: false\nenv:\n  APP_NAME: applied\n".to_owned(),
                 },
-            )?;
+            )?
+            .with_adapter(MailpitRuntimeAdapter);
             let job_id = "system-cleanup-failure-test";
             let result = reconcile_system(&paths, &gateway_listeners, &catalog, job_id).await;
 
@@ -5575,8 +5564,7 @@ mod tests {
                 write_fixture(&manifest_path, &manifest.replace("\"8.5\"", "\"8.4\""))?;
             }
             drop(database);
-            let catalog =
-                crate::managed_resources::fake_runtime_catalog(OFFLINE_TEST_MANIFEST_URL)?;
+            let catalog = RuntimeCatalog::without_adapters()?.with_adapter(MailpitRuntimeAdapter);
             let report = reconcile_system_projects(
                 &paths,
                 &catalog,
@@ -5841,10 +5829,8 @@ mod tests {
         let mut database = Database::open(&paths)?;
         let linked = database.link_project(project_input(&project_path, "project.test", None))?;
         drop(database);
-        let catalog = crate::managed_resources::fake_runtime_catalog_with_manifest_client(
-            OFFLINE_TEST_MANIFEST_URL,
-            resource_client,
-        )?;
+        let catalog = RuntimeCatalog::new(OFFLINE_TEST_MANIFEST_URL, resource_client)?
+            .with_adapter(MailpitRuntimeAdapter);
 
         let staged = reconcile_project_env_with_runtime_catalog(
             &paths,
@@ -6710,7 +6696,7 @@ mod tests {
             "mailpit",
             MAILPIT_TEST_TRACK,
             MAILPIT_TEST_ARTIFACT_VERSION,
-            "bin/pv-fake-mailpit",
+            "bin/mailpit",
         )?;
         let mut database = Database::open(&paths)?;
         let linked = database.link_project(project_input(&project_path, "project.test", None))?;
@@ -6718,14 +6704,15 @@ mod tests {
         let scope = format!("project:{}", linked.project.id).parse::<ReconciliationScope>()?;
         let job_id = start_job(&paths, "reconcile", &scope.to_string())?;
         let (release_sender, release_receiver) = mpsc::channel();
-        let catalog = crate::managed_resources::fake_runtime_catalog_with_manifest_client(
+        let catalog = RuntimeCatalog::new(
             OFFLINE_TEST_MANIFEST_URL,
             HeldDownloadArtifactClient {
                 inner: resource_client,
                 held_url: None,
                 release_receiver: Mutex::new(release_receiver),
             },
-        )?;
+        )?
+        .with_adapter(MailpitRuntimeAdapter);
         let expected = json!({
             "type": "download_progress",
             "job_id": job_id,
@@ -6770,7 +6757,7 @@ mod tests {
     -> anyhow::Result<()> {
         let tempdir = tempdir()?;
         let paths = PvPaths::for_home(tempdir.path().join("home"));
-        let mailpit = TestArtifact::stub("mailpit", "1.0", "1.0.1-pv1", "bin/pv-fake-mailpit")?;
+        let mailpit = TestArtifact::stub("mailpit", "1.0", "1.0.1-pv1", "bin/mailpit")?;
         let composer = TestArtifact::stub(
             "composer",
             COMPOSER_TEST_TRACK,
@@ -6796,7 +6783,7 @@ mod tests {
             manifest_requests: Arc::clone(&manifest_requests),
         };
         let installed_mailpit_release = paths.resources().join("mailpit/1.0/releases/1.0.0-pv1");
-        let installed_mailpit_executable = installed_mailpit_release.join("bin/pv-fake-mailpit");
+        let installed_mailpit_executable = installed_mailpit_release.join("bin/mailpit");
         write_stub(&installed_mailpit_executable)?;
         state::fs::symlink_file(
             &Utf8PathBuf::from("releases/1.0.0-pv1"),
@@ -6817,14 +6804,15 @@ mod tests {
         drop(database);
         let job_id = start_job(&paths, "update", "system")?;
         let (release_sender, release_receiver) = mpsc::channel();
-        let catalog = crate::managed_resources::fake_runtime_catalog_with_manifest_client(
+        let catalog = RuntimeCatalog::new(
             OFFLINE_TEST_MANIFEST_URL,
             HeldDownloadArtifactClient {
                 inner: client,
                 held_url: Some(composer.url),
                 release_receiver: Mutex::new(release_receiver),
             },
-        )?;
+        )?
+        .with_adapter(MailpitRuntimeAdapter);
         let download = HeldDownloadProgress {
             release_sender,
             expected: json!({

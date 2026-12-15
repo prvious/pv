@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
 use std::io;
 
+use async_trait::async_trait;
 use camino::Utf8Path;
 use platform::clock;
 use resources::{TargetPlatform, ensure_postgres_user_config, postgres_user_config};
@@ -11,9 +11,8 @@ use state::{EnvContextValues, PvPaths, ResourceAllocationRecord};
 use crate::jobs::ResourceRestartProgress;
 use crate::managed_resources::sql::{self, SqlAllocationRequest, SqlEngine};
 use crate::managed_resources::{
-    ManagedResourcePortSpec, ManagedResourcePreparationFuture, ManagedResourceReadiness,
-    ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, RESOURCE_HOST,
-    RESOURCE_READINESS_TIMEOUT,
+    ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext,
+    RESOURCE_HOST, RESOURCE_READINESS_TIMEOUT,
 };
 use crate::{DaemonError, ProcessSpec, StopSignal};
 
@@ -40,10 +39,6 @@ const USER_SETTING_ERRORS: &str = concat!(
     "WHERE sourcefile NOT IN ($1, $2) AND error IS NOT NULL ",
     "ORDER BY seqno"
 );
-const POSTGRES_PORTS: &[ManagedResourcePortSpec] = &[ManagedResourcePortSpec {
-    name: "postgres",
-    preferred_port: 5432,
-}];
 
 #[expect(
     clippy::disallowed_types,
@@ -106,7 +101,8 @@ pub(super) async fn check_restart_config(
         .collect::<Vec<_>>();
     let overrides = clock::timeout(&RESOURCE_READINESS_TIMEOUT, async {
         let mut connection =
-            PgConnection::connect_with(&sql::postgres_options(required_port(context)?)).await?;
+            PgConnection::connect_with(&sql::postgres_options(context.required_port("postgres")?))
+                .await?;
         Ok::<_, DaemonError>(
             sqlx::query_scalar::<_, String>(SETTINGS_SHADOWED_BY_ALTER_SYSTEM)
                 .bind(context.data_dir.join("postgresql.auto.conf").as_str())
@@ -144,7 +140,8 @@ pub(super) async fn warn_on_unapplied_settings(
     // The generated file only includes the user config. PostgreSQL reads ALTER SYSTEM separately.
     let settings = clock::timeout(&RESOURCE_READINESS_TIMEOUT, async {
         let mut connection =
-            PgConnection::connect_with(&sql::postgres_options(required_port(context)?)).await?;
+            PgConnection::connect_with(&sql::postgres_options(context.required_port("postgres")?))
+                .await?;
         Ok::<_, DaemonError>(
             sqlx::query_as::<_, (Option<String>, String, i32, String)>(USER_SETTING_ERRORS)
                 .bind(context.data_dir.join("postgresql.auto.conf").as_str())
@@ -180,6 +177,7 @@ impl PostgresRuntimeAdapter {
     }
 }
 
+#[async_trait]
 impl ManagedResourceRuntimeAdapter for PostgresRuntimeAdapter {
     fn resource_name(&self) -> &'static str {
         "postgres"
@@ -189,25 +187,23 @@ impl ManagedResourceRuntimeAdapter for PostgresRuntimeAdapter {
         resources::postgres_adapter(self.target_platform).map_err(Into::into)
     }
 
-    fn port_specs(&self) -> &'static [ManagedResourcePortSpec] {
-        POSTGRES_PORTS
+    fn port_specs(&self) -> &[(&str, u16)] {
+        &[("postgres", 5432)]
     }
 
-    fn prepare_runtime<'a>(
-        &'a self,
-        paths: &'a PvPaths,
-        context: &'a ManagedResourceRuntimeContext,
-    ) -> ManagedResourcePreparationFuture<'a> {
-        Box::pin(async move {
-            let paths = paths.clone();
-            let context = context.clone();
-            spawn_postgres_preparation(move || {
-                ensure_postgres_user_config(&paths, &context.track)?;
-                initialize_data_dir_if_missing(&paths, &context)?;
-                write_postgres_config(&paths, &context, &postgres_config(&paths, &context))
-            })
-            .await
+    async fn prepare_runtime(
+        &self,
+        paths: &PvPaths,
+        context: &ManagedResourceRuntimeContext,
+    ) -> Result<(), DaemonError> {
+        let paths = paths.clone();
+        let context = context.clone();
+        spawn_postgres_preparation(move || {
+            ensure_postgres_user_config(&paths, &context.track)?;
+            initialize_data_dir_if_missing(&paths, &context)?;
+            write_postgres_config(&paths, &context, &postgres_config(&paths, &context))
         })
+        .await
     }
 
     fn build_process_spec(
@@ -219,18 +215,13 @@ impl ManagedResourceRuntimeAdapter for PostgresRuntimeAdapter {
         let config = postgres_config(paths, context);
 
         Ok(ProcessSpec {
-            name: format!("{}-{}", context.resource_name, context.track),
-            command: self
-                .artifact_adapter()?
-                .executable_path(&context.artifact_path),
-            arguments,
-            private_environment: BTreeMap::new(),
-            config_path: paths.resource_runtime_config(&context.resource_name, &context.track),
             config_fingerprint: Some(config_fingerprint(&config)),
-            log_path: paths.resource_log(&context.resource_name, &context.track),
-            metadata_path: paths.resource_runtime_metadata(&context.resource_name, &context.track),
-            resource_name: context.resource_name.clone(),
-            track: context.track.clone(),
+            ..context.process_spec(
+                paths,
+                &self.artifact_adapter()?,
+                paths.resource_runtime_config(&context.resource_name, &context.track),
+                arguments,
+            )
         })
     }
 
@@ -238,7 +229,7 @@ impl ManagedResourceRuntimeAdapter for PostgresRuntimeAdapter {
         &self,
         context: &ManagedResourceRuntimeContext,
     ) -> Result<ManagedResourceReadiness, DaemonError> {
-        let port = required_port(context)?;
+        let port = context.required_port("postgres")?;
 
         Ok(ManagedResourceReadiness::async_check(
             "sql:postgres:admin",
@@ -257,55 +248,49 @@ impl ManagedResourceRuntimeAdapter for PostgresRuntimeAdapter {
     ) -> Result<EnvContextValues, DaemonError> {
         Ok(sql::sql_env(
             SqlEngine::Postgres,
-            required_port(context)?,
+            context.required_port("postgres")?,
             None,
         ))
     }
 
-    fn reconcile_allocations<'a>(
-        &'a self,
-        _paths: &'a PvPaths,
-        database: &'a mut state::Database,
-        context: &'a ManagedResourceRuntimeContext,
-        _resource_env: &'a EnvContextValues,
-        allocations: &'a [ResourceAllocationRecord],
-    ) -> crate::managed_resources::ManagedResourceAllocationFuture<'a> {
-        Box::pin(async move {
-            let port = required_port(context)?;
+    async fn reconcile_allocations(
+        &self,
+        _paths: &PvPaths,
+        database: &mut state::Database,
+        context: &ManagedResourceRuntimeContext,
+        allocations: &[ResourceAllocationRecord],
+    ) -> Result<(), DaemonError> {
+        let port = context.required_port("postgres")?;
 
-            for allocation in allocations {
-                sql::ensure_database_allocation(
-                    database,
-                    SqlAllocationRequest {
-                        project_id: &allocation.project_id,
-                        resource_name: &allocation.resource_name,
-                        track: &allocation.track,
-                        allocation_name: &allocation.allocation_name,
-                        engine: SqlEngine::Postgres,
-                        port,
-                    },
-                )
-                .await?;
-            }
+        for allocation in allocations {
+            sql::ensure_database_allocation(
+                database,
+                SqlAllocationRequest {
+                    project_id: &allocation.project_id,
+                    resource_name: &allocation.resource_name,
+                    track: &allocation.track,
+                    allocation_name: &allocation.allocation_name,
+                    engine: SqlEngine::Postgres,
+                    port,
+                },
+            )
+            .await?;
+        }
 
-            Ok(())
-        })
+        Ok(())
     }
 
-    fn delete_allocation<'a>(
-        &'a self,
-        context: &'a ManagedResourceRuntimeContext,
-        _resource_env: &'a EnvContextValues,
-        generated_name: &'a str,
-    ) -> crate::managed_resources::ManagedResourceAllocationFuture<'a> {
-        Box::pin(async move {
-            sql::drop_database_if_exists(
-                SqlEngine::Postgres,
-                required_port(context)?,
-                generated_name,
-            )
-            .await
-        })
+    async fn delete_allocation(
+        &self,
+        context: &ManagedResourceRuntimeContext,
+        generated_name: &str,
+    ) -> Result<(), DaemonError> {
+        sql::drop_database_if_exists(
+            SqlEngine::Postgres,
+            context.required_port("postgres")?,
+            generated_name,
+        )
+        .await
     }
 }
 
@@ -416,7 +401,7 @@ fn write_postgres_config(
 
 fn postgres_arguments(context: &ManagedResourceRuntimeContext) -> Result<Vec<String>, DaemonError> {
     let data_dir = &context.data_dir;
-    let port = required_port(context)?;
+    let port = context.required_port("postgres")?;
     let settings = [
         format!("data_directory={data_dir}"),
         format!("hba_file={}", data_dir.join("pg_hba.conf")),
@@ -453,18 +438,6 @@ fn config_fingerprint(config: &str) -> String {
     hasher.update(config.as_bytes());
 
     format!("sha256:v1:{:x}", hasher.finalize())
-}
-
-fn required_port(context: &ManagedResourceRuntimeContext) -> Result<u16, DaemonError> {
-    context
-        .ports
-        .get("postgres")
-        .copied()
-        .ok_or_else(|| DaemonError::ManagedResourcePortMissing {
-            resource: context.resource_name.clone(),
-            track: context.track.clone(),
-            port: "postgres".to_string(),
-        })
 }
 
 #[cfg(test)]

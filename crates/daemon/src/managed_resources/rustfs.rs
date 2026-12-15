@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use async_trait::async_trait;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::operation::create_bucket::CreateBucketError;
@@ -12,28 +13,27 @@ use state::{
 };
 
 use crate::managed_resources::{
-    ManagedResourcePortSpec, ManagedResourceReadiness, ManagedResourceRuntimeAdapter,
-    ManagedResourceRuntimeContext, RESOURCE_HOST,
+    ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext,
+    RESOURCE_HOST,
 };
 use crate::{DaemonError, ProcessSpec, ReadinessCheck};
 
 const RESOURCE_NAME: &str = "rustfs";
 const ACCESS_KEY: &str = "pv-rustfs";
 const REGION: &str = "us-east-1";
-const PORTS: &[ManagedResourcePortSpec] = &[
-    ManagedResourcePortSpec {
-        name: "api",
-        preferred_port: 9000,
-    },
-    ManagedResourcePortSpec {
-        name: "console",
-        preferred_port: 9001,
-    },
-];
 
 #[derive(Clone, Debug)]
-pub(crate) struct RustfsRuntimeAdapter;
+pub(crate) struct RustfsRuntimeAdapter([(&'static str, u16); 2]);
 
+impl RustfsRuntimeAdapter {
+    pub(super) const DEFAULT: Self = Self::new(9000, 9001);
+
+    pub(super) const fn new(api: u16, console: u16) -> Self {
+        Self([("api", api), ("console", console)])
+    }
+}
+
+#[async_trait]
 impl ManagedResourceRuntimeAdapter for RustfsRuntimeAdapter {
     fn resource_name(&self) -> &'static str {
         RESOURCE_NAME
@@ -43,8 +43,8 @@ impl ManagedResourceRuntimeAdapter for RustfsRuntimeAdapter {
         resources::rustfs_adapter().map_err(Into::into)
     }
 
-    fn port_specs(&self) -> &'static [ManagedResourcePortSpec] {
-        PORTS
+    fn port_specs(&self) -> &[(&str, u16)] {
+        &self.0
     }
 
     fn build_process_spec(
@@ -52,8 +52,8 @@ impl ManagedResourceRuntimeAdapter for RustfsRuntimeAdapter {
         paths: &PvPaths,
         context: &ManagedResourceRuntimeContext,
     ) -> Result<ProcessSpec, DaemonError> {
-        let api_port = required_port(context, "api")?;
-        let console_port = required_port(context, "console")?;
+        let api_port = context.required_port("api")?;
+        let console_port = context.required_port("console")?;
         let config_path = paths.resource_runtime_config(&context.resource_name, &context.track);
         let config = serde_json::json!({
             "resource": context.resource_name,
@@ -66,26 +66,20 @@ impl ManagedResourceRuntimeAdapter for RustfsRuntimeAdapter {
         ensure_user_dir(&context.data_dir)?;
         write_sensitive_file(&config_path, &serde_json::to_string_pretty(&config)?)?;
 
-        Ok(ProcessSpec {
-            name: format!("{}-{}", context.resource_name, context.track),
-            command: self
-                .artifact_adapter()?
-                .executable_path(&context.artifact_path),
-            arguments: vec![
+        let mut spec = context.process_spec(
+            paths,
+            &self.artifact_adapter()?,
+            config_path,
+            vec![
                 "--address".to_string(),
                 format!("{RESOURCE_HOST}:{api_port}"),
                 "--console-address".to_string(),
                 format!("{RESOURCE_HOST}:{console_port}"),
                 context.data_dir.to_string(),
             ],
-            private_environment: process_environment(&context.env)?,
-            config_path,
-            config_fingerprint: None,
-            log_path: paths.resource_log(&context.resource_name, &context.track),
-            metadata_path: paths.resource_runtime_metadata(&context.resource_name, &context.track),
-            resource_name: context.resource_name.clone(),
-            track: context.track.clone(),
-        })
+        );
+        spec.private_environment = process_environment(&context.env)?;
+        Ok(spec)
     }
 
     fn readiness(
@@ -94,7 +88,7 @@ impl ManagedResourceRuntimeAdapter for RustfsRuntimeAdapter {
     ) -> Result<ManagedResourceReadiness, DaemonError> {
         Ok(ReadinessCheck::Http {
             host: RESOURCE_HOST.to_string(),
-            port: required_port(context, "api")?,
+            port: context.required_port("api")?,
             path: "/health".to_string(),
         }
         .into())
@@ -107,45 +101,41 @@ impl ManagedResourceRuntimeAdapter for RustfsRuntimeAdapter {
         rustfs_resource_env(context)
     }
 
-    fn reconcile_allocations<'a>(
-        &'a self,
-        _paths: &'a PvPaths,
-        database: &'a mut Database,
-        context: &'a ManagedResourceRuntimeContext,
-        resource_env: &'a EnvContextValues,
-        allocations: &'a [ResourceAllocationRecord],
-    ) -> super::ManagedResourceAllocationFuture<'a> {
-        Box::pin(async move {
-            let client = s3_client(resource_env)?;
+    async fn reconcile_allocations(
+        &self,
+        _paths: &PvPaths,
+        database: &mut Database,
+        context: &ManagedResourceRuntimeContext,
+        allocations: &[ResourceAllocationRecord],
+    ) -> Result<(), DaemonError> {
+        let client = s3_client(&context.env)?;
 
-            for allocation in allocations {
-                let bucket = allocation.generated_name.as_str();
-                ensure_bucket(&client, bucket).await?;
-                if allocation.status == ResourceAllocationStatus::Ready {
-                    continue;
-                }
-
-                let allocation_env = allocation_env(bucket);
-                database.mark_resource_allocation_ready(
-                    &allocation.project_id,
-                    &context.resource_name,
-                    &context.track,
-                    &allocation.allocation_name,
-                    &allocation_env,
-                )?;
+        for allocation in allocations {
+            let bucket = allocation.generated_name.as_str();
+            ensure_bucket(&client, bucket).await?;
+            if allocation.status == ResourceAllocationStatus::Ready {
+                continue;
             }
 
-            Ok(())
-        })
+            let allocation_env = allocation_env(bucket);
+            database.mark_resource_allocation_ready(
+                &allocation.project_id,
+                &context.resource_name,
+                &context.track,
+                &allocation.allocation_name,
+                &allocation_env,
+            )?;
+        }
+
+        Ok(())
     }
 
-    fn delete_allocation<'a>(
-        &'a self,
-        _context: &'a ManagedResourceRuntimeContext,
-        resource_env: &'a EnvContextValues,
-        generated_name: &'a str,
-    ) -> super::ManagedResourceAllocationFuture<'a> {
-        Box::pin(async move { delete_bucket(&s3_client(resource_env)?, generated_name).await })
+    async fn delete_allocation(
+        &self,
+        context: &ManagedResourceRuntimeContext,
+        generated_name: &str,
+    ) -> Result<(), DaemonError> {
+        delete_bucket(&s3_client(&context.env)?, generated_name).await
     }
 }
 
@@ -218,7 +208,7 @@ fn missing_bucket<Error: ProvideErrorMetadata, Response>(
 fn rustfs_resource_env(
     context: &ManagedResourceRuntimeContext,
 ) -> Result<EnvContextValues, DaemonError> {
-    let api_port = required_port(context, "api")?;
+    let api_port = context.required_port("api")?;
     let endpoint = format!("http://{RESOURCE_HOST}:{api_port}");
     let (access_key, secret_key) = if context.env.is_empty() {
         (ACCESS_KEY.to_string(), generated_secret_key()?)
@@ -303,21 +293,6 @@ fn bucket_already_exists(error: &SdkError<CreateBucketError>) -> bool {
     error.as_service_error().is_some_and(|error| {
         error.is_bucket_already_exists() || error.is_bucket_already_owned_by_you()
     })
-}
-
-fn required_port(
-    context: &ManagedResourceRuntimeContext,
-    port_name: &str,
-) -> Result<u16, DaemonError> {
-    context
-        .ports
-        .get(port_name)
-        .copied()
-        .ok_or_else(|| DaemonError::ManagedResourcePortMissing {
-            resource: context.resource_name.clone(),
-            track: context.track.clone(),
-            port: port_name.to_string(),
-        })
 }
 
 fn required_env_value(env: &EnvContextValues, key: &str) -> Result<String, DaemonError> {

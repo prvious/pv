@@ -1,5 +1,3 @@
-#[cfg(test)]
-mod fake;
 mod mailpit;
 pub(crate) mod mysql;
 #[cfg(test)]
@@ -13,14 +11,16 @@ pub(crate) mod sql;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use mailpit::MailpitRuntimeAdapter;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use camino::Utf8Path;
-use futures_util::{StreamExt, stream::FuturesUnordered};
+use async_trait::async_trait;
+use camino::{Utf8Path, Utf8PathBuf};
+use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use platform::clock::{self, Deadline, Limit};
 use platform::loopback_tcp_port_available;
 use protocol::ManagedResourceUpdateCheck as ProtocolUpdateCheck;
@@ -55,27 +55,48 @@ const RESERVED_RESOURCE_PORT_NAME: &str = "default";
 /// compiled default is a `.test` host, which a Mac with PV installed resolves to its own Gateway.
 const OFFLINE_MANIFEST_URL: &str = "https://127.0.0.1:9/manifest.json";
 
-pub(crate) type ManagedResourceReadinessFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<(), DaemonError>> + Send + 'a>>;
-pub(crate) type ManagedResourcePreparationFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<(), DaemonError>> + Send + 'a>>;
-pub(crate) type ManagedResourceAllocationFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<(), DaemonError>> + Send + 'a>>;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ManagedResourcePortSpec {
-    pub name: &'static str,
-    pub preferred_port: u16,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ManagedResourceRuntimeContext {
     pub resource_name: String,
     pub track: String,
-    pub artifact_path: camino::Utf8PathBuf,
-    pub data_dir: camino::Utf8PathBuf,
+    pub artifact_path: Utf8PathBuf,
+    pub data_dir: Utf8PathBuf,
     pub ports: BTreeMap<String, u16>,
     pub env: EnvContextValues,
+}
+
+impl ManagedResourceRuntimeContext {
+    fn required_port(&self, name: &str) -> Result<u16, DaemonError> {
+        self.ports
+            .get(name)
+            .copied()
+            .ok_or_else(|| DaemonError::ManagedResourcePortMissing {
+                resource: self.resource_name.clone(),
+                track: self.track.clone(),
+                port: name.to_owned(),
+            })
+    }
+
+    fn process_spec(
+        &self,
+        paths: &PvPaths,
+        artifact: &resources::RuntimeArtifactAdapter,
+        config_path: Utf8PathBuf,
+        arguments: Vec<String>,
+    ) -> ProcessSpec {
+        ProcessSpec {
+            name: format!("{}-{}", self.resource_name, self.track),
+            command: artifact.executable_path(&self.artifact_path),
+            arguments,
+            private_environment: BTreeMap::new(),
+            config_path,
+            config_fingerprint: None,
+            log_path: paths.resource_log(&self.resource_name, &self.track),
+            metadata_path: paths.resource_runtime_metadata(&self.resource_name, &self.track),
+            resource_name: self.resource_name.clone(),
+            track: self.track.clone(),
+        }
+    }
 }
 
 pub(crate) enum ManagedResourceReadiness {
@@ -85,13 +106,13 @@ pub(crate) enum ManagedResourceReadiness {
 
 pub(crate) struct AsyncManagedResourceReadiness {
     name: String,
-    check: Box<dyn Fn() -> ManagedResourceReadinessFuture<'static> + Send + Sync>,
+    check: Box<dyn Fn() -> BoxFuture<'static, Result<(), DaemonError>> + Send + Sync>,
 }
 
 impl ManagedResourceReadiness {
     pub(crate) fn async_check(
         name: impl Into<String>,
-        check: impl Fn() -> ManagedResourceReadinessFuture<'static> + Send + Sync + 'static,
+        check: impl Fn() -> BoxFuture<'static, Result<(), DaemonError>> + Send + Sync + 'static,
     ) -> Self {
         Self::Async(AsyncManagedResourceReadiness {
             name: name.into(),
@@ -113,19 +134,21 @@ impl From<ReadinessCheck> for ManagedResourceReadiness {
     }
 }
 
+#[async_trait]
 pub(crate) trait ManagedResourceRuntimeAdapter: Send + Sync {
     fn resource_name(&self) -> &'static str;
 
     fn artifact_adapter(&self) -> Result<resources::RuntimeArtifactAdapter, DaemonError>;
 
-    fn port_specs(&self) -> &'static [ManagedResourcePortSpec];
+    /// Named ports and their preferred numbers, in order of assignment.
+    fn port_specs(&self) -> &[(&str, u16)];
 
-    fn prepare_runtime<'a>(
-        &'a self,
-        _paths: &'a PvPaths,
-        _context: &'a ManagedResourceRuntimeContext,
-    ) -> ManagedResourcePreparationFuture<'a> {
-        Box::pin(async { Ok(()) })
+    async fn prepare_runtime(
+        &self,
+        _paths: &PvPaths,
+        _context: &ManagedResourceRuntimeContext,
+    ) -> Result<(), DaemonError> {
+        Ok(())
     }
 
     fn build_process_spec(
@@ -149,30 +172,26 @@ pub(crate) trait ManagedResourceRuntimeAdapter: Send + Sync {
         context: &ManagedResourceRuntimeContext,
     ) -> Result<EnvContextValues, DaemonError>;
 
-    fn reconcile_allocations<'a>(
-        &'a self,
-        _paths: &'a PvPaths,
-        _database: &'a mut Database,
-        _context: &'a ManagedResourceRuntimeContext,
-        _resource_env: &'a EnvContextValues,
-        _allocations: &'a [ResourceAllocationRecord],
-    ) -> ManagedResourceAllocationFuture<'a> {
-        Box::pin(async { Ok(()) })
+    async fn reconcile_allocations(
+        &self,
+        _paths: &PvPaths,
+        _database: &mut Database,
+        _context: &ManagedResourceRuntimeContext,
+        _allocations: &[ResourceAllocationRecord],
+    ) -> Result<(), DaemonError> {
+        Ok(())
     }
 
     /// Deletes the object behind one Resource allocation: a database, the keys under a prefix, or
     /// a bucket and its contents. Deleting an object that is already gone succeeds.
-    fn delete_allocation<'a>(
-        &'a self,
-        _context: &'a ManagedResourceRuntimeContext,
-        _resource_env: &'a EnvContextValues,
-        _generated_name: &'a str,
-    ) -> ManagedResourceAllocationFuture<'a> {
+    async fn delete_allocation(
+        &self,
+        _context: &ManagedResourceRuntimeContext,
+        _generated_name: &str,
+    ) -> Result<(), DaemonError> {
         let resource = self.resource_name().to_string();
 
-        Box::pin(async move {
-            Err(resources::ResourcesError::UnsupportedResourceAllocation { resource }.into())
-        })
+        Err(resources::ResourcesError::UnsupportedResourceAllocation { resource }.into())
     }
 }
 
@@ -225,9 +244,9 @@ impl RuntimeCatalog {
         let catalog = Self::for_manifest(resources::default_artifact_manifest_url())?;
         let target_platform = catalog.install_options.target_platform;
         Ok(catalog
-            .with_adapter(mailpit::MailpitRuntimeAdapter::new())
-            .with_adapter(redis::RedisRuntimeAdapter::new())
-            .with_adapter(rustfs::RustfsRuntimeAdapter)
+            .with_adapter(MailpitRuntimeAdapter)
+            .with_adapter(redis::RedisRuntimeAdapter::DEFAULT)
+            .with_adapter(rustfs::RustfsRuntimeAdapter::DEFAULT)
             .with_adapter(mysql::MysqlRuntimeAdapter::new())
             .with_adapter(postgres::PostgresRuntimeAdapter::new(target_platform)))
     }
@@ -254,7 +273,10 @@ impl RuntimeCatalog {
         })
     }
 
-    fn with_adapter(mut self, adapter: impl ManagedResourceRuntimeAdapter + 'static) -> Self {
+    pub(crate) fn with_adapter(
+        mut self,
+        adapter: impl ManagedResourceRuntimeAdapter + 'static,
+    ) -> Self {
         self.adapters
             .insert(adapter.resource_name(), Box::new(adapter));
         self
@@ -305,7 +327,7 @@ impl RuntimeCatalog {
         if adapter
             .port_specs()
             .iter()
-            .any(|port| !ports.contains_key(port.name))
+            .any(|(name, _)| !ports.contains_key(*name))
         {
             return Ok(None);
         }
@@ -453,13 +475,7 @@ pub(crate) async fn reconcile_persisted_resource_track_for_projects_with_progres
                     })
                     .collect::<Vec<_>>();
                 if let Err(error) = adapter
-                    .reconcile_allocations(
-                        paths,
-                        &mut database,
-                        &runtime_context,
-                        &runtime_context.env,
-                        &allocations,
-                    )
+                    .reconcile_allocations(paths, &mut database, &runtime_context, &allocations)
                     .await
                 {
                     let error = record_allocation_reconciliation_failure(
@@ -923,7 +939,7 @@ async fn clean_up_track(
 
     for cleanup in cleanups {
         match adapter
-            .delete_allocation(&context, &context.env, &cleanup.generated_name)
+            .delete_allocation(&context, &cleanup.generated_name)
             .await
         {
             Ok(()) => database.complete_cleanup(cleanup)?,
@@ -1826,13 +1842,7 @@ async fn finish_resource_track(
         });
     };
     if let Err(error) = adapter
-        .reconcile_allocations(
-            paths,
-            database,
-            &completed.context,
-            &completed.context.env,
-            &completed.allocations,
-        )
+        .reconcile_allocations(paths, database, &completed.context, &completed.allocations)
         .await
     {
         return Err(record_allocation_reconciliation_failure(
@@ -1975,12 +1985,12 @@ fn assign_named_ports_inner(
 ) -> Result<BTreeMap<String, u16>, DaemonError> {
     let mut assignments = BTreeMap::new();
 
-    for port_spec in adapter.port_specs() {
-        if port_spec.name == RESERVED_RESOURCE_PORT_NAME {
+    for &(name, preferred_port) in adapter.port_specs() {
+        if name == RESERVED_RESOURCE_PORT_NAME {
             return Err(DaemonError::ManagedResourcePortNameReserved {
                 resource: resource_name.to_string(),
                 track: track.to_string(),
-                port: port_spec.name.to_string(),
+                port: name.to_string(),
             });
         }
 
@@ -1988,15 +1998,15 @@ fn assign_named_ports_inner(
             PortRequest::resource_port(
                 resource_name,
                 track,
-                port_spec.name,
-                port_spec.preferred_port,
+                name,
+                preferred_port,
                 RUNTIME_PORT_FALLBACK_START,
                 RUNTIME_PORT_FALLBACK_END,
             ),
             loopback_tcp_port_available,
         )?;
 
-        assignments.insert(port_spec.name.to_string(), assignment.port);
+        assignments.insert(name.to_string(), assignment.port);
     }
 
     Ok(assignments)
@@ -2310,34 +2320,9 @@ fn release_resource_track_ports(
 
 #[cfg(test)]
 #[doc(hidden)]
-pub(crate) fn fake_runtime_catalog(manifest_url: &str) -> Result<RuntimeCatalog, DaemonError> {
-    Ok(RuntimeCatalog::for_manifest(manifest_url)?
-        .with_adapter(fake::FakeMailpitRuntimeAdapter::new()?))
-}
-
-#[cfg(test)]
-#[doc(hidden)]
-pub(crate) fn fake_runtime_catalog_with_manifest_client(
-    manifest_url: &str,
-    client: impl resources::ResourceHttpClient + Send + Sync + 'static,
-) -> Result<RuntimeCatalog, DaemonError> {
-    Ok(RuntimeCatalog::new(manifest_url, client)?
-        .with_adapter(fake::FakeMailpitRuntimeAdapter::new()?))
-}
-
-#[cfg(test)]
-#[doc(hidden)]
-pub(crate) fn fake_unready_runtime_catalog(
-    manifest_url: &str,
-) -> Result<RuntimeCatalog, DaemonError> {
-    Ok(RuntimeCatalog::for_manifest(manifest_url)?
-        .with_adapter(fake::FakeMailpitRuntimeAdapter::unready()?))
-}
-
-#[cfg(test)]
-#[doc(hidden)]
 pub(crate) fn rustfs_runtime_catalog(manifest_url: &str) -> Result<RuntimeCatalog, DaemonError> {
-    Ok(RuntimeCatalog::for_manifest(manifest_url)?.with_adapter(rustfs::RustfsRuntimeAdapter))
+    Ok(RuntimeCatalog::for_manifest(manifest_url)?
+        .with_adapter(rustfs::RustfsRuntimeAdapter::DEFAULT))
 }
 
 #[cfg(test)]

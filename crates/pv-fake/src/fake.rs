@@ -204,8 +204,9 @@ async fn start_persona(
             gateway::start(argv, &scenario.settings, events, inherited).await?
         }
         Persona::RedisServer => redis::start(argv).await?,
-        Persona::Mailpit => mailpit::start(argv).await?,
-        Persona::PvFakeMailpit => mailpit::start_pv_fake(argv, &scenario.settings, events).await?,
+        Persona::Mailpit => {
+            mailpit::start(argv, scenario.settings.mailpit_after_response, events).await?
+        }
         Persona::Rustfs => rustfs::start(argv, &scenario.settings).await?,
         Persona::Initdb => Some(postgres::initdb(argv)?),
         Persona::Postgres => {

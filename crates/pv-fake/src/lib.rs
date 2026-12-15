@@ -35,7 +35,7 @@ pub use install::{
     InstalledFake, binary, example_binary, install, install_monitor, install_with,
     install_with_settings, lifeline_fd, real_artifact_manifest_url, seed_local_ca, write_fixture,
 };
-pub use port::{port, ports, seed_dns_port};
+pub use port::{port, ports, seed_dns_port, seed_resource_port};
 
 /// The argument a fake starts its descendant with, followed by the descendant's parent pipe.
 const DESCENDANT_FLAG: &str = "--pv-fake-descendant";
@@ -74,6 +74,14 @@ pub struct Scenario {
     pub settings: FakeSettings,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum MailpitAfterResponse {
+    #[default]
+    Serve,
+    Unavailable,
+    Exit,
+}
+
 /// Behavior a test chooses on top of its persona. The default is the recorded behavior.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct FakeSettings {
@@ -94,9 +102,8 @@ pub struct FakeSettings {
     /// Makes the descendant hold this much resident memory, so its exit takes long enough to
     /// overlap a stop that starts once the fake itself has exited.
     pub descendant_resident_mib: u32,
-    /// Makes a `pv_fake_mailpit` persona exit 0 once it has answered its first HTTP request, for
-    /// tests of runtimes that exit after becoming ready.
-    pub exit_after_first_http_response: bool,
+    /// Changes how Mailpit behaves after its first dashboard probe.
+    pub mailpit_after_response: MailpitAfterResponse,
     /// Makes a `rustfs` persona expect a different secret key than the one it was started with,
     /// so every signed request fails with `SignatureDoesNotMatch`, as a real key mismatch does.
     pub rustfs_reject_credentials: bool,
@@ -156,9 +163,6 @@ pub enum Persona {
     RedisServer,
     /// Mailpit's real command line: the SMTP greeting and the dashboard routes.
     Mailpit,
-    /// `pv-fake-mailpit <smtp port> <dashboard port>`, the program PV's test-only fake Mailpit
-    /// adapter starts: the SMTP greeting and `GET /ready`.
-    PvFakeMailpit,
     /// `rustfs --address <address> --console-address <address> <data dir>`: `/health` and the S3
     /// operations PV uses, signed with the keys from the environment.
     Rustfs,

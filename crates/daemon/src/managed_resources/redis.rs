@@ -1,34 +1,34 @@
 use std::collections::BTreeMap;
 
+use async_trait::async_trait;
 use camino::Utf8Path;
 use state::{
     Database, EnvContextValues, PvPaths, ResourceAllocationRecord, ResourceAllocationStatus,
 };
 
 use crate::managed_resources::{
-    ManagedResourcePortSpec, ManagedResourceReadiness, ManagedResourceRuntimeAdapter,
-    ManagedResourceRuntimeContext, RESOURCE_HOST,
+    ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext,
+    RESOURCE_HOST,
 };
 use crate::{DaemonError, ProcessSpec, ReadinessCheck};
 
-const PORTS: &[ManagedResourcePortSpec] = &[ManagedResourcePortSpec {
-    name: "redis",
-    preferred_port: 6379,
-}];
 /// Redis's default `databases` setting, which PV's config keeps.
 const DATABASES: u8 = 16;
 /// How many keys each `SCAN` call looks at.
 const SCAN_COUNT: u32 = 1000;
 
-#[derive(Clone, Debug, Default)]
-pub(crate) struct RedisRuntimeAdapter;
+#[derive(Clone, Debug)]
+pub(crate) struct RedisRuntimeAdapter([(&'static str, u16); 1]);
 
 impl RedisRuntimeAdapter {
-    pub(crate) fn new() -> Self {
-        Self
+    pub(super) const DEFAULT: Self = Self::new(6379);
+
+    pub(super) const fn new(port: u16) -> Self {
+        Self([("redis", port)])
     }
 }
 
+#[async_trait]
 impl ManagedResourceRuntimeAdapter for RedisRuntimeAdapter {
     fn resource_name(&self) -> &'static str {
         "redis"
@@ -38,8 +38,8 @@ impl ManagedResourceRuntimeAdapter for RedisRuntimeAdapter {
         resources::redis_adapter().map_err(Into::into)
     }
 
-    fn port_specs(&self) -> &'static [ManagedResourcePortSpec] {
-        PORTS
+    fn port_specs(&self) -> &[(&str, u16)] {
+        &self.0
     }
 
     fn build_process_spec(
@@ -47,7 +47,7 @@ impl ManagedResourceRuntimeAdapter for RedisRuntimeAdapter {
         paths: &PvPaths,
         context: &ManagedResourceRuntimeContext,
     ) -> Result<ProcessSpec, DaemonError> {
-        let port = required_port(context, "redis")?;
+        let port = context.required_port("redis")?;
         let config_path = paths.resource_runtime_config(&context.resource_name, &context.track);
         let data_dir = serde_json::to_string(context.data_dir.as_str())?;
         let config = format!(
@@ -66,20 +66,7 @@ set-proc-title no
         create_dir_all(&context.data_dir)?;
         state::fs::write_sensitive_file(&config_path, &config)?;
 
-        Ok(ProcessSpec {
-            name: format!("{}-{}", context.resource_name, context.track),
-            command: self
-                .artifact_adapter()?
-                .executable_path(&context.artifact_path),
-            arguments,
-            private_environment: BTreeMap::new(),
-            config_path,
-            config_fingerprint: None,
-            log_path: paths.resource_log(&context.resource_name, &context.track),
-            metadata_path: paths.resource_runtime_metadata(&context.resource_name, &context.track),
-            resource_name: context.resource_name.clone(),
-            track: context.track.clone(),
-        })
+        Ok(context.process_spec(paths, &self.artifact_adapter()?, config_path, arguments))
     }
 
     fn readiness(
@@ -88,7 +75,7 @@ set-proc-title no
     ) -> Result<ManagedResourceReadiness, DaemonError> {
         Ok(ReadinessCheck::RedisPing {
             host: RESOURCE_HOST.to_string(),
-            port: required_port(context, "redis")?,
+            port: context.required_port("redis")?,
         }
         .into())
     }
@@ -97,60 +84,54 @@ set-proc-title no
         &self,
         context: &ManagedResourceRuntimeContext,
     ) -> Result<EnvContextValues, DaemonError> {
-        let port = required_port(context, "redis")?;
+        let port = context.required_port("redis")?;
 
         Ok(redis_env(port, None))
     }
 
-    fn reconcile_allocations<'a>(
-        &'a self,
-        _paths: &'a PvPaths,
-        database: &'a mut Database,
-        context: &'a ManagedResourceRuntimeContext,
-        _resource_env: &'a EnvContextValues,
-        allocations: &'a [ResourceAllocationRecord],
-    ) -> super::ManagedResourceAllocationFuture<'a> {
-        Box::pin(async move {
-            let port = required_port(context, "redis")?;
+    async fn reconcile_allocations(
+        &self,
+        _paths: &PvPaths,
+        database: &mut Database,
+        context: &ManagedResourceRuntimeContext,
+        allocations: &[ResourceAllocationRecord],
+    ) -> Result<(), DaemonError> {
+        let port = context.required_port("redis")?;
 
-            for allocation in allocations {
-                let env = redis_env(port, Some(&allocation.generated_name));
-                match allocation.status {
-                    ResourceAllocationStatus::Desired => {
-                        database.mark_resource_allocation_ready(
-                            &allocation.project_id,
-                            &allocation.resource_name,
-                            &allocation.track,
-                            &allocation.allocation_name,
-                            &env,
-                        )?;
-                    }
-                    ResourceAllocationStatus::Ready if allocation.env != env => {
-                        database.record_resource_allocation_env_context(
-                            &allocation.project_id,
-                            &allocation.resource_name,
-                            &allocation.track,
-                            &allocation.allocation_name,
-                            &env,
-                        )?;
-                    }
-                    _ => {}
+        for allocation in allocations {
+            let env = redis_env(port, Some(&allocation.generated_name));
+            match allocation.status {
+                ResourceAllocationStatus::Desired => {
+                    database.mark_resource_allocation_ready(
+                        &allocation.project_id,
+                        &allocation.resource_name,
+                        &allocation.track,
+                        &allocation.allocation_name,
+                        &env,
+                    )?;
                 }
+                ResourceAllocationStatus::Ready if allocation.env != env => {
+                    database.record_resource_allocation_env_context(
+                        &allocation.project_id,
+                        &allocation.resource_name,
+                        &allocation.track,
+                        &allocation.allocation_name,
+                        &env,
+                    )?;
+                }
+                _ => {}
             }
+        }
 
-            Ok(())
-        })
+        Ok(())
     }
 
-    fn delete_allocation<'a>(
-        &'a self,
-        context: &'a ManagedResourceRuntimeContext,
-        _resource_env: &'a EnvContextValues,
-        generated_name: &'a str,
-    ) -> super::ManagedResourceAllocationFuture<'a> {
-        Box::pin(async move {
-            delete_prefixed_keys(required_port(context, "redis")?, generated_name).await
-        })
+    async fn delete_allocation(
+        &self,
+        context: &ManagedResourceRuntimeContext,
+        generated_name: &str,
+    ) -> Result<(), DaemonError> {
+        delete_prefixed_keys(context.required_port("redis")?, generated_name).await
     }
 }
 
@@ -204,21 +185,6 @@ fn redis_env(port: u16, prefix: Option<&str>) -> EnvContextValues {
     }
 
     env
-}
-
-fn required_port(
-    context: &ManagedResourceRuntimeContext,
-    port_name: &str,
-) -> Result<u16, DaemonError> {
-    context
-        .ports
-        .get(port_name)
-        .copied()
-        .ok_or_else(|| DaemonError::ManagedResourcePortMissing {
-            resource: context.resource_name.clone(),
-            track: context.track.clone(),
-            port: port_name.to_string(),
-        })
 }
 
 #[expect(

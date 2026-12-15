@@ -67,9 +67,7 @@ async fn mysql_allocation_cleanup_drops_only_the_named_database() -> Result<()> 
         env: BTreeMap::new(),
     };
 
-    adapter
-        .delete_allocation(&context, &context.env, "acme_app_db")
-        .await?;
+    adapter.delete_allocation(&context, "acme_app_db").await?;
 
     assert_debug_snapshot!(admin.operations().await?);
 

@@ -69,7 +69,7 @@ async fn fake_mailpit_satisfies_the_runtime_contract() -> Result<()> {
     let [smtp_port, dashboard_port] = pv_fake::ports()?;
     run_contract(
         &paths,
-        &super::mailpit::MailpitRuntimeAdapter::new(),
+        &super::MailpitRuntimeAdapter,
         runtime_context(
             &paths,
             "mailpit",
@@ -88,7 +88,7 @@ async fn fake_rustfs_satisfies_the_runtime_contract() -> Result<()> {
     let artifact_path = fake_artifact(&paths, "rustfs", "1", "bin/rustfs", Persona::Rustfs)?;
 
     let [api_port, console_port] = pv_fake::ports()?;
-    let adapter = super::rustfs::RustfsRuntimeAdapter;
+    let adapter = super::rustfs::RustfsRuntimeAdapter::DEFAULT;
     let mut context = runtime_context(
         &paths,
         "rustfs",
@@ -229,7 +229,7 @@ async fn redis_contract(
     artifact: Artifact,
 ) -> Result<()> {
     let [port] = pv_fake::ports()?;
-    let adapter = super::redis::RedisRuntimeAdapter::new();
+    let adapter = super::redis::RedisRuntimeAdapter::DEFAULT;
     let context = runtime_context(paths, "redis", track, artifact_path, [("redis", port)]);
 
     run_contract(paths, &adapter, context.clone(), async {
@@ -261,9 +261,7 @@ async fn redis_contract(
         }
 
         for attempt in 1..=attempts {
-            adapter
-                .delete_allocation(&context, &context.env, "acme.cache.")
-                .await?;
+            adapter.delete_allocation(&context, "acme.cache.").await?;
             for (database, connection) in &mut connections {
                 let left: (usize, usize) = redis::pipe()
                     .cmd("EXISTS")
@@ -307,7 +305,7 @@ async fn rustfs_deletes_allocations(
     // Checked after each call: the first must finish the job, and a retried cleanup that runs
     // again after the bucket is gone must succeed.
     for attempt in 1..=2 {
-        adapter.delete_allocation(context, env, deleted).await?;
+        adapter.delete_allocation(context, deleted).await?;
         let deleted_bucket = client.head_bucket().bucket(deleted).send().await;
         let kept_objects = client
             .list_objects_v2()
@@ -374,9 +372,7 @@ async fn postgres_contract(
                 .map(|row| row.is_some())
         };
         for attempt in 1..=attempts {
-            adapter
-                .delete_allocation(&context, &context.env, database)
-                .await?;
+            adapter.delete_allocation(&context, database).await?;
             ensure!(
                 !exists(database).await?,
                 "{database} survived cleanup {attempt}"
@@ -406,7 +402,7 @@ async fn real_mysql_deletes_allocations(
         let pool = MySqlPool::connect(&adapter.resource_env(&context)?["url"]).await?;
         let mut database = Database::open(paths)?;
         adapter
-            .reconcile_allocations(paths, &mut database, &context, &context.env, &[])
+            .reconcile_allocations(paths, &mut database, &context, &[])
             .await?;
         sqlx::query("SELECT 1 FROM mysql.time_zone_name LIMIT 1")
             .fetch_one(&pool)
@@ -423,7 +419,7 @@ async fn real_mysql_deletes_allocations(
             .await?;
         let (create, drop) = tokio::join!(
             sql::create_database_if_missing(SqlEngine::Mysql, port, deleted),
-            adapter.delete_allocation(&context, &context.env, deleted),
+            adapter.delete_allocation(&context, deleted),
         );
         for (operation, held) in [("create", create), ("drop", drop)] {
             // ER_LOCK_WAIT_TIMEOUT: the held lock, not some other server error, stopped it.
@@ -437,9 +433,7 @@ async fn real_mysql_deletes_allocations(
             );
         }
         transaction.rollback().await?;
-        adapter
-            .delete_allocation(&context, &context.env, deleted)
-            .await?;
+        adapter.delete_allocation(&context, deleted).await?;
         let remaining =
             sqlx::query("SELECT 1 FROM information_schema.schemata WHERE schema_name = ?")
                 .bind(deleted)

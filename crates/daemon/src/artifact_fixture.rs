@@ -10,7 +10,7 @@ use flate2::write::GzEncoder;
 use rustix::fs::{Mode, fchmod};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use state::{PvPaths, fs};
+use state::{Database, PvPaths, fs};
 use tar::Builder;
 
 pub(crate) struct TestArtifact {
@@ -95,4 +95,11 @@ pub(crate) fn manifest_artifact(
         "size": size,
         "published_at": "2026-06-08T00:00:00Z",
     })
+}
+
+pub(crate) fn seed_mailpit_ports(database: &mut Database, track: &str) -> Result<[u16; 2]> {
+    Ok([
+        pv_fake::seed_resource_port(database, "mailpit", track, "smtp")?,
+        pv_fake::seed_resource_port(database, "mailpit", track, "dashboard")?,
+    ])
 }

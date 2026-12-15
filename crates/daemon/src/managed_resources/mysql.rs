@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
 use std::io;
 
+use async_trait::async_trait;
 use camino::Utf8Path;
 use sqlx::MySqlConnection;
 use state::{Database, EnvContextValues, PvPaths, ResourceAllocationRecord};
@@ -15,7 +15,6 @@ use tokio::sync::Mutex;
 #[cfg(test)]
 use super::RuntimeCatalog;
 use super::{
-    ManagedResourceAllocationFuture, ManagedResourcePortSpec, ManagedResourcePreparationFuture,
     ManagedResourceReadiness, ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext,
     RESOURCE_HOST, sql,
 };
@@ -25,15 +24,10 @@ pub(crate) const RESOURCE_NAME: &str = "mysql";
 const ZONEINFO: &str = "/usr/share/zoneinfo";
 const TIME_ZONE_QUERY: &str = "SELECT 1 FROM mysql.time_zone_name LIMIT 1";
 const MYSQL_PORT_NAME: &str = "mysql";
-const PORTS: &[ManagedResourcePortSpec] = &[ManagedResourcePortSpec {
-    name: MYSQL_PORT_NAME,
-    preferred_port: 3306,
-}];
-
 #[derive(Clone, Debug)]
 pub(crate) struct MysqlRuntimeAdapter {
     admin: MysqlAdmin,
-    ports: &'static [ManagedResourcePortSpec],
+    ports: [(&'static str, u16); 1],
 }
 
 #[derive(Clone, Debug)]
@@ -53,25 +47,20 @@ impl MysqlRuntimeAdapter {
     pub(crate) fn new() -> Self {
         Self {
             admin: MysqlAdmin::Production,
-            ports: PORTS,
+            ports: [(MYSQL_PORT_NAME, 3306)],
         }
     }
 
     #[cfg(test)]
     pub(crate) fn with_recording_admin(admin: RecordingMysqlAdmin) -> Result<Self, DaemonError> {
-        let preferred_port = available_test_port()?;
-        let ports = Box::leak(Box::new([ManagedResourcePortSpec {
-            name: MYSQL_PORT_NAME,
-            preferred_port,
-        }]));
-
         Ok(Self {
             admin: MysqlAdmin::Recording(admin),
-            ports,
+            ports: [(MYSQL_PORT_NAME, pv_fake::port().map_err(io::Error::other)?)],
         })
     }
 }
 
+#[async_trait]
 impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
     fn resource_name(&self) -> &'static str {
         RESOURCE_NAME
@@ -81,29 +70,27 @@ impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
         resources::mysql_adapter().map_err(Into::into)
     }
 
-    fn port_specs(&self) -> &'static [ManagedResourcePortSpec] {
-        self.ports
+    fn port_specs(&self) -> &[(&str, u16)] {
+        &self.ports
     }
 
-    fn prepare_runtime<'a>(
-        &'a self,
-        _paths: &'a PvPaths,
-        context: &'a ManagedResourceRuntimeContext,
-    ) -> ManagedResourcePreparationFuture<'a> {
-        Box::pin(async move {
-            let executable = self
-                .artifact_adapter()?
-                .executable_path(&context.artifact_path);
-            let data_dir = context.data_dir.clone();
-            let artifact_path = context.artifact_path.clone();
+    async fn prepare_runtime(
+        &self,
+        _paths: &PvPaths,
+        context: &ManagedResourceRuntimeContext,
+    ) -> Result<(), DaemonError> {
+        let executable = self
+            .artifact_adapter()?
+            .executable_path(&context.artifact_path);
+        let data_dir = context.data_dir.clone();
+        let artifact_path = context.artifact_path.clone();
 
-            tokio::task::spawn_blocking(move || {
-                initialize_data_dir_if_missing(&executable, &data_dir, &artifact_path)
-            })
-            .await??;
-
-            Ok(())
+        tokio::task::spawn_blocking(move || {
+            initialize_data_dir_if_missing(&executable, &data_dir, &artifact_path)
         })
+        .await??;
+
+        Ok(())
     }
 
     fn build_process_spec(
@@ -112,7 +99,7 @@ impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
         context: &ManagedResourceRuntimeContext,
     ) -> Result<ProcessSpec, DaemonError> {
         let adapter = self.artifact_adapter()?;
-        let mysql_port = required_mysql_port(context)?;
+        let mysql_port = context.required_port(MYSQL_PORT_NAME)?;
         let run_dir = paths.run().join("resources");
         let socket_path = run_dir.join(format!("mysql-{}.sock", context.track));
         let init_file_path = run_dir.join(format!("mysql-{}.init.sql", context.track));
@@ -136,10 +123,11 @@ impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
         )?;
         state::fs::write_sensitive_file(&config_path, &serde_json::to_string_pretty(&config)?)?;
 
-        Ok(ProcessSpec {
-            name: format!("{}-{}", context.resource_name, context.track),
-            command: adapter.executable_path(&context.artifact_path),
-            arguments: vec![
+        Ok(context.process_spec(
+            paths,
+            &adapter,
+            config_path,
+            vec![
                 "--no-defaults".to_string(),
                 "--datadir".to_string(),
                 context.data_dir.to_string(),
@@ -156,14 +144,7 @@ impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
                 "--init-file".to_string(),
                 init_file_path.to_string(),
             ],
-            private_environment: BTreeMap::new(),
-            config_path,
-            config_fingerprint: None,
-            log_path: paths.resource_log(&context.resource_name, &context.track),
-            metadata_path: paths.resource_runtime_metadata(&context.resource_name, &context.track),
-            resource_name: context.resource_name.clone(),
-            track: context.track.clone(),
-        })
+        ))
     }
 
     fn readiness(
@@ -171,7 +152,7 @@ impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
         context: &ManagedResourceRuntimeContext,
     ) -> Result<ManagedResourceReadiness, DaemonError> {
         let admin = self.admin.clone();
-        let port = required_mysql_port(context)?;
+        let port = context.required_port(MYSQL_PORT_NAME)?;
 
         Ok(ManagedResourceReadiness::async_check(
             "mysql-admin",
@@ -189,60 +170,50 @@ impl ManagedResourceRuntimeAdapter for MysqlRuntimeAdapter {
     ) -> Result<EnvContextValues, DaemonError> {
         Ok(sql::sql_env(
             sql::SqlEngine::Mysql,
-            required_mysql_port(context)?,
+            context.required_port(MYSQL_PORT_NAME)?,
             None,
         ))
     }
 
-    fn reconcile_allocations<'a>(
-        &'a self,
-        paths: &'a PvPaths,
-        database: &'a mut Database,
-        context: &'a ManagedResourceRuntimeContext,
-        _resource_env: &'a EnvContextValues,
-        allocations: &'a [ResourceAllocationRecord],
-    ) -> ManagedResourceAllocationFuture<'a> {
-        Box::pin(async move {
-            let port = required_mysql_port(context)?;
+    async fn reconcile_allocations(
+        &self,
+        paths: &PvPaths,
+        database: &mut Database,
+        context: &ManagedResourceRuntimeContext,
+        allocations: &[ResourceAllocationRecord],
+    ) -> Result<(), DaemonError> {
+        let port = context.required_port(MYSQL_PORT_NAME)?;
 
-            // Reconciliation covers existing data directories and keeps health scans read-only.
-            // Named zones are optional: a host without zone data, such as a minimal Linux
-            // install, must still get its databases.
-            if let Err(error) = self
-                .admin
-                .ensure_time_zones(port, &context.artifact_path)
-                .await
-            {
-                structured_log::mysql_time_zones_not_loaded(
-                    paths,
-                    &context.track,
-                    &error.to_string(),
-                );
-            }
+        // Reconciliation covers existing data directories and keeps health scans read-only.
+        // Named zones are optional: a host without zone data, such as a minimal Linux
+        // install, must still get its databases.
+        if let Err(error) = self
+            .admin
+            .ensure_time_zones(port, &context.artifact_path)
+            .await
+        {
+            structured_log::mysql_time_zones_not_loaded(paths, &context.track, &error.to_string());
+        }
 
-            for allocation in allocations {
-                self.admin
-                    .ensure_database_allocation(database, allocation, port)
-                    .await?;
-            }
+        for allocation in allocations {
+            self.admin
+                .ensure_database_allocation(database, allocation, port)
+                .await?;
+        }
 
-            Ok(())
-        })
+        Ok(())
     }
 
-    fn delete_allocation<'a>(
-        &'a self,
-        context: &'a ManagedResourceRuntimeContext,
-        _resource_env: &'a EnvContextValues,
-        generated_name: &'a str,
-    ) -> ManagedResourceAllocationFuture<'a> {
-        Box::pin(async move {
-            let port = required_mysql_port(context)?;
+    async fn delete_allocation(
+        &self,
+        context: &ManagedResourceRuntimeContext,
+        generated_name: &str,
+    ) -> Result<(), DaemonError> {
+        let port = context.required_port(MYSQL_PORT_NAME)?;
 
-            self.admin
-                .drop_database_if_exists(port, generated_name)
-                .await
-        })
+        self.admin
+            .drop_database_if_exists(port, generated_name)
+            .await
     }
 }
 
@@ -355,21 +326,6 @@ pub(crate) fn mysql_runtime_catalog_with_recording_admin(
 ) -> Result<RuntimeCatalog, DaemonError> {
     Ok(RuntimeCatalog::for_manifest(manifest_url)?
         .with_adapter(MysqlRuntimeAdapter::with_recording_admin(admin)?))
-}
-
-#[cfg(test)]
-fn available_test_port() -> Result<u16, DaemonError> {
-    Ok(pv_fake::port().map_err(io::Error::other)?)
-}
-
-fn required_mysql_port(context: &ManagedResourceRuntimeContext) -> Result<u16, DaemonError> {
-    context.ports.get(MYSQL_PORT_NAME).copied().ok_or_else(|| {
-        DaemonError::ManagedResourcePortMissing {
-            resource: context.resource_name.clone(),
-            track: context.track.clone(),
-            port: MYSQL_PORT_NAME.to_string(),
-        }
-    })
 }
 
 trait TimeZoneTables {

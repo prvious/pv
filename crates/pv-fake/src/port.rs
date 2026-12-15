@@ -57,6 +57,22 @@ pub fn seed_dns_port(paths: &PvPaths) -> Result<u16> {
     Ok(assignment.port)
 }
 
+/// Assigns a port from the test pool unless this resource already has one.
+pub fn seed_resource_port(
+    database: &mut Database,
+    name: &str,
+    track: &str,
+    port_name: &str,
+) -> Result<u16> {
+    let port = port()?;
+    let assignment = database.assign_port(
+        PortRequest::resource_port(name, track, port_name, port, port, port),
+        |_| true,
+    )?;
+
+    Ok(assignment.port)
+}
+
 /// The blocks one process claims from a directory of lock files.
 #[expect(
     clippy::disallowed_types,
