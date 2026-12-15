@@ -511,14 +511,11 @@ fn enqueue_foreground_reconciliation_job(
     Ok(result)
 }
 
-async fn wait_for_foreground_turn<Stream>(
+async fn wait_for_foreground_turn<Stream: AsyncWrite + Unpin>(
     queued: QueuedReconciliation,
     transport: &mut DaemonTransport<Stream>,
     mut stream_is_open: bool,
-) -> (RunningReconciliation, bool)
-where
-    Stream: AsyncWrite + Unpin,
-{
+) -> (RunningReconciliation, bool) {
     let job_id = queued.job_id().to_string();
     let wait_for_turn = queued.wait_for_turn();
     tokio::pin!(wait_for_turn);
@@ -687,7 +684,6 @@ async fn stream_progress<'a, Stream: AsyncWrite + Unpin, Output>(
     let heartbeat = clock::sleep(&FOREGROUND_JOB_HEARTBEAT_INTERVAL);
     tokio::pin!(heartbeat);
     tokio::pin!(completion);
-    let mut events_open = true;
     let mut phases_open = true;
     let mut next_phase = 0;
 
@@ -700,13 +696,7 @@ async fn stream_progress<'a, Stream: AsyncWrite + Unpin, Output>(
                 continue;
             }
             result = &mut completion => break result,
-            event = events.recv(), if events_open => {
-                let Some(event) = event else {
-                    events_open = false;
-                    continue;
-                };
-                event
-            }
+            Some(event) = events.recv() => event,
             _ = &mut heartbeat => {
                 heartbeat.set(clock::sleep(&FOREGROUND_JOB_HEARTBEAT_INTERVAL));
                 ForegroundJobEvent::Heartbeat
@@ -753,15 +743,12 @@ async fn stream_progress<'a, Stream: AsyncWrite + Unpin, Output>(
     (result, Some(transport))
 }
 
-async fn write_pending_phases<Stream>(
+async fn write_pending_phases<Stream: AsyncWrite + Unpin>(
     transport: &mut DaemonTransport<Stream>,
     job_id: &str,
     phases: &mut watch::Receiver<Vec<ReconciliationPhase>>,
     next_phase: &mut usize,
-) -> bool
-where
-    Stream: AsyncWrite + Unpin,
-{
+) -> bool {
     let pending = {
         let phases = phases.borrow_and_update();
         phases.get(*next_phase..).unwrap_or_default().to_vec()
@@ -781,19 +768,12 @@ where
     true
 }
 
-async fn write_foreground_event<Stream>(
+async fn write_foreground_event<Stream: AsyncWrite + Unpin>(
     transport: &mut DaemonTransport<Stream>,
     event: &impl serde::Serialize,
-) -> Result<()>
-where
-    Stream: AsyncWrite + Unpin,
-{
-    match clock::timeout(
-        &FOREGROUND_JOB_STREAM_WRITE_TIMEOUT,
-        write_line(transport, event),
-    )
-    .await
-    {
+) -> Result<()> {
+    let write = write_line(transport, event);
+    match clock::timeout(&FOREGROUND_JOB_STREAM_WRITE_TIMEOUT, write).await {
         Ok(result) => result.map_err(DaemonError::from),
         Err(_error) => Err(DaemonError::Io(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -1696,6 +1676,7 @@ pub(crate) fn record_background_reconciliation_error(
 #[cfg(test)]
 pub(crate) mod tests {
     use pv_fs::set_mode;
+    use std::assert_matches;
     use std::collections::{BTreeMap, BTreeSet};
     use std::io;
     use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -1821,8 +1802,9 @@ pub(crate) mod tests {
             .map(|job| job.status)
             .collect::<Vec<_>>();
         let project_status = env_status(&database, &project)?;
-        assert!(
-            matches!(result, Err(DaemonError::Config(ConfigError::Parse { .. }))),
+        assert_matches!(
+            result,
+            Err(DaemonError::Config(ConfigError::Parse { .. })),
             "unexpected Project failure: {result:?}"
         );
         assert_debug_snapshot!((worker_recovered, project_status, job_statuses), @r"
@@ -1864,12 +1846,12 @@ pub(crate) mod tests {
         let Err(DaemonError::SystemReconciliationFailures { failures }) = result else {
             anyhow::bail!("expected Project and Gateway failures, got {result:?}");
         };
-        assert!(
-            matches!(failures.as_slice(), [
-            DaemonError::Config(ConfigError::Parse { .. }),
-            DaemonError::UnexpectedProtocolResponse { reason },
-        ] if reason == "FrankenPHP is not installed for PHP track `8.4`"),
-            "unexpected failures: {failures:?}"
+        assert_matches!(
+            failures.as_slice(),
+            [
+                DaemonError::Config(ConfigError::Parse { .. }),
+                DaemonError::UnexpectedProtocolResponse { reason },
+            ] if reason == "FrankenPHP is not installed for PHP track `8.4`"
         );
         caddy_guard.cleanup().await
     }
@@ -1981,10 +1963,10 @@ pub(crate) mod tests {
                 supervisor::subject_runtime_is_live(&paths, &metadata)?,
                 !stopped
             );
-            assert!(matches!(
+            assert_matches!(
                 reconcile_project_gateway_runtimes(&paths, &listeners, &target.id, &log).await?,
                 ProjectGatewayOutcome::PromoteSystem
-            ));
+            );
             assert_eq!(database.runtime_observed_states()?, failed);
         }
         runtimes.cleanup().await
@@ -2122,19 +2104,14 @@ pub(crate) mod tests {
                     anyhow::bail!("expected failure recording error, got {error:?}");
                 };
                 assert!(projects[..2].iter().any(|project| project.id == project_id));
-                assert!(matches!(
-                    *reconciliation,
-                    DaemonError::ReadinessTimedOut { .. }
-                ));
-                assert!(
-                    matches!(*recording, DaemonError::State(StateError::Sqlite(SqliteError::SqliteFailure(_, Some(ref message)))) if message == "fixture rejected Project failure observation"),
-                    "{recording:?}"
+                assert_matches!(*reconciliation, DaemonError::ReadinessTimedOut { .. });
+                assert_matches!(
+                    *recording,
+                    DaemonError::State(StateError::Sqlite(SqliteError::SqliteFailure(_, Some(message))))
+                        if message == "fixture rejected Project failure observation"
                 );
             } else {
-                assert!(
-                    matches!(error, DaemonError::ReadinessTimedOut { .. }),
-                    "{error:?}"
-                );
+                assert_matches!(error, DaemonError::ReadinessTimedOut { .. });
                 for project in &projects[..2] {
                     let observed = database.project_env_observed_state(&project.id)?.unwrap();
                     assert_eq!(observed.status, ProjectEnvObservedStatus::Failed);
@@ -2193,15 +2170,24 @@ pub(crate) mod tests {
             acme.id, beta.id, beta.id,
         ))?;
         let (job, result) = run().await?;
-        let error = result.unwrap_err();
-        assert!(
-            matches!(&error,
-                DaemonError::ProjectEnvFailureRecordingFailed { project_id, reconciliation, recording }
-                if project_id == &beta.id
-                    && matches!(reconciliation.as_ref(), DaemonError::State(StateError::Sqlite(SqliteError::InvalidColumnType(1, column, _))) if column == "path")
-                    && matches!(recording.as_ref(), DaemonError::State(StateError::Sqlite(error)) if error.to_string() == "fixture rejected Project lookup failure observation")
-            ),
-            "{error:?}"
+        let Err(DaemonError::ProjectEnvFailureRecordingFailed {
+            project_id,
+            reconciliation,
+            recording,
+        }) = result
+        else {
+            anyhow::bail!("expected failure recording error, got {result:?}");
+        };
+        assert_eq!(project_id, beta.id);
+        assert_matches!(
+            *reconciliation,
+            DaemonError::State(StateError::Sqlite(SqliteError::InvalidColumnType(1, column, _)))
+                if column == "path"
+        );
+        assert_matches!(
+            *recording,
+            DaemonError::State(StateError::Sqlite(error))
+                if error.to_string() == "fixture rejected Project lookup failure observation"
         );
         let covered: i64 = connection.query_row(
             "SELECT COUNT(*) FROM job_diagnostic_outcomes WHERE job_id = ?1 AND outcome = 'success'",
@@ -2925,10 +2911,11 @@ pub(crate) mod tests {
         state::fs::remove_file(&paths.resources().join("caddy/2/current"))?;
         let catalog = RuntimeCatalog::without_adapters()?;
 
-        let result = reconciliation(&paths, &catalog, "test_job", "system").verify_resources(None);
-
-        assert!(
-            matches!(result, Err(DaemonError::ManagedResourceCommand(ManagedResourceCommandError::Resources(ResourcesError::InvalidArtifactLayout { resource, .. }))) if resource == "caddy")
+        assert_matches!(
+            reconciliation(&paths, &catalog, "test_job", "system").verify_resources(None),
+            Err(DaemonError::ManagedResourceCommand(ManagedResourceCommandError::Resources(
+                ResourcesError::InvalidArtifactLayout { resource, .. }
+            ))) if resource == "caddy"
         );
         assert!(!paths.resources().join("caddy/2/current").exists());
         Ok(())
@@ -2974,18 +2961,15 @@ pub(crate) mod tests {
                 let DaemonError::SystemReconciliationFailures { failures } = error else {
                     anyhow::bail!("expected both cleanup and Gateway errors: {error}");
                 };
-                assert!(matches!(
+                assert_matches!(
                     failures.as_slice(),
                     [
                         DaemonError::CorruptMonitorRecord { .. },
                         DaemonError::UnexpectedProtocolResponse { .. }
                     ]
-                ));
-            } else {
-                assert!(
-                    matches!(error, DaemonError::CorruptMonitorRecord { .. }),
-                    "{error:?}"
                 );
+            } else {
+                assert_matches!(error, DaemonError::CorruptMonitorRecord { .. });
             }
             let database = Database::open(&paths)?;
             let project = database.require_project(&linked.id)?;
@@ -3290,15 +3274,13 @@ pub(crate) mod tests {
         let Err(DaemonError::ProjectResourceInstallation { source }) = staged else {
             anyhow::bail!("staged apply must refuse a missing artifact, got {staged:?}");
         };
-        assert!(
-            matches!(
-                source.as_ref(),
-                DaemonError::ManagedResourceArtifactMissing {
-                    resource,
-                    track,
-                } if resource == "mailpit" && track == MAILPIT_TEST_TRACK
-            ),
-            "staged apply must retain the missing-artifact cause, got {source:?}"
+        assert_matches!(
+            source.as_ref(),
+            DaemonError::ManagedResourceArtifactMissing {
+                resource,
+                track,
+            } if resource == "mailpit" && track == MAILPIT_TEST_TRACK,
+            "staged apply must retain the missing-artifact cause"
         );
         assert!(
             !paths
@@ -3730,15 +3712,17 @@ pub(crate) mod tests {
         })
     }
 
+    type JobStream = DaemonTransport<DuplexStream>;
+
     struct StreamingJob {
-        events: Sender<ForegroundJobEvent>,
         phases: watch::Sender<Vec<ReconciliationPhase>>,
         finish: oneshot::Sender<()>,
-        task: JoinHandle<anyhow::Result<Option<DaemonTransport<DuplexStream>>>>,
+        task: JoinHandle<anyhow::Result<Option<JobStream>>>,
     }
 
     impl StreamingJob {
-        fn start(server: DuplexStream) -> Self {
+        fn start(capacity: usize) -> (JobStream, Sender<ForegroundJobEvent>, Self) {
+            let (client, server) = duplex(capacity);
             let (events, event_receiver) = channel(FOREGROUND_JOB_PROGRESS_BUFFER);
             let (phases, phase_receiver) = watch::channel(Vec::new());
             let (finish, finish_receiver) = oneshot::channel();
@@ -3756,19 +3740,22 @@ pub(crate) mod tests {
                 result?;
                 Ok(subscriber.is_some().then_some(writer))
             });
-            Self {
+            (
+                protocol::transport(client),
                 events,
-                phases,
-                finish,
-                task,
-            }
+                Self {
+                    phases,
+                    finish,
+                    task,
+                },
+            )
         }
 
         fn phase(&self, phase: ReconciliationPhase) {
             self.phases.send_modify(|phases| phases.push(phase));
         }
 
-        async fn complete(mut self) -> anyhow::Result<Option<DaemonTransport<DuplexStream>>> {
+        async fn complete(mut self) -> anyhow::Result<Option<JobStream>> {
             self.finish.send(()).expect("completion task dropped");
             let outcome = real::timeout(Duration::from_millis(300), &mut self.task).await;
             if outcome.is_err() {
@@ -3781,9 +3768,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn streamed_job_writes_ordered_phases_downloads_and_heartbeats() -> anyhow::Result<()> {
         let clock = clock::install_fake_for_test();
-        let (client, server) = duplex(1024);
-        let job = StreamingJob::start(server);
-        let mut reader = protocol::transport(client);
+        let (mut reader, events, job) = StreamingJob::start(1024);
 
         for (phase, message) in [
             (ReconciliationPhase::DemandDiscovery, "demand_discovery"),
@@ -3795,7 +3780,7 @@ pub(crate) mod tests {
                 json!({"type":"progress","job_id":"job_1","message":message})
             );
         }
-        job.events.send(download_progress_event(42, 100)).await?;
+        events.send(download_progress_event(42, 100)).await?;
         assert_eq!(
             next_event(&mut reader).await?,
             json!({
@@ -3803,6 +3788,7 @@ pub(crate) mod tests {
                 "artifact_version":"8.8.1-pv1","downloaded_bytes":42,"total_bytes":100,
             })
         );
+        drop(events);
         clock
             .advance_when_waiting(&FOREGROUND_JOB_HEARTBEAT_INTERVAL)
             .await?;
@@ -3816,8 +3802,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn streamed_job_flushes_batched_phases_before_completion() -> anyhow::Result<()> {
-        let (client, server) = duplex(1024);
-        let job = StreamingJob::start(server);
+        let (mut reader, _events, job) = StreamingJob::start(1024);
         // Queue the batch and signal completion before yielding to the writer.
         job.phases.send_modify(|phases| {
             phases.extend([
@@ -3828,7 +3813,6 @@ pub(crate) mod tests {
         });
         assert!(job.complete().await?.is_some());
 
-        let mut reader = protocol::transport(client);
         for message in ["demand_discovery", "resources", "finalization"] {
             assert_eq!(
                 next_event(&mut reader).await?,
@@ -3841,15 +3825,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn download_progress_flood_does_not_hide_phase() -> anyhow::Result<()> {
-        let (client, server) = duplex(8192);
-        let job = StreamingJob::start(server);
+        let (mut reader, events, job) = StreamingJob::start(8192);
         let total_bytes = u64::try_from(FOREGROUND_JOB_PROGRESS_BUFFER)?;
         for downloaded in 0..total_bytes {
-            job.events
-                .try_send(download_progress_event(downloaded, total_bytes))?;
+            events.try_send(download_progress_event(downloaded, total_bytes))?;
         }
         job.phase(ReconciliationPhase::Install);
-        let mut reader = protocol::transport(client);
         for _ in 0..=FOREGROUND_JOB_PROGRESS_BUFFER {
             let event = next_event(&mut reader).await?;
             if event["type"] == "progress" {
@@ -3873,12 +3854,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn streamed_job_completion_wins_when_heartbeat_write_blocks() -> anyhow::Result<()> {
         let clock = clock::install_fake_for_test();
-        let (mut client, server) = duplex(1);
-        let job = StreamingJob::start(server);
+        let (mut reader, _events, job) = StreamingJob::start(1);
         clock
             .advance_when_waiting(&FOREGROUND_JOB_HEARTBEAT_INTERVAL)
             .await?;
-        wait_for_blocked_write(&mut client).await?;
+        wait_for_blocked_write(reader.get_mut()).await?;
         assert!(job.complete().await?.is_some());
         Ok(())
     }
@@ -3886,10 +3866,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn streamed_job_completion_wins_when_download_progress_write_blocks() -> anyhow::Result<()>
     {
-        let (mut client, server) = duplex(1);
-        let job = StreamingJob::start(server);
-        job.events.send(download_progress_event(42, 100)).await?;
-        wait_for_blocked_write(&mut client).await?;
+        let (mut reader, events, job) = StreamingJob::start(1);
+        events.send(download_progress_event(42, 100)).await?;
+        wait_for_blocked_write(reader.get_mut()).await?;
         job.phase(ReconciliationPhase::Install);
         assert!(job.complete().await?.is_some());
         Ok(())
@@ -3897,10 +3876,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn slow_phase_subscriber_does_not_cancel_completion() -> anyhow::Result<()> {
-        let (mut client, server) = duplex(1);
-        let job = StreamingJob::start(server);
+        let (mut reader, _events, job) = StreamingJob::start(1);
         job.phase(ReconciliationPhase::Resources);
-        wait_for_blocked_write(&mut client).await?;
+        wait_for_blocked_write(reader.get_mut()).await?;
         assert!(job.complete().await?.is_some());
         Ok(())
     }
@@ -3908,8 +3886,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn stalled_phase_progress_does_not_close_job_stream() -> anyhow::Result<()> {
         let clock = clock::install_fake_for_test();
-        let (client, server) = duplex(1);
-        let job = StreamingJob::start(server);
+        let (mut reader, _events, job) = StreamingJob::start(1);
         job.phase(ReconciliationPhase::Install);
         clock
             .advance_when_waiting(&FOREGROUND_JOB_STREAM_WRITE_TIMEOUT)
@@ -3921,7 +3898,6 @@ pub(crate) mod tests {
 
         // A real framed write keeps its unsent bytes. Once the subscriber reads
         // again it must see the intact phase followed by the terminal event.
-        let mut reader = protocol::transport(client);
         let send =
             async move { write_job_result(&mut writer, "job_1", Ok("job done".to_string())).await };
         let receive = async {
@@ -3943,12 +3919,11 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn streamed_job_ignores_download_progress_write_errors() -> anyhow::Result<()> {
-        let (client, server) = duplex(1);
-        let job = StreamingJob::start(server);
-        drop(client);
-        job.events.send(download_progress_event(42, 100)).await?;
+        let (reader, events, job) = StreamingJob::start(1);
+        drop(reader);
+        events.send(download_progress_event(42, 100)).await?;
         // Only the failed write can close the receiver before completion.
-        real::timeout(Duration::from_secs(1), job.events.closed()).await?;
+        real::timeout(Duration::from_secs(1), events.closed()).await?;
         assert!(job.complete().await?.is_none());
         Ok(())
     }
@@ -4212,10 +4187,10 @@ pub(crate) mod tests {
         let running = queue_system(&queue)?.wait_for_turn().await;
         let (project_id, waiting) = queue_background_project(&queue, tempdir.path())?;
         let update_lock = UpdateLock::acquire(&paths)?;
-        assert!(matches!(
+        assert_matches!(
             JobsLock::acquire(&paths),
             Err(StateError::CoordinationLockHeld { path }) if path == paths.jobs_lock()
-        ));
+        );
         drop(update_lock);
 
         let scope = ReconciliationScope::project(project_id)?;
@@ -4268,11 +4243,8 @@ pub(crate) mod tests {
                     clock
                         .advance_when_waiting(&FOREGROUND_JOB_HEARTBEAT_INTERVAL)
                         .await?;
-                    let line = real::timeout(Duration::from_secs(1), reader.next())
-                        .await?
-                        .unwrap()?;
                     assert_eq!(
-                        serde_json::from_str::<serde_json::Value>(&line)?,
+                        next_event(&mut reader).await?,
                         json!({
                             "type":"log", "job_id": id, "message": "Waiting for the reconciliation slot",
                         })
@@ -4367,16 +4339,10 @@ pub(crate) mod tests {
             .await
         };
         let result = disconnected(ReconciliationScope::resource("caddy", "2")?).await;
-        assert!(
-            matches!(result, Err(DaemonError::Protocol(_))),
-            "{result:?}"
-        );
+        assert_matches!(result, Err(DaemonError::Protocol(_)));
         let project = link_named_project(&paths, tempdir.path(), "project", "php: [\n")?;
         let result = disconnected(ReconciliationScope::project(project.id)?).await;
-        assert!(
-            matches!(result, Err(DaemonError::Config(ConfigError::Parse { .. }))),
-            "{result:?}"
-        );
+        assert_matches!(result, Err(DaemonError::Config(ConfigError::Parse { .. })));
         Ok(())
     }
 
@@ -4646,11 +4612,11 @@ pub(crate) mod tests {
         let DaemonError::ProjectResourceInstallation { source } = source.as_ref() else {
             panic!("expected project installation failure: {source}");
         };
-        assert!(matches!(
+        assert_matches!(
             source.as_ref(),
             DaemonError::ManagedResourceArtifactMissing { resource: name, track: missing }
                 if name == resource && missing == track
-        ));
+        );
         error.to_string()
     }
 

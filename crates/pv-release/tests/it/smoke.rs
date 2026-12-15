@@ -19,6 +19,7 @@ use pv_release::smoke::{SMOKE_HOOK_TIMEOUT, run_smoke_hook};
 use resources::TargetPlatform;
 use resources::testing::{TarEntry, write_php_extensions};
 use serde_json::Value;
+use std::assert_matches;
 use std::collections::BTreeMap;
 use std::process::{Command, Output};
 
@@ -31,13 +32,10 @@ fn smoke_hook_reports_success_and_failure() -> Result<()> {
     write_executable(&failure, "#!/bin/sh\nexit 42\n")?;
 
     run_smoke_hook(&success, tempdir.path())?;
-    let result = run_smoke_hook(&failure, tempdir.path());
-    assert!(
-        matches!(&result,
-            Err(ReleaseError::SmokeHookFailed {hook,status})
-                if hook == failure.as_str() && status == "exit status: 42"
-        ),
-        "{result:?}"
+    assert_matches!(
+        run_smoke_hook(&failure, tempdir.path()),
+        Err(ReleaseError::SmokeHookFailed { hook, status })
+            if hook == failure.as_str() && status == "exit status: 42"
     );
     Ok(())
 }
@@ -57,14 +55,10 @@ done
     let clock = clock::install_fake_for_test();
     clock.advance_when_waiting_in_background(&SMOKE_HOOK_TIMEOUT);
 
-    let result = run_smoke_hook(&hook, tempdir.path());
-
-    assert!(
-        matches!(&result,
-            Err(ReleaseError::SmokeHookTimedOut {hook:path,timeout})
-                if path == hook.as_str() && timeout == "120s"
-        ),
-        "{result:?}"
+    assert_matches!(
+        run_smoke_hook(&hook, tempdir.path()),
+        Err(ReleaseError::SmokeHookTimedOut { hook: path, timeout })
+            if path == hook.as_str() && timeout == "120s"
     );
     Ok(())
 }

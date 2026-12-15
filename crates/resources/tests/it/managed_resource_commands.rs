@@ -1,3 +1,4 @@
+use std::assert_matches;
 use std::io::ErrorKind;
 
 use anyhow::{Context, Result, bail};
@@ -45,15 +46,15 @@ fn managed_resource_commands_install_redis_when_php_has_an_unknown_load_kind() -
     assert_eq!(installed.artifact_version().as_str(), "7.2.5-pv1");
 
     let parsed = ArtifactManifest::parse(&manifest)?;
-    assert!(matches!(
+    assert_matches!(
         parsed.select_latest(&ResourceName::new("php")?, &TrackName::new("8.4")?, target),
         Err(ResourcesError::NoInstallableArtifact { .. })
-    ));
+    );
     assert_debug_snapshot!(parsed.warnings());
-    assert!(matches!(
+    assert_matches!(
         ArtifactManifest::parse_strict(&manifest),
         Err(ResourcesError::InvalidManifest { .. })
-    ));
+    );
 
     Ok(())
 }
@@ -205,12 +206,12 @@ fn failed_prefetched_install_does_not_record_desired_state() -> Result<()> {
         .install(plan, &NoDownloadProgress)
         .map_err(|failures| *single_failure(failures));
 
-    assert!(matches!(
+    assert_matches!(
         result,
         Err(ManagedResourceCommandError::Resources(
             ResourcesError::InvalidArtifactLayout { .. }
         ))
-    ));
+    );
     assert!(
         Database::open(&paths)?
             .managed_resource_tracks()?
@@ -246,14 +247,12 @@ fn managed_resource_commands_install_rolls_back_artifact_when_installed_state_wr
     )?;
     drop(database);
 
-    let result = commands.install(&adapter, TrackSelector::Latest, &client);
-
-    assert!(matches!(
-        result,
+    assert_matches!(
+        commands.install(&adapter, TrackSelector::Latest, &client),
         Err(ManagedResourceCommandError::State(
             state::StateError::Sqlite(_)
         ))
-    ));
+    );
     assert!(!release_exists(&paths, "2", &artifact)?);
     assert_eq!(symlink_target(&current_path(&paths, "caddy", "2"))?, None);
 
@@ -627,10 +626,10 @@ fn managed_resource_commands_skip_artifacts_that_require_newer_pv() -> Result<()
 
     let blocked_manifest = manifest(vec![&redis_new, &redis_latest]);
     let fallback_manifest = manifest(vec![&redis_old, &redis_new, &redis_latest]);
-    assert!(matches!(
+    assert_matches!(
         ArtifactManifest::parse_strict(&blocked_manifest),
         Err(ResourcesError::InvalidManifest { .. })
-    ));
+    );
     let client = ScriptedClient::default()
         .with_text(&blocked_manifest)
         .with_text(&blocked_manifest)
@@ -643,10 +642,7 @@ fn managed_resource_commands_skip_artifacts_that_require_newer_pv() -> Result<()
     let Err(ManagedResourceCommandError::Resources(error)) = blocked else {
         bail!("expected a resource version error, got {blocked:?}");
     };
-    assert!(matches!(
-        error,
-        ResourcesError::ArtifactRequiresNewerPv { .. }
-    ));
+    assert_matches!(error, ResourcesError::ArtifactRequiresNewerPv { .. });
     assert_eq!(error.to_string(), "needs PV 998.0.0; run `pv update`");
 
     let mailpit_install = commands.install(&mailpit, TrackSelector::Latest, &client)?;

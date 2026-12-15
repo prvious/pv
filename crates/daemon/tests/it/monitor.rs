@@ -3,6 +3,7 @@
 //! Each monitor watches this test process's lifeline, so a test that fails part-way leaves no
 //! monitor or runtime behind: when the test process exits, the monitor stops the runtime.
 
+use std::assert_matches;
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::net::SocketAddr;
@@ -50,11 +51,7 @@ const POSTGRES_STOP: MonitorStop = MonitorStop {
 #[tokio::test]
 async fn monitor_runs_a_runtime_through_stop_and_release() -> Result<()> {
     let harness = Harness::new()?;
-    let fake = harness.fake()?;
-
-    let started = harness
-        .start(harness.start_for(fake.executable(), &[])?)
-        .await?;
+    let (fake, started) = harness.start_fake().await?;
     let fake_pid = fake.wait_for_start().await?;
     let record = harness.record()?;
     let instance = harness.instance()?;
@@ -113,14 +110,8 @@ async fn stopping_the_gateway_waits_for_a_monitor_still_starting() -> Result<()>
 #[tokio::test]
 async fn monitor_requests_follow_the_frozen_contract() -> Result<()> {
     let harness = Harness::new()?;
-    let fake = harness.fake()?;
-    harness
-        .start(harness.start_for(fake.executable(), &[])?)
-        .await?;
-    let instance = harness.record()?["instance"]
-        .as_str()
-        .context("record has no instance")?
-        .to_owned();
+    harness.start_fake().await?;
+    let instance = harness.instance()?;
 
     let mut replies = Vec::new();
     for request in [
@@ -164,42 +155,19 @@ async fn monitor_start_reports_a_missing_command_and_leaves_no_instance() -> Res
 
 #[tokio::test]
 async fn gate_death_before_exec_is_a_startup_failure() -> Result<()> {
-    let harness = Harness::with_hooks(MonitorHooks {
-        pauses: vec![MonitorPause::GateAfterPermission],
-        ..MonitorHooks::default()
-    })?;
-    let fake = harness.fake()?;
-    let start = harness.start_for(fake.executable(), &[])?;
-
-    let (started, killed) = tokio::join!(harness.start(start), async {
-        let gate = harness.reached(MonitorPause::GateAfterPermission).await?;
-        kill(gate, Signal::KILL)?;
-        Ok::<_, anyhow::Error>(())
-    });
-    killed?;
-    let Err(DaemonError::MonitorStartupFailed { message, .. }) = started else {
-        bail!("expected a gate startup failure, got {started:?}");
-    };
+    let (harness, message) = kill_during_startup(StartupDeath::Gate).await?;
     harness.snapshot(|| assert_snapshot!(message));
-    assert!(fake.events()?.is_empty());
-    assert!(!harness.monitor_dir().exists());
     assert!(harness.reservation_is_free()?);
     Ok(())
 }
 
 #[tokio::test]
 async fn exec_then_exit_before_confirmation_preserves_the_status() -> Result<()> {
-    let harness = Harness::with_hooks(MonitorHooks {
-        pauses: vec![MonitorPause::AfterPermission],
-        ..MonitorHooks::default()
-    })?;
+    let harness = Harness::pausing_at(MonitorPause::AfterPermission)?;
     let start = harness.start_for(Utf8Path::new("/bin/sh"), &["-c", "exit 7"])?;
     let (started, resumed) = tokio::join!(harness.start(start), async {
         harness.reached(MonitorPause::AfterPermission).await?;
-        let runtime_pid = harness.record()?["runtime"]["pid"]
-            .as_u64()
-            .and_then(|pid| u32::try_from(pid).ok())
-            .context("record has no runtime pid")?;
+        let runtime_pid = harness.recorded_pid("runtime")?;
         wait_until(WAIT_TIMEOUT, async || {
             Ok(platform::process_is_zombie(runtime_pid)?)
         })
@@ -208,9 +176,7 @@ async fn exec_then_exit_before_confirmation_preserves_the_status() -> Result<()>
     });
     resumed?;
     let started = started?;
-    let stopped = harness
-        .wait_for_state(|state| state.cleanup != MonitorCleanup::Pending)
-        .await?;
+    let stopped = harness.wait_for_cleanup().await?;
     assert_eq!(started.exit, Some(MonitorExit::Code(7)));
     assert_eq!(stopped.exit, Some(MonitorExit::Code(7)));
     assert_eq!(stopped.cleanup, MonitorCleanup::Complete);
@@ -227,9 +193,7 @@ async fn monitor_retains_an_exit_nobody_was_connected_for() -> Result<()> {
     harness
         .start(harness.start_for(shell, &["-c", "exit 7"])?)
         .await?;
-    let exited = harness
-        .wait_for_state(|state| state.cleanup != MonitorCleanup::Pending)
-        .await?;
+    let exited = harness.wait_for_cleanup().await?;
     // A bare release, as from a controller that disconnects right after: the monitor removes
     // its own records.
     let instance = harness.instance()?;
@@ -365,24 +329,19 @@ async fn monitor_reports_a_leader_exit_while_its_group_lives_on() -> Result<()> 
     let release = daemon::release_monitor(&harness.paths, SUBJECT).await;
     let restart = harness.start(start).await;
     state::fs::write_sensitive_file(&go, "")?;
-    let cleaned = harness
-        .wait_for_state(|state| state.cleanup != MonitorCleanup::Pending)
-        .await?;
+    let cleaned = harness.wait_for_cleanup().await?;
     daemon::release_monitor(&harness.paths, SUBJECT).await?;
 
     assert_eq!(exited.exit, Some(MonitorExit::Code(3)));
     assert_eq!(exited.cleanup, MonitorCleanup::Pending);
-    assert!(matches!(
+    assert_matches!(
         release,
         Err(DaemonError::MonitorRejected {
             kind: MonitorErrorKind::NotReleasable,
             ..
         })
-    ));
-    assert!(matches!(
-        restart,
-        Err(DaemonError::MonitorUnavailable { .. })
-    ));
+    );
+    assert_matches!(restart, Err(DaemonError::MonitorUnavailable { .. }));
     assert_eq!(cleaned.cleanup, MonitorCleanup::Complete);
 
     Ok(())
@@ -410,9 +369,7 @@ async fn monitor_cleans_up_a_killed_group_whose_member_is_still_exiting() -> Res
     })
     .await?;
     kill_process_group(pid_of(started.runtime_pid)?, Signal::KILL)?;
-    let cleaned = harness
-        .wait_for_state(|state| state.cleanup != MonitorCleanup::Pending)
-        .await?;
+    let cleaned = harness.wait_for_cleanup().await?;
     let release = daemon::release_monitor(&harness.paths, SUBJECT).await;
 
     assert_eq!(cleaned.exit, Some(MonitorExit::Signal(9)));
@@ -428,10 +385,7 @@ async fn monitor_keeps_its_records_when_group_cleanup_is_unproven() -> Result<()
         unknown_group_check: true,
         ..MonitorHooks::default()
     })?;
-    let fake = harness.fake()?;
-    let started = harness
-        .start(harness.start_for(fake.executable(), &[])?)
-        .await?;
+    let (fake, started) = harness.start_fake().await?;
     fake.wait_for_start().await?;
 
     let stopped = daemon::stop_monitor(&harness.paths, SUBJECT, STOP).await?;
@@ -444,13 +398,13 @@ async fn monitor_keeps_its_records_when_group_cleanup_is_unproven() -> Result<()
 
     assert_eq!(stopped.exit, Some(MonitorExit::Code(0)));
     assert_eq!(stopped.cleanup, MonitorCleanup::Unproven);
-    assert!(matches!(
+    assert_matches!(
         release,
         Err(DaemonError::MonitorRejected {
             kind: MonitorErrorKind::NotReleasable,
             ..
         })
-    ));
+    );
     assert!(records_kept);
     assert!(leader_held);
     assert!(!harness.monitor_dir().exists());
@@ -465,14 +419,7 @@ async fn monitor_death_during_startup_starts_nothing_and_is_recovered() -> Resul
         MonitorPause::BeforePermission,
         MonitorPause::GateAfterPermission,
     ] {
-        let (harness, fake, started) = kill_monitor_at(point).await?;
-
-        assert!(
-            matches!(started, Err(DaemonError::MonitorStartupFailed { .. })),
-            "{point:?}: {started:?}"
-        );
-        assert!(!harness.monitor_dir().exists(), "{point:?}");
-        assert!(fake.events()?.is_empty(), "{point:?}");
+        kill_during_startup(StartupDeath::Monitor(point)).await?;
     }
 
     Ok(())
@@ -481,10 +428,7 @@ async fn monitor_death_during_startup_starts_nothing_and_is_recovered() -> Resul
 #[tokio::test]
 async fn recovery_refuses_a_live_monitor_and_stops_a_killed_monitors_runtime() -> Result<()> {
     let harness = Harness::new()?;
-    let fake = harness.fake()?;
-    let started = harness
-        .start(harness.start_for(fake.executable(), &[])?)
-        .await?;
+    let (fake, started) = harness.start_fake().await?;
     fake.wait_for_start().await?;
 
     kill(started.monitor_pid, Signal::STOP)?;
@@ -493,10 +437,7 @@ async fn recovery_refuses_a_live_monitor_and_stops_a_killed_monitors_runtime() -
     wait_until(WAIT_TIMEOUT, async || harness.reservation_is_free()).await?;
     daemon::recover_monitor(&harness.paths, SUBJECT).await?;
 
-    assert!(matches!(
-        refused,
-        Err(DaemonError::MonitorUnavailable { .. })
-    ));
+    assert_matches!(refused, Err(DaemonError::MonitorUnavailable { .. }));
     // launchd reaps the orphaned runtime.
     wait_until(WAIT_TIMEOUT, async || {
         Ok(!process_is_alive(started.runtime_pid)?)
@@ -543,10 +484,7 @@ async fn recovery_never_signals_a_changed_foreign_or_previous_boot_runtime() -> 
         state::fs::remove_file_if_exists(&record_path)?;
         state::fs::open_private_append_file(&record_path)?.write_all(corrupt_record)?;
         let recovery = daemon::recover_monitor(&harness.paths, SUBJECT).await;
-        assert!(
-            matches!(recovery, Err(DaemonError::CorruptMonitorRecord { .. })),
-            "{recovery:?}"
-        );
+        assert_matches!(recovery, Err(DaemonError::CorruptMonitorRecord { .. }));
     }
     // The truncated record cannot prove which boot it came from. Moving it aside manually
     // after a restart leaves an empty reservation that can be recovered without signalling.
@@ -555,10 +493,7 @@ async fn recovery_never_signals_a_changed_foreign_or_previous_boot_runtime() -> 
         &harness.tempdir.path().join("corrupt-monitor.json"),
     )?;
     daemon::recover_monitor(&harness.paths, SUBJECT).await?;
-    let fake = harness.fake()?;
-    harness
-        .start(harness.start_for(fake.executable(), &[])?)
-        .await?;
+    let (fake, _) = harness.start_fake().await?;
     fake.wait_for_start().await?;
     daemon::stop_monitor(&harness.paths, SUBJECT, STOP).await?;
     daemon::release_monitor(&harness.paths, SUBJECT).await?;
@@ -567,15 +502,15 @@ async fn recovery_never_signals_a_changed_foreign_or_previous_boot_runtime() -> 
 
     assert!(previous_boot_recovery.is_ok());
     assert!(!previous_boot_records);
-    assert!(matches!(
+    assert_matches!(
         foreign_recovery,
         Err(DaemonError::IncompatibleMonitorRecord { .. })
-    ));
+    );
     assert!(foreign_records);
-    assert!(matches!(
+    assert_matches!(
         changed_recovery,
         Err(DaemonError::RuntimeProcessIdentityChanged { pid: refused }) if refused == pid
-    ));
+    );
     assert!(bystander.0.try_wait()?.is_none());
 
     Ok(())
@@ -583,12 +518,8 @@ async fn recovery_never_signals_a_changed_foreign_or_previous_boot_runtime() -> 
 
 #[tokio::test]
 async fn concurrent_spawns_never_inherit_the_reservation() -> Result<()> {
-    let harness = Harness::with_hooks(MonitorHooks {
-        pauses: vec![MonitorPause::BeforePublication],
-        ..MonitorHooks::default()
-    })?;
-    let fake = harness.fake()?;
-    let start = harness.start_for(fake.executable(), &[])?;
+    let harness = Harness::pausing_at(MonitorPause::BeforePublication)?;
+    let (_, start) = harness.prepare_fake()?;
 
     let (started, bystander) = tokio::join!(harness.start(start), async {
         harness.reached(MonitorPause::BeforePublication).await?;
@@ -649,12 +580,10 @@ async fn overlong_socket_paths_are_rejected_before_anything_starts() -> Result<(
     let paths = PvPaths::for_home(tempdir.path().join("a".repeat(80)));
     let start = Harness::new()?.start_for(Utf8Path::new("/bin/sh"), &[])?;
 
-    let started = daemon::start_monitor(&paths, Utf8Path::new("/nonexistent"), start, None).await;
-
-    assert!(matches!(
-        started,
+    assert_matches!(
+        daemon::start_monitor(&paths, Utf8Path::new("/nonexistent"), start, None).await,
         Err(DaemonError::MonitorSocketPathTooLong { limit: 103, .. })
-    ));
+    );
     assert!(!paths.monitors().exists());
 
     Ok(())
@@ -663,18 +592,14 @@ async fn overlong_socket_paths_are_rejected_before_anything_starts() -> Result<(
 #[tokio::test]
 async fn symlinked_logs_are_rejected_before_the_runtime_starts() -> Result<()> {
     let harness = Harness::new()?;
-    let fake = harness.fake()?;
+    let (fake, start) = harness.prepare_fake()?;
     let target = harness.tempdir.path().join("elsewhere.log");
     state::fs::write_sensitive_file(&target, "")?;
-    let start = harness.start_for(fake.executable(), &[])?;
     fs_err::os::unix::fs::symlink(&target, &start.log_path)?;
 
     let started = harness.start(start).await;
 
-    assert!(matches!(
-        started,
-        Err(DaemonError::MonitorStartupFailed { .. })
-    ));
+    assert_matches!(started, Err(DaemonError::MonitorStartupFailed { .. }));
     assert_eq!(state::fs::read_to_string(&target)?, "");
     assert!(fake.events()?.is_empty());
     assert!(!harness.monitor_dir().exists());
@@ -705,32 +630,36 @@ async fn held_rotation_still_lets_the_monitor_exit() -> Result<()> {
     Ok(())
 }
 
-/// Kills the monitor once it pauses at `point`, then returns what the controller saw.
-async fn kill_monitor_at(
-    point: MonitorPause,
-) -> Result<(Harness, InstalledFake, daemon::Result<MonitorState>)> {
-    let harness = Harness::with_hooks(MonitorHooks {
-        pauses: vec![point],
-        ..MonitorHooks::default()
-    })?;
-    let fake = harness.fake()?;
-    let start = harness.start_for(fake.executable(), &[])?;
+enum StartupDeath {
+    Monitor(MonitorPause),
+    Gate,
+}
 
+async fn kill_during_startup(death: StartupDeath) -> Result<(Harness, String)> {
+    let point = match death {
+        StartupDeath::Monitor(point) => point,
+        StartupDeath::Gate => MonitorPause::GateAfterPermission,
+    };
+    let harness = Harness::pausing_at(point)?;
+    let (fake, start) = harness.prepare_fake()?;
     let (started, killed) = tokio::join!(harness.start(start), async {
         let paused = harness.reached(point).await?;
-        let monitor = if point == MonitorPause::GateAfterPermission {
-            harness.record()?["monitor"]["pid"]
-                .as_u64()
-                .and_then(|pid| u32::try_from(pid).ok())
-                .context("record has no monitor pid")?
-        } else {
-            paused
+        let pid = match death {
+            // The gate wrote this pause file. Find its parent in the record.
+            StartupDeath::Monitor(MonitorPause::GateAfterPermission) => {
+                harness.recorded_pid("monitor")?
+            }
+            _ => paused,
         };
-        kill(monitor, Signal::KILL)
+        kill(pid, Signal::KILL)
     });
     killed?;
-
-    Ok((harness, fake, started))
+    let Err(DaemonError::MonitorStartupFailed { message, .. }) = started else {
+        bail!("{point:?}: expected startup failure, got {started:?}");
+    };
+    assert!(!harness.monitor_dir().exists(), "{point:?}");
+    assert!(fake.events()?.is_empty(), "{point:?}");
+    Ok((harness, message))
 }
 
 struct Harness {
@@ -742,6 +671,13 @@ struct Harness {
 impl Harness {
     fn new() -> Result<Self> {
         Self::with_hooks(MonitorHooks::default())
+    }
+
+    fn pausing_at(point: MonitorPause) -> Result<Self> {
+        Self::with_hooks(MonitorHooks {
+            pauses: vec![point],
+            ..MonitorHooks::default()
+        })
     }
 
     fn with_hooks(mut hooks: MonitorHooks) -> Result<Self> {
@@ -773,11 +709,18 @@ impl Harness {
         })
     }
 
-    fn fake(&self) -> Result<InstalledFake> {
-        pv_fake::install(
+    fn prepare_fake(&self) -> Result<(InstalledFake, MonitorStart)> {
+        let fake = pv_fake::install(
             &self.paths.root().join("runtime/bin/runtime"),
             Persona::LongRunning,
-        )
+        )?;
+        let start = self.start_for(fake.executable(), &[])?;
+        Ok((fake, start))
+    }
+
+    async fn start_fake(&self) -> Result<(InstalledFake, MonitorState)> {
+        let (fake, start) = self.prepare_fake()?;
+        Ok((fake, self.start(start).await?))
     }
 
     async fn start(&self, start: MonitorStart) -> daemon::Result<MonitorState> {
@@ -792,6 +735,12 @@ impl Harness {
         let record = state::fs::read_to_string(&self.monitor_dir().join("monitor.json"))?;
 
         Ok(serde_json::from_str(&record)?)
+    }
+
+    fn recorded_pid(&self, process: &str) -> Result<u32> {
+        Ok(serde_json::from_value(
+            self.record()?[process]["pid"].take(),
+        )?)
     }
 
     fn instance(&self) -> Result<String> {
@@ -838,6 +787,11 @@ impl Harness {
         BufReader::new(read).read_line(&mut reply).await?;
 
         Ok(reply.trim_end().to_owned())
+    }
+
+    async fn wait_for_cleanup(&self) -> Result<MonitorState> {
+        self.wait_for_state(|state| state.cleanup != MonitorCleanup::Pending)
+            .await
     }
 
     async fn wait_for_state(&self, done: impl Fn(&MonitorState) -> bool) -> Result<MonitorState> {

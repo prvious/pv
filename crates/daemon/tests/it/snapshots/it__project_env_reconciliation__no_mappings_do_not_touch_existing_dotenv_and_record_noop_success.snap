@@ -58,7 +58,11 @@ expression: snapshot
             "type": String("job_completed"),
         },
     ],
-    "USER_VALUE=kept\n",
+    Some(
+        "USER_VALUE=kept\n",
+    ),
+    [],
+    [],
     Some(
         ProjectEnvObservedStateRecord {
             project_id: "<project_id>",

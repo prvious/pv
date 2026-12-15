@@ -206,25 +206,14 @@ async fn health_scan_reconciles_only_when_worktree_discovery_findings_change() -
             )?,
             0
         );
-        assert_eq!(
-            initial[0]
-                .issues
-                .iter()
-                .map(|issue| (
-                    issue.kind,
-                    issue.entry_dir.as_path(),
-                    issue.worktree_id.as_deref()
-                ))
-                .collect::<Vec<_>>(),
-            entries
-                .iter()
-                .map(|entry| (
-                    WorktreeDiscoveryIssueKind::InvalidPvId,
-                    entry.as_path(),
-                    None
-                ))
-                .collect::<Vec<_>>(),
-        );
+        assert_eq!(initial.len(), 1);
+        let issues = &initial[0].issues;
+        assert_eq!(issues.len(), entries.len());
+        for (issue, entry) in issues.iter().zip(&entries) {
+            assert_eq!(issue.kind, WorktreeDiscoveryIssueKind::InvalidPvId);
+            assert_eq!(&issue.entry_dir, entry);
+            assert_eq!(issue.worktree_id, None);
+        }
         let data_version = state::testing::query_i64(&database, "PRAGMA data_version")?;
 
         for _ in 0..3 {

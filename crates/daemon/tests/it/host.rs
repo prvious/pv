@@ -5,6 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::Utf8TempDir;
+use insta::Settings;
 use platform::clock::{self, real};
 use platform::{GeneratedLocalCa, sign_project_certificate};
 use pv_fake::{InstalledFake, Persona, write_fixture};
@@ -172,6 +173,12 @@ pub(crate) fn assert_phase_time_within_execution(events: &[Value]) -> Result<()>
         "phases overlap: {phase_total}ms of phase time exceeds {total_execution}ms of execution"
     );
     Ok(())
+}
+
+pub(crate) fn timestamp_settings() -> Settings {
+    let mut settings = Settings::clone_current();
+    settings.add_filter(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", "<timestamp>");
+    settings
 }
 
 pub(crate) fn daemon_log_events(paths: &PvPaths) -> Result<Vec<Value>> {

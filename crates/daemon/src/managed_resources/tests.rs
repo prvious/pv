@@ -1,7 +1,7 @@
 use crate::test_host::{
     RuntimeGuard, install_postgres_fakes, link_named_project, link_project, read_dotenv,
     read_optional_dotenv, runtime_log, runtime_metadata, runtime_pid, test_gateway_listeners,
-    wait_until, write_project_certificate, write_project_config,
+    timestamp_settings, wait_until, write_project_certificate, write_project_config,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
@@ -2905,8 +2905,7 @@ impl ReadinessWaveGate {
 }
 
 pub(super) fn runtime_settings(tempdir: &Utf8Path, ports: &[(u16, &str)]) -> Settings {
-    let mut settings = Settings::clone_current();
-    settings.add_filter(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", "<timestamp>");
+    let mut settings = timestamp_settings();
     settings.add_filter(&escape(tempdir.as_str()), "<tempdir>");
     settings.add_filter(
         r#"project_id: "[a-z0-9]{10}""#,

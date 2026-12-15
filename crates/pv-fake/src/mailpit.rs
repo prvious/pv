@@ -10,7 +10,6 @@ use bytes::Bytes;
 use camino::Utf8Path;
 use http_body_util::Full;
 use hyper::body::Incoming;
-use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
@@ -19,7 +18,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
 use crate::events::{EventKind, EventLog};
-use crate::{MailpitAfterResponse, accept, fake::Started};
+use crate::{MailpitAfterResponse, accept, fake::Started, response};
 
 /// Mailpit greets with the machine's hostname; PV never reads it.
 const MAILPIT_GREETING: &str = "220 localhost Mailpit ESMTP Service ready\r\n";
@@ -148,22 +147,6 @@ async fn serve_http(listener: TcpListener, after_response: MailpitAfterResponse,
             }
         });
     }
-}
-
-fn response(
-    status: StatusCode,
-    content_type: Option<&'static str>,
-    body: &'static str,
-) -> Response<Full<Bytes>> {
-    let mut response = Response::new(Full::new(Bytes::from_static(body.as_bytes())));
-    *response.status_mut() = status;
-    if let Some(content_type) = content_type {
-        response
-            .headers_mut()
-            .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    }
-
-    response
 }
 
 fn print_error(line: &str) {

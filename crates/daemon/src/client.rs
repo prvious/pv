@@ -286,7 +286,7 @@ mod tests {
     use std::time::Duration;
 
     use futures_util::poll;
-    use insta::assert_debug_snapshot;
+    use insta::assert_snapshot;
     use platform::clock::{self, Deadline, Limit};
     use protocol::{DaemonEvent, write_line};
     use tokio::io::duplex;
@@ -333,42 +333,24 @@ mod tests {
 
     #[test]
     fn parse_job_event_rejects_invalid_callback_events() {
-        let lines = [
+        let mut events = RecordingEvents::default();
+        let errors = [
             r#"{"type":"job_started","job_id":"job-1","scope":"system"}"#,
             r#"{"type":"job_started","job_id":"job-1","kind":"reconcile","scope":1}"#,
             r#"{"type":"progress","job_id":"job-1"}"#,
             r#"{"type":"log","job_id":"job-1","message":false}"#,
+            r#"{"type":"download_progress","job_id":"job-1","resource":"redis","track":"8.8","artifact_version":"8.8.1-pv1","downloaded_bytes":42}"#,
             r#"{"type":"progress","job_id":"job-2","message":"resources"}"#,
-        ];
-        let mut errors = Vec::new();
-
-        for line in lines {
-            let mut events = RecordingEvents::default();
-            errors.push(
-                parse_job_event(line, "job-1", &mut events).map_err(|error| error.to_string()),
-            );
-            assert_eq!(events, RecordingEvents::default());
-        }
-
-        assert_debug_snapshot!(errors, @r#"
-        [
-            Err(
-                "daemon protocol error: daemon sent job_started without a kind",
-            ),
-            Err(
-                "daemon protocol error: daemon sent job_started without a scope",
-            ),
-            Err(
-                "daemon protocol error: daemon sent progress without a message",
-            ),
-            Err(
-                "daemon protocol error: daemon sent log without a message",
-            ),
-            Err(
-                "daemon protocol error: daemon sent event for job `job-2` while waiting for `job-1`",
-            ),
-        ]
-        "#);
+        ].map(|line| parse_job_event(line, "job-1", &mut events).unwrap_err().to_string());
+        assert_eq!(events, RecordingEvents::default());
+        assert_snapshot!(errors.join("\n"), @r"
+        daemon protocol error: daemon sent job_started without a kind
+        daemon protocol error: daemon sent job_started without a scope
+        daemon protocol error: daemon sent progress without a message
+        daemon protocol error: daemon sent log without a message
+        daemon protocol error: daemon sent download_progress without a total_bytes
+        daemon protocol error: daemon sent event for job `job-2` while waiting for `job-1`
+        ");
     }
 
     #[tokio::test]

@@ -141,8 +141,7 @@ impl RunningDaemon {
         ipc::prepare_endpoint(&paths).await?;
         let listener = ipc::bind(&paths)?;
         let gateway_listeners = Arc::new(GatewayListenerHolder::new(host.gateway_listeners));
-        let cleanup =
-            |error| startup_error_after_endpoint_cleanup(error, ipc::remove_endpoint(&paths));
+        let cleanup = |error| startup_error_after_cleanup(error, ipc::remove_endpoint(&paths));
         database
             .fail_running_jobs("daemon was interrupted before job completed")
             .map_err(|error| cleanup(error.into()))?;
@@ -208,7 +207,7 @@ fn startup_failure_kind(error: &DaemonError) -> &'static str {
     }
 }
 
-fn startup_error_after_endpoint_cleanup(
+fn startup_error_after_cleanup(
     startup_error: DaemonError,
     cleanup_result: Result<()>,
 ) -> DaemonError {
@@ -313,7 +312,7 @@ mod tests {
 
     use super::{
         DaemonError, DaemonTask, RunningDaemon, RuntimeCatalog, build_runtime,
-        publish_started_daemon, startup_error_after_endpoint_cleanup, wait_for_shutdown,
+        publish_started_daemon, startup_error_after_cleanup, wait_for_shutdown,
     };
 
     #[test]
@@ -336,7 +335,7 @@ mod tests {
         };
         let cleanup_error = DaemonError::Io(io::Error::other("socket cleanup failed"));
 
-        let error = startup_error_after_endpoint_cleanup(startup_error, Err(cleanup_error));
+        let error = startup_error_after_cleanup(startup_error, Err(cleanup_error));
         let message = error.to_string();
 
         assert!(matches!(

@@ -682,9 +682,11 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
+    use insta::assert_snapshot;
+    use platform::clock;
     use state::testing::test_home;
 
-    use crate::test_host::daemon_log_events;
+    use crate::test_host::{daemon_log_events, timestamp_settings};
 
     use super::{PhaseOutcome, ReconciliationPhase, ReconciliationPhaseLog, job_started};
 
@@ -756,6 +758,7 @@ mod tests {
 
     #[test]
     fn reconciliation_phase_log_and_timer_record_each_completion_once() -> anyhow::Result<()> {
+        clock::install_fake_for_test();
         let (_tempdir, paths) = test_home()?;
         let log = ReconciliationPhaseLog::new(&paths, "job_1", "reconcile", "system");
 
@@ -778,26 +781,8 @@ mod tests {
         );
 
         let events = daemon_log_events(&paths)?;
-        assert_eq!(events.len(), 4);
-        assert_eq!(events[0]["event"], "reconciliation_phase_completed");
-        assert_eq!(events[0]["job_id"], "job_1");
-        assert_eq!(events[0]["kind"], "reconcile");
-        assert_eq!(events[0]["scope"], "system");
-        assert_eq!(events[0]["phase"], "manifest");
-        assert_eq!(events[0]["outcome"], "succeeded");
-        assert_eq!(events[0]["elapsed_ms"].as_u64(), Some(12));
-        assert_eq!(events[0]["subject"], "artifact_manifest");
-        assert_eq!(events[0]["artifact_count"], 3);
-        assert_eq!(events[1]["phase"], "download");
-        assert_eq!(events[1]["outcome"], "succeeded");
-        assert!(events[1]["elapsed_ms"].as_u64().is_some());
-        assert_eq!(events[2]["phase"], "install");
-        assert_eq!(events[2]["outcome"], "failed");
-        assert!(events[2]["elapsed_ms"].as_u64().is_some());
-        assert_eq!(events[3]["job_id"], "job_2");
-        assert_eq!(events[3]["kind"], "update");
-        assert_eq!(events[3]["phase"], "finalization");
-
+        let _settings = timestamp_settings().bind_to_scope();
+        assert_snapshot!(serde_json::to_string_pretty(&events)?);
         Ok(())
     }
 }

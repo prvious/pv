@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use platform::clock::{self, real};
+use std::assert_matches;
 use std::io::{self, Write as _};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -64,13 +65,9 @@ fn exercise_registration(fixture: &mut RegistrationFixture, binary: &Utf8Path) -
     // This file has never been loaded: lifecycle ownership must resolve it first.
     let foreign = "[Service]\nExecStart=/bin/true\n";
     fs::write_sensitive_file(&fixture.unit, foreign)?;
-    let result = environment.enable_daemon_registration(&fixture.unit);
-    assert!(
-        matches!(
-            result,
-            Err(PlatformError::DaemonRegistrationConflict { .. })
-        ),
-        "{result:?}"
+    assert_matches!(
+        environment.enable_daemon_registration(&fixture.unit),
+        Err(PlatformError::DaemonRegistrationConflict { .. })
     );
     assert_eq!(fs::read_to_string(&fixture.unit)?, foreign);
     fs::remove_file(&fixture.unit)?;

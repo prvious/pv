@@ -1,3 +1,4 @@
+use std::assert_matches;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::Duration;
@@ -53,13 +54,10 @@ async fn load_caddyfile_checks_for_api_errors_after_adapter_warnings() -> Result
         let error = load_response(http_response(200, body.as_bytes()))
             .await
             .unwrap_err();
-        assert!(
-            matches!(
-                &error,
-                CaddyAdminError::LoadReportedFailure { status: 200, detail, .. }
-                    if detail == "loading config: listener unavailable"
-            ),
-            "{error:?}"
+        assert_matches!(
+            &error,
+            CaddyAdminError::LoadReportedFailure { status: 200, detail, .. }
+                if detail == "loading config: listener unavailable"
         );
     }
     Ok(())
@@ -77,20 +75,17 @@ async fn load_caddyfile_requires_a_complete_success_response() {
         http_response(200, &vec![b' '; 64 * 1024 + 1]),
     ] {
         let result = load_response(response).await;
-        assert!(
-            matches!(result, Err(CaddyAdminError::RequestOutcomeUnknown { .. })),
-            "{result:?}"
-        );
+        assert_matches!(result, Err(CaddyAdminError::RequestOutcomeUnknown { .. }));
     }
 }
 
 #[tokio::test]
 async fn load_caddyfile_preserves_rejections_and_bounds_the_detail() {
     let truncated = b"HTTP/1.1 422 Unprocessable Entity\r\nContent-Length: 128\r\nConnection: close\r\n\r\nrejected";
-    assert!(matches!(
+    assert_matches!(
         load_response(truncated.to_vec()).await,
         Err(CaddyAdminError::LoadRejected { status: 422, .. })
-    ));
+    );
 
     let body = vec![b'x'; MAX_RESPONSE_DETAIL_BYTES + 128];
     let result = load_response(http_response(422, &body)).await;
@@ -120,10 +115,10 @@ async fn load_caddyfile_distinguishes_connection_failure() -> Result<()> {
         bail!("expected a not-sent endpoint error, got {result:?}");
     };
     assert_eq!(actual, endpoint);
-    assert!(matches!(
+    assert_matches!(
         reason.as_ref(),
         CaddyAdminError::EndpointUnavailable { endpoint: actual, .. } if *actual == endpoint
-    ));
+    );
 
     Ok(())
 }

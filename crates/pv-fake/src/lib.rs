@@ -8,8 +8,10 @@ use std::io::{self, Write};
 use std::process::{Child, Command, ExitCode, ExitStatus};
 use std::time::Duration;
 
-use camino::Utf8Path;
-use camino::Utf8PathBuf;
+use bytes::Bytes;
+use camino::{Utf8Path, Utf8PathBuf};
+use hyper::header::{CONTENT_TYPE, HeaderValue};
+use hyper::{Response, StatusCode};
 use platform::clock::{self, real};
 use rustix::process::{Pid, kill_process};
 use serde::{Deserialize, Serialize};
@@ -151,6 +153,21 @@ async fn accept(listener: &TcpListener) -> TcpStream {
         }
         clock::poll(ACCEPT_RETRY_DELAY).await;
     }
+}
+
+fn response<B: From<Bytes>>(
+    status: StatusCode,
+    content_type: Option<&'static str>,
+    body: impl Into<Bytes>,
+) -> Response<B> {
+    let mut response = Response::new(B::from(body.into()));
+    *response.status_mut() = status;
+    if let Some(content_type) = content_type {
+        response
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    }
+    response
 }
 
 /// A scenario file: the scenario plus the pv-fake build that wrote it.

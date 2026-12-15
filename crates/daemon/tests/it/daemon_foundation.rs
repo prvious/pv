@@ -7,7 +7,7 @@ use crate::daemon_fixture::{
 };
 use crate::host::{
     assert_phase_time_within_execution, daemon_log_events, link_named_project, link_project,
-    poll_until, reconciliation_phase_events,
+    poll_until, reconciliation_phase_events, timestamp_settings,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -18,7 +18,7 @@ use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{DNSClass, Name, RData, RecordType};
 use hickory_proto::serialize::binary::BinEncodable;
-use insta::{Settings, assert_debug_snapshot};
+use insta::assert_debug_snapshot;
 use platform::clock::{self, real};
 #[cfg(target_os = "macos")]
 use platform::{KeychainCertificate, KeychainTrustResult, PlatformError};
@@ -94,10 +94,9 @@ async fn socket_protocol_streams_job_progress_and_persists_final_status() -> Res
     }
     assert_debug_snapshot!("system_reconciliation_phases", phase_events);
 
-    assert_with_normalized_timestamps(
-        "socket_protocol_streams_job_progress_and_persists_final_status",
-        (lines, jobs),
-    )
+    let _settings = timestamp_settings().bind_to_scope();
+    assert_debug_snapshot!((lines, jobs));
+    Ok(())
 }
 
 #[tokio::test]
@@ -243,10 +242,9 @@ async fn update_locks_delay_startup_reconciliation_but_keep_health_available() -
     })
     .await?;
 
-    assert_with_normalized_timestamps(
-        "update_locks_delay_startup_reconciliation_but_keep_health_available",
-        snapshot,
-    )
+    let _settings = timestamp_settings().bind_to_scope();
+    assert_debug_snapshot!(snapshot);
+    Ok(())
 }
 
 #[tokio::test]
@@ -901,10 +899,12 @@ async fn startup_only_fails_abandoned_jobs_after_claiming_the_socket() -> Result
         &paths.daemon_startup_error()
     )?);
     daemon.shutdown().await?;
-    assert_with_normalized_timestamps(
+    let _settings = timestamp_settings().bind_to_scope();
+    assert_debug_snapshot!(
         "daemon_start_marks_abandoned_running_jobs_failed",
-        database.recent_jobs()?,
-    )
+        database.recent_jobs()?
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -916,14 +916,17 @@ async fn jobs_lock_blocks_updates_but_allows_manifest_checks() -> Result<()> {
     let daemon = start_with_manifest(&paths, host, manifest_client.clone()).await?;
 
     let lines = request_lines(&paths, job_request("update", "system")).await?;
-    assert_with_normalized_timestamps(
-        "jobs_lock_rejects_update_jobs_before_manifest_refresh",
-        (
-            normalize_lock_path(lines, paths.jobs_lock().as_str(), "<jobs-lock>"),
-            Database::open(&paths)?.recent_jobs()?,
-            manifest_client.text_request_count(),
-        ),
-    )?;
+    {
+        let _settings = timestamp_settings().bind_to_scope();
+        assert_debug_snapshot!(
+            "jobs_lock_rejects_update_jobs_before_manifest_refresh",
+            (
+                normalize_lock_path(lines, paths.jobs_lock().as_str(), "<jobs-lock>"),
+                Database::open(&paths)?.recent_jobs()?,
+                manifest_client.text_request_count(),
+            )
+        );
+    }
 
     let lines = request_lines(
         &paths,
@@ -939,10 +942,11 @@ async fn jobs_lock_blocks_updates_but_allows_manifest_checks() -> Result<()> {
     daemon.shutdown().await?;
     drop(jobs_lock);
 
-    assert_with_normalized_timestamps(
+    let _settings = timestamp_settings().bind_to_scope();
+    assert_debug_snapshot!(
         "managed_resource_update_check_returns_success_response",
-        (lines, raw_manifest_requests),
-    )?;
+        (lines, raw_manifest_requests)
+    );
     assert!(update_check.managed_resources.is_empty());
     assert_eq!(manifest_client.text_request_count(), 2);
 
@@ -979,21 +983,20 @@ async fn update_job_refreshes_the_manifest_and_persists_a_current_install() -> R
     let job = wait_for_succeeded_job_id(&paths, &completed.id).await?;
     let caddy_record = database.managed_resource_track("caddy", "2")?;
 
-    assert_with_normalized_timestamps(
-        "update_job_refreshes_the_manifest_and_persists_a_current_install",
-        (
-            completed.summary,
-            job.kind,
-            job.scope,
-            job.status,
-            job.summary,
-            manifest_client.text_request_count(),
-            caddy_record.desired_state,
-            caddy_record.installed_version,
-            caddy_record.current_artifact_path == Some(caddy_path),
-            database.recent_jobs()?.len(),
-        ),
-    )
+    let _settings = timestamp_settings().bind_to_scope();
+    assert_debug_snapshot!((
+        completed.summary,
+        job.kind,
+        job.scope,
+        job.status,
+        job.summary,
+        manifest_client.text_request_count(),
+        caddy_record.desired_state,
+        caddy_record.installed_version,
+        caddy_record.current_artifact_path == Some(caddy_path),
+        database.recent_jobs()?.len(),
+    ));
+    Ok(())
 }
 
 fn normalize_lock_path(mut lines: Vec<Value>, lock_path: &str, placeholder: &str) -> Vec<Value> {
@@ -1535,10 +1538,9 @@ async fn disconnected_job_stream_still_persists_final_status() -> Result<()> {
 
     let database = Database::open(&paths)?;
 
-    assert_with_normalized_timestamps(
-        "disconnected_job_stream_still_persists_final_status",
-        database.recent_jobs()?,
-    )
+    let _settings = timestamp_settings().bind_to_scope();
+    assert_debug_snapshot!(database.recent_jobs()?);
+    Ok(())
 }
 
 #[tokio::test]
@@ -1733,19 +1735,6 @@ async fn dns_resolver_start_does_not_reassign_persisted_port_on_bind_conflict() 
     assert!(!state::fs::path_entry_exists(&paths.daemon_socket())?);
 
     Ok(())
-}
-
-fn assert_with_normalized_timestamps(
-    name: &'static str,
-    snapshot: impl std::fmt::Debug,
-) -> Result<()> {
-    let mut settings = Settings::clone_current();
-    settings.add_filter(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", "<timestamp>");
-
-    settings.bind(|| {
-        assert_debug_snapshot!(name, snapshot);
-        Ok::<(), anyhow::Error>(())
-    })
 }
 
 async fn start_with_manifest(

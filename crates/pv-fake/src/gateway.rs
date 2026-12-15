@@ -20,7 +20,6 @@ use bytes::Bytes;
 use camino::{Utf8Path, Utf8PathBuf};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -39,7 +38,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::events::{EventKind, EventLog};
 use crate::fake::{Started, hold};
-use crate::{FakeSettings, GatewayListeners, write_fixture};
+use crate::{FakeSettings, GatewayListeners, response, write_fixture};
 
 mod control;
 
@@ -604,18 +603,17 @@ impl Runtime {
         request: Request<Incoming>,
         endpoint: Endpoint,
     ) -> Result<Response<Full<Bytes>>, Infallible> {
-        let method = request.method().clone();
-        let path = request.uri().path().to_owned();
-        let result = self
-            .route(endpoint, &method, &path, request.into_body())
-            .await;
+        let (parts, body) = request.into_parts();
+        let method = parts.method;
+        let path = parts.uri.path();
+        let result = self.route(endpoint, &method, path, body).await;
 
         Ok(result.unwrap_or_else(|error| {
             let message = format!("pv-fake: {method} {path}: {error:#}\n");
             let _write_result = io::stderr().write_all(message.as_bytes());
             response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "text/plain; charset=utf-8",
+                Some("text/plain; charset=utf-8"),
                 message,
             )
         }))
@@ -633,21 +631,18 @@ impl Runtime {
     ) -> Result<Response<Full<Bytes>>> {
         let body = body.collect().await?.to_bytes();
         match (endpoint, method, path) {
-            (Endpoint::Admin, &Method::GET, "/config/") => self.admin_config().await,
+            (Endpoint::Admin, &Method::GET, "/config/") => {
+                self.records.request(method, path, 200, "")?;
+                self.hold_readiness().await;
+                Ok(response(StatusCode::OK, Some("application/json"), "{}\n"))
+            }
             (Endpoint::Admin, &Method::POST, "/load") => self.load(body).await,
             (Endpoint::Service, &Method::GET, "/__pv/health") => self.health(),
             _ => self
                 .records
                 .request(method, path, 404, "")
-                .map(|()| response(StatusCode::NOT_FOUND, "text/plain; charset=utf-8", "")),
+                .map(|()| response(StatusCode::NOT_FOUND, Some("text/plain; charset=utf-8"), "")),
         }
-    }
-
-    async fn admin_config(&self) -> Result<Response<Full<Bytes>>> {
-        self.records.request(&Method::GET, "/config/", 200, "")?;
-        self.hold_readiness().await;
-
-        Ok(response(StatusCode::OK, "application/json", "{}\n"))
     }
 
     fn health(&self) -> Result<Response<Full<Bytes>>> {
@@ -663,7 +658,7 @@ impl Runtime {
         self.records
             .request(&Method::GET, "/__pv/health", status.as_u16(), "")?;
 
-        Ok(response(status, "text/plain; charset=utf-8", body))
+        Ok(response(status, Some("text/plain; charset=utf-8"), body))
     }
 
     /// Records the load, then finishes it in its own task: hyper drops a request's handler when
@@ -692,7 +687,7 @@ impl Runtime {
                 body
             }
         };
-        Ok(response(status, "application/json", body))
+        Ok(response(status, Some("application/json"), body))
     }
 
     /// Test controls next to the runtime config: `.readiness-fail` makes the runtime exit during
@@ -822,18 +817,4 @@ impl ResolvesServerCert for LeafIssuer {
 
         Some(leaf)
     }
-}
-
-fn response(
-    status: StatusCode,
-    content_type: &'static str,
-    body: impl Into<Bytes>,
-) -> Response<Full<Bytes>> {
-    let mut response = Response::new(Full::new(body.into()));
-    *response.status_mut() = status;
-    response
-        .headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-
-    response
 }

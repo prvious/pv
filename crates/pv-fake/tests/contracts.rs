@@ -1,6 +1,7 @@
 //! Contract tests that run the `pv-fake` binary directly, without the daemon supervisor.
 #![cfg(test)]
 
+use std::assert_matches;
 use std::ffi::OsStr;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -39,11 +40,11 @@ fn long_running_fake_reports_its_identity_and_exits_cleanly_without_a_pipe() -> 
             assert_eq!(identity.argument_zero, fake.executable().as_str());
         }
         assert_sigterm(&fake, &mut child)?;
-        assert!(matches!(
+        assert_matches!(
             fake.events()?.first().map(|event| &event.kind),
             Some(EventKind::Started { persona: Persona::LongRunning, argv, lifeline_armed: false, .. })
                 if argv == &[fake.executable().to_string()]
-        ));
+        );
     }
     Ok(())
 }
@@ -67,7 +68,12 @@ fn closing_the_lifeline_kills_the_fake_without_killing_a_shared_process_group() 
             child.wait_for_exit(WAIT_TIMEOUT)?.signal(),
             Some(Signal::KILL.as_raw())
         );
-        assert_eq!(event_names(&fake)?, ["started", "lifeline_fired"]);
+        let events = event_kinds(&fake)?;
+        assert_matches!(
+            events.as_slice(),
+            [EventKind::Started { .. }, EventKind::LifelineFired],
+            "{events:?}"
+        );
     }
     Ok(())
 }
@@ -103,7 +109,7 @@ fn fake_from_another_build_refuses_to_start() -> Result<()> {
 #[test]
 fn gateway_controls_reject_unknown_keys_and_malformed_files() -> Result<()> {
     let tempdir = tempdir()?;
-    let [port] = pv_fake::ports()?;
+    let port = pv_fake::port()?;
     let root = tempdir.path();
     let admin = root.join("admin.sock");
     let config = format!(
@@ -141,7 +147,7 @@ fn gateway_controls_reject_unknown_keys_and_malformed_files() -> Result<()> {
 fn gateway_fake_serves_an_inherited_listener_and_keeps_it_through_loads() -> Result<()> {
     let tempdir = tempdir()?;
     let root = tempdir.path();
-    let [port] = pv_fake::ports()?;
+    let port = pv_fake::port()?;
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     let admin_socket = root.join("admin.sock");
     let config = |health: &str| {
@@ -165,10 +171,10 @@ fn gateway_fake_serves_an_inherited_listener_and_keeps_it_through_loads() -> Res
         assert_eq!(http_get(port, "/__pv/health")?, (200, health.to_owned()));
     }
     // Descriptors the test process hands every child, as on a CI runner, may come along too.
-    assert!(matches!(
+    assert_matches!(
         fake.events()?.first().map(|event| &event.kind),
         Some(EventKind::Started { inherited_sockets, .. }) if inherited_sockets.contains(&3)
-    ));
+    );
 
     Ok(())
 }
@@ -224,14 +230,16 @@ fn descendant_joins_the_process_group_and_exits_with_its_parent() -> Result<()> 
     let descendant_group = rustix::process::getpgid(Some(descendant_pid))?;
     parent.signal(Signal::TERM)?;
     parent.wait_for_exit(WAIT_TIMEOUT)?;
-    let descendant_exited =
-        wait_until(|| Ok(rustix::process::test_kill_process(descendant_pid).is_err()));
+    retry(|| {
+        rustix::process::test_kill_process(descendant_pid)
+            .err()
+            .context("descendant still running")
+    })?;
 
     assert_eq!(
         u32::try_from(descendant_group.as_raw_nonzero().get())?,
         parent.0.id()
     );
-    descendant_exited?;
     assert!(
         fake.events()?
             .iter()
@@ -258,11 +266,7 @@ fn fake_whose_lifeline_closed_before_it_started_exits_at_once() -> Result<()> {
 
     // The watcher can fire before or after `started` is recorded.
     assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
-    assert!(
-        event_names(&fake)?
-            .iter()
-            .any(|name| name == "lifeline_fired")
-    );
+    assert!(event_kinds(&fake)?.contains(&EventKind::LifelineFired));
 
     Ok(())
 }
@@ -270,7 +274,7 @@ fn fake_whose_lifeline_closed_before_it_started_exits_at_once() -> Result<()> {
 #[test]
 fn redis_fake_accepts_the_readiness_handshake_and_exits_on_sigterm() -> Result<()> {
     let tempdir = tempdir()?;
-    let [port] = pv_fake::ports()?;
+    let port = pv_fake::port()?;
     let data_dir = tempdir.path().join("data");
     state::fs::ensure_user_dir(&data_dir)?;
     let (fake, mut process) = spawn_redis(tempdir.path(), port, &data_dir)?;
@@ -293,7 +297,7 @@ fn redis_fake_accepts_the_readiness_handshake_and_exits_on_sigterm() -> Result<(
 #[test]
 fn redis_fake_rejects_a_missing_data_dir() -> Result<()> {
     let tempdir = tempdir()?;
-    let [port] = pv_fake::ports()?;
+    let port = pv_fake::port()?;
     let data_dir = tempdir.path().join("missing");
     let (_fake, mut process) = spawn_redis(tempdir.path(), port, &data_dir)?;
 
@@ -323,15 +327,9 @@ fn mailpit_fake_binds_smtp_and_serves_the_dashboard() -> Result<()> {
 
     connect_with_retry(smtp_port)?;
     connect_with_retry(dashboard_port)?;
-    let (dashboard_status, _) = http_get(dashboard_port, "/")?;
+    assert_eq!(http_get(dashboard_port, "/")?.0, 200);
     process.signal(Signal::INT)?;
-    let status = process.wait_for_exit(WAIT_TIMEOUT)?;
-
-    assert_eq!(dashboard_status, 200);
-    assert_eq!(status.code(), Some(0));
-    assert_eq!(event_names(&fake)?, ["started", "signal SIGINT", "exit 0"]);
-
-    Ok(())
+    assert_clean_exit(&fake, &mut process, &[received("SIGINT")])
 }
 
 #[test]
@@ -418,36 +416,25 @@ fn postgres_initializes_once_and_only_closes_open_clients_on_sigint() -> Result<
         "password"
     );
 
-    let (terminated_fake, mut terminated, mut client) =
-        start_postgres_with_client(&tempdir.path().join("sigterm"), &data_dir)?;
-    terminated.signal(Signal::TERM)?;
-    client.set_read_timeout(Some(Duration::from_millis(300)))?;
-    let still_connected = client
-        .read_to_end(&mut Vec::new())
-        .is_err_and(|error| matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut));
-    let waited_for_client = terminated.0.try_wait()?.is_none();
-    drop(client);
-    let terminated_status = terminated.wait_for_exit(WAIT_TIMEOUT)?;
-
-    let (interrupted_fake, mut interrupted, mut client) =
-        start_postgres_with_client(&tempdir.path().join("sigint"), &data_dir)?;
-    interrupted.signal(Signal::INT)?;
-    client.set_read_timeout(Some(WAIT_TIMEOUT))?;
-    let ended = client.read_to_end(&mut Vec::new()).is_ok();
-    let interrupted_status = interrupted.wait_for_exit(WAIT_TIMEOUT)?;
-
-    assert!(still_connected && waited_for_client);
-    assert_eq!(terminated_status.code(), Some(0));
-    assert_eq!(
-        event_names(&terminated_fake)?,
-        ["started", "tcp_ready", "signal SIGTERM", "exit 0"]
-    );
-    assert!(ended);
-    assert_eq!(interrupted_status.code(), Some(0));
-    assert_eq!(
-        event_names(&interrupted_fake)?,
-        ["started", "tcp_ready", "signal SIGINT", "exit 0"]
-    );
+    for (signal, name) in [(Signal::TERM, "SIGTERM"), (Signal::INT, "SIGINT")] {
+        let (fake, mut process, mut client) =
+            start_postgres_with_client(&tempdir.path().join(name), &data_dir)?;
+        let ready = EventKind::TcpReady {
+            address: client.peer_addr()?,
+        };
+        process.signal(signal)?;
+        if signal == Signal::TERM {
+            client.set_read_timeout(Some(Duration::from_millis(300)))?;
+            let error = client.read_to_end(&mut Vec::new()).unwrap_err();
+            assert_matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut);
+            assert!(process.0.try_wait()?.is_none());
+        } else {
+            client.set_read_timeout(Some(WAIT_TIMEOUT))?;
+            client.read_to_end(&mut Vec::new())?;
+        }
+        drop(client);
+        assert_clean_exit(&fake, &mut process, &[ready, received(name)])?;
+    }
 
     Ok(())
 }
@@ -484,7 +471,7 @@ fn mysqld_initializes_once_accepts_connections_and_ignores_sigint() -> Result<()
     let tempdir = tempdir()?;
     let data_dir = initialize_once(tempdir.path(), run_mysqld_initialize)?;
     assert!(state::fs::path_is_directory(&data_dir.join("mysql"))?);
-    let [port] = pv_fake::ports()?;
+    let port = pv_fake::port()?;
     let port_argument = port.to_string();
     let (fake, mut process) = spawn_service(
         &tempdir.path().join("server"),
@@ -510,21 +497,11 @@ fn mysqld_initializes_once_accepts_connections_and_ignores_sigint() -> Result<()
     connect_with_retry(port)?;
     process.signal(Signal::INT)?;
     // Wait for the fake to handle SIGINT, so the two signals never arrive together.
-    process.wait_for_event(&fake, |kind| {
-        matches!(kind, EventKind::Signal { signal: received } if received == "SIGINT").then_some(())
-    })?;
-    let ignored_sigint = process.0.try_wait()?.is_none();
+    let interrupt = received("SIGINT");
+    process.wait_for_event(&fake, |kind| (*kind == interrupt).then_some(()))?;
+    assert!(process.0.try_wait()?.is_none());
     process.signal(Signal::TERM)?;
-    let status = process.wait_for_exit(WAIT_TIMEOUT)?;
-
-    assert!(ignored_sigint);
-    assert_eq!(status.code(), Some(0));
-    assert_eq!(
-        event_names(&fake)?,
-        ["started", "signal SIGINT", "signal SIGTERM", "exit 0"]
-    );
-
-    Ok(())
+    assert_clean_exit(&fake, &mut process, &[interrupt, received("SIGTERM")])
 }
 
 /// Runs `mysqld --initialize-insecure` with PV's arguments and returns its exit code.
@@ -607,7 +584,7 @@ fn start_postgres_with_client(
     root: &Utf8Path,
     data_dir: &Utf8Path,
 ) -> Result<(InstalledFake, ChildGuard, TcpStream)> {
-    let [port] = pv_fake::ports()?;
+    let port = pv_fake::port()?;
     let user_config = root.join("user.conf");
     state::fs::write_sensitive_file(&user_config, "")?;
     state::fs::write_sensitive_file(
@@ -660,7 +637,7 @@ fn spawn_redis(
 }
 
 /// PV's Mailpit command line.
-fn mailpit_arguments(smtp_port: u16, dashboard_port: u16, database: &Utf8Path) -> Vec<String> {
+fn mailpit_arguments(smtp_port: u16, dashboard_port: u16, database: &Utf8Path) -> [String; 7] {
     [
         "--smtp",
         &format!("127.0.0.1:{smtp_port}"),
@@ -671,7 +648,6 @@ fn mailpit_arguments(smtp_port: u16, dashboard_port: u16, database: &Utf8Path) -
         "--disable-version-check",
     ]
     .map(str::to_owned)
-    .to_vec()
 }
 
 /// Installs a service persona at `<root>/bin/<executable>` and starts it in its own process
@@ -695,14 +671,7 @@ fn spawn_service(
 }
 
 fn connect_with_retry(port: u16) -> Result<TcpStream> {
-    let deadline = real::now() + WAIT_TIMEOUT;
-    loop {
-        match TcpStream::connect(("127.0.0.1", port)) {
-            Ok(stream) => return Ok(stream),
-            Err(error) if real::now() >= deadline => return Err(error.into()),
-            Err(_error) => clock::poll_blocking(POLL_INTERVAL),
-        }
-    }
+    retry(|| Ok(TcpStream::connect(("127.0.0.1", port))?))
 }
 
 /// Sends `commands` as RESP arrays in one write and reads until `expected`'s length arrives.
@@ -754,7 +723,8 @@ fn spawn_gateway(
 
 fn wait_for_admin(socket: &Utf8Path, fake: &InstalledFake, process: &mut ChildGuard) -> Result<()> {
     // Connecting without a request leaves no record.
-    wait_until(|| Ok(UnixStream::connect(socket).is_ok()))
+    retry(|| Ok(UnixStream::connect(socket)?))
+        .map(drop)
         .with_context(|| diagnostics(fake, process))
 }
 
@@ -789,16 +759,13 @@ fn exchange<S: Read + Write>(
     Ok((status, body.to_owned()))
 }
 
-fn wait_until(mut condition: impl FnMut() -> Result<bool>) -> Result<()> {
+fn retry<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
     let deadline = real::now() + WAIT_TIMEOUT;
     loop {
-        if condition().unwrap_or(false) {
-            return Ok(());
+        match attempt() {
+            Err(_) if real::now() < deadline => clock::poll_blocking(POLL_INTERVAL),
+            result => return result,
         }
-        if real::now() >= deadline {
-            bail!("condition not met within {WAIT_TIMEOUT:?}");
-        }
-        clock::poll_blocking(POLL_INTERVAL);
     }
 }
 
@@ -863,26 +830,28 @@ fn diagnostics(fake: &InstalledFake, child: &mut ChildGuard) -> String {
 
 fn assert_sigterm(fake: &InstalledFake, process: &mut ChildGuard) -> Result<()> {
     process.signal(Signal::TERM)?;
-    assert_eq!(process.wait_for_exit(WAIT_TIMEOUT)?.code(), Some(0));
-    assert_eq!(event_names(fake)?, ["started", "signal SIGTERM", "exit 0"]);
-    Ok(())
+    assert_clean_exit(fake, process, &[received("SIGTERM")])
 }
 
-fn event_names(fake: &InstalledFake) -> Result<Vec<String>> {
-    Ok(fake
-        .events()?
-        .into_iter()
-        .map(|event| match event.kind {
-            EventKind::Started { .. } => "started".to_owned(),
-            EventKind::TcpAccepted => "tcp_accepted".to_owned(),
-            EventKind::TcpReady { .. } => "tcp_ready".to_owned(),
-            EventKind::Signal { signal } => format!("signal {signal}"),
-            EventKind::LifelineFired => "lifeline_fired".to_owned(),
-            EventKind::Held { .. } => "held".to_owned(),
-            EventKind::DescendantSpawned { .. } => "descendant_spawned".to_owned(),
-            EventKind::DescendantResident => "descendant_resident".to_owned(),
-            EventKind::ParentExited => "parent_exited".to_owned(),
-            EventKind::Exit { code } => format!("exit {code}"),
-        })
-        .collect())
+fn event_kinds(fake: &InstalledFake) -> Result<Vec<EventKind>> {
+    Ok(fake.events()?.into_iter().map(|event| event.kind).collect())
+}
+
+fn received(signal: &str) -> EventKind {
+    EventKind::Signal {
+        signal: signal.to_owned(),
+    }
+}
+
+fn assert_clean_exit(
+    fake: &InstalledFake,
+    process: &mut ChildGuard,
+    expected: &[EventKind],
+) -> Result<()> {
+    assert_eq!(process.wait_for_exit(WAIT_TIMEOUT)?.code(), Some(0));
+    let mut events = event_kinds(fake)?.into_iter();
+    assert_matches!(events.next(), Some(EventKind::Started { .. }));
+    assert_eq!(events.next_back(), Some(EventKind::Exit { code: 0 }));
+    assert_eq!(events.as_slice(), expected);
+    Ok(())
 }

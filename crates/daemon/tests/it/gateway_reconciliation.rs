@@ -6,7 +6,8 @@ use crate::daemon_fixture::{
 };
 use crate::host::{
     RuntimeGuard, poll_until, process_is_alive, reconcile_installed_gateway,
-    reconciliation_phase_events, runtime_metadata, runtime_pid, wait_for_process_exit, wait_until,
+    reconciliation_phase_events, runtime_metadata, runtime_pid, timestamp_settings,
+    wait_for_process_exit, wait_until,
 };
 use crate::shell_single_quoted;
 use anyhow::{Context, Error, Result, bail, ensure};
@@ -43,6 +44,7 @@ use state::{
     ProjectRecord, PvPaths, RUNTIME_PORTS, ResourceTrack, RuntimeObservedStatus, RuntimeSubject,
     StateError, fs, php_runtime_input,
 };
+use std::assert_matches;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::future::Future;
@@ -203,22 +205,18 @@ impl TestGateway {
     }
 
     async fn reconcile_project(&self, id: &str) -> daemon::Result<()> {
-        assert!(
-            matches!(
-                self.target_project(id).await?,
-                ProjectGatewayOutcome::Evaluated(_) | ProjectGatewayOutcome::Unchanged(_)
-            ),
+        assert_matches!(
+            self.target_project(id).await?,
+            ProjectGatewayOutcome::Evaluated(_) | ProjectGatewayOutcome::Unchanged(_),
             "unexpected promotion for {id}"
         );
         Ok(())
     }
 
     async fn reconcile_promoted_project(&self, id: &str) -> daemon::Result<String> {
-        assert!(
-            matches!(
-                self.target_project(id).await?,
-                ProjectGatewayOutcome::PromoteSystem
-            ),
+        assert_matches!(
+            self.target_project(id).await?,
+            ProjectGatewayOutcome::PromoteSystem,
             "expected system reconciliation for {id}"
         );
         reconcile_installed_gateway(&self.paths, &self.listeners).await
@@ -267,16 +265,12 @@ impl TestGateway {
             &self.paths.gateway_root_config(),
             json!({"load_statuses": [422]}),
         )?;
-        let result = reconcile.await;
-        assert!(
-            matches!(
-                result,
-                Err(DaemonError::CaddyAdmin(CaddyAdminError::LoadRejected {
-                    status: 422,
-                    ..
-                }))
-            ),
-            "{result:?}"
+        assert_matches!(
+            reconcile.await,
+            Err(DaemonError::CaddyAdmin(CaddyAdminError::LoadRejected {
+                status: 422,
+                ..
+            }))
         );
         Ok(())
     }
@@ -414,7 +408,7 @@ async fn php_restart_replaces_only_workers_on_the_requested_track() -> Result<()
         let Err(no_workers) = restart("8.3").await else {
             bail!("no worker runs on PHP 8.3");
         };
-        assert!(matches!(&no_workers, DaemonError::DaemonRejected { .. }));
+        assert_matches!(&no_workers, DaemonError::DaemonRejected { .. });
         assert!(
             database
                 .recent_jobs()?
@@ -444,7 +438,7 @@ async fn php_restart_replaces_only_workers_on_the_requested_track() -> Result<()
         let Err(failure) = restart("8.4").await else {
             bail!("the base worker exited during readiness");
         };
-        assert!(matches!(&failure, DaemonError::DaemonRejected { .. }));
+        assert_matches!(&failure, DaemonError::DaemonRejected { .. });
         let jobs = database
             .recent_jobs()?
             .into_iter()
@@ -632,12 +626,11 @@ async fn gateway_reconciliation_stops_before_workers_if_caddy_two_is_missing_or_
             .database
             .record_managed_resource_track_installed("caddy", track, version, &release)?;
     }
-    let result = reconcile_installed_gateway(&paths, &listeners).await;
-    assert!(matches!(
-        result,
+    assert_matches!(
+        reconcile_installed_gateway(&paths, &listeners).await,
         Err(DaemonError::Resources(ResourcesError::InvalidArtifactLayout { resource, .. }))
             if resource == "caddy"
-    ));
+    );
     assert_stopped();
     guard.cleanup().await
 }
@@ -839,11 +832,10 @@ async fn gateway_runtime_move_to_a_missing_track_keeps_the_source() -> Result<()
     let previous_gateway = fs::read_to_string(&gateway_fragment)?;
     write_fixture(&moving.config_path, "php: \"8.5\"\n")?;
 
-    let missing_destination = gateway.reconcile().await;
-    assert!(matches!(
-        missing_destination,
+    assert_matches!(
+        gateway.reconcile().await,
         Err(DaemonError::UnexpectedProtocolResponse { .. })
-    ));
+    );
     assert_eq!(fs::read_to_string(&source_fragment)?, previous_source);
     assert_eq!(fs::read_to_string(&gateway_fragment)?, previous_gateway);
     assert!(process_is_alive(source_pid)?);
@@ -917,13 +909,10 @@ async fn failed_worker_readiness_does_not_cancel_siblings_or_reload_gateway() ->
     let (result, release_result) =
         tokio::join!(gateway.reconcile(), release_sibling_after_failure,);
     release_result?;
-    assert!(
-        matches!(
-            &result,
-            Err(DaemonError::UnexpectedProtocolResponse { reason })
-                if reason.contains(&format!("php-worker-{redis_runtime_key}"))
-        ),
-        "unexpected worker failure: {result:?}"
+    assert_matches!(
+        &result,
+        Err(DaemonError::UnexpectedProtocolResponse { reason })
+            if reason.contains(&format!("php-worker-{redis_runtime_key}"))
     );
     assert!(!paths.worker_runtime_metadata(&redis_runtime_key).exists());
     assert_eq!(
@@ -956,11 +945,10 @@ async fn failed_worker_readiness_does_not_cancel_siblings_or_reload_gateway() ->
         &paths.gateway_root_config(),
         &format!("{verified_gateway_root}# unverified change\n"),
     )?;
-    let unverified_failure = gateway.reconcile().await;
-    assert!(matches!(
-        unverified_failure,
+    assert_matches!(
+        gateway.reconcile().await,
         Err(DaemonError::UnexpectedProtocolResponse { .. })
-    ));
+    );
     wait_for_process_exit(gateway_pid).await?;
     // A failed worker with unprovable prior bytes and no live Gateway restarts the Gateway
     // from the desired plan instead of leaving it dead; the tampered bytes are never loaded.
@@ -971,11 +959,10 @@ async fn failed_worker_readiness_does_not_cancel_siblings_or_reload_gateway() ->
     assert_eq!(fs::read_to_string(&source_fragment)?, old_source_content);
 
     write_fixture(&paths.gateway_root_config(), &verified_gateway_root)?;
-    let recovery_failure = gateway.reconcile().await;
-    assert!(matches!(
-        recovery_failure,
+    assert_matches!(
+        gateway.reconcile().await,
         Err(DaemonError::UnexpectedProtocolResponse { .. })
-    ));
+    );
     let recovered_gateway_pid = gateway.pid()?;
     assert_ne!(recovered_gateway_pid, gateway_pid);
     assert!(process_is_alive(recovered_gateway_pid)?);
@@ -1233,13 +1220,10 @@ env:
     let original_key = fs::read_to_string(&paths.ca_private_key())?;
     write_fixture(&paths.ca_private_key(), "invalid replacement key\n")?;
     write_failing_validator(&gateway.caddy)?;
-    let changed_root = gateway.reconcile_project(&acme.id).await;
-    assert!(
-        matches!(
-            changed_root,
-            Err(DaemonError::UnexpectedProtocolResponse { .. })
-        ),
-        "expected changed CA key to reach validation: {changed_root:?}"
+    assert_matches!(
+        gateway.reconcile_project(&acme.id).await,
+        Err(DaemonError::UnexpectedProtocolResponse { .. }),
+        "expected changed CA key to reach validation"
     );
     write_fixture(&paths.ca_private_key(), &original_key)?;
     pv_fake::install(&gateway.caddy, Persona::Caddy)?;
@@ -1314,15 +1298,10 @@ async fn targeted_project_reconciliation_preserves_old_route_until_new_worker_is
     projects
         .database
         .replace_project_php_runtime(&project.id, &php_runtime_input("8.5", &[]))?;
-    let failed = gateway.reconcile_project(&project.id).await;
-
-    assert!(
-        matches!(
-            &failed,
-            Err(DaemonError::UnexpectedProtocolResponse { reason })
-                if reason == "runtime `php-worker-8.5` exited before readiness was verified"
-        ),
-        "unexpected worker startup failure: {failed:?}"
+    assert_matches!(
+        gateway.reconcile_project(&project.id).await,
+        Err(DaemonError::UnexpectedProtocolResponse { reason })
+            if reason == "runtime `php-worker-8.5` exited before readiness was verified"
     );
     assert!(process_is_alive(gateway_pid)?);
     assert!(process_is_alive(old_worker_pid)?);
@@ -1540,9 +1519,7 @@ async fn gateway_reconciliation_replaces_a_dead_process_or_lost_record() -> Resu
             .as_str()
     );
     let snapshot = projects.database.runtime_observed_states()?;
-    let mut settings = Settings::clone_current();
-    settings.add_filter(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", "<timestamp>");
-    settings.bind(|| {
+    timestamp_settings().bind(|| {
         assert_debug_snapshot!(
             "gateway_reconciliation_starts_gateway_and_one_worker_per_php_track",
             snapshot
@@ -1618,12 +1595,12 @@ mv {temporary} {published}
                     clock
                         .advance_when_waiting(&CONFIG_VALIDATION_TIMEOUT)
                         .await?;
-                    assert!(matches!(
+                    assert_matches!(
                         validation.await,
                         Err(DaemonError::ProtocolTimedOut {
                             phase: "FrankenPHP config validation"
                         })
-                    ));
+                    );
                 }
                 // The cancellation case drops the pending validation future here.
             }
@@ -1847,12 +1824,11 @@ async fn gateway_reconciliation_recovers_peer_with_a_stale_persisted_extension()
             true,
         )?;
     stop_recorded_runtime_preserving_files(&paths, &peer_metadata).await?;
-    let result = gateway.reconcile_promoted_project(&peer_project.id).await;
-    assert!(matches!(
-        result,
+    assert_matches!(
+        gateway.reconcile_promoted_project(&peer_project.id).await,
         Err(DaemonError::UnexpectedProtocolResponse { reason })
             if reason == "FrankenPHP is not installed for PHP track `8.4`"
-    ));
+    );
     let peer_after_removal = runtime_pid(&peer_metadata)?;
     assert_ne!(peer_after_removal, restarted_peer);
     assert!(process_is_alive(peer_after_removal)?);
@@ -1894,12 +1870,11 @@ fn gateway_runtime_plan_preserves_a_stale_extension_key_without_saved_fragments(
         &release.join("share/pv/php-extensions.json"),
         "invalid JSON",
     )?;
-    let result = worker_process_spec(&paths, worker, &release);
-    assert!(matches!(
-        result,
+    assert_matches!(
+        worker_process_spec(&paths, worker, &release),
         Err(DaemonError::Resources(ResourcesError::InvalidArtifactLayout { resource, .. }))
             if resource == "frankenphp"
-    ));
+    );
 
     Ok(())
 }
@@ -1962,13 +1937,11 @@ root: .
 "#,
     )?;
 
-    let result = gateway.reconcile().await;
-
-    assert!(matches!(
-        result,
+    assert_matches!(
+        gateway.reconcile().await,
         Err(DaemonError::UnexpectedProtocolResponse { reason })
             if reason.contains("FrankenPHP config validation failed")
-    ));
+    );
     assert_eq!(worker_files()?, before);
     assert_eq!(configs()?, active);
 
@@ -2284,10 +2257,7 @@ async fn hostname_takeover_recovery_does_not_restart_a_retired_gateway_site() ->
     let peer_error = write_malformed_project_env(&peer.path)?;
     let claimant = projects.link("claimant", "old.test", Some("8.5"), "php: 8.5\n")?;
     let failure = gateway.reconcile().await;
-    assert!(
-        matches!(failure, Err(DaemonError::UnexpectedProtocolResponse { .. })),
-        "{failure:?}"
-    );
+    assert_matches!(failure, Err(DaemonError::UnexpectedProtocolResponse { .. }));
     let restarted_pid = gateway.pid()?;
     assert_ne!(gateway_pid, restarted_pid);
     assert!(process_is_alive(restarted_pid)?);
@@ -2361,10 +2331,7 @@ async fn worker_reconciliation_keeps_accepted_config_and_replaces_unready_worker
     let replacement_metadata = runtime_metadata(&paths.worker_runtime_metadata("8.4"))?;
     let first_worker_exit = wait_for_process_exit(first_worker_pid).await;
 
-    assert!(
-        matches!(&result, Err(DaemonError::ReadinessTimedOut { .. })),
-        "{result:?}"
-    );
+    assert_matches!(&result, Err(DaemonError::ReadinessTimedOut { .. }));
     assert_eq!(unready_worker_pid, first_worker_pid);
     assert_ne!(desired_fragment, previous_fragment);
     assert_eq!(loads.len(), 1);
@@ -2603,13 +2570,11 @@ async fn frankenphp_config_validation_reports_process_failures() -> Result<()> {
     let spec = worker_process_spec(&paths, &php_worker_plan("8.4"), tempdir.path())?;
     write_failing_validator(&spec.command)?;
     write_fixture(&spec.config_path, "invalid config\n")?;
-    let result = validate_config(&paths, &spec, &spec.config_path).await;
-
-    assert!(matches!(
-        result,
+    assert_matches!(
+        validate_config(&paths, &spec, &spec.config_path).await,
         Err(DaemonError::UnexpectedProtocolResponse { reason })
             if reason.contains("stdout=validator stdout") && reason.contains("stderr=validator stderr")
-    ));
+    );
 
     Ok(())
 }
@@ -2775,23 +2740,16 @@ async fn targeted_inspection_promotes_only_recoverable_uncertainty() -> Result<(
     // Invalid and deleted projects keep their typed errors without reloading.
     write_fixture(&project.config_path, "php: [\n")?;
     let invalid = gateway.reconcile_project(&project.id).await;
-    assert!(
-        matches!(invalid, Err(DaemonError::Config(_))),
-        "{invalid:?}"
-    );
+    assert_matches!(invalid, Err(DaemonError::Config(_)));
     assert_eq!(
         (gateway.load_count()?, gateway.worker_load_count("8.4")?),
         loads
     );
 
     projects.database.unlink_project(&project.id)?;
-    let deleted = gateway.reconcile_project(&project.id).await;
-    assert!(
-        matches!(
-            deleted,
-            Err(DaemonError::State(StateError::ProjectNotFound { .. }))
-        ),
-        "{deleted:?}"
+    assert_matches!(
+        gateway.reconcile_project(&project.id).await,
+        Err(DaemonError::State(StateError::ProjectNotFound { .. }))
     );
     assert_eq!(
         (gateway.load_count()?, gateway.worker_load_count("8.4")?),
@@ -2834,10 +2792,7 @@ async fn targeted_reconciliation_reports_alive_unready_worker() -> Result<()> {
         .is_err();
     let final_pid = gateway.worker_pid("8.4")?;
     let worker_status = projects.status(RuntimeSubject::php_worker("8.4"))?;
-    assert!(
-        matches!(&result, Err(DaemonError::ReadinessTimedOut { .. })),
-        "{result:?}"
-    );
+    assert_matches!(&result, Err(DaemonError::ReadinessTimedOut { .. }));
     assert_debug_snapshot!((still_owned, still_unready, original_pid == final_pid, worker_status), @r"
     (
         true,

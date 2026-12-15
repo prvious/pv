@@ -720,6 +720,7 @@ pub(crate) fn write_root_work_file(path: &Utf8Path, content: &str) -> Result<()>
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::io::{BufReader, Write as _};
     use std::os::unix::{
         fs::symlink,
@@ -771,11 +772,11 @@ mod tests {
         state::fs::write_sensitive_file(&target, "content")?;
         symlink(&target, &link)?;
 
-        assert!(matches!(
+        assert_matches!(
             validate_root_owned_regular_file(&link, 0o600),
             Err(PlatformError::PrivilegedHelperInstallation(message))
                 if message == format!("{link} must be a regular file")
-        ));
+        );
 
         Ok(())
     }
@@ -835,7 +836,7 @@ mod tests {
         drop(UnixStream::connect(&socket_path)?);
         assert_eq!(probe_helper_lifecycle(&socket_path)?, status);
         let payload = call_helper(&socket_path, HelperOperation::Status)?;
-        assert!(matches!(payload, HelperPayload::Status(current) if current == status));
+        assert_matches!(payload, HelperPayload::Status(current) if current == status);
         let payload = call_helper(&socket_path, HelperOperation::LowPortInspect)?;
         let HelperPayload::LowPorts(inspection) = payload else {
             return Err(anyhow!(
@@ -858,10 +859,10 @@ mod tests {
                 .all(|state| state.owners.is_empty())
         );
 
-        assert!(matches!(
+        assert_matches!(
             wait_for_helper_lifecycle(&socket_path),
             Err(PlatformError::PrivilegedHelperInstallation(_))
-        ));
+        );
         server.join().unwrap()?;
         Ok(())
     }
@@ -871,10 +872,7 @@ mod tests {
         let tempdir = tempdir()?;
         clock::install_fake_for_test().advance_when_waiting_in_background(&HELPER_SOCKET_WAIT);
         let result = wait_for_helper_lifecycle(&tempdir.path().join("missing.sock"));
-        assert!(matches!(
-            result,
-            Err(PlatformError::PrivilegedHelperUnavailable)
-        ));
+        assert_matches!(result, Err(PlatformError::PrivilegedHelperUnavailable));
         Ok(())
     }
 }

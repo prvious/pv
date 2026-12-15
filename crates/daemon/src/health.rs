@@ -40,9 +40,16 @@ const RUNTIME_RETRY_DELAYS: [Duration; 3] = [
 
 #[derive(Default)]
 pub(crate) struct RuntimeHealthScan {
+    /// Sorted by subject so recovery can drop obsolete entries without building a second index.
     observations: Vec<RuntimeHealthObservation>,
     pub(crate) maintenance_scopes: Vec<ReconciliationScope>,
     pub(crate) errors: Vec<RuntimeHealthScanError>,
+}
+
+impl RuntimeHealthScan {
+    fn unhealthy(&self) -> impl Iterator<Item = &RuntimeHealthObservation> {
+        self.observations.iter().filter(|entry| !entry.healthy)
+    }
 }
 
 struct RuntimeHealthObservation {
@@ -81,35 +88,27 @@ impl RuntimeRecoveryBackoff {
         now: Instant,
         scan: &RuntimeHealthScan,
     ) -> BTreeSet<ReconciliationScope> {
-        let desired_subjects = scan
-            .observations
-            .iter()
-            .map(|observation| &observation.subject)
-            .collect::<BTreeSet<_>>();
-        self.entries
-            .retain(|subject, _entry| desired_subjects.contains(subject));
-
+        self.entries.retain(|subject, _| {
+            scan.observations
+                .binary_search_by(|current| current.subject.cmp(subject))
+                .is_ok()
+        });
         let mut scopes = BTreeSet::new();
-        for observation in &scan.observations {
-            if observation.healthy {
-                if let Some(entry) = self.entries.get_mut(&observation.subject) {
-                    entry.healthy_since.get_or_insert(now);
-                }
-                continue;
-            }
-
+        for observation in scan.unhealthy() {
             let entry = self
                 .entries
                 .entry(observation.subject.clone())
-                .or_insert_with(|| RuntimeRecoveryEntry::after_failure(now, 0));
+                .or_insert_with(|| RuntimeRecoveryEntry {
+                    attempts: 0,
+                    next_attempt: now + runtime_retry_delay(0),
+                    healthy_since: None,
+                });
             if entry.healthy_since.take().is_some() {
                 entry.next_attempt = now + runtime_retry_delay(entry.attempts);
             }
-            if now < entry.next_attempt {
-                continue;
-            }
-
-            if let Some(scope) = observation.scopes.iter().next() {
+            if entry.next_attempt <= now
+                && let Some(scope) = observation.scopes.first()
+            {
                 scopes.insert(scope.clone());
             }
         }
@@ -130,14 +129,11 @@ impl RuntimeRecoveryBackoff {
     ) -> Result<()> {
         let mut reset_subjects = Vec::new();
         for observation in &scan.observations {
-            if !observation.healthy {
-                continue;
-            }
-            let Some(entry) = self.entries.get_mut(&observation.subject) else {
-                continue;
-            };
-            let healthy_since = *entry.healthy_since.get_or_insert(now);
-            if now.duration_since(healthy_since) >= HEALTHY_RESET_INTERVAL {
+            if observation.healthy
+                && let Some(entry) = self.entries.get_mut(&observation.subject)
+                && now.duration_since(*entry.healthy_since.get_or_insert(now))
+                    >= HEALTHY_RESET_INTERVAL
+            {
                 reset_subjects.push(&observation.subject);
             }
         }
@@ -169,17 +165,12 @@ impl RuntimeRecoveryBackoff {
         scan: &RuntimeHealthScan,
         scope: &ReconciliationScope,
     ) {
-        for observation in &scan.observations {
-            if observation.healthy || !observation.scopes.contains(scope) {
-                continue;
-            }
-            if let Some(entry) = self.entries.get_mut(&observation.subject)
+        for observation in scan.unhealthy() {
+            if observation.scopes.contains(scope)
+                && let Some(entry) = self.entries.get_mut(&observation.subject)
                 && entry.next_attempt <= now
             {
-                entry.attempts = entry
-                    .attempts
-                    .saturating_add(1)
-                    .min(RUNTIME_RETRY_DELAYS.len());
+                entry.attempts = (entry.attempts + 1).min(RUNTIME_RETRY_DELAYS.len());
                 entry.next_attempt = now + runtime_retry_delay(entry.attempts);
             }
         }
@@ -190,18 +181,16 @@ impl RuntimeRecoveryBackoff {
         paths: &PvPaths,
         scan: &RuntimeHealthScan,
     ) -> Result<()> {
-        let subjects = scan
-            .observations
-            .iter()
-            .filter(|observation| !observation.healthy)
+        let mut subjects = scan
+            .unhealthy()
             .map(|observation| &observation.subject)
             .filter(|subject| {
                 self.entries
                     .get(*subject)
                     .is_some_and(|entry| entry.attempts >= RUNTIME_RETRY_DELAYS.len())
             })
-            .collect::<Vec<_>>();
-        if subjects.is_empty() {
+            .peekable();
+        if subjects.peek().is_none() {
             return Ok(());
         }
 
@@ -237,16 +226,6 @@ impl RuntimeRecoveryBackoff {
                 entry_next
             })
         })
-    }
-}
-
-impl RuntimeRecoveryEntry {
-    fn after_failure(now: Instant, attempts: usize) -> Self {
-        Self {
-            attempts,
-            next_attempt: now + runtime_retry_delay(attempts),
-            healthy_since: None,
-        }
     }
 }
 
@@ -538,7 +517,7 @@ mod tests {
     use super::{
         DesiredRuntimeProbe, HEALTHY_RESET_INTERVAL, RUNTIME_HEALTH_INTERVAL,
         RUNTIME_HEALTH_PROBE_TIMEOUT, RUNTIME_RETRY_DELAYS, RuntimeHealthObservation,
-        RuntimeHealthScan, RuntimeRecoveryBackoff, RuntimeRecoveryEntry, inspect_runtime_probe,
+        RuntimeHealthScan, RuntimeRecoveryBackoff, inspect_runtime_probe,
     };
     use super::{RUNTIME_RECOVERY_EXHAUSTED, RUNTIME_RECOVERY_RESTORED, scan_runtime_health};
     use crate::ReadinessCheck;
@@ -560,6 +539,14 @@ mod tests {
         })
     }
 
+    fn unhealthy_gateway() -> anyhow::Result<RuntimeHealthObservation> {
+        Ok(RuntimeHealthObservation {
+            subject: RuntimeSubject::Gateway,
+            scopes: BTreeSet::from([ReconciliationScope::resource("caddy", "2")?]),
+            healthy: false,
+        })
+    }
+
     fn accept_due(
         backoff: &mut RuntimeRecoveryBackoff,
         now: Instant,
@@ -573,24 +560,31 @@ mod tests {
         scopes
     }
 
-    #[test]
-    fn backoff_retries_at_one_five_and_fifteen_seconds_then_waits_for_later_tick()
-    -> anyhow::Result<()> {
+    fn after_retries(
+        failed: &RuntimeHealthScan,
+        attempts: usize,
+    ) -> (RuntimeRecoveryBackoff, Instant) {
         let mut backoff = RuntimeRecoveryBackoff::default();
         let mut now = clock::now();
         assert_eq!(backoff.next_scan_at(now), now + RUNTIME_HEALTH_INTERVAL);
-        let failed = scan(false)?;
-        assert!(backoff.scopes_due(now, &failed).is_empty());
+        assert!(backoff.scopes_due(now, failed).is_empty());
         assert_eq!(backoff.next_scan_at(now), now + Duration::from_secs(1));
 
-        for delay in [1, 5, 15] {
+        for delay in [1, 5, 15].into_iter().take(attempts) {
             now += Duration::from_secs(delay) - Duration::from_millis(1);
-            assert!(backoff.scopes_due(now, &failed).is_empty());
+            assert!(backoff.scopes_due(now, failed).is_empty());
             now += Duration::from_millis(1);
-            assert_eq!(accept_due(&mut backoff, now, &failed).len(), 1);
+            assert_eq!(accept_due(&mut backoff, now, failed).len(), 1);
         }
-        assert_eq!(backoff.next_scan_at(now), now + RUNTIME_HEALTH_INTERVAL);
+        (backoff, now)
+    }
 
+    #[test]
+    fn backoff_retries_at_one_five_and_fifteen_seconds_then_waits_for_later_tick()
+    -> anyhow::Result<()> {
+        let failed = scan(false)?;
+        let (mut backoff, mut now) = after_retries(&failed, 3);
+        assert_eq!(backoff.next_scan_at(now), now + RUNTIME_HEALTH_INTERVAL);
         now += RUNTIME_HEALTH_INTERVAL;
         assert_eq!(accept_due(&mut backoff, now, &failed).len(), 1);
         assert_eq!(backoff.next_scan_at(now), now + RUNTIME_HEALTH_INTERVAL);
@@ -605,14 +599,9 @@ mod tests {
         let healthy = scan(true)?;
         for (attempts, healthy_for, next_delay) in [(1, 59, 5), (1, 60, 1), (3, 30, 30), (3, 60, 1)]
         {
-            let mut backoff = RuntimeRecoveryBackoff::default();
-            let mut now = clock::now();
-            backoff.scopes_due(now, &failed);
-            for delay in RUNTIME_RETRY_DELAYS.into_iter().take(attempts) {
-                now += delay;
-                assert_eq!(accept_due(&mut backoff, now, &failed).len(), 1);
-            }
-            backoff.scopes_due(now, &healthy);
+            let (mut backoff, mut now) = after_retries(&failed, attempts);
+            backoff.record_healthy_resets(&paths, &healthy, now)?;
+            assert!(backoff.scopes_due(now, &healthy).is_empty());
             now += Duration::from_secs(healthy_for);
             backoff.record_healthy_resets(&paths, &healthy, now)?;
             assert!(backoff.scopes_due(now, &failed).is_empty());
@@ -628,22 +617,9 @@ mod tests {
     fn another_runtime_retry_does_not_rearm_exhausted_backoff() -> anyhow::Result<()> {
         let redis_subject = RuntimeSubject::resource("redis", "8.2");
         let mut scan = scan(false)?;
-        scan.observations.push(RuntimeHealthObservation {
-            subject: RuntimeSubject::Gateway,
-            scopes: BTreeSet::from([ReconciliationScope::resource("caddy", "2")?]),
-            healthy: false,
-        });
-        let mut backoff = RuntimeRecoveryBackoff::default();
-        let detected_at = clock::now();
-        backoff.entries.insert(
-            redis_subject.clone(),
-            RuntimeRecoveryEntry::after_failure(detected_at, RUNTIME_RETRY_DELAYS.len()),
-        );
-        backoff.entries.insert(
-            RuntimeSubject::Gateway,
-            RuntimeRecoveryEntry::after_failure(detected_at, 0),
-        );
-
+        let (mut backoff, detected_at) = after_retries(&scan, 3);
+        scan.observations.insert(0, unhealthy_gateway()?);
+        assert!(backoff.scopes_due(detected_at, &scan).is_empty());
         let now = detected_at + Duration::from_secs(1);
         let scopes = accept_due(&mut backoff, now, &scan);
 
@@ -675,13 +651,7 @@ mod tests {
         ] {
             let (_tempdir, paths, mut database) = test_database()?;
             database.record_runtime_observed_snapshot(subject.clone(), status, Some(message))?;
-            let mut backoff = RuntimeRecoveryBackoff::default();
-            let mut now = clock::now();
-            for delay in RUNTIME_RETRY_DELAYS {
-                backoff.scopes_due(now, &failed);
-                now += delay;
-                accept_due(&mut backoff, now, &failed);
-            }
+            let (mut backoff, mut now) = after_retries(&failed, 3);
             for _ in 0..2 {
                 backoff.record_exhausted_failures(&paths, &failed)?;
                 let observed = database.runtime_observed_states()?;
@@ -709,7 +679,7 @@ mod tests {
     #[test]
     fn scan_errors_and_unaccepted_dispatch_preserve_retry_attempts() -> anyhow::Result<()> {
         let mut backoff = RuntimeRecoveryBackoff::default();
-        let scan = scan(false)?;
+        let mut scan = scan(false)?;
         let start = clock::now();
         let second = Duration::from_secs(1);
         let half = Duration::from_millis(500);
@@ -725,11 +695,10 @@ mod tests {
         let overdue = due + second;
         let retry = overdue + second;
         assert_eq!(backoff.next_scan_at(overdue), retry);
-        backoff.entries.insert(
-            RuntimeSubject::Gateway,
-            RuntimeRecoveryEntry::after_failure(overdue - half, 0),
-        );
+        scan.observations.insert(0, unhealthy_gateway()?);
+        assert_eq!(backoff.scopes_due(overdue - half, &scan), pending);
         assert_eq!(backoff.next_scan_at(overdue), overdue + half);
+        scan.observations.remove(0);
         assert_eq!(accept_due(&mut backoff, retry, &scan), pending);
         assert!(backoff.scopes_due(retry, &scan).is_empty());
         assert_eq!(backoff.next_scan_at(retry), retry + Duration::from_secs(5));
