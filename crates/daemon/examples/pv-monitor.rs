@@ -64,7 +64,7 @@ fn start_clock_driver(paths: &PvPaths) -> Result<(), DaemonError> {
     Ok(())
 }
 
-async fn advance_clock(clock: FakeClock, directory: Utf8PathBuf) -> anyhow::Result<()> {
+async fn advance_clock(clock: &'static FakeClock, directory: Utf8PathBuf) -> anyhow::Result<()> {
     for (file, name) in [
         ("stop-grace", "stop grace"),
         ("immediate-shutdown", "PostgreSQL immediate shutdown"),

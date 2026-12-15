@@ -1325,10 +1325,10 @@ impl Database {
     }
 
     /// The commands not yet approved for `folder`, in their order and without repeats.
-    pub fn unapproved_hook_commands(
+    pub fn unapproved_hook_commands<'a>(
         &self,
         folder: &Utf8Path,
-        commands: &[String],
+        commands: impl IntoIterator<Item = &'a String>,
     ) -> Result<Vec<String>, StateError> {
         let mut approved = self
             .connection
@@ -1346,10 +1346,10 @@ impl Database {
     }
 
     /// Records approval of each exact command for `folder`. Existing approvals are kept.
-    pub fn approve_hook_commands(
+    pub fn approve_hook_commands<'a>(
         &mut self,
         folder: &Utf8Path,
-        commands: &[String],
+        commands: impl IntoIterator<Item = &'a String>,
     ) -> Result<(), StateError> {
         let approved_at = timestamp()?;
         let transaction = self.begin_write()?;

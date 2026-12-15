@@ -2,8 +2,9 @@
 use crate::daemon_fixture::JOB_STATUS_WAIT_TIMEOUT;
 use crate::daemon_fixture::{
     JOB_STATUS_POLL_INTERVAL, REQUEST_LINES_TIMEOUT, job_request, open_request, request_lines,
-    request_lines_from_bytes, start_without_adapters, wait_for_job_scope_status, wait_for_jobs,
-    wait_for_succeeded_job_count, wait_for_succeeded_job_scope,
+    request_lines_from_bytes, seed_foundation_caddy, seed_foundation_caddy_with,
+    start_without_adapters, wait_for_job_scope_status, wait_for_jobs, wait_for_succeeded_job_count,
+    wait_for_succeeded_job_scope,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -1318,27 +1319,6 @@ fn normalize_lock_path(mut lines: Vec<Value>, lock_path: &str, placeholder: &str
     }
 
     lines
-}
-
-fn seed_foundation_caddy(paths: &PvPaths) -> Result<InstalledFake> {
-    seed_foundation_caddy_with(paths, FakeSettings::default())
-}
-
-fn seed_foundation_caddy_with(paths: &PvPaths, settings: FakeSettings) -> Result<InstalledFake> {
-    let release_path = paths.home().join("fake-caddy-release");
-    let caddy =
-        pv_fake::install_with_settings(&release_path.join("bin/caddy"), Persona::Caddy, settings)?;
-    pv_fake::seed_local_ca(paths)?;
-
-    let mut database = Database::open(paths)?;
-    database.record_managed_resource_track_installed(
-        "caddy",
-        "2",
-        "fake-caddy-pv1",
-        &release_path,
-    )?;
-
-    Ok(caddy)
 }
 
 fn seed_worker(paths: &PvPaths, database: &mut Database) -> Result<u16> {

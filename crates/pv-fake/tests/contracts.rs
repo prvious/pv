@@ -1,6 +1,7 @@
 //! Contract tests that run the `pv-fake` binary directly, without the daemon supervisor.
 #![cfg(test)]
 
+use std::ffi::OsStr;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -9,7 +10,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, ExitStatus, Stdio};
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use command_fds::{CommandFdExt, FdMapping};
@@ -41,7 +42,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 #[test]
 fn long_running_fake_records_its_lifecycle_and_exits_cleanly_on_sigterm() -> Result<()> {
     let tempdir = tempdir()?;
-    let fake = install_long_running(tempdir.path(), "mysqld", None)?;
+    let fake = install(tempdir.path(), "mysqld", Persona::LongRunning, None)?;
     let mut child = spawn(&fake, true)?;
     let lifeline_armed = wait_for_start(&fake, &mut child)?;
     signal(&child, Signal::TERM)?;
@@ -67,7 +68,7 @@ fn long_running_fake_records_its_lifecycle_and_exits_cleanly_on_sigterm() -> Res
 #[test]
 fn installed_fake_reports_its_install_path_as_its_process_identity() -> Result<()> {
     let tempdir = tempdir()?;
-    let fake = install_long_running(tempdir.path(), "caddy", None)?;
+    let fake = install(tempdir.path(), "caddy", Persona::LongRunning, None)?;
     let mut child = spawn(&fake, true)?;
     wait_for_start(&fake, &mut child)?;
     let identity = platform::inspect_process_identity(child.0.id())?;
@@ -85,7 +86,12 @@ fn installed_fake_reports_its_install_path_as_its_process_identity() -> Result<(
 fn closing_the_lifeline_kills_a_fake_that_leads_its_process_group() -> Result<()> {
     let tempdir = tempdir()?;
     let (read, write) = lifeline_pipe()?;
-    let fake = install_long_running(tempdir.path(), "frankenphp", Some(read.as_raw_fd()))?;
+    let fake = install(
+        tempdir.path(),
+        "frankenphp",
+        Persona::LongRunning,
+        Some(read.as_raw_fd()),
+    )?;
     let mut child = spawn(&fake, true)?;
     let lifeline_armed = wait_for_start(&fake, &mut child)?;
     drop(write);
@@ -102,7 +108,12 @@ fn closing_the_lifeline_kills_a_fake_that_leads_its_process_group() -> Result<()
 fn closing_the_lifeline_kills_only_a_fake_that_shares_the_test_process_group() -> Result<()> {
     let tempdir = tempdir()?;
     let (read, write) = lifeline_pipe()?;
-    let fake = install_long_running(tempdir.path(), "mailpit", Some(read.as_raw_fd()))?;
+    let fake = install(
+        tempdir.path(),
+        "mailpit",
+        Persona::LongRunning,
+        Some(read.as_raw_fd()),
+    )?;
     // Without its own group, the fake shares this test's group. If it signaled that group, the
     // test process would die with it.
     let mut child = spawn(&fake, false)?;
@@ -121,7 +132,12 @@ fn closing_the_lifeline_kills_only_a_fake_that_shares_the_test_process_group() -
 fn descriptor_that_is_not_a_pipe_leaves_the_lifeline_unarmed() -> Result<()> {
     let tempdir = tempdir()?;
     // The fake's stdin is /dev/null, not a pipe.
-    let fake = install_long_running(tempdir.path(), "redis-server", Some(0))?;
+    let fake = install(
+        tempdir.path(),
+        "redis-server",
+        Persona::LongRunning,
+        Some(0),
+    )?;
     let mut child = spawn(&fake, true)?;
     let lifeline_armed = wait_for_start(&fake, &mut child)?;
     signal(&child, Signal::TERM)?;
@@ -136,7 +152,7 @@ fn descriptor_that_is_not_a_pipe_leaves_the_lifeline_unarmed() -> Result<()> {
 #[test]
 fn fake_from_another_build_refuses_to_start() -> Result<()> {
     let tempdir = tempdir()?;
-    let fake = install_long_running(tempdir.path(), "caddy", None)?;
+    let fake = install(tempdir.path(), "caddy", Persona::LongRunning, None)?;
     let scenario_path = Utf8PathBuf::from(format!("{}.pv-fake.json", fake.executable()));
     // What a newer pv-fake library leaves for a stale binary, e.g. after `--test` skipped examples.
     state::fs::write_sensitive_file(
@@ -165,17 +181,21 @@ fn fake_from_another_build_refuses_to_start() -> Result<()> {
 fn gateway_controls_reject_unknown_keys_and_malformed_files() -> Result<()> {
     let tempdir = tempdir()?;
     let [port] = pv_fake::ports()?;
-    let gateway = GatewayFake::start(tempdir.path(), port)?;
+    let root = tempdir.path();
+    let admin = root.join("admin.sock");
+    let config = format!(
+        "{{\n    admin \"unix/{admin}|0600\"\n    http_port {port}\n}}\n\nhttp://pv-gateway.localhost {{\n    respond /__pv/health \"started\" 200\n}}\n"
+    );
+    let (fake, mut process) = spawn_gateway(root, &config, None)?;
+    wait_for_admin(&admin, &fake, &mut process)?;
 
-    let unknown =
-        pv_fake::write_gateway_control(&gateway.config_path, json!({"load_status": [422]}));
+    let config_path = root.join("config/Caddyfile");
+    let unknown = pv_fake::write_gateway_control(&config_path, json!({"load_status": [422]}));
     state::fs::write_sensitive_file(
-        &gateway
-            .config_path
-            .with_file_name("fake-admin-control.json"),
+        &config_path.with_file_name("fake-admin-control.json"),
         "{\"load_statuses\": [422",
     )?;
-    let (status, body) = gateway.admin("POST", "/load", "")?;
+    let (status, body) = exchange(UnixStream::connect(admin)?, "POST", "/load", "")?;
 
     let unknown = unknown.err().map(|error| format!("{error:#}"));
     assert!(
@@ -207,46 +227,20 @@ fn gateway_fake_serves_an_inherited_listener_and_keeps_it_through_loads() -> Res
              bind fd/3\n    respond /__pv/health \"{health}\" 200\n}}\n"
         )
     };
-    let (fake, mut process) = spawn_gateway_command(
-        root,
-        "run",
-        &config("started"),
-        FakeSettings::default(),
-        vec![FdMapping {
-            parent_fd: listener.into(),
-            child_fd: 3,
-        }],
-    )?;
-    if let Err(error) = wait_until(|| Ok(UnixStream::connect(&admin_socket).is_ok())) {
-        let stderr = state::fs::read_to_string(&root.join("caddy.stderr")).unwrap_or_default();
-        bail!(
-            "the Gateway fake didn't start ({error}); exit status {:?}; events {:?}; stderr:\n{stderr}",
-            process.0.try_wait()?,
-            fake.events()?
-        );
+    let (fake, mut process) = spawn_gateway(root, &config("started"), Some(listener.into()))?;
+    wait_for_admin(&admin_socket, &fake, &mut process)?;
+
+    assert_eq!(http_get(port, "/__pv/health")?, (200, "started".to_owned()));
+    for health in ["first load", "second load"] {
+        let (status, _) = exchange(
+            UnixStream::connect(&admin_socket)?,
+            "POST",
+            "/load",
+            &config(health),
+        )?;
+        assert_eq!(status, 200);
+        assert_eq!(http_get(port, "/__pv/health")?, (200, health.to_owned()));
     }
-
-    let started = http_get(port, "/__pv/health")?;
-    let first_load = exchange(
-        UnixStream::connect(&admin_socket)?,
-        "POST",
-        "/load",
-        &config("first load"),
-    )?;
-    let after_first_load = http_get(port, "/__pv/health")?;
-    let second_load = exchange(
-        UnixStream::connect(&admin_socket)?,
-        "POST",
-        "/load",
-        &config("second load"),
-    )?;
-    let after_second_load = http_get(port, "/__pv/health")?;
-
-    assert_eq!(started, (200, "started".to_owned()));
-    assert_eq!(first_load.0, 200);
-    assert_eq!(after_first_load, (200, "first load".to_owned()));
-    assert_eq!(second_load.0, 200);
-    assert_eq!(after_second_load, (200, "second load".to_owned()));
     // Descriptors the test process hands every child, as on a CI runner, may come along too.
     assert!(matches!(
         fake.events()?.first().map(|event| &event.kind),
@@ -265,18 +259,9 @@ fn gateway_fake_refuses_a_descriptor_that_is_not_a_listener() -> Result<()> {
         root.join("admin.sock")
     );
     let not_a_listener = state::fs::open_append_file(&root.join("not-a-listener"))?;
-    let (_fake, mut process) = spawn_gateway_command(
-        root,
-        "run",
-        &config,
-        FakeSettings::default(),
-        vec![FdMapping {
-            parent_fd: not_a_listener.into(),
-            child_fd: 3,
-        }],
-    )?;
+    let (fake, mut process) = spawn_gateway(root, &config, Some(not_a_listener.into()))?;
     let status = wait_for_exit(&mut process)?;
-    let stderr = state::fs::read_to_string(&root.join("caddy.stderr"))?;
+    let stderr = state::fs::read_to_string(&stderr_path(&fake))?;
 
     assert_eq!(status.code(), Some(1));
     assert!(
@@ -337,7 +322,12 @@ fn descendant_joins_the_process_group_and_exits_with_its_parent() -> Result<()> 
 fn fake_whose_lifeline_closed_before_it_started_exits_at_once() -> Result<()> {
     let tempdir = tempdir()?;
     let (read, write) = lifeline_pipe()?;
-    let fake = install_long_running(tempdir.path(), "redis-server", Some(read.as_raw_fd()))?;
+    let fake = install(
+        tempdir.path(),
+        "redis-server",
+        Persona::LongRunning,
+        Some(read.as_raw_fd()),
+    )?;
     // The installing test is already gone by the time the fake starts.
     drop(write);
     let mut child = spawn(&fake, true)?;
@@ -365,7 +355,7 @@ fn redis_fake_accepts_the_readiness_handshake_and_exits_on_sigterm() -> Result<(
 
     // The `redis` crate pipelines its connection handshake and waits for both replies; PV's
     // readiness check sends PING only after that.
-    let handshake = redis_exchange(
+    assert_redis_reply(
         &mut stream,
         &[
             &["CLIENT", "SETINFO", "LIB-NAME", "redis-rs"],
@@ -373,12 +363,10 @@ fn redis_fake_accepts_the_readiness_handshake_and_exits_on_sigterm() -> Result<(
         ],
         "+OK\r\n+OK\r\n",
     )?;
-    let pong = redis_exchange(&mut stream, &[&["PING"]], "+PONG\r\n")?;
+    assert_redis_reply(&mut stream, &[&["PING"]], "+PONG\r\n")?;
     signal(&process, Signal::TERM)?;
     let status = wait_for_exit(&mut process)?;
 
-    assert_eq!(handshake, "+OK\r\n+OK\r\n");
-    assert_eq!(pong, "+PONG\r\n");
     assert_eq!(status.code(), Some(0));
     assert_eq!(event_names(&fake)?, ["started", "signal SIGTERM", "exit 0"]);
 
@@ -408,7 +396,6 @@ fn mailpit_fake_binds_smtp_and_serves_the_dashboard() -> Result<()> {
         tempdir.path(),
         "mailpit",
         Persona::Mailpit,
-        FakeSettings::default(),
         &mailpit_arguments(
             smtp_port,
             dashboard_port,
@@ -445,14 +432,8 @@ fn mailpit_fake_rejects_a_missing_database_directory_and_a_busy_port() -> Result
 
     for (index, arguments) in runs.iter().enumerate() {
         let root = tempdir.path().join(index.to_string());
-        let (_fake, mut process) = spawn_service(
-            &root,
-            "mailpit",
-            Persona::Mailpit,
-            FakeSettings::default(),
-            arguments,
-            &[],
-        )?;
+        let (_fake, mut process) =
+            spawn_service(&root, "mailpit", Persona::Mailpit, arguments, &[])?;
         assert!(!wait_for_exit(&mut process)?.success(), "{arguments:?}");
     }
 
@@ -467,7 +448,6 @@ fn rustfs_fake_reports_health_only_on_the_api_port() -> Result<()> {
         tempdir.path(),
         "rustfs",
         Persona::Rustfs,
-        FakeSettings::default(),
         &[
             "--address".to_owned(),
             format!("127.0.0.1:{api_port}"),
@@ -583,14 +563,12 @@ fn mysqld_fake_initializes_a_data_directory_once() -> Result<()> {
         &misordered,
         "mysqld",
         Persona::Mysqld,
-        FakeSettings::default(),
         &[
             "--initialize-insecure",
             "--no-defaults",
             "--datadir",
             misordered.join("data").as_str(),
-        ]
-        .map(str::to_owned),
+        ],
         &[],
     )?;
     let misordered_code = wait_for_exit(&mut process)?.code();
@@ -616,7 +594,6 @@ fn mysqld_fake_accepts_connections_and_exits_on_sigterm_but_not_sigint() -> Resu
         &tempdir.path().join("server"),
         "mysqld",
         Persona::Mysqld,
-        FakeSettings::default(),
         &[
             "--no-defaults",
             "--datadir",
@@ -630,8 +607,7 @@ fn mysqld_fake_accepts_connections_and_exits_on_sigterm_but_not_sigint() -> Resu
             tempdir.path().join("mysql.sock").as_str(),
             "--init-file",
             tempdir.path().join("init.sql").as_str(),
-        ]
-        .map(str::to_owned),
+        ],
         &[],
     )?;
 
@@ -661,7 +637,6 @@ fn run_mysqld_initialize(root: &Utf8Path, data_dir: &Utf8Path) -> Result<Option<
         root,
         "mysqld",
         Persona::Mysqld,
-        FakeSettings::default(),
         &[
             "--no-defaults",
             "--initialize-insecure",
@@ -669,8 +644,7 @@ fn run_mysqld_initialize(root: &Utf8Path, data_dir: &Utf8Path) -> Result<Option<
             data_dir.as_str(),
             "--basedir",
             root.as_str(),
-        ]
-        .map(str::to_owned),
+        ],
         &[],
     )?;
 
@@ -685,7 +659,6 @@ fn run_initdb(root: &Utf8Path, data_dir: &Utf8Path) -> Result<Option<i32>> {
         root,
         "initdb",
         Persona::Initdb,
-        FakeSettings::default(),
         &[
             "-D",
             data_dir.as_str(),
@@ -701,8 +674,7 @@ fn run_initdb(root: &Utf8Path, data_dir: &Utf8Path) -> Result<Option<i32>> {
             "scram-sha-256",
             "--auth-local",
             "trust",
-        ]
-        .map(str::to_owned),
+        ],
         &[],
     )?;
 
@@ -750,7 +722,6 @@ fn start_postgres_with_client(
         root,
         "postgres",
         Persona::Postgres,
-        FakeSettings::default(),
         &postgres_arguments(data_dir, port),
         &[],
     )?;
@@ -787,7 +758,6 @@ fn spawn_redis(
         root,
         "redis-server",
         Persona::RedisServer,
-        FakeSettings::default(),
         &[config.to_string()],
         &[],
     )
@@ -809,31 +779,19 @@ fn mailpit_arguments(smtp_port: u16, dashboard_port: u16, database: &Utf8Path) -
 }
 
 /// Installs a service persona at `<root>/bin/<executable>` and starts it in its own process
-/// group with `environment` added, and stderr in `<root>/stderr`.
+/// group with `environment` added.
 fn spawn_service(
     root: &Utf8Path,
     executable: &str,
     persona: Persona,
-    settings: FakeSettings,
-    arguments: &[String],
+    arguments: &[impl AsRef<OsStr>],
     environment: &[(&str, &str)],
 ) -> Result<(InstalledFake, FakeProcess)> {
-    let fake = pv_fake::install_with(
-        Utf8Path::new(env!("CARGO_BIN_EXE_pv-fake")),
-        &root.join("bin").join(executable),
-        &Scenario {
-            persona,
-            lifeline_fd: None,
-            settings,
-        },
-    )?;
+    let fake = install(root, executable, persona, None)?;
     let process = FakeProcess(
-        FakeCommand::new(fake.executable())
+        fake_command(&fake)?
             .args(arguments)
             .envs(environment.iter().copied())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(state::fs::open_append_file(&root.join("stderr"))?)
             .process_group(0)
             .spawn()?,
     );
@@ -853,7 +811,7 @@ fn connect_with_retry(port: u16) -> Result<TcpStream> {
 }
 
 /// Sends `commands` as RESP arrays in one write and reads until `expected`'s length arrives.
-fn redis_exchange(stream: &mut TcpStream, commands: &[&[&str]], expected: &str) -> Result<String> {
+fn assert_redis_reply(stream: &mut TcpStream, commands: &[&[&str]], expected: &str) -> Result<()> {
     let mut request = String::new();
     for command in commands {
         request.push_str(&format!("*{}\r\n", command.len()));
@@ -866,110 +824,46 @@ fn redis_exchange(stream: &mut TcpStream, commands: &[&[&str]], expected: &str) 
     let mut reply = vec![0; expected.len()];
     stream.read_exact(&mut reply)?;
 
-    Ok(String::from_utf8(reply)?)
+    assert_eq!(String::from_utf8(reply)?, expected);
+    Ok(())
 }
 
-/// A `caddy run` fake serving a minimal Gateway config, killed when dropped.
-struct GatewayFake {
-    config_path: Utf8PathBuf,
-    admin_socket: Utf8PathBuf,
-    _process: FakeProcess,
-}
-
-impl GatewayFake {
-    fn start(root: &Utf8Path, http_port: u16) -> Result<Self> {
-        Self::start_with(root, http_port, FakeSettings::default())
-    }
-
-    fn start_with(root: &Utf8Path, http_port: u16, settings: FakeSettings) -> Result<Self> {
-        let admin_socket = root.join("admin.sock");
-        state::fs::remove_file_if_exists(&admin_socket)?;
-        let config_path = root.join("config/Caddyfile");
-        let (fake, mut process) = spawn_gateway(
-            root,
-            &gateway_config(&admin_socket, http_port, "started"),
-            settings,
-        )?;
-        // Connecting without a request leaves no record.
-        if let Err(error) = wait_until(|| Ok(UnixStream::connect(&admin_socket).is_ok())) {
-            let stderr = state::fs::read_to_string(&root.join("caddy.stderr")).unwrap_or_default();
-            let events = fake.events()?;
-            bail!(
-                "the Gateway fake didn't start ({error}); exit status {:?}; events {events:?}; stderr:\n{stderr}",
-                process.0.try_wait()?
-            );
-        }
-
-        Ok(Self {
-            config_path,
-            admin_socket,
-            _process: process,
-        })
-    }
-
-    fn admin(&self, method: &str, path: &str, body: &str) -> Result<(u16, String)> {
-        exchange(UnixStream::connect(&self.admin_socket)?, method, path, body)
-    }
-}
-
-fn gateway_config(admin_socket: &Utf8Path, http_port: u16, health: &str) -> String {
-    format!(
-        "{{\n    admin \"unix/{admin_socket}|0600\"\n    http_port {http_port}\n}}\n\n\
-         http://pv-gateway.localhost {{\n    respond /__pv/health \"{health}\" 200\n}}\n"
-    )
-}
-
-/// Starts `caddy run` with `config` at `<root>/config/Caddyfile`.
 fn spawn_gateway(
     root: &Utf8Path,
     config: &str,
-    settings: FakeSettings,
+    listener: Option<OwnedFd>,
 ) -> Result<(InstalledFake, FakeProcess)> {
-    spawn_gateway_command(root, "run", config, settings, Vec::new())
-}
-
-/// Starts `caddy <subcommand>` with `config` at `<root>/config/Caddyfile`, passing `listeners` at
-/// their descriptor numbers, as the daemon's monitor passes the Gateway's.
-fn spawn_gateway_command(
-    root: &Utf8Path,
-    subcommand: &str,
-    config: &str,
-    settings: FakeSettings,
-    listeners: Vec<FdMapping>,
-) -> Result<(InstalledFake, FakeProcess)> {
-    let fake = install_gateway(root, settings)?;
+    let fake = install(root, "caddy", Persona::Caddy, None)?;
     let config_path = root.join("config/Caddyfile");
     state::fs::write_sensitive_file(&config_path, config)?;
-    let process = FakeProcess(
-        FakeCommand::new(fake.executable())
-            .fd_mappings(listeners)?
-            .args([
-                subcommand,
-                "--config",
-                config_path.as_str(),
-                "--adapter",
-                "caddyfile",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(state::fs::open_append_file(&root.join("caddy.stderr"))?)
-            .process_group(0)
-            .spawn()?,
-    );
-
-    Ok((fake, process))
+    let mut command = fake_command(&fake)?;
+    if let Some(parent_fd) = listener {
+        command.fd_mappings(vec![FdMapping {
+            parent_fd,
+            child_fd: 3,
+        }])?;
+    }
+    let process = command
+        .args([
+            "run",
+            "--config",
+            config_path.as_str(),
+            "--adapter",
+            "caddyfile",
+        ])
+        .process_group(0)
+        .spawn()?;
+    Ok((fake, FakeProcess(process)))
 }
 
-fn install_gateway(root: &Utf8Path, settings: FakeSettings) -> Result<InstalledFake> {
-    pv_fake::install_with(
-        Utf8Path::new(env!("CARGO_BIN_EXE_pv-fake")),
-        &root.join("bin/caddy"),
-        &Scenario {
-            persona: Persona::Caddy,
-            lifeline_fd: None,
-            settings,
-        },
-    )
+fn wait_for_admin(
+    socket: &Utf8Path,
+    fake: &InstalledFake,
+    process: &mut FakeProcess,
+) -> Result<()> {
+    // Connecting without a request leaves no record.
+    wait_until(|| Ok(UnixStream::connect(socket).is_ok()))
+        .with_context(|| diagnostics(fake, process))
 }
 
 fn http_get(port: u16, path: &str) -> Result<(u16, String)> {
@@ -983,12 +877,12 @@ fn exchange<S: Read + Write>(
     path: &str,
     body: &str,
 ) -> Result<(u16, String)> {
-    write_request(&mut stream, method, path, body)?;
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )?;
 
-    read_response(stream)
-}
-
-fn read_response(mut stream: impl Read) -> Result<(u16, String)> {
     let mut response = String::new();
     stream.read_to_string(&mut response)?;
     let Some((head, body)) = response.split_once("\r\n\r\n") else {
@@ -1001,16 +895,6 @@ fn read_response(mut stream: impl Read) -> Result<(u16, String)> {
         .parse()?;
 
     Ok((status, body.to_owned()))
-}
-
-fn write_request(stream: &mut impl Write, method: &str, path: &str, body: &str) -> Result<()> {
-    write!(
-        stream,
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )?;
-
-    Ok(())
 }
 
 fn wait_until(mut condition: impl FnMut() -> Result<bool>) -> Result<()> {
@@ -1026,28 +910,34 @@ fn wait_until(mut condition: impl FnMut() -> Result<bool>) -> Result<()> {
     }
 }
 
-fn install_long_running(
+fn install(
     root: &Utf8Path,
     name: &str,
+    persona: Persona,
     lifeline_fd: Option<i32>,
 ) -> Result<InstalledFake> {
     pv_fake::install_with(
         Utf8Path::new(env!("CARGO_BIN_EXE_pv-fake")),
         &root.join("bin").join(name),
         &Scenario {
-            persona: Persona::LongRunning,
+            persona,
             lifeline_fd,
             settings: FakeSettings::default(),
         },
     )
 }
 
-fn spawn(fake: &InstalledFake, own_process_group: bool) -> Result<FakeProcess> {
+fn fake_command(fake: &InstalledFake) -> Result<FakeCommand> {
     let mut command = FakeCommand::new(fake.executable());
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(state::fs::open_append_file(&stderr_path(fake))?);
+    Ok(command)
+}
+
+fn spawn(fake: &InstalledFake, own_process_group: bool) -> Result<FakeProcess> {
+    let mut command = fake_command(fake)?;
     if own_process_group {
         command.process_group(0);
     }
@@ -1069,35 +959,21 @@ fn lifeline_pipe() -> Result<(OwnedFd, OwnedFd)> {
 
 /// Waits for the fake's `started` event and returns whether its lifeline is armed.
 fn wait_for_start(fake: &InstalledFake, child: &mut FakeProcess) -> Result<bool> {
-    // In local runs without Developer Tools permission, Gatekeeper can delay freshly copied
-    // fakes past the five-second startup deadline.
-    let deadline = real::now() + WAIT_TIMEOUT;
-    loop {
-        let started = fake
-            .events()?
-            .into_iter()
-            .find_map(|event| match event.kind {
-                EventKind::Started { lifeline_armed, .. } => Some(lifeline_armed),
-                _ => None,
-            });
-        if let Some(lifeline_armed) = started {
-            return Ok(lifeline_armed);
-        }
-        if real::now() >= deadline {
-            let stderr = state::fs::read_to_string(&stderr_path(fake)).unwrap_or_default();
-            let events = state::fs::read_to_string(&Utf8PathBuf::from(format!(
-                "{}.pv-fake.events.jsonl",
-                fake.executable()
-            )))
-            .unwrap_or_default();
-            bail!(
-                "fake {} did not record a started event; exit status {:?}; events:\n{events}\nstderr:\n{stderr}",
-                fake.executable(),
-                child.0.try_wait()?
-            );
-        }
-        clock::poll_blocking(POLL_INTERVAL);
-    }
+    wait_for_event(fake, |event| match event {
+        EventKind::Started { lifeline_armed, .. } => Some(*lifeline_armed),
+        _ => None,
+    })
+    .with_context(|| diagnostics(fake, child))
+}
+
+fn diagnostics(fake: &InstalledFake, child: &mut FakeProcess) -> String {
+    let stderr = state::fs::read_to_string(&stderr_path(fake)).unwrap_or_default();
+    format!(
+        "fake {} failed to start; exit status {:?}; events {:?}; stderr:\n{stderr}",
+        fake.executable(),
+        child.0.try_wait(),
+        fake.events()
+    )
 }
 
 fn wait_for_exit(child: &mut FakeProcess) -> Result<ExitStatus> {

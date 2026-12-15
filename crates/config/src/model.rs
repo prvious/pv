@@ -59,6 +59,11 @@ pub struct ProjectHooks {
 }
 
 impl ProjectHooks {
+    /// All commands in approval order, including both phases.
+    pub fn commands(&self) -> impl Iterator<Item = &String> {
+        self.prepare.iter().chain(&self.setup)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.prepare.is_empty() && self.setup.is_empty()
     }

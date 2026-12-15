@@ -1,6 +1,7 @@
 use crate::test_host::{
-    RuntimeGuard, link_project, read_dotenv, read_optional_dotenv, test_gateway_listeners,
-    write_project_certificate, write_project_config,
+    RuntimeGuard, install_postgres_fakes, link_project, read_dotenv, read_optional_dotenv,
+    test_gateway_listeners, write_postgres_support_files, write_project_certificate,
+    write_project_config,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
@@ -38,7 +39,7 @@ use pv_fake::{
 };
 use regex::escape;
 use resources::testing::{ScriptedClient, manifest_with_resources as manifest};
-use resources::{ManagedResourceCommandError, ResourcesError, TargetPlatform};
+use resources::{ManagedResourceCommandError, ResourcesError};
 use rusqlite::{Connection, TransactionBehavior};
 use serde::Deserialize;
 
@@ -3413,11 +3414,7 @@ fn seed_postgres_fixture_artifact_with(
         "postgres",
         track,
         &format!("{track}.0-pv1"),
-        |release| {
-            let fake = install_postgres_fakes(release, postgres)?;
-            write_postgres_support_files(release)?;
-            Ok(fake)
-        },
+        |release| install_postgres_fakes(release, postgres),
     )
 }
 
@@ -3473,39 +3470,6 @@ fn seed_rustfs_fixture_artifact_with(
 
 fn seed_redis_runtime_port(paths: &PvPaths) -> Result<u16> {
     pv_fake::seed_resource_port(&mut Database::open(paths)?, "redis", REDIS_TRACK, "redis")
-}
-
-/// The fakes and their scenario files, which an archive carries and PV extracts together.
-fn install_postgres_fakes(release_path: &Utf8Path, postgres: Persona) -> Result<InstalledFake> {
-    pv_fake::install(&release_path.join("bin/initdb"), Persona::Initdb)?;
-    pv_fake::install(&release_path.join("bin/postgres"), postgres)
-}
-
-fn write_postgres_support_files(release_path: &Utf8Path) -> Result<()> {
-    write_fixture(&release_path.join("share/postgres.bki"), "postgres catalog")?;
-    let target_platform = TargetPlatform::current()?;
-    for library in target_platform.openssl_library_names() {
-        write_fixture(
-            &release_path.join("lib").join(library),
-            "postgres pv2 support file",
-        )?;
-    }
-    for library in ["pg_trgm", "pgcrypto", "sslinfo"] {
-        for relative_path in [
-            format!(
-                "lib/postgresql/{library}{}",
-                target_platform.shared_library_suffix()
-            ),
-            format!("share/extension/{library}.control"),
-        ] {
-            write_fixture(
-                &release_path.join(relative_path),
-                "postgres pv2 support file",
-            )?;
-        }
-    }
-
-    Ok(())
 }
 
 /// Polls the reconciliation in the test task so dropping the future exercises cancellation.

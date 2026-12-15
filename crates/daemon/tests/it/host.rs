@@ -6,7 +6,8 @@ use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::Utf8TempDir;
 use platform::clock;
 use platform::{GatewayListenerSource, GeneratedLocalCa, sign_project_certificate};
-use pv_fake::write_fixture;
+use pv_fake::{InstalledFake, Persona, write_fixture};
+use resources::TargetPlatform;
 use rustix::process::{Pid, test_kill_process};
 use serde_json::json;
 use state::testing::{project_input, test_home};
@@ -155,6 +156,44 @@ pub(crate) fn read_dotenv(project: &ProjectRecord) -> Result<String> {
 
 pub(crate) fn read_optional_dotenv(project: &ProjectRecord) -> Result<Option<String>> {
     Ok(fs::read_optional_to_string(&project.path.join(".env"))?)
+}
+
+/// The fakes and their scenario files, which an archive carries and PV extracts together.
+pub(crate) fn install_postgres_fakes(
+    release_path: &Utf8Path,
+    postgres: Persona,
+) -> Result<InstalledFake> {
+    pv_fake::install(&release_path.join("bin/initdb"), Persona::Initdb)?;
+    let fake = pv_fake::install(&release_path.join("bin/postgres"), postgres)?;
+    write_postgres_support_files(release_path)?;
+    Ok(fake)
+}
+
+pub(crate) fn write_postgres_support_files(release_path: &Utf8Path) -> Result<()> {
+    write_fixture(&release_path.join("share/postgres.bki"), "postgres catalog")?;
+    let target_platform = TargetPlatform::current()?;
+    for library in target_platform.openssl_library_names() {
+        write_fixture(
+            &release_path.join("lib").join(library),
+            "postgres pv2 support file",
+        )?;
+    }
+    for library in ["pg_trgm", "pgcrypto", "sslinfo"] {
+        for relative_path in [
+            format!(
+                "lib/postgresql/{library}{}",
+                target_platform.shared_library_suffix()
+            ),
+            format!("share/extension/{library}.control"),
+        ] {
+            write_fixture(
+                &release_path.join(relative_path),
+                "postgres pv2 support file",
+            )?;
+        }
+    }
+
+    Ok(())
 }
 
 pub(crate) fn write_project_certificate(

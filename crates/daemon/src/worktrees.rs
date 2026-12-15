@@ -624,11 +624,8 @@ fn apply_change(
                 None => write_new_worktree_id(&entry_dir)?,
             };
             // Linking never waits for approval: unapproved hooks are skipped, not the worktree.
-            let hooks_approved = crate::hooks::hooks_approved(
-                database,
-                &path,
-                &crate::hooks::all_hook_commands(&config_file.config.hooks),
-            )?;
+            let hooks_approved =
+                crate::hooks::hooks_approved(database, &path, &config_file.config.hooks)?;
             // Prepare can replace the copied env file. Defer linking until the hook finishes
             // so it cannot erase the managed block written by reconciliation.
             if let Some(hooks) = hooks
@@ -640,7 +637,7 @@ fn apply_change(
                     &source_project_id,
                     &worktree_id,
                     &path,
-                    &config_file.config.hooks,
+                    config_file.config.hooks,
                 )?;
                 return Ok(());
             }

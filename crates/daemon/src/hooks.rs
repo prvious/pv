@@ -49,24 +49,31 @@ enum PrepareOutcome {
 }
 
 struct ActiveRun {
-    run: HookRun,
+    run: Arc<HookRun>,
     cancel: watch::Sender<bool>,
 }
 
-#[derive(Clone)]
 struct HookRun {
     job_id: String,
     scope: String,
-    phase: &'static str,
-    commands: Vec<String>,
-    /// Every command in both lists; the run needs all of them approved.
-    approval_commands: Vec<String>,
+    /// Both phases must still be approved when this run leaves the queue.
+    hooks: ProjectHooks,
     project_path: Utf8PathBuf,
     source_path: Utf8PathBuf,
     log: Utf8PathBuf,
     project_id: Option<String>,
     worktree_id: String,
     source_project_id: String,
+}
+
+impl HookRun {
+    fn phase(&self) -> &'static str {
+        if self.project_id.is_some() {
+            "setup"
+        } else {
+            "prepare"
+        }
+    }
 }
 
 impl DaemonHooks {
@@ -124,14 +131,10 @@ impl DaemonHooks {
         source_project_id: &str,
         worktree_id: &str,
         project_path: &Utf8Path,
-        hooks: &ProjectHooks,
+        hooks: ProjectHooks,
     ) -> Result<(), DaemonError> {
         let mut database = Database::open(&self.paths)?;
-        let source = database.project_by_id(source_project_id)?.ok_or_else(|| {
-            state::StateError::ProjectNotFound {
-                target: source_project_id.to_owned(),
-            }
-        })?;
+        let source = database.require_project(source_project_id)?;
         let scope = worktree_scope(source_project_id, worktree_id);
         let mut state = self.state();
         if state.prepares.contains_key(&scope)
@@ -158,9 +161,7 @@ impl DaemonHooks {
         let run = HookRun {
             job_id: job.id,
             scope,
-            phase: "prepare",
-            commands: hooks.prepare.clone(),
-            approval_commands: all_hook_commands(hooks),
+            hooks,
             project_path: project_path.to_owned(),
             source_path: source.path,
             log,
@@ -168,20 +169,15 @@ impl DaemonHooks {
             worktree_id: worktree_id.to_owned(),
             source_project_id: source_project_id.to_owned(),
         };
-        if state.stopping {
-            self.record_outcome(&run, &Err(HookError::Interrupted));
-        } else {
-            state.queued.push_back(run);
-        }
-        self.changed.notify_one();
+        self.enqueue(&mut state, run);
         Ok(())
     }
 
     pub(crate) fn queue_setup(
         &self,
         project_id: &str,
-        job_id: &str,
-        hooks: &ProjectHooks,
+        job_id: String,
+        hooks: ProjectHooks,
     ) -> Result<(), DaemonError> {
         let mut database = Database::open(&self.paths)?;
         let discovered = database
@@ -198,7 +194,7 @@ impl DaemonHooks {
         let log = self.paths.project_hook_log(project_id);
         let (Some(discovered), Some(project), Some(source)) = (discovered, project, source) else {
             database.fail_job_with_subject(
-                job_id,
+                &job_id,
                 &format!("setup interrupted before execution (log: {log})"),
                 &JobDiagnosticSubject::Other {
                     kind: "hooks".to_string(),
@@ -209,11 +205,9 @@ impl DaemonHooks {
         };
         let mut state = self.state();
         let run = HookRun {
-            job_id: job_id.to_string(),
+            job_id,
             scope,
-            phase: "setup",
-            commands: hooks.setup.clone(),
-            approval_commands: all_hook_commands(hooks),
+            hooks,
             project_path: project.path,
             source_path: source.path,
             log,
@@ -221,13 +215,17 @@ impl DaemonHooks {
             worktree_id: discovered.worktree_id,
             source_project_id: discovered.source_project_id,
         };
+        self.enqueue(&mut state, run);
+        Ok(())
+    }
+
+    fn enqueue(&self, state: &mut HookState, run: HookRun) {
         if state.stopping {
             self.record_outcome(&run, &Err(HookError::Interrupted));
         } else {
             state.queued.push_back(run);
         }
         self.changed.notify_one();
-        Ok(())
     }
 
     /// Waits for obsolete runs to finish or report cleanup failure before allocation cleanup.
@@ -275,7 +273,7 @@ impl DaemonHooks {
         for run in state
             .queued
             .iter()
-            .chain(state.active.values().map(|active| &active.run))
+            .chain(state.active.values().map(|active| active.run.as_ref()))
         {
             // Stop a removed worktree's setup at the first barrier, before discovery removes it.
             if let Some(project_id) = &run.project_id {
@@ -363,7 +361,7 @@ impl DaemonHooks {
         let summary = if let Some(path) = current {
             run.project_path = path;
             if run.project_id.is_some() || database.project_by_path(&run.project_path)?.is_none() {
-                if hooks_approved(&database, &run.project_path, &run.approval_commands)? {
+                if hooks_approved(&database, &run.project_path, &run.hooks)? {
                     return Ok(true);
                 }
                 // A setup's commands come from the config applied at first success, which can
@@ -372,7 +370,7 @@ impl DaemonHooks {
                     &run.job_id,
                     &format!(
                         "{} skipped: hook commands aren't approved; run `pv hooks:trust` in {} to review them",
-                        run.phase, run.project_path
+                        run.phase(), run.project_path
                     ),
                 )?;
                 self.state().prepares.remove(&run.scope);
@@ -382,7 +380,7 @@ impl DaemonHooks {
         } else {
             "prepare skipped: worktree removed"
         };
-        if run.phase == "prepare" {
+        if run.project_id.is_none() {
             self.discard_prepare(&mut self.state(), &mut database, &run.scope, summary)?;
         } else {
             self.record_outcome(run, &Err(HookError::Interrupted));
@@ -430,6 +428,7 @@ impl DaemonHooks {
                         continue;
                     }
                 }
+                let run = Arc::new(run);
                 let (cancel, receiver) = watch::channel(false);
                 self.state().active.insert(
                     run.scope.clone(),
@@ -451,7 +450,7 @@ impl DaemonHooks {
                     match joined {
                         Some(Ok((run, outcome))) => {
                             self.complete(&run, &outcome);
-                            if outcome.is_ok() && run.phase == "prepare" && self.is_prepared(&run.source_project_id, &run.worktree_id) {
+                            if outcome.is_ok() && run.project_id.is_none() && self.is_prepared(&run.source_project_id, &run.worktree_id) {
                                 debouncer.request(crate::ReconciliationScope::System);
                             }
                         }
@@ -486,7 +485,7 @@ impl DaemonHooks {
         let mut state = self.state();
         state.active.remove(&run.scope);
         self.changed.notify_waiters();
-        if run.phase == "prepare" {
+        if run.project_id.is_none() {
             let Some(prepare) = state.prepares.get_mut(&run.scope) else {
                 // Its subject is gone. Keep the successful skip even if cleanup failed.
                 if let Err(error @ (HookError::Cleanup { .. } | HookError::CleanupFailed(_))) =
@@ -520,14 +519,14 @@ impl DaemonHooks {
             scope: run.scope.clone(),
         };
         let message = match outcome {
-            Ok(()) => format!("{} hooks completed (log: {})", run.phase, run.log),
+            Ok(()) => format!("{} hooks completed (log: {})", run.phase(), run.log),
             Err(error) => {
-                let retry = if run.phase == "prepare" {
+                let retry = if run.project_id.is_none() {
                     "; fix the cause and run `pv daemon:restart`"
                 } else {
                     ""
                 };
-                format!("{}: {error} (log: {}){retry}", run.phase, run.log)
+                format!("{}: {error} (log: {}){retry}", run.phase(), run.log)
             }
         };
         if outcome.is_err() {
@@ -566,21 +565,16 @@ impl DaemonHooks {
     }
 }
 
-/// Every command a Project's hooks declare, in order.
-pub(crate) fn all_hook_commands(hooks: &ProjectHooks) -> Vec<String> {
-    hooks.prepare.iter().chain(&hooks.setup).cloned().collect()
-}
-
 /// Hooks run only when every one of their commands is approved for the Project's folder.
 pub(crate) fn hooks_approved(
     database: &Database,
     project_path: &Utf8Path,
-    commands: &[String],
+    hooks: &ProjectHooks,
 ) -> Result<bool, DaemonError> {
     let folder = worktrees::hook_approval_folder(project_path);
 
     Ok(database
-        .unapproved_hook_commands(&folder, commands)?
+        .unapproved_hook_commands(&folder, hooks.commands())?
         .is_empty())
 }
 
@@ -611,8 +605,12 @@ async fn execute(
             environment: &environment,
             output: HookOutput::Log(&run.log),
         },
-        run.phase,
-        &run.commands,
+        run.phase(),
+        if run.project_id.is_some() {
+            &run.hooks.setup
+        } else {
+            &run.hooks.prepare
+        },
         &mut shutdown,
         |_announcement| Ok(()),
     )

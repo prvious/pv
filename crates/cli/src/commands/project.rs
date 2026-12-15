@@ -248,13 +248,7 @@ fn approve_hooks(
     question: &str,
 ) -> Result<bool, ExecuteError> {
     let folder = daemon::hook_approval_folder(project_path);
-    let commands = hooks
-        .prepare
-        .iter()
-        .chain(&hooks.setup)
-        .cloned()
-        .collect::<Vec<_>>();
-    let unapproved = database.unapproved_hook_commands(&folder, &commands)?;
+    let unapproved = database.unapproved_hook_commands(&folder, hooks.commands())?;
     if unapproved.is_empty() {
         return Ok(true);
     }

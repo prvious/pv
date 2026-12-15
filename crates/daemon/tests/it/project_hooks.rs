@@ -2,7 +2,8 @@ use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
-use crate::host::process_is_alive;
+use crate::daemon_fixture::{seed_foundation_caddy, start_without_adapters};
+use crate::host::{install_postgres_fakes, link_project, process_is_alive, test_host};
 use anyhow::{Context, Result, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
@@ -14,13 +15,14 @@ use state::{
     Database, JobRecord, JobStatus, ProjectEnvObservedStatus, ProjectRecord, PvPaths,
     WorktreeDiscoveryIssueKind,
 };
+use std::collections::BTreeMap;
 
 struct Fixture {
     _tempdir: Utf8TempDir,
     root: Utf8PathBuf,
     paths: PvPaths,
     source: ProjectRecord,
-    _caddy: InstalledFake,
+    caddy: InstalledFake,
 }
 
 impl Fixture {
@@ -30,31 +32,16 @@ impl Fixture {
         let paths = PvPaths::for_home(root.join("home"));
         let path = root.join("source");
         state::fs::ensure_user_dir(&path.join(".git"))?;
-        state::fs::write_sensitive_file(&path.join("pv.yml"), "serve: false\n")?;
         state::fs::write_sensitive_file(&path.join(".env"), "SOURCE_ENV=copied\n")?;
-        let source = Database::open(&paths)?
-            .link_project(project_input(&path, "source.test", None))?
-            .project;
-        pv_fake::seed_dns_port(&paths)?;
+        let source = link_project(&paths, &path, "source.test", "serve: false\n")?;
         pv_fake::install_monitor(&paths)?;
-        let release = paths.home().join("caddy-release");
-        let caddy = pv_fake::install(&release.join("bin/caddy"), Persona::Caddy)?;
-        let ca = platform::generate_local_ca()?;
-        state::fs::write_sensitive_file(&paths.ca_certificate(), &ca.certificate_pem)?;
-        state::fs::write_sensitive_file(&paths.ca_private_key(), &ca.private_key_pem)?;
-        let mut database = Database::open(&paths)?;
-        database.record_managed_resource_track_installed(
-            "caddy",
-            "2",
-            "fake-caddy-pv1",
-            &release,
-        )?;
+        let caddy = seed_foundation_caddy(&paths)?;
         Ok(Self {
             _tempdir: tempdir,
             root,
             paths,
             source,
-            _caddy: caddy,
+            caddy,
         })
     }
 
@@ -90,16 +77,24 @@ impl Fixture {
         Ok(path)
     }
 
-    async fn start(&self) -> Result<daemon::RunningDaemon> {
-        let host = crate::host::test_host()?;
-        crate::file_events::wait_for_file_events_before_now().await?;
-        Ok(
-            daemon::RunningDaemon::start_without_managed_resource_adapters(
-                self.paths.clone(),
-                host,
+    async fn wait_for_hooks(&self, count: usize, status: JobStatus) -> Result<Vec<JobRecord>> {
+        eventually(|| {
+            let jobs = self.hook_jobs()?;
+            Ok(
+                (jobs.len() == count && jobs.iter().all(|job| job.status == status))
+                    .then_some(jobs),
             )
-            .await?,
-        )
+        })
+        .await
+        .with_context(|| format!("waiting for {count} {status:?} hooks"))
+    }
+
+    async fn wait_for_full_pool(&self, worktrees: &[Utf8PathBuf]) -> Result<()> {
+        self.wait_for_hooks(worktrees.len(), JobStatus::Running)
+            .await?;
+        eventually(|| Ok((started_count(worktrees) == 4).then_some(())))
+            .await
+            .context("start four hooks")
     }
 
     fn hook_jobs(&self) -> Result<Vec<JobRecord>> {
@@ -131,18 +126,20 @@ async fn eventually<T>(mut inspect: impl FnMut() -> Result<Option<T>>) -> Result
     .map_err(|_elapsed| anyhow!("hook fixture timed out"))?
 }
 
+fn started_count(paths: &[Utf8PathBuf]) -> usize {
+    paths
+        .iter()
+        .filter(|path| path.join("started").exists())
+        .count()
+}
+
 async fn file_exists(path: &Utf8Path) -> Result<()> {
     eventually(|| Ok(state::fs::path_entry_exists(path)?.then_some(()))).await
 }
 
 async fn reconcile(paths: &PvPaths, scope: &str) -> Result<()> {
     let job = daemon::submit_job(paths.clone(), "reconcile", scope).await?;
-    let completed = eventually(|| {
-        Ok(Database::open(paths)?
-            .job(&job.id)?
-            .filter(|job| job.status != JobStatus::Running))
-    })
-    .await?;
+    let completed = completed_job(paths, &job.id).await?;
     anyhow::ensure!(
         completed.status == JobStatus::Succeeded,
         "reconciliation failed: {:?}",
@@ -151,31 +148,33 @@ async fn reconcile(paths: &PvPaths, scope: &str) -> Result<()> {
     Ok(())
 }
 
-async fn shutdown_after<T>(
+async fn with_daemon(paths: &PvPaths, checks: impl Future<Output = Result<()>>) -> Result<()> {
+    let daemon = start_without_adapters(paths, test_host()?).await?;
+    shutdown_after(daemon, paths, checks).await
+}
+
+async fn completed_job(paths: &PvPaths, id: &str) -> Result<JobRecord> {
+    eventually(|| {
+        Ok(Database::open(paths)?
+            .job(id)?
+            .filter(|job| job.status != JobStatus::Running))
+    })
+    .await
+}
+
+async fn shutdown_after(
     daemon: daemon::RunningDaemon,
     paths: &PvPaths,
-    operation: impl Future<Output = Result<T>>,
-) -> Result<T> {
-    let outcome = operation.await;
+    checks: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    let outcome = checks.await;
     let shutdown = daemon.shutdown().await;
     let cleanup = daemon::stop_recorded_runtimes(paths.clone()).await;
-    let cleanup = match (shutdown, cleanup) {
-        (Ok(()), cleanup) => cleanup,
-        (Err(error), Ok(())) => Err(error),
-        (Err(original), Err(cleanup)) => {
-            return Err(anyhow!(
-                "{original}; runtime cleanup also failed: {cleanup}; original test outcome: {outcome:?}",
-                outcome = outcome.as_ref().err()
-            ));
-        }
-    };
-    match (outcome, cleanup) {
-        (outcome, Ok(())) => outcome,
-        (Ok(_), Err(error)) => Err(error.into()),
-        (Err(original), Err(cleanup)) => Err(anyhow!(
-            "{original:#}; daemon shutdown also failed: {cleanup}"
-        )),
-    }
+    anyhow::ensure!(
+        shutdown.is_ok() && cleanup.is_ok(),
+        "daemon shutdown {shutdown:?}, runtime cleanup {cleanup:?}, test outcome {outcome:?}"
+    );
+    outcome
 }
 
 #[tokio::test]
@@ -191,8 +190,7 @@ async fn health_scan_reconciles_only_when_worktree_discovery_findings_change() -
     }
     let fresh = fixture.worktree("fresh", None, None)?;
     let clock = clock::install_fake_for_test();
-    let daemon = fixture.start().await?;
-    shutdown_after(daemon, &fixture.paths, async {
+    with_daemon(&fixture.paths, async {
         let database = Database::open_read_only(&fixture.paths)?.context("missing database")?;
         let wait_for_scan = || async {
             eventually(|| Ok(clock.is_waiting(&daemon::RUNTIME_HEALTH_SCAN).then_some(()))).await
@@ -313,15 +311,9 @@ async fn setup_runs_after_own_apply_when_an_unrelated_project_fails() -> Result<
     // Pre-create the env file so the source's invalid config cannot block discovery during env copying.
     state::fs::write_sensitive_file(&path.join(".env"), "")?;
     state::fs::write_sensitive_file(&fixture.source.config_path, "unknown: invalid\n")?;
-    let daemon = fixture.start().await?;
-    shutdown_after(daemon, &fixture.paths, async {
+    with_daemon(&fixture.paths, async {
         file_exists(&path.join("setup-ran")).await?;
-        let job = eventually(|| {
-            Ok(Database::open(&fixture.paths)?
-                .job("job_000001")?
-                .filter(|job| job.status != JobStatus::Running))
-        })
-        .await?;
+        let job = completed_job(&fixture.paths, "job_000001").await?;
         assert_eq!(job.status, JobStatus::Failed);
         let project = Database::open(&fixture.paths)?
             .project_by_path(&path)?
@@ -331,15 +323,7 @@ async fn setup_runs_after_own_apply_when_an_unrelated_project_fails() -> Result<
                 .held_project_ids()?
                 .contains(&project.id)
         );
-        eventually(|| {
-            Ok(fixture
-                .hook_jobs()?
-                .iter()
-                .all(|job| job.status == JobStatus::Succeeded)
-                .then_some(()))
-        })
-        .await?;
-        assert_eq!(fixture.hook_jobs()?.len(), 1);
+        fixture.wait_for_hooks(1, JobStatus::Succeeded).await?;
         Ok(())
     })
     .await
@@ -356,53 +340,27 @@ async fn hooks_run_four_at_a_time_in_fifo_order_and_prepared_worktrees_link_once
     let worktrees = (0..6)
         .map(|index| fixture.worktree(&format!("tree-{index}"), Some(&prepare), Some(setup)))
         .collect::<Result<Vec<_>>>()?;
-    let daemon = fixture.start().await?;
-    shutdown_after(daemon, &fixture.paths, async {
-        eventually(|| Ok((fixture.hook_jobs()?.len() == 6).then_some(()))).await?;
-        eventually(|| {
-            Ok((worktrees
-                .iter()
-                .filter(|path| path.join("started").exists())
-                .count()
-                == 4)
-                .then_some(()))
-        })
-        .await?;
+    with_daemon(&fixture.paths, async {
+        fixture.wait_for_full_pool(&worktrees).await?;
         let mut jobs = fixture.hook_jobs()?;
         jobs.sort_by(|first, second| first.id.cmp(&second.id));
+        let entries = fixture.source.path.join(".git/worktrees");
+        let mut by_scope = BTreeMap::new();
+        for path in &worktrees {
+            let entry = entries.join(path.file_name().unwrap());
+            let id = state::fs::read_to_string(&entry.join("pv-id"))?;
+            by_scope.insert(
+                format!("worktree:{}:{}", fixture.source.id, id.trim()),
+                path,
+            );
+        }
         let ordered = jobs
             .iter()
-            .map(|job| {
-                let worktree_id = job
-                    .scope
-                    .rsplit(':')
-                    .next()
-                    .ok_or_else(|| anyhow!("missing worktree ID"))?;
-                worktrees
-                    .iter()
-                    .find(|path| {
-                        let name = path.file_name().unwrap_or_default();
-                        state::fs::read_to_string(
-                            &fixture
-                                .source
-                                .path
-                                .join(".git/worktrees")
-                                .join(name)
-                                .join("pv-id"),
-                        )
-                        .is_ok_and(|value| value.trim() == worktree_id)
-                    })
-                    .cloned()
-                    .ok_or_else(|| anyhow!("missing worktree for {}", job.scope))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        assert!(
-            ordered[..4]
-                .iter()
-                .all(|path| path.join("started").exists())
-        );
-        assert!(!ordered[4].join("started").exists());
-        assert!(!ordered[5].join("started").exists());
+            .map(|job| by_scope[&job.scope])
+            .collect::<Vec<_>>();
+        for (index, path) in ordered.iter().enumerate() {
+            assert_eq!(path.join("started").exists(), index < 4, "{path}");
+        }
         // An occupied hook pool does not hold jobs.lock or delay an unrelated reconciliation.
         real::timeout(
             Duration::from_secs(10),
@@ -418,14 +376,7 @@ async fn hooks_run_four_at_a_time_in_fifo_order_and_prepared_worktrees_link_once
         for path in &worktrees {
             file_exists(&path.join("setup-done")).await?;
         }
-        eventually(|| {
-            Ok(fixture
-                .hook_jobs()?
-                .iter()
-                .all(|job| job.status == JobStatus::Succeeded)
-                .then_some(()))
-        })
-        .await?;
+        fixture.wait_for_hooks(12, JobStatus::Succeeded).await?;
         let database = Database::open(&fixture.paths)?;
         let discovered = database.discovered_projects()?;
         let runs = worktrees
@@ -438,17 +389,13 @@ async fn hooks_run_four_at_a_time_in_fifo_order_and_prepared_worktrees_link_once
             })
             .collect::<Result<Vec<_>>>()?;
         let log = fixture.paths.project_hook_log(&discovered[0].project_id);
-        assert_eq!(
-            fs_err::symlink_metadata(&log)?.permissions().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(
-            fs_err::symlink_metadata(log.parent().ok_or_else(|| anyhow!("log parent missing"))?)?
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
+        for (path, mode) in [(log.as_path(), 0o600), (log.parent().unwrap(), 0o700)] {
+            assert_eq!(
+                fs_err::symlink_metadata(path)?.permissions().mode() & 0o777,
+                mode,
+                "{path}"
+            );
+        }
         assert_debug_snapshot!((discovered.len(), fixture.hook_jobs()?.len(), runs));
         Ok(())
     })
@@ -463,16 +410,8 @@ async fn unapproved_hooks_are_skipped_and_the_worktree_is_still_provisioned() ->
     let config = state::fs::read_to_string(&path.join("pv.yml"))?
         .replace("touch set-up", "touch changed-set-up");
     state::fs::write_sensitive_file(&path.join("pv.yml"), &config)?;
-    let daemon = fixture.start().await?;
-    shutdown_after(daemon, &fixture.paths, async {
-        let skipped = eventually(|| {
-            let jobs = fixture.hook_jobs()?;
-            Ok(
-                (jobs.len() == 2 && jobs.iter().all(|job| job.status == JobStatus::Succeeded))
-                    .then_some(jobs),
-            )
-        })
-        .await?;
+    with_daemon(&fixture.paths, async {
+        let skipped = fixture.wait_for_hooks(2, JobStatus::Succeeded).await?;
         // Linking didn't wait, and neither list ran.
         assert_eq!(
             Database::open(&fixture.paths)?.discovered_projects()?.len(),
@@ -507,15 +446,8 @@ async fn failed_prepare_waits_for_restart_and_a_success_clears_its_failure() -> 
         Some("printf 'attempt\\n' >> attempts; test -f \"$PV_SOURCE_PATH/fixed\""),
         Some("touch setup-done"),
     )?;
-    let daemon = fixture.start().await?;
-    let outcome = async {
-        eventually(|| {
-            Ok(fixture
-                .hook_jobs()?
-                .into_iter()
-                .find(|job| job.status == JobStatus::Failed))
-        })
-        .await?;
+    with_daemon(&fixture.paths, async {
+        fixture.wait_for_hooks(1, JobStatus::Failed).await?;
         reconcile(&fixture.paths, "system").await?;
         assert_eq!(fixture.hook_jobs()?.len(), 1);
         assert!(
@@ -525,10 +457,9 @@ async fn failed_prepare_waits_for_restart_and_a_success_clears_its_failure() -> 
         );
         state::fs::write_sensitive_file(&fixture.source.path.join("fixed"), "")?;
         Ok(())
-    };
-    shutdown_after(daemon, &fixture.paths, outcome).await?;
-    let daemon = fixture.start().await?;
-    shutdown_after(daemon, &fixture.paths, async {
+    })
+    .await?;
+    with_daemon(&fixture.paths, async {
         file_exists(&path.join("setup-done")).await?;
         eventually(|| {
             Ok(fixture
@@ -560,18 +491,8 @@ async fn queued_setup_is_recorded_and_interrupted_startup_keeps_its_log_path() -
     let paths = (0..6)
         .map(|index| fixture.worktree(&format!("setup-{index}"), None, Some(&setup)))
         .collect::<Result<Vec<_>>>()?;
-    let daemon = fixture.start().await?;
-    shutdown_after(daemon, &fixture.paths, async {
-        eventually(|| Ok((fixture.hook_jobs()?.len() == 6).then_some(()))).await?;
-        eventually(|| {
-            Ok((paths
-                .iter()
-                .filter(|path| path.join("started").exists())
-                .count()
-                == 4)
-                .then_some(()))
-        })
-        .await?;
+    with_daemon(&fixture.paths, async {
+        fixture.wait_for_full_pool(&paths).await?;
         assert!(fixture.hook_jobs()?.iter().all(|job| {
             job.status == JobStatus::Running
                 && job
@@ -598,8 +519,7 @@ async fn queued_setup_is_recorded_and_interrupted_startup_keeps_its_log_path() -
         &scope,
         Some(&format!("setup hooks queued (log: {log})")),
     )?;
-    let daemon = fixture.start().await?;
-    shutdown_after(daemon, &fixture.paths, async {
+    with_daemon(&fixture.paths, async {
         let job = Database::open(&fixture.paths)?
             .job(&lost.id)?
             .ok_or_else(|| anyhow!("lost hook job missing"))?;
@@ -624,8 +544,7 @@ async fn removed_worktree_stops_its_hook_before_removing_the_project_and_logs() 
         hold_until("release")
     );
     let path = fixture.worktree("removed", Some("printf prepare"), Some(&setup))?;
-    let daemon = fixture.start().await?;
-    shutdown_after(daemon, &fixture.paths, async {
+    with_daemon(&fixture.paths, async {
         file_exists(&path.join("started")).await?;
         let pid = state::fs::read_to_string(&path.join("pid"))?
             .trim()
@@ -683,23 +602,14 @@ async fn requested_first_reconciliation_runs_daemon_setup_once() -> Result<()> {
     let mut database = Database::open(&fixture.paths)?;
     let initial = database.link_discovered_project(input.clone())?;
     database.unlink_project(&initial.id)?;
-    let daemon = fixture.start().await?;
-    shutdown_after(daemon, &fixture.paths, async {
+    with_daemon(&fixture.paths, async {
         reconcile(&fixture.paths, "system").await?;
         // Insert a discovered Project whose first reconciliation is explicitly requested.
         let project = Database::open(&fixture.paths)?.link_discovered_project(input)?;
         reconcile(&fixture.paths, &format!("project:{}", project.id)).await?;
         reconcile(&fixture.paths, &format!("project:{}", project.id)).await?;
         file_exists(&path.join("setup-count")).await?;
-        eventually(|| {
-            Ok(fixture
-                .hook_jobs()?
-                .into_iter()
-                .all(|job| job.status == JobStatus::Succeeded)
-                .then_some(()))
-        })
-        .await?;
-        assert_eq!(fixture.hook_jobs()?.len(), 1);
+        fixture.wait_for_hooks(1, JobStatus::Succeeded).await?;
         assert_eq!(
             state::fs::read_to_string(&path.join("setup-count"))?,
             "setup"
@@ -716,32 +626,11 @@ async fn unlinking_a_source_stops_running_and_queued_hooks_for_its_children() ->
     let paths = (0..6)
         .map(|index| fixture.worktree(&format!("unlink-{index}"), None, Some(&setup)))
         .collect::<Result<Vec<_>>>()?;
-    let daemon = fixture.start().await?;
-    shutdown_after(daemon, &fixture.paths, async {
-        eventually(|| Ok((fixture.hook_jobs()?.len() == 6).then_some(())))
-            .await
-            .context("queue all six setup hooks")?;
-        eventually(|| {
-            Ok((paths
-                .iter()
-                .filter(|path| path.join("started").exists())
-                .count()
-                == 4)
-                .then_some(()))
-        })
-        .await
-        .context("start four setup hooks")?;
+    with_daemon(&fixture.paths, async {
+        fixture.wait_for_full_pool(&paths).await?;
         Database::open(&fixture.paths)?.unlink_project(&fixture.source.id)?;
         reconcile(&fixture.paths, "system").await?;
-        eventually(|| {
-            Ok(fixture
-                .hook_jobs()?
-                .iter()
-                .all(|job| job.status == JobStatus::Failed)
-                .then_some(()))
-        })
-        .await
-        .context("cancel the active and queued setup hooks")?;
+        fixture.wait_for_hooks(6, JobStatus::Failed).await?;
         assert!(Database::open(&fixture.paths)?.projects()?.is_empty());
         assert!(
             Database::open(&fixture.paths)?
@@ -749,13 +638,7 @@ async fn unlinking_a_source_stops_running_and_queued_hooks_for_its_children() ->
                 .iter()
                 .all(|failure| failure.job.kind != "hooks")
         );
-        assert_eq!(
-            paths
-                .iter()
-                .filter(|path| path.join("started").exists())
-                .count(),
-            4
-        );
+        assert_eq!(started_count(&paths), 4);
         Ok(())
     })
     .await
@@ -768,21 +651,7 @@ async fn allocation_cleanup_observes_a_stopped_hook_before_dropping_its_database
         .paths
         .resources()
         .join("postgres/18/releases/18.0-pv1");
-    pv_fake::install(&release.join("bin/initdb"), Persona::Initdb)?;
-    let _postgres = pv_fake::install(&release.join("bin/postgres"), Persona::Postgres)?;
-    for file in [
-        "share/postgres.bki",
-        "lib/libcrypto.3.dylib",
-        "lib/libssl.3.dylib",
-        "lib/postgresql/pg_trgm.dylib",
-        "lib/postgresql/pgcrypto.dylib",
-        "lib/postgresql/sslinfo.dylib",
-        "share/extension/pg_trgm.control",
-        "share/extension/pgcrypto.control",
-        "share/extension/sslinfo.control",
-    ] {
-        state::fs::write_sensitive_file(&release.join(file), "fixture support file")?;
-    }
+    install_postgres_fakes(&release, Persona::Postgres)?;
     let mut database = Database::open(&fixture.paths)?;
     database.record_managed_resource_track_installed("postgres", "18", "18.0-pv1", &release)?;
     pv_fake::seed_resource_port(&mut database, "postgres", "18", "postgres")?;
@@ -802,6 +671,7 @@ async fn allocation_cleanup_observes_a_stopped_hook_before_dropping_its_database
             "{config}postgres:\n  version: '18'\n  allocations:\n    app-db:\n      env:\n        DATABASE_URL: '${{url}}'\n"
         ),
     )?;
+    pv_fake::seed_dns_port(&fixture.paths)?;
     crate::file_events::wait_for_file_events_before_now().await?;
     let daemon =
         daemon::RunningDaemon::start(fixture.paths.clone(), crate::host::test_host()?).await?;
@@ -813,7 +683,7 @@ async fn allocation_cleanup_observes_a_stopped_hook_before_dropping_its_database
         assert!(database_file.exists());
         let pid = state::fs::read_to_string(&path.join("pid"))?.trim().parse()?;
         let release_validation = fixture.root.join("release-cleanup-gateway");
-        let caddy = pv_fake::install_with_settings(fixture._caddy.executable(), Persona::Caddy, FakeSettings {
+        let caddy = pv_fake::install_with_settings(fixture.caddy.executable(), Persona::Caddy, FakeSettings {
             validate_pause: Some(Pause { until: release_validation.clone() }), ..FakeSettings::default()
         })?;
         state::fs::delete_dir_all(&fixture.source.path.join(".git/worktrees/database"))?;
@@ -839,17 +709,8 @@ async fn removed_and_ordinary_linked_prepares_clear_running_queued_and_failed_sc
         fixture.worktree("failed-removed", Some("exit 17"), None)?,
         fixture.worktree("failed-ordinary", Some("exit 17"), None)?,
     ];
-    let daemon = fixture.start().await?;
-    shutdown_after(daemon, &fixture.paths, async {
-        let failed_jobs = eventually(|| {
-            let jobs = fixture
-                .hook_jobs()?
-                .into_iter()
-                .filter(|job| job.status == JobStatus::Failed)
-                .collect::<Vec<_>>();
-            Ok((jobs.len() == 2).then_some(jobs))
-        })
-        .await?;
+    with_daemon(&fixture.paths, async {
+        let failed_jobs = fixture.wait_for_hooks(2, JobStatus::Failed).await?;
         let mut active = Vec::new();
         for index in 0..4 {
             active.push(fixture.worktree(

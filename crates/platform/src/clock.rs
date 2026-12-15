@@ -16,10 +16,11 @@
     reason = "the clock is the one place that calls timers directly"
 )]
 
-use std::fmt;
 use std::future::{self, Future};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
+
+use thiserror::Error;
 
 #[cfg(feature = "test-support")]
 pub use fake::{FakeClock, LimitNotPending, install_fake_for_test};
@@ -48,16 +49,9 @@ impl Limit {
 }
 
 /// The limit passed before the operation finished.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[error("deadline has elapsed")]
 pub struct Elapsed;
-
-impl fmt::Display for Elapsed {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("deadline has elapsed")
-    }
-}
-
-impl std::error::Error for Elapsed {}
 
 /// Returns the current time, or the fake clock's time when a test installed one.
 pub fn now() -> Instant {
@@ -129,14 +123,9 @@ pub async fn sleep(limit: &Limit) {
 /// Sleeps until `at`, a moment a schedule worked out, or for `limit` if that comes first. `limit`
 /// names the wait for a test to advance past.
 pub async fn sleep_until(limit: &Limit, at: Instant) {
-    let deadline = Deadline {
-        at,
-        #[cfg(feature = "test-support")]
-        _registration: None,
-    };
     // The fake caps the wait at `at` under its lock, so an advance that lands before the wait
     // registers can't push it past `at`.
-    let _elapsed = deadline.timeout(limit, future::pending::<()>()).await;
+    let _elapsed = limited(limit, Some(at), future::pending::<()>()).await;
 }
 
 /// The synchronous [`sleep`], for schedules in code that runs outside an async runtime.
@@ -211,8 +200,9 @@ impl Deadline {
 #[cfg(feature = "test-support")]
 pub mod real {
     use std::future::Future;
-    use std::thread;
     use std::time::{Duration, Instant};
+
+    pub use super::poll_blocking as sleep_blocking;
 
     pub fn now() -> Instant {
         Instant::now()
@@ -225,10 +215,6 @@ pub mod real {
     pub fn timeout<F: Future>(duration: Duration, future: F) -> tokio::time::Timeout<F> {
         tokio::time::timeout(duration, future)
     }
-
-    pub fn sleep_blocking(duration: Duration) {
-        thread::sleep(duration);
-    }
 }
 
 #[cfg(feature = "test-support")]
@@ -237,7 +223,7 @@ mod fake {
     use std::future::Future;
     use std::io::{self, Write};
     use std::pin::Pin;
-    use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+    use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
     use std::task::{Context, Poll, Waker};
     use std::time::{Duration, Instant, SystemTime};
     use std::{process, thread};
@@ -263,25 +249,17 @@ mod fake {
     ///
     /// The fake stays installed until the process exits, so it relies on nextest running each test
     /// in its own process. Calling this again returns the same fake.
-    pub fn install_fake_for_test() -> FakeClock {
+    pub fn install_fake_for_test() -> &'static FakeClock {
         FAKE.get_or_init(|| FakeClock {
-            shared: Arc::new(Shared {
-                start: Instant::now(),
-                wall_start: SystemTime::now(),
-                state: Mutex::new(State::default()),
-            }),
+            start: Instant::now(),
+            wall_start: SystemTime::now(),
+            state: Mutex::new(State::default()),
         })
-        .clone()
     }
 
     /// A clock whose time moves only through [`FakeClock::advance_when_waiting`].
-    #[derive(Clone, Debug)]
-    pub struct FakeClock {
-        shared: Arc<Shared>,
-    }
-
     #[derive(Debug)]
-    struct Shared {
+    pub struct FakeClock {
         start: Instant,
         wall_start: SystemTime,
         state: Mutex<State>,
@@ -292,6 +270,21 @@ mod fake {
         elapsed: Duration,
         next_id: u64,
         pending: BTreeMap<u64, Pending>,
+    }
+
+    impl State {
+        fn waiting(&self) -> impl Iterator<Item = &Pending> {
+            self.pending
+                .values()
+                .filter(|pending| pending.due > self.elapsed)
+        }
+
+        fn due(&self, name: &str) -> Option<Duration> {
+            self.waiting()
+                .filter(|pending| pending.name == name)
+                .map(|pending| pending.due)
+                .min()
+        }
     }
 
     #[derive(Debug)]
@@ -344,11 +337,10 @@ mod fake {
             clippy::disallowed_methods,
             reason = "the helper must run while the test's own thread is blocked inside PV"
         )]
-        pub fn advance_when_waiting_in_background(&self, limit: &Limit) {
-            let clock = self.clone();
+        pub fn advance_when_waiting_in_background(&'static self, limit: &Limit) {
             let limit = *limit;
             thread::spawn(move || {
-                if let Err(error) = clock.advance_when_waiting_blocking(&limit) {
+                if let Err(error) = self.advance_when_waiting_blocking(&limit) {
                     let _write_result = writeln!(io::stderr(), "{error}");
                     process::exit(TEST_FAILURE_STATUS);
                 }
@@ -358,7 +350,7 @@ mod fake {
         /// Whether PV is waiting on `limit` right now, for a test that must act once PV waits,
         /// without moving time.
         pub fn is_waiting(&self, limit: &Limit) -> bool {
-            self.pending_due(limit.name).is_some()
+            self.lock().due(limit.name).is_some()
         }
 
         pub(super) async fn advance_when_waiting_within(
@@ -390,68 +382,56 @@ mod fake {
             Ok(())
         }
 
-        fn try_advance(&self, limit: &Limit, unless: Option<&Limit>) -> bool {
-            let Some(due) = self.pending_due(limit.name) else {
-                return false;
-            };
-
-            self.advance_to(due, unless)
-        }
-
         fn not_pending(&self, limit: &Limit) -> LimitNotPending {
             LimitNotPending {
                 limit: limit.name,
-                pending: self.pending_names(),
+                pending: self.lock().waiting().map(|pending| pending.name).collect(),
             }
         }
 
         pub(super) fn now(&self) -> Instant {
-            self.shared.start + self.lock().elapsed
+            self.start + self.lock().elapsed
         }
 
         pub(super) fn system_time(&self) -> SystemTime {
-            self.shared.wall_start + self.lock().elapsed
+            self.wall_start + self.lock().elapsed
         }
 
         pub(super) async fn timeout<F: Future>(
-            &self,
+            &'static self,
             limit: &Limit,
             deadline: Option<Instant>,
             future: F,
         ) -> Result<F::Output, Elapsed> {
-            let expiry = Expiry {
-                registration: self.register(limit, deadline),
-            };
-            tokio::pin!(future);
             tokio::select! {
                 biased;
-                output = &mut future => Ok(output),
-                () = expiry => Err(Elapsed),
+                output = future => Ok(output),
+                () = self.register(limit, deadline) => Err(Elapsed),
             }
         }
 
-        pub(super) fn sleep_blocking(&self, limit: &Limit) {
+        pub(super) fn sleep_blocking(&'static self, limit: &Limit) {
             let registration = self.register(limit, None);
             while self.lock().elapsed < registration.due {
                 super::poll_blocking(WAIT_FOR_LIMIT_POLL);
             }
         }
 
-        pub(super) fn deadline(&self, limit: &Limit) -> (Instant, Registration) {
+        pub(super) fn deadline(&'static self, limit: &Limit) -> (Instant, Registration) {
             let registration = self.register(limit, None);
 
-            (self.shared.start + registration.due, registration)
+            (self.start + registration.due, registration)
         }
 
         /// Registers `limit`, ending no later than `deadline`. The cap is applied under the same
         /// lock as the advance, so a limit started just after its deadline passed ends at once.
-        fn register(&self, limit: &Limit, deadline: Option<Instant>) -> Registration {
+        fn register(&'static self, limit: &Limit, deadline: Option<Instant>) -> Registration {
             let mut state = self.lock();
             let id = state.next_id;
             state.next_id += 1;
             let mut due = state.elapsed + limit.duration;
             if let Some(deadline) = deadline {
-                due = due.min(deadline.saturating_duration_since(self.shared.start));
+                due = due.min(deadline.saturating_duration_since(self.start));
             }
             state.pending.insert(
                 id,
@@ -463,48 +443,24 @@ mod fake {
             );
 
             Registration {
-                clock: self.clone(),
+                clock: self,
                 id,
                 due,
             }
         }
 
-        fn pending_due(&self, name: &str) -> Option<Duration> {
-            let state = self.lock();
-            state
-                .pending
-                .values()
-                .filter(|pending| pending.name == name && pending.due > state.elapsed)
-                .map(|pending| pending.due)
-                .min()
-        }
-
-        fn pending_names(&self) -> Vec<&'static str> {
-            let state = self.lock();
-            state
-                .pending
-                .values()
-                .filter(|pending| pending.due > state.elapsed)
-                .map(|pending| pending.name)
-                .collect()
-        }
-
-        /// Moves time to `due`, unless PV is waiting on `unless`. Both happen under one lock, so a
-        /// limit that starts after the check counts from the new time.
-        fn advance_to(&self, due: Duration, unless: Option<&Limit>) -> bool {
+        /// Select and advance the next matching limit under one lock. A limit that
+        /// starts after this check must count from the new time.
+        fn try_advance(&self, limit: &Limit, unless: Option<&Limit>) -> bool {
             let wakers = {
                 let mut state = self.lock();
-                let elapsed = state.elapsed;
-                if let Some(unless) = unless
-                    && state
-                        .pending
-                        .values()
-                        .any(|pending| pending.name == unless.name && pending.due > elapsed)
-                {
+                if unless.is_some_and(|other| state.due(other.name).is_some()) {
                     return false;
                 }
-                state.elapsed = state.elapsed.max(due);
-                let elapsed = state.elapsed;
+                let Some(elapsed) = state.due(limit.name) else {
+                    return false;
+                };
+                state.elapsed = elapsed;
                 state
                     .pending
                     .values_mut()
@@ -520,17 +476,14 @@ mod fake {
         }
 
         fn lock(&self) -> MutexGuard<'_, State> {
-            match self.shared.state.lock() {
-                Ok(state) => state,
-                Err(poisoned) => poisoned.into_inner(),
-            }
+            self.state.lock().unwrap_or_else(PoisonError::into_inner)
         }
     }
 
     /// A pending limit, removed from the fake when dropped.
     #[derive(Debug)]
     pub(super) struct Registration {
-        clock: FakeClock,
+        clock: &'static FakeClock,
         id: u64,
         due: Duration,
     }
@@ -541,20 +494,15 @@ mod fake {
         }
     }
 
-    struct Expiry {
-        registration: Registration,
-    }
-
-    impl Future for Expiry {
+    impl Future for Registration {
         type Output = ();
 
         fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
-            let registration = &self.registration;
-            let mut state = registration.clock.lock();
-            if state.elapsed >= registration.due {
+            let mut state = self.clock.lock();
+            if state.elapsed >= self.due {
                 return Poll::Ready(());
             }
-            if let Some(pending) = state.pending.get_mut(&registration.id) {
+            if let Some(pending) = state.pending.get_mut(&self.id) {
                 pending.waker = Some(context.waker().clone());
             }
 
@@ -689,10 +637,7 @@ mod tests {
         let started_at = now();
         let health = tokio::spawn(timeout(&HEALTH, pending::<()>()));
         let write = tokio::spawn(timeout(&WRITE, pending::<()>()));
-        let advance = tokio::spawn({
-            let clock = clock.clone();
-            async move { clock.advance_when_waiting(&RESPONSE).await }
-        });
+        let advance = tokio::spawn(clock.advance_when_waiting(&RESPONSE));
 
         poll(SETTLE).await;
         ensure!(!advance.is_finished());
@@ -715,10 +660,7 @@ mod tests {
         let clock = super::install_fake_for_test();
         let response = tokio::spawn(timeout(&RESPONSE, pending::<()>()));
         let write = Deadline::after(&WRITE);
-        let advance = tokio::spawn({
-            let clock = clock.clone();
-            async move { clock.advance_when_waiting_unless(&RESPONSE, &WRITE).await }
-        });
+        let advance = tokio::spawn(clock.advance_when_waiting_unless(&RESPONSE, &WRITE));
 
         poll(SETTLE).await;
         ensure!(!advance.is_finished());
