@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::io;
-use std::process::{ExitStatus, Stdio};
+use std::process::Stdio;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     mpsc,
@@ -10,16 +10,16 @@ use std::time::Duration;
 use camino::{Utf8Path, Utf8PathBuf};
 use config::{ProjectConfig, ProjectConfigFile};
 use futures_util::StreamExt;
-use platform::GatewayListenerSource;
 use platform::clock::{self, Deadline, Limit};
 use platform::loopback_tcp_port_available;
+use platform::{CommandGroup, GatewayListenerSource, GroupCommand};
 use resources::{
     ManagedResourceCommandError, ResourceAdapter, caddy_adapter, frankenphp_adapter,
     read_php_extension_metadata,
 };
+use rustix::process::Pid;
 #[cfg(target_os = "macos")]
 use rustix::process::test_kill_process_group;
-use rustix::process::{Pid, Signal, kill_process_group};
 use sha2::{Digest, Sha256};
 use state::{
     Database, JobDiagnosticSubject, ManagedResourceDesiredState, ManagedResourceTrackRecord,
@@ -27,7 +27,8 @@ use state::{
     RuntimeObservedStatus, RuntimeSubject, StateError, fs,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::task::JoinHandle;
+use tokio::process::Child;
+use tokio::task::{JoinError, JoinHandle};
 
 use crate::gateway_config::{
     GATEWAY_HEALTH_HOSTNAME, GATEWAY_HEALTH_RESPONSE, GATEWAY_HTTPS_LISTENER, GatewayUpstream,
@@ -51,12 +52,6 @@ use crate::{
     GatewayListenerHolder, ProcessSpec, ProcessSupervisor, ReadinessCheck, StopSignal,
 };
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "daemon runtime owns managed Caddy CLI config validation process execution"
-)]
-type RuntimeProcessCommand = tokio::process::Command;
-
 const PHP_INI_ENVIRONMENT_KEYS: [&str; 2] = ["PHPRC", "PHP_INI_SCAN_DIR"];
 /// How long Caddy or FrankenPHP gets to validate a config before PV stops the validator.
 pub const CONFIG_VALIDATION_TIMEOUT: Limit =
@@ -66,7 +61,6 @@ const CONFIG_VALIDATION_CLEANUP_TIMEOUT: Limit =
 /// How long the fallback reaper waits for a stopped validator's processes to exit.
 const CONFIG_VALIDATION_REAP_TIMEOUT: Limit =
     Limit::new("config validation reap", Duration::from_secs(1));
-const CONFIG_VALIDATION_GROUP_ANCHOR: &str = "while IFS= read -r _line; do :; done\nkill -KILL 0\n";
 /// How long a Gateway or worker gets to become ready after it starts. A first launch of a newly
 /// installed binary can be slow while macOS scans it.
 pub const RUNTIME_START_READINESS_TIMEOUT: Limit =
@@ -1140,231 +1134,239 @@ async fn validate_config_with_cleanup(
     private_environment: &BTreeMap<String, String>,
     cleanup_paths: Option<&PvPaths>,
 ) -> Result<(), DaemonError> {
-    let output =
-        run_validation_command(command, config_path, private_environment, cleanup_paths).await?;
+    let mut validator = GroupCommand::new(command.executable());
+    validator
+        .args(command.validate_arguments(config_path))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for key in PHP_INI_ENVIRONMENT_KEYS {
+        validator.env_remove(key);
+    }
+    validator.envs(private_environment);
 
-    if output.status.success() {
+    let mut guard = ValidationGuard::start(cleanup_paths, command.runtime_label())?;
+    let children = guard
+        .pending
+        .as_mut()
+        .expect("a new validation owns its group");
+    let child = match children.group.spawn(&mut validator) {
+        Ok(child) => children.child.insert(child),
+        Err(error) => {
+            return match guard.dispatch() {
+                Ok(()) => Err(error.into()),
+                Err(cleanup) => Err(runtime_cleanup_failed_error(
+                    "config validation",
+                    error.into(),
+                    cleanup,
+                )),
+            };
+        }
+    };
+    let stdout = tokio::spawn(read_child_output(child.stdout.take()));
+    let stderr = tokio::spawn(read_child_output(child.stderr.take()));
+    let status = match clock::timeout(&CONFIG_VALIDATION_TIMEOUT, child.wait()).await {
+        Ok(result) => result.map_err(DaemonError::from),
+        Err(_) => Err(DaemonError::ProtocolTimedOut {
+            phase: command.validation_phase(),
+        }),
+    };
+
+    // Stop the whole group before awaiting output. Descendants can inherit both pipes.
+    let stopped = match clock::timeout(&CONFIG_VALIDATION_CLEANUP_TIMEOUT, children.stop()).await {
+        Ok(result) => result,
+        Err(_) => Err(DaemonError::ProtocolTimedOut {
+            phase: "config validation process cleanup",
+        }),
+    };
+    if stopped.is_ok() {
+        guard.pending = None;
+    }
+    drop(guard);
+    let output = validation_output(stdout, stderr).await;
+    let cleanup =
+        validation_results("config validation", stopped, output).map(|((), output)| output);
+    let (status, (stdout, stderr)) = validation_results("config validation", status, cleanup)?;
+    if status.success() {
         return Ok(());
     }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
+    let stdout = String::from_utf8_lossy(&stdout);
+    let stderr = String::from_utf8_lossy(&stderr);
     Err(DaemonError::UnexpectedProtocolResponse {
         reason: format!(
             "{runtime} config validation failed for {config_path}: status={status}; stdout={stdout}; stderr={stderr}",
             runtime = command.runtime_label(),
-            status = output.status
         ),
     })
 }
 
-struct ValidationOutput {
-    status: ExitStatus,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+/// If validation is cancelled or cleanup times out, a thread independent of the
+/// async runtime finishes reaping. Reserve it before starting either child.
+struct ValidationGuard {
+    pending: Option<ValidationChildren>,
+    reaper: mpsc::Sender<ValidationChildren>,
 }
 
-struct ValidationProcess {
-    pid: u32,
-    child: Option<tokio::process::Child>,
-    group_pid: Option<i32>,
-    group_anchor: Option<tokio::process::Child>,
-    group_signal_pending: bool,
-    group_wait_pending: bool,
-    cleanup_diagnostics: Option<(PvPaths, String)>,
-    fallback_reaper: mpsc::Sender<ValidationProcessReap>,
+impl ValidationGuard {
+    fn start(paths: Option<&PvPaths>, runtime: &str) -> Result<Self, DaemonError> {
+        let (reaper, receiver) = mpsc::channel::<ValidationChildren>();
+        std::thread::Builder::new()
+            .name("pv-config-validation-reaper".to_owned())
+            .spawn(move || {
+                if let Ok(children) = receiver.recv() {
+                    children.reap();
+                }
+            })?;
+        Ok(Self {
+            pending: Some(ValidationChildren {
+                group: CommandGroup::start()?,
+                child: None,
+                diagnostics: paths
+                    .map(|paths| (paths.clone(), format!("{runtime} config validation"))),
+                failures: Vec::new(),
+            }),
+            reaper,
+        })
+    }
+
+    fn dispatch(&mut self) -> Result<(), DaemonError> {
+        let Some(mut children) = self.pending.take() else {
+            return Ok(());
+        };
+        // Signal synchronously so cancellation never leaves the validator running
+        // while the reaper is waiting to be scheduled.
+        let result = children.signal();
+        if let Err(error) = &result {
+            children.failures.push(error.to_string());
+        }
+        if let Err(error) = self.reaper.send(children) {
+            error.0.reap();
+        }
+        result
+    }
 }
 
-struct ValidationProcessReap {
-    pid: u32,
-    child: Option<tokio::process::Child>,
-    group_pid: Option<i32>,
-    group_anchor: Option<tokio::process::Child>,
-    group_signal_pending: bool,
-    group_wait_pending: bool,
-    cleanup_diagnostics: Option<(PvPaths, String)>,
+impl Drop for ValidationGuard {
+    fn drop(&mut self) {
+        let _cleanup = self.dispatch();
+    }
+}
+
+struct ValidationChildren {
+    group: CommandGroup,
+    child: Option<Child>,
+    diagnostics: Option<(PvPaths, String)>,
     failures: Vec<String>,
 }
 
-impl ValidationProcess {
-    fn new(
-        pid: u32,
-        child: tokio::process::Child,
-        group_pid: Option<i32>,
-        group_anchor: Option<tokio::process::Child>,
-        cleanup_paths: Option<&PvPaths>,
-        runtime_label: &str,
-        fallback_reaper: mpsc::Sender<ValidationProcessReap>,
-    ) -> Self {
-        Self {
-            pid,
-            child: Some(child),
-            group_pid,
-            group_anchor,
-            group_signal_pending: group_pid.is_some(),
-            group_wait_pending: group_pid.is_some(),
-            cleanup_diagnostics: cleanup_paths
-                .map(|paths| (paths.clone(), format!("{runtime_label} config validation"))),
-            fallback_reaper,
-        }
-    }
-
-    fn child_mut(&mut self) -> Result<&mut tokio::process::Child, DaemonError> {
-        self.child
+impl ValidationChildren {
+    fn signal(&mut self) -> Result<(), DaemonError> {
+        let group = self.group.signal().map_err(DaemonError::from);
+        // The direct child can leave the process group.
+        let child = self
+            .child
             .as_mut()
-            .ok_or_else(|| DaemonError::MissingProcessId {
-                name: "config validation".to_owned(),
-            })
+            .map(Child::start_kill)
+            .transpose()
+            .map_err(DaemonError::from);
+        validation_results("config validation", group, child).map(drop)
     }
 
-    async fn wait(&mut self) -> Result<ExitStatus, DaemonError> {
-        let status = self.child_mut()?.wait().await?;
-        self.child = None;
-
-        Ok(status)
-    }
-
-    async fn terminate(&mut self) -> Result<(), DaemonError> {
-        let group_result = self.signal_group_before_reap();
-        let child_result = kill_and_wait_validation_child(&mut self.child).await;
-        let anchor_result = if self.group_signal_pending {
-            Ok(())
-        } else {
-            kill_and_wait_validation_child(&mut self.group_anchor).await
-        };
-        let group_wait_result = if self.group_wait_pending && !self.group_signal_pending {
-            let result = wait_for_validation_process_group_exit(self.group_pid).await;
-            if result.is_ok() {
-                self.group_wait_pending = false;
+    async fn stop(&mut self) -> Result<(), DaemonError> {
+        let signal = self.signal();
+        let child = self
+            .child
+            .as_mut()
+            .expect("validation started")
+            .wait()
+            .await
+            .map_err(DaemonError::from);
+        let result = validation_results("config validation", signal, child);
+        let anchor = self.group.wait().await.map_err(DaemonError::from);
+        validation_results("config validation", result, anchor)?;
+        let deadline = Deadline::after(&CONFIG_VALIDATION_CLEANUP_TIMEOUT);
+        while validation_process_group_exists(self.group.id())? {
+            if deadline.is_expired() {
+                return Err(DaemonError::ProtocolTimedOut {
+                    phase: "config validation process-group cleanup",
+                });
             }
-            result
-        } else {
-            Ok(())
-        };
-
-        combine_validation_cleanup_results(
-            combine_validation_cleanup_results(
-                combine_validation_cleanup_results(group_result, child_result),
-                anchor_result,
-            ),
-            group_wait_result,
-        )
-    }
-
-    fn signal_group_before_reap(&mut self) -> Result<(), DaemonError> {
-        if !self.group_signal_pending {
-            return Ok(());
+            clock::poll(OWNED_READINESS_POLL_INTERVAL).await;
         }
-
-        if self.group_anchor.is_none() {
-            return Err(io::Error::other(
-                "config validation process-group ownership was lost before signaling",
-            )
-            .into());
-        }
-
-        signal_validation_process_group(self.group_pid)?;
-        self.group_signal_pending = false;
-
         Ok(())
     }
-}
 
-impl Drop for ValidationProcess {
-    fn drop(&mut self) {
-        let cleanup = ValidationProcessReap {
-            pid: self.pid,
-            child: self.child.take(),
-            group_pid: self.group_pid,
-            group_anchor: self.group_anchor.take(),
-            group_signal_pending: self.group_signal_pending,
-            group_wait_pending: self.group_wait_pending,
-            cleanup_diagnostics: self.cleanup_diagnostics.take(),
-            failures: Vec::new(),
-        };
-        let _cleanup_result = dispatch_validation_process_reap(&self.fallback_reaper, cleanup);
-    }
-}
-
-impl ValidationProcessReap {
     fn reap(mut self) {
+        let group_id = self.group.id();
         let mut deadline = Deadline::after(&CONFIG_VALIDATION_REAP_TIMEOUT);
-        let mut pending_signal_failure_logged = false;
+        let mut retried_signal = false;
+        let mut signal_failure_reported = false;
         loop {
-            if self.group_signal_pending {
-                match signal_validation_process_group(self.group_pid) {
-                    Ok(()) => {
-                        self.group_signal_pending = false;
-                        let _kill_result = start_kill_validation_child(
-                            &mut self.group_anchor,
-                            "validation process-group anchor",
-                            &mut self.failures,
-                        );
-                        deadline = Deadline::after(&CONFIG_VALIDATION_REAP_TIMEOUT);
-                    }
-                    Err(error) if self.failures.is_empty() => {
-                        self.failures.push(error.to_string());
-                    }
-                    Err(_error) => {}
+            let child_exited = match self.child.as_mut().map(Child::try_wait) {
+                Some(Ok(None)) => false,
+                Some(Err(error)) => {
+                    let pid = self
+                        .child
+                        .take()
+                        .and_then(|child| child.id())
+                        .unwrap_or_default();
+                    self.failures
+                        .push(format!("failed to reap validation process {pid}: {error}"));
+                    true
                 }
-            }
-            let child_exited = validation_child_exited(
-                &mut self.child,
-                "validation process",
-                self.pid,
-                &mut self.failures,
-            );
-            let anchor_exited = if self.group_signal_pending {
-                false
-            } else {
-                validation_child_exited(
-                    &mut self.group_anchor,
-                    "validation process-group anchor",
-                    self.group_pid.unwrap_or_default(),
-                    &mut self.failures,
-                )
+                _ => true,
             };
-            let group_exited = if self.group_wait_pending && !self.group_signal_pending {
-                match validation_process_group_exists(self.group_pid) {
-                    Ok(exists) => !exists,
-                    Err(error) => {
+
+            // Never reap the anchor or release its group ID while a signal is pending.
+            if let Err(error) = self.group.signal() {
+                retried_signal = true;
+                if !signal_failure_reported && deadline.is_expired() {
+                    if self.failures.is_empty() {
                         self.failures.push(error.to_string());
-                        true
                     }
+                    self.log_cleanup_failures();
+                    self.failures.clear();
+                    signal_failure_reported = true;
                 }
-            } else {
+                clock::poll_blocking(OWNED_READINESS_POLL_INTERVAL);
+                continue;
+            }
+            if retried_signal {
+                deadline = Deadline::after(&CONFIG_VALIDATION_REAP_TIMEOUT);
+                retried_signal = false;
+            }
+            let anchor_exited = self.group.try_wait().unwrap_or_else(|error| {
+                self.failures.push(format!(
+                    "failed to reap validation process-group anchor {}: {error}",
+                    group_id.as_raw_pid()
+                ));
                 true
+            });
+            let group_exited = match validation_process_group_exists(group_id) {
+                Ok(exists) => !exists,
+                Err(error) => {
+                    self.failures.push(error.to_string());
+                    true
+                }
             };
             if child_exited && anchor_exited && group_exited {
                 break;
             }
             if deadline.is_expired() {
-                if self.group_signal_pending {
-                    if !pending_signal_failure_logged {
-                        self.log_cleanup_failures();
-                        self.failures.clear();
-                        pending_signal_failure_logged = true;
-                    }
-                    clock::poll_blocking(OWNED_READINESS_POLL_INTERVAL);
-                    continue;
-                }
-                if !child_exited {
+                if !child_exited && let Some(pid) = self.child.as_ref().and_then(Child::id) {
                     self.failures.push(format!(
-                        "validation process {} was not reaped within one second",
-                        self.pid
+                        "validation process {pid} was not reaped within one second"
                     ));
                 }
                 if !anchor_exited {
                     self.failures.push(format!(
                         "validation process-group anchor {} was not reaped within one second",
-                        self.group_pid.unwrap_or_default()
+                        group_id.as_raw_pid()
                     ));
                 }
                 if !group_exited {
                     self.failures.push(format!(
                         "validation process group {} did not exit within one second",
-                        self.group_pid.unwrap_or_default()
+                        group_id.as_raw_pid()
                     ));
                 }
                 break;
@@ -1376,7 +1378,7 @@ impl ValidationProcessReap {
 
     fn log_cleanup_failures(&self) {
         if !self.failures.is_empty()
-            && let Some((paths, runtime)) = &self.cleanup_diagnostics
+            && let Some((paths, runtime)) = &self.diagnostics
         {
             structured_log::runtime_config_cleanup_failed(
                 paths,
@@ -1387,373 +1389,40 @@ impl ValidationProcessReap {
     }
 }
 
-fn start_validation_process_reaper() -> Result<mpsc::Sender<ValidationProcessReap>, DaemonError> {
-    let (sender, receiver) = mpsc::channel::<ValidationProcessReap>();
-    std::thread::Builder::new()
-        .name("pv-config-validation-reaper".to_owned())
-        .spawn(move || {
-            if let Ok(cleanup) = receiver.recv() {
-                cleanup.reap();
-            }
-        })?;
-
-    Ok(sender)
-}
-
-fn dispatch_validation_process_reap(
-    fallback_reaper: &mpsc::Sender<ValidationProcessReap>,
-    mut cleanup: ValidationProcessReap,
-) -> Result<(), DaemonError> {
-    let group_result = if cleanup.group_signal_pending {
-        let result = signal_validation_process_group(cleanup.group_pid);
-        if result.is_ok() {
-            cleanup.group_signal_pending = false;
-        }
-        result
-    } else {
-        Ok(())
-    };
-    if let Err(error) = &group_result {
-        cleanup.failures.push(error.to_string());
-    }
-
-    let child_result = start_kill_validation_child(
-        &mut cleanup.child,
-        "validation process",
-        &mut cleanup.failures,
-    );
-    let anchor_result = if cleanup.group_signal_pending {
-        Ok(())
-    } else {
-        start_kill_validation_child(
-            &mut cleanup.group_anchor,
-            "validation process-group anchor",
-            &mut cleanup.failures,
-        )
-    };
-    let result = combine_validation_cleanup_results(
-        combine_validation_cleanup_results(group_result, child_result),
-        anchor_result,
-    );
-
-    if let Err(error) = fallback_reaper.send(cleanup) {
-        error.0.reap();
-    }
-
-    result
-}
-
-fn validation_child_exited(
-    child: &mut Option<tokio::process::Child>,
-    description: &str,
-    pid: impl std::fmt::Display,
-    failures: &mut Vec<String>,
-) -> bool {
-    match child.as_mut().map(tokio::process::Child::try_wait) {
-        Some(Ok(Some(_))) | None => true,
-        Some(Ok(None)) => false,
-        Some(Err(error)) => {
-            failures.push(format!("failed to reap {description} {pid}: {error}"));
-            true
-        }
-    }
-}
-
-fn start_kill_validation_child(
-    child: &mut Option<tokio::process::Child>,
-    description: &str,
-    failures: &mut Vec<String>,
-) -> Result<(), DaemonError> {
-    let result = child
-        .as_mut()
-        .map(tokio::process::Child::start_kill)
-        .transpose()
-        .map(|_result| ())
-        .map_err(DaemonError::from);
-    if let Err(error) = &result {
-        failures.push(format!("failed to kill {description}: {error}"));
-    }
-
-    result
-}
-
-async fn kill_and_wait_validation_child(
-    child: &mut Option<tokio::process::Child>,
-) -> Result<(), DaemonError> {
-    let Some(child_process) = child.as_mut() else {
-        return Ok(());
-    };
-    let kill_result = child_process.start_kill().map_err(DaemonError::from);
-    let wait_result = child_process
-        .wait()
-        .await
-        .map(|_status| ())
-        .map_err(DaemonError::from);
-    if wait_result.is_ok() {
-        *child = None;
-    }
-
-    combine_validation_cleanup_results(kill_result, wait_result)
-}
-
-fn spawn_validation_process_group_anchor(
-    fallback_reaper: &mpsc::Sender<ValidationProcessReap>,
-) -> Result<(Option<i32>, Option<tokio::process::Child>), DaemonError> {
-    let mut command = RuntimeProcessCommand::new("/bin/sh");
-    command
-        .args(["-c", CONFIG_VALIDATION_GROUP_ANCHOR])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .process_group(0);
-    let anchor = Some(command.spawn()?);
-    let Some(pid) = anchor.as_ref().and_then(tokio::process::Child::id) else {
-        let error = DaemonError::MissingProcessId {
-            name: "config validation process-group anchor".to_owned(),
-        };
-        let cleanup = dispatch_validation_process_reap(
-            fallback_reaper,
-            ValidationProcessReap {
-                pid: 0,
-                child: None,
-                group_pid: None,
-                group_anchor: anchor,
-                group_signal_pending: false,
-                group_wait_pending: false,
-                cleanup_diagnostics: None,
-                failures: Vec::new(),
-            },
-        );
-
-        return Err(preserve_validation_error(error, cleanup));
-    };
-    let group_pid = match i32::try_from(pid) {
-        Ok(group_pid) => group_pid,
-        Err(_source) => {
-            let error = io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("config validation process-group id {pid} is invalid"),
-            )
-            .into();
-            let cleanup = dispatch_validation_process_reap(
-                fallback_reaper,
-                ValidationProcessReap {
-                    pid: 0,
-                    child: None,
-                    group_pid: None,
-                    group_anchor: anchor,
-                    group_signal_pending: false,
-                    group_wait_pending: false,
-                    cleanup_diagnostics: None,
-                    failures: Vec::new(),
-                },
-            );
-
-            return Err(preserve_validation_error(error, cleanup));
-        }
-    };
-
-    Ok((Some(group_pid), anchor))
-}
-
-async fn run_validation_command(
-    command: &CaddyCliCommand,
-    config_path: &Utf8Path,
-    private_environment: &BTreeMap<String, String>,
-    cleanup_paths: Option<&PvPaths>,
-) -> Result<ValidationOutput, DaemonError> {
-    let mut command_process = RuntimeProcessCommand::new(command.executable());
-    command_process
-        .args(command.validate_arguments(config_path))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    for key in PHP_INI_ENVIRONMENT_KEYS {
-        command_process.env_remove(key);
-    }
-    command_process.envs(private_environment);
-    let fallback_reaper = start_validation_process_reaper()?;
-    let (group_pid, group_anchor) = spawn_validation_process_group_anchor(&fallback_reaper)?;
-    if let Some(group_pid) = group_pid {
-        command_process.process_group(group_pid);
-    }
-
-    let mut child = match command_process.spawn() {
-        Ok(child) => child,
-        Err(source) => {
-            let error = DaemonError::from(source);
-            let cleanup = dispatch_validation_process_reap(
-                &fallback_reaper,
-                ValidationProcessReap {
-                    pid: 0,
-                    child: None,
-                    group_pid,
-                    group_anchor,
-                    group_signal_pending: group_pid.is_some(),
-                    group_wait_pending: group_pid.is_some(),
-                    cleanup_diagnostics: cleanup_paths.map(|paths| {
-                        (
-                            paths.clone(),
-                            format!("{} config validation", command.runtime_label()),
-                        )
-                    }),
-                    failures: Vec::new(),
-                },
-            );
-
-            return Err(preserve_validation_error(error, cleanup));
-        }
-    };
-    let Some(pid) = child.id() else {
-        let error = DaemonError::MissingProcessId {
-            name: format!("{} config validation", command.runtime_label()),
-        };
-        let cleanup = dispatch_validation_process_reap(
-            &fallback_reaper,
-            ValidationProcessReap {
-                pid: 0,
-                child: Some(child),
-                group_pid,
-                group_anchor,
-                group_signal_pending: group_pid.is_some(),
-                group_wait_pending: group_pid.is_some(),
-                cleanup_diagnostics: cleanup_paths.map(|paths| {
-                    (
-                        paths.clone(),
-                        format!("{} config validation", command.runtime_label()),
-                    )
-                }),
-                failures: Vec::new(),
-            },
-        );
-
-        return Err(preserve_validation_error(error, cleanup));
-    };
-    let stdout = tokio::spawn(read_child_output(child.stdout.take()));
-    let stderr = tokio::spawn(read_child_output(child.stderr.take()));
-    let mut process = ValidationProcess::new(
-        pid,
-        child,
-        group_pid,
-        group_anchor,
-        cleanup_paths,
-        command.runtime_label(),
-        fallback_reaper,
-    );
-    let status = match clock::timeout(&CONFIG_VALIDATION_TIMEOUT, process.wait()).await {
-        Ok(Ok(status)) => status,
-        Ok(Err(error)) => {
-            let cleanup_result = cleanup_validation_process(process, stdout, stderr).await;
-
-            return Err(preserve_validation_error(error, cleanup_result));
-        }
-        Err(_elapsed) => {
-            let error = DaemonError::ProtocolTimedOut {
-                phase: command.validation_phase(),
-            };
-            let cleanup_result = cleanup_validation_process(process, stdout, stderr).await;
-
-            return Err(preserve_validation_error(error, cleanup_result));
-        }
-    };
-    let (stdout, stderr) = cleanup_validation_process(process, stdout, stderr).await?;
-
-    Ok(ValidationOutput {
-        status,
-        stdout,
-        stderr,
-    })
-}
-
-async fn cleanup_validation_process(
-    mut process: ValidationProcess,
+async fn validation_output(
     mut stdout: JoinHandle<io::Result<Vec<u8>>>,
     mut stderr: JoinHandle<io::Result<Vec<u8>>>,
 ) -> Result<(Vec<u8>, Vec<u8>), DaemonError> {
-    let process_cleanup = clock::timeout(&CONFIG_VALIDATION_CLEANUP_TIMEOUT, process.terminate())
-        .await
-        .map_err(|_| DaemonError::ProtocolTimedOut {
-            phase: "config validation process cleanup",
-        })
-        .and_then(|result| result);
-    drop(process);
-
-    let output_cleanup = clock::timeout(&CONFIG_VALIDATION_CLEANUP_TIMEOUT, async {
-        let (stdout_result, stderr_result) = tokio::join!(&mut stdout, &mut stderr);
-        let stdout_result = stdout_result
-            .map_err(io::Error::other)
-            .map_err(DaemonError::from)
-            .and_then(|result| result.map_err(DaemonError::from));
-        let stderr_result = stderr_result
-            .map_err(io::Error::other)
-            .map_err(DaemonError::from)
-            .and_then(|result| result.map_err(DaemonError::from));
-
-        combine_validation_output_results(stdout_result, stderr_result)
+    let outputs = clock::timeout(&CONFIG_VALIDATION_CLEANUP_TIMEOUT, async {
+        tokio::join!(&mut stdout, &mut stderr)
     })
     .await;
-    let output_cleanup = match output_cleanup {
-        Ok(result) => result,
-        Err(_elapsed) => {
-            stdout.abort();
-            stderr.abort();
-            let (_stdout_result, _stderr_result) = tokio::join!(stdout, stderr);
-
-            Err(DaemonError::ProtocolTimedOut {
-                phase: "config validation output cleanup",
-            })
-        }
+    let Ok((stdout, stderr)) = outputs else {
+        stdout.abort();
+        stderr.abort();
+        let _ = tokio::join!(stdout, stderr);
+        return Err(DaemonError::ProtocolTimedOut {
+            phase: "config validation output cleanup",
+        });
     };
-
-    match (process_cleanup, output_cleanup) {
-        (Ok(()), Ok(output)) => Ok(output),
-        (Err(error), Ok(_)) | (Ok(()), Err(error)) => Err(error),
-        (Err(error), Err(cleanup)) => Err(runtime_cleanup_failed_error(
-            "config validation",
-            error,
-            cleanup,
-        )),
-    }
+    let result = |output: Result<io::Result<Vec<u8>>, JoinError>| {
+        output
+            .map_err(io::Error::other)
+            .and_then(|result| result)
+            .map_err(DaemonError::from)
+    };
+    validation_results("config validation output", result(stdout), result(stderr))
 }
 
-fn combine_validation_output_results(
-    stdout: Result<Vec<u8>, DaemonError>,
-    stderr: Result<Vec<u8>, DaemonError>,
-) -> Result<(Vec<u8>, Vec<u8>), DaemonError> {
-    match (stdout, stderr) {
-        (Ok(stdout), Ok(stderr)) => Ok((stdout, stderr)),
-        (Err(error), Ok(_)) | (Ok(_), Err(error)) => Err(error),
-        (Err(error), Err(cleanup)) => Err(runtime_cleanup_failed_error(
-            "config validation output",
-            error,
-            cleanup,
-        )),
-    }
-}
-
-fn combine_validation_cleanup_results(
-    first: Result<(), DaemonError>,
-    second: Result<(), DaemonError>,
-) -> Result<(), DaemonError> {
+fn validation_results<A, B>(
+    runtime: &str,
+    first: Result<A, DaemonError>,
+    second: Result<B, DaemonError>,
+) -> Result<(A, B), DaemonError> {
     match (first, second) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
-        (Err(error), Err(cleanup)) => Err(runtime_cleanup_failed_error(
-            "config validation",
-            error,
-            cleanup,
-        )),
-    }
-}
-
-fn preserve_validation_error<T>(
-    error: DaemonError,
-    cleanup: Result<T, DaemonError>,
-) -> DaemonError {
-    match cleanup {
-        Ok(_output) => error,
-        Err(cleanup) => runtime_cleanup_failed_error("config validation", error, cleanup),
+        (Ok(first), Ok(second)) => Ok((first, second)),
+        (Err(error), Ok(_)) | (Ok(_), Err(error)) => Err(error),
+        (Err(error), Err(cleanup)) => Err(runtime_cleanup_failed_error(runtime, error, cleanup)),
     }
 }
 
@@ -1771,44 +1440,7 @@ where
     Ok(content)
 }
 
-fn signal_validation_process_group(pid: Option<i32>) -> Result<(), DaemonError> {
-    let process_group = validation_process_group(pid).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "validation process id must be positive",
-        )
-    })?;
-    match kill_process_group(process_group, Signal::KILL) {
-        Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
-        Err(error) => Err(io::Error::from(error).into()),
-    }
-}
-
-fn validation_process_group(pid: Option<i32>) -> Option<Pid> {
-    pid.and_then(Pid::from_raw)
-}
-
-async fn wait_for_validation_process_group_exit(pid: Option<i32>) -> Result<(), DaemonError> {
-    let deadline = Deadline::after(&CONFIG_VALIDATION_CLEANUP_TIMEOUT);
-    while validation_process_group_exists(pid)? {
-        if deadline.is_expired() {
-            return Err(DaemonError::ProtocolTimedOut {
-                phase: "config validation process-group cleanup",
-            });
-        }
-        clock::poll(OWNED_READINESS_POLL_INTERVAL).await;
-    }
-
-    Ok(())
-}
-
-fn validation_process_group_exists(pid: Option<i32>) -> Result<bool, DaemonError> {
-    let process_group = validation_process_group(pid).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "validation process id must be positive",
-        )
-    })?;
+fn validation_process_group_exists(process_group: Pid) -> Result<bool, DaemonError> {
     #[cfg(target_os = "linux")]
     return Ok(platform::process_group_has_live_members(
         u32::try_from(process_group.as_raw_pid()).map_err(io::Error::other)?,
@@ -4117,13 +3749,10 @@ fn worker_config_private_environment(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::process::Stdio;
-    use std::time::Duration;
 
     use anyhow::Result;
     use camino::Utf8PathBuf;
     use insta::assert_debug_snapshot;
-    use platform::clock::real;
     use state::Database;
     use state::testing::{project_input, test_home};
 
@@ -4133,10 +3762,6 @@ mod tests {
         GATEWAY_HTTPS_LISTENER, PhpWorkerRuntimePlan, ProjectConfigFragment, RuntimeProject,
         build_target_runtime_plan, combined_runtime_reconciliation_error, desired_worker_config,
         enforce_project_bind_policy,
-    };
-    use super::{
-        RuntimeProcessCommand, spawn_validation_process_group_anchor,
-        start_validation_process_reaper, wait_for_validation_process_group_exit,
     };
     use crate::gateway_config::promote_validated_config_tree_async;
 
@@ -4173,38 +3798,6 @@ mod tests {
             }
             error => anyhow::bail!("expected aggregate runtime failure, got {error:?}"),
         }
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn validation_group_anchor_stops_group_when_owner_pipe_closes() -> Result<()> {
-        let fallback_reaper = start_validation_process_reaper()?;
-        let (group_pid, group_anchor) = spawn_validation_process_group_anchor(&fallback_reaper)?;
-        let Some(group_pid) = group_pid else {
-            anyhow::bail!("validation process-group anchor did not publish its group id");
-        };
-        let Some(mut group_anchor) = group_anchor else {
-            anyhow::bail!("validation process-group anchor was missing");
-        };
-
-        let mut member_command = RuntimeProcessCommand::new("/bin/sleep");
-        member_command
-            .arg("30")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .process_group(group_pid);
-        let mut member = member_command.spawn()?;
-        let Some(owner_pipe) = group_anchor.stdin.take() else {
-            anyhow::bail!("validation process-group anchor owner pipe was missing");
-        };
-        drop(owner_pipe);
-
-        real::timeout(Duration::from_secs(5), member.wait()).await??;
-        real::timeout(Duration::from_secs(5), group_anchor.wait()).await??;
-        wait_for_validation_process_group_exit(Some(group_pid)).await?;
 
         Ok(())
     }

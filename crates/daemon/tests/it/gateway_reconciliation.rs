@@ -2115,86 +2115,75 @@ async fn gateway_reconciliation_replaces_a_gateway_whose_record_was_lost() -> Re
 }
 
 #[tokio::test]
-async fn frankenphp_config_validation_timeout_stops_validator_process_group() -> Result<()> {
-    let clock = platform::clock::install_fake_for_test();
-    let tempdir = tempdir()?;
-    let validator = tempdir.path().join("hanging-validator");
-    let validator_child_pid = tempdir.path().join("validator-child.pid");
-    let config_path = tempdir.path().join("Caddyfile");
+async fn validation_stops_the_process_group_on_exit_timeout_and_cancellation() -> Result<()> {
+    enum Finish {
+        Exit,
+        Timeout,
+        Cancel,
+    }
+    let clock = clock::install_fake_for_test();
+    for finish in [Finish::Exit, Finish::Timeout, Finish::Cancel] {
+        let directory = tempdir()?;
+        let validator = directory.path().join("validator");
+        let pids = directory.path().join("validator.pids");
+        let config = directory.path().join("Caddyfile");
 
-    write_hanging_frankenphp_validator(&validator, &validator_child_pid)?;
-    write_fixture(&config_path, "{}\n")?;
-
-    let command = CaddyCliCommand::frankenphp(&validator);
-    let environment = BTreeMap::new();
-    let (result, ()) = tokio::try_join!(
-        async { Ok::<_, Error>(validate_config(&command, &config_path, &environment).await) },
-        async {
-            wait_for_existing_path_count(slice::from_ref(&validator_child_pid), 1).await?;
-            clock
-                .advance_when_waiting(&CONFIG_VALIDATION_TIMEOUT)
-                .await?;
-            Ok(())
-        },
-    )?;
-
-    assert!(matches!(
-        result,
-        Err(DaemonError::ProtocolTimedOut {
-            phase: "FrankenPHP config validation"
-        })
-    ));
-
-    let sleep_pid = state::fs::read_to_string(&validator_child_pid)?
-        .trim()
-        .parse::<u32>()?;
-    wait_for_process_exit(sleep_pid).await?;
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn config_validation_stops_descendant_that_retains_output_after_leader_exit() -> Result<()> {
-    let tempdir = tempdir()?;
-    let validator = tempdir.path().join("detached-output-validator");
-    let validator_child_pid = tempdir.path().join("validator-child.pid");
-    let config_path = tempdir.path().join("Caddyfile");
-
-    write_fixture(
-        &validator,
-        &format!(
-            r#"#!/bin/sh
+        // Unlike pv-fake's descendant, this one outlives its parent and retains both output pipes.
+        let action = match finish {
+            Finish::Exit => "exit 0",
+            Finish::Timeout | Finish::Cancel => r#"wait "$!""#,
+        };
+        write_fixture(
+            &validator,
+            &format!(
+                r#"#!/bin/sh
 set -eu
-
-if [ "$1" = "validate" ]; then
-  sleep 150 &
-  echo "$!" > {}
-  exit 0
-fi
-
-exit 2
+test "$1" = validate
+sleep 150 &
+echo "$$ $!" > {temporary}
+mv {temporary} {published}
+{action}
 "#,
-            shell_single_quoted(validator_child_pid.as_str())
-        ),
-    )?;
-    set_executable(&validator)?;
-    write_fixture(&config_path, "{}\n")?;
-
-    real::timeout(
-        Duration::from_secs(5),
-        validate_config(
-            &CaddyCliCommand::frankenphp(&validator),
-            &config_path,
-            &BTreeMap::new(),
-        ),
-    )
-    .await??;
-
-    let child_pid = state::fs::read_to_string(&validator_child_pid)?
-        .trim()
-        .parse::<u32>()?;
-    wait_for_process_exit(child_pid).await?;
-
+                temporary = shell_single_quoted(&format!("{pids}.tmp")),
+                published = shell_single_quoted(pids.as_str()),
+            ),
+        )?;
+        set_executable(&validator)?;
+        write_fixture(&config, "{}\n")?;
+        let command = CaddyCliCommand::frankenphp(&validator);
+        let environment = BTreeMap::new();
+        {
+            let validation = validate_config(&command, &config, &environment);
+            tokio::pin!(validation);
+            if matches!(finish, Finish::Exit) {
+                real::timeout(Duration::from_secs(5), validation).await??;
+            } else {
+                tokio::select! {
+                    result = &mut validation => bail!("validator finished early: {result:?}"),
+                    ready = wait_for_existing_path_count(slice::from_ref(&pids), 1) => ready?,
+                }
+                if matches!(finish, Finish::Timeout) {
+                    clock
+                        .advance_when_waiting(&CONFIG_VALIDATION_TIMEOUT)
+                        .await?;
+                    assert!(matches!(
+                        validation.await,
+                        Err(DaemonError::ProtocolTimedOut {
+                            phase: "FrankenPHP config validation"
+                        })
+                    ));
+                }
+                // The cancellation case drops the pending validation future here.
+            }
+        }
+        let pids = state::fs::read_to_string(&pids)?;
+        let (leader, descendant) = pids
+            .trim()
+            .split_once(' ')
+            .context("validator process IDs")?;
+        wait_for_process_exit(leader.parse()?).await?;
+        wait_for_process_exit(descendant.parse()?).await?;
+    }
     Ok(())
 }
 
@@ -4114,31 +4103,6 @@ fn write_failing_validator(path: &Utf8Path) -> Result<camino::Utf8PathBuf> {
     set_executable(path)?;
 
     Ok(path.to_path_buf())
-}
-
-fn write_hanging_frankenphp_validator(path: &Utf8Path, child_pid_path: &Utf8Path) -> Result<()> {
-    write_fixture(
-        path,
-        &format!(
-            r#"#!/bin/sh
-set -eu
-
-if [ "$1" = "validate" ]; then
-  sleep 150 &
-  echo "$!" > {temporary}
-  mv {temporary} {published}
-  wait "$!"
-fi
-
-exit 2
-"#,
-            temporary = shell_single_quoted(&format!("{child_pid_path}.tmp")),
-            published = shell_single_quoted(child_pid_path.as_str()),
-        ),
-    )?;
-    set_executable(path)?;
-
-    Ok(())
 }
 
 fn write_fake_frankenphp(path: &Utf8Path) -> Result<()> {

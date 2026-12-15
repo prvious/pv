@@ -2,6 +2,7 @@ mod browser;
 mod ca;
 pub mod clock;
 mod command;
+mod command_group;
 mod daemon_registration;
 mod error;
 mod gateway_listeners;
@@ -43,6 +44,7 @@ pub use gateway_listeners::{
 #[cfg(target_os = "linux")]
 pub use helper::run_privileged_helper_lifecycle;
 
+pub use command_group::{CommandGroup, GroupCommand};
 pub use helper::{
     HELPER_EXECUTABLE_PATH, HELPER_LAUNCH_DAEMON_PATH, HELPER_METADATA_PATH,
     HELPER_PROTOCOL_VERSION, HELPER_SOCKET_PATH, PRIVILEGED_HELPER_VERSION, PrivilegedHelperClient,

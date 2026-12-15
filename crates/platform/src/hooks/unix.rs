@@ -4,20 +4,20 @@ use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use camino::Utf8Path;
 use nix::libc;
 use nix::unistd::{Uid, User};
 use rustix::fs::{Mode, OFlags, open};
-use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader, copy, sink};
 use tokio::process::Child;
 use tokio::sync::watch;
 
 use super::{HookCommandContext, HookEnvironment, HookError, HookOutput, composer_env_overlay};
 use crate::clock::{self, Deadline, Limit};
+use crate::{CommandGroup, GroupCommand};
 
 /// How long a login shell gets to print its environment before PV stops it.
 pub const CAPTURE_TIMEOUT: Limit = Limit::new("hook environment capture", Duration::from_secs(10));
@@ -26,16 +26,7 @@ const STDERR_TAIL_LENGTH: usize = 2048;
 const START_MARKER: &[u8] = b"__PV_HOOK_ENV_START__\0";
 const END_MARKER: &[u8] = b"__PV_HOOK_ENV_END__\0";
 const CAPTURE_SCRIPT: &str = "cd \"$PV_HOOK_PROJECT\" && printf '__PV_HOOK_ENV_START__\\0' && /usr/bin/env -0 && printf '__PV_HOOK_ENV_END__\\0'";
-// The pipe also stops the group if PV is killed without running Rust destructors.
-const GROUP_ANCHOR: &str = "while IFS= read -r _line; do :; done\nkill -KILL 0\n";
-
 nix::ioctl_none_bad!(detach_terminal, libc::TIOCNOTTY);
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "Project hook runner owns child process execution"
-)]
-type HookCommand = tokio::process::Command;
 
 pub fn login_shell() -> Result<PathBuf, HookError> {
     User::from_uid(Uid::current())
@@ -57,7 +48,7 @@ pub async fn capture_environment(
     if *shutdown.borrow() {
         return Err(HookError::Interrupted);
     }
-    let mut command = HookCommand::new(shell);
+    let mut command = GroupCommand::new(shell);
     command
         .args(["-i", "-l", "-c", CAPTURE_SCRIPT])
         .current_dir(home)
@@ -68,7 +59,7 @@ pub async fn capture_environment(
         .stderr(Stdio::piped());
     let mut process = HookProcess::spawn(&mut command)
         .map_err(|error| environment_error(error.to_string(), &[]))?;
-    let child = process.child_mut()?;
+    let child = &mut process.child;
     let mut stdout = BufReader::new(child.stdout.take().ok_or_else(missing_output)?);
     let mut stderr = child.stderr.take().ok_or_else(missing_output)?;
     let mut stdout_bytes = Vec::new();
@@ -83,7 +74,7 @@ pub async fn capture_environment(
                 let mut drained = false;
                 loop {
                     tokio::select! {
-                        status = process.wait() => break status,
+                        status = process.child.wait() => break status,
                         result = copy(&mut stdout, &mut discard), if !drained => {
                             result?;
                             drained = true;
@@ -127,7 +118,7 @@ pub async fn capture_environment(
     finish_cleanup(result, cleanup, *shutdown.borrow())
 }
 
-fn detach_controlling_terminal(command: &mut HookCommand) {
+fn detach_controlling_terminal(command: &mut GroupCommand) {
     // SAFETY: This child-only callback uses only open/ioctl/close and errno access, without
     // allocation or locks. The child is not its session leader, so TIOCNOTTY detaches only it
     // from the inherited terminal; the descriptor remains owned until the ioctl finishes.
@@ -269,7 +260,7 @@ pub async fn run_commands(
             return Err(HookError::Interrupted);
         }
         let announcement = format!("Running {phase}: {script}");
-        let mut command = HookCommand::new("/bin/sh");
+        let mut command = GroupCommand::new("/bin/sh");
         command
             .args(["-c", script])
             .current_dir(context.project_path)
@@ -291,7 +282,7 @@ pub async fn run_commands(
         }
         let mut process = HookProcess::spawn(&mut command)?;
         let result = tokio::select! {
-            result = process.wait() => result.map_err(HookError::from),
+            result = process.child.wait() => result.map_err(HookError::from),
             () = cancelled(shutdown) => Err(HookError::Interrupted),
         };
         let cleanup = process.stop().await;
@@ -339,107 +330,38 @@ async fn cancelled(shutdown: &mut watch::Receiver<bool>) {
 }
 
 struct HookProcess {
-    anchor: Child,
-    child: Option<Child>,
-    group: Pid,
-    // Once the anchor has been reaped, this group identifier could be reused.
-    signalled: bool,
+    group: CommandGroup,
+    child: Child,
 }
 
 impl HookProcess {
-    fn spawn(command: &mut HookCommand) -> io::Result<Self> {
+    fn spawn(command: &mut GroupCommand) -> io::Result<Self> {
         detach_controlling_terminal(command);
-        let anchor = HookCommand::new("/bin/sh")
-            .args(["-c", GROUP_ANCHOR])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()?;
-        let group = anchor
-            .id()
-            .and_then(|pid| i32::try_from(pid).ok())
-            .and_then(Pid::from_raw)
-            .ok_or_else(|| io::Error::other("hook process-group anchor has no process ID"))?;
-        let mut process = Self {
-            anchor,
-            child: None,
-            group,
-            signalled: false,
-        };
-        process.child = Some(
-            command
-                .process_group(group.as_raw_nonzero().get())
-                .kill_on_drop(true)
-                .spawn()?,
-        );
-        Ok(process)
-    }
-
-    fn child_mut(&mut self) -> io::Result<&mut Child> {
-        self.child
-            .as_mut()
-            .ok_or_else(|| io::Error::other("hook command has no child process"))
-    }
-
-    async fn wait(&mut self) -> io::Result<ExitStatus> {
-        self.child_mut()?.wait().await
-    }
-
-    fn signal(&mut self) -> io::Result<()> {
-        if !self.signalled {
-            match kill_process_group(self.group, Signal::KILL) {
-                Ok(()) | Err(rustix::io::Errno::SRCH) => self.signalled = true,
-                Err(rustix::io::Errno::PERM) if !group_is_running(self.group)? => {
-                    self.signalled = true;
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(())
+        let group = CommandGroup::start()?;
+        let child = group.spawn(command)?;
+        Ok(Self { group, child })
     }
 
     async fn stop(&mut self) -> io::Result<()> {
-        self.signal()?;
-        if let Some(child) = self.child.as_mut() {
-            child.start_kill()?;
-            child.wait().await?;
-        }
-        self.anchor.wait().await?;
+        self.group.signal()?;
+        // A command can leave its process group, so also stop the direct child.
+        self.child.start_kill()?;
+        self.child.wait().await?;
+        self.group.wait().await?;
         let deadline = Deadline::after(&CLEANUP_TIMEOUT);
-        while group_is_running(self.group)? {
+        let id = self.group.id().as_raw_nonzero();
+        while crate::process_group_has_live_members(id.get().unsigned_abs())
+            .map_err(|error| io::Error::other(format!("hook process group {id}: {error}")))?
+        {
             if deadline.is_expired() {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    format!(
-                        "hook process group {} did not exit",
-                        self.group.as_raw_nonzero()
-                    ),
+                    format!("hook process group {id} did not exit"),
                 ));
             }
             clock::poll(Duration::from_millis(10)).await;
         }
         Ok(())
-    }
-}
-
-fn group_is_running(group: Pid) -> io::Result<bool> {
-    crate::process_group_has_live_members(group.as_raw_nonzero().get().unsigned_abs()).map_err(
-        |error| {
-            io::Error::other(format!(
-                "hook process group {}: {error}",
-                group.as_raw_nonzero()
-            ))
-        },
-    )
-}
-
-impl Drop for HookProcess {
-    fn drop(&mut self) {
-        // Explicit stop reports errors. On cancellation, the shell anchor's owner pipe is the
-        // fallback if signalling fails; the anchor must remain alive until that pipe closes.
-        let _signal_result = self.signal();
-        self.anchor.stdin.take();
     }
 }
 
@@ -455,15 +377,13 @@ mod tests {
     #[cfg(target_os = "macos")]
     use anyhow::Context;
     #[cfg(target_os = "macos")]
-    use camino_tempfile::tempdir;
-    #[cfg(target_os = "macos")]
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     #[cfg(target_os = "macos")]
-    use crate::clock::{self, real};
+    use crate::clock::real;
 
     #[cfg(target_os = "macos")]
-    use super::{HookCommand, HookProcess, group_is_running};
+    use super::{GroupCommand, HookProcess};
     use super::{HookError, finish_cleanup, parse_environment};
 
     #[test]
@@ -511,7 +431,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn hook_cleanup_kills_a_direct_child_that_left_the_group() -> anyhow::Result<()> {
-        let mut command = HookCommand::new("python3");
+        let mut command = GroupCommand::new("python3");
         command
             .args([
                 "-c",
@@ -521,7 +441,7 @@ mod tests {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         let mut process = HookProcess::spawn(&mut command)?;
-        let stdout = process.child_mut()?.stdout.take().context("child stdout")?;
+        let stdout = process.child.stdout.take().context("child stdout")?;
         let mut ready = String::new();
         real::timeout(
             Duration::from_secs(5),
@@ -530,49 +450,6 @@ mod tests {
         .await??;
         assert_eq!(ready, "ready\n");
         real::timeout(Duration::from_secs(5), process.stop()).await??;
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn hook_anchor_stops_its_group_when_the_owner_pipe_closes() -> anyhow::Result<()> {
-        let directory = tempdir()?;
-        let mut command = HookCommand::new("/bin/sh");
-        command
-            .args(["-c", "/bin/sleep 150 & descendant=$!; printf '%s' \"$descendant\" > pid.tmp; mv pid.tmp pid; wait \"$descendant\""])
-            .current_dir(directory.path())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let mut process = HookProcess::spawn(&mut command).context("spawn anchored command")?;
-        real::timeout(Duration::from_secs(5), async {
-            while !state::fs::path_entry_exists(&directory.path().join("pid"))? {
-                clock::poll(Duration::from_millis(10)).await;
-            }
-            Ok::<_, state::StateError>(())
-        })
-        .await??;
-        process.anchor.stdin.take();
-        let status = real::timeout(Duration::from_secs(5), process.wait())
-            .await
-            .context("wait for the command after owner-pipe closure")?
-            .context("read the command exit after owner-pipe closure")?;
-        // Verify the fallback itself stopped every member before parent cleanup can help.
-        // The unreaped anchor keeps the group identifier owned throughout this check.
-        real::timeout(Duration::from_secs(5), async {
-            while group_is_running(process.group)? {
-                clock::poll(Duration::from_millis(10)).await;
-            }
-            Ok::<_, io::Error>(())
-        })
-        .await
-        .context("wait for the anchor to stop its group")?
-        .context("inspect the anchor's group")?;
-        process
-            .stop()
-            .await
-            .context("reap the stopped anchor and command")?;
-        assert!(!status.success());
         Ok(())
     }
 }
