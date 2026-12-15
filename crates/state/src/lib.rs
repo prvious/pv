@@ -7,7 +7,7 @@ mod migrations;
 mod paths;
 mod update_lock;
 
-pub use app_release::{AppReleaseInstall, AppReleaseLayout, version_components};
+pub use app_release::{AppReleaseLayout, version_components};
 pub use database::{
     DNS_PREFERRED_PORT, Database, DatabaseInspection, DiscoveredProjectRecord, EnvContextValues,
     JobDiagnosticSubject, JobRecord, JobStatus, LinkDiscoveredProjectInput, LinkProjectInput,
@@ -26,7 +26,7 @@ pub use database::{
     WorktreeOptOutRecord, php_runtime_key, validate_worktree_id,
 };
 pub use error::StateError;
-pub use paths::{PathSummaryEntry, PvPaths};
+pub use paths::PvPaths;
 pub use update_lock::{
     HelperLifecycleLock, JobsLock, MonitorReservation, RuntimeLifecycleLock, UpdateLock,
 };

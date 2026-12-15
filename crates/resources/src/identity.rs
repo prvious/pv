@@ -33,7 +33,7 @@ identity!(ArtifactVersion, "artifact version");
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ConcreteTrackName(TrackName);
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct Sha256Digest(String);
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]

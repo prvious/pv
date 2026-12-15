@@ -7,12 +7,6 @@ pub struct AppReleaseLayout {
     paths: PvPaths,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AppReleaseInstall {
-    version: String,
-    binary_path: Utf8PathBuf,
-}
-
 impl AppReleaseLayout {
     pub fn new(paths: PvPaths) -> Self {
         Self { paths }
@@ -22,17 +16,9 @@ impl AppReleaseLayout {
         &self,
         version: &str,
         source: &Utf8Path,
-    ) -> Result<AppReleaseInstall, StateError> {
+    ) -> Result<(), StateError> {
         validate_app_release_version(version)?;
-        let binary_path = self.paths.app_release_binary(version);
-
-        fs::copy_file_atomically(source, &binary_path)?;
-        fs::secure_executable_file(&binary_path)?;
-
-        Ok(AppReleaseInstall {
-            version: version.to_string(),
-            binary_path,
-        })
+        install_executable(source, &self.paths.app_release_binary(version))
     }
 
     pub fn install_release_helper(
@@ -41,12 +27,9 @@ impl AppReleaseLayout {
         source: &Utf8Path,
     ) -> Result<Utf8PathBuf, StateError> {
         validate_app_release_version(version)?;
-        let helper_path = self.paths.app_release_helper(version);
-
-        fs::copy_file_atomically(source, &helper_path)?;
-        fs::secure_executable_file(&helper_path)?;
-
-        Ok(helper_path)
+        let helper = self.paths.app_release_helper(version);
+        install_executable(source, &helper)?;
+        Ok(helper)
     }
 
     pub fn activate_release(&self, version: &str) -> Result<(), StateError> {
@@ -123,14 +106,9 @@ impl AppReleaseLayout {
     }
 }
 
-impl AppReleaseInstall {
-    pub fn version(&self) -> &str {
-        &self.version
-    }
-
-    pub fn binary_path(&self) -> &Utf8Path {
-        &self.binary_path
-    }
+fn install_executable(source: &Utf8Path, destination: &Utf8Path) -> Result<(), StateError> {
+    fs::copy_file_atomically(source, destination)?;
+    fs::secure_executable_file(destination)
 }
 
 /// The same three numeric components identify a release on disk and in both manifests.

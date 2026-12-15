@@ -367,88 +367,32 @@ fn job_insertions_wait_for_a_writer_before_reading_the_next_id() -> Result<()> {
 fn paths_are_derived_from_an_injected_home() -> Result<()> {
     let paths = PvPaths::for_home(Utf8Path::new("/tmp/pv-test-home"));
     let derived = [
-        ("ca_certificate", paths.ca_certificate().to_string()),
-        ("ca_private_key", paths.ca_private_key().to_string()),
-        (
-            "project_tls_dir",
-            paths.project_tls_dir("project123").to_string(),
-        ),
-        (
-            "project_tls_certificate",
-            paths.project_tls_certificate("project123").to_string(),
-        ),
-        (
-            "project_tls_private_key",
-            paths.project_tls_private_key("project123").to_string(),
-        ),
-        (
-            "gateway_root_config",
-            paths.gateway_root_config().to_string(),
-        ),
-        (
-            "gateway_projects_config_dir",
-            paths.gateway_projects_config_dir().to_string(),
-        ),
-        (
-            "worker_config_dir",
-            paths.worker_config_dir("8.4").to_string(),
-        ),
-        (
-            "worker_root_config",
-            paths.worker_root_config("8.4").to_string(),
-        ),
-        (
-            "worker_projects_config_dir",
-            paths.worker_projects_config_dir("8.4").to_string(),
-        ),
-        ("gateway_log", paths.gateway_log().to_string()),
-        (
-            "gateway_supervisor_log",
-            paths.gateway_supervisor_log().to_string(),
-        ),
-        ("worker_log", paths.worker_log("8.4").to_string()),
-        (
-            "gateway_admin_socket",
-            paths.gateway_admin_socket().to_string(),
-        ),
-        (
-            "worker_admin_socket",
-            paths.worker_admin_socket("8.4+redis+xdebug").to_string(),
-        ),
-        (
-            "gateway_runtime_metadata",
-            paths.gateway_runtime_metadata().to_string(),
-        ),
-        (
-            "worker_runtime_metadata",
-            paths.worker_runtime_metadata("8.4").to_string(),
-        ),
-        (
-            "resource_runtime_config",
-            paths.resource_runtime_config("mailpit", "1.0").to_string(),
-        ),
-        (
-            "resource_log",
-            paths.resource_log("mailpit", "1.0").to_string(),
-        ),
-        (
-            "resource_runtime_metadata",
-            paths
-                .resource_runtime_metadata("mailpit", "1.0")
-                .to_string(),
-        ),
-        (
-            "resource_data_dir",
-            paths.resource_data_dir("mailpit", "1.0").to_string(),
-        ),
-        ("app_releases_dir", paths.app_releases_dir().to_string()),
-        (
-            "app_release_binary",
-            paths.app_release_binary("0.2.0").to_string(),
-        ),
-        ("active_pv_binary", paths.active_pv_binary().to_string()),
-        ("update_lock", paths.update_lock().to_string()),
-        ("jobs_lock", paths.jobs_lock().to_string()),
+        paths.ca_certificate(),
+        paths.ca_private_key(),
+        paths.project_tls_dir("project123"),
+        paths.project_tls_certificate("project123"),
+        paths.project_tls_private_key("project123"),
+        paths.gateway_root_config(),
+        paths.gateway_projects_config_dir(),
+        paths.worker_config_dir("8.4"),
+        paths.worker_root_config("8.4"),
+        paths.worker_projects_config_dir("8.4"),
+        paths.gateway_log(),
+        paths.gateway_supervisor_log(),
+        paths.worker_log("8.4"),
+        paths.gateway_admin_socket(),
+        paths.worker_admin_socket("8.4+redis+xdebug"),
+        paths.gateway_runtime_metadata(),
+        paths.worker_runtime_metadata("8.4"),
+        paths.resource_runtime_config("mailpit", "1.0"),
+        paths.resource_log("mailpit", "1.0"),
+        paths.resource_runtime_metadata("mailpit", "1.0"),
+        paths.resource_data_dir("mailpit", "1.0"),
+        paths.app_releases_dir(),
+        paths.app_release_binary("0.2.0"),
+        paths.active_pv_binary(),
+        paths.update_lock(),
+        paths.jobs_lock(),
     ];
 
     assert_ne!(
@@ -459,7 +403,7 @@ fn paths_are_derived_from_an_injected_home() -> Result<()> {
         paths.resource_log("a-b", "c"),
         paths.resource_log("a", "b-c")
     );
-    assert_debug_snapshot!((paths.summary(), derived));
+    assert_debug_snapshot!((paths, derived));
 
     Ok(())
 }
@@ -476,65 +420,38 @@ fn layout_creates_expected_directories_with_user_only_modes() -> Result<()> {
 }
 
 #[test]
-fn app_release_layout_installs_fixture_binaries_and_updates_active_symlink() -> Result<()> {
+fn app_release_layout_activates_binaries_and_prunes_only_obsolete_releases() -> Result<()> {
     let (tempdir, paths) = test_home()?;
     let layout = AppReleaseLayout::new(paths.clone());
-    let first_source = tempdir.path().join("pv-0.1.0");
-    let second_source = tempdir.path().join("pv-0.2.0");
-    state::fs::write_sensitive_file(&first_source, "pv 0.1.0\n")?;
-    state::fs::write_sensitive_file(&second_source, "pv 0.2.0\n")?;
+    let releases = || -> Result<Vec<String>> {
+        let mut entries = state::fs::read_dir_paths(&paths.app_releases_dir())?
+            .into_iter()
+            .map(|path| path.file_name().unwrap().to_string())
+            .collect::<Vec<_>>();
+        entries.sort();
+        Ok(entries)
+    };
 
-    let first = layout.install_release_binary("0.1.0", &first_source)?;
-    layout.activate_release("0.1.0")?;
-    let second = layout.install_release_binary("0.2.0", &second_source)?;
-    layout.activate_release("0.2.0")?;
+    for version in ["0.1.0", "0.2.0", "0.3.0"] {
+        let source = tempdir.path().join(format!("pv-{version}"));
+        let content = format!("pv {version}\n");
+        state::fs::write_sensitive_file(&source, &content)?;
+        layout.install_release_binary(version, &source)?;
+        layout.activate_release(version)?;
+        assert_eq!(layout.active_release()?.as_deref(), Some(version));
+        let binary = paths.app_release_binary(version);
+        assert_eq!(state::fs::read_to_string(&binary)?, content);
+        assert_eq!(file_mode(&binary)?, "700");
+    }
+    assert_eq!(releases()?, ["0.1.0", "0.2.0", "0.3.0"]);
 
-    assert_eq!(first.version(), "0.1.0");
-    assert_eq!(second.version(), "0.2.0");
-    assert_eq!(layout.active_release()?, Some("0.2.0".to_string()));
-    assert_eq!(
-        state::fs::read_to_string(&paths.app_release_binary("0.1.0"))?,
-        "pv 0.1.0\n"
-    );
+    layout.prune_releases("0.2.0")?;
+    assert_eq!(layout.active_release()?.as_deref(), Some("0.3.0"));
+    assert_eq!(releases()?, ["0.2.0", "0.3.0"]);
     assert_eq!(
         state::fs::read_to_string(&paths.app_release_binary("0.2.0"))?,
         "pv 0.2.0\n"
     );
-    assert_eq!(file_mode(&paths.app_release_binary("0.1.0"))?, "700");
-    assert_eq!(file_mode(&paths.app_release_binary("0.2.0"))?, "700");
-
-    let mut release_entries = state::fs::read_dir_paths(&paths.app_releases_dir())?
-        .into_iter()
-        .map(|path| path.file_name().unwrap_or("").to_string())
-        .collect::<Vec<_>>();
-    release_entries.sort();
-    assert_eq!(release_entries, vec!["0.1.0", "0.2.0"]);
-
-    Ok(())
-}
-
-#[test]
-fn app_release_pruning_keeps_active_and_previous_releases() -> Result<()> {
-    let (tempdir, paths) = test_home()?;
-    let layout = AppReleaseLayout::new(paths.clone());
-
-    for version in ["0.1.0", "0.2.0", "0.3.0"] {
-        let source = tempdir.path().join(format!("pv-{version}"));
-        state::fs::write_sensitive_file(&source, &format!("pv {version}\n"))?;
-        layout.install_release_binary(version, &source)?;
-        layout.activate_release(version)?;
-    }
-
-    layout.prune_releases("0.2.0")?;
-
-    let mut release_entries = state::fs::read_dir_paths(&paths.app_releases_dir())?
-        .into_iter()
-        .map(|path| path.file_name().unwrap_or("").to_string())
-        .collect::<Vec<_>>();
-    release_entries.sort();
-
-    assert_eq!(layout.active_release()?, Some("0.3.0".to_string()));
-    assert_eq!(release_entries, vec!["0.2.0", "0.3.0"]);
     assert!(!state::fs::path_entry_exists(
         &paths.app_release_binary("0.1.0")
     )?);

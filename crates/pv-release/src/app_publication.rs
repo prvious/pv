@@ -327,8 +327,8 @@ fn validate_app_release_continuity(
         }
         if candidate_helper_version == *current_helper.version()
             && (record.helper().protocol_version() != current_helper.protocol_version()
-                || record.helper().sha256() != current_helper.sha256().as_str()
-                || record.helper().size() != current_helper.size())
+                || record.helper().sha256() != current_helper.download.sha256.as_str()
+                || record.helper().size() != current_helper.download.size)
         {
             return Err(crate::ReleaseError::InvalidPublicationInput {
                 path: record.path().to_string(),
@@ -371,9 +371,9 @@ fn validate_equal_version_helper_update(
                     record.platform().as_str()
                 ),
             })?;
-        if record.sha256() != current_asset.sha256().as_str()
-            || record.size() != current_asset.size()
-            || current_asset.url() != crate::app::artifact_url(base_url, record.object_key())
+        if record.sha256() != current_asset.download.sha256.as_str()
+            || record.size() != current_asset.download.size
+            || current_asset.download.url != crate::app::artifact_url(base_url, record.object_key())
         {
             return Err(crate::ReleaseError::InvalidPublicationInput {
                 path: record.path().to_string(),
@@ -396,7 +396,7 @@ fn validate_equal_version_helper_update(
             });
         }
         if candidate_helper_version == *current_helper.version()
-            && current_helper.url()
+            && current_helper.download.url
                 != crate::app::artifact_url(base_url, record.helper().object_key())
         {
             return Err(crate::ReleaseError::InvalidPublicationInput {

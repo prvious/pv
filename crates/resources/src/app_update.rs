@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use crate::manifest::{RawPlatform, download_url, read_entry_header, read_json};
 use crate::{PublishedAt, PvVersion, Sha256Digest, TargetPlatform};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use thiserror::Error;
 
@@ -26,9 +26,7 @@ pub struct AppUpdateManifest {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AppUpdateAsset {
     platform: TargetPlatform,
-    url: String,
-    sha256: Sha256Digest,
-    size: u64,
+    pub download: AppDownload,
     helper: PrivilegedHelperUpdateAsset,
 }
 
@@ -36,9 +34,26 @@ pub struct AppUpdateAsset {
 pub struct PrivilegedHelperUpdateAsset {
     version: PvVersion,
     protocol_version: u32,
-    url: String,
-    sha256: Sha256Digest,
-    size: u64,
+    pub download: AppDownload,
+}
+
+/// The verified metadata common to an application binary and its privileged helper.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct AppDownload {
+    pub url: String,
+    pub sha256: Sha256Digest,
+    pub size: u64,
+}
+
+impl AppDownload {
+    fn new(url: String, sha256: &str, size: u64) -> Result<Self> {
+        Ok(Self {
+            url: download_url(url)
+                .map_err(|url| AppUpdateManifestError::InvalidAssetUrl { url })?,
+            sha256: parse_sha256(sha256)?,
+            size,
+        })
+    }
 }
 
 #[derive(Debug, Error, Eq, PartialEq)]
@@ -254,18 +269,6 @@ impl AppUpdateAsset {
         self.platform
     }
 
-    pub fn url(&self) -> &str {
-        &self.url
-    }
-
-    pub fn sha256(&self) -> &Sha256Digest {
-        &self.sha256
-    }
-
-    pub fn size(&self) -> u64 {
-        self.size
-    }
-
     pub fn helper(&self) -> &PrivilegedHelperUpdateAsset {
         &self.helper
     }
@@ -280,10 +283,7 @@ impl AppUpdateAsset {
 
         Ok(Self {
             platform,
-            url: download_url(raw.url)
-                .map_err(|url| AppUpdateManifestError::InvalidAssetUrl { url })?,
-            sha256: parse_sha256(&raw.sha256)?,
-            size: raw.size,
+            download: AppDownload::new(raw.url, &raw.sha256, raw.size)?,
             helper: PrivilegedHelperUpdateAsset::from_raw(raw.helper, platform)?,
         })
     }
@@ -296,18 +296,6 @@ impl PrivilegedHelperUpdateAsset {
 
     pub fn protocol_version(&self) -> u32 {
         self.protocol_version
-    }
-
-    pub fn url(&self) -> &str {
-        &self.url
-    }
-
-    pub fn sha256(&self) -> &Sha256Digest {
-        &self.sha256
-    }
-
-    pub fn size(&self) -> u64 {
-        self.size
     }
 
     fn from_raw(raw: RawPrivilegedHelperAsset, platform: TargetPlatform) -> Result<Self> {
@@ -327,10 +315,7 @@ impl PrivilegedHelperUpdateAsset {
         Ok(Self {
             version: parse_version(&raw.version)?,
             protocol_version: raw.protocol_version,
-            url: download_url(raw.url)
-                .map_err(|url| AppUpdateManifestError::InvalidAssetUrl { url })?,
-            sha256: parse_sha256(&raw.sha256)?,
-            size: raw.size,
+            download: AppDownload::new(raw.url, &raw.sha256, raw.size)?,
         })
     }
 }

@@ -18,11 +18,13 @@ AppUpdateManifest {
     assets: [
         AppUpdateAsset {
             platform: DarwinArm64,
-            url: "https://downloads.example.test/pv/0.2.0/pv-darwin-arm64",
-            sha256: Sha256Digest(
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            ),
-            size: 12345678,
+            download: AppDownload {
+                url: "https://downloads.example.test/pv/0.2.0/pv-darwin-arm64",
+                sha256: Sha256Digest(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ),
+                size: 12345678,
+            },
             helper: PrivilegedHelperUpdateAsset {
                 version: PvVersion {
                     major: 1,
@@ -31,20 +33,24 @@ AppUpdateManifest {
                     raw: "1.0.0",
                 },
                 protocol_version: 1,
-                url: "https://downloads.example.test/pv/0.2.0/pv-helper-1.0.0-darwin-arm64",
-                sha256: Sha256Digest(
-                    "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-                ),
-                size: 2345678,
+                download: AppDownload {
+                    url: "https://downloads.example.test/pv/0.2.0/pv-helper-1.0.0-darwin-arm64",
+                    sha256: Sha256Digest(
+                        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                    ),
+                    size: 2345678,
+                },
             },
         },
         AppUpdateAsset {
             platform: DarwinAmd64,
-            url: "https://downloads.example.test/pv/0.2.0/pv-darwin-amd64",
-            sha256: Sha256Digest(
-                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            ),
-            size: 12345678,
+            download: AppDownload {
+                url: "https://downloads.example.test/pv/0.2.0/pv-darwin-amd64",
+                sha256: Sha256Digest(
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                ),
+                size: 12345678,
+            },
             helper: PrivilegedHelperUpdateAsset {
                 version: PvVersion {
                     major: 1,
@@ -53,11 +59,13 @@ AppUpdateManifest {
                     raw: "1.0.0",
                 },
                 protocol_version: 1,
-                url: "https://downloads.example.test/pv/0.2.0/pv-helper-1.0.0-darwin-amd64",
-                sha256: Sha256Digest(
-                    "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-                ),
-                size: 2345678,
+                download: AppDownload {
+                    url: "https://downloads.example.test/pv/0.2.0/pv-helper-1.0.0-darwin-amd64",
+                    sha256: Sha256Digest(
+                        "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                    ),
+                    size: 2345678,
+                },
             },
         },
     ],

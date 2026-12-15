@@ -375,14 +375,14 @@ impl VerifiedArtifactFile {
         let path = &verified_file.path;
         let actual = write_atomically_with(path, |writer| {
             let mut source_file = pv_fs::open_file(source_path)?;
-            let mut writer = HashingWriter::new(writer);
+            let mut writer = HashingWriter::new(writer, |_| {});
             let mut buffer = [0_u8; 8192];
             loop {
                 let read = source_file
                     .read(&mut buffer)
                     .map_err(|source| pv_fs::Error::new(source_path, source))?;
                 if read == 0 {
-                    return Ok(writer.finish());
+                    return Ok(writer.finish().sha256);
                 }
                 writer
                     .write_all(&buffer[..read])
@@ -433,15 +433,14 @@ fn write_download(
 ) -> Result<()> {
     progress.report(DownloadProgressEvent::Started { artifact });
     let downloaded_bytes = write_atomically_with(path, |writer| {
-        let mut writer = ProgressWriter::new(writer, artifact, progress);
-        let actual = {
-            let mut hashing_writer = HashingWriter::new(&mut writer);
-            client.download(artifact.url(), &mut hashing_writer)?;
-
-            hashing_writer.finish()
-        };
-        verify_checksum(artifact, &actual)?;
-        Ok(writer.downloaded_bytes())
+        let stats = download_and_hash(client, artifact.url(), writer, |downloaded_bytes| {
+            progress.report(DownloadProgressEvent::Advanced {
+                artifact,
+                downloaded_bytes,
+            });
+        })?;
+        verify_checksum(artifact, &stats.sha256)?;
+        Ok(stats.size)
     })?;
     progress.report(DownloadProgressEvent::Finished {
         artifact,
@@ -463,86 +462,59 @@ fn verify_checksum(artifact: &ManifestArtifact, actual: &str) -> Result<()> {
     })
 }
 
-struct HashingWriter<'a> {
-    inner: &'a mut dyn Write,
-    hasher: Sha256,
+pub struct DownloadStats {
+    pub sha256: String,
+    pub size: u64,
 }
 
-impl<'a> HashingWriter<'a> {
-    fn new(inner: &'a mut dyn Write) -> Self {
+/// Report and hash only bytes actually accepted by the destination, including partial writes.
+pub fn download_and_hash(
+    client: &(impl ResourceHttpClient + ?Sized),
+    url: &str,
+    destination: &mut dyn Write,
+    report: impl Fn(u64),
+) -> Result<DownloadStats> {
+    let mut writer = HashingWriter::new(destination, report);
+    client.download(url, &mut writer)?;
+    Ok(writer.finish())
+}
+
+struct HashingWriter<'a, F> {
+    inner: &'a mut dyn Write,
+    hasher: Sha256,
+    size: u64,
+    report: F,
+}
+
+impl<'a, F: Fn(u64)> HashingWriter<'a, F> {
+    fn new(inner: &'a mut dyn Write, report: F) -> Self {
         Self {
             inner,
+            report,
+            size: 0,
             hasher: Sha256::new(),
         }
     }
 
-    fn finish(self) -> String {
-        format!("{:x}", self.hasher.finalize())
-    }
-}
-
-impl Write for HashingWriter<'_> {
-    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        let written = self.inner.write(buffer)?;
-        self.hasher.update(&buffer[..written]);
-
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-struct ProgressWriter<'a, Progress>
-where
-    Progress: DownloadProgress + ?Sized,
-{
-    inner: &'a mut dyn Write,
-    artifact: &'a ManifestArtifact,
-    progress: &'a Progress,
-    downloaded_bytes: u64,
-}
-
-impl<'a, Progress> ProgressWriter<'a, Progress>
-where
-    Progress: DownloadProgress + ?Sized,
-{
-    fn new(
-        inner: &'a mut dyn Write,
-        artifact: &'a ManifestArtifact,
-        progress: &'a Progress,
-    ) -> Self {
-        Self {
-            inner,
-            artifact,
-            progress,
-            downloaded_bytes: 0,
+    fn finish(self) -> DownloadStats {
+        DownloadStats {
+            sha256: format!("{:x}", self.hasher.finalize()),
+            size: self.size,
         }
     }
-
-    fn downloaded_bytes(&self) -> u64 {
-        self.downloaded_bytes
-    }
 }
 
-impl<Progress> Write for ProgressWriter<'_, Progress>
-where
-    Progress: DownloadProgress + ?Sized,
-{
+impl<F: Fn(u64)> Write for HashingWriter<'_, F> {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
         let written = self.inner.write(buffer)?;
-        let written_bytes =
+        let count =
             u64::try_from(written).map_err(|_| std::io::Error::other("download size overflow"))?;
-        self.downloaded_bytes = self
-            .downloaded_bytes
-            .checked_add(written_bytes)
+        self.size = self
+            .size
+            .checked_add(count)
             .ok_or_else(|| std::io::Error::other("download size overflow"))?;
-        self.progress.report(DownloadProgressEvent::Advanced {
-            artifact: self.artifact,
-            downloaded_bytes: self.downloaded_bytes,
-        });
-
+        self.hasher.update(&buffer[..written]);
+        (self.report)(self.size);
         Ok(written)
     }
 

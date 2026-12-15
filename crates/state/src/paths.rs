@@ -18,19 +18,6 @@ pub struct PvPaths {
     resources: Utf8PathBuf,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PathSummaryEntry {
-    pub name: &'static str,
-    pub path: String,
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-struct PathEntry<'path> {
-    name: &'static str,
-    path: &'path Utf8Path,
-    layout_directory: bool,
-}
-
 impl PvPaths {
     pub fn for_home(home: impl AsRef<Utf8Path>) -> Self {
         let home = home.as_ref().to_path_buf();
@@ -309,81 +296,17 @@ impl PvPaths {
             .join("data")
     }
 
-    pub fn layout_directories(&self) -> Vec<(&'static str, &Utf8Path)> {
-        self.path_entries()
-            .into_iter()
-            .filter(|entry| entry.layout_directory)
-            .map(|entry| (entry.name, entry.path))
-            .collect()
-    }
-
-    pub fn summary(&self) -> Vec<PathSummaryEntry> {
-        self.path_entries()
-            .into_iter()
-            .map(|entry| PathSummaryEntry {
-                name: entry.name,
-                path: entry.path.to_string(),
-            })
-            .collect()
-    }
-
-    fn path_entries(&self) -> [PathEntry<'_>; 11] {
+    pub(crate) fn layout_directories(&self) -> [(&'static str, &Utf8Path); 9] {
         [
-            PathEntry {
-                name: "home",
-                path: self.home(),
-                layout_directory: false,
-            },
-            PathEntry {
-                name: "root",
-                path: self.root(),
-                layout_directory: true,
-            },
-            PathEntry {
-                name: "db",
-                path: self.db(),
-                layout_directory: false,
-            },
-            PathEntry {
-                name: "bin",
-                path: self.bin(),
-                layout_directory: true,
-            },
-            PathEntry {
-                name: "run",
-                path: self.run(),
-                layout_directory: true,
-            },
-            PathEntry {
-                name: "logs",
-                path: self.logs(),
-                layout_directory: true,
-            },
-            PathEntry {
-                name: "downloads",
-                path: self.downloads(),
-                layout_directory: true,
-            },
-            PathEntry {
-                name: "config",
-                path: self.config(),
-                layout_directory: true,
-            },
-            PathEntry {
-                name: "certificates",
-                path: self.certificates(),
-                layout_directory: true,
-            },
-            PathEntry {
-                name: "composer",
-                path: self.composer(),
-                layout_directory: true,
-            },
-            PathEntry {
-                name: "resources",
-                path: self.resources(),
-                layout_directory: true,
-            },
+            ("root", self.root()),
+            ("bin", self.bin()),
+            ("run", self.run()),
+            ("logs", self.logs()),
+            ("downloads", self.downloads()),
+            ("config", self.config()),
+            ("certificates", self.certificates()),
+            ("composer", self.composer()),
+            ("resources", self.resources()),
         ]
     }
 }
