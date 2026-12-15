@@ -18,8 +18,8 @@ use insta::assert_debug_snapshot;
 use state::{Database, JobsLock};
 #[cfg(target_os = "macos")]
 use support::resource_cli::{
-    ResourceCliSpec, fixture_artifact, managed_resource_records, prepare_existing_release,
-    resource_manifest, resource_record_snapshots,
+    ResourceCliSpec, managed_resource_records, prepare_existing_release, resource_manifest,
+    resource_record_snapshots,
 };
 use support::resource_cli::{ScriptedClient, TestEnvironment, pv_paths};
 
@@ -34,7 +34,6 @@ use crate::support::tempdir_settings;
 const RESOURCE: ResourceCliSpec = ResourceCliSpec {
     resource_name: "mysql",
     executable_path: "bin/mysqld",
-    support_files: &[],
 };
 #[cfg(target_os = "macos")]
 const DEFAULT_TRACK: &str = "8.0";
@@ -107,8 +106,8 @@ fn artifact_mutation_releases_jobs_lock_before_daemon_submission() -> anyhow::Re
     let current_dir = tempdir.path().join("outside");
     fs_err::create_dir_all(&current_dir)?;
     let paths = pv_paths(&home);
-    let artifact = fixture_artifact(NEW_VERSION);
-    prepare_existing_release(&home, DEFAULT_TRACK, &artifact, RESOURCE)?;
+    let artifact = RESOURCE.artifact(NEW_VERSION);
+    prepare_existing_release(&home, DEFAULT_TRACK, &artifact)?;
     state::fs::ensure_layout(&paths)?;
     let listener = UnixListener::bind(paths.daemon_socket())?;
     let environment = TestEnvironment::new(
@@ -168,8 +167,8 @@ fn artifact_mutation_retries_reconciliation_after_jobs_lock_handoff() -> anyhow:
     let current_dir = tempdir.path().join("outside");
     fs_err::create_dir_all(&current_dir)?;
     let paths = pv_paths(&home);
-    let artifact = fixture_artifact(NEW_VERSION);
-    prepare_existing_release(&home, DEFAULT_TRACK, &artifact, RESOURCE)?;
+    let artifact = RESOURCE.artifact(NEW_VERSION);
+    prepare_existing_release(&home, DEFAULT_TRACK, &artifact)?;
     state::fs::ensure_layout(&paths)?;
     let listener = UnixListener::bind(paths.daemon_socket().as_std_path())?;
     listener.set_nonblocking(true)?;

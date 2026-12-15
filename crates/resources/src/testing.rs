@@ -1,8 +1,11 @@
-//! HTTP fixtures shared by the resource, daemon and CLI suites.
+//! Download and manifest fixtures shared by the resource, daemon and CLI suites.
 
 use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::{Arc, Mutex, MutexGuard};
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::{ResourceHttpClient, ResourcesError, Result};
 
@@ -85,5 +88,99 @@ impl ResourceHttpClient for ScriptedClient {
                 url: url.to_owned(),
                 reason: source.to_string(),
             })
+    }
+}
+
+/// A manifest entry for an existing release or a downloadable archive. Tests can
+/// edit the JSON directly to exercise malformed and newer manifest fields.
+#[derive(Clone, Debug)]
+pub struct FixtureArtifact {
+    pub resource_name: String,
+    pub version: String,
+    pub executable_path: String,
+    pub entry: Value,
+    pub bytes: Vec<u8>,
+}
+
+impl FixtureArtifact {
+    pub fn new(resource: &str, version: &str, platform: &str, executable: &str) -> Self {
+        Self {
+            resource_name: resource.to_owned(),
+            version: version.to_owned(),
+            executable_path: executable.to_owned(),
+            bytes: Vec::new(),
+            entry: json!({
+                "artifact_version": version,
+                "upstream_version": version.trim_end_matches("-pv1"),
+                "pv_build_revision": "1",
+                "platform": platform,
+                "url": format!("https://artifacts.example.test/{resource}-{version}-{platform}.tar.gz"),
+                "sha256": "0".repeat(64),
+                "size": 0,
+                "published_at": published_at_for(version),
+            }),
+        }
+    }
+
+    pub fn with_archive(mut self, bytes: Vec<u8>) -> Self {
+        self.entry["sha256"] = format!("{:x}", Sha256::digest(&bytes)).into();
+        self.entry["size"] = bytes.len().into();
+        self.bytes = bytes;
+        self
+    }
+
+    pub fn revoked(mut self, reason: &str) -> Self {
+        self.entry["revoked"] = true.into();
+        self.entry["revocation_reason"] = reason.into();
+        self
+    }
+}
+
+pub fn manifest_with_resources(resources: &[Value]) -> String {
+    json!({
+        "schema_version": 1,
+        "minimum_pv_version": "0.1.0",
+        "resources": resources,
+    })
+    .to_string()
+}
+
+pub fn single_track(name: &str, track: &str, artifacts: &[&FixtureArtifact]) -> Value {
+    manifest_resource(name, track, vec![manifest_track(track, artifacts)])
+}
+
+pub fn manifest_resource(name: &str, default_track: &str, tracks: Vec<Value>) -> Value {
+    json!({"name": name, "default_track": default_track, "tracks": tracks})
+}
+
+pub fn manifest_track(name: &str, artifacts: &[&FixtureArtifact]) -> Value {
+    let entries = artifacts
+        .iter()
+        .map(|artifact| &artifact.entry)
+        .collect::<Vec<_>>();
+    json!({"name": name, "artifacts": entries})
+}
+
+fn published_at_for(version: &str) -> &'static str {
+    match version {
+        "1.0.0-pv1" => "2026-05-25T16:30:00Z",
+        "1.0.1-pv1" => "2026-05-26T16:00:00Z",
+        "2.8.0-pv1" => "2026-05-26T16:30:00Z",
+        "2.8.1-pv1" => "2026-05-27T16:30:00Z",
+        "2.11.4-pv1" => "2026-05-26T17:30:00Z",
+        "2.11.5-pv1" => "2026-05-27T17:30:00Z",
+        "8.3.22-pv1" => "2026-05-25T12:30:00Z",
+        "8.3.23-pv1" => "2026-05-26T12:30:00Z",
+        "8.3.24-pv1" => "2026-05-27T12:30:00Z",
+        "8.4.7-pv1" => "2026-05-25T13:30:00Z",
+        "8.4.8-pv1" => "2026-05-26T13:30:00Z",
+        "8.4.9-pv1" => "2026-05-27T13:30:00Z",
+        "7.2.5-pv1" => "2026-05-26T14:30:00Z",
+        "7.2.6-pv1" => "2026-05-27T14:30:00Z",
+        "7.2.7-pv1" => "2026-05-28T14:30:00Z",
+        "8.0.1-pv1" => "2026-05-26T15:30:00Z",
+        "8.0.2-pv1" => "2026-05-27T15:30:00Z",
+        "8.5.0-pv1" => "2026-05-26T13:30:00Z",
+        _ => "2026-05-28T14:30:00Z",
     }
 }

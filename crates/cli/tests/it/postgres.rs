@@ -2,14 +2,16 @@ use crate::support::tempdir_settings;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use crate::support::resource_cli::release_path;
 use anyhow::Context;
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use insta::assert_debug_snapshot;
 use protocol::{DaemonCommand, DaemonEvent, DaemonRequest, DaemonResponse, write_line};
+use resources::testing::FixtureArtifact;
 use state::Database;
 use support::resource_cli::{
-    ResourceCliSpec, ScriptedClient, TestEnvironment, fixture_artifact, managed_resource_records,
+    ResourceCliSpec, ScriptedClient, TestEnvironment, managed_resource_records,
     prepare_existing_release, pv_paths, resource_manifest, resource_record_snapshots,
 };
 
@@ -42,10 +44,18 @@ const POSTGRES_SUPPORT_FILES: &[(&str, &str)] = &[
 const RESOURCE: ResourceCliSpec = ResourceCliSpec {
     resource_name: "postgres",
     executable_path: "bin/postgres",
-    support_files: POSTGRES_SUPPORT_FILES,
 };
 const DEFAULT_TRACK: &str = "16";
 const NEW_VERSION: &str = "16.4-pv1";
+
+fn prepare_postgres(home: &Utf8Path, artifact: &FixtureArtifact) -> anyhow::Result<()> {
+    prepare_existing_release(home, DEFAULT_TRACK, artifact)?;
+    let release = release_path(home, DEFAULT_TRACK, artifact);
+    for (path, contents) in POSTGRES_SUPPORT_FILES {
+        pv_fake::write_fixture(&release.join(path), contents)?;
+    }
+    Ok(())
+}
 
 #[test]
 fn pg_alias_install_records_canonical_postgres_resource() -> anyhow::Result<()> {
@@ -53,8 +63,8 @@ fn pg_alias_install_records_canonical_postgres_resource() -> anyhow::Result<()> 
     let home = tempdir.path().join("home");
     let current_dir = tempdir.path().join("outside");
     fs_err::create_dir_all(&current_dir)?;
-    let artifact = fixture_artifact(NEW_VERSION);
-    prepare_existing_release(&home, DEFAULT_TRACK, &artifact, RESOURCE)?;
+    let artifact = RESOURCE.artifact(NEW_VERSION);
+    prepare_postgres(&home, &artifact)?;
     let environment = TestEnvironment::new(
         &home,
         &current_dir,
@@ -87,9 +97,9 @@ fn postgres_update_preserves_user_config_seeded_by_install() -> anyhow::Result<(
     let paths = pv_paths(&home);
     let current_dir = tempdir.path().join("outside");
     fs_err::create_dir_all(&current_dir)?;
-    let first = fixture_artifact(NEW_VERSION);
-    let second = fixture_artifact("16.5-pv1");
-    prepare_existing_release(&home, DEFAULT_TRACK, &first, RESOURCE)?;
+    let first = RESOURCE.artifact(NEW_VERSION);
+    let second = RESOURCE.artifact("16.5-pv1");
+    prepare_postgres(&home, &first)?;
     let install_environment = TestEnvironment::new(
         &home,
         &current_dir,
@@ -102,7 +112,7 @@ fn postgres_update_preserves_user_config_seeded_by_install() -> anyhow::Result<(
     let settings = "max_locks_per_transaction = 8192\n";
     state::fs::write_sensitive_file(&config, settings)?;
 
-    prepare_existing_release(&home, DEFAULT_TRACK, &second, RESOURCE)?;
+    prepare_postgres(&home, &second)?;
     let update_environment = TestEnvironment::new(
         &home,
         &current_dir,

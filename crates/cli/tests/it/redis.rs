@@ -4,10 +4,11 @@ use std::process::ExitCode;
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use insta::assert_debug_snapshot;
+use serde_json::json;
 use state::Database;
 use support::resource_cli::{
-    ResourceCliSpec, ScriptedClient, TestEnvironment, fixture_artifact, managed_resource_records,
-    prepare_existing_release, pv_paths, record_installed_resource, resource_manifest,
+    ResourceCliSpec, ScriptedClient, TestEnvironment, managed_resource_records,
+    prepare_existing_release, pv_paths, record_installed_artifact, resource_manifest,
     resource_record_snapshots, seed_running_resource,
 };
 
@@ -17,7 +18,6 @@ use crate::support::run_pv;
 const RESOURCE: ResourceCliSpec = ResourceCliSpec {
     resource_name: "redis",
     executable_path: "bin/redis-server",
-    support_files: &[],
 };
 const DEFAULT_TRACK: &str = "7";
 const OLD_VERSION: &str = "7.2.4-pv1";
@@ -30,13 +30,11 @@ fn redis_install_uses_manifest_default_and_installs_without_network_download() -
     let home = tempdir.path().join("home");
     let current_dir = tempdir.path().join("outside");
     fs_err::create_dir_all(&current_dir)?;
-    let artifact = fixture_artifact(NEW_VERSION);
-    prepare_existing_release(&home, DEFAULT_TRACK, &artifact, RESOURCE)?;
-    let manifest = resource_manifest(DEFAULT_TRACK, &[&artifact], RESOURCE).replacen(
-        r#""artifacts": ["#,
-        r#""artifacts": [{"platform": "windows-amd64"},"#,
-        1,
-    );
+    let artifact = RESOURCE.artifact(NEW_VERSION);
+    prepare_existing_release(&home, DEFAULT_TRACK, &artifact)?;
+    let mut unsupported = artifact.clone();
+    unsupported.entry = json!({"platform": "windows-amd64"});
+    let manifest = resource_manifest(DEFAULT_TRACK, &[&unsupported, &artifact], RESOURCE);
     let environment = TestEnvironment::new(
         &home,
         &current_dir,
@@ -69,10 +67,10 @@ fn redis_update_updates_installed_tracks() -> anyhow::Result<()> {
     let home = tempdir.path().join("home");
     let current_dir = tempdir.path().join("outside");
     fs_err::create_dir_all(&current_dir)?;
-    let old_artifact = fixture_artifact(OLD_VERSION);
-    let new_artifact = fixture_artifact(NEW_VERSION);
-    record_installed_resource(&home, DEFAULT_TRACK, &old_artifact, RESOURCE)?;
-    prepare_existing_release(&home, DEFAULT_TRACK, &new_artifact, RESOURCE)?;
+    let old_artifact = RESOURCE.artifact(OLD_VERSION);
+    let new_artifact = RESOURCE.artifact(NEW_VERSION);
+    record_installed_artifact(&home, DEFAULT_TRACK, &old_artifact)?;
+    prepare_existing_release(&home, DEFAULT_TRACK, &new_artifact)?;
     let environment = TestEnvironment::new(
         &home,
         &current_dir,
@@ -110,8 +108,8 @@ fn redis_list_reports_running_state_ports_and_usage() -> anyhow::Result<()> {
     let paths = pv_paths(&home);
     let current_dir = tempdir.path().join("outside");
     fs_err::create_dir_all(&current_dir)?;
-    let artifact = fixture_artifact(NEW_VERSION);
-    record_installed_resource(&home, DEFAULT_TRACK, &artifact, RESOURCE)?;
+    let artifact = RESOURCE.artifact(NEW_VERSION);
+    record_installed_artifact(&home, DEFAULT_TRACK, &artifact)?;
     seed_running_resource(&paths, DEFAULT_TRACK, "tcp", 6379, RESOURCE)?;
     let mut environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::default());
 
@@ -138,8 +136,8 @@ fn redis_uninstall_force_prune_queues_removal_intent() -> anyhow::Result<()> {
     let home = tempdir.path().join("home");
     let current_dir = tempdir.path().join("outside");
     fs_err::create_dir_all(&current_dir)?;
-    let artifact = fixture_artifact(NEW_VERSION);
-    record_installed_resource(&home, DEFAULT_TRACK, &artifact, RESOURCE)?;
+    let artifact = RESOURCE.artifact(NEW_VERSION);
+    record_installed_artifact(&home, DEFAULT_TRACK, &artifact)?;
     let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::default());
 
     let output = run_pv(
@@ -158,7 +156,7 @@ fn redis_uninstall_force_prune_queues_removal_intent() -> anyhow::Result<()> {
     );
 
     let terminal_home = tempdir.path().join("terminal-home");
-    record_installed_resource(&terminal_home, DEFAULT_TRACK, &artifact, RESOURCE)?;
+    record_installed_artifact(&terminal_home, DEFAULT_TRACK, &artifact)?;
     let mut environment =
         TestEnvironment::new(&terminal_home, &current_dir, ScriptedClient::default());
     environment.terminal_width = Some(120);
@@ -190,18 +188,12 @@ fn redis_uninstall_reports_preserved_data_on_both_surfaces() -> anyhow::Result<(
     let current_dir = tempdir.path().join("outside");
     fs_err::create_dir_all(&current_dir)?;
     let paths = pv_paths(&home);
-    record_installed_resource(
-        &home,
-        DEFAULT_TRACK,
-        &fixture_artifact(NEW_VERSION),
-        RESOURCE,
-    )?;
+    record_installed_artifact(&home, DEFAULT_TRACK, &RESOURCE.artifact(NEW_VERSION))?;
     fs_err::create_dir_all(paths.resource_data_dir("redis", DEFAULT_TRACK))?;
-    record_installed_resource(
+    record_installed_artifact(
         &terminal_home,
         DEFAULT_TRACK,
-        &fixture_artifact(NEW_VERSION),
-        RESOURCE,
+        &RESOURCE.artifact(NEW_VERSION),
     )?;
     fs_err::create_dir_all(pv_paths(&terminal_home).resource_data_dir("redis", DEFAULT_TRACK))?;
     let environment = TestEnvironment::new(&home, &current_dir, ScriptedClient::default());

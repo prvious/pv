@@ -10,14 +10,20 @@ use std::process::ExitCode;
 use camino::{Utf8Path, Utf8PathBuf};
 use cli::{Answer, Environment, Prompt, PromptKind};
 use config::ProjectConfigFile;
+pub(crate) use resources::testing::{
+    FixtureArtifact, manifest_resource, manifest_track, manifest_with_resources, single_track,
+};
 use resources::{ResourceHttpClient, TargetPlatform};
-use serde_json::{Value, json};
+use serde_json::json;
 use state::{
     Database, LinkProjectInput, ProjectMode, ProjectRecord, PvPaths, RuntimeLifecycleLock,
-    StateError, fs,
+    StateError,
 };
 
 use super::resource_cli::{MANIFEST_URL, ScriptedClient, pv_paths};
+pub(crate) use super::resource_cli::{
+    prepare_existing_release, record_installed_artifact, release_path,
+};
 
 #[derive(Debug)]
 pub(crate) struct TestEnvironment {
@@ -240,43 +246,22 @@ pub(crate) fn php_pair_artifacts_for_platform(
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct FixtureArtifact {
-    resource_name: String,
-    version: String,
-    platform: String,
-    executable_path: String,
-    revoked_reason: Option<String>,
-}
-
 pub(crate) fn runtime_fixture_artifact(
     resource_name: &str,
     version: &str,
     executable_path: &str,
     target_platform: TargetPlatform,
 ) -> FixtureArtifact {
-    FixtureArtifact {
-        resource_name: resource_name.to_string(),
-        version: version.to_string(),
-        platform: target_platform.as_str().to_string(),
-        executable_path: executable_path.to_string(),
-        revoked_reason: None,
-    }
-}
-
-pub(crate) fn revoked_artifact(mut artifact: FixtureArtifact, reason: &str) -> FixtureArtifact {
-    artifact.revoked_reason = Some(reason.to_string());
-    artifact
+    FixtureArtifact::new(
+        resource_name,
+        version,
+        target_platform.as_str(),
+        executable_path,
+    )
 }
 
 pub(crate) fn composer_fixture_artifact(version: &str) -> FixtureArtifact {
-    FixtureArtifact {
-        resource_name: "composer".to_string(),
-        version: version.to_string(),
-        platform: "any".to_string(),
-        executable_path: "composer.phar".to_string(),
-        revoked_reason: None,
-    }
+    FixtureArtifact::new("composer", version, "any", "composer.phar")
 }
 
 pub(crate) fn prepare_existing_php_pair_releases(
@@ -290,15 +275,6 @@ pub(crate) fn prepare_existing_php_pair_releases(
     Ok(())
 }
 
-pub(crate) fn prepare_existing_release(
-    home: &Utf8Path,
-    track: &str,
-    artifact: &FixtureArtifact,
-) -> anyhow::Result<()> {
-    let executable = release_path(home, track, artifact).join(&artifact.executable_path);
-    pv_fake::write_fixture(&executable, "fixture executable\n")
-}
-
 pub(crate) fn record_installed_php(
     home: &Utf8Path,
     track: &str,
@@ -306,25 +282,6 @@ pub(crate) fn record_installed_php(
 ) -> anyhow::Result<Utf8PathBuf> {
     let artifact = runtime_fixture_artifact("php", version, "bin/php", TargetPlatform::DarwinArm64);
     record_installed_artifact(home, track, &artifact)
-}
-
-pub(crate) fn record_installed_artifact(
-    home: &Utf8Path,
-    track: &str,
-    artifact: &FixtureArtifact,
-) -> anyhow::Result<Utf8PathBuf> {
-    prepare_existing_release(home, track, artifact)?;
-    let release = release_path(home, track, artifact);
-    point_current_release(home, track, artifact)?;
-    let mut database = Database::open(&pv_paths(home))?;
-    database.record_managed_resource_track_installed(
-        &artifact.resource_name,
-        track,
-        &artifact.version,
-        &release,
-    )?;
-
-    Ok(release)
 }
 
 pub(crate) fn record_installed_php_with_extensions(
@@ -370,103 +327,9 @@ pub(crate) fn record_installed_php_pair(
     track: &str,
     artifacts: &PhpPairArtifacts,
 ) -> anyhow::Result<()> {
-    prepare_existing_php_pair_releases(home, track, artifacts)?;
-    let php_release = release_path(home, track, &artifacts.php);
-    point_current_release(home, track, &artifacts.php)?;
-    let frankenphp_release = release_path(home, track, &artifacts.frankenphp);
-    point_current_release(home, track, &artifacts.frankenphp)?;
-    let mut database = Database::open(&pv_paths(home))?;
-    database.record_managed_resource_track_installed(
-        "php",
-        track,
-        &artifacts.php.version,
-        &php_release,
-    )?;
-    database.record_managed_resource_track_installed(
-        "frankenphp",
-        track,
-        &artifacts.frankenphp.version,
-        &frankenphp_release,
-    )?;
-
+    record_installed_artifact(home, track, &artifacts.php)?;
+    record_installed_artifact(home, track, &artifacts.frankenphp)?;
     Ok(())
-}
-
-fn point_current_release(
-    home: &Utf8Path,
-    track: &str,
-    artifact: &FixtureArtifact,
-) -> anyhow::Result<()> {
-    let current = pv_paths(home)
-        .resources()
-        .join(&artifact.resource_name)
-        .join(track)
-        .join("current");
-    fs::symlink_file(
-        &Utf8PathBuf::from(format!("releases/{}", artifact.version)),
-        &current,
-    )?;
-
-    Ok(())
-}
-
-pub(crate) fn release_path(
-    home: &Utf8Path,
-    track: &str,
-    artifact: &FixtureArtifact,
-) -> Utf8PathBuf {
-    pv_paths(home)
-        .resources()
-        .join(&artifact.resource_name)
-        .join(track)
-        .join("releases")
-        .join(&artifact.version)
-}
-
-pub(crate) fn manifest_with_resources(resources: &[Value]) -> String {
-    json!({
-        "schema_version": 1,
-        "minimum_pv_version": "0.1.0",
-        "resources": resources,
-    })
-    .to_string()
-}
-
-pub(crate) fn manifest_resource(name: &str, default_track: &str, tracks: Vec<Value>) -> Value {
-    json!({"name": name, "default_track": default_track, "tracks": tracks})
-}
-
-pub(crate) fn manifest_track(name: &str, artifacts: &[&FixtureArtifact]) -> Value {
-    let artifacts = artifacts.iter().map(|artifact| {
-        let mut entry = json!({
-            "artifact_version": artifact.version,
-            "upstream_version": artifact.version.trim_end_matches("-pv1"),
-            "pv_build_revision": "1",
-            "platform": artifact.platform,
-            "url": format!("https://artifacts.example.test/{}-{}-{}.tar.gz", artifact.resource_name, artifact.version, artifact.platform),
-            "sha256": "0".repeat(64),
-            "size": 0,
-            "published_at": published_at_for(&artifact.version),
-        });
-        if let Some(reason) = &artifact.revoked_reason {
-            entry["revoked"] = json!(true);
-            entry["revocation_reason"] = json!(reason);
-        }
-        entry
-    }).collect::<Vec<_>>();
-    json!({"name": name, "artifacts": artifacts})
-}
-
-fn published_at_for(version: &str) -> &'static str {
-    match version {
-        "2.8.0-pv1" => "2026-05-26T16:30:00Z",
-        "2.8.1-pv1" => "2026-05-27T16:30:00Z",
-        "8.3.24-pv1" => "2026-05-27T12:30:00Z",
-        "8.4.7-pv1" => "2026-05-25T13:30:00Z",
-        "8.4.8-pv1" => "2026-05-26T13:30:00Z",
-        "8.4.9-pv1" => "2026-05-27T13:30:00Z",
-        _ => "2026-05-26T13:30:00Z",
-    }
 }
 
 pub(crate) fn with_tempdir_filters(

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use camino::{Utf8Path, Utf8PathBuf};
 use cli::Environment;
 pub(crate) use resources::testing::ScriptedClient;
+use resources::testing::{FixtureArtifact, manifest_with_resources, single_track};
 use resources::{ResourceHttpClient, ResourcesError, TargetPlatform};
 use state::{
     Database, ManagedResourceTrackRecord, PortRequest, PvPaths, RuntimeObservedStatus,
@@ -16,7 +17,6 @@ pub(crate) const MANIFEST_URL: &str = "https://artifacts.example.test/manifest.j
 pub(crate) struct ResourceCliSpec {
     pub(crate) resource_name: &'static str,
     pub(crate) executable_path: &'static str,
-    pub(crate) support_files: &'static [(&'static str, &'static str)],
 }
 
 #[derive(Debug)]
@@ -150,16 +150,16 @@ fn resource_record_snapshot(
     })
 }
 
-#[derive(Debug)]
-pub(crate) struct FixtureArtifact {
-    version: String,
-    platform: String,
-}
-
-pub(crate) fn fixture_artifact(version: &str) -> FixtureArtifact {
-    FixtureArtifact {
-        version: version.to_string(),
-        platform: TargetPlatform::DarwinArm64.as_str().to_string(),
+impl ResourceCliSpec {
+    pub(crate) fn artifact(self, version: &str) -> FixtureArtifact {
+        let mut artifact = FixtureArtifact::new(
+            self.resource_name,
+            version,
+            "darwin-arm64",
+            self.executable_path,
+        );
+        artifact.entry["published_at"] = "2026-05-26T13:30:00Z".into();
+        artifact
     }
 }
 
@@ -167,59 +167,56 @@ pub(crate) fn prepare_existing_release(
     home: &Utf8Path,
     track: &str,
     artifact: &FixtureArtifact,
-    spec: ResourceCliSpec,
 ) -> anyhow::Result<()> {
-    let release = release_path(home, track, artifact, spec);
-    let executable = release.join(spec.executable_path);
-    let parent = executable
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("fixture executable has no parent: {executable}"))?;
-    fs_err::create_dir_all(parent)?;
-    write_file(&executable, "fixture executable\n")?;
-    for (relative_path, contents) in spec.support_files {
-        write_file(&release.join(relative_path), contents)?;
-    }
-
-    Ok(())
+    let executable = release_path(home, track, artifact).join(&artifact.executable_path);
+    pv_fake::write_fixture(&executable, "fixture executable\n")
 }
 
-pub(crate) fn record_installed_resource(
+pub(crate) fn record_installed_artifact(
     home: &Utf8Path,
     track: &str,
     artifact: &FixtureArtifact,
-    spec: ResourceCliSpec,
+) -> anyhow::Result<Utf8PathBuf> {
+    prepare_existing_release(home, track, artifact)?;
+    let release = release_path(home, track, artifact);
+    point_current_release(home, track, artifact)?;
+    let mut database = Database::open(&pv_paths(home))?;
+    database.record_managed_resource_track_installed(
+        &artifact.resource_name,
+        track,
+        &artifact.version,
+        &release,
+    )?;
+
+    Ok(release)
+}
+
+fn point_current_release(
+    home: &Utf8Path,
+    track: &str,
+    artifact: &FixtureArtifact,
 ) -> anyhow::Result<()> {
-    prepare_existing_release(home, track, artifact, spec)?;
-    let release = release_path(home, track, artifact, spec);
     let current = pv_paths(home)
         .resources()
-        .join(spec.resource_name)
+        .join(&artifact.resource_name)
         .join(track)
         .join("current");
     fs::symlink_file(
         &Utf8PathBuf::from(format!("releases/{}", artifact.version)),
         &current,
     )?;
-    let mut database = Database::open(&pv_paths(home))?;
-    database.record_managed_resource_track_installed(
-        spec.resource_name,
-        track,
-        &artifact.version,
-        &release,
-    )?;
 
     Ok(())
 }
 
-fn release_path(
+pub(crate) fn release_path(
     home: &Utf8Path,
     track: &str,
     artifact: &FixtureArtifact,
-    spec: ResourceCliSpec,
 ) -> Utf8PathBuf {
     pv_paths(home)
         .resources()
-        .join(spec.resource_name)
+        .join(&artifact.resource_name)
         .join(track)
         .join("releases")
         .join(&artifact.version)
@@ -254,65 +251,9 @@ pub(crate) fn resource_manifest(
     artifacts: &[&FixtureArtifact],
     spec: ResourceCliSpec,
 ) -> String {
-    let artifacts = artifacts
-        .iter()
-        .map(|artifact| {
-            format!(
-                r#"{{
-              "artifact_version": "{}",
-              "upstream_version": "{}",
-              "pv_build_revision": "1",
-              "platform": "{}",
-              "url": "https://artifacts.example.test/{}-{}-{}.tar.gz",
-              "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-              "size": 0,
-              "published_at": "2026-05-26T13:30:00Z"
-            }}"#,
-                artifact.version,
-                artifact.version.trim_end_matches("-pv1"),
-                artifact.platform,
-                spec.resource_name,
-                artifact.version,
-                artifact.platform,
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-
-    let resource_name = spec.resource_name;
-    format!(
-        r#"
-{{
-  "schema_version": 1,
-  "minimum_pv_version": "0.1.0",
-  "resources": [
-    {{
-      "name": "{resource_name}",
-      "default_track": "{default_track}",
-      "tracks": [
-        {{
-          "name": "{default_track}",
-          "artifacts": [
-            {artifacts}
-          ]
-        }}
-      ]
-    }}
-  ]
-}}
-"#
-    )
+    manifest_with_resources(&[single_track(spec.resource_name, default_track, artifacts)])
 }
 
 pub(crate) fn pv_paths(home: &Utf8Path) -> PvPaths {
     PvPaths::for_home(home.to_path_buf())
-}
-
-fn write_file(path: &Utf8Path, contents: &str) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs_err::create_dir_all(parent)?;
-    }
-    fs_err::write(path, contents)?;
-
-    Ok(())
 }

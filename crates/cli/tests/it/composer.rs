@@ -10,7 +10,7 @@ use crate::support::php_cli::{
     ExecCall, FixtureArtifact, PhpPairArtifacts, TestEnvironment, composer_fixture_artifact,
     manifest_resource, manifest_track, manifest_with_resources, php_pair_artifacts,
     prepare_existing_php_pair_releases, prepare_existing_release, record_installed_artifact,
-    record_installed_php, record_installed_php_with_extensions, register_project,
+    record_installed_php, record_installed_php_with_extensions, register_project, single_track,
     with_tempdir_filters,
 };
 use crate::support::resource_cli::{ScriptedClient, pv_paths, resource_record_snapshots};
@@ -400,10 +400,6 @@ fn composer_manifest_with_php_tracks(
     manifest_with_resources(&[
         manifest_resource("php", default_php_track, php_track_fixtures),
         manifest_resource("frankenphp", default_php_track, frankenphp_track_fixtures),
-        manifest_resource(
-            "composer",
-            "2",
-            vec![manifest_track("2", composer_artifacts)],
-        ),
+        single_track("composer", "2", composer_artifacts),
     ])
 }

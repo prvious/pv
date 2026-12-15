@@ -22,7 +22,7 @@ use crate::support::php_cli::{
     manifest_with_resources, php_pair_artifacts, php_pair_artifacts_for_platform,
     prepare_existing_php_pair_releases, record_installed_php, record_installed_php_pair,
     record_installed_php_with_extensions, register_project, register_project_with_mode,
-    release_path, revoked_artifact, runtime_fixture_artifact, with_tempdir_filters,
+    release_path, runtime_fixture_artifact, single_track, with_tempdir_filters,
     write_extension_catalog,
 };
 use crate::support::resource_cli::{ScriptedClient, pv_paths, resource_record_snapshots};
@@ -1050,39 +1050,29 @@ fn php_install_warns_when_newest_artifact_is_revoked() -> anyhow::Result<()> {
     fs_err::create_dir_all(&current_dir)?;
     let fallback_artifacts = php_pair_artifacts("8.4.8-pv1");
     let revoked_artifacts = PhpPairArtifacts {
-        php: revoked_artifact(
-            runtime_fixture_artifact("php", "8.4.9-pv1", "bin/php", TargetPlatform::DarwinArm64),
-            "failed smoke test",
-        ),
-        frankenphp: revoked_artifact(
-            runtime_fixture_artifact(
-                "frankenphp",
-                "8.4.9-pv1",
-                "bin/frankenphp",
-                TargetPlatform::DarwinArm64,
-            ),
-            "failed smoke test",
-        ),
+        php: runtime_fixture_artifact("php", "8.4.9-pv1", "bin/php", TargetPlatform::DarwinArm64)
+            .revoked("failed smoke test"),
+        frankenphp: runtime_fixture_artifact(
+            "frankenphp",
+            "8.4.9-pv1",
+            "bin/frankenphp",
+            TargetPlatform::DarwinArm64,
+        )
+        .revoked("failed smoke test"),
     };
     let manifest = manifest_with_resources(&[
-        manifest_resource(
+        single_track(
             "php",
             "8.4",
-            vec![manifest_track(
-                "8.4",
-                &[&fallback_artifacts.php, &revoked_artifacts.php],
-            )],
+            &[&fallback_artifacts.php, &revoked_artifacts.php],
         ),
-        manifest_resource(
+        single_track(
             "frankenphp",
             "8.4",
-            vec![manifest_track(
-                "8.4",
-                &[
-                    &fallback_artifacts.frankenphp,
-                    &revoked_artifacts.frankenphp,
-                ],
-            )],
+            &[
+                &fallback_artifacts.frankenphp,
+                &revoked_artifacts.frankenphp,
+            ],
         ),
     ]);
     prepare_existing_php_pair_releases(&home, "8.4", &fallback_artifacts)?;
@@ -1474,16 +1464,8 @@ fn normalize_path(path: &Utf8Path, root: &Utf8Path) -> String {
 
 fn php_pair_manifest(default_track: &str, artifacts: &PhpPairArtifacts) -> String {
     manifest_with_resources(&[
-        manifest_resource(
-            "php",
-            default_track,
-            vec![manifest_track(default_track, &[&artifacts.php])],
-        ),
-        manifest_resource(
-            "frankenphp",
-            default_track,
-            vec![manifest_track(default_track, &[&artifacts.frankenphp])],
-        ),
+        single_track("php", default_track, &[&artifacts.php]),
+        single_track("frankenphp", default_track, &[&artifacts.frankenphp]),
     ])
 }
 
