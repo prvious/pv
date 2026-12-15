@@ -1,5 +1,5 @@
 use std::io::{self, Read};
-use std::process::{Child, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -8,7 +8,7 @@ use wait_timeout::ChildExt;
 use crate::PlatformError;
 
 pub(crate) fn run_system_command(program: &str, args: &[&str]) -> Result<(), PlatformError> {
-    let status = StdCommand::new(program).args(args).status();
+    let status = Command::new(program).args(args).status();
     let (command, status) = command_result(program, args, status)?;
     if status.success() {
         Ok(())
@@ -24,7 +24,7 @@ pub(crate) fn run_system_command_output(
     program: &str,
     args: &[&str],
 ) -> Result<String, PlatformError> {
-    let output = StdCommand::new(program).args(args).output();
+    let output = Command::new(program).args(args).output();
     let (command, output) = command_result(program, args, output)?;
     system_command_output(command, output)
 }
@@ -69,12 +69,6 @@ fn command_failure_status(output: &Output) -> String {
     }
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "platform system integration helper owns privileged process execution"
-)]
-type StdCommand = std::process::Command;
-
 fn command_result<T>(
     program: &str,
     args: &[&str],
@@ -87,8 +81,12 @@ fn command_result<T>(
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the timed command runner reaps the child on completion or timeout"
+)]
 fn command_output_with_timeout(program: &str, args: &[&str], wait: Duration) -> io::Result<Output> {
-    let mut child = StdCommand::new(program)
+    let mut child = Command::new(program)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -175,7 +173,7 @@ mod tests {
 
     use crate::PlatformError;
 
-    use super::{StdCommand, run_system_command_output, run_system_command_output_with_timeout};
+    use super::{Command, run_system_command_output, run_system_command_output_with_timeout};
 
     #[test]
     fn command_failure_includes_only_non_empty_stderr() -> anyhow::Result<()> {
@@ -258,7 +256,7 @@ mod tests {
         };
         assert_eq!(source.kind(), io::ErrorKind::TimedOut);
         let pid = fs::read_to_string(&pid_path)?;
-        let status = StdCommand::new("/bin/kill")
+        let status = Command::new("/bin/kill")
             .args(["-0", pid.as_str()])
             .status()?;
         assert!(!status.success());

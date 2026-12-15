@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::process::Command;
 use std::time::Duration;
 
 use crate::host::{
@@ -252,10 +253,6 @@ fn append_optional_file(diagnostics: &mut String, path: &Utf8Path) {
     }
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "ignored real-artifact E2E shells out to curl to verify TLS with PV's CA"
-)]
 fn request_gateway_https_with_curl(
     paths: &PvPaths,
     https_port: u16,
@@ -265,7 +262,7 @@ fn request_gateway_https_with_curl(
     let ca_certificate = paths.ca_certificate().to_string();
     let resolve = format!("{hostname}:{https_port}:127.0.0.1");
     let url = format!("https://{hostname}:{https_port}/");
-    let output = std::process::Command::new("/usr/bin/curl")
+    let output = Command::new("/usr/bin/curl")
         .args([
             "--silent",
             "--show-error",

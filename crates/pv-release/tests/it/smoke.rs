@@ -1,6 +1,5 @@
 use crate::{
-    StdCommand, assert_command_success, sha256, write_archive, write_executable, write_file,
-    write_tar,
+    assert_command_success, sha256, write_archive, write_executable, write_file, write_tar,
 };
 use anyhow::{Context, Result};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -15,7 +14,7 @@ use resources::TargetPlatform;
 use resources::testing::{TarEntry, write_php_extensions};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::process::Output;
+use std::process::{Command, Output};
 
 #[test]
 fn smoke_hook_reports_success_and_failure() -> Result<()> {
@@ -488,7 +487,7 @@ fn backing_build_recipes_reject_invalid_inputs_before_publishing() -> Result<()>
 ))]
 fn build_elf_fixture(script: &str) -> Result<Utf8TempDir> {
     let directory = tempdir()?;
-    let output = StdCommand::new("/bin/sh")
+    let output = Command::new("/bin/sh")
         .args(["-euc", script])
         .current_dir(directory.path())
         .output()?;
@@ -623,8 +622,8 @@ cc -static static.c -o static/bin/tool
     Ok(())
 }
 
-fn recipe_helper(name: &str) -> StdCommand {
-    let mut command = StdCommand::new("/bin/sh");
+fn recipe_helper(name: &str) -> Command {
+    let mut command = Command::new("/bin/sh");
     command
         .args(["-ec", r#". "$PV_TEST_COMMON_SH"; "$@""#, "recipe", name])
         .env("PV_TEST_COMMON_SH", recipe_path("common.sh"));
@@ -638,7 +637,7 @@ impl RecipeFixture {
         files: &[&str],
         otool: &str,
         (tool, implementation): (&str, &str),
-    ) -> Result<StdCommand> {
+    ) -> Result<Command> {
         let artifact = self.artifact();
         for file in files {
             write_file(&artifact.join(file), "mach-o fixture\n")?;
@@ -819,7 +818,7 @@ impl RecipeFixture {
         flags: &str,
         directory: &str,
     ) -> Result<Output> {
-        let mut command = StdCommand::new(recipe_path("postgres/dependencies.sh"));
+        let mut command = Command::new(recipe_path("postgres/dependencies.sh"));
         if platform.starts_with("darwin-") {
             let compiler = self.bin.join("clang");
             let arch = if platform == "darwin-arm64" {
@@ -1501,7 +1500,7 @@ for archive do :; done
     if platform.starts_with("linux-") {
         let source = fixture.tempdir.path().join("module.c");
         fs_err::write(&source, "int fixture(void) { return 1; }\n")?;
-        let output = StdCommand::new("cc")
+        let output = Command::new("cc")
             .args(["-shared", "-fPIC"])
             .arg(&source)
             .arg(if invalid_elf {
@@ -1619,7 +1618,7 @@ fn run_postgres_build_recipe_smoke(platform: &str, build: PostgresBuild) -> Resu
             | PostgresBuild::CorruptSourceCache
             | PostgresBuild::MissingOpensslHeader
     ) {
-        let output = StdCommand::new(recipe_path("postgres/dependencies.sh"))
+        let output = Command::new(recipe_path("postgres/dependencies.sh"))
             .envs(common_env)
             .arg("build")
             .arg(&dependency_bundle)
@@ -1701,7 +1700,7 @@ fn run_postgres_build_recipe_smoke(platform: &str, build: PostgresBuild) -> Resu
             "bin/pg_restore",
             "lib/postgresql/pgxs/src/test/regress/pg_regress",
         ] {
-            let output = StdCommand::new(relocated.join(&artifact_basename).join(relative))
+            let output = Command::new(relocated.join(&artifact_basename).join(relative))
                 .env_remove("LD_LIBRARY_PATH")
                 .env_remove("LD_PRELOAD")
                 .output()?;
@@ -1714,7 +1713,7 @@ fn run_postgres_build_recipe_smoke(platform: &str, build: PostgresBuild) -> Resu
 
 fn extract_archive(archive: &Utf8Path, directory: &Utf8Path) -> Result<()> {
     fs_err::create_dir_all(directory)?;
-    let extraction = StdCommand::new("tar")
+    let extraction = Command::new("tar")
         .args(["-xzf", archive.as_str(), "-C", directory.as_str()])
         .output()?;
     assert_command_success(&extraction, "fixture extraction")
@@ -1735,7 +1734,7 @@ fn remove_openssl_header_from_bundle(
             .join(bundle_root_name)
             .join("include/openssl/ssl.h"),
     )?;
-    let archive = StdCommand::new("tar")
+    let archive = Command::new("tar")
         .args([
             "-czf",
             bundle.as_str(),
@@ -1765,7 +1764,7 @@ fn run_mysql_build(
     write_single_file_archive(&source_archive, "mysql-source/LICENSE", b"license fixture")?;
     write_openssl_source_archive(&openssl_source_archive)?;
     write_source_archive(&boost_source_gzip, "boost-source")?;
-    let compressed = StdCommand::new("bash")
+    let compressed = Command::new("bash")
         .args([
             "-o",
             "pipefail",
@@ -1915,7 +1914,7 @@ fn run_php_build_recipe_smoke(
 
     let fixture_recipes = root.join("release/artifacts/recipes");
     fs_err::create_dir_all(&fixture_recipes)?;
-    let copy = StdCommand::new("cp")
+    let copy = Command::new("cp")
         .arg("-R")
         .arg(recipe_path("common.sh"))
         .arg(recipe_path("php"))
@@ -2041,7 +2040,7 @@ fn run_php_build_recipe_smoke(
         for (binary, version) in pair {
             let root = relocated.join(format!("{binary}-{version}-{platform}"));
             for extension in ["redis", "xdebug"] {
-                let loaded = StdCommand::new(root.join("bin").join(binary))
+                let loaded = Command::new(root.join("bin").join(binary))
                     .arg(root.join(format!("lib/php/extensions/{extension}.so")))
                     .env_remove("LD_LIBRARY_PATH")
                     .env_remove("LD_PRELOAD")
@@ -2144,8 +2143,8 @@ impl RecipeFixture {
         self.tempdir.path().join("artifact")
     }
 
-    fn smoke(&self, resource: &str) -> StdCommand {
-        let mut command = StdCommand::new(recipe_path(resource).join("smoke.sh"));
+    fn smoke(&self, resource: &str) -> Command {
+        let mut command = Command::new(recipe_path(resource).join("smoke.sh"));
         command
             .arg(self.artifact())
             .env("PATH", self.path_env())
@@ -2157,8 +2156,8 @@ impl RecipeFixture {
         format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.bin)
     }
 
-    fn command(&self, script: &Utf8Path, source: &Utf8Path) -> Result<StdCommand> {
-        let mut command = StdCommand::new(script);
+    fn command(&self, script: &Utf8Path, source: &Utf8Path) -> Result<Command> {
+        let mut command = Command::new(script);
         command
             .env("PATH", self.path_env())
             .envs(VALID_MACHO)
@@ -3398,7 +3397,7 @@ fn write_backing_source_archive(
         let source = path.with_extension("c");
         let binary = path.with_extension("elf");
         fs_err::write(&source, "int main(void) { return 0; }\n")?;
-        let mut command = StdCommand::new("cc");
+        let mut command = Command::new("cc");
         command.arg(&source).arg("-o").arg(&binary);
         if invalid_elf_rpath {
             command.arg("-Wl,-rpath,/tmp/build/lib");
@@ -3406,7 +3405,7 @@ fn write_backing_source_archive(
         let output = command.output()?;
         assert_command_success(&output, "ELF compilation")?;
         if resource == "rustfs" {
-            let output = StdCommand::new("python3")
+            let output = Command::new("python3")
                 .args([
                     "-c",
                     "import sys, zipfile\nwith zipfile.ZipFile(sys.argv[1], 'w') as archive:\n    archive.write(sys.argv[2], sys.argv[3])",

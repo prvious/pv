@@ -1,8 +1,10 @@
 use std::io;
+use std::process::Command;
 
 use camino::Utf8Path;
 use sqlx::MySqlConnection;
 use state::PvPaths;
+use tokio::process::Command as AsyncCommand;
 
 use super::{ManagedResourceRuntimeContext, RESOURCE_HOST, sql};
 use crate::{DaemonError, ProcessSpec};
@@ -90,12 +92,8 @@ impl TimeZoneTables for MySqlConnection {
             .is_some())
     }
 
-    #[expect(
-        clippy::disallowed_types,
-        reason = "MySQL adapter runs the artifact's one-shot time zone converter"
-    )]
     async fn import_time_zones(&mut self, converter: &Utf8Path) -> Result<(), DaemonError> {
-        let output = tokio::process::Command::new(converter)
+        let output = AsyncCommand::new(converter)
             .arg(ZONEINFO)
             .kill_on_drop(true)
             .output()
@@ -127,16 +125,12 @@ pub(super) fn prepare_runtime(context: &ManagedResourceRuntimeContext) -> Result
     run_initialize_insecure(&executable, data_dir, &context.artifact_path)
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "MySQL adapter owns running the managed mysqld initialization command"
-)]
 fn run_initialize_insecure(
     executable: &Utf8Path,
     data_dir: &Utf8Path,
     artifact_path: &Utf8Path,
 ) -> Result<(), DaemonError> {
-    let status = std::process::Command::new(executable.as_std_path())
+    let status = Command::new(executable.as_std_path())
         .arg("--no-defaults")
         .arg("--initialize-insecure")
         .arg("--datadir")

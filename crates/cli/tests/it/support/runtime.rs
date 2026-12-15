@@ -82,7 +82,7 @@ impl RuntimeFixture {
 
     pub fn cleanup(&mut self) -> Result<()> {
         if let Some(ownership) = &self.ownership {
-            ownership.kill_and_wait_for_test(Duration::from_secs(2))?;
+            block_on(ownership.kill_and_wait_for_test())?;
         } else if let Some(process) = self.process.take() {
             block_on(process.stop(Duration::from_secs(1)))?;
         }

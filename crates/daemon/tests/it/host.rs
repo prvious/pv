@@ -1,4 +1,5 @@
 use std::io::Write as _;
+use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -131,16 +132,12 @@ impl Drop for RuntimeGuard {
 }
 
 /// Run the test in its own process so setting inherited variables cannot affect its peers.
-#[expect(
-    clippy::disallowed_types,
-    reason = "only a child process can inherit a controlled environment"
-)]
 pub(crate) fn run_test_with_env(
     test_name: &str,
     vars: impl IntoIterator<Item = (&'static str, &'static str)>,
 ) -> Result<()> {
     let directory = camino_tempfile::tempdir()?;
-    let output = std::process::Command::new(std::env::args_os().next().unwrap())
+    let output = Command::new(std::env::args_os().next().unwrap())
         .args(["--exact", test_name, "--ignored", "--nocapture"])
         .current_dir(directory.path())
         .envs(vars)

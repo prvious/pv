@@ -26,16 +26,10 @@ use std::ffi::OsStr;
 use std::fs::Permissions;
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
-use std::process::Output;
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "release tooling CLI tests execute the pv-release binary"
-)]
-type StdCommand = std::process::Command;
+use std::process::{Command, Output};
 
 fn run_pv_release(args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<Output> {
-    StdCommand::new(env!("CARGO_BIN_EXE_pv-release"))
+    Command::new(env!("CARGO_BIN_EXE_pv-release"))
         .args(args)
         .output()
         .context("failed to execute pv-release")

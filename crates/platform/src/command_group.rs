@@ -4,13 +4,7 @@ use std::io;
 use std::process::Stdio;
 
 use rustix::process::{Pid, Signal, kill_process_group};
-use tokio::process::Child;
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "the group owns the anchor and places commands in its process group"
-)]
-pub type GroupCommand = tokio::process::Command;
+use tokio::process::{Child, Command};
 
 /// An unreaped group leader keeps the group ID reserved even if the command exits first.
 /// Losing the owner's pipe also kills the group if PV exits without running destructors.
@@ -21,8 +15,12 @@ pub struct CommandGroup {
 }
 
 impl CommandGroup {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the group owns its anchor until all members stop"
+    )]
     pub fn start() -> io::Result<Self> {
-        let anchor = GroupCommand::new("/bin/sh")
+        let anchor = Command::new("/bin/sh")
             .args(["-c", "while IFS= read -r _line; do :; done\nkill -KILL 0\n"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -45,7 +43,11 @@ impl CommandGroup {
         self.id
     }
 
-    pub fn spawn(&self, command: &mut GroupCommand) -> io::Result<Child> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "every child joins the anchored process group"
+    )]
+    pub fn spawn(&self, command: &mut Command) -> io::Result<Child> {
         assert!(!self.signalled, "cannot join a stopped process group");
         command
             .process_group(self.id.as_raw_pid())
@@ -93,7 +95,7 @@ impl Drop for CommandGroup {
 
 #[cfg(test)]
 mod tests {
-    use super::{CommandGroup, GroupCommand, Stdio};
+    use super::{Command, CommandGroup, Stdio};
     use crate::clock::{self, real};
     use anyhow::{Context, Result};
     use camino_tempfile::tempdir;
@@ -103,7 +105,7 @@ mod tests {
     async fn owner_pipe_closure_stops_the_command_and_its_descendants() -> Result<()> {
         let directory = tempdir()?;
         let mut group = CommandGroup::start()?;
-        let mut child = group.spawn(GroupCommand::new("/bin/sh")
+        let mut child = group.spawn(Command::new("/bin/sh")
             .args(["-c", "/bin/sleep 150 & descendant=$!; printf '%s' \"$descendant\" > pid.tmp; mv pid.tmp pid; wait \"$descendant\""])
             .current_dir(directory.path())
             .stdin(Stdio::null())

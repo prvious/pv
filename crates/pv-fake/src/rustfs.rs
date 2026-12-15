@@ -29,14 +29,14 @@ use s3s::service::{S3Service, S3ServiceBuilder};
 use s3s::{Body, S3, S3Request, S3Response, S3Result, s3_error};
 use tokio::net::TcpListener;
 
-use crate::{FakeSettings, accept};
+use crate::{FakeSettings, accept, fake::Started};
 
 /// The largest object the fake accepts; PV's probe is a few bytes.
 const MAX_OBJECT_SIZE: usize = 1 << 20;
 
 /// Handles `rustfs --address <address> --console-address <address> <data dir>`, with the keys in
-/// `RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY`. Returns `None` once serving.
-pub(crate) async fn start(argv: &[String], settings: &FakeSettings) -> Result<Option<u8>> {
+/// `RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY`.
+pub(crate) async fn start(argv: &[String], settings: &FakeSettings) -> Result<Started> {
     let (mut address, mut console_address) = (None, None);
     let mut arguments = argv.iter().skip(1);
     while let Some(argument) = arguments.next() {
@@ -71,7 +71,7 @@ pub(crate) async fn start(argv: &[String], settings: &FakeSettings) -> Result<Op
         tokio::spawn(serve(listener, service, health));
     }
 
-    Ok(None)
+    Ok(Started::Serving)
 }
 
 #[expect(

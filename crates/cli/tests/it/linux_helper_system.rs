@@ -6,7 +6,7 @@ mod unprivileged_ports_system;
 
 use platform::clock::{self, real};
 use std::io::{self, Write as _};
-use std::process::Output;
+use std::process::{Command, Output};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -20,12 +20,6 @@ use platform::{
 };
 use serde_json::{Value, json};
 use state::fs;
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "opt-in system fixture controls native helper lifecycle and diagnostics"
-)]
-type SystemTestCommand = std::process::Command;
 
 const CONTROL_DIRECTORY: &str = "/run/pv-helper-system-test";
 const EXECUTABLE_DIRECTORY: &str = "/usr/local/libexec/pv";
@@ -292,7 +286,7 @@ impl HelperFixture {
             CANDIDATE,
         ])?;
         let other_uid = self.owner_uid.checked_add(1).context("test UID range")?;
-        let output = SystemTestCommand::new("sudo")
+        let output = Command::new("sudo")
             .args([
                 "-n",
                 CANDIDATE,
@@ -454,7 +448,7 @@ fn checksum(path: &Utf8Path) -> Result<String> {
 }
 
 fn root(arguments: &[&str]) -> Result<Output> {
-    let mut command = SystemTestCommand::new("sudo");
+    let mut command = Command::new("sudo");
     command.arg("-n").args(arguments);
     checked_output(&mut command)
 }
@@ -464,12 +458,12 @@ fn root_text(arguments: &[&str]) -> Result<String> {
 }
 
 fn checked(program: &str, arguments: &[&str]) -> Result<Output> {
-    checked_output(SystemTestCommand::new(program).args(arguments))
+    checked_output(Command::new(program).args(arguments))
 }
 
 fn require_units_absent(units: &[&str]) -> Result<()> {
     for operation in ["list-unit-files", "list-units"] {
-        let mut command = SystemTestCommand::new("/usr/bin/systemctl");
+        let mut command = Command::new("/usr/bin/systemctl");
         command
             .args([operation, "--all", "--no-legend", "--no-pager", "--plain"])
             .args(units);
@@ -489,7 +483,7 @@ fn require_units_absent(units: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn checked_output(command: &mut SystemTestCommand) -> Result<Output> {
+fn checked_output(command: &mut Command) -> Result<Output> {
     let output = command.output()?;
     ensure!(
         output.status.success(),

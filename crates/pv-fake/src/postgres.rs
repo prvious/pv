@@ -32,7 +32,7 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::{FakeSettings, accept, write_fixture};
+use crate::{FakeSettings, accept, fake::Started, write_fixture};
 
 const PG_VERSION: &str = "18\n";
 const SERVER_VERSION: &str = "18.4";
@@ -56,11 +56,6 @@ const USER_SETTING_ERRORS: &str = concat!(
     "WHERE sourcefile NOT IN ($1, $2) AND error IS NOT NULL ",
     "ORDER BY seqno"
 );
-
-pub(crate) enum Postgres {
-    Exited(u8),
-    Serving(Clients),
-}
 
 /// Handles PV's `initdb` arguments and returns its exit code.
 pub(crate) fn initdb(argv: &[String]) -> Result<u8> {
@@ -121,7 +116,7 @@ pub(crate) fn initdb(argv: &[String]) -> Result<u8> {
 }
 
 /// Handles PV's pinned configuration and one-shot `-C` checks.
-pub(crate) async fn start(argv: &[String], scenario: &FakeSettings) -> Result<Postgres> {
+pub(crate) async fn start(argv: &[String], scenario: &FakeSettings) -> Result<Started> {
     let (mut data_dir, mut host, mut port) = (None, None, None);
     let mut check = false;
     let mut arguments = argv.iter().skip(1);
@@ -167,11 +162,11 @@ pub(crate) async fn start(argv: &[String], scenario: &FakeSettings) -> Result<Po
             io::stderr(),
             "LOG:  {locks} is outside the valid range for parameter \"{MAX_LOCKS_PER_TRANSACTION}\" (10 .. 2147483647)\nFATAL:  configuration file \"{user_config}\" contains errors"
         );
-        return Ok(Postgres::Exited(1));
+        return Ok(Started::Exited(1));
     }
     if check {
         writeln!(io::stdout(), "{locks}")?;
-        return Ok(Postgres::Exited(0));
+        return Ok(Started::Exited(0));
     }
     let pg_stat_statements_preloaded =
         file_setting("shared_preload_libraries").is_some_and(|libraries| {
@@ -205,7 +200,7 @@ pub(crate) async fn start(argv: &[String], scenario: &FakeSettings) -> Result<Po
         }
     });
 
-    Ok(Postgres::Serving(Clients {
+    Ok(Started::ServingPostgres(Clients {
         address,
         accepting,
         closed,

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::io;
-use std::process::Output;
+use std::process::{Command, Output};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
@@ -214,12 +214,6 @@ fn run_launchctl(args: &[&str]) -> Result<(), PlatformError> {
     }
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "platform LaunchAgent helper owns launchctl process execution"
-)]
-type StdCommand = std::process::Command;
-
 fn launchctl_output(args: &[&str]) -> io::Result<Output> {
-    StdCommand::new("/bin/launchctl").args(args).output()
+    Command::new("/bin/launchctl").args(args).output()
 }

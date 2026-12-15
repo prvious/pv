@@ -349,7 +349,7 @@ fn process_matches(process: RecordedProcess) -> Result<bool, DaemonError> {
 }
 
 #[expect(
-    clippy::disallowed_types,
+    clippy::disallowed_methods,
     reason = "the monitor controller owns spawning monitor processes"
 )]
 fn spawn_monitor(
@@ -800,12 +800,9 @@ async fn abandon_gate(paths: &PvPaths, subject: &str, pid: u32) {
 }
 
 #[expect(
-    clippy::disallowed_types,
-    reason = "the monitor spawns its gate with std, so no Tokio waiter can reap the runtime"
-)]
-#[expect(
     clippy::disallowed_methods,
-    reason = "the gate is this same monitor executable"
+    clippy::disallowed_types,
+    reason = "the monitor passes its open log to its own executable and uses std so no Tokio waiter can reap the runtime"
 )]
 fn spawn_gate(
     start: &MonitorStart,
@@ -846,24 +843,16 @@ pub fn run_monitor_gate(hooks: &MonitorHooks) -> Result<(), DaemonError> {
     let permission: GatePermission = serde_json::from_str(&line)?;
     pause_blocking(hooks, MonitorPause::GateAfterPermission);
 
-    let error = runtime_command(&permission).exec();
+    let error = std::process::Command::new(&permission.command)
+        .args(&permission.arguments)
+        .stdin(Stdio::null())
+        .exec();
     let failure = GateFailure {
         message: format!("cannot start {}: {error}", permission.command),
     };
     let _report_result = writeln!(socket, "{}", serde_json::to_string(&failure)?);
 
     Err(error.into())
-}
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "the gate replaces itself with the runtime"
-)]
-fn runtime_command(permission: &GatePermission) -> std::process::Command {
-    let mut command = std::process::Command::new(&permission.command);
-    command.args(&permission.arguments).stdin(Stdio::null());
-
-    command
 }
 
 /// A running monitor's view of its runtime.

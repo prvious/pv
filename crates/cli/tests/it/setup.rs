@@ -6,13 +6,13 @@ use std::fs::Permissions;
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 use crate::support::daemon_fixture;
 use crate::support::prompts::{ScriptedPrompts, Step};
 use crate::support::resource_cli::resource_records;
 use crate::support::{
-    RunOutput, TestCommand, run_pv, seed_rotated_openssl_ca, tempdir_settings, trust_certificate,
+    RunOutput, run_pv, seed_rotated_openssl_ca, tempdir_settings, trust_certificate,
 };
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
@@ -440,7 +440,7 @@ fn setup_no_path_configures_system_integrations_and_waits_for_reconciliation() -
     for shim in ["php", "composer"] {
         let path = fixture.paths.bin().join(shim);
         assert_eq!(fs_err::metadata(&path)?.permissions().mode() & 0o777, 0o700);
-        let result = TestCommand::new(path)
+        let result = Command::new(path)
             .args(["--version", "a b", "", "$HOME", "*"])
             .output()?;
         assert_eq!(result.status.code(), Some(37), "{result:?}");

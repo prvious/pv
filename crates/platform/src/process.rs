@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 use camino::Utf8PathBuf;
 use serde::{Deserialize, Serialize};
@@ -21,12 +21,6 @@ pub use implementation::{
     ProcessExitWatch, current_boot_session_id, current_boot_time_secs, inspect_process_identity,
     inspect_process_start_identity, process_group_has_live_members, process_is_zombie,
 };
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "platform process helper owns shim process replacement"
-)]
-type StdCommand = std::process::Command;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProcessIdentity {
@@ -100,7 +94,7 @@ pub fn exec_replace_with_env(
     args: &[String],
     env: &[(OsString, OsString)],
 ) -> io::Result<ExitCode> {
-    let mut command = StdCommand::new(program);
+    let mut command = Command::new(program);
     command.args(args).envs(env.iter().cloned());
 
     Err(command.exec())

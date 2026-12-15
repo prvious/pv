@@ -334,32 +334,17 @@ fn require_directory(path: &Utf8Path) -> Result<(), DaemonError> {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use std::process::Child;
+    use std::process::Command;
     use std::time::Duration;
 
     use platform::clock::{self, real};
 
     use anyhow::{Result, ensure};
     use camino_tempfile::tempdir;
-    use pv_fake::{EventKind, Persona, install};
+    use pv_fake::{ChildGuard, EventKind, Persona, install};
     use state::{PvPaths, fs};
 
     use super::verify_daemon_process;
-
-    #[expect(
-        clippy::disallowed_types,
-        reason = "native identity test starts a controlled fake daemon"
-    )]
-    type TestCommand = std::process::Command;
-
-    struct ChildGuard(Child);
-
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            let _kill_result = self.0.kill();
-            let _wait_result = self.0.wait();
-        }
-    }
 
     #[test]
     fn daemon_identity_accepts_a_symlinked_home_and_a_replaced_binary() -> Result<()> {
@@ -370,11 +355,7 @@ mod tests {
         fs::symlink_file(&home, &linked_home)?;
         let paths = PvPaths::for_home(&linked_home);
         let fake = install(&paths.bin().join("fake-daemon"), Persona::LongRunning)?;
-        let child = ChildGuard(
-            TestCommand::new(fake.executable())
-                .arg("daemon:run")
-                .spawn()?,
-        );
+        let child = ChildGuard::spawn(Command::new(fake.executable()).arg("daemon:run"))?;
         let deadline = real::now() + Duration::from_secs(5);
         while !fake
             .events()?

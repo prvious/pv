@@ -1,14 +1,12 @@
 use crate::app_release_records::app_record;
-use crate::{
-    StdCommand, assert_command_success, run_pv_release, sha256, write_executable, write_file,
-};
+use crate::{assert_command_success, run_pv_release, sha256, write_executable, write_file};
 use anyhow::{Result, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
 use insta::assert_snapshot;
 use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
-use std::process::Output;
+use std::process::{Command, Output};
 
 const APP_VERSION: &str = "0.9.0";
 const STAGING_BASE_URL: &str = "https://artifacts-staging.pv.prvious.dev";
@@ -112,7 +110,7 @@ fn installer_no_setup_installs_release_binaries_metadata_and_symlink() -> Result
 #[test]
 fn installer_default_mode_without_a_controlling_terminal_stops_before_download() -> Result<()> {
     // Start Bash in a new session so /dev/tty cannot prompt the test runner.
-    let mut command = StdCommand::new("/usr/bin/env");
+    let mut command = Command::new("/usr/bin/env");
     command.args([
         "python3",
         "-c",
@@ -206,7 +204,7 @@ fn installer_checksum_mismatch_deletes_bad_download_and_does_not_install() -> Re
 
 struct InstallerFixture {
     tempdir: Utf8TempDir,
-    command: StdCommand,
+    command: Command,
     home: Utf8PathBuf,
     curl_log: Utf8PathBuf,
     checksum_log: Utf8PathBuf,
@@ -215,12 +213,12 @@ struct InstallerFixture {
 
 impl InstallerFixture {
     fn new() -> Result<Self> {
-        Self::prepare(StdCommand::new("/bin/bash"), DARWIN)
+        Self::prepare(Command::new("/bin/bash"), DARWIN)
     }
 
     fn for_host(os: &str, machine: &str, libc: &str, systemd: bool) -> Result<Self> {
         let mut fixture = Self::prepare(
-            StdCommand::new("/bin/bash"),
+            Command::new("/bin/bash"),
             &["darwin-arm64", "darwin-amd64", "linux-amd64", "linux-arm64"],
         )?;
         if systemd {
@@ -237,7 +235,7 @@ impl InstallerFixture {
         Ok(fixture)
     }
 
-    fn prepare(mut command: StdCommand, platforms: &[&str]) -> Result<Self> {
+    fn prepare(mut command: Command, platforms: &[&str]) -> Result<Self> {
         let tempdir = tempdir()?;
         let root = tempdir.path();
         let records = root.join("records");
@@ -391,7 +389,7 @@ pub(super) fn assert_staged_installer(
         let curl_log = home.join("curl.log");
         let app_key = format!("pv/0.2.0/pv-{platform}");
         let helper_key = format!("pv/0.2.0/pv-helper-{helper}-{platform}");
-        let output = StdCommand::new("/bin/bash")
+        let output = Command::new("/bin/bash")
             .arg(stage.join("install.sh"))
             .arg("--no-setup")
             .env_clear()

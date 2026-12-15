@@ -1,7 +1,7 @@
 use std::future::pending;
 use std::io::Write as _;
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
-use std::process::{Child, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -12,7 +12,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
 
 use crate::events::{EventKind, EventLog};
-use crate::{ChildCommand, FakeSettings, InstalledFake, Persona, install_with_settings};
+use crate::{FakeSettings, InstalledFake, Persona, fake::Started, install_with_settings};
 
 /// A TCP socket held by a separate process for port-availability acceptance tests.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -44,6 +44,10 @@ pub struct TcpHolder {
 }
 
 impl TcpHolder {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the holder stops and reaps its child on drop"
+    )]
     pub fn start(config: TcpHolderConfig) -> Result<(Self, SocketAddr)> {
         let directory = tempdir()?;
         let fake = install_with_settings(
@@ -54,7 +58,7 @@ impl TcpHolder {
                 ..FakeSettings::default()
             },
         )?;
-        let child = ChildCommand::new(fake.executable())
+        let child = Command::new(fake.executable())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()?;
@@ -117,7 +121,7 @@ impl Drop for TcpHolder {
     }
 }
 
-pub(crate) async fn start(settings: &FakeSettings, events: &EventLog) -> Result<()> {
+pub(crate) async fn start(settings: &FakeSettings, events: &EventLog) -> Result<Started> {
     let config = settings
         .tcp_holder
         .as_ref()
@@ -151,5 +155,5 @@ pub(crate) async fn start(settings: &FakeSettings, events: &EventLog) -> Result<
         None
     };
     // The persona future owns both sockets until the fake's signal handler cancels it.
-    pending::<Result<()>>().await
+    pending().await
 }

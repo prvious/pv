@@ -3,7 +3,6 @@
 //! MySQL transactions that the fakes cannot reproduce.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use aws_sdk_s3::operation::head_bucket::HeadBucketError;
@@ -108,7 +107,7 @@ async fn postgres_forced_exit_keeps_recovery_records() -> Result<()> {
         let metadata = paths.resource_runtime_metadata("postgres", "18");
         let postmaster = supervisor::adopt_recorded(&paths, &metadata)?
             .context("Postgres ownership was not verified")?;
-        postmaster.kill_and_wait_for_test(Duration::from_secs(2))?;
+        postmaster.kill_and_wait_for_test().await?;
 
         let stopped = crate::stop_recorded_runtimes(&paths).await;
         ensure!(

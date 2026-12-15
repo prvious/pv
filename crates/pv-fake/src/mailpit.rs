@@ -19,7 +19,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
 use crate::events::{EventKind, EventLog};
-use crate::{MailpitAfterResponse, accept};
+use crate::{MailpitAfterResponse, accept, fake::Started};
 
 /// Mailpit greets with the machine's hostname; PV never reads it.
 const MAILPIT_GREETING: &str = "220 localhost Mailpit ESMTP Service ready\r\n";
@@ -27,12 +27,12 @@ const MAILPIT_GREETING: &str = "220 localhost Mailpit ESMTP Service ready\r\n";
 const DASHBOARD_PAGE: &str = "<!DOCTYPE html>\n<html><head><title>Mailpit</title></head></html>\n";
 
 /// Handles `mailpit --smtp <address> --listen <address> --database <path>
-/// [--disable-version-check]`. Returns an exit code to exit with now, or `None` once serving.
+/// [--disable-version-check]`.
 pub(crate) async fn start(
     argv: &[String],
     after_response: MailpitAfterResponse,
     events: &EventLog,
-) -> Result<Option<u8>> {
+) -> Result<Started> {
     let (mut smtp, mut listen, mut database) = (None, None, None);
     let mut arguments = argv.iter().skip(1);
     while let Some(flag) = arguments.next() {
@@ -43,12 +43,12 @@ pub(crate) async fn start(
             "--database" => &mut database,
             _ => {
                 print_error(&format!("Error: unknown flag: {flag}"));
-                return Ok(Some(1));
+                return Ok(Started::Exited(1));
             }
         };
         let Some(value) = arguments.next() else {
             print_error(&format!("Error: flag needs an argument: {flag}"));
-            return Ok(Some(1));
+            return Ok(Started::Exited(1));
         };
         *slot = Some(value.as_str());
     }
@@ -59,17 +59,17 @@ pub(crate) async fn start(
         && !state::fs::path_is_directory(parent)?
     {
         log_error(&format!("[db] open {database}: no such file or directory"));
-        return Ok(Some(1));
+        return Ok(Started::Exited(1));
     }
     let Some(smtp) = bind(smtp).await? else {
-        return Ok(Some(1));
+        return Ok(Started::Exited(1));
     };
     let Some(dashboard) = bind(listen).await? else {
-        return Ok(Some(1));
+        return Ok(Started::Exited(1));
     };
     tokio::spawn(greet(smtp));
     tokio::spawn(serve_http(dashboard, after_response, events.clone()));
-    Ok(None)
+    Ok(Started::Serving)
 }
 
 fn mailpit_route(path: &str) -> Response<Full<Bytes>> {

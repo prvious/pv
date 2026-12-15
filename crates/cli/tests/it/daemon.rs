@@ -5,7 +5,7 @@ use std::io;
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -18,22 +18,13 @@ use insta::assert_debug_snapshot;
 use platform::clock::{self, real};
 use platform::{DAEMON_REGISTRATION_LABEL, DaemonRegistrationConfig};
 use protocol::DaemonResponse;
-use pv_fake::write_fixture;
+use pv_fake::{ChildGuard, write_fixture};
 use serde_json::json;
 use state::{PvPaths, testing::test_home};
 
 use crate::support::daemon_fixture::{self, health_response};
 use crate::support::runtime::{ForeignMonitorRecord, RuntimeFixture, gateway_spec};
-use crate::support::{RunOutput, TestCommand, run_pv, tempdir_settings};
-
-struct ChildGuard(std::process::Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _kill_result = self.0.kill();
-        let _wait_result = self.0.wait();
-    }
-}
+use crate::support::{RunOutput, run_pv, tempdir_settings};
 
 #[derive(Debug, Default)]
 struct TestEnvironment {
@@ -395,12 +386,7 @@ fn daemon_disable_keeps_unproven_postgres_records_until_reboot_and_spares_a_reus
     // Simulate a reboot by releasing the fixture's monitor and restoring its record
     // with an earlier boot ID and a PID that now belongs to another process.
     block_on(daemon::release_monitor(&paths, subject))?;
-    let reused = ChildGuard(
-        TestCommand::new("/bin/sleep")
-            .arg("30")
-            .process_group(0)
-            .spawn()?,
-    );
+    let reused = ChildGuard::spawn(Command::new("/bin/sleep").arg("30").process_group(0))?;
     let previous_boot =
         platform::BootSessionId::try_from("00000000-0000-0000-0000-000000000001".to_owned())?;
     record["boot_session_id"] = serde_json::to_value(previous_boot)?;

@@ -8,13 +8,7 @@ use pv_release::publication::{PublicationRequest, prepare_publication};
 use resources::{ArtifactManifest, ArtifactPlatform, TargetPlatform};
 use serde_json::{Value, json};
 use std::iter;
-use std::process::Output;
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "publication tests execute the release upload script against local storage"
-)]
-type StdCommand = std::process::Command;
+use std::process::{Command, Output};
 
 type ErrorSummary = (String, String, String);
 const DARWIN: [&str; 2] = ["darwin-arm64", "darwin-amd64"];
@@ -176,7 +170,7 @@ aws() {
 }
 source "$@"
 "#;
-    Ok(StdCommand::new("bash")
+    Ok(Command::new("bash")
         .args([
             "-c",
             storage,

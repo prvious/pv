@@ -2,7 +2,7 @@ use pv_fs::set_mode;
 use std::io::Write as _;
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Child, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -15,19 +15,14 @@ use platform::{
     ProcessExitWatch, inspect_process_identity, inspect_process_start_identity,
     process_group_has_live_members, process_is_zombie,
 };
+use pv_fake::ChildGuard;
 use state::fs;
 #[cfg(target_os = "linux")]
 use tokio::io::{Interest, unix::AsyncFd};
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "platform integration tests spawn controlled processes for native inspection"
-)]
-type TestCommand = std::process::Command;
-
 #[test]
 fn native_process_identity_reports_direct_executable_and_ordered_arguments() -> Result<()> {
-    let mut child = ChildGuard(TestCommand::new("/bin/sleep").arg("30").spawn()?);
+    let mut child = ChildGuard::spawn(Command::new("/bin/sleep").arg("30"))?;
     let identity = inspect_child(&mut child)?;
 
     assert_eq!(
@@ -49,7 +44,7 @@ fn native_process_identity_reports_direct_executable_and_ordered_arguments() -> 
 #[test]
 fn native_process_identity_preserves_shell_command_as_one_argument() -> Result<()> {
     let command = "kill -STOP $$";
-    let mut child = ChildGuard(TestCommand::new("/bin/sh").args(["-c", command]).spawn()?);
+    let mut child = ChildGuard::spawn(Command::new("/bin/sh").args(["-c", command]))?;
     clock::poll_blocking(Duration::from_millis(50));
     let identity = inspect_child(&mut child)?;
 
@@ -66,7 +61,7 @@ fn native_process_identity_reports_shebang_script_and_ordered_arguments() -> Res
     let script = tempdir.path().join("owned-runtime");
     state::fs::write_sensitive_file(&script, "#!/bin/sh\nkill -STOP $$\n")?;
     set_mode(&script, 0o700)?;
-    let mut child = ChildGuard(TestCommand::new(&script).args(["one", "two"]).spawn()?);
+    let mut child = ChildGuard::spawn(Command::new(&script).args(["one", "two"]))?;
     clock::poll_blocking(Duration::from_millis(50));
     let identity = inspect_child(&mut child)?;
 
@@ -85,12 +80,11 @@ fn native_process_identity_reports_shebang_script_and_ordered_arguments() -> Res
 fn process_watch_reports_exec_then_exit_without_reaping() -> Result<()> {
     // `/bin/sh` would re-exec itself as bash, so start bash directly: its only exec is the one the
     // test releases by writing a line.
-    let mut child = ChildGuard(
-        TestCommand::new("/bin/bash")
+    let mut child = ChildGuard::spawn(
+        Command::new("/bin/bash")
             .args(["-c", "read line; exec /bin/sleep 30"])
-            .stdin(Stdio::piped())
-            .spawn()?,
-    );
+            .stdin(Stdio::piped()),
+    )?;
     let pid = child.0.id();
     let birth = inspect_process_start_identity(pid)?;
     let mut watch = ProcessExitWatch::with_exec(pid)?;
@@ -137,12 +131,11 @@ fn wait_for_events(
 #[tokio::test]
 async fn pidfd_readiness_holds_exact_exit_status_until_the_parent_reaps() -> Result<()> {
     for killed in [false, true] {
-        let mut child = ChildGuard(
-            TestCommand::new("/bin/bash")
+        let mut child = ChildGuard::spawn(
+            Command::new("/bin/bash")
                 .args(["-c", "read line; exit 37"])
-                .stdin(Stdio::piped())
-                .spawn()?,
-        );
+                .stdin(Stdio::piped()),
+        )?;
         let pid = child.0.id();
         let mut watch = AsyncFd::with_interest(ProcessExitWatch::new(pid)?, Interest::READABLE)?;
         assert!(watch.get_mut().try_exit_status()?.is_none());
@@ -175,19 +168,13 @@ async fn pidfd_readiness_holds_exact_exit_status_until_the_parent_reaps() -> Res
 
 #[test]
 fn group_inspection_keeps_live_members_after_the_leader_exits() -> Result<()> {
-    let mut leader = ChildGuard(
-        TestCommand::new("/bin/sleep")
-            .arg("30")
-            .process_group(0)
-            .spawn()?,
-    );
+    let mut leader = ChildGuard::spawn(Command::new("/bin/sleep").arg("30").process_group(0))?;
     let process_group = leader.0.id();
-    let mut member = ChildGuard(
-        TestCommand::new("/bin/sleep")
+    let mut member = ChildGuard::spawn(
+        Command::new("/bin/sleep")
             .arg("30")
-            .process_group(i32::try_from(process_group)?)
-            .spawn()?,
-    );
+            .process_group(i32::try_from(process_group)?),
+    )?;
     let mut leader_watch = ProcessExitWatch::new(process_group)?;
     let mut member_watch = ProcessExitWatch::new(member.0.id())?;
 
@@ -234,13 +221,4 @@ fn inspect_child(child: &mut ChildGuard) -> Result<platform::ProcessIdentity> {
     }
 
     inspect_process_identity(pid)?.ok_or_else(|| anyhow!("process {pid} had no native identity"))
-}
-
-struct ChildGuard(Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _kill_result = self.0.kill();
-        let _wait_result = self.0.wait();
-    }
 }

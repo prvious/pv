@@ -23,13 +23,6 @@ use state::{Database, LinkProjectInput, ProjectMode, ProjectRecord, PvPaths};
 #[cfg(target_os = "macos")]
 use state::{WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus};
 
-#[cfg(target_os = "macos")]
-#[expect(
-    clippy::disallowed_types,
-    reason = "CLI integration tests execute installed shims and spawn unrelated processes for stop checks"
-)]
-pub(crate) type TestCommand = std::process::Command;
-
 pub(crate) fn acme_project(config: &str) -> anyhow::Result<(Utf8TempDir, PvPaths, Utf8PathBuf)> {
     let (directory, paths) = test_home()?;
     let project = directory.path().join("acme");

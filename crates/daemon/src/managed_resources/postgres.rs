@@ -5,6 +5,8 @@ use sha2::{Digest, Sha256};
 use sqlx::postgres::PgRow;
 use sqlx::{Connection, FromRow, PgConnection};
 use state::PvPaths;
+use std::process::Command;
+use tokio::process::Command as AsyncCommand;
 
 use crate::jobs::ResourceRestartProgress;
 use crate::managed_resources::sql;
@@ -37,12 +39,6 @@ const USER_SETTING_ERRORS: &str = concat!(
     "ORDER BY seqno"
 );
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "Postgres adapter runs the one-shot postgres -C check outside the runtime supervisor"
-)]
-type PostgresCheckCommand = tokio::process::Command;
-
 pub(super) async fn check_restart_config(
     paths: &PvPaths,
     context: &ManagedResourceRuntimeContext,
@@ -53,7 +49,7 @@ pub(super) async fn check_restart_config(
     let user_config = postgres_user_config(paths, &context.track);
     let output = clock::timeout(
         &RESOURCE_READINESS_TIMEOUT,
-        PostgresCheckCommand::new(&spec.command)
+        AsyncCommand::new(&spec.command)
             .args(&spec.arguments)
             .args(["-C", "max_locks_per_transaction"])
             .kill_on_drop(true)
@@ -209,15 +205,11 @@ fn initialize_data_dir_if_missing(
         .and(state::fs::remove_file_if_exists(&password_file).map_err(DaemonError::from))
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "Postgres adapter runs one-shot initdb outside the runtime supervisor"
-)]
 fn run_initdb(
     context: &ManagedResourceRuntimeContext,
     password_file: &Utf8Path,
 ) -> Result<(), DaemonError> {
-    let output = std::process::Command::new(context.artifact_path.join("bin/initdb"))
+    let output = Command::new(context.artifact_path.join("bin/initdb"))
         .args([
             "-D",
             context.data_dir.as_str(),

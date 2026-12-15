@@ -38,7 +38,7 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
 use crate::events::{EventKind, EventLog};
-use crate::fake::hold;
+use crate::fake::{Started, hold};
 use crate::{FakeSettings, GatewayListeners, write_fixture};
 
 mod control;
@@ -52,13 +52,13 @@ const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(10);
 const UNFORMATTED_WARNING: &str = r#"[{"file":"Caddyfile","line":2,"message":"Caddyfile input is not formatted; run 'caddy fmt --overwrite' to fix inconsistencies"}]"#;
 
 /// Handles PV's `caddy`/`frankenphp` command lines: `<subcommand> --config <path> --adapter
-/// caddyfile`. Returns an exit code to exit with now, or `None` once `run` is serving.
+/// caddyfile`.
 pub(crate) async fn start(
     argv: &[String],
     settings: &FakeSettings,
     events: &EventLog,
     inherited: InheritedListeners,
-) -> Result<Option<u8>> {
+) -> Result<Started> {
     let subcommand = argv.get(1).map(String::as_str);
     let Some(config_path) = option_value(argv, "--config") else {
         bail!(
@@ -74,17 +74,17 @@ pub(crate) async fn start(
                 hold(pause, events).await?;
             }
             match settings.validate_exit_code {
-                Some(code) => Ok(Some(code)),
-                None => Ok(Some(validate(&config_path)?)),
+                Some(code) => Ok(Started::Exited(code)),
+                None => Ok(Started::Exited(validate(&config_path)?)),
             }
         }
         Some("run") => {
             serve(&config_path, settings, events, inherited).await?;
-            Ok(None)
+            Ok(Started::Serving)
         }
         _ => {
             let _write_result = writeln!(io::stderr(), "pv-fake: unsupported command {argv:?}");
-            Ok(Some(2))
+            Ok(Started::Exited(2))
         }
     }
 }

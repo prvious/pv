@@ -1,4 +1,5 @@
 use std::time::Duration;
+use tokio::process::Command;
 
 use anyhow::{Context, Result, bail, ensure};
 use camino::Utf8Path;
@@ -270,12 +271,8 @@ fn assert_resource_matrix_evidence(paths: &PvPaths, project: &ProjectRecord) -> 
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "ignored real-artifact E2E shells out to PV's CLI to exercise the Composer shim"
-)]
 async fn run_composer_shim(paths: &PvPaths) -> Result<()> {
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_pv"))
+    let output = Command::new(env!("CARGO_BIN_EXE_pv"))
         .args(["shim:composer", "--version"])
         .env("HOME", paths.home())
         .output()

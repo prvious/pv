@@ -1343,7 +1343,7 @@ async fn cleanup_lock_diagnostics(paths: &PvPaths, lock_path: &Utf8Path) -> Stri
 }
 
 #[expect(
-    clippy::disallowed_types,
+    clippy::disallowed_methods,
     reason = "fixture diagnostics run lsof with an explicit deadline and kill it on timeout"
 )]
 async fn inspect_open_lock_files(lock_path: &Utf8Path) -> Result<String> {

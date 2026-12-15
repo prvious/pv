@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::fs::FileType;
 use std::io;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     mpsc,
@@ -13,7 +13,7 @@ use config::{ProjectConfig, ProjectConfigFile};
 use futures_util::{StreamExt, stream};
 use platform::clock::{self, Deadline, Limit};
 use platform::loopback_tcp_port_available;
-use platform::{CommandGroup, GatewayListenerSource, GroupCommand};
+use platform::{CommandGroup, GatewayListenerSource};
 use resources::{
     ManagedResourceCommandError, caddy_adapter, frankenphp_adapter, read_php_extension_metadata,
 };
@@ -26,8 +26,7 @@ use state::{
     ResourceTrack, RuntimeObservedStatus, RuntimeSubject, StateError, fs, installed_release,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Child;
-use tokio::task::{JoinError, JoinHandle};
+use tokio::process::{Child, Command};
 
 use self::RuntimeTransactionError::{PreservePending, Rollback};
 use crate::gateway_config::{
@@ -876,7 +875,7 @@ pub async fn validate_config(
     } else {
         "Caddy config validation"
     };
-    let mut validator = GroupCommand::new(&spec.command);
+    let mut validator = Command::new(&spec.command);
     validator
         .args(caddyfile_arguments("validate", config_path))
         .stdout(Stdio::piped())
@@ -908,25 +907,27 @@ pub async fn validate_config(
             };
         }
     };
-    let stdout = tokio::spawn(read_child_output(child.stdout.take()));
-    let stderr = tokio::spawn(read_child_output(child.stderr.take()));
-    let status = match clock::timeout(&CONFIG_VALIDATION_TIMEOUT, child.wait()).await {
-        Ok(result) => result.map_err(DaemonError::from),
-        Err(_) => Err(DaemonError::ProtocolTimedOut { phase }),
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    // Drain both pipes while waiting. A descendant can keep either open until the
+    // group stops, so only start the output deadline after process cleanup.
+    let output = async move {
+        let (stdout, stderr) = tokio::join!(read_child_output(stdout), read_child_output(stderr));
+        validation_results("config validation output", stdout, stderr)
     };
-
-    // Stop the whole group before awaiting output. Descendants can inherit both pipes.
-    let stopped = match clock::timeout(&CONFIG_VALIDATION_CLEANUP_TIMEOUT, children.stop()).await {
-        Ok(result) => result,
-        Err(_) => Err(DaemonError::ProtocolTimedOut {
-            phase: "config validation process cleanup",
-        }),
+    let wait = guard.finish();
+    tokio::pin!(wait, output);
+    let ((status, stopped), output) = tokio::select! {
+        bytes = &mut output => (wait.await, bytes),
+        result = &mut wait => {
+            let bytes = clock::timeout(&CONFIG_VALIDATION_CLEANUP_TIMEOUT, output)
+                .await
+                .unwrap_or(Err(DaemonError::ProtocolTimedOut {
+                    phase: "config validation output cleanup",
+                }));
+            (result, bytes)
+        }
     };
-    if stopped.is_ok() {
-        guard.pending = None;
-    }
-    drop(guard);
-    let output = validation_output(stdout, stderr).await;
     let cleanup =
         validation_results("config validation", stopped, output).map(|((), output)| output);
     let (status, (stdout, stderr)) = validation_results("config validation", status, cleanup)?;
@@ -967,6 +968,26 @@ impl ValidationGuard {
             }),
             reaper,
         })
+    }
+
+    async fn finish(mut self) -> (Result<ExitStatus, DaemonError>, Result<(), DaemonError>) {
+        let children = self.pending.as_mut().expect("validation owns its group");
+        let child = children.child.as_mut().expect("validation started");
+        let status = match clock::timeout(&CONFIG_VALIDATION_TIMEOUT, child.wait()).await {
+            Ok(result) => result.map_err(DaemonError::from),
+            Err(_) => Err(DaemonError::ProtocolTimedOut {
+                phase: children.phase,
+            }),
+        };
+        let stopped = clock::timeout(&CONFIG_VALIDATION_CLEANUP_TIMEOUT, children.stop())
+            .await
+            .unwrap_or(Err(DaemonError::ProtocolTimedOut {
+                phase: "config validation process cleanup",
+            }));
+        if stopped.is_ok() {
+            self.pending = None;
+        }
+        (status, stopped)
     }
 
     fn dispatch(&mut self) -> Result<(), DaemonError> {
@@ -1129,31 +1150,6 @@ impl ValidationChildren {
     }
 }
 
-async fn validation_output(
-    mut stdout: JoinHandle<io::Result<Vec<u8>>>,
-    mut stderr: JoinHandle<io::Result<Vec<u8>>>,
-) -> Result<(Vec<u8>, Vec<u8>), DaemonError> {
-    let outputs = clock::timeout(&CONFIG_VALIDATION_CLEANUP_TIMEOUT, async {
-        tokio::join!(&mut stdout, &mut stderr)
-    })
-    .await;
-    let Ok((stdout, stderr)) = outputs else {
-        stdout.abort();
-        stderr.abort();
-        let _ = tokio::join!(stdout, stderr);
-        return Err(DaemonError::ProtocolTimedOut {
-            phase: "config validation output cleanup",
-        });
-    };
-    let result = |output: Result<io::Result<Vec<u8>>, JoinError>| {
-        output
-            .map_err(io::Error::other)
-            .and_then(|result| result)
-            .map_err(DaemonError::from)
-    };
-    validation_results("config validation output", result(stdout), result(stderr))
-}
-
 fn validation_results<A, B>(
     runtime: &str,
     first: Result<A, DaemonError>,
@@ -1166,17 +1162,11 @@ fn validation_results<A, B>(
     }
 }
 
-async fn read_child_output<Output>(output: Option<Output>) -> io::Result<Vec<u8>>
-where
-    Output: AsyncRead + Unpin,
-{
+async fn read_child_output(output: Option<impl AsyncRead + Unpin>) -> Result<Vec<u8>, DaemonError> {
     let mut content = Vec::new();
-    let Some(mut output) = output else {
-        return Ok(content);
-    };
-
-    output.read_to_end(&mut content).await?;
-
+    if let Some(mut output) = output {
+        output.read_to_end(&mut content).await?;
+    }
     Ok(content)
 }
 

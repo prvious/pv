@@ -9,39 +9,77 @@
 use std::io::{self, Write};
 
 use anyhow::{Context, Result, bail};
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::Utf8Path;
 use tokio::net::TcpListener;
 
-use crate::accept;
+use crate::{accept, fake::Started};
 
 /// The system databases `--initialize-insecure` creates; PV checks for `mysql`.
 const SYSTEM_DATABASES: [&str; 3] = ["mysql", "performance_schema", "sys"];
 
-/// What `mysqld` was asked to do.
-pub(crate) enum Mysqld {
-    /// `--initialize-insecure` finished with this exit code.
-    Initialized(u8),
-    /// Serving until SIGTERM. MySQL ignores SIGINT.
-    Serving,
-}
-
 /// Handles `mysqld --no-defaults --initialize-insecure --datadir <dir> --basedir <dir>`, and
 /// the running server, which listens on TCP only.
-pub(crate) async fn start(argv: &[String]) -> Result<Mysqld> {
-    let options = Options::parse(argv)?;
-    let Some(data_dir) = options.data_dir else {
+pub(crate) async fn start(argv: &[String]) -> Result<Started> {
+    // mysqld only reads --no-defaults as its first argument and refuses it anywhere else.
+    if argv
+        .iter()
+        .skip(2)
+        .any(|argument| argument == "--no-defaults")
+    {
+        bail!("--no-defaults must be mysqld's first argument");
+    }
+    let mut initializing = false;
+    let (mut data_dir, mut bind_address, mut port) = (None, None, None);
+    let mut arguments = argv.iter().skip(1).map(String::as_str);
+    while let Some(argument) = arguments.next() {
+        let (flag, inline_value) = argument
+            .split_once('=')
+            .map_or((argument, None), |(flag, value)| (flag, Some(value)));
+        match flag {
+            "--no-defaults" | "--skip-log-bin" => continue,
+            "--initialize-insecure" => {
+                initializing = true;
+                continue;
+            }
+            _ => {}
+        }
+        let Some(value) = inline_value.or_else(|| arguments.next()) else {
+            bail!("mysqld {flag} needs a value");
+        };
+        match flag {
+            "--datadir" => data_dir = Some(Utf8Path::new(value)),
+            "--bind-address" => bind_address = Some(value),
+            "--port" => {
+                port = Some(
+                    value
+                        .parse::<u16>()
+                        .with_context(|| format!("port {value}"))?,
+                );
+            }
+            // The persona only accepts TCP connections. Real MySQL checks server settings.
+            "--basedir"
+            | "--init-file"
+            | "--socket"
+            | "--mysqlx"
+            | "--max-connections"
+            | "--innodb-flush-log-at-trx-commit"
+            | "--default-time-zone" => {}
+            _ => bail!("unexpected mysqld argument {argument}"),
+        }
+    }
+    let Some(data_dir) = data_dir else {
         bail!("expected `mysqld --datadir <dir>`");
     };
-    if options.initialize {
-        return Ok(Mysqld::Initialized(initialize(&data_dir)?));
+    if initializing {
+        return initialize(data_dir).map(Started::Exited);
     }
-    let (Some(bind_address), Some(port)) = (options.bind_address, options.port) else {
+    let (Some(bind_address), Some(port)) = (bind_address, port) else {
         bail!("expected `mysqld --bind-address=<address> --port <port>`");
     };
     if !state::fs::path_is_directory(&data_dir.join("mysql"))? {
         bail!("{data_dir} isn't initialized; run `mysqld --initialize-insecure` first");
     }
-    let listener = TcpListener::bind((bind_address.as_str(), port))
+    let listener = TcpListener::bind((bind_address, port))
         .await
         .with_context(|| format!("binding MySQL port {port}"))?;
     tokio::spawn(async move {
@@ -50,65 +88,7 @@ pub(crate) async fn start(argv: &[String]) -> Result<Mysqld> {
         }
     });
 
-    Ok(Mysqld::Serving)
-}
-
-#[derive(Default)]
-struct Options {
-    initialize: bool,
-    data_dir: Option<Utf8PathBuf>,
-    bind_address: Option<String>,
-    port: Option<u16>,
-}
-
-impl Options {
-    fn parse(argv: &[String]) -> Result<Self> {
-        // mysqld only reads --no-defaults as its first argument and refuses it anywhere else.
-        if argv
-            .iter()
-            .skip(2)
-            .any(|argument| argument == "--no-defaults")
-        {
-            bail!("--no-defaults must be mysqld's first argument");
-        }
-        let mut options = Self::default();
-        let mut arguments = argv.iter().skip(1);
-        while let Some(argument) = arguments.next() {
-            let (flag, inline_value) = match argument.split_once('=') {
-                Some((flag, value)) => (flag, Some(value.to_owned())),
-                None => (argument.as_str(), None),
-            };
-            match flag {
-                "--no-defaults" | "--skip-log-bin" => continue,
-                "--initialize-insecure" => {
-                    options.initialize = true;
-                    continue;
-                }
-                _ => {}
-            }
-            let Some(value) = inline_value.or_else(|| arguments.next().cloned()) else {
-                bail!("mysqld {flag} needs a value");
-            };
-            match flag {
-                "--datadir" => options.data_dir = Some(value.into()),
-                "--bind-address" => options.bind_address = Some(value),
-                "--port" => {
-                    options.port = Some(value.parse().with_context(|| format!("port {value}"))?);
-                }
-                // The persona only accepts TCP connections. Real MySQL checks server settings.
-                "--basedir"
-                | "--init-file"
-                | "--socket"
-                | "--mysqlx"
-                | "--max-connections"
-                | "--innodb-flush-log-at-trx-commit"
-                | "--default-time-zone" => {}
-                _ => bail!("unexpected mysqld argument {argument}"),
-            }
-        }
-
-        Ok(options)
-    }
+    Ok(Started::ServingUntilSigterm)
 }
 
 fn initialize(data_dir: &Utf8Path) -> Result<u8> {

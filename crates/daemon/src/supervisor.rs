@@ -14,7 +14,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-use crate::monitor::{self, MonitorCleanup, MonitorExit, MonitorStart, MonitorState, MonitorStop};
+use crate::monitor::{
+    self, LiveRuntime, MonitorCleanup, MonitorExit, MonitorStart, MonitorState, MonitorStop,
+};
 use crate::{DaemonError, structured_log};
 
 const READINESS_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -123,9 +125,8 @@ pub(crate) enum RecordedConfigFingerprint {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OwnedRuntime {
     paths: PvPaths,
-    pid: u32,
     subject: String,
-    instance: String,
+    live: LiveRuntime,
     command: Utf8PathBuf,
     replacement_required: bool,
     applied_config_fingerprint: Option<String>,
@@ -508,15 +509,14 @@ fn owned_runtime(
     metadata_path: &Utf8Path,
     metadata: RuntimeMetadata,
 ) -> Result<Option<OwnedRuntime>, DaemonError> {
-    let Some((subject, instance)) = owned_monitor(paths, metadata_path, &metadata)? else {
+    let Some((subject, live)) = owned_monitor(paths, metadata_path, &metadata)? else {
         return Ok(None);
     };
 
     Ok(Some(OwnedRuntime {
         paths: paths.clone(),
-        pid: metadata.pid,
         subject,
-        instance,
+        live,
         command: metadata.command.into(),
         replacement_required: metadata.replacement_required,
         applied_config_fingerprint: if metadata.replacement_required {
@@ -528,21 +528,20 @@ fn owned_runtime(
     }))
 }
 
-/// The subject and instance of the monitor `metadata` names, while it still runs the
+/// The subject and live runtime of the monitor `metadata` names, while it still runs the
 /// recorded runtime.
 fn owned_monitor(
     paths: &PvPaths,
     metadata_path: &Utf8Path,
     metadata: &RuntimeMetadata,
-) -> Result<Option<(String, String)>, DaemonError> {
+) -> Result<Option<(String, LiveRuntime)>, DaemonError> {
     let Some(instance) = &metadata.monitor_instance else {
         return Ok(None);
     };
     let subject = monitor_subject(paths, metadata_path)?;
-    let owned = monitor::live_runtime(paths, &subject)?
-        .is_some_and(|live| &live.instance == instance && live.runtime_pid == metadata.pid);
-
-    Ok(owned.then(|| (subject, instance.clone())))
+    Ok(monitor::live_runtime(paths, &subject)?
+        .filter(|live| &live.instance == instance && live.runtime_pid == metadata.pid)
+        .map(|live| (subject, live)))
 }
 
 impl ManagedProcess {
@@ -604,7 +603,7 @@ pub(crate) fn runtime_exited_before_readiness_error(runtime_name: &str) -> Daemo
 
 impl OwnedRuntime {
     pub fn pid(&self) -> u32 {
-        self.pid
+        self.live.runtime_pid
     }
 
     pub fn replacement_required(&self) -> bool {
@@ -621,12 +620,6 @@ impl OwnedRuntime {
             .is_some_and(|desired| self.applied_config_fingerprint.as_ref() == Some(desired))
     }
 
-    /// Whether the monitor still runs this runtime as recorded.
-    fn matches_live(&self) -> Result<bool, DaemonError> {
-        Ok(monitor::live_runtime(&self.paths, &self.subject)?
-            .is_some_and(|live| live.instance == self.instance && live.runtime_pid == self.pid))
-    }
-
     pub(crate) fn uses_current_artifact(&self, artifact_root: &Utf8Path) -> bool {
         !self.replacement_required() && self.command.starts_with(artifact_root)
     }
@@ -635,46 +628,31 @@ impl OwnedRuntime {
         self.desired_config_fingerprint != self.applied_config_fingerprint
     }
 
-    /// Kills a still-matching test process group and synchronously verifies that no live member
-    /// remains. Its monitor reaps the leader and keeps the exit until released.
+    /// Force a fixture crash without releasing the monitor or discarding its exit record.
     #[doc(hidden)]
-    pub fn kill_and_wait_for_test(&self, timeout: Duration) -> Result<(), DaemonError> {
-        if !self.matches_live()? {
-            if !process_group_has_exited(self.pid)? {
-                return Err(io::Error::other(format!(
-                    "process {} remained after its recorded identity stopped matching",
-                    self.pid
-                ))
-                .into());
-            }
+    pub async fn kill_and_wait_for_test(&self) -> Result<(), DaemonError> {
+        let pid = self.pid();
+        if monitor::live_runtime(&self.paths, &self.subject)?.as_ref() == Some(&self.live) {
+            return kill_and_wait(
+                pid,
+                &Limit::new("test process group kill", Duration::from_secs(2)),
+            )
+            .await;
+        }
+        if process_group_has_exited(pid)? {
             return Ok(());
         }
-
-        signal_process_group(self.pid, Signal::KILL)?;
-        let deadline = Deadline::after(&Limit::new("test process group kill", timeout));
-        loop {
-            if process_group_has_exited(self.pid)? {
-                return Ok(());
-            }
-            if deadline.is_expired() {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "process group {} did not exit and reap after kill signal",
-                        self.pid
-                    ),
-                )
-                .into());
-            }
-            clock::poll_blocking(READINESS_POLL_INTERVAL);
-        }
+        Err(io::Error::other(format!(
+            "process {pid} remained after its recorded identity stopped matching"
+        ))
+        .into())
     }
 
     pub async fn stop(self, grace_period: Duration) -> Result<(), DaemonError> {
         stop_monitored_runtime(
             &self.paths,
             &self.subject,
-            &self.instance,
+            &self.live.instance,
             Some(grace_period),
             structured_log::runtime_exited,
         )
@@ -971,9 +949,12 @@ pub(crate) async fn stop_process_group(
         }
     }
     prove_ownership()?;
-    signal_process_group(pid, Signal::KILL)?;
+    kill_and_wait(pid, &PROCESS_GROUP_KILL_TIMEOUT).await
+}
 
-    if wait_for_process_group_exit(pid, &PROCESS_GROUP_KILL_TIMEOUT).await? {
+async fn kill_and_wait(pid: u32, limit: &Limit) -> Result<(), DaemonError> {
+    signal_process_group(pid, Signal::KILL)?;
+    if wait_for_process_group_exit(pid, limit).await? {
         return Ok(());
     }
 

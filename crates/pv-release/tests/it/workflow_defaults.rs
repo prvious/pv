@@ -5,12 +5,7 @@ use anyhow::{Context, Result};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use insta::assert_snapshot;
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "workflow tests execute the release workflow's shell steps"
-)]
-type StdCommand = std::process::Command;
+use std::process::Command;
 
 const APP_RELEASE_WORKFLOW_PATH: &str = ".github/workflows/app-release.yml";
 
@@ -36,7 +31,7 @@ fn app_release_workflow_compares_helper_versions_with_macos_awk() -> Result<()> 
         ("1.0.9", "1.0.10"),
         ("1.1.0", "1.0.9"),
     ] {
-        let output = StdCommand::new("/usr/bin/awk")
+        let output = Command::new("/usr/bin/awk")
             .args(["-v", &format!("current={current}")])
             .args(["-v", &format!("candidate={candidate}")])
             .arg(program)
@@ -112,7 +107,7 @@ curl() {
             write_file(&public.join(entrypoint), "stale")?;
         }
         let summary = temp.path().join("summary");
-        let output = StdCommand::new("bash")
+        let output = Command::new("bash")
             .args(["-c", &format!("{transport}\n{script}")])
             .env("RUNNER_TEMP", temp.path())
             .env("READBACK_FIXTURES", &public)

@@ -5,7 +5,7 @@
 //! `<executable>.pv-fake.events.jsonl`, and exits when the test process that installed it dies.
 
 use std::io::{self, Write};
-use std::process::ExitCode;
+use std::process::{Child, Command, ExitCode};
 use std::time::Duration;
 
 use camino::Utf8Path;
@@ -38,11 +38,25 @@ pub use install::{
 pub use port::{port, ports, seed_dns_port, seed_resource_port};
 pub use tcp_holder::{TcpHolder, TcpHolderConfig};
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "pv-fake starts and reaps its own child processes"
-)]
-type ChildCommand = std::process::Command;
+/// A direct child of a test. Kill and reap it even when the test returns early.
+pub struct ChildGuard(pub Child);
+
+impl ChildGuard {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the guard owns this test child until it is reaped"
+    )]
+    pub fn spawn(command: &mut Command) -> io::Result<Self> {
+        command.spawn().map(Self)
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _kill_result = self.0.kill();
+        let _wait_result = self.0.wait();
+    }
+}
 
 /// The argument a fake starts its descendant with, followed by the descendant's parent pipe.
 const DESCENDANT_FLAG: &str = "--pv-fake-descendant";

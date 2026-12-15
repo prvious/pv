@@ -45,7 +45,7 @@ pub use gateway_listeners::{
 #[cfg(target_os = "linux")]
 pub use helper::run_privileged_helper_lifecycle;
 
-pub use command_group::{CommandGroup, GroupCommand};
+pub use command_group::CommandGroup;
 pub use helper::{
     HELPER_EXECUTABLE_PATH, HELPER_LAUNCH_DAEMON_PATH, HELPER_METADATA_PATH,
     HELPER_PROTOCOL_VERSION, HELPER_SOCKET_PATH, PRIVILEGED_HELPER_VERSION, PrivilegedHelperClient,

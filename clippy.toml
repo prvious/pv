@@ -44,11 +44,11 @@ disallowed-types = [
   { path = "tokio::fs::File", reason = "use PV filesystem helpers so permissions, test home injection, atomic writes, and ownership checks are applied" },
   { path = "tokio::fs::OpenOptions", reason = "use PV filesystem helpers so permissions, test home injection, atomic writes, and ownership checks are applied" },
   { path = "tokio::fs::ReadDir", reason = "use PV filesystem helpers so permissions, test home injection, atomic writes, and ownership checks are applied" },
-  { path = "std::process::Command", reason = "use PV process, sudo, or supervisor helpers so logging, ownership checks, and argument handling are consistent" },
-  { path = "tokio::process::Command", reason = "use PV process, sudo, or supervisor helpers so logging, ownership checks, and argument handling are consistent" },
 ]
 
 disallowed-methods = [
+  { path = "std::process::Command::spawn", reason = "use the PV supervisor for runtimes and keep short-lived children with their owner until reaped" },
+  { path = "tokio::process::Command::spawn", reason = "use the PV supervisor for runtimes and keep short-lived children with their owner until reaped" },
   { path = "std::env::current_dir", reason = "use PV environment/path helpers so Project resolution is testable" },
   { path = "std::env::current_exe", reason = "use PV environment/path helpers so binary resolution is centralized" },
   { path = "std::env::remove_var", reason = "use PV environment helpers so mutation is explicit and testable" },

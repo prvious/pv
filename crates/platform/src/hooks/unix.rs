@@ -12,12 +12,12 @@ use nix::libc;
 use nix::unistd::{Uid, User};
 use rustix::fs::{Mode, OFlags, open};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader, copy, sink};
-use tokio::process::Child;
+use tokio::process::{Child, Command};
 use tokio::sync::watch;
 
 use super::{HookCommandContext, HookEnvironment, HookError, HookOutput, composer_env_overlay};
+use crate::CommandGroup;
 use crate::clock::{self, Deadline, Limit};
-use crate::{CommandGroup, GroupCommand};
 
 /// How long a login shell gets to print its environment before PV stops it.
 pub const CAPTURE_TIMEOUT: Limit = Limit::new("hook environment capture", Duration::from_secs(10));
@@ -48,7 +48,7 @@ pub async fn capture_environment(
     if *shutdown.borrow() {
         return Err(HookError::Interrupted);
     }
-    let mut command = GroupCommand::new(shell);
+    let mut command = Command::new(shell);
     command
         .args(["-i", "-l", "-c", CAPTURE_SCRIPT])
         .current_dir(home)
@@ -114,7 +114,7 @@ pub async fn capture_environment(
     finish_cleanup(result, cleanup, *shutdown.borrow())
 }
 
-fn detach_controlling_terminal(command: &mut GroupCommand) {
+fn detach_controlling_terminal(command: &mut Command) {
     // SAFETY: This child-only callback uses only open/ioctl/close and errno access, without
     // allocation or locks. The child is not its session leader, so TIOCNOTTY detaches only it
     // from the inherited terminal; the descriptor remains owned until the ioctl finishes.
@@ -243,7 +243,7 @@ pub async fn run_commands(
             return Err(HookError::Interrupted);
         }
         let announcement = format!("Running {phase}: {script}");
-        let mut command = GroupCommand::new("/bin/sh");
+        let mut command = Command::new("/bin/sh");
         command
             .args(["-c", script])
             .current_dir(context.project_path)
@@ -318,7 +318,7 @@ struct HookProcess {
 }
 
 impl HookProcess {
-    fn spawn(command: &mut GroupCommand) -> io::Result<Self> {
+    fn spawn(command: &mut Command) -> io::Result<Self> {
         detach_controlling_terminal(command);
         let group = CommandGroup::start()?;
         let child = group.spawn(command)?;
@@ -366,7 +366,7 @@ mod tests {
     use crate::clock::real;
 
     #[cfg(target_os = "macos")]
-    use super::{GroupCommand, HookProcess};
+    use super::{Command, HookProcess};
     use super::{HookError, finish_cleanup, parse_environment};
 
     #[test]
@@ -412,7 +412,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn hook_cleanup_kills_a_direct_child_that_left_the_group() -> anyhow::Result<()> {
-        let mut command = GroupCommand::new("python3");
+        let mut command = Command::new("python3");
         command
             .args([
                 "-c",

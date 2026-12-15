@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::process::CommandExt as _;
 use std::pin::pin;
+use std::process::Command;
 use std::time::Duration;
 
 use crate::host::{pid_of, process_is_alive};
@@ -22,7 +23,7 @@ use daemon::{
 use futures_util::poll;
 use insta::{Settings, assert_snapshot};
 use platform::clock;
-use pv_fake::{Event, EventKind, FakeSettings, InstalledFake, Persona, Scenario};
+use pv_fake::{ChildGuard, Event, EventKind, FakeSettings, InstalledFake, Persona, Scenario};
 use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::process::{Signal, kill_process, kill_process_group};
 use sqlx::{Connection, PgConnection};
@@ -30,12 +31,6 @@ use state::testing::test_home;
 use state::{MonitorReservation, PvPaths, StateError};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "monitor tests spawn unrelated processes to prove what monitors never touch"
-)]
-type TestCommand = std::process::Command;
 
 const SUBJECT: &str = "gateway";
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -513,12 +508,7 @@ async fn recovery_refuses_a_live_monitor_and_stops_a_killed_monitors_runtime() -
 #[tokio::test]
 async fn recovery_never_signals_a_changed_foreign_or_previous_boot_runtime() -> Result<()> {
     let harness = Harness::new()?;
-    let mut bystander = ChildGuard(
-        TestCommand::new("/bin/sleep")
-            .arg("30")
-            .process_group(0)
-            .spawn()?,
-    );
+    let mut bystander = ChildGuard::spawn(Command::new("/bin/sleep").arg("30").process_group(0))?;
     let pid = bystander.0.id();
     let birth = platform::inspect_process_start_identity(pid)?
         .ok_or_else(|| anyhow!("bystander {pid} has no identity"))?;
@@ -599,7 +589,7 @@ async fn concurrent_spawns_never_inherit_the_reservation() -> Result<()> {
     let (started, bystander) = tokio::join!(harness.start(start), async {
         harness.reached(MonitorPause::BeforePublication).await?;
         // Spawned while the controller holds the reservation and the monitor's startup is open.
-        let bystander = ChildGuard(TestCommand::new("/bin/sleep").arg("30").spawn()?);
+        let bystander = ChildGuard::spawn(Command::new("/bin/sleep").arg("30"))?;
         harness.resume(MonitorPause::BeforePublication)?;
         anyhow::Ok(bystander)
     });
@@ -1043,13 +1033,4 @@ fn kill(pid: u32, signal: Signal) -> Result<()> {
     kill_process(pid_of(pid)?, signal)?;
 
     Ok(())
-}
-
-struct ChildGuard(std::process::Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _kill_result = self.0.kill();
-        let _wait_result = self.0.wait();
-    }
 }

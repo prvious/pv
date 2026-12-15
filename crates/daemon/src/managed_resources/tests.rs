@@ -6,6 +6,7 @@ use crate::test_host::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::net::TcpListener;
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -3213,14 +3214,8 @@ fn runtime_files_exist(
     })
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "the restart test needs a pipe with no writer to stall the config check"
-)]
 fn make_fifo(path: &Utf8Path) -> Result<()> {
-    let status = std::process::Command::new("/usr/bin/mkfifo")
-        .arg(path)
-        .status()?;
+    let status = Command::new("/usr/bin/mkfifo").arg(path).status()?;
     if !status.success() {
         bail!("mkfifo failed for {path}: {status}");
     }

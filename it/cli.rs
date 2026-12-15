@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(target_os = "macos")]
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixListener;
-use std::process::{Child, Output, Stdio};
+use std::process::{Child, Command as StdCommand, Output, Stdio};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -23,7 +23,7 @@ use daemon::gateway::{build_runtime_plan, worker_process_spec};
 use daemon::{MonitorCleanup, MonitorExit, MonitorStart, MonitorStop, StopSignal};
 use insta::assert_debug_snapshot;
 use platform::clock::{self, real};
-use pv_fake::{laravel_project, register_worktree, write_fixture};
+use pv_fake::{ChildGuard, laravel_project, register_worktree, write_fixture};
 use serde_json::{Value, json};
 use state::MonitorReservation;
 #[cfg(target_os = "macos")]
@@ -490,23 +490,22 @@ fn project_link_records_ctrl_c_during_prepare_and_reconciliation_retries() -> Re
         } else {
             None
         };
-        let mut child = HookCliProcess(
-            HookTestCommand::new(env!("CARGO_BIN_EXE_pv"))
+        let mut child = ChildGuard::spawn(
+            StdCommand::new(env!("CARGO_BIN_EXE_pv"))
                 .arg("link")
                 .env("HOME", &home)
                 .env_remove("NO_COLOR")
                 .current_dir(&project)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()?,
-        );
+                .stderr(Stdio::piped()),
+        )?;
         wait_for_hook_fixture(&project.join("ready"))?;
-        let signal = HookTestCommand::new("/bin/kill")
+        let signal = StdCommand::new("/bin/kill")
             .args(["-INT", &child.0.id().to_string()])
             .status()?;
         anyhow::ensure!(signal.success(), "could not interrupt owned CLI child");
-        let output = child.output()?;
+        let output = interrupted_output(&mut child.0)?;
         if let Some((stop, server)) = retry_server {
             stop.store(true, Ordering::SeqCst);
             server
@@ -521,50 +520,32 @@ fn project_link_records_ctrl_c_during_prepare_and_reconciliation_retries() -> Re
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "hook CLI integration tests own and interrupt a directly spawned child"
-)]
-type HookTestCommand = std::process::Command;
-
-struct HookCliProcess(Child);
-
-impl HookCliProcess {
-    fn output(&mut self) -> Result<CommandOutput> {
-        let deadline = real::now() + Duration::from_secs(10);
-        let status = loop {
-            if let Some(status) = self.0.try_wait()? {
-                break status;
-            }
-            anyhow::ensure!(
-                real::now() < deadline,
-                "owned CLI did not stop after Ctrl-C"
-            );
-            clock::poll_blocking(Duration::from_millis(10));
-        };
-        let mut stdout = String::new();
-        let mut stderr = String::new();
-        if let Some(mut pipe) = self.0.stdout.take() {
-            pipe.read_to_string(&mut stdout)?;
+fn interrupted_output(child: &mut Child) -> Result<CommandOutput> {
+    let deadline = real::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
         }
-        if let Some(mut pipe) = self.0.stderr.take() {
-            pipe.read_to_string(&mut stderr)?;
-        }
-        Ok(CommandOutput {
-            code: status.code(),
-            stdout,
-            stderr,
-        })
+        anyhow::ensure!(
+            real::now() < deadline,
+            "owned CLI did not stop after Ctrl-C"
+        );
+        clock::poll_blocking(Duration::from_millis(10));
+    };
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        pipe.read_to_string(&mut stdout)?;
     }
-}
-
-impl Drop for HookCliProcess {
-    fn drop(&mut self) {
-        let _kill_result = self.0.kill();
-        let _wait_result = self.0.wait();
+    if let Some(mut pipe) = child.stderr.take() {
+        pipe.read_to_string(&mut stderr)?;
     }
+    Ok(CommandOutput {
+        code: status.code(),
+        stdout,
+        stderr,
+    })
 }
-
 fn wait_for_hook_fixture(path: &Utf8Path) -> Result<()> {
     let deadline = real::now() + Duration::from_secs(10);
     while !state::fs::path_entry_exists(path)? {

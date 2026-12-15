@@ -234,7 +234,12 @@ Clippy reports warnings in local runs by default. CI passes `-D warnings` to mak
 
 The root `clippy.toml` restricts raw filesystem methods, process spawning, environment access, timers (see [Time in Tests](#time-in-tests)), and unsafe zero-initialization. The workspace also checks direct printing and `dbg!` in production and requires `SAFETY` comments for unsafe blocks. Tests may print and use `dbg!`.
 
-Use PV helpers instead, so permissions, atomic writes, injected test homes, process ownership checks, structured output, and diagnostics stay consistent.
+Use PV helpers for permissions, atomic writes, injected test homes, structured output, and diagnostics.
+
+Any runtime that outlives the command that starts it goes through the supervisor.
+One-shot commands can use `Command::status` or `Command::output`. Clippy checks
+`Command::spawn` so the code that owns a child also accounts for its cleanup.
+Tests that need to control a direct child use `pv_fake::ChildGuard::spawn`.
 
 The Cargo workspace enables these lints through `[workspace.lints.clippy]`. Every workspace package should opt in with `[lints] workspace = true`.
 
