@@ -1,4 +1,5 @@
 pub mod allocation;
+pub mod app_update;
 pub mod cache;
 pub mod command;
 pub mod download;

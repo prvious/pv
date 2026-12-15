@@ -6,7 +6,7 @@ use data_encoding::HEXLOWER;
 use insta::{assert_debug_snapshot, assert_snapshot};
 use pv_release::ReleaseError;
 use pv_release::publication::{PublicationRequest, prepare_publication};
-use resources::{ArtifactManifest, ArtifactPlatform};
+use resources::{ArtifactManifest, ArtifactPlatform, TargetPlatform};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::iter;
@@ -100,8 +100,8 @@ default_track = "8.2"
         versioned_manifest_key: "manifests/runs/123456789/manifest.json".to_string(),
         stable_manifest_key: "manifest.json".to_string(),
         required_native_platforms: vec![
-            ArtifactPlatform::DarwinArm64,
-            ArtifactPlatform::DarwinAmd64,
+            ArtifactPlatform::Native(TargetPlatform::DarwinArm64),
+            ArtifactPlatform::Native(TargetPlatform::DarwinAmd64),
         ],
     })?;
 
@@ -312,7 +312,7 @@ fn publication_stage_allows_configured_native_platform_subset() -> Result<()> {
     prepare_publication(&fixture.request_with_required_native_platforms(
         "manifests/runs/123456789/manifest.json",
         "manifest.json",
-        vec![ArtifactPlatform::DarwinArm64],
+        vec![ArtifactPlatform::Native(TargetPlatform::DarwinArm64)],
     ))?;
 
     let stable_manifest = fs_err::read_to_string(fixture.stage().join("manifest.json"))?;
@@ -368,8 +368,8 @@ default_track = "8.2"
         versioned_manifest_key: "manifests/runs/123456789/manifest.json".to_string(),
         stable_manifest_key: "manifest.json".to_string(),
         required_native_platforms: vec![
-            ArtifactPlatform::DarwinArm64,
-            ArtifactPlatform::DarwinAmd64,
+            ArtifactPlatform::Native(TargetPlatform::DarwinArm64),
+            ArtifactPlatform::Native(TargetPlatform::DarwinAmd64),
         ],
     }))?;
 
@@ -567,7 +567,10 @@ default_track = "8.2"
         self.request_with_required_native_platforms(
             versioned_manifest_key,
             stable_manifest_key,
-            vec![ArtifactPlatform::DarwinArm64, ArtifactPlatform::DarwinAmd64],
+            vec![
+                ArtifactPlatform::Native(TargetPlatform::DarwinArm64),
+                ArtifactPlatform::Native(TargetPlatform::DarwinAmd64),
+            ],
         )
     }
 

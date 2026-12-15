@@ -1,15 +1,14 @@
-#![cfg(test)]
-
 use anyhow::Result;
 use insta::{Settings, assert_debug_snapshot};
-use self_update::{AppUpdateManifest, AppUpdateManifestError, AppUpdatePlatform, AppUpdateVersion};
+use resources::TargetPlatform;
+use resources::app_update::{AppUpdateManifest, AppUpdateManifestError, parse_version};
 
 #[test]
 fn app_update_manifest_parses_stable_release_and_selects_platform() -> Result<()> {
     let manifest = AppUpdateManifest::parse(VALID_MANIFEST)?;
-    let selected = manifest.select_platform(AppUpdatePlatform::DarwinArm64)?;
+    let selected = manifest.select_platform(TargetPlatform::DarwinArm64)?;
 
-    assert_eq!(selected.platform(), AppUpdatePlatform::DarwinArm64);
+    assert_eq!(selected.platform(), TargetPlatform::DarwinArm64);
     assert_debug_snapshot!(manifest);
 
     Ok(())
@@ -19,7 +18,7 @@ fn app_update_manifest_parses_stable_release_and_selects_platform() -> Result<()
 fn app_update_manifest_selects_linux_platforms() -> Result<()> {
     let manifest = AppUpdateManifest::parse(&VALID_MANIFEST.replace("darwin", "linux"))?;
 
-    for platform in [AppUpdatePlatform::LinuxArm64, AppUpdatePlatform::LinuxAmd64] {
+    for platform in [TargetPlatform::LinuxArm64, TargetPlatform::LinuxAmd64] {
         assert_eq!(manifest.select_platform(platform)?.platform(), platform);
     }
 
@@ -151,7 +150,7 @@ fn app_manifest_reader_skips_metadata_that_publication_rejects() -> Result<()> {
     let mut warnings = Vec::new();
     for json in cases {
         let manifest = AppUpdateManifest::parse(&json)?;
-        manifest.select_platform(AppUpdatePlatform::DarwinArm64)?;
+        manifest.select_platform(TargetPlatform::DarwinArm64)?;
         assert!(matches!(
             AppUpdateManifest::parse_strict(&json),
             Err(AppUpdateManifestError::InvalidManifest { .. })
@@ -183,7 +182,7 @@ fn app_update_manifest_selection_reports_missing_platform() -> Result<()> {
         "",
     );
     let manifest = AppUpdateManifest::parse(&arm64_only)?;
-    let error = select_platform_error(&manifest, AppUpdatePlatform::DarwinAmd64)?;
+    let error = select_platform_error(&manifest, TargetPlatform::DarwinAmd64)?;
 
     assert_debug_snapshot!(error);
 
@@ -193,10 +192,10 @@ fn app_update_manifest_selection_reports_missing_platform() -> Result<()> {
 #[test]
 fn app_update_versions_reject_path_unsafe_values() {
     for value in ["", ".", "..", "../0.2.0", "0.2.0/pv", "0.2.0\\pv"] {
-        assert!(AppUpdateVersion::parse(value).is_err());
+        assert!(parse_version(value).is_err());
     }
 
-    assert!(AppUpdateVersion::parse("0.2.0").is_ok());
+    assert!(parse_version("0.2.0").is_ok());
 }
 
 fn parse_manifest_error(json: &str) -> Result<AppUpdateManifestError> {
@@ -208,7 +207,7 @@ fn parse_manifest_error(json: &str) -> Result<AppUpdateManifestError> {
 
 fn select_platform_error(
     manifest: &AppUpdateManifest,
-    platform: AppUpdatePlatform,
+    platform: TargetPlatform,
 ) -> Result<AppUpdateManifestError> {
     match manifest.select_platform(platform) {
         Ok(asset) => anyhow::bail!("asset selected successfully: {asset:#?}"),

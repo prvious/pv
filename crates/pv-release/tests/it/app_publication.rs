@@ -4,7 +4,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use data_encoding::HEXLOWER;
 use insta::{assert_debug_snapshot, assert_snapshot};
-use self_update::AppUpdateManifest;
+use resources::app_update::AppUpdateManifest;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::process::Output;

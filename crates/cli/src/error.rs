@@ -288,7 +288,7 @@ pub(crate) enum ExecuteError {
     ManagedResourceCommand(#[from] resources::ManagedResourceCommandError),
 
     #[error(transparent)]
-    SelfUpdate(#[from] self_update::AppUpdateManifestError),
+    SelfUpdate(#[from] resources::app_update::AppUpdateManifestError),
 
     #[error("file watcher error: {0}")]
     Watch(#[from] notify::Error),

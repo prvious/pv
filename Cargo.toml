@@ -17,7 +17,6 @@ members = [
     "crates/pv-fs",
     "crates/pv-release",
     "crates/resources",
-    "crates/self-update",
     "crates/state",
 ]
 resolver = "3"

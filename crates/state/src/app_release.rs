@@ -133,49 +133,26 @@ impl AppReleaseInstall {
     }
 }
 
-fn validate_app_release_version(version: &str) -> Result<(), StateError> {
-    if version.contains('/') || version.contains('\\') {
-        return invalid_version(version);
-    }
-
+/// The same three numeric components identify a release on disk and in both manifests.
+pub fn version_components(version: &str) -> Option<[u64; 3]> {
     let mut parts = version.split('.');
-    let Some(major) = parts.next() else {
-        return invalid_version(version);
-    };
-    let Some(minor) = parts.next() else {
-        return invalid_version(version);
-    };
-    let Some(patch) = parts.next() else {
-        return invalid_version(version);
-    };
-    if parts.next().is_some() {
-        return invalid_version(version);
+    let mut numbers = [0; 3];
+    for number in &mut numbers {
+        let part = parts.next()?;
+        if part.len() > 1 && part.starts_with('0') {
+            return None;
+        }
+        *number = part.parse().ok()?;
     }
-
-    parse_version_component(major, version)?;
-    parse_version_component(minor, version)?;
-    parse_version_component(patch, version)?;
-
-    Ok(())
+    parts.next().is_none().then_some(numbers)
 }
 
-fn parse_version_component(component: &str, version: &str) -> Result<(), StateError> {
-    if component.is_empty() || component.len() > 1 && component.starts_with('0') {
-        return invalid_version(version);
-    }
-
-    component
-        .parse::<u64>()
-        .map(|_component| ())
-        .map_err(|_error| StateError::InvalidAppReleaseVersion {
-            version: version.to_string(),
+fn validate_app_release_version(version: &str) -> Result<(), StateError> {
+    version_components(version)
+        .map(drop)
+        .ok_or_else(|| StateError::InvalidAppReleaseVersion {
+            version: version.to_owned(),
         })
-}
-
-fn invalid_version<T>(version: &str) -> Result<T, StateError> {
-    Err(StateError::InvalidAppReleaseVersion {
-        version: version.to_string(),
-    })
 }
 
 fn invalid_pointer(path: &Utf8Path, target: &str) -> StateError {

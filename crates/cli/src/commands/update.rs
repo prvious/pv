@@ -8,10 +8,10 @@ use platform::{DaemonRegistrationConfig, DaemonRegistrationFileState};
 use protocol::{
     ManagedResourceUpdateCheckTrack, ManagedResourceUpdateStatus as ResourceUpdateStatus,
 };
-use self_update::{
-    AppUpdateAsset, AppUpdateManifest, AppUpdatePlatform, AppUpdateVersion,
-    PrivilegedHelperUpdateAsset,
+use resources::app_update::{
+    self, AppUpdateAsset, AppUpdateManifest, AppUpdateManifestError, PrivilegedHelperUpdateAsset,
 };
+use resources::{PvVersion, TargetPlatform};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use state::{PvPaths, StateError};
@@ -73,7 +73,7 @@ pub(crate) fn run_managed_resource_continuation(
     streams.out.flow_resume(UPDATE_TITLE);
     let paths = pv_paths(environment)?;
     let layout = state::AppReleaseLayout::new(paths.clone());
-    let current_version = AppUpdateVersion::current()?;
+    let current_version = app_update::current_version()?;
     validate_active_release(&layout, &current_version)?;
     // The previous version normalized the registration against its own template. This version's
     // LaunchAgent declares the Gateway's sockets, which launchd opens only when it loads it.
@@ -162,7 +162,7 @@ fn write_managed_resource_update_summary(
 
 fn validate_active_release(
     layout: &state::AppReleaseLayout,
-    current_version: &AppUpdateVersion,
+    current_version: &PvVersion,
 ) -> Result<String, ExecuteError> {
     let active_version =
         layout
@@ -220,6 +220,12 @@ fn normalize_daemon_registration(
         }
     };
     Ok(normalized)
+}
+
+fn app_platform(environment: &impl Environment) -> Result<TargetPlatform, AppUpdateManifestError> {
+    environment
+        .resolve_target_platform()
+        .map_err(|_| AppUpdateManifestError::UnsupportedCurrentPlatform)
 }
 
 fn fetch_app_update_manifest(
@@ -485,16 +491,13 @@ fn run_app_update_phase(
     state::fs::ensure_layout(&paths)?;
 
     let layout = state::AppReleaseLayout::new(paths.clone());
-    let current_version = AppUpdateVersion::current()?;
+    let current_version = app_update::current_version()?;
     let previous_version = validate_active_release(&layout, &current_version)?;
     let (daemon_registration_path, _rewritten) =
         normalize_daemon_registration(environment, &paths)?;
 
     let manifest = fetch_app_update_manifest(environment, stderr)?;
-    let platform = environment
-        .app_update_platform()
-        .map(Ok)
-        .unwrap_or_else(AppUpdatePlatform::current)?;
+    let platform = app_platform(environment)?;
     let asset = manifest.select_platform(platform)?;
     let _helper_lifecycle_lock = state::HelperLifecycleLock::acquire(&paths)?;
     let installed_helper = installed_helper_state(environment.privileged_helper_status())?;
@@ -951,8 +954,8 @@ enum HelperUpdatePlan {
 }
 
 fn app_update_plan(
-    current_app: &AppUpdateVersion,
-    target_app: &AppUpdateVersion,
+    current_app: &PvVersion,
+    target_app: &PvVersion,
     installed_helper: &InstalledHelperState,
     target_helper: &PrivilegedHelperUpdateAsset,
 ) -> Result<AppUpdatePlan, platform::PlatformError> {
@@ -1023,7 +1026,7 @@ fn installed_helper_state(
 
 fn prepare_helper_rollback(
     paths: &PvPaths,
-    current_version: &AppUpdateVersion,
+    current_version: &PvVersion,
     installed: &InstalledHelperState,
 ) -> Result<HelperRollbackPlan, ExecuteError> {
     let source = paths.app_release_helper(current_version.as_str());
@@ -1658,12 +1661,8 @@ fn app_update_status(
     stderr: &mut Output<'_>,
 ) -> Result<AppUpdateStatus, ExecuteError> {
     let manifest = fetch_app_update_manifest(environment, stderr)?;
-    let current_version = AppUpdateVersion::current()?;
-    let platform = match environment.app_update_platform() {
-        Some(platform) => Ok(platform),
-        None => AppUpdatePlatform::current(),
-    };
-    let platform = match platform {
+    let current_version = app_update::current_version()?;
+    let platform = match app_platform(environment) {
         Ok(platform) => platform,
         Err(error) => {
             return Ok(app_update_status_unavailable(
@@ -1759,7 +1758,7 @@ fn app_update_status(
 }
 
 fn app_update_status_unavailable(
-    current_version: &AppUpdateVersion,
+    current_version: &PvVersion,
     platform: String,
     reason: String,
 ) -> AppUpdateStatus {
@@ -1792,7 +1791,7 @@ fn privileged_helper_version_is_older(
     status: &platform::PrivilegedHelperStatus,
     target: &PrivilegedHelperUpdateAsset,
 ) -> bool {
-    AppUpdateVersion::parse(status.version.clone())
+    app_update::parse_version(&status.version)
         .map(|version| version < *target.version())
         .unwrap_or(true)
 }

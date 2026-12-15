@@ -2,6 +2,7 @@
 
 #![cfg(test)]
 
+mod app_update_manifest;
 mod artifact_cache_download;
 mod artifact_install;
 mod download;

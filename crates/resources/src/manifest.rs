@@ -111,8 +111,8 @@ struct RawTrack {
 }
 
 #[derive(Deserialize)]
-struct RawArtifactPlatform {
-    platform: String,
+pub(super) struct RawPlatform {
+    pub(super) platform: String,
 }
 
 #[derive(Deserialize)]
@@ -189,21 +189,29 @@ struct RawSourceInput {
     _source_sha256: Option<String>,
 }
 
-fn read_entry_header<T: DeserializeOwned>(entry: &RawValue) -> Result<T> {
-    serde_json::from_str(entry.get()).map_err(|error| ResourcesError::InvalidManifest {
-        reason: error.to_string(),
-    })
+pub(super) fn read_entry_header<T: DeserializeOwned>(entry: &RawValue) -> serde_json::Result<T> {
+    serde_json::from_str(entry.get())
 }
 
-fn read_json<T: DeserializeOwned>(json: &str, path: &str, warnings: &mut Vec<String>) -> Result<T> {
+pub(super) fn read_json<T: DeserializeOwned>(
+    json: &str,
+    path: &str,
+    warnings: &mut Vec<String>,
+) -> serde_json::Result<T> {
     let mut deserializer = serde_json::Deserializer::from_str(json);
-    serde_ignored::deserialize(&mut deserializer, |field| {
+    let value = serde_ignored::deserialize(&mut deserializer, |field| {
         warnings.push(format!("ignoring unknown field `{path}.{field}`"));
-    })
-    .and_then(|value| deserializer.end().map(|()| value))
-    .map_err(|error| ResourcesError::InvalidManifest {
-        reason: error.to_string(),
-    })
+    })?;
+    deserializer.end()?;
+    Ok(value)
+}
+
+impl From<serde_json::Error> for ResourcesError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::InvalidManifest {
+            reason: error.to_string(),
+        }
+    }
 }
 
 impl ArtifactManifest {
@@ -477,7 +485,7 @@ impl ManifestTrack {
         let mut blocked_artifacts = Vec::new();
         for (index, artifact) in raw.artifacts.into_iter().enumerate() {
             let path = format!("{path}.artifacts.{index}");
-            let RawArtifactPlatform { platform } = read_entry_header(&artifact)?;
+            let RawPlatform { platform } = read_entry_header(&artifact)?;
             let platform = match ArtifactPlatform::new(&platform) {
                 Ok(platform) => platform,
                 Err(ResourcesError::UnsupportedPlatform { platform }) => {
@@ -779,7 +787,7 @@ impl ManifestArtifact {
             metadata,
             upstream_version: raw.upstream_version,
             pv_build_revision: raw.pv_build_revision,
-            url: validate_artifact_url(raw.url)?,
+            url: download_url(raw.url).map_err(|url| ResourcesError::InvalidArtifactUrl { url })?,
             sha256: Sha256Digest::new(raw.sha256)?,
             size: raw.size,
             php_extensions,
@@ -851,30 +859,22 @@ fn resource_supports_php_extensions(resource: &ResourceName) -> bool {
     matches!(resource.as_str(), "php" | "frankenphp")
 }
 
-fn validate_artifact_url(url: String) -> Result<String> {
-    if url.contains('\\') {
-        return Err(ResourcesError::InvalidArtifactUrl { url });
+/// Preserve the original URL spelling, including its query, after validating the download path.
+pub(super) fn download_url(url: String) -> std::result::Result<String, String> {
+    if !url.contains('\\')
+        && let Ok(parsed) = Url::parse(&url)
+        && parsed.scheme() == "https"
+        && parsed.host_str().is_some()
+        && let Some(name) = parsed
+            .path_segments()
+            .and_then(|mut segments| segments.next_back())
+        && !matches!(name, "" | "." | "..")
+        && !name.contains('\\')
+    {
+        Ok(url)
+    } else {
+        Err(url)
     }
-
-    let parsed = match Url::parse(&url) {
-        Ok(parsed) => parsed,
-        Err(_error) => return Err(ResourcesError::InvalidArtifactUrl { url }),
-    };
-    if parsed.scheme() != "https" || parsed.host_str().is_none() {
-        return Err(ResourcesError::InvalidArtifactUrl { url });
-    }
-
-    let Some(file_name) = parsed
-        .path_segments()
-        .and_then(|mut segments| segments.next_back())
-    else {
-        return Err(ResourcesError::InvalidArtifactUrl { url });
-    };
-    if file_name.is_empty() || file_name == "." || file_name == ".." || file_name.contains('\\') {
-        return Err(ResourcesError::InvalidArtifactUrl { url });
-    }
-
-    Ok(url)
 }
 
 fn php_extension_from_raw(raw: RawManifestPhpExtension) -> Result<PhpExtensionModule> {

@@ -1,5 +1,5 @@
 use camino::{Utf8Path, Utf8PathBuf};
-use self_update::{AppUpdateVersion, Sha256Digest};
+use resources::app_update;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CliError, ExecuteError};
@@ -67,7 +67,7 @@ impl HelperReleaseMetadata {
     }
 
     fn validate(&self, path: &Utf8Path) -> Result<(), CliError> {
-        AppUpdateVersion::parse(self.version.clone()).map_err(|error| {
+        app_update::parse_version(&self.version).map_err(|error| {
             CliError::InvalidPrivilegedHelperReleaseMetadata {
                 path: path.to_string(),
                 reason: error.to_string(),
@@ -79,7 +79,7 @@ impl HelperReleaseMetadata {
                 reason: "protocol_version must be greater than zero".to_string(),
             });
         }
-        Sha256Digest::parse(self.sha256.clone()).map_err(|error| {
+        app_update::parse_sha256(&self.sha256).map_err(|error| {
             CliError::InvalidPrivilegedHelperReleaseMetadata {
                 path: path.to_string(),
                 reason: error.to_string(),

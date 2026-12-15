@@ -2,7 +2,8 @@ use crate::files::{
     copy_file, digest_and_size, ensure_immutable_target_absent, read_to_string, write,
 };
 use camino::{Utf8Path, Utf8PathBuf};
-use self_update::{AppUpdateManifest, AppUpdatePlatform, AppUpdateVersion};
+use resources::app_update::{self, AppUpdateManifest};
+use resources::{PvVersion, TargetPlatform};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -30,8 +31,8 @@ pub struct AppPublicationRequest {
     #[arg(long)]
     pub current_app_installer: Option<Utf8PathBuf>,
     /// Allow omitting a previously published platform. Repeat for each platform to drop.
-    #[arg(long = "drop-platform", value_name = "PLATFORM", value_parser = AppUpdatePlatform::parse)]
-    pub drop_platforms: Vec<AppUpdatePlatform>,
+    #[arg(long = "drop-platform", value_name = "PLATFORM", value_parser = app_update::parse_platform)]
+    pub drop_platforms: Vec<TargetPlatform>,
 }
 
 #[derive(Debug)]
@@ -228,13 +229,12 @@ fn validate_candidate_against_current(
         });
     };
 
-    let candidate_version =
-        AppUpdateVersion::parse(first_record.version().to_string()).map_err(|error| {
-            crate::ReleaseError::InvalidPublicationInput {
-                path: first_record.path().to_string(),
-                reason: format!("failed to parse candidate app version: {error}"),
-            }
-        })?;
+    let candidate_version = app_update::parse_version(first_record.version()).map_err(|error| {
+        crate::ReleaseError::InvalidPublicationInput {
+            path: first_record.path().to_string(),
+            reason: format!("failed to parse candidate app version: {error}"),
+        }
+    })?;
     let Some(current_version) =
         current_stable_app_version(current_app_manifest, current_app_installer)?
     else {
@@ -263,7 +263,7 @@ fn validate_candidate_against_current(
 fn validate_app_release_continuity(
     records: &[AppReleaseRecord],
     current_app_manifest: &Utf8Path,
-    drop_platforms: &[AppUpdatePlatform],
+    drop_platforms: &[TargetPlatform],
 ) -> crate::Result<()> {
     let current_json = read_to_string(current_app_manifest)?;
     let current_manifest = AppUpdateManifest::parse_strict(&current_json).map_err(|error| {
@@ -290,7 +290,7 @@ fn validate_app_release_continuity(
     let missing_platforms = dropped_platforms
         .into_iter()
         .filter(|platform| !drop_platforms.contains(platform))
-        .map(AppUpdatePlatform::as_str)
+        .map(TargetPlatform::as_str)
         .collect::<Vec<_>>();
     if !missing_platforms.is_empty() {
         return Err(crate::ReleaseError::InvalidPublicationInput {
@@ -311,12 +311,10 @@ fn validate_app_release_continuity(
             continue;
         };
         let current_helper = current_asset.helper();
-        let candidate_helper_version =
-            AppUpdateVersion::parse(record.helper().version().to_string()).map_err(|error| {
-                crate::ReleaseError::InvalidPublicationInput {
-                    path: record.path().to_string(),
-                    reason: format!("failed to parse candidate helper version: {error}"),
-                }
+        let candidate_helper_version = app_update::parse_version(record.helper().version())
+            .map_err(|error| crate::ReleaseError::InvalidPublicationInput {
+                path: record.path().to_string(),
+                reason: format!("failed to parse candidate helper version: {error}"),
             })?;
         if candidate_helper_version < *current_helper.version() {
             return Err(crate::ReleaseError::InvalidPublicationInput {
@@ -386,12 +384,10 @@ fn validate_equal_version_helper_update(
             });
         }
         let current_helper = current_asset.helper();
-        let candidate_helper_version =
-            AppUpdateVersion::parse(record.helper().version().to_string()).map_err(|error| {
-                crate::ReleaseError::InvalidPublicationInput {
-                    path: record.path().to_string(),
-                    reason: format!("failed to parse candidate helper version: {error}"),
-                }
+        let candidate_helper_version = app_update::parse_version(record.helper().version())
+            .map_err(|error| crate::ReleaseError::InvalidPublicationInput {
+                path: record.path().to_string(),
+                reason: format!("failed to parse candidate helper version: {error}"),
             })?;
         if record.helper().protocol_version() != current_helper.protocol_version() {
             return Err(crate::ReleaseError::InvalidPublicationInput {
@@ -414,7 +410,7 @@ fn validate_equal_version_helper_update(
 }
 
 struct CurrentStableAppVersion {
-    version: AppUpdateVersion,
+    version: PvVersion,
     source: &'static str,
 }
 
@@ -438,7 +434,7 @@ fn current_stable_app_version(
 
 fn record_current_stable_app_version(
     current_version: &mut Option<CurrentStableAppVersion>,
-    version: AppUpdateVersion,
+    version: PvVersion,
     source: &'static str,
 ) {
     let should_replace = current_version
@@ -452,7 +448,7 @@ fn record_current_stable_app_version(
 
 fn current_stable_app_manifest_version(
     current_app_manifest: &Utf8Path,
-) -> crate::Result<AppUpdateVersion> {
+) -> crate::Result<PvVersion> {
     let current_json = read_to_string(current_app_manifest)?;
     let current_manifest = AppUpdateManifest::parse_strict(&current_json).map_err(|error| {
         crate::ReleaseError::InvalidPublicationInput {
@@ -466,7 +462,7 @@ fn current_stable_app_manifest_version(
 
 fn current_stable_app_installer_version(
     current_app_installer: &Utf8Path,
-) -> crate::Result<AppUpdateVersion> {
+) -> crate::Result<PvVersion> {
     let installer = read_to_string(current_app_installer)?;
     let Some(version) = installer.lines().find_map(installer_version_line) else {
         return Err(crate::ReleaseError::InvalidPublicationInput {
@@ -475,7 +471,7 @@ fn current_stable_app_installer_version(
         });
     };
 
-    AppUpdateVersion::parse(version.to_string()).map_err(|error| {
+    app_update::parse_version(version).map_err(|error| {
         crate::ReleaseError::InvalidPublicationInput {
             path: current_app_installer.to_string(),
             reason: format!("failed to parse current stable installer version: {error}"),

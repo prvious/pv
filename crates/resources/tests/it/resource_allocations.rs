@@ -92,11 +92,9 @@ fn unsupported_resource_allocations_report_canonical_resource_names() -> Result<
 fn concrete_track_names_reject_latest_and_missing_tracks() -> Result<()> {
     let mysql = ResourceName::new("mysql")?;
     let concrete = ConcreteTrackName::required(&mysql, Some("8.0"))?;
-    let track = concrete.clone().into_track_name();
 
     assert_eq!(concrete.as_str(), "8.0");
     assert_eq!(concrete.track_name().as_str(), "8.0");
-    assert_eq!(track.as_str(), "8.0");
 
     let errors = vec![
         concrete_track_error(ConcreteTrackName::new("latest"))?,

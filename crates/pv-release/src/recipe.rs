@@ -2,7 +2,7 @@ use crate::validation::{relative_path_is_valid, validate_https_url};
 use camino::{Utf8Path, Utf8PathBuf};
 use resources::{
     ArtifactPlatform, BUILT_IN_PHP_EXTENSIONS, PvVersion, ResourceName, ResourcesError,
-    Sha256Digest, TrackName,
+    Sha256Digest, TargetPlatform, TrackName,
 };
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -661,7 +661,7 @@ impl RecipeArtifact<'_> {
             // Microsoft's ODBC driver hangs with the OpenSSL statically linked into PHP on Linux.
             let linux = matches!(
                 self.platform,
-                ArtifactPlatform::LinuxAmd64 | ArtifactPlatform::LinuxArm64
+                ArtifactPlatform::Native(TargetPlatform::LinuxAmd64 | TargetPlatform::LinuxArm64)
             );
             let optional_extensions = settings
                 .optional_extensions

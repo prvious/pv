@@ -494,8 +494,14 @@ fn manifest_allows_same_version_exact_artifacts_for_different_targets() -> Resul
     let arm64 = manifest.select_latest(&resource, &track, TargetPlatform::new("darwin-arm64")?)?;
     let amd64 = manifest.select_latest(&resource, &track, TargetPlatform::new("darwin-amd64")?)?;
 
-    assert_eq!(arm64.artifact().platform(), ArtifactPlatform::DarwinArm64);
-    assert_eq!(amd64.artifact().platform(), ArtifactPlatform::DarwinAmd64);
+    assert_eq!(
+        arm64.artifact().platform(),
+        ArtifactPlatform::Native(TargetPlatform::DarwinArm64)
+    );
+    assert_eq!(
+        amd64.artifact().platform(),
+        ArtifactPlatform::Native(TargetPlatform::DarwinAmd64)
+    );
 
     Ok(())
 }

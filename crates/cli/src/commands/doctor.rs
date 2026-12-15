@@ -4,7 +4,7 @@ use platform::{
     CaFileState, DAEMON_REGISTRATION_NAME, DaemonRegistrationFileState, ResolverConfig,
     ResolverFileState, TrustDomainState,
 };
-use self_update::AppUpdateVersion;
+use resources::app_update;
 use serde::Serialize;
 use state::{
     Database, JobDiagnosticSubject, PvPaths, RuntimeObservedStatus, RuntimeSubject,
@@ -237,7 +237,7 @@ impl DoctorReport {
 }
 
 fn privileged_helper_check(environment: &impl Environment, paths: &PvPaths) -> DoctorCheck {
-    let version = match AppUpdateVersion::current() {
+    let version = match app_update::current_version() {
         Ok(version) => version,
         Err(error) => {
             return DoctorCheck::fail(

@@ -3,17 +3,35 @@ use std::fmt;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ResourceName(String);
+macro_rules! identity {
+    ($name:ident, $kind:literal) => {
+        #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub struct $name(String);
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct TrackName(String);
+        impl $name {
+            pub fn new(value: impl Into<String>) -> Result<Self> {
+                validate_identity($kind, value.into()).map(Self)
+            }
+
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str(self.as_str())
+            }
+        }
+    };
+}
+
+identity!(ResourceName, "resource name");
+identity!(TrackName, "track");
+identity!(ArtifactVersion, "artifact version");
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ConcreteTrackName(TrackName);
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ArtifactVersion(String);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Sha256Digest(String);
@@ -33,26 +51,6 @@ pub struct PvVersion {
 pub enum TrackSelector {
     Latest,
     Track(TrackName),
-}
-
-impl ResourceName {
-    pub fn new(value: impl Into<String>) -> Result<Self> {
-        validate_identity("resource name", value.into()).map(Self)
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TrackName {
-    pub fn new(value: impl Into<String>) -> Result<Self> {
-        validate_identity("track", value.into()).map(Self)
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
 impl ConcreteTrackName {
@@ -82,10 +80,6 @@ impl ConcreteTrackName {
     pub fn track_name(&self) -> &TrackName {
         &self.0
     }
-
-    pub fn into_track_name(self) -> TrackName {
-        self.0
-    }
 }
 
 impl TrackSelector {
@@ -102,16 +96,6 @@ impl TrackSelector {
 
     pub fn is_reserved_alias(value: &str) -> bool {
         value == Self::LATEST_ALIAS
-    }
-}
-
-impl ArtifactVersion {
-    pub fn new(value: impl Into<String>) -> Result<Self> {
-        validate_identity("artifact version", value.into()).map(Self)
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
     }
 }
 
@@ -152,25 +136,12 @@ impl PvVersion {
 
     pub fn parse(value: impl Into<String>) -> Result<Self> {
         let value = value.into();
-        let mut parts = value.split('.');
-
-        let Some(major) = parts.next() else {
-            return invalid_version(value);
+        let Some([major, minor, patch]) = state::version_components(&value) else {
+            return Err(ResourcesError::InvalidIdentity {
+                kind: "PV version",
+                value,
+            });
         };
-        let Some(minor) = parts.next() else {
-            return invalid_version(value);
-        };
-        let Some(patch) = parts.next() else {
-            return invalid_version(value);
-        };
-
-        if parts.next().is_some() {
-            return invalid_version(value);
-        }
-
-        let major = parse_version_component(major, &value)?;
-        let minor = parse_version_component(minor, &value)?;
-        let patch = parse_version_component(patch, &value)?;
 
         Ok(Self {
             major,
@@ -185,25 +156,7 @@ impl PvVersion {
     }
 }
 
-impl fmt::Display for ResourceName {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-impl fmt::Display for TrackName {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
 impl fmt::Display for ConcreteTrackName {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-impl fmt::Display for ArtifactVersion {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
     }
@@ -228,24 +181,4 @@ fn validate_identity(kind: &'static str, value: String) -> Result<String> {
     } else {
         Err(ResourcesError::InvalidIdentity { kind, value })
     }
-}
-
-fn invalid_version<T>(value: String) -> Result<T> {
-    Err(ResourcesError::InvalidIdentity {
-        kind: "PV version",
-        value,
-    })
-}
-
-fn parse_version_component(component: &str, raw: &str) -> Result<u64> {
-    if component.is_empty() || component.len() > 1 && component.starts_with('0') {
-        return invalid_version(raw.to_string());
-    }
-
-    component
-        .parse::<u64>()
-        .map_err(|_| ResourcesError::InvalidIdentity {
-            kind: "PV version",
-            value: raw.to_string(),
-        })
 }

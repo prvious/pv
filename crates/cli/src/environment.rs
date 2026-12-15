@@ -258,10 +258,6 @@ pub trait Environment {
         None
     }
 
-    fn app_update_platform(&self) -> Option<self_update::AppUpdatePlatform> {
-        None
-    }
-
     fn resource_http_client(&self) -> Option<&dyn resources::ResourceHttpClient> {
         None
     }
@@ -285,7 +281,7 @@ pub(crate) fn artifact_manifest_url(environment: &impl Environment) -> String {
 pub(crate) fn app_update_manifest_url(environment: &impl Environment) -> String {
     environment
         .app_update_manifest_url()
-        .unwrap_or_else(|| self_update::default_app_update_manifest_url().to_string())
+        .unwrap_or_else(|| resources::app_update::default_app_update_manifest_url().to_string())
 }
 
 #[derive(Debug, Default)]

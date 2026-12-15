@@ -7,7 +7,7 @@ mod migrations;
 mod paths;
 mod update_lock;
 
-pub use app_release::{AppReleaseInstall, AppReleaseLayout};
+pub use app_release::{AppReleaseInstall, AppReleaseLayout, version_components};
 pub use database::{
     DNS_PREFERRED_PORT, Database, DatabaseInspection, DiscoveredProjectRecord, EnvContextValues,
     JobDiagnosticSubject, JobRecord, JobStatus, LinkDiscoveredProjectInput, LinkProjectInput,
