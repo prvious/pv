@@ -382,7 +382,7 @@ mod tests {
     use notify::event::{AccessKind, EventKind, Flag};
     use platform::clock::real;
     use pv_fake::file_events::wait_for_file_events_before_now;
-    use state::testing::project_input;
+    use state::testing::{execute, project_input};
     use state::{Database, PvPaths};
     use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::task::JoinHandle;
@@ -613,14 +613,11 @@ mod tests {
 
         // Discovery follows `git worktree move`, and the config changes before its job ends.
         let mut database = Database::open(&fixture.paths)?;
-        state::testing::transaction(&mut database, |transaction| {
-            transaction.execute(
-                "UPDATE projects SET path = ?1 WHERE id = ?2",
-                rusqlite::params![moved_path.as_str(), scope.trim_start_matches("project:")],
-            )?;
-
-            Ok(())
-        })?;
+        execute(
+            &mut database,
+            "UPDATE projects SET path = ?1 WHERE id = ?2",
+            rusqlite::params![moved_path.as_str(), scope.trim_start_matches("project:")],
+        )?;
         write(&moved_path.join("pv.yml"), "php: '8.4'\n")?;
         watcher.reload();
         let scopes = watcher

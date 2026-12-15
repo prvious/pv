@@ -683,17 +683,9 @@ fn ports_check(
     // holding the ports when that failure says others hold them. Otherwise the ports are PV's: the
     // daemon and a running or failed Gateway keep them.
     let ports_held_by_others = match database {
-        Some(database) => database
-            .runtime_observed_states()?
-            .into_iter()
-            .any(|observation| {
-                observation.subject == RuntimeSubject::Gateway
-                    && observation.status == RuntimeObservedStatus::Failed
-                    && observation
-                        .message
-                        .as_deref()
-                        .is_some_and(daemon::gateway_failure_is_port_conflict)
-            }),
+        Some(database) => RuntimeSubject::Gateway
+            .failure_message(&database.runtime_observed_states()?)
+            .is_some_and(daemon::gateway_failure_is_port_conflict),
         None => false,
     };
     if !ports_held_by_others {

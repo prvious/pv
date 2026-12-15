@@ -2185,10 +2185,11 @@ pub(crate) mod tests {
                 database.project_env_observed_state(&unrelated.id)?,
                 unrelated_before
             );
-            assert!(database.runtime_observed_states()?.iter().any(|observed| {
-                observed.subject == RuntimeSubject::resource("mailpit", MAILPIT_TEST_TRACK)
-                    && observed.status == RuntimeObservedStatus::Failed
-            }));
+            assert_eq!(
+                RuntimeSubject::resource("mailpit", MAILPIT_TEST_TRACK)
+                    .status_in(&database.runtime_observed_states()?),
+                Some(RuntimeObservedStatus::Failed)
+            );
             for project in &projects[..2] {
                 database.replace_project_managed_resources(&project.id, &[])?;
             }

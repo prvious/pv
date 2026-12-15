@@ -35,8 +35,8 @@ use resources::testing::manifest_with_resources;
 use resources::{PHP_TRACK_DEFAULT_INI, ResourcesError, php_track_defaults};
 use serde_json::json;
 use state::testing::{
-    project_input, relink_input, rendered_project, resource_only_input, test_database, test_home,
-    worktree_input,
+    execute, project_input, relink_input, rendered_project, resource_only_input, test_database,
+    test_home, worktree_input,
 };
 use state::{
     Database, JobDiagnosticSubject, JobStatus, LinkProjectInput, PortAssignment, PortOwner,
@@ -96,12 +96,7 @@ impl TestProjects {
     }
 
     fn status(&self, subject: RuntimeSubject) -> Result<Option<RuntimeObservedStatus>> {
-        Ok(self
-            .database
-            .runtime_observed_states()?
-            .into_iter()
-            .find(|record| record.subject == subject)
-            .map(|record| record.status))
+        Ok(subject.status_in(&self.database.runtime_observed_states()?))
     }
 
     fn link(
@@ -607,9 +602,7 @@ async fn php_restart_refuses_or_skips_a_pair_pending_removal() -> Result<()> {
             RuntimeSubject::php_worker("8.4"),
             RuntimeSubject::php_worker("8.4+redis"),
         ] {
-            assert!(runtime_states.iter().any(|state|
-                state.subject == subject && state.status == RuntimeObservedStatus::Running
-            ), "{runtime_states:?}");
+            assert_eq!(subject.status_in(&runtime_states), Some(RuntimeObservedStatus::Running), "{runtime_states:?}");
         }
         Ok(())
     })
@@ -1181,9 +1174,8 @@ async fn targeted_project_reconciliation_touches_only_old_and_new_workers() -> R
             RuntimeSubject::php_worker("8.4"),
             RuntimeSubject::php_worker("8.3"),
         ] {
-            let state = states
-                .iter()
-                .find(|state| state.subject == subject)
+            let state = subject
+                .observation_in(&states)
                 .context("missing runtime observation")?;
             assert_eq!(state.status, RuntimeObservedStatus::Running);
             assert_eq!(
@@ -1661,14 +1653,11 @@ async fn retired_worker_cleanup_removes_runtime_identity() -> Result<()> {
     assert!(process_is_alive(surviving_worker_pid)?);
     let retiring_worker_config_dir = paths.worker_config_dir("8.4");
 
-    state::testing::transaction(&mut projects.database, |transaction| {
-        transaction
-            .execute(
-                "DELETE FROM managed_resource_tracks WHERE resource_name = 'frankenphp' AND track = '8.4'",
-                [],
-            )
-            .map(|_deleted| ())
-    })?;
+    execute(
+        &mut projects.database,
+        "DELETE FROM managed_resource_tracks WHERE resource_name = 'frankenphp' AND track = '8.4'",
+        [],
+    )?;
     projects.database.unlink_project(&project.id)?;
 
     gateway.reconcile().await?;

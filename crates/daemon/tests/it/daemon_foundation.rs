@@ -718,9 +718,8 @@ async fn a_held_gateway_port_fails_the_gateway_and_still_starts_the_worker() -> 
         Ok(Database::open(&paths)?.runtime_observed_states()?)
     })
     .await?;
-    let gateway = states
-        .iter()
-        .find(|state| state.subject == RuntimeSubject::Gateway)
+    let gateway = RuntimeSubject::Gateway
+        .observation_in(&states)
         .context("the Gateway has no observed state")?;
 
     assert_eq!(gateway.status, RuntimeObservedStatus::Failed);
@@ -734,10 +733,10 @@ async fn a_held_gateway_port_fails_the_gateway_and_still_starts_the_worker() -> 
             .as_str()
         )
     );
-    assert!(states.iter().any(|state| {
-        state.subject == RuntimeSubject::php_worker("8.4")
-            && state.status == RuntimeObservedStatus::Running
-    }));
+    assert_eq!(
+        RuntimeSubject::php_worker("8.4").status_in(&states),
+        Some(RuntimeObservedStatus::Running)
+    );
 
     Ok(())
 }
@@ -1341,10 +1340,10 @@ async fn daemon_health_automatically_recovers_killed_worker_with_invalid_project
         assert_ne!(recovered_worker_pid, initial_worker_pid);
         assert_eq!(job.status, JobStatus::Failed);
         assert_eq!(state::fs::read_to_string(&config_path)?, "php: [\n");
-        assert!(runtime_states.iter().any(|state| {
-            state.subject == RuntimeSubject::php_worker("8.4")
-                && state.status == RuntimeObservedStatus::Running
-        }));
+        assert_eq!(
+            RuntimeSubject::php_worker("8.4").status_in(&runtime_states),
+            Some(RuntimeObservedStatus::Running)
+        );
 
         Ok(())
     })

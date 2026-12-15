@@ -12,6 +12,7 @@ use rusqlite::{
 };
 use serde::{Deserialize, Serialize};
 
+use self::ManagedResourceDesiredState::{Installed, Removed};
 use crate::identity::{self, MAX_DNS_LABEL_LENGTH, slugify};
 use crate::{PvPaths, Result, StateError, fs, migrations, timestamp};
 
@@ -324,8 +325,7 @@ impl ManagedResourceTrackRecord {
     }
 
     pub fn has_desired_artifact(&self) -> bool {
-        self.desired_state == ManagedResourceDesiredState::Installed
-            && self.current_artifact_path.is_some()
+        self.desired_state == Installed && self.current_artifact_path.is_some()
     }
 
     pub fn installed<'a>(tracks: &'a [Self], resource_name: &str, track: &str) -> Option<&'a Self> {
@@ -530,6 +530,10 @@ impl std::fmt::Display for ResourceTrack {
 }
 
 impl ResourceTrack {
+    fn key(&self) -> (&str, &str) {
+        (&self.resource_name, &self.track)
+    }
+
     pub fn new(resource_name: impl Into<String>, track: impl Into<String>) -> Self {
         Self {
             resource_name: resource_name.into(),
@@ -1013,15 +1017,12 @@ impl Database {
     ) -> Result<bool> {
         let failure_at = job.finished_at.as_deref().unwrap_or(&job.started_at);
         let healthy_runtime = |runtime: RuntimeSubject| {
-            runtime_states
-                .iter()
-                .find(|state| {
-                    state.subject == runtime
-                        && (state.status == RuntimeObservedStatus::Running
-                            || (runtime != RuntimeSubject::Gateway
-                                && state.status == RuntimeObservedStatus::Stopped))
-                })
-                .is_some_and(|state| state.observed_at.as_str() > failure_at)
+            runtime.observation_in(runtime_states).is_some_and(|state| {
+                state.observed_at.as_str() > failure_at
+                    && (state.status == RuntimeObservedStatus::Running
+                        || (runtime != RuntimeSubject::Gateway
+                            && state.status == RuntimeObservedStatus::Stopped))
+            })
         };
         Ok(match subject {
             JobDiagnosticSubject::GatewayRuntime => healthy_runtime(RuntimeSubject::Gateway),
@@ -1550,25 +1551,17 @@ impl Database {
         let mut removed = project_managed_resources_in_connection(&transaction, project_id)?;
         removed.retain(|record| !desired_resources.contains(record.resource_name.as_str()));
         for requirement in requirements {
-            require_track(&transaction, requirement, &updated_at)?;
+            let key = requirement.key();
+            TrackIntent::Demand.write(&transaction, key, &updated_at)?;
+            let (resource_name, track) = key;
             transaction.execute(
                 "INSERT INTO project_managed_resources (
-                    project_id,
-                    resource_name,
-                    track,
-                    created_at,
-                    updated_at
-                )
-                VALUES (?1, ?2, ?3, ?4, ?4)
+                    project_id, resource_name, track, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?4)
                 ON CONFLICT(project_id, resource_name) DO UPDATE SET
                     track = excluded.track,
                     updated_at = excluded.updated_at",
-                params![
-                    project_id,
-                    requirement.resource_name,
-                    requirement.track,
-                    updated_at
-                ],
+                params![project_id, resource_name, track, updated_at],
             )?;
         }
         for record in &removed {
@@ -1635,15 +1628,7 @@ impl Database {
     ) -> Result<ManagedResourceTrackRecord> {
         validate_resource_track(resource_name, track)?;
 
-        write_track_intent(
-            &self.connection,
-            resource_name,
-            track,
-            Some(ManagedResourceDesiredState::Installed),
-            false,
-            false,
-            &timestamp()?,
-        )?;
+        TrackIntent::Install.write(&self.connection, (resource_name, track), &timestamp()?)?;
         self.managed_resource_track(resource_name, track)
     }
 
@@ -1660,12 +1645,7 @@ impl Database {
              WHERE NOT EXISTS (
                  SELECT 1 FROM managed_resource_tracks WHERE resource_name = ?1
              )",
-            params![
-                resource_name,
-                track,
-                ManagedResourceDesiredState::Installed.as_str(),
-                timestamp()?,
-            ],
+            params![resource_name, track, Installed.as_str(), timestamp()?],
         )?;
 
         Ok(())
@@ -1675,14 +1655,7 @@ impl Database {
         &mut self,
         tracks: &[ResourceTrack],
     ) -> Result<Vec<ManagedResourceTrackRecord>> {
-        for track in tracks {
-            validate_resource_track(&track.resource_name, &track.track)?;
-        }
-        let updated_at = timestamp()?;
-        let transaction = self.begin_write()?;
-        for track in tracks {
-            require_track(&transaction, track, &updated_at)?;
-        }
+        let transaction = self.write_track_intents(tracks, TrackIntent::Demand)?;
         let records = read_tracks(&transaction, tracks)?;
         transaction.commit()?;
         Ok(records)
@@ -1694,24 +1667,27 @@ impl Database {
         prune: bool,
         force: bool,
     ) -> Result<Vec<ManagedResourceTrackRecord>> {
+        self.write_track_intents(tracks, TrackIntent::Remove { prune, force })?
+            .commit()?;
+        read_tracks(&self.connection, tracks)
+    }
+
+    // Project demand reads its records inside the same transaction. Explicit removal
+    // persists the request before reading the resulting state.
+    fn write_track_intents(
+        &mut self,
+        tracks: &[ResourceTrack],
+        intent: TrackIntent,
+    ) -> Result<Transaction<'_>> {
         for track in tracks {
             validate_resource_track(&track.resource_name, &track.track)?;
         }
         let updated_at = timestamp()?;
         let transaction = self.begin_write()?;
         for track in tracks {
-            write_track_intent(
-                &transaction,
-                &track.resource_name,
-                &track.track,
-                Some(ManagedResourceDesiredState::Removed),
-                prune,
-                force,
-                &updated_at,
-            )?;
+            intent.write(&transaction, track.key(), &updated_at)?;
         }
-        transaction.commit()?;
-        read_tracks(&self.connection, tracks)
+        Ok(transaction)
     }
 
     pub fn record_managed_resource_track_installed(
@@ -1788,7 +1764,7 @@ impl Database {
             params![
                 resource_name,
                 track,
-                ManagedResourceDesiredState::Installed.as_str(),
+                Installed.as_str(),
                 env_json,
                 updated_at,
             ],
@@ -2102,6 +2078,9 @@ impl Database {
         &self,
         project_id: &str,
     ) -> Result<Option<ProjectEnvObservedStateRecord>> {
+        const WARNINGS: &str = "SELECT project_id, warning_kind, message, observed_at
+             FROM project_env_observed_warnings WHERE project_id = ?1
+             ORDER BY warning_kind, message";
         query_optional(
             &self.connection,
             "SELECT subject_id, status, message, observed_at
@@ -2109,7 +2088,11 @@ impl Database {
             [PROJECT_ENV_OBSERVED_SUBJECT_KIND, project_id],
             |row| {
                 let project_id: String = row.get(0)?;
-                let warnings = self.project_env_warnings(&project_id)?;
+                let warnings = self
+                    .connection
+                    .prepare_cached(WARNINGS)?
+                    .query_and_then([&project_id], project_env_warning_from_row)?
+                    .collect::<Result<_>>()?;
                 Ok(ProjectEnvObservedStateRecord {
                     project_id,
                     status: ProjectEnvObservedStatus::from_database(row.get(1)?)?,
@@ -2119,17 +2102,6 @@ impl Database {
                 })
             },
         )
-    }
-
-    fn project_env_warnings(&self, project_id: &str) -> Result<Vec<ProjectEnvWarning>> {
-        let mut statement = self.connection.prepare(
-            "SELECT project_id, warning_kind, message, observed_at
-             FROM project_env_observed_warnings WHERE project_id = ?1
-             ORDER BY warning_kind, message",
-        )?;
-        statement
-            .query_and_then([project_id], project_env_warning_from_row)?
-            .collect()
     }
 
     pub fn worktree_discovery_observations(&self) -> Result<Vec<WorktreeDiscoveryObservation>> {
@@ -2343,24 +2315,14 @@ impl Database {
 
     pub fn assigned_ports(&self) -> Result<Vec<PortAssignment>> {
         self.query_all(
-            "SELECT
-                owner_kind,
-                owner_id,
-                owner_track,
-                CASE owner_kind WHEN 'resource' THEN 'default' ELSE '' END AS owner_port,
-                port,
-                updated_at
-            FROM ports
-            UNION ALL
-            SELECT
-                'resource' AS owner_kind,
-                resource_name AS owner_id,
-                track AS owner_track,
-                port_name AS owner_port,
-                port,
-                updated_at
-            FROM resource_ports
-            ORDER BY owner_kind, owner_id, owner_track, owner_port",
+            "SELECT owner_kind, owner_id, owner_track,
+                    CASE owner_kind WHEN 'resource' THEN 'default' ELSE '' END AS owner_port,
+                    port, updated_at
+             FROM ports
+             UNION ALL
+             SELECT 'resource', resource_name, track, port_name, port, updated_at
+             FROM resource_ports
+             ORDER BY owner_kind, owner_id, owner_track, owner_port",
             port_assignment_from_row,
         )
     }
@@ -2416,20 +2378,20 @@ impl Database {
         resource_name: &str,
         track: &str,
     ) -> Result<ManagedResourceTrackRecord> {
-        managed_resource_track_in_connection(&self.connection, resource_name, track)
+        read_track(&self.connection, (resource_name, track))
     }
 }
 
-fn managed_resource_track_in_connection(
-    connection: &Connection,
-    resource_name: &str,
-    track: &str,
-) -> Result<ManagedResourceTrackRecord> {
-    connection.query_row_and_then(
-        "SELECT resource_name, track, desired_state, installed_version, current_artifact_path, env_json, usage_count, removal_prune, removal_force, updated_at
+fn read_track(connection: &Connection, key: (&str, &str)) -> Result<ManagedResourceTrackRecord> {
+    query_optional(
+        connection,
+        "SELECT resource_name, track, desired_state, installed_version, current_artifact_path,
+             env_json, usage_count, removal_prune, removal_force, updated_at
          FROM managed_resource_tracks WHERE resource_name = ?1 AND track = ?2",
-        [resource_name, track], managed_resource_track_from_row,
-    )
+        key,
+        managed_resource_track_from_row,
+    )?
+    .ok_or_else(|| rusqlite::Error::QueryReturnedNoRows.into())
 }
 
 struct EncodedPhpRuntime<'a> {
@@ -2652,56 +2614,69 @@ impl PortOwner {
         })
     }
 
-    fn from_database(
-        owner_kind: String,
-        owner_id: String,
-        owner_track: String,
-        owner_port: String,
-    ) -> Result<Self> {
-        match owner_kind.as_str() {
-            "dns" if owner_id == "dns" && owner_track.is_empty() && owner_port.is_empty() => {
-                Ok(Self::Dns)
+    fn from_database(kind: String, id: String, track: String, port: String) -> Result<Self> {
+        let invalid = |reason| {
+            Err(StateError::InvalidPortOwner {
+                owner: describe_port_identity(&kind, &id, &track, &port),
+                reason,
+            })
+        };
+        let owner = match kind.as_str() {
+            "dns" if id == "dns" && track.is_empty() && port.is_empty() => Self::Dns,
+            "dns" => {
+                return invalid(
+                    "dns ports must use owner id `dns` with empty owner track and port",
+                );
             }
-            "dns" => Err(StateError::InvalidPortOwner {
-                owner: describe_port_identity(&owner_kind, &owner_id, &owner_track, &owner_port),
-                reason: "dns ports must use owner id `dns` with empty owner track and port",
-            }),
-            "php_worker"
-                if owner_id == "php" && !owner_track.is_empty() && owner_port.is_empty() =>
-            {
-                let owner = Self::PhpWorker {
-                    php_runtime_key: owner_track,
-                };
-                owner.key()?;
-
-                Ok(owner)
+            "php_worker" if id == "php" && !track.is_empty() && port.is_empty() => {
+                Self::PhpWorker {
+                    php_runtime_key: track,
+                }
             }
-            "php_worker" => Err(StateError::InvalidPortOwner {
-                owner: describe_port_identity(&owner_kind, &owner_id, &owner_track, &owner_port),
-                reason: "php worker ports must use owner id `php`, include a php runtime key, and use an empty owner port",
-            }),
-            "resource"
-                if !owner_id.is_empty() && !owner_track.is_empty() && !owner_port.is_empty() =>
-            {
-                let owner = Self::Resource {
-                    name: owner_id,
-                    track: owner_track,
-                    port: owner_port,
-                };
-                owner.key()?;
-
-                Ok(owner)
+            "php_worker" => {
+                return invalid(
+                    "php worker ports must use owner id `php`, include a php runtime key, and use an empty owner port",
+                );
             }
-            "resource" => Err(StateError::InvalidPortOwner {
-                owner: describe_port_identity(&owner_kind, &owner_id, &owner_track, &owner_port),
-                reason: "resource ports must include a resource name, track, and port",
-            }),
-            _ => Err(StateError::UnknownPortOwnerKind { owner_kind }),
-        }
+            "resource" if !id.is_empty() && !track.is_empty() && !port.is_empty() => {
+                Self::Resource {
+                    name: id,
+                    track,
+                    port,
+                }
+            }
+            "resource" => {
+                return invalid("resource ports must include a resource name, track, and port");
+            }
+            _ => return Err(StateError::UnknownPortOwnerKind { owner_kind: kind }),
+        };
+        owner.key()?;
+        Ok(owner)
     }
 }
 
 impl RuntimeSubject {
+    pub fn observation_in<'a>(
+        &self,
+        states: &'a [RuntimeObservedStateRecord],
+    ) -> Option<&'a RuntimeObservedStateRecord> {
+        states.iter().find(|state| &state.subject == self)
+    }
+
+    pub fn status_in(
+        &self,
+        states: &[RuntimeObservedStateRecord],
+    ) -> Option<RuntimeObservedStatus> {
+        self.observation_in(states).map(|state| state.status)
+    }
+
+    pub fn failure_message<'a>(&self, states: &'a [RuntimeObservedStateRecord]) -> Option<&'a str> {
+        self.observation_in(states)
+            .filter(|state| state.status == RuntimeObservedStatus::Failed)?
+            .message
+            .as_deref()
+    }
+
     pub fn php_worker(key: &str) -> Self {
         if key.contains('+') {
             Self::PhpRuntimeWorker {
@@ -2902,61 +2877,48 @@ fn read_tracks(
 ) -> Result<Vec<ManagedResourceTrackRecord>> {
     tracks
         .iter()
-        .map(|track| {
-            managed_resource_track_in_connection(connection, &track.resource_name, &track.track)
-        })
+        .map(|track| read_track(connection, track.key()))
         .collect()
 }
 
-fn require_track(
-    transaction: &Transaction<'_>,
-    track: &ResourceTrack,
-    updated_at: &str,
-) -> Result<()> {
-    write_track_intent(
-        transaction,
-        &track.resource_name,
-        &track.track,
-        None,
-        false,
-        false,
-        updated_at,
-    )
+enum TrackIntent {
+    /// A project needs this track. Preserve an existing removal and both of its flags.
+    Demand,
+    Install,
+    Remove {
+        prune: bool,
+        force: bool,
+    },
 }
 
-/// Project demand has no explicit intent. It defaults to installed, preserving an
-/// existing removal and both of its flags until the user requests a reinstall.
-fn write_track_intent(
-    connection: &Connection,
-    resource_name: &str,
-    track: &str,
-    desired: Option<ManagedResourceDesiredState>,
-    prune: bool,
-    force: bool,
-    updated_at: &str,
-) -> Result<()> {
-    connection.execute(
-        "INSERT INTO managed_resource_tracks (
-            resource_name, track, desired_state, removal_prune, removal_force, updated_at
-        ) VALUES (?1, ?2, COALESCE(?3, 'installed'), ?4, ?5, ?6)
-        ON CONFLICT(resource_name, track) DO UPDATE SET
-            desired_state = CASE WHEN ?3 IS NULL AND desired_state = 'removed'
-                THEN desired_state ELSE excluded.desired_state END,
-            removal_prune = CASE WHEN ?3 IS NULL AND desired_state = 'removed'
-                THEN removal_prune ELSE excluded.removal_prune END,
-            removal_force = CASE WHEN ?3 IS NULL AND desired_state = 'removed'
-                THEN removal_force ELSE excluded.removal_force END,
-            updated_at = excluded.updated_at",
-        params![
-            resource_name,
-            track,
-            desired.map(ManagedResourceDesiredState::as_str),
-            prune,
-            force,
-            updated_at
-        ],
-    )?;
-    Ok(())
+impl TrackIntent {
+    fn write(
+        &self,
+        connection: &Connection,
+        (resource_name, track): (&str, &str),
+        updated_at: &str,
+    ) -> Result<()> {
+        let (desired, prune, force) = match *self {
+            Self::Demand => (None, false, false),
+            Self::Install => (Some(Installed.as_str()), false, false),
+            Self::Remove { prune, force } => (Some(Removed.as_str()), prune, force),
+        };
+        connection.execute(
+            "INSERT INTO managed_resource_tracks (
+                resource_name, track, desired_state, removal_prune, removal_force, updated_at
+            ) VALUES (?1, ?2, COALESCE(?3, 'installed'), ?4, ?5, ?6)
+            ON CONFLICT(resource_name, track) DO UPDATE SET
+                desired_state = CASE WHEN ?3 IS NULL AND desired_state = 'removed'
+                    THEN desired_state ELSE excluded.desired_state END,
+                removal_prune = CASE WHEN ?3 IS NULL AND desired_state = 'removed'
+                    THEN removal_prune ELSE excluded.removal_prune END,
+                removal_force = CASE WHEN ?3 IS NULL AND desired_state = 'removed'
+                    THEN removal_force ELSE excluded.removal_force END,
+                updated_at = excluded.updated_at",
+            params![resource_name, track, desired, prune, force, updated_at],
+        )?;
+        Ok(())
+    }
 }
 
 /// Recording the active artifact (including rollback) leaves intent unchanged.
@@ -2987,7 +2949,7 @@ fn project_managed_resources_in_connection(
     connection: &Connection,
     project_id: &str,
 ) -> Result<Vec<ResourceTrack>> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT project_id, resource_name, track, created_at, updated_at
         FROM project_managed_resources
         WHERE project_id = ?1
@@ -3539,7 +3501,7 @@ fn query_optional<T>(
     read: impl FnOnce(&Row<'_>) -> Result<T>,
 ) -> Result<Option<T>> {
     connection
-        .prepare(sql)?
+        .prepare_cached(sql)?
         .query(params)?
         .next()?
         .map(read)

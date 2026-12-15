@@ -148,12 +148,7 @@ impl RuntimeRecoveryBackoff {
         let mut database = Database::open(paths)?;
         let observed_states = database.runtime_observed_states()?;
         for &subject in &reset_subjects {
-            let exhausted = observed_states.iter().any(|observed| {
-                observed.subject == *subject
-                    && observed.status == RuntimeObservedStatus::Failed
-                    && observed.message.as_deref() == Some(RUNTIME_RECOVERY_EXHAUSTED)
-            });
-            if exhausted {
+            if subject.failure_message(&observed_states) == Some(RUNTIME_RECOVERY_EXHAUSTED) {
                 database.record_runtime_observed_snapshot(
                     subject.clone(),
                     RuntimeObservedStatus::Running,
@@ -213,14 +208,10 @@ impl RuntimeRecoveryBackoff {
         let mut database = Database::open(paths)?;
         let observed_states = database.runtime_observed_states()?;
         for subject in subjects {
-            if observed_states.iter().any(|observed| {
-                observed.subject == *subject
-                    && observed.status == RuntimeObservedStatus::Failed
-                    && observed
-                        .message
-                        .as_ref()
-                        .is_some_and(|message| !message.is_empty())
-            }) {
+            if subject
+                .failure_message(&observed_states)
+                .is_some_and(|message| !message.is_empty())
+            {
                 continue;
             }
             database.record_runtime_observed_snapshot(

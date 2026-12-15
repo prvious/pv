@@ -23,7 +23,7 @@ use pv_fake::{
     ChildGuard, Signal, acme_project, laravel_project, register_worktree, write_fixture,
 };
 use serde_json::{Value, json};
-use state::testing::{resource_only_input, test_home, worktree_input};
+use state::testing::{execute, resource_only_input, test_home, worktree_input};
 use state::{
     Database, JobRecord, JobStatus, LinkDiscoveredProjectInput, MonitorReservation,
     ProjectEnvObservedStatus, ProjectEnvWarning, ProjectMode, PvPaths, RuntimeLifecycleLock,
@@ -641,13 +641,11 @@ fn project_link_handles_discovery_during_terminal_prepare() -> Result<()> {
             database.link_discovered_project(worktree_input(&source, "racetree", &path, mode))?;
         // A worktree whose first Apply finished before prepare returns can be adopted.
         let server = if applied {
-            state::testing::transaction(&mut database, |transaction| {
-                transaction.execute(
-                    "UPDATE projects SET first_reconciled_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
-                    [&linked.id],
-                )?;
-                Ok(())
-            })?;
+            execute(
+                &mut database,
+                "UPDATE projects SET first_reconciled_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
+                [&linked.id],
+            )?;
 
             Some(queue_link_job(&paths)?)
         } else {
@@ -1039,13 +1037,11 @@ fn answer_link_job(
             if matches!(outcome, LinkJobOutcome::StaleProject) {
                 let status = ProjectEnvObservedStatus::Rendered;
                 database.record_project_env_observed_snapshot(&linked.id, status, None, &[])?;
-                state::testing::transaction(&mut database, |transaction| {
-                    transaction.execute(
-                        "UPDATE observed_states SET observed_at = ?1 WHERE subject_id = ?2",
-                        [job.started_at.as_str(), linked.id.as_str()],
-                    )?;
-                    Ok(())
-                })?;
+                execute(
+                    &mut database,
+                    "UPDATE observed_states SET observed_at = ?1 WHERE subject_id = ?2",
+                    [job.started_at.as_str(), linked.id.as_str()],
+                )?;
             }
             database.complete_job(&job.id, "unrelated Project reconciled")?;
         }

@@ -49,12 +49,13 @@ use rusqlite::{Connection, TransactionBehavior};
 use serde_json::Value;
 
 use sqlx::postgres::PgPool;
-use state::testing::test_home;
+use state::RuntimeObservedStatus::{Failed, Running, Stopped};
+use state::testing::{execute_batch, test_home};
 use state::{
     Database, EnvContextValues, JobDiagnosticSubject, JobRecord, JobStatus,
     ManagedResourceDesiredState, PortOwner, ProjectEnvObservedStateRecord,
     ProjectEnvObservedStatus, ProjectRecord, PvPaths, ResourceAllocationRecord,
-    ResourceAllocationStatus, ResourceTrack, RuntimeObservedStatus, RuntimeSubject, StateError,
+    ResourceAllocationStatus, ResourceTrack, RuntimeSubject, StateError,
 };
 
 use tokio::net::UnixStream;
@@ -233,11 +234,10 @@ async fn postgres_allocates_a_database_and_restarts_a_stopped_track_to_clean_it_
         ["started", "clean exit", "started", "clean exit"]
     );
     assert!(!state::fs::path_entry_exists(&database_file)?);
-    assert_runtime_status(
-        &database.runtime_observed_states()?,
-        "postgres",
-        POSTGRES_TRACK,
-        RuntimeObservedStatus::Stopped,
+    assert_eq!(
+        RuntimeSubject::resource("postgres", POSTGRES_TRACK)
+            .status_in(&database.runtime_observed_states()?),
+        Some(Stopped)
     );
     runtimes.cleanup().await
 }
@@ -286,7 +286,8 @@ async fn postgres_takeover_restarts_only_after_a_proven_stop() -> Result<()> {
         let metadata_after_takeover = state::fs::read_optional_to_string(&metadata)?;
         let old_runtime_is_live = platform::process_group_has_live_members(original_pid)?;
         let database = Database::open(&paths)?;
-        let states = database.runtime_observed_states()?;
+        let status = RuntimeSubject::resource("postgres", POSTGRES_TRACK)
+            .status_in(&database.runtime_observed_states()?);
         let ports_after_takeover = database.assigned_ports()?;
         let lifecycle = postgres_lifecycle(&fake)?;
         let mut shutdown_without_records = None;
@@ -305,12 +306,7 @@ async fn postgres_takeover_restarts_only_after_a_proven_stop() -> Result<()> {
             assert_eq!(lifecycle, ["started", "clean exit", "started"]);
             assert!(!old_runtime_is_live);
             assert_eq!(configs_after_takeover, old_config);
-            assert_runtime_status(
-                &states,
-                "postgres",
-                POSTGRES_TRACK,
-                RuntimeObservedStatus::Running,
-            );
+            assert_eq!(status, Some(Running));
         } else {
             assert!(result.is_err());
             assert_eq!(lifecycle, ["started"]);
@@ -326,12 +322,7 @@ async fn postgres_takeover_restarts_only_after_a_proven_stop() -> Result<()> {
             } else {
                 assert_eq!(metadata_after_takeover, Some(incompatible_metadata));
             }
-            assert_runtime_status(
-                &states,
-                "postgres",
-                POSTGRES_TRACK,
-                RuntimeObservedStatus::Failed,
-            );
+            assert_eq!(status, Some(Failed));
         }
         cleanup?;
     }
@@ -1028,11 +1019,10 @@ async fn targeted_resource_reconciliation_preserves_other_tracks_and_stops_final
             runtime_files_exist(&paths, "mailpit", track)?,
             RuntimeFilePresence::default()
         );
-        assert_runtime_status(
-            &database.runtime_observed_states()?,
-            "mailpit",
-            track,
-            RuntimeObservedStatus::Stopped,
+        assert_eq!(
+            RuntimeSubject::resource("mailpit", track)
+                .status_in(&database.runtime_observed_states()?),
+            Some(Stopped)
         );
         assert!(database.assigned_ports()?.into_iter().all(|assignment| {
             !matches!(assignment.owner, PortOwner::Resource { name, track: owner, .. } if name == "mailpit" && owner == track)
@@ -1125,7 +1115,7 @@ async fn targeted_resource_reconciliation_isolates_project_allocation_failures()
     // An established, running track can repair its own pending allocations.
     database.record_runtime_observed_snapshot(
         RuntimeSubject::resource("mysql", FAKE_SQL_TRACK),
-        RuntimeObservedStatus::Running,
+        Running,
         None,
     )?;
     let (job, result) = background_job(
@@ -1440,12 +1430,9 @@ async fn system_reconciliation_job_records_missing_gateway_when_caddy_install_fa
     ]
     "#);
     assert_setup_installs(&database, &[], &[setup_key(DEFAULT_CADDY)])?;
-    let states = database.runtime_observed_states()?;
-    assert!(
-        states
-            .iter()
-            .any(|state| state.subject == RuntimeSubject::Gateway
-                && state.status == RuntimeObservedStatus::Stopped)
+    assert_eq!(
+        RuntimeSubject::Gateway.status_in(&database.runtime_observed_states()?),
+        Some(Stopped)
     );
     assert!(!state::fs::path_entry_exists(
         &paths.gateway_runtime_metadata()
@@ -1761,12 +1748,7 @@ async fn failed_ready_allocation_rechecks_block_unrelated_resource_env_refresh()
         };
         stop_recorded_runtime(&paths, "rustfs", RUSTFS_TRACK).await?;
         seed_auth_rejecting_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
-        let execute = |sql: &str| -> Result<()> {
-            state::testing::transaction(&mut Database::open(&paths)?, |transaction| {
-                transaction.execute_batch(sql)
-            })?;
-            Ok(())
-        };
+        let execute = |sql: &str| execute_batch(&mut Database::open(&paths)?, sql);
         let mut message = format!("daemon protocol error: {}", reason(bucket));
         if mode == "project" {
             let error = reconcile_project_env(&paths, &broken.id, &catalog)
@@ -1775,11 +1757,10 @@ async fn failed_ready_allocation_rechecks_block_unrelated_resource_env_refresh()
             assert!(
                 matches!(error, DaemonError::UnexpectedProtocolResponse { reason: cause } if cause == reason(bucket))
             );
-            assert_runtime_status(
-                &database.runtime_observed_states()?,
-                "rustfs",
-                RUSTFS_TRACK,
-                RuntimeObservedStatus::Failed,
+            assert_eq!(
+                RuntimeSubject::resource("rustfs", RUSTFS_TRACK)
+                    .status_in(&database.runtime_observed_states()?),
+                Some(Failed)
             );
         } else if mode == "recording" {
             let rejected = "fixture rejected allocation readiness invalidation";
@@ -1820,11 +1801,10 @@ async fn failed_ready_allocation_rechecks_block_unrelated_resource_env_refresh()
         if mode == "project" {
             reconcile_project_env(&paths, &healthy.id, &catalog).await?;
         }
-        assert_runtime_status(
-            &database.runtime_observed_states()?,
-            "rustfs",
-            RUSTFS_TRACK,
-            RuntimeObservedStatus::Running,
+        assert_eq!(
+            RuntimeSubject::resource("rustfs", RUSTFS_TRACK)
+                .status_in(&database.runtime_observed_states()?),
+            Some(Running)
         );
         if let Some((project, (ready, saved_env, _))) = earlier {
             check_allocations(&initial, &failed, ResourceAllocationStatus::Ready);
@@ -2257,12 +2237,8 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
     for track in ready_tracks {
         let metadata = paths.resource_runtime_metadata("mysql", track);
         assert_eq!(
-            runtime_has_status_for_resource(
-                &cancelled_runtime_states,
-                "mysql",
-                track,
-                RuntimeObservedStatus::Running,
-            ),
+            RuntimeSubject::resource("mysql", track).status_in(&cancelled_runtime_states)
+                == Some(Running),
             committed == track
         );
         let pid = runtime_pid(&metadata)?;
@@ -2310,11 +2286,9 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
             runtime_pid(&paths.resource_runtime_metadata("mysql", track))?,
             cancelled_pids[track]
         );
-        assert_runtime_status(
-            &runtime_states,
-            "mysql",
-            track,
-            RuntimeObservedStatus::Running,
+        assert_eq!(
+            RuntimeSubject::resource("mysql", track).status_in(&runtime_states),
+            Some(Running)
         );
     }
     assert!(matches!(
@@ -2679,7 +2653,7 @@ fn assert_no_default_runtimes(
 ) -> Result<()> {
     assert!(database.assigned_ports()?.is_empty());
     for state in database.runtime_observed_states()? {
-        assert_eq!(state.status, RuntimeObservedStatus::Stopped, "{state:?}");
+        assert_eq!(state.status, Stopped, "{state:?}");
     }
     for (resource, track) in tracks {
         assert_eq!(
@@ -2992,32 +2966,6 @@ fn assert_failed_mailpit_snapshot(
         "I/O error: readiness unavailable",
     );
     settings.bind(|| assert_debug_snapshot!(name, snapshot));
-}
-
-fn assert_runtime_status(
-    states: &[state::RuntimeObservedStateRecord],
-    resource_name: &str,
-    track: &str,
-    status: RuntimeObservedStatus,
-) {
-    let found = runtime_has_status_for_resource(states, resource_name, track, status);
-    assert!(
-        found,
-        "expected {resource_name} track {track:?} runtime status {status:?}, got {states:#?}"
-    );
-}
-
-fn runtime_has_status_for_resource(
-    states: &[state::RuntimeObservedStateRecord],
-    resource_name: &str,
-    track: &str,
-    status: RuntimeObservedStatus,
-) -> bool {
-    let expected_subject = RuntimeSubject::resource(resource_name, track);
-
-    states
-        .iter()
-        .any(|record| record.subject == expected_subject && record.status == status)
 }
 
 fn runtime_files_exist(

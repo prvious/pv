@@ -475,10 +475,8 @@ pub(crate) async fn restart_running_resource(
                 ManagedResourceCommandError::TrackNotInstalled { .. },
             )) => return skipped("installed"),
             Err(DaemonError::ManagedResourceNotRunning { .. })
-                if database.runtime_observed_states()?.iter().any(|state| {
-                    state.subject == runtime_subject
-                        && state.status == RuntimeObservedStatus::Stopped
-                }) =>
+                if runtime_subject.status_in(&database.runtime_observed_states()?)
+                    == Some(RuntimeObservedStatus::Stopped) =>
             {
                 return skipped("running");
             }

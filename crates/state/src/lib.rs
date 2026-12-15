@@ -41,7 +41,7 @@ pub fn timestamp() -> std::result::Result<String, time::error::Format> {
 pub mod testing {
     use camino::Utf8Path;
     use camino_tempfile::{Utf8TempDir, tempdir};
-    use rusqlite::Transaction;
+    use rusqlite::{Params, Transaction};
 
     pub use crate::migrations::{DEFAULT_MIGRATIONS, Migration};
     use crate::{
@@ -150,6 +150,14 @@ pub mod testing {
 
     pub fn query_i64(database: &Database, sql: &str) -> Result<i64> {
         database.query_i64(sql)
+    }
+
+    pub fn execute_batch(database: &mut Database, sql: &str) -> Result<()> {
+        database.transaction(|transaction| transaction.execute_batch(sql))
+    }
+
+    pub fn execute(database: &mut Database, sql: &str, params: impl Params) -> Result<usize> {
+        database.transaction(|transaction| transaction.execute(sql, params))
     }
 
     pub fn transaction<T>(

@@ -18,7 +18,7 @@ use resources::{
     frankenphp_adapter, php_adapter, php_track_defaults,
 };
 use serde_json::json;
-use state::testing::test_home;
+use state::testing::{execute, execute_batch, test_home};
 use state::{Database, PvPaths, fs};
 
 use crate::download::{RecordingDownloadProgress, ScriptedClient};
@@ -233,9 +233,9 @@ fn managed_resource_commands_install_rolls_back_artifact_when_installed_state_wr
         .with_bytes(&artifact.bytes)
         .with_text(&manifest);
     let mut database = Database::open(&paths)?;
-    state::testing::transaction(&mut database, |transaction| {
-        transaction.execute_batch(
-            "CREATE TRIGGER fail_caddy_installed_state
+    execute_batch(
+        &mut database,
+        "CREATE TRIGGER fail_caddy_installed_state
             BEFORE UPDATE OF installed_version ON managed_resource_tracks
             WHEN NEW.resource_name = 'caddy'
             AND NEW.track = '2'
@@ -243,10 +243,7 @@ fn managed_resource_commands_install_rolls_back_artifact_when_installed_state_wr
             BEGIN
                 SELECT RAISE(ABORT, 'forced installed-state failure');
             END;",
-        )?;
-
-        Ok(())
-    })?;
+    )?;
     drop(database);
 
     let result = commands.install(&adapter, TrackSelector::Latest, &client);
@@ -261,10 +258,7 @@ fn managed_resource_commands_install_rolls_back_artifact_when_installed_state_wr
     assert_eq!(symlink_target(&current_path(&paths, "caddy", "2"))?, None);
 
     let mut database = Database::open(&paths)?;
-    state::testing::transaction(&mut database, |transaction| {
-        transaction.execute_batch("DROP TRIGGER fail_caddy_installed_state")?;
-        Ok(())
-    })?;
+    execute_batch(&mut database, "DROP TRIGGER fail_caddy_installed_state")?;
     let retried = commands.install(&adapter, TrackSelector::Latest, &client)?;
     assert!(retried.current_artifact_path().join("bin/caddy").is_file());
     assert_eq!(client.byte_request_count(), 1);
@@ -1377,16 +1371,13 @@ fn set_usage_count(
     usage_count: i64,
 ) -> Result<()> {
     let mut database = Database::open(paths)?;
-    state::testing::transaction(&mut database, |transaction| {
-        transaction.execute(
-            "UPDATE managed_resource_tracks
+    execute(
+        &mut database,
+        "UPDATE managed_resource_tracks
             SET usage_count = ?1
             WHERE resource_name = ?2 AND track = ?3",
-            (usage_count, resource_name, track),
-        )?;
-
-        Ok(())
-    })?;
+        (usage_count, resource_name, track),
+    )?;
 
     Ok(())
 }

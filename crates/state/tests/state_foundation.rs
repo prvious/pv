@@ -22,8 +22,9 @@ use state::LinkProjectStatus::{Created, Unchanged, Updated};
 use state::ProjectMode::{ResourceOnly, Served};
 use state::ResourceAllocationStatus::{Desired, Inactive, Ready};
 use state::testing::{
-    DEFAULT_MIGRATIONS, Migration, env_context, open_with_migrations, project_input, relink_input,
-    rendered_project, resource_only_input, test_database, test_home, worktree_input,
+    DEFAULT_MIGRATIONS, Migration, env_context, execute, execute_batch, open_with_migrations,
+    project_input, relink_input, rendered_project, resource_only_input, test_database, test_home,
+    worktree_input,
 };
 use state::{
     Database, HelperLifecycleLock, JobDiagnosticSubject, JobStatus, JobsLock, LinkProjectInput,
@@ -49,11 +50,10 @@ fn first_discovered_apply_and_setup_admission_commit_atomically() -> Result<()> 
         env_message: Some("ready".to_owned()),
         ..rendered_project(&project, ResourceOnly)
     };
-    state::testing::transaction(&mut database, |transaction| {
-        transaction.execute_batch(
-        "CREATE TRIGGER reject_setup BEFORE INSERT ON jobs WHEN NEW.kind = 'hooks' BEGIN SELECT RAISE(FAIL, 'fixture setup admission failed'); END;"
-    )
-    })?;
+    execute_batch(
+        &mut database,
+        "CREATE TRIGGER reject_setup BEFORE INSERT ON jobs WHEN NEW.kind = 'hooks' BEGIN SELECT RAISE(FAIL, 'fixture setup admission failed'); END;",
+    )?;
     assert!(matches!(
         database.finalize_project_reconciliation(input.clone()),
         Err(StateError::Sqlite(_))
@@ -62,9 +62,7 @@ fn first_discovered_apply_and_setup_admission_commit_atomically() -> Result<()> 
     assert!(database.project_env_observed_state(&project.id)?.is_none());
     assert!(database.recent_jobs()?.is_empty());
     assert_eq!(database.project_by_id(&project.id)?, Some(project.clone()));
-    state::testing::transaction(&mut database, |transaction| {
-        transaction.execute_batch("DROP TRIGGER reject_setup")
-    })?;
+    execute_batch(&mut database, "DROP TRIGGER reject_setup")?;
     let (_project, queued) = database.finalize_project_reconciliation(input.clone())?;
     let queued = queued.context("first apply did not admit setup")?;
     assert_eq!(queued, "job_000001");
@@ -108,12 +106,11 @@ fn first_discovered_apply_and_setup_admission_commit_atomically() -> Result<()> 
 #[test]
 fn finished_foreground_jobs_are_atomic_with_their_diagnostic_outcomes() -> Result<()> {
     let (_tempdir, _, mut database) = test_database()?;
-    state::testing::transaction(&mut database, |transaction| {
-        transaction.execute_batch(
-            "CREATE TRIGGER reject_outcome BEFORE INSERT ON job_diagnostic_outcomes
+    execute_batch(
+        &mut database,
+        "CREATE TRIGGER reject_outcome BEFORE INSERT ON job_diagnostic_outcomes
              BEGIN SELECT RAISE(ABORT, 'fixture outcome recording failure'); END;",
-        )
-    })?;
+    )?;
     let mut failures = Vec::new();
     for (outcome, verified) in [(Ok("completed"), true), (Err("setup failed"), false)] {
         let error = database
@@ -123,9 +120,7 @@ fn finished_foreground_jobs_are_atomic_with_their_diagnostic_outcomes() -> Resul
         assert!(database.recent_jobs()?.is_empty());
         assert!(database.active_hook_job("project:fixture")?.is_none());
     }
-    state::testing::transaction(&mut database, |transaction| {
-        transaction.execute_batch("DROP TRIGGER reject_outcome")
-    })?;
+    execute_batch(&mut database, "DROP TRIGGER reject_outcome")?;
     let failed_id = database.record_hook_run("project:fixture", Err("setup failed"), true)?;
     let succeeded_id = database.record_hook_run("project:fixture", Ok("completed"), true)?;
     assert!(database.active_hook_job("project:fixture")?.is_none());
@@ -528,9 +523,9 @@ fn database_runs_migrations_and_exposes_core_schema() -> Result<()> {
 fn admin_port_migration_removes_current_and_legacy_rows() -> Result<()> {
     let (_tempdir, paths) = test_home()?;
     let mut database = open_with_migrations(&paths, &DEFAULT_MIGRATIONS[..10])?;
-    state::testing::transaction(&mut database, |transaction| {
-        transaction.execute_batch(
-            "INSERT INTO resource_ports
+    execute_batch(
+        &mut database,
+        "INSERT INTO resource_ports
                 (resource_name, track, port_name, port, updated_at)
              VALUES
                 ('caddy', '2', 'admin', 2019, '2026-08-27T00:00:00Z'),
@@ -544,10 +539,7 @@ fn admin_port_migration_removes_current_and_legacy_rows() -> Result<()> {
                 ('gateway', 'admin', '', 45003, '2026-08-27T00:00:00Z'),
                 ('php_worker_admin', 'php', '8.3', 45004, '2026-08-27T00:00:00Z'),
                 ('gateway', 'http', '', 48080, '2026-08-27T00:00:00Z');",
-        )?;
-
-        Ok(())
-    })?;
+    )?;
     drop(database);
 
     let database = Database::open(&paths)?;
@@ -608,9 +600,10 @@ fn migration_backup_includes_committed_wal_pages_only_when_migrations_are_pendin
     let mut database = open_with_migrations(&paths, &[FIRST])?;
     assert_debug_snapshot!("after_first_open", state::fs::migration_backups(&paths)?);
     // Keep the writer open so the committed row is still in the WAL at backup time.
-    state::testing::transaction(&mut database, |transaction| {
-        transaction.execute_batch("INSERT INTO first_table (id, value) VALUES ('row_1','from_wal')")
-    })?;
+    execute_batch(
+        &mut database,
+        "INSERT INTO first_table (id, value) VALUES ('row_1','from_wal')",
+    )?;
     open_with_migrations(&paths, &[FIRST, SECOND])?;
     let existing = state::fs::migration_backups(&paths)?;
     assert_debug_snapshot!("after_second_open", existing);
@@ -1136,12 +1129,11 @@ fn resource_allocations_preserve_generated_names_and_env_context() -> Result<()>
     assert_debug_snapshot!((created, ready, context, after_removal, readded));
 
     // A corrupt allocation blocks its own track, but must not block a different track.
-    state::testing::transaction(&mut database, |transaction| {
-        transaction.execute(
-            "UPDATE resource_allocations SET env_json = '{' WHERE id = ?1",
-            [&restored.id],
-        )
-    })?;
+    execute(
+        &mut database,
+        "UPDATE resource_allocations SET env_json = '{' WHERE id = ?1",
+        [&restored.id],
+    )?;
     assert!(matches!(
         database.project_env_context(&project.id),
         Err(StateError::InvalidEnvJson { .. })
@@ -1298,13 +1290,9 @@ fn allocation_readiness_invalidation_is_scoped_and_rolls_back_failed_writes() ->
 
     database.invalidate_project_resource_allocation_readiness(&project.id, "mysql", "8.4")?;
     assert_eq!(capture(&database)?, before);
-    state::testing::transaction(&mut database, |transaction| {
-        transaction.execute_batch(
-            "CREATE TRIGGER reject_readiness_invalidation AFTER UPDATE OF status ON resource_allocations
+    execute_batch(&mut database, "CREATE TRIGGER reject_readiness_invalidation AFTER UPDATE OF status ON resource_allocations
              WHEN OLD.status = 'ready' AND NEW.status = 'desired'
-             BEGIN SELECT RAISE(FAIL, 'fixture rejected allocation readiness invalidation'); END;",
-        )
-    })?;
+             BEGIN SELECT RAISE(FAIL, 'fixture rejected allocation readiness invalidation'); END;",)?;
     let error =
         database.invalidate_project_resource_allocation_readiness(&project.id, "mysql", "8.0");
     assert!(
@@ -1315,9 +1303,7 @@ fn allocation_readiness_invalidation_is_scoped_and_rolls_back_failed_writes() ->
         before,
         "AFTER UPDATE failure must roll back the changed row"
     );
-    state::testing::transaction(&mut database, |transaction| {
-        transaction.execute_batch("DROP TRIGGER reject_readiness_invalidation")
-    })?;
+    execute_batch(&mut database, "DROP TRIGGER reject_readiness_invalidation")?;
     database.invalidate_project_resource_allocation_readiness(&project.id, "mysql", "8.0")?;
     let after = capture(&database)?;
     let mut expected = before;
@@ -1780,12 +1766,11 @@ fn linked_projects_assign_immutable_slugs_and_persist_serving_mode() -> Result<(
         assert_eq!(linked.project.slug, expected);
     }
     for slug in [Some("changed"), None] {
-        let update = state::testing::transaction(&mut database, |transaction| {
-            transaction.execute(
-                "UPDATE projects SET project_slug = ?1 WHERE id = ?2",
-                params![slug, first.id],
-            )
-        });
+        let update = execute(
+            &mut database,
+            "UPDATE projects SET project_slug = ?1 WHERE id = ?2",
+            params![slug, first.id],
+        );
         assert!(matches!(update, Err(StateError::Sqlite(_))));
         assert_eq!(database.require_project(&first.id)?.slug, "appointment");
     }
@@ -1798,17 +1783,14 @@ fn project_reconciliation_finalization_rolls_back_gateway_state_on_failure() -> 
     let (tempdir, _, mut database) = test_database()?;
     let project = link_test_project(&mut database, tempdir.path(), "acme")?;
     database.replace_project_php_runtime(&project.id, &php_runtime_input("8.4", &[]))?;
-    state::testing::transaction(&mut database, |transaction| {
-        transaction.execute_batch(
-            "CREATE TRIGGER fail_project_observed_state
+    execute_batch(
+        &mut database,
+        "CREATE TRIGGER fail_project_observed_state
             BEFORE INSERT ON observed_states
             BEGIN
                 SELECT RAISE(ABORT, 'forced observed-state failure');
             END;",
-        )?;
-
-        Ok(())
-    })?;
+    )?;
 
     let result = database.finalize_project_reconciliation(ProjectReconciliationStateInput {
         php_runtime: Some(php_runtime_input("8.3", &[])),
@@ -2254,12 +2236,11 @@ fn gateway_health_resolves_only_strictly_older_gateway_failures() -> Result<()> 
             RuntimeObservedStatus::Running,
             Some("Gateway ready"),
         )?;
-        state::testing::transaction(&mut database, |transaction| {
-            transaction.execute_batch(
-                "UPDATE jobs SET finished_at = '2026-01-01T00:00:00Z';
+        execute_batch(
+            &mut database,
+            "UPDATE jobs SET finished_at = '2026-01-01T00:00:00Z';
                  UPDATE observed_states SET observed_at = '2026-01-01T00:00:00Z';",
-            )
-        })?;
+        )?;
         let unresolved = database.unresolved_job_failures()?;
         assert_eq!(unresolved.len(), 2);
         assert_eq!(unresolved[0].job.id, gateway.id);
@@ -2267,10 +2248,10 @@ fn gateway_health_resolves_only_strictly_older_gateway_failures() -> Result<()> 
         assert_eq!(unresolved[1].job.id, system.id);
         assert_eq!(unresolved[1].subject, SystemReconciliation);
 
-        state::testing::transaction(&mut database, |transaction| {
-            transaction
-                .execute_batch("UPDATE observed_states SET observed_at = '2026-01-01T00:00:01Z';")
-        })?;
+        execute_batch(
+            &mut database,
+            "UPDATE observed_states SET observed_at = '2026-01-01T00:00:01Z';",
+        )?;
         assert_eq!(database.unresolved_job_failures()?, unresolved[1..]);
     }
     Ok(())
