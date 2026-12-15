@@ -14,7 +14,8 @@ use camino_tempfile::tempdir;
 use insta::assert_snapshot;
 use platform::clock::{self, real};
 use portable_pty::{Child, CommandBuilder, PtySize, SlavePty, native_pty_system};
-use state::{Database, LinkProjectInput, ProjectMode, PvPaths};
+use state::testing::project_input;
+use state::{Database, ProjectMode, PvPaths};
 use support::{create_laravel_init_fixture, run_pv_in};
 
 mod support;
@@ -269,13 +270,7 @@ fn hooks_trust_approves_exact_commands_without_running_or_linking() -> Result<()
     // A linked Project can review an edit without changing its registration or running hooks.
     let linked = database
         .link_project_with_mode(
-            LinkProjectInput {
-                path: folder.clone(),
-                original_path: folder.clone(),
-                primary_hostname: "acme.test".to_owned(),
-                config_path: folder.join("pv.yml"),
-                desired_php_track: None,
-            },
+            project_input(&folder, "acme.test", None),
             ProjectMode::ResourceOnly,
         )?
         .project;

@@ -1,9 +1,10 @@
 use anyhow::{Result, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
+use state::testing::project_input;
 use state::{
-    Database, LinkProjectInput, ProjectRecord, PvPaths, ResourceAllocationInput,
-    WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus,
+    Database, ProjectRecord, PvPaths, ResourceAllocationInput, WorktreeDiscoveryIssue,
+    WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus,
 };
 
 #[cfg(target_os = "macos")]
@@ -65,13 +66,7 @@ impl Fixture {
         state::fs::ensure_user_dir(&path)?;
 
         Ok(Database::open(&self.paths)?
-            .link_project(LinkProjectInput {
-                original_path: path.clone(),
-                primary_hostname: hostname.to_string(),
-                config_path: path.join("pv.yml"),
-                desired_php_track: None,
-                path,
-            })?
+            .link_project(project_input(&path, hostname, None))?
             .project)
     }
 

@@ -28,10 +28,11 @@ use serde_json::{Value, json};
 use state::MonitorReservation;
 #[cfg(target_os = "macos")]
 use state::PortRequest;
+use state::testing::project_input;
 use state::{
     Database, ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, PvPaths, UpdateLock,
 };
-use state::{JobRecord, JobStatus, LinkDiscoveredProjectInput, LinkProjectInput, ProjectMode};
+use state::{JobRecord, JobStatus, LinkDiscoveredProjectInput, ProjectMode};
 #[cfg(target_os = "macos")]
 use state::{WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus};
 use support::{create_laravel_init_fixture, run_pv_in};
@@ -426,13 +427,7 @@ async fn project_link_during_daemon_prepare_stays_ordinary_after_prepare_finishe
     fs_err::write(source_path.join("pv.yml"), "serve: false\n")?;
     let source = Database::open(&paths)?
         .link_project_with_mode(
-            state::LinkProjectInput {
-                path: source_path.clone(),
-                original_path: source_path.clone(),
-                primary_hostname: "source.test".to_owned(),
-                config_path: source_path.join("pv.yml"),
-                desired_php_track: None,
-            },
+            state::testing::project_input(&source_path, "source.test", None),
             state::ProjectMode::ResourceOnly,
         )?
         .project;
@@ -1141,13 +1136,7 @@ async fn project_link_skip_hooks_still_runs_discovered_first_setup_in_the_daemon
     let mut database = Database::open(&paths)?;
     let source = database
         .link_project_with_mode(
-            LinkProjectInput {
-                path: source.clone(),
-                original_path: source.clone(),
-                primary_hostname: "source.test".to_string(),
-                config_path: source.join("pv.yml"),
-                desired_php_track: None,
-            },
+            project_input(&source, "source.test", None),
             ProjectMode::ResourceOnly,
         )?
         .project;
@@ -1906,13 +1895,7 @@ async fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_th
     let outcome = async {
         wait_for_finished_job(&paths, "job_000001").await?;
         let project = Database::open(&paths)?
-            .link_project(LinkProjectInput {
-                path: workspace.clone(),
-                original_path: workspace.clone(),
-                primary_hostname: "workspace.test".to_string(),
-                config_path: workspace.join("pv.yml"),
-                desired_php_track: Some("8.4".to_string()),
-            })?
+            .link_project(project_input(&workspace, "workspace.test", Some("8.4")))?
             .project;
         let accepted = daemon::submit_job(
             paths.clone(),

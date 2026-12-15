@@ -6,7 +6,8 @@ use camino_tempfile::tempdir;
 use insta::{Settings, assert_debug_snapshot};
 use pv_fake::Persona;
 use serde_json::{Value, json};
-use state::{Database, LinkProjectInput, ProjectRecord, PvPaths};
+use state::testing::project_input;
+use state::{Database, ProjectRecord, PvPaths};
 
 use super::{ManagedResourceRuntimeAdapter, tests::ManagedResourceFixtureGuard};
 
@@ -156,13 +157,7 @@ fn link_project(
     state::fs::write_sensitive_file(&config_path, config_source)?;
 
     let mut database = Database::open(paths)?;
-    let result = database.link_project(LinkProjectInput {
-        path: project_path.to_path_buf(),
-        original_path: project_path.to_path_buf(),
-        primary_hostname: primary_hostname.to_string(),
-        config_path,
-        desired_php_track: None,
-    })?;
+    let result = database.link_project(project_input(project_path, primary_hostname, None))?;
 
     Ok(result.project)
 }

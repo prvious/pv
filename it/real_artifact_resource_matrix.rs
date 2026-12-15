@@ -10,9 +10,10 @@ use resources::{
     TargetPlatform, TrackName, TrackSelector, composer_adapter, frankenphp_adapter,
     mailpit_adapter, mysql_adapter, php_adapter, postgres_adapter, redis_adapter, rustfs_adapter,
 };
+use state::testing::project_input;
 use state::{
-    Database, LinkProjectInput, ProjectRecord, PvPaths, ResourceAllocationStatus,
-    RuntimeObservedStatus, RuntimeSubject,
+    Database, ProjectRecord, PvPaths, ResourceAllocationStatus, RuntimeObservedStatus,
+    RuntimeSubject,
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(600);
@@ -297,13 +298,11 @@ rustfs:
 
     state::fs::write_sensitive_file(&project_path.join("pv.yml"), &config)?;
     let mut database = Database::open(paths)?;
-    let result = database.link_project(LinkProjectInput {
-        path: project_path.to_path_buf(),
-        original_path: project_path.to_path_buf(),
-        primary_hostname: "real-artifact-resources.test".to_string(),
-        config_path: project_path.join("pv.yml"),
-        desired_php_track: None,
-    })?;
+    let result = database.link_project(project_input(
+        project_path,
+        "real-artifact-resources.test",
+        None,
+    ))?;
 
     Ok(result.project)
 }

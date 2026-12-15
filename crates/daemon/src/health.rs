@@ -683,10 +683,8 @@ mod tests {
     use platform::clock;
     use platform::clock::real;
     use pv_fake::Persona;
-    use state::{
-        Database, LinkProjectInput, ManagedResourceDesiredState, PortRequest,
-        ProjectManagedResourceInput,
-    };
+    use state::testing::project_input;
+    use state::{Database, ManagedResourceDesiredState, PortRequest, ProjectManagedResourceInput};
     use state::{PvPaths, RuntimeSubject};
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -1085,13 +1083,7 @@ mod tests {
         let config_path = project_path.join("pv.yml");
         state::fs::write_sensitive_file(&config_path, "php: \"8.4\"\n")?;
         let mut database = Database::open(&paths)?;
-        database.link_project(LinkProjectInput {
-            path: project_path.clone(),
-            original_path: project_path,
-            primary_hostname: "health.test".to_owned(),
-            config_path,
-            desired_php_track: Some("8.4".to_owned()),
-        })?;
+        database.link_project(project_input(&project_path, "health.test", Some("8.4")))?;
         for (resource, track) in [("caddy", "2"), ("frankenphp", "8.4")] {
             database.record_managed_resource_track_desired(
                 resource,
@@ -1168,13 +1160,7 @@ mod tests {
         state::fs::write_sensitive_file(&paths.ca_private_key(), "unused private key")?;
         let mut database = Database::open(&paths)?;
         let project = database
-            .link_project(LinkProjectInput {
-                path: project_path.clone(),
-                original_path: project_path,
-                primary_hostname: "health.test".to_owned(),
-                config_path,
-                desired_php_track: Some("8.4".to_owned()),
-            })?
+            .link_project(project_input(&project_path, "health.test", Some("8.4")))?
             .project;
         database.record_managed_resource_track_installed(
             "frankenphp",
@@ -1457,13 +1443,7 @@ mod tests {
         let config_path = project_path.join("pv.yml");
         state::fs::write_sensitive_file(&config_path, &format!("php: \"{php_track}\"\n"))?;
         let project = database
-            .link_project(LinkProjectInput {
-                path: project_path.clone(),
-                original_path: project_path,
-                primary_hostname: hostname.to_owned(),
-                config_path,
-                desired_php_track: Some(php_track.to_owned()),
-            })?
+            .link_project(project_input(&project_path, hostname, Some(php_track)))?
             .project;
 
         Ok(project.id)

@@ -10,7 +10,8 @@ use resources::{
     ManagedResourceCommands, TargetPlatform, TrackSelector, caddy_adapter, frankenphp_adapter,
     php_adapter,
 };
-use state::{Database, LinkProjectInput, PortOwner, PvPaths};
+use state::testing::project_input;
+use state::{Database, PortOwner, PvPaths};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
@@ -234,13 +235,7 @@ fn create_php_project(root: &Utf8Path, name: &str, config: &str) -> Result<Utf8P
 }
 
 fn link_project(database: &mut Database, project_root: &Utf8Path, hostname: &str) -> Result<()> {
-    database.link_project(LinkProjectInput {
-        path: project_root.to_path_buf(),
-        original_path: project_root.to_path_buf(),
-        primary_hostname: hostname.to_owned(),
-        config_path: project_root.join("pv.yml"),
-        desired_php_track: None,
-    })?;
+    database.link_project(project_input(project_root, hostname, None))?;
 
     Ok(())
 }

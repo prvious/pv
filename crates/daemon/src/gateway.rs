@@ -4652,7 +4652,8 @@ mod tests {
     use camino_tempfile::tempdir;
     use insta::assert_debug_snapshot;
     use platform::clock::real;
-    use state::{Database, LinkProjectInput, PvPaths};
+    use state::testing::project_input;
+    use state::{Database, PvPaths};
 
     use crate::DaemonError;
 
@@ -4745,13 +4746,7 @@ mod tests {
         state::fs::write_sensitive_file(&config_path, "php: [\n")?;
         let mut database = Database::open(&paths)?;
         let project = database
-            .link_project(LinkProjectInput {
-                path: project_path.clone(),
-                original_path: project_path,
-                primary_hostname: "project.test".to_owned(),
-                config_path,
-                desired_php_track: Some("8.4".to_owned()),
-            })?
+            .link_project(project_input(&project_path, "project.test", Some("8.4")))?
             .project;
         drop(database);
 

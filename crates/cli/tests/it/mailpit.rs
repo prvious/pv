@@ -9,9 +9,9 @@ use crate::support::run_pv;
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use cli::Environment;
+use state::testing::project_input;
 use state::{
-    Database, LinkProjectInput, ProjectManagedResourceInput, PvPaths, RuntimeObservedStatus,
-    RuntimeSubject,
+    Database, ProjectManagedResourceInput, PvPaths, RuntimeObservedStatus, RuntimeSubject,
 };
 
 #[derive(Debug)]
@@ -103,13 +103,7 @@ fn record_linked_mailpit_project(
 ) -> anyhow::Result<state::ProjectRecord> {
     let mut database = Database::open(paths)?;
     let project = database
-        .link_project(LinkProjectInput {
-            path: project_path.to_path_buf(),
-            original_path: project_path.to_path_buf(),
-            primary_hostname: "acme.test".to_string(),
-            config_path: project_path.join("pv.yml"),
-            desired_php_track: None,
-        })?
+        .link_project(project_input(project_path, "acme.test", None))?
         .project;
 
     database.replace_project_managed_resources(

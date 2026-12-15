@@ -10,9 +10,10 @@ use platform::clock::{self, real};
 use pv_fake::{EventKind, FakeSettings, InstalledFake, Pause, Persona};
 use rustix::io::Errno;
 use rustix::process::{Pid, test_kill_process};
+use state::testing::project_input;
 use state::{
-    Database, JobRecord, JobStatus, LinkProjectInput, PortRequest, ProjectEnvObservedStatus,
-    ProjectRecord, PvPaths, WorktreeDiscoveryIssueKind,
+    Database, JobRecord, JobStatus, PortRequest, ProjectEnvObservedStatus, ProjectRecord, PvPaths,
+    WorktreeDiscoveryIssueKind,
 };
 
 struct Fixture {
@@ -33,13 +34,7 @@ impl Fixture {
         state::fs::write_sensitive_file(&path.join("pv.yml"), "serve: false\n")?;
         state::fs::write_sensitive_file(&path.join(".env"), "SOURCE_ENV=copied\n")?;
         let source = Database::open(&paths)?
-            .link_project(LinkProjectInput {
-                path: path.clone(),
-                original_path: path.clone(),
-                primary_hostname: "source.test".to_owned(),
-                config_path: path.join("pv.yml"),
-                desired_php_track: None,
-            })?
+            .link_project(project_input(&path, "source.test", None))?
             .project;
         pv_fake::seed_dns_port(&paths)?;
         pv_fake::install_monitor(&paths)?;
@@ -905,13 +900,7 @@ async fn removed_and_ordinary_linked_prepares_clear_running_queued_and_failed_sc
             let scope = format!("worktree:{}:{}", fixture.source.id, worktree_id.trim());
             if ordinary {
                 database.link_project_with_mode(
-                    LinkProjectInput {
-                        path: path.clone(),
-                        original_path: path.clone(),
-                        primary_hostname: format!("{name}.test"),
-                        config_path: path.join("pv.yml"),
-                        desired_php_track: None,
-                    },
+                    project_input(path, &format!("{name}.test"), None),
                     state::ProjectMode::ResourceOnly,
                 )?;
                 skipped.push((scope, "prepare skipped: linked as an ordinary Project"));

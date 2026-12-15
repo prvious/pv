@@ -17,6 +17,7 @@ use rcgen::{
 };
 use serde_json::{Value, json};
 use state::fs::{open_read_file, read_dir_paths, read_to_string};
+use state::testing::project_input;
 use state::{
     Database, EnvContextValues, JobRecord, LinkProjectInput, PortRequest, ProjectEnvObservedStatus,
     ProjectManagedResourceInput, ProjectMode, ProjectRecord, PvPaths, ResourceAllocationInput,
@@ -1890,13 +1891,7 @@ fn link_project(
     write_fixture(&config_path, config_source)?;
 
     let mut database = Database::open(paths)?;
-    let result = database.link_project(LinkProjectInput {
-        path: project_path.to_path_buf(),
-        original_path: project_path.to_path_buf(),
-        primary_hostname: primary_hostname.to_string(),
-        config_path,
-        desired_php_track: None,
-    })?;
+    let result = database.link_project(project_input(project_path, primary_hostname, None))?;
 
     Ok(result.project)
 }
@@ -1911,13 +1906,7 @@ fn link_resource_only_project(
 
     let mut database = Database::open(paths)?;
     let result = database.link_project_with_mode(
-        LinkProjectInput {
-            path: project_path.to_path_buf(),
-            original_path: project_path.to_path_buf(),
-            primary_hostname: "ignored.test".to_string(),
-            config_path,
-            desired_php_track: None,
-        },
+        project_input(project_path, "ignored.test", None),
         ProjectMode::ResourceOnly,
     )?;
 

@@ -44,12 +44,12 @@ use rusqlite::{Connection, TransactionBehavior};
 use serde::Deserialize;
 
 use sqlx::postgres::PgPool;
+use state::testing::project_input;
 use state::{
-    Database, EnvContextValues, JobDiagnosticSubject, JobStatus, LinkProjectInput,
-    ManagedResourceDesiredState, PortOwner, PortRequest, ProjectEnvObservedStatus,
-    ProjectManagedResourceInput, ProjectRecord, PvPaths, ResourceAllocationInput,
-    ResourceAllocationRecord, ResourceAllocationStatus, RuntimeObservedStatus, RuntimeSubject,
-    StateError,
+    Database, EnvContextValues, JobDiagnosticSubject, JobStatus, ManagedResourceDesiredState,
+    PortOwner, PortRequest, ProjectEnvObservedStatus, ProjectManagedResourceInput, ProjectRecord,
+    PvPaths, ResourceAllocationInput, ResourceAllocationRecord, ResourceAllocationStatus,
+    RuntimeObservedStatus, RuntimeSubject, StateError,
 };
 use time::{Duration as CertificateDuration, OffsetDateTime};
 use tokio::net::UnixStream;
@@ -4579,13 +4579,7 @@ fn link_project(
     write_fixture(&config_path, config_source)?;
 
     let mut database = Database::open(paths)?;
-    let result = database.link_project(LinkProjectInput {
-        path: project_path.to_path_buf(),
-        original_path: project_path.to_path_buf(),
-        primary_hostname: primary_hostname.to_string(),
-        config_path,
-        desired_php_track: None,
-    })?;
+    let result = database.link_project(project_input(project_path, primary_hostname, None))?;
 
     Ok(result.project)
 }

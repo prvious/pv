@@ -11,9 +11,10 @@ use cli::{Environment, ProcessEnvironment, run_with_environment};
 use platform::{DaemonRegistrationConfig, PlatformError};
 use pv_fake::{FakeSettings, Persona, Scenario};
 use serde_json::Value;
+use state::testing::project_input;
 use state::{
-    AppReleaseLayout, Database, JobStatus, LinkProjectInput, MonitorReservation, PortRequest,
-    ProjectMode, PvPaths, fs,
+    AppReleaseLayout, Database, JobStatus, MonitorReservation, PortRequest, ProjectMode, PvPaths,
+    fs,
 };
 
 const REDIS_SUBJECT: &str = "resources/redis/7.2";
@@ -178,13 +179,7 @@ fn seed_resources(paths: &PvPaths) -> Result<()> {
     let config = project.join("pv.yml");
     fs::write_sensitive_file(&config, "serve: false\nredis:\n  version: \"7.2\"\n")?;
     database.link_project_with_mode(
-        LinkProjectInput {
-            path: project.clone(),
-            original_path: project,
-            primary_hostname: "system-test.test".to_owned(),
-            config_path: config,
-            desired_php_track: None,
-        },
+        project_input(&project, "system-test.test", None),
         ProjectMode::ResourceOnly,
     )?;
     let port = pv_fake::port()?;

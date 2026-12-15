@@ -895,13 +895,11 @@ fn legacy_alias_rows_keep_reserving_their_hostnames() -> Result<()> {
     drop(old_database);
 
     let mut database = Database::open(&paths)?;
-    let collision = database.link_project(state::LinkProjectInput {
-        path: tempdir.path().join("api"),
-        original_path: tempdir.path().join("api"),
-        primary_hostname: "api.acme.test".to_string(),
-        config_path: tempdir.path().join("api/pv.yml"),
-        desired_php_track: None,
-    });
+    let collision = database.link_project(state::testing::project_input(
+        &tempdir.path().join("api"),
+        "api.acme.test",
+        None,
+    ));
 
     // The owner may still serve its last-valid fragment for this alias, so the name stays taken.
     assert!(matches!(
@@ -1637,13 +1635,7 @@ fn php_runtime_demand_is_exact_and_excludes_resource_only_projects() -> Result<(
     let beta_path = tempdir.path().join("beta");
     let beta = database
         .link_project_with_mode(
-            state::LinkProjectInput {
-                path: beta_path.clone(),
-                original_path: beta_path.clone(),
-                primary_hostname: "ignored.test".to_string(),
-                config_path: beta_path.join("pv.yml"),
-                desired_php_track: None,
-            },
+            state::testing::project_input(&beta_path, "ignored.test", None),
             ProjectMode::ResourceOnly,
         )?
         .project;
@@ -2700,22 +2692,18 @@ fn linked_projects_preserve_ids_and_refresh_hostnames() -> Result<()> {
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     let mut database = Database::open(&paths)?;
     let project_path = tempdir.path().join("acme");
-    let config_path = project_path.join("pv.yml");
+    let _config_path = project_path.join("pv.yml");
 
-    let created = database.link_project(state::LinkProjectInput {
-        path: project_path.clone(),
-        original_path: project_path.clone(),
-        primary_hostname: "acme.test".to_string(),
-        config_path: config_path.clone(),
-        desired_php_track: Some("8.4".to_string()),
-    })?;
-    let updated = database.link_project(state::LinkProjectInput {
-        path: project_path.clone(),
-        original_path: project_path,
-        primary_hostname: "store.test".to_string(),
-        config_path,
-        desired_php_track: Some("8.3".to_string()),
-    })?;
+    let created = database.link_project(state::testing::project_input(
+        &project_path,
+        "acme.test",
+        Some("8.4"),
+    ))?;
+    let updated = database.link_project(state::testing::project_input(
+        &project_path,
+        "store.test",
+        Some("8.3"),
+    ))?;
 
     assert_eq!(created.project.id, updated.project.id);
     let mut settings = Settings::clone_current();
@@ -2738,21 +2726,13 @@ fn linked_projects_assign_immutable_slugs_and_persist_serving_mode() -> Result<(
     let first_path = tempdir.path().join("first/Appointment");
     let second_path = tempdir.path().join("second/Appointment");
 
-    let first = database.link_project(state::LinkProjectInput {
-        path: first_path.clone(),
-        original_path: first_path.clone(),
-        primary_hostname: "appointment.test".to_string(),
-        config_path: first_path.join("pv.yml"),
-        desired_php_track: None,
-    })?;
+    let first = database.link_project(state::testing::project_input(
+        &first_path,
+        "appointment.test",
+        None,
+    ))?;
     let second = database.link_project_with_mode(
-        state::LinkProjectInput {
-            path: second_path.clone(),
-            original_path: second_path.clone(),
-            primary_hostname: "ignored.test".to_string(),
-            config_path: second_path.join("pv.yml"),
-            desired_php_track: None,
-        },
+        state::testing::project_input(&second_path, "ignored.test", None),
         ProjectMode::ResourceOnly,
     )?;
     let second_relinked = database.link_project_with_mode(
@@ -2828,20 +2808,16 @@ fn linked_projects_assign_immutable_slugs_and_persist_serving_mode() -> Result<(
         .path()
         .join("long-second")
         .join(&maximum_length_name);
-    let long_first = database.link_project(state::LinkProjectInput {
-        path: long_first_path.clone(),
-        original_path: long_first_path.clone(),
-        primary_hostname: "long-first.test".to_string(),
-        config_path: long_first_path.join("pv.yml"),
-        desired_php_track: None,
-    })?;
-    let long_second = database.link_project(state::LinkProjectInput {
-        path: long_second_path.clone(),
-        original_path: long_second_path.clone(),
-        primary_hostname: "long-second.test".to_string(),
-        config_path: long_second_path.join("pv.yml"),
-        desired_php_track: None,
-    })?;
+    let long_first = database.link_project(state::testing::project_input(
+        &long_first_path,
+        "long-first.test",
+        None,
+    ))?;
+    let long_second = database.link_project(state::testing::project_input(
+        &long_second_path,
+        "long-second.test",
+        None,
+    ))?;
     assert_eq!(long_first.project.slug, maximum_length_name);
     assert_eq!(long_second.project.slug, format!("{}-1", "a".repeat(61)));
 
@@ -2940,13 +2916,11 @@ fn project_php_runtime_extensions_round_trip_through_state() -> Result<()> {
     let tempdir = tempdir()?;
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     let mut database = Database::open(&paths)?;
-    let project = database.link_project(state::LinkProjectInput {
-        path: tempdir.path().join("acme"),
-        original_path: tempdir.path().join("acme"),
-        primary_hostname: "acme.test".to_string(),
-        config_path: tempdir.path().join("acme/pv.yml"),
-        desired_php_track: Some("8.4".to_string()),
-    })?;
+    let project = database.link_project(state::testing::project_input(
+        &tempdir.path().join("acme"),
+        "acme.test",
+        Some("8.4"),
+    ))?;
 
     database.replace_project_php_runtime(
         &project.project.id,
@@ -3021,13 +2995,11 @@ fn project_php_runtime_rejects_non_identity_loaded_extensions() -> Result<()> {
     let tempdir = tempdir()?;
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     let mut database = Database::open(&paths)?;
-    let project = database.link_project(state::LinkProjectInput {
-        path: tempdir.path().join("acme"),
-        original_path: tempdir.path().join("acme"),
-        primary_hostname: "acme.test".to_string(),
-        config_path: tempdir.path().join("acme/pv.yml"),
-        desired_php_track: Some("8.4".to_string()),
-    })?;
+    let project = database.link_project(state::testing::project_input(
+        &tempdir.path().join("acme"),
+        "acme.test",
+        Some("8.4"),
+    ))?;
 
     let error = database.replace_project_php_runtime(
         &project.project.id,
@@ -3054,13 +3026,11 @@ fn linked_project_scalar_php_update_clears_runtime_extensions() -> Result<()> {
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     let mut database = Database::open(&paths)?;
     let project_path = tempdir.path().join("acme");
-    let project = database.link_project(state::LinkProjectInput {
-        path: project_path.clone(),
-        original_path: project_path.clone(),
-        primary_hostname: "acme.test".to_string(),
-        config_path: project_path.join("pv.yml"),
-        desired_php_track: Some("8.4".to_string()),
-    })?;
+    let project = database.link_project(state::testing::project_input(
+        &project_path,
+        "acme.test",
+        Some("8.4"),
+    ))?;
 
     database.replace_project_php_runtime(
         &project.project.id,
@@ -3072,13 +3042,11 @@ fn linked_project_scalar_php_update_clears_runtime_extensions() -> Result<()> {
         }),
     )?;
 
-    let updated = database.link_project(state::LinkProjectInput {
-        path: project_path.clone(),
-        original_path: project_path.clone(),
-        primary_hostname: "acme.test".to_string(),
-        config_path: project_path.join("pv.yml"),
-        desired_php_track: Some("8.3".to_string()),
-    })?;
+    let updated = database.link_project(state::testing::project_input(
+        &project_path,
+        "acme.test",
+        Some("8.3"),
+    ))?;
 
     assert_eq!(updated.project.php_runtime.track.as_deref(), Some("8.3"));
     assert!(updated.project.php_runtime.requested_extensions.is_empty());
@@ -3173,27 +3141,21 @@ fn linked_project_hostname_collisions_are_rejected() -> Result<()> {
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     let mut database = Database::open(&paths)?;
 
-    let first = database.link_project(state::LinkProjectInput {
-        path: tempdir.path().join("acme"),
-        original_path: tempdir.path().join("acme"),
-        primary_hostname: "acme.test".to_string(),
-        config_path: tempdir.path().join("acme/pv.yml"),
-        desired_php_track: None,
-    })?;
-    let subdomain = database.link_project(state::LinkProjectInput {
-        path: tempdir.path().join("api"),
-        original_path: tempdir.path().join("api"),
-        primary_hostname: "api.acme.test".to_string(),
-        config_path: tempdir.path().join("api/pv.yml"),
-        desired_php_track: None,
-    })?;
-    let collision = database.link_project(state::LinkProjectInput {
-        path: tempdir.path().join("other"),
-        original_path: tempdir.path().join("other"),
-        primary_hostname: "acme.test".to_string(),
-        config_path: tempdir.path().join("other/pv.yml"),
-        desired_php_track: None,
-    });
+    let first = database.link_project(state::testing::project_input(
+        &tempdir.path().join("acme"),
+        "acme.test",
+        None,
+    ))?;
+    let subdomain = database.link_project(state::testing::project_input(
+        &tempdir.path().join("api"),
+        "api.acme.test",
+        None,
+    ))?;
+    let collision = database.link_project(state::testing::project_input(
+        &tempdir.path().join("other"),
+        "acme.test",
+        None,
+    ));
 
     assert_eq!(subdomain.status, state::LinkProjectStatus::Created);
     assert!(matches!(
@@ -3213,20 +3175,16 @@ fn linked_project_primary_hostname_validation_checks_other_projects() -> Result<
     let paths = PvPaths::for_home(tempdir.path().join("home"));
     let mut database = Database::open(&paths)?;
 
-    let first = database.link_project(state::LinkProjectInput {
-        path: tempdir.path().join("acme"),
-        original_path: tempdir.path().join("acme"),
-        primary_hostname: "acme.test".to_string(),
-        config_path: tempdir.path().join("acme/pv.yml"),
-        desired_php_track: None,
-    })?;
-    let second = database.link_project(state::LinkProjectInput {
-        path: tempdir.path().join("other"),
-        original_path: tempdir.path().join("other"),
-        primary_hostname: "other.test".to_string(),
-        config_path: tempdir.path().join("other/pv.yml"),
-        desired_php_track: None,
-    })?;
+    let first = database.link_project(state::testing::project_input(
+        &tempdir.path().join("acme"),
+        "acme.test",
+        None,
+    ))?;
+    let second = database.link_project(state::testing::project_input(
+        &tempdir.path().join("other"),
+        "other.test",
+        None,
+    ))?;
 
     database.validate_project_primary_hostname(&first.project.id, "acme.test")?;
     database.validate_project_primary_hostname(&second.project.id, "api.acme.test")?;
@@ -3299,13 +3257,7 @@ fn nearest_project_resolution_stops_at_the_git_checkout() -> Result<()> {
         (&member, "api.acme.test"),
         (&unversioned, "notes.test"),
     ] {
-        database.link_project(state::LinkProjectInput {
-            path: path.clone(),
-            original_path: path.clone(),
-            primary_hostname: hostname.to_string(),
-            config_path: path.join("pv.yml"),
-            desired_php_track: None,
-        })?;
+        database.link_project(state::testing::project_input(path, hostname, None))?;
     }
     let resolve = |database: &Database, path: &Utf8Path| -> Result<Option<String>> {
         Ok(database
@@ -3324,13 +3276,11 @@ fn nearest_project_resolution_stops_at_the_git_checkout() -> Result<()> {
     .iter()
     .map(|path| resolve(&database, path))
     .collect::<Result<Vec<_>>>()?;
-    database.link_project(state::LinkProjectInput {
-        path: worktree.clone(),
-        original_path: worktree.clone(),
-        primary_hostname: "acme-happy-otter.test".to_string(),
-        config_path: worktree.join("pv.yml"),
-        desired_php_track: None,
-    })?;
+    database.link_project(state::testing::project_input(
+        &worktree,
+        "acme-happy-otter.test",
+        None,
+    ))?;
     let linked_worktree = resolve(&database, &worktree.join("apps/api/src"))?;
 
     assert_eq!(
@@ -3873,13 +3823,7 @@ fn link_test_project(
     let path = root.join(directory_name);
 
     Ok(database
-        .link_project(state::LinkProjectInput {
-            path: path.clone(),
-            original_path: path.clone(),
-            primary_hostname: primary_hostname.to_string(),
-            config_path: path.join("pv.yml"),
-            desired_php_track: None,
-        })?
+        .link_project(state::testing::project_input(&path, primary_hostname, None))?
         .project)
 }
 

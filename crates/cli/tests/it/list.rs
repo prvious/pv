@@ -10,10 +10,11 @@ use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use cli::Environment;
 use insta::{Settings, assert_debug_snapshot, assert_snapshot};
+use state::testing::project_input;
 use state::{
-    Database, LinkProjectInput, ManagedResourceTrackInstallInput, PortRequest,
-    ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, ProjectManagedResourceInput,
-    ProjectMode, PvPaths, RuntimeObservedStatus, RuntimeSubject,
+    Database, ManagedResourceTrackInstallInput, PortRequest, ProjectEnvObservedStatus,
+    ProjectEnvObservedWarningInput, ProjectManagedResourceInput, ProjectMode, PvPaths,
+    RuntimeObservedStatus, RuntimeSubject,
 };
 
 #[derive(Debug)]
@@ -104,13 +105,7 @@ fn list_reports_a_recorded_env_failure_without_mappings() -> anyhow::Result<()> 
     let environment = TestEnvironment::new(&home, &project);
     let mut database = Database::open(&paths)?;
     let project = database
-        .link_project(LinkProjectInput {
-            path: project.clone(),
-            original_path: project.clone(),
-            primary_hostname: "acme.test".to_string(),
-            config_path: project.join("pv.yml"),
-            desired_php_track: None,
-        })?
+        .link_project(project_input(&project, "acme.test", None))?
         .project;
     database.record_project_env_observed_snapshot(
         &project.id,
@@ -187,13 +182,7 @@ fn list_json_exposes_resource_only_mode_slug_and_env_file_without_sentinel() -> 
     let environment = TestEnvironment::new(&home, &project);
     let mut database = Database::open(&paths)?;
     database.link_project_with_mode(
-        LinkProjectInput {
-            path: project.clone(),
-            original_path: project.clone(),
-            primary_hostname: "ignored.test".to_string(),
-            config_path: project.join("pv.yml"),
-            desired_php_track: None,
-        },
+        project_input(&project, "ignored.test", None),
         ProjectMode::ResourceOnly,
     )?;
     drop(database);
@@ -234,13 +223,7 @@ fn list_on_a_terminal_aligns_columns_or_stacks_records_by_width() -> anyhow::Res
     let empty = render_list_on_terminal(&environment, 80)?;
     let mut database = Database::open(&paths)?;
     let project = database
-        .link_project(LinkProjectInput {
-            path: served.clone(),
-            original_path: served.clone(),
-            primary_hostname: "acme.test".to_string(),
-            config_path: served.join("pv.yml"),
-            desired_php_track: Some("8.4".to_string()),
-        })?
+        .link_project(project_input(&served, "acme.test", Some("8.4")))?
         .project;
     database.record_project_env_observed_snapshot(
         &project.id,
@@ -252,13 +235,7 @@ fn list_on_a_terminal_aligns_columns_or_stacks_records_by_width() -> anyhow::Res
         }],
     )?;
     database.link_project_with_mode(
-        LinkProjectInput {
-            path: resource_only.clone(),
-            original_path: resource_only.clone(),
-            primary_hostname: "ignored.test".to_string(),
-            config_path: resource_only.join("pv.yml"),
-            desired_php_track: None,
-        },
+        project_input(&resource_only, "ignored.test", None),
         ProjectMode::ResourceOnly,
     )?;
     drop(database);
@@ -299,13 +276,7 @@ fn list_reports_global_php_default_on_both_surfaces() -> anyhow::Result<()> {
     let paths = PvPaths::for_home(home.clone());
     let environment = TestEnvironment::new(&home, &project);
     let mut database = Database::open(&paths)?;
-    database.link_project(LinkProjectInput {
-        path: project.clone(),
-        original_path: project.clone(),
-        primary_hostname: "acme.test".to_string(),
-        config_path: project.join("pv.yml"),
-        desired_php_track: None,
-    })?;
+    database.link_project(project_input(&project, "acme.test", None))?;
     database.record_global_php_default_track("8.4")?;
     drop(database);
 
@@ -376,13 +347,7 @@ fn parse_json_output(output: RunOutput) -> anyhow::Result<serde_json::Value> {
 fn seed_project(paths: &PvPaths, project_path: &Utf8Path) -> anyhow::Result<()> {
     let mut database = Database::open(paths)?;
     let project = database
-        .link_project(LinkProjectInput {
-            path: project_path.to_path_buf(),
-            original_path: project_path.to_path_buf(),
-            primary_hostname: "acme.test".to_string(),
-            config_path: project_path.join("pv.yml"),
-            desired_php_track: Some("8.4".to_string()),
-        })?
+        .link_project(project_input(project_path, "acme.test", Some("8.4")))?
         .project;
     database.replace_project_managed_resources(
         &project.id,

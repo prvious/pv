@@ -3394,6 +3394,7 @@ mod tests {
     use resources::{ManagedResourceCommandError, ResourceHttpClient, ResourcesError};
     use rusqlite::{Connection, Error as SqliteError};
     use serde_json::json;
+    use state::testing::project_input;
     use state::{
         Database, JobDiagnosticSubject, JobStatus, JobsLock, LinkProjectInput,
         ManagedResourceDesiredState, PortRequest, ProjectEnvObservedStatus,
@@ -3464,13 +3465,7 @@ mod tests {
         write_fixture(&config_path, "php: \"8.4\"\n")?;
         let mut database = Database::open(&paths)?;
         let project = database
-            .link_project(LinkProjectInput {
-                path: project_path.clone(),
-                original_path: project_path,
-                primary_hostname: "project.test".to_owned(),
-                config_path: config_path.clone(),
-                desired_php_track: Some("8.4".to_owned()),
-            })?
+            .link_project(project_input(&project_path, "project.test", Some("8.4")))?
             .project;
         database.record_managed_resource_track_installed(
             "frankenphp",
@@ -3543,13 +3538,7 @@ mod tests {
         let config_path = project_path.join("pv.yml");
         write_fixture(&config_path, "php: [\n")?;
         let project = Database::open(&paths)?
-            .link_project(LinkProjectInput {
-                path: project_path.clone(),
-                original_path: project_path,
-                primary_hostname: "project.test".to_owned(),
-                config_path,
-                desired_php_track: Some("8.4".to_owned()),
-            })?
+            .link_project(project_input(&project_path, "project.test", Some("8.4")))?
             .project;
         // A valid peer needs the missing FrankenPHP worker during Gateway recovery.
         link_background_test_project(&paths, &tempdir.path().join("peer"), "peer.test")?;
@@ -3590,13 +3579,7 @@ mod tests {
         let mut database = Database::open(&paths)?;
         let project = database
             .link_project_with_mode(
-                LinkProjectInput {
-                    path: project_path.clone(),
-                    original_path: project_path,
-                    primary_hostname: "ignored.test".to_owned(),
-                    config_path,
-                    desired_php_track: None,
-                },
+                project_input(&project_path, "ignored.test", None),
                 ProjectMode::ResourceOnly,
             )?
             .project;
@@ -3606,13 +3589,7 @@ mod tests {
         crate::gateway::reconcile_gateway_runtimes(&paths, &gateway_listeners).await?;
         let mut database = Database::open(&paths)?;
         let uncertain = database
-            .link_project(LinkProjectInput {
-                path: uncertain_path.clone(),
-                original_path: uncertain_path,
-                primary_hostname: "uncertain.test".to_owned(),
-                config_path: uncertain_config_path,
-                desired_php_track: None,
-            })?
+            .link_project(project_input(&uncertain_path, "uncertain.test", None))?
             .project;
         drop(database);
         let scope = ReconciliationScope::project(project.id.clone())?;
@@ -3675,13 +3652,7 @@ mod tests {
         let mut database = Database::open(&paths)?;
         let project = database
             .link_project_with_mode(
-                LinkProjectInput {
-                    path: project_path.clone(),
-                    original_path: project_path,
-                    primary_hostname: "ignored.test".to_owned(),
-                    config_path,
-                    desired_php_track: None,
-                },
+                project_input(&project_path, "ignored.test", None),
                 ProjectMode::ResourceOnly,
             )?
             .project;
@@ -3793,24 +3764,12 @@ mod tests {
         let mut database = Database::open(&paths)?;
         let target = database
             .link_project_with_mode(
-                LinkProjectInput {
-                    path: target_path.clone(),
-                    original_path: target_path,
-                    primary_hostname: "ignored.test".to_owned(),
-                    config_path: target_config_path,
-                    desired_php_track: None,
-                },
+                project_input(&target_path, "ignored.test", None),
                 ProjectMode::ResourceOnly,
             )?
             .project;
         let uncertain = database
-            .link_project(LinkProjectInput {
-                path: uncertain_path.clone(),
-                original_path: uncertain_path,
-                primary_hostname: "uncertain.test".to_owned(),
-                config_path: uncertain_config_path,
-                desired_php_track: None,
-            })?
+            .link_project(project_input(&uncertain_path, "uncertain.test", None))?
             .project;
         drop(database);
         write_fixture(
@@ -3887,13 +3846,11 @@ mod tests {
             let project_path = tempdir.path().join(name);
             let config_path = project_path.join("pv.yml");
             write_fixture(&config_path, project_config)?;
-            let linked = database.link_project(LinkProjectInput {
-                path: project_path.clone(),
-                original_path: project_path,
-                primary_hostname: format!("{name}.test"),
-                config_path,
-                desired_php_track: None,
-            })?;
+            let linked = database.link_project(project_input(
+                &project_path,
+                &format!("{name}.test"),
+                None,
+            ))?;
             projects.push(linked.project);
         }
         let desired_resource = ProjectManagedResourceInput {
@@ -4218,13 +4175,7 @@ mod tests {
                 )?;
                 write_fixture(&project_path.join(".env"), previous_env)?;
                 let project = database
-                    .link_project(LinkProjectInput {
-                        path: project_path.clone(),
-                        original_path: project_path,
-                        primary_hostname: format!("{name}.test"),
-                        config_path,
-                        desired_php_track: None,
-                    })?
+                    .link_project(project_input(&project_path, &format!("{name}.test"), None))?
                     .project;
                 database.record_project_env_observed_snapshot(
                     &project.id,
@@ -4384,13 +4335,7 @@ mod tests {
             let config_path = project_path.join("pv.yml");
             write_fixture(&config_path, config)?;
             let project = database
-                .link_project(LinkProjectInput {
-                    path: project_path.clone(),
-                    original_path: project_path,
-                    primary_hostname: format!("{name}.test"),
-                    config_path,
-                    desired_php_track: None,
-                })?
+                .link_project(project_input(&project_path, &format!("{name}.test"), None))?
                 .project;
             database.replace_project_managed_resources(
                 &project.id,
@@ -4539,13 +4484,7 @@ mod tests {
             let mut database = Database::open(&paths)?;
             let project = database
                 .link_project_with_mode(
-                    LinkProjectInput {
-                        path: project_path.clone(),
-                        original_path: project_path,
-                        primary_hostname: "project.test".to_owned(),
-                        config_path,
-                        desired_php_track: Some("8.5".to_owned()),
-                    },
+                    project_input(&project_path, "project.test", Some("8.5")),
                     ProjectMode::ResourceOnly,
                 )?
                 .project;
@@ -4659,13 +4598,11 @@ mod tests {
             )?;
             let mut database = Database::open(&paths)?;
             let project = database
-                .link_project(LinkProjectInput {
-                    path: project_path.clone(),
-                    original_path: project_path.clone(),
-                    primary_hostname: "project.test".to_owned(),
-                    config_path,
-                    desired_php_track: Some(PHP_TEST_TRACK.to_owned()),
-                })?
+                .link_project(project_input(
+                    &project_path,
+                    "project.test",
+                    Some(PHP_TEST_TRACK),
+                ))?
                 .project;
             database.replace_project_managed_resources(
                 &project.id,
@@ -4801,13 +4738,7 @@ mod tests {
             )?;
             let mut database = Database::open(&paths)?;
             let project = database
-                .link_project(LinkProjectInput {
-                    path: project_path.clone(),
-                    original_path: project_path.clone(),
-                    primary_hostname: "project.test".to_owned(),
-                    config_path,
-                    desired_php_track: None,
-                })?
+                .link_project(project_input(&project_path, "project.test", None))?
                 .project;
             database.replace_project_managed_resources(
                 &project.id,
@@ -5033,13 +4964,7 @@ mod tests {
             "mailpit:\n  version: \"1.0\"\nmysql:\n  version: \"8.0\"\nrustfs:\n  version: \"1.0\"\n",
         )?;
         let project = database
-            .link_project(LinkProjectInput {
-                path: project_path.clone(),
-                original_path: project_path,
-                primary_hostname: "project.test".to_owned(),
-                config_path,
-                desired_php_track: None,
-            })?
+            .link_project(project_input(&project_path, "project.test", None))?
             .project;
         database.replace_project_managed_resources(
             &project.id,
@@ -5142,13 +5067,8 @@ mod tests {
         let paths = PvPaths::for_home(tempdir.path().join("home"));
         let mut database = Database::open(&paths)?;
         let successful_path = tempdir.path().join("successful");
-        let successful = database.link_project(LinkProjectInput {
-            path: successful_path.clone(),
-            original_path: successful_path.clone(),
-            primary_hostname: "successful.test".to_owned(),
-            config_path: successful_path.join("pv.yml"),
-            desired_php_track: None,
-        })?;
+        let successful =
+            database.link_project(project_input(&successful_path, "successful.test", None))?;
         database.replace_project_managed_resources(
             &successful.project.id,
             &[ProjectManagedResourceInput {
@@ -5157,13 +5077,7 @@ mod tests {
             }],
         )?;
         let failed_path = tempdir.path().join("failed");
-        let failed = database.link_project(LinkProjectInput {
-            path: failed_path.clone(),
-            original_path: failed_path.clone(),
-            primary_hostname: "failed.test".to_owned(),
-            config_path: failed_path.join("pv.yml"),
-            desired_php_track: None,
-        })?;
+        let failed = database.link_project(project_input(&failed_path, "failed.test", None))?;
         database.replace_project_managed_resources(
             &failed.project.id,
             &[ProjectManagedResourceInput {
@@ -5235,13 +5149,7 @@ mod tests {
                 Some(
                     Database::open(&paths)?
                         .link_project_with_mode(
-                            LinkProjectInput {
-                                path: env_project_path.clone(),
-                                original_path: env_project_path,
-                                primary_hostname: "invalid-env.test".to_owned(),
-                                config_path: env_config_path,
-                                desired_php_track: None,
-                            },
+                            project_input(&env_project_path, "invalid-env.test", None),
                             ProjectMode::ResourceOnly,
                         )?
                         .project,
@@ -5257,11 +5165,7 @@ mod tests {
                         archives: BTreeMap::new(),
                     },
                     paths: paths.clone(),
-                    project: LinkProjectInput {
-                        path: project_path.clone(), original_path: project_path.clone(),
-                        primary_hostname: "late.test".to_owned(), config_path,
-                        desired_php_track: None,
-                    },
+                    project: project_input(&project_path, "late.test", None),
                 },
             )?;
             assert!(
@@ -5567,13 +5471,7 @@ mod tests {
         seed_installed_caddy(&paths)?;
         let mut caddy_guard = SeededRuntimeGuard::new(paths.clone())?;
         let mut database = Database::open(&paths)?;
-        database.link_project(LinkProjectInput {
-            path: project_path.clone(),
-            original_path: project_path,
-            primary_hostname: "project.test".to_owned(),
-            config_path: config_path.clone(),
-            desired_php_track: None,
-        })?;
+        database.link_project(project_input(&project_path, "project.test", None))?;
         drop(database);
         let write_counter = Connection::open(paths.db().as_std_path())?;
         write_counter.execute_batch(
@@ -5687,13 +5585,11 @@ mod tests {
             let project_path = tempdir.path().join(name);
             let config_path = project_path.join("pv.yml");
             write_fixture(&config_path, config)?;
-            let linked = database.link_project(LinkProjectInput {
-                path: project_path.clone(),
-                original_path: project_path,
-                primary_hostname: format!("{name}.test"),
-                config_path,
-                desired_php_track: None,
-            })?;
+            let linked = database.link_project(project_input(
+                &project_path,
+                &format!("{name}.test"),
+                None,
+            ))?;
             projects.push(linked.project);
         }
         database.record_managed_resource_track_desired(
@@ -5817,13 +5713,7 @@ mod tests {
             "serve: false\nmailpit:\n  version: \"1.0\"\n  env:\n    MAIL_PORT: \"${smtp_port}\"\n";
         write_fixture(&config_path, config)?;
         let mut database = Database::open(&paths)?;
-        let linked = database.link_project(LinkProjectInput {
-            path: project_path.clone(),
-            original_path: project_path.clone(),
-            primary_hostname: "project.test".to_owned(),
-            config_path: config_path.clone(),
-            desired_php_track: None,
-        })?;
+        let linked = database.link_project(project_input(&project_path, "project.test", None))?;
         let [smtp_port, dashboard_port] = pv_fake::ports()?;
         for (port_name, port) in [("smtp", smtp_port), ("dashboard", dashboard_port)] {
             database.assign_port(
@@ -5853,13 +5743,7 @@ mod tests {
                 &ready_config,
                 "serve: false\nenv:\n  APP_NAME: independent\n",
             )?;
-            Database::open(&paths)?.link_project(LinkProjectInput {
-                path: ready_path.clone(),
-                original_path: ready_path.clone(),
-                primary_hostname: "ready.test".to_owned(),
-                config_path: ready_config,
-                desired_php_track: None,
-            })?;
+            Database::open(&paths)?.link_project(project_input(&ready_path, "ready.test", None))?;
             write_fixture(&config_path, &config.replace("1.0", "1.1"))?;
             let phase_log = crate::structured_log::ReconciliationPhaseLog::new(
                 &paths,
@@ -5995,13 +5879,11 @@ mod tests {
                 &config_path,
                 "serve: false\nphp:\n  version: \"8.5\"\nenv:\n  APP_NAME: recovered\n",
             )?;
-            let linked = Database::open(&paths)?.link_project(LinkProjectInput {
-                path: project_path.clone(),
-                original_path: project_path,
-                primary_hostname: "project.test".to_owned(),
-                config_path,
-                desired_php_track: None,
-            })?;
+            let linked = Database::open(&paths)?.link_project(project_input(
+                &project_path,
+                "project.test",
+                None,
+            ))?;
             let download_attempts = Arc::new(AtomicUsize::new(0));
             let manifest_requests = Arc::new(AtomicUsize::new(0));
             let catalog = crate::managed_resources::ManagedResourceRuntimeCatalog::without_adapters_with_manifest_client(
@@ -6144,13 +6026,11 @@ mod tests {
             let project_path = tempdir.path().join("project");
             let config_path = project_path.join("pv.yml");
             write_fixture(&config_path, "serve: false\nmailpit:\n  version: \"1.0\"\n")?;
-            let linked = Database::open(&paths)?.link_project(LinkProjectInput {
-                path: project_path.clone(),
-                original_path: project_path,
-                primary_hostname: "project.test".to_owned(),
-                config_path: config_path.clone(),
-                desired_php_track: None,
-            })?;
+            let linked = Database::open(&paths)?.link_project(project_input(
+                &project_path,
+                "project.test",
+                None,
+            ))?;
             let catalog = crate::managed_resources::fake_runtime_catalog_with_manifest_client(
                 OFFLINE_TEST_MANIFEST_URL,
                 ReconfiguringProjectArtifactClient {
@@ -6311,13 +6191,8 @@ mod tests {
                 "php:\n  version: \"8.5\"\nmailpit:\n  version: \"1.0\"\n",
             )?;
             let mut database = Database::open(&paths)?;
-            let linked = database.link_project(LinkProjectInput {
-                path: project_path.clone(),
-                original_path: project_path,
-                primary_hostname: "project.test".to_owned(),
-                config_path: config_path.clone(),
-                desired_php_track: None,
-            })?;
+            let linked =
+                database.link_project(project_input(&project_path, "project.test", None))?;
             drop(database);
             // A monitor record the undemanded runtime's stop cannot read.
             let broken_monitor =
@@ -6404,13 +6279,11 @@ mod tests {
             let project_path = tempdir.path().join(name);
             let config_path = project_path.join("pv.yml");
             write_fixture(&config_path, "serve: false\nmailpit:\n  version: \"1.0\"\n")?;
-            let linked = database.link_project(LinkProjectInput {
-                path: project_path.clone(),
-                original_path: project_path,
-                primary_hostname: format!("{name}.test"),
-                config_path,
-                desired_php_track: None,
-            })?;
+            let linked = database.link_project(project_input(
+                &project_path,
+                &format!("{name}.test"),
+                None,
+            ))?;
             project_ids.push(linked.project.id);
         }
         let projects_before = database.projects()?;
@@ -6456,13 +6329,7 @@ mod tests {
         let config_path = project_path.join("pv.yml");
         write_fixture(&config_path, "php: [\n")?;
         let mut database = Database::open(&paths)?;
-        let linked = database.link_project(LinkProjectInput {
-            path: project_path.clone(),
-            original_path: project_path,
-            primary_hostname: "project.test".to_owned(),
-            config_path,
-            desired_php_track: None,
-        })?;
+        let linked = database.link_project(project_input(&project_path, "project.test", None))?;
         database.replace_project_managed_resources(
             &linked.project.id,
             &[ProjectManagedResourceInput {
@@ -6536,13 +6403,8 @@ mod tests {
             let config_path = project_path.join("pv.yml");
             write_fixture(&config_path, config)?;
             let mut database = Database::open(&paths)?;
-            let linked = database.link_project(LinkProjectInput {
-                path: project_path.clone(),
-                original_path: project_path,
-                primary_hostname: "project.test".to_owned(),
-                config_path: config_path.clone(),
-                desired_php_track: None,
-            })?;
+            let linked =
+                database.link_project(project_input(&project_path, "project.test", None))?;
             if let Some(global_track) = global_track {
                 database.record_global_php_default_track(global_track)?;
             }
@@ -6624,13 +6486,7 @@ mod tests {
         )?;
         seed_cached_php_pair(&paths)?;
         let mut database = Database::open(&paths)?;
-        let linked = database.link_project(LinkProjectInput {
-            path: project_path.clone(),
-            original_path: project_path,
-            primary_hostname: "project.test".to_owned(),
-            config_path,
-            desired_php_track: None,
-        })?;
+        let linked = database.link_project(project_input(&project_path, "project.test", None))?;
         database.finalize_project_reconciliation(ProjectReconciliationStateInput {
             proxy_port: None,
             setup_hook_log: None,
@@ -6688,13 +6544,7 @@ mod tests {
             "8.8",
             state::ManagedResourceDesiredState::Installed,
         )?;
-        let linked = database.link_project(LinkProjectInput {
-            path: project_path.clone(),
-            original_path: project_path,
-            primary_hostname: "project.test".to_owned(),
-            config_path,
-            desired_php_track: None,
-        })?;
+        let linked = database.link_project(project_input(&project_path, "project.test", None))?;
         database.replace_project_managed_resources(
             &linked.project.id,
             &[ProjectManagedResourceInput {
@@ -6773,13 +6623,7 @@ mod tests {
         // without one it fails before the final Project Apply could run at all.
         seed_cached_php_pair(&paths)?;
         let mut database = Database::open(&paths)?;
-        let linked = database.link_project(LinkProjectInput {
-            path: project_path.clone(),
-            original_path: project_path,
-            primary_hostname: "project.test".to_owned(),
-            config_path,
-            desired_php_track: None,
-        })?;
+        let linked = database.link_project(project_input(&project_path, "project.test", None))?;
         drop(database);
 
         let (events, succeeded) =
@@ -6854,13 +6698,7 @@ mod tests {
             archive: Vec::new(),
         };
         let mut database = Database::open(&paths)?;
-        let linked = database.link_project(LinkProjectInput {
-            path: project_path.clone(),
-            original_path: project_path,
-            primary_hostname: "project.test".to_owned(),
-            config_path,
-            desired_php_track: None,
-        })?;
+        let linked = database.link_project(project_input(&project_path, "project.test", None))?;
         drop(database);
         let catalog = crate::managed_resources::fake_runtime_catalog_with_manifest_client(
             OFFLINE_TEST_MANIFEST_URL,
@@ -7742,13 +7580,7 @@ mod tests {
             "bin/pv-fake-mailpit",
         )?;
         let mut database = Database::open(&paths)?;
-        let linked = database.link_project(LinkProjectInput {
-            path: project_path.clone(),
-            original_path: project_path,
-            primary_hostname: "project.test".to_owned(),
-            config_path,
-            desired_php_track: None,
-        })?;
+        let linked = database.link_project(project_input(&project_path, "project.test", None))?;
         drop(database);
         let scope = format!("project:{}", linked.project.id).parse::<ReconciliationScope>()?;
         let job_id = start_reconciliation_job(&paths, &scope.to_string())?;
@@ -9376,13 +9208,7 @@ mod tests {
         let config_path = project_path.join("pv.yml");
         write_fixture(&config_path, "php: \"8.4\"\n")?;
         let project = Database::open(paths)?
-            .link_project(LinkProjectInput {
-                path: project_path.to_path_buf(),
-                original_path: project_path.to_path_buf(),
-                primary_hostname: primary_hostname.to_owned(),
-                config_path,
-                desired_php_track: Some("8.4".to_owned()),
-            })?
+            .link_project(project_input(project_path, primary_hostname, Some("8.4")))?
             .project;
 
         Ok(project.id)

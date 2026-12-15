@@ -735,10 +735,8 @@ mod tests {
         PKCS_ECDSA_P256_SHA256,
     };
 
-    use state::{
-        Database, JobDiagnosticSubject, JobStatus, JobsLock, LinkProjectInput, ProjectRecord,
-        PvPaths,
-    };
+    use state::testing::project_input;
+    use state::{Database, JobDiagnosticSubject, JobStatus, JobsLock, ProjectRecord, PvPaths};
     use time::{Duration as CertificateDuration, OffsetDateTime};
     use tokio::io::duplex;
     use tokio::sync::watch;
@@ -766,13 +764,7 @@ mod tests {
         state::fs::write_sensitive_file(&config_path, "php: \"8.4\"\n")?;
         state::fs::write_sensitive_file(&paths.ca_certificate(), "unused certificate")?;
         state::fs::write_sensitive_file(&paths.ca_private_key(), "unused private key")?;
-        let project_input = LinkProjectInput {
-            path: project_path.clone(),
-            original_path: project_path,
-            primary_hostname: "health-queue.test".to_owned(),
-            config_path,
-            desired_php_track: Some("8.4".to_owned()),
-        };
+        let project_input = project_input(&project_path, "health-queue.test", Some("8.4"));
         let mut database = Database::open(&paths)?;
         let project = database.link_project(project_input)?.project;
         database.record_managed_resource_track_installed(
@@ -1131,13 +1123,7 @@ mod tests {
         state::fs::write_sensitive_file(&config_path, config_source)?;
         let mut database = Database::open(paths)?;
         Ok(database
-            .link_project(LinkProjectInput {
-                path: project_path.to_path_buf(),
-                original_path: project_path.to_path_buf(),
-                primary_hostname: primary_hostname.to_owned(),
-                config_path,
-                desired_php_track: None,
-            })?
+            .link_project(project_input(project_path, primary_hostname, None))?
             .project)
     }
 

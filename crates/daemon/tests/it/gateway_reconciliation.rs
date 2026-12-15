@@ -19,6 +19,7 @@ use pv_fake::{FakeSettings, GatewayListeners, Persona, write_fixture};
 use resources::{PHP_TRACK_DEFAULT_INI, ResourcesError, php_track_defaults};
 use rustix::process::{Pid, test_kill_process};
 use serde_json::{Value, json};
+use state::testing::project_input;
 use state::{
     Database, JobDiagnosticSubject, JobRecord, JobStatus, LinkDiscoveredProjectInput,
     LinkProjectInput, ManagedResourceTrackRemovalInput, PortOwner, PortRequest,
@@ -83,13 +84,11 @@ fn seed_php_restart_projects(
             project,
             &format!("php:\n  version: \"{track}\"\n  extensions: [{extensions}]\n"),
         )?;
-        database.link_project(LinkProjectInput {
-            config_path: root.join("pv.yml"),
-            path: root.clone(),
-            original_path: root,
-            primary_hostname: format!("{project}.test"),
-            desired_php_track: Some(track.to_owned()),
-        })?;
+        database.link_project(project_input(
+            &root,
+            &format!("{project}.test"),
+            Some(track),
+        ))?;
     }
     seed_runtime_ports(paths, &mut database, &worker_ports)?;
     Ok(worker_ports)
@@ -595,13 +594,7 @@ root: public
     )?;
 
     let mut database = Database::open(&paths)?;
-    database.link_project(LinkProjectInput {
-        path: project_root.clone(),
-        original_path: project_root.clone(),
-        primary_hostname: "acme.test".to_owned(),
-        config_path: project_root.join("pv.yml"),
-        desired_php_track: None,
-    })?;
+    database.link_project(project_input(&project_root, "acme.test", None))?;
     database.record_managed_resource_track_installed(
         "frankenphp",
         "8.3",
@@ -682,13 +675,7 @@ async fn gateway_reconciliation_recovers_after_bounded_worker_wave_is_cancelled(
             &format!("project-{index}"),
             &format!("php:\n  version: \"{track}\"\n  extensions: [{extensions}]\n"),
         )?;
-        database.link_project(LinkProjectInput {
-            path: project_root.clone(),
-            original_path: project_root.clone(),
-            primary_hostname: hostname.to_owned(),
-            config_path: project_root.join("pv.yml"),
-            desired_php_track: Some(track.to_owned()),
-        })?;
+        database.link_project(project_input(&project_root, hostname, Some(track)))?;
     }
     drop(database);
     let release_path =
@@ -1315,13 +1302,7 @@ async fn fresh_runtime_exit_is_reported_before_the_readiness_timeout() -> Result
             let project_root = tempdir.path().join("acme");
             write_fast_exit_runtime(&release.join("bin/frankenphp"), &go)?;
             create_project(&project_root, "php: \"8.4\"\nroot: public\n")?;
-            database.link_project(LinkProjectInput {
-                path: project_root.clone(),
-                original_path: project_root.clone(),
-                primary_hostname: "acme.test".to_owned(),
-                config_path: project_root.join("pv.yml"),
-                desired_php_track: Some("8.4".to_owned()),
-            })?;
+            database.link_project(project_input(&project_root, "acme.test", Some("8.4")))?;
             database.record_managed_resource_track_installed(
                 "frankenphp",
                 "8.4",
@@ -1382,13 +1363,7 @@ root: public
 "#,
     )?;
     let mut database = Database::open(&paths)?;
-    let project = database.link_project(LinkProjectInput {
-        path: project_root.clone(),
-        original_path: project_root.clone(),
-        primary_hostname: "acme.test".to_owned(),
-        config_path: project_root.join("pv.yml"),
-        desired_php_track: Some("8.4".to_owned()),
-    })?;
+    let project = database.link_project(project_input(&project_root, "acme.test", Some("8.4")))?;
     database.record_managed_resource_track_installed(
         "caddy",
         "2",
@@ -1532,13 +1507,7 @@ async fn unchanged_gateway_config_is_rehardened() -> Result<()> {
     write_fake_frankenphp(&frankenphp_release.join("bin/frankenphp"))?;
     create_project(&project_root, "php: \"8.4\"\nroot: public\n")?;
     let mut database = Database::open(&paths)?;
-    let project = database.link_project(LinkProjectInput {
-        path: project_root.clone(),
-        original_path: project_root.clone(),
-        primary_hostname: "acme.test".to_owned(),
-        config_path: project_root.join("pv.yml"),
-        desired_php_track: Some("8.4".to_owned()),
-    })?;
+    let project = database.link_project(project_input(&project_root, "acme.test", Some("8.4")))?;
     database.record_managed_resource_track_installed(
         "caddy",
         "2",
@@ -1634,13 +1603,7 @@ async fn targeted_project_reconciliation_touches_only_old_and_new_workers() -> R
 
     let mut database = Database::open(&paths)?;
     let acme = database
-        .link_project(LinkProjectInput {
-            path: acme.clone(),
-            original_path: acme.clone(),
-            primary_hostname: "acme.test".to_owned(),
-            config_path: acme.join("pv.yml"),
-            desired_php_track: Some("8.4".to_owned()),
-        })?
+        .link_project(project_input(&acme, "acme.test", Some("8.4")))?
         .project;
     let mut other_project_id = None;
     let mut unrelated_project_id = None;
@@ -1648,13 +1611,7 @@ async fn targeted_project_reconciliation_touches_only_old_and_new_workers() -> R
         (&other, "other.test", "8.4"),
         (&unrelated, "api.acme.test", "8.3"),
     ] {
-        let linked = database.link_project(LinkProjectInput {
-            path: project.clone(),
-            original_path: project.clone(),
-            primary_hostname: hostname.to_owned(),
-            config_path: project.join("pv.yml"),
-            desired_php_track: Some(track.to_owned()),
-        })?;
+        let linked = database.link_project(project_input(project, hostname, Some(track)))?;
         if track == "8.3" {
             unrelated_project_id = Some(linked.project.id);
         } else {
@@ -2429,13 +2386,7 @@ root: public
     )?;
 
     let mut database = Database::open(&paths)?;
-    database.link_project(LinkProjectInput {
-        path: project_root.clone(),
-        original_path: project_root.clone(),
-        primary_hostname: "acme.test".to_owned(),
-        config_path: project_root.join("pv.yml"),
-        desired_php_track: None,
-    })?;
+    database.link_project(project_input(&project_root, "acme.test", None))?;
     database.record_managed_resource_track_installed(
         "frankenphp",
         "8.4",
@@ -2488,13 +2439,7 @@ root: public
     )?;
 
     let mut database = Database::open(&paths)?;
-    database.link_project(LinkProjectInput {
-        path: project_root.clone(),
-        original_path: project_root.clone(),
-        primary_hostname: "acme.test".to_owned(),
-        config_path: project_root.join("pv.yml"),
-        desired_php_track: None,
-    })?;
+    database.link_project(project_input(&project_root, "acme.test", None))?;
     database.record_managed_resource_track_installed(
         "frankenphp",
         "8.4",
@@ -2642,20 +2587,12 @@ root: public
     )?;
 
     let mut database = Database::open(&paths)?;
-    let project = database.link_project(LinkProjectInput {
-        path: project_root.clone(),
-        original_path: project_root.clone(),
-        primary_hostname: "acme.test".to_owned(),
-        config_path: project_root.join("pv.yml"),
-        desired_php_track: Some("8.4".to_owned()),
-    })?;
-    let surviving_project = database.link_project(LinkProjectInput {
-        path: surviving_project_root.clone(),
-        original_path: surviving_project_root.clone(),
-        primary_hostname: "other.test".to_owned(),
-        config_path: surviving_project_root.join("pv.yml"),
-        desired_php_track: Some("8.3".to_owned()),
-    })?;
+    let project = database.link_project(project_input(&project_root, "acme.test", Some("8.4")))?;
+    let surviving_project = database.link_project(project_input(
+        &surviving_project_root,
+        "other.test",
+        Some("8.3"),
+    ))?;
     database.record_managed_resource_track_installed(
         "frankenphp",
         "8.4",
@@ -2781,13 +2718,7 @@ root: public
     )?;
 
     let mut database = Database::open(&paths)?;
-    let project = database.link_project(LinkProjectInput {
-        path: project_root.clone(),
-        original_path: project_root.clone(),
-        primary_hostname: "acme.test".to_owned(),
-        config_path: project_root.join("pv.yml"),
-        desired_php_track: Some("8.4".to_owned()),
-    })?;
+    let project = database.link_project(project_input(&project_root, "acme.test", Some("8.4")))?;
     database.record_managed_resource_track_installed(
         "caddy",
         "2",
@@ -2967,20 +2898,8 @@ root: public
     create_project(&broken_root, "php: [\n")?;
 
     let mut database = Database::open(&paths)?;
-    let acme = database.link_project(LinkProjectInput {
-        path: acme_root.clone(),
-        original_path: acme_root.clone(),
-        primary_hostname: "acme.test".to_owned(),
-        config_path: acme_root.join("pv.yml"),
-        desired_php_track: Some("8.4".to_owned()),
-    })?;
-    let broken = database.link_project(LinkProjectInput {
-        path: broken_root.clone(),
-        original_path: broken_root.clone(),
-        primary_hostname: "broken.test".to_owned(),
-        config_path: broken_root.join("pv.yml"),
-        desired_php_track: Some("8.4".to_owned()),
-    })?;
+    let acme = database.link_project(project_input(&acme_root, "acme.test", Some("8.4")))?;
+    let broken = database.link_project(project_input(&broken_root, "broken.test", Some("8.4")))?;
     database.record_managed_resource_track_installed(
         "frankenphp",
         "8.4",
@@ -3044,13 +2963,7 @@ root: public
     )?;
 
     let mut database = Database::open(&paths)?;
-    let project = database.link_project(LinkProjectInput {
-        path: project_root.clone(),
-        original_path: project_root.clone(),
-        primary_hostname: "acme.test".to_owned(),
-        config_path: project_root.join("pv.yml"),
-        desired_php_track: Some("8.4".to_owned()),
-    })?;
+    let project = database.link_project(project_input(&project_root, "acme.test", Some("8.4")))?;
     database.record_managed_resource_track_installed(
         "frankenphp",
         "8.4",
@@ -3349,13 +3262,7 @@ root: public
     )?;
 
     let mut database = Database::open(&paths)?;
-    let project = database.link_project(LinkProjectInput {
-        path: project_root.clone(),
-        original_path: project_root.clone(),
-        primary_hostname: "acme.test".to_owned(),
-        config_path: project_root.join("pv.yml"),
-        desired_php_track: Some("8.4".to_owned()),
-    })?;
+    let project = database.link_project(project_input(&project_root, "acme.test", Some("8.4")))?;
     database.record_managed_resource_track_installed(
         "frankenphp",
         "8.4",
@@ -3436,21 +3343,13 @@ root: public
 
     let mut database = Database::open(&paths)?;
     let project = database
-        .link_project(LinkProjectInput {
-            path: project_root.clone(),
-            original_path: project_root.clone(),
-            primary_hostname: "acme.test".to_owned(),
-            config_path: project_root.join("pv.yml"),
-            desired_php_track: Some("8.4".to_owned()),
-        })?
+        .link_project(project_input(&project_root, "acme.test", Some("8.4")))?
         .project;
-    database.link_project(LinkProjectInput {
-        path: other_project_root.clone(),
-        original_path: other_project_root.clone(),
-        primary_hostname: "other.test".to_owned(),
-        config_path: other_project_root.join("pv.yml"),
-        desired_php_track: Some("8.3".to_owned()),
-    })?;
+    database.link_project(project_input(
+        &other_project_root,
+        "other.test",
+        Some("8.3"),
+    ))?;
     database.record_managed_resource_track_installed(
         "caddy",
         "2",
@@ -3864,13 +3763,7 @@ async fn invalid_proxy_projects_keep_only_an_owned_saved_hostname() -> Result<()
     let mut runtime_guard = GatewayRuntimeGuard::standard(paths.clone())?;
     let port = pv_fake::port()?;
     let proxy = create_project_with_config(tempdir.path(), "proxy", &format!("proxy: {port}\n"))?;
-    let link = LinkProjectInput {
-        path: proxy.clone(),
-        original_path: proxy.clone(),
-        primary_hostname: "proxy.test".to_owned(),
-        config_path: proxy.join("pv.yml"),
-        desired_php_track: None,
-    };
+    let link = project_input(&proxy, "proxy.test", None);
     let mut database = Database::open(&paths)?;
     let project_id = database.link_project(link.clone())?.project.id;
     database.finalize_project_reconciliation(ProjectReconciliationStateInput {
@@ -4191,13 +4084,7 @@ root: public
     let new_worker_port = ports[3];
     let mut database = Database::open(&paths)?;
     let project = database
-        .link_project(LinkProjectInput {
-            path: project_root.clone(),
-            original_path: project_root.clone(),
-            primary_hostname: "acme.test".to_owned(),
-            config_path: project_root.join("pv.yml"),
-            desired_php_track: Some("8.4".to_owned()),
-        })?
+        .link_project(project_input(&project_root, "acme.test", Some("8.4")))?
         .project;
     database.record_managed_resource_track_installed(
         "frankenphp",
@@ -4360,20 +4247,8 @@ root: public
     )?;
 
     let mut database = Database::open(&paths)?;
-    database.link_project(LinkProjectInput {
-        path: acme.clone(),
-        original_path: acme.clone(),
-        primary_hostname: "acme.test".to_owned(),
-        config_path: acme.join("pv.yml"),
-        desired_php_track: None,
-    })?;
-    database.link_project(LinkProjectInput {
-        path: other.clone(),
-        original_path: other.clone(),
-        primary_hostname: "other.test".to_owned(),
-        config_path: other.join("pv.yml"),
-        desired_php_track: None,
-    })?;
+    database.link_project(project_input(&acme, "acme.test", None))?;
+    database.link_project(project_input(&other, "other.test", None))?;
     seed_stable_runtime_plan_ports(&mut database, &["8.4", "8.3"])?;
     drop(database);
 
@@ -4398,23 +4273,11 @@ async fn runtime_plan_excludes_resource_only_project_with_explicit_php() -> Resu
 
     let mut database = Database::open(&paths)?;
     let served = database
-        .link_project(LinkProjectInput {
-            path: served.clone(),
-            original_path: served.clone(),
-            primary_hostname: "served.test".to_owned(),
-            config_path: served.join("pv.yml"),
-            desired_php_track: Some("8.4".to_owned()),
-        })?
+        .link_project(project_input(&served, "served.test", Some("8.4")))?
         .project;
     let resource_only = database
         .link_project_with_mode(
-            LinkProjectInput {
-                path: resource_only.clone(),
-                original_path: resource_only.clone(),
-                primary_hostname: "ignored.test".to_owned(),
-                config_path: resource_only.join("pv.yml"),
-                desired_php_track: Some("8.4".to_owned()),
-            },
+            project_input(&resource_only, "ignored.test", Some("8.4")),
             ProjectMode::ResourceOnly,
         )?
         .project;
@@ -4449,13 +4312,7 @@ async fn runtime_plan_holds_a_discovered_worktree_until_its_first_reconciliation
 
     let mut database = Database::open(&paths)?;
     let source = database
-        .link_project(LinkProjectInput {
-            path: source_path.clone(),
-            original_path: source_path.clone(),
-            primary_hostname: "acme.test".to_owned(),
-            config_path: source_path.join("pv.yml"),
-            desired_php_track: Some("8.4".to_owned()),
-        })?
+        .link_project(project_input(&source_path, "acme.test", Some("8.4")))?
         .project;
     let worktree = database.link_discovered_project(LinkDiscoveredProjectInput {
         source_project_id: source.id.clone(),
@@ -4481,13 +4338,7 @@ async fn runtime_plan_holds_a_discovered_worktree_until_its_first_reconciliation
         proxy_port: None,
         setup_hook_log: None,
         project_id: worktree.id.clone(),
-        link: LinkProjectInput {
-            path: worktree_path.clone(),
-            original_path: worktree_path.clone(),
-            primary_hostname: "acme-feat.test".to_owned(),
-            config_path: worktree_path.join("pv.yml"),
-            desired_php_track: Some("8.4".to_owned()),
-        },
+        link: project_input(&worktree_path, "acme-feat.test", Some("8.4")),
         mode: ProjectMode::Served,
         php_runtime: Some(ProjectPhpRuntimeInput {
             track: "8.4".to_owned(),
@@ -4520,13 +4371,7 @@ async fn runtime_plan_preserves_served_project_while_resource_only_transition_is
 
     let mut database = Database::open(&paths)?;
     let project = database
-        .link_project(LinkProjectInput {
-            path: project_root.clone(),
-            original_path: project_root.clone(),
-            primary_hostname: "served.test".to_owned(),
-            config_path: project_root.join("pv.yml"),
-            desired_php_track: Some("8.4".to_owned()),
-        })?
+        .link_project(project_input(&project_root, "served.test", Some("8.4")))?
         .project;
     seed_stable_runtime_plan_ports(&mut database, &["8.4"])?;
     drop(database);
@@ -4656,13 +4501,7 @@ root: public
     )?;
 
     let mut database = Database::open(&paths)?;
-    database.link_project(LinkProjectInput {
-        path: project_root.clone(),
-        original_path: project_root.clone(),
-        primary_hostname: "latest.test".to_owned(),
-        config_path: project_root.join("pv.yml"),
-        desired_php_track: None,
-    })?;
+    database.link_project(project_input(&project_root, "latest.test", None))?;
     seed_stable_runtime_plan_ports(&mut database, &["8.4"])?;
     drop(database);
 
@@ -4688,13 +4527,7 @@ async fn runtime_plan_defaults_root_to_public_directory_without_config() -> Resu
     create_project_without_config(&project_root, true)?;
 
     let mut database = Database::open(&paths)?;
-    database.link_project(LinkProjectInput {
-        path: project_root.clone(),
-        original_path: project_root.clone(),
-        primary_hostname: "configless.test".to_owned(),
-        config_path: project_root.join("pv.yml"),
-        desired_php_track: None,
-    })?;
+    database.link_project(project_input(&project_root, "configless.test", None))?;
     seed_stable_runtime_plan_ports(&mut database, &["8.4"])?;
     drop(database);
 
@@ -4720,13 +4553,7 @@ async fn runtime_plan_defaults_root_to_project_root_without_public_directory() -
     create_project_without_config(&project_root, false)?;
 
     let mut database = Database::open(&paths)?;
-    database.link_project(LinkProjectInput {
-        path: project_root.clone(),
-        original_path: project_root.clone(),
-        primary_hostname: "static.test".to_owned(),
-        config_path: project_root.join("pv.yml"),
-        desired_php_track: None,
-    })?;
+    database.link_project(project_input(&project_root, "static.test", None))?;
     seed_stable_runtime_plan_ports(&mut database, &["8.4"])?;
     drop(database);
 
@@ -5400,13 +5227,11 @@ fn link_project_record(
 ) -> Result<()> {
     let mut database = Database::open(paths)?;
 
-    database.link_project(LinkProjectInput {
-        path: project_root.to_path_buf(),
-        original_path: project_root.to_path_buf(),
-        primary_hostname: primary_hostname.to_owned(),
-        config_path: project_root.join("pv.yml"),
-        desired_php_track: desired_php_track.map(str::to_owned),
-    })?;
+    database.link_project(project_input(
+        project_root,
+        primary_hostname,
+        desired_php_track,
+    ))?;
 
     Ok(())
 }
@@ -5803,13 +5628,7 @@ async fn targeted_inspection_promotes_only_recoverable_uncertainty() -> Result<(
         write_fake_frankenphp(&frankenphp_release.join("bin/frankenphp"))?;
         let mut database = Database::open(&paths)?;
         let project = database
-            .link_project(LinkProjectInput {
-                path: project_root.clone(),
-                original_path: project_root.clone(),
-                primary_hostname: "acme.test".to_owned(),
-                config_path: project_root.join("pv.yml"),
-                desired_php_track: Some("8.4".to_owned()),
-            })?
+            .link_project(project_input(&project_root, "acme.test", Some("8.4")))?
             .project;
         database.record_managed_resource_track_installed(
             "caddy",
@@ -5851,13 +5670,7 @@ async fn targeted_inspection_promotes_only_recoverable_uncertainty() -> Result<(
         write_fake_frankenphp(&frankenphp_release.join("bin/frankenphp"))?;
         let mut database = Database::open(&paths)?;
         let project = database
-            .link_project(LinkProjectInput {
-                path: project_root.clone(),
-                original_path: project_root.clone(),
-                primary_hostname: "acme.test".to_owned(),
-                config_path: project_root.join("pv.yml"),
-                desired_php_track: Some("8.4".to_owned()),
-            })?
+            .link_project(project_input(&project_root, "acme.test", Some("8.4")))?
             .project;
         database.record_managed_resource_track_installed(
             "caddy",
@@ -5943,13 +5756,7 @@ async fn targeted_reconciliation_reports_alive_unready_worker() -> Result<()> {
     write_fake_frankenphp(&frankenphp_release.join("bin/frankenphp"))?;
     let mut database = Database::open(&paths)?;
     let project = database
-        .link_project(LinkProjectInput {
-            path: project_root.clone(),
-            original_path: project_root.clone(),
-            primary_hostname: "acme.test".to_owned(),
-            config_path: project_root.join("pv.yml"),
-            desired_php_track: Some("8.4".to_owned()),
-        })?
+        .link_project(project_input(&project_root, "acme.test", Some("8.4")))?
         .project;
     database.record_managed_resource_track_installed(
         "caddy",

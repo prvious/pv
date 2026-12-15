@@ -15,10 +15,11 @@ use rusqlite::{Connection, params};
 use rustix::process::getpgid;
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::{Value, json};
+use state::testing::project_input;
 use state::{
-    DNS_PREFERRED_PORT, Database, JobRecord, JobStatus, JobsLock, LinkProjectInput, PortOwner,
-    PortRequest, PvPaths, RUNTIME_PORT_FALLBACK_END, RUNTIME_PORT_FALLBACK_START,
-    RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock,
+    DNS_PREFERRED_PORT, Database, JobRecord, JobStatus, JobsLock, PortOwner, PortRequest, PvPaths,
+    RUNTIME_PORT_FALLBACK_END, RUNTIME_PORT_FALLBACK_START, RuntimeObservedStatus, RuntimeSubject,
+    StateError, UpdateLock,
 };
 use std::future::Future;
 use std::io::{self, ErrorKind};
@@ -1035,13 +1036,7 @@ async fn only_the_gateway_inherits_the_listeners_and_serves_them_through_reloads
         // Linking and unlinking a Project each make the next daemon reload the Gateway.
         gateway_guard.shutdown_daemon().await?;
         let second = Database::open(&paths)?
-            .link_project(LinkProjectInput {
-                path: second_project.clone(),
-                original_path: second_project.clone(),
-                primary_hostname: "second.test".to_owned(),
-                config_path: second_project.join("pv.yml"),
-                desired_php_track: None,
-            })?
+            .link_project(project_input(&second_project, "second.test", None))?
             .project;
         crate::file_events::wait_for_file_events_before_now().await?;
         let daemon = daemon::RunningDaemon::start_without_managed_resource_adapters(
@@ -1788,13 +1783,7 @@ fn seed_foundation_php_project_after_caddy(
     let config_path = project_path.join("pv.yml");
     write_fixture(&config_path, config)?;
     let project = database
-        .link_project(LinkProjectInput {
-            path: project_path.to_owned(),
-            original_path: project_path.to_owned(),
-            primary_hostname: "project.test".to_owned(),
-            config_path,
-            desired_php_track: None,
-        })?
+        .link_project(project_input(project_path, "project.test", None))?
         .project;
 
     Ok((project.id, worker_service_port))
@@ -2325,24 +2314,12 @@ async fn run_targeted_gateway_phase_scenario() -> Result<(JobStatus, Vec<Value>)
     let target_config_path = target_path.join("pv.yml");
     write_fixture(&target_config_path, "php: \"8.4\"\n")?;
     let target = database
-        .link_project(LinkProjectInput {
-            path: target_path.clone(),
-            original_path: target_path,
-            primary_hostname: "target.test".to_owned(),
-            config_path: target_config_path.clone(),
-            desired_php_track: None,
-        })?
+        .link_project(project_input(&target_path, "target.test", None))?
         .project;
     let retained_path = tempdir.path().join("retained-project");
     let retained_config_path = retained_path.join("pv.yml");
     write_fixture(&retained_config_path, "php: \"8.4\"\n")?;
-    database.link_project(LinkProjectInput {
-        path: retained_path.clone(),
-        original_path: retained_path,
-        primary_hostname: "retained.test".to_owned(),
-        config_path: retained_config_path,
-        desired_php_track: None,
-    })?;
+    database.link_project(project_input(&retained_path, "retained.test", None))?;
     drop(database);
 
     let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
@@ -2999,13 +2976,7 @@ async fn worktree_discovery_follows_git_worktree_events() -> Result<()> {
     let main_checkout = root.join("acme");
     state::fs::ensure_user_dir(&main_checkout.join(".git"))?;
     write_fixture(&main_checkout.join("pv.yml"), "serve: false\n")?;
-    Database::open(&paths)?.link_project(LinkProjectInput {
-        path: main_checkout.clone(),
-        original_path: main_checkout.clone(),
-        primary_hostname: "acme.test".to_owned(),
-        config_path: main_checkout.join("pv.yml"),
-        desired_php_track: None,
-    })?;
+    Database::open(&paths)?.link_project(project_input(&main_checkout, "acme.test", None))?;
     pv_fake::seed_dns_port(&paths)?;
     crate::file_events::wait_for_file_events_before_now().await?;
     let daemon =

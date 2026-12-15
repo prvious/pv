@@ -426,7 +426,8 @@ mod tests {
     use notify::event::{AccessKind, EventKind, Flag};
     use notify::{Event, RecursiveMode, Watcher};
     use platform::clock::real;
-    use state::{Database, LinkProjectInput, PvPaths};
+    use state::testing::project_input;
+    use state::{Database, PvPaths};
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
     use tokio::task::JoinHandle;
 
@@ -462,13 +463,11 @@ mod tests {
         fn link(&self, name: &str) -> Result<(Utf8PathBuf, String)> {
             let path = self.root.join(name);
             let project = Database::open(&self.paths)?
-                .link_project(LinkProjectInput {
-                    original_path: path.clone(),
-                    primary_hostname: format!("{}.test", name.replace('/', "-")),
-                    config_path: path.join("pv.yml"),
-                    desired_php_track: None,
-                    path: path.clone(),
-                })?
+                .link_project(project_input(
+                    &path,
+                    &format!("{}.test", name.replace('/', "-")),
+                    None,
+                ))?
                 .project;
 
             Ok((path, format!("project:{}", project.id)))

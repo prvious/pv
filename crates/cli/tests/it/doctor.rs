@@ -18,9 +18,10 @@ use platform::{
     PRIVILEGED_HELPER_VERSION, PrivilegedHelperStatus, ResolverConfig, ResolverFileState,
     SYSTEM_RESOLVER_TEST_PATH,
 };
+use state::testing::project_input;
 use state::{
-    Database, LinkProjectInput, PortRequest, ProjectEnvObservedStatus, PvPaths,
-    RuntimeObservedStatus, RuntimeSubject, WorktreeDiscoveryStatus,
+    Database, PortRequest, ProjectEnvObservedStatus, PvPaths, RuntimeObservedStatus,
+    RuntimeSubject, WorktreeDiscoveryStatus,
 };
 
 #[derive(Debug)]
@@ -438,13 +439,7 @@ fn doctor_warnings_do_not_fail() -> anyhow::Result<()> {
     // A fixed checkout with spaces makes the wrapped report independent of TMPDIR.
     let checkout = Utf8Path::new("/fixture/teams/web/projects/a long main checkout").to_path_buf();
     let project = database
-        .link_project(LinkProjectInput {
-            path: checkout.clone(),
-            original_path: checkout.clone(),
-            primary_hostname: "app.test".to_owned(),
-            config_path: checkout.join("pv.yml"),
-            desired_php_track: None,
-        })?
+        .link_project(project_input(&checkout, "app.test", None))?
         .project;
     database.record_project_env_observed_snapshot(
         &project.id,

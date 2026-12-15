@@ -8,9 +8,8 @@ use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use cli::Environment;
 use insta::{Settings, assert_debug_snapshot};
-use state::{
-    Database, LinkDiscoveredProjectInput, LinkProjectInput, ProjectMode, ProjectRecord, PvPaths,
-};
+use state::testing::project_input;
+use state::{Database, LinkDiscoveredProjectInput, ProjectMode, ProjectRecord, PvPaths};
 
 #[derive(Debug)]
 struct TestEnvironment {
@@ -222,13 +221,7 @@ fn seed_project(paths: &PvPaths, project_path: &Utf8Path) -> anyhow::Result<Proj
 
     let mut database = Database::open(paths)?;
     let project = database
-        .link_project(LinkProjectInput {
-            path: project_path.to_path_buf(),
-            original_path: project_path.to_path_buf(),
-            primary_hostname: "acme.test".to_string(),
-            config_path: project_path.join("pv.yml"),
-            desired_php_track: Some("8.4".to_string()),
-        })?
+        .link_project(project_input(project_path, "acme.test", Some("8.4")))?
         .project;
 
     Ok(project)
