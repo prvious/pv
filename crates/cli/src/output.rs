@@ -79,14 +79,11 @@ impl Presentation {
     pub(crate) fn detect(args: &[OsString], environment: &impl Environment) -> Self {
         let no_color = args.iter().any(|argument| argument == "--no-color")
             || environment.var_os("NO_COLOR").is_some();
-        let stdout_is_terminal = environment.stdout_is_terminal();
-        let stderr_is_terminal = environment.stderr_is_terminal();
-        let width = if stdout_is_terminal || stderr_is_terminal {
-            environment.terminal_width().filter(|width| *width > 0)
-        } else {
-            None
-        }
-        .unwrap_or(DEFAULT_WIDTH);
+        let terminals = environment.terminals();
+        let width = terminals
+            .width
+            .filter(|width| *width > 0)
+            .unwrap_or(DEFAULT_WIDTH);
         let surface = |terminal: bool| Surface {
             decorated: terminal,
             color: terminal && !no_color,
@@ -94,9 +91,9 @@ impl Presentation {
         };
 
         Self {
-            stdout: surface(stdout_is_terminal),
-            stderr: surface(stderr_is_terminal),
-            interactive: environment.stdin_is_terminal() && stderr_is_terminal,
+            stdout: surface(terminals.stdout),
+            stderr: surface(terminals.stderr),
+            interactive: terminals.stdin && terminals.stderr,
         }
     }
 }

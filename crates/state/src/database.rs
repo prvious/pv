@@ -386,12 +386,15 @@ pub struct DiscoveredWorktree {
 }
 
 /// An allocation object of a removed worktree Project that PV still has to delete.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct PendingCleanupRecord {
+    #[serde(rename = "resource")]
     pub resource_name: String,
     pub track: String,
+    #[serde(rename = "name")]
     pub generated_name: String,
     /// Why the last attempt didn't delete it, if one failed.
+    #[serde(rename = "error")]
     pub last_error: Option<String>,
 }
 

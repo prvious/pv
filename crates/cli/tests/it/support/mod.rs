@@ -220,3 +220,9 @@ pub(crate) fn tempdir_settings(tempdir: &Utf8Path) -> Settings {
     settings.add_filter("/private<tempdir>", "<tempdir>");
     settings
 }
+
+pub(crate) fn diagnostic_settings(tempdir: &Utf8Path) -> Settings {
+    let mut settings = tempdir_settings(tempdir);
+    settings.add_filter(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", "<timestamp>");
+    settings
+}

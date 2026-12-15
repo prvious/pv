@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use crate::support::daemon_fixture::{self, health_response};
 use crate::support::diagnostics::{DiagnosticEnvironment, diagnostic_home};
-use crate::support::{RunOutput, seed_openssl_ca, seed_worktree_discovery, tempdir_settings};
+use crate::support::{RunOutput, diagnostic_settings, seed_openssl_ca, seed_worktree_discovery};
 use camino::Utf8Path;
 use camino_tempfile::Utf8TempDir;
 use insta::{Settings, assert_debug_snapshot, assert_snapshot};
@@ -26,11 +26,8 @@ fn doctor_passes_when_required_checks_pass() -> anyhow::Result<()> {
     let output = with_healthy_daemon(&paths, &environment, &["doctor"])?;
     let json = with_healthy_daemon(&paths, &environment, &["doctor", "--json"])?;
 
-    assert_doctor_snapshot(
-        "doctor_passes_when_required_checks_pass",
-        tempdir.path(),
-        (output, json),
-    );
+    let _settings = doctor_settings(tempdir.path()).bind_to_scope();
+    assert_debug_snapshot!((output, json));
 
     Ok(())
 }
@@ -51,7 +48,8 @@ fn doctor_fails_with_repair_commands() -> anyhow::Result<()> {
 
     let output = environment.run_read_only(&["doctor"])?;
 
-    assert_doctor_snapshot("doctor_fails_with_repair_commands", tempdir.path(), output);
+    let _settings = doctor_settings(tempdir.path()).bind_to_scope();
+    assert_debug_snapshot!(output);
 
     Ok(())
 }
@@ -92,11 +90,8 @@ fn doctor_fails_when_daemon_socket_is_stale() -> anyhow::Result<()> {
 
     let output = environment.run_read_only(&["doctor"])?;
 
-    assert_doctor_snapshot(
-        "doctor_fails_when_daemon_socket_is_stale",
-        tempdir.path(),
-        output,
-    );
+    let _settings = doctor_settings(tempdir.path()).bind_to_scope();
+    assert_debug_snapshot!(output);
 
     Ok(())
 }
@@ -197,7 +192,8 @@ fn doctor_fails_one_check_and_continues_the_others() -> anyhow::Result<()> {
         break_check(&environment, &paths)?;
         let output = with_healthy_daemon(&paths, &environment, &["doctor"])?;
 
-        assert_doctor_snapshot(name, tempdir.path(), output);
+        let _settings = doctor_settings(tempdir.path()).bind_to_scope();
+        assert_debug_snapshot!(name, output);
     }
 
     Ok(())
@@ -243,7 +239,8 @@ fn doctor_warnings_do_not_fail() -> anyhow::Result<()> {
             assert_eq!(output.exit_code, exit_code, "{name}");
             assert!(output.stderr.is_empty());
         }
-        assert_doctor_snapshot(name, tempdir.path(), plain);
+        let _settings = doctor_settings(tempdir.path()).bind_to_scope();
+        assert_debug_snapshot!(name, plain);
         let json: serde_json::Value = serde_json::from_str(&json.stdout)?;
         let checks = json["sections"][2]["checks"]
             .as_array()
@@ -252,10 +249,8 @@ fn doctor_warnings_do_not_fail() -> anyhow::Result<()> {
             .iter()
             .filter(|check| check["name"] == "Worktree discovery")
             .collect::<Vec<_>>();
-        doctor_settings(tempdir.path()).bind(|| {
-            assert_snapshot!(format!("{name}_decorated"), decorated.stdout);
-            assert_debug_snapshot!(format!("{name}_json"), worktrees);
-        });
+        assert_snapshot!(format!("{name}_decorated"), decorated.stdout);
+        assert_debug_snapshot!(format!("{name}_json"), worktrees);
         if status == WorktreeDiscoveryStatus::Partial {
             environment.terminal_width.set(Some(42));
             let narrow = run(&["doctor", "--no-color"])?;
@@ -279,7 +274,8 @@ fn doctor_is_read_only() -> anyhow::Result<()> {
     let output = environment.run_read_only(&["doctor"])?;
 
     assert!(!paths.root().exists());
-    assert_doctor_snapshot("doctor_is_read_only", tempdir.path(), output);
+    let _settings = doctor_settings(tempdir.path()).bind_to_scope();
+    assert_debug_snapshot!(output);
 
     Ok(())
 }
@@ -324,16 +320,9 @@ fn with_healthy_daemon(
     )
 }
 
-fn assert_doctor_snapshot(name: &'static str, tempdir: &Utf8Path, snapshot: impl std::fmt::Debug) {
-    doctor_settings(tempdir).bind(|| {
-        assert_debug_snapshot!(name, snapshot);
-    });
-}
-
 fn doctor_settings(tempdir: &Utf8Path) -> Settings {
-    let mut settings = tempdir_settings(tempdir);
+    let mut settings = diagnostic_settings(tempdir);
     settings.add_filter(r"job_[0-9]+", "<job-id>");
     settings.add_filter(r"[0-9a-f]{64}", "<fingerprint>");
-    settings.add_filter(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", "<timestamp>");
     settings
 }

@@ -13,7 +13,7 @@ mod update_tests {
     use crate::support::{RunOutput, run_pv};
     use camino::{Utf8Path, Utf8PathBuf};
     use camino_tempfile::Utf8TempDir;
-    use cli::{Environment, HelperReleaseMetadata};
+    use cli::{Environment, HelperReleaseMetadata, Terminals};
     use fs_err::File;
     use insta::{Settings, assert_debug_snapshot};
     use platform::{
@@ -181,12 +181,13 @@ mod update_tests {
             Ok(PathBuf::from("/bin/pv"))
         }
 
-        fn stdout_is_terminal(&self) -> bool {
-            self.terminal_width.get().is_some()
-        }
-
-        fn terminal_width(&self) -> Option<usize> {
-            self.terminal_width.get()
+        fn terminals(&self) -> Terminals {
+            let width = self.terminal_width.get();
+            Terminals {
+                stdout: width.is_some(),
+                width,
+                ..Terminals::default()
+            }
         }
 
         fn exec(

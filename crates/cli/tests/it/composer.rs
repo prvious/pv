@@ -6,12 +6,12 @@ use pv_fake::acme_project;
 use resources::testing::{
     FixtureArtifact, manifest_resource, manifest_track, manifest_with_resources, single_track,
 };
+use state::testing::test_home;
 use state::{Database, PvPaths, php_runtime_input};
 
 use crate::support::php_cli::{php83, php84};
 use crate::support::resource_cli::{
-    ScriptedClient, outside_project, prepare_existing_release, record_installed_artifact,
-    resource_records,
+    ScriptedClient, prepare_existing_release, record_installed_artifact, resource_records,
 };
 use crate::support::{TestEnvironment, register_project, run_pv, tempdir_settings};
 
@@ -54,7 +54,7 @@ fn composer_install_uses_global_or_manifest_php_track() -> anyhow::Result<()> {
             Some("8.3"),
         ),
     ] {
-        let (tempdir, home, current_dir) = outside_project()?;
+        let (tempdir, paths) = test_home()?;
         let prepare = |home: &Utf8Path| -> anyhow::Result<_> {
             if let Some(track) = global {
                 Database::open(&PvPaths::for_home(home))?.record_global_php_default_track(track)?;
@@ -65,11 +65,11 @@ fn composer_install_uses_global_or_manifest_php_track() -> anyhow::Result<()> {
             prepare_existing_release(home, "2", &composer)?;
             Ok(TestEnvironment::for_resources(
                 home,
-                &current_dir,
+                tempdir.path(),
                 ScriptedClient::default().with_text(&manifest),
             ))
         };
-        let environment = prepare(&home)?;
+        let environment = prepare(paths.home())?;
         let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
         assert_debug_snapshot!(
             name,
@@ -94,12 +94,12 @@ fn composer_install_uses_global_or_manifest_php_track() -> anyhow::Result<()> {
 
 #[test]
 fn composer_uninstall_force_prune_queues_removal_intent() -> anyhow::Result<()> {
-    let (tempdir, home, current_dir) = outside_project()?;
-    record_installed_artifact(&home, "2", &composer_artifact())?;
-    let environment = TestEnvironment::offline(&home, &current_dir);
+    let (tempdir, paths) = test_home()?;
+    record_installed_artifact(paths.home(), "2", &composer_artifact())?;
+    let environment = TestEnvironment::offline(paths.home(), tempdir.path());
 
     let output = run_pv(&["composer:uninstall", "--force", "--prune"], &environment)?;
-    let database = Database::open(&PvPaths::for_home(&home))?;
+    let database = Database::open(&paths)?;
     let records = resource_records(&database, tempdir.path())?;
 
     let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
@@ -110,12 +110,12 @@ fn composer_uninstall_force_prune_queues_removal_intent() -> anyhow::Result<()> 
 
 #[test]
 fn composer_uninstall_reports_preserved_home_on_both_surfaces() -> anyhow::Result<()> {
-    let (tempdir, home, current_dir) = outside_project()?;
+    let (tempdir, paths) = test_home()?;
     let terminal_home = tempdir.path().join("terminal-home");
-    record_installed_artifact(&home, "2", &composer_artifact())?;
+    record_installed_artifact(paths.home(), "2", &composer_artifact())?;
     record_installed_artifact(&terminal_home, "2", &composer_artifact())?;
-    let plain_environment = TestEnvironment::offline(&home, &current_dir);
-    let terminal_environment = TestEnvironment::offline(&terminal_home, &current_dir)
+    let plain_environment = TestEnvironment::offline(paths.home(), tempdir.path());
+    let terminal_environment = TestEnvironment::offline(&terminal_home, tempdir.path())
         .on_terminal(100)
         .interactive([]);
 
@@ -133,8 +133,8 @@ fn composer_uninstall_reports_preserved_home_on_both_surfaces() -> anyhow::Resul
 
 #[test]
 fn composer_shim_fails_clearly_when_composer_is_missing() -> anyhow::Result<()> {
-    let (_tempdir, home, current_dir) = outside_project()?;
-    let environment = TestEnvironment::offline(&home, &current_dir);
+    let (tempdir, paths) = test_home()?;
+    let environment = TestEnvironment::offline(paths.home(), tempdir.path());
 
     let output = run_pv(&["shim:composer", "--version"], &environment)?;
 
@@ -147,12 +147,11 @@ fn composer_shim_fails_clearly_when_composer_is_missing() -> anyhow::Result<()> 
 
 #[test]
 fn composer_shim_execs_installed_phar_through_php_shim() -> anyhow::Result<()> {
-    let (tempdir, home, current_dir) = outside_project()?;
-    php84().record_cli_only(&home)?;
-    record_installed_artifact(&home, "2", &composer_artifact())?;
-    let paths = PvPaths::for_home(&home);
+    let (tempdir, paths) = test_home()?;
+    php84().record_cli_only(paths.home())?;
+    record_installed_artifact(paths.home(), "2", &composer_artifact())?;
     Database::open(&paths)?.record_global_php_default_track("8.4")?;
-    let environment = TestEnvironment::offline(&home, &current_dir);
+    let environment = TestEnvironment::offline(paths.home(), tempdir.path());
 
     let output = run_pv(&["shim:composer", "install", "--dry-run"], &environment)?;
     let exec_calls = environment.exec_calls();
@@ -167,7 +166,8 @@ fn composer_shim_execs_installed_phar_through_php_shim() -> anyhow::Result<()> {
         paths.bin(),
         paths.composer().join("vendor/bin")
     );
-    let environment = TestEnvironment::offline(&home, &current_dir).with_var("PATH", existing_path);
+    let environment =
+        TestEnvironment::offline(paths.home(), tempdir.path()).with_var("PATH", existing_path);
     let output = run_pv(&["shim:composer", "install", "--dry-run"], &environment)?;
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
     let mut expected = exec_calls;

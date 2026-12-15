@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use super::{RunOutput, run_pv, trust_certificate};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::Utf8TempDir;
-use cli::Environment;
+use cli::{Environment, Terminals};
 #[cfg(target_os = "macos")]
 use platform::DaemonRegistrationConfig;
 use platform::{
@@ -135,12 +135,13 @@ impl Environment for DiagnosticEnvironment {
         Ok(PathBuf::from("/bin/pv"))
     }
 
-    fn stdout_is_terminal(&self) -> bool {
-        self.terminal_width.get().is_some()
-    }
-
-    fn terminal_width(&self) -> Option<usize> {
-        self.terminal_width.get()
+    fn terminals(&self) -> Terminals {
+        let width = self.terminal_width.get();
+        Terminals {
+            stdout: width.is_some(),
+            width,
+            ..Terminals::default()
+        }
     }
 
     fn inspect_system_resolver(&self, _expected: Option<&ResolverConfig>) -> ResolverFileState {

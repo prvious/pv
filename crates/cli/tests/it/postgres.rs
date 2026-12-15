@@ -2,15 +2,14 @@ use std::iter;
 use std::process::ExitCode;
 
 use crate::support::resource_cli::{
-    cli_artifact, outside_project, prepare_existing_release, release_path, resource_environment,
-    resource_records,
+    cli_artifact, prepare_existing_release, release_path, resource_environment, resource_records,
 };
 use camino::Utf8Path;
 use insta::assert_debug_snapshot;
 use protocol::{DaemonCommand, DaemonEvent, DaemonResponse};
 use resources::{TargetPlatform, testing::postgres_support_files};
+use state::Database;
 use state::testing::test_home;
-use state::{Database, PvPaths};
 
 use crate::support::daemon_fixture;
 use crate::support::{TestEnvironment, run_pv, tempdir_settings};
@@ -40,10 +39,10 @@ fn prepare_postgres(
 
 #[test]
 fn pg_alias_install_records_canonical_postgres_resource() -> anyhow::Result<()> {
-    let (tempdir, home, current_dir) = outside_project()?;
-    let environment = prepare_postgres(&home, &current_dir, NEW_VERSION)?;
+    let (tempdir, paths) = test_home()?;
+    let environment = prepare_postgres(paths.home(), tempdir.path(), NEW_VERSION)?;
     let output = run_pv(&["pg:install", DEFAULT_TRACK], &environment)?;
-    let database = Database::open(&PvPaths::for_home(&home))?;
+    let database = Database::open(&paths)?;
     let records = resource_records(&database, tempdir.path())?;
 
     let _settings = tempdir_settings(tempdir.path()).bind_to_scope();
@@ -54,9 +53,8 @@ fn pg_alias_install_records_canonical_postgres_resource() -> anyhow::Result<()> 
 
 #[test]
 fn postgres_update_preserves_user_config_seeded_by_install() -> anyhow::Result<()> {
-    let (_tempdir, home, current_dir) = outside_project()?;
-    let paths = PvPaths::for_home(&home);
-    let install_environment = prepare_postgres(&home, &current_dir, NEW_VERSION)?;
+    let (tempdir, paths) = test_home()?;
+    let install_environment = prepare_postgres(paths.home(), tempdir.path(), NEW_VERSION)?;
     let result = run_pv(&["postgres:install", DEFAULT_TRACK], &install_environment)?;
     assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
     let config = resources::postgres_user_config(&paths, DEFAULT_TRACK);
@@ -64,7 +62,7 @@ fn postgres_update_preserves_user_config_seeded_by_install() -> anyhow::Result<(
     let settings = "max_locks_per_transaction = 8192\n";
     state::fs::write_sensitive_file(&config, settings)?;
 
-    let update_environment = prepare_postgres(&home, &current_dir, "16.5-pv1")?;
+    let update_environment = prepare_postgres(paths.home(), tempdir.path(), "16.5-pv1")?;
     let result = run_pv(&["postgres:update"], &update_environment)?;
     assert_eq!(result.exit_code, ExitCode::SUCCESS, "{result:?}");
     assert_eq!(

@@ -1,13 +1,13 @@
 use crate::support::daemon_fixture;
 use crate::support::resource_cli::{
-    ClosedStderr, cli_artifact, outside_project, prepare_existing_release, resource_environment,
-    resource_records,
+    ClosedStderr, cli_artifact, prepare_existing_release, resource_environment, resource_records,
 };
 use crate::support::{TestEnvironment, run_pv, tempdir_settings};
 use camino_tempfile::Utf8TempDir;
 use cli::run_with_environment;
 use insta::assert_debug_snapshot;
 use protocol::DaemonResponse;
+use state::testing::test_home;
 use state::{Database, JobsLock, PvPaths};
 
 const DEFAULT_TRACK: &str = "8.0";
@@ -25,10 +25,9 @@ const DIRECT_ARTIFACT_MUTATIONS: &[&[&str]] = &[
 
 #[test]
 fn direct_artifact_mutations_reject_active_daemon_jobs_lock() -> anyhow::Result<()> {
-    let (tempdir, home, current_dir) = outside_project()?;
-    let paths = PvPaths::for_home(&home);
+    let (tempdir, paths) = test_home()?;
     let _jobs_lock = JobsLock::acquire(&paths)?;
-    let environment = TestEnvironment::offline(&home, &current_dir);
+    let environment = TestEnvironment::offline(paths.home(), tempdir.path());
     let mut outputs = Vec::new();
     for command in DIRECT_ARTIFACT_MUTATIONS {
         let output = run_pv(command, &environment)?;
@@ -52,12 +51,12 @@ fn direct_artifact_mutations_reject_active_daemon_jobs_lock() -> anyhow::Result<
 }
 
 fn mysql_fixture() -> anyhow::Result<(Utf8TempDir, PvPaths, TestEnvironment)> {
-    let (tempdir, home, current_dir) = outside_project()?;
-    let paths = PvPaths::for_home(&home);
+    let (tempdir, paths) = test_home()?;
     let artifact = cli_artifact("mysql", NEW_VERSION);
-    prepare_existing_release(&home, DEFAULT_TRACK, &artifact)?;
+    prepare_existing_release(paths.home(), DEFAULT_TRACK, &artifact)?;
     state::fs::ensure_layout(&paths)?;
-    let environment = resource_environment(&home, &current_dir, DEFAULT_TRACK, &[&artifact]);
+    let environment =
+        resource_environment(paths.home(), tempdir.path(), DEFAULT_TRACK, &[&artifact]);
     Ok((tempdir, paths, environment))
 }
 

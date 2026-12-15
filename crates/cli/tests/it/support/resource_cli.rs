@@ -2,7 +2,6 @@ use crate::support::TestEnvironment;
 use std::io::{self, Write};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use camino_tempfile::{Utf8TempDir, tempdir};
 pub(crate) use resources::testing::ScriptedClient;
 use resources::testing::{FixtureArtifact, manifest_with_resources, single_track};
 use state::{Database, ManagedResourceTrackInstallInput, ManagedResourceTrackRecord, PvPaths, fs};
@@ -125,14 +124,6 @@ pub(crate) fn resource_environment(
         current_dir,
         ScriptedClient::default().with_text(&manifest),
     )
-}
-
-pub(crate) fn outside_project() -> anyhow::Result<(Utf8TempDir, Utf8PathBuf, Utf8PathBuf)> {
-    let tempdir = tempdir()?;
-    let home = tempdir.path().join("home");
-    let current_dir = tempdir.path().join("outside");
-    fs_err::create_dir_all(&current_dir)?;
-    Ok((tempdir, home, current_dir))
 }
 
 pub(crate) struct ClosedStderr;

@@ -5,10 +5,10 @@ use platform::{
     CaFileState, DAEMON_REGISTRATION_NAME, DaemonRegistrationFileState as Registration,
     ResolverConfig, ResolverFileState, TrustDomainState,
 };
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use state::{
-    Database, JobRecord, ProjectEnvObservedStatus, PvPaths, RuntimeObservedStatus, RuntimeSubject,
-    WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus,
+    Database, JobRecord, PendingCleanupRecord, ProjectEnvObservedStatus, PvPaths,
+    RuntimeObservedStatus, RuntimeSubject, WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus,
 };
 
 use super::pv_paths;
@@ -52,18 +52,9 @@ struct StatusSnapshot {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     worktree_discovery: Vec<WorktreeDiscoveryDiagnostic>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    worktree_cleanups: Vec<WorktreeCleanupStatus>,
+    worktree_cleanups: Vec<PendingCleanupRecord>,
     recent_errors: Vec<JobStatusSummary>,
     log_directory: String,
-}
-
-/// An allocation object of a removed worktree that PV hasn't deleted yet.
-#[derive(Serialize)]
-struct WorktreeCleanupStatus {
-    resource: String,
-    track: String,
-    name: String,
-    error: Option<String>,
 }
 
 impl StatusSnapshot {
@@ -82,16 +73,7 @@ impl StatusSnapshot {
         };
         let worktree_discovery = WorktreeDiscoveryDiagnostic::read(database.as_ref())?;
         let worktree_cleanups = match &database {
-            Some(database) => database
-                .pending_cleanups()?
-                .into_iter()
-                .map(|cleanup| WorktreeCleanupStatus {
-                    resource: cleanup.resource_name,
-                    track: cleanup.track,
-                    name: cleanup.generated_name,
-                    error: cleanup.last_error,
-                })
-                .collect(),
+            Some(database) => database.pending_cleanups()?,
             None => Vec::new(),
         };
         let recent_errors = match &database {
@@ -102,10 +84,12 @@ impl StatusSnapshot {
                 .collect::<Vec<_>>(),
             None => Vec::new(),
         };
-        let system_failure = daemon.failure
-            || integrations.failure
-            || managed_resources.iter().any(|resource| resource.failure)
-            || runtimes.iter().any(|runtime| runtime.failure)
+        let system_failure = [daemon.mark, integrations.dns_mark, integrations.ca_mark]
+            .contains(&Mark::Failure)
+            || managed_resources
+                .iter()
+                .any(|resource| resource.mark == Mark::Failure)
+            || runtimes.iter().any(|runtime| runtime.mark == Mark::Failure)
             || !recent_errors.is_empty();
         let has_failure = system_failure
             || projects.iter().any(|project| project.mark == Mark::Failure)
@@ -207,15 +191,18 @@ impl StatusSnapshot {
         if !self.worktree_cleanups.is_empty() {
             output.section("Worktree cleanup")?;
             for cleanup in &self.worktree_cleanups {
-                let mark = if cleanup.error.is_some() {
+                let mark = if cleanup.last_error.is_some() {
                     Mark::Warning
                 } else {
                     Mark::Idle
                 };
                 let separator = if decorated { "  " } else { " " };
-                let row = Line::from(format!("{} {}{separator}", cleanup.resource, cleanup.track))
-                    .value(cleanup.name.as_str());
-                write_observation(output, mark, row, cleanup.error.as_deref(), "pending")?;
+                let row = Line::from(format!(
+                    "{} {}{separator}",
+                    cleanup.resource_name, cleanup.track
+                ))
+                .value(cleanup.generated_name.as_str());
+                write_observation(output, mark, row, cleanup.last_error.as_deref(), "pending")?;
             }
         }
 
@@ -430,13 +417,16 @@ fn write_observation(
     Ok(())
 }
 
+fn serialize_failure<S: Serializer>(mark: &Mark, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bool(*mark == Mark::Failure)
+}
+
 #[derive(Serialize)]
 struct DaemonStatus {
     state: &'static str,
     registration: &'static str,
     socket: &'static str,
-    failure: bool,
-    #[serde(skip)]
+    #[serde(rename = "failure", serialize_with = "serialize_failure")]
     mark: Mark,
 }
 
@@ -473,7 +463,6 @@ impl DaemonStatus {
             state,
             registration: registration.status_name(),
             socket,
-            failure: mark == Mark::Failure,
             mark,
         })
     }
@@ -487,8 +476,6 @@ struct IntegrationStatuses {
     ca_detail: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     browser_ca: Vec<super::ca::BrowserCaReport>,
-    #[serde(skip)]
-    failure: bool,
     #[serde(skip)]
     dns_mark: Mark,
     #[serde(skip)]
@@ -534,7 +521,6 @@ impl IntegrationStatuses {
             ca,
             ca_detail,
             browser_ca,
-            failure: [dns_mark, ca_mark].contains(&Mark::Failure),
             dns_mark,
             ca_mark,
         })
@@ -551,8 +537,7 @@ struct ManagedResourceStatus {
     version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
-    failure: bool,
-    #[serde(skip)]
+    #[serde(rename = "failure", serialize_with = "serialize_failure")]
     mark: Mark,
 }
 
@@ -562,8 +547,7 @@ struct RuntimeStatus {
     status: &'static str,
     message: Option<String>,
     observed_at: String,
-    failure: bool,
-    #[serde(skip)]
+    #[serde(rename = "failure", serialize_with = "serialize_failure")]
     mark: Mark,
 }
 
@@ -632,7 +616,6 @@ fn runtime_statuses(
                 status: state.status.as_str(),
                 message: state.message,
                 observed_at: state.observed_at,
-                failure: mark == Mark::Failure,
                 mark,
             });
         }
@@ -651,7 +634,6 @@ fn runtime_statuses(
             projects: track.usage_count,
             version: track.installed_version,
             message,
-            failure: mark == Mark::Failure,
             mark,
         });
     }
@@ -749,7 +731,6 @@ mod tests {
                 state: "running",
                 registration: "current",
                 socket: "healthy",
-                failure: false,
                 mark: Mark::Running,
             },
             integrations: IntegrationStatuses {
@@ -757,7 +738,6 @@ mod tests {
                 ca: "trusted",
                 ca_detail: None,
                 browser_ca: Vec::new(),
-                failure: false,
                 dns_mark: Mark::Success,
                 ca_mark: Mark::Success,
             },
@@ -767,7 +747,6 @@ mod tests {
                 status: "running",
                 message: None,
                 observed_at: "2026-09-26T12:00:00Z".to_string(),
-                failure: false,
                 mark: Mark::Running,
             }],
             projects: vec![ProjectStatus {
@@ -781,21 +760,21 @@ mod tests {
             }],
             worktree_discovery: Vec::new(),
             worktree_cleanups: vec![
-                WorktreeCleanupStatus {
-                    resource: "mysql".to_string(),
+                PendingCleanupRecord {
+                    resource_name: "mysql".to_string(),
                     track: "8.0".to_string(),
-                    name: "acme_feat_app".to_string(),
-                    error: Some(
+                    generated_name: "acme_feat_app".to_string(),
+                    last_error: Some(
                         "`mysql` track `8.0` isn't installed, so PV can't delete this object; \
                          reinstall the track, or uninstall it with --prune to delete its data"
                             .to_string(),
                     ),
                 },
-                WorktreeCleanupStatus {
-                    resource: "redis".to_string(),
+                PendingCleanupRecord {
+                    resource_name: "redis".to_string(),
                     track: "8.8".to_string(),
-                    name: "acme-feat.cache.".to_string(),
-                    error: None,
+                    generated_name: "acme-feat.cache.".to_string(),
+                    last_error: None,
                 },
             ],
             recent_errors: Vec::new(),
@@ -822,7 +801,6 @@ mod tests {
             "Port 443 is in use by another program; free it, then run `pv daemon:restart`."
                 .to_string(),
         );
-        snapshot.runtimes[0].failure = true;
         snapshot.runtimes[0].mark = Mark::Failure;
         let mut bytes = Vec::new();
         snapshot.write(&mut Output::new(&mut bytes, Surface::terminal(false, 100)))?;

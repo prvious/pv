@@ -16,7 +16,7 @@ use crate::support::{
 };
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
-use cli::{Answer, Environment, HelperReleaseMetadata, Prompt, run_with_environment};
+use cli::{Answer, Environment, HelperReleaseMetadata, Prompt, Terminals, run_with_environment};
 use insta::{assert_debug_snapshot, assert_snapshot};
 use platform::{
     DAEMON_REGISTRATION_LABEL, DaemonRegistrationConfig, HELPER_PROTOCOL_VERSION,
@@ -236,21 +236,15 @@ impl Environment for Fixture {
         Ok(self.current_exe.clone().into_std_path_buf())
     }
 
-    fn stdout_is_terminal(&self) -> bool {
-        self.terminals.0
-    }
-
-    fn stderr_is_terminal(&self) -> bool {
-        self.terminals.1
-    }
-
-    fn terminal_width(&self) -> Option<usize> {
-        // Keep the length of the temporary directory from affecting line wrapping.
-        self.stdout_is_terminal().then_some(200)
-    }
-
-    fn stdin_is_terminal(&self) -> bool {
-        self.prompts.is_some()
+    fn terminals(&self) -> Terminals {
+        let (stdout, stderr) = self.terminals;
+        Terminals {
+            stdin: self.prompts.is_some(),
+            stdout,
+            stderr,
+            // Keep the length of the temporary directory from affecting line wrapping.
+            width: stdout.then_some(200),
+        }
     }
 
     fn prompt(&self, prompt: &Prompt<'_>) -> io::Result<Answer> {

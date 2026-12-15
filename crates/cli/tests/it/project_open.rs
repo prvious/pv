@@ -5,7 +5,7 @@ use state::{Database, PvPaths};
 use state::{fs::canonicalize, testing::test_home};
 
 use crate::support::prompts::Step;
-use crate::support::{TestEnvironment, run_pv, tempdir_settings};
+use crate::support::{TestEnvironment, diagnostic_settings, run_pv, tempdir_settings};
 
 #[test]
 fn open_resolves_hostname_or_current_directory() -> anyhow::Result<()> {
@@ -121,8 +121,7 @@ postgres:
         .project_by_path(&canonicalize(&project)?)?
         .expect("the original link must remain");
 
-    let mut settings = tempdir_settings(tempdir.path());
-    settings.add_filter(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", "<timestamp>");
+    let mut settings = diagnostic_settings(tempdir.path());
     settings.add_filter(r#"id: "[a-z0-9]{10}""#, r#"id: "<project_id>""#);
     settings.bind(|| {
         assert_debug_snapshot!((initial_link, invalid_link, linked));

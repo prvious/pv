@@ -16,7 +16,7 @@ use anyhow::Result;
 use args::Cli;
 use clap::Parser;
 use clap::error::ErrorKind;
-pub use environment::{Environment, ProcessEnvironment};
+pub use environment::{Environment, ProcessEnvironment, Terminals};
 pub use error::CliError;
 use error::ExecuteError;
 pub use helper_release::HelperReleaseMetadata;

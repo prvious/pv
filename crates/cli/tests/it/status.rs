@@ -4,9 +4,8 @@ use std::process::ExitCode;
 
 use crate::support::diagnostics::diagnostic_home;
 use crate::support::resource_cli::{REPORT_TRACKS, seed_installed_tracks};
-use crate::support::{seed_worktree_discovery, tempdir_settings};
-use camino::Utf8Path;
-use insta::{Settings, assert_debug_snapshot, assert_snapshot};
+use crate::support::{diagnostic_settings, seed_worktree_discovery};
+use insta::{assert_debug_snapshot, assert_snapshot};
 use pv_fake::write_fixture;
 use state::testing::project_input;
 use state::{
@@ -21,25 +20,18 @@ fn status_reports_disabled_daemon_without_setup() -> anyhow::Result<()> {
 
     let output = environment.run_read_only(&["status"])?;
 
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert!(output.stderr.is_empty());
     assert!(!paths.root().exists());
-    assert_status_snapshot(
-        "status_reports_disabled_daemon_without_setup",
-        tempdir.path(),
-        output,
-    );
+    let _settings = diagnostic_settings(tempdir.path()).bind_to_scope();
+    assert_debug_snapshot!(output);
 
     environment.terminal_width.set(Some(100));
     let terminal_output = environment.run_read_only(&["status", "--no-color"])?;
     assert_eq!(terminal_output.exit_code, ExitCode::SUCCESS);
     assert!(terminal_output.stderr.is_empty());
-    status_settings(tempdir.path()).bind(|| {
-        assert_snapshot!(
-            "status_reports_disabled_daemon_without_setup_on_a_terminal",
-            terminal_output.stdout
-        );
-    });
+    assert_snapshot!(
+        "status_reports_disabled_daemon_without_setup_on_a_terminal",
+        terminal_output.stdout
+    );
 
     Ok(())
 }
@@ -54,13 +46,8 @@ fn status_fails_when_openssl_ca_is_missing() -> anyhow::Result<()> {
     let output = environment.run_read_only(&["status"])?;
     let json = environment.run_read_only(&["status", "--json"])?;
 
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert_eq!(json.exit_code, ExitCode::FAILURE);
-    assert_status_snapshot(
-        "status_fails_when_openssl_ca_is_missing",
-        tempdir.path(),
-        (output, json),
-    );
+    let _settings = diagnostic_settings(tempdir.path()).bind_to_scope();
+    assert_debug_snapshot!((output, json));
     Ok(())
 }
 
@@ -73,13 +60,8 @@ fn status_reports_current_launch_agent_with_stale_socket_as_down() -> anyhow::Re
 
     let output = environment.run_read_only(&["status"])?;
 
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert!(output.stderr.is_empty());
-    assert_status_snapshot(
-        "status_reports_current_launch_agent_with_stale_socket_as_down",
-        tempdir.path(),
-        output,
-    );
+    let _settings = diagnostic_settings(tempdir.path()).bind_to_scope();
+    assert_debug_snapshot!(output);
 
     Ok(())
 }
@@ -109,17 +91,8 @@ fn status_tracks_failure_repair_and_identical_recurrence() -> anyhow::Result<()>
     database.fail_job(&recurrence.id, "Gateway failed to start")?;
     let recurring = environment.run_read_only(&["status"])?;
 
-    assert_eq!(failed.exit_code, ExitCode::FAILURE);
-    assert_eq!(healthy.exit_code, ExitCode::SUCCESS);
-    assert_eq!(recurring.exit_code, ExitCode::FAILURE);
-    assert!(failed.stderr.is_empty());
-    assert!(healthy.stderr.is_empty());
-    assert!(recurring.stderr.is_empty());
-    assert_status_snapshot(
-        "status_tracks_failure_repair_and_identical_recurrence",
-        tempdir.path(),
-        (failed, healthy, recurring),
-    );
+    let _settings = diagnostic_settings(tempdir.path()).bind_to_scope();
+    assert_debug_snapshot!((failed, healthy, recurring));
 
     Ok(())
 }
@@ -134,13 +107,8 @@ fn status_reports_dns_repair_required_as_failure() -> anyhow::Result<()> {
 
     let output = environment.run_read_only(&["status"])?;
 
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert!(output.stderr.is_empty());
-    assert_status_snapshot(
-        "status_reports_dns_repair_required_as_failure",
-        tempdir.path(),
-        output,
-    );
+    let _settings = diagnostic_settings(tempdir.path()).bind_to_scope();
+    assert_debug_snapshot!(output);
 
     Ok(())
 }
@@ -193,8 +161,8 @@ fn status_exit_code_follows_project_env_and_worktree_discovery() -> anyhow::Resu
         let output = environment.run_read_only(&["status"])?;
 
         assert_eq!(output.exit_code, exit_code, "{name}");
-        assert!(output.stderr.is_empty(), "{name}");
-        assert_status_snapshot(name, tempdir.path(), output);
+        let _settings = diagnostic_settings(tempdir.path()).bind_to_scope();
+        assert_debug_snapshot!(name, output);
         if worktree_discovery.is_some() {
             environment.terminal_width.set(Some(160));
             let decorated = environment.run_read_only(&["status", "--no-color"])?;
@@ -203,7 +171,7 @@ fn status_exit_code_follows_project_env_and_worktree_discovery() -> anyhow::Resu
             assert_eq!(decorated.exit_code, exit_code, "{name}");
             assert_eq!(json.exit_code, exit_code, "{name}");
             let json: serde_json::Value = serde_json::from_str(&json.stdout)?;
-            let mut settings = status_settings(tempdir.path());
+            let mut settings = insta::Settings::clone_current();
             settings.add_filter(&project.id, "<project-id>");
             settings.bind(|| {
                 assert_snapshot!(format!("{name}_decorated"), decorated.stdout);
@@ -246,15 +214,8 @@ fn status_prefers_ignored_php_extension_over_other_project_env_warnings() -> any
     let plain = environment.run_read_only(&["status"])?;
     let json = environment.run_read_only(&["status", "--json"])?;
 
-    assert_eq!(plain.exit_code, ExitCode::SUCCESS);
-    assert!(plain.stderr.is_empty());
-    assert_eq!(json.exit_code, ExitCode::SUCCESS);
-    assert!(json.stderr.is_empty());
-    assert_status_snapshot(
-        "status_prefers_ignored_php_extension_over_other_project_env_warnings",
-        tempdir.path(),
-        (plain, json),
-    );
+    let _settings = diagnostic_settings(tempdir.path()).bind_to_scope();
+    assert_debug_snapshot!((plain, json));
 
     Ok(())
 }
@@ -281,15 +242,10 @@ fn status_reports_runtime_and_resource_states() -> anyhow::Result<()> {
             assert!(!output.stdout.contains(secret));
         }
     }
-    assert_status_snapshot(
-        "status_reports_runtime_and_resource_states",
-        tempdir.path(),
-        plain,
-    );
-    assert_status_snapshot("status_json_redacts_secret_context", tempdir.path(), json);
-    status_settings(tempdir.path()).bind(|| {
-        assert_snapshot!("status_on_a_terminal", terminal.stdout);
-    });
+    let _settings = diagnostic_settings(tempdir.path()).bind_to_scope();
+    assert_debug_snapshot!(plain);
+    assert_debug_snapshot!("status_json_redacts_secret_context", json);
+    assert_snapshot!("status_on_a_terminal", terminal.stdout);
     Ok(())
 }
 
@@ -367,16 +323,4 @@ fn seed_resource_state(paths: &PvPaths) -> anyhow::Result<()> {
     database.fail_job(&job.id, "Redis failed readiness")?;
 
     Ok(())
-}
-
-fn assert_status_snapshot(name: &'static str, tempdir: &Utf8Path, snapshot: impl std::fmt::Debug) {
-    status_settings(tempdir).bind(|| {
-        assert_debug_snapshot!(name, snapshot);
-    });
-}
-
-fn status_settings(tempdir: &Utf8Path) -> Settings {
-    let mut settings = tempdir_settings(tempdir);
-    settings.add_filter(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", "<timestamp>");
-    settings
 }

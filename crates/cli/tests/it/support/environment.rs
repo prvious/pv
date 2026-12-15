@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::Utf8TempDir;
-use cli::{Answer, Environment, Prompt};
+use cli::{Answer, Environment, Prompt, Terminals};
 use resources::{ResourceHttpClient, TargetPlatform, testing::ScriptedClient};
 use state::{
     Database, ManagedResourceTrackRecord, PvPaths, RuntimeLifecycleLock, StateError,
@@ -170,20 +170,14 @@ impl Environment for TestEnvironment {
         Ok(PathBuf::from("/bin/pv"))
     }
 
-    fn stdout_is_terminal(&self) -> bool {
-        self.terminal_width.get().is_some()
-    }
-
-    fn terminal_width(&self) -> Option<usize> {
-        self.terminal_width.get().or(self.stderr_width)
-    }
-
-    fn stdin_is_terminal(&self) -> bool {
-        self.interactive
-    }
-
-    fn stderr_is_terminal(&self) -> bool {
-        self.interactive || self.stderr_width.is_some()
+    fn terminals(&self) -> Terminals {
+        let stdout = self.terminal_width.get();
+        Terminals {
+            stdin: self.interactive,
+            stdout: stdout.is_some(),
+            stderr: self.interactive || self.stderr_width.is_some(),
+            width: stdout.or(self.stderr_width),
+        }
     }
 
     fn prompt(&self, prompt: &Prompt<'_>) -> io::Result<Answer> {

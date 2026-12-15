@@ -10,6 +10,15 @@ use console::Term;
 use crate::HelperReleaseMetadata;
 use crate::prompt::{Answer, Prompt};
 
+/// Terminal attachments and the width available for decorated output.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Terminals {
+    pub stdin: bool,
+    pub stdout: bool,
+    pub stderr: bool,
+    pub width: Option<usize>,
+}
+
 pub trait Environment {
     fn var_os(&self, _key: &str) -> Option<OsString> {
         None
@@ -21,21 +30,8 @@ pub trait Environment {
 
     fn current_exe(&self) -> io::Result<PathBuf>;
 
-    fn stdin_is_terminal(&self) -> bool {
-        false
-    }
-
-    fn stdout_is_terminal(&self) -> bool {
-        false
-    }
-
-    fn stderr_is_terminal(&self) -> bool {
-        false
-    }
-
-    /// The terminal width in columns, when a terminal is attached.
-    fn terminal_width(&self) -> Option<usize> {
-        None
+    fn terminals(&self) -> Terminals {
+        Terminals::default()
     }
 
     /// Asks a keyboard prompt. Callers check `Streams::interactive` first.
@@ -349,23 +345,23 @@ impl Environment for ProcessEnvironment {
         std::env::current_exe()
     }
 
-    fn stdin_is_terminal(&self) -> bool {
-        io::stdin().is_terminal()
-    }
-
-    fn stdout_is_terminal(&self) -> bool {
-        io::stdout().is_terminal()
-    }
-
-    fn stderr_is_terminal(&self) -> bool {
-        io::stderr().is_terminal()
-    }
-
-    fn terminal_width(&self) -> Option<usize> {
-        Term::stdout()
-            .size_checked()
-            .or_else(|| Term::stderr().size_checked())
-            .map(|(_rows, columns)| usize::from(columns))
+    fn terminals(&self) -> Terminals {
+        let stdout = io::stdout().is_terminal();
+        let stderr = io::stderr().is_terminal();
+        let width = if stdout || stderr {
+            Term::stdout()
+                .size_checked()
+                .or_else(|| Term::stderr().size_checked())
+                .map(|(_, columns)| usize::from(columns))
+        } else {
+            None
+        };
+        Terminals {
+            stdin: io::stdin().is_terminal(),
+            stdout,
+            stderr,
+            width,
+        }
     }
 
     fn prompt(&self, prompt: &Prompt<'_>) -> io::Result<Answer> {
