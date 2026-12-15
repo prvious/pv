@@ -3,8 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::host::{
-    IDLE_SHELL_LOOP, RuntimeGuard, process_spec, runtime_home, runtime_metadata,
-    wait_for_process_exit,
+    IDLE_SHELL_LOOP, RuntimeGuard, process_spec, runtime_metadata, wait_for_process_exit,
 };
 use anyhow::{Context, Result, anyhow};
 use camino::Utf8Path;
@@ -19,7 +18,7 @@ use pv_fake::Persona;
 use rustls::pki_types::PrivateKeyDer;
 use serde_json::json;
 use state::StateError;
-use state::testing::test_home;
+use state::testing::{initialized_home, test_home};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -378,7 +377,7 @@ async fn supervisor_stop_waits_for_process_group_descendants() -> Result<()> {
 #[tokio::test]
 async fn supervisor_requests_postgres_fast_shutdown_for_replacement_and_disable() -> Result<()> {
     for shutdown in [false, true] {
-        let (_tempdir, paths) = runtime_home()?;
+        let (_tempdir, paths) = initialized_home()?;
         let clock = monitor_clock(&paths)?;
         let (fake, arguments) = postgres_stop_fixture(&paths, true, false)?;
         let mut spec = process_spec(&paths, "postgres", fake.executable(), arguments);

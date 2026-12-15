@@ -15,31 +15,9 @@ use pv_fs::{metadata, path_entry_exists, read_optional_to_string, read_to_string
 const PREFIX_NEUTRAL_ENV_KEYS: &[&str] = &["AWS_DEFAULT_REGION", "AWS_USE_PATH_STYLE_ENDPOINT"];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ProjectInitDetection {
+pub struct ProjectInitSelection {
     pub config_file: ProjectConfigFile,
     pub signals: Vec<ProjectInitSignal>,
-    pub suggested_php: String,
-    pub suggested_root: Option<Utf8PathBuf>,
-    pub include_app_url: bool,
-    pub include_vite_tls: bool,
-    pub resources: BTreeMap<ProjectInitResourceName, ProjectInitResourceDetection>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ProjectInitSignal {
-    pub label: String,
-    pub detail: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ProjectInitResourceDetection {
-    pub selected: bool,
-    pub reason: String,
-    pub default_allocations: Vec<String>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ProjectInitSelection {
     pub php: String,
     pub root: Option<Utf8PathBuf>,
     pub include_app_url: bool,
@@ -48,7 +26,16 @@ pub struct ProjectInitSelection {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectInitSignal {
+    pub label: &'static str,
+    pub detail: &'static str,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectInitResourceSelection {
+    // Existing config selects a resource even without a signal from the project.
+    pub detected: bool,
+    pub reason: String,
     pub selected: bool,
     pub track: String,
     pub allocations: Vec<String>,
@@ -75,7 +62,7 @@ impl ProjectInitResourceName {
     }
 }
 
-pub fn detect_project_init(project_root: &Utf8Path) -> Result<ProjectInitDetection> {
+pub fn detect_project_init(project_root: &Utf8Path) -> Result<ProjectInitSelection> {
     let config_file = ProjectConfigFile::read_from_root(project_root)?;
     let project_root = config_file.project_root()?;
     let env = read_env_shape(project_root)?;
@@ -88,114 +75,77 @@ pub fn detect_project_init(project_root: &Utf8Path) -> Result<ProjectInitDetecti
 
     if laravel_detected {
         signals.push(ProjectInitSignal {
-            label: "Laravel".to_string(),
-            detail: "Detected composer.json, artisan, and Laravel project files".to_string(),
+            label: "Laravel",
+            detail: "Detected composer.json, artisan, and Laravel project files",
         });
     }
     if vite_detected {
         signals.push(ProjectInitSignal {
-            label: "Vite".to_string(),
-            detail: "Detected Vite in package.json".to_string(),
+            label: "Vite",
+            detail: "Detected Vite in package.json",
         });
     }
 
-    let suggested_php = composer
+    let config = &config_file.config;
+    let php = config
+        .php
         .as_ref()
-        .and_then(detect_php_track_from_composer)
-        .unwrap_or_else(|| "latest".to_string());
+        .and_then(|php| php.version.clone())
+        .or_else(|| composer.as_ref().and_then(detect_php_track_from_composer))
+        .unwrap_or_else(|| "latest".to_owned());
     let public = project_root.join("public");
     let suggested_root = if path_entry_exists(&public)? && metadata(&public)?.is_dir() {
         Some(Utf8PathBuf::from("public"))
     } else {
         None
     };
-    let include_app_url = env.contains_key("APP_URL") || laravel_detected;
-    let include_vite_tls = vite_detected && config_file.config.proxy_port.is_none();
-    let resources = detect_resources(&env);
-
-    Ok(ProjectInitDetection {
+    Ok(ProjectInitSelection {
+        php,
+        root: config.root.clone().or(suggested_root),
+        include_app_url: laravel_detected
+            || env.contains_key("APP_URL")
+            || config.env.contains_key("APP_URL"),
+        include_vite_tls: vite_detected && config.proxy_port.is_none(),
+        resources: detect_resources(config, &env),
         config_file,
         signals,
-        suggested_php,
-        suggested_root,
-        include_app_url,
-        include_vite_tls,
-        resources,
     })
 }
 
-pub fn default_project_init_selection(detection: &ProjectInitDetection) -> ProjectInitSelection {
-    let config = &detection.config_file.config;
-    let resources = detection
-        .resources
-        .iter()
-        .map(|(name, detected)| {
-            let existing = config.resources.get(name.config_key());
-            let existing_allocations =
-                existing.map(|resource| resource.allocations.keys().cloned().collect());
-
-            (
-                *name,
-                ProjectInitResourceSelection {
-                    selected: detected.selected || existing.is_some(),
-                    track: existing
-                        .and_then(|resource| resource.track.clone())
-                        .unwrap_or_else(|| "latest".to_string()),
-                    allocations: existing_allocations
-                        .unwrap_or_else(|| detected.default_allocations.clone()),
-                },
-            )
-        })
-        .collect();
-
-    ProjectInitSelection {
-        php: config
-            .php
-            .as_ref()
-            .and_then(PhpConfig::version_selector)
-            .map(str::to_string)
-            .unwrap_or_else(|| detection.suggested_php.clone()),
-        root: config
-            .root
-            .clone()
-            .or_else(|| detection.suggested_root.clone()),
-        include_app_url: detection.include_app_url || config.env.contains_key("APP_URL"),
-        include_vite_tls: detection.include_vite_tls,
-        resources,
+impl ProjectInitSelection {
+    pub fn render(&self) -> Result<ProjectConfig> {
+        self.render_with_root(self.root.clone())
     }
-}
 
-pub fn render_project_init_config(
-    detection: &ProjectInitDetection,
-    selection: &ProjectInitSelection,
-) -> Result<ProjectConfig> {
-    let mut config = detection.config_file.config.clone();
-    if config.proxy_port.is_none() {
-        config.php.get_or_insert_with(PhpConfig::default).version = Some(selection.php.clone());
-        config.root = selection.root.clone();
-        if selection.include_vite_tls {
-            config
-                .env
-                .entry("VITE_DEV_SERVER_CERT".to_string())
-                .or_insert_with(|| "${tls.cert}".to_string());
-            config
-                .env
-                .entry("VITE_DEV_SERVER_KEY".to_string())
-                .or_insert_with(|| "${tls.key}".to_string());
+    pub fn render_with_root(&self, root: Option<Utf8PathBuf>) -> Result<ProjectConfig> {
+        let mut config = self.config_file.config.clone();
+        if config.proxy_port.is_none() {
+            config.php.get_or_insert_with(PhpConfig::default).version = Some(self.php.clone());
+            config.root = root;
+            if self.include_vite_tls {
+                config
+                    .env
+                    .entry("VITE_DEV_SERVER_CERT".to_string())
+                    .or_insert_with(|| "${tls.cert}".to_string());
+                config
+                    .env
+                    .entry("VITE_DEV_SERVER_KEY".to_string())
+                    .or_insert_with(|| "${tls.key}".to_string());
+            }
         }
-    }
-    if selection.include_app_url {
-        config
-            .env
-            .entry("APP_URL".to_string())
-            .or_insert_with(|| "${url}".to_string());
-    }
-    merge_resources(&mut config, selection);
+        if self.include_app_url {
+            config
+                .env
+                .entry("APP_URL".to_string())
+                .or_insert_with(|| "${url}".to_string());
+        }
+        merge_resources(&mut config, self);
 
-    let config = parse_for_root(detection.config_file.project_root()?, &config.to_yaml()?)?;
-    validate_project_env_shape(&config)?;
+        let config = parse_for_root(self.config_file.project_root()?, &config.to_yaml()?)?;
+        validate_project_env_shape(&config)?;
 
-    Ok(config)
+        Ok(config)
+    }
 }
 
 fn read_json_file(path: &Utf8Path) -> Result<Option<JsonValue>> {
@@ -287,16 +237,25 @@ fn detect_php_track_from_composer(composer: &JsonValue) -> Option<String> {
 }
 
 fn detect_resources(
+    config: &ProjectConfig,
     env: &BTreeMap<String, String>,
-) -> BTreeMap<ProjectInitResourceName, ProjectInitResourceDetection> {
+) -> BTreeMap<ProjectInitResourceName, ProjectInitResourceSelection> {
     let mut resources = BTreeMap::new();
-    let mut add = |name, selected, reason: &str, allocations: &[&str]| {
+    let mut add = |name: ProjectInitResourceName, detected, reason: &str, defaults: &[&str]| {
+        let existing = config.resources.get(name.config_key());
         resources.insert(
             name,
-            ProjectInitResourceDetection {
-                selected,
-                reason: reason.to_string(),
-                default_allocations: allocations.iter().map(|name| (*name).to_owned()).collect(),
+            ProjectInitResourceSelection {
+                detected,
+                reason: reason.to_owned(),
+                selected: detected || existing.is_some(),
+                track: existing
+                    .and_then(|resource| resource.track.clone())
+                    .unwrap_or_else(|| "latest".to_owned()),
+                allocations: match existing {
+                    Some(resource) => resource.allocations.keys().cloned().collect(),
+                    None => defaults.iter().map(|name| (*name).to_owned()).collect(),
+                },
             },
         );
     };

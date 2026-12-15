@@ -2,10 +2,13 @@ use anyhow::{Context, Result, anyhow};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::{Utf8TempDir, tempdir};
 use pv_fake::register_worktree;
+use state::WorktreeDiscoveryIssueKind::{
+    GitdirMissing, GitdirUnreadable, InvalidPvId, RegistrationDirectoryUnreadable, RepeatedPvId,
+};
 use state::testing::project_input;
 use state::{
     Database, ProjectRecord, PvPaths, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind,
-    WorktreeDiscoveryStatus,
+    WorktreeDiscoveryStatus, fs,
 };
 
 #[cfg(target_os = "macos")]
@@ -18,6 +21,15 @@ use crate::worktrees::{
 
 /// A discovered Project's worktree ID, slug, hostname, and path under the fixture root.
 type Discovered = (String, String, Option<String>, String);
+
+fn served(id: &str, slug: &str, path: &str) -> Discovered {
+    (
+        id.into(),
+        slug.into(),
+        Some(format!("{slug}.test")),
+        path.into(),
+    )
+}
 
 /// A PV home and a code directory holding repositories in the layout Git 2.53 writes for
 /// worktrees.
@@ -33,10 +45,10 @@ impl Fixture {
         let tempdir = tempdir()?;
         // Discovery compares canonical paths, and macOS temporary directories sit behind a
         // symlink.
-        let root = state::fs::canonicalize(tempdir.path())?;
+        let root = fs::canonicalize(tempdir.path())?;
         let paths = PvPaths::for_home(root.join("home"));
         let repo = root.join("repo");
-        state::fs::ensure_user_dir(&repo.join(".git"))?;
+        fs::ensure_user_dir(&repo.join(".git"))?;
 
         Ok(Self {
             _tempdir: tempdir,
@@ -46,17 +58,24 @@ impl Fixture {
         })
     }
 
+    fn with_worktree() -> Result<(Self, ProjectRecord, Utf8PathBuf)> {
+        let fixture = Self::new()?;
+        let source = fixture.link("repo", "repo.test")?;
+        let entry = fixture.add_worktree("feat")?;
+        Ok((fixture, source, entry))
+    }
+
     fn discover(&self) -> Result<()> {
         Ok(discover_worktrees(&self.paths, None)?)
     }
 
-    fn add_worktree(&self, entry: &str, checkout: &str) -> Result<Utf8PathBuf> {
-        register_worktree(&self.repo, entry, &self.root.join(checkout))
+    fn add_worktree(&self, name: &str) -> Result<Utf8PathBuf> {
+        register_worktree(&self.repo, name, &self.root.join("worktrees").join(name))
     }
 
     fn link(&self, path: &str, hostname: &str) -> Result<ProjectRecord> {
         let path = self.root.join(path);
-        state::fs::ensure_user_dir(&path)?;
+        fs::ensure_user_dir(&path)?;
 
         Ok(Database::open(&self.paths)?
             .link_project(project_input(&path, hostname, None))?
@@ -102,16 +121,14 @@ impl Fixture {
 }
 
 fn worktree_id(entry_dir: &Utf8Path) -> Result<String> {
-    Ok(state::fs::read_to_string(&entry_dir.join("pv-id"))?
+    Ok(fs::read_to_string(&entry_dir.join("pv-id"))?
         .trim()
         .to_string())
 }
 
 #[test]
 fn discovery_links_follows_and_unlinks_worktrees() -> Result<()> {
-    let fixture = Fixture::new()?;
-    fixture.link("repo", "repo.test")?;
-    let entry = fixture.add_worktree("feat", "worktrees/feat")?;
+    let (fixture, _, entry) = Fixture::with_worktree()?;
 
     fixture.discover()?;
     let worktree_id = worktree_id(&entry)?;
@@ -119,25 +136,18 @@ fn discovery_links_follows_and_unlinks_worktrees() -> Result<()> {
     let settled = fixture.pending_changes()?;
 
     // `git worktree move` rewrites the entry's `gitdir` and moves the checkout.
-    state::fs::delete_dir_all(&fixture.root.join("worktrees/feat"))?;
-    fixture.add_worktree("feat", "moved/feat")?;
+    fs::delete_dir_all(&fixture.root.join("worktrees/feat"))?;
+    register_worktree(&fixture.repo, "feat", &fixture.root.join("moved/feat"))?;
     fixture.discover()?;
     let moved = fixture.discovered()?;
 
     // `git worktree remove` deletes the checkout and the entry.
-    state::fs::delete_dir_all(&fixture.root.join("moved/feat"))?;
-    state::fs::delete_dir_all(&entry)?;
+    fs::delete_dir_all(&fixture.root.join("moved/feat"))?;
+    fs::delete_dir_all(&entry)?;
     fixture.discover()?;
     let removed = fixture.discovered()?;
 
-    let feat = |path: &str| {
-        (
-            worktree_id.clone(),
-            "repo-feat".to_string(),
-            Some("repo-feat.test".to_string()),
-            path.to_string(),
-        )
-    };
+    let feat = |path: &str| served(&worktree_id, "repo-feat", path);
     assert_eq!(linked, [feat("worktrees/feat")]);
     assert!(settled.is_empty(), "nothing left to change: {settled:?}");
     assert_eq!(moved, [feat("moved/feat")]);
@@ -154,34 +164,35 @@ fn discovery_links_follows_and_unlinks_worktrees() -> Result<()> {
 
 #[test]
 fn discovery_tells_a_recreated_worktree_from_one_that_lost_its_id() -> Result<()> {
-    let fixture = Fixture::new()?;
-    fixture.link("repo", "repo.test")?;
-    let entry = fixture.add_worktree("feat", "worktrees/feat")?;
+    let (fixture, _, entry) = Fixture::with_worktree()?;
     fixture.discover()?;
     let first_id = worktree_id(&entry)?;
 
     // Removed and added again while PV wasn't running: Git reuses the entry name, and the new
     // entry has no ID file.
-    state::fs::delete_dir_all(&fixture.root.join("worktrees/feat"))?;
-    state::fs::delete_dir_all(&entry)?;
-    fixture.add_worktree("feat", "worktrees/feat-again")?;
+    fs::delete_dir_all(&fixture.root.join("worktrees/feat"))?;
+    fs::delete_dir_all(&entry)?;
+    register_worktree(
+        &fixture.repo,
+        "feat",
+        &fixture.root.join("worktrees/feat-again"),
+    )?;
     fixture.discover()?;
     let second_id = worktree_id(&entry)?;
     let recreated = fixture.discovered()?;
 
     // An entry that lost its ID file is the same worktree while its path still matches.
-    state::fs::remove_file(&entry.join("pv-id"))?;
+    fs::remove_file(&entry.join("pv-id"))?;
     fixture.discover()?;
     let restored_id = worktree_id(&entry)?;
 
     assert_ne!(first_id, second_id);
     assert_eq!(
         recreated,
-        [(
-            second_id.clone(),
-            "repo-feat-again".to_string(),
-            Some("repo-feat-again.test".to_string()),
-            "worktrees/feat-again".to_string()
+        [served(
+            &second_id,
+            "repo-feat-again",
+            "worktrees/feat-again"
         )]
     );
     assert_eq!(restored_id, second_id);
@@ -195,13 +206,13 @@ fn discovery_maps_each_source_subfolder_and_respects_per_source_opt_outs() -> Re
     let fixture = Fixture::new()?;
     let web = fixture.link("repo/apps/web", "web.test")?;
     let api = fixture.link("repo/apps/api", "api.test")?;
-    let entry = fixture.add_worktree("feat", "worktrees/feat")?;
+    let entry = fixture.add_worktree("feat")?;
     for app in ["web", "api"] {
-        state::fs::ensure_user_dir(&fixture.root.join("worktrees/feat/apps").join(app))?;
+        fs::ensure_user_dir(&fixture.root.join("worktrees/feat/apps").join(app))?;
     }
     // Neither the missing folders nor one the user linked by hand belongs to discovery.
-    fixture.add_worktree("early", "worktrees/early")?;
-    fixture.add_worktree("mine", "worktrees/mine")?;
+    fixture.add_worktree("early")?;
+    fixture.add_worktree("mine")?;
     fixture.link("worktrees/mine/apps/web", "mine.test")?;
     // A Project inside a linked worktree, whose .git is a file, is never a source.
     fixture.link("worktrees/early", "early.test")?;
@@ -209,11 +220,10 @@ fn discovery_maps_each_source_subfolder_and_respects_per_source_opt_outs() -> Re
     fixture.discover()?;
     let id = worktree_id(&entry)?;
     let app = |name: &str| {
-        (
-            id.clone(),
-            format!("{name}-feat"),
-            Some(format!("{name}-feat.test")),
-            format!("worktrees/feat/apps/{name}"),
+        served(
+            &id,
+            &format!("{name}-feat"),
+            &format!("worktrees/feat/apps/{name}"),
         )
     };
     assert_eq!(fixture.discovered()?, [app("api"), app("web")]);
@@ -232,7 +242,7 @@ fn discovery_maps_each_source_subfolder_and_respects_per_source_opt_outs() -> Re
         [(web.id.clone(), [id].into())].into()
     );
 
-    state::fs::delete_dir_all(&entry)?;
+    fs::delete_dir_all(&entry)?;
     fixture.discover()?;
     assert!(database.worktree_opt_outs()?.is_empty());
     assert!(fixture.discovered()?.is_empty());
@@ -250,10 +260,10 @@ fn discovery_removes_nothing_but_still_links_while_an_entry_is_unreadable() -> R
     let paths = old.map(|name| fixture.root.join("worktrees").join(name));
     let entries = old
         .iter()
-        .map(|name| fixture.add_worktree(name, &format!("worktrees/{name}")))
+        .map(|name| fixture.add_worktree(name))
         .collect::<Result<Vec<_>>>()?;
-    let removed = fixture.add_worktree("removed", "worktrees/removed")?;
-    let opted_out = fixture.add_worktree("opted-out", "worktrees/opted-out")?;
+    let removed = fixture.add_worktree("removed")?;
+    let opted_out = fixture.add_worktree("opted-out")?;
     fixture.discover()?;
     let mut database = Database::open(&fixture.paths)?;
     let removed_project = database
@@ -277,17 +287,17 @@ fn discovery_removes_nothing_but_still_links_while_an_entry_is_unreadable() -> R
 
     // Some tools leave the entry directories and PV IDs when they discard checkouts.
     for (entry, path) in entries.iter().zip(&paths) {
-        state::fs::delete_dir_all(path)?;
-        state::fs::remove_file(&entry.join("gitdir"))?;
+        fs::delete_dir_all(path)?;
+        fs::remove_file(&entry.join("gitdir"))?;
     }
-    state::fs::delete_dir_all(&removed)?;
-    state::fs::delete_dir_all(&opted_out)?;
+    fs::delete_dir_all(&removed)?;
+    fs::delete_dir_all(&opted_out)?;
     let added = ["new-a", "new-b", "new-c", "new-d"];
     for name in added {
-        fixture.add_worktree(name, &format!("worktrees/{name}"))?;
+        fixture.add_worktree(name)?;
     }
     // Git writes a relative gitdir when worktree.useRelativePaths is on.
-    state::fs::write_sensitive_file(
+    fs::write_sensitive_file(
         &fixture.repo.join(".git/worktrees/new-a/gitdir"),
         "../../../../worktrees/new-a/.git\n",
     )?;
@@ -295,10 +305,8 @@ fn discovery_removes_nothing_but_still_links_while_an_entry_is_unreadable() -> R
         .iter()
         .map(|entry| {
             Ok(WorktreeDiscoveryIssue {
-                entry_dir: entry.clone(),
-                kind: WorktreeDiscoveryIssueKind::GitdirMissing,
-                worktree_path: None,
                 worktree_id: Some(worktree_id(entry)?),
+                ..GitdirMissing.at(entry.as_path())
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -318,14 +326,14 @@ fn discovery_removes_nothing_but_still_links_while_an_entry_is_unreadable() -> R
     };
     check_partial(&expected)?;
     // One repaired entry with an absent checkout does not unblock cleanup.
-    state::fs::write_sensitive_file(
+    fs::write_sensitive_file(
         &entries[0].join("gitdir"),
         "../../../../worktrees/old-a/.git\n",
     )?;
     check_partial(&expected[1..])?;
 
     for entry in &entries[1..] {
-        state::fs::delete_dir_all(entry)?;
+        fs::delete_dir_all(entry)?;
     }
     fixture.discover()?;
     assert_eq!(fixture.discovered()?.len(), 5);
@@ -342,15 +350,13 @@ fn discovery_removes_nothing_but_still_links_while_an_entry_is_unreadable() -> R
 
 #[test]
 fn blocked_discovery_is_kept_while_the_source_is_unavailable_and_cleared_on_unlink() -> Result<()> {
-    let fixture = Fixture::new()?;
-    let source = fixture.link("repo", "repo.test")?;
-    fixture.add_worktree("feat", "worktrees/feat")?;
+    let (fixture, source, _) = Fixture::with_worktree()?;
     fixture.discover()?;
     let before = fixture.discovered()?;
     let registrations = fixture.repo.join(".git/worktrees");
-    state::fs::rename(&registrations, &fixture.repo.join(".git/saved-worktrees"))?;
+    fs::rename(&registrations, &fixture.repo.join(".git/saved-worktrees"))?;
     // A file in place of the directory makes enumeration fail even for a privileged test runner.
-    state::fs::write_sensitive_file(&registrations, "")?;
+    fs::write_sensitive_file(&registrations, "")?;
     fixture.discover()?;
     let mut database = Database::open(&fixture.paths)?;
     let observations = database.worktree_discovery_observations()?;
@@ -358,14 +364,11 @@ fn blocked_discovery_is_kept_while_the_source_is_unavailable_and_cleared_on_unli
         return Err(anyhow!("expected one observation, got {observations:?}"));
     };
     assert_eq!(blocked.status, WorktreeDiscoveryStatus::Blocked);
-    assert_eq!(
-        blocked.issues[0].kind,
-        WorktreeDiscoveryIssueKind::RegistrationDirectoryUnreadable
-    );
+    assert_eq!(blocked.issues[0].kind, RegistrationDirectoryUnreadable);
     assert_eq!(blocked.issues[0].entry_dir, registrations);
     assert_eq!(fixture.discovered()?, before);
 
-    state::fs::rename(&fixture.repo, &fixture.root.join("unavailable"))?;
+    fs::rename(&fixture.repo, &fixture.root.join("unavailable"))?;
     fixture.discover()?;
     assert_eq!(database.worktree_discovery_observations()?, observations);
     assert_eq!(fixture.discovered()?, before);
@@ -392,68 +395,50 @@ fn blocked_discovery_is_kept_while_the_source_is_unavailable_and_cleared_on_unli
 
 #[test]
 fn discovery_changes_nothing_while_an_entry_is_half_written_or_corrupt() -> Result<()> {
-    let fixture = Fixture::new()?;
-    let source = fixture.link("repo", "repo.test")?;
-    let entry = fixture.add_worktree("feat", "worktrees/feat")?;
+    let (fixture, source, entry) = Fixture::with_worktree()?;
     fixture.discover()?;
     let before = fixture.discovered()?;
     let gitdir = entry.join("gitdir");
-    let registered = state::fs::read_to_string(&gitdir)?;
+    let registered = fs::read_to_string(&gitdir)?;
     let id = worktree_id(&entry)?;
 
     // Git truncates gitdir before rewriting it on a move or repair.
     for contents in ["", "/Users/me/Co"] {
-        state::fs::write_sensitive_file(&gitdir, contents)?;
+        fs::write_sensitive_file(&gitdir, contents)?;
         fixture.discover_partial(
             &source,
             &[WorktreeDiscoveryIssue {
-                entry_dir: entry.clone(),
-                kind: WorktreeDiscoveryIssueKind::GitdirUnreadable,
-                worktree_path: None,
                 worktree_id: Some(id.clone()),
+                ..GitdirUnreadable.at(entry.as_path())
             }],
         )?;
         assert_eq!(fixture.discovered()?, before, "gitdir {contents:?}");
     }
-    state::fs::write_sensitive_file(&gitdir, &registered)?;
-    let issue = |name: &str, kind| WorktreeDiscoveryIssue {
-        entry_dir: fixture.repo.join(".git/worktrees").join(name),
-        kind,
+    fs::write_sensitive_file(&gitdir, &registered)?;
+    let issue = |name: &str, kind: WorktreeDiscoveryIssueKind| WorktreeDiscoveryIssue {
         worktree_path: Some(fixture.root.join("worktrees").join(name)),
-        worktree_id: None,
+        ..kind.at(fixture.repo.join(".git/worktrees").join(name))
     };
-    state::fs::write_sensitive_file(&entry.join("pv-id"), &"a".repeat(64))?;
-    fixture.discover_partial(
-        &source,
-        &[issue("feat", WorktreeDiscoveryIssueKind::InvalidPvId)],
-    )?;
+    fs::write_sensitive_file(&entry.join("pv-id"), &"a".repeat(64))?;
+    fixture.discover_partial(&source, &[issue("feat", InvalidPvId)])?;
     assert_eq!(fixture.discovered()?, before);
-    state::fs::write_sensitive_file(&entry.join("pv-id"), &id)?;
+    fs::write_sensitive_file(&entry.join("pv-id"), &id)?;
     fixture.discover()?;
     assert_eq!(fixture.discovered()?, before);
 
     // A copied ID belongs to neither entry until repaired.
-    let copy = fixture.add_worktree("copy", "worktrees/copy")?;
+    let copy = fixture.add_worktree("copy")?;
     fixture.discover()?;
     let with_copy = fixture.discovered()?;
     assert_eq!(with_copy.len(), 2);
-    state::fs::write_sensitive_file(&copy.join("pv-id"), &id)?;
-    let repeated =
-        ["copy", "feat"].map(|name| issue(name, WorktreeDiscoveryIssueKind::RepeatedPvId));
+    fs::write_sensitive_file(&copy.join("pv-id"), &id)?;
+    let repeated = ["copy", "feat"].map(|name| issue(name, RepeatedPvId));
     fixture.discover_partial(&source, &repeated)?;
     assert_eq!(fixture.discovered()?, with_copy);
 
     // A skipped entry can't claim the ID of a readable one in the diagnostic.
-    state::fs::remove_file(&copy.join("gitdir"))?;
-    fixture.discover_partial(
-        &source,
-        &[WorktreeDiscoveryIssue {
-            entry_dir: copy,
-            kind: WorktreeDiscoveryIssueKind::GitdirMissing,
-            worktree_path: None,
-            worktree_id: None,
-        }],
-    )?;
+    fs::remove_file(&copy.join("gitdir"))?;
+    fixture.discover_partial(&source, &[GitdirMissing.at(copy)])?;
     assert_eq!(fixture.discovered()?, with_copy);
     Ok(())
 }
@@ -462,18 +447,18 @@ fn discovery_changes_nothing_while_an_entry_is_half_written_or_corrupt() -> Resu
 fn discovery_copies_the_source_env_file_without_the_sources_pv_values() -> Result<()> {
     let fixture = Fixture::new()?;
     fixture.link("repo", "repo.test")?;
-    state::fs::write_sensitive_file(
+    fs::write_sensitive_file(
         &fixture.repo.join(".env"),
         "# pv: APP_URL=https://user.test\nAPP_KEY=base64:secret\n# >>> PV MANAGED\n\
          APP_URL=https://repo.test\nDB_DATABASE=repo_app\n# <<< PV MANAGED\n",
     )?;
-    fixture.add_worktree("feat", "worktrees/feat")?;
+    fixture.add_worktree("feat")?;
 
     fixture.discover()?;
 
     // Reconciliation fills the empty block with the worktree's own values.
     assert_eq!(
-        state::fs::read_to_string(&fixture.root.join("worktrees/feat/.env"))?,
+        fs::read_to_string(&fixture.root.join("worktrees/feat/.env"))?,
         "APP_URL=https://user.test\nAPP_KEY=base64:secret\n# >>> PV MANAGED\n# <<< PV MANAGED\n"
     );
     assert_eq!(fixture.discovered()?.len(), 1);
@@ -485,24 +470,24 @@ fn discovery_copies_the_source_env_file_without_the_sources_pv_values() -> Resul
 fn the_env_copy_respects_env_file_and_never_overwrites() -> Result<()> {
     let fixture = Fixture::new()?;
     fixture.link("repo", "repo.test")?;
-    state::fs::write_sensitive_file(&fixture.repo.join(".env"), "APP_KEY=base64:secret\n")?;
+    fs::write_sensitive_file(&fixture.repo.join(".env"), "APP_KEY=base64:secret\n")?;
     // This branch keeps its env in `.env.local`.
-    fixture.add_worktree("custom", "worktrees/custom")?;
+    fixture.add_worktree("custom")?;
     let custom = fixture.root.join("worktrees/custom");
-    state::fs::write_sensitive_file(&custom.join("pv.yml"), "env_file: .env.local\n")?;
+    fs::write_sensitive_file(&custom.join("pv.yml"), "env_file: .env.local\n")?;
     // This worktree already has its own env file.
-    fixture.add_worktree("own", "worktrees/own")?;
+    fixture.add_worktree("own")?;
     let own = fixture.root.join("worktrees/own/.env");
-    state::fs::write_sensitive_file(&own, "APP_KEY=base64:mine\n")?;
+    fs::write_sensitive_file(&own, "APP_KEY=base64:mine\n")?;
 
     fixture.discover()?;
 
     assert_eq!(
-        state::fs::read_to_string(&custom.join(".env.local"))?,
+        fs::read_to_string(&custom.join(".env.local"))?,
         "APP_KEY=base64:secret\n"
     );
-    assert!(!state::fs::path_entry_exists(&custom.join(".env"))?);
-    assert_eq!(state::fs::read_to_string(&own)?, "APP_KEY=base64:mine\n");
+    assert!(!fs::path_entry_exists(&custom.join(".env"))?);
+    assert_eq!(fs::read_to_string(&own)?, "APP_KEY=base64:mine\n");
     assert_eq!(fixture.discovered()?.len(), 2);
 
     Ok(())
@@ -513,25 +498,25 @@ fn a_worktree_waits_while_the_source_env_file_cannot_be_copied() -> Result<()> {
     let fixture = Fixture::new()?;
     fixture.link("repo", "repo.test")?;
     // Without a source env file there is nothing to copy, and the worktree is linked as is.
-    fixture.add_worktree("plain", "worktrees/plain")?;
+    fixture.add_worktree("plain")?;
     fixture.discover()?;
     let without_source_env = fixture.discovered()?.len();
     // A PV block with no end marker can't be copied safely.
-    state::fs::write_sensitive_file(&fixture.repo.join(".env"), "# >>> PV MANAGED\nAPP_URL=x\n")?;
-    fixture.add_worktree("feat", "worktrees/feat")?;
+    fs::write_sensitive_file(&fixture.repo.join(".env"), "# >>> PV MANAGED\nAPP_URL=x\n")?;
+    fixture.add_worktree("feat")?;
     fixture.discover()?;
     let while_broken = fixture.discovered()?.len();
-    state::fs::write_sensitive_file(&fixture.repo.join(".env"), "APP_KEY=base64:secret\n")?;
+    fs::write_sensitive_file(&fixture.repo.join(".env"), "APP_KEY=base64:secret\n")?;
     fixture.discover()?;
 
     assert_eq!(without_source_env, 1);
-    assert!(!state::fs::path_entry_exists(
+    assert!(!fs::path_entry_exists(
         &fixture.root.join("worktrees/plain/.env")
     )?);
     assert_eq!(while_broken, 1);
     assert_eq!(fixture.discovered()?.len(), 2);
     assert_eq!(
-        state::fs::read_to_string(&fixture.root.join("worktrees/feat/.env"))?,
+        fs::read_to_string(&fixture.root.join("worktrees/feat/.env"))?,
         "APP_KEY=base64:secret\n"
     );
 
@@ -540,25 +525,20 @@ fn a_worktree_waits_while_the_source_env_file_cannot_be_copied() -> Result<()> {
 
 #[test]
 fn a_held_worktree_stays_eligible_for_tls_repair() -> Result<()> {
-    let fixture = Fixture::new()?;
-    fixture.link("repo", "repo.test")?;
-    fixture.add_worktree("feat", "worktrees/feat")?;
-    state::fs::write_sensitive_file(
+    let (fixture, _, _) = Fixture::with_worktree()?;
+    fs::write_sensitive_file(
         &fixture.root.join("worktrees/feat/pv.yml"),
         "env:\n  APP_CERT: \"${tls.cert}\"\n",
     )?;
-    state::fs::write_sensitive_file(&fixture.paths.ca_certificate(), "unused certificate")?;
-    state::fs::write_sensitive_file(&fixture.paths.ca_private_key(), "unused private key")?;
+    fs::write_sensitive_file(&fixture.paths.ca_certificate(), "unused certificate")?;
+    fs::write_sensitive_file(&fixture.paths.ca_private_key(), "unused private key")?;
     fixture.discover()?;
     let database = Database::open(&fixture.paths)?;
 
     // Its first reconciliation hasn't written TLS files yet, so the health scan retries it.
     let projects = database.projects()?;
-    let held = projects
-        .iter()
-        .filter(|project| project.is_held())
-        .collect::<Vec<_>>();
-    let [worktree] = held.as_slice() else {
+    let mut held = projects.iter().filter(|project| project.is_held());
+    let (Some(worktree), None) = (held.next(), held.next()) else {
         return Err(anyhow!("expected one held worktree"));
     };
     let scopes =
@@ -571,13 +551,11 @@ fn a_held_worktree_stays_eligible_for_tls_repair() -> Result<()> {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn the_health_scan_requests_system_reconciliation_for_worktree_changes() -> Result<()> {
-    let fixture = Fixture::new()?;
-    fixture.link("repo", "repo.test")?;
-    fixture.add_worktree("feat", "worktrees/feat")?;
+    let (fixture, _, _) = Fixture::with_worktree()?;
     // Two branches predate `root:`. Repairing one should leave the other failure remembered.
     for (name, file) in [("old", "pv.yml"), ("older", "pv.yaml")] {
-        fixture.add_worktree(name, name)?;
-        state::fs::write_sensitive_file(
+        register_worktree(&fixture.repo, name, &fixture.root.join(name))?;
+        fs::write_sensitive_file(
             &fixture.root.join(name).join(file),
             "document_root: public\n",
         )?;
@@ -600,7 +578,7 @@ async fn the_health_scan_requests_system_reconciliation_for_worktree_changes() -
     discover_worktrees(&fixture.paths, Some(&hooks))?;
     for config in ["old/pv.yml", "older/pv.yaml"] {
         assert!(!scan().await?.maintenance_scopes.contains(&system));
-        state::fs::write_sensitive_file(&fixture.root.join(config), "serve: false\n")?;
+        fs::write_sensitive_file(&fixture.root.join(config), "serve: false\n")?;
         assert!(scan().await?.maintenance_scopes.contains(&system));
         discover_worktrees(&fixture.paths, Some(&hooks))?;
     }
@@ -608,7 +586,7 @@ async fn the_health_scan_requests_system_reconciliation_for_worktree_changes() -
     assert_eq!(fixture.discovered()?.len(), 3);
     // An entry without `gitdir` changes the observation without any pending link or removal.
     let incomplete = fixture.repo.join(".git/worktrees/new");
-    state::fs::ensure_user_dir(&incomplete)?;
+    fs::ensure_user_dir(&incomplete)?;
     let database = Database::open(&fixture.paths)?;
     let unreadable = scan().await?;
     assert!(unreadable.maintenance_scopes.contains(&system));
@@ -623,7 +601,7 @@ async fn the_health_scan_requests_system_reconciliation_for_worktree_changes() -
     let observations = database.worktree_discovery_observations()?;
     assert_eq!(observations[0].status, WorktreeDiscoveryStatus::Partial);
     assert!(!scan().await?.maintenance_scopes.contains(&system));
-    state::fs::delete_dir_all(&incomplete)?;
+    fs::delete_dir_all(&incomplete)?;
     assert!(fixture.pending_changes()?.is_empty());
     assert!(scan().await?.maintenance_scopes.contains(&system));
     assert_eq!(database.worktree_discovery_observations()?, observations);
@@ -638,11 +616,9 @@ async fn the_health_scan_requests_system_reconciliation_for_worktree_changes() -
 #[tokio::test]
 async fn the_health_scan_leaves_pending_prepares_alone_and_ordinary_links_forget_them() -> Result<()>
 {
-    let fixture = Fixture::new()?;
-    let source = fixture.link("repo", "repo.test")?;
-    let entry = fixture.add_worktree("feat", "worktrees/feat")?;
-    state::fs::write_sensitive_file(&fixture.repo.join("pv.yml"), "serve: false\n")?;
-    state::fs::write_sensitive_file(
+    let (fixture, source, entry) = Fixture::with_worktree()?;
+    fs::write_sensitive_file(&fixture.repo.join("pv.yml"), "serve: false\n")?;
+    fs::write_sensitive_file(
         &fixture.root.join("worktrees/feat/pv.yml"),
         "serve: false\nhooks:\n  prepare:\n    - echo pending\n",
     )?;
@@ -679,7 +655,7 @@ async fn the_health_scan_leaves_pending_prepares_alone_and_ordinary_links_forget
 #[test]
 fn hook_approvals_use_the_folder_in_the_main_checkout() -> Result<()> {
     let fixture = Fixture::new()?;
-    state::fs::ensure_user_dir(&fixture.repo.join("apps/web"))?;
+    fs::ensure_user_dir(&fixture.repo.join("apps/web"))?;
     // A main checkout and a folder outside Git keep their own folder.
     assert_eq!(
         hook_approval_folder(&fixture.repo.join("apps/web")),
@@ -688,32 +664,32 @@ fn hook_approvals_use_the_folder_in_the_main_checkout() -> Result<()> {
     let plain = fixture.root.join("plain");
     assert_eq!(hook_approval_folder(&plain), plain);
     // A worktree outside the main checkout maps back to it, keeping the subfolder.
-    let entry = fixture.add_worktree("feat", "elsewhere/feat")?;
+    let entry = register_worktree(&fixture.repo, "feat", &fixture.root.join("elsewhere/feat"))?;
     let worktree_web = fixture.root.join("elsewhere/feat/apps/web");
-    state::fs::ensure_user_dir(&worktree_web)?;
+    fs::ensure_user_dir(&worktree_web)?;
     assert_eq!(
         hook_approval_folder(&worktree_web),
-        state::fs::canonicalize(&fixture.repo)?.join("apps/web")
+        fs::canonicalize(&fixture.repo)?.join("apps/web")
     );
     // A hand-made `.git` file that Git's entry doesn't point back at keeps its own folder.
     let impostor = fixture.root.join("impostor");
-    state::fs::write_sensitive_file(&impostor.join(".git"), &format!("gitdir: {entry}\n"))?;
+    fs::write_sensitive_file(&impostor.join(".git"), &format!("gitdir: {entry}\n"))?;
     assert_eq!(hook_approval_folder(&impostor), impostor);
     // A forged entry outside the repository can't claim it, even when its back-reference matches
     // and its `commondir` names the repository.
     let forged = fixture.root.join("forged");
     let forged_entry = fixture.root.join("forged-entry");
-    state::fs::write_sensitive_file(&forged.join(".git"), &format!("gitdir: {forged_entry}\n"))?;
-    state::fs::write_sensitive_file(&forged_entry.join("gitdir"), &format!("{forged}/.git\n"))?;
-    state::fs::write_sensitive_file(
+    fs::write_sensitive_file(&forged.join(".git"), &format!("gitdir: {forged_entry}\n"))?;
+    fs::write_sensitive_file(&forged_entry.join("gitdir"), &format!("{forged}/.git\n"))?;
+    fs::write_sensitive_file(
         &forged_entry.join("commondir"),
         &format!("{}/.git\n", fixture.repo),
     )?;
     assert_eq!(hook_approval_folder(&forged), forged);
     // A folder whose `.git` is a symlink to a registered worktree's `.git` isn't that worktree.
     let symlinked = fixture.root.join("symlinked");
-    state::fs::ensure_user_dir(&symlinked)?;
-    state::fs::symlink_file(
+    fs::ensure_user_dir(&symlinked)?;
+    fs::symlink_file(
         &fixture.root.join("elsewhere/feat/.git"),
         &symlinked.join(".git"),
     )?;

@@ -92,6 +92,15 @@ pub enum WorktreeDiscoveryIssueKind {
 }
 
 impl WorktreeDiscoveryIssueKind {
+    pub fn at(self, entry_dir: impl Into<Utf8PathBuf>) -> WorktreeDiscoveryIssue {
+        WorktreeDiscoveryIssue {
+            entry_dir: entry_dir.into(),
+            kind: self,
+            worktree_path: None,
+            worktree_id: None,
+        }
+    }
+
     pub const fn reason(self) -> &'static str {
         match self {
             Self::GitdirMissing => "gitdir is missing",

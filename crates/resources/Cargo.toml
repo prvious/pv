@@ -8,9 +8,10 @@ publish.workspace = true
 workspace = true
 
 [features]
-test-support = []
+test-support = ["dep:anyhow", "state/test-support"]
 
 [dependencies]
+anyhow = { workspace = true, optional = true }
 camino = { workspace = true }
 camino-tempfile = { workspace = true }
 serde = { workspace = true }
@@ -28,7 +29,6 @@ ureq = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
-anyhow = { workspace = true }
 fs-err = { workspace = true }
 insta = { workspace = true }
 platform = { path = "../platform", features = ["test-support"] }

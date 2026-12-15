@@ -8,15 +8,15 @@ use anyhow::{Context, Result, ensure};
 use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use camino::{Utf8Path, Utf8PathBuf};
 use pv_fake::{Lifeline, Persona};
+use resources::testing::real_artifact_home;
 use sqlx::mysql::{MySqlDatabaseError, MySqlPool};
 use sqlx::postgres::PgPool;
+use state::testing::initialized_home;
 use state::{Database, PvPaths};
 
 use super::sql::{self, DatabaseAction, SqlAdmin, SqlEngine};
 use super::{ManagedResourceRuntimeAdapter, ManagedResourceRuntimeContext, start_or_adopt_runtime};
-use crate::test_host::{
-    RuntimeGuard, install_latest, real_artifact_home, runtime_home, runtime_log,
-};
+use crate::test_host::{RuntimeGuard, install_latest, runtime_log};
 use crate::{DaemonError, supervisor};
 
 enum Artifact {
@@ -26,7 +26,7 @@ enum Artifact {
 
 #[tokio::test]
 async fn fake_redis_satisfies_the_runtime_contract() -> Result<()> {
-    let (_tempdir, paths) = runtime_home()?;
+    let (_tempdir, paths) = initialized_home()?;
     let artifact_path = paths.resources().join("redis/8.8/releases/fake");
     pv_fake::install(
         &artifact_path.join("bin/redis-server"),
@@ -55,7 +55,7 @@ async fn real_redis_satisfies_the_runtime_contract() -> Result<()> {
 
 #[tokio::test]
 async fn fake_rustfs_satisfies_the_runtime_contract() -> Result<()> {
-    let (_tempdir, paths) = runtime_home()?;
+    let (_tempdir, paths) = initialized_home()?;
     let artifact_path = paths.resources().join("rustfs/1/releases/fake");
     pv_fake::install(&artifact_path.join("bin/rustfs"), Persona::Rustfs)?;
 
@@ -80,7 +80,7 @@ fn fake_postgres_artifact(paths: &PvPaths) -> Result<(Utf8PathBuf, Lifeline)> {
 
 #[tokio::test]
 async fn fake_postgres_satisfies_the_runtime_contract() -> Result<()> {
-    let (_tempdir, paths) = runtime_home()?;
+    let (_tempdir, paths) = initialized_home()?;
     let (artifact_path, _lifeline) = fake_postgres_artifact(&paths)?;
 
     postgres_contract(&paths, &artifact_path, "18", Artifact::Fake).await
@@ -105,7 +105,7 @@ async fn real_postgres_satisfies_the_runtime_contract() -> Result<()> {
 
 #[tokio::test]
 async fn postgres_forced_exit_keeps_recovery_records() -> Result<()> {
-    let (_tempdir, paths) = runtime_home()?;
+    let (_tempdir, paths) = initialized_home()?;
     let (artifact_path, lifeline) = fake_postgres_artifact(&paths)?;
     let adapter = SqlEngine::Postgres.adapter();
     run_contract(&paths, &adapter, &artifact_path, "18", async |_| {

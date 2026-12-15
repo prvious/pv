@@ -13,8 +13,7 @@ use state::WorktreeDiscoveryIssueKind::{
 };
 use state::{
     Database, LinkDiscoveredProjectInput, ProjectRecord, PvPaths, StateError,
-    WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscoveryObservation,
-    WorktreeDiscoveryStatus,
+    WorktreeDiscoveryIssue, WorktreeDiscoveryObservation, WorktreeDiscoveryStatus,
 };
 
 use crate::hooks::DaemonHooks;
@@ -361,10 +360,8 @@ fn source_worktrees(source_path: &Utf8Path) -> Result<Option<SourceWorktrees>> {
 
     // Git deletes `worktrees/` with its last worktree, so a missing directory means none.
     let Ok(entries) = state::fs::read_dir_paths(&registrations) else {
-        scan.issues.push(discovery_issue(
-            registrations,
-            RegistrationDirectoryUnreadable,
-        ));
+        scan.issues
+            .push(RegistrationDirectoryUnreadable.at(registrations));
         return Ok(Some(scan));
     };
     for entry_dir in entries {
@@ -400,7 +397,7 @@ fn source_worktrees(source_path: &Utf8Path) -> Result<Option<SourceWorktrees>> {
     scan.issues
         .extend(repeated.map(|worktree| WorktreeDiscoveryIssue {
             worktree_path: Some(worktree.path),
-            ..discovery_issue(worktree.entry_dir, RepeatedPvId)
+            ..RepeatedPvId.at(worktree.entry_dir)
         }));
 
     // Skipped entries can only lose an ambiguous diagnostic ID. They never disqualify a readable entry.
@@ -423,30 +420,29 @@ fn read_entry(
     entry_dir: &Utf8Path,
     relative_path: &Utf8Path,
 ) -> std::result::Result<Option<Worktree>, WorktreeDiscoveryIssue> {
-    let issue = |kind| discovery_issue(entry_dir.to_owned(), kind);
-    if !state::fs::path_is_directory(entry_dir).map_err(|_| issue(EntryUnreadable))? {
+    if !state::fs::path_is_directory(entry_dir).map_err(|_| EntryUnreadable.at(entry_dir))? {
         return Ok(None);
     }
     let gitdir = state::fs::read_optional_to_string(&entry_dir.join("gitdir"))
-        .map_err(|_| issue(GitdirUnreadable))?
-        .ok_or_else(|| issue(GitdirMissing))?;
+        .map_err(|_| GitdirUnreadable.at(entry_dir))?
+        .ok_or_else(|| GitdirMissing.at(entry_dir))?;
     // `gitdir` names the checkout's `.git` file, relative to the entry directory when Git's
     // `worktree.useRelativePaths` is on. Git truncates the file before rewriting it, so an
     // empty or partly written path is uncertain rather than a move.
     let checkout_git_file = normalize(&entry_dir.join(gitdir.trim()));
     if checkout_git_file.file_name() != Some(".git") {
-        return Err(issue(GitdirUnreadable));
+        return Err(GitdirUnreadable.at(entry_dir));
     }
     let checkout = checkout_git_file
         .parent()
-        .ok_or_else(|| issue(GitdirUnreadable))?;
+        .ok_or_else(|| GitdirUnreadable.at(entry_dir))?;
     let worktree_name = checkout
         .file_name()
-        .ok_or_else(|| issue(GitdirUnreadable))?;
+        .ok_or_else(|| GitdirUnreadable.at(entry_dir))?;
     let path = checkout.join(relative_path);
     let checkout_unreadable = |_| WorktreeDiscoveryIssue {
         worktree_path: Some(path.clone()),
-        ..issue(CheckoutUnreadable)
+        ..CheckoutUnreadable.at(entry_dir)
     };
     let path = if state::fs::path_is_directory(&path).map_err(checkout_unreadable)? {
         state::fs::canonicalize(&path).map_err(checkout_unreadable)?
@@ -456,7 +452,7 @@ fn read_entry(
 
     let worktree_id = read_worktree_id(entry_dir).map_err(|_| WorktreeDiscoveryIssue {
         worktree_path: Some(path.clone()),
-        ..issue(InvalidPvId)
+        ..InvalidPvId.at(entry_dir)
     })?;
     Ok(Some(Worktree {
         worktree_id,
@@ -464,18 +460,6 @@ fn read_entry(
         entry_dir: entry_dir.to_owned(),
         path,
     }))
-}
-
-fn discovery_issue(
-    entry_dir: Utf8PathBuf,
-    kind: WorktreeDiscoveryIssueKind,
-) -> WorktreeDiscoveryIssue {
-    WorktreeDiscoveryIssue {
-        entry_dir,
-        kind,
-        worktree_path: None,
-        worktree_id: None,
-    }
 }
 
 /// The main checkout holding `path` and `path` relative to it. The nearest `.git` decides: a

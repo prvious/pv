@@ -17,9 +17,8 @@ pub use env::{
 pub use error::{ConfigError, Result};
 pub use hostname::{hostname_from_project_path, normalize_primary_hostname};
 pub use init::{
-    ProjectInitDetection, ProjectInitResourceDetection, ProjectInitResourceName,
-    ProjectInitResourceSelection, ProjectInitSelection, ProjectInitSignal,
-    default_project_init_selection, detect_project_init, render_project_init_config,
+    ProjectInitResourceName, ProjectInitResourceSelection, ProjectInitSelection, ProjectInitSignal,
+    detect_project_init,
 };
 pub use model::{
     AllocationConfig, PhpConfig, ProjectConfig, ProjectConfigFile, ProjectHooks, ResourceConfig,

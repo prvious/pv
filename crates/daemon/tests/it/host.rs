@@ -46,22 +46,6 @@ pub(crate) async fn reconcile_installed_gateway(
         .summary)
 }
 
-pub(crate) fn runtime_home() -> Result<(Utf8TempDir, PvPaths)> {
-    let (directory, paths) = test_home()?;
-    fs::ensure_layout(&paths)?;
-    Ok((directory, paths))
-}
-
-pub(crate) fn real_artifact_home() -> Result<Option<(Utf8TempDir, PvPaths, ManagedResourceCommands)>>
-{
-    let Some(url) = pv_fake::real_artifact_manifest_url()? else {
-        return Ok(None);
-    };
-    let (directory, paths) = runtime_home()?;
-    let commands = ManagedResourceCommands::new(paths.clone(), url, TargetPlatform::current()?);
-    Ok(Some((directory, paths, commands)))
-}
-
 pub(crate) fn install_latest(
     commands: &ManagedResourceCommands,
     name: &str,

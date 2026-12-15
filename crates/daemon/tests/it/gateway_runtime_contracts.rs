@@ -6,7 +6,7 @@
 use std::net::{Ipv4Addr, TcpStream};
 use std::time::Duration;
 
-use crate::host::{install_latest, real_artifact_home, runtime_home, runtime_log};
+use crate::host::{install_latest, runtime_log};
 use anyhow::{Context, Result, bail, ensure};
 use camino::Utf8Path;
 use daemon::gateway::{
@@ -22,7 +22,9 @@ use platform::GatewayListenerSource;
 use platform::clock::Limit;
 use pv_fake::Persona;
 use resources::caddy_adapter;
+use resources::testing::real_artifact_home;
 use state::PvPaths;
+use state::testing::initialized_home;
 
 const READINESS: Limit = Limit::new("contract readiness", Duration::from_secs(30));
 const RELOAD: Limit = Limit::new("contract reload readiness", Duration::from_secs(5));
@@ -31,7 +33,7 @@ const WORKER_PHP_TRACK: &str = "8.4";
 
 #[tokio::test]
 async fn fake_caddy_satisfies_the_gateway_contract() -> Result<()> {
-    let (_tempdir, paths) = runtime_home()?;
+    let (_tempdir, paths) = initialized_home()?;
     let executable = paths.home().join("caddy-release/bin/caddy");
     pv_fake::install(&executable, Persona::Caddy)?;
 
@@ -52,7 +54,7 @@ async fn real_caddy_satisfies_the_gateway_contract() -> Result<()> {
 
 #[tokio::test]
 async fn fake_frankenphp_satisfies_the_worker_contract() -> Result<()> {
-    let (_tempdir, paths) = runtime_home()?;
+    let (_tempdir, paths) = initialized_home()?;
     let artifact_root = paths.home().join("frankenphp-release");
     pv_fake::install(&artifact_root.join("bin/frankenphp"), Persona::FrankenPhp)?;
 

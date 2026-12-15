@@ -1,7 +1,6 @@
 use camino::{Utf8Path, Utf8PathBuf};
 use config::{
-    ProjectConfig, ProjectInitDetection, ProjectInitResourceName, ProjectInitSelection,
-    default_project_init_selection, detect_project_init, render_project_init_config,
+    ProjectConfig, ProjectInitResourceName, ProjectInitSelection, detect_project_init,
     write_project_config,
 };
 use resources::TrackSelector;
@@ -16,9 +15,8 @@ const VITE_NOTE: &str = "Vite HTTPS: configure the app's Vite config to read VIT
 
 pub(crate) fn run(args: InitArgs, context: &mut CommandContext<'_>) -> ExecuteResult<()> {
     let project_root = resolve_project_path(args.path.as_deref(), context.environment)?;
-    let detection = detect_project_init(&project_root)?;
-    let selection = default_project_init_selection(&detection);
-    let config = render_project_init_config(&detection, &selection)?;
+    let selection = detect_project_init(&project_root)?;
+    let config = selection.render()?;
     let output = &mut context.out;
     if args.print {
         write!(output.writer(), "{}", config.to_yaml()?)?;
@@ -29,14 +27,14 @@ pub(crate) fn run(args: InitArgs, context: &mut CommandContext<'_>) -> ExecuteRe
         if output.surface.decorated {
             output.success(Line::from("Wrote Project config: ").value(written.path.as_str()))?;
             output.hint("Link this Project:", "pv link")?;
-            write_detection_summary(output, &detection, &selection, true)?;
+            write_detection_summary(output, &selection, true)?;
             if selection.include_vite_tls {
                 output.follow_up(VITE_NOTE)?;
             }
             return Ok(());
         }
         output.flow_start("init", "PV init", project_root.file_name())?;
-        write_detection_summary(output, &detection, &selection, false)?;
+        write_detection_summary(output, &selection, false)?;
         finish_written(output, &written.path, selection.include_vite_tls)?;
         return Ok(());
     }
@@ -46,7 +44,7 @@ pub(crate) fn run(args: InitArgs, context: &mut CommandContext<'_>) -> ExecuteRe
     }
 
     output.flow_start("init", "PV init", project_root.file_name())?;
-    write_detection_summary(output, &detection, &selection, false)?;
+    write_detection_summary(output, &selection, false)?;
     write_resource_checklist(output, &selection)?;
 
     let choices = [
@@ -58,7 +56,7 @@ pub(crate) fn run(args: InitArgs, context: &mut CommandContext<'_>) -> ExecuteRe
     let config = match prompt::select(context, "Use these selections?", &choices)? {
         0 => config,
         1 => return cancelled(&mut context.out),
-        _ => edit(detection, selection, context)?,
+        _ => edit(selection, context)?,
     };
 
     context
@@ -121,7 +119,7 @@ fn write_resource_checklist(
             "Resource checklist:"
         },
     )?;
-    for (name, label) in available_resources(selection) {
+    for (name, label) in RESOURCE_CHOICES {
         let marker = if selection.resources[&name].selected {
             "[x]"
         } else {
@@ -134,20 +132,17 @@ fn write_resource_checklist(
 }
 
 fn edit(
-    mut detection: ProjectInitDetection,
     mut selection: ProjectInitSelection,
     context: &CommandContext<'_>,
 ) -> ExecuteResult<ProjectConfig> {
-    if detection.config_file.config.proxy_port.is_none() {
+    if selection.config_file.config.proxy_port.is_none() {
         selection.php = prompt::text(context, "PHP track", &selection.php, validate_track)?;
 
         let root = selection.root.as_ref().map_or(".", |path| path.as_str());
-        let root_detection = detection.clone();
-        let root_selection = selection.clone();
+        let candidate = selection.clone();
         let validate_root = move |value: &str| {
-            let mut candidate = root_selection.clone();
-            candidate.root = Some(Utf8PathBuf::from(value));
-            render_project_init_config(&root_detection, &candidate)
+            candidate
+                .render_with_root(Some(Utf8PathBuf::from(value)))
                 .map(|_| ())
                 .map_err(|error| error.to_string())
         };
@@ -157,32 +152,30 @@ fn edit(
         }
     }
 
-    edit_resources(&mut detection, &mut selection, context)?;
-    Ok(render_project_init_config(&detection, &selection)?)
+    edit_resources(&mut selection, context)?;
+    Ok(selection.render()?)
 }
 
 fn edit_resources(
-    detection: &mut ProjectInitDetection,
     selection: &mut ProjectInitSelection,
     context: &CommandContext<'_>,
 ) -> ExecuteResult<()> {
-    let available = available_resources(selection);
-    let choices = available
+    let choices = RESOURCE_CHOICES
         .iter()
         .map(|(_, label)| Choice::new(label, ""))
         .collect::<Vec<_>>();
-    let selected = available
+    let selected = RESOURCE_CHOICES
         .iter()
         .enumerate()
         .filter(|(_, (name, _))| selection.resources[name].selected)
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
     let chosen = prompt::multiselect(context, "Select Project resources", &choices, &selected)?;
-    for (index, (name, label)) in available.into_iter().enumerate() {
+    for (index, (name, label)) in RESOURCE_CHOICES.into_iter().enumerate() {
         let resource = selection
             .resources
             .get_mut(&name)
-            .expect("only available resources are offered");
+            .expect("detection includes every resource choice");
         resource.selected = chosen.contains(&index);
         if !resource.selected {
             continue;
@@ -205,7 +198,7 @@ fn edit_resources(
         )?;
         let allocations = parse_csv(&answer);
         if allocations != resource.allocations {
-            if let Some(existing) = detection
+            if let Some(existing) = selection
                 .config_file
                 .config
                 .resources
@@ -245,35 +238,27 @@ fn parse_csv(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn available_resources(
-    selection: &ProjectInitSelection,
-) -> Vec<(ProjectInitResourceName, &'static str)> {
-    [
-        (ProjectInitResourceName::Mysql, "MySQL"),
-        (ProjectInitResourceName::Postgres, "Postgres"),
-        (ProjectInitResourceName::Redis, "Redis"),
-        (ProjectInitResourceName::Mailpit, "Mailpit"),
-        (ProjectInitResourceName::Rustfs, "RustFS/S3"),
-    ]
-    .into_iter()
-    .filter(|(name, _)| selection.resources.contains_key(name))
-    .collect()
-}
+const RESOURCE_CHOICES: [(ProjectInitResourceName, &str); 5] = [
+    (ProjectInitResourceName::Mysql, "MySQL"),
+    (ProjectInitResourceName::Postgres, "Postgres"),
+    (ProjectInitResourceName::Redis, "Redis"),
+    (ProjectInitResourceName::Mailpit, "Mailpit"),
+    (ProjectInitResourceName::Rustfs, "RustFS/S3"),
+];
 
 fn write_detection_summary(
     output: &mut Output<'_>,
-    detection: &ProjectInitDetection,
     selection: &ProjectInitSelection,
     brief: bool,
 ) -> ExecuteResult<()> {
     if !brief {
-        let summary = if detection.signals.is_empty() {
+        let summary = if selection.signals.is_empty() {
             "No framework-specific Project signals detected.".to_owned()
         } else if output.surface.decorated {
-            let detected = detection
+            let detected = selection
                 .signals
                 .iter()
-                .map(|signal| signal.label.as_str())
+                .map(|signal| signal.label)
                 .collect::<Vec<_>>()
                 .join(" · ");
             format!("Detected {detected}")
@@ -282,16 +267,13 @@ fn write_detection_summary(
         };
         output.flow_step(Mark::Done, summary)?;
     }
-    for signal in &detection.signals {
+    for signal in &selection.signals {
         output.detail(format!("{}: {}", signal.label, signal.detail))?;
     }
-    let selected_resources = detection.resources.iter().filter(|(name, resource)| {
-        resource.selected
-            && selection
-                .resources
-                .get(name)
-                .is_some_and(|selected| selected.selected)
-    });
+    let selected_resources = selection
+        .resources
+        .iter()
+        .filter(|(_, resource)| resource.detected && resource.selected);
     for (index, (name, resource)) in selected_resources.enumerate() {
         if index == 0 {
             if brief {

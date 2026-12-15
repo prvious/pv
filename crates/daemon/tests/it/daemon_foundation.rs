@@ -34,7 +34,7 @@ use resources::testing::{
 use rusqlite::{Connection, params};
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::{Value, json};
-use state::testing::{project_input, test_database, test_home};
+use state::testing::{initialized_home, project_input, test_database, test_home};
 use state::{
     DNS_PREFERRED_PORT, Database, JobRecord, JobStatus, JobsLock, PortRequest, ProjectRecord,
     PvPaths, RUNTIME_PORTS, RuntimeObservedStatus, RuntimeSubject, StateError, UpdateLock,
@@ -1352,8 +1352,7 @@ async fn daemon_health_automatically_recovers_killed_worker_with_invalid_project
 
 #[tokio::test]
 async fn client_rejects_a_protocol_mismatch_and_times_out_on_silence() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    state::fs::ensure_layout(&paths)?;
+    let (_tempdir, paths) = initialized_home()?;
     let listener = UnixListener::bind(paths.daemon_socket())?;
     let clock = clock::install_fake_for_test();
     let mut mismatch = DaemonResponse::accepted("job accepted", "job_1");
@@ -1401,8 +1400,7 @@ async fn client_rejects_a_protocol_mismatch_and_times_out_on_silence() -> Result
 
 #[tokio::test]
 async fn health_survives_a_stale_socket_and_an_idle_client() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    state::fs::ensure_layout(&paths)?;
+    let (_tempdir, paths) = initialized_home()?;
     drop(UnixListener::bind(paths.daemon_socket())?);
     let daemon = start_daemon(&paths).await?;
     let lines = health_request(&paths).await;
@@ -1422,8 +1420,7 @@ async fn health_survives_a_stale_socket_and_an_idle_client() -> Result<()> {
 async fn daemon_process_identity_is_scoped_to_the_current_boot() -> Result<()> {
     let host = crate::host::test_host()?;
     let clock = platform::clock::install_fake_for_test();
-    let (_tempdir, paths) = test_home()?;
-    state::fs::ensure_layout(&paths)?;
+    let (_tempdir, paths) = initialized_home()?;
     pv_fake::seed_dns_port(&paths)?;
     let pid = std::process::id();
     let start_identity = platform::inspect_process_start_identity(pid)?

@@ -2,9 +2,8 @@ use super::project_env::{mysql, project_context};
 use anyhow::Result;
 use camino_tempfile::tempdir;
 use config::{
-    ConfigError, ProjectInitResourceName, ProjectInitSelection, default_project_init_selection,
-    detect_project_init, render_project_env, render_project_init_config,
-    validate_project_env_shape,
+    ConfigError, ProjectInitResourceName, ProjectInitSelection, detect_project_init,
+    render_project_env, validate_project_env_shape,
 };
 use insta::{assert_debug_snapshot, assert_snapshot};
 
@@ -25,9 +24,9 @@ fn project_init_selects_a_database_only_from_a_named_connection() -> Result<()> 
         fs_err::create_dir_all(&project)?;
         fs_err::write(project.join(".env.example"), env_example)?;
 
-        let detection = detect_project_init(&project)?;
+        let selection = detect_project_init(&project)?;
         let database = |name| {
-            detection
+            selection
                 .resources
                 .get(&name)
                 .map(|resource| (resource.selected, resource.reason.clone()))
@@ -60,8 +59,11 @@ fn project_init_maps_only_clear_composer_php_constraints() -> Result<()> {
             project.path().join("composer.json"),
             format!(r#"{{"require":{{"php":"{constraint}"}}}}"#),
         )?;
-        let detection = detect_project_init(project.path())?;
-        assert_eq!(detection.suggested_php, expected, "{constraint}");
+        assert_eq!(
+            detect_project_init(project.path())?.php,
+            expected,
+            "{constraint}"
+        );
     }
 
     Ok(())
@@ -104,12 +106,11 @@ fn project_init_generates_resource_defaults_with_prefixed_secondary_allocations(
             fs_err::write(project.join("pv.yml"), existing_config)?;
         }
 
-        let detection = detect_project_init(project)?;
-        let mut selection = default_project_init_selection(&detection);
+        let mut selection = detect_project_init(project)?;
         for (resource, allocations) in selections {
             select_resource(&mut selection, *resource, allocations);
         }
-        let config = render_project_init_config(&detection, &selection)?;
+        let config = selection.render()?;
         validate_project_env_shape(&config)?;
 
         assert_snapshot!(name, yaml_serde::to_string(&config)?);
@@ -156,9 +157,8 @@ redis:
         r#"{"devDependencies":{"vite":"^7.0.0"}}"#,
     )?;
 
-    let detection = detect_project_init(project)?;
-    let selection = default_project_init_selection(&detection);
-    let config = render_project_init_config(&detection, &selection)?;
+    let selection = detect_project_init(project)?;
+    let config = selection.render()?;
 
     assert_snapshot!(yaml_serde::to_string(&config)?);
 
@@ -187,11 +187,10 @@ fn project_init_preserves_proxy_configs_without_adding_serving_defaults() -> Res
             r#"{"devDependencies":{"vite":"^7.0.0"}}"#,
         )?;
 
-        let detection = detect_project_init(&project)?;
-        let selection = default_project_init_selection(&detection);
-        let config = render_project_init_config(&detection, &selection)?;
+        let selection = detect_project_init(&project)?;
+        let config = selection.render()?;
 
-        assert_eq!(config, detection.config_file.config, "{case}");
+        assert_eq!(config, selection.config_file.config, "{case}");
     }
 
     Ok(())
@@ -215,10 +214,9 @@ mysql:
 "#,
     )?;
 
-    let detection = detect_project_init(project)?;
-    let mut selection = default_project_init_selection(&detection);
+    let mut selection = detect_project_init(project)?;
     select_resource(&mut selection, ProjectInitResourceName::Mysql, &["app"]);
-    let config = render_project_init_config(&detection, &selection)?;
+    let config = selection.render()?;
     validate_project_env_shape(&config)?;
 
     let app_env = &config.resources["mysql"].allocations["app"].env;

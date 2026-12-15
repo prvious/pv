@@ -4,12 +4,12 @@ use tokio::process::Command;
 use anyhow::{Context, Result, bail, ensure};
 use camino::Utf8Path;
 use platform::clock::real;
-use pv_fake::real_artifact_manifest_url;
+use resources::testing::real_artifact_home;
 use resources::{
-    ArtifactManifestCache, ManagedResourceCommands, ManifestPolicy, NoDownloadProgress,
-    ResourceAdapter, TargetPlatform, TrackName, TrackSelector,
+    ManifestPolicy, NoDownloadProgress, ResourceAdapter, TargetPlatform, TrackName, TrackSelector,
+    UreqResourceHttpClient,
 };
-use state::testing::{project_input, test_home};
+use state::testing::project_input;
 use state::{
     Database, ProjectRecord, PvPaths, ResourceAllocationStatus, RuntimeObservedStatus,
     RuntimeSubject,
@@ -33,18 +33,15 @@ const BACKING_SERVICES: [(&str, &str); 5] = [
 #[tokio::test]
 #[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
 async fn real_artifact_manifest_contains_setup_defaults_for_current_platform() -> Result<()> {
-    let Some(manifest_url) = real_artifact_manifest_url()? else {
+    let Some((_tempdir, _paths, commands)) = real_artifact_home()? else {
         return Ok(());
     };
-    let (_tempdir, paths) = test_home()?;
-    let client = resources::UreqResourceHttpClient::new();
-    let refresh = ArtifactManifestCache::new(paths.downloads()).refresh(
+    let manifest = commands.manifest_snapshot(
         ManifestPolicy::LatestOnly,
-        &manifest_url,
-        &client,
+        &UreqResourceHttpClient::new(),
+        &NoDownloadProgress,
     )?;
-    let target = TargetPlatform::current()?;
-
+    let target = commands.target_platform;
     let tools = [
         ("composer", "2"),
         ("php", PHP_TRACK),
@@ -56,8 +53,7 @@ async fn real_artifact_manifest_contains_setup_defaults_for_current_platform() -
         }
         let adapter = ResourceAdapter::for_target(name, target)?;
         let track = TrackName::new(version)?;
-        refresh
-            .manifest
+        manifest
             .select_latest(adapter.resource_name(), &track, target)
             .with_context(|| {
                 format!("manifest is missing setup default {name} track {track} for {target:?}")
@@ -70,25 +66,22 @@ async fn real_artifact_manifest_contains_setup_defaults_for_current_platform() -
 #[tokio::test]
 #[ignore = "requires PV_E2E_REAL_ARTIFACTS=1 and PV_E2E_ARTIFACT_MANIFEST_URL"]
 async fn real_artifact_resource_matrix_smokes_backing_services_and_composer() -> Result<()> {
-    let Some(manifest_url) = real_artifact_manifest_url()? else {
+    let Some((tempdir, paths, commands)) = real_artifact_home()? else {
         return Ok(());
     };
 
-    let (tempdir, paths) = test_home()?;
     pv_fake::install_monitor(&paths)?;
-    let client = resources::UreqResourceHttpClient::new();
-    let target = TargetPlatform::current()?;
-    let commands = ManagedResourceCommands::new(paths.clone(), manifest_url, target);
+    let client = UreqResourceHttpClient::new();
+    let target = commands.target_platform;
     for (name, version) in BACKING_SERVICES {
         let adapter = ResourceAdapter::for_target(name, target)?;
-        let selector = TrackSelector::Track(TrackName::new(version)?);
-        let installed = commands.install(&adapter, selector, &client)?;
+        let installed = commands.install(&adapter, TrackSelector::parse(version)?, &client)?;
         assert_eq!(installed.track().as_str(), version);
     }
     let with_composer = target != TargetPlatform::DarwinAmd64;
     if with_composer {
         commands.install_composer_with_php_pair(
-            TrackSelector::Track(TrackName::new(PHP_TRACK)?),
+            TrackSelector::parse(PHP_TRACK)?,
             &client,
             &NoDownloadProgress,
         )?;
@@ -240,9 +233,9 @@ fn assert_resource_matrix_evidence(paths: &PvPaths, project: &ProjectRecord) -> 
     }
 
     for name in ["mysql", "postgres", "redis", "rustfs"] {
-        let allocations = database.resource_allocations(&project.id, name)?;
-        let ready = allocations
-            .iter()
+        let ready = database
+            .resource_allocations(&project.id, name)?
+            .into_iter()
             .filter(|allocation| allocation.status == ResourceAllocationStatus::Ready)
             .count();
         ensure!(
@@ -253,19 +246,19 @@ fn assert_resource_matrix_evidence(paths: &PvPaths, project: &ProjectRecord) -> 
 
     let runtime_states = database.runtime_observed_states()?;
     for (resource, track) in BACKING_SERVICES {
-        if !runtime_states.iter().any(|state| {
-            state.subject == RuntimeSubject::resource(resource, track)
-                && state.status == RuntimeObservedStatus::Running
-        }) {
-            bail!("expected running runtime status for `{resource}`; states: {runtime_states:#?}");
-        }
-
-        if !paths.resource_runtime_metadata(resource, track).exists() {
-            bail!("expected runtime metadata for `{resource}`");
-        }
-        if !paths.resource_log(resource, track).exists() {
-            bail!("expected runtime log for `{resource}`");
-        }
+        ensure!(
+            RuntimeSubject::resource(resource, track).status_in(&runtime_states)
+                == Some(RuntimeObservedStatus::Running),
+            "expected running runtime status for `{resource}`; states: {runtime_states:#?}"
+        );
+        ensure!(
+            paths.resource_runtime_metadata(resource, track).exists(),
+            "expected runtime metadata for `{resource}`"
+        );
+        ensure!(
+            paths.resource_log(resource, track).exists(),
+            "expected runtime log for `{resource}`"
+        );
     }
 
     Ok(())
@@ -278,11 +271,10 @@ async fn run_composer_shim(paths: &PvPaths) -> Result<()> {
         .output()
         .await?;
 
-    if !output.status.success() {
-        bail!(
-            "composer shim failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
+    ensure!(
+        output.status.success(),
+        "composer shim failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
     Ok(())
 }

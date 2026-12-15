@@ -4,12 +4,13 @@ use std::time::Duration;
 
 use crate::daemon_fixture::{shutdown_after, start_without_adapters};
 use crate::host::{
-    RuntimeGuard, install_latest, link_project, real_artifact_home, reconcile_installed_gateway,
+    RuntimeGuard, install_latest, link_project, reconcile_installed_gateway,
     reconciliation_phase_events,
 };
 use anyhow::{Context, Result, bail, ensure};
 use camino::Utf8Path;
 use platform::clock::real;
+use resources::testing::real_artifact_home;
 use state::{Database, PortOwner, PvPaths};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;

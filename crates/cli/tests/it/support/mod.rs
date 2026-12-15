@@ -16,9 +16,14 @@ use config::ProjectConfigFile;
 pub(crate) use environment::{ExecCall, TestEnvironment, cli_home};
 use insta::Settings;
 use platform::{KeychainCertificate, KeychainTrustResult, LocalCaMetadata, PlatformError};
+#[cfg(target_os = "macos")]
+use state::WorktreeDiscoveryIssueKind::{
+    CheckoutUnreadable, GitdirMissing, GitdirUnreadable, InvalidPvId,
+    RegistrationDirectoryUnreadable,
+};
 use state::{Database, LinkProjectInput, ProjectRecord, PvPaths};
 #[cfg(target_os = "macos")]
-use state::{WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus};
+use state::{WorktreeDiscoveryIssue, WorktreeDiscoveryStatus};
 
 pub(crate) fn register_project(
     home: &Utf8Path,
@@ -45,51 +50,20 @@ pub(crate) fn seed_worktree_discovery(
     status: WorktreeDiscoveryStatus,
 ) -> anyhow::Result<()> {
     let registrations = project.path.join(".git/worktrees");
-    let entries = match status {
+    let issues = match status {
         WorktreeDiscoveryStatus::Partial => vec![
-            (
-                registrations.join("old-a"),
-                WorktreeDiscoveryIssueKind::GitdirMissing,
-                None,
-            ),
-            (
-                registrations.join("old-b"),
-                WorktreeDiscoveryIssueKind::InvalidPvId,
-                None,
-            ),
-            (
-                registrations.join("old-c"),
-                WorktreeDiscoveryIssueKind::CheckoutUnreadable,
-                Some(project.path.join("worktrees/unreadable-checkout")),
-            ),
-            (
-                registrations.join("old-d"),
-                WorktreeDiscoveryIssueKind::GitdirUnreadable,
-                None,
-            ),
+            GitdirMissing.at(registrations.join("old-a")),
+            InvalidPvId.at(registrations.join("old-b")),
+            WorktreeDiscoveryIssue {
+                worktree_path: Some(project.path.join("worktrees/unreadable-checkout")),
+                ..CheckoutUnreadable.at(registrations.join("old-c"))
+            },
+            GitdirUnreadable.at(registrations.join("old-d")),
         ],
-        WorktreeDiscoveryStatus::Blocked => {
-            vec![(
-                registrations,
-                WorktreeDiscoveryIssueKind::RegistrationDirectoryUnreadable,
-                None,
-            )]
-        }
+        WorktreeDiscoveryStatus::Blocked => vec![RegistrationDirectoryUnreadable.at(registrations)],
     };
-    let recorded = database.record_worktree_discovery(
-        &project.id,
-        &project.path,
-        status,
-        entries
-            .into_iter()
-            .map(|(entry_dir, kind, worktree_path)| WorktreeDiscoveryIssue {
-                kind,
-                entry_dir,
-                worktree_path,
-                worktree_id: None,
-            })
-            .collect(),
-    )?;
+    let recorded =
+        database.record_worktree_discovery(&project.id, &project.path, status, issues)?;
     anyhow::ensure!(recorded);
     Ok(())
 }

@@ -5,18 +5,39 @@ use std::io::{self, Write};
 use std::iter;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use anyhow::Context;
 use camino::{Utf8Path, Utf8PathBuf};
+use camino_tempfile::Utf8TempDir;
 use flate2::{Compression, write::GzEncoder};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use state::fs;
+use state::testing::initialized_home;
+use state::{PvPaths, fs};
 use tar::{Builder, EntryType, Header};
 
 use crate::{
-    PHP_EXTENSION_METADATA_PATH, ResourceHttpClient, ResourcesError, Result, TargetPlatform,
+    ManagedResourceCommands, PHP_EXTENSION_METADATA_PATH, ResourceHttpClient, ResourcesError,
+    Result, TargetPlatform,
 };
 
 pub const MANIFEST_URL: &str = "https://artifacts.example.test/manifest.json";
+
+/// A disposable PV home for tests that opt into installing real resources.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "real-artifact tests require an explicit opt-in and a manifest URL"
+)]
+pub fn real_artifact_home()
+-> anyhow::Result<Option<(Utf8TempDir, PvPaths, ManagedResourceCommands)>> {
+    if std::env::var("PV_E2E_REAL_ARTIFACTS").as_deref() != Ok("1") {
+        return Ok(None);
+    }
+    let url = std::env::var("PV_E2E_ARTIFACT_MANIFEST_URL")
+        .context("PV_E2E_ARTIFACT_MANIFEST_URL is required")?;
+    let (directory, paths) = initialized_home()?;
+    let commands = ManagedResourceCommands::new(paths.clone(), url, TargetPlatform::current()?);
+    Ok(Some((directory, paths, commands)))
+}
 
 /// Expected package layout, independent of the production adapters.
 pub fn fixture_executable(resource: &str) -> Utf8PathBuf {

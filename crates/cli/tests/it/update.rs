@@ -25,7 +25,7 @@ mod update_tests {
     use resources::{ResourceHttpClient, ResourcesError};
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
-    use state::testing::test_home;
+    use state::testing::{initialized_home, test_home};
     use state::{PvPaths, app_release};
 
     const APP_MANIFEST_URL: &str = "https://updates.example.test/pv-app-manifest.json";
@@ -333,7 +333,7 @@ mod update_tests {
             check_manifest(CURRENT_APP_VERSION, "5.1.0", HELPER_PROTOCOL_VERSION + 1);
         let plain = &["update", "--check"][..];
         let terminal = &["update", "--check", "--no-color"][..];
-        let (_tempdir, paths) = update_home()?;
+        let (_tempdir, paths) = initialized_home()?;
         let mixed = [
             json!({
                 "resource": "redis", "track": "8.8", "status": "update_available",
@@ -506,7 +506,7 @@ mod update_tests {
         ];
 
         for (name, daemon_responses, client) in cases {
-            let (_tempdir, paths) = update_home()?;
+            let (_tempdir, paths) = initialized_home()?;
             let environment = TestEnvironment::new(&paths, client.clone());
 
             let output = environment.run_with_daemon(&["update", "--check"], daemon_responses)?;
@@ -879,7 +879,7 @@ mod update_tests {
 
     #[test]
     fn update_commands_reject_held_locks_before_any_work() -> anyhow::Result<()> {
-        let (_tempdir, paths) = update_home()?;
+        let (_tempdir, paths) = initialized_home()?;
         let environment = TestEnvironment::new(&paths, ScriptedClient::default());
 
         let update_lock = state::UpdateLock::acquire(&paths)?;
@@ -1236,7 +1236,7 @@ mod update_tests {
         ];
 
         for (name, active_version, prepare) in cases {
-            let (_tempdir, paths) = update_home()?;
+            let (_tempdir, paths) = initialized_home()?;
             prepare(&paths)?;
             let environment = TestEnvironment::new(&paths, ScriptedClient::default());
 
@@ -1309,14 +1309,8 @@ mod update_tests {
         Ok(())
     }
 
-    fn update_home() -> anyhow::Result<(Utf8TempDir, PvPaths)> {
-        let (directory, paths) = test_home()?;
-        state::fs::ensure_layout(&paths)?;
-        Ok((directory, paths))
-    }
-
     fn installed_app() -> anyhow::Result<(Utf8TempDir, PvPaths)> {
-        let (directory, paths) = update_home()?;
+        let (directory, paths) = initialized_home()?;
         install_current_release(&paths)?;
         write_launch_agent(&paths, &paths.active_pv_binary())?;
         Ok((directory, paths))

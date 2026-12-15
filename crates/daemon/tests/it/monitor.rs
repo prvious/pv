@@ -25,7 +25,7 @@ use insta::{Settings, assert_snapshot};
 use pv_fake::{ChildGuard, EventKind, FakeSettings, InstalledFake, Lifeline, Persona, Scenario};
 use rustix::process::{Signal, kill_process, kill_process_group};
 use sqlx::{Connection, PgConnection};
-use state::testing::test_home;
+use state::testing::{initialized_home, test_home};
 use state::{MonitorReservation, PvPaths, StateError};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
@@ -745,8 +745,7 @@ impl Harness {
     }
 
     fn with_hooks(mut hooks: MonitorHooks) -> Result<Self> {
-        let (tempdir, paths) = test_home()?;
-        state::fs::ensure_layout(&paths)?;
+        let (tempdir, paths) = initialized_home()?;
         let pauses = tempdir.path().join("pauses");
         state::fs::ensure_user_dir(&pauses)?;
         hooks.pause_dir = Some(pauses);

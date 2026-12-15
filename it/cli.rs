@@ -26,7 +26,7 @@ use pv_fake::{
 use resources::testing::write_php_extensions;
 use serde_json::{Value, json};
 use state::ProjectEnvObservedStatus::{Failed, Pending, Rendered, Warning};
-use state::testing::{execute, resource_only_input, test_home, worktree_input};
+use state::testing::{execute, initialized_home, resource_only_input, test_home, worktree_input};
 use state::{
     Database, JobRecord, JobStatus, LinkDiscoveredProjectInput, MonitorReservation,
     ProjectEnvObservedStatus, ProjectEnvWarning, ProjectMode, PvPaths, RuntimeLifecycleLock,
@@ -34,8 +34,7 @@ use state::{
 };
 #[cfg(target_os = "macos")]
 use state::{
-    PortRequest, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus,
-    testing::project_input,
+    PortRequest, WorktreeDiscoveryIssueKind, WorktreeDiscoveryStatus, testing::project_input,
 };
 use support::{PREPARE_HOOK, TRUST_HOOKS, assert_hook_trust, run_pv_in};
 
@@ -137,8 +136,7 @@ fn hooks_trust_refuses_an_active_update() -> Result<()> {
 
 #[tokio::test]
 async fn hidden_monitor_commands_run_a_runtime_until_released() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    state::fs::ensure_layout(&paths)?;
+    let (_tempdir, paths) = initialized_home()?;
     let stop = MonitorStop {
         signal: StopSignal::Terminate,
         grace_ms: 5_000,
@@ -1345,12 +1343,7 @@ async fn shims_and_read_commands_work_in_a_sandbox_that_denies_writes_outside_th
         &project.id,
         &workspace,
         WorktreeDiscoveryStatus::Partial,
-        vec![WorktreeDiscoveryIssue {
-            kind: WorktreeDiscoveryIssueKind::GitdirMissing,
-            entry_dir: workspace.join(".git/worktrees/old-a"),
-            worktree_path: None,
-            worktree_id: None,
-        }],
+        vec![WorktreeDiscoveryIssueKind::GitdirMissing.at(workspace.join(".git/worktrees/old-a"))],
     )?;
     assert!(recorded);
     let _daemon_socket = UnixListener::bind(paths.daemon_socket())?;

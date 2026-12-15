@@ -9,7 +9,7 @@ use insta::assert_debug_snapshot;
 use protocol::{DaemonCommand, DaemonEvent, DaemonResponse};
 use resources::{TargetPlatform, testing::postgres_support_files};
 use state::Database;
-use state::testing::test_home;
+use state::testing::{initialized_home, test_home};
 
 use crate::support::daemon_fixture;
 use crate::support::{TestEnvironment, run_pv, tempdir_settings};
@@ -78,8 +78,7 @@ fn postgres_update_preserves_user_config_seeded_by_install() -> anyhow::Result<(
 
 #[test]
 fn resource_restart_commands_stream_daemon_results() -> anyhow::Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    state::fs::ensure_layout(&paths)?;
+    let (_tempdir, paths) = initialized_home()?;
     let environment = TestEnvironment::offline(paths.home(), paths.home());
     let _clock = platform::clock::install_fake_for_test();
 

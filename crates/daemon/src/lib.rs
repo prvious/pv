@@ -309,7 +309,7 @@ mod tests {
 
     use insta::assert_debug_snapshot;
     use platform::clock::{self, real};
-    use state::testing::test_home;
+    use state::testing::{initialized_home, test_home};
 
     use super::{
         DaemonError, DaemonTask, RunningDaemon, RuntimeCatalog, build_runtime,
@@ -364,8 +364,7 @@ mod tests {
     #[tokio::test]
     async fn daemon_publication_failure_records_startup_and_cleanup_errors() -> anyhow::Result<()> {
         for cleanup_fails in [false, true] {
-            let (tempdir, paths) = test_home()?;
-            state::fs::ensure_layout(&paths)?;
+            let (tempdir, paths) = initialized_home()?;
             state::fs::ensure_user_dir(&paths.daemon_process_record())?;
             let daemon = RunningDaemon {
                 paths: paths.clone(),
@@ -417,8 +416,7 @@ mod tests {
 
     #[tokio::test]
     async fn startup_records_invalid_previous_daemon_record() -> anyhow::Result<()> {
-        let (_tempdir, paths) = test_home()?;
-        state::fs::ensure_layout(&paths)?;
+        let (_tempdir, paths) = initialized_home()?;
         state::fs::ensure_user_dir(&paths.daemon_process_record())?;
         let error = match RunningDaemon::start(paths.clone(), test_host()?).await {
             Ok(daemon) => {
@@ -440,8 +438,7 @@ mod tests {
     #[tokio::test]
     async fn an_early_failure_stops_the_other_task_and_removes_the_socket() -> anyhow::Result<()> {
         for failed in ["server", "dns"] {
-            let (_tempdir, paths) = test_home()?;
-            state::fs::ensure_layout(&paths)?;
+            let (_tempdir, paths) = initialized_home()?;
             drop(tokio::net::UnixListener::bind(paths.daemon_socket())?);
             let task = |name| {
                 DaemonTask::spawn(|shutdown| async move {

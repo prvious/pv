@@ -21,18 +21,20 @@ use state::JobDiagnosticSubject::{
 use state::LinkProjectStatus::{Created, Unchanged, Updated};
 use state::ProjectMode::{ResourceOnly, Served};
 use state::ResourceAllocationStatus::{Desired, Inactive, Ready};
+use state::RuntimeObservedStatus::{Degraded, Failed, Pending, Running};
+use state::RuntimeSubject::Gateway;
 use state::testing::{
-    DEFAULT_MIGRATIONS, Migration, env_context, execute, execute_batch, open_with_migrations,
-    project_input, relink_input, rendered_project, resource_only_input, test_database, test_home,
-    worktree_input,
+    DEFAULT_MIGRATIONS, Migration, env_context, execute, execute_batch, initialized_home,
+    open_with_migrations, project_input, query_i64, relink_input, rendered_project,
+    resource_only_input, test_database, test_home, worktree_input,
 };
 use state::{
     Database, HelperLifecycleLock, JobDiagnosticSubject, JobStatus, JobsLock, LinkProjectInput,
     ManagedResourceDesiredState, ManagedResourceTrackInstallInput, PortOwner, PortRequest,
     ProjectEnvObservedStatus, ProjectEnvWarning, ProjectPhpRuntimeInput,
     ProjectReconciliationStateInput, ProjectRecord, PvPaths, RUNTIME_PORTS,
-    ResourceAllocationRecord, ResourceTrack, RuntimeLifecycleLock, RuntimeObservedStatus,
-    RuntimeSubject, StateError, UpdateLock, app_release, php_runtime_input,
+    ResourceAllocationRecord, ResourceTrack, RuntimeLifecycleLock, RuntimeSubject, StateError,
+    UpdateLock, app_release, php_runtime_input,
 };
 
 #[test]
@@ -544,7 +546,7 @@ fn admin_port_migration_removes_current_and_legacy_rows() -> Result<()> {
 
     let database = Database::open(&paths)?;
 
-    let query = |sql| state::testing::query_i64(&database, sql);
+    let query = |sql| query_i64(&database, sql);
     assert_eq!(
         query(
             "SELECT COUNT(*) FROM pv_migrations WHERE version = 11 AND name = 'remove_admin_ports'"
@@ -626,8 +628,7 @@ fn migration_backup_includes_committed_wal_pages_only_when_migrations_are_pendin
 
 #[test]
 fn migration_backup_retention_keeps_the_latest_five_backups() -> Result<()> {
-    let (_tempdir, paths) = test_home()?;
-    state::fs::ensure_layout(&paths)?;
+    let (_tempdir, paths) = initialized_home()?;
     let manual_backup_names = [
         "pv.db.manual.bak",
         "pv.db.00000000-manual.bak",
@@ -975,7 +976,7 @@ fn migrated_project_resource_state_round_trips_through_public_apis() -> Result<(
         Some(&observed_state)
     );
     assert_eq!(
-        state::testing::query_i64(
+        query_i64(
             &database,
             "SELECT COUNT(*) FROM project_env_observed_warnings AS w
              JOIN observed_states AS s ON s.subject_id = w.project_id
@@ -1338,7 +1339,7 @@ fn resource_allocations_reject_invalid_allocation_names_at_state_boundary() -> R
     }
 
     assert_eq!(
-        state::testing::query_i64(&database, "SELECT COUNT(*) FROM resource_allocations")?,
+        query_i64(&database, "SELECT COUNT(*) FROM resource_allocations")?,
         0
     );
 
@@ -1585,56 +1586,39 @@ fn unlinking_discovered_projects_opts_out_and_unlinking_a_source_unlinks_them() 
 #[test]
 fn runtime_observed_state_round_trips_through_observed_states() -> Result<()> {
     let (_tempdir, paths, mut database) = test_database()?;
+    let worker = RuntimeSubject::php_worker("8.4");
+    let with_redis = RuntimeSubject::php_worker("8.4+redis");
+    let mailpit = RuntimeSubject::resource("mailpit", "1.0");
+    for (subject, status, message) in [
+        (Gateway, Running, "gateway is ready"),
+        (worker, Failed, "readiness timed out"),
+        (with_redis, Running, "extension worker is ready"),
+        (mailpit, Running, "mailpit is ready"),
+        (Gateway, Degraded, "gateway config reload failed"),
+    ] {
+        database.record_runtime_observed_snapshot(subject, status, Some(message))?;
+    }
 
-    database.record_runtime_observed_snapshot(
-        RuntimeSubject::Gateway,
-        RuntimeObservedStatus::Running,
-        Some("gateway is ready"),
-    )?;
-    database.record_runtime_observed_snapshot(
-        RuntimeSubject::php_worker("8.4"),
-        RuntimeObservedStatus::Failed,
-        Some("readiness timed out"),
-    )?;
-    database.record_runtime_observed_snapshot(
-        RuntimeSubject::php_worker("8.4+redis"),
-        RuntimeObservedStatus::Running,
-        Some("extension worker is ready"),
-    )?;
-    database.record_runtime_observed_snapshot(
-        RuntimeSubject::resource("mailpit", "1.0"),
-        RuntimeObservedStatus::Running,
-        Some("mailpit is ready"),
-    )?;
-    database.record_runtime_observed_snapshot(
-        RuntimeSubject::Gateway,
-        RuntimeObservedStatus::Degraded,
-        Some("gateway config reload failed"),
-    )?;
-    let invalid = database.record_runtime_observed_snapshot(
-        RuntimeSubject::php_worker(""),
-        RuntimeObservedStatus::Pending,
-        None,
-    );
+    let invalid =
+        database.record_runtime_observed_snapshot(RuntimeSubject::php_worker(""), Pending, None);
 
     assert!(matches!(
         invalid,
         Err(StateError::InvalidRuntimeSubject { kind: "php_runtime", value }) if value.is_empty()
     ));
+    // A previous daemon must never parse an extension key as a plain PHP track.
     let connection = Connection::open(paths.db())?;
-    let extension_worker_kind_count = connection.query_row(
-        "SELECT COUNT(*) FROM observed_states WHERE subject_kind = 'php_runtime_worker' AND subject_id = '8.4+redis'",
-        [],
-        |row| row.get::<_, i64>(0),
-    )?;
-    let rollback_unsafe_worker_count = connection.query_row(
-        "SELECT COUNT(*) FROM observed_states WHERE subject_kind = 'runtime' AND subject_id = 'php_worker:8.4+redis'",
-        [],
-        |row| row.get::<_, i64>(0),
-    )?;
-
-    assert_eq!(extension_worker_kind_count, 1);
-    assert_eq!(rollback_unsafe_worker_count, 0);
+    for (kind, id, expected) in [
+        ("php_runtime_worker", "8.4+redis", 1),
+        ("runtime", "php_worker:8.4+redis", 0),
+    ] {
+        let count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM observed_states WHERE subject_kind = ?1 AND subject_id = ?2",
+            [kind, id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(count, expected, "{kind} {id}");
+    }
 
     let _settings = state_snapshot_settings().bind_to_scope();
     assert_debug_snapshot!(database.runtime_observed_states()?);
@@ -1647,28 +1631,21 @@ fn managed_resource_track_writes_reject_invalid_identities() -> Result<()> {
     let (_tempdir, _, mut database) = test_database()?;
 
     let release = Utf8Path::new("/Users/example/.pv/resources/redis/7.2/releases/7.2.5-pv1");
-    for (result, expected_kind, expected_value) in [
-        (
-            database.request_managed_resource_install(".", "7.2"),
-            "name",
-            ".",
-        ),
-        (
-            database.request_managed_resource_install("redis", ".."),
-            "track",
-            "..",
-        ),
-        (
-            database.record_managed_resource_track_installed("redis", "7.2", "..", release),
-            "artifact version",
-            "..",
-        ),
-    ] {
-        assert!(
-            matches!(result, Err(StateError::InvalidManagedResourceIdentity { kind, value }) if kind == expected_kind && value == expected_value)
-        );
-    }
-
+    let invalid = [
+        database.request_managed_resource_install(".", "7.2"),
+        database.request_managed_resource_install("redis", ".."),
+        database.record_managed_resource_track_installed("redis", "7.2", "..", release),
+    ];
+    let errors = invalid
+        .each_ref()
+        .map(|result| match result.as_ref().unwrap_err() {
+            StateError::InvalidManagedResourceIdentity { kind, value } => (*kind, value.as_str()),
+            error => panic!("unexpected identity error: {error}"),
+        });
+    assert_eq!(
+        errors,
+        [("name", "."), ("track", ".."), ("artifact version", "..")]
+    );
     Ok(())
 }
 
@@ -1877,38 +1854,25 @@ fn link_project_rejects_invalid_input_shapes() -> Result<()> {
     let (tempdir, _, mut database) = test_database()?;
 
     let valid = project_input(&tempdir.path().join("acme"), "acme.test", None);
-    assert!(matches!(
-        database.link_project(LinkProjectInput {
+    let invalid = [
+        LinkProjectInput {
             path: "relative".into(),
             ..valid.clone()
-        }),
-        Err(StateError::InvalidProjectPath { kind: "path", .. })
-    ));
-    assert!(matches!(
-        database.link_project(LinkProjectInput {
+        },
+        LinkProjectInput {
             original_path: "relative".into(),
             ..valid.clone()
-        }),
-        Err(StateError::InvalidProjectPath {
-            kind: "original path",
-            ..
-        })
-    ));
-    assert!(matches!(
-        database.link_project(LinkProjectInput {
+        },
+        LinkProjectInput {
             serve_as: Some("Acme.test".to_owned()),
             ..valid.clone()
-        }),
-        Err(StateError::InvalidProjectHostname { hostname, .. }) if hostname == "Acme.test"
-    ));
-    assert!(matches!(
-        database.link_project(LinkProjectInput {
+        },
+        LinkProjectInput {
             desired_php_track: Some(String::new()),
             ..valid
-        }),
-        Err(StateError::InvalidProjectTrack { track }) if track.is_empty()
-    ));
-
+        },
+    ];
+    assert_debug_snapshot!(invalid.map(|input| database.link_project(input).unwrap_err()));
     Ok(())
 }
 
@@ -2005,7 +1969,7 @@ fn recent_jobs_returns_the_latest_one_hundred_jobs() -> Result<()> {
     }
 
     let jobs = database.recent_jobs()?;
-    let stored_job_count = state::testing::query_i64(&database, "SELECT COUNT(*) FROM jobs")?;
+    let stored_job_count = query_i64(&database, "SELECT COUNT(*) FROM jobs")?;
 
     assert_debug_snapshot!((
         jobs.len(),
@@ -2231,11 +2195,7 @@ fn gateway_health_resolves_only_strictly_older_gateway_failures() -> Result<()> 
         database.fail_job(&system.id, "System config failed")?;
         let gateway = database.start_job("reconcile", "resource:caddy:2")?;
         database.fail_job(&gateway.id, "Gateway failed")?;
-        database.record_runtime_observed_snapshot(
-            RuntimeSubject::Gateway,
-            RuntimeObservedStatus::Running,
-            Some("Gateway ready"),
-        )?;
+        database.record_runtime_observed_snapshot(Gateway, Running, Some("Gateway ready"))?;
         execute_batch(
             &mut database,
             "UPDATE jobs SET finished_at = '2026-01-01T00:00:00Z';
