@@ -21,6 +21,13 @@ use state::{
 };
 
 #[cfg(target_os = "macos")]
+#[expect(
+    clippy::disallowed_types,
+    reason = "CLI integration tests execute installed shims and spawn unrelated processes for stop checks"
+)]
+pub(crate) type TestCommand = std::process::Command;
+
+#[cfg(target_os = "macos")]
 pub(crate) fn seed_worktree_discovery(
     database: &mut Database,
     project: &ProjectRecord,

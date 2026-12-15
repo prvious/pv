@@ -90,7 +90,7 @@ impl Service {
             Some(track) => TrackSelector::parse(track)?,
             None => TrackSelector::Latest,
         };
-        let adapter = (self.adapter)(environment.resolve_target_platform()?)?;
+        let adapter = (self.adapter)(environment.target_platform()?)?;
         let installed = download_resource(
             &paths,
             environment,
@@ -111,7 +111,7 @@ impl Service {
         streams: &mut Streams<'_>,
     ) -> Result<ExitCode, ExecuteError> {
         let paths = pv_paths(environment)?;
-        let adapter = (self.adapter)(environment.resolve_target_platform()?)?;
+        let adapter = (self.adapter)(environment.target_platform()?)?;
         let updated = download_resource(
             &paths,
             environment,

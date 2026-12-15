@@ -2,6 +2,7 @@
 mod update_tests {
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
+    use std::ffi::OsString;
     use std::fs::Permissions;
     use std::io::{self, BufRead, BufReader, Write};
     use std::os::unix::fs::PermissionsExt;
@@ -206,7 +207,13 @@ mod update_tests {
             self.terminal_width.get()
         }
 
-        fn exec(&self, program: &Path, args: &[String]) -> io::Result<ExitCode> {
+        fn exec(
+            &self,
+            program: &Path,
+            args: &[String],
+            env: &[(OsString, OsString)],
+        ) -> io::Result<ExitCode> {
+            assert!(env.is_empty());
             self.execs
                 .borrow_mut()
                 .push((program.to_path_buf(), args.to_vec()));
@@ -215,12 +222,8 @@ mod update_tests {
             Ok(ExitCode::SUCCESS)
         }
 
-        fn app_update_manifest_url(&self) -> Option<String> {
-            Some(APP_MANIFEST_URL.to_string())
-        }
-
-        fn target_platform(&self) -> Option<resources::TargetPlatform> {
-            Some(resources::TargetPlatform::DarwinArm64)
+        fn target_platform(&self) -> resources::Result<resources::TargetPlatform> {
+            Ok(resources::TargetPlatform::DarwinArm64)
         }
 
         fn resource_http_client(&self) -> Option<&dyn ResourceHttpClient> {
@@ -585,9 +588,13 @@ mod update_tests {
         for (name, daemon_responses, client) in cases {
             let tempdir = tempdir()?;
             let paths = test_paths(tempdir.path())?;
-            let environment = TestEnvironment::new(&paths, client);
+            let environment = TestEnvironment::new(&paths, client.clone());
 
             let output = environment.run_with_daemon(&["update", "--check"], daemon_responses)?;
+            assert_eq!(
+                client.text_requests(),
+                [resources::app_update::default_app_update_manifest_url()]
+            );
             assert_eq!(output.exit_code, ExitCode::FAILURE, "{name}");
             assert!(output.stdout.is_empty(), "{name}");
             assert_debug_snapshot!(name, output);

@@ -47,9 +47,7 @@ pub trait Environment {
 
     /// Sets whether libraries that draw on the terminal by themselves, such
     /// as prompts and progress bars, may use color.
-    fn set_terminal_colors(&self, enabled: bool) {
-        let _enabled = enabled;
-    }
+    fn set_terminal_colors(&self, _enabled: bool) {}
 
     fn open_url(&self, _url: &str) -> io::Result<()> {
         Err(io::Error::new(
@@ -58,25 +56,16 @@ pub trait Environment {
         ))
     }
 
-    fn exec(&self, program: &Path, args: &[String]) -> io::Result<ExitCode> {
-        let _program = program;
-        let _args = args;
-
+    fn exec(
+        &self,
+        _program: &Path,
+        _args: &[String],
+        _env: &[(OsString, OsString)],
+    ) -> io::Result<ExitCode> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "process replacement is not available in this environment",
         ))
-    }
-
-    fn exec_with_env(
-        &self,
-        program: &Path,
-        args: &[String],
-        env: &[(OsString, OsString)],
-    ) -> io::Result<ExitCode> {
-        let _env = env;
-
-        self.exec(program, args)
     }
 
     fn daemon_registration_path(&self) -> PathBuf {
@@ -250,38 +239,13 @@ pub trait Environment {
         platform::untrust_system_ca(fingerprint)
     }
 
-    fn artifact_manifest_url(&self) -> Option<String> {
-        None
-    }
-
-    fn app_update_manifest_url(&self) -> Option<String> {
-        None
-    }
-
     fn resource_http_client(&self) -> Option<&dyn resources::ResourceHttpClient> {
         None
     }
 
-    fn target_platform(&self) -> Option<resources::TargetPlatform> {
-        None
+    fn target_platform(&self) -> resources::Result<resources::TargetPlatform> {
+        resources::TargetPlatform::current()
     }
-
-    fn resolve_target_platform(&self) -> resources::Result<resources::TargetPlatform> {
-        self.target_platform()
-            .map_or_else(resources::TargetPlatform::current, Ok)
-    }
-}
-
-pub(crate) fn artifact_manifest_url(environment: &impl Environment) -> String {
-    environment
-        .artifact_manifest_url()
-        .unwrap_or_else(|| resources::default_artifact_manifest_url().to_string())
-}
-
-pub(crate) fn app_update_manifest_url(environment: &impl Environment) -> String {
-    environment
-        .app_update_manifest_url()
-        .unwrap_or_else(|| resources::app_update::default_app_update_manifest_url().to_string())
 }
 
 #[derive(Debug, Default)]
@@ -405,11 +369,7 @@ impl Environment for ProcessEnvironment {
         platform::open_url(url).map_err(io::Error::other)
     }
 
-    fn exec(&self, program: &Path, args: &[String]) -> io::Result<ExitCode> {
-        self.exec_with_env(program, args, &[])
-    }
-
-    fn exec_with_env(
+    fn exec(
         &self,
         program: &Path,
         args: &[String],
@@ -441,55 +401,4 @@ fn process_current_dir() -> io::Result<PathBuf> {
 )]
 fn process_current_exe() -> io::Result<PathBuf> {
     std::env::current_exe()
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-
-    use super::*;
-
-    #[derive(Debug, Default)]
-    struct TestEnvironment {
-        vars: BTreeMap<String, OsString>,
-        home: Option<PathBuf>,
-    }
-
-    impl TestEnvironment {
-        fn with_var(mut self, key: &str, value: &str) -> Self {
-            self.vars.insert(key.to_string(), OsString::from(value));
-            self
-        }
-    }
-
-    impl Environment for TestEnvironment {
-        fn var_os(&self, key: &str) -> Option<OsString> {
-            self.vars.get(key).cloned()
-        }
-
-        fn home_dir(&self) -> Option<PathBuf> {
-            self.home.clone()
-        }
-
-        fn current_dir(&self) -> io::Result<PathBuf> {
-            Ok(PathBuf::new())
-        }
-
-        fn current_exe(&self) -> io::Result<PathBuf> {
-            Ok(PathBuf::new())
-        }
-    }
-
-    #[test]
-    fn artifact_manifest_url_ignores_runtime_environment_variables() {
-        let environment = TestEnvironment::default().with_var(
-            resources::ARTIFACT_MANIFEST_URL_BUILD_ENV,
-            "https://runtime.example.test/manifest.json",
-        );
-
-        assert_eq!(
-            artifact_manifest_url(&environment),
-            resources::default_artifact_manifest_url()
-        );
-    }
 }

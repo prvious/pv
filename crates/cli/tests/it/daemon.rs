@@ -23,13 +23,7 @@ use state::PvPaths;
 
 use crate::support::daemon_fixture::run_with_daemon_fixture;
 use crate::support::runtime::{ForeignMonitorRecord, RuntimeFixture, gateway_spec};
-use crate::support::{RunOutput, run_pv, tempdir_settings};
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "disable tests spawn unrelated processes to prove what disable never signals"
-)]
-type TestCommand = std::process::Command;
+use crate::support::{RunOutput, TestCommand, run_pv, tempdir_settings};
 
 struct ChildGuard(std::process::Child);
 

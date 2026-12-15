@@ -11,7 +11,7 @@ use resources::{
 use state::{Database, PvPaths, RuntimeObservedStatus, RuntimeSubject, StateError};
 
 use crate::args::{Cli, Command};
-use crate::environment::{Environment, artifact_manifest_url};
+use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError};
 use crate::output::{Line, Mark, Output, Streams};
 use crate::progress::DownloadProgressRenderer;
@@ -556,8 +556,8 @@ fn resource_commands(
 ) -> Result<ManagedResourceCommands, ExecuteError> {
     Ok(ManagedResourceCommands::new(
         paths.clone(),
-        artifact_manifest_url(environment),
-        environment.resolve_target_platform()?,
+        resources::default_artifact_manifest_url(),
+        environment.target_platform()?,
     ))
 }
 

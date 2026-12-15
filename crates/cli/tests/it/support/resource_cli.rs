@@ -16,8 +16,6 @@ use state::{
     RuntimeObservedStatus, RuntimeSubject, StateError, fs,
 };
 
-pub(crate) const MANIFEST_URL: &str = "https://artifacts.example.test/manifest.json";
-
 #[derive(Clone, Copy)]
 pub(crate) struct ResourceCliSpec {
     pub(crate) resource_name: &'static str,
@@ -30,7 +28,7 @@ pub(crate) struct TestEnvironment {
     current_dir: PathBuf,
     vars: BTreeMap<String, OsString>,
     client: ScriptedClient,
-    pub(crate) target_platform: Option<TargetPlatform>,
+    pub(crate) target_platform: TargetPlatform,
     exec_calls: RefCell<Vec<ExecCall>>,
     pub(crate) terminal_width: Option<usize>,
     interactive: bool,
@@ -43,7 +41,7 @@ impl TestEnvironment {
             current_dir: current_dir.as_std_path().to_path_buf(),
             vars: BTreeMap::new(),
             client,
-            target_platform: Some(TargetPlatform::DarwinArm64),
+            target_platform: TargetPlatform::DarwinArm64,
             exec_calls: RefCell::new(Vec::new()),
             terminal_width: None,
             interactive: false,
@@ -149,11 +147,7 @@ impl Environment for TestEnvironment {
         Ok(Answer::Confirmed(default))
     }
 
-    fn exec(&self, program: &Path, args: &[String]) -> io::Result<ExitCode> {
-        self.exec_with_env(program, args, &[])
-    }
-
-    fn exec_with_env(
+    fn exec(
         &self,
         program: &Path,
         args: &[String],
@@ -174,16 +168,12 @@ impl Environment for TestEnvironment {
         Ok(ExitCode::SUCCESS)
     }
 
-    fn artifact_manifest_url(&self) -> Option<String> {
-        Some(MANIFEST_URL.to_string())
-    }
-
     fn resource_http_client(&self) -> Option<&dyn ResourceHttpClient> {
         Some(&self.client)
     }
 
-    fn target_platform(&self) -> Option<TargetPlatform> {
-        self.target_platform
+    fn target_platform(&self) -> resources::Result<TargetPlatform> {
+        Ok(self.target_platform)
     }
 }
 

@@ -13,7 +13,7 @@ use state::{Database, PortOwner, PvPaths, StateError};
 use super::{ca, daemon as daemon_command, dns};
 use super::{pv_paths, with_resource_http_client};
 use crate::args::{SetupArgs, UninstallArgs};
-use crate::environment::{Environment, artifact_manifest_url};
+use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError};
 use crate::helper_release::{HelperReleaseMetadata, metadata_path as helper_metadata_path};
 use crate::output::{Line, Mark, Output, Streams, Tone};
@@ -25,62 +25,27 @@ const PV_ENV_START: &str = "# >>> PV ENV";
 const PV_ENV_END: &str = "# <<< PV ENV";
 const SHIM_FILE_MODE: u32 = 0o700;
 
-const DEFAULT_SETUP_RESOURCES: &[SetupResourceDefault] = &[
-    SetupResourceDefault::concrete("caddy", "2"),
-    SetupResourceDefault::manifest_default("frankenphp"),
-    SetupResourceDefault::manifest_default("php"),
-    SetupResourceDefault::manifest_default("mysql"),
-    SetupResourceDefault::manifest_default("postgres"),
-    SetupResourceDefault::manifest_default("redis"),
-    SetupResourceDefault::manifest_default("mailpit"),
-    SetupResourceDefault::manifest_default("rustfs"),
-    SetupResourceDefault::concrete("composer", "2"),
+const DEFAULT_SETUP_RESOURCES: &[&str] = &[
+    "caddy",
+    "frankenphp",
+    "php",
+    "mysql",
+    "postgres",
+    "redis",
+    "mailpit",
+    "rustfs",
+    "composer",
 ];
 
-#[derive(Clone, Copy, Debug)]
-struct SetupResourceDefault {
-    resource_name: &'static str,
-    track: SetupResourceTrackDefault,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum SetupResourceTrackDefault {
-    ManifestDefault,
-    Concrete(&'static str),
-}
-
-#[derive(Clone, Debug)]
-struct SetupResourcePlan {
-    resource_name: ResourceName,
-    track: TrackName,
-}
-
-#[derive(Clone, Debug, Default)]
-struct SetupResourcePlans {
+struct SetupPlan {
     php_default_track: Option<TrackName>,
-    plans: Vec<SetupResourcePlan>,
+    tracks: Vec<(&'static str, TrackName)>,
     failures: Vec<String>,
 }
 
 struct PrivilegedHelperCandidate {
     path: Utf8PathBuf,
     metadata: HelperReleaseMetadata,
-}
-
-impl SetupResourceDefault {
-    const fn manifest_default(resource_name: &'static str) -> Self {
-        Self {
-            resource_name,
-            track: SetupResourceTrackDefault::ManifestDefault,
-        }
-    }
-
-    const fn concrete(resource_name: &'static str, track: &'static str) -> Self {
-        Self {
-            resource_name,
-            track: SetupResourceTrackDefault::Concrete(track),
-        }
-    }
 }
 
 pub(crate) fn setup(
@@ -101,7 +66,7 @@ pub(crate) fn setup(
         Line::field("Ensured PV state layout: ", paths.root()),
     )?;
     install_command_shims(environment, &paths)?;
-    let default_resource_plan = refresh_setup_artifact_manifest(environment, &paths, streams)?;
+    let plan = refresh_setup_artifact_manifest(environment, &paths, streams)?;
 
     let helper_candidate = privileged_helper_candidate(environment, &paths)?;
     let helper_installation_required =
@@ -152,7 +117,7 @@ pub(crate) fn setup(
     })? {
         return Ok(ExitCode::FAILURE);
     }
-    let has_php_default = record_setup_defaults(&paths, &default_resource_plan)?;
+    let has_php_default = record_setup_defaults(&paths, &plan)?;
     if !run_required_step(
         "daemon registration",
         streams,
@@ -168,9 +133,8 @@ pub(crate) fn setup(
     let php_default_after_install = if has_php_default {
         Ok(true)
     } else {
-        Database::open(&paths).and_then(|mut database| {
-            initialize_installed_php_default(&mut database, &default_resource_plan)
-        })
+        Database::open(&paths)
+            .and_then(|mut database| initialize_installed_php_default(&mut database, &plan))
     };
     let completed = completed?;
     php_default_after_install?;
@@ -187,12 +151,12 @@ pub(crate) fn setup(
     let summary = Line::from("System reconciliation completed: ")
         .prose_with_quoted_values(&completed.summary, Tone::Value);
     output.flow_step(Mark::Done, summary)?;
-    if !default_resource_plan.failures.is_empty() {
+    if !plan.failures.is_empty() {
         output.flow_step(
             Mark::Failure,
             "Default Managed Resource planning failed for some defaults:",
         )?;
-        for failure in &default_resource_plan.failures {
+        for failure in &plan.failures {
             output.detail(format!("- {failure}"))?;
         }
         output.follow_up("PV setup completed core integrations; rerun `pv setup` after fixing the default Managed Resource manifest.")?;
@@ -215,12 +179,12 @@ fn refresh_setup_artifact_manifest(
     environment: &impl Environment,
     paths: &PvPaths,
     streams: &mut Streams<'_>,
-) -> Result<SetupResourcePlans, ExecuteError> {
+) -> Result<SetupPlan, ExecuteError> {
     let cache = ArtifactManifestCache::new(paths.downloads());
-    let manifest_url = artifact_manifest_url(environment);
+    let manifest_url = resources::default_artifact_manifest_url();
 
     let refresh =
-        with_resource_http_client(environment, |client| cache.refresh(&manifest_url, client))?;
+        with_resource_http_client(environment, |client| cache.refresh(manifest_url, client))?;
 
     if let ArtifactManifestSource::Cached { reason } = refresh.source() {
         let _ = streams.err.warning(&format!(
@@ -233,118 +197,64 @@ fn refresh_setup_artifact_manifest(
         let _ = streams.err.warning(warning);
     }
 
-    resolve_default_resource_plan(refresh.manifest(), environment.resolve_target_platform()?)
+    resolve_plan(refresh.manifest(), environment.target_platform()?)
 }
 
-fn resolve_default_resource_plan(
+fn resolve_plan(
     manifest: &ArtifactManifest,
     target_platform: TargetPlatform,
-) -> Result<SetupResourcePlans, ExecuteError> {
-    let php_resource = ResourceName::new("php")?;
-    let php_default_track = manifest
-        .resolve_track(&php_resource, TrackSelector::Latest)
-        .cloned();
-    let mut plans = SetupResourcePlans {
-        php_default_track: php_default_track.as_ref().ok().cloned(),
-        ..SetupResourcePlans::default()
-    };
-
-    for resource_default in DEFAULT_SETUP_RESOURCES {
-        let resource_name = match ResourceName::new(resource_default.resource_name) {
-            Ok(resource_name) => resource_name,
-            Err(error) => {
-                plans.failures.push(error.to_string());
-                continue;
-            }
+) -> Result<SetupPlan, ExecuteError> {
+    let php_default = manifest.resolve_track(&ResourceName::new("php")?, TrackSelector::Latest);
+    let mut tracks = Vec::new();
+    let mut failures = Vec::new();
+    for &name in DEFAULT_SETUP_RESOURCES {
+        let resource = ResourceName::new(name)?;
+        let selector = match name {
+            "caddy" | "composer" => TrackSelector::Track(TrackName::new("2")?),
+            "frankenphp" => match &php_default {
+                Ok(track) => TrackSelector::Track((*track).clone()),
+                Err(error) => {
+                    failures.push(format!(
+                        "could not resolve frankenphp default track from PHP default: {error}"
+                    ));
+                    continue;
+                }
+            },
+            _ => TrackSelector::Latest,
         };
-        let track_selector = match setup_resource_track_selector(
-            resource_default,
-            &resource_name,
-            &php_default_track,
-        ) {
-            Ok(track_selector) => track_selector,
-            Err(error) => {
-                plans.failures.push(error);
-                continue;
-            }
-        };
-        let track = match manifest.resolve_track(&resource_name, track_selector) {
-            Ok(track) => track.clone(),
-            Err(error) => {
-                plans.failures.push(error.to_string());
-                continue;
-            }
-        };
-
-        if let Err(error) = manifest.select_latest(&resource_name, &track, target_platform) {
-            plans.failures.push(error.to_string());
-            continue;
+        let selected = manifest
+            .resolve_track(&resource, selector)
+            .and_then(|track| {
+                manifest.select_latest(&resource, track, target_platform)?;
+                Ok(track)
+            });
+        match selected {
+            Ok(track) => tracks.push((name, track.clone())),
+            Err(error) => failures.push(error.to_string()),
         }
-
-        plans.plans.push(SetupResourcePlan {
-            resource_name,
-            track,
-        });
     }
 
-    Ok(plans)
-}
-
-fn setup_resource_track_selector(
-    resource_default: &SetupResourceDefault,
-    resource_name: &ResourceName,
-    php_default_track: &resources::Result<TrackName>,
-) -> Result<TrackSelector, String> {
-    if resource_name.as_str() == "frankenphp" {
-        return match php_default_track {
-            Ok(track) => Ok(TrackSelector::Track(track.clone())),
-            Err(error) => Err(format!(
-                "could not resolve frankenphp default track from PHP default: {error}"
-            )),
-        };
-    }
-
-    match resource_default.track {
-        SetupResourceTrackDefault::ManifestDefault => Ok(TrackSelector::Latest),
-        SetupResourceTrackDefault::Concrete(track) => TrackName::new(track)
-            .map(TrackSelector::Track)
-            .map_err(|error| error.to_string()),
-    }
+    Ok(SetupPlan {
+        php_default_track: php_default.ok().cloned(),
+        tracks,
+        failures,
+    })
 }
 
 fn install_command_shims(
     environment: &impl Environment,
     paths: &PvPaths,
 ) -> Result<(), ExecuteError> {
-    let pv_executable = current_executable(environment)?;
-
-    for shim in [
-        CommandShim {
-            name: "php",
-            command: "shim:php",
-        },
-        CommandShim {
-            name: "composer",
-            command: "shim:composer",
-        },
-    ] {
-        let path = paths.bin().join(shim.name);
-        let content = format!(
-            "#!/bin/sh\nexec {} {} \"$@\"\n",
-            shell_quote(pv_executable.as_str()),
-            shim.command
-        );
-
-        write_executable_file(&path, &content)?;
+    let executable = shell_quote(current_executable(environment)?.as_str());
+    for name in ["php", "composer"] {
+        let path = paths.bin().join(name);
+        write_user_file(
+            &path,
+            &format!("#!/bin/sh\nexec {executable} shim:{name} \"$@\"\n"),
+        )?;
+        set_command_shim_permissions(&path)?;
     }
-
     Ok(())
-}
-
-#[derive(Clone, Copy, Debug)]
-struct CommandShim {
-    name: &'static str,
-    command: &'static str,
 }
 
 pub(crate) fn uninstall(
@@ -724,34 +634,25 @@ fn privileged_helper_candidate(
     Ok(PrivilegedHelperCandidate { path, metadata })
 }
 
-fn record_setup_defaults(
-    paths: &PvPaths,
-    default_resource_plan: &SetupResourcePlans,
-) -> Result<bool, StateError> {
+fn record_setup_defaults(paths: &PvPaths, plan: &SetupPlan) -> Result<bool, StateError> {
     let mut database = Database::open(paths)?;
 
-    for planned in &default_resource_plan.plans {
-        database.record_default_managed_resource_track(
-            planned.resource_name.as_str(),
-            planned.track.as_str(),
-        )?;
+    for (name, track) in &plan.tracks {
+        database.record_default_managed_resource_track(name, track.as_str())?;
     }
 
-    initialize_installed_php_default(&mut database, default_resource_plan)
+    initialize_installed_php_default(&mut database, plan)
 }
 
 fn initialize_installed_php_default(
     database: &mut Database,
-    default_resource_plan: &SetupResourcePlans,
+    plan: &SetupPlan,
 ) -> Result<bool, StateError> {
     if database.global_php_default_track()?.is_some() {
         return Ok(true);
     }
     let tracks = database.managed_resource_tracks()?;
-    let manifest_default = default_resource_plan
-        .php_default_track
-        .as_ref()
-        .map(TrackName::as_str);
+    let manifest_default = plan.php_default_track.as_ref().map(TrackName::as_str);
     let installed = tracks.iter().filter(|track| track.is_installed());
     let selected = installed
         .clone()
@@ -1109,26 +1010,13 @@ fn read_user_file(path: &Utf8Path) -> Result<Option<String>, ExecuteError> {
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "CLI shell integration helper owns user profile writes"
+    reason = "CLI setup owns user profile and command shim writes"
 )]
 fn write_user_file(path: &Utf8Path, content: &str) -> Result<(), ExecuteError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|source| path_io_error(parent, source))?;
     }
     std::fs::write(path, content).map_err(|source| path_io_error(path, source).into())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI setup helper owns PV command shim writes"
-)]
-fn write_executable_file(path: &Utf8Path, content: &str) -> Result<(), ExecuteError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| path_io_error(parent, source))?;
-    }
-
-    std::fs::write(path, content).map_err(|source| path_io_error(path, source))?;
-    set_command_shim_permissions(path)
 }
 
 #[expect(

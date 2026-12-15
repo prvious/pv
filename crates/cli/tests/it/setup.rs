@@ -1,6 +1,7 @@
 #![cfg(target_os = "macos")]
 
 use std::ffi::OsString;
+use std::fs::Permissions;
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixListener;
@@ -10,7 +11,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use crate::support::daemon_fixture::run_with_daemon_fixture;
 use crate::support::prompts::{ScriptedPrompts, Step};
-use crate::support::{RunOutput, run_pv, seed_rotated_openssl_ca, tempdir_settings};
+use crate::support::{RunOutput, TestCommand, run_pv, seed_rotated_openssl_ca, tempdir_settings};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
 use cli::{Answer, Environment, Prompt, run_with_environment};
@@ -22,18 +23,17 @@ use platform::{
 };
 use protocol::{DaemonCommand, DaemonEvent, DaemonRequest, DaemonResponse};
 use pv_fake::{seed_local_ca, write_fixture};
-use resources::testing::ScriptedClient;
+use resources::testing::{
+    FixtureArtifact, ScriptedClient, manifest_resource, manifest_track, manifest_with_resources,
+};
 use resources::{
     ManagedResourceCommands, NoDownloadProgress, ResourceHttpClient, ResourcesError,
     TargetPlatform, TrackSelector,
 };
-use serde_json::json;
 use sha2::{Digest, Sha256};
 use state::{
     Database, ManagedResourceDesiredState, MonitorReservation, PortOwner, PvPaths, StateError,
 };
-
-const MANIFEST_URL: &str = "https://artifacts.example.test/manifest.json";
 
 use crate::support::runtime::{ForeignMonitorRecord, RuntimeFixture, gateway_spec};
 
@@ -46,7 +46,7 @@ fn uninstall_stops_live_runtime_before_removing_files() -> anyhow::Result<()> {
         let mut runtime = RuntimeFixture::start(&fixture.paths, gateway_spec(&fixture.paths))?;
         let pid = runtime.pid()?;
         let descendant_pid = runtime.descendant_pid()?;
-        let output = run_pv(arguments, &fixture.environment)?;
+        let output = run_pv(arguments, &fixture)?;
         assert_eq!(output.exit_code, ExitCode::SUCCESS);
         assert!(!platform::process_group_has_live_members(pid)?);
         assert!(platform::inspect_process_start_identity(descendant_pid)?.is_none());
@@ -90,7 +90,7 @@ fn disable_and_prune_preserve_postgres_data_when_shutdown_is_unproven() -> anyho
         };
 
         for arguments in commands {
-            let output = run_pv(arguments, &fixture.environment)?;
+            let output = run_pv(arguments, &fixture)?;
             assert_eq!(output.exit_code, ExitCode::FAILURE, "{output:?}");
             assert_eq!(state::fs::read_to_string(&database_file)?, "18\n");
             if let Some(contents) = &lock_contents {
@@ -106,7 +106,7 @@ fn disable_and_prune_preserve_postgres_data_when_shutdown_is_unproven() -> anyho
                 &fixture.paths.monitor_lock("resources/postgres/18")
             )?);
             for arguments in commands {
-                let output = run_pv(arguments, &fixture.environment)?;
+                let output = run_pv(arguments, &fixture)?;
                 assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
             }
             assert!(!state::fs::path_entry_exists(&database_file)?);
@@ -123,7 +123,7 @@ fn uninstall_keeps_recovery_files_when_runtime_identity_is_unproven() -> anyhow:
         seed_uninstall_files(&fixture.paths)?;
         let mut runtime = RuntimeFixture::start(&fixture.paths, gateway_spec(&fixture.paths))?;
         let monitor_record = ForeignMonitorRecord::write(&fixture.paths, "gateway")?;
-        let output = run_pv(arguments, &fixture.environment)?;
+        let output = run_pv(arguments, &fixture)?;
         assert_eq!(output.exit_code, ExitCode::FAILURE);
         assert!(runtime.records_exist()?);
         assert!(platform::process_group_has_live_members(runtime.pid()?)?);
@@ -140,18 +140,17 @@ fn uninstall_keeps_recovery_files_when_runtime_identity_is_unproven() -> anyhow:
 }
 
 #[derive(Debug)]
-struct TestEnvironment {
-    home: PathBuf,
-    current_dir: PathBuf,
-    current_exe: PathBuf,
-    daemon_registration_path: PathBuf,
-    resolver_path: PathBuf,
+struct Fixture {
+    paths: PvPaths,
+    current_dir: Utf8PathBuf,
+    current_exe: Utf8PathBuf,
+    daemon_registration_path: Utf8PathBuf,
+    system_resolver_path: Utf8PathBuf,
     openssl_ca_directory: Utf8PathBuf,
     shell: Option<OsString>,
     certificates: Mutex<Vec<KeychainCertificate>>,
     operations: Mutex<Vec<String>>,
     client: ScriptedClient,
-    target_platform: TargetPlatform,
     helper_status: Mutex<Option<PrivilegedHelperStatus>>,
     helper_cleanup_warning: Mutex<Option<String>>,
     terminal_width: Mutex<Option<usize>>,
@@ -159,24 +158,19 @@ struct TestEnvironment {
     prompts: Mutex<Option<ScriptedPrompts>>,
 }
 
-impl TestEnvironment {
-    fn new(
-        paths: TestEnvironmentPaths<'_>,
-        shell: Option<OsString>,
-        target_platform: TargetPlatform,
-    ) -> Self {
+impl Fixture {
+    fn new(root: &Utf8Path) -> Self {
         Self {
-            home: paths.home.as_std_path().to_path_buf(),
-            current_dir: paths.current_dir.as_std_path().to_path_buf(),
-            current_exe: paths.current_exe.as_std_path().to_path_buf(),
-            daemon_registration_path: paths.daemon_registration_path.as_std_path().to_path_buf(),
-            resolver_path: paths.resolver_path.as_std_path().to_path_buf(),
-            openssl_ca_directory: paths.home.join("etc/ssl/certs"),
-            shell,
+            paths: PvPaths::for_home(root.join("home")),
+            current_dir: root.join("work"),
+            current_exe: root.join("bin/pv"),
+            daemon_registration_path: root.join("Library/LaunchAgents/com.prvious.pv.daemon.plist"),
+            system_resolver_path: root.join("etc/resolver/test"),
+            openssl_ca_directory: root.join("home/etc/ssl/certs"),
+            shell: None,
             certificates: Mutex::new(Vec::new()),
             operations: Mutex::new(Vec::new()),
             client: ScriptedClient::default(),
-            target_platform,
             helper_status: Mutex::new(Some(PrivilegedHelperStatus {
                 version: PRIVILEGED_HELPER_VERSION.to_string(),
                 protocol_version: HELPER_PROTOCOL_VERSION,
@@ -189,24 +183,19 @@ impl TestEnvironment {
         }
     }
 
+    fn new_with_shell(root: &Utf8Path, shell: &str) -> Self {
+        Self {
+            shell: Some(shell.into()),
+            ..Self::new(root)
+        }
+    }
+
     fn operations(&self) -> Vec<String> {
         lock(&self.operations).clone()
     }
 
     fn certificates(&self) -> Vec<KeychainCertificate> {
         lock(&self.certificates).clone()
-    }
-
-    fn script_manifest_text(&self, text: String) {
-        self.client.queue_text(Ok(text));
-    }
-
-    fn script_manifest_error(&self, error: ResourcesError) {
-        self.client.queue_text(Err(error));
-    }
-
-    fn text_request_count(&self) -> usize {
-        self.client.text_request_count()
     }
 
     fn set_helper_missing(&self) {
@@ -219,16 +208,7 @@ impl TestEnvironment {
     }
 }
 
-#[derive(Debug)]
-struct TestEnvironmentPaths<'path> {
-    home: &'path Utf8Path,
-    current_dir: &'path Utf8Path,
-    current_exe: &'path Utf8Path,
-    daemon_registration_path: &'path Utf8Path,
-    resolver_path: &'path Utf8Path,
-}
-
-impl Environment for TestEnvironment {
+impl Environment for Fixture {
     fn var_os(&self, key: &str) -> Option<OsString> {
         if key == "SHELL" {
             self.shell.clone()
@@ -238,15 +218,15 @@ impl Environment for TestEnvironment {
     }
 
     fn home_dir(&self) -> Option<PathBuf> {
-        Some(self.home.clone())
+        Some(self.paths.home().as_std_path().to_owned())
     }
 
     fn current_dir(&self) -> io::Result<PathBuf> {
-        Ok(self.current_dir.clone())
+        Ok(self.current_dir.clone().into_std_path_buf())
     }
 
     fn current_exe(&self) -> io::Result<PathBuf> {
-        Ok(self.current_exe.clone())
+        Ok(self.current_exe.clone().into_std_path_buf())
     }
 
     fn stdout_is_terminal(&self) -> bool {
@@ -278,13 +258,18 @@ impl Environment for TestEnvironment {
             .ask(prompt)
     }
 
-    fn exec(&self, program: &Path, _args: &[String]) -> io::Result<ExitCode> {
+    fn exec(
+        &self,
+        program: &Path,
+        _args: &[String],
+        _env: &[(OsString, OsString)],
+    ) -> io::Result<ExitCode> {
         lock(&self.operations).push(format!("exec {}", program.display()));
         Ok(ExitCode::SUCCESS)
     }
 
     fn daemon_registration_path(&self) -> PathBuf {
-        self.daemon_registration_path.clone()
+        self.daemon_registration_path.clone().into_std_path_buf()
     }
 
     fn enable_daemon_registration(
@@ -308,65 +293,24 @@ impl Environment for TestEnvironment {
         Ok(())
     }
 
-    /// The system resolver is a file in the fixture, read as macOS reads `/etc/resolver/test`.
     fn inspect_system_resolver(&self, expected: Option<&ResolverConfig>) -> ResolverFileState {
-        let Some(path) = Utf8Path::from_path(&self.resolver_path) else {
-            return ResolverFileState::Unreadable {
-                path: self.resolver_path.display().to_string().into(),
-                message: "not UTF-8".to_owned(),
-            };
-        };
-        let path = path.to_path_buf();
-        let content = match state::fs::read_optional_to_string(&path) {
-            Ok(Some(content)) => content,
-            Ok(None) => return ResolverFileState::Missing { path },
-            Err(error) => {
-                return ResolverFileState::Unreadable {
-                    path,
-                    message: error.to_string(),
-                };
-            }
-        };
-        if !content.lines().any(|line| line == "# Managed by PV") {
-            return ResolverFileState::Conflict { path };
-        }
-
-        match (ResolverConfig::parse(&content), expected) {
-            (Some(actual), Some(expected)) if &actual == expected => ResolverFileState::Current {
-                path,
-                port: actual.port,
-            },
-            (Some(actual), None) => ResolverFileState::Current {
-                path,
-                port: actual.port,
-            },
-            (actual, expected) => ResolverFileState::Stale {
-                path,
-                expected_port: expected.map(|config| config.port),
-                actual_port: actual.map(|config| config.port),
-            },
-        }
+        platform::inspect_resolver_file(&self.system_resolver_path, expected)
     }
 
     fn apply_system_resolver(&self, port: u16) -> Result<(), platform::PlatformError> {
-        let path = Utf8Path::from_path(&self.resolver_path).ok_or_else(|| {
-            platform::PlatformError::SystemIntegration("resolver path is not UTF-8".to_owned())
-        })?;
-        write_fixture(path, &ResolverConfig::new(port).render())
-            .map_err(|error| platform::PlatformError::SystemIntegration(error.to_string()))?;
+        write_fixture(
+            &self.system_resolver_path,
+            &ResolverConfig::new(port).render(),
+        )
+        .map_err(|error| platform::PlatformError::SystemIntegration(error.to_string()))?;
         lock(&self.operations).push("apply resolver".to_owned());
-
         Ok(())
     }
 
     fn remove_system_resolver(&self) -> Result<(), platform::PlatformError> {
-        let path = Utf8Path::from_path(&self.resolver_path).ok_or_else(|| {
-            platform::PlatformError::SystemIntegration("resolver path is not UTF-8".to_owned())
-        })?;
-        state::fs::remove_file_if_exists(path)
+        state::fs::remove_file_if_exists(&self.system_resolver_path)
             .map_err(|error| platform::PlatformError::SystemIntegration(error.to_string()))?;
         lock(&self.operations).push("remove resolver".to_owned());
-
         Ok(())
     }
 
@@ -466,16 +410,12 @@ impl Environment for TestEnvironment {
         Ok(())
     }
 
-    fn artifact_manifest_url(&self) -> Option<String> {
-        Some(MANIFEST_URL.to_string())
-    }
-
     fn resource_http_client(&self) -> Option<&dyn ResourceHttpClient> {
         Some(&self.client)
     }
 
-    fn target_platform(&self) -> Option<TargetPlatform> {
-        Some(self.target_platform)
+    fn target_platform(&self) -> resources::Result<TargetPlatform> {
+        Ok(TargetPlatform::DarwinArm64)
     }
 }
 
@@ -485,20 +425,10 @@ fn setup_no_path_configures_system_integrations_and_waits_for_reconciliation() -
     let tempdir = tempdir()?;
     let fixture = Fixture::new(tempdir.path());
     seed_bundled_helper_metadata(&fixture)?;
-    script_setup_manifest(&fixture)?;
+    script_setup_manifest(&fixture);
 
     let (output, daemon_requests) = fixture.setup(&["setup", "--no-path"])?;
-    let tracks = Database::open(&fixture.paths)?.managed_resource_tracks()?;
-    let observed_tracks = tracks
-        .iter()
-        .map(|track| {
-            (
-                track.resource_name.as_str(),
-                track.track.as_str(),
-                track.desired_state,
-            )
-        })
-        .collect::<Vec<_>>();
+    let observed_tracks = observed_setup_tracks(&fixture.paths)?;
     let system_resolver = state::fs::read_to_string(&fixture.system_resolver_path)?;
     let dns_port = Database::open(&fixture.paths)?
         .assigned_ports()?
@@ -512,32 +442,36 @@ fn setup_no_path_configures_system_integrations_and_waits_for_reconciliation() -
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
     assert!(!output.stderr.contains("error:"));
     assert_eq!(parsed_resolver.map(|config| config.port), dns_port);
-    assert_eq!(fixture.environment.certificates().len(), 1);
+    assert_eq!(fixture.certificates().len(), 1);
     assert!(output.stdout.contains("PV setup complete"));
     // The manifest is fetched and the default tracks are recorded before reconciliation.
-    assert_eq!(fixture.environment.text_request_count(), 1);
+    assert_eq!(fixture.client.text_request_count(), 1);
     assert!(
         state::fs::read_optional_to_string(&fixture.paths.downloads().join("manifest.json"))?
             .is_some()
     );
-    assert_eq!(observed_tracks, expected_setup_tracks());
+    assert_eq!(observed_tracks, expected_setup_tracks_except(&[]));
+    let executable = &fixture.current_exe;
+    fs_err::write(executable, "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 37\n")?;
+    fs_err::set_permissions(executable, Permissions::from_mode(0o700))?;
     for shim in ["php", "composer"] {
         let path = fixture.paths.bin().join(shim);
+        assert_eq!(fs_err::metadata(&path)?.permissions().mode() & 0o777, 0o700);
+        let result = TestCommand::new(path)
+            .args(["--version", "a b", "", "$HOME", "*"])
+            .output()?;
+        assert_eq!(result.status.code(), Some(37), "{result:?}");
         assert_eq!(
-            state::fs::read_to_string(&path)?,
-            format!(
-                "#!/bin/sh\nexec {} shim:{shim} \"$@\"\n",
-                shell_quote(&fixture.environment.current_exe.to_string_lossy())
-            )
+            String::from_utf8(result.stdout)?,
+            format!("shim:{shim}\n--version\na b\n\n$HOME\n*\n")
         );
-        assert_eq!(file_mode(&path)?, 0o700);
     }
 
     with_normalized_tempdir(tempdir.path(), || {
         assert_debug_snapshot!((
             output,
             parsed_launch_agent,
-            fixture.environment.operations(),
+            fixture.operations(),
             daemon_requests,
         ));
     });
@@ -566,7 +500,7 @@ fn assert_setup_preserves_resource_intent(
     let fixture = Fixture::new(tempdir.path());
     seed_bundled_helper_metadata(&fixture)?;
     let setup = |manifest| -> anyhow::Result<()> {
-        fixture.environment.script_manifest_text(manifest);
+        fixture.client.queue_text(Ok(manifest));
         let (output, _) = fixture.setup(&["setup", "--no-path"])?;
         assert_eq!(output.exit_code, ExitCode::SUCCESS);
         Ok(())
@@ -608,11 +542,11 @@ fn assert_setup_preserves_resource_intent(
     }
 
     if installed_php_tracks.is_empty() {
-        script_setup_manifest(&fixture)?;
+        script_setup_manifest(&fixture);
         let output = setup_installing_php(&fixture, expected_php)?;
         assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
     } else {
-        setup(setup_manifest_json()?)?;
+        setup(setup_manifest_json())?;
     }
     assert_eq!(observed_setup_tracks(&fixture.paths)?, expected_tracks);
     assert_eq!(
@@ -626,10 +560,10 @@ fn assert_setup_preserves_resource_intent(
             "php/{expected_php}/releases/{expected_php}.0-pv1/bin/php"
         ));
         for shim in ["shim:php", "shim:composer"] {
-            let output = run_pv(&[shim, "--version"], &fixture.environment)?;
+            let output = run_pv(&[shim, "--version"], &fixture)?;
             assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
             assert_eq!(
-                fixture.environment.operations().last(),
+                fixture.operations().last(),
                 Some(&format!("exec {executable}"))
             );
         }
@@ -643,21 +577,18 @@ fn assert_setup_preserves_resource_intent(
             .resources()
             .join("redis/8.8/releases/8.8.0-pv1"),
     )?;
-    let output = run_pv(
-        &["redis:uninstall", "8.8", "--force", "--prune"],
-        &fixture.environment,
-    )?;
+    let output = run_pv(&["redis:uninstall", "8.8", "--force", "--prune"], &fixture)?;
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
 
     let previous_tracks = observed_setup_tracks(&fixture.paths)?;
     for (php_default, postgres_default, redis_default) in
         [("8.5", "18", "8.8"), ("8.4", "17", "7.2")]
     {
-        setup(setup_manifest_with_defaults(
+        setup(manifest_with_resources(&setup_resources(
             php_default,
             postgres_default,
             redis_default,
-        )?)?;
+        )))?;
         assert_eq!(observed_setup_tracks(&fixture.paths)?, previous_tracks);
         let redis = Database::open(&fixture.paths)?.managed_resource_track("redis", "8.8")?;
         assert_eq!(redis.desired_state, ManagedResourceDesiredState::Removed);
@@ -693,7 +624,7 @@ fn setup_saves_the_older_php_track_only_after_its_pair_is_installed() -> anyhow:
         &fixture.paths.resources().join("php/8.4/releases/8.4.0-pv1"),
     )?;
     drop(database);
-    script_setup_manifest(&fixture)?;
+    script_setup_manifest(&fixture);
     let (failed, _) = fixture.setup_with_job(&["setup", "--no-path"], "php install", || {
         anyhow::bail!("fixture could not install the FrankenPHP artifact");
     })?;
@@ -703,7 +634,7 @@ fn setup_saves_the_older_php_track_only_after_its_pair_is_installed() -> anyhow:
         None
     );
 
-    script_setup_manifest(&fixture)?;
+    script_setup_manifest(&fixture);
     let setup = setup_installing_php(&fixture, "8.4")?;
     assert_eq!(setup.exit_code, ExitCode::SUCCESS, "{setup:?}");
     let database = Database::open(&fixture.paths)?;
@@ -726,7 +657,6 @@ fn setup_installing_php(fixture: &Fixture, track: &str) -> anyhow::Result<RunOut
         write_fixture(&executable, "fixture executable\n")?;
     }
     let selector = TrackSelector::parse(track)?;
-    let environment = &fixture.environment;
     let (output, _) = fixture.setup_with_job(&["setup", "--no-path"], "php installed", || {
         anyhow::ensure!(
             Database::open(&paths)?
@@ -734,115 +664,99 @@ fn setup_installing_php(fixture: &Fixture, track: &str) -> anyhow::Result<RunOut
                 .is_none(),
             "setup saved PHP before the pair was installed"
         );
-        ManagedResourceCommands::new(paths, MANIFEST_URL, environment.target_platform)
-            .install_php_pair(selector, &environment.client, &NoDownloadProgress)?;
+        ManagedResourceCommands::new(
+            paths,
+            resources::default_artifact_manifest_url(),
+            fixture.target_platform()?,
+        )
+        .install_php_pair(selector, &fixture.client, &NoDownloadProgress)?;
         Ok(())
     })?;
     Ok(output)
 }
 
 #[test]
-fn setup_uses_cached_manifest_with_warning_when_refresh_fails() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let fixture = Fixture::new(tempdir.path());
-
-    seed_setup_manifest(&fixture)?;
-    fixture
-        .environment
-        .script_manifest_error(ResourcesError::HttpRequestFailed {
-            url: MANIFEST_URL.to_string(),
-            reason: "offline".to_string(),
+fn setup_offline_requires_a_cached_manifest_before_changing_the_system() -> anyhow::Result<()> {
+    for (name, cached) in [
+        (
+            "setup_uses_cached_manifest_with_warning_when_refresh_fails",
+            true,
+        ),
+        (
+            "setup_manifest_fetch_failure_without_cache_stops_before_system_mutation",
+            false,
+        ),
+    ] {
+        let tempdir = tempdir()?;
+        let fixture = Fixture::new(tempdir.path());
+        let url = resources::default_artifact_manifest_url();
+        fixture
+            .client
+            .queue_text(Err(ResourcesError::HttpRequestFailed {
+                url: url.to_string(),
+                reason: "offline".to_string(),
+            }));
+        let args = &["setup", "--no-path"];
+        let mut output = if cached {
+            seed_setup_manifest(&fixture)?;
+            let (output, _) = fixture.setup(args)?;
+            assert_eq!(output.exit_code, ExitCode::SUCCESS);
+            assert_eq!(
+                observed_setup_tracks(&fixture.paths)?,
+                expected_setup_tracks_except(&[])
+            );
+            output
+        } else {
+            let output = run_pv(args, &fixture)?;
+            assert_eq!(output.exit_code, ExitCode::FAILURE);
+            assert!(fixture.operations().is_empty());
+            assert!(state::fs::read_optional_to_string(&fixture.system_resolver_path)?.is_none());
+            assert!(fixture.certificates().is_empty());
+            assert_no_managed_resource_tracks(&fixture.paths)?;
+            output
+        };
+        assert_eq!(fixture.client.text_requests(), [url]);
+        output.stderr = output.stderr.replace(url, "<artifact-manifest>");
+        with_normalized_tempdir(tempdir.path(), || {
+            assert_debug_snapshot!(name, (output, fixture.operations()));
         });
-
-    let (output, _) = fixture.setup(&["setup", "--no-path"])?;
-    let database = Database::open(&fixture.paths)?;
-    let tracks = database.managed_resource_tracks()?;
-    let observed = tracks
-        .iter()
-        .map(|track| {
-            (
-                track.resource_name.as_str(),
-                track.track.as_str(),
-                track.desired_state,
-            )
-        })
-        .collect::<Vec<_>>();
-
-    assert_eq!(output.exit_code, ExitCode::SUCCESS);
-    assert_eq!(fixture.environment.text_request_count(), 1);
-    assert!(
-        output
-            .stderr
-            .contains("warning: artifact manifest refresh failed")
-    );
-    assert_eq!(observed, expected_setup_tracks());
-
-    with_normalized_tempdir(tempdir.path(), || {
-        assert_debug_snapshot!((output, fixture.environment.operations()));
-    });
-
-    Ok(())
-}
-
-#[test]
-fn setup_manifest_fetch_failure_without_cache_stops_before_system_mutation() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let fixture = Fixture::new(tempdir.path());
-    fixture
-        .environment
-        .script_manifest_error(ResourcesError::HttpRequestFailed {
-            url: MANIFEST_URL.to_string(),
-            reason: "offline".to_string(),
-        });
-
-    let output = run_pv(&["setup", "--no-path"], &fixture.environment)?;
-
-    assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert_eq!(fixture.environment.text_request_count(), 1);
-    assert!(output.stderr.contains("artifact manifest is unavailable"));
-    assert!(fixture.environment.operations().is_empty());
-    assert!(state::fs::read_optional_to_string(&fixture.system_resolver_path)?.is_none());
-    assert!(fixture.environment.certificates().is_empty());
-    assert_no_managed_resource_tracks(&fixture.paths)?;
-
-    with_normalized_tempdir(tempdir.path(), || {
-        assert_debug_snapshot!((output, fixture.environment.operations()));
-    });
-
+    }
     Ok(())
 }
 
 #[test]
 fn setup_manifest_missing_default_continues_core_setup_and_records_remaining_defaults()
 -> anyhow::Result<()> {
-    for (name, terminal) in [
-        ("setup_manifest_missing_default_plain", false),
-        ("setup_manifest_missing_default_terminal", true),
+    for (name, terminal, missing) in [
+        ("setup_manifest_missing_default_plain", false, "mysql"),
+        ("setup_manifest_missing_default_terminal", true, "mysql"),
+        ("setup_manifest_missing_php_pair", false, "php"),
     ] {
         let tempdir = tempdir()?;
         let fixture = Fixture::new(tempdir.path());
         seed_bundled_helper_metadata(&fixture)?;
+        let mut resources = setup_resources("8.5", "18", "8.8");
+        resources.retain(|resource| resource["name"] != missing);
         fixture
-            .environment
-            .script_manifest_text(setup_manifest_json_without("mysql")?);
+            .client
+            .queue_text(Ok(manifest_with_resources(&resources)));
         if terminal {
-            fixture.environment.set_terminal_surfaces(true, false, 200);
+            fixture.set_terminal_surfaces(true, false, 200);
         }
 
         let (output, _) = fixture.setup(&["setup", "--no-path", "--no-color"])?;
         let observed = observed_setup_tracks(&fixture.paths)?;
 
         assert_eq!(output.exit_code, ExitCode::FAILURE, "{name}");
-        assert_eq!(fixture.environment.text_request_count(), 1, "{name}");
-        assert!(
-            output
-                .stdout
-                .contains("artifact manifest does not include Managed Resource `mysql`"),
-            "{name}"
-        );
+        assert_eq!(fixture.client.text_request_count(), 1, "{name}");
         assert!(state::fs::read_optional_to_string(&fixture.system_resolver_path)?.is_some());
-        assert_eq!(fixture.environment.certificates().len(), 1, "{name}");
-        assert_eq!(observed, expected_setup_tracks_except(&["mysql"]), "{name}");
+        assert_eq!(fixture.certificates().len(), 1, "{name}");
+        let excluded = if missing == "php" {
+            &["php", "frankenphp"][..]
+        } else {
+            &["mysql"][..]
+        };
+        assert_eq!(observed, expected_setup_tracks_except(excluded), "{name}");
         with_normalized_tempdir(tempdir.path(), || {
             assert_snapshot!(name, output.stdout);
         });
@@ -856,27 +770,24 @@ fn setup_non_interactive_fails_before_privileged_system_changes() -> anyhow::Res
     let tempdir = tempdir()?;
     let fixture = Fixture::new(tempdir.path());
     seed_online_setup_manifest(&fixture)?;
-    fixture.environment.set_helper_missing();
+    fixture.set_helper_missing();
 
-    let output = run_pv(
-        &["setup", "--no-path", "--non-interactive"],
-        &fixture.environment,
-    )?;
+    let output = run_pv(&["setup", "--no-path", "--non-interactive"], &fixture)?;
 
     // Without --non-interactive, a missing helper still needs confirmation first.
-    script_setup_manifest(&fixture)?;
-    let unconfirmed = run_pv(&["setup", "--no-path"], &fixture.environment)?;
+    script_setup_manifest(&fixture);
+    let unconfirmed = run_pv(&["setup", "--no-path"], &fixture)?;
 
     assert_eq!(output.exit_code, ExitCode::FAILURE);
     assert!(output.stderr.contains("requires macOS authentication"));
     assert_eq!(unconfirmed.exit_code, ExitCode::FAILURE);
     assert!(unconfirmed.stderr.contains("requires confirmation"));
-    assert!(fixture.environment.operations().is_empty());
+    assert!(fixture.operations().is_empty());
     assert!(state::fs::read_optional_to_string(&fixture.system_resolver_path)?.is_none());
-    assert!(fixture.environment.certificates().is_empty());
+    assert!(fixture.certificates().is_empty());
 
     with_normalized_tempdir(tempdir.path(), || {
-        assert_debug_snapshot!((output, fixture.environment.operations()));
+        assert_debug_snapshot!((output, fixture.operations()));
     });
 
     Ok(())
@@ -887,10 +798,10 @@ fn setup_installs_missing_helper_before_system_integrations() -> anyhow::Result<
     let tempdir = tempdir()?;
     let fixture = Fixture::new(tempdir.path());
     seed_online_setup_manifest(&fixture)?;
-    fixture.environment.set_helper_missing();
+    fixture.set_helper_missing();
 
     let (output, _) = fixture.setup(&["setup", "--no-path", "--yes"])?;
-    let operations = fixture.environment.operations();
+    let operations = fixture.operations();
 
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
     assert!(output.stdout.contains("Installed privileged helper 5.0.0"));
@@ -910,16 +821,14 @@ fn setup_requires_bundled_helper_release_metadata() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let fixture = Fixture::new(tempdir.path());
     seed_online_setup_manifest(&fixture)?;
-    let metadata_path = Utf8Path::from_path(&fixture.environment.current_exe)
-        .ok_or_else(|| anyhow::anyhow!("test executable path is not UTF-8"))?
-        .with_file_name("pv-helper.json");
+    let metadata_path = fixture.current_exe.with_file_name("pv-helper.json");
     state::fs::remove_file(&metadata_path)?;
-    fixture.environment.set_helper_missing();
+    fixture.set_helper_missing();
 
-    let output = run_pv(&["setup", "--no-path", "--yes"], &fixture.environment)?;
+    let output = run_pv(&["setup", "--no-path", "--yes"], &fixture)?;
 
     assert_eq!(output.exit_code, ExitCode::FAILURE);
-    assert!(fixture.environment.operations().is_empty());
+    assert!(fixture.operations().is_empty());
     with_normalized_tempdir(tempdir.path(), || {
         assert_debug_snapshot!(output);
     });
@@ -932,7 +841,7 @@ fn setup_repairs_from_active_release_helper_metadata() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let fixture = Fixture::new(tempdir.path());
     seed_online_setup_manifest(&fixture)?;
-    fixture.environment.set_helper_missing();
+    fixture.set_helper_missing();
     let helper_bytes = b"pv helper 5.1.0\n";
     let helper_sha256 = format!("{:x}", Sha256::digest(helper_bytes));
     let release_version = env!("CARGO_PKG_VERSION");
@@ -951,7 +860,7 @@ fn setup_repairs_from_active_release_helper_metadata() -> anyhow::Result<()> {
     layout.activate_release(release_version)?;
 
     let (output, _) = fixture.setup(&["setup", "--no-path", "--yes"])?;
-    let operations = fixture.environment.operations();
+    let operations = fixture.operations();
 
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
     assert_eq!(
@@ -979,12 +888,12 @@ fn setup_non_interactive_fails_before_shell_profile_mutation() -> anyhow::Result
     write_fixture(&fixture.system_resolver_path, &resolver_config)?;
     let generated = seed_local_ca(&fixture.paths)?;
     write_fixture(&profile_path, "export EXISTING=1\n")?;
-    lock(&fixture.environment.certificates).push(KeychainCertificate {
+    lock(&fixture.certificates).push(KeychainCertificate {
         metadata: generated.metadata,
         trust: KeychainTrustResult::TrustRoot,
     });
 
-    let output = run_pv(&["setup", "--non-interactive"], &fixture.environment)?;
+    let output = run_pv(&["setup", "--non-interactive"], &fixture)?;
     let profile_after_setup = state::fs::read_to_string(&profile_path)?;
 
     assert_eq!(output.exit_code, ExitCode::FAILURE);
@@ -994,14 +903,10 @@ fn setup_non_interactive_fails_before_shell_profile_mutation() -> anyhow::Result
             .contains("Shell profile integration requires update")
     );
     assert_eq!(profile_after_setup, "export EXISTING=1\n");
-    assert!(fixture.environment.operations().is_empty());
+    assert!(fixture.operations().is_empty());
 
     with_normalized_tempdir(tempdir.path(), || {
-        assert_debug_snapshot!((
-            output,
-            profile_after_setup,
-            fixture.environment.operations()
-        ));
+        assert_debug_snapshot!((output, profile_after_setup, fixture.operations()));
     });
 
     Ok(())
@@ -1029,7 +934,7 @@ fn uninstall_preserves_user_data_by_default() -> anyhow::Result<()> {
     };
     let dns_port_assigned_after_setup = dns_port_assigned(&fixture.paths)?;
 
-    let uninstall = run_pv(&["uninstall"], &fixture.environment)?;
+    let uninstall = run_pv(&["uninstall"], &fixture)?;
 
     assert_eq!(setup.exit_code, ExitCode::SUCCESS);
     assert_eq!(uninstall.exit_code, ExitCode::SUCCESS);
@@ -1037,7 +942,7 @@ fn uninstall_preserves_user_data_by_default() -> anyhow::Result<()> {
     assert!(!dns_port_assigned(&fixture.paths)?);
     assert!(state::fs::read_optional_to_string(&fixture.system_resolver_path)?.is_none());
     assert!(state::fs::read_optional_to_string(&fixture.daemon_registration_path)?.is_none());
-    assert!(fixture.environment.certificates().is_empty());
+    assert!(fixture.certificates().is_empty());
     assert!(fixture.paths.root().exists());
     assert!(fixture.paths.db().exists());
     assert!(
@@ -1069,7 +974,7 @@ fn uninstall_preserves_user_data_by_default() -> anyhow::Result<()> {
     );
 
     with_normalized_tempdir(tempdir.path(), || {
-        assert_debug_snapshot!((uninstall, fixture.environment.operations()));
+        assert_debug_snapshot!((uninstall, fixture.operations()));
     });
 
     Ok(())
@@ -1080,12 +985,12 @@ fn uninstall_removes_rotated_openssl_cas_without_local_ca_files() -> anyhow::Res
     let tempdir = tempdir()?;
     let fixture = Fixture::new(tempdir.path());
     let [current, stale, foreign, symlink] =
-        seed_rotated_openssl_ca(&fixture.environment.openssl_ca_directory, &fixture.paths)?;
+        seed_rotated_openssl_ca(&fixture.openssl_ca_directory, &fixture.paths)?;
     let foreign_pem = state::fs::read_to_string(&foreign)?;
     state::fs::remove_file(&fixture.paths.ca_certificate())?;
     state::fs::remove_file(&fixture.paths.ca_private_key())?;
 
-    let output = run_pv(&["uninstall"], &fixture.environment)?;
+    let output = run_pv(&["uninstall"], &fixture)?;
 
     assert_eq!(output.exit_code, ExitCode::SUCCESS);
     assert!(!state::fs::path_entry_exists(&current)?);
@@ -1096,7 +1001,7 @@ fn uninstall_removes_rotated_openssl_cas_without_local_ca_files() -> anyhow::Res
         fixture.paths.ca_certificate()
     );
     assert_eq!(
-        fixture.environment.operations().last().map(String::as_str),
+        fixture.operations().last().map(String::as_str),
         Some("remove helper")
     );
     Ok(())
@@ -1106,17 +1011,17 @@ fn uninstall_removes_rotated_openssl_cas_without_local_ca_files() -> anyhow::Res
 fn uninstall_removes_old_helper_when_ca_trust_is_absent() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
     let fixture = Fixture::new(tempdir.path());
-    *lock(&fixture.environment.helper_status) = Some(PrivilegedHelperStatus {
+    *lock(&fixture.helper_status) = Some(PrivilegedHelperStatus {
         version: PRIVILEGED_HELPER_VERSION.to_string(),
         protocol_version: HELPER_PROTOCOL_VERSION - 1,
         owner_uid: 501,
     });
 
-    let output = run_pv(&["uninstall"], &fixture.environment)?;
+    let output = run_pv(&["uninstall"], &fixture)?;
 
     assert_eq!(output.exit_code, ExitCode::SUCCESS, "{output:?}");
     assert_eq!(
-        fixture.environment.operations().last().map(String::as_str),
+        fixture.operations().last().map(String::as_str),
         Some("remove helper")
     );
     Ok(())
@@ -1129,7 +1034,7 @@ fn uninstall_removes_stale_ca_trust_when_local_ca_files_are_missing() -> anyhow:
     seed_online_setup_manifest(&fixture)?;
 
     let (setup, _) = fixture.setup(&["setup", "--no-path"])?;
-    let trusted_before = fixture.environment.certificates();
+    let trusted_before = fixture.certificates();
     let fingerprint = trusted_before
         .first()
         .ok_or_else(|| anyhow::anyhow!("setup did not trust a local CA"))?
@@ -1140,21 +1045,20 @@ fn uninstall_removes_stale_ca_trust_when_local_ca_files_are_missing() -> anyhow:
     state::fs::remove_file_if_exists(&fixture.paths.ca_certificate())?;
     state::fs::remove_file_if_exists(&fixture.paths.ca_private_key())?;
 
-    let uninstall = run_pv(&["uninstall"], &fixture.environment)?;
+    let uninstall = run_pv(&["uninstall"], &fixture)?;
 
     assert_eq!(setup.exit_code, ExitCode::SUCCESS);
     assert_eq!(uninstall.exit_code, ExitCode::SUCCESS);
-    assert!(fixture.environment.certificates().is_empty());
+    assert!(fixture.certificates().is_empty());
     assert!(
         fixture
-            .environment
             .operations()
             .iter()
             .any(|operation| operation == &format!("untrust {fingerprint}"))
     );
 
     with_normalized_tempdir(tempdir.path(), || {
-        assert_debug_snapshot!((uninstall, fixture.environment.operations()));
+        assert_debug_snapshot!((uninstall, fixture.operations()));
     });
 
     Ok(())
@@ -1168,9 +1072,9 @@ fn uninstall_holds_exclusive_admission_through_prune_and_releases_on_return() ->
     seed_uninstall_files(&fixture.paths)?;
     let shared = state::RuntimeLifecycleLock::acquire_shared(&fixture.paths)?;
     let helper = state::HelperLifecycleLock::acquire(&fixture.paths)?;
-    let refused = run_pv(&["uninstall", "--prune", "--force"], &fixture.environment)?;
+    let refused = run_pv(&["uninstall", "--prune", "--force"], &fixture)?;
     assert_eq!(refused.exit_code, ExitCode::FAILURE);
-    assert!(fixture.environment.operations().is_empty());
+    assert!(fixture.operations().is_empty());
     assert!(state::fs::path_entry_exists(fixture.paths.root())?);
     with_normalized_tempdir(tempdir.path(), || assert_debug_snapshot!(refused));
     drop(helper);
@@ -1184,7 +1088,7 @@ fn uninstall_holds_exclusive_admission_through_prune_and_releases_on_return() ->
     let mut stderr = Vec::new();
     let exit_code = run_with_environment(
         ["pv", "uninstall", "--prune", "--force"],
-        &fixture.environment,
+        &fixture,
         &mut stdout,
         &mut stderr,
     )?;
@@ -1226,14 +1130,14 @@ fn uninstall_prune_requires_confirmation_without_force() -> anyhow::Result<()> {
     state::fs::ensure_layout(&fixture.paths)?;
     write_fixture(&fixture.paths.logs().join("daemon.log"), "keep me\n")?;
 
-    let output = run_pv(&["uninstall", "--prune"], &fixture.environment)?;
+    let output = run_pv(&["uninstall", "--prune"], &fixture)?;
 
     assert_eq!(output.exit_code, ExitCode::FAILURE);
     assert!(fixture.paths.root().exists());
     assert!(
         state::fs::read_optional_to_string(&fixture.paths.logs().join("daemon.log"))?.is_some()
     );
-    assert!(fixture.environment.operations().is_empty());
+    assert!(fixture.operations().is_empty());
     assert!(!state::fs::path_entry_exists(
         &fixture.paths.runtime_lifecycle_lock()
     )?);
@@ -1254,17 +1158,17 @@ fn uninstall_prune_force_removes_all_pv_state() -> anyhow::Result<()> {
     let (setup, _) = fixture.setup(&["setup", "--no-path"])?;
     seed_uninstall_files(&fixture.paths)?;
 
-    let uninstall = run_pv(&["uninstall", "--prune", "--force"], &fixture.environment)?;
+    let uninstall = run_pv(&["uninstall", "--prune", "--force"], &fixture)?;
 
     assert_eq!(setup.exit_code, ExitCode::SUCCESS);
     assert_eq!(uninstall.exit_code, ExitCode::SUCCESS);
     assert!(!fixture.paths.root().exists());
     assert!(state::fs::read_optional_to_string(&fixture.system_resolver_path)?.is_none());
     assert!(state::fs::read_optional_to_string(&fixture.daemon_registration_path)?.is_none());
-    assert!(fixture.environment.certificates().is_empty());
+    assert!(fixture.certificates().is_empty());
 
     with_normalized_tempdir(tempdir.path(), || {
-        assert_debug_snapshot!((uninstall, fixture.environment.operations()));
+        assert_debug_snapshot!((uninstall, fixture.operations()));
     });
 
     Ok(())
@@ -1282,11 +1186,11 @@ fn setup_yes_creates_and_uninstall_removes_shell_profile_block() -> anyhow::Resu
     let (setup, _) = fixture.setup(&["setup", "--yes"])?;
     let profile_after_setup = state::fs::read_to_string(&profile_path)?;
 
-    script_setup_manifest(&fixture)?;
+    script_setup_manifest(&fixture);
     let (second_setup, _) = fixture.setup(&["setup", "--yes", "--non-interactive"])?;
     let profile_after_second_setup = state::fs::read_to_string(&profile_path)?;
 
-    let uninstall = run_pv(&["uninstall"], &fixture.environment)?;
+    let uninstall = run_pv(&["uninstall"], &fixture)?;
     let profile_after_uninstall = state::fs::read_to_string(&profile_path)?;
     let backups = shell_profile_backups(&fixture.paths.home().join(".zprofile"))?;
 
@@ -1313,7 +1217,7 @@ fn setup_yes_creates_and_uninstall_removes_shell_profile_block() -> anyhow::Resu
             profile_after_second_setup,
             uninstall,
             profile_after_uninstall,
-            fixture.environment.operations(),
+            fixture.operations(),
         ));
     });
 
@@ -1328,9 +1232,9 @@ fn setup_continues_after_declining_shell_profile_edit() -> anyhow::Result<()> {
     let original_profile = "set -gx EXISTING 1\n";
     write_fixture(&profile_path, original_profile)?;
     seed_online_setup_manifest(&fixture)?;
-    fixture.environment.set_helper_missing();
-    fixture.environment.set_terminal_surfaces(true, true, 200);
-    *lock(&fixture.environment.prompts) = Some(ScriptedPrompts::new([
+    fixture.set_helper_missing();
+    fixture.set_terminal_surfaces(true, true, 200);
+    *lock(&fixture.prompts) = Some(ScriptedPrompts::new([
         Step::Accept,
         Step::Answer(Answer::Confirmed(false)),
     ]));
@@ -1358,10 +1262,10 @@ fn setup_and_uninstall_on_a_terminal_render_flows() -> anyhow::Result<()> {
     )?;
     // Wide enough that no row wraps, so wrap points never depend on how long
     // this machine's temp path is.
-    *lock(&fixture.environment.terminal_width) = Some(200);
+    *lock(&fixture.terminal_width) = Some(200);
 
     let (setup, _) = fixture.setup(&["setup", "--yes", "--no-color"])?;
-    let uninstall = run_pv(&["uninstall", "--no-color"], &fixture.environment)?;
+    let uninstall = run_pv(&["uninstall", "--no-color"], &fixture)?;
 
     assert_eq!(setup.exit_code, ExitCode::SUCCESS);
     assert_eq!(uninstall.exit_code, ExitCode::SUCCESS);
@@ -1381,10 +1285,10 @@ fn setup_stops_at_a_failed_required_step_on_both_surfaces() -> anyhow::Result<()
     seed_online_setup_manifest(&fixture)?;
     write_fixture(&fixture.system_resolver_path, "nameserver 192.0.2.1\n")?;
 
-    let plain = run_pv(&["setup", "--no-path"], &fixture.environment)?;
-    script_setup_manifest(&fixture)?;
-    *lock(&fixture.environment.terminal_width) = Some(200);
-    let decorated = run_pv(&["setup", "--no-path", "--no-color"], &fixture.environment)?;
+    let plain = run_pv(&["setup", "--no-path"], &fixture)?;
+    script_setup_manifest(&fixture);
+    *lock(&fixture.terminal_width) = Some(200);
+    let decorated = run_pv(&["setup", "--no-path", "--no-color"], &fixture)?;
 
     assert_eq!(plain.exit_code, ExitCode::FAILURE);
     assert_eq!(decorated.exit_code, ExitCode::FAILURE);
@@ -1400,59 +1304,7 @@ fn setup_stops_at_a_failed_required_step_on_both_surfaces() -> anyhow::Result<()
     Ok(())
 }
 
-#[derive(Debug)]
-struct Fixture {
-    paths: PvPaths,
-    daemon_registration_path: camino::Utf8PathBuf,
-    system_resolver_path: camino::Utf8PathBuf,
-    environment: TestEnvironment,
-}
-
 impl Fixture {
-    fn new(root: &Utf8Path) -> Self {
-        Self::new_inner(root, None, TargetPlatform::DarwinArm64)
-    }
-
-    fn new_with_shell(root: &Utf8Path, shell: &str) -> Self {
-        Self::new_inner(
-            root,
-            Some(OsString::from(shell)),
-            TargetPlatform::DarwinArm64,
-        )
-    }
-
-    fn new_inner(
-        root: &Utf8Path,
-        shell: Option<OsString>,
-        target_platform: TargetPlatform,
-    ) -> Self {
-        let home = root.join("home");
-        let current_dir = root.join("work");
-        let current_exe = root.join("bin/pv");
-        let paths = PvPaths::for_home(&home);
-        let daemon_registration_path =
-            root.join("Library/LaunchAgents/com.prvious.pv.daemon.plist");
-        let system_resolver_path = root.join("etc/resolver/test");
-        let environment = TestEnvironment::new(
-            TestEnvironmentPaths {
-                home: &home,
-                current_dir: &current_dir,
-                current_exe: &current_exe,
-                daemon_registration_path: &daemon_registration_path,
-                resolver_path: &system_resolver_path,
-            },
-            shell,
-            target_platform,
-        );
-
-        Self {
-            paths,
-            daemon_registration_path,
-            system_resolver_path,
-            environment,
-        }
-    }
-
     fn setup(&self, args: &[&str]) -> anyhow::Result<(RunOutput, Vec<String>)> {
         self.setup_with_job(args, "stub job completed", || Ok(()))
     }
@@ -1470,7 +1322,7 @@ impl Fixture {
         let result = run_with_daemon_fixture(
             listener,
             2,
-            || run_pv(args, &self.environment),
+            || run_pv(args, self),
             |line| {
                 let request: DaemonRequest = serde_json::from_str(line)?;
                 assert_eq!(request.protocol_version, protocol::PROTOCOL_VERSION);
@@ -1537,7 +1389,7 @@ fn seed_setup_manifest(fixture: &Fixture) -> anyhow::Result<()> {
     state::fs::ensure_layout(&fixture.paths)?;
     state::fs::write_sensitive_file(
         &fixture.paths.downloads().join("manifest.json"),
-        &setup_manifest_json()?,
+        &setup_manifest_json(),
     )?;
     seed_bundled_helper_metadata(fixture)?;
 
@@ -1546,155 +1398,78 @@ fn seed_setup_manifest(fixture: &Fixture) -> anyhow::Result<()> {
 
 fn seed_online_setup_manifest(fixture: &Fixture) -> anyhow::Result<()> {
     seed_setup_manifest(fixture)?;
-    script_setup_manifest(fixture)?;
+    script_setup_manifest(fixture);
 
     Ok(())
 }
 
 fn seed_bundled_helper_metadata(fixture: &Fixture) -> anyhow::Result<()> {
-    let path = Utf8Path::from_path(&fixture.environment.current_exe)
-        .ok_or_else(|| anyhow::anyhow!("test executable path is not UTF-8"))?
-        .with_file_name("pv-helper.json");
+    let path = fixture.current_exe.with_file_name("pv-helper.json");
     write_fixture(
         &path,
         "{\n  \"version\": \"5.0.0\",\n  \"protocol_version\": 5,\n  \"sha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n}\n",
     )
 }
 
-fn script_setup_manifest(fixture: &Fixture) -> anyhow::Result<()> {
-    fixture
-        .environment
-        .script_manifest_text(setup_manifest_json()?);
-
-    Ok(())
+fn script_setup_manifest(fixture: &Fixture) {
+    fixture.client.queue_text(Ok(setup_manifest_json()));
 }
 
-fn setup_manifest_json() -> anyhow::Result<String> {
-    setup_manifest_with_defaults("8.5", "18", "8.8")
+fn setup_manifest_json() -> String {
+    manifest_with_resources(&setup_resources("8.5", "18", "8.8"))
 }
 
-fn setup_manifest_with_defaults(
-    php_default: &str,
-    postgres_default: &str,
-    redis_default: &str,
-) -> anyhow::Result<String> {
-    setup_manifest_json_with_resources([
-        setup_manifest_resource("caddy", "2"),
-        setup_manifest_resource_with_tracks("frankenphp", php_default, &["8.3", "8.4", "8.5"]),
-        setup_manifest_resource_with_tracks("php", php_default, &["8.3", "8.4", "8.5"]),
-        setup_manifest_resource("mysql", "8.4"),
-        setup_manifest_resource("postgres", postgres_default),
-        setup_manifest_resource("redis", redis_default),
-        setup_manifest_resource("mailpit", "1"),
-        setup_manifest_resource("rustfs", "1"),
-        setup_manifest_resource("composer", "2"),
-    ])
-}
-
-fn setup_manifest_json_without(resource_name: &str) -> anyhow::Result<String> {
-    let resources = [
-        setup_manifest_resource("caddy", "2"),
-        setup_manifest_resource_with_tracks("frankenphp", "8.5", &["8.3", "8.4", "8.5"]),
-        setup_manifest_resource_with_tracks("php", "8.5", &["8.3", "8.4", "8.5"]),
-        setup_manifest_resource("mysql", "8.4"),
-        setup_manifest_resource("postgres", "18"),
-        setup_manifest_resource("redis", "8.8"),
-        setup_manifest_resource("mailpit", "1"),
-        setup_manifest_resource("rustfs", "1"),
-        setup_manifest_resource("composer", "2"),
-    ]
-    .into_iter()
-    .filter(|resource| {
-        resource.get("name").and_then(serde_json::Value::as_str) != Some(resource_name)
-    });
-
-    setup_manifest_json_with_resources(resources)
-}
-
-fn setup_manifest_json_with_resources(
-    resources: impl IntoIterator<Item = serde_json::Value>,
-) -> anyhow::Result<String> {
-    Ok(serde_json::to_string(&json!({
-        "schema_version": 1,
-        "minimum_pv_version": "0.1.0",
-        "resources": resources.into_iter().collect::<Vec<_>>(),
-    }))?)
-}
-
-fn setup_manifest_resource(name: &str, track: &str) -> serde_json::Value {
-    setup_manifest_resource_with_tracks(name, track, &[track])
-}
-
-fn setup_manifest_resource_with_tracks(
-    name: &str,
-    default_track: &str,
-    tracks: &[&str],
-) -> serde_json::Value {
-    setup_manifest_resource_with_tracks_and_platforms(
-        name,
-        default_track,
-        tracks,
-        &["darwin-arm64"],
-    )
-}
-
-fn setup_manifest_resource_with_tracks_and_platforms(
-    name: &str,
-    default_track: &str,
-    tracks: &[&str],
-    platforms: &[&str],
-) -> serde_json::Value {
-    json!({
-        "name": name,
-        "default_track": default_track,
-        "tracks": tracks
+fn setup_resources(php: &str, postgres: &str, redis: &str) -> Vec<serde_json::Value> {
+    // FrankenPHP must follow PHP even when its own default differs. Caddy and Composer stay on 2.
+    let resource = |name: &str, default: &str, tracks: &[&str]| {
+        let tracks = tracks
             .iter()
-            .map(|track| json!({
-                "name": track,
-                "artifacts": platforms
-                    .iter()
-                    .map(|platform| json!({
-                        "artifact_version": format!("{track}.0-pv1"),
-                        "upstream_version": format!("{track}.0"),
-                        "pv_build_revision": "pv1",
-                        "platform": platform,
-                        "url": format!(
-                            "https://artifacts.example.test/{name}-{track}.0-pv1-{platform}.tar.gz"
-                        ),
-                        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                        "size": 12345,
-                        "published_at": "2026-05-26T14:30:00Z"
-                    }))
-                    .collect::<Vec<_>>()
-            }))
-            .collect::<Vec<_>>()
-    })
-}
-
-fn expected_setup_tracks() -> Vec<(&'static str, &'static str, ManagedResourceDesiredState)> {
+            .map(|track| {
+                let version = format!("{track}.0-pv1");
+                let artifact = FixtureArtifact::new(name, &version, "darwin-arm64", name);
+                manifest_track(track, &[&artifact])
+            })
+            .collect();
+        manifest_resource(name, default, tracks)
+    };
+    let php_tracks = &["8.3", "8.4", "8.5"];
     vec![
-        ("caddy", "2", ManagedResourceDesiredState::Installed),
-        ("composer", "2", ManagedResourceDesiredState::Installed),
-        ("frankenphp", "8.5", ManagedResourceDesiredState::Installed),
-        ("mailpit", "1", ManagedResourceDesiredState::Installed),
-        ("mysql", "8.4", ManagedResourceDesiredState::Installed),
-        ("php", "8.5", ManagedResourceDesiredState::Installed),
-        ("postgres", "18", ManagedResourceDesiredState::Installed),
-        ("redis", "8.8", ManagedResourceDesiredState::Installed),
-        ("rustfs", "1", ManagedResourceDesiredState::Installed),
+        resource("caddy", "3", &["2", "3"]),
+        resource("frankenphp", "8.3", php_tracks),
+        resource("php", php, php_tracks),
+        resource("mysql", "8.4", &["8.4"]),
+        resource("postgres", postgres, &[postgres]),
+        resource("redis", redis, &[redis]),
+        resource("mailpit", "1", &["1"]),
+        resource("rustfs", "1", &["1"]),
+        resource("composer", "3", &["2", "3"]),
     ]
 }
 
 fn expected_setup_tracks_except(
-    resource_names: &[&str],
+    excluded: &[&str],
 ) -> Vec<(String, String, ManagedResourceDesiredState)> {
-    expected_setup_tracks()
-        .into_iter()
-        .filter(|(resource_name, _, _)| !resource_names.contains(resource_name))
-        .map(|(resource_name, track, desired_state)| {
-            (resource_name.to_string(), track.to_string(), desired_state)
-        })
-        .collect()
+    [
+        ("caddy", "2"),
+        ("composer", "2"),
+        ("frankenphp", "8.5"),
+        ("mailpit", "1"),
+        ("mysql", "8.4"),
+        ("php", "8.5"),
+        ("postgres", "18"),
+        ("redis", "8.8"),
+        ("rustfs", "1"),
+    ]
+    .into_iter()
+    .filter(|(name, _)| !excluded.contains(name))
+    .map(|(name, track)| {
+        (
+            name.to_owned(),
+            track.to_owned(),
+            ManagedResourceDesiredState::Installed,
+        )
+    })
+    .collect()
 }
 
 fn observed_setup_tracks(
@@ -1702,14 +1477,8 @@ fn observed_setup_tracks(
 ) -> anyhow::Result<Vec<(String, String, ManagedResourceDesiredState)>> {
     Ok(Database::open(paths)?
         .managed_resource_tracks()?
-        .iter()
-        .map(|track| {
-            (
-                track.resource_name.as_str().to_string(),
-                track.track.as_str().to_string(),
-                track.desired_state,
-            )
-        })
+        .into_iter()
+        .map(|track| (track.resource_name, track.track, track.desired_state))
         .collect())
 }
 
@@ -1751,14 +1520,6 @@ fn shell_profile_backups(profile_path: &Utf8Path) -> anyhow::Result<Vec<String>>
     backups.sort();
 
     Ok(backups)
-}
-
-fn file_mode(path: &Utf8Path) -> anyhow::Result<u32> {
-    Ok(fs_err::metadata(path)?.permissions().mode() & 0o777)
-}
-
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', r#"'\''"#))
 }
 
 fn with_normalized_tempdir(tempdir: &Utf8Path, assertion: impl FnOnce()) {

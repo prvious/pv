@@ -19,7 +19,7 @@ use state::{PvPaths, StateError};
 
 use super::{pv_paths, with_resource_http_client};
 use crate::args::UpdateArgs;
-use crate::environment::{Environment, app_update_manifest_url};
+use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError};
 use crate::helper_release::{HelperReleaseMetadata, metadata_path as helper_metadata_path};
 use crate::output::{Mark, Output, Streams};
@@ -129,7 +129,7 @@ fn reexec_managed_resource_update(
         args.push("--no-color".to_string());
     }
     environment
-        .exec(active_pv_binary.as_std_path(), &args)
+        .exec(active_pv_binary.as_std_path(), &args, &[])
         .map_err(|error| CliError::ManagedResourceUpdateContinuationFailed {
             message: error.to_string(),
         })
@@ -219,7 +219,7 @@ fn normalize_daemon_registration(
 
 fn app_platform(environment: &impl Environment) -> Result<TargetPlatform, AppUpdateManifestError> {
     environment
-        .resolve_target_platform()
+        .target_platform()
         .map_err(|_| AppUpdateManifestError::UnsupportedCurrentPlatform)
 }
 
@@ -227,8 +227,8 @@ fn fetch_app_update_manifest(
     environment: &impl Environment,
     stderr: &mut Output<'_>,
 ) -> Result<AppUpdateManifest, ExecuteError> {
-    let url = app_update_manifest_url(environment);
-    let json = with_resource_http_client(environment, |client| client.get_text(&url))?;
+    let url = app_update::default_app_update_manifest_url();
+    let json = with_resource_http_client(environment, |client| client.get_text(url))?;
 
     let manifest = AppUpdateManifest::parse(&json)?;
     for warning in manifest.warnings() {

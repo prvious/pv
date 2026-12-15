@@ -468,7 +468,7 @@ async fn php_use_refreshes_other_project_cli_overlay_after_track_upgrade() -> an
                 &project_record.path,
                 ScriptedClient::default().with_text(&manifest),
             );
-            environment.target_platform = Some(target);
+            environment.target_platform = target;
             run_pv(&["php:use", "8.4"], &environment)
         })
         .await??;
@@ -583,9 +583,16 @@ fn php_use_install_failure_leaves_project_config_and_state_unchanged() -> anyhow
     write_fixture(&project.join("pv.yml"), original_config)?;
     let project_record = register_project(&home, &project, "acme.test")?;
     select_project_php_track(&home, &project_record, "8.3")?;
-    let environment = TestEnvironment::new(&home, &project_record.path, ScriptedClient::default());
+    let client = ScriptedClient::default();
+    let environment = TestEnvironment::new(&home, &project_record.path, client.clone()).with_var(
+        resources::ARTIFACT_MANIFEST_URL_BUILD_ENV,
+        "https://runtime.example.test/manifest.json",
+    );
 
-    let output = run_pv(&["php:use", "8.4"], &environment)?;
+    let mut output = run_pv(&["php:use", "8.4"], &environment)?;
+    let url = resources::default_artifact_manifest_url();
+    assert_eq!(client.text_requests(), [url]);
+    output.stderr = output.stderr.replace(url, "<artifact-manifest>");
     let config_after = fs_err::read_to_string(project.join("pv.yml"))?;
     let database = Database::open(&PvPaths::for_home(&home))?;
     let project_after = project_record_for_snapshot(&database, &project_record.id)?;

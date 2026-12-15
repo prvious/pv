@@ -61,6 +61,8 @@ pub use process::{
     inspect_process_identity, inspect_process_start_identity, process_group_has_live_members,
     process_is_zombie,
 };
+#[cfg(target_os = "macos")]
+pub use resolver::inspect_resolver_file;
 pub use resolver::{
     DNS_LISTEN_ADDRESS, ResolverConfig, ResolverFileState, SYSTEM_RESOLVER_TEST_PATH,
     apply_system_resolver, inspect_system_resolver, remove_system_resolver,

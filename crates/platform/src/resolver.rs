@@ -126,7 +126,10 @@ pub fn remove_system_resolver() -> Result<(), PlatformError> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn inspect_resolver_file(path: &Utf8Path, expected: Option<&ResolverConfig>) -> ResolverFileState {
+pub fn inspect_resolver_file(
+    path: &Utf8Path,
+    expected: Option<&ResolverConfig>,
+) -> ResolverFileState {
     let path = path.to_path_buf();
     let content = match state::fs::read_optional_to_string(&path) {
         Ok(Some(content)) => content,

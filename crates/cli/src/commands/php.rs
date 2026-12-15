@@ -335,7 +335,7 @@ pub(crate) fn shim_with_args_and_env(
     // Admission covers initialization, not the lifetime of the PHP command.
     drop(runtime_lifecycle_lock);
     environment
-        .exec_with_env(executable.as_std_path(), &args, &env)
+        .exec(executable.as_std_path(), &args, &env)
         .map_err(ExecuteError::from)
 }
 
