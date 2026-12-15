@@ -5,7 +5,7 @@ use crate::{ResourcesError, Result};
 
 const DOWNLOAD_BUFFER_SIZE: usize = 8192;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const MANIFEST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+const RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 const MANIFEST_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 const ARTIFACT_BODY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
@@ -34,14 +34,6 @@ pub struct UreqResourceHttpClient {
     download_agent: ureq::Agent,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ResourceHttpTimeouts {
-    resolve: Option<Duration>,
-    connect: Option<Duration>,
-    recv_response: Option<Duration>,
-    recv_body: Option<Duration>,
-}
-
 impl Default for UreqResourceHttpClient {
     fn default() -> Self {
         Self::new()
@@ -50,54 +42,19 @@ impl Default for UreqResourceHttpClient {
 
 impl UreqResourceHttpClient {
     pub fn new() -> Self {
-        Self::with_timeouts(
-            ResourceHttpTimeouts::manifest(),
-            ResourceHttpTimeouts::artifact(),
-        )
-    }
-
-    fn with_timeouts(
-        text_timeouts: ResourceHttpTimeouts,
-        download_timeouts: ResourceHttpTimeouts,
-    ) -> Self {
         Self {
-            text_agent: agent_with_timeouts(text_timeouts),
-            download_agent: agent_with_timeouts(download_timeouts),
-        }
-    }
-
-    #[cfg(test)]
-    fn with_timeouts_for_test(timeouts: ResourceHttpTimeouts) -> Self {
-        Self::with_timeouts(timeouts, timeouts)
-    }
-}
-
-impl ResourceHttpTimeouts {
-    fn manifest() -> Self {
-        Self {
-            resolve: Some(CONNECT_TIMEOUT),
-            connect: Some(CONNECT_TIMEOUT),
-            recv_response: Some(MANIFEST_RESPONSE_TIMEOUT),
-            recv_body: Some(MANIFEST_BODY_TIMEOUT),
-        }
-    }
-
-    fn artifact() -> Self {
-        Self {
-            resolve: Some(CONNECT_TIMEOUT),
-            connect: Some(CONNECT_TIMEOUT),
-            recv_response: Some(MANIFEST_RESPONSE_TIMEOUT),
-            recv_body: Some(ARTIFACT_BODY_TIMEOUT),
+            text_agent: agent(RESPONSE_HEADER_TIMEOUT, MANIFEST_BODY_TIMEOUT),
+            download_agent: agent(RESPONSE_HEADER_TIMEOUT, ARTIFACT_BODY_TIMEOUT),
         }
     }
 }
 
-fn agent_with_timeouts(timeouts: ResourceHttpTimeouts) -> ureq::Agent {
+fn agent(headers: Duration, body: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
-        .timeout_resolve(timeouts.resolve)
-        .timeout_connect(timeouts.connect)
-        .timeout_recv_response(timeouts.recv_response)
-        .timeout_recv_body(timeouts.recv_body)
+        .timeout_resolve(Some(CONNECT_TIMEOUT))
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_recv_response(Some(headers))
+        .timeout_recv_body(Some(body))
         .build()
         .into()
 }
@@ -170,53 +127,27 @@ mod tests {
 
     use anyhow::Result;
 
-    use super::{ResourceHttpTimeouts, UreqResourceHttpClient};
+    use super::{MANIFEST_BODY_TIMEOUT, UreqResourceHttpClient, agent};
     use crate::{ResourceHttpClient, ResourcesError};
 
     #[test]
     fn ureq_client_times_out_when_response_headers_stall() -> Result<()> {
-        let client = UreqResourceHttpClient::with_timeouts_for_test(ResourceHttpTimeouts {
-            resolve: Some(Duration::from_millis(40)),
-            connect: Some(Duration::from_millis(40)),
-            recv_response: Some(Duration::from_millis(40)),
-            recv_body: Some(Duration::from_millis(40)),
-        });
-
-        serve_stalled_response(|url| {
-            let result = client.get_text(&url);
-
-            let Err(ResourcesError::HttpRequestFailed { reason, .. }) = result else {
-                return Err(anyhow::anyhow!(
-                    "expected timeout request failure, got {result:?}"
-                ));
-            };
-            assert!(reason.contains("timeout"));
-
-            Ok(())
-        })
-    }
-
-    fn serve_stalled_response(operation: impl FnOnce(String) -> Result<()>) -> Result<()> {
+        // The kernel completes the local handshake. Leave the request queued
+        // until the client times out waiting for response headers.
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
-        let url = format!("http://{}/artifact.tar.gz", listener.local_addr()?);
+        let url = format!("http://{}/manifest.json", listener.local_addr()?);
+        let client = UreqResourceHttpClient {
+            text_agent: agent(Duration::from_millis(40), MANIFEST_BODY_TIMEOUT),
+            ..UreqResourceHttpClient::new()
+        };
 
-        std::thread::scope(|scope| {
-            let server = scope.spawn(move || -> Result<()> {
-                let (mut stream, _address) = listener.accept()?;
-                // Never answers; returns once the client gives up and hangs up.
-                let _drained = std::io::copy(&mut stream, &mut std::io::sink());
-
-                Ok(())
-            });
-
-            let operation_result = operation(url);
-            let server_result = server
-                .join()
-                .map_err(|_panic| anyhow::anyhow!("test HTTP server thread panicked"))?;
-            operation_result?;
-            server_result?;
-
-            Ok(())
-        })
+        let result = client.get_text(&url);
+        listener.set_nonblocking(true)?;
+        let _connection = listener.accept()?;
+        assert!(
+            matches!(&result, Err(ResourcesError::HttpRequestFailed { reason, .. }) if reason.contains("timeout")),
+            "{result:?}"
+        );
+        Ok(())
     }
 }

@@ -13,10 +13,9 @@ use crate::hooks::DaemonHooks;
 use crate::ipc::LocalStream;
 use crate::managed_resources::{
     ManagedResourceUpdateReport, RuntimeCatalog,
-    reconcile_persisted_resource_track_for_projects_with_progress,
-    reconcile_system_resources_with_catalog_and_progress, require_resource_restart_eligible,
-    restart_running_resource, stop_undemanded_system_resource_runtimes,
-    verify_system_resource_installations,
+    reconcile_persisted_resource_track_for_projects_with_progress, reconcile_system_resources,
+    require_resource_restart_eligible, restart_running_resource,
+    stop_undemanded_system_resource_runtimes, verify_system_resource_installations,
 };
 use crate::project_env::{
     ProjectApplyStage, ProjectDemand, ProjectEnvReconciliationSummary, check_applied_dependencies,
@@ -2541,7 +2540,7 @@ async fn reconcile_system_resources_with_runtime_catalog_and_progress(
     progress: DaemonDownloadProgress,
 ) -> Result<(), DaemonError> {
     let mut database = Database::open(paths)?;
-    reconcile_system_resources_with_catalog_and_progress(
+    reconcile_system_resources(
         paths,
         &mut database,
         runtime_catalog,

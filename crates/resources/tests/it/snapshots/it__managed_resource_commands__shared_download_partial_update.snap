@@ -1,0 +1,85 @@
+---
+source: crates/resources/tests/it/managed_resource_commands.rs
+expression: "(&source, &update, download_client.byte_request_count(), commands.list(None)?)"
+---
+(
+    UpdateFailures {
+        failures: [
+            ManagedResourceUpdateFailure {
+                label: "redis 7.2",
+                error: Resources(
+                    ArtifactChecksumMismatch {
+                        url: "https://artifacts.example.test/redis-7.2.6-pv1-darwin-arm64.tar.gz",
+                        expected: "3b745f816b33cd40399d27375e85dcd47d5a955f40482d1e4a26ac2265a4ecd3",
+                        actual: "f53865326ff38711178a1f6697b0889e5759aa76f0a0025c8a506c61c4900001",
+                    },
+                ),
+            },
+            ManagedResourceUpdateFailure {
+                label: "redis 8.0",
+                error: Resources(
+                    ArtifactChecksumMismatch {
+                        url: "https://artifacts.example.test/redis-7.2.6-pv1-darwin-arm64.tar.gz",
+                        expected: "3b745f816b33cd40399d27375e85dcd47d5a955f40482d1e4a26ac2265a4ecd3",
+                        actual: "f53865326ff38711178a1f6697b0889e5759aa76f0a0025c8a506c61c4900001",
+                    },
+                ),
+            },
+        ],
+    },
+    ManagedResourceUpdate {
+        installs: [
+            ManagedResourceInstall {
+                manifest_source: Latest,
+                revoked_latest: None,
+                downloaded_from_cache: false,
+                download_path: None,
+                artifact_install: ArtifactInstall {
+                    resource_name: ResourceName("mailpit"),
+                    track: TrackName("1.0"),
+                    artifact_version: ArtifactVersion("1.0.1-pv1"),
+                    release_path: "<tempdir>/home/.pv/resources/mailpit/1.0/releases/1.0.1-pv1",
+                    track_dir: "<tempdir>/home/.pv/resources/mailpit/1.0",
+                    previous_release: Some(
+                        ArtifactVersion("1.0.0-pv1"),
+                    ),
+                    release_existed_before: false,
+                },
+            },
+        ],
+        blocked_tracks: [
+            "rustfs 1.0: blocked (artifact manifest does not include Managed Resource `rustfs`)",
+        ],
+    },
+    2,
+    [
+        ManagedResourceTrack {
+            resource_name: ResourceName("mailpit"),
+            track: TrackName("1.0"),
+            installed_version: ArtifactVersion("1.0.1-pv1"),
+            current_artifact_path: "<tempdir>/home/.pv/resources/mailpit/1.0/releases/1.0.1-pv1",
+            usage_count: 0,
+        },
+        ManagedResourceTrack {
+            resource_name: ResourceName("redis"),
+            track: TrackName("7.2"),
+            installed_version: ArtifactVersion("7.2.5-pv1"),
+            current_artifact_path: "<tempdir>/home/.pv/resources/redis/7.2/releases/7.2.5-pv1",
+            usage_count: 0,
+        },
+        ManagedResourceTrack {
+            resource_name: ResourceName("redis"),
+            track: TrackName("8.0"),
+            installed_version: ArtifactVersion("8.0.1-pv1"),
+            current_artifact_path: "<tempdir>/home/.pv/resources/redis/8.0/releases/8.0.1-pv1",
+            usage_count: 0,
+        },
+        ManagedResourceTrack {
+            resource_name: ResourceName("rustfs"),
+            track: TrackName("1.0"),
+            installed_version: ArtifactVersion("1.0.0-pv1"),
+            current_artifact_path: "<tempdir>/home/.pv/resources/rustfs/1.0/releases/1.0.0-pv1",
+            usage_count: 0,
+        },
+    ],
+)

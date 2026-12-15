@@ -1552,7 +1552,7 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
         let mut database = Database::open(&paths)?;
         database.unlink_project(&project.id)?;
 
-        super::reconcile_system_resources_with_catalog_and_progress(
+        super::reconcile_system_resources(
             &paths,
             &mut database,
             &catalog,
@@ -1569,7 +1569,7 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
             "discovered demand should preserve the running runtime"
         );
 
-        super::reconcile_system_resources_with_catalog(&paths, &mut database, &catalog).await?;
+        reconcile_system_resources(&paths, &mut database, &catalog).await?;
 
         (
             database.managed_resource_track("mailpit", FAKE_MAILPIT_TRACK)?,
@@ -1613,7 +1613,7 @@ async fn system_reconciliation_installs_desired_setup_defaults_without_starting_
     record_desired_setup_tracks(&mut database, &setup_default_tracks)?;
     let catalog = offline_catalog()?;
 
-    super::reconcile_system_resources_with_catalog(&paths, &mut database, &catalog).await?;
+    reconcile_system_resources(&paths, &mut database, &catalog).await?;
 
     for fixture in SETUP_DEFAULTS {
         assert_default_install(&database, fixture.key(), Some(fixture.artifact_version))?;
@@ -1632,8 +1632,7 @@ fn system_setup_default_downloads_are_parallel_and_bounded_at_four() -> Result<(
     let mut database = Database::open(&paths)?;
     record_desired_setup_tracks(&mut database, &SETUP_DEFAULTS.map(SetupDefault::key))?;
     let catalog = RuntimeCatalog::production()?;
-    let installs = super::missing_desired_resource_installs(&database, &catalog)?;
-    let install_options = catalog.install_options.clone();
+    let installs = super::missing_desired_resource_installs(&database, &catalog, &BTreeSet::new())?;
     drop(database);
 
     let (started, downloads) = mpsc::channel();
@@ -1644,12 +1643,11 @@ fn system_setup_default_downloads_are_parallel_and_bounded_at_four() -> Result<(
         started,
     });
     let http_client = client.clone();
-    let install_paths = paths.clone();
+    let commands = catalog.commands(paths.clone());
     let install_thread = std::thread::spawn(move || {
         super::install_missing_desired_resource_tracks_blocking(
-            install_paths,
-            install_options,
-            http_client,
+            commands,
+            http_client.as_ref(),
             installs,
             crate::jobs::DaemonDownloadProgress::default(),
         )
@@ -1710,18 +1708,16 @@ fn setup_default_download_failures_follow_original_plan_order() -> Result<()> {
     record_desired_setup_tracks(&mut database, &fixtures.map(SetupDefault::key))?;
     let mut catalog = RuntimeCatalog::production()?;
     catalog.install_options.manifest_url = TEST_ARTIFACT_MANIFEST_URL.to_owned();
-    let installs = super::missing_desired_resource_installs(&database, &catalog)?;
+    let installs = super::missing_desired_resource_installs(&database, &catalog, &BTreeSet::new())?;
     drop(database);
     let mut client = ScriptedClient::default().with_text(&manifest);
     for _ in &fixtures {
         client = client.with_download_status(404);
     }
-    let client = Arc::new(client);
     let progress = DaemonDownloadProgress::default();
     let result = super::install_missing_desired_resource_tracks_blocking(
-        paths.clone(),
-        catalog.install_options.clone(),
-        client,
+        catalog.commands(paths.clone()),
+        &client,
         installs,
         progress.clone(),
     );
@@ -1761,14 +1757,12 @@ fn failure_only_setup_plan_does_not_fetch_manifest() -> Result<()> {
     let mut database = Database::open(&paths)?;
     record_desired_setup_tracks(&mut database, &[("unsupported", "1")])?;
     let catalog = RuntimeCatalog::production()?;
-    let installs = super::missing_desired_resource_installs(&database, &catalog)?;
+    let installs = super::missing_desired_resource_installs(&database, &catalog, &BTreeSet::new())?;
     drop(database);
-    let client = Arc::new(ScriptedClient::default());
-
+    let client = ScriptedClient::default();
     let result = super::install_missing_desired_resource_tracks_blocking(
-        paths,
-        catalog.install_options,
-        client.clone(),
+        catalog.commands(paths),
+        &client,
         installs,
         crate::jobs::DaemonDownloadProgress::default(),
     );
@@ -1789,12 +1783,11 @@ fn manifest_failure_does_not_hide_existing_setup_plan_failure() -> Result<()> {
     let mut database = Database::open(&paths)?;
     record_desired_setup_tracks(&mut database, &[("unsupported", "1"), DEFAULT_REDIS.key()])?;
     let catalog = RuntimeCatalog::production()?;
-    let installs = super::missing_desired_resource_installs(&database, &catalog)?;
+    let installs = super::missing_desired_resource_installs(&database, &catalog, &BTreeSet::new())?;
     drop(database);
     let result = super::install_missing_desired_resource_tracks_blocking(
-        paths,
-        catalog.install_options,
-        Arc::new(ScriptedClient::default()),
+        catalog.commands(paths),
+        &ScriptedClient::default(),
         installs,
         crate::jobs::DaemonDownloadProgress::default(),
     );
@@ -1828,7 +1821,7 @@ async fn system_reconciliation_upserts_and_installs_caddy_for_existing_state() -
     let mut database = Database::open(&paths)?;
     let catalog = offline_catalog()?;
 
-    super::reconcile_system_resources_with_catalog(&paths, &mut database, &catalog).await?;
+    reconcile_system_resources(&paths, &mut database, &catalog).await?;
 
     assert_default_install(
         &database,
@@ -1909,8 +1902,7 @@ async fn system_reconciliation_rejects_incomplete_php_default_pair_without_parti
     record_desired_setup_tracks(&mut database, &pair)?;
     let catalog = offline_catalog()?;
 
-    let result =
-        super::reconcile_system_resources_with_catalog(&paths, &mut database, &catalog).await;
+    let result = reconcile_system_resources(&paths, &mut database, &catalog).await;
     let Err(DaemonError::ManagedResourceCommand(ManagedResourceCommandError::Resources(
         ResourcesError::ResourceNotInManifest { resource },
     ))) = result
@@ -1997,8 +1989,7 @@ async fn system_reconciliation_continues_independent_setup_defaults_after_failur
     record_desired_setup_tracks(&mut database, &tracks)?;
     let catalog = offline_catalog()?;
 
-    let result =
-        super::reconcile_system_resources_with_catalog(&paths, &mut database, &catalog).await;
+    let result = reconcile_system_resources(&paths, &mut database, &catalog).await;
     let Err(DaemonError::ManagedResourceDefaultInstallFailures { failures }) = result else {
         bail!("expected multiple setup default install failures to be aggregated");
     };
@@ -2792,7 +2783,7 @@ async fn system_reconciliation_preserves_removed_demanded_tracks() -> Result<()>
             RuntimeCatalog::without_adapters()?.with_adapter(super::MailpitRuntimeAdapter);
         let demands = BTreeSet::from([ResourceTrack::new(demanded_resource, "1.0")]);
 
-        let result = super::reconcile_system_resources_with_catalog_and_progress(
+        let result = super::reconcile_system_resources(
             &paths,
             &mut database,
             &catalog,
@@ -3515,6 +3506,21 @@ fn required_env_value(env: &BTreeMap<String, String>, key: &str) -> Result<Strin
 
 fn seed_fake_mailpit_artifact(paths: &PvPaths, track: &str) -> Result<[u16; 2]> {
     seed_fake_mailpit_artifact_with(paths, track, Persona::Mailpit, FakeSettings::default())
+}
+
+async fn reconcile_system_resources(
+    paths: &PvPaths,
+    database: &mut Database,
+    catalog: &RuntimeCatalog,
+) -> Result<(), DaemonError> {
+    super::reconcile_system_resources(
+        paths,
+        database,
+        catalog,
+        &BTreeSet::new(),
+        DaemonDownloadProgress::default(),
+    )
+    .await
 }
 
 fn record_desired_setup_tracks(database: &mut Database, tracks: &[(&str, &str)]) -> Result<()> {

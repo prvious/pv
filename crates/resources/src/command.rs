@@ -110,8 +110,7 @@ pub struct ManagedResourceUpdate {
     pub blocked_tracks: Vec<String>,
 }
 
-#[derive(Clone)]
-enum PrefetchedUpdate<'adapter> {
+pub enum ResolvedInstall<'adapter> {
     PhpPair {
         php: ManagedResourceInstallArtifact,
         frankenphp: Box<ManagedResourceInstallArtifact>,
@@ -122,7 +121,15 @@ enum PrefetchedUpdate<'adapter> {
     },
 }
 
-impl PrefetchedUpdate<'_> {
+impl ResolvedInstall<'_> {
+    fn artifacts(&self) -> impl Iterator<Item = &ManagedResourceInstallArtifact> {
+        let (first, second) = match self {
+            Self::PhpPair { php, frankenphp } => (php, Some(frankenphp.as_ref())),
+            Self::Artifact { resolved, .. } => (resolved, None),
+        };
+        std::iter::once(first).chain(second)
+    }
+
     fn label(&self) -> String {
         match self {
             Self::PhpPair { php, .. } => format!("php/frankenphp {}", php.artifact().track()),
@@ -137,8 +144,8 @@ impl PrefetchedUpdate<'_> {
 
 #[derive(Debug)]
 pub struct ManagedResourceUpdateFailure {
-    label: String,
-    error: Box<ManagedResourceCommandError>,
+    pub label: String,
+    pub error: Box<ManagedResourceCommandError>,
 }
 
 impl ManagedResourceUpdateFailure {
@@ -148,17 +155,14 @@ impl ManagedResourceUpdateFailure {
             error: Box::new(error),
         }
     }
-
-    pub fn label(&self) -> &str {
-        &self.label
-    }
-
-    pub fn error(&self) -> &ManagedResourceCommandError {
-        &self.error
-    }
 }
 
 type ArtifactDownloadKey = (String, String, String);
+
+pub struct InstallBatch<'commands> {
+    commands: &'commands ManagedResourceCommands,
+    downloads: BTreeMap<ArtifactDownloadKey, crate::Result<ArtifactDownload>>,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManagedResourceUpdateCheck {
@@ -842,6 +846,29 @@ impl ManagedResourceCommands {
         self.update_tracks(&composer, installed, client, progress)
     }
 
+    pub fn prefetch_installs<'a>(
+        &self,
+        plan: impl IntoIterator<Item = &'a ResolvedInstall<'a>>,
+        client: &(impl ResourceHttpClient + Sync + ?Sized),
+        progress: &(impl DownloadProgress + Sync),
+    ) -> InstallBatch<'_> {
+        let mut artifacts = BTreeMap::new();
+        for resolved in plan.into_iter().flat_map(ResolvedInstall::artifacts) {
+            if resolved.download_required() {
+                artifacts
+                    .entry(resolved.download_key())
+                    .or_insert_with(|| resolved.artifact.clone());
+            }
+        }
+        let (keys, artifacts): (Vec<_>, Vec<_>) = artifacts.into_iter().unzip();
+        let downloads = ArtifactDownloader::new(self.paths.downloads())
+            .download_many_with_progress(&artifacts, client, progress);
+        InstallBatch {
+            commands: self,
+            downloads: keys.into_iter().zip(downloads).collect(),
+        }
+    }
+
     pub fn update_all_installed(
         &self,
         resource_adapters: &[&dyn ResourceAdapter],
@@ -849,7 +876,9 @@ impl ManagedResourceCommands {
         client: &(impl ResourceHttpClient + Sync + ?Sized),
         progress: &(impl DownloadProgress + Sync),
     ) -> ManagedResourceCommandResult<ManagedResourceUpdate> {
-        validate_resource_adapters(resource_adapters)?;
+        for adapter in resource_adapters {
+            registry::resolve_canonical(adapter.resource_name().as_str())?;
+        }
         let manifest = refresh.manifest();
         let installed_tracks = self.list(None)?;
         let mut plan = Vec::new();
@@ -857,37 +886,31 @@ impl ManagedResourceCommands {
         let mut planning_error = None;
         let php = php_adapter()?;
         let frankenphp = frankenphp_adapter()?;
-        let mut php_tracks = BTreeSet::new();
-        collect_installed_tracks(&installed_tracks, php.resource_name(), &mut php_tracks);
-        collect_installed_tracks(
-            &installed_tracks,
-            frankenphp.resource_name(),
-            &mut php_tracks,
-        );
+        let mut pairs = BTreeMap::new();
+        for installed in &installed_tracks {
+            let member = match installed.resource_name().as_str() {
+                "php" => 0,
+                "frankenphp" => 1,
+                _ => continue,
+            };
+            pairs.entry(installed.track()).or_insert([None; 2])[member] = Some(installed);
+        }
 
-        let php_updates = php_tracks.into_iter().map(|track| {
+        let php_updates = pairs.into_iter().map(|(track, pair)| {
             let label = format!("php/frankenphp {track}");
             let result = (|| {
-                let php_installed =
-                    find_installed_track(&installed_tracks, php.resource_name(), &track);
-                let frankenphp_installed =
-                    find_installed_track(&installed_tracks, frankenphp.resource_name(), &track);
-                for installed in [php_installed, frankenphp_installed].into_iter().flatten() {
+                for installed in pair.into_iter().flatten() {
                     self.validate_installed_track(installed)?;
                 }
                 let (php_selection, frankenphp_selection) =
-                    manifest.select_php_pair(&track, self.target_platform)?;
-                let php_needs_update = self.selected_artifact_needs_update(
-                    php_selection.artifact(),
-                    php_installed,
-                    manifest,
-                )?;
-                let frankenphp_needs_update = self.selected_artifact_needs_update(
-                    frankenphp_selection.artifact(),
-                    frankenphp_installed,
-                    manifest,
-                )?;
-                if !php_needs_update && !frankenphp_needs_update {
+                    manifest.select_php_pair(track, self.target_platform)?;
+                let selections = [php_selection.artifact(), frankenphp_selection.artifact()];
+                let mut needs_update = false;
+                for (artifact, installed) in selections.into_iter().zip(pair) {
+                    needs_update |=
+                        self.selected_artifact_needs_update(artifact, installed, manifest)?;
+                }
+                if !needs_update {
                     return Ok(None);
                 }
                 let php = self.resolve_selected_artifact(&php, php_selection, refresh.source())?;
@@ -897,7 +920,7 @@ impl ManagedResourceCommands {
                     refresh.source(),
                 )?;
 
-                Ok(Some(PrefetchedUpdate::PhpPair {
+                Ok(Some(ResolvedInstall::PhpPair {
                     php,
                     frankenphp: Box::new(frankenphp),
                 }))
@@ -925,13 +948,21 @@ impl ManagedResourceCommands {
                 let label = format!("{} {track}", adapter.resource_name());
                 let result = (|| {
                     self.validate_installed_track(installed)?;
-                    if !self.track_needs_update(adapter, track, Some(installed), manifest)? {
+                    let selection = manifest.select_latest(
+                        adapter.resource_name(),
+                        track,
+                        self.target_platform,
+                    )?;
+                    if !self.selected_artifact_needs_update(
+                        selection.artifact(),
+                        Some(installed),
+                        manifest,
+                    )? {
                         return Ok(None);
                     }
                     let resolved =
-                        self.resolve_install_artifact(adapter, track.clone(), refresh)?;
-
-                    Ok(Some(PrefetchedUpdate::Artifact { adapter, resolved }))
+                        self.resolve_selected_artifact(adapter, selection, refresh.source())?;
+                    Ok(Some(ResolvedInstall::Artifact { adapter, resolved }))
                 })();
 
                 (label, result)
@@ -956,72 +987,21 @@ impl ManagedResourceCommands {
             }
         }
 
-        let artifacts = unique_prefetched_update_artifacts(&plan);
-        let artifact_values = artifacts.values().cloned().collect::<Vec<_>>();
-        let download_results = ArtifactDownloader::new(self.paths.downloads())
-            .download_many_with_progress(&artifact_values, client, progress);
-        let downloads = artifacts
-            .into_keys()
-            .zip(download_results)
-            .collect::<BTreeMap<_, _>>();
-        for index in 0..plan.len() {
-            let current_download_failures = prefetched_update_failures(&downloads, &plan[index]);
-            if !current_download_failures.is_empty() {
-                let download_failures = current_download_failures
-                    .into_iter()
-                    .chain(
-                        plan[index + 1..]
-                            .iter()
-                            .flat_map(|update| prefetched_update_failures(&downloads, update)),
-                    )
-                    .chain(planning_error.take())
-                    .collect();
-                return Err(partial_update_error(
-                    combined_update_error(download_failures),
-                    update,
-                ));
-            }
-            let planned = plan[index].clone();
-            let update_label = planned.label();
-            let result = match planned {
-                PrefetchedUpdate::PhpPair { php, frankenphp } => {
-                    match (
-                        prefetched_update_download(&downloads, &php),
-                        prefetched_update_download(&downloads, &frankenphp),
-                    ) {
-                        (Ok(php_download), Ok(frankenphp_download)) => self
-                            .install_resolved_php_pair(
-                                php,
-                                php_download,
-                                *frankenphp,
-                                frankenphp_download,
-                                progress,
-                            )
-                            .map(|pair| vec![pair.php, pair.frankenphp]),
-                        (Err(error), _) | (_, Err(error)) => Err(error),
+        let batch = self.prefetch_installs(&plan, client, progress);
+        let mut remaining = plan.into_iter();
+        while let Some(install) = remaining.next() {
+            match batch.install(install, progress) {
+                Ok(installs) => update.installs.extend(installs),
+                Err(mut failures) => {
+                    // Stop committing at the first error, but report every failed download.
+                    for pending in remaining {
+                        failures.extend(
+                            pending
+                                .artifacts()
+                                .filter_map(|artifact| batch.download(artifact).err()),
+                        );
                     }
-                }
-                PrefetchedUpdate::Artifact { adapter, resolved } => {
-                    match prefetched_update_download(&downloads, &resolved) {
-                        Ok(download) => self
-                            .install_resolved_artifact(adapter, resolved, download, progress)
-                            .map(|install| vec![install]),
-                        Err(error) => Err(error),
-                    }
-                }
-            };
-            match result {
-                Ok(update_installs) => update.installs.extend(update_installs),
-                Err(error) => {
-                    let failures =
-                        std::iter::once(ManagedResourceUpdateFailure::new(update_label, error))
-                            .chain(
-                                plan[index + 1..].iter().flat_map(|update| {
-                                    prefetched_update_failures(&downloads, update)
-                                }),
-                            )
-                            .chain(planning_error.take())
-                            .collect();
+                    failures.extend(planning_error);
                     return Err(partial_update_error(
                         combined_update_error(failures),
                         update,
@@ -1077,18 +1057,6 @@ impl ManagedResourceCommands {
             None
         };
         Some(blocked_metadata_reason(error, revocation.as_ref()))
-    }
-
-    fn track_needs_update(
-        &self,
-        adapter: &(impl ResourceAdapter + ?Sized),
-        track: &TrackName,
-        installed: Option<&ManagedResourceTrack>,
-        manifest: &ArtifactManifest,
-    ) -> ManagedResourceCommandResult<bool> {
-        let selection =
-            manifest.select_latest(adapter.resource_name(), track, self.target_platform)?;
-        self.selected_artifact_needs_update(selection.artifact(), installed, manifest)
     }
 
     fn selected_artifact_needs_update(
@@ -1360,6 +1328,14 @@ impl ManagedResourceInstall {
 }
 
 impl ManagedResourceInstallArtifact {
+    fn download_key(&self) -> ArtifactDownloadKey {
+        (
+            self.artifact.resource_name().to_string(),
+            self.artifact.artifact_version().to_string(),
+            self.artifact.sha256().as_str().to_owned(),
+        )
+    }
+
     pub fn artifact(&self) -> &ManifestArtifact {
         &self.artifact
     }
@@ -1528,29 +1504,6 @@ fn validate_uninstall_request(
     registry::resolve_canonical(resource_name.as_str())?;
     track.ensure_concrete()?;
     Ok(())
-}
-
-fn collect_installed_tracks(
-    installed_tracks: &[ManagedResourceTrack],
-    resource_name: &ResourceName,
-    tracks: &mut BTreeSet<TrackName>,
-) {
-    for installed in installed_tracks
-        .iter()
-        .filter(|track| track.resource_name() == resource_name)
-    {
-        tracks.insert(installed.track().clone());
-    }
-}
-
-fn find_installed_track<'a>(
-    installed_tracks: &'a [ManagedResourceTrack],
-    resource_name: &ResourceName,
-    track: &TrackName,
-) -> Option<&'a ManagedResourceTrack> {
-    installed_tracks
-        .iter()
-        .find(|installed| installed.resource_name() == resource_name && installed.track() == track)
 }
 
 fn validate_uninstall_eligibility(
@@ -1796,98 +1749,64 @@ fn validate_prefetched_install(
     Ok(())
 }
 
-fn validate_resource_adapters(
-    resource_adapters: &[&dyn ResourceAdapter],
-) -> ManagedResourceCommandResult<()> {
-    for adapter in resource_adapters {
-        registry::resolve_canonical(adapter.resource_name().as_str())?;
-    }
-
-    Ok(())
-}
-
-fn unique_prefetched_update_artifacts(
-    plan: &[PrefetchedUpdate<'_>],
-) -> BTreeMap<ArtifactDownloadKey, ManifestArtifact> {
-    let mut artifacts = BTreeMap::new();
-    for update in plan {
-        match update {
-            PrefetchedUpdate::PhpPair { php, frankenphp } => {
-                insert_required_update_artifact(&mut artifacts, php);
-                insert_required_update_artifact(&mut artifacts, frankenphp);
-            }
-            PrefetchedUpdate::Artifact { resolved, .. } => {
-                insert_required_update_artifact(&mut artifacts, resolved);
-            }
+impl InstallBatch<'_> {
+    fn download(
+        &self,
+        resolved: &ManagedResourceInstallArtifact,
+    ) -> Result<Option<&ArtifactDownload>, ManagedResourceUpdateFailure> {
+        if !resolved.download_required() {
+            return Ok(None);
         }
+        let artifact = resolved.artifact();
+        self.downloads
+            .get(&resolved.download_key())
+            .ok_or_else(|| missing_download(artifact))
+            .and_then(|download| download.as_ref().map_err(Clone::clone))
+            .map(Some)
+            .map_err(|error| {
+                ManagedResourceUpdateFailure::new(
+                    format!("{} {}", artifact.resource_name(), artifact.track()),
+                    error.into(),
+                )
+            })
     }
 
-    artifacts
-}
-
-fn insert_required_update_artifact(
-    artifacts: &mut BTreeMap<ArtifactDownloadKey, ManifestArtifact>,
-    resolved: &ManagedResourceInstallArtifact,
-) {
-    if !resolved.download_required() {
-        return;
-    }
-    artifacts
-        .entry(artifact_download_key(resolved.artifact()))
-        .or_insert_with(|| resolved.artifact().clone());
-}
-
-fn artifact_download_key(artifact: &ManifestArtifact) -> ArtifactDownloadKey {
-    (
-        artifact.resource_name().as_str().to_string(),
-        artifact.artifact_version().as_str().to_string(),
-        artifact.sha256().as_str().to_string(),
-    )
-}
-
-fn prefetched_update_download<'download>(
-    downloads: &'download BTreeMap<ArtifactDownloadKey, crate::Result<ArtifactDownload>>,
-    resolved: &ManagedResourceInstallArtifact,
-) -> ManagedResourceCommandResult<Option<&'download ArtifactDownload>> {
-    if !resolved.download_required() {
-        return Ok(None);
-    }
-    let artifact = resolved.artifact();
-    downloads
-        .get(&artifact_download_key(artifact))
-        .ok_or_else(|| ResourcesError::MissingArtifactDownload {
-            resource: artifact.resource_name().as_str().to_string(),
-            artifact_version: artifact.artifact_version().as_str().to_string(),
-        })?
-        .as_ref()
-        .map(Some)
-        .map_err(|error| error.clone().into())
-}
-
-fn prefetched_update_failures(
-    downloads: &BTreeMap<ArtifactDownloadKey, crate::Result<ArtifactDownload>>,
-    update: &PrefetchedUpdate<'_>,
-) -> Vec<ManagedResourceUpdateFailure> {
-    let mut failures = Vec::new();
-    match update {
-        PrefetchedUpdate::PhpPair { php, frankenphp } => {
-            for (resource_name, resolved) in [("php", php), ("frankenphp", frankenphp)] {
-                if let Err(error) = prefetched_update_download(downloads, resolved) {
-                    failures.push(ManagedResourceUpdateFailure::new(
-                        format!("{resource_name} {}", resolved.artifact().track()),
-                        error,
-                    ));
+    pub fn install(
+        &self,
+        install: ResolvedInstall<'_>,
+        progress: &impl DownloadProgress,
+    ) -> Result<Vec<ManagedResourceInstall>, Vec<ManagedResourceUpdateFailure>> {
+        let label = install.label();
+        let result = match install {
+            ResolvedInstall::PhpPair { php, frankenphp } => {
+                match (self.download(&php), self.download(&frankenphp)) {
+                    (Ok(php_download), Ok(frankenphp_download)) => self
+                        .commands
+                        .install_resolved_php_pair(
+                            php,
+                            php_download,
+                            *frankenphp,
+                            frankenphp_download,
+                            progress,
+                        )
+                        .map(|pair| vec![pair.php, pair.frankenphp]),
+                    (php, frankenphp) => {
+                        return Err([php.err(), frankenphp.err()]
+                            .into_iter()
+                            .flatten()
+                            .collect());
+                    }
                 }
             }
-        }
-        PrefetchedUpdate::Artifact { resolved, .. } => {
-            if let Err(error) = prefetched_update_download(downloads, resolved) {
-                failures.push(ManagedResourceUpdateFailure::new(update.label(), error));
+            ResolvedInstall::Artifact { adapter, resolved } => {
+                let download = self.download(&resolved).map_err(|failure| vec![failure])?;
+                self.commands
+                    .install_resolved_artifact(adapter, resolved, download, progress)
+                    .map(|install| vec![install])
             }
-        }
+        };
+        result.map_err(|error| vec![ManagedResourceUpdateFailure::new(label, error)])
     }
-
-    failures
 }
 
 fn combined_update_error(

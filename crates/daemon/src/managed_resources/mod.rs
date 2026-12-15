@@ -19,12 +19,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::Utf8PathBuf;
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use platform::clock::{self, Deadline, Limit};
 use platform::loopback_tcp_port_available;
 use protocol::ManagedResourceUpdateCheck as ProtocolUpdateCheck;
-use resources::{ManagedResourceCommandError, ManagedResourceCommands, ResourceAdapter, TrackName};
+use resources::{
+    ManagedResourceCommandError, ManagedResourceCommands, ResolvedInstall, ResourceAdapter,
+    TrackName,
+};
 use state::{
     Database, EnvContextValues, JobDiagnosticSubject, ManagedResourceDesiredState,
     ManagedResourceTrackRecord, PendingCleanupRecord, PortOwner, PortRequest, ProjectRecord,
@@ -295,6 +298,16 @@ impl RuntimeCatalog {
         self.adapters.get(resource_name).map(Box::as_ref)
     }
 
+    fn require_adapter(
+        &self,
+        resource_name: &str,
+    ) -> Result<&dyn ManagedResourceRuntimeAdapter, DaemonError> {
+        self.adapter(resource_name)
+            .ok_or_else(|| DaemonError::UnsupportedManagedResourceRuntime {
+                resource: resource_name.to_owned(),
+            })
+    }
+
     /// Whether this catalog contains a runtime adapter for the Managed Resource.
     pub(crate) fn has_adapter(&self, resource_name: &str) -> bool {
         self.adapters.contains_key(resource_name)
@@ -446,16 +459,14 @@ pub(crate) async fn reconcile_persisted_resource_track_for_projects_with_progres
 
     let mut project_failures = BTreeMap::new();
     let result: Result<bool, DaemonError> = async {
-        let installed = if catalog.adapter(resource_name).is_some() {
-            let scoped_track = BTreeSet::from([ResourceTrack::new(
-                resource_name.to_owned(),
-                track.to_owned(),
-            )]);
-            install_missing_resource_tracks(paths, catalog, &scoped_track, progress.clone()).await?
-        } else {
-            false
-        };
         let resource = ResourceTrack::new(resource_name, track);
+        let installed = install_missing_resource_tracks(
+            paths,
+            catalog,
+            &BTreeSet::from([resource.clone()]),
+            progress.clone(),
+        )
+        .await?;
         let mut context = ResourceTrackReconciliationContext {
             catalog,
             supervisor: &supervisor,
@@ -612,11 +623,7 @@ pub(crate) async fn restart_running_resource(
     catalog: &RuntimeCatalog,
     progress: ResourceRestartProgress,
 ) -> Result<JobSuccess, DaemonError> {
-    let adapter = catalog.adapter(resource_name).ok_or_else(|| {
-        DaemonError::UnsupportedManagedResourceRuntime {
-            resource: resource_name.to_owned(),
-        }
-    })?;
+    let adapter = catalog.require_adapter(resource_name)?;
     let mut database = Database::open(paths)?;
     let resource = ResourceTrack::new(resource_name, track);
     let runtime_subject = runtime_subject(&resource);
@@ -770,23 +777,7 @@ fn update_artifact_adapters(
     Ok(artifact_adapters)
 }
 
-#[cfg(test)]
-pub(crate) async fn reconcile_system_resources_with_catalog(
-    paths: &PvPaths,
-    database: &mut Database,
-    catalog: &RuntimeCatalog,
-) -> Result<(), DaemonError> {
-    reconcile_system_resources_with_catalog_and_progress(
-        paths,
-        database,
-        catalog,
-        &BTreeSet::new(),
-        DaemonDownloadProgress::default(),
-    )
-    .await
-}
-
-pub(crate) async fn reconcile_system_resources_with_catalog_and_progress(
+pub(crate) async fn reconcile_system_resources(
     paths: &PvPaths,
     database: &mut Database,
     catalog: &RuntimeCatalog,
@@ -803,16 +794,9 @@ pub(crate) async fn reconcile_system_resources_with_catalog_and_progress(
     stop_undemanded_catalog_runtimes(paths, database, catalog, &supervisor, demanded_tracks)
         .await?;
 
-    let installs =
-        missing_desired_resource_installs_with_demands(database, catalog, demanded_tracks)?;
-    install_missing_desired_resource_tracks(
-        paths,
-        catalog.install_options.clone(),
-        catalog.http_client.clone(),
-        installs,
-        progress,
-    )
-    .await
+    let installs = missing_desired_resource_installs(database, catalog, demanded_tracks)?;
+    install_missing_desired_resource_tracks(paths, catalog, installs, progress).await?;
+    Ok(())
 }
 
 pub(crate) fn verify_system_resource_installations(
@@ -823,8 +807,7 @@ pub(crate) fn verify_system_resource_installations(
 ) -> Result<(), DaemonError> {
     let database = Database::open(paths)?;
     demanded_tracks.insert(ResourceTrack::new("caddy", "2"));
-    let plan =
-        missing_desired_resource_installs_with_demands(&database, catalog, &demanded_tracks)?;
+    let plan = missing_desired_resource_installs(&database, catalog, &demanded_tracks)?;
     if !plan.is_empty() {
         let failures = plan
             .installs
@@ -966,27 +949,25 @@ pub(crate) async fn stop_undemanded_system_resource_runtimes(
 
 async fn install_missing_desired_resource_tracks(
     paths: &PvPaths,
-    install_options: ManagedResourceInstallOptions,
-    http_client: Arc<dyn resources::ResourceHttpClient + Send + Sync>,
+    catalog: &RuntimeCatalog,
     installs: DesiredResourceInstallPlan,
     progress: DaemonDownloadProgress,
-) -> Result<(), DaemonError> {
+) -> Result<bool, DaemonError> {
     if installs.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
-
-    let install_paths = paths.clone();
-
+    let commands = catalog.commands(paths.clone());
+    let client = catalog.http_client.clone();
     tokio::task::spawn_blocking(move || {
         install_missing_desired_resource_tracks_blocking(
-            install_paths,
-            install_options,
-            http_client,
+            commands,
+            client.as_ref(),
             installs,
             progress,
         )
     })
-    .await?
+    .await??;
+    Ok(true)
 }
 
 #[derive(Debug)]
@@ -994,11 +975,9 @@ enum DesiredResourceInstall {
     PhpPair {
         track: String,
     },
-    Composer,
     Runtime {
         adapter: resources::RuntimeArtifactAdapter,
-        resource_name: String,
-        track: String,
+        requested: ResourceTrack,
     },
 }
 
@@ -1038,17 +1017,8 @@ impl DesiredResourceInstallFailure {
 impl DesiredResourceInstall {
     fn label(&self) -> String {
         match self {
-            DesiredResourceInstall::PhpPair { track } => {
-                format!("php/frankenphp {track}")
-            }
-            DesiredResourceInstall::Composer => "composer 2".to_string(),
-            DesiredResourceInstall::Runtime {
-                resource_name,
-                track,
-                ..
-            } => {
-                format!("{resource_name} {track}")
-            }
+            Self::PhpPair { track } => format!("php/frankenphp {track}"),
+            Self::Runtime { requested, .. } => requested.to_string(),
         }
     }
 }
@@ -1062,10 +1032,6 @@ pub(crate) async fn install_missing_resource_tracks(
     tracks: &BTreeSet<ResourceTrack>,
     progress: DaemonDownloadProgress,
 ) -> Result<bool, DaemonError> {
-    if tracks.is_empty() {
-        return Ok(false);
-    }
-
     let tracks = tracks
         .iter()
         .filter(|track| catalog.has_adapter(track.resource_name.as_str()))
@@ -1075,64 +1041,38 @@ pub(crate) async fn install_missing_resource_tracks(
         return Ok(false);
     }
 
-    let installs = {
-        let database = Database::open(paths)?;
-
-        missing_resource_installs(&database, catalog, &tracks)?
-    };
-    if installs.is_empty() {
-        return Ok(false);
-    }
-
-    install_missing_desired_resource_tracks(
-        paths,
-        catalog.install_options.clone(),
-        catalog.http_client.clone(),
-        installs,
-        progress,
-    )
-    .await?;
-
-    Ok(true)
+    let records = Database::open(paths)?.managed_resource_tracks()?;
+    let installs = missing_resource_installs(&records, catalog, &tracks)?;
+    install_missing_desired_resource_tracks(paths, catalog, installs, progress).await
 }
 
-#[cfg(test)]
 fn missing_desired_resource_installs(
     database: &Database,
     catalog: &RuntimeCatalog,
-) -> Result<DesiredResourceInstallPlan, DaemonError> {
-    missing_desired_resource_installs_with_demands(database, catalog, &BTreeSet::new())
-}
-
-fn missing_desired_resource_installs_with_demands(
-    database: &Database,
-    catalog: &RuntimeCatalog,
     demanded_tracks: &BTreeSet<ResourceTrack>,
 ) -> Result<DesiredResourceInstallPlan, DaemonError> {
+    let records = database.managed_resource_tracks()?;
     let mut demanded_tracks = demanded_tracks.clone();
     demanded_tracks.extend(
-        database
-            .managed_resource_tracks()?
-            .into_iter()
+        records
+            .iter()
             .filter(|record| record.desired_state == ManagedResourceDesiredState::Installed)
-            .map(|record| ResourceTrack::new(record.resource_name, record.track)),
+            .map(|record| ResourceTrack::new(&record.resource_name, &record.track)),
     );
-
-    missing_resource_installs(database, catalog, &demanded_tracks)
+    missing_resource_installs(&records, catalog, &demanded_tracks)
 }
 
 fn missing_resource_installs(
-    database: &Database,
+    records: &[ManagedResourceTrackRecord],
     catalog: &RuntimeCatalog,
     demanded_tracks: &BTreeSet<ResourceTrack>,
 ) -> Result<DesiredResourceInstallPlan, DaemonError> {
+    let mut installs = Vec::new();
     let mut php_pair_tracks = BTreeSet::new();
-    let mut caddy_tracks = BTreeSet::new();
-    let mut composer_missing = false;
-    let mut runtime_installs = Vec::new();
+    let mut composer = None;
+    let mut runtimes = Vec::new();
     let mut failures = Vec::new();
 
-    let records = database.managed_resource_tracks()?;
     let installed_tracks = records
         .iter()
         .filter(|record| {
@@ -1141,19 +1081,17 @@ fn missing_resource_installs(
         })
         .map(|record| ResourceTrack::new(record.resource_name.clone(), record.track.clone()))
         .collect::<BTreeSet<_>>();
-    let missing_tracks = demanded_tracks.difference(&installed_tracks).cloned();
-
-    for demanded_track in missing_tracks {
+    for requested in demanded_tracks.difference(&installed_tracks) {
         let ResourceTrack {
             resource_name,
             track,
-        } = demanded_track;
+        } = requested;
+        let php_pair = matches!(resource_name.as_str(), "php" | "frankenphp");
         if let Some(removed) = records.iter().find(|record| {
-            record.track == track
+            record.track == *track
                 && record.desired_state == ManagedResourceDesiredState::Removed
-                && (record.resource_name == resource_name
-                    || (matches!(resource_name.as_str(), "php" | "frankenphp")
-                        && matches!(record.resource_name.as_str(), "php" | "frankenphp")))
+                && (record.resource_name == *resource_name
+                    || (php_pair && matches!(record.resource_name.as_str(), "php" | "frankenphp")))
         }) {
             let label = format!("{} {track}", removed.resource_name);
             if !failures
@@ -1165,109 +1103,63 @@ fn missing_resource_installs(
                     label,
                     DaemonError::ManagedResourceTrackRemoved {
                         resource: removed.resource_name.clone(),
-                        track,
+                        track: track.clone(),
                     },
                 ));
             }
             continue;
         }
+        let runtime = |adapter| DesiredResourceInstall::Runtime {
+            adapter,
+            requested: requested.clone(),
+        };
         match resource_name.as_str() {
-            "caddy" => {
-                caddy_tracks.insert(track);
-            }
+            "caddy" => installs.push(runtime(resources::caddy_adapter()?)),
             "php" | "frankenphp" => {
-                php_pair_tracks.insert(track);
+                php_pair_tracks.insert(track.clone());
             }
-            "composer" => {
-                if track != "2" {
-                    let error = DaemonError::UnexpectedProtocolResponse {
-                        reason: format!(
-                            "Composer setup default expected track `2`, got `{}`",
-                            track
-                        ),
-                    };
-                    failures.push(DesiredResourceInstallFailure::new(
-                        failures.len(),
-                        format!("composer {track}"),
-                        error,
-                    ));
-                    continue;
-                }
-                composer_missing = true;
+            "composer" if track == resources::COMPOSER_TRACK => {
+                composer = Some(runtime(resources::composer_adapter()?));
             }
             _ => {
-                let Some(adapter) = catalog.adapter(&resource_name) else {
-                    let error = DaemonError::UnsupportedManagedResourceRuntime {
-                        resource: resource_name.clone(),
-                    };
-                    failures.push(DesiredResourceInstallFailure::new(
+                let adapter = if resource_name == "composer" {
+                    Err(DaemonError::UnexpectedProtocolResponse {
+                        reason: format!("Composer setup default expected track `2`, got `{track}`"),
+                    })
+                } else {
+                    catalog
+                        .require_adapter(resource_name)
+                        .and_then(|adapter| adapter.artifact_adapter())
+                };
+                match adapter {
+                    Ok(adapter) => runtimes.push(runtime(adapter)),
+                    Err(error) => failures.push(DesiredResourceInstallFailure::new(
                         failures.len(),
-                        format!("{resource_name} {track}"),
+                        requested.to_string(),
                         error,
-                    ));
-                    continue;
-                };
-                let artifact_adapter = match adapter.artifact_adapter() {
-                    Ok(adapter) => adapter,
-                    Err(error) => {
-                        failures.push(DesiredResourceInstallFailure::new(
-                            failures.len(),
-                            format!("{resource_name} {track}"),
-                            error,
-                        ));
-                        continue;
-                    }
-                };
-                runtime_installs.push(DesiredResourceInstall::Runtime {
-                    adapter: artifact_adapter,
-                    resource_name,
-                    track,
-                });
+                    )),
+                }
             }
         }
     }
 
-    let mut installs = Vec::new();
-    if !caddy_tracks.is_empty() {
-        let caddy_adapter = resources::caddy_adapter()?;
-        installs.extend(
-            caddy_tracks
-                .into_iter()
-                .map(|track| DesiredResourceInstall::Runtime {
-                    adapter: caddy_adapter.clone(),
-                    resource_name: "caddy".to_owned(),
-                    track,
-                }),
-        );
-    }
+    // Setup commits Caddy, then PHP pairs in track order, then Composer and the runtimes.
     installs.extend(
         php_pair_tracks
             .into_iter()
-            .map(|track| DesiredResourceInstall::PhpPair { track })
-            .collect::<Vec<_>>(),
+            .map(|track| DesiredResourceInstall::PhpPair { track }),
     );
-    if composer_missing {
-        installs.push(DesiredResourceInstall::Composer);
-    }
-    installs.extend(runtime_installs);
-
+    installs.extend(composer);
+    installs.extend(runtimes);
     Ok(DesiredResourceInstallPlan { installs, failures })
 }
 
 fn install_missing_desired_resource_tracks_blocking(
-    paths: PvPaths,
-    install_options: ManagedResourceInstallOptions,
-    http_client: Arc<dyn resources::ResourceHttpClient + Send + Sync>,
+    commands: ManagedResourceCommands,
+    client: &(dyn resources::ResourceHttpClient + Sync),
     installs: DesiredResourceInstallPlan,
     progress: DaemonDownloadProgress,
 ) -> Result<(), DaemonError> {
-    let downloads_dir = paths.downloads().to_path_buf();
-    let commands = ManagedResourceCommands::new(
-        paths,
-        install_options.manifest_url,
-        install_options.target_platform,
-    );
-    let client = http_client.as_ref();
     let DesiredResourceInstallPlan {
         installs,
         mut failures,
@@ -1298,54 +1190,39 @@ fn install_missing_desired_resource_tracks_blocking(
     };
     let mut resolved_installs = Vec::new();
     let first_install_order = failures.len();
-    for (index, install) in installs.into_iter().enumerate() {
+    for (index, install) in installs.iter().enumerate() {
         let order = first_install_order + index;
         let label = install.label();
         match resolve_desired_resource_install(&commands, &manifest_snapshot, install) {
-            Ok(install) => resolved_installs.push(ResolvedDesiredResourceInstall {
-                order,
-                label,
-                install,
-            }),
+            Ok(install) => resolved_installs.push((order, label, install)),
             Err(error) => {
                 progress.set_install_failure(label.clone(), Some(error.to_string()));
                 failures.push(DesiredResourceInstallFailure::new(order, label, error));
             }
         }
     }
-    let artifacts = unique_resolved_artifacts(&resolved_installs);
-    let downloads = prefetch_artifacts(&downloads_dir, client, artifacts, &progress);
-
-    for resolved in resolved_installs {
-        let download_failures =
-            resolved_download_failures(&downloads, &resolved.install, resolved.label.as_str());
-        if !download_failures.is_empty() {
-            let cause = download_failures
-                .iter()
-                .map(|(label, error)| {
-                    if label == &resolved.label {
-                        error.to_string()
-                    } else {
-                        format!("{label}: {error}")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("; ");
-            progress.set_install_failure(resolved.label.clone(), Some(cause));
-            failures.extend(download_failures.into_iter().map(|(label, error)| {
-                DesiredResourceInstallFailure::new(resolved.order, label, error)
-            }));
-            continue;
-        }
-        if let Err(error) =
-            install_resolved_desired_resource(&commands, &downloads, &progress, &resolved.install)
-        {
-            progress.set_install_failure(resolved.label.clone(), Some(error.to_string()));
-            failures.push(DesiredResourceInstallFailure::new(
-                resolved.order,
-                resolved.label,
-                error,
-            ));
+    let batch = commands.prefetch_installs(
+        resolved_installs.iter().map(|(_, _, install)| install),
+        client,
+        &progress,
+    );
+    for (order, label, install) in resolved_installs {
+        if let Err(errors) = batch.install(install, &progress) {
+            let mut causes = Vec::new();
+            for failure in errors {
+                let error = DaemonError::from(*failure.error);
+                causes.push(if failure.label == label {
+                    error.to_string()
+                } else {
+                    format!("{}: {error}", failure.label)
+                });
+                failures.push(DesiredResourceInstallFailure::new(
+                    order,
+                    failure.label,
+                    error,
+                ));
+            }
+            progress.set_install_failure(label, Some(causes.join("; ")));
         }
     }
     finish_desired_resource_install_failures(failures)
@@ -1367,57 +1244,28 @@ fn finish_desired_resource_install_failures(
     }
 }
 
-#[derive(Debug)]
-struct ResolvedDesiredResourceInstall {
-    order: usize,
-    label: String,
-    install: ResolvedDesiredResourceInstallKind,
-}
-
-#[derive(Debug)]
-enum ResolvedDesiredResourceInstallKind {
-    PhpPair {
-        php: resources::ManagedResourceInstallArtifact,
-        frankenphp: Box<resources::ManagedResourceInstallArtifact>,
-    },
-    Composer {
-        adapter: resources::RuntimeArtifactAdapter,
-        artifact: resources::ManagedResourceInstallArtifact,
-    },
-    Runtime {
-        adapter: resources::RuntimeArtifactAdapter,
-        artifact: resources::ManagedResourceInstallArtifact,
-    },
-}
-
-type ArtifactDownloadKey = (String, String, String);
-
-fn resolve_desired_resource_install(
+fn resolve_desired_resource_install<'a>(
     commands: &ManagedResourceCommands,
     manifest: &resources::ArtifactManifestRefresh,
-    install: DesiredResourceInstall,
-) -> Result<ResolvedDesiredResourceInstallKind, DaemonError> {
+    install: &'a DesiredResourceInstall,
+) -> Result<ResolvedInstall<'a>, DaemonError> {
     match install {
         DesiredResourceInstall::PhpPair { track } => {
             let track = TrackName::new(track)?;
             let (php, frankenphp) = commands.resolve_install_php_pair(&track, manifest)?;
 
-            Ok(ResolvedDesiredResourceInstallKind::PhpPair {
+            Ok(ResolvedInstall::PhpPair {
                 php,
                 frankenphp: Box::new(frankenphp),
             })
         }
-        DesiredResourceInstall::Composer => {
-            let adapter = resources::composer_adapter()?;
-            let artifact =
-                commands.resolve_install_artifact(&adapter, TrackName::new("2")?, manifest)?;
-
-            Ok(ResolvedDesiredResourceInstallKind::Composer { adapter, artifact })
-        }
         DesiredResourceInstall::Runtime {
             adapter,
-            resource_name,
-            track,
+            requested:
+                ResourceTrack {
+                    resource_name,
+                    track,
+                },
         } => {
             if adapter.resource_name().as_str() != resource_name {
                 return Err(DaemonError::UnexpectedProtocolResponse {
@@ -1427,152 +1275,11 @@ fn resolve_desired_resource_install(
                     ),
                 });
             }
-            let artifact =
-                commands.resolve_install_artifact(&adapter, TrackName::new(track)?, manifest)?;
-
-            Ok(ResolvedDesiredResourceInstallKind::Runtime { adapter, artifact })
+            let resolved =
+                commands.resolve_install_artifact(adapter, TrackName::new(track)?, manifest)?;
+            Ok(ResolvedInstall::Artifact { adapter, resolved })
         }
     }
-}
-
-fn unique_resolved_artifacts(
-    installs: &[ResolvedDesiredResourceInstall],
-) -> BTreeMap<ArtifactDownloadKey, resources::ManifestArtifact> {
-    let mut artifacts = BTreeMap::new();
-    for resolved in installs {
-        match &resolved.install {
-            ResolvedDesiredResourceInstallKind::PhpPair { php, frankenphp } => {
-                insert_required_artifact(&mut artifacts, php);
-                insert_required_artifact(&mut artifacts, frankenphp);
-            }
-            ResolvedDesiredResourceInstallKind::Composer { artifact, .. }
-            | ResolvedDesiredResourceInstallKind::Runtime { artifact, .. } => {
-                insert_required_artifact(&mut artifacts, artifact);
-            }
-        }
-    }
-
-    artifacts
-}
-
-fn insert_required_artifact(
-    artifacts: &mut BTreeMap<ArtifactDownloadKey, resources::ManifestArtifact>,
-    resolved: &resources::ManagedResourceInstallArtifact,
-) {
-    if !resolved.download_required() {
-        return;
-    }
-    let artifact = resolved.artifact();
-    artifacts
-        .entry(artifact_download_key(artifact))
-        .or_insert_with(|| artifact.clone());
-}
-
-fn artifact_download_key(artifact: &resources::ManifestArtifact) -> ArtifactDownloadKey {
-    (
-        artifact.resource_name().as_str().to_owned(),
-        artifact.artifact_version().as_str().to_owned(),
-        artifact.sha256().as_str().to_owned(),
-    )
-}
-
-fn prefetch_artifacts(
-    downloads_dir: &Utf8Path,
-    client: &(impl resources::ResourceHttpClient + Sync + ?Sized),
-    artifacts: BTreeMap<ArtifactDownloadKey, resources::ManifestArtifact>,
-    progress: &(impl resources::DownloadProgress + Sync),
-) -> BTreeMap<ArtifactDownloadKey, resources::Result<resources::ArtifactDownload>> {
-    let (keys, artifacts): (Vec<_>, Vec<_>) = artifacts.into_iter().unzip();
-    let downloads = resources::ArtifactDownloader::new(downloads_dir)
-        .download_many_with_progress(&artifacts, client, progress);
-
-    keys.into_iter().zip(downloads).collect()
-}
-
-fn install_resolved_desired_resource(
-    commands: &ManagedResourceCommands,
-    downloads: &BTreeMap<ArtifactDownloadKey, resources::Result<resources::ArtifactDownload>>,
-    progress: &DaemonDownloadProgress,
-    install: &ResolvedDesiredResourceInstallKind,
-) -> Result<(), DaemonError> {
-    match install {
-        ResolvedDesiredResourceInstallKind::PhpPair { php, frankenphp } => {
-            let php_download = prefetched_download(downloads, php)?;
-            let frankenphp_download = prefetched_download(downloads, frankenphp)?;
-            commands.install_resolved_php_pair(
-                php.clone(),
-                php_download,
-                frankenphp.as_ref().clone(),
-                frankenphp_download,
-                progress,
-            )?;
-        }
-        ResolvedDesiredResourceInstallKind::Composer { adapter, artifact } => {
-            let download = prefetched_download(downloads, artifact)?;
-            commands.install_resolved_artifact(adapter, artifact.clone(), download, progress)?;
-        }
-        ResolvedDesiredResourceInstallKind::Runtime { adapter, artifact } => {
-            let download = prefetched_download(downloads, artifact)?;
-            commands.install_resolved_artifact(adapter, artifact.clone(), download, progress)?;
-        }
-    }
-
-    Ok(())
-}
-
-fn prefetched_download<'downloads>(
-    downloads: &'downloads BTreeMap<
-        ArtifactDownloadKey,
-        resources::Result<resources::ArtifactDownload>,
-    >,
-    resolved: &resources::ManagedResourceInstallArtifact,
-) -> Result<Option<&'downloads resources::ArtifactDownload>, DaemonError> {
-    if !resolved.download_required() {
-        return Ok(None);
-    }
-    let artifact = resolved.artifact();
-    let result = downloads
-        .get(&artifact_download_key(artifact))
-        .ok_or_else(|| DaemonError::UnexpectedProtocolResponse {
-            reason: format!(
-                "missing prefetched artifact for {} {}",
-                artifact.resource_name(),
-                artifact.artifact_version()
-            ),
-        })?;
-
-    result
-        .as_ref()
-        .map(Some)
-        .map_err(|error| resources::ManagedResourceCommandError::from(error.clone()).into())
-}
-
-fn resolved_download_failures(
-    downloads: &BTreeMap<ArtifactDownloadKey, resources::Result<resources::ArtifactDownload>>,
-    install: &ResolvedDesiredResourceInstallKind,
-    label: &str,
-) -> Vec<(String, DaemonError)> {
-    let mut failures = Vec::new();
-    match install {
-        ResolvedDesiredResourceInstallKind::PhpPair { php, frankenphp } => {
-            for (resource_name, resolved) in [("php", php), ("frankenphp", frankenphp.as_ref())] {
-                if let Err(error) = prefetched_download(downloads, resolved) {
-                    failures.push((
-                        format!("{resource_name} {}", resolved.artifact().track()),
-                        error,
-                    ));
-                }
-            }
-        }
-        ResolvedDesiredResourceInstallKind::Composer { artifact, .. }
-        | ResolvedDesiredResourceInstallKind::Runtime { artifact, .. } => {
-            if let Err(error) = prefetched_download(downloads, artifact) {
-                failures.push((label.to_owned(), error));
-            }
-        }
-    }
-
-    failures
 }
 
 struct ResourceTrackReconciliationContext<'context> {
@@ -1827,11 +1534,7 @@ async fn finish_resource_track(
             error,
         )
     })?;
-    let Some(adapter) = catalog.adapter(&completed.context.resource_name) else {
-        return Err(DaemonError::UnsupportedManagedResourceRuntime {
-            resource: completed.context.resource_name,
-        });
-    };
+    let adapter = catalog.require_adapter(&completed.context.resource_name)?;
     if let Err(error) = adapter
         .reconcile_allocations(paths, database, &completed.context, &completed.allocations)
         .await

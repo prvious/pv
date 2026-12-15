@@ -465,65 +465,9 @@ fn managed_resource_commands_update_all_installed_tracks_from_one_manifest_refre
 }
 
 #[test]
-fn managed_resource_commands_prefetched_update_deduplicates_shared_artifacts_across_tracks()
--> Result<()> {
-    let (_tempdir, _paths, commands) = test_commands()?;
-    let adapter = redis_adapter()?;
-    let first_72_artifact = fixture_artifact("7.2.5-pv1", "7.2 first")?;
-    let first_80_artifact = fixture_artifact("8.0.1-pv1", "8.0 first")?;
-    let shared_artifact = fixture_artifact("7.2.6-pv1", "shared")?;
-    let initial_manifest = manifest_with_tracks(&[
-        ("7.2", &[&first_72_artifact]),
-        ("8.0", &[&first_80_artifact]),
-    ]);
-    let install_client = ScriptedClient::default()
-        .with_text(&initial_manifest)
-        .with_bytes(&first_72_artifact.bytes)
-        .with_text(&initial_manifest)
-        .with_bytes(&first_80_artifact.bytes);
-    commands.install(&adapter, TrackSelector::Latest, &install_client)?;
-    commands.install(
-        &adapter,
-        TrackSelector::Track(TrackName::new("8.0")?),
-        &install_client,
-    )?;
-
-    let updated_manifest = manifest_with_tracks(&[
-        ("7.2", &[&first_72_artifact, &shared_artifact]),
-        ("8.0", &[&first_80_artifact, &shared_artifact]),
-    ]);
-    let manifest_client = ScriptedClient::default().with_text(&updated_manifest);
-    let snapshot = commands.manifest_snapshot(&manifest_client, &NoDownloadProgress)?;
-    let download_client = ScriptedClient::default().with_bytes(&shared_artifact.bytes);
-    let updated = commands.update_all_installed(
-        &[&adapter],
-        &snapshot,
-        &download_client,
-        &NoDownloadProgress,
-    )?;
-    let installed_tracks = updated
-        .installs
-        .iter()
-        .map(|install| install.track().as_str())
-        .collect::<Vec<_>>();
-
-    assert_debug_snapshot!((installed_tracks, download_client.byte_request_count()), @r###"
-    (
-        [
-            "7.2",
-            "8.0",
-        ],
-        1,
-    )
-    "###);
-
-    Ok(())
-}
-
-#[test]
-fn managed_resource_commands_prefetched_update_reports_blocked_tracks_alongside_download_failures()
--> Result<()> {
-    let (_tempdir, _paths, commands) = test_commands()?;
+fn prefetched_update_reports_blockers_and_retries_both_tracks_with_one_download() -> Result<()> {
+    let (tempdir, _paths, commands) = test_commands()?;
+    let _settings = snapshot_settings(tempdir.path()).bind_to_scope();
     let mailpit = mailpit_adapter()?;
     let redis = redis_adapter()?;
     let rustfs = rustfs_adapter()?;
@@ -545,27 +489,21 @@ fn managed_resource_commands_prefetched_update_reports_blocked_tracks_alongside_
         ),
         single_track("rustfs", "1.0", &[&rustfs_artifact]),
     ]);
-    let install_client = ScriptedClient::default()
-        .with_text(&initial_manifest)
-        .with_bytes(&first_mailpit.bytes)
-        .with_text(&initial_manifest)
-        .with_bytes(&first_72_artifact.bytes)
-        .with_text(&initial_manifest)
-        .with_bytes(&first_80_artifact.bytes)
-        .with_text(&initial_manifest)
-        .with_bytes(&rustfs_artifact.bytes);
-    commands.install(&mailpit, TrackSelector::Latest, &install_client)?;
-    commands.install(
-        &redis,
-        TrackSelector::Track(TrackName::new("7.2")?),
-        &install_client,
-    )?;
-    commands.install(
-        &redis,
-        TrackSelector::Track(TrackName::new("8.0")?),
-        &install_client,
-    )?;
-    commands.install(&rustfs, TrackSelector::Latest, &install_client)?;
+    for (adapter, track, artifact) in [
+        (&mailpit, "1.0", &first_mailpit),
+        (&redis, "7.2", &first_72_artifact),
+        (&redis, "8.0", &first_80_artifact),
+        (&rustfs, "1.0", &rustfs_artifact),
+    ] {
+        let client = ScriptedClient::default()
+            .with_text(&initial_manifest)
+            .with_bytes(&artifact.bytes);
+        commands.install(
+            adapter,
+            TrackSelector::Track(TrackName::new(track)?),
+            &client,
+        )?;
+    }
 
     let updated_manifest = manifest_with_resources(&[
         single_track("mailpit", "1.0", &[&first_mailpit, &second_mailpit]),
@@ -593,6 +531,7 @@ fn managed_resource_commands_prefetched_update_reports_blocked_tracks_alongside_
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("expected a RustFS blocker reason"))?;
     let snapshot = commands.manifest_snapshot(&manifest_client, &NoDownloadProgress)?;
+    // Mailpit succeeds, but the same bytes are wrong for the shared Redis archive.
     let download_client = ScriptedClient::default()
         .with_bytes(&second_mailpit.bytes)
         .with_bytes(&second_mailpit.bytes);
@@ -609,95 +548,25 @@ fn managed_resource_commands_prefetched_update_reports_blocked_tracks_alongside_
         update.blocked_tracks,
         [format!("rustfs 1.0: blocked ({check_reason})")]
     );
-    let ManagedResourceCommandError::UpdateFailures { failures } = *source else {
-        bail!("expected aggregated update failures");
-    };
-    let failure_summary = failures
-        .iter()
-        .map(|failure| {
-            let (kind, subject) = match failure.error() {
-                ManagedResourceCommandError::Resources(
-                    ResourcesError::ArtifactChecksumMismatch { url, .. },
-                ) => ("checksum mismatch", url.to_owned()),
-                error => bail!("unexpected error for {}: {error}", failure.label()),
-            };
-
-            Ok((failure.label().to_owned(), kind, subject))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let completed = update
+    assert_debug_snapshot!(
+        "shared_download_partial_update",
+        (
+            &source,
+            &update,
+            download_client.byte_request_count(),
+            commands.list(None)?
+        )
+    );
+    let retry = ScriptedClient::default().with_bytes(&shared_artifact.bytes);
+    let updated =
+        commands.update_all_installed(&[&redis], &snapshot, &retry, &NoDownloadProgress)?;
+    let tracks = updated
         .installs
         .iter()
-        .map(|install| {
-            (
-                install.resource_name().as_str(),
-                install.track().as_str(),
-                install.artifact_version().as_str(),
-            )
-        })
+        .map(|install| install.track().as_str())
         .collect::<Vec<_>>();
-    let installed = commands
-        .list(None)?
-        .into_iter()
-        .map(|track| {
-            (
-                track.resource_name().as_str().to_owned(),
-                track.track().as_str().to_owned(),
-                track.installed_version().as_str().to_owned(),
-            )
-        })
-        .collect::<Vec<_>>();
-
-    assert_debug_snapshot!((completed, update.blocked_tracks, failure_summary, download_client.byte_request_count(), installed), @r###"
-    (
-        [
-            (
-                "mailpit",
-                "1.0",
-                "1.0.1-pv1",
-            ),
-        ],
-        [
-            "rustfs 1.0: blocked (artifact manifest does not include Managed Resource `rustfs`)",
-        ],
-        [
-            (
-                "redis 7.2",
-                "checksum mismatch",
-                "https://artifacts.example.test/redis-7.2.6-pv1-darwin-arm64.tar.gz",
-            ),
-            (
-                "redis 8.0",
-                "checksum mismatch",
-                "https://artifacts.example.test/redis-7.2.6-pv1-darwin-arm64.tar.gz",
-            ),
-        ],
-        2,
-        [
-            (
-                "mailpit",
-                "1.0",
-                "1.0.1-pv1",
-            ),
-            (
-                "redis",
-                "7.2",
-                "7.2.5-pv1",
-            ),
-            (
-                "redis",
-                "8.0",
-                "8.0.1-pv1",
-            ),
-            (
-                "rustfs",
-                "1.0",
-                "1.0.0-pv1",
-            ),
-        ],
-    )
-    "###);
-
+    assert_eq!(tracks, ["7.2", "8.0"]);
+    assert_eq!(retry.byte_request_count(), 1);
     Ok(())
 }
 
