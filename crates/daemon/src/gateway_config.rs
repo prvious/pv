@@ -219,16 +219,16 @@ where
     let candidate_path = candidate_path_for(path);
     let mut candidate = CandidateConfigGuard::new(candidate_path.clone());
     let previous_root_content = read_active_root(path)?;
-    if let Err(error) = write_candidate_config(&candidate_path, candidate_content) {
-        return Err(candidate.preserve_error(error));
+    if let Err(error) = fs::write_sensitive_file(&candidate_path, candidate_content) {
+        return Err(candidate.preserve_error(error.into()));
     }
 
     if let Err(error) = validate(candidate_path.clone()).await {
         return Err(candidate.preserve_error(error));
     }
 
-    if let Err(error) = write_candidate_config(&candidate_path, active_content) {
-        return Err(candidate.preserve_error(error));
+    if let Err(error) = fs::write_sensitive_file(&candidate_path, active_content) {
+        return Err(candidate.preserve_error(error.into()));
     }
     let root = match PromotedConfig::replace(ConfigEntry::Root, path, &candidate_path) {
         Ok(root) => {
@@ -625,18 +625,8 @@ fn backup_path_for(path: &Utf8Path) -> Utf8PathBuf {
     path.with_file_name(format!("{file_name}.previous.{process_id}.{counter}.tmp"))
 }
 
-fn write_candidate_config(path: &Utf8Path, content: &str) -> Result<(), DaemonError> {
-    fs::write_sensitive_file(path, content)?;
-
-    Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "gateway config promotion reports the original I/O error for replacement and rollback"
-)]
 fn rename_config(from: &Utf8Path, to: &Utf8Path) -> Result<(), DaemonError> {
-    Ok(std::fs::rename(from, to)?)
+    pv_fs::rename(from, to).map_err(|error| error.source.into())
 }
 
 #[cfg(test)]

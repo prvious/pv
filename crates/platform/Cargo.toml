@@ -12,7 +12,6 @@ test-support = []
 
 [dependencies]
 camino = { workspace = true }
-data-encoding = { workspace = true }
 nix = { workspace = true, features = ["event", "ioctl"] }
 pv-fs = { path = "../pv-fs" }
 rcgen = { workspace = true }
@@ -34,6 +33,7 @@ x509-parser = { workspace = true }
 camino-tempfile = { workspace = true }
 core-foundation = "0.10.1"
 libc = { workspace = true }
+pem = "3.0.6"
 plist = "1.9.0"
 raunch = { workspace = true }
 security-framework = { workspace = true }

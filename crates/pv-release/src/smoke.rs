@@ -1,3 +1,4 @@
+use crate::files::filesystem_error;
 use camino::Utf8Path;
 use platform::clock::{self, Deadline, Limit};
 use std::time::Duration;
@@ -16,19 +17,13 @@ pub fn run_smoke_hook(hook: &Utf8Path, artifact_root: &Utf8Path) -> crate::Resul
     let mut child = StdCommand::new(hook)
         .arg(artifact_root)
         .spawn()
-        .map_err(|error| crate::ReleaseError::Filesystem {
-            path: hook.to_string(),
-            reason: error.to_string(),
-        })?;
+        .map_err(|error| filesystem_error(hook, error))?;
     let deadline = Deadline::after(&SMOKE_HOOK_TIMEOUT);
 
     loop {
         if let Some(status) = child
             .try_wait()
-            .map_err(|error| crate::ReleaseError::Filesystem {
-                path: hook.to_string(),
-                reason: error.to_string(),
-            })?
+            .map_err(|error| filesystem_error(hook, error))?
         {
             return if status.success() {
                 Ok(())
@@ -43,16 +38,10 @@ pub fn run_smoke_hook(hook: &Utf8Path, artifact_root: &Utf8Path) -> crate::Resul
         if deadline.is_expired() {
             child
                 .kill()
-                .map_err(|error| crate::ReleaseError::Filesystem {
-                    path: hook.to_string(),
-                    reason: error.to_string(),
-                })?;
+                .map_err(|error| filesystem_error(hook, error))?;
             child
                 .wait()
-                .map_err(|error| crate::ReleaseError::Filesystem {
-                    path: hook.to_string(),
-                    reason: error.to_string(),
-                })?;
+                .map_err(|error| filesystem_error(hook, error))?;
             return Err(crate::ReleaseError::SmokeHookTimedOut {
                 hook: hook.to_string(),
                 timeout: format!("{}s", SMOKE_HOOK_TIMEOUT.duration().as_secs()),

@@ -301,8 +301,7 @@ fn php_smoke_normalizes_realistic_module_output() -> Result<()> {
       standard json xdebug '[Zend Modules]' 'Zend OPcache'
     ;;"#,
     )?;
-    assert_command_success(&output, "PHP smoke")?;
-    Ok(())
+    assert_command_success(&output, "PHP smoke")
 }
 
 #[test]

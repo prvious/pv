@@ -133,7 +133,7 @@ pub(crate) fn apply_resolver_config_privileged(
     crate::helper::validate_root_owned_file_if_present(system_path)?;
 
     let prepared_path = Utf8Path::new("/Library/Application Support/PV/resolver.test");
-    crate::helper::write_root_work_file(prepared_path, &config.render(), "0755")?;
+    crate::helper::write_root_work_file(prepared_path, &config.render())?;
     run_system_command("/bin/mkdir", &["-p", "/etc/resolver"])?;
     run_system_command(
         "/usr/bin/install",

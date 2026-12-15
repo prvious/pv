@@ -1,10 +1,8 @@
 use state::PvPaths;
 use state::testing::env_context;
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
 
 use anyhow::Result;
-use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use config::{
     AllocationEnvContext, ConfigError, ProjectConfig, ProjectEnvContext, RenderedProjectEnv,
@@ -12,6 +10,7 @@ use config::{
     validate_project_env_shape, write_project_env_file,
 };
 use insta::assert_debug_snapshot;
+use pv_fs::{file_mode, set_mode};
 
 #[test]
 fn project_env_renderer_resolves_project_resource_and_allocation_contexts() -> Result<()> {
@@ -346,7 +345,7 @@ fn project_env_writer_updates_existing_env_preserving_permissions_and_normalizin
         &env_path,
         "USER_ONLY=1\r\n# >>> PV MANAGED\r\nOLD_VALUE=stale\r\n# <<< PV MANAGED\r\nTAIL=1",
     )?;
-    set_file_mode(&env_path, 0o640)?;
+    set_mode(&env_path, 0o640)?;
     let rendered = RenderedProjectEnv {
         values: env_context(&[("APP_URL", "https://acme.test")]),
     };
@@ -357,7 +356,7 @@ fn project_env_writer_updates_existing_env_preserving_permissions_and_normalizin
     assert_debug_snapshot!((
         first_transform,
         fs_err::read_to_string(&env_path)?,
-        mode_string(&env_path)?,
+        format!("{:o}", file_mode(&env_path)?),
         second_transform,
     ));
 
@@ -402,16 +401,4 @@ pub(super) fn project_context<const N: usize>(
         Some("acme.test"),
         BTreeMap::from(resources.map(|(name, resource)| (name.to_owned(), resource))),
     )
-}
-
-fn set_file_mode(path: &Utf8Path, mode: u32) -> Result<()> {
-    fs_err::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
-
-    Ok(())
-}
-
-fn mode_string(path: &Utf8Path) -> Result<String> {
-    let mode = fs_err::metadata(path)?.permissions().mode() & 0o777;
-
-    Ok(format!("{mode:o}"))
 }

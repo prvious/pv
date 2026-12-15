@@ -64,7 +64,7 @@ pub(crate) fn execute(
         Command::DnsStatus => dns::status(environment, streams),
         Command::CaStatus => ca::status(environment, streams),
         Command::CaTrust => ca::trust(environment, streams),
-        Command::CaUntrust => ca::untrust(environment, streams),
+        Command::CaUntrust => ca::untrust(environment, streams, ca::UntrustReason::Command),
         Command::Link(args) => project::link(args, environment, streams, runtime_lifecycle_lock),
         Command::HooksTrust => project::trust_hooks(environment, streams),
         Command::Init(args) => init::run(args, environment, streams),

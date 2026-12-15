@@ -68,12 +68,8 @@ impl ManifestDefaults {
     }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV release tooling reads repository-local manifest default metadata"
-)]
 fn read_to_string(path: &Utf8Path) -> crate::Result<String> {
-    std::fs::read_to_string(path).map_err(|error| invalid_default_tracks(path, error))
+    pv_fs::read_to_string(path).map_err(|error| invalid_default_tracks(path, error.source))
 }
 
 fn invalid_default_tracks(path: &Utf8Path, reason: impl ToString) -> crate::ReleaseError {

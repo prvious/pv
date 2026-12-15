@@ -67,20 +67,13 @@ pub fn write_sensitive_file(path: &Utf8Path, content: &str) -> Result<(), StateE
     secure_sensitive_file(path)
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV filesystem helper owns atomic file copies"
-)]
 pub fn copy_file_atomically(source: &Utf8Path, target: &Utf8Path) -> Result<(), StateError> {
     ensure_parent_dir(target)?;
-    pv_fs::replace_atomically(target, |file| {
-        std::fs::copy(source, file.path())
-            .map_err(|source| StateError::filesystem(file.path(), source))?;
-        Ok(())
-    })
+    Ok(pv_fs::replace_atomically(target, |file| {
+        pv_fs::copy_file(source, file.path())
+    })?)
 }
 
-/// Opens `path` for reading, or returns `None` when nothing exists there.
 #[expect(
     clippy::disallowed_types,
     reason = "PV filesystem helper owns direct file handles"
@@ -204,12 +197,8 @@ pub fn read_to_string(path: &Utf8Path) -> Result<String, StateError> {
     Ok(pv_fs::read_to_string(path)?)
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV filesystem helper owns direct filesystem access"
-)]
 pub fn read_bytes(path: &Utf8Path) -> Result<Vec<u8>, StateError> {
-    std::fs::read(path).map_err(|source| StateError::filesystem(path, source))
+    Ok(pv_fs::read_bytes(path)?)
 }
 
 #[expect(

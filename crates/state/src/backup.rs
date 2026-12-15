@@ -12,9 +12,7 @@ pub(crate) fn database(
 
     create_backup(&backup_path)?;
     fs::secure_sensitive_file(&backup_path)?;
-    prune_migration_backups(paths)?;
-
-    Ok(())
+    prune_migration_backups(paths)
 }
 
 fn unique_backup_path(paths: &PvPaths) -> Result<Utf8PathBuf, StateError> {

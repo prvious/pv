@@ -149,9 +149,7 @@ impl Records {
         write_fixture(
             &self.directory.join(CONTROL_FILE),
             &serde_json::to_string(&value)?,
-        )?;
-
-        Ok(())
+        )
     }
 
     pub(crate) fn request(
@@ -182,17 +180,13 @@ impl Records {
                 .directory
                 .join(format!("fake-admin-load-{number:03}.bin")),
             body,
-        )?;
-
-        Ok(())
+        )
     }
 
     /// Records the config the runtime serves: the initial config at startup, then each applied
     /// load.
     pub(crate) fn current(&self, config: &str) -> Result<()> {
-        write_fixture(&self.directory.join(CURRENT_CONFIG_FILE), config)?;
-
-        Ok(())
+        write_fixture(&self.directory.join(CURRENT_CONFIG_FILE), config)
     }
 }
 

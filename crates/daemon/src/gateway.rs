@@ -2030,9 +2030,7 @@ fn append_persisted_runtime_project(
         track,
         runtime_key,
         runtime_project,
-    )?;
-
-    Ok(())
+    )
 }
 
 enum SavedProjectUpstream {
@@ -2583,7 +2581,8 @@ async fn reload_runtime(
         ));
     }
 
-    let active_content = read_config_bytes(&spec.config_path)?;
+    let active_content =
+        pv_fs::read_bytes(&spec.config_path).map_err(|error| DaemonError::from(error.source))?;
     if !supervisor.mark_replacement_required(spec, desired_fingerprint)? {
         return Err(RuntimeTransactionError::new(
             CaddyAdminError::runtime_ownership_changed(spec.name.clone()).into(),
@@ -3078,9 +3077,7 @@ async fn stop_worker_if_undemanded(
         RuntimeObservedStatus::Stopped,
         Some("PHP worker stopped; no Projects remain on this runtime"),
     )?;
-    cleanup_stale_worker_runtime(paths, runtime_key)?;
-
-    Ok(())
+    cleanup_stale_worker_runtime(paths, runtime_key)
 }
 
 fn cleanup_stale_worker_runtime(paths: &PvPaths, runtime_key: &str) -> Result<(), DaemonError> {
@@ -3193,14 +3190,6 @@ fn runtime_cleanup_failed_error(
         source: Box::new(original),
         cleanup: Box::new(cleanup),
     }
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "Caddy admin load must preserve the promoted root bytes exactly, including trailing bytes"
-)]
-fn read_config_bytes(path: &Utf8Path) -> Result<Vec<u8>, DaemonError> {
-    Ok(std::fs::read(path)?)
 }
 
 fn first_installed_caddy_command(paths: &PvPaths) -> Result<Option<CaddyCliCommand>, DaemonError> {

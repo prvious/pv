@@ -1287,9 +1287,7 @@ fn seed_uninstall_files(paths: &PvPaths) -> anyhow::Result<()> {
     write_fixture(&paths.bin().join("pv"), "binary\n")?;
     write_fixture(&paths.run().join("runtime.json"), "{}\n")?;
     write_fixture(&paths.config().join("generated.txt"), "generated\n")?;
-    write_fixture(&paths.downloads().join("artifact.tar"), "download\n")?;
-
-    Ok(())
+    write_fixture(&paths.downloads().join("artifact.tar"), "download\n")
 }
 
 fn seed_setup_manifest(fixture: &Fixture) -> anyhow::Result<()> {

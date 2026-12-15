@@ -1930,9 +1930,7 @@ async fn stop_resource_runtime(
         RuntimeObservedStatus::Stopped,
         Some("Managed Resource runtime stopped; no Projects require this track"),
     )?;
-    cleanup_resource_runtime(paths, database, track)?;
-
-    Ok(())
+    cleanup_resource_runtime(paths, database, track)
 }
 
 fn cleanup_resource_runtime(
@@ -1941,9 +1939,7 @@ fn cleanup_resource_runtime(
     track: &ManagedResourceTrackRecord,
 ) -> Result<(), DaemonError> {
     cleanup_resource_runtime_files_for_track(paths, &track.resource_name, &track.track)?;
-    release_resource_track_ports(database, &track.resource_name, &track.track)?;
-
-    Ok(())
+    release_resource_track_ports(database, &track.resource_name, &track.track)
 }
 
 fn cleanup_resource_runtime_files(

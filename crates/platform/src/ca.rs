@@ -2,6 +2,8 @@ use std::io;
 use std::io::Cursor;
 
 use camino::{Utf8Path, Utf8PathBuf};
+#[cfg(target_os = "macos")]
+use pem::{EncodeConfig, LineEnding, Pem};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
     Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PublicKeyData, date_time_ymd,
@@ -44,24 +46,19 @@ pub struct LocalCaMetadata {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CaFileState {
-    Missing {
-        certificate_path: Utf8PathBuf,
-        private_key_path: Utf8PathBuf,
-    },
-    Current {
-        certificate_path: Utf8PathBuf,
-        private_key_path: Utf8PathBuf,
-        metadata: LocalCaMetadata,
-    },
-    RepairRequired {
-        certificate_path: Utf8PathBuf,
-        private_key_path: Utf8PathBuf,
-        reason: CaRepairReason,
-    },
-    Unreadable {
-        path: Utf8PathBuf,
-        message: String,
-    },
+    Missing,
+    Current(LocalCaMetadata),
+    RepairRequired(CaRepairReason),
+    Unreadable { path: Utf8PathBuf, message: String },
+}
+
+impl CaFileState {
+    pub fn metadata(&self) -> Option<&LocalCaMetadata> {
+        match self {
+            Self::Current(metadata) => Some(metadata),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -223,9 +220,12 @@ impl LocalCaMetadata {
     pub fn from_certificate_pem(certificate_pem: &str) -> Result<Self, PlatformError> {
         let certificate_der =
             certificate_der_from_pem(certificate_pem).map_err(|_| PlatformError::X509)?;
-        let (_remaining, certificate) =
-            X509Certificate::from_der(&certificate_der).map_err(|_| PlatformError::X509)?;
-        Self::from_certificate(&certificate, &certificate_der)
+        Self::from_certificate_der(&certificate_der)
+    }
+
+    pub(crate) fn from_certificate_der(der: &[u8]) -> Result<Self, PlatformError> {
+        let (_, certificate) = X509Certificate::from_der(der).map_err(|_| PlatformError::X509)?;
+        Self::from_certificate(&certificate, der)
     }
 
     fn from_certificate(
@@ -257,7 +257,7 @@ impl LocalCaMetadata {
         Ok(Self {
             common_name,
             organization,
-            fingerprint: certificate_fingerprint(der),
+            fingerprint: format!("{:x}", Sha256::digest(der)),
             is_ca: basic_constraints.value.ca,
             can_sign_certificates: key_usage.value.key_cert_sign(),
         })
@@ -268,52 +268,25 @@ pub fn inspect_local_ca_files(
     certificate_path: &Utf8Path,
     private_key_path: &Utf8Path,
 ) -> CaFileState {
-    let certificate_pem = match state::fs::read_optional_to_string(certificate_path) {
-        Ok(content) => content,
-        Err(error) => {
-            return CaFileState::Unreadable {
-                path: certificate_path.to_path_buf(),
-                message: error.to_string(),
-            };
-        }
+    let read_pair = || {
+        Ok::<_, pv_fs::Error>((
+            pv_fs::read_optional_to_string(certificate_path)?,
+            pv_fs::read_optional_to_string(private_key_path)?,
+        ))
     };
-    let private_key_pem = match state::fs::read_optional_to_string(private_key_path) {
-        Ok(content) => content,
-        Err(error) => {
-            return CaFileState::Unreadable {
-                path: private_key_path.to_path_buf(),
-                message: error.to_string(),
-            };
-        }
-    };
-
-    let certificate_path = certificate_path.to_owned();
-    let private_key_path = private_key_path.to_owned();
-    let reason = match (certificate_pem, private_key_pem) {
-        (None, None) => {
-            return CaFileState::Missing {
-                certificate_path,
-                private_key_path,
-            };
-        }
-        (Some(certificate), Some(key)) => {
+    match read_pair() {
+        Ok((None, None)) => CaFileState::Missing,
+        Ok((Some(certificate), Some(key))) => {
             match LocalCaMetadata::from_pem_pair(&certificate, &key) {
-                Ok(metadata) => {
-                    return CaFileState::Current {
-                        certificate_path,
-                        private_key_path,
-                        metadata,
-                    };
-                }
-                Err(error) => repair_reason_from_ca_error(error),
+                Ok(metadata) => CaFileState::Current(metadata),
+                Err(error) => CaFileState::RepairRequired(repair_reason_from_ca_error(error)),
             }
         }
-        _ => CaRepairReason::OneFileMissing,
-    };
-    CaFileState::RepairRequired {
-        certificate_path,
-        private_key_path,
-        reason,
+        Ok(_) => CaFileState::RepairRequired(CaRepairReason::OneFileMissing),
+        Err(error) => CaFileState::Unreadable {
+            message: error.to_string(),
+            path: error.path,
+        },
     }
 }
 
@@ -324,15 +297,12 @@ pub(crate) fn is_pv_ca_metadata(metadata: &LocalCaMetadata) -> bool {
         && metadata.can_sign_certificates
 }
 
-pub(crate) fn pem_from_der(label: &str, der: &[u8]) -> String {
-    let base64 = data_encoding::BASE64.encode(der);
-    let mut pem = format!("-----BEGIN {label}-----\n");
-    for chunk in base64.as_bytes().chunks(64) {
-        pem.push_str(&String::from_utf8_lossy(chunk));
-        pem.push('\n');
-    }
-    pem.push_str(&format!("-----END {label}-----\n"));
-    pem
+#[cfg(target_os = "macos")]
+pub(crate) fn certificate_pem(der: Vec<u8>) -> String {
+    pem::encode_config(
+        &Pem::new("CERTIFICATE", der),
+        EncodeConfig::new().set_line_ending(LineEnding::LF),
+    )
 }
 
 pub(crate) fn certificate_der_from_pem(certificate_pem: &str) -> Result<Vec<u8>, io::Error> {
@@ -371,14 +341,6 @@ fn certificate_has_dns_name(certificate: &X509Certificate<'_>, primary_hostname:
         .general_names
         .iter()
         .any(|name| matches!(name, GeneralName::DNSName(hostname) if *hostname == primary_hostname))
-}
-
-fn certificate_fingerprint(certificate_der: &[u8]) -> String {
-    let digest = Sha256::digest(certificate_der);
-    digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>()
 }
 
 fn repair_reason_from_ca_error(error: PlatformError) -> CaRepairReason {

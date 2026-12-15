@@ -249,9 +249,7 @@ async fn postgres_reconciliation_creates_database_allocation_and_renders_env() -
         "postgres_reconciliation_creates_database_allocation_and_renders_env",
         snapshot,
     );
-    runtimes.cleanup().await?;
-
-    Ok(())
+    runtimes.cleanup().await
 }
 
 #[tokio::test]
@@ -443,8 +441,7 @@ fn write_postgres_lock(paths: &PvPaths, pid: u32, started_at: u64) -> Result<()>
     write_fixture(
         &data_dir.join("postmaster.pid"),
         &format!("{pid}\n{data_dir}\n{started_at}\n"),
-    )?;
-    Ok(())
+    )
 }
 
 #[tokio::test]
@@ -476,9 +473,7 @@ async fn cleanup_starts_a_stopped_track_to_drop_listed_databases_then_stops_it()
     assert_eq!(database.pending_cleanups()?, []);
     assert!(!state::fs::path_entry_exists(&database_file)?);
     assert_eq!(postgres_status, Some(RuntimeObservedStatus::Stopped));
-    runtimes.cleanup().await?;
-
-    Ok(())
+    runtimes.cleanup().await
 }
 
 #[tokio::test]
@@ -1332,9 +1327,7 @@ async fn targeted_resource_reconciliation_preserves_other_tracks_and_stops_final
                 if name == "mailpit" && track == FAKE_MAILPIT_TRACK
         )
     }));
-    runtimes.cleanup().await?;
-
-    Ok(())
+    runtimes.cleanup().await
 }
 
 fn successful_subjects(
@@ -1488,9 +1481,7 @@ async fn targeted_resource_reconciliation_isolates_project_allocation_failures()
     )
     .await?;
 
-    runtimes.cleanup().await?;
-
-    Ok(())
+    runtimes.cleanup().await
 }
 
 #[tokio::test]
@@ -1582,9 +1573,7 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
         "system_resource_reconciliation_stops_unlinked_project_runtime",
         cleanup_snapshot,
     );
-    runtimes.cleanup().await?;
-
-    Ok(())
+    runtimes.cleanup().await
 }
 
 #[tokio::test]
@@ -2547,9 +2536,7 @@ mailpit:
         &project,
         &local_ca.certificate_pem,
     )?);
-    runtimes.cleanup().await?;
-
-    Ok(())
+    runtimes.cleanup().await
 }
 
 #[tokio::test]
@@ -2653,9 +2640,7 @@ async fn demand_change_stops_previous_runtime_when_new_runtime_readiness_fails()
         "demand_change_stops_previous_runtime_when_new_runtime_readiness_fails",
         failure_snapshot,
     );
-    runtimes.cleanup().await?;
-
-    Ok(())
+    runtimes.cleanup().await
 }
 
 #[tokio::test]
@@ -2751,9 +2736,7 @@ async fn resource_readiness_slots_include_start_and_poll_during_preparation() ->
     real::timeout(Duration::from_secs(5), &mut reconciliation).await??;
 
     assert_eq!(adapter.events().len(), tracks.len());
-    runtimes.cleanup().await?;
-
-    Ok(())
+    runtimes.cleanup().await
 }
 
 #[tokio::test]
@@ -2895,9 +2878,7 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
             RuntimeObservedStatus::Running,
         );
     }
-    runtimes.cleanup().await?;
-
-    Ok(())
+    runtimes.cleanup().await
 }
 
 #[test]
@@ -3353,8 +3334,7 @@ fn seed_setup_default_cached_fixture(
     write_fixture(
         &paths.downloads().join("manifest.json"),
         &manifest(&resources),
-    )?;
-    Ok(())
+    )
 }
 
 fn remote_setup_default_fixtures(

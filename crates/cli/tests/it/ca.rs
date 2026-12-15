@@ -72,21 +72,13 @@ impl Environment for TestEnvironment {
     fn inspect_browser_ca_trust(
         &self,
         database: &Utf8Path,
-        metadata: Option<&LocalCaMetadata>,
+        metadata: &LocalCaMetadata,
     ) -> TrustDomainState {
-        let Some(metadata) = metadata else {
-            return TrustDomainState::Unknown {
-                reason: "local CA is unavailable".to_owned(),
-            };
-        };
+        let fingerprint = metadata.fingerprint.clone();
         if self.trusted_browsers.borrow().contains(database) {
-            TrustDomainState::Current {
-                fingerprint: metadata.fingerprint.clone(),
-            }
+            TrustDomainState::Current { fingerprint }
         } else {
-            TrustDomainState::NotTrusted {
-                fingerprint: metadata.fingerprint.clone(),
-            }
+            TrustDomainState::NotTrusted { fingerprint }
         }
     }
 
@@ -202,8 +194,7 @@ fn ca_trust_generates_a_valid_pair_for_missing_or_malformed_files() -> anyhow::R
         assert_eq!(output.exit_code, ExitCode::SUCCESS);
         assert!(output.stderr.is_empty());
         assert_no_privileged_guidance(&output.stdout);
-        let CaFileState::Current { metadata, .. } =
-            platform::inspect_local_ca_files(&certificate, &key)
+        let CaFileState::Current(metadata) = platform::inspect_local_ca_files(&certificate, &key)
         else {
             panic!("expected a valid certificate and matching key");
         };

@@ -203,7 +203,7 @@ pub trait Environment {
     fn inspect_browser_ca_trust(
         &self,
         database: &Utf8Path,
-        metadata: Option<&platform::LocalCaMetadata>,
+        metadata: &platform::LocalCaMetadata,
     ) -> platform::TrustDomainState {
         platform::inspect_browser_ca_trust(database, metadata)
     }
@@ -274,6 +274,7 @@ impl Environment for ProcessEnvironment {
         platform::check_linux_resolved_stub()
     }
 
+    #[cfg(target_os = "linux")]
     fn browser_ca_databases(
         &self,
         home: &Utf8Path,

@@ -2503,11 +2503,10 @@ pub(crate) fn record_background_reconciliation_error(
 #[cfg(test)]
 mod tests {
 
+    use pv_fs::set_mode;
     use std::collections::{BTreeMap, BTreeSet};
-    use std::fs;
     use std::io;
     use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-    use std::os::unix::fs::PermissionsExt;
     use std::pin::Pin;
     use std::sync::{Mutex, mpsc};
     use std::task::{Context, Poll};
@@ -2693,8 +2692,7 @@ mod tests {
         ] if reason == "FrankenPHP is not installed for PHP track `8.4`"),
             "unexpected failures: {failures:?}"
         );
-        caddy_guard.cleanup().await?;
-        Ok(())
+        caddy_guard.cleanup().await
     }
 
     fn resource_only_target(paths: &PvPaths, root: &Utf8Path) -> anyhow::Result<ProjectRecord> {
@@ -3646,9 +3644,7 @@ mod tests {
                 row.get::<_, i64>(0)
             })?;
         assert_eq!(observed_writes, 1);
-        caddy_guard.cleanup().await?;
-
-        Ok(())
+        caddy_guard.cleanup().await
     }
 
     #[tokio::test]
@@ -3717,8 +3713,7 @@ mod tests {
         "
         );
 
-        caddy_guard.cleanup().await?;
-        Ok(())
+        caddy_guard.cleanup().await
     }
 
     #[tokio::test]
@@ -4040,7 +4035,7 @@ mod tests {
             if fail_gateway {
                 let caddy_path = paths.resources().join("caddy/2/current/bin/caddy");
                 write_fixture(&caddy_path, "#!/bin/sh\nexit 1\n")?;
-                set_executable(&caddy_path)?;
+                set_mode(&caddy_path, 0o755)?;
             }
             let manifest = state::fs::read_to_string(&paths.downloads().join("manifest.json"))?;
             let linked = link_project(
@@ -4358,9 +4353,7 @@ mod tests {
             ],
             "a Managed Resource scope must stage Project Apply around its own Resources phase"
         );
-        assert_phase_time_within_execution(&events)?;
-
-        Ok(())
+        assert_phase_time_within_execution(&events)
     }
 
     /// Whole-system reconciliation records per-Project failures instead of stopping, so
@@ -4426,9 +4419,7 @@ mod tests {
             .find(|event| event["phase"] == "finalization")
             .ok_or_else(|| anyhow::anyhow!("missing finalization phase"))?;
         assert_eq!(finalization["outcome"], "failed");
-        assert_phase_time_within_execution(&events)?;
-
-        Ok(())
+        assert_phase_time_within_execution(&events)
     }
 
     /// A staged apply refuses an artifact that is missing at the time it runs, rather than
@@ -4961,8 +4952,7 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("missing update failure {job_id}"))?;
         assert_eq!(failure.subject, JobDiagnosticSubject::UpdateAssessment);
 
-        caddy_guard.cleanup().await?;
-        Ok(())
+        caddy_guard.cleanup().await
     }
 
     #[tokio::test]
@@ -6769,17 +6759,5 @@ mod tests {
                 },
             },
         )
-    }
-
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "daemon jobs tests set fixture executable bits directly"
-    )]
-    fn set_executable(path: &Utf8Path) -> anyhow::Result<()> {
-        let mut permissions = fs::metadata(path)?.permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(path, permissions)?;
-
-        Ok(())
     }
 }

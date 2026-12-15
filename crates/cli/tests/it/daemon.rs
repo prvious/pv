@@ -437,8 +437,7 @@ fn daemon_disable_waits_for_process_death_after_its_socket_is_gone() -> anyhow::
     let stopped = run_pv(&["daemon:disable"], &environment)?;
     assert_eq!(stopped.exit_code, ExitCode::SUCCESS, "{stopped:?}");
     assert!(runtime.records_absent()?);
-    runtime.cleanup()?;
-    Ok(())
+    runtime.cleanup()
 }
 
 #[test]
@@ -627,8 +626,7 @@ fn daemon_disable_keeps_foreign_runtime_records_and_owned_plist() -> anyhow::Res
     assert!(platform::process_group_has_live_members(fixture.pid()?)?);
     assert!(state::fs::path_entry_exists(&environment.plist)?);
     monitor_record.restore()?;
-    fixture.cleanup()?;
-    Ok(())
+    fixture.cleanup()
 }
 
 #[test]

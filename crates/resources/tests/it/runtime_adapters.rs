@@ -128,9 +128,7 @@ fn runtime_adapters_reject_missing_executables() -> Result<()> {
     assert_missing_executable_error(
         postgres_adapter(TargetPlatform::DarwinArm64)?.validate_installation(release),
         "postgres",
-    )?;
-
-    Ok(())
+    )
 }
 
 fn assert_missing_executable_error(

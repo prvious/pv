@@ -23,7 +23,7 @@ use security_framework_sys::trust_settings::{
 use sha1::{Digest, Sha1};
 
 use super::NativeSystemTrustInspector;
-use crate::ca::{certificate_der_from_pem, is_pv_ca_metadata, pem_from_der};
+use crate::ca::{certificate_der_from_pem, is_pv_ca_metadata};
 use crate::command::run_system_command;
 use crate::{LocalCaMetadata, PlatformError};
 
@@ -167,8 +167,7 @@ pub(super) fn remove_ca_trust(
     keychain: &impl SystemCaTrust,
 ) -> Result<(), PlatformError> {
     for certificate in keychain.admin_certificates()? {
-        let pem = pem_from_der("CERTIFICATE", &certificate.to_der());
-        if let Ok(metadata) = LocalCaMetadata::from_certificate_pem(&pem)
+        if let Ok(metadata) = LocalCaMetadata::from_certificate_der(&certificate.to_der())
             && metadata.fingerprint == fingerprint
             && is_pv_ca_metadata(&metadata)
         {

@@ -5,7 +5,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use state::fs;
 
 use super::{KeychainCertificate, KeychainTrustResult, TrustDomainState};
-use crate::ca::{certificate_der_from_pem, is_pv_ca_metadata, pem_from_der};
+use crate::ca::{certificate_der_from_pem, is_pv_ca_metadata};
 use crate::command::run_system_command_output_with_timeout;
 use crate::helper::linux as root_files;
 use crate::helper::{owner_ca_certificate_path, validate_fingerprint};
@@ -71,24 +71,18 @@ impl SystemStore {
         }
         let mut anchors = Vec::new();
         for path in fs::read_dir_paths(Utf8Path::new(self.directory)).map_err(integration_error)? {
+            // Like macOS, skip a certificate PV can't read or match instead of failing.
             if path
                 .file_name()
                 .is_some_and(|name| name.starts_with(ANCHOR_PREFIX))
                 && path.extension() == Some(self.extension)
+                && let Ok(pem) = fs::read_to_string(&path)
+                && let Ok(der) = certificate_der_from_pem(&pem)
+                && let Ok(metadata) = LocalCaMetadata::from_certificate_der(&der)
+                && is_pv_ca_metadata(&metadata)
+                && path == self.anchor(&metadata.fingerprint)
             {
-                // Like macOS, skip a certificate PV can't read or match instead of failing.
-                let Ok(pem) = fs::read_to_string(&path) else {
-                    continue;
-                };
-                let Ok(metadata) = checked_metadata(&pem, None) else {
-                    continue;
-                };
-                let Ok(der) = certificate_der_from_pem(&pem) else {
-                    continue;
-                };
-                if path == self.anchor(&metadata.fingerprint) {
-                    anchors.push((metadata, der));
-                }
+                anchors.push((metadata, der));
             }
         }
         if anchors.is_empty() {
@@ -190,7 +184,8 @@ fn integration_error(error: impl std::fmt::Display) -> PlatformError {
     PlatformError::SystemIntegration(error.to_string())
 }
 
-pub(super) fn browser_databases(
+/// Browser certificate databases prescribed by the Linux integration.
+pub fn browser_ca_databases(
     home: &Utf8Path,
     config_home: &Utf8Path,
 ) -> Result<Vec<Utf8PathBuf>, PlatformError> {
@@ -252,8 +247,7 @@ fn certificate(
     let mut found_certificate = false;
     for der in rustls_pemfile::certs(&mut Cursor::new(pem)) {
         let der = der.map_err(integration_error)?;
-        let metadata =
-            LocalCaMetadata::from_certificate_pem(&pem_from_der("CERTIFICATE", der.as_ref()))?;
+        let metadata = LocalCaMetadata::from_certificate_der(der.as_ref())?;
         found_certificate = true;
         if is_pv_ca_metadata(&metadata)
             && nickname == format!("{NICKNAME_PREFIX}{}", &metadata.fingerprint[..16])
@@ -269,30 +263,22 @@ fn certificate(
     ))
 }
 
-pub(super) fn inspect_browser_ca(
+pub fn inspect_browser_ca_trust(
     database: &Utf8Path,
-    metadata: Option<&LocalCaMetadata>,
+    metadata: &LocalCaMetadata,
 ) -> TrustDomainState {
-    let Some(metadata) = metadata else {
-        return TrustDomainState::Unknown {
-            reason: "local CA is unavailable".to_owned(),
-        };
-    };
     let inspect = || -> Result<TrustDomainState, PlatformError> {
+        let fingerprint = metadata.fingerprint.clone();
         if !fs::path_is_file(&database.join("cert9.db")).map_err(integration_error)? {
-            return Ok(TrustDomainState::NotTrusted {
-                fingerprint: metadata.fingerprint.clone(),
-            });
+            return Ok(TrustDomainState::NotTrusted { fingerprint });
         }
-        let name = nickname(&metadata.fingerprint)?;
+        let name = nickname(&fingerprint)?;
         let Some(actual) = certificate(database, &name, false)? else {
-            return Ok(TrustDomainState::NotTrusted {
-                fingerprint: metadata.fingerprint.clone(),
-            });
+            return Ok(TrustDomainState::NotTrusted { fingerprint });
         };
-        if actual.fingerprint != metadata.fingerprint {
+        if actual.fingerprint != fingerprint {
             return Ok(TrustDomainState::Stale {
-                expected_fingerprint: metadata.fingerprint.clone(),
+                expected_fingerprint: fingerprint,
                 actual_fingerprint: actual.fingerprint,
             });
         }
@@ -305,13 +291,9 @@ pub(super) fn inspect_browser_ca(
                     && flags.split(',').next().is_some_and(|ssl| ssl.contains('C'))
             });
         Ok(if trusted {
-            TrustDomainState::Current {
-                fingerprint: metadata.fingerprint.clone(),
-            }
+            TrustDomainState::Current { fingerprint }
         } else {
-            TrustDomainState::NotTrusted {
-                fingerprint: metadata.fingerprint.clone(),
-            }
+            TrustDomainState::NotTrusted { fingerprint }
         })
     };
     inspect().unwrap_or_else(|error| TrustDomainState::Unreadable {
@@ -319,7 +301,7 @@ pub(super) fn inspect_browser_ca(
     })
 }
 
-pub(super) fn trust_browser_ca(
+pub fn trust_browser_ca(
     database: &Utf8Path,
     certificate_path: &Utf8Path,
 ) -> Result<(), PlatformError> {
@@ -358,7 +340,7 @@ pub(super) fn trust_browser_ca(
     Ok(())
 }
 
-pub(super) fn untrust_browser_ca(database: &Utf8Path) -> Result<(), PlatformError> {
+pub fn untrust_browser_ca(database: &Utf8Path) -> Result<(), PlatformError> {
     if !fs::path_is_file(&database.join("cert9.db")).map_err(integration_error)? {
         return Ok(());
     }

@@ -40,9 +40,7 @@ fn php_track_defaults_reject_unsupported_tracks() -> Result<()> {
 
     assert_invalid_track(ensure_php_track_defaults(&paths, "8.2"), "8.2")?;
     assert_invalid_track(php_track_defaults(&paths, "8.2"), "8.2")?;
-    assert_invalid_track(php_track_environment(&paths, "8.2"), "8.2")?;
-
-    Ok(())
+    assert_invalid_track(php_track_environment(&paths, "8.2"), "8.2")
 }
 
 #[test]

@@ -19,6 +19,7 @@ clap = { workspace = true }
 data-encoding = { workspace = true }
 flate2 = { workspace = true }
 platform = { path = "../platform" }
+pv-fs = { path = "../pv-fs" }
 resources = { path = "../resources" }
 serde = { workspace = true }
 serde_json = { workspace = true }

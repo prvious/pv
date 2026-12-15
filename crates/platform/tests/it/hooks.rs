@@ -1,6 +1,6 @@
+use pv_fs::{file_mode, set_mode};
 #[cfg(target_os = "macos")]
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
 #[cfg(target_os = "macos")]
 use std::thread;
 use std::time::Duration;
@@ -162,8 +162,7 @@ async fn hook_capture_does_not_wait_for_background_jobs_holding_output() -> Resu
         ),
     )
     .await??;
-    assert_stopped(fs::read_to_string(&temporary.path().join("pid"))?.parse::<u32>()?).await?;
-    Ok(())
+    assert_stopped(fs::read_to_string(&temporary.path().join("pid"))?.parse::<u32>()?).await
 }
 
 #[tokio::test]
@@ -247,8 +246,7 @@ async fn hook_capture_times_out_shell_startup() -> Result<()> {
         return Err(anyhow!("expected environment timeout"));
     };
     assert_snapshot!(error.to_string());
-    assert_stopped(descendant).await?;
-    Ok(())
+    assert_stopped(descendant).await
 }
 
 #[tokio::test]
@@ -429,8 +427,7 @@ async fn hook_cancellation_stops_every_process_in_the_command_group() -> Result<
         cancel
     );
     assert!(matches!(result, Err(HookError::Interrupted)));
-    assert_stopped(pid?).await?;
-    Ok(())
+    assert_stopped(pid?).await
 }
 
 #[tokio::test]
@@ -460,8 +457,7 @@ async fn dropping_a_hook_run_stops_its_process_group() -> Result<()> {
         pid = wait_for_pid(&pid_path) => pid?,
     };
     drop(running);
-    assert_stopped(pid).await?;
-    Ok(())
+    assert_stopped(pid).await
 }
 
 async fn wait_for_pid(path: &Utf8Path) -> Result<u32> {
@@ -506,10 +502,6 @@ fn quote(value: &str) -> String {
 fn fake_shell(directory: &Utf8Path, script: &str) -> Result<Utf8PathBuf> {
     let path = directory.join("shell");
     fs::write_sensitive_file(&path, &format!("#!/bin/sh\n{script}\n"))?;
-    fs_err::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+    set_mode(&path, 0o700)?;
     Ok(path)
-}
-
-fn file_mode(path: &Utf8Path) -> Result<u32> {
-    Ok(fs_err::metadata(path)?.permissions().mode() & 0o777)
 }

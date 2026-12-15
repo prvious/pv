@@ -305,11 +305,11 @@ fn initialize_data_dir_if_missing(
     data_dir: &Utf8Path,
     artifact_path: &Utf8Path,
 ) -> Result<(), DaemonError> {
-    if path_exists(&data_dir.join("mysql"))? {
+    if pv_fs::path_entry_exists(&data_dir.join("mysql")).map_err(|error| error.source)? {
         return Ok(());
     }
 
-    create_dir_all(data_dir)?;
+    pv_fs::create_dir_all(data_dir).map_err(|error| error.source)?;
     run_initialize_insecure(executable, data_dir, artifact_path)
 }
 
@@ -338,24 +338,4 @@ fn run_initialize_insecure(
     Err(DaemonError::UnexpectedProtocolResponse {
         reason: format!("mysqld initialization failed with status {status}"),
     })
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "MySQL adapter owns direct data directory creation before mysqld initialization"
-)]
-fn create_dir_all(path: &Utf8Path) -> Result<(), DaemonError> {
-    std::fs::create_dir_all(path).map_err(Into::into)
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "MySQL adapter checks whether the MySQL system database directory exists"
-)]
-fn path_exists(path: &Utf8Path) -> Result<bool, DaemonError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(source) => Err(source.into()),
-    }
 }

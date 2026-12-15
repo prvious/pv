@@ -510,7 +510,7 @@ impl IntegrationStatuses {
         let (dns, dns_mark) = resolver_status(dns_port, &system_resolver);
 
         let local_ca = super::ca::local_ca(paths);
-        let local_metadata = super::ca::metadata_from_local_state(&local_ca);
+        let local_metadata = local_ca.metadata();
         let trust = super::ca::trust_state(environment, local_metadata);
         let (mut ca, mut ca_mark) = ca_status(&local_ca, &trust);
         #[cfg(target_os = "macos")]
@@ -719,8 +719,8 @@ fn resolver_status(dns_port: Option<u16>, system: &ResolverFileState) -> (&'stat
 
 fn ca_status(state: &CaFileState, trust: &TrustDomainState) -> (&'static str, Mark) {
     match state {
-        CaFileState::Missing { .. } => ("missing", Mark::Idle),
-        CaFileState::Current { .. } => match trust {
+        CaFileState::Missing => ("missing", Mark::Idle),
+        CaFileState::Current(_) => match trust {
             TrustDomainState::Current { .. } => ("current", Mark::Success),
             TrustDomainState::NotTrusted { .. } => ("not-trusted", Mark::Failure),
             TrustDomainState::Stale { .. } => ("stale", Mark::Failure),
@@ -728,7 +728,7 @@ fn ca_status(state: &CaFileState, trust: &TrustDomainState) -> (&'static str, Ma
             TrustDomainState::Unknown { .. } => ("unknown", Mark::Failure),
             TrustDomainState::Unreadable { .. } => ("unreadable", Mark::Failure),
         },
-        CaFileState::RepairRequired { .. } => ("repair-required", Mark::Failure),
+        CaFileState::RepairRequired(_) => ("repair-required", Mark::Failure),
         CaFileState::Unreadable { .. } => ("unreadable", Mark::Failure),
     }
 }

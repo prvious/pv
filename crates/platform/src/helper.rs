@@ -7,18 +7,16 @@ pub use linux::{
 
 #[cfg(target_os = "macos")]
 use std::collections::BTreeMap;
-use std::io::Read;
-use std::io::Write;
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::time::Duration;
 
-use camino::Utf8Path;
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 #[cfg(target_os = "macos")]
-use crate::ca::{certificate_der_from_pem, is_pv_ca_metadata, pem_from_der};
+use crate::ca::{certificate_der_from_pem, certificate_pem, is_pv_ca_metadata};
 #[cfg(target_os = "macos")]
 use crate::clock::{self, Deadline, Limit};
 #[cfg(target_os = "macos")]
@@ -267,8 +265,8 @@ impl PrivilegedHelperClient {
 pub fn remove_privileged_helper() -> Result<(), PlatformError> {
     let owner_uid = rustix::process::getuid().as_raw();
     if owner_uid == 0 {
-        return Err(PlatformError::PrivilegedHelperInstallation(
-            "helper removal must be requested by the supported non-root account".to_string(),
+        return Err(installation_error(
+            "helper removal must be requested by the supported non-root account",
         ));
     }
     if !installed_helper_artifacts_present()? {
@@ -306,8 +304,8 @@ pub fn install_privileged_helper(
     let owner_uid = rustix::process::getuid().as_raw();
     let owner_gid = rustix::process::getgid().as_raw();
     if owner_uid == 0 {
-        return Err(PlatformError::PrivilegedHelperInstallation(
-            "helper installation must be requested by the supported non-root account".to_string(),
+        return Err(installation_error(
+            "helper installation must be requested by the supported non-root account",
         ));
     }
     let _machine_lifecycle_lock = acquire_machine_helper_lifecycle_lock()?;
@@ -322,10 +320,10 @@ pub fn install_privileged_helper(
     let prepared_plist_path = prepared_directory.join("com.prvious.pv.helper.plist");
     let metadata_json = format!("{}\n", serde_json::to_string_pretty(&metadata)?);
     state::fs::write_sensitive_file(&prepared_metadata_path, &metadata_json)
-        .map_err(|error| PlatformError::PrivilegedHelperInstallation(error.to_string()))?;
+        .map_err(|error| installation_error(error.to_string()))?;
     let plist = render_launch_daemon_plist(owner_uid, owner_gid)?;
     state::fs::write_sensitive_file(&prepared_plist_path, &plist)
-        .map_err(|error| PlatformError::PrivilegedHelperInstallation(error.to_string()))?;
+        .map_err(|error| installation_error(error.to_string()))?;
 
     run_sudo(&[
         "/usr/bin/install",
@@ -349,17 +347,7 @@ pub fn install_privileged_helper(
         ),
         ("0644", &prepared_plist_path, HELPER_PLIST_CANDIDATE_PATH),
     ] {
-        run_sudo(&[
-            "/usr/bin/install",
-            "-o",
-            "root",
-            "-g",
-            "wheel",
-            "-m",
-            mode,
-            source.as_str(),
-            candidate,
-        ])?;
+        stage_helper_file(source, candidate, mode)?;
     }
     validate_root_staged_helper(expected_sha256, &metadata_json, &plist)?;
     let backups = inspect_helper_backups()?;
@@ -380,15 +368,7 @@ pub fn install_privileged_helper(
             HELPER_LAUNCH_DAEMON_PATH,
         ])?;
         let status = wait_for_helper_lifecycle(Utf8Path::new(HELPER_SOCKET_PATH))?;
-        if status.version != helper_version
-            || status.protocol_version != protocol_version
-            || status.owner_uid != owner_uid
-        {
-            return Err(PlatformError::PrivilegedHelperInstallation(format!(
-                "installed helper identity did not match requested version {helper_version}, protocol {protocol_version}, owner UID {owner_uid}: {status:?}"
-            )));
-        }
-
+        require_identity(&status, owner_uid, helper_version, protocol_version)?;
         Ok(status)
     })();
     match install_result {
@@ -433,18 +413,16 @@ fn lock_machine_helper_lifecycle_file(
     path: &Utf8Path,
 ) -> Result<MachineHelperLifecycleLock, PlatformError> {
     let file = std::fs::File::open(path).map_err(|error| {
-        PlatformError::PrivilegedHelperInstallation(format!(
+        installation_error(format!(
             "could not open machine-wide helper lifecycle lock {path}: {error}"
         ))
     })?;
     match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => Ok(MachineHelperLifecycleLock { _file: file }),
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-            Err(PlatformError::PrivilegedHelperInstallation(
-                "another privileged-helper lifecycle operation is already in progress".to_string(),
-            ))
-        }
-        Err(error) => Err(PlatformError::PrivilegedHelperInstallation(format!(
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Err(installation_error(
+            "another privileged-helper lifecycle operation is already in progress",
+        )),
+        Err(error) => Err(installation_error(format!(
             "could not lock machine-wide helper lifecycle file {path}: {error}"
         ))),
     }
@@ -463,7 +441,7 @@ fn inspect_helper_backups() -> Result<Vec<HelperBackup>, PlatformError> {
     ];
     for (_, rollback, mode) in files {
         if root_owned_regular_file_present(Utf8Path::new(rollback), mode)? {
-            return Err(PlatformError::PrivilegedHelperInstallation(format!(
+            return Err(installation_error(format!(
                 "retained privileged-helper rollback file requires administrator recovery before retrying: {rollback}"
             )));
         }
@@ -542,11 +520,11 @@ fn rollback_helper_installation(
                 format!("; the previous helper was not lifecycle-ready before replacement: {error}")
             })
             .unwrap_or_default();
-        PlatformError::PrivilegedHelperInstallation(format!(
+        installation_error(format!(
             "{install_error}; restored the previous privileged helper installation{previous_health}"
         ))
     } else {
-        PlatformError::PrivilegedHelperInstallation(format!(
+        installation_error(format!(
             "{install_error}; privileged helper rollback also failed: {}; retained any remaining transaction files at the fixed .candidate and .rollback paths",
             rollback_errors.join("; ")
         ))
@@ -558,7 +536,7 @@ fn restore_helper_file(file: &HelperBackup) -> Result<(), PlatformError> {
     if root_owned_regular_file_present(Utf8Path::new(file.rollback), file.mode)? {
         run_sudo(&["/bin/mv", "-f", file.rollback, file.path])
     } else if file.existed {
-        Err(PlatformError::PrivilegedHelperInstallation(format!(
+        Err(installation_error(format!(
             "could not restore {}: rollback artifact is missing at {}",
             file.path, file.rollback
         )))
@@ -588,13 +566,7 @@ fn validate_root_staged_helper(
     expected_plist: &str,
 ) -> Result<(), PlatformError> {
     let executable_path = Utf8Path::new(HELPER_EXECUTABLE_CANDIDATE_PATH);
-    validate_root_owned_regular_file(executable_path, 0o755)?;
-    let actual_sha256 = sha256_file(executable_path)?;
-    if actual_sha256 != expected_sha256 {
-        return Err(PlatformError::PrivilegedHelperInstallation(format!(
-            "root-staged helper checksum mismatch: expected {expected_sha256}, got {actual_sha256}"
-        )));
-    }
+    validate_staged_executable(executable_path, expected_sha256)?;
     crate::command::run_system_command(
         "/usr/bin/codesign",
         &["--verify", "--strict", executable_path.as_str()],
@@ -610,7 +582,7 @@ fn validate_root_staged_helper(
 fn validate_root_staged_file(path: &Utf8Path, expected: &str) -> Result<(), PlatformError> {
     let actual = read_root_owned_text(path, 0o644)?;
     if actual != expected {
-        return Err(PlatformError::PrivilegedHelperInstallation(format!(
+        return Err(installation_error(format!(
             "root-staged helper file changed before installation: {path}"
         )));
     }
@@ -622,7 +594,7 @@ fn validate_root_staged_file(path: &Utf8Path, expected: &str) -> Result<(), Plat
 fn validate_existing_helper_owner(owner_uid: u32) -> Result<(), PlatformError> {
     let exists = |path, label| {
         pv_fs::path_entry_exists(Utf8Path::new(path)).map_err(|error| {
-            PlatformError::PrivilegedHelperInstallation(format!(
+            installation_error(format!(
                 "could not inspect existing {label}: {}",
                 error.source
             ))
@@ -639,7 +611,7 @@ fn validate_existing_helper_owner(owner_uid: u32) -> Result<(), PlatformError> {
         return match serde_json::from_str::<PrivilegedHelperMetadata>(&content) {
             Ok(metadata) => require_matching_helper_owner(metadata.owner_uid, owner_uid),
             Err(_) if path == HELPER_METADATA_PATH => require_matching_plist_owner(owner_uid),
-            Err(error) => Err(PlatformError::PrivilegedHelperInstallation(format!(
+            Err(error) => Err(installation_error(format!(
                 "existing helper ownership cannot be determined from its staged metadata: {error}; manual administrator recovery is required"
             ))),
         };
@@ -648,8 +620,8 @@ fn validate_existing_helper_owner(owner_uid: u32) -> Result<(), PlatformError> {
     if exists(HELPER_LAUNCH_DAEMON_PATH, "helper LaunchDaemon")? {
         require_matching_plist_owner(owner_uid)
     } else if executable_exists {
-        Err(PlatformError::PrivilegedHelperInstallation(
-            "existing helper ownership cannot be determined; manual administrator recovery is required".to_string(),
+        Err(installation_error(
+            "existing helper ownership cannot be determined; manual administrator recovery is required",
         ))
     } else {
         Ok(())
@@ -661,23 +633,81 @@ fn require_matching_plist_owner(owner_uid: u32) -> Result<(), PlatformError> {
     let content = read_root_owned_text(Utf8Path::new(HELPER_LAUNCH_DAEMON_PATH), 0o644)?;
     let plist =
         plist::from_bytes::<HelperLaunchDaemonPlist>(content.as_bytes()).map_err(|error| {
-            PlatformError::PrivilegedHelperInstallation(format!(
+            installation_error(format!(
                 "existing helper ownership cannot be determined from its LaunchDaemon: {error}"
             ))
         })?;
     let socket = plist.sockets.get(HELPER_SOCKET_NAME).ok_or_else(|| {
-        PlatformError::PrivilegedHelperInstallation(
-            "existing helper LaunchDaemon does not define its control socket".to_string(),
-        )
+        installation_error("existing helper LaunchDaemon does not define its control socket")
     })?;
     require_matching_helper_owner(socket.owner_uid, owner_uid)
+}
+
+fn installation_error(message: impl Into<String>) -> PlatformError {
+    PlatformError::PrivilegedHelperInstallation(message.into())
+}
+
+fn stage_helper_file(
+    source: &Utf8Path,
+    destination: &str,
+    mode: &str,
+) -> Result<(), PlatformError> {
+    let group = if cfg!(target_os = "macos") {
+        "wheel"
+    } else {
+        "root"
+    };
+    run_sudo(&[
+        "/usr/bin/install",
+        "-o",
+        "root",
+        "-g",
+        group,
+        "-m",
+        mode,
+        source.as_str(),
+        destination,
+    ])
+}
+
+fn validate_staged_executable(path: &Utf8Path, expected_sha256: &str) -> Result<(), PlatformError> {
+    validate_root_owned_regular_file(path, 0o755)?;
+    let actual_sha256 = sha256_file(path)?;
+    if actual_sha256 != expected_sha256 {
+        return Err(installation_error(format!(
+            "root-staged helper checksum mismatch: expected {expected_sha256}, got {actual_sha256}"
+        )));
+    }
+    Ok(())
+}
+
+fn require_identity(
+    status: &PrivilegedHelperStatus,
+    owner_uid: u32,
+    version: &str,
+    protocol: u32,
+) -> Result<(), PlatformError> {
+    if status.owner_uid != owner_uid
+        || status.version != version
+        || status.protocol_version != protocol
+    {
+        let mismatch = if cfg!(target_os = "macos") {
+            "installed helper identity did not match requested version"
+        } else {
+            "helper lifecycle identity did not match expected"
+        };
+        return Err(installation_error(format!(
+            "{mismatch} {version}, protocol {protocol}, owner UID {owner_uid}: {status:?}"
+        )));
+    }
+    Ok(())
 }
 
 fn require_matching_helper_owner(installed_uid: u32, owner_uid: u32) -> Result<(), PlatformError> {
     if installed_uid == owner_uid {
         return Ok(());
     }
-    Err(PlatformError::PrivilegedHelperInstallation(format!(
+    Err(installation_error(format!(
         "helper belongs to installing UID {installed_uid}; uninstall it from that account before setting up UID {owner_uid}"
     )))
 }
@@ -694,8 +724,8 @@ fn validate_helper_identity(
                 && (*component == "0" || !component.starts_with('0'))
         });
     if !valid_version || protocol_version == 0 {
-        return Err(PlatformError::PrivilegedHelperInstallation(
-            "helper version and protocol identity are invalid".to_string(),
+        return Err(installation_error(
+            "helper version and protocol identity are invalid",
         ));
     }
 
@@ -711,7 +741,7 @@ fn validate_helper_candidate(
     validate_fingerprint(expected_sha256)?;
     let actual_sha256 = sha256_file(candidate_path)?;
     if actual_sha256 != expected_sha256 {
-        return Err(PlatformError::PrivilegedHelperInstallation(format!(
+        return Err(installation_error(format!(
             "helper checksum mismatch: expected {expected_sha256}, got {actual_sha256}"
         )));
     }
@@ -768,20 +798,15 @@ fn render_launch_daemon_plist(owner_uid: u32, owner_gid: u32) -> Result<String, 
     };
     let mut content = Vec::new();
     plist::to_writer_xml(&mut content, &plist).map_err(|error| {
-        PlatformError::PrivilegedHelperInstallation(format!(
-            "could not render LaunchDaemon plist: {error}"
-        ))
+        installation_error(format!("could not render LaunchDaemon plist: {error}"))
     })?;
     let content = String::from_utf8(content).map_err(|error| {
-        PlatformError::PrivilegedHelperInstallation(format!(
-            "LaunchDaemon plist was not UTF-8: {error}"
-        ))
+        installation_error(format!("LaunchDaemon plist was not UTF-8: {error}"))
     })?;
-    let declaration_end = content.find("?>").ok_or_else(|| {
-        PlatformError::PrivilegedHelperInstallation(
-            "LaunchDaemon plist is missing its XML declaration".to_string(),
-        )
-    })? + 2;
+    let declaration_end = content
+        .find("?>")
+        .ok_or_else(|| installation_error("LaunchDaemon plist is missing its XML declaration"))?
+        + 2;
 
     Ok(format!(
         "{}\n{HELPER_PLIST_MARKER}{}",
@@ -841,7 +866,7 @@ fn installed_helper_artifacts_present() -> Result<bool, PlatformError> {
         HELPER_PLIST_ROLLBACK_PATH,
     ] {
         if pv_fs::path_entry_exists(Utf8Path::new(path)).map_err(|error| {
-            PlatformError::PrivilegedHelperInstallation(format!(
+            installation_error(format!(
                 "could not inspect helper artifact {path}: {}",
                 error.source
             ))
@@ -856,7 +881,7 @@ fn installed_helper_artifacts_present() -> Result<bool, PlatformError> {
 fn validate_helper_support_directory_for_removal() -> Result<(), PlatformError> {
     let path = Utf8Path::new(HELPER_SUPPORT_DIRECTORY);
     let Some(metadata) = pv_fs::optional(pv_fs::symlink_metadata(path)).map_err(|error| {
-        PlatformError::PrivilegedHelperInstallation(format!(
+        installation_error(format!(
             "could not inspect helper support directory {path}: {}",
             error.source
         ))
@@ -866,7 +891,7 @@ fn validate_helper_support_directory_for_removal() -> Result<(), PlatformError> 
     };
     let mode = metadata.permissions().mode() & 0o777;
     if !metadata.file_type().is_dir() || metadata.uid() != 0 || mode != 0o755 {
-        return Err(PlatformError::PrivilegedHelperInstallation(format!(
+        return Err(installation_error(format!(
             "{path} must be a root-owned directory with mode 755 before removal"
         )));
     }
@@ -876,13 +901,13 @@ fn validate_helper_support_directory_for_removal() -> Result<(), PlatformError> 
 
 fn validate_regular_file_owned_by(path: &Utf8Path, expected_uid: u32) -> Result<(), PlatformError> {
     let metadata = pv_fs::symlink_metadata(path).map_err(|error| {
-        PlatformError::PrivilegedHelperInstallation(format!(
+        installation_error(format!(
             "could not inspect helper candidate {path}: {}",
             error.source
         ))
     })?;
     if !metadata.file_type().is_file() || metadata.uid() != expected_uid {
-        return Err(PlatformError::PrivilegedHelperInstallation(format!(
+        return Err(installation_error(format!(
             "helper candidate must be a regular file owned by UID {expected_uid}: {path}"
         )));
     }
@@ -890,35 +915,18 @@ fn validate_regular_file_owned_by(path: &Utf8Path, expected_uid: u32) -> Result<
     Ok(())
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "helper installer hashes the candidate before privileged installation"
-)]
 fn sha256_file(path: &Utf8Path) -> Result<String, PlatformError> {
-    let mut file = std::fs::File::open(path).map_err(|error| {
-        PlatformError::PrivilegedHelperInstallation(format!(
-            "could not open helper candidate {path}: {error}"
+    let mut file = pv_fs::open_file(path).map_err(|error| {
+        installation_error(format!(
+            "could not open helper candidate {path}: {}",
+            error.source
         ))
     })?;
     let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer).map_err(|error| {
-            PlatformError::PrivilegedHelperInstallation(format!(
-                "could not hash helper candidate {path}: {error}"
-            ))
-        })?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-
-    Ok(hasher
-        .finalize()
-        .into_iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    io::copy(&mut file, &mut hasher).map_err(|error| {
+        installation_error(format!("could not hash helper candidate {path}: {error}"))
+    })?;
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 fn expect_empty(payload: HelperPayload) -> Result<(), PlatformError> {
@@ -957,8 +965,7 @@ fn call_helper(
         operation,
     };
     write_message(&mut stream, &request)?;
-    let response: Result<HelperResponse, PlatformError> = read_message(&mut stream);
-    let response = response?;
+    let response: HelperResponse = read_message(BufReader::new(stream))?;
 
     if response.protocol_version != HELPER_PROTOCOL_VERSION {
         return Err(PlatformError::PrivilegedHelperProtocolMismatch {
@@ -1018,7 +1025,7 @@ fn probe_helper_lifecycle(socket_path: &Utf8Path) -> Result<PrivilegedHelperStat
     stream
         .write_all(HELPER_LIFECYCLE_PROBE)
         .map_err(PlatformError::PrivilegedHelperIo)?;
-    let response = read_frame(&mut stream)?;
+    let response = read_frame(BufReader::new(stream))?;
     parse_helper_lifecycle_response(&response)
 }
 
@@ -1042,42 +1049,35 @@ fn parse_helper_lifecycle_response(
     response: &[u8],
 ) -> Result<PrivilegedHelperStatus, PlatformError> {
     let response = std::str::from_utf8(response).map_err(|error| {
-        PlatformError::PrivilegedHelperInstallation(format!(
-            "helper lifecycle response was not UTF-8: {error}"
-        ))
+        installation_error(format!("helper lifecycle response was not UTF-8: {error}"))
     })?;
-    let response = response.strip_suffix('\n').ok_or_else(|| {
-        PlatformError::PrivilegedHelperInstallation(
-            "helper lifecycle response was not newline-delimited".to_string(),
-        )
-    })?;
+    let response = response
+        .strip_suffix('\n')
+        .ok_or_else(|| installation_error("helper lifecycle response was not newline-delimited"))?;
     let mut fields = response.split('\t');
     let prefix = fields.next();
     let version = fields.next();
     let protocol_version = fields.next();
     let owner_uid = fields.next();
     if prefix != Some(HELPER_LIFECYCLE_READY_PREFIX) || fields.next().is_some() {
-        return Err(PlatformError::PrivilegedHelperInstallation(
-            "helper lifecycle response had an invalid shape".to_string(),
+        return Err(installation_error(
+            "helper lifecycle response had an invalid shape",
         ));
     }
     let (Some(version), Some(protocol_version), Some(owner_uid)) =
         (version, protocol_version, owner_uid)
     else {
-        return Err(PlatformError::PrivilegedHelperInstallation(
-            "helper lifecycle response was incomplete".to_string(),
+        return Err(installation_error(
+            "helper lifecycle response was incomplete",
         ));
     };
-    let protocol_version = protocol_version.parse::<u32>().map_err(|error| {
-        PlatformError::PrivilegedHelperInstallation(format!(
-            "helper lifecycle protocol version was invalid: {error}"
-        ))
-    })?;
-    let owner_uid = owner_uid.parse::<u32>().map_err(|error| {
-        PlatformError::PrivilegedHelperInstallation(format!(
-            "helper lifecycle owner UID was invalid: {error}"
-        ))
-    })?;
+    let number = |field: &str, value: &str| {
+        value.parse::<u32>().map_err(|error| {
+            installation_error(format!("helper lifecycle {field} was invalid: {error}"))
+        })
+    };
+    let protocol_version = number("protocol version", protocol_version)?;
+    let owner_uid = number("owner UID", owner_uid)?;
     validate_helper_identity(version, protocol_version)?;
 
     Ok(PrivilegedHelperStatus {
@@ -1101,38 +1101,27 @@ fn write_message(writer: &mut impl Write, message: &impl Serialize) -> Result<()
         .map_err(PlatformError::PrivilegedHelperIo)
 }
 
-fn read_message<T: for<'de> Deserialize<'de>>(reader: &mut impl Read) -> Result<T, PlatformError> {
-    let bytes = read_frame(reader)?;
-
-    Ok(serde_json::from_slice(&bytes)?)
+fn read_message<T: for<'de> Deserialize<'de>>(reader: impl BufRead) -> Result<T, PlatformError> {
+    Ok(serde_json::from_slice(&read_frame(reader)?)?)
 }
 
-fn read_frame(reader: &mut impl Read) -> Result<Vec<u8>, PlatformError> {
+fn read_frame(reader: impl BufRead) -> Result<Vec<u8>, PlatformError> {
     let mut bytes = Vec::new();
-    let mut byte = [0_u8; 1];
-    while bytes.len() <= MAX_MESSAGE_BYTES {
-        let count = reader
-            .read(&mut byte)
-            .map_err(PlatformError::PrivilegedHelperIo)?;
-        if count == 0 {
-            return Err(PlatformError::PrivilegedHelperIo(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "helper protocol connection closed before a complete frame was received",
-            )));
-        }
-
-        bytes.push(byte[0]);
-        if byte[0] == b'\n' {
-            break;
-        }
-    }
-
+    reader
+        .take(MAX_MESSAGE_BYTES as u64 + 1)
+        .read_until(b'\n', &mut bytes)
+        .map_err(PlatformError::PrivilegedHelperIo)?;
     if bytes.len() > MAX_MESSAGE_BYTES {
         return Err(PlatformError::PrivilegedHelperRejected {
             message: "helper protocol message exceeds the size limit".to_string(),
         });
     }
-
+    if !bytes.ends_with(b"\n") {
+        return Err(PlatformError::PrivilegedHelperIo(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "helper protocol connection closed before a complete frame was received",
+        )));
+    }
     Ok(bytes)
 }
 
@@ -1164,12 +1153,10 @@ pub fn serve_privileged_helper() -> Result<(), PlatformError> {
     let metadata = read_helper_metadata()?;
     validate_helper_metadata(&metadata)?;
     let socket_fds = raunch::activate_socket(HELPER_SOCKET_NAME).map_err(|error| {
-        PlatformError::PrivilegedHelperInstallation(format!(
-            "could not activate launchd socket: {error}"
-        ))
+        installation_error(format!("could not activate launchd socket: {error}"))
     })?;
     let [socket_fd] = socket_fds.as_slice() else {
-        return Err(PlatformError::PrivilegedHelperInstallation(format!(
+        return Err(installation_error(format!(
             "launchd provided {} helper sockets, expected exactly one",
             socket_fds.len()
         )));
@@ -1232,7 +1219,7 @@ pub fn serve_privileged_helper() -> Result<(), PlatformError> {
     validate_helper_metadata(&metadata)?;
     let mut descriptors = listenfd::ListenFd::from_env();
     if descriptors.len() != 1 {
-        return Err(PlatformError::PrivilegedHelperInstallation(format!(
+        return Err(installation_error(format!(
             "systemd provided {} helper sockets, expected exactly one",
             descriptors.len()
         )));
@@ -1241,9 +1228,7 @@ pub fn serve_privileged_helper() -> Result<(), PlatformError> {
         .take_unix_listener(0)
         .map_err(PlatformError::PrivilegedHelperIo)?
         .ok_or_else(|| {
-            PlatformError::PrivilegedHelperInstallation(
-                "systemd did not provide a listening socket".to_owned(),
-            )
+            installation_error("systemd did not provide a listening socket".to_owned())
         })?;
     loop {
         serve_next_helper_connection(&listener, &metadata)?;
@@ -1259,13 +1244,14 @@ fn handle_connection(
     stream: &mut std::os::unix::net::UnixStream,
     metadata: &PrivilegedHelperMetadata,
 ) -> HelperConnectionResponse {
-    let frame =
-        match authenticate_peer(stream, metadata.owner_uid).and_then(|()| read_frame(stream)) {
-            Ok(frame) => frame,
-            Err(error) => {
-                return HelperConnectionResponse::Operational(error_response(error));
-            }
-        };
+    let frame = match authenticate_peer(stream, metadata.owner_uid)
+        .and_then(|()| read_frame(BufReader::new(stream)))
+    {
+        Ok(frame) => frame,
+        Err(error) => {
+            return HelperConnectionResponse::Operational(error_response(error));
+        }
+    };
     if frame == HELPER_LIFECYCLE_PROBE {
         return HelperConnectionResponse::Lifecycle(format!(
             "{HELPER_LIFECYCLE_READY_PREFIX}\t{PRIVILEGED_HELPER_VERSION}\t{HELPER_PROTOCOL_VERSION}\t{}\n",
@@ -1396,9 +1382,10 @@ fn publish_staged_ca(
 ) -> Result<(), PlatformError> {
     validate_fingerprint(fingerprint)?;
     let certificate_path = owner_ca_certificate_path(owner_uid)?;
-    let certificate_pem = state::fs::read_to_string(&certificate_path)
+    let pem = state::fs::read_to_string(&certificate_path)
         .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?;
-    let local = LocalCaMetadata::from_certificate_pem(&certificate_pem)?;
+    let der = certificate_der_from_pem(&pem).map_err(|_| PlatformError::X509)?;
+    let local = LocalCaMetadata::from_certificate_der(&der)?;
     if local.fingerprint != fingerprint || !is_pv_ca_metadata(&local) {
         return Err(PlatformError::PrivilegedHelperRejected {
             message: "local CA does not match the requested PV fingerprint".to_string(),
@@ -1406,10 +1393,7 @@ fn publish_staged_ca(
     }
 
     let root_candidate = Utf8Path::new(HELPER_CA_CANDIDATE_PATH);
-    let certificate_der =
-        certificate_der_from_pem(&certificate_pem).map_err(|_| PlatformError::X509)?;
-    let public_pem = pem_from_der("CERTIFICATE", &certificate_der);
-    write_root_work_file(root_candidate, &public_pem, "0755")?;
+    write_root_work_file(root_candidate, &certificate_pem(der))?;
     let result = (|| {
         let staged_pem = state::fs::read_to_string(root_candidate)
             .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?;
@@ -1471,13 +1455,12 @@ fn read_helper_metadata() -> Result<PrivilegedHelperMetadata, PlatformError> {
 
 fn read_root_owned_text(path: &Utf8Path, mode: u32) -> Result<String, PlatformError> {
     validate_root_owned_regular_file(path, mode)?;
-    state::fs::read_to_string(path)
-        .map_err(|error| PlatformError::PrivilegedHelperInstallation(error.to_string()))
+    state::fs::read_to_string(path).map_err(|error| installation_error(error.to_string()))
 }
 
 fn validate_helper_metadata(metadata: &PrivilegedHelperMetadata) -> Result<(), PlatformError> {
     if metadata.helper_version != PRIVILEGED_HELPER_VERSION {
-        return Err(PlatformError::PrivilegedHelperInstallation(format!(
+        return Err(installation_error(format!(
             "metadata helper version {} does not match binary version {PRIVILEGED_HELPER_VERSION}",
             metadata.helper_version
         )));
@@ -1502,19 +1485,14 @@ fn validate_root_owned_regular_file(
     expected_mode: u32,
 ) -> Result<(), PlatformError> {
     let metadata = pv_fs::symlink_metadata(path).map_err(|error| {
-        PlatformError::PrivilegedHelperInstallation(format!(
-            "could not inspect {path}: {}",
-            error.source
-        ))
+        installation_error(format!("could not inspect {path}: {}", error.source))
     })?;
     if !metadata.file_type().is_file() {
-        return Err(PlatformError::PrivilegedHelperInstallation(format!(
-            "{path} must be a regular file"
-        )));
+        return Err(installation_error(format!("{path} must be a regular file")));
     }
     let actual_mode = metadata.permissions().mode() & 0o777;
     if metadata.uid() != 0 || actual_mode != expected_mode {
-        return Err(PlatformError::PrivilegedHelperInstallation(format!(
+        return Err(installation_error(format!(
             "{path} must be root-owned with mode {expected_mode:o}"
         )));
     }
@@ -1528,10 +1506,7 @@ fn root_owned_regular_file_present(
     expected_mode: u32,
 ) -> Result<bool, PlatformError> {
     let present = pv_fs::path_entry_exists(path).map_err(|error| {
-        PlatformError::PrivilegedHelperInstallation(format!(
-            "could not inspect {path}: {}",
-            error.source
-        ))
+        installation_error(format!("could not inspect {path}: {}", error.source))
     })?;
     if present {
         validate_root_owned_regular_file(path, expected_mode)?;
@@ -1564,11 +1539,7 @@ pub(crate) fn validate_root_owned_file_if_present(path: &Utf8Path) -> Result<(),
     clippy::disallowed_methods,
     reason = "root helper atomically writes fixed root-owned preparation files"
 )]
-pub(crate) fn write_root_work_file(
-    path: &Utf8Path,
-    content: &str,
-    parent_mode: &str,
-) -> Result<(), PlatformError> {
+pub(crate) fn write_root_work_file(path: &Utf8Path, content: &str) -> Result<(), PlatformError> {
     let parent = path.parent().ok_or_else(|| {
         PlatformError::SystemIntegration(format!("root work file has no parent: {path}"))
     })?;
@@ -1581,7 +1552,7 @@ pub(crate) fn write_root_work_file(
             "-g",
             "wheel",
             "-m",
-            parent_mode,
+            "0755",
             parent.as_str(),
         ],
     )?;
@@ -1651,7 +1622,7 @@ fn helper_error_code(error: &PlatformError) -> HelperErrorCode {
 mod tests {
     #[cfg(target_os = "macos")]
     use std::io::Write as _;
-    use std::io::{Cursor, ErrorKind};
+    use std::io::{BufReader, Cursor, ErrorKind};
     #[cfg(target_os = "macos")]
     use std::os::unix::fs::symlink;
     #[cfg(target_os = "macos")]
@@ -1771,9 +1742,9 @@ mod tests {
 
     #[test]
     fn protocol_reader_reports_premature_eof_as_io_failure() {
-        for frame in [Vec::new(), b"partial frame".to_vec()] {
-            let error = read_frame(&mut Cursor::new(frame));
-
+        let limit = vec![b'a'; MAX_MESSAGE_BYTES];
+        for frame in [b"".as_slice(), b"partial frame", &limit] {
+            let error = read_frame(frame);
             assert!(matches!(
                 error,
                 Err(PlatformError::PrivilegedHelperIo(source))
@@ -1783,14 +1754,21 @@ mod tests {
     }
 
     #[test]
-    fn protocol_reader_rejects_oversized_frames() {
-        let error = read_frame(&mut Cursor::new(vec![b'a'; MAX_MESSAGE_BYTES + 1]));
+    fn protocol_limit_includes_the_newline_and_preserves_the_next_frame() -> anyhow::Result<()> {
+        let valid = format!("{}\n", "a".repeat(MAX_MESSAGE_BYTES - 1));
+        let mut reader = BufReader::new(Cursor::new(format!("{valid}next\n")));
+        assert_eq!(read_frame(&mut reader)?, valid.as_bytes());
+        assert_eq!(read_frame(&mut reader)?, b"next\n");
 
-        assert!(matches!(
-            error,
-            Err(PlatformError::PrivilegedHelperRejected { message })
-                if message == "helper protocol message exceeds the size limit"
-        ));
+        let limit = "a".repeat(MAX_MESSAGE_BYTES);
+        for oversized in [format!("{limit}a"), format!("{limit}\n")] {
+            assert!(matches!(
+                read_frame(oversized.as_bytes()),
+                Err(PlatformError::PrivilegedHelperRejected { message })
+                    if message == "helper protocol message exceeds the size limit"
+            ));
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]
@@ -1909,7 +1887,7 @@ mod tests {
             let (mut stream, _address) = listener
                 .accept()
                 .map_err(PlatformError::PrivilegedHelperIo)?;
-            read_frame(&mut stream)?;
+            read_frame(BufReader::new(&mut stream))?;
             stream
                 .write_all(b"invalid\n")
                 .map_err(PlatformError::PrivilegedHelperIo)
@@ -2076,7 +2054,7 @@ mod tests {
 
     #[test]
     fn protocol_reader_returns_after_one_newline_delimited_message() -> anyhow::Result<()> {
-        let (mut reader, mut writer) = std::os::unix::net::UnixStream::pair()?;
+        let (reader, mut writer) = std::os::unix::net::UnixStream::pair()?;
         reader.set_read_timeout(Some(Duration::from_secs(1)))?;
         let request = HelperRequest {
             protocol_version: HELPER_PROTOCOL_VERSION,
@@ -2084,7 +2062,7 @@ mod tests {
         };
 
         write_message(&mut writer, &request)?;
-        let decoded: HelperRequest = read_message(&mut reader)?;
+        let decoded: HelperRequest = read_message(BufReader::new(reader))?;
 
         assert_eq!(decoded.protocol_version, HELPER_PROTOCOL_VERSION);
         assert!(matches!(

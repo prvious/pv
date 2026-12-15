@@ -227,11 +227,12 @@ fn install_command_shims(
     let executable = shell_quote(current_executable(environment)?.as_str());
     for name in ["php", "composer"] {
         let path = paths.bin().join(name);
-        write_user_file(
+        pv_fs::write_creating_parents(
             &path,
             &format!("#!/bin/sh\nexec {executable} shim:{name} \"$@\"\n"),
-        )?;
-        set_command_shim_permissions(&path)?;
+        )
+        .map_err(path_io_error)?;
+        pv_fs::set_mode(&path, SHIM_FILE_MODE).map_err(path_io_error)?;
     }
     Ok(())
 }
@@ -296,7 +297,7 @@ pub(crate) fn uninstall(
     }
     // CA removal also cleans up macOS OpenSSL trust, so keep the helper available for it.
     if !run_required_step("CA trust removal", streams, &mut replay, |streams| {
-        ca::untrust_for_uninstall(environment, streams)
+        ca::untrust(environment, streams, ca::UntrustReason::Uninstall)
     })? {
         return Ok(ExitCode::FAILURE);
     }
@@ -646,7 +647,7 @@ fn edit_shell_integration(
     };
 
     let profile_path = shell_profile_path(paths.home(), shell);
-    let existing = read_user_file(&profile_path)?;
+    let existing = pv_fs::read_optional_to_string(&profile_path).map_err(path_io_error)?;
     let Some(clean) = remove_pv_env_block(existing.as_deref().unwrap_or_default()) else {
         output.flow_step(
             Mark::Failure,
@@ -668,7 +669,7 @@ fn edit_shell_integration(
             return Ok(ExitCode::SUCCESS);
         };
         let backup = backup_user_file(&profile_path)?;
-        write_user_file(&profile_path, &content)?;
+        pv_fs::write_creating_parents(&profile_path, &content).map_err(path_io_error)?;
         output.flow_step(Mark::Done, Line::field("Backed up shell profile: ", backup))?;
         output.flow_step(
             Mark::Done,
@@ -743,7 +744,7 @@ fn edit_shell_integration(
             Line::field("Backed up shell profile: ", backup_path),
         )?;
     }
-    write_user_file(&profile_path, &next_content)?;
+    pv_fs::write_creating_parents(&profile_path, &next_content).map_err(path_io_error)?;
 
     let output = &mut streams.out;
     output.flow_step(
@@ -903,73 +904,19 @@ fn current_executable(environment: &impl Environment) -> Result<Utf8PathBuf, Exe
 }
 
 fn backup_user_file(path: &Utf8Path) -> Result<Utf8PathBuf, ExecuteError> {
-    let backup_path = backup_path(path);
-
-    copy_user_file(path, &backup_path)?;
-
-    Ok(backup_path)
-}
-
-fn backup_path(path: &Utf8Path) -> Utf8PathBuf {
     let file_name = path.file_name().unwrap_or("profile");
-    let timestamp = timestamp_suffix();
-
-    path.with_file_name(format!("{file_name}.{timestamp}.pv.bak"))
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let backup = path.with_file_name(format!("{file_name}.{timestamp}.pv.bak"));
+    pv_fs::copy_file(path, &backup).map_err(path_io_error)?;
+    Ok(backup)
 }
 
-fn timestamp_suffix() -> String {
-    let timestamp = match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.as_secs(),
-        Err(_error) => 0,
-    };
-
-    timestamp.to_string()
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI shell integration helper owns user profile reads"
-)]
-fn read_user_file(path: &Utf8Path) -> Result<Option<String>, ExecuteError> {
-    match std::fs::read_to_string(path) {
-        Ok(content) => Ok(Some(content)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(path_io_error(path, error).into()),
-    }
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI setup owns user profile and command shim writes"
-)]
-fn write_user_file(path: &Utf8Path, content: &str) -> Result<(), ExecuteError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| path_io_error(parent, source))?;
-    }
-    std::fs::write(path, content).map_err(|source| path_io_error(path, source).into())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI setup helper owns PV command shim permission updates"
-)]
-fn set_command_shim_permissions(path: &Utf8Path) -> Result<(), ExecuteError> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let permissions = std::fs::Permissions::from_mode(SHIM_FILE_MODE);
-    std::fs::set_permissions(path, permissions).map_err(|source| path_io_error(path, source).into())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "CLI shell integration helper owns user profile backups"
-)]
-fn copy_user_file(source: &Utf8Path, destination: &Utf8Path) -> Result<(), ExecuteError> {
-    std::fs::copy(source, destination)
-        .map(|_bytes| ())
-        .map_err(|error| path_io_error(destination, error).into())
-}
-
-fn path_io_error(path: &Utf8Path, source: io::Error) -> io::Error {
-    io::Error::new(source.kind(), format!("{path}: {source}"))
+fn path_io_error(error: pv_fs::Error) -> io::Error {
+    io::Error::new(
+        error.source.kind(),
+        format!("{}: {}", error.path, error.source),
+    )
 }

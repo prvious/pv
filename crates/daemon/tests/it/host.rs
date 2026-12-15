@@ -178,9 +178,7 @@ pub(crate) fn write_project_certificate(
     write_fixture(
         &paths.project_tls_private_key(&project.id),
         &generated.private_key_pem,
-    )?;
-
-    Ok(())
+    )
 }
 
 pub(crate) fn served_project_hostname(project: &ProjectRecord) -> Result<&str> {

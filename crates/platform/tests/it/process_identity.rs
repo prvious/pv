@@ -1,5 +1,5 @@
+use pv_fs::set_mode;
 use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Stdio};
@@ -65,7 +65,7 @@ fn native_process_identity_reports_shebang_script_and_ordered_arguments() -> Res
     let tempdir = tempdir()?;
     let script = tempdir.path().join("owned-runtime");
     state::fs::write_sensitive_file(&script, "#!/bin/sh\nkill -STOP $$\n")?;
-    set_executable(&script)?;
+    set_mode(&script, 0o700)?;
     let mut child = ChildGuard(TestCommand::new(&script).args(["one", "two"]).spawn()?);
     clock::poll_blocking(Duration::from_millis(50));
     let identity = inspect_child(&mut child)?;
@@ -243,12 +243,4 @@ impl Drop for ChildGuard {
         let _kill_result = self.0.kill();
         let _wait_result = self.0.wait();
     }
-}
-
-fn set_executable(path: &Utf8Path) -> Result<()> {
-    let mut permissions = fs_err::metadata(path)?.permissions();
-    permissions.set_mode(0o700);
-    fs_err::set_permissions(path, permissions)?;
-
-    Ok(())
 }

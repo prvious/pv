@@ -280,9 +280,7 @@ fn ureq_client_reports_destination_write_failures_separately() -> Result<()> {
         assert_eq!(reason, "disk full");
 
         Ok(())
-    })?;
-
-    Ok(())
+    })
 }
 
 #[test]
@@ -303,9 +301,7 @@ fn ureq_client_reports_http_status_responses_separately() -> Result<()> {
         assert_eq!(status_code, 404);
 
         Ok(())
-    })?;
-
-    Ok(())
+    })
 }
 
 #[test]

@@ -501,7 +501,7 @@ struct OpenSslCaHealth {
 impl OpenSslCaHealth {
     fn repair_if_needed(&mut self, paths: &PvPaths) -> Result<bool, PlatformError> {
         let certificate = paths.ca_certificate();
-        let CaFileState::Current { metadata, .. } =
+        let CaFileState::Current(metadata) =
             inspect_local_ca_files(&certificate, &paths.ca_private_key())
         else {
             return Ok(false);

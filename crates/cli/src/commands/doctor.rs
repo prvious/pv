@@ -84,13 +84,13 @@ impl DoctorReport {
             ],
         };
         let local = super::ca::local_ca(&paths);
-        let metadata = super::ca::metadata_from_local_state(&local);
+        let metadata = local.metadata();
         let trust = super::ca::trust_state(environment, metadata);
         #[cfg(target_os = "macos")]
         let drift = super::ca::openssl_ca_drift(environment, &paths, &trust);
         #[cfg(target_os = "linux")]
         let drift = None;
-        routing.checks.push(ca_check(&local, trust, drift));
+        routing.checks.push(ca_check(&paths, &local, trust, drift));
         let mut daemon = DoctorSection {
             title: "Daemon & jobs",
             checks: vec![
@@ -509,6 +509,7 @@ fn dns_check(
 }
 
 fn ca_check(
+    paths: &PvPaths,
     local: &CaFileState,
     trust: TrustDomainState,
     drift: Option<(String, Option<&'static str>)>,
@@ -523,16 +524,15 @@ fn ca_check(
     }
     let files = |message| DoctorCheck::fail("Local CA files", message, "pv ca:trust");
     let metadata = match local {
-        CaFileState::Current { metadata, .. } => metadata,
-        CaFileState::Missing {
-            certificate_path,
-            private_key_path,
-        } => {
+        CaFileState::Current(metadata) => metadata,
+        CaFileState::Missing => {
             return files("local CA files are missing").with_detail(format!(
-                "certificate: {certificate_path}; private key: {private_key_path}"
+                "certificate: {}; private key: {}",
+                paths.ca_certificate(),
+                paths.ca_private_key()
             ));
         }
-        CaFileState::RepairRequired { reason, .. } => {
+        CaFileState::RepairRequired(reason) => {
             return files("local CA files require repair")
                 .with_detail(format!("reason: {reason:?}"));
         }

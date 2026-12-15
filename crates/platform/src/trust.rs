@@ -9,15 +9,13 @@ pub(crate) mod openssl;
 
 use std::collections::BTreeSet;
 
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::Utf8Path;
 use serde::{Deserialize, Serialize};
 
 use crate::LocalCaMetadata;
 use crate::ca::is_pv_ca_metadata;
 use crate::error::PlatformError;
 
-#[cfg(target_os = "macos")]
-use crate::ca::pem_from_der;
 #[cfg(target_os = "macos")]
 use security_framework::trust_settings::{Domain, TrustSettings, TrustSettingsForCertificate};
 
@@ -161,8 +159,7 @@ pub fn trusted_ca_certificates() -> Result<Vec<KeychainCertificate>, PlatformErr
             ) => KeychainTrustResult::Unspecified,
             Err(error) => return Err(PlatformError::Keychain(error.to_string())),
         };
-        let certificate_pem = pem_from_der("CERTIFICATE", &certificate.to_der());
-        if let Ok(metadata) = LocalCaMetadata::from_certificate_pem(&certificate_pem) {
+        if let Ok(metadata) = LocalCaMetadata::from_certificate_der(&certificate.to_der()) {
             certificates.push(KeychainCertificate { metadata, trust });
         }
     }
@@ -170,59 +167,20 @@ pub fn trusted_ca_certificates() -> Result<Vec<KeychainCertificate>, PlatformErr
     Ok(certificates)
 }
 
-/// Browser certificate databases prescribed by the Linux integration.
-pub fn browser_ca_databases(
-    home: &Utf8Path,
-    config_home: &Utf8Path,
-) -> Result<Vec<Utf8PathBuf>, PlatformError> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::browser_databases(home, config_home)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = (home, config_home);
-        Ok(Vec::new())
+// macOS browsers use the system store. There is no separate database to update.
+#[cfg(target_os = "macos")]
+pub fn inspect_browser_ca_trust(_: &Utf8Path, _: &LocalCaMetadata) -> TrustDomainState {
+    TrustDomainState::Unknown {
+        reason: "browser trust uses the system store on this platform".to_owned(),
     }
 }
 
-pub fn inspect_browser_ca_trust(
-    database: &Utf8Path,
-    metadata: Option<&LocalCaMetadata>,
-) -> TrustDomainState {
-    #[cfg(target_os = "linux")]
-    {
-        linux::inspect_browser_ca(database, metadata)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = (database, metadata);
-        TrustDomainState::Unknown {
-            reason: "browser trust uses the system store on this platform".to_owned(),
-        }
-    }
+#[cfg(target_os = "macos")]
+pub fn trust_browser_ca(_: &Utf8Path, _: &Utf8Path) -> Result<(), PlatformError> {
+    Ok(())
 }
 
-pub fn trust_browser_ca(database: &Utf8Path, certificate: &Utf8Path) -> Result<(), PlatformError> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::trust_browser_ca(database, certificate)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = (database, certificate);
-        Ok(())
-    }
-}
-
-pub fn untrust_browser_ca(database: &Utf8Path) -> Result<(), PlatformError> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::untrust_browser_ca(database)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = database;
-        Ok(())
-    }
+#[cfg(target_os = "macos")]
+pub fn untrust_browser_ca(_: &Utf8Path) -> Result<(), PlatformError> {
+    Ok(())
 }

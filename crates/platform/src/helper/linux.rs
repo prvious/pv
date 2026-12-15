@@ -16,9 +16,10 @@ use super::{
     HELPER_EXECUTABLE_PATH, HELPER_IO_TIMEOUT, HELPER_LIFECYCLE_PROBE, HELPER_METADATA_PATH,
     HELPER_PROTOCOL_VERSION, HELPER_SOCKET_PATH, MAX_MESSAGE_BYTES, PRIVILEGED_HELPER_VERSION,
     PrivilegedHelperInstallOutcome, PrivilegedHelperMetadata, PrivilegedHelperStatus,
-    parse_helper_lifecycle_response, require_matching_helper_owner, run_sudo, run_sudo_output,
-    sha256_file, validate_fingerprint, validate_helper_identity, validate_regular_file_owned_by,
-    validate_root_owned_regular_file,
+    installation_error, parse_helper_lifecycle_response, require_identity,
+    require_matching_helper_owner, run_sudo, run_sudo_output, stage_helper_file,
+    validate_fingerprint, validate_helper_identity, validate_regular_file_owned_by,
+    validate_staged_executable,
 };
 use crate::PlatformError;
 use crate::clock::{self, Limit};
@@ -81,10 +82,6 @@ struct PreviousState {
     enabled: bool,
 }
 
-fn installation_error(message: impl Into<String>) -> PlatformError {
-    PlatformError::PrivilegedHelperInstallation(message.into())
-}
-
 fn bus_error(source: zbus::Error) -> PlatformError {
     installation_error(format!("systemd call failed: {source}"))
 }
@@ -95,8 +92,8 @@ fn socket_unit(owner_uid: u32) -> String {
     )
 }
 
-fn sibling(path: &str, suffix: &str) -> Utf8PathBuf {
-    Utf8PathBuf::from(format!("{path}.{suffix}"))
+fn rollback_path(path: &str) -> Utf8PathBuf {
+    Utf8PathBuf::from(format!("{path}.rollback"))
 }
 
 fn exists(path: &str) -> Result<bool, PlatformError> {
@@ -126,25 +123,8 @@ pub fn install_privileged_helper(
     if create_directories.len() > 4 {
         run_sudo(&create_directories)?;
     }
-    run_sudo(&[
-        "/usr/bin/install",
-        "-o",
-        "root",
-        "-g",
-        "root",
-        "-m",
-        "0755",
-        candidate.as_str(),
-        CANDIDATE_PATH,
-    ])?;
-    let staged = Utf8Path::new(CANDIDATE_PATH);
-    validate_root_owned_regular_file(staged, 0o755)?;
-    let actual_sha256 = sha256_file(staged)?;
-    if actual_sha256 != expected_sha256 {
-        return Err(installation_error(format!(
-            "root-staged helper checksum mismatch: expected {expected_sha256}, got {actual_sha256}"
-        )));
-    }
+    stage_helper_file(candidate, CANDIDATE_PATH, "0755")?;
+    validate_staged_executable(Utf8Path::new(CANDIDATE_PATH), expected_sha256)?;
     let response = run_sudo_output(&[
         CANDIDATE_PATH,
         "helper-lifecycle",
@@ -186,7 +166,7 @@ pub fn remove_privileged_helper() -> Result<(), PlatformError> {
     if exists(SERVICE_UNIT_PATH)? {
         run_sudo(&[SYSTEMCTL, "stop", SERVICE_UNIT])?;
     }
-    let rollback_paths = ARTIFACTS.map(|artifact| sibling(artifact.path, "rollback"));
+    let rollback_paths = ARTIFACTS.map(|artifact| rollback_path(artifact.path));
     let mut files = vec![
         "/usr/bin/rm",
         "-f",
@@ -263,7 +243,7 @@ pub fn run_privileged_helper_lifecycle(
     let metadata = read_root_file(Utf8Path::new(HELPER_METADATA_PATH), 0o600)?
         .and_then(|content| serde_json::from_slice::<PrivilegedHelperMetadata>(&content).ok());
     for artifact in ARTIFACTS {
-        if exists(sibling(artifact.path, "rollback").as_str())? {
+        if exists(rollback_path(artifact.path).as_str())? {
             return Err(installation_error(format!(
                 "retained helper rollback requires administrator recovery: {}",
                 artifact.path
@@ -322,10 +302,7 @@ async fn transact(
     }
     for (artifact, existed) in ARTIFACTS.into_iter().zip(previous.existed) {
         if existed {
-            rename(
-                Utf8Path::new(artifact.path),
-                &sibling(artifact.path, "rollback"),
-            )?;
+            rename(Utf8Path::new(artifact.path), &rollback_path(artifact.path))?;
         }
     }
     let metadata = PrivilegedHelperMetadata {
@@ -345,7 +322,7 @@ async fn transact(
     *enablement_attempted = true;
     enable(manager).await?;
     job(manager, "StartUnit", SOCKET_UNIT).await?;
-    wait_for_ready(Utf8Path::new(HELPER_SOCKET_PATH), owner_uid).await
+    wait_for_ready(owner_uid).await
 }
 
 async fn rollback(
@@ -400,16 +377,14 @@ async fn rollback(
     if previous.active
         && let Some(metadata) = &previous.metadata
     {
-        let result =
-            match wait_for_ready(Utf8Path::new(HELPER_SOCKET_PATH), metadata.owner_uid).await {
-                Ok(status) => require_identity(
-                    &status,
-                    metadata.owner_uid,
-                    &metadata.helper_version,
-                    metadata.protocol_version,
-                ),
-                Err(error) => Err(error),
-            };
+        let result = wait_for_ready(metadata.owner_uid).await.and_then(|status| {
+            require_identity(
+                &status,
+                metadata.owner_uid,
+                &metadata.helper_version,
+                metadata.protocol_version,
+            )
+        });
         if let Err(error) = result {
             errors.push(error.to_string());
         }
@@ -599,10 +574,7 @@ async fn job(manager: &Proxy<'_>, operation: &str, unit: &str) -> Result<(), Pla
     }
 }
 
-pub(super) async fn wait_for_ready(
-    socket: &Utf8Path,
-    owner_uid: u32,
-) -> Result<PrivilegedHelperStatus, PlatformError> {
+async fn wait_for_ready(owner_uid: u32) -> Result<PrivilegedHelperStatus, PlatformError> {
     let original_uid = geteuid();
     if original_uid.as_raw() != owner_uid {
         set_thread_res_uid(None, Some(Uid::from_raw(owner_uid)), None)
@@ -612,7 +584,7 @@ pub(super) async fn wait_for_ready(
     // no root filesystem operation happens until the effective UID has been restored below.
     let result = within(&HELPER_READINESS_TIMEOUT, async {
         loop {
-            match UnixStream::connect(socket).await {
+            match UnixStream::connect(HELPER_SOCKET_PATH).await {
                 Ok(mut stream) => {
                     stream
                         .write_all(HELPER_LIFECYCLE_PROBE)
@@ -658,27 +630,10 @@ pub(super) async fn wait_for_ready(
     result
 }
 
-fn require_identity(
-    status: &PrivilegedHelperStatus,
-    owner_uid: u32,
-    version: &str,
-    protocol: u32,
-) -> Result<(), PlatformError> {
-    if status.owner_uid != owner_uid
-        || status.version != version
-        || status.protocol_version != protocol
-    {
-        return Err(installation_error(format!(
-            "helper lifecycle identity did not match expected {version}, protocol {protocol}, owner UID {owner_uid}: {status:?}"
-        )));
-    }
-    Ok(())
-}
-
 /// Puts back a file the transaction moved aside, or removes one it created. A file that existed
 /// but has no rollback copy was never moved, because an early step failed.
 pub(crate) fn restore_file(path: &Utf8Path, mode: u32, existed: bool) -> Result<(), PlatformError> {
-    let backup = sibling(path.as_str(), "rollback");
+    let backup = rollback_path(path.as_str());
     if exists(backup.as_str())? {
         read_root_file(&backup, mode)?;
         return rename(&backup, path);
@@ -767,8 +722,7 @@ pub(crate) fn write_root_file(
     file.write_all(content)
         .map_err(PlatformError::PrivilegedHelperIo)?;
     file.set_permissions(std::fs::Permissions::from_mode(mode))
-        .map_err(PlatformError::PrivilegedHelperIo)?;
-    Ok(())
+        .map_err(PlatformError::PrivilegedHelperIo)
 }
 
 pub(crate) fn rename(source: &Utf8Path, destination: &Utf8Path) -> Result<(), PlatformError> {
@@ -780,7 +734,7 @@ fn remove_file(path: &Utf8Path) -> Result<(), PlatformError> {
 fn clear_transaction_files() -> Result<(), PlatformError> {
     remove_file(Utf8Path::new(CANDIDATE_PATH))?;
     for artifact in ARTIFACTS {
-        remove_file(&sibling(artifact.path, "rollback"))?;
+        remove_file(&rollback_path(artifact.path))?;
     }
     Ok(())
 }
@@ -789,8 +743,7 @@ fn remove_empty_root_directory(path: &Utf8Path) -> Result<(), PlatformError> {
         installation_error(format!(
             "could not remove empty helper directory {path}: {error}"
         ))
-    })?;
-    Ok(())
+    })
 }
 
 #[cfg(test)]

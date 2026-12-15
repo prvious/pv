@@ -1,7 +1,7 @@
 use std::io;
 use std::process::ExitCode;
 
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::Utf8PathBuf;
 use platform::{CaFileState, LocalCaMetadata, TrustDomainState};
 use serde::Serialize;
 use state::PvPaths;
@@ -15,16 +15,15 @@ pub(crate) fn status(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
 ) -> Result<ExitCode, ExecuteError> {
-    let system_store = SYSTEM_STORE_LABEL;
     let paths = pv_paths(environment)?;
     let local_state = local_ca(&paths);
-    let local_metadata = metadata_from_local_state(&local_state);
+    let local_metadata = local_state.metadata();
     let trust_state = trust_state(environment, local_metadata);
     let output = &mut streams.out;
 
     output.heading("ca:status", Some("CA trust status"))?;
-    write_local_ca_state(output, &local_state)?;
-    write_trust_state(output, &format!("{system_store} trust"), &trust_state)?;
+    write_local_ca_state(output, &paths, &local_state)?;
+    write_trust_state(output, &format!("{SYSTEM_STORE_LABEL} trust"), &trust_state)?;
 
     for report in browser_ca_reports(environment, &paths, local_metadata)? {
         write_trust_state(
@@ -40,7 +39,6 @@ pub(crate) fn trust(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
 ) -> Result<ExitCode, ExecuteError> {
-    let system_store = SYSTEM_STORE_LABEL;
     let paths = pv_paths(environment)?;
     let (metadata, generated_fingerprint) = ensure_local_ca(&paths)?;
     let trust_state = trust_state(environment, Some(&metadata));
@@ -50,12 +48,12 @@ pub(crate) fn trust(
     output.success("Prepared PV local CA")?;
     match generated_fingerprint {
         Some(fingerprint) => {
-            write_ca_paths(output, &paths.ca_certificate(), &paths.ca_private_key())?;
+            write_ca_paths(output, &paths)?;
             output.detail(Line::field("fingerprint: ", &fingerprint))?;
         }
         None => output.detail("existing local CA is current")?,
     }
-    write_trust_state(output, &format!("{system_store} trust"), &trust_state)?;
+    write_trust_state(output, &format!("{SYSTEM_STORE_LABEL} trust"), &trust_state)?;
 
     #[cfg(target_os = "macos")]
     if matches!(
@@ -76,13 +74,13 @@ pub(crate) fn trust(
         environment.trust_system_ca(&paths.ca_certificate())?;
         if let Some((reason, _)) = previous {
             output.success(format!(
-                "Removed {reason} PV local CA trust from the {system_store}."
+                "Removed {reason} PV local CA trust from the {SYSTEM_STORE_LABEL}."
             ))?;
         }
         output.success(if decorated {
             "PV’s local HTTPS certificate is trusted".to_owned()
         } else {
-            format!("Trusted PV local CA in the {system_store}.")
+            format!("Trusted PV local CA in the {SYSTEM_STORE_LABEL}.")
         })?;
         Ok(())
     };
@@ -98,7 +96,7 @@ pub(crate) fn trust(
             output.note(if decorated {
                 "PV’s local HTTPS certificate is already trusted".to_owned()
             } else {
-                format!("{system_store} trust already matches PV.")
+                format!("{SYSTEM_STORE_LABEL} trust already matches PV.")
             })?;
         }
         TrustDomainState::NotTrusted { .. } => install(None)?,
@@ -123,32 +121,59 @@ pub(crate) fn trust(
     Ok(ExitCode::SUCCESS)
 }
 
-pub(crate) fn untrust(
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
-    untrust_ca(environment, streams, cfg!(target_os = "macos"))
+pub(super) enum UntrustReason {
+    Command,
+    Uninstall,
 }
 
-pub(crate) fn untrust_for_uninstall(
+pub(super) fn untrust(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
+    reason: UntrustReason,
 ) -> Result<ExitCode, ExecuteError> {
-    untrust_ca(environment, streams, true)
-}
-
-fn untrust_ca(
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-    remove_without_local_ca: bool,
-) -> Result<ExitCode, ExecuteError> {
-    let system_store = SYSTEM_STORE_LABEL;
     let paths = pv_paths(environment)?;
     let local_state = local_ca(&paths);
-    if remove_without_local_ca && matches!(local_state, CaFileState::Missing { .. }) {
-        return untrust_without_local_ca(environment, &paths, streams);
+    let output = &mut streams.out;
+    if (matches!(reason, UntrustReason::Uninstall) || cfg!(target_os = "macos"))
+        && matches!(local_state, CaFileState::Missing)
+    {
+        let fingerprints = environment
+            .trusted_ca_certificates()
+            .map(platform::trusted_pv_ca_fingerprints);
+        #[cfg(target_os = "macos")]
+        if fingerprints.as_ref().map_or(true, Vec::is_empty) {
+            remove_openssl_ca_if_needed(environment, &paths, None)?;
+        }
+        let fingerprints = fingerprints?;
+        if fingerprints.is_empty() {
+            output.note(format!(
+                "PV local CA files are absent; {SYSTEM_STORE_LABEL} trust is already absent."
+            ))?;
+        }
+        for fingerprint in fingerprints {
+            environment.untrust_system_ca(&fingerprint)?;
+            output.success(Line::field(
+                &format!("Removed stale PV local CA trust from the {SYSTEM_STORE_LABEL}: "),
+                &fingerprint,
+            ))?;
+        }
+    } else if !untrust_local_ca(environment, &paths, &local_state, output)? {
+        return Ok(ExitCode::FAILURE);
     }
-    let local_metadata = metadata_from_local_state(&local_state).cloned();
+    for database in environment.browser_ca_databases(paths.home())? {
+        environment.untrust_browser_ca(&database)?;
+        output.success(Line::field("Removed PV browser CA trust: ", &database))?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn untrust_local_ca(
+    environment: &impl Environment,
+    paths: &PvPaths,
+    local_state: &CaFileState,
+    output: &mut Output<'_>,
+) -> Result<bool, ExecuteError> {
+    let local_metadata = local_state.metadata().cloned();
     #[cfg(target_os = "macos")]
     let local_metadata = local_metadata.or_else(|| {
         // Removing trust only needs the public certificate.
@@ -156,12 +181,11 @@ fn untrust_ca(
         LocalCaMetadata::from_certificate_pem(&pem).ok()
     });
     let trust_state = trust_state(environment, local_metadata.as_ref());
-    let output = &mut streams.out;
     let decorated = output.surface.decorated;
 
     output.success("Prepared PV local CA trust removal")?;
-    write_local_ca_state(output, &local_state)?;
-    write_trust_state(output, &format!("{system_store} trust"), &trust_state)?;
+    write_local_ca_state(output, paths, local_state)?;
+    write_trust_state(output, &format!("{SYSTEM_STORE_LABEL} trust"), &trust_state)?;
 
     #[cfg(target_os = "macos")]
     if !matches!(
@@ -172,7 +196,7 @@ fn untrust_ca(
     ) {
         remove_openssl_ca_if_needed(
             environment,
-            &paths,
+            paths,
             local_metadata
                 .as_ref()
                 .map(|metadata| metadata.fingerprint.as_str()),
@@ -184,7 +208,7 @@ fn untrust_ca(
             output.note(if decorated {
                 "PV’s local HTTPS certificate is already untrusted".to_owned()
             } else {
-                format!("{system_store} trust is already absent.")
+                format!("{SYSTEM_STORE_LABEL} trust is already absent.")
             })?;
         }
         TrustDomainState::Current { fingerprint } | TrustDomainState::Denied { fingerprint } => {
@@ -192,7 +216,7 @@ fn untrust_ca(
             output.success(if decorated {
                 "Removed trust for PV’s local HTTPS certificate".to_owned()
             } else {
-                format!("Removed PV local CA trust from the {system_store}.")
+                format!("Removed PV local CA trust from the {SYSTEM_STORE_LABEL}.")
             })?;
         }
         TrustDomainState::Stale {
@@ -207,52 +231,14 @@ fn untrust_ca(
             #[cfg(target_os = "linux")]
             let _ = expected_fingerprint;
             output.success(format!(
-                "Removed stale PV local CA trust from the {system_store}."
+                "Removed stale PV local CA trust from the {SYSTEM_STORE_LABEL}."
             ))?;
         }
         TrustDomainState::Unknown { .. } | TrustDomainState::Unreadable { .. } => {
-            return Ok(ExitCode::FAILURE);
+            return Ok(false);
         }
     }
-    for database in environment.browser_ca_databases(paths.home())? {
-        environment.untrust_browser_ca(&database)?;
-        output.success(Line::field("Removed PV browser CA trust: ", &database))?;
-    }
-    Ok(ExitCode::SUCCESS)
-}
-
-fn untrust_without_local_ca(
-    environment: &impl Environment,
-    paths: &PvPaths,
-    streams: &mut Streams<'_>,
-) -> Result<ExitCode, ExecuteError> {
-    let system_store = SYSTEM_STORE_LABEL;
-    let fingerprints = environment
-        .trusted_ca_certificates()
-        .map(platform::trusted_pv_ca_fingerprints);
-    #[cfg(target_os = "macos")]
-    if fingerprints.as_ref().map_or(true, Vec::is_empty) {
-        remove_openssl_ca_if_needed(environment, paths, None)?;
-    }
-    let fingerprints = fingerprints?;
-    let output = &mut streams.out;
-    if fingerprints.is_empty() {
-        output.note(format!(
-            "PV local CA files are absent; {system_store} trust is already absent."
-        ))?;
-    }
-    for fingerprint in fingerprints {
-        environment.untrust_system_ca(&fingerprint)?;
-        output.success(Line::field(
-            &format!("Removed stale PV local CA trust from the {system_store}: "),
-            &fingerprint,
-        ))?;
-    }
-    for database in environment.browser_ca_databases(paths.home())? {
-        environment.untrust_browser_ca(&database)?;
-        output.success(Line::field("Removed PV browser CA trust: ", &database))?;
-    }
-    Ok(ExitCode::SUCCESS)
+    Ok(true)
 }
 
 #[cfg(target_os = "macos")]
@@ -282,7 +268,7 @@ pub(crate) fn local_ca(paths: &PvPaths) -> CaFileState {
 }
 
 fn ensure_local_ca(paths: &PvPaths) -> Result<(LocalCaMetadata, Option<String>), ExecuteError> {
-    if let CaFileState::Current { metadata, .. } = local_ca(paths) {
+    if let CaFileState::Current(metadata) = local_ca(paths) {
         return Ok((metadata, None));
     }
 
@@ -290,23 +276,14 @@ fn ensure_local_ca(paths: &PvPaths) -> Result<(LocalCaMetadata, Option<String>),
     state::fs::write_sensitive_file(&paths.ca_certificate(), &generated.certificate_pem)?;
     state::fs::write_sensitive_file(&paths.ca_private_key(), &generated.private_key_pem)?;
     match local_ca(paths) {
-        CaFileState::Current { metadata, .. } => {
-            Ok((metadata, Some(generated.metadata.fingerprint)))
-        }
-        CaFileState::Missing { .. } => Err(platform::PlatformError::LocalCaPostWriteMissing.into()),
-        CaFileState::RepairRequired { reason, .. } => {
+        CaFileState::Current(metadata) => Ok((metadata, Some(generated.metadata.fingerprint))),
+        CaFileState::Missing => Err(platform::PlatformError::LocalCaPostWriteMissing.into()),
+        CaFileState::RepairRequired(reason) => {
             Err(platform::PlatformError::LocalCaPostWriteRepairRequired { reason }.into())
         }
         CaFileState::Unreadable { path, message } => {
             Err(platform::PlatformError::LocalCaPostWriteUnreadable { path, message }.into())
         }
-    }
-}
-
-pub(crate) fn metadata_from_local_state(state: &CaFileState) -> Option<&LocalCaMetadata> {
-    match state {
-        CaFileState::Current { metadata, .. } => Some(metadata),
-        _ => None,
     }
 }
 
@@ -398,32 +375,25 @@ pub(crate) fn openssl_ca_drift(
     Some((issue, Some("pv ca:untrust")))
 }
 
-fn write_local_ca_state(output: &mut Output<'_>, state: &CaFileState) -> io::Result<()> {
+fn write_local_ca_state(
+    output: &mut Output<'_>,
+    paths: &PvPaths,
+    state: &CaFileState,
+) -> io::Result<()> {
     match state {
-        CaFileState::Missing {
-            certificate_path,
-            private_key_path,
-        } => {
+        CaFileState::Missing => {
             output.note("Local CA files: missing")?;
-            write_ca_paths(output, certificate_path, private_key_path)
+            write_ca_paths(output, paths)
         }
-        CaFileState::Current {
-            certificate_path,
-            private_key_path,
-            metadata,
-        } => {
+        CaFileState::Current(metadata) => {
             output.success("Local CA files: current")?;
-            write_ca_paths(output, certificate_path, private_key_path)?;
+            write_ca_paths(output, paths)?;
             output.detail(Line::field("common name: ", &metadata.common_name))?;
             output.detail(Line::field("fingerprint: ", &metadata.fingerprint))
         }
-        CaFileState::RepairRequired {
-            certificate_path,
-            private_key_path,
-            reason,
-        } => {
+        CaFileState::RepairRequired(reason) => {
             output.failure("Local CA files: repair required")?;
-            write_ca_paths(output, certificate_path, private_key_path)?;
+            write_ca_paths(output, paths)?;
             output.detail(format!("reason: {reason:?}"))
         }
         CaFileState::Unreadable { path, message } => {
@@ -434,13 +404,9 @@ fn write_local_ca_state(output: &mut Output<'_>, state: &CaFileState) -> io::Res
     }
 }
 
-fn write_ca_paths(
-    output: &mut Output<'_>,
-    certificate_path: &Utf8Path,
-    private_key_path: &Utf8Path,
-) -> io::Result<()> {
-    output.detail(Line::field("certificate: ", certificate_path))?;
-    output.detail(Line::field("private key: ", private_key_path))
+fn write_ca_paths(output: &mut Output<'_>, paths: &PvPaths) -> io::Result<()> {
+    output.detail(Line::field("certificate: ", paths.ca_certificate()))?;
+    output.detail(Line::field("private key: ", paths.ca_private_key()))
 }
 
 pub(crate) fn trust_state_text(state: &TrustDomainState) -> (Mark, &'static str) {
@@ -519,7 +485,7 @@ pub(crate) fn browser_ca_reports(
         .browser_ca_databases(paths.home())?
         .into_iter()
         .map(|database| BrowserCaReport {
-            state: environment.inspect_browser_ca_trust(&database, Some(metadata)),
+            state: environment.inspect_browser_ca_trust(&database, metadata),
             database,
         })
         .collect())

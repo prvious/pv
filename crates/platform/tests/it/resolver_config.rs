@@ -1,4 +1,3 @@
-use std::fmt::Debug;
 use std::io::Cursor;
 
 use anyhow::Result;
@@ -12,6 +11,8 @@ use platform::{
 };
 use state::fs;
 use time::{Duration, OffsetDateTime};
+
+use crate::file_state;
 
 #[test]
 fn resolver_config_renders_pv_owned_test_resolver_file() {
@@ -177,45 +178,41 @@ fn assert_time_is_near(actual: OffsetDateTime, expected: OffsetDateTime) {
 #[test]
 fn local_ca_file_inspection_reports_missing_current_repair_required_and_unreadable() -> Result<()> {
     let tempdir = tempdir()?;
-    let missing_certificate = tempdir.path().join("missing-ca.pem");
-    let missing_key = tempdir.path().join("missing-ca-key.pem");
-    let current_certificate = tempdir.path().join("current-ca.pem");
-    let current_key = tempdir.path().join("current-ca-key.pem");
-    let mismatched_certificate = tempdir.path().join("mismatched-ca.pem");
-    let mismatched_key = tempdir.path().join("mismatched-ca-key.pem");
-    let malformed_certificate = tempdir.path().join("malformed-ca.pem");
-    let malformed_key = tempdir.path().join("malformed-ca-key.pem");
-    let unreadable_certificate = tempdir.path().join("unreadable-ca.pem");
-    let unreadable_key = tempdir.path().join("unreadable-ca-key.pem");
-    let malformed_private_key = tempdir.path().join("malformed-private-key.pem");
     let first = generate_local_ca()?;
     let second = generate_local_ca()?;
 
-    fs::write_sensitive_file(&current_certificate, &first.certificate_pem)?;
-    fs::write_sensitive_file(&current_key, &first.private_key_pem)?;
-    fs::write_sensitive_file(&mismatched_certificate, &first.certificate_pem)?;
-    fs::write_sensitive_file(&mismatched_key, &second.private_key_pem)?;
-    fs::write_sensitive_file(&malformed_certificate, "not a certificate\n")?;
-    fs::write_sensitive_file(&malformed_key, &first.private_key_pem)?;
-    fs::write_sensitive_file(&unreadable_certificate.join("child"), "child\n")?;
-    fs::write_sensitive_file(&unreadable_key, &first.private_key_pem)?;
-    fs::write_sensitive_file(&malformed_private_key, "not a private key\n")?;
+    let root = tempdir.path();
+    for (name, content) in [
+        ("current-ca.pem", first.certificate_pem.as_str()),
+        ("current-ca-key.pem", &first.private_key_pem),
+        ("mismatched-ca.pem", &first.certificate_pem),
+        ("mismatched-ca-key.pem", &second.private_key_pem),
+        ("malformed-ca.pem", "not a certificate\n"),
+        ("malformed-ca-key.pem", &first.private_key_pem),
+        ("unreadable-ca.pem/child", "child\n"),
+        ("unreadable-key.pem/child", "child\n"),
+        ("unreadable-ca-key.pem", &first.private_key_pem),
+        ("malformed-private-key.pem", "not a private key\n"),
+    ] {
+        fs::write_sensitive_file(&root.join(name), content)?;
+    }
 
-    let states = vec![
-        inspect_local_ca_files(&missing_certificate, &missing_key),
-        inspect_local_ca_files(&current_certificate, &current_key),
-        inspect_local_ca_files(&mismatched_certificate, &mismatched_key),
-        inspect_local_ca_files(&malformed_certificate, &malformed_key),
-        inspect_local_ca_files(&unreadable_certificate, &unreadable_key),
-        inspect_local_ca_files(&current_certificate, &missing_key),
-        inspect_local_ca_files(&current_certificate, &malformed_private_key),
+    let inspect = |certificate: &str, key: &str| {
+        let state = inspect_local_ca_files(&root.join(certificate), &root.join(key));
+        file_state(root, state)
+    };
+    let normalized_states = [
+        inspect("missing-ca.pem", "missing-ca-key.pem"),
+        inspect("current-ca.pem", "current-ca-key.pem"),
+        inspect("mismatched-ca.pem", "mismatched-ca-key.pem"),
+        inspect("malformed-ca.pem", "malformed-ca-key.pem"),
+        inspect("unreadable-ca.pem", "unreadable-ca-key.pem"),
+        inspect("current-ca.pem", "unreadable-key.pem"),
+        inspect("unreadable-ca.pem", "unreadable-key.pem"),
+        inspect("current-ca.pem", "missing-ca-key.pem"),
+        inspect("current-ca.pem", "malformed-private-key.pem"),
     ];
-    let normalized_states = states
-        .into_iter()
-        .map(|state| normalize_state_debug(&state, tempdir.path().as_str()))
-        .collect::<Vec<_>>();
-
-    assert_debug_snapshot!(normalized_states);
+    with_normalized_fingerprint_snapshots(|| assert_debug_snapshot!(normalized_states));
 
     Ok(())
 }
@@ -225,19 +222,12 @@ fn system_ca_trust_classification_reports_current_missing_stale_denied_unspecifi
 -> Result<()> {
     let local = generate_local_ca()?.metadata;
     let inspect = |metadata: &LocalCaMetadata, trust| {
-        inspect_system_ca_trust(Some(&local), || {
-            Ok(vec![KeychainCertificate {
-                metadata: metadata.clone(),
-                trust,
-            }])
-        })
+        inspect_system_ca_trust(Some(&local), || Ok(vec![certificate(metadata, trust)]))
     };
     let current = inspect(&local, KeychainTrustResult::TrustRoot);
     let missing = inspect_system_ca_trust(Some(&local), || Ok(Vec::new()));
-    let stale = inspect(
-        &generate_local_ca()?.metadata,
-        KeychainTrustResult::TrustRoot,
-    );
+    let other = generate_local_ca()?.metadata;
+    let stale = inspect(&other, KeychainTrustResult::TrustRoot);
     let denied = inspect(&local, KeychainTrustResult::Deny);
     let unspecified = inspect(&local, KeychainTrustResult::Unspecified);
     let unknown = inspect_system_ca_trust(None, || panic!("no local CA to look up"));
@@ -246,82 +236,52 @@ fn system_ca_trust_classification_reports_current_missing_stale_denied_unspecifi
         assert_debug_snapshot!((current, missing, stale, denied, unspecified, unknown));
     });
 
-    Ok(())
-}
-
-#[test]
-fn system_ca_trust_classification_keeps_scanning_after_exact_unspecified() -> Result<()> {
-    let local_metadata = generate_local_ca()?.metadata;
-    let stale_metadata = generate_local_ca()?.metadata;
-
-    let state = inspect_system_ca_trust(Some(&local_metadata), || {
+    // An exact but unspecified certificate does not end the search.
+    let state = inspect_system_ca_trust(Some(&local), || {
         Ok(vec![
-            KeychainCertificate {
-                metadata: local_metadata.clone(),
-                trust: KeychainTrustResult::Unspecified,
-            },
-            KeychainCertificate {
-                metadata: stale_metadata,
-                trust: KeychainTrustResult::TrustRoot,
-            },
+            certificate(&local, KeychainTrustResult::Unspecified),
+            certificate(&other, KeychainTrustResult::TrustRoot),
         ])
     });
-
     assert!(matches!(state, TrustDomainState::Stale { .. }));
 
+    for is_ca in [false, true] {
+        let mut metadata = other.clone();
+        metadata.is_ca = is_ca;
+        metadata.can_sign_certificates = false;
+        assert!(matches!(
+            inspect(&metadata, KeychainTrustResult::TrustRoot),
+            TrustDomainState::NotTrusted { .. }
+        ));
+    }
     Ok(())
 }
 
-#[test]
-fn system_ca_trust_classification_requires_stale_pv_ca_capability() -> Result<()> {
-    let local_metadata = generate_local_ca()?.metadata;
-    let stale_metadata = generate_local_ca()?.metadata;
-    for is_ca in [false, true] {
-        let mut metadata = stale_metadata.clone();
-        metadata.is_ca = is_ca;
-        metadata.can_sign_certificates = false;
-        let state = inspect_system_ca_trust(Some(&local_metadata), || {
-            Ok(vec![KeychainCertificate {
-                metadata,
-                trust: KeychainTrustResult::TrustRoot,
-            }])
-        });
-        assert!(matches!(state, TrustDomainState::NotTrusted { .. }));
+fn certificate(metadata: &LocalCaMetadata, trust: KeychainTrustResult) -> KeychainCertificate {
+    KeychainCertificate {
+        metadata: metadata.clone(),
+        trust,
     }
-
-    Ok(())
 }
 
 #[test]
 fn trusted_pv_ca_fingerprints_reports_only_pv_owned_trust_entries() -> Result<()> {
-    let trusted = generate_local_ca()?;
-    let denied = generate_local_ca()?;
-    let unspecified = generate_local_ca()?;
-    let unrelated = generate_local_ca()?;
-    let mut unrelated_metadata =
-        LocalCaMetadata::from_pem_pair(&unrelated.certificate_pem, &unrelated.private_key_pem)?;
-    unrelated_metadata.common_name = "Unrelated Root".to_string();
+    let trusted = generate_local_ca()?.metadata;
+    let denied = generate_local_ca()?.metadata;
+    let mut unrelated = generate_local_ca()?.metadata;
+    unrelated.common_name = "Unrelated Root".to_string();
 
     let fingerprints = trusted_pv_ca_fingerprints(vec![
-        KeychainCertificate {
-            metadata: trusted.metadata.clone(),
-            trust: KeychainTrustResult::TrustRoot,
-        },
-        KeychainCertificate {
-            metadata: denied.metadata.clone(),
-            trust: KeychainTrustResult::Deny,
-        },
-        KeychainCertificate {
-            metadata: unspecified.metadata,
-            trust: KeychainTrustResult::Unspecified,
-        },
-        KeychainCertificate {
-            metadata: unrelated_metadata,
-            trust: KeychainTrustResult::TrustRoot,
-        },
+        certificate(&trusted, KeychainTrustResult::TrustRoot),
+        certificate(&denied, KeychainTrustResult::Deny),
+        certificate(
+            &generate_local_ca()?.metadata,
+            KeychainTrustResult::Unspecified,
+        ),
+        certificate(&unrelated, KeychainTrustResult::TrustRoot),
     ]);
 
-    let mut expected = vec![denied.metadata.fingerprint, trusted.metadata.fingerprint];
+    let mut expected = vec![denied.fingerprint, trusted.fingerprint];
     expected.sort();
 
     assert_eq!(fingerprints, expected);
@@ -331,9 +291,7 @@ fn trusted_pv_ca_fingerprints_reports_only_pv_owned_trust_entries() -> Result<()
 
 #[test]
 fn system_ca_trust_classification_reports_unreadable_inspector_errors() -> Result<()> {
-    let local = generate_local_ca()?;
-    let local_metadata =
-        LocalCaMetadata::from_pem_pair(&local.certificate_pem, &local.private_key_pem)?;
+    let local_metadata = generate_local_ca()?.metadata;
     let state = inspect_system_ca_trust(Some(&local_metadata), || {
         Err(platform::PlatformError::Keychain(
             "fixture failure".to_string(),
@@ -345,36 +303,6 @@ fn system_ca_trust_classification_reports_unreadable_inspector_errors() -> Resul
     });
 
     Ok(())
-}
-
-fn normalize_state_debug(state: &impl Debug, tempdir_path: &str) -> String {
-    let state_debug =
-        normalize_fingerprints(format!("{state:?}").replace(tempdir_path, "[tempdir]"));
-
-    if let Some((prefix, _message)) = state_debug.split_once(", message: ")
-        && prefix.starts_with("Unreadable ")
-    {
-        return format!("{prefix}, message: \"<read error>\" }}");
-    }
-
-    state_debug
-}
-
-fn normalize_fingerprints(mut state_debug: String) -> String {
-    let marker = "fingerprint: \"";
-    let mut search_start = 0;
-
-    while let Some(relative_start) = state_debug[search_start..].find(marker) {
-        let fingerprint_start = search_start + relative_start + marker.len();
-        let Some(relative_end) = state_debug[fingerprint_start..].find('"') else {
-            break;
-        };
-        let fingerprint_end = fingerprint_start + relative_end;
-        state_debug.replace_range(fingerprint_start..fingerprint_end, "<fingerprint>");
-        search_start = fingerprint_start + "<fingerprint>".len();
-    }
-
-    state_debug
 }
 
 fn with_normalized_fingerprint_snapshots(assertion: impl FnOnce()) {

@@ -15,6 +15,7 @@ use daemon::{
 use insta::{Settings, assert_debug_snapshot};
 use platform::clock::{self, Limit, real};
 use pv_fake::Persona;
+use pv_fs::set_mode;
 use rustls::pki_types::PrivateKeyDer;
 use serde_json::json;
 use state::PvPaths;
@@ -554,7 +555,7 @@ printf '%s' "${{PHP_INI_SCAN_DIR-}}" > {}
             shell_single_quoted(ready.as_str()),
         ),
     )?;
-    set_executable(&runtime)?;
+    set_mode(&runtime, 0o700)?;
     let spec = process_spec(&paths, "env-runtime", runtime.clone(), Vec::new());
     let process = ProcessSupervisor::new(paths).start(spec).await?;
 
@@ -615,9 +616,7 @@ async fn supervisor_stop_waits_for_process_group_descendants() -> Result<()> {
 
     process.stop(Duration::from_millis(50)).await?;
 
-    wait_for_process_exit(child_pid).await?;
-
-    Ok(())
+    wait_for_process_exit(child_pid).await
 }
 
 #[tokio::test]
@@ -714,16 +713,6 @@ async fn wait_for_file_contains(path: &camino::Utf8Path, needle: &str) -> Result
     }
 
     Err(anyhow!("file {path} did not contain {needle:?}"))
-}
-
-fn set_executable(path: &Utf8Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let mut permissions = fs_err::metadata(path)?.permissions();
-    permissions.set_mode(0o700);
-    fs_err::set_permissions(path, permissions)?;
-
-    Ok(())
 }
 
 async fn wait_for_path(path: &camino::Utf8Path) -> Result<()> {

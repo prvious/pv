@@ -134,9 +134,7 @@ async fn socket_protocol_streams_job_progress_and_persists_final_status() -> Res
     assert_with_normalized_timestamps(
         "socket_protocol_streams_job_progress_and_persists_final_status",
         (lines, jobs),
-    )?;
-
-    Ok(())
+    )
 }
 
 #[tokio::test]
@@ -1128,9 +1126,7 @@ async fn daemon_start_marks_abandoned_running_jobs_failed() -> Result<()> {
     assert_with_normalized_timestamps(
         "daemon_start_marks_abandoned_running_jobs_failed",
         database.recent_jobs()?,
-    )?;
-
-    Ok(())
+    )
 }
 
 #[tokio::test]
@@ -1272,9 +1268,7 @@ async fn update_job_refreshes_manifest_without_installed_tracks_and_persists_suc
             caddy_record.current_artifact_path.is_some(),
             database.recent_jobs()?.len(),
         ),
-    )?;
-
-    Ok(())
+    )
 }
 
 #[tokio::test]
@@ -1308,9 +1302,7 @@ async fn jobs_lock_rejects_update_jobs_before_manifest_refresh() -> Result<()> {
             database.recent_jobs()?,
             manifest_client.text_request_count(),
         ),
-    )?;
-
-    Ok(())
+    )
 }
 
 fn normalize_lock_path(mut lines: Vec<Value>, lock_path: &str, placeholder: &str) -> Vec<Value> {
@@ -2001,9 +1993,7 @@ async fn protocol_mismatch_returns_restart_guidance_without_creating_a_job() -> 
     assert_with_normalized_timestamps(
         "protocol_mismatch_returns_restart_guidance_without_creating_a_job",
         (lines, database.recent_jobs()?),
-    )?;
-
-    Ok(())
+    )
 }
 
 #[tokio::test]
@@ -2214,9 +2204,7 @@ async fn disconnected_job_stream_still_persists_final_status() -> Result<()> {
     assert_with_normalized_timestamps(
         "disconnected_job_stream_still_persists_final_status",
         database.recent_jobs()?,
-    )?;
-
-    Ok(())
+    )
 }
 
 #[tokio::test]

@@ -1,4 +1,4 @@
-use std::os::unix::fs::PermissionsExt;
+use pv_fs::set_mode;
 
 use anyhow::Result;
 use camino::Utf8Path;
@@ -177,9 +177,7 @@ fn artifact_installer_rejects_unsafe_entries_and_invalid_roots() -> Result<()> {
             executable(server),
             executable("redis-7.2.5-pv1-extra/bin/redis-server"),
         ],
-    )?;
-
-    Ok(())
+    )
 }
 
 #[test]
@@ -190,7 +188,7 @@ fn artifact_installer_keeps_current_release_when_pruning_fails() -> Result<()> {
     let stale_locked_dir = releases_dir.join("7.2.4-pv1/locked");
     fs_err::create_dir_all(&stale_locked_dir)?;
     fs_err::write(stale_locked_dir.join("file"), b"locked")?;
-    set_dir_mode(&stale_locked_dir, 0o500)?;
+    set_mode(&stale_locked_dir, 0o500)?;
 
     let result = install_redis(tempdir.path(), "7.2.6-pv1");
     assert!(matches!(
@@ -198,7 +196,7 @@ fn artifact_installer_keeps_current_release_when_pruning_fails() -> Result<()> {
         Some(ResourcesError::Filesystem { .. })
     ));
     assert_eq!(read_link(&first.current_path())?, "releases/7.2.5-pv1");
-    set_dir_mode(&stale_locked_dir, 0o700)?;
+    set_mode(&stale_locked_dir, 0o700)?;
 
     Ok(())
 }
@@ -249,12 +247,6 @@ fn sorted_file_names(path: &Utf8Path) -> Result<Vec<String>> {
     file_names.sort();
 
     Ok(file_names)
-}
-
-fn set_dir_mode(path: &Utf8Path, mode: u32) -> Result<()> {
-    fs_err::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
-
-    Ok(())
 }
 
 fn read_link(path: &Utf8Path) -> Result<String> {

@@ -10,51 +10,23 @@ pub(crate) fn filesystem_error(path: &Utf8Path, error: impl ToString) -> crate::
     }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV release tooling creates local release directories"
-)]
-pub(crate) fn create_dir_all(path: &Utf8Path) -> crate::Result<()> {
-    std::fs::create_dir_all(path).map_err(|error| filesystem_error(path, error))
+pub(crate) use pv_fs::{create_dir_all, open_file, read_to_string};
+
+impl From<pv_fs::Error> for crate::ReleaseError {
+    fn from(error: pv_fs::Error) -> Self {
+        filesystem_error(&error.path, error.source)
+    }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV release tooling reads generated release files"
-)]
-pub(crate) fn read_to_string(path: &Utf8Path) -> crate::Result<String> {
-    std::fs::read_to_string(path).map_err(|error| filesystem_error(path, error))
-}
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "PV release tooling reads local release files"
-)]
-pub(crate) fn open_file(path: &Utf8Path) -> crate::Result<std::fs::File> {
-    std::fs::File::open(path).map_err(|error| filesystem_error(path, error))
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV release tooling stages local release files"
-)]
 pub(crate) fn copy_file(source: &Utf8Path, output: &Utf8Path) -> crate::Result<()> {
     if let Some(parent) = output.parent() {
         create_dir_all(parent)?;
     }
-    std::fs::copy(source, output).map_err(|error| filesystem_error(output, error))?;
-    Ok(())
+    Ok(pv_fs::copy_file(source, output)?)
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV release tooling writes generated release files"
-)]
 pub(crate) fn write(path: &Utf8Path, content: &str) -> crate::Result<()> {
-    if let Some(parent) = path.parent() {
-        create_dir_all(parent)?;
-    }
-    std::fs::write(path, content).map_err(|error| filesystem_error(path, error))
+    Ok(pv_fs::write_creating_parents(path, content)?)
 }
 
 pub(crate) fn digest_and_size(path: &Utf8Path) -> crate::Result<(String, u64)> {

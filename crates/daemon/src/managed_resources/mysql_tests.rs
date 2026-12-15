@@ -165,9 +165,7 @@ async fn mysql_reconciliation_creates_database_allocation_and_renders_env() -> R
         "mysql_reconciliation_creates_database_allocation_and_renders_env",
         snapshot,
     );
-    runtimes.cleanup().await?;
-
-    Ok(())
+    runtimes.cleanup().await
 }
 
 fn link_project_with_mysql_database_env(

@@ -6,6 +6,8 @@ use insta::assert_debug_snapshot;
 use platform::{DaemonRegistrationConfig, inspect_daemon_registration_file};
 use state::{PvPaths, fs};
 
+use crate::file_state;
+
 #[test]
 fn daemon_unit_inspection_reports_owned_drift_foreign_and_unreadable_files() -> Result<()> {
     let tempdir = tempdir()?;
@@ -28,22 +30,14 @@ fn daemon_unit_inspection_reports_owned_drift_foreign_and_unreadable_files() -> 
         unreadable,
     ]
     .map(|path| inspect_daemon_registration_file(&path, Some(&config)))
-    .map(|state| {
-        let state = format!("{state:?}").replace(tempdir.path().as_str(), "<tempdir>");
-        if let Some((prefix, _message)) = state.split_once(", message: ")
-            && prefix.starts_with("Unreadable ")
-        {
-            return format!("{prefix}, message: \"<read error>\" }}");
-        }
-        state
-    });
+    .map(|state| file_state(tempdir.path(), state));
     assert_debug_snapshot!(states, @r#"
     [
-        "Missing { path: \"<tempdir>/missing.service\" }",
-        "Current { path: \"<tempdir>/current.service\", value: DaemonRegistrationConfig }",
-        "Stale { path: \"<tempdir>/stale.service\", expected: Some(DaemonRegistrationConfig), actual: None }",
-        "Conflict { path: \"<tempdir>/foreign.service\" }",
-        "Unreadable { path: \"<tempdir>/directory.service\", message: \"<read error>\" }",
+        "Missing { path: \"[tempdir]/missing.service\" }",
+        "Current { path: \"[tempdir]/current.service\", value: DaemonRegistrationConfig }",
+        "Stale { path: \"[tempdir]/stale.service\", expected: Some(DaemonRegistrationConfig), actual: None }",
+        "Conflict { path: \"[tempdir]/foreign.service\" }",
+        "Unreadable { path: \"[tempdir]/directory.service\", message: \"<read error>\" }",
     ]
     "#);
     Ok(())

@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
-use camino::Utf8Path;
 use state::{Database, EnvContextValues, PvPaths, ResourceAllocationRecord};
 
 use crate::managed_resources::{
@@ -61,7 +60,7 @@ set-proc-title no
         );
         let arguments = vec![config_path.as_str().to_string()];
 
-        create_dir_all(&context.data_dir)?;
+        pv_fs::create_dir_all(&context.data_dir).map_err(|error| error.source)?;
         state::fs::write_sensitive_file(&config_path, &config)?;
 
         Ok(context.process_spec(paths, &self.artifact_adapter()?, config_path, arguments))
@@ -163,14 +162,4 @@ fn redis_env(port: u16, prefix: Option<&str>) -> EnvContextValues {
     }
 
     env
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "Redis runtime adapter creates its version-scoped data directory before starting redis-server"
-)]
-fn create_dir_all(path: &Utf8Path) -> Result<(), DaemonError> {
-    std::fs::create_dir_all(path)?;
-
-    Ok(())
 }

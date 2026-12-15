@@ -1,4 +1,5 @@
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use pv_fs::{file_mode, set_mode};
+use std::os::unix::fs::MetadataExt;
 
 use crate::catalog_resource;
 use crate::daemon_fixture::{
@@ -177,9 +178,7 @@ postgres:
             database.project_env_observed_state(&project.id)?,
         ),
         tempdir.path(),
-    )?;
-
-    Ok(())
+    )
 }
 
 #[tokio::test]
@@ -215,9 +214,7 @@ postgres:
             latest_job(&database, &project)?,
         ),
         tempdir.path(),
-    )?;
-
-    Ok(())
+    )
 }
 
 #[tokio::test]
@@ -272,7 +269,7 @@ async fn failed_transition_after_php_resolution_preserves_served_runtime() -> Re
     run_project_reconciliation(&paths, &project).await?;
     let locked_directory = project.path.join("locked");
     state::fs::ensure_user_dir(&locked_directory)?;
-    set_file_mode(&locked_directory, 0o500)?;
+    set_mode(&locked_directory, 0o500)?;
     write_project_config(
         &project,
         r#"serve: false
@@ -284,7 +281,7 @@ env:
     )?;
 
     let lines = run_project_reconciliation(&paths, &project).await?;
-    set_file_mode(&locked_directory, 0o700)?;
+    set_mode(&locked_directory, 0o700)?;
     let database = Database::open(&paths)?;
     let reconciled = database.require_project(&project.id)?;
     let job = latest_job(&database, &project)?;
@@ -323,7 +320,7 @@ async fn root_only_env_rendering_writes_dotenv_and_records_rendered_state() -> R
 
     assert_project_certificate_matches(&certificate_pem, &private_key_pem, "acme.test", &local_ca);
     // A new `.env` holds secrets, so only its owner may read it.
-    assert_eq!(mode_string(&project.path.join(".env"))?, "600");
+    assert_eq!(file_mode(&project.path.join(".env"))?, 0o600);
 
     assert_with_normalized_timestamps_and_tempdir(
         "root_only_env_rendering_writes_dotenv_and_records_rendered_state",
@@ -334,9 +331,7 @@ async fn root_only_env_rendering_writes_dotenv_and_records_rendered_state() -> R
             project_jobs,
         ),
         tempdir.path(),
-    )?;
-
-    Ok(())
+    )
 }
 
 #[tokio::test]
@@ -592,9 +587,7 @@ async fn project_env_reconciliation_uses_project_root_not_config_path_for_dotenv
             database.project_env_observed_state(&project.project.id)?,
             latest_job(&database, &project.project)?,
         ),
-    )?;
-
-    Ok(())
+    )
 }
 
 #[tokio::test]
@@ -885,9 +878,7 @@ async fn existing_allocation_name_survives_primary_hostname_change() -> Result<(
             database.project_env_observed_state(&project.id)?,
             latest_job(&database, &project)?,
         ),
-    )?;
-
-    Ok(())
+    )
 }
 
 #[tokio::test]
@@ -907,9 +898,7 @@ async fn missing_context_leaves_dotenv_unchanged_and_records_failure() -> Result
             database.project_env_observed_state(&project.id)?,
             latest_job(&database, &project)?,
         ),
-    )?;
-
-    Ok(())
+    )
 }
 
 #[tokio::test]
@@ -930,9 +919,7 @@ async fn root_env_with_resource_waits_for_resource_context_before_dotenv() -> Re
             database.project_env_observed_state(&project.id)?,
             latest_job(&database, &project)?,
         ),
-    )?;
-
-    Ok(())
+    )
 }
 
 #[tokio::test]
@@ -987,9 +974,7 @@ async fn malformed_pv_block_preflight_preserves_resource_and_hostname_state() ->
             database.project_env_observed_state(&project.id)?,
             latest_job(&database, &project)?,
         ),
-    )?;
-
-    Ok(())
+    )
 }
 
 #[tokio::test]
@@ -1024,9 +1009,7 @@ async fn removing_env_mappings_restores_commented_assignments() -> Result<()> {
     assert_with_normalized_timestamps(
         "removing_env_mappings_restores_commented_assignments",
         stages,
-    )?;
-
-    Ok(())
+    )
 }
 
 #[tokio::test]
@@ -1137,9 +1120,7 @@ async fn invalid_config_failure_rolls_back_resource_state_mutations() -> Result<
             database.project_env_observed_state(&project.id)?,
             latest_job(&database, &project)?,
         ),
-    )?;
-
-    Ok(())
+    )
 }
 
 #[tokio::test]
@@ -1325,9 +1306,7 @@ async fn latest_resource_track_resolves_default_track_before_state_and_dotenv_wr
             database.project_env_observed_state(&project.id)?,
             latest_job(&database, &project)?,
         ),
-    )?;
-
-    Ok(())
+    )
 }
 
 #[tokio::test]
@@ -1595,18 +1574,6 @@ fn assert_project_certificate_matches(
 
 fn certificate_pem_block_count(content: &str) -> usize {
     content.matches("-----BEGIN CERTIFICATE-----").count()
-}
-
-fn set_file_mode(path: &Utf8Path, mode: u32) -> Result<()> {
-    fs_err::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
-
-    Ok(())
-}
-
-fn mode_string(path: &Utf8Path) -> Result<String> {
-    let mode = fs_err::metadata(path)?.permissions().mode() & 0o777;
-
-    Ok(format!("{mode:o}"))
 }
 
 fn latest_job(database: &Database, project: &ProjectRecord) -> Result<JobRecord> {

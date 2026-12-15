@@ -1,8 +1,5 @@
-use std::io;
-use std::io::Read;
-use std::process::ExitStatus;
-use std::process::Output;
-use std::process::{Child, Stdio};
+use std::io::{self, Read};
+use std::process::{Child, Output, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -11,14 +8,8 @@ use wait_timeout::ChildExt;
 use crate::PlatformError;
 
 pub(crate) fn run_system_command(program: &str, args: &[&str]) -> Result<(), PlatformError> {
-    let command = format!("{program} {}", args.join(" "));
-    let status = command_status(program, args).map_err(|source| {
-        PlatformError::SystemIntegrationCommand {
-            command: command.clone(),
-            source,
-        }
-    })?;
-
+    let status = StdCommand::new(program).args(args).status();
+    let (command, status) = command_result(program, args, status)?;
     if status.success() {
         Ok(())
     } else {
@@ -33,14 +24,8 @@ pub(crate) fn run_system_command_output(
     program: &str,
     args: &[&str],
 ) -> Result<String, PlatformError> {
-    let command = format!("{program} {}", args.join(" "));
-    let output = command_output(program, args).map_err(|source| {
-        PlatformError::SystemIntegrationCommand {
-            command: command.clone(),
-            source,
-        }
-    })?;
-
+    let output = StdCommand::new(program).args(args).output();
+    let (command, output) = command_result(program, args, output)?;
     system_command_output(command, output)
 }
 
@@ -50,14 +35,8 @@ pub(crate) fn run_system_command_output_with_timeout(
     wait: Duration,
     empty_exit_code: Option<i32>,
 ) -> Result<String, PlatformError> {
-    let command = format!("{program} {}", args.join(" "));
-    let output = command_output_with_timeout(program, args, wait).map_err(|source| {
-        PlatformError::SystemIntegrationCommand {
-            command: command.clone(),
-            source,
-        }
-    })?;
-
+    let output = command_output_with_timeout(program, args, wait);
+    let (command, output) = command_result(program, args, output)?;
     if empty_exit_code.is_some()
         && output.status.code() == empty_exit_code
         && output.stdout.is_empty()
@@ -96,12 +75,16 @@ fn command_failure_status(output: &Output) -> String {
 )]
 type StdCommand = std::process::Command;
 
-fn command_status(program: &str, args: &[&str]) -> io::Result<ExitStatus> {
-    StdCommand::new(program).args(args).status()
-}
-
-fn command_output(program: &str, args: &[&str]) -> io::Result<Output> {
-    StdCommand::new(program).args(args).output()
+fn command_result<T>(
+    program: &str,
+    args: &[&str],
+    result: io::Result<T>,
+) -> Result<(String, T), PlatformError> {
+    let command = format!("{program} {}", args.join(" "));
+    match result {
+        Ok(value) => Ok((command, value)),
+        Err(source) => Err(PlatformError::SystemIntegrationCommand { command, source }),
+    }
 }
 
 fn command_output_with_timeout(program: &str, args: &[&str], wait: Duration) -> io::Result<Output> {
@@ -110,14 +93,8 @@ fn command_output_with_timeout(program: &str, args: &[&str], wait: Duration) -> 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let Some(stdout) = child.stdout.take() else {
-        terminate_and_reap(&mut child)?;
-        return Err(io::Error::other("command stdout was not piped"));
-    };
-    let Some(stderr) = child.stderr.take() else {
-        terminate_and_reap(&mut child)?;
-        return Err(io::Error::other("command stderr was not piped"));
-    };
+    let stdout = child.stdout.take().expect("stdout was piped at spawn");
+    let stderr = child.stderr.take().expect("stderr was piped at spawn");
     let stdout_reader = match spawn_output_reader(stdout) {
         Ok(reader) => reader,
         Err(error) => {
@@ -135,28 +112,28 @@ fn command_output_with_timeout(program: &str, args: &[&str], wait: Duration) -> 
     };
 
     let status = match child.wait_timeout(wait) {
-        Ok(Some(status)) => status,
+        Ok(Some(status)) => Ok(status),
         Ok(None) => {
             terminate_and_reap(&mut child)?;
-            let _ = finish_output_readers(stdout_reader, stderr_reader);
-            return Err(io::Error::new(
+            Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("command exceeded {} ms", wait.as_millis()),
-            ));
+            ))
         }
         Err(error) => {
-            if terminate_and_reap(&mut child).is_ok() {
-                let _ = finish_output_readers(stdout_reader, stderr_reader);
+            if terminate_and_reap(&mut child).is_err() {
+                return Err(error);
             }
-            return Err(error);
+            Err(error)
         }
     };
-    let (stdout, stderr) = finish_output_readers(stdout_reader, stderr_reader)?;
-
+    // Join both readers even when the wait or the first reader failed.
+    let stdout = finish_output_reader(stdout_reader);
+    let stderr = finish_output_reader(stderr_reader);
     Ok(Output {
-        status,
-        stdout,
-        stderr,
+        status: status?,
+        stdout: stdout?,
+        stderr: stderr?,
     })
 }
 
@@ -170,15 +147,6 @@ fn spawn_output_reader(
             output.read_to_end(&mut bytes)?;
             Ok(bytes)
         })
-}
-
-fn finish_output_readers(
-    stdout_reader: JoinHandle<io::Result<Vec<u8>>>,
-    stderr_reader: JoinHandle<io::Result<Vec<u8>>>,
-) -> io::Result<(Vec<u8>, Vec<u8>)> {
-    let stdout = finish_output_reader(stdout_reader);
-    let stderr = finish_output_reader(stderr_reader);
-    Ok((stdout?, stderr?))
 }
 
 fn finish_output_reader(reader: JoinHandle<io::Result<Vec<u8>>>) -> io::Result<Vec<u8>> {
@@ -230,20 +198,6 @@ mod tests {
     }
 
     #[test]
-    fn bounded_command_preserves_successful_output() -> anyhow::Result<()> {
-        let output = run_system_command_output_with_timeout(
-            "/bin/sh",
-            &["-c", "printf bounded"],
-            Duration::from_secs(1),
-            None,
-        )?;
-
-        assert_eq!(output, "bounded");
-
-        Ok(())
-    }
-
-    #[test]
     fn bounded_command_accepts_only_the_requested_empty_exit_status() {
         let verdicts = [
             ("empty exit 1", "exit 1"),
@@ -267,15 +221,18 @@ mod tests {
     }
 
     #[test]
-    fn bounded_command_drains_large_output() -> anyhow::Result<()> {
+    fn bounded_command_drains_stderr_and_preserves_all_stdout() -> anyhow::Result<()> {
         let output = run_system_command_output_with_timeout(
             "/bin/sh",
-            &["-c", "yes e | head -c 262144 >&2; yes o | head -c 262144"],
+            &[
+                "-c",
+                "yes e | head -c 262144 >&2; yes o | head -c 262144; printf bounded",
+            ],
             Duration::from_secs(5),
             None,
         )?;
 
-        assert_eq!(output.len(), 262_144);
+        assert_eq!(output, "o\n".repeat(131_072) + "bounded");
 
         Ok(())
     }

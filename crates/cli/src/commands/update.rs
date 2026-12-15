@@ -657,7 +657,8 @@ fn prepare_helper_rollback(
         }
         InstalledHelperState::Missing => RegisteredHelperRollback::Remove,
     };
-    let sha256 = sha256_file(&source)?;
+    let bytes = pv_fs::read_bytes(&source).map_err(|error| error.source)?;
+    let sha256 = format!("{:x}", Sha256::digest(bytes));
     if sha256 != release_metadata.sha256 {
         return Err(CliError::InvalidPrivilegedHelperReleaseMetadata {
             path: helper_metadata_path(&source).to_string(),
@@ -780,16 +781,6 @@ fn restore_helper_release(rollback: &HelperRollbackPlan) -> Result<(), ExecuteEr
     rollback.release_metadata.write(&rollback.release_path)?;
 
     Ok(())
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "app updater hashes the active release helper during rollback preflight"
-)]
-fn sha256_file(path: &Utf8Path) -> Result<String, ExecuteError> {
-    let bytes = std::fs::read(path)?;
-
-    Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
 fn rollback_app_update(

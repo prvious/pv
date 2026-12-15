@@ -25,6 +25,7 @@ notify = { workspace = true }
 platform = { path = "../platform" }
 protocol = { path = "../protocol" }
 redis = { workspace = true }
+pv-fs = { path = "../pv-fs" }
 resources = { path = "../resources" }
 rustix = { workspace = true }
 rustls = { workspace = true }

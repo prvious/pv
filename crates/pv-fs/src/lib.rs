@@ -1,5 +1,5 @@
 //! Filesystem operations shared by PV state, downloaded resources and project files.
-//! Callers decide whether to create or harden a parent directory.
+//! Only operations that explicitly create parents do so. Callers decide whether to harden them.
 
 use std::fs::{Metadata, Permissions};
 use std::io::{self, Write};
@@ -39,6 +39,37 @@ pub fn optional<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
 )]
 pub fn read_to_string(path: &Utf8Path) -> Result<String, Error> {
     std::fs::read_to_string(path).map_err(|source| Error::new(path, source))
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "PV filesystem helper owns direct file reads"
+)]
+pub fn read_bytes(path: &Utf8Path) -> Result<Vec<u8>, Error> {
+    std::fs::read(path).map_err(|source| Error::new(path, source))
+}
+
+/// Write in place, creating missing parents without changing their permissions.
+/// Existing files retain their mode. Use [`write_with_mode`] for atomic replacement.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "PV filesystem helper owns in-place file writes"
+)]
+pub fn write_creating_parents(path: &Utf8Path, content: &str) -> Result<(), Error> {
+    if let Some(parent) = path.parent() {
+        create_dir_all(parent)?;
+    }
+    std::fs::write(path, content).map_err(|source| Error::new(path, source))
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "PV filesystem helper owns file copies"
+)]
+pub fn copy_file(source: &Utf8Path, destination: &Utf8Path) -> Result<(), Error> {
+    std::fs::copy(source, destination)
+        .map(|_| ())
+        .map_err(|source| Error::new(destination, source))
 }
 
 pub fn read_optional_to_string(path: &Utf8Path) -> Result<Option<String>, Error> {

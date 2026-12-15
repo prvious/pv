@@ -22,6 +22,7 @@ use daemon::{
 use insta::{Settings, allow_duplicates, assert_debug_snapshot};
 use platform::clock::{self, Limit, real};
 use pv_fake::{FakeSettings, GatewayListeners, Persona, write_fixture};
+use pv_fs::{file_mode, set_mode};
 use resources::testing::manifest_with_resources;
 use resources::{PHP_TRACK_DEFAULT_INI, ResourcesError, php_track_defaults};
 use serde_json::{Value, json};
@@ -1245,10 +1246,10 @@ async fn unchanged_gateway_config_is_rehardened() -> Result<()> {
     let sentinel_bytes = fs_err::read(sentinel.clone())?;
     let validation_count = fake_validator_spawns(&root_config)?;
 
-    set_test_mode(&root_config, 0o644)?;
-    set_test_mode(&fragment, 0o644)?;
-    set_test_mode(gateway_dir, 0o755)?;
-    set_test_mode(&fragments_dir, 0o755)?;
+    set_mode(&root_config, 0o644)?;
+    set_mode(&fragment, 0o644)?;
+    set_mode(gateway_dir, 0o755)?;
+    set_mode(&fragments_dir, 0o755)?;
     write_failing_validator(&caddy_executable)?;
 
     let result = gateway.reconcile().await;
@@ -1268,10 +1269,10 @@ async fn unchanged_gateway_config_is_rehardened() -> Result<()> {
     assert_eq!(root_after, root_bytes);
     assert_eq!(fragment_after, fragment_bytes);
     assert_eq!(sentinel_after, Some(sentinel_bytes));
-    assert_eq!(test_mode(&root_config)?, 0o600);
-    assert_eq!(test_mode(&fragment)?, 0o600);
-    assert_eq!(test_mode(gateway_dir)?, 0o700);
-    assert_eq!(test_mode(&fragments_dir)?, 0o700);
+    assert_eq!(file_mode(&root_config)?, 0o600);
+    assert_eq!(file_mode(&fragment)?, 0o600);
+    assert_eq!(file_mode(gateway_dir)?, 0o700);
+    assert_eq!(file_mode(&fragments_dir)?, 0o700);
     assert_eq!(validations_after, validation_count);
     assert!(admin_loads.is_empty());
 
@@ -1493,7 +1494,7 @@ async fn targeted_project_reconciliation_preserves_old_route_until_new_worker_is
         &frankenphp_85_release.join("bin/frankenphp"),
         "#!/bin/sh\nif [ \"$1\" = validate ]; then exit 0; fi\nexit 1\n",
     )?;
-    set_executable(&frankenphp_85_release.join("bin/frankenphp"))?;
+    set_mode(&frankenphp_85_release.join("bin/frankenphp"), 0o700)?;
 
     let mut database = Database::open(&paths)?;
     database.record_managed_resource_track_installed(
@@ -1860,7 +1861,7 @@ mv {temporary} {published}
                 published = shell_single_quoted(pids.as_str()),
             ),
         )?;
-        set_executable(&validator)?;
+        set_mode(&validator, 0o700)?;
         write_fixture(&config, "{}\n")?;
         let command = CaddyCliCommand::frankenphp(&validator);
         let environment = BTreeMap::new();
@@ -2922,8 +2923,7 @@ fn write_saved_php_fragments(
     write_fixture(
         &paths.worker_projects_config_dir(runtime_key).join(filename),
         &render_php_worker_project_config(hostname, &project.path.join("public"), port)?,
-    )?;
-    Ok(())
+    )
 }
 
 /// Each site block on a PHP worker, as `<document root>: <site addresses>`, with the root relative
@@ -3393,7 +3393,7 @@ set -eu
 printf '%s\n' "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "${PHPRC-}" "${PHP_INI_SCAN_DIR-}" > observed
 "#,
     )?;
-    set_executable(&validator)?;
+    set_mode(&validator, 0o700)?;
     write_fixture(&config_path, "{}\n")?;
 
     let paths = PvPaths::for_home(root.join("home"));
@@ -3428,9 +3428,7 @@ printf '%s\n' "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "${PHPRC-}" "${PHP_INI_SCAN_DI
 
 fn create_project(project_root: &Utf8Path, config_source: &str) -> Result<()> {
     write_fixture(&project_root.join("public/index.php"), "<?php\n")?;
-    write_fixture(&project_root.join("pv.yml"), config_source)?;
-
-    Ok(())
+    write_fixture(&project_root.join("pv.yml"), config_source)
 }
 
 fn create_project_with_config(
@@ -3459,7 +3457,7 @@ fn write_failing_validator(path: &Utf8Path) -> Result<camino::Utf8PathBuf> {
         path,
         "#!/bin/sh\necho validator stdout\necho validator stderr >&2\nexit 42\n",
     )?;
-    set_executable(path)?;
+    set_mode(path, 0o700)?;
 
     Ok(path.to_path_buf())
 }
@@ -3556,7 +3554,7 @@ exit 2
 "#
         ),
     )?;
-    set_executable(path)?;
+    set_mode(path, 0o700)?;
 
     Ok(())
 }
@@ -3715,35 +3713,7 @@ async fn wait_for_existing_path_count(paths: &[Utf8PathBuf], expected: usize) ->
         }
     })
     .await
-    .with_context(|| format!("expected {expected} readiness probes"))?;
-
-    Ok(())
-}
-
-fn set_test_mode(path: &Utf8Path, mode: u32) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let mut permissions = fs_err::metadata(path)?.permissions();
-    permissions.set_mode(mode);
-    fs_err::set_permissions(path, permissions)?;
-
-    Ok(())
-}
-
-fn test_mode(path: &Utf8Path) -> Result<u32> {
-    use std::os::unix::fs::PermissionsExt;
-
-    Ok(fs_err::metadata(path)?.permissions().mode() & 0o777)
-}
-
-fn set_executable(path: &Utf8Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let mut permissions = fs_err::metadata(path)?.permissions();
-    permissions.set_mode(0o700);
-    fs_err::set_permissions(path, permissions)?;
-
-    Ok(())
+    .with_context(|| format!("expected {expected} readiness probes"))
 }
 
 async fn stop_recorded_runtime_preserving_files(
@@ -3858,8 +3828,7 @@ async fn targeted_inspection_promotes_only_recoverable_uncertainty() -> Result<(
         loads
     );
     assert_eq!(gateway.pid()?, pid);
-    gateway.guard.cleanup().await?;
-    Ok(())
+    gateway.guard.cleanup().await
 }
 
 #[tokio::test]
