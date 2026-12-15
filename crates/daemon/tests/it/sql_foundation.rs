@@ -3,9 +3,8 @@ use std::sync::{Mutex, MutexGuard};
 
 use anyhow::Result;
 use camino::Utf8Path;
-use camino_tempfile::tempdir;
 use insta::{Settings, assert_debug_snapshot};
-use state::testing::project_input;
+use state::testing::{project_input, test_home};
 use state::{Database, ProjectRecord, PvPaths, ResourceAllocationInput, ResourceTrack};
 
 // The SQL module is daemon-local; include it here so tests do not make it public.
@@ -26,8 +25,7 @@ static PG_ENV_LOCK: Mutex<()> = Mutex::new(());
 
 #[tokio::test]
 async fn sql_foundation_refreshes_ready_allocation_env_when_context_changes() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),

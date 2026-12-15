@@ -32,3 +32,4 @@ fs-err = { workspace = true }
 insta = { workspace = true }
 platform = { path = "../platform", features = ["test-support"] }
 resources = { path = ".", features = ["test-support"] }
+state = { path = "../state", features = ["test-support"] }

@@ -778,20 +778,18 @@ fn current_uid() -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use crate::testing::test_home;
     use camino::Utf8Path;
-    use camino_tempfile::tempdir;
 
     use super::temporary_path_for;
 
     use super::{path_exists, secure_database_files, write_sensitive_file};
-    use crate::PvPaths;
 
     use crate::StateError;
 
     #[test]
     fn missing_persistent_database_file_is_not_ignored() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
 
         let result = secure_database_files(&paths);
 
@@ -806,8 +804,7 @@ mod tests {
 
     #[test]
     fn disappearing_database_auxiliary_file_is_ignored() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         let auxiliary_path = paths.root().join("pv.db-wal");
         write_sensitive_file(paths.db(), "")?;
         write_sensitive_file(&auxiliary_path, "")?;

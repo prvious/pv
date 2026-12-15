@@ -16,7 +16,7 @@ use rusqlite::{Connection, params};
 use rustix::process::getpgid;
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::{Value, json};
-use state::testing::project_input;
+use state::testing::{project_input, test_home};
 use state::{
     DNS_PREFERRED_PORT, Database, JobRecord, JobStatus, JobsLock, PortOwner, PortRequest, PvPaths,
     RUNTIME_PORT_FALLBACK_END, RUNTIME_PORT_FALLBACK_START, RuntimeObservedStatus, RuntimeSubject,
@@ -87,8 +87,7 @@ const FALLBACK_SUBPROCESS_RELEASE: &str = "PV_DAEMON_FALLBACK_SUBPROCESS_RELEASE
 #[tokio::test]
 async fn socket_protocol_streams_job_progress_and_persists_final_status() -> Result<()> {
     let host = crate::host::test_host()?;
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     seed_foundation_caddy(&paths)?;
     let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
     pv_fake::seed_dns_port(&paths)?;
@@ -156,8 +155,7 @@ async fn socket_protocol_streams_job_progress_and_persists_final_status() -> Res
 #[tokio::test]
 async fn gateway_lookup_failure_streams_and_records_failed_gateway_phase() -> Result<()> {
     let host = crate::host::test_host()?;
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     database.record_managed_resource_track_installed(
         "caddy",
@@ -247,8 +245,7 @@ async fn gateway_lookup_failure_streams_and_records_failed_gateway_phase() -> Re
 
 #[tokio::test]
 async fn invalid_job_requests_return_errors_without_recording_jobs() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let jobs_lock = JobsLock::acquire(&paths)?;
     pv_fake::seed_dns_port(&paths)?;
     crate::file_events::wait_for_file_events_before_now().await?;
@@ -302,8 +299,7 @@ async fn invalid_job_requests_return_errors_without_recording_jobs() -> Result<(
 #[tokio::test]
 async fn update_locks_delay_startup_reconciliation_but_keep_health_available() -> Result<()> {
     let host = crate::host::test_host()?;
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let _admission = state::RuntimeLifecycleLock::acquire_shared(&paths)
         .context("acquiring the fixture runtime lifecycle lock")?;
     let _helper = state::HelperLifecycleLock::acquire(&paths)
@@ -382,8 +378,7 @@ async fn update_locks_delay_startup_reconciliation_but_keep_health_available() -
 
 #[tokio::test]
 async fn exclusive_lifecycle_admission_blocks_daemon_before_layout_creation() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let _admission = state::RuntimeLifecycleLock::acquire_exclusive(&paths)?;
     crate::file_events::wait_for_file_events_before_now().await?;
     assert!(
@@ -398,8 +393,7 @@ async fn exclusive_lifecycle_admission_blocks_daemon_before_layout_creation() ->
 #[tokio::test]
 async fn daemon_shutdown_cancels_startup_reconciliation_waiting_for_jobs_lock() -> Result<()> {
     let host = crate::host::test_host()?;
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let jobs_lock = JobsLock::acquire(&paths)?;
     pv_fake::seed_dns_port(&paths)?;
     crate::file_events::wait_for_file_events_before_now().await?;
@@ -419,8 +413,7 @@ async fn daemon_shutdown_cancels_startup_reconciliation_waiting_for_jobs_lock() 
 #[tokio::test]
 async fn daemon_shutdown_drains_active_startup_reconciliation() -> Result<()> {
     let host = crate::host::test_host()?;
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let (caddy, release_validation) = seed_barrier_foundation_caddy(&paths)?;
     let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
 
@@ -717,8 +710,7 @@ async fn openssl_ca_health_caches_hash_and_reports_repair_transitions() -> Resul
 async fn runtime_health_scanning_waits_for_startup_completion() -> Result<()> {
     let host = crate::host::test_host()?;
     let clock = platform::clock::install_fake_for_test();
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     seed_foundation_caddy(&paths)?;
     let jobs_lock = JobsLock::acquire(&paths)?;
     let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
@@ -801,8 +793,7 @@ async fn runtime_health_scanning_waits_for_startup_completion() -> Result<()> {
 async fn daemon_shutdown_joins_health_triggered_worker_recovery() -> Result<()> {
     let host = crate::host::test_host()?;
     let clock = platform::clock::install_fake_for_test();
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project_path = tempdir.path().join("project");
     let (project_id, worker_port) =
         seed_foundation_php_project(&paths, &project_path, "php: \"8.4\"\n")?;
@@ -896,8 +887,7 @@ impl resources::ResourceHttpClient for BlockedStartupDownloadClient {
 #[tokio::test]
 async fn daemon_shutdown_keeps_jobs_lock_until_blocking_install_finishes() -> Result<()> {
     let host = crate::host::test_host()?;
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let started = Arc::new(AtomicBool::new(false));
     let (release, blocked) = mpsc::channel();
     let client = BlockedStartupDownloadClient {
@@ -955,8 +945,7 @@ async fn daemon_shutdown_keeps_jobs_lock_until_blocking_install_finishes() -> Re
 #[tokio::test]
 async fn startup_reconciliation_starts_then_adopts_gateway_across_daemon_restart() -> Result<()> {
     let host = crate::host::test_host()?;
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     seed_foundation_caddy(&paths)?;
     pv_fake::seed_dns_port(&paths)?;
     let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
@@ -1009,8 +998,7 @@ async fn startup_reconciliation_starts_then_adopts_gateway_across_daemon_restart
 async fn only_the_gateway_inherits_the_listeners_and_serves_them_through_reloads() -> Result<()> {
     let host = crate::host::test_host()?;
     let (http_port, https_port) = host.gateway_listeners.ports();
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let caddy = seed_foundation_caddy(&paths)?;
     seed_foundation_php_project_after_caddy(
         &paths,
@@ -1093,8 +1081,7 @@ async fn only_the_gateway_inherits_the_listeners_and_serves_them_through_reloads
 #[tokio::test]
 async fn startup_replaces_a_gateway_started_without_inherited_listeners() -> Result<()> {
     let host = crate::host::test_host()?;
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let caddy = seed_foundation_caddy(&paths)?;
     pv_fake::seed_dns_port(&paths)?;
     let [old_port] = pv_fake::ports()?;
@@ -1141,8 +1128,7 @@ async fn a_held_gateway_port_fails_the_gateway_and_still_starts_the_worker() -> 
     let host = crate::host::test_host()?;
     let (http_port, _https_port) = host.gateway_listeners.ports();
     let _held = StdTcpListener::bind((Ipv4Addr::LOCALHOST, http_port))?;
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let (_project_id, worker_port) =
         seed_foundation_php_project(&paths, &tempdir.path().join("project"), "php: \"8.4\"\n")?;
     pv_fake::seed_dns_port(&paths)?;
@@ -1251,8 +1237,7 @@ fn inherited_sockets(fake: &InstalledFake) -> Result<InheritedSockets> {
 async fn startup_reconciliation_logs_and_replaces_a_gateway_killed_while_the_daemon_was_down()
 -> Result<()> {
     let host = crate::host::test_host()?;
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     seed_foundation_caddy(&paths)?;
     pv_fake::seed_dns_port(&paths)?;
     let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
@@ -1303,8 +1288,7 @@ async fn startup_reconciliation_logs_and_replaces_a_gateway_killed_while_the_dae
 #[tokio::test]
 async fn repeated_system_requests_during_startup_create_one_trailing_job() -> Result<()> {
     let host = crate::host::test_host()?;
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let (caddy, release_validation) = seed_barrier_foundation_caddy(&paths)?;
     let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
 
@@ -1415,8 +1399,7 @@ async fn repeated_system_requests_during_startup_create_one_trailing_job() -> Re
 #[tokio::test]
 async fn daemon_start_writes_migration_failed_startup_marker() -> Result<()> {
     let host = crate::host::test_host()?;
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     Database::open(&paths)?;
     let connection = Connection::open(paths.db())?;
     connection.execute(
@@ -1438,8 +1421,7 @@ async fn daemon_start_writes_migration_failed_startup_marker() -> Result<()> {
 #[tokio::test]
 async fn daemon_start_removes_stale_startup_marker_before_health() -> Result<()> {
     let host = crate::host::test_host()?;
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     state::fs::ensure_layout(&paths)?;
     write_fixture(
         &paths.daemon_startup_error(),
@@ -1471,8 +1453,7 @@ async fn daemon_start_removes_stale_startup_marker_before_health() -> Result<()>
 #[tokio::test]
 async fn daemon_start_marks_abandoned_running_jobs_failed() -> Result<()> {
     let host = crate::host::test_host()?;
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     database.start_job("reconcile", "system")?;
     database.start_job("update", "system")?;
@@ -1499,8 +1480,7 @@ async fn daemon_start_marks_abandoned_running_jobs_failed() -> Result<()> {
 #[tokio::test]
 async fn duplicate_daemon_start_does_not_fail_live_running_jobs() -> Result<()> {
     let host = crate::host::test_host()?;
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     database.start_job("reconcile", "system")?;
     drop(database);
@@ -1530,8 +1510,7 @@ async fn duplicate_daemon_start_does_not_fail_live_running_jobs() -> Result<()> 
 #[tokio::test]
 async fn managed_resource_update_check_returns_success_response() -> Result<()> {
     let host = crate::host::test_host()?;
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let jobs_lock = JobsLock::acquire(&paths)?;
     let manifest_client = ScriptedClient::default()
         .with_text(EMPTY_ARTIFACT_MANIFEST)
@@ -1579,8 +1558,7 @@ async fn managed_resource_update_check_returns_success_response() -> Result<()> 
 async fn update_job_refreshes_manifest_without_installed_tracks_and_persists_success() -> Result<()>
 {
     let host = crate::host::test_host()?;
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let caddy_path = paths.resources().join("caddy/2/releases/2.11.4-pv1");
     let caddy_executable = caddy_path.join("bin/caddy");
     pv_fake::install(&caddy_executable, Persona::Caddy)?;
@@ -1649,8 +1627,7 @@ async fn update_job_refreshes_manifest_without_installed_tracks_and_persists_suc
 #[tokio::test]
 async fn jobs_lock_rejects_update_jobs_before_manifest_refresh() -> Result<()> {
     let host = crate::host::test_host()?;
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let jobs_lock = JobsLock::acquire(&paths)?;
     let manifest_client = ScriptedClient::default().with_text(EMPTY_ARTIFACT_MANIFEST);
     pv_fake::seed_dns_port(&paths)?;
@@ -2150,8 +2127,7 @@ fn propagate_after_cleanup<T>(
 #[tokio::test]
 async fn system_reconciliation_reconciles_linked_project_env() -> Result<()> {
     let host = crate::host::test_host()?;
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project_path = tempdir.path().join("project");
     let (_project_id, worker_port) = seed_foundation_php_project(
         &paths,
@@ -2266,8 +2242,7 @@ async fn targeted_gateway_phases_are_disjoint() -> Result<()> {
 
 async fn run_targeted_gateway_phase_scenario() -> Result<(JobStatus, Vec<Value>)> {
     let host = crate::host::test_host()?;
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     seed_foundation_caddy(&paths)?;
     write_fixture(
         resources::ArtifactManifestCache::new(paths.downloads()).path(),
@@ -2397,8 +2372,7 @@ async fn daemon_health_automatically_recovers_killed_worker_with_invalid_project
 -> Result<()> {
     let host = crate::host::test_host()?;
     let clock = platform::clock::install_fake_for_test();
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project_path = tempdir.path().join("project");
     let config_path = project_path.join("pv.yml");
     let (project_id, worker_port) =
@@ -2476,8 +2450,7 @@ async fn daemon_health_automatically_recovers_killed_worker_with_invalid_project
 
 #[tokio::test]
 async fn blocking_client_rejects_protocol_mismatch_response() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     state::fs::ensure_layout(&paths)?;
     let listener = UnixListener::bind(paths.daemon_socket())?;
     let server = tokio::spawn(async move {
@@ -2525,8 +2498,7 @@ async fn blocking_client_rejects_protocol_mismatch_response() -> Result<()> {
 
 #[tokio::test]
 async fn blocking_client_times_out_when_daemon_withholds_response() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     state::fs::ensure_layout(&paths)?;
     let listener = UnixListener::bind(paths.daemon_socket())?;
     let server = tokio::spawn(async move {
@@ -2558,8 +2530,7 @@ async fn blocking_client_times_out_when_daemon_withholds_response() -> Result<()
 
 #[tokio::test]
 async fn protocol_mismatch_returns_restart_guidance_without_creating_a_job() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let _jobs_lock = JobsLock::acquire(&paths)?;
     pv_fake::seed_dns_port(&paths)?;
     crate::file_events::wait_for_file_events_before_now().await?;
@@ -2600,8 +2571,7 @@ async fn protocol_mismatch_returns_restart_guidance_without_creating_a_job() -> 
 
 #[tokio::test]
 async fn undecodable_requests_return_errors_and_daemon_stays_healthy() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let _jobs_lock = JobsLock::acquire(&paths)?;
     pv_fake::seed_dns_port(&paths)?;
     crate::file_events::wait_for_file_events_before_now().await?;
@@ -2650,8 +2620,7 @@ async fn undecodable_requests_return_errors_and_daemon_stays_healthy() -> Result
 
 #[tokio::test]
 async fn idle_client_without_newline_does_not_block_health_requests() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     pv_fake::seed_dns_port(&paths)?;
     crate::file_events::wait_for_file_events_before_now().await?;
     let daemon = daemon::RunningDaemon::start(paths.clone(), crate::host::test_host()?).await?;
@@ -2683,8 +2652,7 @@ async fn idle_client_without_newline_does_not_block_health_requests() -> Result<
 async fn daemon_process_identity_is_scoped_to_the_current_boot() -> Result<()> {
     let host = crate::host::test_host()?;
     let clock = platform::clock::install_fake_for_test();
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     state::fs::ensure_layout(&paths)?;
     pv_fake::seed_dns_port(&paths)?;
     let pid = std::process::id();
@@ -2775,8 +2743,7 @@ async fn daemon_process_identity_is_scoped_to_the_current_boot() -> Result<()> {
 
 #[tokio::test]
 async fn start_removes_stale_socket_before_binding() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
 
     state::fs::ensure_layout(&paths)?;
     let stale_listener = tokio::net::UnixListener::bind(paths.daemon_socket())?;
@@ -2804,8 +2771,7 @@ async fn start_removes_stale_socket_before_binding() -> Result<()> {
 #[tokio::test]
 async fn disconnected_job_stream_still_persists_final_status() -> Result<()> {
     let host = crate::host::test_host()?;
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     seed_foundation_caddy(&paths)?;
     let mut gateway_guard = SeededGatewayGuard::new(paths.clone())?;
     pv_fake::seed_dns_port(&paths)?;
@@ -2865,8 +2831,7 @@ async fn disconnected_job_stream_still_persists_final_status() -> Result<()> {
 
 #[tokio::test]
 async fn project_config_watcher_enqueues_project_reconciliation() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project_path = tempdir.path().join("project");
     let config_path = project_path.join("pv.yml");
     write_fixture(&config_path, "php: '8.3'\n")?;
@@ -2916,8 +2881,7 @@ async fn project_config_watcher_enqueues_project_reconciliation() -> Result<()> 
 #[tokio::test]
 async fn project_config_watcher_follows_a_project_linked_after_startup() -> Result<()> {
     let host = crate::host::test_host()?;
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project_path = tempdir.path().join("project");
     let config_path = project_path.join("pv.yml");
     write_fixture(&config_path, "php: '8.3'\n")?;
@@ -3020,8 +2984,7 @@ async fn worktree_discovery_follows_git_worktree_events() -> Result<()> {
 
 #[tokio::test]
 async fn dns_resolver_answers_udp_and_tcp_queries_and_survives_malformed_udp() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     pv_fake::seed_dns_port(&paths)?;
     crate::file_events::wait_for_file_events_before_now().await?;
     let daemon = daemon::RunningDaemon::start(paths.clone(), crate::host::test_host()?).await?;
@@ -3078,8 +3041,7 @@ async fn dns_resolver_answers_udp_and_tcp_queries_and_survives_malformed_udp() -
 
 #[tokio::test]
 async fn dns_resolver_falls_back_when_preferred_port_is_unavailable() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let preferred_dns_port_blockers = bind_preferred_dns_port_pair().await?;
     crate::file_events::wait_for_file_events_before_now().await?;
     let daemon = daemon::RunningDaemon::start(paths.clone(), crate::host::test_host()?).await?;
@@ -3100,8 +3062,7 @@ async fn dns_resolver_falls_back_when_preferred_port_is_unavailable() -> Result<
 
 #[tokio::test]
 async fn dns_resolver_start_does_not_reassign_persisted_port_on_bind_conflict() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let (bound_dns_port, _tcp_listener, _udp_socket) = bind_loopback_tcp_udp_pair()?;
     let mut database = Database::open(&paths)?;
     database.assign_port(

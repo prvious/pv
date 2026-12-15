@@ -860,16 +860,15 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use camino_tempfile::tempdir;
     use serde_json::Value;
-    use state::PvPaths;
+
+    use state::testing::test_home;
 
     use super::{PhaseOutcome, ReconciliationPhase, ReconciliationPhaseLog, job_started};
 
     #[test]
     fn daemon_log_reopens_after_deletion_and_replacement() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         let path = paths.daemon_log();
         super::append_line(&paths, "before deletion\n")?;
         state::fs::remove_file(&path)?;
@@ -892,8 +891,7 @@ mod tests {
 
     #[test]
     fn concurrent_phase_and_job_events_remain_complete_json_lines() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         let log = ReconciliationPhaseLog::new(&paths, "job_1", "reconcile", "system");
         let barrier = Barrier::new(2);
         let events_per_writer = 200;
@@ -939,8 +937,7 @@ mod tests {
 
     #[test]
     fn reconciliation_phase_log_and_timer_record_each_completion_once() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         let log = ReconciliationPhaseLog::new(&paths, "job_1", "reconcile", "system");
 
         log.completed(

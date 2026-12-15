@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, ensure};
 use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use camino::{Utf8Path, Utf8PathBuf};
-use camino_tempfile::{Utf8TempDir, tempdir};
+use camino_tempfile::Utf8TempDir;
 use pv_fake::{Persona, real_artifact_manifest_url};
 use resources::{
     ManagedResourceCommands, ManagedResourceInstall, ResourceAdapter, TargetPlatform,
@@ -17,6 +17,7 @@ use resources::{
 };
 use sqlx::mysql::{MySqlDatabaseError, MySqlPool};
 use sqlx::postgres::PgPool;
+use state::testing::test_home;
 use state::{Database, PvPaths};
 
 use super::sql::{self, SqlEngine};
@@ -559,8 +560,7 @@ fn install_real_artifact(
 }
 
 fn contract_paths() -> Result<(Utf8TempDir, PvPaths)> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     state::fs::ensure_layout(&paths)?;
     pv_fake::install_monitor(&paths)?;
 

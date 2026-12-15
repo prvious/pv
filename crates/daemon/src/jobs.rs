@@ -2899,7 +2899,7 @@ mod tests {
     use resources::{ManagedResourceCommandError, ResourceHttpClient, ResourcesError};
     use rusqlite::{Connection, Error as SqliteError};
     use serde_json::json;
-    use state::testing::project_input;
+    use state::testing::{project_input, test_home};
     use state::{
         Database, JobDiagnosticSubject, JobStatus, JobsLock, LinkProjectInput,
         ManagedResourceDesiredState, PortRequest, ProjectEnvObservedStatus,
@@ -2965,10 +2965,8 @@ mod tests {
     #[tokio::test]
     async fn invalid_project_config_does_not_block_crashed_worker_recovery() -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths, mut caddy_guard) = RuntimeGuard::home()?;
         seed_installed_caddy(&paths)?;
-        let mut caddy_guard = RuntimeGuard::new(&paths)?;
         let release = tempdir.path().join("frankenphp-release");
         let executable = release.join("bin/frankenphp");
         pv_fake::install(&executable, Persona::FrankenPhp)?;
@@ -3042,10 +3040,8 @@ mod tests {
     #[tokio::test]
     async fn project_and_gateway_recovery_failures_are_both_reported() -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths, mut caddy_guard) = RuntimeGuard::home()?;
         seed_installed_caddy(&paths)?;
-        let mut caddy_guard = RuntimeGuard::new(&paths)?;
         let project_path = tempdir.path().join("project");
         let config_path = project_path.join("pv.yml");
         write_fixture(&config_path, "php: [\n")?;
@@ -3080,8 +3076,7 @@ mod tests {
     async fn resource_only_project_without_active_route_excludes_gateway_coverage()
     -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let project_path = tempdir.path().join("resource-only");
         let config_path = project_path.join("pv.yml");
         let uncertain_path = tempdir.path().join("uncertain");
@@ -3142,8 +3137,7 @@ mod tests {
     #[tokio::test]
     async fn targeted_skip_refreshes_failed_gateway_observation() -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let project_path = tempdir.path().join("resource-only");
         let config_path = project_path.join("pv.yml");
         write_fixture(&config_path, "serve: false\n")?;
@@ -3238,8 +3232,7 @@ mod tests {
     async fn uncertain_project_gateway_plan_promotes_to_system_reconciliation() -> anyhow::Result<()>
     {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let target_path = tempdir.path().join("target");
         let target_config_path = target_path.join("pv.yml");
         let uncertain_path = tempdir.path().join("uncertain");
@@ -3304,8 +3297,7 @@ mod tests {
     #[tokio::test]
     async fn targeted_resource_scope_records_exact_partial_and_success_coverage()
     -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let mut database = Database::open(&paths)?;
         let project_config = r#"mailpit:
   version: "1.0"
@@ -3729,8 +3721,7 @@ mod tests {
     async fn targeted_resource_job_fails_when_project_lookup_failure_cannot_be_recorded()
     -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let mut database = Database::open(&paths)?;
         let config = "mailpit:\n  version: '1.0'\n  env:\n    MAIL_HOST: '${smtp_host}'\n";
         let mut projects = Vec::new();
@@ -3878,8 +3869,7 @@ mod tests {
             (served, "php: \"8.5\"\n", false, false),
             (served, "php: \"8.5\"\n", true, true),
         ] {
-            let tempdir = tempdir()?;
-            let paths = PvPaths::for_home(tempdir.path().join("home"));
+            let (tempdir, paths) = test_home()?;
             let project_path = tempdir.path().join("project");
             let config_path = project_path.join("pv.yml");
             let serving = if mode == resource_only {
@@ -4008,8 +3998,7 @@ mod tests {
     async fn targeted_resource_scope_refuses_unready_sibling_dependencies() -> anyhow::Result<()> {
         let mut checks = Vec::new();
         for with_mappings in [true, false] {
-            let tempdir = tempdir()?;
-            let paths = PvPaths::for_home(tempdir.path().join("home"));
+            let (tempdir, paths) = test_home()?;
             let project_path = tempdir.path().join("project");
             let config_path = project_path.join("pv.yml");
             let mappings = if with_mappings {
@@ -4215,8 +4204,7 @@ mod tests {
 
     #[test]
     fn unready_resource_projects_ignores_historical_inactive_allocations() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let mut database = Database::open(&paths)?;
         let project_path = tempdir.path().join("project");
         let config_path = project_path.join("pv.yml");
@@ -4303,8 +4291,7 @@ mod tests {
 
     #[test]
     fn system_coverage_excludes_failed_projects_and_their_resources() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let mut database = Database::open(&paths)?;
         let successful_path = tempdir.path().join("successful");
         let successful =
@@ -4357,8 +4344,7 @@ mod tests {
         let gateway_listeners = test_gateway_listeners()?;
         let mut mixed_errors = Vec::new();
         for (fail_install, fail_env) in [(false, false), (true, false), (true, true)] {
-            let tempdir = tempdir()?;
-            let paths = PvPaths::for_home(tempdir.path().join("home"));
+            let (tempdir, paths) = test_home()?;
             let php_cache = seed_cached_php_pair(&paths)?;
             let mut caddy_guard = RuntimeGuard::new(&paths)?;
             pv_fake::seed_local_ca(&paths)?;
@@ -4646,8 +4632,7 @@ mod tests {
     async fn system_reconciliation_pins_discovered_php_track_across_manifest_refresh()
     -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let project_path = tempdir.path().join("project");
         let config_path = project_path.join("pv.yml");
 
@@ -4781,8 +4766,7 @@ mod tests {
     async fn system_install_failure_preserves_unrelated_php_project_application()
     -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         seed_cached_php_pair(&paths)?;
         seed_installed_caddy(&paths)?;
         let mut caddy_guard = RuntimeGuard::new(&paths)?;
@@ -4886,10 +4870,8 @@ mod tests {
     #[tokio::test]
     async fn system_install_failure_preserves_previous_project_runtime() -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths, mut caddy_guard) = RuntimeGuard::home()?;
         seed_installed_caddy(&paths)?;
-        let mut caddy_guard = RuntimeGuard::new(&paths)?;
         seed_installed_artifact(
             &paths,
             "mailpit",
@@ -5047,8 +5029,7 @@ mod tests {
     {
         let gateway_listeners = test_gateway_listeners()?;
         for download_failures in [1, 2] {
-            let tempdir = tempdir()?;
-            let paths = PvPaths::for_home(tempdir.path().join("home"));
+            let (tempdir, paths) = test_home()?;
             let php_cache = seed_cached_php_pair(&paths)?;
             seed_installed_caddy(&paths)?;
             let mut caddy_guard = RuntimeGuard::new(&paths)?;
@@ -5180,10 +5161,8 @@ mod tests {
     async fn system_recovery_uses_applied_project_demand() -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
         for replacement in [false, true] {
-            let tempdir = tempdir()?;
-            let paths = PvPaths::for_home(tempdir.path().join("home"));
+            let (tempdir, paths, mut caddy_guard) = RuntimeGuard::home()?;
             seed_installed_caddy(&paths)?;
-            let mut caddy_guard = RuntimeGuard::new(&paths)?;
             let (client, _) = scripted_artifact_client(
                 "mailpit",
                 MAILPIT_TEST_TRACK,
@@ -5299,8 +5278,7 @@ mod tests {
 
     #[test]
     fn system_installation_verification_rejects_missing_active_pointer() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         seed_installed_caddy(&paths)?;
         state::fs::remove_file(&paths.resources().join("caddy/2/current"))?;
         let catalog = RuntimeCatalog::without_adapters()?;
@@ -5326,8 +5304,7 @@ mod tests {
     -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
         for fail_gateway in [false, true] {
-            let tempdir = tempdir()?;
-            let paths = PvPaths::for_home(tempdir.path().join("home"));
+            let (tempdir, paths) = test_home()?;
             seed_cached_php_pair(&paths)?;
             seed_installed_caddy(&paths)?;
             let mut caddy_guard = RuntimeGuard::new(&paths)?;
@@ -5416,8 +5393,7 @@ mod tests {
     #[test]
     fn demand_discovery_is_read_only_and_deduplicates_resource_only_projects() -> anyhow::Result<()>
     {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let mut database = Database::open(&paths)?;
         let mut project_ids = Vec::new();
 
@@ -5466,8 +5442,7 @@ mod tests {
 
     #[test]
     fn invalid_config_discovery_uses_persisted_last_valid_demand() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let project_path = tempdir.path().join("project");
         let config_path = project_path.join("pv.yml");
         write_fixture(&config_path, "php: [\n")?;
@@ -5525,8 +5500,7 @@ mod tests {
             ("served", "root: .\n", Some("8.5")),
             ("latest", "serve: false\nphp: latest\n", Some("8.5")),
         ] {
-            let tempdir = tempdir()?;
-            let paths = PvPaths::for_home(tempdir.path().join("home"));
+            let (tempdir, paths) = test_home()?;
             seed_cached_php_pair(&paths)?;
             for (track, artifact_version) in [("8.5", "8.5.0-pv1"), ("8.4", "8.4.0-pv1")] {
                 for resource in ["php", "frankenphp"] {
@@ -5614,8 +5588,7 @@ mod tests {
     #[tokio::test]
     async fn project_reconciliation_refreshes_php_extensions_after_missing_php_install()
     -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let project_path = tempdir.path().join("project");
         let config_path = project_path.join("pv.yml");
 
@@ -5666,8 +5639,7 @@ mod tests {
     #[tokio::test]
     async fn resource_scoped_reconciliation_stages_project_apply_around_resources()
     -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let project_path = tempdir.path().join("project");
         let config_path = project_path.join("pv.yml");
 
@@ -5742,8 +5714,7 @@ mod tests {
     /// Resources and the final Project Apply still run.
     #[tokio::test]
     async fn system_reconciliation_continues_after_a_project_failure() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let project_path = tempdir.path().join("project");
         let config_path = project_path.join("pv.yml");
 
@@ -5811,8 +5782,7 @@ mod tests {
     /// doing artifact work the Resources phase never covered.
     #[tokio::test]
     async fn staged_project_apply_refuses_to_install_a_missing_artifact() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let project_path = tempdir.path().join("project");
         let config_path = project_path.join("pv.yml");
 
@@ -5866,8 +5836,7 @@ mod tests {
     #[tokio::test]
     async fn foreground_update_records_actual_queue_wait() -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         Database::open(&paths)?;
         let queue = ReconciliationQueue::new();
         let blocker = queued(enqueue_reconciliation_job(
@@ -5928,8 +5897,7 @@ mod tests {
     #[tokio::test]
     async fn no_op_update_preserves_prior_reconciliation_failure_coverage() -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         seed_cached_php_pair(&paths)?;
         seed_installed_caddy(&paths)?;
 
@@ -6035,10 +6003,8 @@ mod tests {
                 false,
             ),
         ] {
-            let tempdir = tempdir()?;
-            let paths = PvPaths::for_home(tempdir.path().join("home"));
+            let (_tempdir, paths, mut runtime_guard) = RuntimeGuard::home()?;
             seed_installed_caddy(&paths)?;
-            let mut runtime_guard = RuntimeGuard::new(&paths)?;
             for (resource, executable) in [("php", "bin/php"), ("frankenphp", "bin/frankenphp")] {
                 seed_installed_artifact(
                     &paths,
@@ -6210,8 +6176,7 @@ mod tests {
     #[tokio::test]
     async fn partial_update_reconciliation_failure_reports_completed_artifacts()
     -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
 
         let composer = TestArtifact::stub(
             "composer",
@@ -6317,10 +6282,8 @@ mod tests {
     async fn caddy_update_rolls_back_artifact_and_recovers_gateway_after_failure()
     -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths, mut caddy_guard) = RuntimeGuard::home()?;
         seed_installed_caddy(&paths)?;
-        let mut caddy_guard = RuntimeGuard::new(&paths)?;
         let (client, _total_bytes) =
             scripted_artifact_client("caddy", CADDY_TEST_TRACK, "2.11.5-pv1", "bin/caddy")?;
         let catalog = RuntimeCatalog::new(OFFLINE_TEST_MANIFEST_URL, client)?;
@@ -6398,8 +6361,7 @@ mod tests {
     #[tokio::test]
     async fn foreground_system_reconciliation_streams_setup_download_progress() -> anyhow::Result<()>
     {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         let (resource_client, total_bytes) = scripted_artifact_client(
             "composer",
             COMPOSER_TEST_TRACK,
@@ -6501,8 +6463,7 @@ mod tests {
     async fn foreground_reconciliation_streams_manifest_before_held_fetch_finishes()
     -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         let (resource_client, _total_bytes) = scripted_artifact_client(
             "composer",
             COMPOSER_TEST_TRACK,
@@ -6586,8 +6547,7 @@ mod tests {
     async fn failed_system_reconciliation_streams_and_persists_failure_phases() -> anyhow::Result<()>
     {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let mut database = Database::open(&paths)?;
         database.record_managed_resource_track_desired(
             "composer",
@@ -6683,8 +6643,7 @@ mod tests {
 
     #[tokio::test]
     async fn foreground_project_reconciliation_streams_download_progress() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let project_path = tempdir.path().join("project");
         let config_path = project_path.join("pv.yml");
 
@@ -6755,8 +6714,7 @@ mod tests {
     #[tokio::test]
     async fn foreground_update_streams_progress_for_follow_up_reconciliation_downloads()
     -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         let mailpit = TestArtifact::stub("mailpit", "1.0", "1.0.1-pv1", "bin/mailpit")?;
         let composer = TestArtifact::stub(
             "composer",
@@ -7334,8 +7292,7 @@ mod tests {
 
     #[test]
     fn background_reconciliation_error_records_failed_job() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         let error = crate::DaemonError::Io(io::Error::other("background task failed"));
 
         record_background_reconciliation_error(&paths, "project:project_1", &error)?;
@@ -7357,8 +7314,7 @@ mod tests {
 
     #[test]
     fn background_error_deduplication_resets_after_successful_coverage() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         let error = crate::DaemonError::Io(io::Error::other("background task failed"));
 
         record_background_reconciliation_error(&paths, "project:project_1", &error)?;
@@ -7391,8 +7347,7 @@ mod tests {
 
     #[test]
     fn background_reconciliation_error_writes_structured_daemon_log() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         let error = crate::DaemonError::Io(io::Error::other("background task failed"));
 
         record_background_reconciliation_error(&paths, "project:project_1", &error)?;
@@ -7420,8 +7375,7 @@ mod tests {
 
     #[test]
     fn background_reconciliation_error_persists_when_structured_log_fails() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         let error = crate::DaemonError::Io(io::Error::other("background task failed"));
         Database::open(&paths)?;
         state::fs::ensure_user_dir(&paths.daemon_log())?;
@@ -7445,8 +7399,7 @@ mod tests {
 
     #[test]
     fn abandonment_failure_writes_structured_daemon_log() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         Database::open(&paths)?;
 
         let result = abandon_reconciliation_job(&paths, "job_missing");
@@ -7472,8 +7425,7 @@ mod tests {
     #[tokio::test]
     async fn background_reconciliation_rejects_jobs_lock_without_job() -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         let jobs_lock = JobsLock::acquire(&paths)?;
         let result = run_background_reconciliation_job(
             paths.clone(),
@@ -7500,8 +7452,7 @@ mod tests {
     #[tokio::test]
     async fn startup_shutdown_preserves_enqueue_failure() -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         write_fixture(paths.db(), "not a database")?;
         let (shutdown_sender, shutdown_receiver) = oneshot::channel();
         shutdown_sender
@@ -7529,8 +7480,7 @@ mod tests {
     #[tokio::test]
     async fn background_reconciliation_discards_removed_project_scopes() -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         Database::open(&paths)?;
 
         run_background_reconciliation_job(
@@ -7608,8 +7558,7 @@ mod tests {
 
     #[test]
     fn foreground_reconciliation_still_rejects_missing_project() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         Database::open(&paths)?;
 
         let result = enqueue_foreground_reconciliation_job(
@@ -7629,8 +7578,7 @@ mod tests {
 
     #[tokio::test]
     async fn startup_shutdown_wins_ready_queue_handoff() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         let queue = ReconciliationQueue::new();
         let blocker = queued(enqueue_reconciliation_job(
             &paths,
@@ -7670,8 +7618,7 @@ mod tests {
     #[tokio::test]
     async fn queued_background_reconciliation_reserves_only_jobs_lock() -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let queue = ReconciliationQueue::new();
         let first = queued(enqueue_reconciliation_job(
             &paths,
@@ -7719,8 +7666,7 @@ mod tests {
     #[tokio::test]
     async fn queued_foreground_job_streams_heartbeats_until_its_turn() -> anyhow::Result<()> {
         let clock = clock::install_fake_for_test();
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         let queue = ReconciliationQueue::new();
         let first = queued(enqueue_update_job(&paths, &queue)?)?;
         let running = first.wait_for_turn().await;
@@ -7766,8 +7712,7 @@ mod tests {
     #[tokio::test]
     async fn queued_foreground_job_continues_after_heartbeat_write_fails() -> anyhow::Result<()> {
         let clock = clock::install_fake_for_test();
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         let queue = ReconciliationQueue::new();
         let first = queued(enqueue_update_job(&paths, &queue)?)?;
         let running = first.wait_for_turn().await;
@@ -7806,8 +7751,7 @@ mod tests {
         const LINE_TIMEOUT: Duration = Duration::from_secs(10);
         let clock = clock::install_fake_for_test();
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         let queue = ReconciliationQueue::new();
         let first = queued(enqueue_update_job(&paths, &queue)?)?;
         let running = first.wait_for_turn().await;
@@ -7885,8 +7829,7 @@ mod tests {
     #[tokio::test]
     async fn background_reconciliation_coalesces_under_daemon_jobs_lock() -> anyhow::Result<()> {
         let gateway_listeners = std::sync::Arc::new(test_gateway_listeners()?);
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let queue = ReconciliationQueue::new();
         let first = queued(enqueue_reconciliation_job(
             &paths,
@@ -7967,8 +7910,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_queued_reconciliation_marks_persisted_job_failed() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         let queue = ReconciliationQueue::new();
         let first = queued(enqueue_reconciliation_job(
             &paths,

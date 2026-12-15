@@ -1,8 +1,9 @@
 use std::io::Write as _;
 
 use anyhow::{Result, anyhow};
-use camino_tempfile::{Utf8TempDir, tempdir};
+use camino_tempfile::Utf8TempDir;
 use serde_json::json;
+use state::testing::test_home;
 use state::{PvPaths, fs};
 
 use crate::{DnsRepair, GatewayListenerHolder, HostIntegration, stop_recorded_runtimes};
@@ -37,8 +38,7 @@ pub(crate) struct RuntimeGuard(Option<PvPaths>);
 
 impl RuntimeGuard {
     pub(crate) fn home() -> Result<(Utf8TempDir, PvPaths, Self)> {
-        let directory = tempdir()?;
-        let paths = PvPaths::for_home(directory.path().join("home"));
+        let (directory, paths) = test_home()?;
         let guard = Self::new(&paths)?;
         Ok((directory, paths, guard))
     }

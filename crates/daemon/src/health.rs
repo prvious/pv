@@ -660,11 +660,10 @@ mod tests {
 
     use anyhow::anyhow;
     use camino::{Utf8Path, Utf8PathBuf};
-    use camino_tempfile::tempdir;
     use platform::clock;
     use platform::clock::real;
     use pv_fake::Persona;
-    use state::testing::project_input;
+    use state::testing::{project_input, test_home};
     use state::{Database, ManagedResourceDesiredState, PortRequest, ResourceTrack};
     use state::{PvPaths, RuntimeSubject};
     use std::time::{Duration, Instant};
@@ -738,8 +737,7 @@ mod tests {
 
     #[test]
     fn backoff_resets_after_sixty_continuously_healthy_seconds() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         let mut backoff = RuntimeRecoveryBackoff::default();
         let mut now = clock::now();
         accept_due(&mut backoff, now, &scan(false)?);
@@ -842,8 +840,7 @@ mod tests {
             ),
             (state::RuntimeObservedStatus::Failed, diagnostic, diagnostic),
         ] {
-            let tempdir = tempdir()?;
-            let paths = PvPaths::for_home(tempdir.path().join("home"));
+            let (_tempdir, paths) = test_home()?;
             let scan = scan(false)?;
             let subject = scan.observations[0].subject.clone();
             Database::open(&paths)?.record_runtime_observed_snapshot(
@@ -875,8 +872,7 @@ mod tests {
 
     #[test]
     fn healthy_reset_retracts_exhausted_runtime_failure() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         Database::open(&paths)?;
         let failed_scan = scan(false)?;
         let subject = failed_scan.observations[0].subject.clone();
@@ -1047,8 +1043,7 @@ mod tests {
     async fn scanner_excludes_incomplete_caddy_and_frankenphp_installations() -> anyhow::Result<()>
     {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         state::fs::write_sensitive_file(&paths.ca_certificate(), "unused certificate")?;
         state::fs::write_sensitive_file(&paths.ca_private_key(), "unused private key")?;
         let project_path = tempdir.path().join("project");
@@ -1081,8 +1076,7 @@ mod tests {
     #[tokio::test]
     async fn scanner_selects_only_gateway_caddy_track_two() -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         let mut database = Database::open(&paths)?;
         for track in ["1", "2"] {
             database.record_managed_resource_track_desired(
@@ -1123,8 +1117,7 @@ mod tests {
     async fn scanner_uses_persisted_runtime_state_without_writing_or_assigning_ports()
     -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let project_path = tempdir.path().join("project");
         let config_path = project_path.join("pv.yml");
         state::fs::write_sensitive_file(&config_path, "php: \"8.4\"\n")?;
@@ -1181,8 +1174,7 @@ mod tests {
     #[tokio::test]
     async fn killed_shared_worker_selects_one_project_scope() -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         state::fs::write_sensitive_file(&paths.ca_certificate(), "unused certificate")?;
         state::fs::write_sensitive_file(&paths.ca_private_key(), "unused private key")?;
         let mut database = Database::open(&paths)?;
@@ -1253,8 +1245,7 @@ mod tests {
     async fn scanner_rejects_replacement_required_and_stale_worker_artifacts() -> anyhow::Result<()>
     {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         state::fs::write_sensitive_file(&paths.ca_certificate(), "unused certificate")?;
         state::fs::write_sensitive_file(&paths.ca_private_key(), "unused private key")?;
         let mut database = Database::open(&paths)?;
@@ -1340,8 +1331,7 @@ mod tests {
     #[tokio::test]
     async fn managed_resource_scan_does_not_prepare_or_write_runtime_files() -> anyhow::Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         state::fs::write_sensitive_file(&paths.ca_certificate(), "unused certificate")?;
         state::fs::write_sensitive_file(&paths.ca_private_key(), "unused private key")?;
         let mut database = Database::open(&paths)?;

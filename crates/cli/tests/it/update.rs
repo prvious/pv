@@ -27,6 +27,7 @@ mod update_tests {
     use resources::testing::ScriptedClient;
     use resources::{ResourceHttpClient, ResourcesError};
     use serde_json::json;
+    use state::testing::test_home;
     use state::{AppReleaseLayout, JobsLock, PvPaths};
 
     const APP_MANIFEST_URL: &str = "https://updates.example.test/pv-app-manifest.json";
@@ -600,8 +601,7 @@ mod update_tests {
 
     #[test]
     fn update_check_reports_missing_daemon_before_fetching_manifests() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         let environment = TestEnvironment::new(&paths, PanickingClient);
 
         let output = run_pv(&["update", "--check"], &environment)?;

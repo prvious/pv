@@ -2,11 +2,10 @@ use std::collections::BTreeMap;
 
 use anyhow::Result;
 use camino::Utf8Path;
-use camino_tempfile::tempdir;
 use insta::{Settings, assert_debug_snapshot};
 use pv_fake::Persona;
 use serde_json::{Value, json};
-use state::testing::project_input;
+use state::testing::{project_input, test_home};
 use state::{Database, ProjectRecord, PvPaths};
 
 use super::ManagedResourceRuntimeAdapter;
@@ -17,8 +16,7 @@ const MYSQL_ARTIFACT_VERSION: &str = "8.0.35-pv1";
 
 #[test]
 fn mysql_runtime_arguments_disable_x_protocol() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let adapter = super::mysql::MysqlRuntimeAdapter::new();
     let context = super::ManagedResourceRuntimeContext {
         resource_name: "mysql".to_string(),
@@ -54,8 +52,7 @@ fn mysql_runtime_arguments_disable_x_protocol() -> Result<()> {
 
 #[tokio::test]
 async fn mysql_allocation_cleanup_drops_only_the_named_database() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let admin = super::mysql::RecordingMysqlAdmin::default();
     let adapter = super::mysql::MysqlRuntimeAdapter::with_recording_admin(admin.clone())?;
     let context = super::ManagedResourceRuntimeContext {
@@ -76,8 +73,7 @@ async fn mysql_allocation_cleanup_drops_only_the_named_database() -> Result<()> 
 
 #[tokio::test]
 async fn mysql_reconciliation_creates_database_allocation_and_renders_env() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project_with_mysql_database_env(&paths, &tempdir.path().join("project"))?;
     let admin = super::mysql::RecordingMysqlAdmin::default();
     let catalog = super::mysql::mysql_runtime_catalog_with_recording_admin(

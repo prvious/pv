@@ -8,10 +8,11 @@ publish.workspace = true
 workspace = true
 
 [features]
-test-support = []
+test-support = ["dep:camino-tempfile"]
 
 [dependencies]
 camino = { workspace = true }
+camino-tempfile = { workspace = true, optional = true }
 fastrand = { workspace = true }
 home = { workspace = true }
 rusqlite = { workspace = true }
@@ -27,3 +28,4 @@ anyhow = { workspace = true }
 camino-tempfile = { workspace = true }
 fs-err = { workspace = true }
 insta = { workspace = true }
+state = { path = ".", features = ["test-support"] }

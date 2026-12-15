@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use state::MonitorReservation;
 #[cfg(target_os = "macos")]
 use state::PortRequest;
-use state::testing::project_input;
+use state::testing::{project_input, test_home};
 use state::{
     Database, ProjectEnvObservedStatus, ProjectEnvObservedWarningInput, PvPaths, UpdateLock,
 };
@@ -198,8 +198,7 @@ fn hooks_trust_refuses_an_active_update() -> Result<()> {
 
 #[tokio::test]
 async fn hidden_monitor_commands_run_a_runtime_until_released() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     state::fs::ensure_layout(&paths)?;
     let stop = MonitorStop {
         signal: StopSignal::Terminate,

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use camino::Utf8Path;
-use camino_tempfile::{Utf8TempDir, tempdir};
+use camino_tempfile::Utf8TempDir;
 use daemon::gateway::{
     CaddyCliCommand, PhpWorkerRuntimePlan, RuntimeProject, gateway_process_spec,
     gateway_readiness_check, worker_process_spec,
@@ -28,6 +28,7 @@ use resources::{
     php_adapter,
 };
 use state::PvPaths;
+use state::testing::test_home;
 
 #[expect(
     clippy::disallowed_types,
@@ -282,8 +283,7 @@ fn ensure_ports_closed(ports: &[u16]) -> Result<()> {
 }
 
 fn contract_paths() -> Result<(Utf8TempDir, PvPaths)> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     state::fs::ensure_layout(&paths)?;
     pv_fake::install_monitor(&paths)?;
 

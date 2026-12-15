@@ -3,14 +3,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
-use camino_tempfile::tempdir;
 use platform::clock::real;
 use pv_fake::real_artifact_manifest_url;
 use resources::{
     ManagedResourceCommands, TargetPlatform, TrackSelector, caddy_adapter, frankenphp_adapter,
     php_adapter,
 };
-use state::testing::project_input;
+use state::testing::{project_input, test_home};
 use state::{Database, PortOwner, PvPaths};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -21,8 +20,7 @@ async fn real_artifact_gateway_e2e_serves_tiny_php_project() -> Result<()> {
     let Some(manifest_url) = real_artifact_manifest_url()? else {
         return Ok(());
     };
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     pv_fake::install_monitor(&paths)?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), manifest_url, TargetPlatform::current()?);
@@ -70,8 +68,7 @@ async fn real_artifact_gateway_e2e_proxies_local_project() -> Result<()> {
     let Some(manifest_url) = real_artifact_manifest_url()? else {
         return Ok(());
     };
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     pv_fake::install_monitor(&paths)?;
     pv_fake::seed_dns_port(&paths)?;
     let commands =

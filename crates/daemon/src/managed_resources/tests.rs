@@ -26,7 +26,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use aws_sdk_s3::operation::head_bucket::HeadBucketError;
 use camino::Utf8Path;
-use camino_tempfile::tempdir;
 use futures_util::StreamExt;
 use insta::{Settings, assert_debug_snapshot};
 use platform::clock::{self, real};
@@ -46,7 +45,7 @@ use rusqlite::{Connection, TransactionBehavior};
 use serde::Deserialize;
 
 use sqlx::postgres::PgPool;
-use state::testing::project_input;
+use state::testing::{project_input, test_home};
 use state::{
     Database, EnvContextValues, JobDiagnosticSubject, JobStatus, ManagedResourceDesiredState,
     PortOwner, ProjectEnvObservedStatus, ProjectRecord, PvPaths, ResourceAllocationInput,
@@ -172,8 +171,7 @@ fn caddy_updates_after_other_managed_resources() -> Result<()> {
 
 #[test]
 fn update_check_refreshes_manifest_when_no_resources_are_installed() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let manifest_requests = Arc::new(Mutex::new(Vec::new()));
     let catalog = RuntimeCatalog::new(
         TEST_ARTIFACT_MANIFEST_URL,
@@ -361,10 +359,8 @@ struct RustfsRuntimeMetadataSnapshot {
 
 #[tokio::test]
 async fn postgres_reconciliation_creates_database_allocation_and_renders_env() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
-    let mut runtimes = RuntimeGuard::new(&paths)?;
     seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
     reserve_postgres_port(&paths)?;
 
@@ -399,11 +395,9 @@ async fn postgres_takeover_restarts_only_after_a_proven_stop() -> Result<()> {
         (Some("monitor.json"), false),
         (None, true),
     ] {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
         let project =
             link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
-        let mut runtimes = RuntimeGuard::new(&paths)?;
         let fake = seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
         reserve_postgres_port(&paths)?;
 
@@ -514,11 +508,9 @@ async fn postgres_takeover_restarts_only_after_a_proven_stop() -> Result<()> {
 #[tokio::test]
 async fn postgres_reconciliation_starts_with_a_stale_cluster_lock() -> Result<()> {
     for (seconds_before_boot, earlier_boot) in [(601, true), (0, false), (599, false)] {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
         let project =
             link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
-        let mut runtimes = RuntimeGuard::new(&paths)?;
         let fake = seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
         reserve_postgres_port(&paths)?;
         reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
@@ -590,10 +582,8 @@ fn write_postgres_lock(paths: &PvPaths, pid: u32, started_at: u64) -> Result<()>
 
 #[tokio::test]
 async fn cleanup_starts_a_stopped_track_to_drop_listed_databases_then_stops_it() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
-    let mut runtimes = RuntimeGuard::new(&paths)?;
     seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
     reserve_postgres_port(&paths)?;
     reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
@@ -626,8 +616,7 @@ async fn cleanup_starts_a_stopped_track_to_drop_listed_databases_then_stops_it()
 
 #[tokio::test]
 async fn cleanup_waits_for_an_uninstalled_track_unless_its_data_is_gone() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     // Postgres 17 was never installed here, as after `pv postgres:uninstall`.
     let project = link_project_with_postgres_track(
         &paths,
@@ -660,10 +649,8 @@ async fn cleanup_waits_for_an_uninstalled_track_unless_its_data_is_gone() -> Res
 
 #[tokio::test]
 async fn postgres_reconciliation_writes_tcp_only_runtime_config() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
-    let mut runtimes = RuntimeGuard::new(&paths)?;
     seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
     reserve_postgres_port(&paths)?;
 
@@ -691,10 +678,8 @@ async fn postgres_reconciliation_writes_tcp_only_runtime_config() -> Result<()> 
 
 #[tokio::test]
 async fn postgres_restart_checks_edits_and_replaces_only_the_running_track() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
-    let mut runtimes = RuntimeGuard::new(&paths)?;
     seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
     let mut database = Database::open(&paths)?;
     seed_postgres_fixture_artifact(&paths, "17")?;
@@ -805,10 +790,8 @@ async fn postgres_restart_checks_edits_and_replaces_only_the_running_track() -> 
 
 #[tokio::test]
 async fn postgres_restart_skips_a_track_stopped_while_queued() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
-    let mut runtimes = RuntimeGuard::new(&paths)?;
     seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
     reserve_postgres_port(&paths)?;
     reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
@@ -864,10 +847,8 @@ async fn postgres_restart_skips_a_track_stopped_while_queued() -> Result<()> {
 
 #[tokio::test]
 async fn postgres_restart_warns_on_lookup_failure_and_refuses_a_duplicate() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
-    let mut runtimes = RuntimeGuard::new(&paths)?;
     seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
     let database = Database::open(&paths)?;
     let artifact = database
@@ -928,10 +909,8 @@ async fn postgres_restart_warns_on_lookup_failure_and_refuses_a_duplicate() -> R
 
 #[tokio::test]
 async fn postgres_restart_refuses_a_config_check_that_does_not_finish() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
-    let mut runtimes = RuntimeGuard::new(&paths)?;
     seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
     let port = reserve_postgres_port(&paths)?;
     reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
@@ -1082,8 +1061,7 @@ async fn resource_restart_replaces_running_processes_and_refuses_ineligible_requ
 
 #[tokio::test]
 async fn restart_rejects_unsupported_scopes_without_recording_jobs() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let queue = ReconciliationQueue::new();
     let mut responses = Vec::new();
     for scope in [
@@ -1174,8 +1152,7 @@ async fn job_events(
 
 #[tokio::test]
 async fn postgres_track_removal_preserves_user_config_except_when_pruning() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
     let config = resources::postgres_user_config(&paths, POSTGRES_TRACK);
     let mut database = Database::open(&paths)?;
@@ -1201,10 +1178,8 @@ async fn postgres_track_removal_preserves_user_config_except_when_pruning() -> R
 /// it both finish without waiting out the grace period for an open client (#391).
 #[tokio::test]
 async fn postgres_replacement_and_stop_do_not_wait_for_an_open_client() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
-    let mut runtimes = RuntimeGuard::new(&paths)?;
     seed_postgres_fixture_artifact(&paths, POSTGRES_TRACK)?;
     let postgres_port = reserve_postgres_port(&paths)?;
     reconcile_project_env(&paths, &project.id, &RuntimeCatalog::production()?).await?;
@@ -1260,10 +1235,8 @@ async fn postgres_replacement_and_stop_do_not_wait_for_an_open_client() -> Resul
 
 #[tokio::test]
 async fn postgres_reconciliation_cleans_up_after_readiness_failure() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project_with_postgres_database_env(&paths, &tempdir.path().join("project"))?;
-    let mut runtimes = RuntimeGuard::new(&paths)?;
     let fake = seed_postgres_fixture_artifact_with(&paths, POSTGRES_TRACK, Persona::LongRunning)?;
     reserve_postgres_port(&paths)?;
 
@@ -1289,8 +1262,7 @@ async fn postgres_reconciliation_cleans_up_after_readiness_failure() -> Result<(
 
 #[tokio::test]
 async fn mailpit_reconciliation_records_smtp_and_dashboard_env() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -1303,7 +1275,6 @@ async fn mailpit_reconciliation_records_smtp_and_dashboard_env() -> Result<()> {
     MAILPIT_DASHBOARD: "${dashboard_url}"
 "#,
     )?;
-    let mut runtimes = RuntimeGuard::new(&paths)?;
     seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
 
     mailpit_fixture_result(
@@ -1348,8 +1319,7 @@ async fn mailpit_reconciliation_records_smtp_and_dashboard_env() -> Result<()> {
 
 #[test]
 fn mailpit_process_spec_uses_persistent_database_and_disables_version_check() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let data_dir = paths.resource_data_dir("mailpit", FAKE_MAILPIT_TRACK);
     let database_path = data_dir.join("mailpit.db");
     let context = ManagedResourceRuntimeContext {
@@ -1396,8 +1366,7 @@ fn mailpit_process_spec_uses_persistent_database_and_disables_version_check() ->
 
 #[tokio::test]
 async fn demanded_resource_starts_fake_multi_port_runtime_before_env_rendering() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -1410,7 +1379,6 @@ async fn demanded_resource_starts_fake_multi_port_runtime_before_env_rendering()
     MAILPIT_DASHBOARD: "${dashboard_url}"
 "#,
     )?;
-    let mut runtimes = RuntimeGuard::new(&paths)?;
     seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
 
     reconcile_with_mailpit(&paths, &project.id).await?;
@@ -1844,8 +1812,7 @@ async fn system_resource_reconciliation_stops_unlinked_project_runtime() -> Resu
 #[tokio::test]
 async fn system_reconciliation_installs_desired_setup_defaults_without_starting_runtimes()
 -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
 
     seed_setup_default_cached_fixture(&paths, tempdir.path(), SETUP_DEFAULT_FIXTURES)?;
     let mut database = Database::open(&paths)?;
@@ -1926,8 +1893,7 @@ async fn system_reconciliation_installs_desired_setup_defaults_without_starting_
     reason = "test runs the blocking install plan on a thread so downloads can be gate-controlled"
 )]
 fn system_setup_default_downloads_are_parallel_and_bounded_at_four() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let (manifest, archives) =
         remote_setup_default_fixtures(tempdir.path(), SETUP_DEFAULT_FIXTURES)?;
     let mut database = Database::open(&paths)?;
@@ -2008,8 +1974,7 @@ fn system_setup_default_downloads_are_parallel_and_bounded_at_four() -> Result<(
 
 #[test]
 fn setup_default_download_failures_follow_original_plan_order() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let fixtures = [
         setup_default_fixture("caddy")?,
         setup_default_fixture("php")?,
@@ -2080,8 +2045,7 @@ fn setup_default_download_failures_follow_original_plan_order() -> Result<()> {
 
 #[test]
 fn failure_only_setup_plan_does_not_fetch_manifest() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     record_desired_setup_tracks(&mut database, &[("unsupported", "1")])?;
     let catalog = RuntimeCatalog::production()?;
@@ -2115,8 +2079,7 @@ fn failure_only_setup_plan_does_not_fetch_manifest() -> Result<()> {
 
 #[test]
 fn manifest_failure_does_not_hide_existing_setup_plan_failure() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     record_desired_setup_tracks(
         &mut database,
@@ -2163,8 +2126,7 @@ fn manifest_failure_does_not_hide_existing_setup_plan_failure() -> Result<()> {
 
 #[tokio::test]
 async fn system_reconciliation_upserts_and_installs_caddy_for_existing_state() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let caddy_fixture = setup_default_fixture("caddy")?;
 
     seed_setup_default_cached_fixture(&paths, tempdir.path(), &[caddy_fixture])?;
@@ -2196,8 +2158,7 @@ async fn system_reconciliation_upserts_and_installs_caddy_for_existing_state() -
 async fn system_reconciliation_job_records_missing_gateway_when_caddy_install_fails() -> Result<()>
 {
     let gateway_listeners = test_gateway_listeners()?;
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
 
     seed_setup_default_cached_fixture(&paths, tempdir.path(), &[])?;
 
@@ -2261,8 +2222,7 @@ async fn system_reconciliation_job_records_missing_gateway_when_caddy_install_fa
 #[tokio::test]
 async fn system_reconciliation_rejects_incomplete_php_default_pair_without_partial_install()
 -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let php_fixture = setup_default_fixture("php")?;
 
     let caddy_fixture = setup_default_fixture("caddy")?;
@@ -2321,8 +2281,7 @@ async fn system_reconciliation_rejects_incomplete_php_default_pair_without_parti
 async fn system_reconciliation_job_fails_unsupported_manifest_track_without_partial_install()
 -> Result<()> {
     let gateway_listeners = test_gateway_listeners()?;
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mysql_fixture = setup_default_fixture("mysql")?;
     let unsupported_track = "9.9";
 
@@ -2389,8 +2348,7 @@ async fn system_reconciliation_job_fails_unsupported_manifest_track_without_part
 
 #[tokio::test]
 async fn system_reconciliation_continues_independent_setup_defaults_after_failures() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mysql_fixture = setup_default_fixture("mysql")?;
     let redis_fixture = setup_default_fixture("redis")?;
     let unsupported_track = "1";
@@ -2500,8 +2458,7 @@ async fn system_reconciliation_continues_independent_setup_defaults_after_failur
 #[tokio::test]
 async fn demanded_resource_reassigns_persisted_port_when_non_pv_listener_occupies_it() -> Result<()>
 {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -2514,7 +2471,6 @@ async fn demanded_resource_reassigns_persisted_port_when_non_pv_listener_occupie
     MAILPIT_DASHBOARD: "${dashboard_url}"
 "#,
     )?;
-    let mut runtimes = RuntimeGuard::new(&paths)?;
     let [stale_smtp_port, stale_dashboard_port] =
         seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
     let _stale_smtp_guard = TcpListener::bind(("127.0.0.1", stale_smtp_port))?;
@@ -2577,10 +2533,8 @@ async fn demanded_resource_reassigns_persisted_port_when_non_pv_listener_occupie
 
 #[tokio::test]
 async fn rustfs_reconciliation_creates_bucket_and_renders_env() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project_with_rustfs_bucket_env(&paths, &tempdir.path().join("project"))?;
-    let mut runtimes = RuntimeGuard::new(&paths)?;
     seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
     reserve_available_rustfs_ports(&paths)?;
 
@@ -2622,10 +2576,8 @@ async fn rustfs_reconciliation_creates_bucket_and_renders_env() -> Result<()> {
 #[tokio::test]
 async fn rustfs_ready_allocation_reconciliation_repairs_missing_bucket_and_preserves_env()
 -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project_with_rustfs_bucket_env(&paths, &tempdir.path().join("project"))?;
-    let mut runtimes = RuntimeGuard::new(&paths)?;
     seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
     reserve_available_rustfs_ports(&paths)?;
 
@@ -2685,10 +2637,8 @@ async fn rustfs_ready_allocation_reconciliation_repairs_missing_bucket_and_prese
 
 #[tokio::test]
 async fn rustfs_port_reassignment_renders_current_endpoint_for_ready_allocation() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project_with_rustfs_bucket_env(&paths, &tempdir.path().join("project"))?;
-    let mut runtimes = RuntimeGuard::new(&paths)?;
     seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
     let [initial_api_port, initial_console_port] = reserve_available_rustfs_ports(&paths)?;
     let [api_port, console_port] = pv_fake::ports()?;
@@ -2794,10 +2744,8 @@ async fn rustfs_port_reassignment_renders_current_endpoint_for_ready_allocation(
 #[tokio::test]
 async fn rustfs_allocation_failure_preserves_project_env_and_records_failed_runtime() -> Result<()>
 {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project_with_rustfs_bucket_env(&paths, &tempdir.path().join("project"))?;
-    let mut runtimes = RuntimeGuard::new(&paths)?;
     write_fixture(&project.path.join(".env"), "EXISTING=value\n")?;
     seed_auth_rejecting_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
     reserve_available_rustfs_ports(&paths)?;
@@ -3108,10 +3056,8 @@ async fn failed_ready_allocation_rechecks_block_unrelated_resource_env_refresh()
 
 #[tokio::test]
 async fn rustfs_runtime_receives_private_credentials_without_persisting_them() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project_with_rustfs_bucket_env(&paths, &tempdir.path().join("project"))?;
-    let mut runtimes = RuntimeGuard::new(&paths)?;
     seed_rustfs_fixture_artifact(&paths, RUSTFS_TRACK)?;
     reserve_available_rustfs_ports(&paths)?;
 
@@ -3181,15 +3127,13 @@ async fn rustfs_runtime_receives_private_credentials_without_persisting_them() -
 
 #[tokio::test]
 async fn adopted_resource_keeps_the_short_readiness_timeout() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
         "acme.test",
         "mailpit:\n  version: '1.0'\n",
     )?;
-    let mut runtimes = RuntimeGuard::new(&paths)?;
     seed_fake_mailpit_artifact_with(
         &paths,
         FAKE_MAILPIT_TRACK,
@@ -3224,8 +3168,7 @@ async fn adopted_resource_keeps_the_short_readiness_timeout() -> Result<()> {
 #[tokio::test]
 async fn demanded_resource_records_failed_runtime_when_readiness_fails_before_env_rendering()
 -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -3238,7 +3181,6 @@ async fn demanded_resource_records_failed_runtime_when_readiness_fails_before_en
     MAILPIT_DASHBOARD: "${dashboard_url}"
 "#,
     )?;
-    let mut runtimes = RuntimeGuard::new(&paths)?;
     seed_unready_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
 
     let result = reconcile_with_unready_mailpit(&paths, &project.id).await;
@@ -3283,8 +3225,7 @@ async fn demanded_resource_records_failed_runtime_when_readiness_fails_before_en
 #[tokio::test]
 async fn failed_demanded_resource_still_renews_existing_project_tls_before_returning_error()
 -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -3300,7 +3241,6 @@ mailpit:
     MAILPIT_DASHBOARD: "${dashboard_url}"
 "#,
     )?;
-    let mut runtimes = RuntimeGuard::new(&paths)?;
     let dotenv_before = "USER_VALUE=preserved\n";
     write_fixture(&project.path.join(".env"), dotenv_before)?;
     let config_before = state::fs::read_to_string(&project.config_path)?;
@@ -3335,8 +3275,7 @@ mailpit:
 
 #[tokio::test]
 async fn demanded_resource_cleans_runtime_files_when_process_exits_after_readiness() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -3349,7 +3288,6 @@ async fn demanded_resource_cleans_runtime_files_when_process_exits_after_readine
     MAILPIT_DASHBOARD: "${dashboard_url}"
 "#,
     )?;
-    let mut runtimes = RuntimeGuard::new(&paths)?;
     seed_fast_exit_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
 
     let result = reconcile_with_mailpit(&paths, &project.id).await;
@@ -3411,8 +3349,7 @@ async fn system_reconciliation_preserves_removed_demanded_tracks() -> Result<()>
         ("php", "frankenphp"),
         ("frankenphp", "php"),
     ] {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let caddy_fixture = setup_default_fixture("caddy")?;
         seed_setup_default_cached_fixture(&paths, tempdir.path(), &[caddy_fixture])?;
         let mut database = Database::open(&paths)?;
@@ -3455,8 +3392,7 @@ async fn system_reconciliation_preserves_removed_demanded_tracks() -> Result<()>
 
 #[tokio::test]
 async fn demanded_removed_track_fails_without_starting_runtime() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -3520,8 +3456,7 @@ async fn demanded_removed_track_fails_without_starting_runtime() -> Result<()> {
 
 #[tokio::test]
 async fn demand_change_stops_previous_runtime_when_new_runtime_readiness_fails() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -3534,7 +3469,6 @@ async fn demand_change_stops_previous_runtime_when_new_runtime_readiness_fails()
     MAILPIT_DASHBOARD: "${dashboard_url}"
 "#,
     )?;
-    let mut runtimes = RuntimeGuard::new(&paths)?;
     seed_fake_mailpit_artifact(&paths, FAKE_MAILPIT_TRACK)?;
 
     reconcile_with_mailpit(&paths, &project.id).await?;
@@ -3591,8 +3525,7 @@ async fn demand_change_stops_previous_runtime_when_new_runtime_readiness_fails()
 
 #[tokio::test]
 async fn demanded_resource_uses_async_readiness_and_allocation_hooks() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -3605,7 +3538,6 @@ async fn demanded_resource_uses_async_readiness_and_allocation_hooks() -> Result
         DATABASE_URL: "${url}"
 "#,
     )?;
-    let mut runtimes = RuntimeGuard::new(&paths)?;
     seed_fake_mysql(&paths, FAKE_SQL_TRACK)?;
     let adapter = SqlFixture::default();
     let catalog = RuntimeCatalog::without_adapters()?.with_adapter(adapter.clone());
@@ -3639,8 +3571,7 @@ async fn demanded_resource_uses_async_readiness_and_allocation_hooks() -> Result
 
 #[tokio::test]
 async fn resource_readiness_slots_include_start_and_poll_during_preparation() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -3648,7 +3579,6 @@ async fn resource_readiness_slots_include_start_and_poll_during_preparation() ->
         "env:\n  APP_URL: \"${url}\"\n",
     )?;
     let tracks = ["8.0", "8.1", "8.2", "8.3", "8.4"];
-    let mut runtimes = RuntimeGuard::new(&paths)?;
     for track in tracks {
         seed_fake_mysql(&paths, track)?;
     }
@@ -3704,8 +3634,7 @@ async fn resource_readiness_slots_include_start_and_poll_during_preparation() ->
 
 #[tokio::test]
 async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -3713,7 +3642,6 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
         "env:\n  APP_URL: \"${url}\"\n",
     )?;
     let ready_tracks = ["8.0", "8.1"];
-    let mut runtimes = RuntimeGuard::new(&paths)?;
     for track in ready_tracks {
         seed_fake_mysql(&paths, track)?;
     }
@@ -3853,15 +3781,13 @@ async fn resource_readiness_wave_recovers_after_cancellation_and_stays_db_free()
 
 #[tokio::test]
 async fn redis_reconciliation_marks_prefix_allocation_ready_and_renders_env() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
         "acme.test",
         redis_project_config(),
     )?;
-    let mut runtimes = RuntimeGuard::new(&paths)?;
     seed_redis_fixture_artifact(&paths, REDIS_TRACK)?;
     seed_redis_runtime_port(&paths)?;
 
@@ -3898,8 +3824,7 @@ async fn redis_reconciliation_marks_prefix_allocation_ready_and_renders_env() ->
 
 #[tokio::test]
 async fn redis_reconciliation_reuses_ready_prefix_allocation() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -3992,8 +3917,7 @@ async fn redis_reconciliation_reuses_ready_prefix_allocation() -> Result<()> {
 
 #[test]
 fn redis_process_spec_disables_rdb_enables_aof_and_preserves_process_title() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let adapter = RedisRuntimeAdapter::DEFAULT;
     let context = ManagedResourceRuntimeContext {
         resource_name: "redis".to_string(),
@@ -4039,15 +3963,13 @@ fn redis_process_spec_disables_rdb_enables_aof_and_preserves_process_title() -> 
 
 #[tokio::test]
 async fn redis_port_reassignment_refreshes_ready_allocation_env() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths, mut runtimes) = RuntimeGuard::home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
         "acme.test",
         redis_project_config(),
     )?;
-    let mut runtimes = RuntimeGuard::new(&paths)?;
     seed_redis_fixture_artifact(&paths, REDIS_TRACK)?;
     let initial_port = seed_redis_runtime_port(&paths)?;
     let replacement_port = pv_fake::port()?;

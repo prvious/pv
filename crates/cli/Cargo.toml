@@ -41,4 +41,5 @@ insta = { workspace = true }
 platform = { path = "../platform", features = ["test-support"] }
 pv-fake = { path = "../pv-fake" }
 resources = { path = "../resources", features = ["test-support"] }
+state = { path = "../state", features = ["test-support"] }
 tokio = { workspace = true, features = ["rt-multi-thread"] }

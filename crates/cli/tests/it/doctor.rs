@@ -17,7 +17,7 @@ use platform::{
     PRIVILEGED_HELPER_VERSION, PrivilegedHelperStatus, ResolverConfig, ResolverFileState,
     SYSTEM_RESOLVER_TEST_PATH,
 };
-use state::testing::project_input;
+use state::testing::{project_input, test_home};
 use state::{
     Database, PortRequest, ProjectEnvObservedStatus, PvPaths, RuntimeObservedStatus,
     RuntimeSubject, WorktreeDiscoveryStatus,
@@ -198,8 +198,7 @@ fn doctor_passes_when_required_checks_pass() -> anyhow::Result<()> {
 
 #[test]
 fn doctor_accepts_helper_only_version_from_active_release_metadata() -> anyhow::Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let environment = TestEnvironment::new(paths.home());
     seed_required_checks(&paths, &environment, true)?;
     environment.set_helper_status("5.1.0", HELPER_PROTOCOL_VERSION);

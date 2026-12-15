@@ -4130,11 +4130,10 @@ mod tests {
 
     use anyhow::Result;
     use camino::Utf8PathBuf;
-    use camino_tempfile::tempdir;
     use insta::assert_debug_snapshot;
     use platform::clock::real;
-    use state::testing::project_input;
-    use state::{Database, PvPaths};
+    use state::Database;
+    use state::testing::{project_input, test_home};
 
     use crate::DaemonError;
 
@@ -4220,8 +4219,7 @@ mod tests {
 
     #[test]
     fn targeted_runtime_plan_returns_config_error_for_invalid_project() -> Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let project_path = tempdir.path().join("project");
         let config_path = project_path.join("pv.yml");
         state::fs::write_sensitive_file(&config_path, "php: [\n")?;
@@ -4274,8 +4272,7 @@ mod tests {
             "http://old.test:8000 {\n    bind 127.0.0.1 ::1\n    root * /project/old-public\n}\n";
         let desired =
             "http://new.test:8000 {\n    bind 127.0.0.1\n    root * /project/new-public\n}\n";
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let worker = PhpWorkerRuntimePlan {
             php_track: "8.4".to_owned(),
             runtime_key: "8.4".to_owned(),

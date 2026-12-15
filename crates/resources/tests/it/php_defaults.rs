@@ -9,12 +9,12 @@ use resources::{
     PHP_TRACK_DEFAULT_INI, PhpTrackDefaults, ensure_php_track_defaults, php_track_defaults,
     php_track_environment, php_track_exec_environment,
 };
+use state::testing::test_home;
 use state::{PvPaths, StateError, fs};
 
 #[test]
 fn php_track_defaults_seed_stripped_sample_once() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let defaults = ensure_php_track_defaults(&paths, "8.4")?;
 
     assert_eq!(
@@ -36,8 +36,7 @@ fn php_track_defaults_seed_stripped_sample_once() -> Result<()> {
 
 #[test]
 fn php_track_defaults_reject_unsupported_tracks() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
 
     assert_invalid_track(ensure_php_track_defaults(&paths, "8.2"), "8.2")?;
     assert_invalid_track(php_track_defaults(&paths, "8.2"), "8.2")?;
@@ -103,8 +102,7 @@ fn blocked_defaults_error(
 
 #[test]
 fn php_track_defaults_env_helpers_point_at_track_etc() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
 
     assert_eq!(
         php_track_environment(&paths, "8.3")?,

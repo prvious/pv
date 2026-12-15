@@ -20,6 +20,7 @@ use rustix::process::{Pid, test_kill_process};
 use rustls::pki_types::PrivateKeyDer;
 use serde_json::json;
 use state::PvPaths;
+use state::testing::test_home;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -409,8 +410,7 @@ async fn custom_readiness_timeout_bounds_a_hanging_check_future() -> Result<()> 
 
 #[tokio::test]
 async fn supervisor_captures_logs_and_runtime_metadata_then_stops_child() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     state::fs::ensure_layout(&paths)?;
     pv_fake::install_monitor(&paths)?;
     let supervisor = ProcessSupervisor::new(paths.clone());
@@ -449,8 +449,7 @@ async fn supervisor_captures_logs_and_runtime_metadata_then_stops_child() -> Res
 
 #[test]
 fn process_spec_debug_omits_empty_private_environment_and_redacts_values() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let empty_private_env = process_spec(
         &paths,
         "empty-private-env",
@@ -486,8 +485,7 @@ fn process_spec_debug_omits_empty_private_environment_and_redacts_values() -> Re
 
 #[tokio::test]
 async fn supervisor_stops_its_runtime_when_runtime_metadata_persistence_fails() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     state::fs::ensure_layout(&paths)?;
     pv_fake::install_monitor(&paths)?;
     let fake = pv_fake::install(
@@ -522,8 +520,7 @@ async fn supervisor_stops_its_runtime_when_runtime_metadata_persistence_fails() 
 
 #[tokio::test]
 async fn supervisor_verifies_and_adopts_owned_runtime_metadata() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     state::fs::ensure_layout(&paths)?;
     pv_fake::install_monitor(&paths)?;
     let fake = pv_fake::install(
@@ -601,8 +598,7 @@ async fn supervisor_verifies_and_adopts_owned_runtime_metadata() -> Result<()> {
 
 #[tokio::test]
 async fn supervisor_rejects_owned_runtime_when_private_environment_changes() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     state::fs::ensure_layout(&paths)?;
     pv_fake::install_monitor(&paths)?;
     let fake = pv_fake::install(
@@ -703,8 +699,7 @@ printf '%s' "${{PHP_INI_SCAN_DIR-}}" > {}
 
 #[tokio::test]
 async fn supervisor_stop_waits_for_process_group_descendants() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     state::fs::ensure_layout(&paths)?;
     pv_fake::install_monitor(&paths)?;
     let child_pid_path = paths.run().join("descendant.pid");
@@ -736,8 +731,7 @@ async fn supervisor_stop_waits_for_process_group_descendants() -> Result<()> {
 
 #[tokio::test]
 async fn adopted_stop_accepts_runtime_already_stopped_by_its_owner() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     state::fs::ensure_layout(&paths)?;
     pv_fake::install_monitor(&paths)?;
     let fake = pv_fake::install(
@@ -765,8 +759,7 @@ async fn adopted_stop_accepts_runtime_already_stopped_by_its_owner() -> Result<(
 #[tokio::test]
 async fn supervisor_requests_postgres_fast_shutdown_for_replacement_and_disable() -> Result<()> {
     for shutdown in [false, true] {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         state::fs::ensure_layout(&paths)?;
         pv_fake::install_monitor(&paths)?;
         let clock = monitor_clock(&paths)?;

@@ -23,6 +23,7 @@ use pv_fake::{EventKind, FakeSettings, InstalledFake, Persona, Scenario};
 use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::process::{Pid, Signal, kill_process, kill_process_group, test_kill_process};
 use sqlx::{Connection, PgConnection};
+use state::testing::test_home;
 use state::{MonitorReservation, PvPaths, StateError};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
@@ -103,8 +104,7 @@ async fn monitor_runs_a_runtime_through_stop_and_release() -> Result<()> {
 /// LaunchAgent loads again waits for it instead of finding nothing to stop.
 #[tokio::test]
 async fn stopping_the_gateway_waits_for_a_monitor_still_starting() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let starting = MonitorReservation::acquire(&paths, SUBJECT)?;
     let finish_starting = tokio::spawn(async move {
         clock::poll(Duration::from_millis(200)).await;
@@ -780,8 +780,7 @@ impl Harness {
     }
 
     fn with_hooks(mut hooks: MonitorHooks) -> Result<Self> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         state::fs::ensure_layout(&paths)?;
         let pauses = tempdir.path().join("pauses");
         state::fs::ensure_user_dir(&pauses)?;

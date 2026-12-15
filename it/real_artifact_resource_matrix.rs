@@ -2,7 +2,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use camino::Utf8Path;
-use camino_tempfile::tempdir;
 use platform::clock::real;
 use pv_fake::real_artifact_manifest_url;
 use resources::{
@@ -10,7 +9,7 @@ use resources::{
     TargetPlatform, TrackName, TrackSelector, composer_adapter, frankenphp_adapter,
     mailpit_adapter, mysql_adapter, php_adapter, postgres_adapter, redis_adapter, rustfs_adapter,
 };
-use state::testing::project_input;
+use state::testing::{project_input, test_home};
 use state::{
     Database, ProjectRecord, PvPaths, ResourceAllocationStatus, RuntimeObservedStatus,
     RuntimeSubject,
@@ -81,8 +80,7 @@ async fn real_artifact_manifest_contains_setup_defaults_for_current_platform() -
     let Some(manifest_url) = real_artifact_manifest_url()? else {
         return Ok(());
     };
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let client = resources::UreqResourceHttpClient::new();
     let manifest = ArtifactManifestCache::new(paths.downloads())
         .refresh_latest(&manifest_url, &client)?
@@ -116,8 +114,7 @@ async fn real_artifact_resource_matrix_smokes_backing_services_and_composer() ->
         return Ok(());
     };
 
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     pv_fake::install_monitor(&paths)?;
     let client = resources::UreqResourceHttpClient::new();
     let commands =

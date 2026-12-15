@@ -717,14 +717,13 @@ mod tests {
 
     use anyhow::{Result, anyhow};
     use camino::Utf8Path;
-    use camino_tempfile::tempdir;
     use platform::clock::{self, real};
     use rcgen::{
         CertificateParams, DnType, ExtendedKeyUsagePurpose, Issuer, KeyPair, KeyUsagePurpose,
         PKCS_ECDSA_P256_SHA256,
     };
 
-    use state::testing::project_input;
+    use state::testing::{project_input, test_home};
     use state::{Database, JobDiagnosticSubject, JobStatus, JobsLock, ProjectRecord, PvPaths};
     use time::{Duration as CertificateDuration, OffsetDateTime};
     use tokio::io::duplex;
@@ -746,8 +745,7 @@ mod tests {
     #[tokio::test]
     async fn runtime_recovery_backoff_counts_only_new_queue_jobs() -> Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let project_path = tempdir.path().join("project");
         let config_path = project_path.join("pv.yml");
         state::fs::write_sensitive_file(&config_path, "php: \"8.4\"\n")?;
@@ -880,8 +878,7 @@ mod tests {
     #[tokio::test]
     async fn watcher_reconciliation_retries_after_jobs_lock_contention() -> Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let project = link_health_project(
             &paths,
             &tempdir.path().join("invalid-project"),
@@ -922,8 +919,7 @@ mod tests {
     #[tokio::test]
     async fn watcher_reconciliation_stops_retrying_when_shutdown_is_requested() -> Result<()> {
         let gateway_listeners = test_gateway_listeners()?;
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let project = link_health_project(
             &paths,
             &tempdir.path().join("invalid-project"),
@@ -963,8 +959,7 @@ mod tests {
 
     #[test]
     fn completed_startup_failure_is_not_reinserted_after_later_success() -> Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         let error = crate::DaemonError::Io(std::io::Error::other("startup failed"));
         let mut database = Database::open(&paths)?;
         let failed = database.start_job("reconcile", "system")?;
@@ -1004,8 +999,7 @@ mod tests {
 
     #[test]
     fn tls_health_poll_targets_only_expiring_tls_project() -> Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let local_ca = platform::generate_local_ca()?;
         state::fs::write_sensitive_file(&paths.ca_certificate(), &local_ca.certificate_pem)?;
         state::fs::write_sensitive_file(&paths.ca_private_key(), &local_ca.private_key_pem)?;
@@ -1080,8 +1074,7 @@ mod tests {
 
     #[test]
     fn tls_health_collector_skips_malformed_project_without_existing_tls_artifacts() -> Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let local_ca = platform::generate_local_ca()?;
         state::fs::write_sensitive_file(&paths.ca_certificate(), &local_ca.certificate_pem)?;
         state::fs::write_sensitive_file(&paths.ca_private_key(), &local_ca.private_key_pem)?;

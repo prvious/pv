@@ -2884,6 +2884,7 @@ impl Database {
         Ok(output)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn query_i64(&self, sql: &str) -> Result<i64, StateError> {
         Ok(self.connection.query_row(sql, [], |row| row.get(0))?)
     }

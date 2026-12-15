@@ -15,7 +15,7 @@ use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use insta::{Settings, assert_debug_snapshot};
 use rusqlite::{Connection, TransactionBehavior, params};
-use state::testing::Migration;
+use state::testing::{Migration, test_home};
 use state::{
     AppReleaseLayout, Database, EnvContextValues, HelperLifecycleLock, JobDiagnosticSubject,
     JobStatus, JobsLock, LinkDiscoveredProjectInput, ManagedResourceDesiredState,
@@ -466,8 +466,7 @@ fn paths_are_derived_from_an_injected_home() -> Result<()> {
 
 #[test]
 fn layout_creates_expected_directories_with_user_only_modes() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
 
     state::fs::ensure_layout(&paths)?;
 
@@ -478,8 +477,7 @@ fn layout_creates_expected_directories_with_user_only_modes() -> Result<()> {
 
 #[test]
 fn app_release_layout_installs_fixture_binaries_and_updates_active_symlink() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let layout = AppReleaseLayout::new(paths.clone());
     let first_source = tempdir.path().join("pv-0.1.0");
     let second_source = tempdir.path().join("pv-0.2.0");
@@ -517,8 +515,7 @@ fn app_release_layout_installs_fixture_binaries_and_updates_active_symlink() -> 
 
 #[test]
 fn app_release_pruning_keeps_active_and_previous_releases() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let layout = AppReleaseLayout::new(paths.clone());
 
     for version in ["0.1.0", "0.2.0", "0.3.0"] {
@@ -553,8 +550,7 @@ fn file_mode(path: &Utf8Path) -> Result<String> {
 
 #[test]
 fn app_release_layout_rejects_unsafe_versions() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let layout = AppReleaseLayout::new(paths);
     let source = tempdir.path().join("pv");
     state::fs::write_sensitive_file(&source, "pv\n")?;
@@ -571,8 +567,7 @@ fn app_release_layout_rejects_unsafe_versions() -> Result<()> {
 
 #[test]
 fn update_lock_rejects_concurrent_holder_and_ignores_stale_file() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     state::fs::write_sensitive_file(&paths.update_lock(), "leftover lock file\n")?;
 
     let first = UpdateLock::acquire(&paths)?;
@@ -615,8 +610,7 @@ fn lifecycle_admission_allows_bootstrap_during_update_but_excludes_state_removal
 
 #[test]
 fn update_and_jobs_locks_are_independent() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let update_lock = UpdateLock::acquire(&paths)?;
     let jobs_lock = JobsLock::acquire(&paths)?;
 
@@ -633,8 +627,7 @@ fn update_and_jobs_locks_are_independent() -> Result<()> {
 
 #[test]
 fn helper_lifecycle_lock_rejects_concurrent_holder_and_ignores_stale_file() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     state::fs::write_sensitive_file(&paths.helper_lifecycle_lock(), "leftover lock file\n")?;
 
     let first = HelperLifecycleLock::acquire(&paths)?;
@@ -701,8 +694,7 @@ fn inherited_pipe_opens_while_its_descriptor_path_is_looked_up_elsewhere() -> Re
 
 #[test]
 fn database_runs_migrations_and_exposes_core_schema() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     state::fs::ensure_layout(&paths)?;
 
     let database = Database::open(&paths)?;
@@ -714,8 +706,7 @@ fn database_runs_migrations_and_exposes_core_schema() -> Result<()> {
 
 #[test]
 fn admin_port_migration_removes_current_and_legacy_rows() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let old_migrations = [
         Migration::new(
             1,
@@ -834,8 +825,7 @@ fn admin_port_migration_removes_current_and_legacy_rows() -> Result<()> {
 
 #[test]
 fn legacy_alias_rows_keep_reserving_their_hostnames() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let old_migrations = [
         Migration::new(
             1,
@@ -915,8 +905,7 @@ fn legacy_alias_rows_keep_reserving_their_hostnames() -> Result<()> {
 
 #[test]
 fn database_files_are_restricted_to_the_current_user() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     state::fs::ensure_layout(&paths)?;
 
     let _database = Database::open(&paths)?;
@@ -928,8 +917,7 @@ fn database_files_are_restricted_to_the_current_user() -> Result<()> {
 
 #[test]
 fn migration_backups_are_created_only_when_pending_migrations_exist() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     state::fs::ensure_layout(&paths)?;
 
     let first_migration = [Migration::new(
@@ -967,8 +955,7 @@ fn migration_backups_are_created_only_when_pending_migrations_exist() -> Result<
 
 #[test]
 fn migration_backup_includes_committed_wal_pages() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     state::fs::ensure_layout(&paths)?;
     let first_migration = [Migration::new(
         1,
@@ -1017,8 +1004,7 @@ fn migration_backup_includes_committed_wal_pages() -> Result<()> {
 
 #[test]
 fn migration_backup_retention_keeps_the_latest_five_backups() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     state::fs::ensure_layout(&paths)?;
     let manual_backup_names = [
         "pv.db.manual.bak",
@@ -1080,8 +1066,7 @@ fn with_normalized_timestamps(assertion: impl FnOnce() -> Result<()>) -> Result<
 
 #[test]
 fn pending_migrations_roll_back_as_one_batch_when_later_migration_fails() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     state::fs::ensure_layout(&paths)?;
     let first_migration = [Migration::new(
         1,
@@ -1125,8 +1110,7 @@ fn pending_migrations_roll_back_as_one_batch_when_later_migration_fails() -> Res
 
 #[test]
 fn applied_migration_name_mismatches_are_reported() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     state::fs::ensure_layout(&paths)?;
     let first_migration = [Migration::new(
         1,
@@ -1156,8 +1140,7 @@ fn applied_migration_name_mismatches_are_reported() -> Result<()> {
 
 #[test]
 fn managed_resource_tracks_record_desired_and_installed_batch_atomically() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let php_path = Utf8Path::new("/Users/example/.pv/resources/php/8.4/releases/8.4.8-pv1");
     let frankenphp_path =
@@ -1213,8 +1196,7 @@ fn managed_resource_tracks_record_desired_and_installed_batch_atomically() -> Re
 
 #[test]
 fn managed_resource_installed_update_preserves_removed_desired_state() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
 
     database.record_managed_resource_track_desired(
@@ -1237,8 +1219,7 @@ fn managed_resource_installed_update_preserves_removed_desired_state() -> Result
 
 #[test]
 fn managed_resource_tracks_record_removal_intents_batch_atomically() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
 
     database.record_managed_resource_tracks_desired_and_installed(&[
@@ -1304,8 +1285,7 @@ fn managed_resource_tracks_record_removal_intents_batch_atomically() -> Result<(
 
 #[test]
 fn global_php_default_track_round_trips_and_rejects_invalid_tracks() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
 
     assert!(matches!(
@@ -1327,8 +1307,7 @@ fn global_php_default_track_round_trips_and_rejects_invalid_tracks() -> Result<(
 
 #[test]
 fn migrated_project_resource_state_round_trips_through_public_apis() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let migrations = [
         Migration::new(
             1,
@@ -1518,8 +1497,7 @@ fn migrated_project_resource_state_round_trips_through_public_apis() -> Result<(
 
 #[test]
 fn project_managed_resources_recalculate_usage_counts() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let acme = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
     let other = link_test_project(&mut database, tempdir.path(), "other", "other.test")?;
@@ -1554,8 +1532,7 @@ fn project_managed_resources_recalculate_usage_counts() -> Result<()> {
 
 #[test]
 fn projects_demanding_managed_resource_track_are_selected_exactly() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let acme = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
     let beta = link_test_project(&mut database, tempdir.path(), "beta", "beta.test")?;
@@ -1583,8 +1560,7 @@ fn projects_demanding_managed_resource_track_are_selected_exactly() -> Result<()
 
 #[test]
 fn php_runtime_demand_is_exact_and_excludes_resource_only_projects() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let acme = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
     let beta_path = tempdir.path().join("beta");
@@ -1634,8 +1610,7 @@ fn php_runtime_demand_is_exact_and_excludes_resource_only_projects() -> Result<(
 
 #[test]
 fn resource_allocations_preserve_generated_names_and_env_context() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let project = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
 
@@ -1689,8 +1664,7 @@ fn resource_allocations_preserve_generated_names_and_env_context() -> Result<()>
 
 #[test]
 fn resource_allocations_reject_generated_name_collision_with_inactive_allocation() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let project = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
 
@@ -1730,8 +1704,7 @@ fn resource_allocations_reject_generated_name_collision_with_inactive_allocation
 
 #[test]
 fn resource_allocation_ready_requires_desired_track() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let project = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
 
@@ -1812,8 +1785,7 @@ fn resource_allocation_ready_requires_desired_track() -> Result<()> {
 
 #[test]
 fn resource_allocation_track_switches_retire_previous_track_objects() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let project = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
     let other = link_test_project(&mut database, tempdir.path(), "other", "other.test")?;
@@ -1853,8 +1825,7 @@ fn resource_allocation_track_switches_retire_previous_track_objects() -> Result<
 
 #[test]
 fn allocation_readiness_invalidation_is_scoped_and_rolls_back_failed_writes() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let project = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
     let other = link_test_project(&mut database, tempdir.path(), "other", "other.test")?;
@@ -1965,8 +1936,7 @@ fn allocation_readiness_invalidation_is_scoped_and_rolls_back_failed_writes() ->
 
 #[test]
 fn project_env_context_uses_ready_allocations_from_required_track_only() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let project = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
 
@@ -2012,8 +1982,7 @@ fn project_env_context_uses_ready_allocations_from_required_track_only() -> Resu
 
 #[test]
 fn resource_allocations_reject_invalid_allocation_names_at_state_boundary() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let project = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
 
@@ -2052,8 +2021,7 @@ fn resource_allocations_reject_invalid_allocation_names_at_state_boundary() -> R
 
 #[test]
 fn resource_state_apis_reject_latest_tracks() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let project = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
 
@@ -2109,8 +2077,7 @@ fn write_new_file_publishes_whole_files_and_never_replaces_one() -> Result<()> {
 
 #[test]
 fn discovered_projects_take_source_names_and_follow_moves() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let source = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
     // Another Project already has `acme-feat`'s hostname, so the slug moves on to a free pair.
@@ -2197,8 +2164,7 @@ fn discovered_projects_take_source_names_and_follow_moves() -> Result<()> {
 
 #[test]
 fn discovered_projects_of_a_source_linked_before_slugs_take_its_directory_name() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let path = tempdir.path().join("Collective");
     // Migration 009 gave every Project linked before slugs existed its Project ID as slug.
@@ -2246,8 +2212,7 @@ fn discovered_projects_of_a_source_linked_before_slugs_take_its_directory_name()
 
 #[test]
 fn held_worktrees_demand_no_php_worker_until_their_first_reconciliation() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let source = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
     let worktree = database.link_discovered_project(discovered_input(
@@ -2305,8 +2270,7 @@ fn held_worktrees_demand_no_php_worker_until_their_first_reconciliation() -> Res
 
 #[test]
 fn removing_a_discovered_worktree_lists_its_objects_and_keeps_their_names() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let source = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
     let feat = database.link_discovered_project(discovered_input(
@@ -2365,8 +2329,7 @@ fn removing_a_discovered_worktree_lists_its_objects_and_keeps_their_names() -> R
 
 #[test]
 fn cleanup_forgets_a_name_a_linked_project_owns_again() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let source = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
     let feat = database.link_discovered_project(discovered_input(
@@ -2416,8 +2379,7 @@ fn cleanup_forgets_a_name_a_linked_project_owns_again() -> Result<()> {
 
 #[test]
 fn unlinking_discovered_projects_opts_out_and_unlinking_a_source_unlinks_them() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let source = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
     let input = |worktree_id: &str| {
@@ -2470,8 +2432,7 @@ fn unlinking_discovered_projects_opts_out_and_unlinking_a_source_unlinks_them() 
 
 #[test]
 fn runtime_observed_state_round_trips_through_observed_states() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
 
     database.record_runtime_observed_snapshot(
@@ -2541,8 +2502,7 @@ fn runtime_observed_state_round_trips_through_observed_states() -> Result<()> {
 
 #[test]
 fn managed_resource_track_writes_reject_invalid_identities() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
 
     let invalid_resource = database.record_managed_resource_track_desired(
@@ -2586,8 +2546,7 @@ fn managed_resource_track_writes_reject_invalid_identities() -> Result<()> {
 
 #[test]
 fn linked_projects_preserve_ids_and_refresh_hostnames() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let project_path = tempdir.path().join("acme");
     let _config_path = project_path.join("pv.yml");
@@ -2618,8 +2577,7 @@ fn linked_projects_preserve_ids_and_refresh_hostnames() -> Result<()> {
 
 #[test]
 fn linked_projects_assign_immutable_slugs_and_persist_serving_mode() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let first_path = tempdir.path().join("first/Appointment");
     let second_path = tempdir.path().join("second/Appointment");
@@ -2749,8 +2707,7 @@ fn linked_projects_assign_immutable_slugs_and_persist_serving_mode() -> Result<(
 
 #[test]
 fn project_reconciliation_finalization_rolls_back_gateway_state_on_failure() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let project = link_test_project(&mut database, tempdir.path(), "acme", "acme.test")?;
     database.replace_project_php_runtime(
@@ -2811,8 +2768,7 @@ fn project_reconciliation_finalization_rolls_back_gateway_state_on_failure() -> 
 
 #[test]
 fn project_php_runtime_extensions_round_trip_through_state() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let project = database.link_project(state::testing::project_input(
         &tempdir.path().join("acme"),
@@ -2890,8 +2846,7 @@ fn project_php_runtime_extensions_round_trip_through_state() -> Result<()> {
 
 #[test]
 fn project_php_runtime_rejects_non_identity_loaded_extensions() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let project = database.link_project(state::testing::project_input(
         &tempdir.path().join("acme"),
@@ -2920,8 +2875,7 @@ fn project_php_runtime_rejects_non_identity_loaded_extensions() -> Result<()> {
 
 #[test]
 fn linked_project_scalar_php_update_clears_runtime_extensions() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let project_path = tempdir.path().join("acme");
     let project = database.link_project(state::testing::project_input(
@@ -2956,8 +2910,7 @@ fn linked_project_scalar_php_update_clears_runtime_extensions() -> Result<()> {
 
 #[test]
 fn linked_projects_store_original_and_canonical_paths() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let original_path = tempdir.path().join("work").join("..").join("linked-acme");
     let canonical_path = tempdir.path().join("real-acme");
@@ -2982,8 +2935,7 @@ fn linked_projects_store_original_and_canonical_paths() -> Result<()> {
 
 #[test]
 fn link_project_rejects_invalid_input_shapes() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
 
     assert!(matches!(
@@ -3035,8 +2987,7 @@ fn link_project_rejects_invalid_input_shapes() -> Result<()> {
 
 #[test]
 fn linked_project_hostname_collisions_are_rejected() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
 
     let first = database.link_project(state::testing::project_input(
@@ -3069,8 +3020,7 @@ fn linked_project_hostname_collisions_are_rejected() -> Result<()> {
 
 #[test]
 fn linked_project_primary_hostname_validation_checks_other_projects() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
 
     let first = database.link_project(state::testing::project_input(
@@ -3101,8 +3051,7 @@ fn linked_project_primary_hostname_validation_checks_other_projects() -> Result<
 
 #[test]
 fn nearest_project_resolution_prefers_nested_projects() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let parent_path = tempdir.path().join("acme");
     let nested_path = parent_path.join("packages/admin");
@@ -3134,8 +3083,7 @@ fn nearest_project_resolution_prefers_nested_projects() -> Result<()> {
 
 #[test]
 fn nearest_project_resolution_stops_at_the_git_checkout() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let main = tempdir.path().join("acme");
     let member = main.join("apps/api");
@@ -3199,8 +3147,7 @@ fn nearest_project_resolution_stops_at_the_git_checkout() -> Result<()> {
 
 #[test]
 fn recent_jobs_returns_the_latest_one_hundred_jobs() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
 
     for job_number in 1..=105 {
@@ -3223,8 +3170,7 @@ fn recent_jobs_returns_the_latest_one_hundred_jobs() -> Result<()> {
 
 #[test]
 fn port_allocator_persists_reuses_avoids_collisions_and_releases_assignments() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let mysql = PortRequest::resource("mysql", "8.4", 3306, 45000, 45009);
     let redis = PortRequest::resource("redis", "8.6", 45000, 45000, 45009);
@@ -3271,8 +3217,7 @@ fn port_allocator_persists_reuses_avoids_collisions_and_releases_assignments() -
 
 #[test]
 fn dns_port_allocator_persists_and_reuses_preferred_assignment() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
 
     let assigned_dns = database.assign_port(PortRequest::pv_dns(), |port| port == 15353)?;
@@ -3306,8 +3251,7 @@ fn dns_port_allocator_persists_and_reuses_preferred_assignment() -> Result<()> {
 /// owner holds, as a stopped worker's port looks free.
 #[test]
 fn dns_port_moves_unless_another_owner_holds_the_port() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     database.assign_port(PortRequest::pv_dns(), |port| port == 15353)?;
     let worker = database.assign_php_worker_port("8.4", |_port| true)?;
@@ -3339,8 +3283,7 @@ fn dns_port_moves_unless_another_owner_holds_the_port() -> Result<()> {
 
 #[test]
 fn php_worker_port_allocator_persists_one_port_per_track() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let php84 = PortRequest::php_worker("8.4", 45000, 45000, 45009);
     let php83 = PortRequest::php_worker("8.3", 45000, 45000, 45009);
@@ -3403,8 +3346,7 @@ fn php_worker_port_allocator_persists_one_port_per_track() -> Result<()> {
 
 #[test]
 fn successful_coverage_resolves_failure_without_rewriting_history() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let first_failure = database.start_job("reconcile", "project:project_1")?;
     database.fail_job(&first_failure.id, "Gateway failed")?;
@@ -3447,8 +3389,7 @@ fn successful_coverage_resolves_failure_without_rewriting_history() -> Result<()
 
 #[test]
 fn update_assessment_coverage_does_not_hide_gateway_failure() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let failure = database.start_job("reconcile", "resource:caddy:2")?;
     database.fail_job(&failure.id, "Gateway failed")?;
@@ -3471,8 +3412,7 @@ fn update_assessment_coverage_does_not_hide_gateway_failure() -> Result<()> {
 #[test]
 fn promoted_php_resource_failure_requires_system_coverage() -> Result<()> {
     for resource in ["php", "frankenphp"] {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         let mut database = Database::open(&paths)?;
         let scope = format!("resource:{resource}:8.4");
         let failure = database.start_job("reconcile", &scope)?;
@@ -3523,8 +3463,7 @@ fn promoted_php_resource_failure_requires_system_coverage() -> Result<()> {
 
 #[test]
 fn explicit_update_failure_subject_requires_matching_coverage() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let failure = database.start_job("update", "system")?;
     database.fail_job_with_subject(
@@ -3562,8 +3501,7 @@ fn explicit_update_failure_subject_requires_matching_coverage() -> Result<()> {
 
 #[test]
 fn supersession_uses_outcome_order_for_overlapping_jobs() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let earlier_started_failure = database.start_job("reconcile", "project:project_1")?;
     let later_started_success = database.start_job("reconcile", "project:project_1")?;
@@ -3586,8 +3524,7 @@ fn supersession_uses_outcome_order_for_overlapping_jobs() -> Result<()> {
 
 #[test]
 fn system_reconciliation_subject_does_not_cover_component_failures() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let failure = database.start_job("reconcile", "resource:mysql:8.4")?;
     database.fail_job(&failure.id, "MySQL failed")?;
@@ -3620,8 +3557,7 @@ fn system_reconciliation_subject_does_not_cover_component_failures() -> Result<(
 
 #[test]
 fn matching_healthy_observation_resolves_only_its_job_subject() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let gateway_failure = database.start_job("reconcile", "resource:caddy:2")?;
     database.fail_job(&gateway_failure.id, "Gateway failed")?;
@@ -3659,8 +3595,7 @@ fn matching_healthy_observation_resolves_only_its_job_subject() -> Result<()> {
 
 #[test]
 fn equal_timestamp_healthy_observation_does_not_resolve_failure() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
     let gateway_failure = database.start_job("reconcile", "resource:caddy:2")?;
     database.fail_job(&gateway_failure.id, "Gateway failed")?;
@@ -3693,8 +3628,7 @@ fn equal_timestamp_healthy_observation_does_not_resolve_failure() -> Result<()> 
 
 #[test]
 fn finishing_unknown_job_returns_typed_error() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let mut database = Database::open(&paths)?;
 
     let completed = database.complete_job("missing_job", "done");
@@ -3805,8 +3739,7 @@ fn applied_migration_count(connection: &Connection) -> Result<i64> {
 
 #[test]
 fn closing_the_last_connection_keeps_the_wal_files_and_empties_the_wal() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let wal = paths.root().join("pv.db-wal");
     let shared_memory = paths.root().join("pv.db-shm");
 

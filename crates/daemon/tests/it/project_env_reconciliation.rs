@@ -5,7 +5,6 @@ use std::time::{Duration as StdDuration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use camino::Utf8Path;
-use camino_tempfile::tempdir;
 use insta::{Settings, assert_debug_snapshot, assert_snapshot};
 use platform::GeneratedLocalCa;
 use platform::clock::{self, real};
@@ -16,7 +15,7 @@ use rcgen::{
 };
 use serde_json::{Value, json};
 use state::fs::{open_read_file, read_dir_paths, read_to_string};
-use state::testing::project_input;
+use state::testing::{project_input, test_home};
 use state::{
     Database, EnvContextValues, JobRecord, LinkProjectInput, PortRequest, ProjectEnvObservedStatus,
     ProjectMode, ProjectRecord, PvPaths, ResourceAllocationInput, ResourceTrack, StateError,
@@ -29,8 +28,7 @@ const REQUEST_LINES_TIMEOUT: StdDuration = StdDuration::from_secs(30);
 
 #[tokio::test]
 async fn proxy_project_persists_last_valid_port_and_releases_it_when_disabled() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let port = pv_fake::port()?;
     let valid_config = format!("proxy: {port}\nenv:\n  APP_URL: \"${{url}}\"\n");
     let project = link_project(
@@ -111,8 +109,7 @@ async fn proxy_project_persists_last_valid_port_and_releases_it_when_disabled() 
 
 #[tokio::test]
 async fn resource_only_project_uses_custom_env_file_and_no_php_worker() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project_path = tempdir.path().join("Resource Project");
     state::fs::ensure_user_dir(&project_path.join("config"))?;
     let project = link_resource_only_project(
@@ -199,8 +196,7 @@ postgres:
 
 #[tokio::test]
 async fn invalid_resource_only_transition_preserves_served_mode() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -257,8 +253,7 @@ async fn failed_mode_transition_after_preflight_preserves_the_previous_mode() ->
         (ProjectMode::Served, Some("acme.test")),
         (ProjectMode::ResourceOnly, None),
     ] {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let project_path = tempdir.path().join("project");
         let project = match from_mode {
             ProjectMode::Served => {
@@ -295,8 +290,7 @@ async fn failed_mode_transition_after_preflight_preserves_the_previous_mode() ->
 
 #[tokio::test]
 async fn failed_transition_after_php_resolution_preserves_served_runtime() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -335,8 +329,7 @@ env:
 
 #[tokio::test]
 async fn root_only_env_rendering_writes_dotenv_and_records_rendered_state() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -382,8 +375,7 @@ async fn root_only_env_rendering_writes_dotenv_and_records_rendered_state() -> R
 
 #[tokio::test]
 async fn changing_env_file_and_unlinking_leave_previous_managed_blocks_untouched() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -418,8 +410,7 @@ async fn changing_env_file_and_unlinking_leave_previous_managed_blocks_untouched
 
 #[tokio::test]
 async fn tls_placeholders_generate_and_refresh_primary_hostname_certificate() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -484,8 +475,7 @@ async fn tls_placeholders_generate_and_refresh_primary_hostname_certificate() ->
 
 #[tokio::test]
 async fn disabling_serving_retains_tls_files_without_refreshing_them() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -525,8 +515,7 @@ async fn disabling_serving_retains_tls_files_without_refreshing_them() -> Result
 
 #[tokio::test]
 async fn serving_transition_clears_and_restores_all_dormant_env_entries() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -574,8 +563,7 @@ async fn daemon_health_tick_replaces_expiring_tls_certificate_without_explicit_r
 -> Result<()> {
     let host = crate::host::test_host()?;
     let clock = platform::clock::install_fake_for_test();
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -634,8 +622,7 @@ async fn daemon_health_tick_replaces_expiring_tls_certificate_without_explicit_r
 
 #[tokio::test]
 async fn project_env_reconciliation_uses_project_root_not_config_path_for_dotenv() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project_root = tempdir.path().join("canonical-project");
     let original_path = tempdir.path().join("typed-project-path");
     let stored_config_path = tempdir.path().join("stale-config-location/pv.yml");
@@ -680,8 +667,7 @@ async fn project_env_reconciliation_uses_project_root_not_config_path_for_dotenv
 
 #[tokio::test]
 async fn project_env_reconciliation_updates_persisted_php_track() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -705,8 +691,7 @@ async fn project_env_reconciliation_updates_persisted_php_track() -> Result<()> 
 
 #[tokio::test]
 async fn project_env_reconciliation_persists_php_extension_runtime() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let config =
         "php:\n  version: \"8.4\"\n  extensions: [redis, pdo_sqlsrv, missing, not-supported-yet]\n";
     let served = link_project(&paths, &tempdir.path().join("served"), "acme.test", config)?;
@@ -827,8 +812,7 @@ async fn project_env_reconciliation_persists_php_extension_runtime() -> Result<(
 
 #[tokio::test]
 async fn project_env_reconciliation_prepares_cli_php_overlay() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_resource_only_project(
         &paths,
         &tempdir.path().join("project"),
@@ -883,8 +867,7 @@ async fn project_env_reconciliation_prepares_cli_php_overlay() -> Result<()> {
 
 #[tokio::test]
 async fn project_env_reconciliation_reuses_concrete_track_for_latest_php() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -914,8 +897,7 @@ async fn project_env_reconciliation_reuses_concrete_track_for_latest_php() -> Re
 #[tokio::test]
 async fn project_env_reconciliation_persists_default_php_track_when_config_omits_php() -> Result<()>
 {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -952,8 +934,7 @@ async fn project_env_reconciliation_persists_default_php_track_when_config_omits
 
 #[tokio::test]
 async fn seeded_resource_and_allocation_contexts_render_dotenv() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -992,8 +973,7 @@ async fn seeded_resource_and_allocation_contexts_render_dotenv() -> Result<()> {
 
 #[tokio::test]
 async fn existing_allocation_name_survives_primary_hostname_change() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -1032,8 +1012,7 @@ async fn existing_allocation_name_survives_primary_hostname_change() -> Result<(
 
 #[tokio::test]
 async fn missing_context_leaves_dotenv_unchanged_and_records_failure() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -1060,8 +1039,7 @@ async fn missing_context_leaves_dotenv_unchanged_and_records_failure() -> Result
 
 #[tokio::test]
 async fn root_env_with_resource_waits_for_resource_context_before_dotenv() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -1090,8 +1068,7 @@ async fn root_env_with_resource_waits_for_resource_context_before_dotenv() -> Re
 #[tokio::test]
 async fn first_allocation_reconciliation_records_desired_state_before_context_failure() -> Result<()>
 {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -1125,8 +1102,7 @@ async fn first_allocation_reconciliation_records_desired_state_before_context_fa
 
 #[tokio::test]
 async fn malformed_pv_block_preflight_preserves_resource_and_hostname_state() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -1166,8 +1142,7 @@ async fn malformed_pv_block_preflight_preserves_resource_and_hostname_state() ->
 
 #[tokio::test]
 async fn removing_env_mappings_restores_commented_assignments() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -1210,8 +1185,7 @@ async fn removing_env_mappings_restores_commented_assignments() -> Result<()> {
 
 #[tokio::test]
 async fn duplicate_rendered_env_key_leaves_resource_state_unchanged() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -1248,8 +1222,7 @@ async fn duplicate_rendered_env_key_leaves_resource_state_unchanged() -> Result<
 
 #[tokio::test]
 async fn generated_allocation_name_too_long_leaves_resource_state_unchanged() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let allocation_name = "a".repeat(57);
     let project = link_project(
         &paths,
@@ -1286,8 +1259,7 @@ async fn generated_allocation_name_too_long_leaves_resource_state_unchanged() ->
 
 #[tokio::test]
 async fn invalid_config_failure_rolls_back_resource_state_mutations() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -1356,8 +1328,7 @@ async fn invalid_config_failure_rolls_back_resource_state_mutations() -> Result<
 async fn malformed_config_with_existing_tls_is_renewed_by_daemon_health() -> Result<()> {
     let host = crate::host::test_host()?;
     let clock = platform::clock::install_fake_for_test();
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -1445,8 +1416,7 @@ async fn malformed_config_with_existing_tls_is_renewed_by_daemon_health() -> Res
 
 #[tokio::test]
 async fn no_mappings_do_not_touch_existing_dotenv_and_record_noop_success() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -1473,8 +1443,7 @@ async fn no_mappings_do_not_touch_existing_dotenv_and_record_noop_success() -> R
 
 #[tokio::test]
 async fn no_mappings_cleanup_leaves_malformed_dotenv_unchanged_and_records_failure() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -1505,8 +1474,7 @@ async fn no_mappings_cleanup_leaves_malformed_dotenv_unchanged_and_records_failu
 #[tokio::test]
 async fn resources_and_empty_allocations_without_env_mappings_update_state_without_dotenv()
 -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -1539,8 +1507,7 @@ async fn resources_and_empty_allocations_without_env_mappings_update_state_witho
 #[tokio::test]
 async fn project_env_reconciliation_uses_global_php_default_for_extension_only_config() -> Result<()>
 {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -1576,8 +1543,7 @@ async fn project_env_reconciliation_uses_global_php_default_for_extension_only_c
 #[tokio::test]
 async fn latest_resource_track_resolves_default_track_before_state_and_dotenv_writes() -> Result<()>
 {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -1608,8 +1574,7 @@ async fn latest_resource_track_resolves_default_track_before_state_and_dotenv_wr
 
 #[tokio::test]
 async fn latest_resource_track_reuses_stored_track_when_manifest_default_changes() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -1643,8 +1608,7 @@ async fn latest_resource_track_reuses_stored_track_when_manifest_default_changes
 
 #[tokio::test]
 async fn omitted_resource_track_reuses_stored_track_when_manifest_default_changes() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),
@@ -1678,8 +1642,7 @@ async fn omitted_resource_track_reuses_stored_track_when_manifest_default_change
 
 #[tokio::test]
 async fn omitted_resource_track_without_mappings_updates_state_without_dotenv() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let project = link_project(
         &paths,
         &tempdir.path().join("project"),

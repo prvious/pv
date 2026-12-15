@@ -1560,9 +1560,9 @@ mod tests {
 
     use anyhow::{Result, anyhow, bail};
     use camino::Utf8PathBuf;
-    use camino_tempfile::tempdir;
     use platform::clock;
     use rustix::process::{Pid, test_kill_process};
+    use state::testing::test_home;
 
     use super::{ProcessSpec, ProcessSupervisor, RecordedConfigFingerprint, monitor_subject};
     use crate::StopSignal;
@@ -1576,8 +1576,7 @@ mod tests {
 
     #[tokio::test]
     async fn start_replaces_a_monitor_left_without_a_record() -> Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         state::fs::ensure_layout(&paths)?;
         pv_fake::install_monitor(&paths)?;
         let spec = descendant_spec(
@@ -1621,8 +1620,7 @@ mod tests {
 
     #[tokio::test]
     async fn recorded_fingerprint_accepts_prior_proof_only_while_process_is_live() -> Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         state::fs::ensure_layout(&paths)?;
         pv_fake::install_monitor(&paths)?;
         let supervisor = ProcessSupervisor::new(paths.clone());

@@ -31,16 +31,24 @@ pub use update_lock::{
     HelperLifecycleLock, JobsLock, MonitorReservation, RuntimeLifecycleLock, UpdateLock,
 };
 
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod testing {
-    #[cfg(any(test, feature = "test-support"))]
     use std::sync::mpsc::{Receiver, channel};
 
     use camino::Utf8Path;
+    use camino_tempfile::{Utf8TempDir, tempdir};
     use rusqlite::Transaction;
 
     pub use crate::migrations::Migration;
     use crate::{Database, LinkProjectInput, PvPaths, StateError};
+
+    /// Keep the temporary directory alive while using the isolated PV home inside it.
+    pub fn test_home() -> std::io::Result<(Utf8TempDir, PvPaths)> {
+        let directory = tempdir()?;
+        let paths = PvPaths::for_home(directory.path().join("home"));
+        Ok((directory, paths))
+    }
 
     /// A checkout with no symlinks and the default Project config path.
     pub fn project_input(
@@ -68,7 +76,6 @@ pub mod testing {
         database.query_i64(sql)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn remove_database_auxiliary_file_before_hardening(
         path: camino::Utf8PathBuf,
     ) -> Receiver<()> {

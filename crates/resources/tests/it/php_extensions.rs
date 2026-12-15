@@ -10,7 +10,8 @@ use resources::{
     resolve_php_extension_catalogs,
 };
 use sha2::{Digest, Sha256};
-use state::{PvPaths, fs};
+use state::fs;
+use state::testing::test_home;
 
 #[test]
 fn resolves_available_and_ignored_php_extensions_from_artifact_metadata() -> Result<()> {
@@ -60,8 +61,7 @@ fn resolves_available_and_ignored_php_extensions_from_artifact_metadata() -> Res
 
 #[test]
 fn resolves_loaded_php_extensions_in_artifact_metadata_order() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let artifact = tempdir.path().join("php");
     fs::write_sensitive_file(
         &artifact.join("share/pv/php-extensions.json"),
@@ -133,8 +133,7 @@ fn persisted_php_extension_resolution_rejects_missing_metadata_names() -> Result
 
 #[test]
 fn writes_runtime_overlay_for_loaded_php_extensions() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let artifact = tempdir.path().join("php");
     fs::write_sensitive_file(
         &artifact.join("share/pv/php-extensions.json"),
@@ -183,8 +182,7 @@ fn writes_runtime_overlay_for_loaded_php_extensions() -> Result<()> {
 
 #[test]
 fn runtime_overlays_preserve_each_artifact_configuration() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let php = tempdir.path().join("php");
     let frankenphp = tempdir.path().join("frankenphp");
     for artifact in [&php, &frankenphp] {

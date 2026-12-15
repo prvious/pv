@@ -20,6 +20,7 @@ use resources::{
     php_adapter, php_track_defaults,
 };
 use serde_json::json;
+use state::testing::test_home;
 use state::{Database, ManagedResourceTrackRecord, PvPaths, fs};
 use tar::{Builder, Header};
 
@@ -27,8 +28,7 @@ use crate::download::{RecordingDownloadProgress, ScriptedClient};
 
 #[test]
 fn managed_resource_commands_install_update_list_and_uninstall_fake_adapter() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
@@ -66,8 +66,7 @@ fn managed_resource_commands_install_update_list_and_uninstall_fake_adapter() ->
 
 #[test]
 fn managed_resource_commands_install_redis_when_php_has_an_unknown_load_kind() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let target = TargetPlatform::DarwinArm64;
     let commands = ManagedResourceCommands::new(paths, MANIFEST_URL, target);
     let redis = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
@@ -218,8 +217,7 @@ fn managed_resource_commands_install_uses_prefetched_download_snapshot_without_r
 
 #[test]
 fn failed_prefetched_install_does_not_record_desired_state() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let adapter = FakeAdapter::new("redis", &["bin/missing"])?;
@@ -255,8 +253,7 @@ fn failed_prefetched_install_does_not_record_desired_state() -> Result<()> {
 #[test]
 fn managed_resource_commands_install_rolls_back_artifact_when_installed_state_write_fails()
 -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let adapter = FakeAdapter::new("caddy", &["bin/pv-fake-resource"])?;
@@ -317,8 +314,7 @@ fn managed_resource_commands_install_rolls_back_artifact_when_installed_state_wr
 
 #[test]
 fn managed_resource_commands_keep_installed_state_when_update_validation_fails() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
@@ -347,8 +343,7 @@ fn managed_resource_commands_keep_installed_state_when_update_validation_fails()
 
 #[test]
 fn managed_resource_commands_reject_update_when_current_pointer_is_missing() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
@@ -414,8 +409,7 @@ fn managed_resource_commands_reject_update_when_current_pointer_is_missing() -> 
 
 #[test]
 fn managed_resource_commands_report_revoked_latest_fallback() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
@@ -444,8 +438,7 @@ fn managed_resource_commands_report_revoked_latest_fallback() -> Result<()> {
 
 #[test]
 fn managed_resource_commands_update_all_installed_tracks_from_one_manifest_refresh() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
@@ -492,8 +485,7 @@ fn managed_resource_commands_update_all_installed_tracks_from_one_manifest_refre
 #[test]
 fn managed_resource_commands_prefetched_update_deduplicates_shared_artifacts_across_tracks()
 -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
@@ -552,8 +544,7 @@ fn managed_resource_commands_prefetched_update_deduplicates_shared_artifacts_acr
 #[test]
 fn managed_resource_commands_prefetched_update_reports_blocked_tracks_alongside_download_failures()
 -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let mailpit = FakeAdapter::new("mailpit", &["bin/pv-fake-resource"])?;
@@ -752,8 +743,7 @@ fn managed_resource_commands_prefetched_update_reports_blocked_tracks_alongside_
 #[test]
 fn managed_resource_commands_update_without_installed_tracks_does_not_refresh_manifest()
 -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
@@ -773,8 +763,7 @@ fn managed_resource_commands_update_without_installed_tracks_does_not_refresh_ma
 
 #[test]
 fn managed_resource_commands_check_updates_is_read_only() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
@@ -855,8 +844,7 @@ fn managed_resource_commands_check_updates_is_read_only() -> Result<()> {
 
 #[test]
 fn managed_resource_commands_check_updates_reports_manifest_blockers() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
@@ -893,8 +881,7 @@ fn managed_resource_commands_check_updates_reports_manifest_blockers() -> Result
 
 #[test]
 fn managed_resource_commands_skip_artifacts_that_require_newer_pv() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let redis = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
@@ -1037,8 +1024,7 @@ fn managed_resource_commands_install_php_pair_resolves_latest_once_for_both_reso
 
 #[test]
 fn managed_resource_commands_install_php_pair_seeds_track_defaults() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let php_artifact = runtime_artifact("php", "8.4.8-pv1", "php 8.4")?;
@@ -1156,8 +1142,7 @@ fn managed_resource_commands_php_pair_second_artifact_failure_rolls_back_php() -
 #[test]
 fn managed_resource_commands_install_php_pair_preflights_frankenphp_track_before_mutation()
 -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let php_artifact = runtime_artifact("php", "8.4.8-pv1", "php 8.4")?;
@@ -1180,8 +1165,7 @@ fn managed_resource_commands_install_php_pair_preflights_frankenphp_track_before
 
 #[test]
 fn managed_resource_commands_install_composer_failure_removes_prepared_php_pair() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let php_artifact = runtime_artifact("php", "8.4.8-pv1", "php 8.4")?;
@@ -1234,8 +1218,7 @@ fn managed_resource_commands_install_composer_failure_removes_prepared_php_pair(
 
 #[test]
 fn managed_resource_commands_install_composer_with_php_pair_seeds_track_defaults() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let php_artifact = runtime_artifact("php", "8.4.8-pv1", "php 8.4")?;
@@ -1277,8 +1260,7 @@ fn managed_resource_commands_install_composer_with_php_pair_seeds_track_defaults
 #[test]
 fn managed_resource_commands_update_php_pairs_uses_installed_track_union_and_one_manifest_refresh()
 -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let php_adapter = php_adapter()?;
@@ -1369,8 +1351,7 @@ fn managed_resource_commands_update_php_pairs_uses_installed_track_union_and_one
 
 #[test]
 fn managed_resource_commands_update_php_pairs_preserves_existing_php_ini() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let old_php = runtime_artifact("php", "8.4.8-pv1", "old php")?;
@@ -1429,8 +1410,7 @@ fn update_php_pair_failures_preserve_installed_state() -> Result<()> {
             single_track("frankenphp", "8.4", &[&frankenphp, &update]),
         ),
     ] {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (tempdir, paths) = test_home()?;
         let commands =
             ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
         let update_manifest = manifest_with_resources(&[
@@ -1484,8 +1464,7 @@ fn update_php_pair_failures_preserve_installed_state() -> Result<()> {
 
 #[test]
 fn managed_resource_commands_uninstall_php_pair_records_both_removal_intents() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let php_artifact = runtime_artifact("php", "8.4.8-pv1", "php 8.4")?;
@@ -1557,8 +1536,7 @@ fn managed_resource_commands_uninstall_php_pair_refusal_leaves_php_installed() -
 
 #[test]
 fn managed_resource_commands_install_update_and_uninstall_composer_track_two() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let first_artifact = composer_fixture_artifact("2.8.0-pv1", "first")?;
@@ -1595,8 +1573,7 @@ fn managed_resource_commands_install_update_and_uninstall_composer_track_two() -
 
 #[test]
 fn managed_resource_commands_update_composer_ignores_installed_non_v2_tracks() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let composer = composer_adapter()?;
@@ -1650,8 +1627,7 @@ fn managed_resource_commands_update_composer_ignores_installed_non_v2_tracks() -
 
 #[test]
 fn managed_resource_commands_update_requires_fresh_manifest_after_cache_exists() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
@@ -1676,8 +1652,7 @@ fn managed_resource_commands_update_requires_fresh_manifest_after_cache_exists()
 #[test]
 fn managed_resource_commands_install_from_saved_manifest_but_cannot_check_after_server_error()
 -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
@@ -1712,8 +1687,7 @@ fn managed_resource_commands_install_from_saved_manifest_but_cannot_check_after_
 
 #[test]
 fn managed_resource_commands_install_reports_cached_manifest_fallback() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
@@ -1756,8 +1730,7 @@ fn managed_resource_commands_install_reports_cached_manifest_fallback() -> Resul
 
 #[test]
 fn managed_resource_operations_are_announced_before_execution() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let commands = ManagedResourceCommands::new(paths, MANIFEST_URL, TargetPlatform::DarwinArm64);
     let artifact = fixture_artifact("7.2.5-pv1", "first")?;
     let progress = RecordingDownloadProgress::default();
@@ -1780,8 +1753,7 @@ fn managed_resource_operations_are_announced_before_execution() -> Result<()> {
 #[test]
 fn managed_resource_commands_install_uses_existing_release_without_downloading_again() -> Result<()>
 {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
@@ -1811,8 +1783,7 @@ fn managed_resource_commands_install_uses_existing_release_without_downloading_a
 
 #[test]
 fn managed_resource_commands_uninstall_rejects_in_use_tracks_without_force() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let adapter = FakeAdapter::new("redis", &["bin/pv-fake-resource"])?;
@@ -1848,8 +1819,7 @@ fn managed_resource_commands_uninstall_rejects_in_use_tracks_without_force() -> 
 
 #[test]
 fn managed_resource_commands_uninstall_rejects_tracks_that_are_not_installed() -> Result<()> {
-    let tempdir = tempdir()?;
-    let paths = PvPaths::for_home(tempdir.path().join("home"));
+    let (_tempdir, paths) = test_home()?;
     let commands =
         ManagedResourceCommands::new(paths.clone(), MANIFEST_URL, TargetPlatform::DarwinArm64);
     let resource_name = ResourceName::new("redis")?;

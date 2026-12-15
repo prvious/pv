@@ -365,10 +365,10 @@ mod tests {
 
     use std::{future, io, time::Duration};
 
-    use camino_tempfile::tempdir;
     use insta::assert_debug_snapshot;
     use platform::clock::{self, real};
     use state::PvPaths;
+    use state::testing::test_home;
     use tokio::sync::oneshot;
 
     use super::{
@@ -424,8 +424,7 @@ mod tests {
     #[tokio::test]
     async fn daemon_publication_failure_records_startup_and_cleanup_errors() -> anyhow::Result<()> {
         for cleanup_fails in [false, true] {
-            let tempdir = tempdir()?;
-            let paths = PvPaths::for_home(tempdir.path().join("home"));
+            let (tempdir, paths) = test_home()?;
             state::fs::ensure_layout(&paths)?;
             state::fs::ensure_user_dir(&paths.daemon_process_record())?;
             let (shutdown, shutdown_receiver) = oneshot::channel();
@@ -478,8 +477,7 @@ mod tests {
 
     #[tokio::test]
     async fn startup_records_invalid_previous_daemon_record() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         state::fs::ensure_layout(&paths)?;
         state::fs::ensure_user_dir(&paths.daemon_process_record())?;
         let error = match RunningDaemon::start(paths.clone(), test_host()?).await {
@@ -522,8 +520,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_wait_returns_when_dns_task_fails_before_signal() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         state::fs::ensure_layout(&paths)?;
         let stale_listener = tokio::net::UnixListener::bind(paths.daemon_socket())?;
         drop(stale_listener);
@@ -558,8 +555,7 @@ mod tests {
 
     #[tokio::test]
     async fn daemon_start_and_shutdown_write_structured_daemon_log() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
+        let (_tempdir, paths) = test_home()?;
         pv_fake::seed_dns_port(&paths)?;
         let daemon =
             RunningDaemon::start_without_managed_resource_adapters(paths.clone(), test_host()?)
