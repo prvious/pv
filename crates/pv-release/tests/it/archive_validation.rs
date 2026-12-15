@@ -11,7 +11,6 @@ use pv_release::archive::{
     validate_archive_for_record_file_with_smoke_hook,
 };
 use sha2::{Digest, Sha256};
-#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use tar::{Builder, EntryType, Header};
 
@@ -514,7 +513,6 @@ fn archive_digest_and_size(path: &Utf8Path) -> Result<(String, u64)> {
     Ok((HEXLOWER.encode(&hasher.finalize()), bytes.len() as u64))
 }
 
-#[cfg(unix)]
 #[expect(
     clippy::disallowed_methods,
     reason = "release tooling tests create executable smoke hook fixtures"
@@ -524,16 +522,6 @@ fn write_executable(path: &Utf8Path, content: &str) -> Result<()> {
     let mut permissions = std::fs::metadata(path)?.permissions();
     permissions.set_mode(0o755);
     std::fs::set_permissions(path, permissions)?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "release tooling tests create executable smoke hook fixtures"
-)]
-fn write_executable(path: &Utf8Path, content: &str) -> Result<()> {
-    std::fs::write(path, content)?;
     Ok(())
 }
 

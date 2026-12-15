@@ -3,25 +3,20 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use camino::{Utf8Path, Utf8PathBuf};
-#[cfg(unix)]
 use http_body_util::BodyExt as _;
 use http_body_util::Full;
-#[cfg(unix)]
 use hyper::client::conn::http1;
 use hyper::header::HOST;
 use hyper::{Method, Request};
-#[cfg(unix)]
 use hyper_util::rt::TokioIo;
 use platform::clock::{self, Deadline, Limit};
 use serde_json::{Deserializer, Value};
 use thiserror::Error;
-#[cfg(unix)]
 use tokio::net::UnixStream;
 
 pub const MAX_RESPONSE_DETAIL_BYTES: usize = 4096;
 
 const MAX_LOAD_RESPONSE_BYTES: usize = 64 * 1024;
-#[cfg(unix)]
 const CADDY_ADMIN_CONNECT_TIMEOUT: Limit =
     Limit::new("caddy admin connect", Duration::from_secs(2));
 /// How long one admin request may take in all, from connecting to reading the response.
@@ -270,7 +265,6 @@ impl CaddyAdminClient {
         }
     }
 
-    #[cfg(unix)]
     async fn send(
         self,
         endpoint: &CaddyAdminEndpoint,
@@ -330,25 +324,6 @@ impl CaddyAdminClient {
             }),
         }
     }
-
-    #[cfg(not(unix))]
-    async fn send(
-        self,
-        endpoint: &CaddyAdminEndpoint,
-        operation: CaddyAdminOperation,
-        _request: Request<Full<Bytes>>,
-        _include_response_detail: bool,
-    ) -> Result<AdminResponse, CaddyAdminError> {
-        Err(request_not_sent(
-            endpoint,
-            operation,
-            CaddyAdminError::EndpointUnavailable {
-                endpoint: endpoint.clone(),
-                reason: "Unix-domain Caddy admin sockets are unsupported on this platform"
-                    .to_owned(),
-            },
-        ))
-    }
 }
 
 #[derive(Debug)]
@@ -359,7 +334,6 @@ struct AdminResponse {
     body_read_error: Option<String>,
 }
 
-#[cfg(unix)]
 async fn exchange_request(
     request: Request<Full<Bytes>>,
     stream: UnixStream,
@@ -425,13 +399,11 @@ async fn exchange_request(
     })
 }
 
-#[cfg(unix)]
 enum ExchangeError {
     Transport(hyper::Error),
     TimedOut,
 }
 
-#[cfg(unix)]
 #[derive(Debug, Default)]
 struct BoundedResponseBody {
     bytes: Vec<u8>,
@@ -439,7 +411,6 @@ struct BoundedResponseBody {
     read_error: Option<String>,
 }
 
-#[cfg(unix)]
 async fn bounded_response_body(
     mut body: hyper::body::Incoming,
     response: &mut BoundedResponseBody,
@@ -534,7 +505,6 @@ fn caddy_api_error(value: &Value) -> Option<&str> {
     value.get("error").and_then(Value::as_str)
 }
 
-#[cfg(unix)]
 fn map_exchange_error(
     endpoint: &CaddyAdminEndpoint,
     operation: CaddyAdminOperation,

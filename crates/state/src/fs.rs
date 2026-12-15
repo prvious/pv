@@ -1,4 +1,5 @@
 use std::io;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::{Mutex, mpsc::Sender};
@@ -6,8 +7,6 @@ use std::time::SystemTime;
 
 use camino::{Utf8Path, Utf8PathBuf};
 
-#[cfg(not(unix))]
-use crate::StateCapability;
 use crate::{PvPaths, StateError, backup};
 
 const USER_ONLY_DIR_MODE: u32 = 0o700;
@@ -50,7 +49,6 @@ pub fn ensure_layout(paths: &PvPaths) -> Result<(), StateError> {
 }
 
 pub fn inspect_layout(paths: &PvPaths) -> Result<Vec<LayoutInspection>, StateError> {
-    require_owner_only_filesystem()?;
     let mut entries = Vec::new();
 
     for (name, directory) in paths.layout_directories() {
@@ -132,14 +130,11 @@ pub fn open_append_file(path: &Utf8Path) -> Result<std::fs::File, StateError> {
 
 /// Opens a runtime log for reading and appending without following a symlink at `path`, then
 /// proves through the open descriptor that it is a regular file with one link that this user owns.
-#[cfg(unix)]
 #[expect(
     clippy::disallowed_types,
     reason = "PV filesystem helper owns direct file handles"
 )]
 pub fn open_private_log_file(path: &Utf8Path) -> Result<std::fs::File, StateError> {
-    use std::os::unix::fs::OpenOptionsExt;
-
     ensure_parent_dir(path)?;
     let no_follow = i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits())
         .map_err(|error| StateError::filesystem(path.to_path_buf(), io::Error::other(error)))?;
@@ -154,8 +149,7 @@ pub fn open_private_log_file(path: &Utf8Path) -> Result<std::fs::File, StateErro
     let metadata = file
         .metadata()
         .map_err(|source| StateError::filesystem(path.to_path_buf(), source))?;
-    if !metadata.file_type().is_file() || metadata.nlink() != 1 || metadata.uid() != current_uid()?
-    {
+    if !metadata.file_type().is_file() || metadata.nlink() != 1 || metadata.uid() != current_uid() {
         return Err(StateError::filesystem(
             path.to_path_buf(),
             io::Error::new(
@@ -172,7 +166,6 @@ pub fn open_private_log_file(path: &Utf8Path) -> Result<std::fs::File, StateErro
 
 /// Opens the inherited pipe `fd` through `/dev/fd/<fd>`, which duplicates it, so the caller never
 /// owns a raw descriptor. Fails unless `fd` is a pipe.
-#[cfg(unix)]
 pub fn open_inherited_pipe(fd: i32) -> Result<io::PipeReader, StateError> {
     use rustix::fs::{FileType, Mode, OFlags};
 
@@ -269,7 +262,6 @@ pub fn read_dir_paths(path: &Utf8Path) -> Result<Vec<Utf8PathBuf>, StateError> {
 }
 
 /// The device and inode of the file at `path`, following symlinks.
-#[cfg(unix)]
 #[expect(
     clippy::disallowed_methods,
     reason = "PV filesystem helper owns direct file metadata reads"
@@ -295,7 +287,6 @@ pub fn modified_at(path: &Utf8Path) -> Result<Option<SystemTime>, StateError> {
 }
 
 pub fn inspect_database_files(paths: &PvPaths) -> Result<Vec<DatabaseFileInspection>, StateError> {
-    require_owner_only_filesystem()?;
     let mut entries = Vec::new();
 
     for (name, path) in database_files(paths) {
@@ -377,18 +368,16 @@ fn run_database_auxiliary_hardening_test_hook(path: &Utf8Path) -> Result<(), Sta
 }
 
 pub fn secure_sensitive_file(path: &Utf8Path) -> Result<(), StateError> {
-    require_owner_only_filesystem()?;
     validate_owner(path)?;
     if mode(path)? != SENSITIVE_FILE_MODE {
-        set_file_mode(path, SENSITIVE_FILE_MODE)?;
+        set_mode(path, SENSITIVE_FILE_MODE)?;
     }
     validate_mode(path, SENSITIVE_FILE_MODE)
 }
 
 pub(crate) fn secure_executable_file(path: &Utf8Path) -> Result<(), StateError> {
-    require_owner_only_filesystem()?;
     if mode(path)? != EXECUTABLE_FILE_MODE {
-        set_file_mode(path, EXECUTABLE_FILE_MODE)?;
+        set_mode(path, EXECUTABLE_FILE_MODE)?;
     }
     validate_mode(path, EXECUTABLE_FILE_MODE)?;
     validate_owner(path)
@@ -412,18 +401,15 @@ fn database_auxiliary_files(paths: &PvPaths) -> [Utf8PathBuf; 2] {
 /// Creates `path` if needed and makes it private to the current user. A directory that already
 /// has the right mode is left untouched, so a command over existing state writes nothing.
 pub fn ensure_user_dir(path: &Utf8Path) -> Result<(), StateError> {
-    require_owner_only_filesystem()?;
     create_dir_all(path)?;
     validate_owner(path)?;
     if mode(path)? != USER_ONLY_DIR_MODE {
-        set_dir_mode(path, USER_ONLY_DIR_MODE)?;
+        set_mode(path, USER_ONLY_DIR_MODE)?;
     }
     validate_mode(path, USER_ONLY_DIR_MODE)
 }
 
 fn ensure_parent_dir(path: &Utf8Path) -> Result<(), StateError> {
-    require_owner_only_filesystem()?;
-
     if let Some(parent) = path.parent() {
         ensure_user_dir(parent)?;
     }
@@ -490,29 +476,17 @@ fn create_new_file_handle(path: &Utf8Path) -> Result<std::fs::File, StateError> 
         .map_err(|source| StateError::filesystem(path.to_path_buf(), source))
 }
 
-#[cfg(unix)]
 #[expect(
     clippy::disallowed_types,
     reason = "PV filesystem helper owns direct file handles"
 )]
 fn create_new_private_file_handle(path: &Utf8Path) -> Result<std::fs::File, StateError> {
-    use std::os::unix::fs::OpenOptionsExt;
-
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(SENSITIVE_FILE_MODE)
         .open(path)
         .map_err(|source| StateError::filesystem(path.to_path_buf(), source))
-}
-
-#[cfg(not(unix))]
-#[expect(
-    clippy::disallowed_types,
-    reason = "PV filesystem helper owns direct file handles"
-)]
-fn create_new_private_file_handle(path: &Utf8Path) -> Result<std::fs::File, StateError> {
-    create_new_file_handle(path)
 }
 
 #[expect(
@@ -587,36 +561,14 @@ pub fn delete_dir_all(path: &Utf8Path) -> Result<(), StateError> {
         .map_err(|source| StateError::filesystem(path.to_path_buf(), source))
 }
 
-#[cfg(unix)]
 #[expect(
     clippy::disallowed_methods,
     reason = "PV filesystem helper owns direct filesystem access"
 )]
-fn set_dir_mode(path: &Utf8Path, mode: u32) -> Result<(), StateError> {
+fn set_mode(path: &Utf8Path, mode: u32) -> Result<(), StateError> {
     let permissions = std::fs::Permissions::from_mode(mode);
     std::fs::set_permissions(path, permissions)
         .map_err(|source| StateError::filesystem(path.to_path_buf(), source))
-}
-
-#[cfg(not(unix))]
-fn set_dir_mode(_path: &Utf8Path, _mode: u32) -> Result<(), StateError> {
-    require_owner_only_filesystem()
-}
-
-#[cfg(unix)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "PV filesystem helper owns direct filesystem access"
-)]
-fn set_file_mode(path: &Utf8Path, mode: u32) -> Result<(), StateError> {
-    let permissions = std::fs::Permissions::from_mode(mode);
-    std::fs::set_permissions(path, permissions)
-        .map_err(|source| StateError::filesystem(path.to_path_buf(), source))
-}
-
-#[cfg(not(unix))]
-fn set_file_mode(_path: &Utf8Path, _mode: u32) -> Result<(), StateError> {
-    require_owner_only_filesystem()
 }
 
 fn validate_mode(path: &Utf8Path, expected: u32) -> Result<(), StateError> {
@@ -634,7 +586,7 @@ fn validate_mode(path: &Utf8Path, expected: u32) -> Result<(), StateError> {
 }
 
 fn validate_owner(path: &Utf8Path) -> Result<(), StateError> {
-    let expected = current_uid()?;
+    let expected = current_uid();
     let actual = owner_uid(path)?;
 
     if actual == expected {
@@ -649,10 +601,9 @@ fn validate_owner(path: &Utf8Path) -> Result<(), StateError> {
 }
 
 fn is_owned_by_current_user(path: &Utf8Path) -> Result<bool, StateError> {
-    Ok(owner_uid(path)? == current_uid()?)
+    Ok(owner_uid(path)? == current_uid())
 }
 
-#[cfg(unix)]
 #[expect(
     clippy::disallowed_methods,
     reason = "PV filesystem helper owns direct filesystem access"
@@ -664,14 +615,6 @@ fn mode(path: &Utf8Path) -> Result<u32, StateError> {
     Ok(metadata.permissions().mode() & 0o777)
 }
 
-#[cfg(not(unix))]
-fn mode(_path: &Utf8Path) -> Result<u32, StateError> {
-    Err(crate::error::unsupported_current_target(
-        StateCapability::OwnerOnlyFilesystem,
-    ))
-}
-
-#[cfg(unix)]
 #[expect(
     clippy::disallowed_methods,
     reason = "PV filesystem helper owns direct filesystem access"
@@ -681,13 +624,6 @@ fn owner_uid(path: &Utf8Path) -> Result<u32, StateError> {
         .map_err(|source| StateError::filesystem(path.to_path_buf(), source))?;
 
     Ok(metadata.uid())
-}
-
-#[cfg(not(unix))]
-fn owner_uid(_path: &Utf8Path) -> Result<u32, StateError> {
-    Err(crate::error::unsupported_current_target(
-        StateCapability::OwnerOnlyFilesystem,
-    ))
 }
 
 pub fn path_exists(path: &Utf8Path) -> bool {
@@ -762,7 +698,6 @@ pub fn read_link(path: &Utf8Path) -> Result<Utf8PathBuf, StateError> {
     })
 }
 
-#[cfg(unix)]
 #[expect(
     clippy::disallowed_methods,
     reason = "PV filesystem helper owns direct symlink updates"
@@ -770,13 +705,6 @@ pub fn read_link(path: &Utf8Path) -> Result<Utf8PathBuf, StateError> {
 pub fn symlink_file(target: &Utf8Path, link: &Utf8Path) -> Result<(), StateError> {
     std::os::unix::fs::symlink(target, link)
         .map_err(|source| StateError::filesystem(link.to_path_buf(), source))
-}
-
-#[cfg(not(unix))]
-pub fn symlink_file(_target: &Utf8Path, _link: &Utf8Path) -> Result<(), StateError> {
-    Err(crate::error::unsupported_current_target(
-        StateCapability::SymbolicLinks,
-    ))
 }
 
 pub fn sync_parent_directory(path: &Utf8Path) -> Result<(), StateError> {
@@ -837,31 +765,8 @@ fn display_path(paths: &PvPaths, path: &Utf8Path) -> String {
     }
 }
 
-#[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-#[cfg(unix)]
-fn current_uid() -> Result<u32, StateError> {
-    Ok(rustix::process::getuid().as_raw())
-}
-
-#[cfg(not(unix))]
-fn current_uid() -> Result<u32, StateError> {
-    Err(crate::error::unsupported_current_target(
-        StateCapability::OwnerOnlyFilesystem,
-    ))
-}
-
-#[cfg(unix)]
-const fn require_owner_only_filesystem() -> Result<(), StateError> {
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn require_owner_only_filesystem() -> Result<(), StateError> {
-    Err(crate::error::unsupported_current_target(
-        StateCapability::OwnerOnlyFilesystem,
-    ))
+fn current_uid() -> u32 {
+    rustix::process::getuid().as_raw()
 }
 
 #[cfg(test)]
@@ -870,17 +775,12 @@ mod tests {
     use camino_tempfile::tempdir;
 
     use super::temporary_path_for;
-    #[cfg(windows)]
-    use super::{ensure_user_dir, path_exists};
-    #[cfg(unix)]
+
     use super::{path_exists, secure_database_files, write_sensitive_file};
-    #[cfg(unix)]
     use crate::PvPaths;
-    #[cfg(windows)]
-    use crate::StateCapability;
+
     use crate::StateError;
 
-    #[cfg(unix)]
     #[test]
     fn missing_persistent_database_file_is_not_ignored() -> anyhow::Result<()> {
         let tempdir = tempdir()?;
@@ -897,7 +797,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[test]
     fn disappearing_database_auxiliary_file_is_ignored() -> anyhow::Result<()> {
         let tempdir = tempdir()?;
@@ -931,26 +830,5 @@ mod tests {
                 .file_name()
                 .is_some_and(|name| name.starts_with("runtime.json."))
         );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn unsupported_owner_only_directory_does_not_create_path() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let requested_path = tempdir.path().join("owner-only");
-
-        assert!(!path_exists(&requested_path));
-        let result = ensure_user_dir(&requested_path);
-
-        assert!(matches!(
-            result,
-            Err(StateError::UnsupportedPlatform {
-                capability: StateCapability::OwnerOnlyFilesystem,
-                target: "windows",
-            })
-        ));
-        assert!(!path_exists(&requested_path));
-
-        Ok(())
     }
 }

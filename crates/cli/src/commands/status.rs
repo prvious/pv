@@ -616,7 +616,7 @@ impl IntegrationStatuses {
                     None => issue,
                 }
             });
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         let ca_detail = None;
         if ca_detail.is_some() {
             ca = "repair-required";

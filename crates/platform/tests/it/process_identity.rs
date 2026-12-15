@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;

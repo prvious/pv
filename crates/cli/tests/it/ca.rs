@@ -15,15 +15,14 @@ use insta::assert_debug_snapshot;
 #[cfg(target_os = "macos")]
 use platform::HELPER_PROTOCOL_VERSION;
 use platform::{
-    KeychainCertificate, KeychainTrustResult, LocalCaMetadata, PlatformError, PlatformTarget,
-    TrustDomainState, generate_local_ca,
+    KeychainCertificate, KeychainTrustResult, LocalCaMetadata, PlatformError, TrustDomainState,
+    generate_local_ca,
 };
 use state::{PvPaths, StateError};
 
 #[derive(Debug)]
 struct TestEnvironment {
     home: PathBuf,
-    target: PlatformTarget,
     browser_databases: Vec<Utf8PathBuf>,
     trusted_browsers: RefCell<BTreeSet<Utf8PathBuf>>,
     current_dir: RefCell<PathBuf>,
@@ -41,7 +40,6 @@ impl TestEnvironment {
     fn new(home: &Utf8Path, current_dir: &Utf8Path) -> Self {
         Self {
             home: home.as_std_path().to_path_buf(),
-            target: PlatformTarget::Macos,
             browser_databases: Vec::new(),
             trusted_browsers: RefCell::new(BTreeSet::new()),
             current_dir: RefCell::new(current_dir.as_std_path().to_path_buf()),
@@ -75,10 +73,6 @@ impl TestEnvironment {
 }
 
 impl Environment for TestEnvironment {
-    fn platform_target(&self) -> Result<PlatformTarget, PlatformError> {
-        Ok(self.target)
-    }
-
     fn browser_ca_databases(&self, _home: &Utf8Path) -> Result<Vec<Utf8PathBuf>, PlatformError> {
         Ok(self.browser_databases.clone())
     }
@@ -388,7 +382,7 @@ fn ca_trust_handles_denied_system_ca() -> anyhow::Result<()> {
         );
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
         assert_eq!(output.exit_code, ExitCode::SUCCESS);
         assert_no_privileged_guidance(&output.stdout);
@@ -599,7 +593,6 @@ fn linux_ca_trust_follows_the_local_ca_into_browser_databases() -> anyhow::Resul
     let directory = tempdir()?;
     let home = directory.path().join("home");
     let mut environment = TestEnvironment::new(&home, directory.path());
-    environment.target = PlatformTarget::Linux;
     environment.browser_databases = vec![
         home.join(".pki/nssdb"),
         home.join(".mozilla/firefox/default"),

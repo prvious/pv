@@ -4,7 +4,6 @@ use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-#[cfg(unix)]
 use crate::file_events;
 use crate::support::run_pv;
 use camino::Utf8Path;
@@ -123,7 +122,6 @@ fn logs_all_prefixes_initial_tail_when_only_one_file_exists() -> anyhow::Result<
     Ok(())
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn logs_tails_across_daemon_log_rotation_in_order() -> anyhow::Result<()> {
     platform::clock::install_fake_for_test();

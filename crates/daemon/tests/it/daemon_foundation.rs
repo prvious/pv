@@ -12,7 +12,6 @@ use platform::clock::{self, real};
 use platform::{KeychainCertificate, KeychainTrustResult, PlatformError, SystemTrustInspector};
 use pv_fake::{EventKind, FakeSettings, InstalledFake, Pause, Persona, write_fixture};
 use rusqlite::{Connection, params};
-#[cfg(unix)]
 use rustix::process::getpgid;
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::{Value, json};
@@ -83,7 +82,6 @@ const CADDY_ARTIFACT_MANIFEST: &str = r#"
 
 const FALLBACK_SUBPROCESS_HOME: &str = "PV_DAEMON_FALLBACK_SUBPROCESS_HOME";
 const FALLBACK_SUBPROCESS_RELEASE: &str = "PV_DAEMON_FALLBACK_SUBPROCESS_RELEASE";
-#[cfg(unix)]
 #[tokio::test]
 async fn socket_protocol_streams_job_progress_and_persists_final_status() -> Result<()> {
     let host = crate::host::test_host()?;
@@ -576,14 +574,8 @@ fn recorded_runtime_pid(metadata_path: &Utf8Path) -> Result<Pid> {
     Pid::from_raw(raw_pid).ok_or_else(|| anyhow!("invalid recorded runtime pid {raw_pid}"))
 }
 
-#[cfg(unix)]
 fn captured_validation_process_group(leader: Pid) -> Result<Pid> {
     Ok(getpgid(Some(leader))?)
-}
-
-#[cfg(not(unix))]
-fn captured_validation_process_group(leader: Pid) -> Result<Pid> {
-    Ok(leader)
 }
 
 #[cfg(target_os = "macos")]

@@ -13,7 +13,7 @@ use crate::PlatformError;
 
 const MAX_SNAPSHOT_ATTEMPTS: usize = 5;
 
-pub(super) fn current_boot_session_id() -> Result<BootSessionId, PlatformError> {
+pub fn current_boot_session_id() -> Result<BootSessionId, PlatformError> {
     let value = procfs::sys::kernel::random::boot_id()
         .map_err(|source| PlatformError::BootSessionInspection(io::Error::other(source)))?;
     value
@@ -23,7 +23,8 @@ pub(super) fn current_boot_session_id() -> Result<BootSessionId, PlatformError> 
         .map_err(PlatformError::BootSessionInspection)
 }
 
-pub(super) fn current_boot_time_secs() -> Result<u64, PlatformError> {
+/// Wall-clock boot time in Unix seconds, for checking records that lack a kernel boot ID.
+pub fn current_boot_time_secs() -> Result<u64, PlatformError> {
     procfs::boot_time_secs()
         .map_err(|source| PlatformError::BootSessionInspection(io::Error::other(source)))
 }
@@ -85,7 +86,7 @@ impl AsRawFd for ProcessExitWatch {
     }
 }
 
-pub(super) fn inspect_process_start_identity(
+pub fn inspect_process_start_identity(
     pid: u32,
 ) -> Result<Option<ProcessStartIdentity>, PlatformError> {
     let Some(process) = open_process(pid).map_err(inspection_error)? else {
@@ -96,7 +97,9 @@ pub(super) fn inspect_process_start_identity(
         .map(|stat| start_identity(&stat)))
 }
 
-pub(super) fn process_is_zombie(pid: u32) -> Result<bool, PlatformError> {
+/// Whether the whole process exited and is waiting to be reaped, or is in Linux's dead state.
+/// Returns `false` for a live or absent process.
+pub fn process_is_zombie(pid: u32) -> Result<bool, PlatformError> {
     let Some(process) = open_process(pid).map_err(inspection_error)? else {
         return Ok(false);
     };
@@ -111,7 +114,9 @@ fn stat_is_zombie(stat: &Stat) -> bool {
     matches!(stat.state, 'Z' | 'X') && stat.num_threads == 1
 }
 
-pub(super) fn inspect_process_comm(pid: u32) -> Result<Option<String>, PlatformError> {
+/// Linux's kernel command name, retained for an unreaped process. This is a
+/// truncated name, not an executable path or proof of process ownership.
+pub fn inspect_process_comm(pid: u32) -> Result<Option<String>, PlatformError> {
     let Some(process) = open_process(pid).map_err(inspection_error)? else {
         return Ok(None);
     };
@@ -120,7 +125,7 @@ pub(super) fn inspect_process_comm(pid: u32) -> Result<Option<String>, PlatformE
         .map(|stat| stat.comm))
 }
 
-pub(super) fn inspect_process_identity(pid: u32) -> Result<Option<ProcessIdentity>, PlatformError> {
+pub fn inspect_process_identity(pid: u32) -> Result<Option<ProcessIdentity>, PlatformError> {
     inspect_identity(pid).map_err(inspection_error)
 }
 
@@ -168,7 +173,9 @@ fn inspect_identity(pid: u32) -> ProcResult<Option<ProcessIdentity>> {
     )))
 }
 
-pub(super) fn process_group_has_live_members(process_group: u32) -> Result<bool, PlatformError> {
+/// Whether a process group contains a member that can still run. Inspection failures are
+/// errors, not evidence that the group has stopped. A zombie leader can still have live threads.
+pub fn process_group_has_live_members(process_group: u32) -> Result<bool, PlatformError> {
     let process_group = native_pid(process_group)
         .map_err(inspection_error)?
         .as_raw_pid();

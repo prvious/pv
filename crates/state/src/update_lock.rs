@@ -1,51 +1,36 @@
-#[cfg(unix)]
 use std::io;
-#[cfg(unix)]
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::OwnedFd;
 
 use camino::{Utf8Path, Utf8PathBuf};
-#[cfg(unix)]
-use rustix::fs::FlockOperation;
+use rustix::fs::{
+    FlockOperation,
+    FlockOperation::{NonBlockingLockExclusive, NonBlockingLockShared, Unlock},
+    flock,
+};
 
 use crate::{PvPaths, StateError, fs};
 
 #[derive(Debug)]
-#[expect(
-    clippy::disallowed_types,
-    reason = "coordination lock guard owns the OS-locked file handle"
-)]
 pub struct UpdateLock {
-    _file: std::fs::File,
+    _file: OwnedFd,
 }
 
 #[derive(Debug)]
 #[must_use = "dropping the guard releases the daemon jobs lock"]
-#[expect(
-    clippy::disallowed_types,
-    reason = "coordination lock guard owns the OS-locked file handle"
-)]
 pub struct JobsLock {
-    _file: std::fs::File,
+    _file: OwnedFd,
 }
 
 #[derive(Debug)]
-#[expect(
-    clippy::disallowed_types,
-    reason = "privileged-helper lifecycle lock guard owns the OS-locked file handle"
-)]
 pub struct HelperLifecycleLock {
-    _file: std::fs::File,
+    _file: OwnedFd,
 }
 
 /// Excludes state deletion from foreground mutations and daemon bootstrap.
 #[derive(Debug)]
 #[must_use = "dropping the guard releases lifecycle admission"]
-#[expect(
-    clippy::disallowed_types,
-    reason = "coordination lock guard owns the OS-locked file handle"
-)]
 pub struct RuntimeLifecycleLock {
-    _file: std::fs::File,
+    _file: OwnedFd,
 }
 
 /// Reserves one runtime subject for one monitor. A controller acquires it before starting the
@@ -53,24 +38,17 @@ pub struct RuntimeLifecycleLock {
 /// with no gap, until the monitor process dies.
 #[derive(Debug)]
 #[must_use = "dropping the reservation lets another monitor start for this subject"]
-#[expect(
-    clippy::disallowed_types,
-    reason = "monitor reservation owns the OS-locked file handle"
-)]
 pub struct MonitorReservation {
-    file: std::fs::File,
+    file: OwnedFd,
     path: Utf8PathBuf,
 }
 
 impl MonitorReservation {
     pub fn acquire(paths: &PvPaths, subject: &str) -> Result<Self, StateError> {
-        require_file_locking()?;
         fs::ensure_user_dir(paths.run())?;
         fs::ensure_user_dir(&paths.monitors())?;
         let path = paths.monitor_lock(subject);
-        let file = open_lock_file(&path)?;
-        fs::secure_sensitive_file(&path)?;
-        lock_exclusively(&file, &path)?;
+        let file = acquire_exclusive(&path)?;
 
         Ok(Self { file, path })
     }
@@ -95,10 +73,7 @@ impl MonitorReservation {
 
         Ok(file.into())
     }
-}
 
-#[cfg(unix)]
-impl MonitorReservation {
     /// Adopts a reservation inherited as `descriptor`. It must be `subject`'s lock file, and it
     /// must hold the lock: locking again succeeds on the open file that already holds it.
     pub fn adopt(paths: &PvPaths, subject: &str, descriptor: OwnedFd) -> Result<Self, StateError> {
@@ -123,10 +98,10 @@ impl MonitorReservation {
                 ),
             ));
         }
-        lock_exclusively(&descriptor, &path)?;
+        lock(&descriptor, &path, NonBlockingLockExclusive)?;
 
         Ok(Self {
-            file: descriptor.into(),
+            file: descriptor,
             path,
         })
     }
@@ -134,340 +109,110 @@ impl MonitorReservation {
 
 impl RuntimeLifecycleLock {
     pub fn acquire_shared(paths: &PvPaths) -> Result<Self, StateError> {
-        Self::acquire(paths, false)
+        Self::acquire(paths, NonBlockingLockShared)
     }
 
     pub fn acquire_exclusive(paths: &PvPaths) -> Result<Self, StateError> {
-        Self::acquire(paths, true)
+        Self::acquire(paths, NonBlockingLockExclusive)
     }
 
-    fn acquire(paths: &PvPaths, exclusive: bool) -> Result<Self, StateError> {
-        require_file_locking()?;
+    fn acquire(paths: &PvPaths, operation: FlockOperation) -> Result<Self, StateError> {
         let path = paths.runtime_lifecycle_lock();
         // A shared lock needs only a readable file, so admission works where the home directory
         // is read-only, as inside a coding agent's sandbox.
-        let existing = if exclusive {
-            None
+        let file = if operation == NonBlockingLockShared
+            && let Some(file) = fs::open_read_file(&path)?
+        {
+            file.into()
         } else {
-            fs::open_read_file(&path)?
-        };
-        let file = match existing {
-            Some(file) => file,
-            None => open_lock_file(&path)?,
+            open_lock_file(&path, true)?
         };
         fs::secure_sensitive_file(&path)?;
-        lock_lifecycle_admission(&file, &path, exclusive)?;
+        lock(&file, &path, operation)?;
         Ok(Self { _file: file })
     }
-}
-
-#[cfg(unix)]
-fn lock_lifecycle_admission<FileHandle: AsFd>(
-    file: &FileHandle,
-    path: &Utf8Path,
-    exclusive: bool,
-) -> Result<(), StateError> {
-    let operation = if exclusive {
-        FlockOperation::NonBlockingLockExclusive
-    } else {
-        FlockOperation::NonBlockingLockShared
-    };
-    match rustix::fs::flock(file, operation) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-            Err(StateError::CoordinationLockHeld {
-                path: path.to_path_buf(),
-            })
-        }
-        Err(error) => Err(StateError::filesystem(
-            path.to_path_buf(),
-            io::Error::from(error),
-        )),
-    }
-}
-
-#[cfg(not(unix))]
-fn lock_lifecycle_admission<FileHandle>(
-    _file: &FileHandle,
-    _path: &Utf8Path,
-    _exclusive: bool,
-) -> Result<(), StateError> {
-    require_file_locking()
 }
 
 impl UpdateLock {
     pub fn acquire(paths: &PvPaths) -> Result<Self, StateError> {
-        require_file_locking()?;
         fs::ensure_user_dir(paths.run())?;
-        let path = paths.update_lock();
-        let file = open_lock_file(&path)?;
-        fs::secure_sensitive_file(&path)?;
-
-        lock_exclusively(&file, &path)?;
-
-        Ok(Self { _file: file })
+        Ok(Self {
+            _file: acquire_exclusive(&paths.update_lock())?,
+        })
     }
 
     pub fn require_no_update_in_progress(paths: &PvPaths) -> Result<(), StateError> {
-        let path = paths.update_lock();
-        require_lock_not_held(&path)
+        require_lock_not_held(&paths.update_lock())
     }
 }
 
 impl JobsLock {
     pub fn acquire(paths: &PvPaths) -> Result<Self, StateError> {
-        require_file_locking()?;
         fs::ensure_user_dir(paths.run())?;
-        let path = paths.jobs_lock();
-        let file = open_lock_file(&path)?;
-        fs::secure_sensitive_file(&path)?;
-
-        lock_exclusively(&file, &path)?;
-
-        Ok(Self { _file: file })
+        Ok(Self {
+            _file: acquire_exclusive(&paths.jobs_lock())?,
+        })
     }
 }
 
 impl HelperLifecycleLock {
     pub fn acquire(paths: &PvPaths) -> Result<Self, StateError> {
-        require_file_locking()?;
-        let path = paths.helper_lifecycle_lock();
-        let file = open_lock_file(&path)?;
-        fs::secure_sensitive_file(&path)?;
-
-        lock_helper_lifecycle_exclusively(&file, &path)?;
-
+        let file =
+            acquire_exclusive(&paths.helper_lifecycle_lock()).map_err(|error| match error {
+                StateError::CoordinationLockHeld { path } => {
+                    StateError::HelperLifecycleLockHeld { path }
+                }
+                error => error,
+            })?;
         Ok(Self { _file: file })
     }
 }
 
-#[cfg(unix)]
+fn acquire_exclusive(path: &Utf8Path) -> Result<OwnedFd, StateError> {
+    let file = open_lock_file(path, true)?;
+    fs::secure_sensitive_file(path)?;
+    lock(&file, path, NonBlockingLockExclusive)?;
+    Ok(file)
+}
+
 fn require_lock_not_held(path: &Utf8Path) -> Result<(), StateError> {
-    let file = match open_existing_lock_file(path) {
+    let file = match open_lock_file(path, false) {
         Ok(file) => file,
         Err(StateError::Filesystem { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
             return Ok(());
         }
         Err(error) => return Err(error),
     };
-
-    inspect_existing_lock(&file, path)
+    lock(&file, path, NonBlockingLockShared)?;
+    flock(&file, Unlock).map_err(|error| StateError::filesystem(path.to_owned(), error.into()))
 }
 
-#[cfg(not(unix))]
-fn require_lock_not_held(path: &Utf8Path) -> Result<(), StateError> {
-    if !fs::path_entry_exists(path)? {
-        return Ok(());
-    }
-
-    require_file_locking()
-}
-
-#[cfg(unix)]
-fn lock_exclusively<FileHandle: AsFd>(
-    file: &FileHandle,
-    path: &Utf8Path,
-) -> Result<(), StateError> {
-    match rustix::fs::flock(file, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-            Err(StateError::CoordinationLockHeld {
-                path: path.to_path_buf(),
-            })
+fn lock(file: &OwnedFd, path: &Utf8Path, operation: FlockOperation) -> Result<(), StateError> {
+    flock(file, operation).map_err(|error| {
+        if error.kind() == io::ErrorKind::WouldBlock {
+            StateError::CoordinationLockHeld {
+                path: path.to_owned(),
+            }
+        } else {
+            StateError::filesystem(path.to_owned(), error.into())
         }
-        Err(error) => Err(StateError::filesystem(
-            path.to_path_buf(),
-            io::Error::from(error),
-        )),
-    }
-}
-
-#[cfg(unix)]
-fn lock_helper_lifecycle_exclusively<FileHandle: AsFd>(
-    file: &FileHandle,
-    path: &Utf8Path,
-) -> Result<(), StateError> {
-    match rustix::fs::flock(file, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-            Err(StateError::HelperLifecycleLockHeld {
-                path: path.to_path_buf(),
-            })
-        }
-        Err(error) => Err(StateError::filesystem(
-            path.to_path_buf(),
-            io::Error::from(error),
-        )),
-    }
-}
-
-#[cfg(not(unix))]
-fn lock_exclusively<FileHandle>(_file: &FileHandle, _path: &Utf8Path) -> Result<(), StateError> {
-    require_file_locking()
-}
-
-#[cfg(not(unix))]
-fn lock_helper_lifecycle_exclusively<FileHandle>(
-    _file: &FileHandle,
-    _path: &Utf8Path,
-) -> Result<(), StateError> {
-    require_file_locking()
-}
-
-#[cfg(unix)]
-fn inspect_existing_lock<FileHandle: AsFd>(
-    file: &FileHandle,
-    path: &Utf8Path,
-) -> Result<(), StateError> {
-    match rustix::fs::flock(file, FlockOperation::NonBlockingLockShared) {
-        Ok(()) => {
-            rustix::fs::flock(file, FlockOperation::Unlock).map_err(|error| {
-                StateError::filesystem(path.to_path_buf(), io::Error::from(error))
-            })?;
-
-            Ok(())
-        }
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-            Err(StateError::CoordinationLockHeld {
-                path: path.to_path_buf(),
-            })
-        }
-        Err(error) => Err(StateError::filesystem(
-            path.to_path_buf(),
-            io::Error::from(error),
-        )),
-    }
-}
-
-#[cfg(unix)]
-const fn require_file_locking() -> Result<(), StateError> {
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn require_file_locking() -> Result<(), StateError> {
-    Err(crate::error::unsupported_current_target(
-        crate::StateCapability::FileLocking,
-    ))
+    })
 }
 
 #[expect(
     clippy::disallowed_types,
     reason = "coordination lock helper owns direct file handles for OS locking"
 )]
-fn open_lock_file(path: &Utf8Path) -> Result<std::fs::File, StateError> {
-    if let Some(parent) = path.parent() {
+fn open_lock_file(path: &Utf8Path, create: bool) -> Result<OwnedFd, StateError> {
+    if create && let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .create(true)
+        .create(create)
         .truncate(false)
         .open(path)
-        .map_err(|source| StateError::filesystem(path.to_path_buf(), source))
-}
-
-#[cfg(unix)]
-#[expect(
-    clippy::disallowed_types,
-    reason = "coordination lock helper owns direct file handles for OS lock inspection"
-)]
-fn open_existing_lock_file(path: &Utf8Path) -> Result<std::fs::File, StateError> {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(false)
-        .truncate(false)
-        .open(path)
-        .map_err(|source| StateError::filesystem(path.to_path_buf(), source))
-}
-
-#[cfg(test)]
-mod tests {
-    #[cfg(windows)]
-    use camino::Utf8Path;
-    #[cfg(windows)]
-    use camino_tempfile::tempdir;
-
-    #[cfg(windows)]
-    use super::UpdateLock;
-    #[cfg(windows)]
-    use crate::fs::path_entry_exists;
-    #[cfg(windows)]
-    use crate::{PvPaths, StateCapability, StateError};
-
-    #[cfg(windows)]
-    #[test]
-    fn unsupported_acquire_does_not_create_run_directory_or_lock_file() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
-
-        assert!(!path_entry_exists(paths.run())?);
-        assert!(!path_entry_exists(&paths.update_lock())?);
-        let result = UpdateLock::acquire(&paths);
-
-        assert!(matches!(
-            result,
-            Err(StateError::UnsupportedPlatform {
-                capability: StateCapability::FileLocking,
-                target: "windows",
-            })
-        ));
-        assert!(!path_entry_exists(paths.run())?);
-        assert!(!path_entry_exists(&paths.update_lock())?);
-
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn missing_lock_path_does_not_require_locking_support() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
-
-        assert!(!path_entry_exists(&paths.update_lock())?);
-        assert!(UpdateLock::require_no_update_in_progress(&paths).is_ok());
-        assert!(!path_entry_exists(paths.run())?);
-        assert!(!path_entry_exists(&paths.update_lock())?);
-
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn existing_lock_path_requires_file_locking_support() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
-        let lock_path = paths.update_lock();
-        create_lock_fixture(&lock_path)?;
-
-        assert!(path_entry_exists(&lock_path)?);
-        let result = UpdateLock::require_no_update_in_progress(&paths);
-
-        assert!(matches!(
-            result,
-            Err(StateError::UnsupportedPlatform {
-                capability: StateCapability::FileLocking,
-                target: "windows",
-            })
-        ));
-        assert!(path_entry_exists(&lock_path)?);
-
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "Windows coordination lock test creates an isolated existing-lock fixture"
-    )]
-    fn create_lock_fixture(path: &Utf8Path) -> anyhow::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, [])?;
-
-        Ok(())
-    }
+        .map(Into::into)
+        .map_err(|source| StateError::filesystem(path.to_owned(), source))
 }

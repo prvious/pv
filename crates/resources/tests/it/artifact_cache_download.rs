@@ -201,7 +201,6 @@ fn artifact_downloader_expires_only_old_resource_downloads() -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn artifact_downloader_skips_expiry_in_a_symlinked_download_directory() -> Result<()> {
     clock::install_fake_for_test();

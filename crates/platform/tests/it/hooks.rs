@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 #[cfg(target_os = "macos")]
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;

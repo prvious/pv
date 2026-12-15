@@ -3,19 +3,16 @@ use std::path::{Path, PathBuf};
 
 use camino::{Utf8Path, Utf8PathBuf};
 
-use crate::capability::require_capability_for;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-use crate::capability::unsupported;
-use crate::{PlatformCapability, PlatformError, PlatformTarget};
+use crate::PlatformError;
 
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 mod macos;
 
 #[cfg(target_os = "linux")]
 use self::linux as native;
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 use self::macos as native;
 
 use native::PV_MARKER;
@@ -27,6 +24,8 @@ pub const DAEMON_REGISTRATION_NAME: &str = if cfg!(target_os = "linux") {
 
 pub use native::{
     DAEMON_REGISTRATION_FILE_NAME, DAEMON_REGISTRATION_LABEL, DaemonRegistrationConfig,
+    enable as enable_daemon_registration, restart as restart_daemon_registration,
+    stop as stop_daemon_registration,
 };
 
 #[cfg(target_os = "linux")]
@@ -139,94 +138,25 @@ pub fn write_daemon_registration_file(
     path: &Utf8Path,
     config: &DaemonRegistrationConfig,
 ) -> Result<(), PlatformError> {
-    write_daemon_registration_file_for(PlatformTarget::current()?, path, config)
-}
-
-fn write_daemon_registration_file_for(
-    target: PlatformTarget,
-    path: &Utf8Path,
-    config: &DaemonRegistrationConfig,
-) -> Result<(), PlatformError> {
-    require_capability_for(target, PlatformCapability::DaemonRegistration)?;
     state::fs::write_sensitive_file(path, &config.render()?).map_err(registration_file_error)
 }
 
 pub fn remove_daemon_registration(path: &Utf8Path) -> Result<(), PlatformError> {
     #[cfg(target_os = "linux")]
-    {
-        require_capability_for(
-            PlatformTarget::current()?,
-            PlatformCapability::DaemonRegistration,
-        )?;
-        native::remove(path)
-    }
+    return native::remove(path);
 
-    #[cfg(not(target_os = "linux"))]
-    remove_daemon_registration_for(PlatformTarget::current()?, path)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn remove_daemon_registration_for(
-    target: PlatformTarget,
-    path: &Utf8Path,
-) -> Result<(), PlatformError> {
-    require_capability_for(target, PlatformCapability::DaemonRegistration)?;
+    #[cfg(target_os = "macos")]
     delete_registration_file(path)
 }
 
 fn delete_registration_file(path: &Utf8Path) -> Result<(), PlatformError> {
-    match state::fs::delete_file(path) {
-        Ok(()) => Ok(()),
-        Err(state::StateError::Filesystem { source, .. })
-            if source.kind() == io::ErrorKind::NotFound =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(registration_file_error(error)),
-    }
+    state::fs::remove_file_if_exists(path).map_err(registration_file_error)
 }
 
 fn registration_file_error(error: state::StateError) -> PlatformError {
     #[cfg(target_os = "linux")]
     return PlatformError::DaemonRegistrationFile(error);
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     PlatformError::LaunchAgent(error.to_string())
-}
-
-pub fn enable_daemon_registration(path: &Utf8Path) -> Result<(), PlatformError> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        native::enable(path)
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = path;
-        Err(unsupported(PlatformCapability::DaemonRegistration)?)
-    }
-}
-
-pub fn stop_daemon_registration() -> Result<(), PlatformError> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        native::stop()
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        Err(unsupported(PlatformCapability::DaemonRegistration)?)
-    }
-}
-
-pub fn restart_daemon_registration() -> Result<(), PlatformError> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        native::restart()
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        Err(unsupported(PlatformCapability::DaemonRegistration)?)
-    }
 }

@@ -1,6 +1,5 @@
 //! Project hook environment capture and foreground/background command execution.
 
-#[cfg(unix)]
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -9,18 +8,11 @@ use camino::Utf8Path;
 use state::{PvPaths, StateError};
 use thiserror::Error;
 
-#[cfg(unix)]
 mod unix;
-#[cfg(unix)]
 pub use unix::{CAPTURE_TIMEOUT, capture_environment, login_shell, run_commands};
-#[cfg(not(unix))]
-mod unsupported;
-#[cfg(not(unix))]
-pub use unsupported::{capture_environment, login_shell, run_commands};
 
 /// A run's transient environment. Deliberately has no debug or serialization implementation.
 pub struct HookEnvironment {
-    #[cfg(unix)]
     values: BTreeMap<OsString, OsString>,
 }
 
@@ -58,8 +50,6 @@ pub enum HookError {
     },
     #[error("hook process-group cleanup failed: {0}")]
     CleanupFailed(#[source] io::Error),
-    #[error("Project hooks are unsupported on this platform")]
-    Unsupported,
 }
 
 /// The Composer shim and Project hooks use the same home, cache and ordered PATH overlay.

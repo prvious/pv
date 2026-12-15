@@ -6,7 +6,6 @@ use insta::assert_snapshot;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fs;
-#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::process::Output;
 
@@ -21,7 +20,6 @@ const STAGING_BASE_URL: &str = "https://artifacts-staging.pv.prvious.dev";
 const ARM64_OBJECT_KEY: &str = "pv/0.9.0/pv-darwin-arm64";
 const AMD64_OBJECT_KEY: &str = "pv/0.9.0/pv-darwin-amd64";
 
-#[cfg(unix)]
 #[test]
 fn linux_installer_selects_native_assets_and_installs_the_app_helper_pair() -> Result<()> {
     let mut summaries = Vec::new();
@@ -64,7 +62,6 @@ fn linux_installer_selects_native_assets_and_installs_the_app_helper_pair() -> R
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn linux_installer_refuses_incompatible_hosts_before_download_or_installation() -> Result<()> {
     let mut summaries = Vec::new();
@@ -115,7 +112,6 @@ fn linux_installer_refuses_incompatible_hosts_before_download_or_installation() 
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn installer_no_setup_installs_release_binaries_metadata_and_symlink() -> Result<()> {
     let fixture = InstallerExecutionFixture::new()?;
@@ -169,7 +165,6 @@ fn installer_no_setup_installs_release_binaries_metadata_and_symlink() -> Result
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn installer_default_mode_without_a_controlling_terminal_stops_before_download() -> Result<()> {
     let fixture = InstallerExecutionFixture::new()?;
@@ -202,7 +197,6 @@ fn installer_default_mode_without_a_controlling_terminal_stops_before_download()
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn installer_delegates_setup_flags_and_shell_profiles_to_pv_setup() -> Result<()> {
     let original_profile = "export BEFORE=1\n# >>> PV ENV\nexport SHOULD_STAY=1\n";
@@ -246,7 +240,6 @@ fn installer_delegates_setup_flags_and_shell_profiles_to_pv_setup() -> Result<()
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn installer_checksum_mismatch_deletes_bad_download_and_does_not_install() -> Result<()> {
     let fixture = InstallerExecutionFixture::new()?;
@@ -279,7 +272,6 @@ fn installer_checksum_mismatch_deletes_bad_download_and_does_not_install() -> Re
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn installer_helper_checksum_mismatch_installs_neither_binary() -> Result<()> {
     let fixture = InstallerExecutionFixture::new()?;
@@ -313,7 +305,6 @@ fn installer_helper_checksum_mismatch_installs_neither_binary() -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn installer_downloads_amd64_asset_on_native_x86_64() -> Result<()> {
     let fixture = InstallerExecutionFixture::new()?;
@@ -349,7 +340,6 @@ fn installer_downloads_amd64_asset_on_native_x86_64() -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn installer_downloads_arm64_asset_under_rosetta() -> Result<()> {
     let fixture = InstallerExecutionFixture::new()?;
@@ -466,7 +456,6 @@ impl AppInstallerFixture {
     }
 }
 
-#[cfg(unix)]
 struct InstallerExecutionFixture {
     app: AppInstallerFixture,
     home: Utf8PathBuf,
@@ -479,7 +468,6 @@ struct InstallerExecutionFixture {
     pv_log: Utf8PathBuf,
 }
 
-#[cfg(unix)]
 impl InstallerExecutionFixture {
     fn new() -> Result<Self> {
         let app = AppInstallerFixture::new()?;
@@ -800,7 +788,6 @@ fn helper_sha256() -> String {
     digest_and_size(fake_helper_binary().as_bytes()).0
 }
 
-#[cfg(unix)]
 fn write_fake_curl(path: &Utf8Path) -> Result<()> {
     write_executable(
         path,
@@ -852,7 +839,6 @@ fi
     )
 }
 
-#[cfg(unix)]
 fn write_fake_checksum_tool(path: &Utf8Path) -> Result<()> {
     write_executable(
         path,
@@ -892,7 +878,6 @@ printf 'tool=%s target=%s sha=%s\n' "${0##*/}" "$target" "$sha" >>"$PV_TEST_CHEC
     )
 }
 
-#[cfg(unix)]
 fn write_fake_uname(path: &Utf8Path) -> Result<()> {
     write_executable(
         path,
@@ -913,7 +898,6 @@ esac
     )
 }
 
-#[cfg(unix)]
 fn write_fake_sysctl(path: &Utf8Path) -> Result<()> {
     write_executable(
         path,
@@ -958,7 +942,6 @@ fn normalize_output(output: &str, fixture: &InstallerExecutionFixture) -> String
         .replace(fixture.app.tempdir.path().as_str(), "<tmp>")
 }
 
-#[cfg(unix)]
 fn normalize_log_line(line: &str, fixture: &InstallerExecutionFixture) -> String {
     let line = normalize_output(line, fixture);
     if line.starts_with("output=") {
@@ -979,7 +962,6 @@ fn normalize_log_line(line: &str, fixture: &InstallerExecutionFixture) -> String
     line
 }
 
-#[cfg(unix)]
 fn checksum_mismatch_summary(
     output: &Output,
     fixture: &InstallerExecutionFixture,
@@ -993,7 +975,6 @@ fn checksum_mismatch_summary(
     ))
 }
 
-#[cfg(unix)]
 fn confirmation_required_summary(
     output: &Output,
     fixture: &InstallerExecutionFixture,
@@ -1009,7 +990,6 @@ fn confirmation_required_summary(
     ))
 }
 
-#[cfg(unix)]
 fn active_pv_symlink_points_to_release(active: &Utf8Path, release: &Utf8Path) -> Result<bool> {
     if !is_symlink(active)? {
         return Ok(false);
@@ -1028,7 +1008,6 @@ fn active_pv_symlink_points_to_release(active: &Utf8Path, release: &Utf8Path) ->
     Ok(resolved == release)
 }
 
-#[cfg(unix)]
 fn assert_download_outputs_were_removed(curl_log: &Utf8Path) -> Result<()> {
     let log = read_file(curl_log)?;
     for line in log.lines() {
@@ -1071,7 +1050,6 @@ fn write_file(path: &Utf8Path, content: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 #[expect(
     clippy::disallowed_methods,
     reason = "installer contract tests create executable shell fixtures"
@@ -1099,7 +1077,6 @@ fn path_exists(path: &Utf8Path) -> bool {
     path.exists()
 }
 
-#[cfg(unix)]
 #[expect(
     clippy::disallowed_methods,
     reason = "installer contract tests inspect the generated active symlink"
@@ -1108,7 +1085,6 @@ fn is_symlink(path: &Utf8Path) -> Result<bool> {
     Ok(fs::symlink_metadata(path)?.file_type().is_symlink())
 }
 
-#[cfg(unix)]
 #[expect(
     clippy::disallowed_methods,
     reason = "installer contract tests inspect the generated active symlink target"

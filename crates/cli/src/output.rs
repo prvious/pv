@@ -97,15 +97,6 @@ impl Presentation {
             interactive: environment.stdin_is_terminal() && stderr_is_terminal,
         }
     }
-
-    #[cfg(test)]
-    pub(crate) fn plain() -> Self {
-        Self {
-            stdout: Surface::plain(),
-            stderr: Surface::plain(),
-            interactive: false,
-        }
-    }
 }
 
 /// The semantic role of a piece of text, mapped to one ANSI style.

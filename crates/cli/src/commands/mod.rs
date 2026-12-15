@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use ::daemon::DaemonError;
 use camino::{Utf8Path, Utf8PathBuf};
-use platform::PlatformCapability;
 use state::{Database, PvPaths, RuntimeObservedStatus, StateError};
 
 use crate::args::{Cli, Command};
@@ -42,19 +41,6 @@ pub(crate) fn execute(
     environment: &impl Environment,
     streams: &mut Streams<'_>,
 ) -> Result<ExitCode, ExecuteError> {
-    execute_with_capability_check(cli, environment, streams, require_command_capability)
-}
-
-fn execute_with_capability_check<CapabilityCheck>(
-    cli: Cli,
-    environment: &impl Environment,
-    streams: &mut Streams<'_>,
-    capability_check: CapabilityCheck,
-) -> Result<ExitCode, ExecuteError>
-where
-    CapabilityCheck: FnOnce(&Command) -> Result<(), ExecuteError>,
-{
-    capability_check(&cli.command)?;
     #[cfg(target_os = "linux")]
     if matches!(cli.command, Command::Setup(_)) {
         environment.check_linux_setup_host()?;
@@ -169,24 +155,22 @@ fn acquire_runtime_lifecycle(
 ) -> Result<Option<state::RuntimeLifecycleLock>, ExecuteError> {
     // A monitor and its runtime outlive any command, so holding admission for their whole life
     // would block `daemon:disable`; their controller holds it while starting them.
-    if !cfg!(unix)
-        || matches!(
-            command,
-            Command::DaemonRun
-                | Command::MonitorRun
-                | Command::MonitorGate
-                | Command::Uninstall(_)
-                | Command::Env(_)
-                | Command::Completions(_)
-                | Command::Init(_)
-                | Command::Logs(_)
-                | Command::Status(_)
-                | Command::Doctor(_)
-                | Command::Jobs(_)
-                | Command::DnsStatus
-                | Command::CaStatus
-        )
-    {
+    if matches!(
+        command,
+        Command::DaemonRun
+            | Command::MonitorRun
+            | Command::MonitorGate
+            | Command::Uninstall(_)
+            | Command::Env(_)
+            | Command::Completions(_)
+            | Command::Init(_)
+            | Command::Logs(_)
+            | Command::Status(_)
+            | Command::Doctor(_)
+            | Command::Jobs(_)
+            | Command::DnsStatus
+            | Command::CaStatus
+    ) {
         return Ok(None);
     }
     let paths = pv_paths(environment)?;
@@ -196,105 +180,6 @@ fn acquire_runtime_lifecycle(
         state::RuntimeLifecycleLock::acquire_shared(&paths)
     };
     guard.map(Some).map_err(coordination_lock_error)
-}
-
-fn require_command_capability(command: &Command) -> Result<(), ExecuteError> {
-    if let Some(capability) = required_capability(command) {
-        platform::require_capability(capability)?;
-    }
-
-    Ok(())
-}
-
-fn required_capability(command: &Command) -> Option<PlatformCapability> {
-    match command {
-        Command::Setup(_) | Command::Uninstall(_) | Command::DnsStatus => {
-            Some(PlatformCapability::ResolverIntegration)
-        }
-        Command::DaemonEnable
-        | Command::DaemonDisable
-        | Command::DaemonRestart
-        | Command::Status(_)
-        | Command::Doctor(_)
-        | Command::Update(_)
-        | Command::InternalUpdateManagedResources => Some(PlatformCapability::DaemonRegistration),
-        Command::DaemonRun | Command::Link(_) | Command::Unlink(_) => {
-            Some(PlatformCapability::DaemonIpc)
-        }
-        Command::MonitorRun | Command::MonitorGate => Some(PlatformCapability::ProcessContainment),
-        Command::CaStatus | Command::CaTrust | Command::CaUntrust => {
-            Some(PlatformCapability::TrustStore)
-        }
-        Command::Open(_)
-        | Command::MailpitOpen
-        | Command::MailOpen
-        | Command::RustfsOpen
-        | Command::S3Open => Some(PlatformCapability::BrowserHandoff),
-        // These commands use portable CLI/state/config behavior or a lower crate's typed
-        // filesystem boundary. They do not require a host-integration capability here.
-        Command::Env(_)
-        | Command::Completions(_)
-        | Command::HooksTrust
-        | Command::Init(_)
-        | Command::ProjectEnv(_)
-        | Command::Logs(_)
-        | Command::Jobs(_)
-        | Command::List(_) => None,
-        // Shims perform portable local process dispatch over already-installed state. The
-        // cross-platform launcher lifecycle remains an approved follow-up boundary.
-        Command::ShimPhp(_) | Command::ShimComposer(_) => None,
-        // Managed Resource handlers select a fallible artifact target before installation,
-        // update, or removal. Functional non-macOS artifacts remain deliberately deferred.
-        Command::PhpUse(_)
-        | Command::PhpInstall(_)
-        | Command::PhpUpdate
-        | Command::PhpRestart(_)
-        | Command::PhpUninstall(_)
-        | Command::PhpList(_)
-        | Command::ComposerInstall
-        | Command::ComposerUpdate
-        | Command::ComposerUninstall(_)
-        | Command::MailpitInstall(_)
-        | Command::MailInstall(_)
-        | Command::MailpitUpdate
-        | Command::MailpitRestart(_)
-        | Command::MailUpdate
-        | Command::MailRestart(_)
-        | Command::MailpitUninstall(_)
-        | Command::MailUninstall(_)
-        | Command::MailpitList(_)
-        | Command::MailList(_)
-        | Command::RedisInstall(_)
-        | Command::RedisUpdate
-        | Command::RedisRestart(_)
-        | Command::RedisUninstall(_)
-        | Command::RedisList(_)
-        | Command::RustfsInstall(_)
-        | Command::S3Install(_)
-        | Command::RustfsUpdate
-        | Command::RustfsRestart(_)
-        | Command::S3Update
-        | Command::S3Restart(_)
-        | Command::RustfsUninstall(_)
-        | Command::S3Uninstall(_)
-        | Command::RustfsList(_)
-        | Command::S3List(_)
-        | Command::MysqlInstall(_)
-        | Command::MysqlUpdate
-        | Command::MysqlRestart(_)
-        | Command::MysqlUninstall(_)
-        | Command::MysqlList(_)
-        | Command::PostgresInstall(_)
-        | Command::PgInstall(_)
-        | Command::PostgresUpdate
-        | Command::PgUpdate
-        | Command::PostgresRestart(_)
-        | Command::PgRestart(_)
-        | Command::PostgresUninstall(_)
-        | Command::PgUninstall(_)
-        | Command::PostgresList(_)
-        | Command::PgList(_) => None,
-    }
 }
 
 fn require_no_update_in_progress(
@@ -681,150 +566,4 @@ fn write_revoked_latest_warning(
         revoked_latest.reason(),
         install.artifact_version(),
     ));
-}
-
-#[cfg(test)]
-mod tests {
-    use std::cell::Cell;
-    use std::ffi::OsString;
-    use std::io;
-    use std::path::{Path, PathBuf};
-    use std::process::ExitCode;
-
-    use platform::{PlatformCapability, PlatformError, PlatformTarget};
-
-    use super::{execute_with_capability_check, required_capability};
-    use crate::args::{Cli, Command, CompletionsArgs, LinkArgs, UnlinkArgs};
-    use crate::environment::Environment;
-    use crate::error::ExecuteError;
-    use crate::output::{Presentation, Streams};
-    use crate::shell::Shell;
-
-    #[test]
-    fn required_capability_leaves_completions_portable() {
-        assert_required_capability(
-            &[Command::Completions(CompletionsArgs { shell: Shell::Bash })],
-            None,
-        );
-    }
-
-    #[test]
-    fn daemon_dependent_mutations_preflight_before_update_lock_tls_and_release_state() {
-        assert_preflight_before_environment_access(
-            Command::Link(LinkArgs {
-                path: None,
-                hostname: None,
-                skip_hooks: false,
-            }),
-            PlatformCapability::DaemonIpc,
-        );
-        assert_preflight_before_environment_access(
-            Command::Unlink(UnlinkArgs { hostname: None }),
-            PlatformCapability::DaemonIpc,
-        );
-        assert_preflight_before_environment_access(
-            Command::InternalUpdateManagedResources,
-            PlatformCapability::DaemonRegistration,
-        );
-    }
-
-    fn assert_required_capability(commands: &[Command], expected: Option<PlatformCapability>) {
-        for command in commands {
-            assert_eq!(required_capability(command), expected);
-        }
-    }
-
-    fn assert_preflight_before_environment_access(
-        command: Command,
-        capability: PlatformCapability,
-    ) {
-        let environment = AccessTrackingEnvironment::default();
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut streams = Streams::new(&mut stdout, &mut stderr, Presentation::plain());
-        let result = execute_with_capability_check(
-            Cli {
-                no_color: false,
-                command,
-            },
-            &environment,
-            &mut streams,
-            |command| {
-                if required_capability(command) != Some(capability) {
-                    return Ok(());
-                }
-
-                Err(PlatformError::Unsupported {
-                    capability,
-                    target: PlatformTarget::Linux,
-                }
-                .into())
-            },
-        );
-
-        assert!(matches!(
-            result,
-            Err(ExecuteError::Platform(PlatformError::Unsupported {
-                capability: actual_capability,
-                target: PlatformTarget::Linux,
-            })) if actual_capability == capability
-        ));
-        assert!(!environment.accessed.get());
-        assert!(stdout.is_empty());
-        assert!(stderr.is_empty());
-    }
-
-    #[derive(Default)]
-    struct AccessTrackingEnvironment {
-        accessed: Cell<bool>,
-    }
-
-    impl AccessTrackingEnvironment {
-        fn record_access(&self) {
-            self.accessed.set(true);
-        }
-    }
-
-    impl Environment for AccessTrackingEnvironment {
-        fn inspect_low_ports(
-            &self,
-        ) -> Result<platform::LowPortInspection, platform::PlatformError> {
-            Err(platform::PlatformError::PrivilegedHelperUnavailable)
-        }
-
-        fn var_os(&self, _key: &str) -> Option<OsString> {
-            self.record_access();
-            None
-        }
-
-        fn home_dir(&self) -> Option<PathBuf> {
-            self.record_access();
-            None
-        }
-
-        fn current_dir(&self) -> io::Result<PathBuf> {
-            self.record_access();
-            Err(io::Error::other("unexpected current directory access"))
-        }
-
-        fn current_exe(&self) -> io::Result<PathBuf> {
-            self.record_access();
-            Err(io::Error::other("unexpected executable access"))
-        }
-
-        fn stdin_is_terminal(&self) -> bool {
-            self.record_access();
-            false
-        }
-
-        fn open_url(&self, _url: &str) -> io::Result<()> {
-            self.record_access();
-            Err(io::Error::other("unexpected browser access"))
-        }
-
-        fn exec(&self, _program: &Path, _args: &[String]) -> io::Result<ExitCode> {
-            self.record_access();
-            Err(io::Error::other("unexpected process access"))
-        }
-    }
 }

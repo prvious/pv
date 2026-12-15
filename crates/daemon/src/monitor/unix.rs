@@ -510,7 +510,6 @@ async fn wait_for_reservation(
 /// socket. Returns once a controller releases it, or the lifeline closes and the runtime is
 /// cleaned up.
 pub fn run_monitor_blocking(paths: PvPaths, hooks: MonitorHooks) -> Result<(), DaemonError> {
-    platform::require_capability(platform::PlatformCapability::ProcessContainment)?;
     // A session of its own, so a signal for the controller's group or terminal never reaches it.
     rustix::process::setsid().map_err(io::Error::from)?;
     let runtime = build_runtime()?;
@@ -835,7 +834,6 @@ fn spawn_gate(
 /// the monitor's permission, then execs the runtime, so the runtime keeps this process's pid and
 /// birth identity. Returns only if it cannot.
 pub fn run_monitor_gate(hooks: &MonitorHooks) -> Result<(), DaemonError> {
-    platform::require_capability(platform::PlatformCapability::ProcessContainment)?;
     let mut socket = StdUnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
     let mut line = String::new();
     BufReader::new(&socket).read_line(&mut line)?;

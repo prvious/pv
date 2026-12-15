@@ -8,7 +8,6 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, ensure};
 use camino::{Utf8Path, Utf8PathBuf};
 use camino_tempfile::tempdir;
-#[cfg(unix)]
 use daemon::{MonitorStop, StopSignal};
 use daemon::{
     ProcessSpec, ProcessSupervisor, READINESS_PROBE_TIMEOUT, ReadinessCheck,
@@ -25,7 +24,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
-#[cfg(unix)]
 use crate::monitor::{
     monitor_clock, postgres_stop_fixture, wait_for_fake_signal, wait_for_postgres_to_serve,
 };
@@ -736,7 +734,6 @@ async fn supervisor_stop_waits_for_process_group_descendants() -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn adopted_stop_accepts_runtime_already_stopped_by_its_owner() -> Result<()> {
     let tempdir = tempdir()?;
@@ -765,7 +762,6 @@ async fn adopted_stop_accepts_runtime_already_stopped_by_its_owner() -> Result<(
     Ok(())
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn supervisor_requests_postgres_fast_shutdown_for_replacement_and_disable() -> Result<()> {
     for shutdown in [false, true] {
@@ -836,7 +832,6 @@ async fn wait_for_file_contains(path: &camino::Utf8Path, needle: &str) -> Result
     Err(anyhow!("file {path} did not contain {needle:?}"))
 }
 
-#[cfg(unix)]
 #[expect(
     clippy::disallowed_methods,
     reason = "test fixture marks fake runtime executable"

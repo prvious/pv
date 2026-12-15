@@ -16,11 +16,6 @@ use crate::LocalCaMetadata;
 use crate::ca::is_pv_ca_metadata;
 use crate::error::PlatformError;
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-use crate::PlatformCapability;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-use crate::capability::unsupported;
-
 #[cfg(target_os = "macos")]
 use crate::ca::pem_from_der;
 #[cfg(target_os = "macos")]
@@ -152,32 +147,14 @@ pub fn trusted_pv_ca_fingerprints(
 }
 
 pub fn trust_system_ca(certificate_path: &Utf8Path) -> Result<(), PlatformError> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        let certificate_pem = state::fs::read_to_string(certificate_path)
-            .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?;
-        let metadata = LocalCaMetadata::from_certificate_pem(&certificate_pem)?;
-        crate::PrivilegedHelperClient.apply_ca(&metadata.fingerprint)
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = certificate_path;
-        Err(unsupported(PlatformCapability::TrustStore)?)
-    }
+    let certificate_pem = state::fs::read_to_string(certificate_path)
+        .map_err(|error| PlatformError::SystemIntegration(error.to_string()))?;
+    let metadata = LocalCaMetadata::from_certificate_pem(&certificate_pem)?;
+    crate::PrivilegedHelperClient.apply_ca(&metadata.fingerprint)
 }
 
 pub fn untrust_system_ca(fingerprint: &str) -> Result<(), PlatformError> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        crate::PrivilegedHelperClient.remove_ca(fingerprint)
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = fingerprint;
-        Err(unsupported(PlatformCapability::TrustStore)?)
-    }
+    crate::PrivilegedHelperClient.remove_ca(fingerprint)
 }
 
 impl SystemTrustInspector for NativeSystemTrustInspector {
@@ -220,11 +197,6 @@ impl SystemTrustInspector for NativeSystemTrustInspector {
         {
             linux::trusted_certificates()
         }
-
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            Err(unsupported(PlatformCapability::TrustStore)?)
-        }
     }
 }
 
@@ -237,7 +209,7 @@ pub fn browser_ca_databases(
     {
         linux::browser_databases(home, config_home)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
         let _ = (home, config_home);
         Ok(Vec::new())
@@ -252,7 +224,7 @@ pub fn inspect_browser_ca_trust(
     {
         linux::inspect_browser_ca(database, metadata)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
         let _ = (database, metadata);
         TrustDomainState::Unknown {
@@ -266,7 +238,7 @@ pub fn trust_browser_ca(database: &Utf8Path, certificate: &Utf8Path) -> Result<(
     {
         linux::trust_browser_ca(database, certificate)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
         let _ = (database, certificate);
         Ok(())
@@ -278,7 +250,7 @@ pub fn untrust_browser_ca(database: &Utf8Path) -> Result<(), PlatformError> {
     {
         linux::untrust_browser_ca(database)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
         let _ = database;
         Ok(())

@@ -1,25 +1,26 @@
 use std::ffi::OsString;
 use std::io;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::ExitCode;
 
 use camino::Utf8PathBuf;
 use serde::{Deserialize, Serialize};
 
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
-
 #[cfg(target_os = "macos")]
 #[path = "process/macos.rs"]
 mod implementation;
 
-pub use implementation::ProcessExitWatch;
 #[cfg(target_os = "linux")]
 #[path = "process/linux.rs"]
 mod implementation;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-#[path = "process/unsupported.rs"]
-mod implementation;
+
+#[cfg(target_os = "linux")]
+pub use implementation::inspect_process_comm;
+pub use implementation::{
+    ProcessExitWatch, current_boot_session_id, current_boot_time_secs, inspect_process_identity,
+    inspect_process_start_identity, process_group_has_live_members, process_is_zombie,
+};
 
 #[expect(
     clippy::disallowed_types,
@@ -90,55 +91,10 @@ impl From<BootSessionId> for String {
     }
 }
 
-pub fn current_boot_session_id() -> Result<BootSessionId, crate::PlatformError> {
-    implementation::current_boot_session_id()
-}
-
-/// Wall-clock boot time in Unix seconds, for checking records that lack a kernel boot ID.
-pub fn current_boot_time_secs() -> Result<u64, crate::PlatformError> {
-    implementation::current_boot_time_secs()
-}
-
-pub fn inspect_process_identity(pid: u32) -> Result<Option<ProcessIdentity>, crate::PlatformError> {
-    implementation::inspect_process_identity(pid)
-}
-
-pub fn inspect_process_start_identity(
-    pid: u32,
-) -> Result<Option<ProcessStartIdentity>, crate::PlatformError> {
-    implementation::inspect_process_start_identity(pid)
-}
-
-/// Whether the whole process exited and is waiting to be reaped, or is in Linux's dead state.
-/// Returns `false` for a live or absent process.
-pub fn process_is_zombie(pid: u32) -> Result<bool, crate::PlatformError> {
-    implementation::process_is_zombie(pid)
-}
-
-/// Linux's kernel command name, retained for an unreaped process. This is a
-/// truncated name, not an executable path or proof of process ownership.
-#[cfg(target_os = "linux")]
-pub fn inspect_process_comm(pid: u32) -> Result<Option<String>, crate::PlatformError> {
-    implementation::inspect_process_comm(pid)
-}
-
-/// Whether a process group contains a member that can still run. Inspection failures are
-/// errors, not evidence that the group has stopped. A zombie leader can still have live threads.
-pub fn process_group_has_live_members(process_group: u32) -> Result<bool, crate::PlatformError> {
-    implementation::process_group_has_live_members(process_group)
-}
-
-#[cfg(unix)]
 pub fn exec_replace(program: &Path, args: &[String]) -> io::Result<ExitCode> {
     exec_replace_with_env(program, args, &[])
 }
 
-#[cfg(not(unix))]
-pub fn exec_replace(program: &Path, args: &[String]) -> io::Result<ExitCode> {
-    exec_replace_with_env(program, args, &[])
-}
-
-#[cfg(unix)]
 pub fn exec_replace_with_env(
     program: &Path,
     args: &[String],
@@ -148,22 +104,4 @@ pub fn exec_replace_with_env(
     command.args(args).envs(env.iter().cloned());
 
     Err(command.exec())
-}
-
-#[cfg(not(unix))]
-pub fn exec_replace_with_env(
-    program: &Path,
-    args: &[String],
-    env: &[(OsString, OsString)],
-) -> io::Result<ExitCode> {
-    let status = StdCommand::new(program)
-        .args(args)
-        .envs(env.iter().cloned())
-        .status()?;
-
-    match status.code().and_then(|code| u8::try_from(code).ok()) {
-        Some(code) => Ok(ExitCode::from(code)),
-        None if status.success() => Ok(ExitCode::SUCCESS),
-        None => Ok(ExitCode::FAILURE),
-    }
 }

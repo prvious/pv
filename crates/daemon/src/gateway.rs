@@ -19,7 +19,6 @@ use resources::{
 };
 #[cfg(target_os = "macos")]
 use rustix::process::test_kill_process_group;
-#[cfg(unix)]
 use rustix::process::{Pid, Signal, kill_process_group};
 use sha2::{Digest, Sha256};
 use state::{
@@ -69,7 +68,6 @@ const CONFIG_VALIDATION_CLEANUP_TIMEOUT: Limit =
 /// How long the fallback reaper waits for a stopped validator's processes to exit.
 const CONFIG_VALIDATION_REAP_TIMEOUT: Limit =
     Limit::new("config validation reap", Duration::from_secs(1));
-#[cfg(unix)]
 const CONFIG_VALIDATION_GROUP_ANCHOR: &str = "while IFS= read -r _line; do :; done\nkill -KILL 0\n";
 /// How long a Gateway or worker gets to become ready after it starts. A first launch of a newly
 /// installed binary can be slow while macOS scans it.
@@ -1668,7 +1666,6 @@ async fn kill_and_wait_validation_child(
     combine_validation_cleanup_results(kill_result, wait_result)
 }
 
-#[cfg(unix)]
 fn spawn_validation_process_group_anchor(
     fallback_reaper: &mpsc::Sender<ValidationProcessReap>,
 ) -> Result<(Option<i32>, Option<tokio::process::Child>), DaemonError> {
@@ -1730,13 +1727,6 @@ fn spawn_validation_process_group_anchor(
     Ok((Some(group_pid), anchor))
 }
 
-#[cfg(not(unix))]
-fn spawn_validation_process_group_anchor(
-    _fallback_reaper: &mpsc::Sender<ValidationProcessReap>,
-) -> Result<(Option<i32>, Option<tokio::process::Child>), DaemonError> {
-    Ok((None, None))
-}
-
 async fn run_validation_command(
     command: &CaddyCliCommand,
     config_path: &Utf8Path,
@@ -1755,7 +1745,6 @@ async fn run_validation_command(
     command_process.envs(private_environment);
     let fallback_reaper = start_validation_process_reaper()?;
     let (group_pid, group_anchor) = spawn_validation_process_group_anchor(&fallback_reaper)?;
-    #[cfg(unix)]
     if let Some(group_pid) = group_pid {
         command_process.process_group(group_pid);
     }
@@ -1952,7 +1941,6 @@ where
     Ok(content)
 }
 
-#[cfg(unix)]
 fn signal_validation_process_group(pid: Option<i32>) -> Result<(), DaemonError> {
     let process_group = validation_process_group(pid).ok_or_else(|| {
         io::Error::new(
@@ -1966,12 +1954,6 @@ fn signal_validation_process_group(pid: Option<i32>) -> Result<(), DaemonError> 
     }
 }
 
-#[cfg(not(unix))]
-fn signal_validation_process_group(_pid: Option<i32>) -> Result<(), DaemonError> {
-    Ok(())
-}
-
-#[cfg(unix)]
 fn validation_process_group(pid: Option<i32>) -> Option<Pid> {
     pid.and_then(Pid::from_raw)
 }
@@ -1990,7 +1972,6 @@ async fn wait_for_validation_process_group_exit(pid: Option<i32>) -> Result<(), 
     Ok(())
 }
 
-#[cfg(unix)]
 fn validation_process_group_exists(pid: Option<i32>) -> Result<bool, DaemonError> {
     let process_group = validation_process_group(pid).ok_or_else(|| {
         io::Error::new(
@@ -2008,11 +1989,6 @@ fn validation_process_group_exists(pid: Option<i32>) -> Result<bool, DaemonError
         Err(rustix::io::Errno::SRCH | rustix::io::Errno::PERM) => Ok(false),
         Err(error) => Err(io::Error::from(error).into()),
     }
-}
-
-#[cfg(not(unix))]
-fn validation_process_group_exists(_pid: Option<i32>) -> Result<bool, DaemonError> {
-    Ok(false)
 }
 
 pub fn gateway_process_spec(paths: &PvPaths, command: &CaddyCliCommand) -> ProcessSpec {
@@ -4668,7 +4644,6 @@ fn worker_config_private_environment(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    #[cfg(unix)]
     use std::process::Stdio;
     use std::time::Duration;
 
@@ -4676,7 +4651,6 @@ mod tests {
     use camino::Utf8PathBuf;
     use camino_tempfile::tempdir;
     use insta::assert_debug_snapshot;
-    #[cfg(unix)]
     use platform::clock::real;
     use state::{Database, LinkProjectInput, PvPaths};
 
@@ -4687,7 +4661,6 @@ mod tests {
         build_target_runtime_plan, combined_runtime_reconciliation_error, desired_worker_config,
         enforce_project_bind_policy,
     };
-    #[cfg(unix)]
     use super::{
         RuntimeProcessCommand, spawn_validation_process_group_anchor,
         start_validation_process_reaper, wait_for_validation_process_group_exit,
@@ -4731,7 +4704,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn validation_group_anchor_stops_group_when_owner_pipe_closes() -> Result<()> {
         let fallback_reaper = start_validation_process_reaper()?;

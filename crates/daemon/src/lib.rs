@@ -29,7 +29,6 @@ use std::io;
 use std::sync::Arc;
 
 use managed_resources::ManagedResourceRuntimeCatalog;
-use platform::PlatformTarget;
 use serde::Serialize;
 use state::{Database, PvPaths, StateError};
 use tokio::runtime::Runtime;
@@ -87,15 +86,6 @@ pub struct RunningDaemon {
 
 impl RunningDaemon {
     pub async fn start(paths: PvPaths, host: HostIntegration) -> Result<Self, DaemonError> {
-        Self::start_for_target(paths, host, PlatformTarget::current()?).await
-    }
-
-    async fn start_for_target(
-        paths: PvPaths,
-        host: HostIntegration,
-        target: PlatformTarget,
-    ) -> Result<Self, DaemonError> {
-        ipc::require_ipc_for(target)?;
         Self::start_with_runtime_catalog(paths, host, None).await
     }
 
@@ -104,7 +94,6 @@ impl RunningDaemon {
         paths: PvPaths,
         host: HostIntegration,
     ) -> Result<Self, DaemonError> {
-        ipc::require_ipc_for(PlatformTarget::current()?)?;
         Self::start_with_runtime_catalog(
             paths,
             host,
@@ -120,7 +109,6 @@ impl RunningDaemon {
         manifest_url: impl Into<String>,
         client: impl resources::ResourceHttpClient + Send + Sync + 'static,
     ) -> Result<Self, DaemonError> {
-        ipc::require_ipc_for(PlatformTarget::current()?)?;
         Self::start_with_runtime_catalog(
             paths,
             host,
@@ -276,15 +264,6 @@ fn startup_error_after_endpoint_cleanup(
 }
 
 pub fn run_blocking(paths: PvPaths, host: HostIntegration) -> Result<(), DaemonError> {
-    run_blocking_for_target(paths, host, PlatformTarget::current()?)
-}
-
-fn run_blocking_for_target(
-    paths: PvPaths,
-    host: HostIntegration,
-    target: PlatformTarget,
-) -> Result<(), DaemonError> {
-    ipc::require_ipc_for(target)?;
     // If bootstrap fails before identity publication, admission must outlive
     // runtime destruction too: canceled blocking work can still be running.
     let mut admission = Some(state::RuntimeLifecycleLock::acquire_shared(&paths)?);
@@ -383,20 +362,11 @@ async fn wait_for_shutdown(
 }
 
 async fn termination_signal() -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
-        tokio::select! {
-            result = tokio::signal::ctrl_c() => result,
-            _ = terminate.recv() => Ok(()),
-        }
-    }
-
-    #[cfg(not(unix))]
-    {
-        tokio::signal::ctrl_c().await
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result,
+        _ = terminate.recv() => Ok(()),
     }
 }
 
@@ -420,48 +390,15 @@ mod tests {
     use std::{future, io, time::Duration};
 
     use camino_tempfile::tempdir;
-    #[cfg(unix)]
     use insta::assert_debug_snapshot;
     use platform::clock::{self, real};
-    use platform::{PlatformCapability, PlatformError, PlatformTarget};
     use state::PvPaths;
     use tokio::sync::oneshot;
 
-    #[cfg(unix)]
-    use super::publish_started_daemon;
-
     use super::{
-        DaemonError, RunningDaemon, build_runtime, run_blocking_for_target,
+        DaemonError, RunningDaemon, build_runtime, publish_started_daemon,
         startup_error_after_endpoint_cleanup, wait_for_shutdown,
     };
-
-    #[test]
-    fn unsupported_daemon_starts_leave_home_untouched() -> anyhow::Result<()> {
-        let tempdir = tempdir()?;
-        let paths = PvPaths::for_home(tempdir.path().join("home"));
-
-        let started = build_runtime()?
-            .block_on(RunningDaemon::start_for_target(
-                paths.clone(),
-                test_host()?,
-                PlatformTarget::Windows,
-            ))
-            .map(|_daemon| ());
-        let ran = run_blocking_for_target(paths.clone(), test_host()?, PlatformTarget::Windows);
-
-        for result in [started, ran] {
-            assert!(matches!(
-                result,
-                Err(DaemonError::Platform(PlatformError::Unsupported {
-                    capability: PlatformCapability::DaemonIpc,
-                    target: PlatformTarget::Windows,
-                }))
-            ));
-        }
-        assert!(!paths.home().exists());
-
-        Ok(())
-    }
 
     #[test]
     fn daemon_runtime_enables_tokio_timers() -> anyhow::Result<()> {
@@ -508,7 +445,6 @@ mod tests {
         assert!(message.contains("socket cleanup failed"), "{message}");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn daemon_publication_failure_records_startup_and_cleanup_errors() -> anyhow::Result<()> {
         for cleanup_fails in [false, true] {
@@ -564,7 +500,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn startup_records_invalid_previous_daemon_record() -> anyhow::Result<()> {
         let tempdir = tempdir()?;

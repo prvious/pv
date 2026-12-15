@@ -6,7 +6,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use camino::{Utf8Path, Utf8PathBuf};
 use platform::clock;
 use rustix::fs::FileType;
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 use rustix::fs::{Mode, OFlags};
 use rustix::io::{FdFlags, fcntl_setfd};
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -348,12 +348,12 @@ fn is_socket(path: &Utf8Path) -> bool {
         .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Socket)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 const DESCRIPTOR_DIRECTORY: &str = "/dev/fd";
 
 /// Opening `/dev/fd/<fd>` duplicates the descriptor. Check the duplicate, never the path: macOS
 /// shares the vnode behind `/dev/fd/<fd>` between processes, so stat on it races.
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn is_socket(path: &Utf8Path) -> bool {
     rustix::fs::open(
         path.as_std_path(),

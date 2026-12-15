@@ -1,5 +1,4 @@
 //! The daemon's integration tests, in one binary so they compile and link once.
-//! `platform_preflight` stays a separate binary because Linux and Windows CI build it alone.
 
 #![cfg(test)]
 

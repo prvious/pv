@@ -3,9 +3,7 @@
 //! kernel's unprivileged-port setting allows it.
 
 use std::io;
-#[cfg(unix)]
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-#[cfg(unix)]
 use std::os::fd::OwnedFd;
 
 /// The LaunchAgent's socket names for the Gateway's HTTP and HTTPS ports.
@@ -49,17 +47,6 @@ impl GatewayListenerSource {
 
     /// Obtains the listeners, by launchd activation or by binding, and checks that each is bound
     /// to exactly `127.0.0.1` and its port. Launchd activation works once per process.
-    #[cfg(not(unix))]
-    pub fn open(self) -> Result<GatewayListeners, GatewayListenerError> {
-        Err(GatewayListenerError::Io(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "the Gateway's listeners need a Unix system",
-        )))
-    }
-
-    /// Obtains the listeners, by launchd activation or by binding, and checks that each is bound
-    /// to exactly `127.0.0.1` and its port. Launchd activation works once per process.
-    #[cfg(unix)]
     pub fn open(self) -> Result<GatewayListeners, GatewayListenerError> {
         let listeners = match self {
             Self::Launchd => activate_launchd_listeners()?,
@@ -93,18 +80,14 @@ impl GatewayListenerSource {
 /// The two listening sockets the Gateway serves on. Both are close-on-exec.
 #[derive(Debug)]
 pub struct GatewayListeners {
-    #[cfg(unix)]
     pub http: OwnedFd,
-    #[cfg(unix)]
     pub https: OwnedFd,
 }
 
 impl GatewayListeners {
     pub fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
-            #[cfg(unix)]
             http: self.http.try_clone()?,
-            #[cfg(unix)]
             https: self.https.try_clone()?,
         })
     }
@@ -130,7 +113,6 @@ pub enum GatewayListenerError {
     Io(#[from] io::Error),
 }
 
-#[cfg(unix)]
 fn bind(port: u16) -> io::Result<OwnedFd> {
     use socket2::{Domain, Socket, Type};
 
@@ -143,7 +125,6 @@ fn bind(port: u16) -> io::Result<OwnedFd> {
     Ok(socket.into())
 }
 
-#[cfg(unix)]
 fn bind_failure(failures: [(u16, Option<io::Error>); 2]) -> GatewayListenerError {
     let mut unavailable = Vec::new();
     for (port, error) in failures {
@@ -162,7 +143,6 @@ fn bind_failure(failures: [(u16, Option<io::Error>); 2]) -> GatewayListenerError
 
 /// A socket launchd couldn't bind reports `0.0.0.0:0`, and calling `listen` on it would bind a
 /// random port on every address. Only an exact `127.0.0.1:<port>` reaches Caddy.
-#[cfg(unix)]
 fn bound_to_loopback_port(listener: &OwnedFd, port: u16) -> bool {
     socket2::SockRef::from(listener)
         .local_addr()
@@ -212,7 +192,7 @@ fn activate_launchd_socket(name: &str) -> Result<OwnedFd, GatewayListenerError> 
     Ok(fd)
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(target_os = "linux")]
 fn activate_launchd_listeners() -> Result<GatewayListeners, GatewayListenerError> {
     Err(GatewayListenerError::Io(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -220,7 +200,7 @@ fn activate_launchd_listeners() -> Result<GatewayListeners, GatewayListenerError
     )))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, SocketAddrV4};
 

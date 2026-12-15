@@ -776,7 +776,6 @@ mod tests {
 
     use camino_tempfile::tempdir;
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn cleanup_attempts_root_and_fragment_backups_independently()
     -> Result<(), Box<dyn std::error::Error>> {

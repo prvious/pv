@@ -106,7 +106,7 @@ pub(crate) fn trust(
             output.failure("System keychain trust is denied. Run `pv ca:untrust` to clear those settings before trusting PV's CA.")?;
             ExitCode::FAILURE
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         TrustDomainState::Denied { fingerprint } => {
             environment.untrust_system_ca(&fingerprint)?;
             environment.trust_system_ca(&paths.ca_certificate())?;
@@ -231,7 +231,7 @@ fn untrust_ca(
             if environment.has_custom_macos_ca_trust(&paths.ca_certificate())? {
                 environment.untrust_system_ca(&expected_fingerprint)?;
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             let _ = expected_fingerprint;
             output.success(format!(
                 "Removed stale PV local CA trust from the {system_store}."

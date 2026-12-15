@@ -191,7 +191,6 @@ fn managed_resource_commands_install_uses_prefetched_download_snapshot_without_r
     for (home, from_cache, symlinked) in [
         ("fresh", false, false),
         ("cached", true, false),
-        #[cfg(unix)]
         ("symlinked", false, true),
     ] {
         let paths = PvPaths::for_home(tempdir.path().join(home));

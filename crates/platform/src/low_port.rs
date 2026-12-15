@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "macos")]
 use crate::command::run_system_command_output_with_timeout;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::{PlatformError, loopback_tcp_port_available};
 
 #[cfg(target_os = "linux")]
@@ -51,7 +50,6 @@ impl LowPortState {
 }
 
 /// Root decides availability with a bind probe; listener inspection supplies diagnostics only.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn inspect_loopback_ports(ports: &[u16]) -> Result<LowPortInspection, PlatformError> {
     let mut inspection = LowPortInspection {
         ports: ports
@@ -111,7 +109,6 @@ fn parse_lsof_owners(output: &str, ports: &mut [LowPortState]) {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn record_owner(ports: &mut [LowPortState], port: u16, pid: u32, command: &str) {
     if let Some(state) = ports
         .iter_mut()
@@ -129,12 +126,10 @@ fn record_owner(ports: &mut [LowPortState], port: u16, pid: u32, command: &str) 
 
 #[cfg(test)]
 mod tests {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use std::net::TcpListener;
 
     use insta::assert_debug_snapshot;
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use super::inspect_loopback_ports;
     use super::{LowPortInspection, LowPortState, parse_lsof_owners};
 
@@ -204,7 +199,6 @@ mod tests {
         assert_debug_snapshot!(states);
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn inspection_finds_one_held_port_when_the_other_is_free() -> anyhow::Result<()> {
         let port = pv_fake::port()?;

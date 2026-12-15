@@ -169,7 +169,7 @@ async fn reload_owned_unit(manager: &Proxy<'_>) -> Result<Option<LoadedUnit>, Pl
     require_owned_unit(manager).await
 }
 
-pub(super) fn enable(_path: &Utf8Path) -> Result<(), PlatformError> {
+pub fn enable(_path: &Utf8Path) -> Result<(), PlatformError> {
     run_operation("enable", &ACTIVATION_TIMEOUT, async |manager| {
         reload_owned_unit(manager).await?;
         manager
@@ -198,11 +198,11 @@ pub(super) fn remove(path: &Utf8Path) -> Result<(), PlatformError> {
     })
 }
 
-pub(super) fn restart() -> Result<(), PlatformError> {
+pub fn restart() -> Result<(), PlatformError> {
     run_job("RestartUnit", &ACTIVATION_TIMEOUT)
 }
 
-pub(super) fn stop() -> Result<(), PlatformError> {
+pub fn stop() -> Result<(), PlatformError> {
     run_job("StopUnit", &OPERATION_TIMEOUT)
 }
 

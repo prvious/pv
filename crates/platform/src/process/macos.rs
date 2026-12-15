@@ -19,11 +19,12 @@ const MAX_SNAPSHOT_ATTEMPTS: usize = 5;
 const MICROSECONDS_PER_SECOND: u64 = 1_000_000;
 const SNAPSHOT_RETRY_DELAY: Duration = Duration::from_millis(1);
 
-pub(super) fn current_boot_session_id() -> Result<BootSessionId, PlatformError> {
+pub fn current_boot_session_id() -> Result<BootSessionId, PlatformError> {
     read_boot_session_id().map_err(PlatformError::BootSessionInspection)
 }
 
-pub(super) fn current_boot_time_secs() -> Result<u64, PlatformError> {
+/// Wall-clock boot time in Unix seconds, for checking records that lack a kernel boot ID.
+pub fn current_boot_time_secs() -> Result<u64, PlatformError> {
     let mut boot_time = libc::timeval {
         tv_sec: 0,
         tv_usec: 0,
@@ -246,7 +247,9 @@ fn exit_watch_error(source: impl std::error::Error + Send + Sync + 'static) -> P
     }
 }
 
-pub(super) fn process_group_has_live_members(process_group: u32) -> Result<bool, PlatformError> {
+/// Whether a process group contains a member that can still run. Inspection failures are
+/// errors, not evidence that the group has stopped. A zombie leader can still have live threads.
+pub fn process_group_has_live_members(process_group: u32) -> Result<bool, PlatformError> {
     inspect_group_members(process_group).map_err(|source| {
         PlatformError::ProcessIdentityInspection {
             source: Box::new(source),
@@ -317,13 +320,13 @@ fn inspect_group_members(process_group: u32) -> Result<bool, InspectionError> {
     Err(InspectionError::GroupSnapshotIncomplete { process_group })
 }
 
-pub(super) fn inspect_process_identity(pid: u32) -> Result<Option<ProcessIdentity>, PlatformError> {
+pub fn inspect_process_identity(pid: u32) -> Result<Option<ProcessIdentity>, PlatformError> {
     inspect_process_identity_inner(pid).map_err(|source| PlatformError::ProcessIdentityInspection {
         source: Box::new(source),
     })
 }
 
-pub(super) fn inspect_process_start_identity(
+pub fn inspect_process_start_identity(
     pid: u32,
 ) -> Result<Option<ProcessStartIdentity>, PlatformError> {
     let native_pid =
@@ -365,7 +368,9 @@ fn inspect_process_identity_inner(pid: u32) -> Result<Option<ProcessIdentity>, I
     })
 }
 
-pub(super) fn process_is_zombie(pid: u32) -> Result<bool, PlatformError> {
+/// Whether the whole process exited and is waiting to be reaped, or is in Linux's dead state.
+/// Returns `false` for a live or absent process.
+pub fn process_is_zombie(pid: u32) -> Result<bool, PlatformError> {
     let native_pid =
         i32::try_from(pid).map_err(|_source| PlatformError::ProcessIdentityInspection {
             source: Box::new(InspectionError::InvalidPid { pid }),

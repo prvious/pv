@@ -5,9 +5,7 @@ use std::{fmt, future::Future, io};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use futures_util::{Stream, StreamExt, stream};
-use platform::PlatformCapability;
 use platform::clock::{self, Deadline, Limit};
-#[cfg(unix)]
 use rustix::process::{Pid, Signal, WaitOptions, kill_process, kill_process_group, waitpid};
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
@@ -30,7 +28,6 @@ const MONITOR_STOP_MARGIN: Duration = Duration::from_secs(5);
 const POSTGRES_IMMEDIATE_SHUTDOWN_GRACE: Limit =
     Limit::new("PostgreSQL immediate shutdown", Duration::from_secs(10));
 /// How long a process group gets to exit after SIGKILL.
-#[cfg(unix)]
 const PROCESS_GROUP_KILL_TIMEOUT: Limit = Limit::new("process group kill", Duration::from_secs(1));
 const PRIVATE_ENVIRONMENT_REDACTION: &str = "<redacted>";
 const PRIVATE_ENVIRONMENT_FINGERPRINT_PREFIX: &str = "sha256:v1:";
@@ -54,7 +51,6 @@ pub enum StopSignal {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProcessSignal {
-    #[cfg(unix)]
     Stop(StopSignal),
     Kill,
 }
@@ -253,7 +249,6 @@ impl ProcessSupervisor {
         spec: ProcessSpec,
         listeners: Option<&platform::GatewayListeners>,
     ) -> Result<ManagedProcess, DaemonError> {
-        require_process_containment()?;
         state::fs::ensure_layout(&self.paths)?;
         let subject = monitor_subject(&self.paths, &spec.metadata_path)?;
         let stop = stop_policy(&spec.resource_name);
@@ -327,7 +322,6 @@ impl ProcessSupervisor {
         &self,
         metadata_path: &Utf8Path,
     ) -> Result<bool, DaemonError> {
-        require_process_containment()?;
         let subject = monitor_subject(&self.paths, metadata_path)?;
 
         Ok(monitor::live_runtime(&self.paths, &subject)?.is_some())
@@ -363,7 +357,6 @@ impl ProcessSupervisor {
         signal: StopSignal,
         grace_period: Duration,
     ) -> Result<bool, DaemonError> {
-        require_process_containment()?;
         let subject = monitor_subject(&self.paths, metadata_path)?;
         let blocked = |source| DaemonError::RuntimeReplacementBlocked {
             subject: subject.clone(),
@@ -450,7 +443,6 @@ impl ProcessSupervisor {
         &self,
         spec: &ProcessSpec,
     ) -> Result<Option<OwnedRuntime>, DaemonError> {
-        require_process_containment()?;
         let Some(metadata) = runtime_metadata_for_adoption(&spec.metadata_path)? else {
             return Ok(None);
         };
@@ -522,7 +514,6 @@ impl ProcessSupervisor {
         applied_config_fingerprint: Option<&str>,
         desired_config_fingerprint: Option<&str>,
     ) -> Result<bool, DaemonError> {
-        require_process_containment()?;
         let Some(mut metadata) = read_runtime_metadata(&spec.metadata_path)? else {
             return Ok(false);
         };
@@ -550,7 +541,6 @@ impl ProcessSupervisor {
     }
 
     pub fn adopt(&self, spec: &ProcessSpec) -> Result<Option<AdoptedProcess>, DaemonError> {
-        require_process_containment()?;
         Ok(self
             .verify_ownership(spec)?
             .map(|owned| AdoptedProcess { owned }))
@@ -562,7 +552,6 @@ impl ProcessSupervisor {
         &self,
         metadata_path: &Utf8Path,
     ) -> Result<Option<AdoptedProcess>, DaemonError> {
-        require_process_containment()?;
         let Some(metadata) = runtime_metadata_for_adoption(metadata_path)? else {
             return Ok(None);
         };
@@ -646,7 +635,6 @@ impl ManagedProcess {
         signal: StopSignal,
         grace_period: Duration,
     ) -> Result<(), DaemonError> {
-        require_process_containment()?;
         stop_monitored_runtime(
             &self.paths,
             &self.subject,
@@ -757,7 +745,6 @@ impl AdoptedProcess {
     /// remains. Its monitor reaps the leader and keeps the exit until released.
     #[doc(hidden)]
     pub fn kill_and_wait_for_test(&self, timeout: Duration) -> Result<(), DaemonError> {
-        require_process_containment()?;
         if !self.owned.matches_live()? {
             if !process_group_has_exited(self.owned.pid)? {
                 return Err(io::Error::other(format!(
@@ -798,7 +785,6 @@ impl AdoptedProcess {
         signal: StopSignal,
         grace_period: Duration,
     ) -> Result<(), DaemonError> {
-        require_process_containment()?;
         stop_monitored_runtime(
             &self.owned.paths,
             &self.owned.subject,
@@ -1087,13 +1073,6 @@ fn tls_client_config(
     ))
 }
 
-fn require_process_containment() -> Result<(), DaemonError> {
-    platform::require_capability(PlatformCapability::ProcessContainment)?;
-
-    Ok(())
-}
-
-#[cfg(unix)]
 fn process_group_pid(pid: u32) -> Result<Pid, DaemonError> {
     let raw_pid =
         i32::try_from(pid).map_err(|source| io::Error::new(io::ErrorKind::InvalidInput, source))?;
@@ -1106,7 +1085,6 @@ fn process_group_pid(pid: u32) -> Result<Pid, DaemonError> {
     })
 }
 
-#[cfg(unix)]
 fn signal_process_group(pid: u32, signal: ProcessSignal) -> Result<(), DaemonError> {
     let process_group = process_group_pid(pid)?;
     let signal = match signal {
@@ -1124,14 +1102,8 @@ fn signal_process_group(pid: u32, signal: ProcessSignal) -> Result<(), DaemonErr
     }
 }
 
-#[cfg(not(unix))]
-fn signal_process_group(_pid: u32, _signal: ProcessSignal) -> Result<(), DaemonError> {
-    require_process_containment()
-}
-
 /// Signals `pid`'s process group, waits for graceful shutdown, then escalates if needed.
 /// Escalates only while `leader_still_owned` proves the group still belongs to the runtime.
-#[cfg(unix)]
 pub(crate) async fn stop_process_group(
     pid: u32,
     stop: MonitorStop,
@@ -1180,7 +1152,6 @@ pub(crate) async fn stop_process_group(
     .into())
 }
 
-#[cfg(unix)]
 pub(crate) async fn wait_for_process_group_exit(
     pid: u32,
     limit: &Limit,
@@ -1445,25 +1416,16 @@ fn read_optional_file(path: &Utf8Path) -> Result<Option<String>, DaemonError> {
     }
 }
 
-#[cfg(unix)]
 fn process_group_has_exited(pid: u32) -> Result<bool, DaemonError> {
     Ok(!platform::process_group_has_live_members(pid)?)
 }
 
-#[cfg(unix)]
 pub(crate) fn reap_process_if_child(pid: u32) -> Result<(), DaemonError> {
     let process = process_group_pid(pid)?;
     match waitpid(Some(process), WaitOptions::NOHANG) {
         Ok(_) | Err(rustix::io::Errno::CHILD) => Ok(()),
         Err(error) => Err(io::Error::from(error).into()),
     }
-}
-
-#[cfg(not(unix))]
-fn process_group_has_exited(_pid: u32) -> Result<bool, DaemonError> {
-    require_process_containment()?;
-
-    Ok(true)
 }
 
 impl RuntimeMetadata {
@@ -1602,7 +1564,7 @@ mod bounded_readiness_tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 

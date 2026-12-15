@@ -1,8 +1,8 @@
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(any(target_os = "macos", test))]
 use std::io;
 use std::net::Ipv4Addr;
 
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(any(target_os = "macos", test))]
 use camino::Utf8Path;
 use camino::Utf8PathBuf;
 use serde::{Deserialize, Serialize};
@@ -22,13 +22,13 @@ pub use linux::{start_resolver_link, stop_resolver_link};
 
 #[cfg(target_os = "linux")]
 pub const SYSTEM_RESOLVER_TEST_PATH: &str = "/etc/systemd/system/pv-dns.service";
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 pub const SYSTEM_RESOLVER_TEST_PATH: &str = "/etc/resolver/test";
 const PV_MARKER: &str = "# Managed by PV";
 /// Fixed DNS listener address; DNS A answers remain `127.0.0.1` on every platform.
 #[cfg(target_os = "linux")]
 pub const DNS_LISTEN_ADDRESS: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 pub const DNS_LISTEN_ADDRESS: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -113,7 +113,7 @@ impl ResolverConfig {
 pub fn inspect_system_resolver(expected: Option<&ResolverConfig>) -> ResolverFileState {
     #[cfg(target_os = "linux")]
     return linux::inspect(expected);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     inspect_resolver_file(Utf8Path::new(SYSTEM_RESOLVER_TEST_PATH), expected)
 }
 
@@ -127,7 +127,7 @@ pub fn remove_system_resolver() -> Result<(), PlatformError> {
     crate::PrivilegedHelperClient.remove_dns()
 }
 
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(any(target_os = "macos", test))]
 fn inspect_resolver_file(path: &Utf8Path, expected: Option<&ResolverConfig>) -> ResolverFileState {
     let content = match state::fs::read_to_string(path) {
         Ok(content) => content,

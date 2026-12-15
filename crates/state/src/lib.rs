@@ -25,7 +25,7 @@ pub use database::{
     WorktreeDiscoveryIssueKind, WorktreeDiscoveryIssueRecord, WorktreeDiscoveryObservation,
     WorktreeDiscoveryStatus, WorktreeOptOutRecord, php_runtime_key, validate_worktree_id,
 };
-pub use error::{StateCapability, StateError};
+pub use error::StateError;
 pub use paths::{PathSummaryEntry, PvPaths};
 pub use update_lock::{
     HelperLifecycleLock, JobsLock, MonitorReservation, RuntimeLifecycleLock, UpdateLock,

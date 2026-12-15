@@ -6,7 +6,7 @@ pub(crate) mod mysql;
 mod mysql_tests;
 mod postgres;
 mod redis;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod runtime_contracts;
 mod rustfs;
 pub(crate) mod sql;

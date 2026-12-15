@@ -1,7 +1,6 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::io::{Read, Seek, SeekFrom, Write};
-#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 use std::process::ExitCode;
 use std::sync::mpsc;
@@ -532,7 +531,6 @@ impl FollowedLog {
 
     /// Drains complete lines from the open log before switching to its replacement.
     fn read_new_lines(&mut self) -> Result<Vec<Vec<u8>>, ExecuteError> {
-        #[cfg(unix)]
         if let Some(file) = &self.file {
             let metadata = file.metadata()?;
             if state::fs::file_identity(&self.path)?
@@ -709,7 +707,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[test]
     fn followed_log_drains_the_renamed_file_before_reading_its_replacement() -> anyhow::Result<()> {
         let tempdir = tempdir()?;

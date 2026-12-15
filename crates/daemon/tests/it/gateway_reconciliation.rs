@@ -1517,7 +1517,6 @@ env:
     Ok(())
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn unchanged_gateway_config_is_rehardened() -> Result<()> {
     let gateway_listeners = crate::host::test_gateway_listeners()?;
@@ -2569,7 +2568,6 @@ async fn frankenphp_config_validation_timeout_stops_validator_process_group() ->
     Ok(())
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn config_validation_stops_descendant_that_retains_output_after_leader_exit() -> Result<()> {
     let tempdir = tempdir()?;
@@ -5513,7 +5511,6 @@ async fn wait_for_existing_path_count(paths: &[Utf8PathBuf], expected: usize) ->
     Ok(())
 }
 
-#[cfg(unix)]
 #[expect(
     clippy::disallowed_methods,
     reason = "integration test deliberately drifts generated config permissions"
@@ -5528,7 +5525,6 @@ fn set_test_mode(path: &Utf8Path, mode: u32) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 #[expect(
     clippy::disallowed_methods,
     reason = "integration test directly inspects generated config permissions"
@@ -5539,7 +5535,6 @@ fn test_mode(path: &Utf8Path) -> Result<u32> {
     Ok(std::fs::metadata(path)?.permissions().mode() & 0o777)
 }
 
-#[cfg(unix)]
 #[expect(
     clippy::disallowed_methods,
     reason = "test fixture marks fake FrankenPHP validator executable"

@@ -3,7 +3,7 @@ use std::io;
 use camino::Utf8PathBuf;
 use thiserror::Error;
 
-use crate::{CaRepairReason, PlatformCapability, PlatformTarget};
+use crate::CaRepairReason;
 
 #[derive(Debug, Error)]
 pub enum PlatformError {
@@ -31,14 +31,9 @@ pub enum PlatformError {
     #[error("local CA certificate and private key do not match")]
     KeyMismatch,
 
-    #[error("{capability} is unsupported on {target}")]
-    Unsupported {
-        capability: PlatformCapability,
-        target: PlatformTarget,
-    },
-
-    #[error("{target} is an unsupported platform target")]
-    UnsupportedTarget { target: &'static str },
+    #[cfg(target_os = "macos")]
+    #[error("low-port frontend is unsupported on macos")]
+    UnsupportedLowPortFrontend,
 
     #[error("could not open URL in the browser: {0}")]
     BrowserOpen(#[source] io::Error),
@@ -120,7 +115,6 @@ pub enum PlatformError {
     #[error("PV privileged helper authentication failed: {0}")]
     PrivilegedHelperAuthentication(String),
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[error("could not inspect process identity: {source}")]
     ProcessIdentityInspection {
         #[source]

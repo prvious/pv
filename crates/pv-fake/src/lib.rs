@@ -7,49 +7,30 @@
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::process::ExitCode;
-#[cfg(unix)]
 use std::time::Duration;
 
-#[cfg(unix)]
 use camino::Utf8Path;
 use camino::Utf8PathBuf;
-#[cfg(unix)]
 use platform::clock;
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
 use tokio::net::{TcpListener, TcpStream};
 
-#[cfg(unix)]
 mod events;
-#[cfg(unix)]
 mod fake;
-#[cfg(unix)]
 pub mod file_events;
-#[cfg(unix)]
 mod gateway;
-#[cfg(unix)]
 mod install;
-#[cfg(unix)]
 mod lifeline;
-#[cfg(unix)]
 mod mailpit;
-#[cfg(unix)]
 mod mysql;
 mod port;
-#[cfg(unix)]
 mod postgres;
-#[cfg(unix)]
 mod redis;
-#[cfg(unix)]
 mod rustfs;
-#[cfg(unix)]
 mod tcp_holder;
 
-#[cfg(unix)]
 pub use events::{Event, EventKind};
-#[cfg(unix)]
 pub use gateway::write_gateway_control;
-#[cfg(unix)]
 pub use install::{
     InstalledFake, binary, example_binary, install, install_monitor, install_with,
     install_with_settings, lifeline_fd, real_artifact_manifest_url, seed_local_ca, write_fixture,
@@ -57,19 +38,15 @@ pub use install::{
 pub use port::{port, ports, seed_dns_port};
 
 /// The argument a fake starts its descendant with, followed by the descendant's parent pipe.
-#[cfg(unix)]
 const DESCENDANT_FLAG: &str = "--pv-fake-descendant";
 
 /// Identifies this pv-fake build; see `build.rs`.
-#[cfg(unix)]
 const BUILD_ID: &str = env!("PV_FAKE_BUILD_ID");
 
-#[cfg(unix)]
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(10);
 
 /// Accepts a service listener's next connection. A failed accept, such as `EMFILE` under load, is
 /// retried after a short delay, so the listener keeps serving.
-#[cfg(unix)]
 async fn accept(listener: &TcpListener) -> TcpStream {
     loop {
         if let Ok((stream, _address)) = listener.accept().await {
@@ -80,7 +57,6 @@ async fn accept(listener: &TcpListener) -> TcpStream {
 }
 
 /// A scenario file: the scenario plus the pv-fake build that wrote it.
-#[cfg(unix)]
 #[derive(Deserialize, Serialize)]
 struct ScenarioFile<S> {
     build_id: String,
@@ -200,12 +176,7 @@ pub enum Persona {
 
 /// Entry point shared by the `pv-fake` binary and the daemon's `pv-fake` example.
 pub fn main() -> ExitCode {
-    #[cfg(unix)]
-    let result = fake::run();
-    #[cfg(not(unix))]
-    let result: anyhow::Result<ExitCode> = Err(anyhow::anyhow!("pv-fake only runs on Unix"));
-
-    match result {
+    match fake::run() {
         Ok(code) => code,
         Err(error) => {
             let _write_result = writeln!(io::stderr(), "pv-fake: {error:#}");
@@ -214,12 +185,10 @@ pub fn main() -> ExitCode {
     }
 }
 
-#[cfg(unix)]
 fn scenario_path(executable: &Utf8Path) -> Utf8PathBuf {
     Utf8PathBuf::from(format!("{executable}.pv-fake.json"))
 }
 
-#[cfg(unix)]
 fn events_path(executable: &Utf8Path) -> Utf8PathBuf {
     Utf8PathBuf::from(format!("{executable}.pv-fake.events.jsonl"))
 }

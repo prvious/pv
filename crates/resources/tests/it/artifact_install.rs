@@ -1,4 +1,3 @@
-#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use anyhow::Result;
@@ -275,7 +274,6 @@ fn artifact_installer_rejects_archives_without_one_root_directory() -> Result<()
 }
 
 #[test]
-#[cfg(unix)]
 fn artifact_installer_keeps_current_release_when_pruning_fails() -> Result<()> {
     let tempdir = tempdir()?;
     let installer = ArtifactInstaller::new(tempdir.path().join("resources"));
@@ -322,7 +320,6 @@ fn artifact_installer_keeps_current_release_when_pruning_fails() -> Result<()> {
 }
 
 #[test]
-#[cfg(unix)]
 fn artifact_installer_rejects_malformed_current_pointer_before_pruning() -> Result<()> {
     let tempdir = tempdir()?;
     let installer = ArtifactInstaller::new(tempdir.path().join("resources"));
@@ -566,7 +563,6 @@ fn write_link_archive(path: &Utf8Path, entry_type: EntryType) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 #[expect(
     clippy::disallowed_methods,
     reason = "resource install tests create pruning failure fixtures directly"
@@ -607,7 +603,6 @@ fn remove_fixture_file(path: &Utf8Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 #[expect(
     clippy::disallowed_methods,
     reason = "resource install tests replace current symlinks directly"
@@ -618,7 +613,6 @@ fn remove_file(path: &Utf8Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 #[expect(
     clippy::disallowed_methods,
     reason = "resource install tests create current symlinks directly"

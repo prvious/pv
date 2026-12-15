@@ -3,8 +3,6 @@
 //! Each monitor watches this test process's lifeline, so a test that fails part-way leaves no
 //! monitor or runtime behind: when the test process exits, the monitor stops the runtime.
 
-#![cfg(unix)]
-
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::net::SocketAddr;

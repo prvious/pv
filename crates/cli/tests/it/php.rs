@@ -1,26 +1,21 @@
 use std::io::{self, Write};
 use std::process::ExitCode;
-#[cfg(unix)]
 use std::time::Duration;
 
-#[cfg(unix)]
 use anyhow::{Context, ensure};
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use cli::run_with_environment;
 use config::ProjectConfigFile;
 use insta::{assert_debug_snapshot, assert_snapshot};
-#[cfg(unix)]
 use platform::clock::{self, real};
 use pv_fake::write_fixture;
 use resources::TargetPlatform;
 use state::{
     Database, ManagedResourceDesiredState, ManagedResourceTrackRecord, ProjectMode, ProjectRecord,
 };
-#[cfg(unix)]
 use state::{JobRecord, JobStatus, JobsLock, PvPaths, RuntimeLifecycleLock, StateError, fs};
 
-#[cfg(unix)]
 use crate::file_events;
 use crate::support::php_cli::{
     ExecCall, PhpPairArtifacts, TestEnvironment, manifest_resource, manifest_track,
@@ -34,7 +29,6 @@ use crate::support::resource_cli::{
     ScriptedClient, create_dir, pv_paths, resource_record_snapshots,
 };
 use crate::support::run_pv;
-#[cfg(unix)]
 use crate::support::test_host;
 
 struct ClosedStderr;
@@ -667,7 +661,6 @@ fn php_use_updates_project_config_state_and_reports_missing_daemon() -> anyhow::
     Ok(())
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn php_use_refreshes_other_project_cli_overlay_after_track_upgrade() -> anyhow::Result<()> {
     let tempdir = tempdir()?;
@@ -771,7 +764,6 @@ async fn php_use_refreshes_other_project_cli_overlay_after_track_upgrade() -> an
     }
 }
 
-#[cfg(unix)]
 async fn wait_for_php_reconciliation(paths: &PvPaths, id: &str) -> anyhow::Result<JobRecord> {
     real::timeout(Duration::from_secs(20), async {
         loop {

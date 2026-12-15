@@ -1,10 +1,9 @@
 use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use camino::{Utf8Path, Utf8PathBuf};
 
-#[cfg(not(unix))]
-use crate::ConfigCapability;
 use crate::ConfigError;
 
 static TEMPORARY_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -81,7 +80,6 @@ pub(crate) fn write_string_atomically_with_mode(
     content: &str,
     mode: u32,
 ) -> Result<(), ConfigError> {
-    require_permission_preserving_write()?;
     let temporary_path = temporary_path_for(path);
     let result = write_temporary_file(&temporary_path, content, mode);
 
@@ -103,7 +101,6 @@ pub(crate) fn write_string_atomically_with_mode(
     }
 }
 
-#[cfg(unix)]
 #[expect(
     clippy::disallowed_methods,
     reason = "Project env writer owns file permission reads"
@@ -115,13 +112,6 @@ pub(crate) fn file_mode(path: &Utf8Path) -> Result<u32, ConfigError> {
     })?;
 
     Ok(metadata.permissions().mode() & 0o777)
-}
-
-#[cfg(not(unix))]
-pub(crate) fn file_mode(_path: &Utf8Path) -> Result<u32, ConfigError> {
-    Err(crate::error::unsupported_current_target(
-        ConfigCapability::PermissionPreservingWrite,
-    ))
 }
 
 fn temporary_path_for(path: &Utf8Path) -> Utf8PathBuf {
@@ -160,7 +150,6 @@ fn sync_parent_directory(path: &Utf8Path) -> Result<(), ConfigError> {
     Ok(())
 }
 
-#[cfg(unix)]
 #[expect(
     clippy::disallowed_types,
     reason = "Project env writer owns direct temporary file handles"
@@ -175,17 +164,6 @@ fn create_file_with_mode(path: &Utf8Path, mode: u32) -> Result<std::fs::File, Co
             path: path.to_path_buf(),
             source,
         })
-}
-
-#[cfg(not(unix))]
-#[expect(
-    clippy::disallowed_types,
-    reason = "Project env writer owns direct temporary file handles"
-)]
-fn create_file_with_mode(_path: &Utf8Path, _mode: u32) -> Result<std::fs::File, ConfigError> {
-    Err(crate::error::unsupported_current_target(
-        ConfigCapability::PermissionPreservingWrite,
-    ))
 }
 
 #[expect(
@@ -229,7 +207,6 @@ fn remove_file(path: &Utf8Path) -> io::Result<()> {
     std::fs::remove_file(path)
 }
 
-#[cfg(unix)]
 #[expect(
     clippy::disallowed_methods,
     reason = "Project env writer owns file permission updates"
@@ -240,24 +217,4 @@ fn set_file_mode(path: &Utf8Path, mode: u32) -> Result<(), ConfigError> {
         path: path.to_path_buf(),
         source,
     })
-}
-
-#[cfg(not(unix))]
-fn set_file_mode(_path: &Utf8Path, _mode: u32) -> Result<(), ConfigError> {
-    require_permission_preserving_write()
-}
-
-#[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-#[cfg(unix)]
-const fn require_permission_preserving_write() -> Result<(), ConfigError> {
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn require_permission_preserving_write() -> Result<(), ConfigError> {
-    Err(crate::error::unsupported_current_target(
-        ConfigCapability::PermissionPreservingWrite,
-    ))
 }

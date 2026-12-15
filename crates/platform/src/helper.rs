@@ -5,20 +5,14 @@ pub use linux::run_privileged_helper_lifecycle;
 
 #[cfg(target_os = "macos")]
 use std::collections::BTreeMap;
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use std::io::Read;
-#[cfg(any(target_os = "macos", target_os = "linux", all(test, unix)))]
 use std::io::Write;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::time::Duration;
 
 use camino::Utf8Path;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 use camino::Utf8PathBuf;
 use serde::{Deserialize, Serialize};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 use sha2::{Digest, Sha256};
 
 #[cfg(target_os = "macos")]
@@ -33,16 +27,16 @@ use crate::{LowPortInspection, PlatformError, ResolverConfig};
 
 pub const HELPER_PROTOCOL_VERSION: u32 = 5;
 pub const PRIVILEGED_HELPER_VERSION: &str = "5.0.0";
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 pub const HELPER_EXECUTABLE_PATH: &str = "/Library/PrivilegedHelperTools/com.prvious.pv.helper";
 #[cfg(target_os = "linux")]
 pub const HELPER_EXECUTABLE_PATH: &str = "/usr/local/libexec/pv/pv-helper";
 pub const HELPER_LAUNCH_DAEMON_PATH: &str = "/Library/LaunchDaemons/com.prvious.pv.helper.plist";
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 pub const HELPER_METADATA_PATH: &str = "/Library/Application Support/PV/helper.json";
 #[cfg(target_os = "linux")]
 pub const HELPER_METADATA_PATH: &str = "/var/lib/pv/helper.json";
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 pub const HELPER_SOCKET_PATH: &str = "/var/run/com.prvious.pv.helper.sock";
 #[cfg(target_os = "linux")]
 pub const HELPER_SOCKET_PATH: &str = "/run/pv-helper.sock";
@@ -79,13 +73,9 @@ const HELPER_PLIST_ROLLBACK_PATH: &str =
     "/Library/LaunchDaemons/.com.prvious.pv.helper.rollback.plist";
 #[cfg(target_os = "macos")]
 const HELPER_PLIST_MARKER: &str = "<!-- Managed by PV -->";
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 const HELPER_LIFECYCLE_PROBE: &[u8] = b"PV-HELPER-LIFECYCLE-PROBE\n";
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
 const HELPER_LIFECYCLE_READY_PREFIX: &str = "PV-HELPER-LIFECYCLE-READY";
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
 const MAX_MESSAGE_BYTES: usize = 16 * 1024;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 const HELPER_IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long PV waits for launchd to create the helper's control socket after bootstrap.
 #[cfg(target_os = "macos")]
@@ -126,7 +116,6 @@ impl PrivilegedHelperInstallOutcome {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PrivilegedHelperMetadata {
@@ -154,7 +143,6 @@ struct MachineHelperLifecycleLock {
     _file: std::fs::File,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct HelperRequest {
@@ -192,7 +180,6 @@ enum HelperOperation {
     UnprivilegedPortsRemove,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct HelperResponse {
@@ -200,7 +187,6 @@ struct HelperResponse {
     outcome: HelperOutcome,
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum HelperOutcome {
@@ -213,7 +199,6 @@ enum HelperOutcome {
     },
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum HelperErrorCode {
@@ -334,20 +319,6 @@ pub fn install_privileged_helper(
             protocol_version,
         )
     }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = (
-            candidate_path,
-            prepared_directory,
-            expected_sha256,
-            helper_version,
-            protocol_version,
-        );
-        Err(crate::capability::unsupported(
-            crate::PlatformCapability::PrivilegedHelper,
-        )?)
-    }
 }
 
 pub fn remove_privileged_helper() -> Result<(), PlatformError> {
@@ -384,13 +355,6 @@ pub fn remove_privileged_helper() -> Result<(), PlatformError> {
     #[cfg(target_os = "linux")]
     {
         linux::remove()
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        Err(crate::capability::unsupported(
-            crate::PlatformCapability::PrivilegedHelper,
-        )?)
     }
 }
 
@@ -915,7 +879,6 @@ fn require_matching_plist_owner(owner_uid: u32) -> Result<(), PlatformError> {
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn require_matching_helper_owner(
     metadata: &PrivilegedHelperMetadata,
     owner_uid: u32,
@@ -930,7 +893,6 @@ fn require_matching_helper_owner(
     )))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn validate_helper_identity(
     helper_version: &str,
     protocol_version: u32,
@@ -1045,10 +1007,8 @@ fn render_launch_daemon_plist(owner_uid: u32, owner_gid: u32) -> Result<String, 
     ))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) const SUDO_EXECUTABLE: &str = "/usr/bin/sudo";
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn run_sudo(args: &[&str]) -> Result<(), PlatformError> {
     crate::command::run_system_command(SUDO_EXECUTABLE, args)
 }
@@ -1146,7 +1106,6 @@ fn validate_helper_support_directory_for_removal() -> Result<(), PlatformError> 
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[expect(
     clippy::disallowed_methods,
     reason = "helper installer validates the candidate without following symlinks"
@@ -1166,7 +1125,6 @@ fn validate_regular_file_owned_by(path: &Utf8Path, expected_uid: u32) -> Result<
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[expect(
     clippy::disallowed_types,
     reason = "helper installer hashes the candidate before privileged installation"
@@ -1211,7 +1169,6 @@ fn unexpected_payload(operation: &str, payload: &HelperPayload) -> PlatformError
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn call_helper(
     socket_path: &Utf8Path,
     operation: HelperOperation,
@@ -1265,7 +1222,6 @@ fn call_helper(
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn connect_helper(socket_path: &Utf8Path) -> Result<std::os::unix::net::UnixStream, PlatformError> {
     let stream = std::os::unix::net::UnixStream::connect(socket_path).map_err(|source| {
         if matches!(
@@ -1317,7 +1273,6 @@ fn wait_for_helper_lifecycle(
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn parse_helper_lifecycle_response(
     response: &[u8],
 ) -> Result<PrivilegedHelperStatus, PlatformError> {
@@ -1367,17 +1322,6 @@ fn parse_helper_lifecycle_response(
     })
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn call_helper(
-    _socket_path: &Utf8Path,
-    _operation: HelperOperation,
-) -> Result<HelperPayload, PlatformError> {
-    Err(crate::capability::unsupported(
-        crate::PlatformCapability::PrivilegedHelper,
-    )?)
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", all(test, unix)))]
 fn write_message(writer: &mut impl Write, message: &impl Serialize) -> Result<(), PlatformError> {
     let message = serde_json::to_vec(message)?;
     if message.len() > MAX_MESSAGE_BYTES {
@@ -1392,14 +1336,12 @@ fn write_message(writer: &mut impl Write, message: &impl Serialize) -> Result<()
         .map_err(PlatformError::PrivilegedHelperIo)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn read_message<T: for<'de> Deserialize<'de>>(reader: &mut impl Read) -> Result<T, PlatformError> {
     let bytes = read_frame(reader)?;
 
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn read_frame(reader: &mut impl Read) -> Result<Vec<u8>, PlatformError> {
     let mut bytes = Vec::new();
     let mut byte = [0_u8; 1];
@@ -1477,7 +1419,6 @@ pub fn serve_privileged_helper() -> Result<(), PlatformError> {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn serve_next_helper_connection(
     listener: &std::os::unix::net::UnixListener,
     metadata: &PrivilegedHelperMetadata,
@@ -1494,7 +1435,6 @@ fn serve_next_helper_connection(
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn serve_helper_connection(
     stream: &mut std::os::unix::net::UnixStream,
     metadata: &PrivilegedHelperMetadata,
@@ -1545,20 +1485,11 @@ pub fn serve_privileged_helper() -> Result<(), PlatformError> {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub fn serve_privileged_helper() -> Result<(), PlatformError> {
-    Err(crate::capability::unsupported(
-        crate::PlatformCapability::PrivilegedHelper,
-    )?)
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 enum HelperConnectionResponse {
     Operational(HelperResponse),
     Lifecycle(String),
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn handle_connection(
     stream: &mut std::os::unix::net::UnixStream,
     metadata: &PrivilegedHelperMetadata,
@@ -1586,7 +1517,6 @@ fn handle_connection(
     })
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn authenticate_peer(
     stream: &std::os::unix::net::UnixStream,
     owner_uid: u32,
@@ -1615,7 +1545,6 @@ fn authenticate_peer(
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn dispatch_request(
     request: HelperRequest,
     metadata: &PrivilegedHelperMetadata,
@@ -1708,10 +1637,7 @@ fn dispatch_request(
         }
         #[cfg(target_os = "macos")]
         HelperOperation::UnprivilegedPortsApply | HelperOperation::UnprivilegedPortsRemove => {
-            Err(PlatformError::Unsupported {
-                capability: crate::PlatformCapability::LowPortFrontend,
-                target: crate::PlatformTarget::Macos,
-            })
+            Err(PlatformError::UnsupportedLowPortFrontend)
         }
     }
 }
@@ -1759,7 +1685,6 @@ fn with_staged_ca(
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn owner_ca_certificate_path(owner_uid: u32) -> Result<Utf8PathBuf, PlatformError> {
     let user = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(owner_uid))
         .map_err(|error| {
@@ -1782,7 +1707,6 @@ pub(crate) fn owner_ca_certificate_path(owner_uid: u32) -> Result<Utf8PathBuf, P
     Ok(home.join(".pv/certificates/ca.pem"))
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn read_helper_metadata() -> Result<PrivilegedHelperMetadata, PlatformError> {
     let mode = if cfg!(target_os = "linux") {
         0o600
@@ -1796,7 +1720,6 @@ fn read_helper_metadata() -> Result<PrivilegedHelperMetadata, PlatformError> {
     Ok(serde_json::from_str(&content)?)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn validate_helper_metadata(metadata: &PrivilegedHelperMetadata) -> Result<(), PlatformError> {
     if metadata.helper_version != PRIVILEGED_HELPER_VERSION {
         return Err(PlatformError::PrivilegedHelperInstallation(format!(
@@ -1819,7 +1742,6 @@ fn validate_helper_metadata(metadata: &PrivilegedHelperMetadata) -> Result<(), P
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[expect(
     clippy::disallowed_methods,
     reason = "privileged helper validates root-owned installation metadata before use"
@@ -1936,7 +1858,6 @@ pub(crate) fn write_root_work_file(
     validate_root_owned_regular_file(path, 0o600)
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub(crate) fn validate_high_port(label: &str, port: u16) -> Result<(), PlatformError> {
     if port >= 1024 {
         return Ok(());
@@ -1947,7 +1868,6 @@ pub(crate) fn validate_high_port(label: &str, port: u16) -> Result<(), PlatformE
     })
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn successful_response(payload: HelperPayload) -> HelperResponse {
     HelperResponse {
         protocol_version: HELPER_PROTOCOL_VERSION,
@@ -1955,7 +1875,6 @@ fn successful_response(payload: HelperPayload) -> HelperResponse {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn error_response(error: PlatformError) -> HelperResponse {
     HelperResponse {
         protocol_version: HELPER_PROTOCOL_VERSION,
@@ -1966,14 +1885,14 @@ fn error_response(error: PlatformError) -> HelperResponse {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn helper_error_code(error: &PlatformError) -> HelperErrorCode {
     match error {
         PlatformError::PrivilegedHelperAuthentication(_) => HelperErrorCode::AuthenticationFailed,
         PlatformError::PrivilegedHelperProtocolMismatch { .. } => HelperErrorCode::ProtocolMismatch,
         PlatformError::PrivilegedHelperRejected { .. } => HelperErrorCode::InvalidRequest,
+        #[cfg(target_os = "macos")]
+        PlatformError::UnsupportedLowPortFrontend => HelperErrorCode::SystemIntegrationFailed,
         PlatformError::SystemIntegration(_)
-        | PlatformError::Unsupported { .. }
         | PlatformError::SystemIntegrationCommand { .. }
         | PlatformError::SystemIntegrationCommandStatus { .. } => {
             HelperErrorCode::SystemIntegrationFailed
@@ -1993,7 +1912,6 @@ mod tests {
     use std::process::{Child, Stdio};
     #[cfg(target_os = "macos")]
     use std::thread;
-    #[cfg(unix)]
     use std::time::Duration;
 
     #[cfg(target_os = "macos")]
@@ -2005,7 +1923,6 @@ mod tests {
     #[cfg(target_os = "macos")]
     use pv_fake::{EventKind, FakeSettings, InstalledFake, Persona, TcpHolderConfig};
 
-    #[cfg(unix)]
     use super::{HELPER_PROTOCOL_VERSION, HelperOperation, write_message};
     #[cfg(target_os = "macos")]
     use super::{
@@ -2467,7 +2384,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn connection_authenticates_before_reading_a_request() -> anyhow::Result<()> {
         use super::{
@@ -2498,7 +2414,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[test]
     fn protocol_reader_returns_after_one_newline_delimited_message() -> anyhow::Result<()> {
         let (mut reader, mut writer) = std::os::unix::net::UnixStream::pair()?;

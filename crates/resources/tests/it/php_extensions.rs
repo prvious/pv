@@ -1,10 +1,7 @@
-#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 
-#[cfg(unix)]
 use anyhow::Context;
 use anyhow::Result;
-#[cfg(unix)]
 use camino::Utf8Path;
 use camino_tempfile::tempdir;
 use resources::{
@@ -184,7 +181,6 @@ fn writes_runtime_overlay_for_loaded_php_extensions() -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
 #[test]
 fn runtime_overlays_preserve_each_artifact_configuration() -> Result<()> {
     let tempdir = tempdir()?;

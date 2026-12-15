@@ -1,5 +1,4 @@
 //! Bind-conflict acceptance tests observe a separate process, regardless of signing ancestry.
-#![cfg(unix)]
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};

@@ -1,8 +1,6 @@
 mod browser;
 mod ca;
-mod capability;
 pub mod clock;
-#[cfg(any(target_os = "macos", target_os = "linux", all(test, unix)))]
 mod command;
 mod daemon_registration;
 mod error;
@@ -17,7 +15,6 @@ mod process;
 mod resolver;
 #[cfg(target_os = "linux")]
 mod systemd;
-mod target;
 mod trust;
 #[cfg(target_os = "linux")]
 mod unprivileged_ports;
@@ -31,7 +28,6 @@ pub use ca::{
     generate_local_ca, generate_project_certificate, inspect_local_ca_files,
     project_certificate_matches,
 };
-pub use capability::{PlatformCapability, require_capability};
 pub use daemon_registration::{
     DAEMON_REGISTRATION_FILE_NAME, DAEMON_REGISTRATION_LABEL, DAEMON_REGISTRATION_NAME,
     DaemonRegistrationConfig, DaemonRegistrationFileState, daemon_registration_enabled,
@@ -69,7 +65,6 @@ pub use resolver::{
 };
 #[cfg(target_os = "linux")]
 pub use resolver::{start_resolver_link, stop_resolver_link};
-pub use target::PlatformTarget;
 #[cfg(target_os = "macos")]
 pub use trust::has_custom_macos_ca_trust;
 #[cfg(target_os = "macos")]
@@ -87,26 +82,3 @@ pub use trust::{
 pub use unprivileged_ports::{
     UNPRIVILEGED_PORTS_PATH, UnprivilegedPortsState, inspect_unprivileged_ports,
 };
-
-#[cfg(test)]
-mod tests {
-    use crate::capability::require_capability_for;
-    use crate::error::PlatformError;
-    use crate::{PlatformCapability, PlatformTarget};
-
-    #[test]
-    fn capability_check_accepts_macos_and_rejects_windows() {
-        assert!(
-            require_capability_for(PlatformTarget::Macos, PlatformCapability::TrustStore,).is_ok()
-        );
-
-        let error = require_capability_for(PlatformTarget::Windows, PlatformCapability::TrustStore);
-        assert!(matches!(
-            error,
-            Err(PlatformError::Unsupported {
-                capability: PlatformCapability::TrustStore,
-                target: PlatformTarget::Windows,
-            })
-        ));
-    }
-}

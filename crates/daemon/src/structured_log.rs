@@ -1,11 +1,8 @@
 use std::io::{self, Write as _};
-#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
-#[cfg(unix)]
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
 use camino::Utf8PathBuf;
 use platform::clock;
 use serde_json::{Map, Value};
@@ -13,10 +10,8 @@ use state::{PvPaths, WorktreeDiscoveryIssue, WorktreeDiscoveryIssueKind};
 use tokio::sync::watch;
 
 use crate::DaemonError;
-#[cfg(unix)]
 use crate::monitor::rotation;
 
-#[cfg(unix)]
 #[expect(
     clippy::disallowed_types,
     reason = "the daemon log retains its open file for appends and rotation"
@@ -28,7 +23,6 @@ struct DaemonLog {
     bytes: u64,
 }
 
-#[cfg(unix)]
 impl DaemonLog {
     fn open(path: Utf8PathBuf) -> Result<Self, DaemonError> {
         let file = state::fs::open_private_log_file(&path)?;
@@ -42,7 +36,6 @@ impl DaemonLog {
     }
 }
 
-#[cfg(unix)]
 static DAEMON_LOG: Mutex<Option<DaemonLog>> = Mutex::new(None);
 
 #[derive(Clone, Debug)]
@@ -809,7 +802,6 @@ fn record_line(record: Map<String, Value>) -> String {
     format!("{}\n", Value::Object(record))
 }
 
-#[cfg(unix)]
 fn append_line(paths: &PvPaths, line: &str) -> Result<(), DaemonError> {
     let path = paths.daemon_log();
     let mut cached = DAEMON_LOG
@@ -843,16 +835,9 @@ fn append_line(paths: &PvPaths, line: &str) -> Result<(), DaemonError> {
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn append_line(paths: &PvPaths, line: &str) -> Result<(), DaemonError> {
-    append_unrotated_line(paths, line)
-}
-
 fn append_unrotated_line(paths: &PvPaths, line: &str) -> Result<(), DaemonError> {
-    #[cfg(unix)]
     let mut file = state::fs::open_private_log_file(&paths.daemon_log())?;
-    #[cfg(not(unix))]
-    let mut file = state::fs::open_append_file(&paths.daemon_log())?;
+
     file.write_all(line.as_bytes())?;
 
     Ok(())
@@ -881,7 +866,6 @@ mod tests {
 
     use super::{PhaseOutcome, ReconciliationPhase, ReconciliationPhaseLog, job_started};
 
-    #[cfg(unix)]
     #[test]
     fn daemon_log_reopens_after_deletion_and_replacement() -> anyhow::Result<()> {
         let tempdir = tempdir()?;

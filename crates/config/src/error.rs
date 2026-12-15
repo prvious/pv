@@ -1,26 +1,7 @@
-use std::{fmt, io};
+use std::io;
 
 use camino::Utf8PathBuf;
 use thiserror::Error;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ConfigCapability {
-    PermissionPreservingWrite,
-}
-
-impl ConfigCapability {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::PermissionPreservingWrite => "permission-preserving config writes",
-        }
-    }
-}
-
-impl fmt::Display for ConfigCapability {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -38,12 +19,6 @@ pub enum ConfigError {
         path: Utf8PathBuf,
         #[source]
         source: io::Error,
-    },
-
-    #[error("{capability} are unsupported on {target}")]
-    UnsupportedPlatform {
-        capability: ConfigCapability,
-        target: &'static str,
     },
 
     #[error("Project root must be an existing directory: {path:?}")]
@@ -195,17 +170,4 @@ pub enum ConfigError {
 
     #[error("malformed PV-managed .env block: {reason}")]
     MalformedManagedEnvBlock { reason: &'static str },
-}
-
-#[cfg(not(unix))]
-pub(crate) const fn unsupported_target_name(
-    capability: ConfigCapability,
-    target: &'static str,
-) -> ConfigError {
-    ConfigError::UnsupportedPlatform { capability, target }
-}
-
-#[cfg(not(unix))]
-pub(crate) const fn unsupported_current_target(capability: ConfigCapability) -> ConfigError {
-    unsupported_target_name(capability, std::env::consts::OS)
 }

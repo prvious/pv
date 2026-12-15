@@ -15,7 +15,6 @@ use crate::{DaemonError, ProcessSupervisor, RuntimeReconciliationFailure, monito
 /// How long the previous daemon gets to exit after PV unloads its LaunchAgent.
 pub const DAEMON_EXIT_GRACE: Limit = Limit::new("daemon exit", Duration::from_secs(10));
 /// How long finding a daemon to stop waits to connect to its socket.
-#[cfg(unix)]
 const DAEMON_CONNECT_FOR_STOP_TIMEOUT: Limit =
     Limit::new("daemon connect for stop", Duration::from_secs(3));
 /// How long stopping the Gateway waits for a monitor that is still starting to publish its record.
@@ -113,7 +112,6 @@ pub(crate) fn require_previous_daemon_exited(paths: &PvPaths) -> Result<(), Daem
 
 /// Captures the daemon before stopping registration, including one whose listener has closed.
 pub fn daemon_process_for_stop(paths: &PvPaths) -> Result<Option<DaemonProcess>, DaemonError> {
-    platform::require_capability(platform::PlatformCapability::DaemonIpc)?;
     if let Some(record) = read_daemon_process_record(paths)?
         && record.matches_current_process()?
     {
@@ -122,8 +120,7 @@ pub fn daemon_process_for_stop(paths: &PvPaths) -> Result<Option<DaemonProcess>,
         }
         return Ok(Some(record));
     }
-    #[cfg(unix)]
-    return super::build_runtime()?.block_on(async {
+    super::build_runtime()?.block_on(async {
         match clock::timeout(&DAEMON_CONNECT_FOR_STOP_TIMEOUT, crate::ipc::connect(paths)).await {
             Ok(Ok(stream)) => {
                 let peer_pid = stream
@@ -152,9 +149,7 @@ pub fn daemon_process_for_stop(paths: &PvPaths) -> Result<Option<DaemonProcess>,
             Ok(Err(error)) => Err(error),
             Err(error) => Err(io::Error::new(io::ErrorKind::TimedOut, error).into()),
         }
-    });
-    #[cfg(not(unix))]
-    Ok(None)
+    })
 }
 
 fn verify_daemon_process(
@@ -167,7 +162,7 @@ fn verify_daemon_process(
     // replaced, so compare it with the resolved binaries directory.
     #[cfg(target_os = "linux")]
     let binaries = fs::canonicalize(paths.bin())?;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     let binaries = paths.bin();
     if identity.arguments != ["daemon:run"] || !identity.executable.starts_with(binaries) {
         return Err(DaemonError::RuntimeProcessIdentityChanged { pid });
@@ -184,7 +179,6 @@ pub fn stop_recorded_runtimes_blocking(paths: PvPaths) -> Result<(), DaemonError
 /// Stops exact recorded runtimes without opening the database.
 /// The caller must hold exclusive lifecycle admission and verify daemon termination.
 pub async fn stop_recorded_runtimes(paths: PvPaths) -> Result<(), DaemonError> {
-    platform::require_capability(platform::PlatformCapability::ProcessContainment)?;
     if !fs::path_entry_exists(paths.run())? {
         return require_runtimes_stopped(&paths);
     }

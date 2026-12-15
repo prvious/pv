@@ -119,10 +119,6 @@ pub trait Environment {
         Err(platform::PlatformError::PrivilegedHelperUnavailable)
     }
 
-    fn platform_target(&self) -> Result<platform::PlatformTarget, platform::PlatformError> {
-        platform::PlatformTarget::current()
-    }
-
     #[cfg(target_os = "linux")]
     fn check_linux_setup_host(&self) -> Result<(), platform::PlatformError> {
         platform::check_linux_setup_host()

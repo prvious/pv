@@ -124,7 +124,6 @@ impl Pool {
     }
 }
 
-/// Opens a block's lock file for writing: Windows can't lock a handle opened only to append.
 /// Lock files are never deleted, since a new file at the same path could be locked while another
 /// process still holds the old one.
 #[expect(
