@@ -2,6 +2,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use platform::PrivilegedHelperStatus;
 use resources::app_update;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::error::{CliError, ExecuteResult};
 
@@ -33,6 +34,17 @@ impl HelperReleaseMetadata {
         content.push('\n');
         state::fs::write_sensitive_file(&metadata_path, &content)?;
 
+        Ok(())
+    }
+
+    pub(crate) fn verify_checksum(&self, helper_path: &Utf8Path) -> ExecuteResult<()> {
+        let bytes = pv_fs::read_bytes(helper_path).map_err(|error| error.source)?;
+        let actual = format!("{:x}", Sha256::digest(bytes));
+        let expected = &self.sha256;
+        if actual != *expected {
+            let message = format!("helper checksum mismatch: expected {expected}, got {actual}");
+            return Err(invalid(&metadata_path(helper_path), message).into());
+        }
         Ok(())
     }
 

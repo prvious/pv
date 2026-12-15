@@ -179,13 +179,7 @@ impl HelperFixture {
             &format!("{DROP_IN_DIRECTORY}/10-pv-system-test.conf"),
             "0644",
         )?;
-        let before = root_text(&[
-            "/usr/bin/sha256sum",
-            HELPER_EXECUTABLE_PATH,
-            HELPER_METADATA_PATH,
-            SOCKET_UNIT,
-            SERVICE_UNIT,
-        ])?;
+        let before = installed_checksums()?;
         let failure = self
             .install(&original, &original_sha256)
             .err()
@@ -195,16 +189,7 @@ impl HelperFixture {
         })?;
         assert_ne!(restored, replaced);
         require_exited(replaced)?;
-        assert_eq!(
-            root_text(&[
-                "/usr/bin/sha256sum",
-                HELPER_EXECUTABLE_PATH,
-                HELPER_METADATA_PATH,
-                SOCKET_UNIT,
-                SERVICE_UNIT,
-            ])?,
-            before
-        );
+        assert_eq!(installed_checksums()?, before);
         let condition = root_text(&[
             "/usr/bin/cat",
             &format!("{CONTROL_DIRECTORY}/condition.log"),
@@ -261,13 +246,7 @@ impl HelperFixture {
     }
 
     fn require_other_owner_refused(&self, original: &Utf8Path) -> Result<()> {
-        let installed = root_text(&[
-            "/usr/bin/sha256sum",
-            HELPER_EXECUTABLE_PATH,
-            HELPER_METADATA_PATH,
-            SOCKET_UNIT,
-            SERVICE_UNIT,
-        ])?;
+        let installed = installed_checksums()?;
         root(&[
             "/usr/bin/install",
             "-o",
@@ -304,16 +283,7 @@ impl HelperFixture {
         );
         let _guard = settings.bind_to_scope();
         assert_snapshot!(String::from_utf8(output.stderr)?, @"Error: PV privileged helper installation failed: helper belongs to installing UID [owner]; uninstall it from that account before setting up UID [other]");
-        assert_eq!(
-            root_text(&[
-                "/usr/bin/sha256sum",
-                HELPER_EXECUTABLE_PATH,
-                HELPER_METADATA_PATH,
-                SOCKET_UNIT,
-                SERVICE_UNIT,
-            ])?,
-            installed
-        );
+        assert_eq!(installed_checksums()?, installed);
         Ok(())
     }
 
@@ -430,6 +400,16 @@ fn service_property(unit: &str, property: &str) -> Result<String> {
     )?)?
     .trim()
     .to_owned())
+}
+
+fn installed_checksums() -> Result<String> {
+    root_text(&[
+        "/usr/bin/sha256sum",
+        HELPER_EXECUTABLE_PATH,
+        HELPER_METADATA_PATH,
+        SOCKET_UNIT,
+        SERVICE_UNIT,
+    ])
 }
 
 fn checksum(path: &Utf8Path) -> Result<String> {

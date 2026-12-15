@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use daemon::{ProtocolCheck, StartupFailureMarker, block_on};
-use platform::{DaemonRegistrationConfig, DaemonRegistrationFileState};
+use platform::{DaemonRegistrationConfig, DaemonRegistrationFileState as Registration};
 use protocol::{
     ManagedResourceUpdateCheckTrack, ManagedResourceUpdateStatus as ResourceUpdateStatus,
 };
@@ -14,7 +14,6 @@ use resources::app_update::{
 use resources::download::download_and_hash;
 use resources::{PvVersion, TargetPlatform};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use state::fs::remove_file_if_exists;
 use state::{PvPaths, app_release};
 
@@ -22,7 +21,7 @@ use super::{acquire_jobs_lock, coordination_lock_error, pv_paths, with_resource_
 use crate::args::UpdateArgs;
 use crate::environment::Environment;
 use crate::error::{CliError, ExecuteError, ExecuteResult};
-use crate::helper_release::{HelperReleaseMetadata, metadata_path as helper_metadata_path};
+use crate::helper_release::HelperReleaseMetadata;
 use crate::output::{CommandContext, Mark, Output};
 use crate::progress::DownloadProgressRenderer;
 
@@ -67,8 +66,7 @@ pub(crate) fn run_managed_resource_continuation(
     // This process continues the flow the updating `pv update` opened.
     context.out.flow_resume(UPDATE_TITLE);
     let paths = pv_paths(environment)?;
-    let current_version = app_update::current_version()?;
-    validate_active_release(&paths, &current_version)?;
+    validate_active_release(&paths)?;
     // The previous version normalized the registration against its own template. This version's
     // LaunchAgent declares the Gateway's sockets, which launchd opens only when it loads it.
     let (registration_path, rewritten) = normalize_daemon_registration(environment, &paths)?;
@@ -137,7 +135,8 @@ fn write_managed_resource_update_summary(
     Ok(())
 }
 
-fn validate_active_release(paths: &PvPaths, current_version: &PvVersion) -> ExecuteResult<()> {
+fn validate_active_release(paths: &PvPaths) -> ExecuteResult<PvVersion> {
+    let current_version = app_update::current_version()?;
     let active_version = app_release::active_version(paths)
         .map_err(|error| CliError::AppUpdateInvalidActiveRelease {
             message: error.to_string(),
@@ -153,7 +152,7 @@ fn validate_active_release(paths: &PvPaths, current_version: &PvVersion) -> Exec
         .into());
     }
 
-    Ok(())
+    Ok(current_version)
 }
 
 /// Rewrites a stale daemon registration from this version's template. Returns its path and
@@ -164,30 +163,19 @@ fn normalize_daemon_registration(
 ) -> ExecuteResult<(Utf8PathBuf, bool)> {
     let expected = DaemonRegistrationConfig::for_paths(paths);
     let path = super::daemon::daemon_registration_path(environment)?;
-    let normalized = match platform::inspect_daemon_registration_file(&path, Some(&expected)) {
-        DaemonRegistrationFileState::Current { path, .. } => (path, false),
-        DaemonRegistrationFileState::Stale { .. } => {
+    let error = match platform::inspect_daemon_registration_file(&path, Some(&expected)) {
+        Registration::Current { path, .. } => return Ok((path, false)),
+        Registration::Stale { .. } => {
             platform::write_daemon_registration_file(&path, &expected)?;
-
-            (path, true)
+            return Ok((path, true));
         }
-        DaemonRegistrationFileState::Missing { path } => {
-            return Err(CliError::AppUpdateDaemonRegistrationMissing {
-                path: path.to_string(),
-            }
-            .into());
-        }
-        DaemonRegistrationFileState::Conflict { path } => {
-            return Err(CliError::AppUpdateDaemonRegistrationConflict {
-                path: path.to_string(),
-            }
-            .into());
-        }
-        DaemonRegistrationFileState::Unreadable { message, .. } => {
-            return Err(CliError::AppUpdateDaemonRegistrationUnreadable { message }.into());
+        Registration::Missing { path } => CliError::AppUpdateDaemonRegistrationMissing { path },
+        Registration::Conflict { path } => CliError::AppUpdateDaemonRegistrationConflict { path },
+        Registration::Unreadable { message, .. } => {
+            CliError::AppUpdateDaemonRegistrationUnreadable { message }
         }
     };
-    Ok(normalized)
+    Err(error.into())
 }
 
 fn app_platform(environment: &dyn Environment) -> Result<TargetPlatform, AppUpdateManifestError> {
@@ -299,8 +287,7 @@ fn run_app_update_phase(
     let _jobs_lock = acquire_jobs_lock(paths)?;
     state::fs::ensure_layout(paths)?;
 
-    let current_version = app_update::current_version()?;
-    validate_active_release(paths, &current_version)?;
+    let current_version = validate_active_release(paths)?;
     let previous_version = current_version.as_str();
     let (daemon_registration_path, _) = normalize_daemon_registration(environment, paths)?;
 
@@ -313,7 +300,9 @@ fn run_app_update_phase(
     let helper_plan = helper_update_plan(&current_version, latest, &installed_helper, helper)?;
     let app_update_required = latest > &current_version;
     let older_manifest = latest < &current_version;
-    let helper_update_required = matches!(helper_plan, UpdateStatus::UpdateAvailable);
+    let helper_rollback = matches!(helper_plan, UpdateStatus::UpdateAvailable)
+        .then(|| prepare_helper_rollback(paths, &current_version, &installed_helper))
+        .transpose()?;
 
     let current_app = format!("PV application: current {current_version}");
     let current_helper = |status: &platform::PrivilegedHelperStatus| {
@@ -322,7 +311,7 @@ fn run_app_update_phase(
             status.version, status.protocol_version
         )
     };
-    if !app_update_required && !helper_update_required {
+    if !app_update_required && helper_rollback.is_none() {
         output.flow_step(Mark::Done, current_app)?;
         match &installed_helper {
             InstalledHelperState::Ready(status) if older_manifest => {
@@ -344,9 +333,6 @@ fn run_app_update_phase(
         return Ok(UpdateContinuation::InProcess);
     }
 
-    let helper_rollback = helper_update_required
-        .then(|| prepare_helper_rollback(paths, &current_version, &installed_helper))
-        .transpose()?;
     let progress = DownloadProgressRenderer::new(stderr);
     if app_update_required {
         let download = download_verified_asset(
@@ -462,7 +448,7 @@ fn run_app_update_phase(
             }
         }
     } else {
-        let source = paths.app_release_helper(current_version.as_str());
+        let source = paths.app_release_helper(previous_version);
         if let Err(error) = HelperReleaseMetadata::read(&source)
             .and_then(|metadata| stage_helper(&source, &metadata))
         {
@@ -487,7 +473,7 @@ fn run_app_update_phase(
         let _ = write_warnings(stderr, [cleanup_helper_rollback(helper_rollback)]);
     }
 
-    if helper_update_required {
+    if helper_rollback.is_some() {
         context.out.flow_step(
             Mark::Done,
             format!("Privileged helper: updated to {helper_version} (protocol {protocol})"),
@@ -561,16 +547,20 @@ fn helper_update_plan(
     Ok(UpdateStatus::UpdateAvailable)
 }
 
-enum RegisteredHelperRollback {
-    Restore,
-    Remove,
-}
-
 struct HelperRollbackPlan {
-    registered: RegisteredHelperRollback,
+    was_registered: bool,
     release_path: Utf8PathBuf,
     release_candidate: Utf8PathBuf,
     release_metadata: HelperReleaseMetadata,
+}
+
+impl HelperRollbackPlan {
+    fn retained_message(&self) -> String {
+        format!(
+            "retained helper rollback candidate at {}",
+            self.release_candidate
+        )
+    }
 }
 
 fn installed_helper_state(environment: &dyn Environment) -> platform::Result<InstalledHelperState> {
@@ -593,46 +583,27 @@ fn prepare_helper_rollback(
 ) -> ExecuteResult<HelperRollbackPlan> {
     let source = paths.app_release_helper(current_version.as_str());
     let release_metadata = HelperReleaseMetadata::read(&source)?;
-    let registered = match installed {
+    let blocked = |reason| CliError::PrivilegedHelperRollbackPreflight { reason };
+    let was_registered = match installed {
+        InstalledHelperState::Missing => false,
+        InstalledHelperState::Ready(status) if release_metadata.matches_status(status) => true,
         InstalledHelperState::Ready(status) => {
-            if !release_metadata.matches_status(status) {
-                return Err(CliError::PrivilegedHelperRollbackPreflight {
-                    reason: format!(
-                        "registered helper {} (protocol {}) does not match active release helper {} (protocol {}); run `pv setup` before updating",
-                        status.version,
-                        status.protocol_version,
-                        release_metadata.version,
-                        release_metadata.protocol_version
-                    ),
-                }
-                .into());
-            }
-            RegisteredHelperRollback::Restore
+            return Err(blocked(format!(
+                "registered helper {} (protocol {}) does not match active release helper {} (protocol {})",
+                status.version, status.protocol_version, release_metadata.version, release_metadata.protocol_version
+            )).into());
         }
         InstalledHelperState::ProtocolMismatch => {
-            return Err(CliError::PrivilegedHelperRollbackPreflight {
-                reason: "the registered helper protocol cannot be restored exactly; run `pv setup` before updating"
-                    .to_string(),
-            }
+            return Err(blocked(
+                "the registered helper protocol cannot be restored exactly".to_string(),
+            )
             .into());
         }
-        InstalledHelperState::Missing => RegisteredHelperRollback::Remove,
     };
-    let bytes = pv_fs::read_bytes(&source).map_err(|error| error.source)?;
-    let sha256 = format!("{:x}", Sha256::digest(bytes));
-    if sha256 != release_metadata.sha256 {
-        return Err(CliError::InvalidPrivilegedHelperReleaseMetadata {
-            path: helper_metadata_path(&source).to_string(),
-            reason: format!(
-                "helper checksum mismatch: expected {}, got {sha256}",
-                release_metadata.sha256
-            ),
-        }
-        .into());
-    }
+    release_metadata.verify_checksum(&source)?;
 
     Ok(HelperRollbackPlan {
-        registered,
+        was_registered,
         release_path: source,
         release_candidate: temporary_app_download_path(paths, "helper-rollback"),
         release_metadata,
@@ -643,22 +614,18 @@ fn restore_helper(
     environment: &dyn Environment,
     rollback: &HelperRollbackPlan,
 ) -> platform::Result<Option<String>> {
-    match &rollback.registered {
-        RegisteredHelperRollback::Restore => environment
-            .install_privileged_helper(
-                &rollback.release_candidate,
-                rollback
-                    .release_candidate
-                    .parent()
-                    .unwrap_or(Utf8Path::new(".")),
-                &rollback.release_metadata,
-            )
-            .map(|outcome| outcome.cleanup_warning),
-        RegisteredHelperRollback::Remove => {
-            environment.remove_privileged_helper()?;
-            Ok(None)
-        }
+    if !rollback.was_registered {
+        environment.remove_privileged_helper()?;
+        return Ok(None);
     }
+    let candidate = &rollback.release_candidate;
+    environment
+        .install_privileged_helper(
+            candidate,
+            candidate.parent().unwrap_or(Utf8Path::new(".")),
+            &rollback.release_metadata,
+        )
+        .map(|outcome| outcome.cleanup_warning)
 }
 
 fn cleanup_helper_rollback(rollback: Option<&HelperRollbackPlan>) -> Option<String> {
@@ -697,10 +664,7 @@ fn rollback_helper_update(
     let rollback_warning = if errors.is_empty() {
         cleanup_helper_rollback(Some(rollback))
     } else {
-        errors.push(format!(
-            "retained helper rollback candidate at {}",
-            rollback.release_candidate
-        ));
+        errors.push(rollback.retained_message());
         None
     };
     let warnings = write_warnings(
@@ -804,58 +768,46 @@ fn activate_app_update(
             rollback_errors.push(format!("daemon restart: {restart_error}"));
         }
     }
-    if !rollback_errors.is_empty() {
-        if let Some(rollback) = helper_rollback {
-            rollback_errors.push(format!(
-                "retained helper rollback candidate at {}",
-                rollback.release_candidate
-            ));
-        }
+    let report = |outcome: &str, helper_warning, release_warning| {
+        let mut errors = String::new();
         if let Err(error) = context.out.flow_end(
             Mark::Failure,
-            "PV application: update failed; rollback failed",
+            format!("PV application: update failed; {outcome}"),
         ) {
-            rollback_errors.push(format!("failed to report rollback status: {error}"));
+            errors.push_str(&format!("; failed to report rollback status: {error}"));
         }
-        if let Err(error) = write_warnings(&mut context.err, [helper_restore_cleanup_warning]) {
-            rollback_errors.push(format!(
-                "failed to report privileged-helper cleanup warning: {error}"
-            ));
+        for (target, warning) in [
+            ("privileged-helper", helper_warning),
+            ("privileged-helper", helper_restore_cleanup_warning),
+            ("app", release_warning),
+        ] {
+            if let Err(error) = write_warnings(&mut context.err, [warning]) {
+                errors.push_str(&format!(
+                    "; failed to report {target} cleanup warning: {error}"
+                ));
+            }
         }
+        errors
+    };
 
+    if !rollback_errors.is_empty() {
+        if let Some(rollback) = helper_rollback {
+            rollback_errors.push(rollback.retained_message());
+        }
         return Err(CliError::AppUpdateRollbackFailed {
             original: original_message,
-            rollback: rollback_errors.join("; "),
+            rollback: rollback_errors.join("; ") + &report("rollback failed", None, None),
         }
         .into());
     }
     let helper_warning = cleanup_helper_rollback(helper_rollback);
     let release_warning = cleanup_failed_release(paths, release);
     let restart = restart(ProtocolCheck::Current);
-    let action = if restart.is_ok() {
-        "rolled back to"
-    } else {
-        "restored"
+    let outcome = match restart {
+        Ok(()) => format!("rolled back to {previous}"),
+        Err(_) => format!("restored {previous}"),
     };
-    let mut report_errors = String::new();
-    if let Err(error) = context.out.flow_end(
-        Mark::Failure,
-        format!("PV application: update failed; {action} {previous}"),
-    ) {
-        report_errors.push_str(&format!("; failed to report rollback status: {error}"));
-    }
-    for (target, warning) in [
-        ("privileged-helper", helper_warning),
-        ("privileged-helper", helper_restore_cleanup_warning),
-        ("app", release_warning),
-    ] {
-        if let Err(error) = write_warnings(&mut context.err, [warning]) {
-            report_errors.push_str(&format!(
-                "; failed to report {target} cleanup warning: {error}"
-            ));
-        }
-    }
-
+    let report_errors = report(&outcome, helper_warning, release_warning);
     Err(match restart {
         Ok(()) => CliError::AppUpdatePostActivationFailed {
             message: original_message + &report_errors,

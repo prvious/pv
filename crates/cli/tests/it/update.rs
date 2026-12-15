@@ -76,6 +76,21 @@ mod update_tests {
             }
         }
 
+        fn new_app(paths: &PvPaths) -> Self {
+            Self::new_app_with_helper(paths, "5.0.0", HELPER_PROTOCOL_VERSION)
+        }
+
+        fn new_app_with_helper(paths: &PvPaths, helper: &str, protocol: u32) -> Self {
+            let manifest = app_manifest(
+                "99.0.0",
+                helper,
+                protocol,
+                APP_BINARY_SHA256,
+                APP_BINARY.len(),
+            );
+            Self::new(paths, app_update_client(&manifest))
+        }
+
         fn assert_no_requests(&self) {
             assert!(self.client.text_requests().is_empty());
             assert_eq!(self.client.byte_request_count(), 0);
@@ -87,6 +102,11 @@ mod update_tests {
             exchanges: impl IntoIterator<Item = Exchange>,
         ) -> anyhow::Result<RunOutput> {
             daemon_fixture::run(&self.paths, self, args, exchanges)
+        }
+
+        fn run_failed_activation(&self, rollback: Option<Exchange>) -> anyhow::Result<RunOutput> {
+            let failure = daemon_error_response("updated daemon boot failed");
+            self.run_with_daemon(&["update"], [failure].into_iter().chain(rollback))
         }
 
         fn run_successful_update(
@@ -130,6 +150,13 @@ mod update_tests {
             self
         }
 
+        fn register_helper(&self, version: &str) {
+            self.helper_status.replace(Some(PrivilegedHelperStatus {
+                version: version.to_string(),
+                ..current_helper()
+            }));
+        }
+
         fn with_missing_helper(self) -> Self {
             self.helper_status.replace(None);
             self
@@ -137,20 +164,6 @@ mod update_tests {
 
         fn with_installs(self, installs: impl IntoIterator<Item = HelperInstall>) -> Self {
             self.helper_installs.borrow_mut().extend(installs);
-            self
-        }
-
-        fn with_helper_protocol_mismatch(mut self) -> Self {
-            self.helper_protocol_mismatch = true;
-            self
-        }
-
-        fn with_helper_status(self, version: &str, protocol_version: u32) -> Self {
-            self.helper_status.replace(Some(PrivilegedHelperStatus {
-                version: version.to_string(),
-                protocol_version,
-                owner_uid: 501,
-            }));
             self
         }
     }
@@ -614,38 +627,40 @@ mod update_tests {
 
     #[test]
     fn update_rejects_a_helper_it_could_not_roll_back_to() -> anyhow::Result<()> {
-        type Prepare = fn(&PvPaths, TestEnvironment) -> anyhow::Result<TestEnvironment>;
-        let cases: [(&'static str, Prepare); 3] = [
+        type Prepare = fn(&mut TestEnvironment) -> anyhow::Result<()>;
+        let cases: [(&str, Prepare); 3] = [
             (
                 "update_rejects_protocol_mismatched_helper_that_cannot_be_rolled_back",
-                |_paths, environment| Ok(environment.with_helper_protocol_mismatch()),
+                |environment| {
+                    environment.helper_protocol_mismatch = true;
+                    Ok(())
+                },
             ),
             (
                 "update_rejects_registered_helper_identity_that_cannot_be_rolled_back",
-                |_paths, environment| {
-                    Ok(environment.with_helper_status("0.9.0", platform::HELPER_PROTOCOL_VERSION))
+                |environment| {
+                    environment.register_helper("0.9.0");
+                    Ok(())
                 },
             ),
             (
                 "update_rejects_corrupt_release_helper_without_leaving_a_rollback_candidate",
-                |paths, environment| {
-                    write_bytes(
-                        &paths.app_release_helper(CURRENT_APP_VERSION),
+                |environment| {
+                    fs_err::write(
+                        environment.paths.app_release_helper(CURRENT_APP_VERSION),
                         b"corrupt helper\n",
                     )?;
-                    Ok(environment)
+                    Ok(())
                 },
             ),
         ];
-
         for (name, prepare) in cases {
             let (_tempdir, paths) = installed_app()?;
-            let manifest = helper_only_update_manifest();
-            let environment = prepare(
+            let mut environment = TestEnvironment::new(
                 &paths,
-                TestEnvironment::new(&paths, ScriptedClient::default().with_text(&manifest)),
-            )?;
-
+                ScriptedClient::default().with_text(&helper_only_update_manifest()),
+            );
+            prepare(&mut environment)?;
             let output = run_pv(&["update"], &environment)?;
 
             assert!(environment.operations().is_empty(), "{name}");
@@ -675,10 +690,7 @@ mod update_tests {
 
             assert_eq!(output.exit_code, ExitCode::FAILURE);
             assert_eq!(environment.operations().len(), attempts, "{output:?}");
-            assert_eq!(
-                environment.helper_status.borrow().as_ref(),
-                Some(&current_helper())
-            );
+            assert_eq!(environment.privileged_helper_status()?, current_helper());
             assert_release_helper(
                 &paths,
                 CURRENT_APP_VERSION,
@@ -696,9 +708,9 @@ mod update_tests {
         let (_tempdir, paths) = installed_app()?;
         let manifest = check_manifest("0.1.0", "5.0.0", HELPER_PROTOCOL_VERSION + 1);
         let environment =
-            TestEnvironment::new(&paths, ScriptedClient::default().with_text(&manifest))
-                .with_helper_status("5.0.0", HELPER_PROTOCOL_VERSION);
+            TestEnvironment::new(&paths, ScriptedClient::default().with_text(&manifest));
 
+        environment.register_helper("5.0.0");
         let output = environment.run_with_daemon(&["update"], [job_response("current")])?;
 
         assert_eq!(output.exit_code, ExitCode::SUCCESS);
@@ -716,7 +728,7 @@ mod update_tests {
     #[test]
     fn update_does_not_activate_app_when_required_helper_update_fails() -> anyhow::Result<()> {
         let (_tempdir, paths) = installed_app()?;
-        let environment = TestEnvironment::new(&paths, new_app_client())
+        let environment = TestEnvironment::new_app(&paths)
             .with_missing_helper()
             .with_installs([HelperInstall::Reject("authentication cancelled")]);
 
@@ -744,21 +756,18 @@ mod update_tests {
         ] {
             let (_tempdir, paths) = installed_app()?;
             // Activation prunes the older release and retains the one it replaced.
-            let old_source = paths.downloads().join("pv-0.0.9");
-            write_bytes(&old_source, b"pv 0.0.9\n")?;
-            app_release::install_binary(&paths, "0.0.9", &old_source)?;
-            let mut environment = TestEnvironment::new(&paths, new_app_client())
-                .on_first_kickstart(|paths| {
-                    assert!(matches!(
-                        state::UpdateLock::acquire(paths),
-                        Err(state::StateError::CoordinationLockHeld { .. })
-                    ));
-                    assert!(matches!(
-                        state::JobsLock::acquire(paths),
-                        Err(state::StateError::CoordinationLockHeld { .. })
-                    ));
-                    Ok(())
-                });
+            install_binary(&paths, "0.0.9", b"pv 0.0.9\n")?;
+            let mut environment = TestEnvironment::new_app(&paths).on_first_kickstart(|paths| {
+                assert!(matches!(
+                    state::UpdateLock::acquire(paths),
+                    Err(state::StateError::CoordinationLockHeld { .. })
+                ));
+                assert!(matches!(
+                    state::JobsLock::acquire(paths),
+                    Err(state::StateError::CoordinationLockHeld { .. })
+                ));
+                Ok(())
+            });
             environment.launch_agent_unloaded = unloaded;
             let mut continuation = vec!["internal:update-managed-resources".to_string()];
             let name = if terminal {
@@ -810,10 +819,8 @@ mod update_tests {
     #[test]
     fn update_installs_combined_helper_before_committing_new_app_release() -> anyhow::Result<()> {
         let (_tempdir, paths) = installed_app()?;
-        let environment = TestEnvironment::new(
-            &paths,
-            app_and_helper_client("5.1.0", HELPER_PROTOCOL_VERSION + 1),
-        );
+        let environment =
+            TestEnvironment::new_app_with_helper(&paths, "5.1.0", HELPER_PROTOCOL_VERSION + 1);
 
         let output = environment.run_with_daemon(&["update"], [health_response()])?;
 
@@ -963,10 +970,8 @@ mod update_tests {
             let environment = TestEnvironment::new(&paths, client);
 
             let output = run_pv(&["update"], &environment)?;
-            let temporary_downloads = update_temporary_files(&paths)?;
-
             assert_original_app(&paths)?;
-            assert!(temporary_downloads.is_empty(), "{name}");
+            assert!(update_temporary_files(&paths)?.is_empty(), "{name}");
             assert_update_snapshot(name, output);
         }
 
@@ -1000,7 +1005,7 @@ mod update_tests {
             (current, false, Some(fresh), migration),
         ] {
             let (_tempdir, paths) = installed_app()?;
-            let mut environment = TestEnvironment::new(&paths, new_app_client());
+            let mut environment = TestEnvironment::new_app(&paths);
             if stale {
                 state::fs::write_sensitive_file(
                     &paths.daemon_startup_error(),
@@ -1033,22 +1038,16 @@ mod update_tests {
     #[test]
     fn update_restores_previous_helper_when_updated_app_rolls_back() -> anyhow::Result<()> {
         let (_tempdir, paths) = installed_app()?;
-        let environment = TestEnvironment::new(&paths, app_and_helper_client("5.1.0", HELPER_PROTOCOL_VERSION))
-        .with_installs([HelperInstall::Succeed,HelperInstall::Warn("installed privileged helper but could not remove lifecycle transaction files: retained rollback metadata")]);
+        let environment = TestEnvironment::new_app_with_helper(&paths, "5.1.0", HELPER_PROTOCOL_VERSION)
+            .with_installs([
+                HelperInstall::Succeed,
+                HelperInstall::Warn("installed privileged helper but could not remove lifecycle transaction files: retained rollback metadata"),
+            ]);
 
-        let output = environment.run_with_daemon(
-            &["update"],
-            [
-                daemon_error_response("updated daemon boot failed"),
-                health_response(),
-            ],
-        )?;
+        let output = environment.run_failed_activation(Some(health_response()))?;
 
         assert_active_version(&paths, CURRENT_APP_VERSION)?;
-        assert_eq!(
-            environment.helper_status.borrow().as_ref(),
-            Some(&current_helper())
-        );
+        assert_eq!(environment.privileged_helper_status()?, current_helper());
         let operations = environment.operations();
         assert!(operations.iter().any(|operation| {
             operation.contains("install helper") && operation.contains("helper-rollback")
@@ -1064,34 +1063,20 @@ mod update_tests {
     #[test]
     fn update_completes_rollback_after_release_activation_sync_fails() -> anyhow::Result<()> {
         let (_tempdir, paths) = installed_app()?;
-        let bin_directory = File::open(paths.bin())
-            .map_err(|error| anyhow::anyhow!("failed to open bin directory: {error}"))?;
-        let environment = TestEnvironment::new(
-            &paths,
-            app_and_helper_client("5.1.0", HELPER_PROTOCOL_VERSION),
-        )
-        .on_first_kickstart(|paths| {
-            fs_err::set_permissions(paths.bin(), Permissions::from_mode(0o300))?;
-            Ok(())
-        });
+        let bin_directory = File::open(paths.bin())?;
+        let environment =
+            TestEnvironment::new_app_with_helper(&paths, "5.1.0", HELPER_PROTOCOL_VERSION)
+                .on_first_kickstart(|paths| {
+                    fs_err::set_permissions(paths.bin(), Permissions::from_mode(0o300))?;
+                    Ok(())
+                });
 
-        let result = environment.run_with_daemon(
-            &["update"],
-            [
-                daemon_error_response("updated daemon boot failed"),
-                health_response(),
-            ],
-        );
-        bin_directory
-            .set_permissions(Permissions::from_mode(0o700))
-            .map_err(|error| anyhow::anyhow!("failed to restore bin permissions: {error}"))?;
+        let result = environment.run_failed_activation(Some(health_response()));
+        bin_directory.set_permissions(Permissions::from_mode(0o700))?;
         let output = result?;
 
         assert_active_version(&paths, CURRENT_APP_VERSION)?;
-        assert_eq!(
-            environment.helper_status.borrow().as_ref(),
-            Some(&current_helper())
-        );
+        assert_eq!(environment.privileged_helper_status()?, current_helper());
         assert!(state::fs::path_entry_exists(
             &paths.app_release_binary("99.0.0")
         )?);
@@ -1107,25 +1092,20 @@ mod update_tests {
     #[test]
     fn update_keeps_updated_helper_when_previous_app_cannot_be_restored() -> anyhow::Result<()> {
         let (_tempdir, paths) = installed_app()?;
-        let environment = TestEnvironment::new(
-            &paths,
-            app_and_helper_client("5.1.0", HELPER_PROTOCOL_VERSION + 1),
-        )
-        .on_first_kickstart(remove_previous_binary);
+        let environment =
+            TestEnvironment::new_app_with_helper(&paths, "5.1.0", HELPER_PROTOCOL_VERSION + 1)
+                .on_first_kickstart(remove_previous_binary);
 
-        let output = environment.run_with_daemon(
-            &["update"],
-            [daemon_error_response("updated daemon boot failed")],
-        )?;
+        let output = environment.run_failed_activation(None)?;
 
         assert_active_version(&paths, "99.0.0")?;
         assert_eq!(
-            environment.helper_status.borrow().as_ref(),
-            Some(&PrivilegedHelperStatus {
+            environment.privileged_helper_status()?,
+            PrivilegedHelperStatus {
                 version: "5.1.0".to_string(),
                 protocol_version: HELPER_PROTOCOL_VERSION + 1,
                 owner_uid: 501,
-            })
+            }
         );
         let operations = environment.operations();
         let helper_installations = operations
@@ -1147,19 +1127,14 @@ mod update_tests {
     fn update_retains_helper_candidate_when_restoring_helper_during_app_rollback_fails()
     -> anyhow::Result<()> {
         let (_tempdir, paths) = installed_app()?;
-        let environment = TestEnvironment::new(
-            &paths,
-            app_and_helper_client("5.1.0", HELPER_PROTOCOL_VERSION),
-        )
-        .with_installs([
-            HelperInstall::Succeed,
-            HelperInstall::Reject("restoring the registered helper failed"),
-        ]);
+        let environment =
+            TestEnvironment::new_app_with_helper(&paths, "5.1.0", HELPER_PROTOCOL_VERSION)
+                .with_installs([
+                    HelperInstall::Succeed,
+                    HelperInstall::Reject("restoring the registered helper failed"),
+                ]);
 
-        let output = environment.run_with_daemon(
-            &["update"],
-            [daemon_error_response("updated daemon boot failed")],
-        )?;
+        let output = environment.run_failed_activation(None)?;
 
         assert_active_version(&paths, CURRENT_APP_VERSION)?;
         assert_rollback_helper_retained(&paths)?;
@@ -1174,8 +1149,8 @@ mod update_tests {
     #[test]
     fn update_reports_rollback_symlink_restore_failure() -> anyhow::Result<()> {
         let (_tempdir, paths) = installed_app()?;
-        let environment = TestEnvironment::new(&paths, new_app_client())
-            .on_first_kickstart(remove_previous_binary);
+        let environment =
+            TestEnvironment::new_app(&paths).on_first_kickstart(remove_previous_binary);
 
         let output = environment
             .run_with_daemon(&["update"], [daemon_error_response("daemon boot failed")])?;
@@ -1189,15 +1164,10 @@ mod update_tests {
     #[test]
     fn update_reports_rollback_daemon_restart_failure_after_restore() -> anyhow::Result<()> {
         let (_tempdir, paths) = installed_app()?;
-        let environment = TestEnvironment::new(&paths, new_app_client());
+        let environment = TestEnvironment::new_app(&paths);
 
-        let output = environment.run_with_daemon(
-            &["update"],
-            [
-                daemon_error_response("updated daemon boot failed"),
-                daemon_error_response("rollback daemon boot failed"),
-            ],
-        )?;
+        let output = environment
+            .run_failed_activation(Some(daemon_error_response("rollback daemon boot failed")))?;
 
         assert_original_app(&paths)?;
         assert_update_snapshot(
@@ -1229,7 +1199,8 @@ mod update_tests {
                 "update_fails_before_network_when_active_release_version_differs",
                 "99.0.0",
                 |paths| {
-                    install_active_release(paths, "99.0.0", b"pv 99.0.0\n")?;
+                    install_binary(paths, "99.0.0", APP_BINARY)?;
+                    app_release::activate(paths, "99.0.0")?;
                     write_launch_agent(paths, &paths.active_pv_binary())
                 },
             ),
@@ -1242,11 +1213,7 @@ mod update_tests {
 
             let output = run_pv(&["update"], &environment)?;
 
-            assert_eq!(
-                app_release::active_version(&paths)?.as_deref(),
-                Some(active_version),
-                "{name}"
-            );
+            assert_active_version(&paths, active_version)?;
             environment.assert_no_requests();
             assert_update_snapshot(name, output);
         }
@@ -1283,7 +1250,6 @@ mod update_tests {
             r#"/[^ \n"]+/home/Library/LaunchAgents/com\.prvious\.pv\.daemon\.plist"#,
             "<launch-agent>",
         );
-        settings.add_filter(r"/[\w\-]+/home/\.pv", "<pv-home>");
         settings.add_filter(r"/private<tempdir>", "<tempdir>");
         settings.add_filter(r"[a-f0-9]{64}", "<sha256>");
         settings.add_filter(&CURRENT_APP_VERSION.replace('.', r"\."), "<version>");
@@ -1296,16 +1262,10 @@ mod update_tests {
         });
     }
 
-    fn install_active_release(
-        paths: &PvPaths,
-        version: &str,
-        content: &[u8],
-    ) -> anyhow::Result<()> {
+    fn install_binary(paths: &PvPaths, version: &str, content: &[u8]) -> anyhow::Result<()> {
         let source = paths.downloads().join(format!("pv-{version}"));
-        write_bytes(&source, content)?;
+        fs_err::write(&source, content)?;
         app_release::install_binary(paths, version, &source)?;
-        app_release::activate(paths, version)?;
-
         Ok(())
     }
 
@@ -1318,9 +1278,10 @@ mod update_tests {
 
     fn install_current_release(paths: &PvPaths) -> anyhow::Result<()> {
         let content = format!("pv {CURRENT_APP_VERSION}\n");
-        install_active_release(paths, CURRENT_APP_VERSION, content.as_bytes())?;
+        install_binary(paths, CURRENT_APP_VERSION, content.as_bytes())?;
+        app_release::activate(paths, CURRENT_APP_VERSION)?;
         let helper_source = paths.downloads().join("current-pv-helper");
-        write_bytes(&helper_source, ORIGINAL_HELPER)?;
+        fs_err::write(&helper_source, ORIGINAL_HELPER)?;
         let helper_path = app_release::install_helper(paths, CURRENT_APP_VERSION, &helper_source)?;
         let metadata = json!({
             "version": PRIVILEGED_HELPER_VERSION,
@@ -1438,15 +1399,6 @@ mod update_tests {
             .collect())
     }
 
-    fn write_bytes(path: &Utf8Path, content: &[u8]) -> anyhow::Result<()> {
-        if let Some(parent) = path.parent() {
-            state::fs::ensure_user_dir(parent)?;
-        }
-        fs_err::write(path, content)?;
-
-        Ok(())
-    }
-
     fn app_update_client(manifest: &str) -> ScriptedClient {
         ScriptedClient::default()
             .with_text(manifest)
@@ -1458,20 +1410,6 @@ mod update_tests {
         ScriptedClient::default()
             .with_text(manifest)
             .with_bytes(NEW_HELPER)
-    }
-
-    fn new_app_client() -> ScriptedClient {
-        app_and_helper_client("5.0.0", HELPER_PROTOCOL_VERSION)
-    }
-
-    fn app_and_helper_client(helper: &str, protocol: u32) -> ScriptedClient {
-        app_update_client(&app_manifest(
-            "99.0.0",
-            helper,
-            protocol,
-            APP_BINARY_SHA256,
-            APP_BINARY.len(),
-        ))
     }
 
     fn helper_only_update_manifest() -> String {

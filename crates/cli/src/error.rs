@@ -143,7 +143,9 @@ pub enum CliError {
     #[error("invalid privileged-helper release metadata at {path}: {reason}")]
     InvalidPrivilegedHelperReleaseMetadata { path: String, reason: String },
 
-    #[error("privileged-helper rollback preflight failed: {reason}")]
+    #[error(
+        "privileged-helper rollback preflight failed: {reason}; run `pv setup` before updating"
+    )]
     PrivilegedHelperRollbackPreflight { reason: String },
 
     #[error(
@@ -163,13 +165,13 @@ pub enum CliError {
         "PV application update requires the PV {} at {path}; run `pv setup` or `pv daemon:enable`",
         platform::DAEMON_REGISTRATION_NAME
     )]
-    AppUpdateDaemonRegistrationMissing { path: String },
+    AppUpdateDaemonRegistrationMissing { path: Utf8PathBuf },
 
     #[error(
         "PV {} file is not PV-owned; leaving it unchanged at {path}",
         platform::DAEMON_REGISTRATION_NAME
     )]
-    AppUpdateDaemonRegistrationConflict { path: String },
+    AppUpdateDaemonRegistrationConflict { path: Utf8PathBuf },
 
     #[error(
         "PV {} file is unreadable; leaving it unchanged: {message}",
